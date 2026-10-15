@@ -1,0 +1,171 @@
+"""FF12 (SLUS-20963) movies: find, decrypt and demux the FMVs on the user's own disc image.
+
+On the disc each movie is a run of sectors followed by a 1-sector trailer that starts with ".mhe":
+  +6  u8   key seed            +8  u16 width, u16 height     +12 u32 data size (bytes)    +16 u32 frames
+  +36 (u32 offset, u32 frame, u32 2) ... a keyframe index (every 15 frames)
+The data ends right before the trailer. It is XORed, 0x50000 bytes at a time (the game's read unit), with a 15-bit
+LCG key stream restarted at every chunk: x = ((x * 0x41c64e6d + 12345) >> 16) & 0x7fff from x = seed, each 32-bit
+little-endian word ^= the next x (game function 003b1be0).
+Decrypted, the stream is packets: u8 type, u24 big-endian length, payload; the first packet's header is 16 bytes.
+  1 = one MPEG-2 video picture (elementary stream, sequence / GOP headers included)
+  4 = PCM audio, 16-bit little-endian; after an audio packet the next header may be up to 12 bytes later (padding)
+  7 = 8-byte marker (no length)
+Everything this writes is made from the user's disc: keep it in the work directory, never publish it.
+
+  python ff12_movies.py list ISO
+  python ff12_movies.py extract ISO OUTDIR [TRAILER_LSN ...]     (all movies when none given)
+"""
+import os
+import struct
+import sys
+
+CHUNK = 0x50000
+
+
+def keystream(seed):
+    out = []
+    x = seed
+    for _ in range(CHUNK // 4):
+        x = ((((x * 0x41C64E6D) + 12345) & 0xFFFFFFFF) >> 16) & 0x7FFF
+        out.append(x)
+    return out
+
+
+def decrypt(buf, ks):
+    n = len(buf) // 4
+    w = struct.unpack("<%dI" % n, buf[:4 * n])
+    return struct.pack("<%dI" % n, *[a ^ k for a, k in zip(w, ks)]) + buf[4 * n:]
+
+
+class Movie:
+    def __init__(self, trailer_lsn, hdr):
+        self.trailer = trailer_lsn
+        self.seed = hdr[6]
+        self.width, self.height = struct.unpack_from("<HH", hdr, 8)
+        self.size, self.frames = struct.unpack_from("<II", hdr, 12)
+        self.start = trailer_lsn - (self.size + 2047) // 2048
+
+    def __str__(self):
+        return "movie %8d: %dx%d, %5d frames (%.1f s), %.1f MB, data lsn %d" % (
+            self.trailer, self.width, self.height, self.frames, self.frames / 29.97, self.size / 1e6, self.start)
+
+
+def find_movies(iso):
+    iso.seek(0, 2)
+    total = iso.tell() // 2048
+    iso.seek(0)
+    out, lsn = [], 0
+    while lsn < total:
+        b = iso.read(2048 * 8192)
+        for i in range(len(b) // 2048):
+            if b[i * 2048:i * 2048 + 4] == b".mhe":
+                out.append(Movie(lsn + i, b[i * 2048:(i + 1) * 2048]))
+        lsn += len(b) // 2048
+    return out
+
+
+def read_movie(iso, m):
+    ks = keystream(m.seed)
+    iso.seek(m.start * 2048)
+    parts, left = [], m.size
+    while left > 0:
+        c = iso.read(min(CHUNK, left))
+        parts.append(decrypt(c, ks))
+        left -= len(c)
+    return b"".join(parts)
+
+
+def packets(d):
+    """(type, payload) in stream order; raises ValueError where the stream cannot be followed"""
+    def ok(o):
+        if o + 8 > len(d):
+            return False
+        t, ln = d[o], int.from_bytes(d[o + 1:o + 4], "big")
+        if t == 1:
+            return d[o + 4:o + 7] == b"\0\0\1" and o + 4 + ln <= len(d)
+        if t == 4:
+            return d[o + 1] == 0 and 0 < ln <= 0x2000 and ln % 4 == 0 and o + 4 + ln <= len(d)
+        if t == 7:
+            return ln == 0
+        return False
+    ln0 = int.from_bytes(d[1:4], "big")
+    yield d[0], d[16:16 + ln0]
+    o = 16 + ln0
+    while o < len(d):
+        k = 0
+        while k < 16 and not ok(o + k):
+            k += 4
+        if k == 16:
+            if not d[o:].strip(b"\0"):
+                return
+            raise ValueError("stream lost at 0x%x" % o)
+        o += k
+        t, ln = d[o], int.from_bytes(d[o + 1:o + 4], "big")
+        if t == 7:
+            yield 7, d[o + 4:o + 8]
+            o += 8
+            continue
+        if t == 4:                                   # audio data starts 16-byte aligned (zeros before it)
+            a = (o + 4 + 15) & ~15
+            yield t, d[a:a + ln]
+            o = a + ln
+            continue
+        yield t, d[o + 4:o + 4 + ln]
+        o += 4 + ln
+
+
+def wav_header(nbytes, rate=48000, ch=2):
+    return (b"RIFF" + struct.pack("<I", 36 + nbytes) + b"WAVEfmt " +
+            struct.pack("<IHHIIHH", 16, 1, ch, rate, rate * ch * 2, ch * 2, 16) + b"data" + struct.pack("<I", nbytes))
+
+
+def deinterleave(pcm, blk=512):
+    """512-byte left / right blocks (continuous across packets) -> interleaved 16-bit stereo"""
+    n = len(pcm) // (2 * blk)
+    out = bytearray()
+    for i in range(n):
+        lf = struct.unpack_from("<%dh" % (blk // 2), pcm, 2 * blk * i)
+        rt = struct.unpack_from("<%dh" % (blk // 2), pcm, 2 * blk * i + blk)
+        out += struct.pack("<%dh" % blk, *[x for pair in zip(lf, rt) for x in pair])
+    return bytes(out)
+
+
+def extract(iso, m, outdir):
+    """<outdir>/mov_<trailer>.m2v (MPEG-2 video ES) and .wav (48 kHz 16-bit stereo; absent when the movie has none)"""
+    d = read_movie(iso, m)
+    base = os.path.join(outdir, "mov_%d" % m.trailer)
+    nv = na = 0
+    pcm = []
+    with open(base + ".m2v", "wb") as v:
+        for t, p in packets(d):
+            if t == 1:
+                v.write(p)
+                nv += 1
+            elif t == 4:
+                pcm.append(p)
+                na += 1
+    if pcm:
+        s = deinterleave(b"".join(pcm))
+        with open(base + ".wav", "wb") as a:
+            a.write(wav_header(len(s)) + s)
+    return base, nv, na
+
+
+if __name__ == "__main__":
+    cmd = sys.argv[1] if len(sys.argv) > 1 else ""
+    if cmd == "list":
+        with open(sys.argv[2], "rb") as iso:
+            for m in find_movies(iso):
+                print(m)
+    elif cmd == "extract":
+        os.makedirs(sys.argv[3], exist_ok=True)
+        want = {int(x) for x in sys.argv[4:]}
+        with open(sys.argv[2], "rb") as iso:
+            for m in find_movies(iso):
+                if want and m.trailer not in want:
+                    continue
+                base, nv, na = extract(iso, m, sys.argv[3])
+                print("%s -> %s.m2v (%d pictures%s), .wav (%d audio packets)" % (
+                    m, base, nv, "" if nv == m.frames else ", HEADER SAYS %d" % m.frames, na))
+    else:
+        sys.exit(__doc__)

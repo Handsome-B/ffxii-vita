@@ -74,6 +74,7 @@ HOOK(0044de20, sceLseek64)
 HOOK(0044e6e0, sceSifInitIopHeap)
 HOOK(0044e768, sceSifAllocIopHeap)
 HOOK(0044e8f0, sceSifLoadIopHeap)
+HOOK(0044e858, sceSifFreeIopHeap)                 /* heap RPC fno 2 (by hand: sigscan has no match) */
 HOOK(0044edc0, sceSifLoadFileReset)
 HOOK(0044edf8, _sceSifLoadModuleBuffer)
 HOOK(0044f408, _sceSifLoadModule)
@@ -135,3 +136,6 @@ HOOK(0044f208, sceSifUnloadModule)
 
 HOOK(0044f298, sceSifSearchModuleByName)
 
+
+/* ---- movies: the IPU is not modelled; movies are converted at port time (tools/ff12_movies.py) */
+HOOK(00454f10, ff12_mpeg_getpicture)

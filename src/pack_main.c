@@ -61,3 +61,13 @@ void hle_pack_vcallms(R5900Ctx *c, uint32_t pc, uint32_t addr)
     }
     LOG("VCALLMS at %08x: VU0 %04x in untranslated image %d skipped\n", pc, addr, k);
 }
+
+
+/* 00454f10 sceMpegGetPicture(mp, rgb32, mbcount): the IPU is not modelled. Report an error at once so
+   the game's movie player gives up (the movie is played from the port-time conversion instead). */
+HLE_FN(ff12_mpeg_getpicture)
+{
+    static int n;
+    if (n++ < 3) LOG("ff12 movie: sceMpegGetPicture(%08x, %08x, %u) -> -1 (no IPU)\n", ARG(0), ARG(1), ARG(2));
+    RET(-1);
+}
