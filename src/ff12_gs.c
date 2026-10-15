@@ -1,0 +1,684 @@
+/* ff12_gs.c - the GS model of the pack's renderer boundary (see ff12_gs.h) and its software rasteriser (host debug
+ * view and reference: nearest texel, no fog, no dithering, no anti-aliasing). The swizzle tables are the GS local
+ * memory layouts (64-word blocks, 2048-word pages). */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "ff12_gs.h"
+
+uint32_t *gs_mem;
+GsRegs gs_regs;
+uint32_t gs_clut[256];
+uint64_t gs_stats[16];
+uint64_t gs_fbp_pixels[512], gs_reject[8];        /* debug: pixels per FRAME page, rejects by cause */
+int gs_raster = 1;                                 /* 0: primitives are counted, not drawn (host speed) */
+
+/* ------------------------------------------------------------------ swizzle tables */
+static const uint8_t bt32[4][8] = {{0, 1, 4, 5, 16, 17, 20, 21}, {2, 3, 6, 7, 18, 19, 22, 23},
+                                   {8, 9, 12, 13, 24, 25, 28, 29}, {10, 11, 14, 15, 26, 27, 30, 31}};
+static const uint8_t ct32[8][8] = {{0, 1, 4, 5, 8, 9, 12, 13}, {2, 3, 6, 7, 10, 11, 14, 15},
+                                   {16, 17, 20, 21, 24, 25, 28, 29}, {18, 19, 22, 23, 26, 27, 30, 31},
+                                   {32, 33, 36, 37, 40, 41, 44, 45}, {34, 35, 38, 39, 42, 43, 46, 47},
+                                   {48, 49, 52, 53, 56, 57, 60, 61}, {50, 51, 54, 55, 58, 59, 62, 63}};
+static const uint8_t bt16[8][4] = {{0, 2, 8, 10}, {1, 3, 9, 11}, {4, 6, 12, 14}, {5, 7, 13, 15},
+                                   {16, 18, 24, 26}, {17, 19, 25, 27}, {20, 22, 28, 30}, {21, 23, 29, 31}};
+static const uint8_t bt16s[8][4] = {{0, 2, 16, 18}, {1, 3, 17, 19}, {8, 10, 24, 26}, {9, 11, 25, 27},
+                                    {4, 6, 20, 22}, {5, 7, 21, 23}, {12, 14, 28, 30}, {13, 15, 29, 31}};
+static const uint8_t ct16[8][16] = {
+    {0, 2, 8, 10, 16, 18, 24, 26, 1, 3, 9, 11, 17, 19, 25, 27},
+    {4, 6, 12, 14, 20, 22, 28, 30, 5, 7, 13, 15, 21, 23, 29, 31},
+    {32, 34, 40, 42, 48, 50, 56, 58, 33, 35, 41, 43, 49, 51, 57, 59},
+    {36, 38, 44, 46, 52, 54, 60, 62, 37, 39, 45, 47, 53, 55, 61, 63},
+    {64, 66, 72, 74, 80, 82, 88, 90, 65, 67, 73, 75, 81, 83, 89, 91},
+    {68, 70, 76, 78, 84, 86, 92, 94, 69, 71, 77, 79, 85, 87, 93, 95},
+    {96, 98, 104, 106, 112, 114, 120, 122, 97, 99, 105, 107, 113, 115, 121, 123},
+    {100, 102, 108, 110, 116, 118, 124, 126, 101, 103, 109, 111, 117, 119, 125, 127}};
+static const uint8_t ct8[16][16] = {
+    {0, 4, 16, 20, 32, 36, 48, 52, 2, 6, 18, 22, 34, 38, 50, 54},
+    {8, 12, 24, 28, 40, 44, 56, 60, 10, 14, 26, 30, 42, 46, 58, 62},
+    {33, 37, 49, 53, 1, 5, 17, 21, 35, 39, 51, 55, 3, 7, 19, 23},
+    {41, 45, 57, 61, 9, 13, 25, 29, 43, 47, 59, 63, 11, 15, 27, 31},
+    {96, 100, 112, 116, 64, 68, 80, 84, 98, 102, 114, 118, 66, 70, 82, 86},
+    {104, 108, 120, 124, 72, 76, 88, 92, 106, 110, 122, 126, 74, 78, 90, 94},
+    {65, 69, 81, 85, 97, 101, 113, 117, 67, 71, 83, 87, 99, 103, 115, 119},
+    {73, 77, 89, 93, 105, 109, 121, 125, 75, 79, 91, 95, 107, 111, 123, 127},
+    {128, 132, 144, 148, 160, 164, 176, 180, 130, 134, 146, 150, 162, 166, 178, 182},
+    {136, 140, 152, 156, 168, 172, 184, 188, 138, 142, 154, 158, 170, 174, 186, 190},
+    {161, 165, 177, 181, 129, 133, 145, 149, 163, 167, 179, 183, 131, 135, 147, 151},
+    {169, 173, 185, 189, 137, 141, 153, 157, 171, 175, 187, 191, 139, 143, 155, 159},
+    {224, 228, 240, 244, 192, 196, 208, 212, 226, 230, 242, 246, 194, 198, 210, 214},
+    {232, 236, 248, 252, 200, 204, 216, 220, 234, 238, 250, 254, 202, 206, 218, 222},
+    {193, 197, 209, 213, 225, 229, 241, 245, 195, 199, 211, 215, 227, 231, 243, 247},
+    {201, 205, 217, 221, 233, 237, 249, 253, 203, 207, 219, 223, 235, 239, 251, 255}};
+static const uint16_t ct4h[8][32] = {        /* rows 0..7; rows 8..15 are these + 256 */
+    {0, 8, 32, 40, 64, 72, 96, 104, 2, 10, 34, 42, 66, 74, 98, 106, 4, 12, 36, 44, 68, 76, 100, 108, 6, 14, 38, 46,
+     70, 78, 102, 110},
+    {16, 24, 48, 56, 80, 88, 112, 120, 18, 26, 50, 58, 82, 90, 114, 122, 20, 28, 52, 60, 84, 92, 116, 124, 22, 30,
+     54, 62, 86, 94, 118, 126},
+    {65, 73, 97, 105, 1, 9, 33, 41, 67, 75, 99, 107, 3, 11, 35, 43, 69, 77, 101, 109, 5, 13, 37, 45, 71, 79, 103,
+     111, 7, 15, 39, 47},
+    {81, 89, 113, 121, 17, 25, 49, 57, 83, 91, 115, 123, 19, 27, 51, 59, 85, 93, 117, 125, 21, 29, 53, 61, 87, 95,
+     119, 127, 23, 31, 55, 63},
+    {192, 200, 224, 232, 128, 136, 160, 168, 194, 202, 226, 234, 130, 138, 162, 170, 196, 204, 228, 236, 132, 140,
+     164, 172, 198, 206, 230, 238, 134, 142, 166, 174},
+    {208, 216, 240, 248, 144, 152, 176, 184, 210, 218, 242, 250, 146, 154, 178, 186, 212, 220, 244, 252, 148, 156,
+     180, 188, 214, 222, 246, 254, 150, 158, 182, 190},
+    {129, 137, 161, 169, 193, 201, 225, 233, 131, 139, 163, 171, 195, 203, 227, 235, 133, 141, 165, 173, 197, 205,
+     229, 237, 135, 143, 167, 175, 199, 207, 231, 239},
+    {145, 153, 177, 185, 209, 217, 241, 249, 147, 155, 179, 187, 211, 219, 243, 251, 149, 157, 181, 189, 213, 221,
+     245, 253, 151, 159, 183, 191, 215, 223, 247, 255}};
+
+#define W20(a) ((a) & 0xFFFFFu)
+uint32_t gs_addr32(uint32_t bp, uint32_t bw, int x, int y)
+{
+    uint32_t page = (uint32_t)(y >> 5) * bw + (uint32_t)(x >> 6);
+    return W20((bp + page * 32 + bt32[(y >> 3) & 3][(x >> 3) & 7]) * 64 + ct32[y & 7][x & 7]);
+}
+uint32_t gs_addr16(uint32_t bp, uint32_t bw, int x, int y)
+{
+    uint32_t page = (uint32_t)(y >> 6) * bw + (uint32_t)(x >> 6);
+    return ((bp + page * 32 + bt16[(y >> 3) & 7][(x >> 4) & 3]) * 128 + ct16[y & 7][x & 15]) & 0x1FFFFFu;
+}
+static uint32_t addr16s(uint32_t bp, uint32_t bw, int x, int y)
+{
+    uint32_t page = (uint32_t)(y >> 6) * bw + (uint32_t)(x >> 6);
+    return ((bp + page * 32 + bt16s[(y >> 3) & 7][(x >> 4) & 3]) * 128 + ct16[y & 7][x & 15]) & 0x1FFFFFu;
+}
+uint32_t gs_addr8(uint32_t bp, uint32_t bw, int x, int y)
+{
+    uint32_t pw = bw >> 1 ? bw >> 1 : 1;
+    uint32_t page = (uint32_t)(y >> 6) * pw + (uint32_t)(x >> 7);
+    return ((bp + page * 32 + bt32[(y >> 4) & 3][(x >> 4) & 7]) * 256 + ct8[y & 15][x & 15]) & 0x3FFFFFu;
+}
+uint32_t gs_addr4(uint32_t bp, uint32_t bw, int x, int y)
+{
+    uint32_t pw = bw >> 1 ? bw >> 1 : 1;
+    uint32_t page = (uint32_t)(y >> 7) * pw + (uint32_t)(x >> 7);
+    return ((bp + page * 32 + bt16[(y >> 4) & 7][(x >> 5) & 3]) * 512 + ct4h[y & 7][x & 31] + ((y & 8) ? 256 : 0))
+           & 0x7FFFFFu;
+}
+
+/* ------------------------------------------------------------------ pixels by PSM */
+enum { CT32 = 0, CT24 = 1, CT16 = 2, CT16S = 10, T8 = 19, T4 = 20, T8H = 27, T4HL = 36, T4HH = 44,
+       Z32 = 48, Z24 = 49, Z16 = 50, Z16S = 58 };
+
+static uint32_t rd_pix(int psm, uint32_t bp, uint32_t bw, int x, int y)
+{
+    uint16_t *h = (uint16_t *)gs_mem;
+    uint8_t *b = (uint8_t *)gs_mem;
+    switch (psm) {
+    case CT32: case Z32: return gs_mem[gs_addr32(bp, bw, x, y)];
+    case CT24: case Z24: return gs_mem[gs_addr32(bp, bw, x, y)] & 0xFFFFFFu;
+    case CT16: case Z16: return h[gs_addr16(bp, bw, x, y)];
+    case CT16S: case Z16S: return h[addr16s(bp, bw, x, y)];
+    case T8: return b[gs_addr8(bp, bw, x, y)];
+    case T4: { uint32_t a = gs_addr4(bp, bw, x, y); return (b[a >> 1] >> ((a & 1) * 4)) & 15; }
+    case T8H: return gs_mem[gs_addr32(bp, bw, x, y)] >> 24;
+    case T4HL: return (gs_mem[gs_addr32(bp, bw, x, y)] >> 24) & 15;
+    case T4HH: return gs_mem[gs_addr32(bp, bw, x, y)] >> 28;
+    default: return 0;
+    }
+}
+
+static void wr_pix(int psm, uint32_t bp, uint32_t bw, int x, int y, uint32_t v)
+{
+    uint16_t *h = (uint16_t *)gs_mem;
+    uint8_t *b = (uint8_t *)gs_mem;
+    uint32_t a;
+    switch (psm) {
+    case CT32: case Z32: gs_mem[gs_addr32(bp, bw, x, y)] = v; break;
+    case CT24: case Z24: a = gs_addr32(bp, bw, x, y); gs_mem[a] = (gs_mem[a] & 0xFF000000u) | (v & 0xFFFFFFu); break;
+    case CT16: case Z16: h[gs_addr16(bp, bw, x, y)] = (uint16_t)v; break;
+    case CT16S: case Z16S: h[addr16s(bp, bw, x, y)] = (uint16_t)v; break;
+    case T8: b[gs_addr8(bp, bw, x, y)] = (uint8_t)v; break;
+    case T4: a = gs_addr4(bp, bw, x, y); b[a >> 1] = (uint8_t)((b[a >> 1] & (0xF0 >> ((a & 1) * 4))) |
+                                                              ((v & 15) << ((a & 1) * 4))); break;
+    case T8H: a = gs_addr32(bp, bw, x, y); gs_mem[a] = (gs_mem[a] & 0x00FFFFFFu) | (v << 24); break;
+    case T4HL: a = gs_addr32(bp, bw, x, y); gs_mem[a] = (gs_mem[a] & 0xF0FFFFFFu) | ((v & 15) << 24); break;
+    case T4HH: a = gs_addr32(bp, bw, x, y); gs_mem[a] = (gs_mem[a] & 0x0FFFFFFFu) | ((v & 15) << 28); break;
+    default: break;
+    }
+}
+
+static int psm_bits(int psm)
+{
+    switch (psm) {
+    case CT32: case Z32: return 32;
+    case CT24: case Z24: return 24;
+    case CT16: case CT16S: case Z16: case Z16S: return 16;
+    case T8: case T8H: return 8;
+    default: return 4;
+    }
+}
+
+/* ------------------------------------------------------------------ transfers */
+static int trx_x, trx_y, trx_active;
+static uint64_t trx_bits;                          /* a partial 24-bit pixel's bits */
+static int trx_nbits;
+
+static void trx_start(void)
+{
+    uint64_t pos = gs_regs.trxpos;
+    trx_x = (int)((pos >> 32) & 2047);
+    trx_y = (int)((pos >> 48) & 2047);
+    trx_active = 1;
+    trx_nbits = 0;
+    trx_bits = 0;
+    uint32_t dir = (uint32_t)gs_regs.trxdir & 3;
+    if (dir == 2) {                                /* local -> local */
+        uint64_t bb = gs_regs.bitbltbuf, rg = gs_regs.trxreg;
+        int spsm = (int)((bb >> 24) & 63), dpsm = (int)((bb >> 56) & 63);
+        uint32_t sbp = (uint32_t)(bb & 0x3FFF), sbw = (uint32_t)((bb >> 16) & 63);
+        uint32_t dbp = (uint32_t)((bb >> 32) & 0x3FFF), dbw = (uint32_t)((bb >> 48) & 63);
+        int sx = (int)(pos & 2047), sy = (int)((pos >> 16) & 2047), w = (int)(rg & 4095), h = (int)((rg >> 32) & 4095);
+        for (int y = 0; y < h; y++)
+            for (int x = 0; x < w; x++)
+                wr_pix(dpsm, dbp, dbw, trx_x + x, trx_y + y, rd_pix(spsm, sbp, sbw, sx + x, sy + y));
+        trx_active = 0;
+        gs_stats[3]++;
+    }
+}
+
+static void trx_data(const uint8_t *p, uint32_t nbytes)
+{
+    if (!trx_active || (gs_regs.trxdir & 3) != 0) return;
+    uint64_t bb = gs_regs.bitbltbuf, rg = gs_regs.trxreg, pos = gs_regs.trxpos;
+    int dpsm = (int)((bb >> 56) & 63), bits = psm_bits(dpsm);
+    uint32_t dbp = (uint32_t)((bb >> 32) & 0x3FFF), dbw = (uint32_t)((bb >> 48) & 63);
+    int x0 = (int)((pos >> 32) & 2047), w = (int)(rg & 4095), h = (int)((rg >> 32) & 4095);
+    int y0 = (int)((pos >> 48) & 2047);
+    for (uint32_t i = 0; i < nbytes && trx_y < y0 + h; i++) {
+        trx_bits |= (uint64_t)p[i] << trx_nbits;
+        trx_nbits += 8;
+        while (trx_nbits >= bits && trx_y < y0 + h) {
+            uint32_t v = (uint32_t)(trx_bits & ((bits == 32) ? 0xFFFFFFFFull : ((1ull << bits) - 1)));
+            trx_bits >>= bits;
+            trx_nbits -= bits;
+            wr_pix(dpsm, dbp, dbw, trx_x, trx_y, v);
+            if (++trx_x >= x0 + w) { trx_x = x0; trx_y++; }
+        }
+    }
+    gs_stats[2] += nbytes;
+}
+
+/* ------------------------------------------------------------------ CLUT */
+static uint64_t clut_tex0_cbp = ~0ull;
+static void clut_load(uint64_t tex0)
+{
+    uint32_t cld = (uint32_t)(tex0 >> 61) & 7, cbp = (uint32_t)(tex0 >> 37) & 0x3FFF;
+    int psm = (int)((tex0 >> 20) & 63), cpsm = (int)((tex0 >> 51) & 15), csm = (int)((tex0 >> 55) & 1);
+    int csa = (int)((tex0 >> 56) & 31);
+    if (cld == 0) return;
+    if ((cld == 4 || cld == 5) && clut_tex0_cbp == cbp) return;
+    clut_tex0_cbp = cbp;
+    int n = (psm == T8 || psm == T8H) ? 256 : 16;
+    int base = (n == 16) ? csa * 16 : 0;
+    for (int i = 0; i < n; i++) {
+        int x, y;
+        if (csm == 0) {
+            if (n == 256) {
+                int p = (i & 0xE7) | ((i & 0x08) << 1) | ((i & 0x10) >> 1);
+                x = p & 15;
+                y = p >> 4;
+            } else {
+                x = i & 7;
+                y = i >> 3;
+            }
+        } else {
+            uint64_t tc = gs_regs.texclut;
+            x = (int)(tc & 63) * 16 + i;                          /* CSM2: a line of CT16 */
+            y = (int)((tc >> 12) & 1023);
+        }
+        uint32_t v = (cpsm == CT32 || cpsm == CT24) ? rd_pix(CT32, cbp, 1, x, y)
+                                                   : 0x80000000u | rd_pix(cpsm, cbp, csm ? (uint32_t)((gs_regs.texclut >> 0) & 63) : 1, x, y);
+        gs_clut[(base + i) & 255] = v;
+    }
+}
+
+/* ------------------------------------------------------------------ vertices and primitives */
+static GsVertex vq[4];
+static int vn, vstrip;
+
+static void vertex_kick(int draw)
+{
+    int ctxt = (gs_regs.prmodecont & 1) ? (int)((gs_regs.prim >> 9) & 1) : (int)((gs_regs.prmode >> 9) & 1);
+    GsVertex v;
+    uint64_t xyz = gs_regs.rgbaq;
+    (void)xyz;
+    v.r = (uint8_t)gs_regs.rgbaq;
+    v.g = (uint8_t)(gs_regs.rgbaq >> 8);
+    v.b = (uint8_t)(gs_regs.rgbaq >> 16);
+    v.a = (uint8_t)(gs_regs.rgbaq >> 24);
+    union { uint32_t u; float f; } s, t, q;
+    s.u = (uint32_t)gs_regs.st;
+    t.u = (uint32_t)(gs_regs.st >> 32);
+    q.u = (uint32_t)(gs_regs.rgbaq >> 32);
+    v.s = s.f;
+    v.t = t.f;
+    v.q = q.f;
+    v.u = (uint16_t)(gs_regs.uv & 0x3FFF);
+    v.v = (uint16_t)((gs_regs.uv >> 16) & 0x3FFF);
+    v.f = (uint8_t)gs_regs.fog;
+    extern uint64_t gs_xyz_cur;
+    extern uint32_t gs_z_cur;
+    v.x = (int32_t)(gs_xyz_cur & 0xFFFF) - (int32_t)(gs_regs.xyoffset[ctxt] & 0xFFFF);
+    v.y = (int32_t)((gs_xyz_cur >> 16) & 0xFFFF) - (int32_t)((gs_regs.xyoffset[ctxt] >> 32) & 0xFFFF);
+    v.z = gs_z_cur;
+    uint32_t type = (uint32_t)gs_regs.prim & 7;
+    int need = type == 0 ? 1 : (type == 1 || type == 2 || type == 6) ? 2 : 3;
+    if (vn < 4) vq[vn++] = v;
+    if (vn < need) return;
+    if (draw) {
+        uint32_t attr = (gs_regs.prmodecont & 1) ? (uint32_t)gs_regs.prim : (((uint32_t)gs_regs.prmode & ~7u) | type);
+        gs_draw(attr | (type & 7), vq, need);
+        gs_stats[0]++;
+    }
+    switch (type) {
+    case 0: case 1: case 3: case 6: vn = 0; break;                         /* lists */
+    case 2: vq[0] = vq[1]; vn = 1; break;                                 /* line strip */
+    case 4: vq[0] = vq[1]; vq[1] = vq[2]; vn = 2; break;                   /* triangle strip */
+    case 5: vq[1] = vq[2]; vn = 2; break;                                 /* fan: keep the centre */
+    default: vn = 0; break;
+    }
+    (void)vstrip;
+}
+
+uint64_t gs_xyz_cur;
+uint32_t gs_z_cur;
+
+static void reg_write(int reg, uint64_t v)
+{
+    GsRegs *r = &gs_regs;
+    switch (reg) {
+    case 0x00: r->prim = v; vn = 0; break;
+    case 0x01: r->rgbaq = v; break;
+    case 0x02: r->st = v; break;
+    case 0x03: r->uv = v; break;
+    case 0x04: case 0x0c:                            /* XYZF2 / XYZF3 */
+        gs_xyz_cur = v & 0xFFFFFFFFull;
+        gs_z_cur = (uint32_t)((v >> 32) & 0xFFFFFF);
+        r->fog = v >> 56;
+        vertex_kick(reg == 0x04);
+        break;
+    case 0x05: case 0x0d:                            /* XYZ2 / XYZ3 */
+        gs_xyz_cur = v & 0xFFFFFFFFull;
+        gs_z_cur = (uint32_t)(v >> 32);
+        vertex_kick(reg == 0x05);
+        break;
+    case 0x06: case 0x07: r->tex0[reg - 6] = v; clut_load(v); break;
+    case 0x08: case 0x09: r->clamp[reg - 8] = v; break;
+    case 0x0a: r->fog = v >> 56; break;
+    case 0x14: case 0x15: r->tex1[reg - 0x14] = v; break;
+    case 0x16: case 0x17: {                          /* TEX2: the TEX0 fields PSM, CBP, CPSM, CSM, CSA, CLD */
+        uint64_t m = 0xFFFFFFE0000FFFFFull & ~(63ull << 14);
+        m = (63ull << 20) | (0x3FFFull << 37) | (15ull << 51) | (1ull << 55) | (31ull << 56) | (7ull << 61);
+        r->tex0[reg - 0x16] = (r->tex0[reg - 0x16] & ~m) | (v & m);
+        clut_load(r->tex0[reg - 0x16]);
+        break;
+    }
+    case 0x18: case 0x19: r->xyoffset[reg - 0x18] = v; break;
+    case 0x1a: r->prmodecont = v; break;
+    case 0x1b: r->prmode = v; break;
+    case 0x1c: r->texclut = v; break;
+    case 0x22: r->scanmsk = v; break;
+    case 0x34: case 0x35: r->miptbp1[reg - 0x34] = v; break;
+    case 0x36: case 0x37: r->miptbp2[reg - 0x36] = v; break;
+    case 0x3b: r->texa = v; break;
+    case 0x3d: r->fogcol = v; break;
+    case 0x40: case 0x41: r->scissor[reg - 0x40] = v; break;
+    case 0x42: case 0x43: r->alpha[reg - 0x42] = v; break;
+    case 0x44: r->dimx = v; break;
+    case 0x45: r->dthe = v; break;
+    case 0x46: r->colclamp = v; break;
+    case 0x47: case 0x48: r->test[reg - 0x47] = v; break;
+    case 0x49: r->pabe = v; break;
+    case 0x4a: case 0x4b: r->fba[reg - 0x4a] = v; break;
+    case 0x4c: case 0x4d: r->frame[reg - 0x4c] = v; break;
+    case 0x4e: case 0x4f: r->zbuf[reg - 0x4e] = v; break;
+    case 0x50: r->bitbltbuf = v; break;
+    case 0x51: r->trxpos = v; break;
+    case 0x52: r->trxreg = v; break;
+    case 0x53: r->trxdir = v; trx_start(); break;
+    case 0x54: trx_data((const uint8_t *)&v, 8); break;                     /* HWREG */
+    default: break;
+    }
+}
+
+/* ------------------------------------------------------------------ GIF packets */
+typedef struct { int active; uint32_t nloop, nreg, flg, eop, regi; uint64_t regs; } GifPath;
+static GifPath gp[4];
+
+static void gif_qword(int path, const uint8_t *q)
+{
+    GifPath *g = &gp[path];
+    uint64_t lo, hi;
+    memcpy(&lo, q, 8);
+    memcpy(&hi, q + 8, 8);
+    if (!g->active) {                                /* a GIFtag */
+        g->nloop = (uint32_t)(lo & 0x7FFF);
+        g->eop = (uint32_t)(lo >> 15) & 1;
+        g->flg = (uint32_t)(lo >> 58) & 3;
+        g->nreg = (uint32_t)(lo >> 60) & 15;
+        if (!g->nreg) g->nreg = 16;
+        g->regs = hi;
+        g->regi = 0;
+        if ((lo >> 46) & 1) reg_write(0x00, (lo >> 47) & 0x7FF);           /* PRE: PRIM */
+        g->active = g->nloop != 0;
+        gs_stats[1]++;
+        return;
+    }
+    if (g->flg == 0) {                               /* PACKED */
+        int r = (int)((g->regs >> (4 * g->regi)) & 15);
+        uint32_t w[4];
+        memcpy(w, q, 16);
+        switch (r) {
+        case 0x0: reg_write(0x00, lo & 0x7FF); break;
+        case 0x1:
+            gs_regs.rgbaq = (uint64_t)(w[0] & 255) | ((uint64_t)(w[1] & 255) << 8) | ((uint64_t)(w[2] & 255) << 16) |
+                            ((uint64_t)(w[3] & 255) << 24) | ((uint64_t)(*(uint32_t *)&gs_regs.q) << 32);
+            break;
+        case 0x2: {
+            gs_regs.st = (uint64_t)w[0] | ((uint64_t)w[1] << 32);
+            memcpy(&gs_regs.q, &w[2], 4);
+            gs_regs.rgbaq = (gs_regs.rgbaq & 0xFFFFFFFFull) | ((uint64_t)w[2] << 32);
+            break;
+        }
+        case 0x3: gs_regs.uv = (uint64_t)(w[0] & 0x3FFF) | ((uint64_t)(w[1] & 0x3FFF) << 16); break;
+        case 0x4: {                                  /* XYZF2: X, Y 16 bits, Z 24, F 8; ADC bit 111 -> no kick */
+            uint64_t v = (uint64_t)(w[0] & 0xFFFF) | ((uint64_t)(w[1] & 0xFFFF) << 16) |
+                         ((uint64_t)((w[2] >> 4) & 0xFFFFFF) << 32) | ((uint64_t)((w[3] >> 4) & 0xFF) << 56);
+            reg_write((hi >> 47) & 1 ? 0x0c : 0x04, v);
+            break;
+        }
+        case 0x5: {                                  /* XYZ2: X, Y 16 bits, Z 32; ADC bit 111 */
+            uint64_t v = (uint64_t)(w[0] & 0xFFFF) | ((uint64_t)(w[1] & 0xFFFF) << 16) | ((uint64_t)w[2] << 32);
+            reg_write((hi >> 47) & 1 ? 0x0d : 0x05, v);
+            break;
+        }
+        case 0xa: gs_regs.fog = (w[3] >> 4) & 0xFF; break;
+        case 0xc: case 0xd: reg_write(r, lo); break;
+        case 0xe: reg_write((int)(hi & 0xFF), lo); break;                  /* A+D */
+        case 0xf: break;
+        default: reg_write(r, lo); break;            /* TEX0 / CLAMP: the register value in the low 64 bits */
+        }
+        if (++g->regi == g->nreg) {
+            g->regi = 0;
+            if (--g->nloop == 0) g->active = 0;
+        }
+    } else if (g->flg == 1) {                        /* REGLIST: two 64-bit values per quadword */
+        for (int k = 0; k < 2 && g->active; k++) {
+            int r = (int)((g->regs >> (4 * g->regi)) & 15);
+            uint64_t v = k ? hi : lo;
+            if (r != 0xe && r != 0xf) reg_write(r, v);
+            if (++g->regi == g->nreg) {
+                g->regi = 0;
+                if (--g->nloop == 0) g->active = 0;
+            }
+        }
+    } else {                                         /* IMAGE */
+        trx_data(q, 16);
+        if (--g->nloop == 0) g->active = 0;
+    }
+}
+
+void gs_gif(int path, const uint8_t *data, uint32_t n)
+{
+    for (uint32_t i = 0; i < n; i++) gif_qword(path & 3, data + 16 * i);
+}
+
+/* ------------------------------------------------------------------ software rasteriser (host debug view) */
+static uint32_t tex_sample(int ctxt, float u, float v)
+{
+    uint64_t t0 = gs_regs.tex0[ctxt], cl = gs_regs.clamp[ctxt], ta = gs_regs.texa;
+    uint32_t tbp = (uint32_t)(t0 & 0x3FFF), tbw = (uint32_t)((t0 >> 14) & 63);
+    int psm = (int)((t0 >> 20) & 63), tw = 1 << ((t0 >> 26) & 15), th = 1 << ((t0 >> 30) & 15);
+    int x = (int)u, y = (int)v;
+    int wms = (int)(cl & 3), wmt = (int)((cl >> 2) & 3);
+    if (wms == 1) x = x < 0 ? 0 : x >= tw ? tw - 1 : x; else x &= tw - 1;
+    if (wmt == 1) y = y < 0 ? 0 : y >= th ? th - 1 : y; else y &= th - 1;
+    uint32_t c = rd_pix(psm, tbp, tbw, x, y);
+    if (psm == T8 || psm == T8H || psm == T4 || psm == T4HL || psm == T4HH) c = gs_clut[c & 255];
+    else if (psm == CT16 || psm == CT16S) c |= 0x80000000u;
+    else if (psm == CT24) c = (c & 0xFFFFFFu) | ((uint32_t)(ta & 255) << 24);
+    if (c & 0x80000000u && (psm != CT32) && ((c & 0x7FFF0000u) == 0)) {         /* a 16-bit texel -> RGBA */
+        uint32_t p = c & 0xFFFF;
+        uint32_t a = (p & 0x8000) ? (uint32_t)((ta >> 32) & 255) : (uint32_t)(ta & 255);
+        c = ((p & 31) << 3) | (((p >> 5) & 31) << 11) | (((p >> 10) & 31) << 19) | (a << 24);
+    }
+    return c;
+}
+
+static int clamp8(int v) { return v < 0 ? 0 : v > 255 ? 255 : v; }
+
+static void put_pixel(int ctxt, uint32_t prim, int x, int y, uint32_t z, int r, int g, int b, int a, float s,
+                      float t, float q, int u, int v)
+{
+    uint64_t fr = gs_regs.frame[ctxt], zb = gs_regs.zbuf[ctxt], te = gs_regs.test[ctxt], sc = gs_regs.scissor[ctxt];
+    if (x < (int)(sc & 2047) || x > (int)((sc >> 16) & 2047) || y < (int)((sc >> 32) & 2047) ||
+        y > (int)((sc >> 48) & 2047)) { gs_reject[0]++; return; }
+    uint32_t fbp = (uint32_t)(fr & 511) * 32, fbw = (uint32_t)((fr >> 16) & 63), fpsm = (uint32_t)((fr >> 24) & 63);
+    if (prim & 16) {                                 /* texture */
+        float tu, tv;
+        uint64_t t0 = gs_regs.tex0[ctxt];
+        if (prim & 256) { tu = u / 16.0f; tv = v / 16.0f; }
+        else {
+            float qq = q != 0.0f ? q : 1.0f;
+            tu = s / qq * (float)(1 << ((t0 >> 26) & 15));
+            tv = t / qq * (float)(1 << ((t0 >> 30) & 15));
+        }
+        uint32_t c = tex_sample(ctxt, tu, tv);
+        int tr = c & 255, tg = (c >> 8) & 255, tb = (c >> 16) & 255, tav = c >> 24;
+        int tfx = (int)((t0 >> 35) & 3), tcc = (int)((t0 >> 34) & 1);
+        switch (tfx) {
+        case 0: r = tr * r >> 7; g = tg * g >> 7; b = tb * b >> 7; a = tcc ? tav * a >> 7 : a; break;
+        case 1: r = tr; g = tg; b = tb; a = tcc ? tav : a; break;
+        case 2: r = (tr * r >> 7) + a; g = (tg * g >> 7) + a; b = (tb * b >> 7) + a; a = tcc ? tav + a : a; break;
+        default: r = (tr * r >> 7) + a; g = (tg * g >> 7) + a; b = (tb * b >> 7) + a; a = tcc ? tav : a; break;
+        }
+        r = clamp8(r); g = clamp8(g); b = clamp8(b); a = clamp8(a);
+    }
+    int zwrite = !((zb >> 32) & 1), fwrite_ = 1;
+    if (te & 1) {                                    /* alpha test */
+        int aref = (int)((te >> 4) & 255), pass;
+        switch ((te >> 1) & 7) {
+        case 0: pass = 0; break;
+        case 1: pass = 1; break;
+        case 2: pass = a < aref; break;
+        case 3: pass = a <= aref; break;
+        case 4: pass = a == aref; break;
+        case 5: pass = a >= aref; break;
+        case 6: pass = a > aref; break;
+        default: pass = a != aref; break;
+        }
+        if (!pass) {
+            switch ((te >> 12) & 3) {
+            case 0: gs_reject[1]++; return;                   /* KEEP */
+            case 1: zwrite = 0; break;                        /* FB_ONLY */
+            case 2: fwrite_ = 0; break;                       /* ZB_ONLY */
+            default: zwrite = 0; break;                       /* RGB_ONLY (alpha kept: approximated) */
+            }
+        }
+    }
+    uint32_t zbp = (uint32_t)(zb & 511) * 32;
+    if ((te >> 16) & 1) {                            /* depth test (Z stored as CT32 at ZBP here) */
+        uint32_t zo = rd_pix(CT32, zbp, fbw, x, y);
+        switch ((te >> 17) & 3) {
+        case 0: gs_reject[2]++; return;
+        case 2: if (z < zo) { gs_reject[3]++; return; } break;
+        case 3: if (z <= zo) { gs_reject[3]++; return; } break;
+        default: break;
+        }
+    }
+    if (fwrite_) {
+        uint32_t d = rd_pix((int)fpsm == CT16 ? CT16 : CT32, fbp, fbw, x, y);
+        int dr, dg, db, da;
+        if (fpsm == CT16 || fpsm == CT16S) {
+            dr = (d & 31) << 3; dg = ((d >> 5) & 31) << 3; db = ((d >> 10) & 31) << 3; da = (d & 0x8000) ? 0x80 : 0;
+        } else {
+            dr = d & 255; dg = (d >> 8) & 255; db = (d >> 16) & 255; da = d >> 24;
+        }
+        if (prim & 64) {                             /* alpha blend: ((A - B) * C >> 7) + D */
+            uint64_t al = gs_regs.alpha[ctxt];
+            int sa = a, fix = (int)((al >> 32) & 255);
+            int cs[3] = {r, g, b}, cd[3] = {dr, dg, db}, out[3];
+            int cc = ((al >> 4) & 3) == 0 ? sa : ((al >> 4) & 3) == 1 ? da : fix;
+            for (int k = 0; k < 3; k++) {
+                int A = (al & 3) == 0 ? cs[k] : (al & 3) == 1 ? cd[k] : 0;
+                int B = ((al >> 2) & 3) == 0 ? cs[k] : ((al >> 2) & 3) == 1 ? cd[k] : 0;
+                int D = ((al >> 6) & 3) == 0 ? cs[k] : ((al >> 6) & 3) == 1 ? cd[k] : 0;
+                out[k] = (((A - B) * cc) >> 7) + D;
+                out[k] = (gs_regs.colclamp & 1) ? clamp8(out[k]) : (out[k] & 255);
+            }
+            r = out[0]; g = out[1]; b = out[2];
+        }
+        uint32_t msk = (uint32_t)(fr >> 32);
+        if (fpsm == CT16 || fpsm == CT16S) {
+            uint32_t p = (uint32_t)((r >> 3) | ((g >> 3) << 5) | ((b >> 3) << 10) | ((a & 0x80) << 8));
+            wr_pix((int)fpsm, fbp, fbw, x, y, p);
+        } else {
+            uint32_t p = (uint32_t)r | ((uint32_t)g << 8) | ((uint32_t)b << 16) | ((uint32_t)a << 24);
+            if (fpsm == CT24) p = (p & 0xFFFFFFu) | (d & 0xFF000000u);
+            p = (p & ~msk) | (d & msk);
+            wr_pix(CT32, fbp, fbw, x, y, p);
+        }
+    }
+    if (zwrite && ((te >> 16) & 1)) wr_pix(CT32, zbp, fbw, x, y, z);
+    gs_stats[4]++;
+    if (fwrite_) gs_fbp_pixels[fr & 511]++;
+}
+
+static float edge(float ax, float ay, float bx, float by, float px, float py)
+{
+    return (bx - ax) * (py - ay) - (by - ay) * (px - ax);
+}
+
+void gs_draw(uint32_t prim, const GsVertex *v, int nv)
+{
+    if (!gs_raster) return;
+    int ctxt = (int)((prim >> 9) & 1), type = (int)(prim & 7);
+    if (type == 6) {                                 /* sprite */
+        int x0 = v[0].x >> 4, y0 = v[0].y >> 4, x1 = v[1].x >> 4, y1 = v[1].y >> 4;
+        int sx = x0 < x1 ? 1 : -1, sy = y0 < y1 ? 1 : -1;
+        (void)sx; (void)sy;
+        if (x0 > x1) { int t = x0; x0 = x1; x1 = t; }
+        if (y0 > y1) { int t = y0; y0 = y1; y1 = t; }
+        float w = (float)(x1 - x0 ? x1 - x0 : 1), h = (float)(y1 - y0 ? y1 - y0 : 1);
+        for (int y = y0; y < y1; y++)
+            for (int x = x0; x < x1; x++) {
+                float fx = (x - x0) / w, fy = (y - y0) / h;
+                int u = (int)(v[0].u + (v[1].u - v[0].u) * fx), vv = (int)(v[0].v + (v[1].v - v[0].v) * fy);
+                float s = v[0].s + (v[1].s - v[0].s) * fx, t = v[0].t + (v[1].t - v[0].t) * fy;
+                put_pixel(ctxt, prim, x, y, v[1].z, v[1].r, v[1].g, v[1].b, v[1].a, s, t, v[1].q, u, vv);
+            }
+        return;
+    }
+    if (type == 0) {
+        put_pixel(ctxt, prim, v[0].x >> 4, v[0].y >> 4, v[0].z, v[0].r, v[0].g, v[0].b, v[0].a, v[0].s, v[0].t,
+                  v[0].q, v[0].u, v[0].v);
+        return;
+    }
+    if (type == 1 || type == 2) {                    /* lines: DDA */
+        float x0 = v[0].x / 16.0f, y0 = v[0].y / 16.0f, x1 = v[1].x / 16.0f, y1 = v[1].y / 16.0f;
+        float dx = x1 - x0, dy = y1 - y0, n = (dx < 0 ? -dx : dx) > (dy < 0 ? -dy : dy) ? (dx < 0 ? -dx : dx) : (dy < 0 ? -dy : dy);
+        int steps = (int)n + 1;
+        for (int k = 0; k < steps; k++) {
+            float f = steps > 1 ? (float)k / (steps - 1) : 0;
+            const GsVertex *c = (prim & 8) ? (f < 0.5f ? &v[0] : &v[1]) : &v[1];
+            put_pixel(ctxt, prim, (int)(x0 + dx * f), (int)(y0 + dy * f), c->z, c->r, c->g, c->b, c->a, c->s, c->t,
+                      c->q, c->u, c->v);
+        }
+        return;
+    }
+    /* triangles */
+    float ax = v[0].x / 16.0f, ay = v[0].y / 16.0f, bx = v[1].x / 16.0f, by = v[1].y / 16.0f;
+    float cx = v[2].x / 16.0f, cy = v[2].y / 16.0f;
+    float area = edge(ax, ay, bx, by, cx, cy);
+    if (area == 0.0f) return;
+    int minx = (int)(ax < bx ? (ax < cx ? ax : cx) : (bx < cx ? bx : cx));
+    int maxx = (int)(ax > bx ? (ax > cx ? ax : cx) : (bx > cx ? bx : cx)) + 1;
+    int miny = (int)(ay < by ? (ay < cy ? ay : cy) : (by < cy ? by : cy));
+    int maxy = (int)(ay > by ? (ay > cy ? ay : cy) : (by > cy ? by : cy)) + 1;
+    if (maxx - minx > 2048 || maxy - miny > 2048) return;
+    for (int y = miny; y <= maxy; y++)
+        for (int x = minx; x <= maxx; x++) {
+            float px = x + 0.5f, py = y + 0.5f;
+            float w0 = edge(bx, by, cx, cy, px, py) / area, w1 = edge(cx, cy, ax, ay, px, py) / area;
+            float w2 = 1.0f - w0 - w1;
+            if (w0 < 0 || w1 < 0 || w2 < 0) continue;
+            int r, g, b, a;
+            if (prim & 8) {
+                r = (int)(w0 * v[0].r + w1 * v[1].r + w2 * v[2].r);
+                g = (int)(w0 * v[0].g + w1 * v[1].g + w2 * v[2].g);
+                b = (int)(w0 * v[0].b + w1 * v[1].b + w2 * v[2].b);
+                a = (int)(w0 * v[0].a + w1 * v[1].a + w2 * v[2].a);
+            } else {
+                r = v[2].r; g = v[2].g; b = v[2].b; a = v[2].a;
+            }
+            uint32_t z = (uint32_t)(w0 * v[0].z + w1 * v[1].z + w2 * v[2].z);
+            float s = w0 * v[0].s + w1 * v[1].s + w2 * v[2].s, t = w0 * v[0].t + w1 * v[1].t + w2 * v[2].t;
+            float q = w0 * v[0].q + w1 * v[1].q + w2 * v[2].q;
+            int u = (int)(w0 * v[0].u + w1 * v[1].u + w2 * v[2].u), vv = (int)(w0 * v[0].v + w1 * v[1].v + w2 * v[2].v);
+            put_pixel(ctxt, prim, x, y, z, r, g, b, a, s, t, q, u, vv);
+        }
+}
+
+void gs_init(void)
+{
+    if (!gs_mem) gs_mem = calloc(GS_MEM_WORDS, 4);
+    memset(&gs_regs, 0, sizeof gs_regs);
+    gs_regs.prmodecont = 1;
+    memset(gp, 0, sizeof gp);
+}
+
+/* the display buffer as RGB (host debug view): FRAME_1's buffer, 512 x 448 at most */
+int gs_display_rgb(uint8_t *rgb, int maxw, int maxh, int *w, int *h)
+{
+    extern uint64_t ff12_dispfb, ff12_display;
+    int best = -1;                                   /* the page this frame drew most into (the game's draw buffer) */
+    for (int k = 0; k < 512; k++)
+        if (gs_fbp_pixels[k] && (best < 0 || gs_fbp_pixels[k] > gs_fbp_pixels[best])) best = k;
+    if (best >= 0) ff12_dispfb = (ff12_dispfb & ~511ull) | (uint64_t)best;
+    uint64_t fb = ff12_dispfb ? ff12_dispfb : gs_regs.frame[0];
+    uint32_t fbp = ff12_dispfb ? (uint32_t)(fb & 511) * 32 : (uint32_t)(fb & 511) * 32;
+    uint32_t fbw = ff12_dispfb ? (uint32_t)((fb >> 9) & 63) : (uint32_t)((fb >> 16) & 63);
+    uint32_t psm = ff12_dispfb ? (uint32_t)((fb >> 15) & 31) : (uint32_t)((fb >> 24) & 63);
+    int W = (int)fbw * 64, H = 448;
+    if (ff12_display) {
+        int dw = (int)((ff12_display >> 32) & 4095) + 1, magh = (int)((ff12_display >> 23) & 15) + 1;
+        int dh = (int)((ff12_display >> 44) & 2047) + 1;
+        W = dw / magh;
+        H = dh > 600 ? dh / 2 : dh;                  /* interlaced frame mode: two fields */
+    }
+    if (!fbw) return 0;
+    if (W > maxw) W = maxw;
+    if (H > maxh) H = maxh;
+    int dbx = ff12_dispfb ? (int)((fb >> 32) & 2047) : 0, dby = ff12_dispfb ? (int)((fb >> 43) & 2047) : 0;
+    for (int y = 0; y < H; y++)
+        for (int x = 0; x < W; x++) {
+            uint32_t c = rd_pix(psm == CT16 || psm == CT16S ? (int)psm : CT32, fbp, fbw, x + dbx, y + dby);
+            uint8_t *o = rgb + 3 * (y * W + x);
+            if (psm == CT16 || psm == CT16S) {
+                o[0] = (uint8_t)((c & 31) << 3); o[1] = (uint8_t)(((c >> 5) & 31) << 3); o[2] = (uint8_t)(((c >> 10) & 31) << 3);
+            } else {
+                o[0] = (uint8_t)c; o[1] = (uint8_t)(c >> 8); o[2] = (uint8_t)(c >> 16);
+            }
+        }
+    *w = W;
+    *h = H;
+    return 1;
+}
+
+/* PATH1 (XGKICK): the GIF packet at quadword qw of VU1 memory (16 KB, wrapping), up to the end of its EOP tag */
+void gs_path1_kick(const uint8_t *vu1mem, uint32_t qw)
+{
+    GifPath *g = &gp[1];
+    g->active = 0;
+    for (int guard = 0; guard < 1024; guard++) {
+        const uint8_t *q = vu1mem + 16 * (qw & 0x3FF);
+        int was_tag = !g->active;
+        gif_qword(1, q);
+        qw++;
+        if (was_tag && !g->active && g->eop) break;          /* an EOP tag with no data */
+        if (!was_tag && !g->active && g->eop) break;         /* the EOP tag's data done */
+    }
+}

@@ -80,6 +80,10 @@ class Gif:
         return o
 
 
+VU1_MICRO = bytearray(16384)                         # VU1 micro memory as the MPG uploads leave it
+CALLS = {}                                           # image hash -> (image, set of entries)
+
+
 def vif_stream(recs, st, gif, mpgs, dump):
     """VIF1 codes: the tag halves (TTE) and the data quadwords form one word stream"""
     words = []
@@ -105,6 +109,10 @@ def vif_stream(recs, st, gif, mpgs, dump):
         elif cmd in (0x14, 0x15, 0x17):
             st["vif MSCAL/MSCNT"] += 1
             st["mscal %04x" % (imm * 8) if cmd != 0x17 else "mscnt"] += 1
+            if cmd != 0x17:
+                img = bytes(VU1_MICRO)
+                hk = hashlib.sha1(img).hexdigest()[:12]
+                CALLS.setdefault(hk, (img, set()))[1].add(imm * 8)
         elif cmd == 0x20:
             i += 1
             st["vif STMASK"] += 1
@@ -116,6 +124,8 @@ def vif_stream(recs, st, gif, mpgs, dump):
             code = struct.pack("<%dI" % (2 * n), *words[i:i + 2 * n])
             h = hashlib.sha1(code).hexdigest()[:12]
             mpgs[(imm * 8, h)] = code
+            a = (imm * 8) & 0x3FFF
+            VU1_MICRO[a:a + len(code)] = code[:16384 - a]
             st["vif MPG"] += 1
             i += 2 * n
         elif cmd in (0x50, 0x51):
@@ -161,6 +171,15 @@ if __name__ == "__main__":
     print("VU1 programs uploaded (MPG):")
     for (addr, h), code in sorted(mpgs.items()):
         print("  at %04x: %5d bytes, sha1 %s" % (addr, len(code), h))
+    print("VU1 images at MSCAL:")
+    for hk, (img, ents) in sorted(CALLS.items()):
+        print("  image %s: entries %s" % (hk, ", ".join("0x%04x" % e for e in sorted(ents))))
+    if "--dump-images" in sys.argv:
+        d = sys.argv[sys.argv.index("--dump-images") + 1]
+        os.makedirs(d, exist_ok=True)
+        for hk, (img, ents) in CALLS.items():
+            open(os.path.join(d, "vu1img_%s.bin" % hk), "wb").write(img)
+            open(os.path.join(d, "vu1img_%s.entries" % hk), "w").write(",".join("0x%x" % e for e in sorted(ents)))
     if "--dump-mpg" in sys.argv:
         d = sys.argv[sys.argv.index("--dump-mpg") + 1]
         os.makedirs(d, exist_ok=True)

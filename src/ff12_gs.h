@@ -1,0 +1,49 @@
+/* ff12_gs.h - the GS model of the pack's renderer boundary: GIF packets (PATH1 XGKICK, PATH2 VIF1 DIRECT, PATH3 GIF
+ * DMA) -> GS registers, local memory (4 MB, the GS's swizzled layouts) and primitives. A back-end draws them: the
+ * software rasteriser here (host debug view, the reference) or the Vita's GPU. */
+#ifndef FF12_GS_H
+#define FF12_GS_H
+
+#include <stdint.h>
+
+#define GS_MEM_WORDS (1024 * 1024)                 /* 4 MB of 32-bit words */
+
+typedef struct {
+    int32_t x, y;                                  /* 12.4 fixed point, XYOFFSET applied */
+    uint32_t z;
+    uint8_t r, g, b, a;
+    float s, t, q;
+    uint16_t u, v;                                 /* 10.4 */
+    uint8_t f;
+} GsVertex;
+
+typedef struct {
+    uint64_t prim, prmodecont, prmode, tex0[2], tex1[2], tex2[2], clamp[2], xyoffset[2], miptbp1[2], miptbp2[2];
+    uint64_t texclut, scanmsk, texa, fogcol, scissor[2], alpha[2], dimx, dthe, colclamp, test[2], pabe, fba[2];
+    uint64_t frame[2], zbuf[2], bitbltbuf, trxpos, trxreg, trxdir;
+    uint64_t rgbaq, st, uv, fog;
+    float q;                                       /* the Q that ST / RGBAQ deliver */
+} GsRegs;
+
+extern uint32_t *gs_mem;                           /* local memory */
+extern GsRegs gs_regs;
+extern uint32_t gs_clut[256];                      /* the CLUT buffer (32-bit entries) */
+extern uint64_t gs_stats[16];
+extern int gs_raster;                              /* 0: draws are counted only */
+
+void gs_init(void);
+/* a GIF stream of `n` quadwords on PATH `path` (1, 2, 3); packets may continue across calls of the same path */
+void gs_gif(int path, const uint8_t *data, uint32_t n);
+/* a primitive is complete: the back-end draws it (prim = PRIM or PRMODE fields in effect, ctxt 0 / 1) */
+void gs_draw(uint32_t prim, const GsVertex *v, int nv);
+/* host debug view: the display buffer (DISPFB2, else FRAME_1) as 24-bit RGB, w x h; returns 0 when none */
+int gs_display_rgb(uint8_t *rgb, int maxw, int maxh, int *w, int *h);
+void gs_path1_kick(const uint8_t *vu1mem, uint32_t qw);   /* XGKICK: one GIF packet from VU1 memory */
+
+/* addresses in 32-bit words / pixels of the swizzled formats (bp in 64-word blocks, bw in 64-pixel units) */
+uint32_t gs_addr32(uint32_t bp, uint32_t bw, int x, int y);
+uint32_t gs_addr16(uint32_t bp, uint32_t bw, int x, int y);     /* halfword index */
+uint32_t gs_addr8(uint32_t bp, uint32_t bw, int x, int y);      /* byte index */
+uint32_t gs_addr4(uint32_t bp, uint32_t bw, int x, int y);      /* nibble index */
+
+#endif
