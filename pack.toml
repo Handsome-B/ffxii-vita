@@ -66,6 +66,7 @@ pkg_out = "{work}/psp"                     # where EBOOT.PBP goes
 y_hdr = ""                                 # runtime-header levers of the back-end (e.g. "mb,be" with v5s4y2)
 y_gen = ""                                 # extra compiler flags of the generated units (PSP)
 sources = ["src"]                          # the pack's C modules (each dir may have host/ and psp/ subdirs)
+iop_modules = ["IOPSOUND.IRX={work}/iop/iopsound.c"]   # IOP modules translated by ps2rc.iop (hosted by hle_iop_rt.c)
 # audio_sources = []                       # compiled with AUDIO=1 only (a sound-driver model)
 # defines = []                             # -D flags for the HLE sources
 # psp_ldflags = []                         # extra PSP link flags (e.g. -Wl,--wrap=...)
