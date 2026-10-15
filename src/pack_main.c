@@ -71,3 +71,19 @@ HLE_FN(ff12_mpeg_getpicture)
     if (n++ < 3) LOG("ff12 movie: sceMpegGetPicture(%08x, %08x, %u) -> -1 (no IPU)\n", ARG(0), ARG(1), ARG(2));
     RET(-1);
 }
+
+/* 003b2480 movie start (a1 = movie id): movie N is files 2N (data) and 2N+1 (.mhe trailer) of disc archive 28; the
+   game's fn_003be0c0(archive, file) gives a file's LSN. The trailer LSN names the port-time conversion
+   (mov_<trailer>.mp4, tools/ff12_movies.py). */
+void fn_003b2480__guest(R5900Ctx *c);
+HLE_FN(ff12_movie_start)
+{
+    uint32_t id = ARG(1);
+    uint64_t save[8];
+    for (int k = 0; k < 8; k++) save[k] = c->r[4 + k].d[0];
+    uint32_t data = hle_call(c, 0x003be0c0u, 2, 28u, 2u * id);
+    uint32_t trailer = hle_call(c, 0x003be0c0u, 2, 28u, 2u * id + 1u);
+    for (int k = 0; k < 8; k++) c->r[4 + k].d[0] = save[k];
+    LOG("ff12 movie: start id %u: data lsn %u, trailer lsn %u -> mov_%u.mp4\n", id, data, trailer, trailer);
+    GUEST_FN(ff12_movie_start)(c);
+}

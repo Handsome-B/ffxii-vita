@@ -14,6 +14,8 @@ Everything this writes is made from the user's disc: keep it in the work directo
 
   python ff12_movies.py list ISO
   python ff12_movies.py extract ISO OUTDIR [TRAILER_LSN ...]     (all movies when none given)
+  python ff12_movies.py convert ISO OUTDIR [--ffmpeg PATH] [TRAILER_LSN ...]
+        -> OUTDIR/mov_<trailer>.mp4 (Vita: H.264 Main + AAC) and OUTDIR/movies.json (manifest)
 """
 import os
 import struct
@@ -137,13 +139,17 @@ def extract(iso, m, outdir):
     nv = na = 0
     pcm = []
     with open(base + ".m2v", "wb") as v:
-        for t, p in packets(d):
-            if t == 1:
-                v.write(p)
-                nv += 1
-            elif t == 4:
-                pcm.append(p)
-                na += 1
+        try:
+            for t, p in packets(d):
+                if t == 1:
+                    v.write(p)
+                    nv += 1
+                elif t == 4:
+                    pcm.append(p)
+                    na += 1
+        except ValueError:
+            if nv < m.frames:                        # padding after the last packet is fine, a lost picture is not
+                raise
     if pcm:
         s = deinterleave(b"".join(pcm))
         with open(base + ".wav", "wb") as a:
@@ -151,8 +157,68 @@ def extract(iso, m, outdir):
     return base, nv, na
 
 
+ASPECT = {1: "1:1", 2: "4:3", 3: "16:9", 4: "2.21:1"}
+
+
+def seq_info(m2v_path):
+    """(display aspect, frame-rate code) of the first MPEG-2 sequence header"""
+    with open(m2v_path, "rb") as f:
+        b = f.read(1 << 16)
+    i = b.find(b"\0\0\1\xb3")
+    if i < 0:
+        return "4:3", 4
+    return ASPECT.get(b[i + 7] >> 4, "4:3"), b[i + 7] & 15
+
+
+def convert(iso, m, outdir, ffmpeg="ffmpeg", crf=20):
+    """mov_<trailer>.mp4 for the Vita (sceAvPlayer): H.264 Main profile at the source size, AAC-LC 48 kHz stereo,
+    display aspect from the MPEG-2 sequence header, moov atom first. Returns a manifest entry."""
+    import subprocess
+    tmp = os.path.join(outdir, "tmp")
+    os.makedirs(tmp, exist_ok=True)
+    base, nv, na = extract(iso, m, tmp)
+    aspect, rate = seq_info(base + ".m2v")
+    fps = {4: "30000/1001", 5: "30", 3: "25", 1: "24000/1001", 2: "24"}.get(rate, "30000/1001")
+    out = os.path.join(outdir, "mov_%d.mp4" % m.trailer)
+    cmd = [ffmpeg, "-hide_banner", "-v", "error", "-y", "-r", fps, "-f", "mpegvideo", "-i", base + ".m2v"]
+    if na:
+        cmd += ["-i", base + ".wav", "-map", "0:v", "-map", "1:a", "-c:a", "aac", "-b:a", "160k", "-ar", "48000"]
+    cmd += ["-c:v", "libx264", "-profile:v", "main", "-level", "3.1", "-preset", "slow", "-crf", str(crf),
+            "-pix_fmt", "yuv420p", "-aspect", aspect, "-movflags", "+faststart", out]
+    subprocess.run(cmd, check=True)
+    for ext in (".m2v", ".wav"):
+        if os.path.exists(base + ext):
+            os.remove(base + ext)
+    return {"trailer": m.trailer, "data_lsn": m.start, "size": m.size, "width": m.width, "height": m.height,
+            "frames": m.frames, "pictures": nv, "audio_packets": na, "aspect": aspect, "fps": fps,
+            "file": os.path.basename(out), "bytes": os.path.getsize(out)}
+
+
 if __name__ == "__main__":
     cmd = sys.argv[1] if len(sys.argv) > 1 else ""
+    if cmd == "convert":
+        import json
+        args = sys.argv[2:]
+        ffmpeg = "ffmpeg"
+        if "--ffmpeg" in args:
+            k = args.index("--ffmpeg")
+            ffmpeg = args[k + 1]
+            del args[k:k + 2]
+        outdir = args[1]
+        os.makedirs(outdir, exist_ok=True)
+        want = {int(x) for x in args[2:]}
+        man_path = os.path.join(outdir, "movies.json")
+        man = json.load(open(man_path)) if os.path.exists(man_path) else {}
+        with open(args[0], "rb") as iso:
+            for m in find_movies(iso):
+                if want and m.trailer not in want:
+                    continue
+                e = convert(iso, m, outdir, ffmpeg)
+                man[str(m.trailer)] = e
+                json.dump(man, open(man_path, "w"), indent=1, sort_keys=True)
+                print("%s -> %s (%.1f MB, %s, %s)" % (m, e["file"], e["bytes"] / 1e6, e["aspect"],
+                                                      "audio" if e["audio_packets"] else "no audio"))
+        sys.exit(0)
     if cmd == "list":
         with open(sys.argv[2], "rb") as iso:
             for m in find_movies(iso):
