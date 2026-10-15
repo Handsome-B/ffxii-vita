@@ -119,3 +119,12 @@ HOOK(004420a8, sceCdChangeThreadPriority)
 
 /* the data archive lies outside the file system: work/discmap.txt maps the whole image (DISC.ISO -> the ISO) last */
 HOOK(00441a80, sceCdRead)
+
+/* libcdvd calls the core implements since the disc-read work */
+HOOK(00441a50, sceCdGetReadPos)
+HOOK(00441c60, sceCdSeek)
+HOOK(00441d30, sceCdStop)
+HOOK(00441e78, sceCdGetDiskType)
+HOOK(00441ea0, sceCdGetError)
+HOOK(00441f38, sceCdStatus)
+HOOK(00442320, sceCdTrayReq)
