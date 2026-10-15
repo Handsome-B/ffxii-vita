@@ -24,7 +24,7 @@ code = [0x00180000, 0x00474a30]            # the translated code [start, end): n
 # ctor_code = [0, 0]                       # static-constructor code outside .text, if any
 data_end = 0x00547c3b                      # end of the program's file data (one PT_LOAD segment from code start)
 bss_end = 0x0059de68                       # end of BSS (incl. an overlay window)
-ram_end_psp = 0x01C00000                   # guest RAM present on the PSP (the game heap must fit below it)
+ram_end_psp = 0x02000000                   # guest RAM present on the PSP (the game heap must fit below it)
 
 # overlays: own scheme (not mwo3): .ff12_overlay_menuoverlay_00/01 share window 0x01780000 (size
 # 0x2eff0 / 0x7140) - needs a loader; see PORT_STATE.md recon
@@ -72,7 +72,7 @@ iop_modules = ["SIO2D.IRX={work}/iop/sio2d.c", "DBCMAN.IRX={work}/iop/dbcman.c",
 # psp_ldflags = []                         # extra PSP link flags (e.g. -Wl,--wrap=...)
 # zones = "zones.def"                      # profiler zones on guest functions
 # textpatch = "textpatch.tsv"              # "<function>\t<old text>\t<new text>" patches of the generated C
-# trapset = "{work}/trapset.txt"           # functions whose accesses may reach hardware registers
+trapset = "{work}/trapset.txt"             # functions whose accesses may reach hardware registers
 # callflush = ["fn_00000000:25"]           # register flushes before calls that read a register as a hidden argument
 # natives = "lists/natives.txt"            # native C fast paths of the pack (y_nat_<addr>)
 # layout = "layout"                        # code layout: cold.txt, order.ld
