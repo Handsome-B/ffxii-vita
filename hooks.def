@@ -20,3 +20,5 @@ HOOK(00100f00, write)
 HOOK(00100f08, DelayThread)
 TRACE(00100e00, my_main_loop, 1)
 */
+
+HOOK(004504e0, hw_store_di)

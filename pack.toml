@@ -65,7 +65,7 @@ hooks = "hooks.def"
 pkg_out = "{work}/psp"                     # where EBOOT.PBP goes
 y_hdr = ""                                 # runtime-header levers of the back-end (e.g. "mb,be" with v5s4y2)
 y_gen = ""                                 # extra compiler flags of the generated units (PSP)
-# sources = ["src"]                        # the pack's C modules (each dir may have host/ and psp/ subdirs)
+sources = ["src"]                          # the pack's C modules (each dir may have host/ and psp/ subdirs)
 # audio_sources = []                       # compiled with AUDIO=1 only (a sound-driver model)
 # defines = []                             # -D flags for the HLE sources
 # psp_ldflags = []                         # extra PSP link flags (e.g. -Wl,--wrap=...)

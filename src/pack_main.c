@@ -25,3 +25,11 @@ void hle_pack_iop_init(void)
 void hle_pack_iop_report(void)
 {
 }
+
+/* 004504e0: store a1 to the hardware register a0 with interrupts off; the original returns through ERET with
+   ErrorEPC = ra (an "interrupts off, store, restore" idiom). Entries 00450550/60/70 set a0 to the T2 registers
+   (COUNT / MODE / COMP) and jump here. */
+HLE_FN(hw_store_di)
+{
+    hle_mem_write(c, ARG(0), 4, ARG(1));
+}
