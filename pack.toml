@@ -68,7 +68,7 @@ y_gen = ""                                 # extra compiler flags of the generat
 sources = ["src"]                          # the pack's C modules (each dir may have host/ and psp/ subdirs)
 iop_modules = ["SIO2D.IRX={work}/iop/sio2d.c", "DBCMAN.IRX={work}/iop/dbcman.c", "DS2O.IRX={work}/iop/ds2o.c", "IOPSOUND.IRX={work}/iop/iopsound.c"]   # IOP modules translated by ps2rc.iop (hosted by hle_iop_rt.c)
 # audio_sources = []                       # compiled with AUDIO=1 only (a sound-driver model)
-# defines = []                             # -D flags for the HLE sources
+defines = ["HLE_HAVE_VU0_MICRO"]                            # -D flags for the HLE sources
 # psp_ldflags = []                         # extra PSP link flags (e.g. -Wl,--wrap=...)
 # zones = "zones.def"                      # profiler zones on guest functions
 # textpatch = "textpatch.tsv"              # "<function>\t<old text>\t<new text>" patches of the generated C

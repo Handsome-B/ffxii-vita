@@ -134,3 +134,4 @@ HOOK(0044f000, sceSifStopModule)
 HOOK(0044f208, sceSifUnloadModule)
 
 HOOK(0044f298, sceSifSearchModuleByName)
+
