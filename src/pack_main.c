@@ -34,37 +34,30 @@ HLE_FN(hw_store_di)
     hle_mem_write(c, ARG(0), 4, ARG(1));
 }
 
-/* VU0 micro programs - capture (temporary, until they are translated with ps2rc.vu.micro_gen --code): every distinct
-   micro-memory image the game calls into goes to vu0_micro_<k>.bin in the run directory, every entry is logged; the
-   call itself is skipped (results wrong - for finding the programs only) */
-uint64_t hle_mem_read(R5900Ctx *c, uint32_t a, int size);
+/* VU0 micro programs: translated on the user's PC by ps2rc.vu.micro_gen from the image the game uploads
+   (work/patch/ff12_vu0.c, [build] patch_dir); an image that is not the translated one is captured to
+   vu0_micro_<k>.bin in the run directory and its call skipped (logged) */
+int ff12_vu0(R5900Ctx *c, uint32_t addr);
+int ff12_vu0_is_code(const void *code, uint32_t nbytes);
 void hle_pack_vcallms(R5900Ctx *c, uint32_t pc, uint32_t addr)
 {
-    static uint64_t img_hash[16];
-    static uint32_t ent[16][32];
-    static int nimg, nent[16];
-    static uint8_t code[4096];
-    for (uint32_t i = 0; i < sizeof code; i += 8) {
-        uint64_t v = hle_mem_read(c, 0x11000000u + i, 8);
-        memcpy(code + i, &v, 8);
+    const uint8_t *micro = rt_vu0_mem - 0x4000;          /* VU0 micro memory (the core's VU memory at 0x11000000) */
+    if (ff12_vu0_is_code(micro, 4096) && ff12_vu0(c, addr) == 0) {
+        hle_stat_vcallms_hle++;
+        return;
     }
+    static uint64_t img_hash[16];
+    static int nimg;
     uint64_t h = 0xCBF29CE484222325ull;
-    for (size_t i = 0; i < sizeof code; i++) h = (h ^ code[i]) * 0x100000001B3ull;
+    for (int i = 0; i < 4096; i++) h = (h ^ micro[i]) * 0x100000001B3ull;
     int k = 0;
     while (k < nimg && img_hash[k] != h) k++;
     if (k == nimg && nimg < 16) {
         img_hash[nimg++] = h;
         char name[32];
         snprintf(name, sizeof name, "vu0_micro_%d.bin", k);
-        LOG("VU0 micro image %d (fnv %016llx) -> %s: %s\n", k, (unsigned long long)h, name,
-            hle_plat_write_file(name, code, sizeof code) == 0 ? "saved" : "NOT saved");
+        LOG("VU0 micro image %d (fnv %016llx) not translated -> %s: %s\n", k, (unsigned long long)h, name,
+            hle_plat_write_file(name, micro, 4096) == 0 ? "saved" : "NOT saved");
     }
-    if (k < 16) {
-        int j = 0;
-        while (j < nent[k] && ent[k][j] != addr) j++;
-        if (j == nent[k] && nent[k] < 32) {
-            ent[k][nent[k]++] = addr;
-            LOG("VU0 micro image %d: entry %04x (VCALLMS at %08x)\n", k, addr, pc);
-        }
-    }
+    LOG("VCALLMS at %08x: VU0 %04x in untranslated image %d skipped\n", pc, addr, k);
 }
