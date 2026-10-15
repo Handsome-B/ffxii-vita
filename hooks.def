@@ -116,3 +116,6 @@ HOOK(0045ea54, memset)
 /* S-command 0x23 (same shape as sceCdMmode 0x22, next to sceCdPowerOff 0x21): named from its structure - the
    signature database did not match it */
 HOOK(004420a8, sceCdChangeThreadPriority)
+
+/* the data archive lies outside the file system: work/discmap.txt maps the whole image (DISC.ISO -> the ISO) last */
+HOOK(00441a80, sceCdRead)
