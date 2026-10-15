@@ -128,3 +128,7 @@ HOOK(00441e78, sceCdGetDiskType)
 HOOK(00441ea0, sceCdGetError)
 HOOK(00441f38, sceCdStatus)
 HOOK(00442320, sceCdTrayReq)
+
+/* IOP module loader calls the core implements */
+HOOK(0044f000, sceSifStopModule)
+HOOK(0044f208, sceSifUnloadModule)
