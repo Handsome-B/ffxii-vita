@@ -6,9 +6,11 @@ On the disc each movie is a run of sectors followed by a 1-sector trailer that s
 The data ends right before the trailer. It is XORed, 0x50000 bytes at a time (the game's read unit), with a 15-bit
 LCG key stream restarted at every chunk: x = ((x * 0x41c64e6d + 12345) >> 16) & 0x7fff from x = seed, each 32-bit
 little-endian word ^= the next x (game function 003b1be0).
-Decrypted, the stream is packets: u8 type, u24 big-endian length, payload; the first packet's header is 16 bytes.
+Decrypted, the stream is packets: u8 type, u24 big-endian length, payload; zero padding may sit between packets.
   1 = one MPEG-2 video picture (elementary stream, sequence / GOP headers included)
-  4 = PCM audio, 16-bit little-endian; after an audio packet the next header may be up to 12 bytes later (padding)
+  3 = ATRAC3 audio: one or two 384-byte frames (1024 samples, stereo not joint, 48 kHz)
+  4 = PCM audio: 16-bit little-endian, 48 kHz stereo in 512-byte left / right blocks
+  audio payloads (3, 4) start at the next 16-byte boundary after their header; the stream may end in padding
   7 = 8-byte marker (no length)
 Everything this writes is made from the user's disc: keep it in the work directory, never publish it.
 
@@ -85,15 +87,18 @@ def packets(d):
         t, ln = d[o], int.from_bytes(d[o + 1:o + 4], "big")
         if t == 1:
             return d[o + 4:o + 7] == b"\0\0\1" and o + 4 + ln <= len(d)
-        if t == 4:
-            return d[o + 1] == 0 and 0 < ln <= 0x2000 and ln % 4 == 0 and o + 4 + ln <= len(d)
+        if t in (3, 4):
+            return d[o + 1] == 0 and 0 < ln <= 0x2000 and ln % 2 == 0 and o + 4 + ln <= len(d)
         if t == 7:
             return ln == 0
         return False
-    ln0 = int.from_bytes(d[1:4], "big")
-    yield d[0], d[16:16 + ln0]
-    o = 16 + ln0
+    o = 0
     while o < len(d):
+        z = o                                        # zero padding between packets (no packet type is 0)
+        while z < len(d) and z - o < 64 and d[z] == 0:
+            z += 1
+        if z < len(d) and ok(z):
+            o = z
         k = 0
         while k < 16 and not ok(o + k):
             k += 4
@@ -107,7 +112,7 @@ def packets(d):
             yield 7, d[o + 4:o + 8]
             o += 8
             continue
-        if t == 4:                                   # audio data starts 16-byte aligned (zeros before it)
+        if t in (3, 4):                              # audio data starts 16-byte aligned (zeros before it)
             a = (o + 4 + 15) & ~15
             yield t, d[a:a + ln]
             o = a + ln
@@ -119,6 +124,14 @@ def packets(d):
 def wav_header(nbytes, rate=48000, ch=2):
     return (b"RIFF" + struct.pack("<I", 36 + nbytes) + b"WAVEfmt " +
             struct.pack("<IHHIIHH", 16, 1, ch, rate, rate * ch * 2, ch * 2, 16) + b"data" + struct.pack("<I", nbytes))
+
+
+def at3_header(nbytes, rate=48000, joint=0):
+    """RIFF / WAVE header for raw ATRAC3 (format 0x0270): stereo (not joint: checked), 384-byte frames, 1024 samples"""
+    ext = struct.pack("<HIHHHH", 1, 0x1000, joint, joint, 1, 0)     # .., coding mode x2, frame factor 1, 0
+    fmt = struct.pack("<HHIIHHH", 0x0270, 2, rate, rate * 384 // 1024, 384, 0, len(ext)) + ext
+    return (b"RIFF" + struct.pack("<I", 4 + 8 + len(fmt) + 8 + nbytes) + b"WAVE" + b"fmt " +
+            struct.pack("<I", len(fmt)) + fmt + b"data" + struct.pack("<I", nbytes))
 
 
 def deinterleave(pcm, blk=512):
@@ -133,11 +146,12 @@ def deinterleave(pcm, blk=512):
 
 
 def extract(iso, m, outdir):
-    """<outdir>/mov_<trailer>.m2v (MPEG-2 video ES) and .wav (48 kHz 16-bit stereo; absent when the movie has none)"""
+    """<outdir>/mov_<trailer>.m2v (MPEG-2 video ES) and the audio: .wav (packets 4: 48 kHz 16-bit stereo PCM) or .at3
+    (packets 3: ATRAC3, 384-byte frames); neither when the movie has no audio"""
     d = read_movie(iso, m)
     base = os.path.join(outdir, "mov_%d" % m.trailer)
     nv = na = 0
-    pcm = []
+    pcm, at3 = [], []
     with open(base + ".m2v", "wb") as v:
         try:
             for t, p in packets(d):
@@ -147,6 +161,9 @@ def extract(iso, m, outdir):
                 elif t == 4:
                     pcm.append(p)
                     na += 1
+                elif t == 3:
+                    at3.append(p)
+                    na += 1
         except ValueError:
             if nv < m.frames:                        # padding after the last packet is fine, a lost picture is not
                 raise
@@ -154,6 +171,10 @@ def extract(iso, m, outdir):
         s = deinterleave(b"".join(pcm))
         with open(base + ".wav", "wb") as a:
             a.write(wav_header(len(s)) + s)
+    if at3:
+        s = b"".join(at3)
+        with open(base + ".at3", "wb") as a:
+            a.write(at3_header(len(s)) + s)
     return base, nv, na
 
 
@@ -181,12 +202,13 @@ def convert(iso, m, outdir, ffmpeg="ffmpeg", crf=20):
     fps = {4: "30000/1001", 5: "30", 3: "25", 1: "24000/1001", 2: "24"}.get(rate, "30000/1001")
     out = os.path.join(outdir, "mov_%d.mp4" % m.trailer)
     cmd = [ffmpeg, "-hide_banner", "-v", "error", "-y", "-r", fps, "-f", "mpegvideo", "-i", base + ".m2v"]
-    if na:
-        cmd += ["-i", base + ".wav", "-map", "0:v", "-map", "1:a", "-c:a", "aac", "-b:a", "160k", "-ar", "48000"]
+    audio = next((base + e for e in (".wav", ".at3") if os.path.exists(base + e)), None)
+    if audio:
+        cmd += ["-i", audio, "-map", "0:v", "-map", "1:a", "-c:a", "aac", "-b:a", "160k", "-ar", "48000"]
     cmd += ["-c:v", "libx264", "-profile:v", "main", "-level", "3.1", "-preset", "slow", "-crf", str(crf),
             "-pix_fmt", "yuv420p", "-aspect", aspect, "-movflags", "+faststart", out]
     subprocess.run(cmd, check=True)
-    for ext in (".m2v", ".wav"):
+    for ext in (".m2v", ".wav", ".at3"):
         if os.path.exists(base + ext):
             os.remove(base + ext)
     return {"trailer": m.trailer, "data_lsn": m.start, "size": m.size, "width": m.width, "height": m.height,

@@ -4,6 +4,9 @@
  * directory in pack.toml [build] sources = ["src"]. Hooks of the game's own functions are defined by name:
  *     HLE_FN(MyFunction) { ... GUEST_FN(MyFunction)(c); ... }      (MyFunction bound in hooks.def)
  */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 #include "hle.h"
 
 /* boot, after the IOP: the pack's modules (renderer boundary, tunables), its code-overlay table:
@@ -86,4 +89,37 @@ HLE_FN(ff12_movie_start)
     for (int k = 0; k < 8; k++) c->r[4 + k].d[0] = save[k];
     LOG("ff12 movie: start id %u: data lsn %u, trailer lsn %u -> mov_%u.mp4\n", id, data, trailer, trailer);
     GUEST_FN(ff12_movie_start)(c);
+}
+
+/* graphics DMA capture (port-time survey of the renderer boundary): FF12_GFX_DUMP=<dir>:<first frame>:<frames>
+   writes <dir>/gfx_<frame>.bin, records {u8 ch, u8 kind (0 data, 1 TTE tag), u16 0, u32 qwords} + data */
+static FILE *gfx_f;
+static uint64_t gfx_frame = ~0ull, gfx_first, gfx_count;
+static char gfx_dir[256];
+void hle_pack_gfx(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n)
+{
+    static int st;
+    if (!st) {
+        const char *e = getenv("FF12_GFX_DUMP");
+        unsigned long long a = 0, b = 0;
+        st = (e && sscanf(e, "%255[^:]:%llu:%llu", gfx_dir, &a, &b) == 3) ? 1 : 2;
+        gfx_first = a, gfx_count = b;
+    }
+    if (st != 1 || hle_frame < gfx_first || hle_frame >= gfx_first + gfx_count) {
+        if (gfx_f && hle_frame >= gfx_first + gfx_count) { fclose(gfx_f); gfx_f = NULL; }
+        return;
+    }
+    if (hle_frame != gfx_frame) {
+        if (gfx_f) fclose(gfx_f);
+        char path[300];
+        snprintf(path, sizeof path, "%s/gfx_%06llu.bin", gfx_dir, (unsigned long long)hle_frame);
+        gfx_f = fopen(path, "wb");
+        gfx_frame = hle_frame;
+    }
+    if (!gfx_f) return;
+    uint8_t h[8] = {(uint8_t)ch, (uint8_t)(tag != NULL), 0, 0};
+    uint32_t q = tag ? 1 : n;
+    memcpy(h + 4, &q, 4);
+    fwrite(h, 1, 8, gfx_f);
+    fwrite(tag ? tag : data, 16, q, gfx_f);
 }
