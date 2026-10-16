@@ -214,12 +214,74 @@ static void trx_start(void)
 
 static void trx_data(const uint8_t *p, uint32_t nbytes)
 {
+    PZ_SCOPE(gstrx);
     if (!trx_active || (gs_regs.trxdir & 3) != 0) return;
     uint64_t bb = gs_regs.bitbltbuf, rg = gs_regs.trxreg, pos = gs_regs.trxpos;
     int dpsm = (int)((bb >> 56) & 63), bits = psm_bits(dpsm);
     uint32_t dbp = (uint32_t)((bb >> 32) & 0x3FFF), dbw = (uint32_t)((bb >> 48) & 63);
     int x0 = (int)((pos >> 32) & 2047), w = (int)(rg & 4095), h = (int)((rg >> 32) & 4095);
     int y0 = (int)((pos >> 48) & 2047);
+    /* fast path (no partial pixel pending; PSMT4 rows of an even width): one block address per run of a block row,
+       the in-block offsets from the column tables - the same addresses as wr_pix */
+    static int slow = -1;                                  /* FF12_TRX_SLOW=1: the per-pixel path only (checks) */
+    if (slow < 0) slow = getenv("FF12_TRX_SLOW") != NULL;
+    if (!slow && trx_nbits == 0 && (dpsm == CT32 || dpsm == Z32 || dpsm == T8 || dpsm == CT16 || dpsm == Z16 ||
+                           (dpsm == T4 && !(w & 1)))) {
+        uint8_t *b8 = (uint8_t *)gs_mem;
+        uint16_t *h16 = (uint16_t *)gs_mem;
+        uint32_t i = 0, pw = dbw >> 1 ? dbw >> 1 : 1;
+        while (trx_y < y0 + h) {
+            int y = trx_y, x = trx_x, xe;
+            if (dpsm == CT32 || dpsm == Z32) {
+                if (i + 4 > nbytes) break;
+                xe = (x | 7) + 1;
+                if (xe > x0 + w) xe = x0 + w;
+                uint32_t base = (dbp + ((uint32_t)(y >> 5) * dbw + (uint32_t)(x >> 6)) * 32 + bt32[(y >> 3) & 3][(x >> 3) & 7]) * 64;
+                const uint8_t *row = ct32[y & 7];
+                for (; x < xe && i + 4 <= nbytes; x++, i += 4) {
+                    uint32_t v;
+                    memcpy(&v, p + i, 4);
+                    gs_mem[W20(base + row[x & 7])] = v;
+                }
+            } else if (dpsm == T8) {
+                if (i + 1 > nbytes) break;
+                xe = (x | 15) + 1;
+                if (xe > x0 + w) xe = x0 + w;
+                uint32_t base = (dbp + ((uint32_t)(y >> 6) * pw + (uint32_t)(x >> 7)) * 32 + bt32[(y >> 4) & 3][(x >> 4) & 7]) * 256;
+                const uint8_t *row = ct8[y & 15];
+                for (; x < xe && i < nbytes; x++, i++) b8[(base + row[x & 15]) & 0x3FFFFFu] = p[i];
+            } else if (dpsm == T4) {
+                if (i + 1 > nbytes) break;
+                xe = (x | 31) + 1;
+                if (xe > x0 + w) xe = x0 + w;
+                uint32_t base = (dbp + ((uint32_t)(y >> 7) * pw + (uint32_t)(x >> 7)) * 32 + bt16[(y >> 4) & 7][(x >> 5) & 3]) * 512 +
+                                ((y & 8) ? 256u : 0u);
+                const uint16_t *row = ct4h[y & 7];
+                for (; x < xe && i < nbytes; x += 2, i++) {
+                    for (int k = 0; k < 2; k++) {
+                        uint32_t a = (base + row[(x + k) & 31]) & 0x7FFFFFu, v = (p[i] >> (4 * k)) & 15u;
+                        b8[a >> 1] = (uint8_t)((b8[a >> 1] & (0xF0 >> ((a & 1) * 4))) | (v << ((a & 1) * 4)));
+                    }
+                }
+            } else {                                       /* CT16 / Z16 */
+                if (i + 2 > nbytes) break;
+                xe = (x | 15) + 1;
+                if (xe > x0 + w) xe = x0 + w;
+                uint32_t base = (dbp + ((uint32_t)(y >> 6) * dbw + (uint32_t)(x >> 6)) * 32 + bt16[(y >> 3) & 7][(x >> 4) & 3]) * 128;
+                const uint8_t *row = ct16[y & 7];
+                for (; x < xe && i + 2 <= nbytes; x++, i += 2) {
+                    uint16_t v;
+                    memcpy(&v, p + i, 2);
+                    h16[(base + row[x & 15]) & 0x1FFFFFu] = v;
+                }
+            }
+            trx_x = x;
+            if (trx_x >= x0 + w) { trx_x = x0; trx_y++; }
+            else if (x < xe) break;                          /* out of data in the middle of a run */
+        }
+        gs_stats[2] += nbytes;
+        return;
+    }
     for (uint32_t i = 0; i < nbytes && trx_y < y0 + h; i++) {
         trx_bits |= (uint64_t)p[i] << trx_nbits;
         trx_nbits += 8;
@@ -238,6 +300,7 @@ static void trx_data(const uint8_t *p, uint32_t nbytes)
 static uint64_t clut_tex0_cbp = ~0ull;
 static void clut_load(uint64_t tex0)
 {
+    PZ_SCOPE(gsclut);
     uint32_t cld = (uint32_t)(tex0 >> 61) & 7, cbp = (uint32_t)(tex0 >> 37) & 0x3FFF;
     int psm = (int)((tex0 >> 20) & 63), cpsm = (int)((tex0 >> 51) & 15), csm = (int)((tex0 >> 55) & 1);
     int csa = (int)((tex0 >> 56) & 31);
@@ -657,6 +720,7 @@ static float edge(float ax, float ay, float bx, float by, float px, float py)
 
 void gs_draw(uint32_t prim, const GsVertex *v, int nv)
 {
+    PZ_SCOPE(gsdraw);
     if (!gs_raster) return;
     pst[pst_slot()].prims++;
     int ctxt = (int)((prim >> 9) & 1), type = (int)(prim & 7);
