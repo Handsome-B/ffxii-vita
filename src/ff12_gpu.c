@@ -125,6 +125,7 @@ static int rt_is16(const Rt *r) { return r->psm == CT16 || r->psm == CT16S; }
 /* GS memory -> render target texture: the pages memory wrote after the last sync (all of them when `all`) */
 static void rt_upload(Rt *r, int all)
 {
+    PZ_SCOPE(gpurtup);
     int pw, ph;
     rt_page_dims(r, &pw, &ph);
     uint32_t *px = malloc((size_t)pw * ph * 4);
@@ -204,6 +205,7 @@ static GLuint zb_get(uint32_t zbp, int w, int h)
 static uint8_t want[512];                          /* pages a read-back is for */
 static void rt_readback(Rt *r)
 {
+    PZ_SCOPE(gpurb);
     ff12_gpu_flush();
     rt_upload(r, 0);
     int pw, ph, me = (int)(r - rts) + 1;
@@ -294,6 +296,7 @@ void ff12_gpu_mem_written(uint32_t bp, uint32_t bw, int psm, int x, int y, int w
 
 void ff12_gpu_image(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, int h, const uint8_t *data)
 {
+    PZ_SCOPE(gpuimg);
     if (!ff12_gpu_on) return;
     for (int k = 0; k < ntex; k++) {
         Tex *e = &texs[k];
@@ -357,6 +360,7 @@ static uint32_t texel_rgba(int psm, uint32_t tbp, uint32_t tbw, int x, int y, ui
 
 static GLuint tex_get(uint64_t t0, uint64_t texa, int *tw_out, int *th_out)
 {
+    PZ_SCOPE(gputex);
     int psm = (int)((t0 >> 20) & 63), tw = 1 << ((t0 >> 26) & 15), th = 1 << ((t0 >> 30) & 15);
     uint32_t tbp = (uint32_t)(t0 & 0x3FFF), tbw = (uint32_t)((t0 >> 14) & 63);
     if (tw > 1024) tw = 1024;
@@ -686,6 +690,7 @@ static void blend_setup(uint64_t al)
 
 static void draw_pass(int n, float invert)
 {
+    PZ_SCOPE(gpudraw);
     glUniform4f(u_atest, (bkey.test & 1) ? 1.0f : 0.0f, (float)((bkey.test >> 1) & 7), (float)((bkey.test >> 4) & 255),
                 invert);
     glDrawArrays(GL_TRIANGLES, 0, n);
