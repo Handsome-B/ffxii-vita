@@ -453,21 +453,25 @@ static Rt *tex_from_rt(uint64_t t0, int *offx, int *offy)
     if ((psm != CT32 && psm != CT24) || (tbp & 31)) return NULL;
     uint32_t pg = tbp >> 5;
     Rt *r = NULL;
+    int found = 0;                                 /* memory owns the first page: a target of that width over it */
     if (page_rt[pg & 511]) r = &rts[page_rt[pg & 511] - 1];
-    else                                           /* memory owns the first page: a target of that width over it */
+    else
         for (int k = 0; k < nrt && !r; k++)
             if (rts[k].fbw == tbw && pg >= rts[k].fbp && pg < rts[k].fbp + rts[k].fbw * (uint32_t)(rts[k].h / 32))
-                r = &rts[k];
+                r = &rts[k], found = 1;
     if (!r || r->fbw != tbw || (r->psm != CT32 && r->psm != CT24) || pg < r->fbp) return NULL;
     uint32_t rel = pg - r->fbp;
     *offx = (int)(rel % r->fbw) * 64;
     *offy = (int)(rel / r->fbw) * 32;
+    if (*offy >= r->h) return NULL;
+    if (!found) return r;                          /* the target drew the first page: as before, no further checks */
+    /* the texture's part inside the target (FF12 declares 1024 x 1024 over its frame buffers): every page this
+       target's, or memory's (the target takes memory's newer pages first) */
     int tw = 1 << ((t0 >> 26) & 15), th = 1 << ((t0 >> 30) & 15);
-    if (*offy >= r->h || *offx + tw > r->w || *offy + th > r->h) return NULL;
-    /* every page of the texture: this target's, or memory's (the target takes memory's newer pages first) */
-    int me = (int)(r - rts) + 1;
+    if (tw > r->w - *offx) tw = r->w - *offx;
+    if (th > r->h - *offy) th = r->h - *offy;
+    other_rt = (int)(r - rts) + 1;
     dirty_rt_acc = 0;
-    other_rt = me;
     for_pages(tbp, tbw, psm, 0, 0, tw, th, find_other);
     if (dirty_rt_acc) return NULL;
     max_ver_acc = 0;
