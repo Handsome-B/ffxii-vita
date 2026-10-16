@@ -402,3 +402,6 @@ HLE_FN(ff12_snd_cmd)
     }
 }
 
+
+/* the renderer in use, for the Vita's status line */
+const char *hle_pack_renderer(void) { return ff12_gpu_on ? "GPU (VITAGL)" : "SOFTWARE DRAWING - GPU SHADERS FAILED"; }
