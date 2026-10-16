@@ -557,11 +557,12 @@ static const char *fs_cg =
     "    c = clamp(c, 0.0, 255.0);\n"
     "  }\n"
     "  if (u_atest.x > 0.5) {\n"
-    "    float a = c.a, r = u_atest.z, m = u_atest.y, pass = 0.0;\n"
-    "    if (m < 0.5) pass = 0.0; else if (m < 1.5) pass = 1.0; else if (m < 2.5) pass = a < r ? 1.0 : 0.0;\n"
-    "    else if (m < 3.5) pass = a <= r ? 1.0 : 0.0; else if (m < 4.5) pass = a == r ? 1.0 : 0.0;\n"
-    "    else if (m < 5.5) pass = a >= r ? 1.0 : 0.0; else if (m < 6.5) pass = a > r ? 1.0 : 0.0; else pass = a != r ? 1.0 : 0.0;\n"
-    "    if ((pass > 0.5) == (u_atest.w > 0.5)) discard;\n"
+    "    float a = c.a, r = u_atest.z, m = u_atest.y, ok = 0.0;\n"   /* not \"pass\": a Cg keyword */
+    "    if (m < 0.5) ok = 0.0; else if (m < 1.5) ok = 1.0; else if (m < 2.5) ok = a < r ? 1.0 : 0.0;\n"
+    "    else if (m < 3.5) ok = a <= r ? 1.0 : 0.0; else if (m < 4.5) ok = a == r ? 1.0 : 0.0;\n"
+    "    else if (m < 5.5) ok = a >= r ? 1.0 : 0.0; else if (m < 6.5) ok = a > r ? 1.0 : 0.0; else ok = a != r ? 1.0 : 0.0;\n"
+    "    float inv = u_atest.w > 0.5 ? 1.0 : 0.0;\n"
+    "    if (ok == inv) discard;\n"
     "  }\n"
     "  if (u_afix >= 0.0) c.a = u_afix;\n"
     "  return float4(c.rgb / 255.0, min(c.a / 128.0, 1.0));\n"
@@ -579,6 +580,11 @@ static int pal_psm = -1;
 
 static GLuint compile(GLenum type, const char *src)
 {
+    const char *what = (type == GL_VERTEX_SHADER
+#ifdef HLE_VITA
+                        || type == GL_CG_VERTEX_SHADER_EXT
+#endif
+                        ) ? "vertex" : "fragment";
     GLuint s = glCreateShader(type);
     glShaderSource(s, 1, &src, NULL);
     glCompileShader(s);
@@ -587,7 +593,8 @@ static GLuint compile(GLenum type, const char *src)
     if (!ok) {
         char log[1024] = "";
         glGetShaderInfoLog(s, sizeof log, NULL, log);
-        LOG("GPU: shader compile failed: %s\n", log);
+        LOG("GPU: %s shader compile failed: %s\n", what, log);
+        hle_plat_log_flush();
         return 0;
     }
     return s;
@@ -617,7 +624,20 @@ int ff12_gpu_init(void)
     LOG("GPU: compiling the GS shaders\n");
     hle_plat_log_flush();                          /* a crash in the shader compiler must not lose the log */
     GLuint vs = compile(VS_TYPE, vsrc), fs = compile(FS_TYPE, fsrc);
-    if (!vs || !fs) { hle_plat_log_flush(); return 0; }
+    if (!vs || !fs) {                              /* is it the compiler or the source? a trivial pair says */
+#ifdef HLE_VITA
+        static const char *tv = "void main(float3 p, float4 out o : POSITION) { o = float4(p, 1.0); }\n";
+        static const char *tf = "float4 main() : COLOR { return float4(1.0, 0.0, 0.0, 1.0); }\n";
+#else
+        static const char *tv = "attribute vec3 p; void main() { gl_Position = vec4(p, 1.0); }\n";
+        static const char *tf = "void main() { gl_FragColor = vec4(1.0, 0.0, 0.0, 1.0); }\n";
+#endif
+        GLuint a = compile(VS_TYPE, tv), b = compile(FS_TYPE, tf);
+        LOG("GPU: a trivial shader pair compiles: vertex %s, fragment %s - the GS shaders stay off (software drawing)\n",
+            a ? "yes" : "NO", b ? "yes" : "NO");
+        hle_plat_log_flush();
+        return 0;
+    }
     LOG("GPU: linking\n");
     hle_plat_log_flush();
     prog = glCreateProgram();
