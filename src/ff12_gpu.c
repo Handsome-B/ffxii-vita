@@ -1,8 +1,8 @@
-/* ff12_gpu.c - the GPU back-end of the GS model: OpenGL ES 2 (vitaGL on the Vita, EGL + Mesa on the host). See
+/* ff12_gpu.c - the GPU back-end of the GS model, above a graphics API (ff12_gpu_be.h: OpenGL ES 2 or sceGxm). See
  * ff12_gpu.h for the ownership of GS memory pages.
  *
- * Render targets: one RGBA8 texture + framebuffer object per FRAME base page (width FBW * 64, height 512), GS (x, y)
- * at texel (x, y); depth: one renderbuffer per ZBUF base page, attached when a draw uses it. Colour channels are stored
+ * Render targets: one RGBA8 target per FRAME base page (width FBW * 64, height 512), GS (x, y) at pixel (x, y); depth:
+ * one depth buffer per ZBUF base page, used when a draw tests or writes depth. Colour channels are stored
  * as the GS's 0..255; alpha in the "alpha / 128" domain (0x80 = 1.0, larger values clamp) so that GL's blend factors
  * read it directly - decoded textures carry their alpha as 0..255 and a uniform tells the shader which it is.
  * Primitives are batched by GS state (a key of the registers that matter) and flushed on a change of state.
@@ -12,15 +12,10 @@
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
-#ifdef HLE_VITA
-#include <vitaGL.h>
-#else
-#include <GLES2/gl2.h>
-#include <GLES2/gl2ext.h>
-#endif
 #include "hle.h"
 #include "hle_prof.h"
 #include "ff12_gpu.h"
+#include "ff12_gpu_be.h"
 
 int ff12_gpu_on;
 int ff12_gpu_rtsync = 1, ff12_gpu_disable;
@@ -74,9 +69,10 @@ typedef struct {
     uint64_t tex0;                                 /* TBP TBW PSM TW TH */
     uint64_t texa;
     uint32_t clut_ver, stamp, used;
-    GLuint tex;
+    BeTex *tex;
     int idx;                                       /* a CLUT format: 8-bit indices (the palette is a texture) */
     int direct;                                    /* valid before the transfer in progress: it updates it directly */
+    int tw, th;                                    /* the size of tex */
 } Tex;
 static uint64_t cnt_direct, px_direct;
 /* debug histograms: decoded pixels by texture layout, uploaded pixels by transfer layout (top entries logged) */
@@ -98,14 +94,14 @@ static int ntex;
 typedef struct {
     uint32_t fbp, fbw;                             /* base page, width in 64-pixel units */
     int psm, w, h;
-    GLuint tex, fbo;
+    BeRt *be;
     uint32_t synced;                               /* stamp of the memory contents last uploaded into it */
     uint32_t used;
 } Rt;
 static Rt rts[MAX_RT];
 static int nrt;
 static uint32_t use_clock;
-typedef struct { uint32_t zbp; int w, h; GLuint rb; } Zb;
+typedef struct { uint32_t zbp; int w, h; BeZb *zb; } Zb;
 static Zb zbs[16];
 static int nzb;
 
@@ -123,7 +119,6 @@ static int rt_page_dims(const Rt *r, int *pw, int *ph) { psm_page(r->psm, pw, ph
 
 static int rt_is16(const Rt *r) { return r->psm == CT16 || r->psm == CT16S; }
 
-static void rt_blit(Rt *r, int x0, int y0, int w, int h, const uint32_t *px);
 /* GS memory -> render target texture: the pages memory wrote after the last sync (all of them when `all`) */
 static void rt_upload(Rt *r, int all)
 {
@@ -132,7 +127,7 @@ static void rt_upload(Rt *r, int all)
     rt_page_dims(r, &pw, &ph);
     uint32_t *px = malloc((size_t)pw * ph * 4);
     if (!px) return;
-    int direct = 0;                                /* methods 1 / 2: the texture written, then attached again */
+    be_rt_write_begin(r->be);
     RT_FOR_PAGES(r, p, x0, y0, pw, ph) {
         if (!all && (page_rt[p] || page_ver[p] <= r->synced)) continue;
         gs_need_why = 2;
@@ -148,20 +143,11 @@ static void rt_upload(Rt *r, int all)
                 a = a >= 0x80 ? 255 : a * 255 / 128;   /* the alpha / 128 domain */
                 px[y * pw + x] = (c & 0xFFFFFFu) | (a << 24);
             }
-        if (ff12_gpu_rtsync == 0) rt_blit(r, x0, y0, pw, ph, px);   /* drawn in through a scratch texture */
-        else {
-            if (!direct && ff12_gpu_rtsync == 1) glFinish();   /* the GPU's drawing into it is complete */
-            if (!direct) glBindTexture(GL_TEXTURE_2D, r->tex);
-            direct = 1;
-            glTexSubImage2D(GL_TEXTURE_2D, 0, x0, y0, pw, ph, GL_RGBA, GL_UNSIGNED_BYTE, px);
-        }
+        be_rt_write(r->be, x0, y0, pw, ph, px);
         cnt_rtup++; px_rtup += (uint64_t)pw * ph;
     }
     free(px);
-    if (direct) {                                  /* vitaGL may have given the texture new storage */
-        glBindFramebuffer(GL_FRAMEBUFFER, r->fbo);
-        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, r->tex, 0);
-    }
+    be_rt_write_end(r->be);
     r->synced = stamp;
 }
 
@@ -175,44 +161,26 @@ static Rt *rt_find(uint32_t fbp, uint32_t fbw, int psm, int create)
     else {                                         /* the least recently used one */
         r = &rts[0];
         for (int k = 1; k < MAX_RT; k++) if (rts[k].used < r->used) r = &rts[k];
-        glDeleteFramebuffers(1, &r->fbo);
-        glDeleteTextures(1, &r->tex);
+        be_rt_free(r->be);
     }
     memset(r, 0, sizeof *r);
     r->fbp = fbp; r->fbw = fbw; r->psm = psm; r->w = (int)(fbw ? fbw : 1) * 64; r->h = RT_H;
-    glGenTextures(1, &r->tex);
-    glBindTexture(GL_TEXTURE_2D, r->tex);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, r->w, r->h, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    glGenFramebuffers(1, &r->fbo);
-    glBindFramebuffer(GL_FRAMEBUFFER, r->fbo);
-    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, r->tex, 0);
+    r->be = be_rt_new(r->w, r->h);
     rt_upload(r, 1);                               /* starts as what GS memory holds there */
     r->used = ++use_clock;
     LOG("GPU: render target %d: page %03x, %dx%d, psm %d\n", (int)(r - rts), fbp, r->w, r->h, psm);
     return r;
 }
 
-static GLuint zb_get(uint32_t zbp, int w, int h)
+static BeZb *zb_get(uint32_t zbp, int w, int h)
 {
     for (int k = 0; k < nzb; k++)
-        if (zbs[k].zbp == zbp && zbs[k].w == w && zbs[k].h == h) return zbs[k].rb;
-    if (nzb == 16) return 0;
+        if (zbs[k].zbp == zbp && zbs[k].w == w && zbs[k].h == h) return zbs[k].zb;
+    if (nzb == 16) return NULL;
     Zb *z = &zbs[nzb++];
     z->zbp = zbp; z->w = w; z->h = h;
-    glGenRenderbuffers(1, &z->rb);
-    glBindRenderbuffer(GL_RENDERBUFFER, z->rb);
-#if defined(GL_DEPTH_COMPONENT24_OES)
-    glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24_OES, w, h);
-#elif defined(GL_DEPTH_COMPONENT24)
-    glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, w, h);
-#else
-    glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT16, w, h);
-#endif
-    return z->rb;
+    z->zb = be_zb_new(w, h);
+    return z->zb;
 }
 
 /* render target -> GS memory: the pages it drew that memory lacks (the CPU side is about to read them). The target
@@ -225,7 +193,7 @@ static void rt_readback(Rt *r)
     rt_upload(r, 0);
     int pw, ph, me = (int)(r - rts) + 1;
     rt_page_dims(r, &pw, &ph);
-    /* one glReadPixels for the rectangle of the wanted pages (each read waits for the GPU to finish) */
+    /* one read for the rectangle of the wanted pages (each read waits for the GPU to finish) */
     int bx0 = 1 << 30, by0 = 1 << 30, bx1 = -1, by1 = -1;
     RT_FOR_PAGES(r, p, x0, y0, pw, ph) {
         if (page_rt[p] != me || !want[p]) continue;
@@ -237,8 +205,7 @@ static void rt_readback(Rt *r)
     if (bx1 < 0) { stamp++; r->synced = stamp; return; }
     uint32_t *big = malloc((size_t)(bx1 - bx0) * (by1 - by0) * 4), *px = malloc((size_t)pw * ph * 4);
     if (!big || !px) { free(big); free(px); return; }
-    glBindFramebuffer(GL_FRAMEBUFFER, r->fbo);
-    glReadPixels(bx0, by0, bx1 - bx0, by1 - by0, GL_RGBA, GL_UNSIGNED_BYTE, big);
+    be_rt_read(r->be, bx0, by0, bx1 - bx0, by1 - by0, big);
     RT_FOR_PAGES(r, p, x0, y0, pw, ph) {
         if (page_rt[p] != me || !want[p]) continue;
         for (int y = 0; y < ph; y++)
@@ -335,11 +302,10 @@ void ff12_gpu_image(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, int 
         if (th > 1024) th = 1024;
         int cw = x + w > tw ? tw - x : w, ch = y + h > th ? th - y : h;
         if (cw <= 0 || ch <= 0) continue;
-        glBindTexture(GL_TEXTURE_2D, e->tex);
         if (psm == CT32 && cw == w) {
-            glTexSubImage2D(GL_TEXTURE_2D, 0, x, y, cw, ch, GL_RGBA, GL_UNSIGNED_BYTE, data);
+            be_tex_write(e->tex, x, y, cw, ch, data);
         } else if (psm == T8 && e->idx && cw == w) {
-            glTexSubImage2D(GL_TEXTURE_2D, 0, x, y, cw, ch, GL_LUMINANCE, GL_UNSIGNED_BYTE, data);
+            be_tex_write(e->tex, x, y, cw, ch, data);
         } else if (psm == T4 && e->idx) {          /* two pixels a byte, the first in the low nibble */
             uint8_t *b = malloc((size_t)cw * ch);
             if (!b) continue;
@@ -348,7 +314,7 @@ void ff12_gpu_image(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, int 
                     size_t i = (size_t)yy * w + xx;
                     b[(size_t)yy * cw + xx] = (uint8_t)((data[i >> 1] >> ((i & 1) * 4)) & 15);
                 }
-            glTexSubImage2D(GL_TEXTURE_2D, 0, x, y, cw, ch, GL_LUMINANCE, GL_UNSIGNED_BYTE, b);
+            be_tex_write(e->tex, x, y, cw, ch, b);
             free(b);
         } else continue;                           /* clipped rows of a wider transfer: decoded the usual way */
         e->stamp = stamp;
@@ -386,7 +352,7 @@ static uint32_t texel_rgba(int psm, uint32_t tbp, uint32_t tbw, int x, int y, ui
     return c;
 }
 
-static GLuint tex_get(uint64_t t0, uint64_t texa, int *tw_out, int *th_out)
+static BeTex *tex_get(uint64_t t0, uint64_t texa, int *tw_out, int *th_out)
 {
     PZ_SCOPE(gputex);
     int psm = (int)((t0 >> 20) & 63), tw = 1 << ((t0 >> 26) & 15), th = 1 << ((t0 >> 30) & 15);
@@ -433,7 +399,6 @@ static GLuint tex_get(uint64_t t0, uint64_t texa, int *tw_out, int *th_out)
         uint32_t bwp = (psm == T8 || psm == T4) ? (tbw >> 1 ? tbw >> 1 : 1) : (tbw ? tbw : 1);
         uint32_t *px = malloc((size_t)pw * ph * 4);
         if (px) {
-            glBindTexture(GL_TEXTURE_2D, e->tex);
             for (int py = 0; py * ph < th; py++)
                 for (int qx = 0; qx * pw < tw; qx++) {
                     int p = (int)(((tbp >> 5) + (uint32_t)py * bwp + (uint32_t)qx) & 511);
@@ -441,11 +406,10 @@ static GLuint tex_get(uint64_t t0, uint64_t texa, int *tw_out, int *th_out)
                     int rw = pw < tw - qx * pw ? pw : tw - qx * pw, rh = ph < th - py * ph ? ph : th - py * ph;
                     if (e->idx) {
                         gs_decode_index(psm, tbp, tbw, qx * pw, py * ph, rw, rh, (uint8_t *)px, rw);
-                        glTexSubImage2D(GL_TEXTURE_2D, 0, qx * pw, py * ph, rw, rh, GL_LUMINANCE, GL_UNSIGNED_BYTE, px);
                     } else {
                         gs_decode_rgba(psm, tbp, tbw, qx * pw, py * ph, rw, rh, texa, px, rw);
-                        glTexSubImage2D(GL_TEXTURE_2D, 0, qx * pw, py * ph, rw, rh, GL_RGBA, GL_UNSIGNED_BYTE, px);
                     }
+                    be_tex_write(e->tex, qx * pw, py * ph, rw, rh, px);
                     cnt_texdec++; px_texdec += (uint64_t)rw * rh;
                     hist_add(hdec, (t0 & 0x3FFFFFFFFull) | (1ull << 63), (uint64_t)rw * rh);
                 }
@@ -462,27 +426,21 @@ static GLuint tex_get(uint64_t t0, uint64_t texa, int *tw_out, int *th_out)
         else {
             e = &texs[0];
             for (int k = 1; k < MAX_TEX; k++) if (texs[k].used < e->used) e = &texs[k];
-            glDeleteTextures(1, &e->tex);
         }
+        be_tex_free(e->tex);
         memset(e, 0, sizeof *e);
-        glGenTextures(1, &e->tex);
-        glBindTexture(GL_TEXTURE_2D, e->tex);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    } else if (e->idx != clutted || e->tw != tw || e->th != th) {   /* the same key: same size and format */
+        be_tex_free(e->tex);
+        e->tex = NULL;
     }
     e->tex0 = key; e->texa = kta; e->clut_ver = cv; e->stamp = stamp; e->used = ++use_clock; e->idx = clutted;
+    e->tw = tw; e->th = th;
     uint32_t *px = malloc((size_t)tw * th * 4);
     if (px) {
-        glBindTexture(GL_TEXTURE_2D, e->tex);
-        if (clutted) {
-            gs_decode_index(psm, tbp, tbw, 0, 0, tw, th, (uint8_t *)px, tw);
-            glTexImage2D(GL_TEXTURE_2D, 0, GL_LUMINANCE, tw, th, 0, GL_LUMINANCE, GL_UNSIGNED_BYTE, px);
-        } else {
-            gs_decode_rgba(psm, tbp, tbw, 0, 0, tw, th, texa, px, tw);
-            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, tw, th, 0, GL_RGBA, GL_UNSIGNED_BYTE, px);
-        }
+        if (clutted) gs_decode_index(psm, tbp, tbw, 0, 0, tw, th, (uint8_t *)px, tw);
+        else gs_decode_rgba(psm, tbp, tbw, 0, 0, tw, th, texa, px, tw);
+        if (e->tex) be_tex_write(e->tex, 0, 0, tw, th, px);
+        else e->tex = be_tex_new(tw, th, clutted ? BE_L8 : BE_RGBA8, px);
         free(px);
     }
     return e->tex;
@@ -505,134 +463,7 @@ static Rt *tex_from_rt(uint64_t t0, int *offx, int *offy)
     return r;
 }
 
-/* ------------------------------------------------------------------ shaders */
-static const char *vs_src =
-    "attribute vec3 a_pos;\n"
-    "attribute vec4 a_col;\n"
-    "attribute vec3 a_stq;\n"
-    "uniform vec2 u_scale;\n"
-    "varying vec4 v_col;\n"
-    "varying vec3 v_stq;\n"
-    "void main() {\n"
-    "  v_col = a_col * 255.0;\n"
-    "  v_stq = a_stq;\n"
-    "  gl_Position = vec4(a_pos.x * u_scale.x - 1.0, a_pos.y * u_scale.y - 1.0, a_pos.z * 2.0 - 1.0, 1.0);\n"
-    "}\n";
-static const char *fs_src =
-    "#ifdef GL_ES\nprecision highp float;\n#endif\n"
-    "uniform sampler2D u_tex;\n"
-    "uniform vec4 u_tsize;\n"      /* tw, th (the GS texture), the bound texture's width, height */
-    "uniform vec4 u_toff;\n"       /* offset x, y in the bound texture; alpha scale (255 decoded, 128 render target); TME */
-    "uniform vec4 u_mode;\n"       /* TFX, TCC, FST, wrap (wms + 2 * wmt, clamp bits) */
-    "uniform vec4 u_atest;\n"      /* ATE, ATST, AREF, invert */
-    "uniform float u_afix;\n"      /* >= 0: the alpha written (blend C = FIX) */
-    "uniform sampler2D u_pal;\n"   /* the CLUT, 256 x 1 (CLUT formats: the texture holds indices) */
-    "uniform float u_palon;\n"
-    "varying vec4 v_col;\n"
-    "varying vec3 v_stq;\n"
-    "void main() {\n"
-    "  vec4 c = floor(v_col);\n"
-    "  if (u_toff.w > 0.5) {\n"
-    "    vec2 uv = u_mode.z > 0.5 ? v_stq.xy : v_stq.xy / v_stq.z * u_tsize.xy;\n"
-    "    uv = floor(uv);\n"
-    "    if (mod(u_mode.w, 2.0) > 0.5) uv.x = clamp(uv.x, 0.0, u_tsize.x - 1.0); else uv.x = mod(uv.x, u_tsize.x);\n"
-    "    if (u_mode.w > 1.5) uv.y = clamp(uv.y, 0.0, u_tsize.y - 1.0); else uv.y = mod(uv.y, u_tsize.y);\n"
-    "    vec4 t = texture2D(u_tex, (uv + u_toff.xy + 0.5) / u_tsize.zw);\n"
-    "    if (u_palon > 0.5) t = texture2D(u_pal, vec2((floor(t.r * 255.0 + 0.5) + 0.5) / 256.0, 0.5));\n"
-    "    t = floor(vec4(t.rgb * 255.0, t.a * u_toff.z) + 0.5);\n"
-    "    if (u_mode.x < 0.5) { c.rgb = floor(t.rgb * c.rgb / 128.0); if (u_mode.y > 0.5) c.a = floor(t.a * c.a / 128.0); }\n"
-    "    else if (u_mode.x < 1.5) { c.rgb = t.rgb; if (u_mode.y > 0.5) c.a = t.a; }\n"
-    "    else { c.rgb = floor(t.rgb * c.rgb / 128.0) + c.a; if (u_mode.y > 0.5) c.a = u_mode.x < 2.5 ? t.a + c.a : t.a; }\n"
-    "    c = clamp(c, 0.0, 255.0);\n"
-    "  }\n"
-    "  if (u_atest.x > 0.5) {\n"
-    "    float a = c.a, r = u_atest.z, m = u_atest.y; bool pass;\n"
-    "    if (m < 0.5) pass = false; else if (m < 1.5) pass = true; else if (m < 2.5) pass = a < r;\n"
-    "    else if (m < 3.5) pass = a <= r; else if (m < 4.5) pass = a == r; else if (m < 5.5) pass = a >= r;\n"
-    "    else if (m < 6.5) pass = a > r; else pass = a != r;\n"
-    "    if (pass == (u_atest.w > 0.5)) discard;\n"
-    "  }\n"
-    "  if (u_afix >= 0.0) c.a = u_afix;\n"
-    "  gl_FragColor = vec4(c.rgb / 255.0, min(c.a / 128.0, 1.0));\n"
-    "}\n";
-
-#ifdef HLE_VITA
-/* the Vita: the same shaders in Cg, compiled by the system's shader compiler without vitaGL's GLSL translator */
-#define VS_TYPE GL_CG_VERTEX_SHADER_EXT
-#define FS_TYPE GL_CG_FRAGMENT_SHADER_EXT
-static const char *vs_cg =
-    "void main(float3 a_pos, float4 a_col, float3 a_stq, uniform float2 u_scale,\n"
-    "          float4 out v_position : POSITION, float4 out v_col : TEXCOORD0, float3 out v_stq : TEXCOORD1) {\n"
-    "  v_col = a_col * 255.0;\n"
-    "  v_stq = a_stq;\n"
-    "  v_position = float4(a_pos.x * u_scale.x - 1.0, a_pos.y * u_scale.y - 1.0, a_pos.z * 2.0 - 1.0, 1.0);\n"
-    "}\n";
-static const char *fs_cg =
-    "float wrapc(float x, float n) { return x - n * floor(x / n); }\n"
-    "float4 main(float4 v_col : TEXCOORD0, float3 v_stq : TEXCOORD1, uniform sampler2D u_tex, uniform float4 u_tsize,\n"
-    "            uniform float4 u_toff, uniform float4 u_mode, uniform float4 u_atest, uniform float u_afix,\n"
-    "            uniform sampler2D u_pal, uniform float u_palon) : COLOR {\n"
-    "  float4 c = floor(v_col);\n"
-    "  if (u_toff.w > 0.5) {\n"
-    "    float2 uv = v_stq.xy;\n"
-    "    if (u_mode.z < 0.5) uv = v_stq.xy / v_stq.z * u_tsize.xy;\n"
-    "    uv = floor(uv);\n"
-    "    if (wrapc(u_mode.w, 2.0) > 0.5) uv.x = clamp(uv.x, 0.0, u_tsize.x - 1.0); else uv.x = wrapc(uv.x, u_tsize.x);\n"
-    "    if (u_mode.w > 1.5) uv.y = clamp(uv.y, 0.0, u_tsize.y - 1.0); else uv.y = wrapc(uv.y, u_tsize.y);\n"
-    "    float4 t = tex2D(u_tex, (uv + u_toff.xy + 0.5) / u_tsize.zw);\n"
-    "    if (u_palon > 0.5) t = tex2D(u_pal, float2((floor(t.r * 255.0 + 0.5) + 0.5) / 256.0, 0.5));\n"
-    "    t = floor(float4(t.rgb * 255.0, t.a * u_toff.z) + 0.5);\n"
-    "    if (u_mode.x < 0.5) { c.rgb = floor(t.rgb * c.rgb / 128.0); if (u_mode.y > 0.5) c.a = floor(t.a * c.a / 128.0); }\n"
-    "    else if (u_mode.x < 1.5) { c.rgb = t.rgb; if (u_mode.y > 0.5) c.a = t.a; }\n"
-    "    else { c.rgb = floor(t.rgb * c.rgb / 128.0) + c.a; if (u_mode.y > 0.5) { if (u_mode.x < 2.5) c.a = t.a + c.a; else c.a = t.a; } }\n"
-    "    c = clamp(c, 0.0, 255.0);\n"
-    "  }\n"
-    "  if (u_atest.x > 0.5) {\n"
-    "    float a = c.a, r = u_atest.z, m = u_atest.y, ok = 0.0;\n"   /* not \"pass\": a Cg keyword */
-    "    if (m < 0.5) ok = 0.0; else if (m < 1.5) ok = 1.0; else if (m < 2.5) ok = a < r ? 1.0 : 0.0;\n"
-    "    else if (m < 3.5) ok = a <= r ? 1.0 : 0.0; else if (m < 4.5) ok = a == r ? 1.0 : 0.0;\n"
-    "    else if (m < 5.5) ok = a >= r ? 1.0 : 0.0; else if (m < 6.5) ok = a > r ? 1.0 : 0.0; else ok = a != r ? 1.0 : 0.0;\n"
-    "    float inv = u_atest.w > 0.5 ? 1.0 : 0.0;\n"
-    "    if (ok == inv) discard;\n"
-    "  }\n"
-    "  if (u_afix >= 0.0) c.a = u_afix;\n"
-    "  return float4(c.rgb / 255.0, min(c.a / 128.0, 1.0));\n"
-    "}\n";
-#else
-#define VS_TYPE GL_VERTEX_SHADER
-#define FS_TYPE GL_FRAGMENT_SHADER
-#endif
-static GLuint prog;
-static GLint u_scale, u_tsize, u_toff, u_mode, u_atest, u_afix, u_tex, u_pal, u_palon, a_pos, a_col, a_stq;
-static GLuint pal_tex;
-static uint32_t pal_ver = ~0u;
-static uint64_t pal_texa;
-static int pal_psm = -1;
-
-static GLuint compile(GLenum type, const char *src)
-{
-    const char *what = (type == GL_VERTEX_SHADER
-#ifdef HLE_VITA
-                        || type == GL_CG_VERTEX_SHADER_EXT
-#endif
-                        ) ? "vertex" : "fragment";
-    GLuint s = glCreateShader(type);
-    glShaderSource(s, 1, &src, NULL);
-    glCompileShader(s);
-    GLint ok = 0;
-    glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
-    if (!ok) {
-        char log[1024] = "";
-        glGetShaderInfoLog(s, sizeof log, NULL, log);
-        LOG("GPU: %s shader compile failed: %s\n", what, log);
-        hle_plat_log_flush();
-        return 0;
-    }
-    return s;
-}
-
 /* ------------------------------------------------------------------ batches */
-typedef struct { float x, y, z; uint8_t c[4]; float s, t, q; } Vtx;
 typedef struct {                                   /* everything a draw's look depends on */
     uint64_t frame, zbuf, test, alpha, tex0, clamp, scissor, texa, fba, pabe, colclamp;
     uint32_t prim_bits, clut_ver;                  /* TME FST ABE (+ IIP handled per vertex) */
@@ -643,162 +474,47 @@ static int nbv;
 static Key bkey;
 static int bkey_ok;
 static float bb_x0 = 1e9f, bb_y0 = 1e9f, bb_x1 = -1e9f, bb_y1 = -1e9f;   /* the batch's bounding box (pixels) */
+static BeTex *pal_tex;
+static uint32_t pal_ver = ~0u;
+static uint64_t pal_texa;
+static int pal_psm = -1;
 
 int ff12_gpu_init(void)
 {
     if (ff12_gpu_disable) { LOG("GPU: off (--gpu 0)\n"); return 0; }
-    if (!ff12_gpu_context()) return 0;
     LOG("GPU: render-target sync method %d (--rtsync)\n", ff12_gpu_rtsync);
-#ifdef HLE_VITA
-    const char *vsrc = vs_cg, *fsrc = fs_cg;
-#else
-    const char *vsrc = vs_src, *fsrc = fs_src;
-#endif
-    LOG("GPU: compiling the GS shaders\n");
-    hle_plat_log_flush();                          /* a crash in the shader compiler must not lose the log */
-    GLuint vs = compile(VS_TYPE, vsrc), fs = compile(FS_TYPE, fsrc);
-    if (!vs || !fs) {                              /* is it the compiler or the source? a trivial pair says */
-#ifdef HLE_VITA
-        static const char *tv = "void main(float3 p, float4 out o : POSITION) { o = float4(p, 1.0); }\n";
-        static const char *tf = "float4 main() : COLOR { return float4(1.0, 0.0, 0.0, 1.0); }\n";
-#else
-        static const char *tv = "attribute vec3 p; void main() { gl_Position = vec4(p, 1.0); }\n";
-        static const char *tf = "void main() { gl_FragColor = vec4(1.0, 0.0, 0.0, 1.0); }\n";
-#endif
-        GLuint a = compile(VS_TYPE, tv), b = compile(FS_TYPE, tf);
-        LOG("GPU: a trivial shader pair compiles: vertex %s, fragment %s - the GS shaders stay off (software drawing)\n",
-            a ? "yes" : "NO", b ? "yes" : "NO");
-        hle_plat_log_flush();
-        return 0;
-    }
-    LOG("GPU: linking\n");
-    hle_plat_log_flush();
-    prog = glCreateProgram();
-    glAttachShader(prog, vs);
-    glAttachShader(prog, fs);
-    glBindAttribLocation(prog, 0, "a_pos");
-    glBindAttribLocation(prog, 1, "a_col");
-    glBindAttribLocation(prog, 2, "a_stq");
-    glLinkProgram(prog);
-    GLint ok = 0;
-    glGetProgramiv(prog, GL_LINK_STATUS, &ok);
-    if (!ok) {
-        char log[1024] = "";
-        glGetProgramInfoLog(prog, sizeof log, NULL, log);
-        LOG("GPU: shader link failed: %s\n", log);
-        hle_plat_log_flush();
-        return 0;
-    }
-    a_pos = 0; a_col = 1; a_stq = 2;
-    u_scale = glGetUniformLocation(prog, "u_scale");
-    u_tsize = glGetUniformLocation(prog, "u_tsize");
-    u_toff = glGetUniformLocation(prog, "u_toff");
-    u_mode = glGetUniformLocation(prog, "u_mode");
-    u_atest = glGetUniformLocation(prog, "u_atest");
-    u_afix = glGetUniformLocation(prog, "u_afix");
-    u_tex = glGetUniformLocation(prog, "u_tex");
-    u_pal = glGetUniformLocation(prog, "u_pal");
-    u_palon = glGetUniformLocation(prog, "u_palon");
-    glGenTextures(1, &pal_tex);
-    glBindTexture(GL_TEXTURE_2D, pal_tex);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 256, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    if (!be_init()) return 0;
+    pal_tex = be_tex_new(256, 1, BE_RGBA8, NULL);
     ff12_gpu_on = 1;
-    LOG("GPU: back-end on (%s, %s)\n", (const char *)glGetString(GL_RENDERER), (const char *)glGetString(GL_VERSION));
+    LOG("GPU: back-end on (%s)\n", be_name());
     return 1;
-}
-
-
-/* a rectangle of RGBA (alpha in the / 128 domain) drawn into a render target through a scratch texture: vitaGL may
-   give a texture new storage when it is written while a framebuffer uses it, so a target's texture is only ever drawn
-   into (writing it directly made the two frame buffers drift apart on the Vita: the flickering copyright line) */
-static GLuint blit_tex;
-static int blit_w, blit_h;
-static void rt_blit(Rt *r, int x0, int y0, int w, int h, const uint32_t *px)
-{
-    if (!blit_tex) {
-        glGenTextures(1, &blit_tex);
-        glBindTexture(GL_TEXTURE_2D, blit_tex);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    }
-    glActiveTexture(GL_TEXTURE0);
-    glBindTexture(GL_TEXTURE_2D, blit_tex);
-    if (w != blit_w || h != blit_h) {
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, px);
-        blit_w = w; blit_h = h;
-    } else glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, px);
-    glBindFramebuffer(GL_FRAMEBUFFER, r->fbo);
-    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, 0);
-    glViewport(0, 0, r->w, r->h);
-    glDisable(GL_SCISSOR_TEST);
-    glDisable(GL_DEPTH_TEST);
-    glDisable(GL_BLEND);
-    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-    glDepthMask(GL_FALSE);
-    glUseProgram(prog);
-    glUniform2f(u_scale, 2.0f / (float)r->w, 2.0f / (float)r->h);
-    glUniform1i(u_tex, 0);
-    glUniform4f(u_tsize, (float)w, (float)h, (float)w, (float)h);
-    glUniform4f(u_toff, 0, 0, 128.0f, 1.0f);       /* the alpha is in the / 128 domain already */
-    glUniform4f(u_mode, 1.0f, 1.0f, 1.0f, 3.0f);   /* DECAL with alpha, texel coordinates, clamp */
-    glUniform4f(u_atest, 0, 0, 0, 0);
-    glUniform1f(u_afix, -1.0f);
-    glUniform1f(u_palon, 0.0f);
-    float X0 = (float)x0, Y0 = (float)y0, X1 = (float)(x0 + w), Y1 = (float)(y0 + h), W = (float)w, H = (float)h;
-    Vtx q[6] = {{X0, Y0, 0, {255, 255, 255, 128}, 0, 0, 1}, {X1, Y0, 0, {255, 255, 255, 128}, W, 0, 1},
-                {X0, Y1, 0, {255, 255, 255, 128}, 0, H, 1}, {X1, Y0, 0, {255, 255, 255, 128}, W, 0, 1},
-                {X1, Y1, 0, {255, 255, 255, 128}, W, H, 1}, {X0, Y1, 0, {255, 255, 255, 128}, 0, H, 1}};
-    glEnableVertexAttribArray((GLuint)a_pos);
-    glEnableVertexAttribArray((GLuint)a_col);
-    glEnableVertexAttribArray((GLuint)a_stq);
-    glVertexAttribPointer((GLuint)a_pos, 3, GL_FLOAT, GL_FALSE, sizeof(Vtx), &q[0].x);
-    glVertexAttribPointer((GLuint)a_col, 4, GL_UNSIGNED_BYTE, GL_TRUE, sizeof(Vtx), &q[0].c[0]);
-    glVertexAttribPointer((GLuint)a_stq, 3, GL_FLOAT, GL_FALSE, sizeof(Vtx), &q[0].s);
-    glDrawArrays(GL_TRIANGLES, 0, 6);
 }
 
 static uint64_t stat_draws, stat_batches, stat_tris;
 
-static void blend_setup(uint64_t al)
+/* the GS blend (A - B) * C + D as a blend equation; C = FIX: the shader writes FIX as its alpha, the factor is source
+   alpha */
+static void blend_setup(BeDraw *d, uint64_t al)
 {
     int A = (int)(al & 3), B = (int)((al >> 2) & 3), C = (int)((al >> 4) & 3), D = (int)((al >> 6) & 3);
-    /* C = FIX: the shader writes FIX as its alpha (no constant blend colour in vitaGL), the factor is source alpha */
-    GLenum cf = C == 1 ? GL_DST_ALPHA : GL_SRC_ALPHA;
-    GLenum icf = C == 1 ? GL_ONE_MINUS_DST_ALPHA : GL_ONE_MINUS_SRC_ALPHA;
-    glUniform1f(u_afix, C == 2 ? (float)((al >> 32) & 255) : -1.0f);
-    GLenum eq = GL_FUNC_ADD, s = GL_ONE, d = GL_ZERO;
-    if (A == 0 && B == 1 && D == 1) { s = cf; d = icf; }                   /* (Cs - Cd) * C + Cd */
-    else if (A == 0 && B == 2 && D == 1) { s = cf; d = GL_ONE; }           /* Cs * C + Cd */
-    else if (A == 0 && B == 2 && D == 2) { s = cf; d = GL_ZERO; }          /* Cs * C */
-    else if (A == 2 && B == 0 && D == 1) { eq = GL_FUNC_REVERSE_SUBTRACT; s = cf; d = GL_ONE; }   /* Cd - Cs * C */
-    else if (A == 2 && B == 1 && D == 1) { s = GL_ZERO; d = icf; }         /* Cd - Cd * C = Cd * (1 - C) */
-    else if (A == 2 && B == 1 && D == 2) { s = GL_ZERO; d = GL_ZERO; }     /* -Cd * C, clamped: 0 */
-    else if (A == 1 && B == 0 && D == 0) { s = icf; d = cf; }              /* (Cd - Cs) * C + Cs */
-    else if (A == 1 && B == 2 && D == 0) { s = GL_ONE; d = cf; }           /* Cd * C + Cs */
-    else if (A == B) { s = D == 0 ? GL_ONE : GL_ZERO; d = D == 1 ? GL_ONE : GL_ZERO; }   /* D only */
+    int cf = C == 1 ? BF_DST_ALPHA : BF_SRC_ALPHA, icf = C == 1 ? BF_INV_DST_ALPHA : BF_INV_SRC_ALPHA;
+    d->afix = C == 2 ? (float)((al >> 32) & 255) : -1.0f;
+    int eq = BE_ADD, s = BF_ONE, t = BF_ZERO;
+    if (A == 0 && B == 1 && D == 1) { s = cf; t = icf; }                   /* (Cs - Cd) * C + Cd */
+    else if (A == 0 && B == 2 && D == 1) { s = cf; t = BF_ONE; }           /* Cs * C + Cd */
+    else if (A == 0 && B == 2 && D == 2) { s = cf; t = BF_ZERO; }          /* Cs * C */
+    else if (A == 2 && B == 0 && D == 1) { eq = BE_REVSUB; s = cf; t = BF_ONE; }   /* Cd - Cs * C */
+    else if (A == 2 && B == 1 && D == 1) { s = BF_ZERO; t = icf; }         /* Cd - Cd * C = Cd * (1 - C) */
+    else if (A == 2 && B == 1 && D == 2) { s = BF_ZERO; t = BF_ZERO; }     /* -Cd * C, clamped: 0 */
+    else if (A == 1 && B == 0 && D == 0) { s = icf; t = cf; }              /* (Cd - Cs) * C + Cs */
+    else if (A == 1 && B == 2 && D == 0) { s = BF_ONE; t = cf; }           /* Cd * C + Cs */
+    else if (A == B) { s = D == 0 ? BF_ONE : BF_ZERO; t = D == 1 ? BF_ONE : BF_ZERO; }   /* D only */
     else {
         static int warned;
         if (warned++ < 8) LOG("GPU: blend A%d B%d C%d D%d approximated as (Cs - Cd) * C + Cd\n", A, B, C, D);
-        s = cf; d = icf;
+        s = cf; t = icf;
     }
-    glEnable(GL_BLEND);
-    glBlendEquationSeparate(eq, GL_FUNC_ADD);
-    glBlendFuncSeparate(s, d, GL_ONE, GL_ZERO);
-}
-
-static void draw_pass(int n, float invert)
-{
-    PZ_SCOPE(gpudraw);
-    glUniform4f(u_atest, (bkey.test & 1) ? 1.0f : 0.0f, (float)((bkey.test >> 1) & 7), (float)((bkey.test >> 4) & 255),
-                invert);
-    glDrawArrays(GL_TRIANGLES, 0, n);
+    d->blend = 1; d->beq = eq; d->bsrc = s; d->bdst = t;
 }
 
 void ff12_gpu_flush(void)
@@ -809,68 +525,39 @@ void ff12_gpu_flush(void)
     int n = nbv;
     nbv = 0;
     const Key *k = &bkey;
+    BeDraw d;
+    memset(&d, 0, sizeof d);
     uint32_t fbp = (uint32_t)(k->frame & 511), fbw = (uint32_t)((k->frame >> 16) & 63);
     int fpsm = (int)((k->frame >> 24) & 63);
     Rt *r = rt_find(fbp, fbw, fpsm, 1);
     max_ver_acc = 0;
     rt_pages(r, acc_max_ver);
     if (max_ver_acc > r->synced) rt_upload(r, 0); /* memory got newer data there (an upload) */
-    glBindFramebuffer(GL_FRAMEBUFFER, r->fbo);
+    d.rt = r->be;
     /* depth */
     int zte = (int)((k->test >> 16) & 1), ztst = (int)((k->test >> 17) & 3);
     uint32_t zbp = (uint32_t)(k->zbuf & 511);
     int zmsk = (int)((k->zbuf >> 32) & 1);
-    GLuint rb = zte ? zb_get(zbp, r->w, r->h) : 0;
-    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, rb);
-    if (rb && ztst != 1) {
-        glEnable(GL_DEPTH_TEST);
-        glDepthFunc(ztst == 0 ? GL_NEVER : ztst == 2 ? GL_GEQUAL : GL_GREATER);
-    } else if (rb) {
-        glEnable(GL_DEPTH_TEST);
-        glDepthFunc(GL_ALWAYS);
-    } else glDisable(GL_DEPTH_TEST);
-    glDepthMask(rb && !zmsk ? GL_TRUE : GL_FALSE);
-    glViewport(0, 0, r->w, r->h);
+    d.zb = zte ? zb_get(zbp, r->w, r->h) : NULL;
+    d.depth = !d.zb ? DT_OFF : ztst == 0 ? DT_NEVER : ztst == 1 ? DT_ALWAYS : ztst == 2 ? DT_GEQUAL : DT_GREATER;
+    d.zwrite = d.zb && !zmsk;
     uint64_t sc = k->scissor;
     int sx0 = (int)(sc & 2047), sx1 = (int)((sc >> 16) & 2047), sy0 = (int)((sc >> 32) & 2047), sy1 = (int)((sc >> 48) & 2047);
-    glEnable(GL_SCISSOR_TEST);
-    glScissor(sx0, sy0, sx1 >= sx0 ? sx1 - sx0 + 1 : 0, sy1 >= sy0 ? sy1 - sy0 + 1 : 0);
+    d.sx = sx0; d.sy = sy0; d.sw = sx1 >= sx0 ? sx1 - sx0 + 1 : 0; d.sh = sy1 >= sy0 ? sy1 - sy0 + 1 : 0;
     uint32_t fbmsk = (uint32_t)(k->frame >> 32);
-    glColorMask((fbmsk & 0xFF) != 0xFF, (fbmsk & 0xFF00) != 0xFF00, (fbmsk & 0xFF0000) != 0xFF0000,
-                (fbmsk & 0xFF000000u) != 0xFF000000u);
-    glUseProgram(prog);
-    glUniform1f(u_afix, -1.0f);
-    if (k->prim_bits & 64) blend_setup(k->alpha); else glDisable(GL_BLEND);
-    glUniform2f(u_scale, 2.0f / (float)r->w, 2.0f / (float)r->h);
-    glUniform1i(u_tex, 0);
-    glActiveTexture(GL_TEXTURE0);
+    d.cmask = ((fbmsk & 0xFF) != 0xFF) | ((fbmsk & 0xFF00) != 0xFF00) << 1 | ((fbmsk & 0xFF0000) != 0xFF0000) << 2 |
+              ((fbmsk & 0xFF000000u) != 0xFF000000u) << 3;
+    d.afix = -1.0f;
+    if (k->prim_bits & 64) blend_setup(&d, k->alpha);
     if (k->prim_bits & 16) {
         int tw, th, ox = 0, oy = 0;
         Rt *tr = tex_from_rt(k->tex0, &ox, &oy);
-        GLuint tex;
         float bw, bh, ascale;
-        if (tr == r) {                             /* sampling the target being drawn: a copy on the GPU */
-            static GLuint scratch;
-            static int sw, sh;
-            if (!scratch || sw != r->w || sh != r->h) {
-                if (!scratch) glGenTextures(1, &scratch);
-                glBindTexture(GL_TEXTURE_2D, scratch);
-                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, r->w, r->h, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
-                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-                sw = r->w; sh = r->h;
-            }
-            glBindTexture(GL_TEXTURE_2D, scratch);
-            glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, r->w, r->h);
-            tex = scratch; bw = (float)r->w; bh = (float)r->h; ascale = 128.0f;
-            tw = 1 << ((k->tex0 >> 26) & 15); th = 1 << ((k->tex0 >> 30) & 15);
-        } else if (tr) {
-            tex = tr->tex; bw = (float)tr->w; bh = (float)tr->h; ascale = 128.0f;
+        if (tr) {                                  /* a render target (the one drawn: the back-end copies it) */
+            d.tex_rt = tr->be; bw = (float)tr->w; bh = (float)tr->h; ascale = 128.0f;
             tw = 1 << ((k->tex0 >> 26) & 15); th = 1 << ((k->tex0 >> 30) & 15);
         } else {
-            tex = tex_get(k->tex0, k->texa, &tw, &th);
+            d.tex = tex_get(k->tex0, k->texa, &tw, &th);
             bw = (float)tw; bh = (float)th; ascale = 255.0f; ox = oy = 0;
         }
         int tpsm = (int)((k->tex0 >> 20) & 63);
@@ -880,43 +567,26 @@ void ff12_gpu_flush(void)
             if (pal_ver != gs_clut_ver || pal_texa != k->texa || pal_psm != ppsm) {
                 uint32_t pal[256];
                 gs_clut_rgba(ppsm, k->texa, pal);
-                glActiveTexture(GL_TEXTURE1);
-                glBindTexture(GL_TEXTURE_2D, pal_tex);
-                glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 256, 1, GL_RGBA, GL_UNSIGNED_BYTE, pal);
+                be_tex_write(pal_tex, 0, 0, 256, 1, pal);
                 pal_ver = gs_clut_ver; pal_texa = k->texa; pal_psm = ppsm;
             }
-            glActiveTexture(GL_TEXTURE1);
-            glBindTexture(GL_TEXTURE_2D, pal_tex);
-            glActiveTexture(GL_TEXTURE0);
+            d.pal = pal_tex;
         }
-        glUniform1i(u_pal, 1);
-        glUniform1f(u_palon, palon ? 1.0f : 0.0f);
-        glBindTexture(GL_TEXTURE_2D, tex);
-        glUniform4f(u_tsize, (float)tw, (float)th, bw, bh);
-        glUniform4f(u_toff, (float)ox, (float)oy, ascale, 1.0f);
+        d.palon = palon ? 1.0f : 0.0f;
+        d.tsize[0] = (float)tw; d.tsize[1] = (float)th; d.tsize[2] = bw; d.tsize[3] = bh;
+        d.toff[0] = (float)ox; d.toff[1] = (float)oy; d.toff[2] = ascale; d.toff[3] = 1.0f;
         int wms = (int)(k->clamp & 3), wmt = (int)((k->clamp >> 2) & 3);
-        glUniform4f(u_mode, (float)((k->tex0 >> 35) & 3), (float)((k->tex0 >> 34) & 1), (k->prim_bits & 256) ? 1.0f : 0.0f,
-                    (float)((wms & 1) + 2 * (wmt & 1)));
+        d.mode[0] = (float)((k->tex0 >> 35) & 3); d.mode[1] = (float)((k->tex0 >> 34) & 1);
+        d.mode[2] = (k->prim_bits & 256) ? 1.0f : 0.0f; d.mode[3] = (float)((wms & 1) + 2 * (wmt & 1));
     } else {
-        glUniform4f(u_toff, 0, 0, 255.0f, 0.0f);
-        glUniform4f(u_mode, 0, 0, 0, 0);
-        glUniform1f(u_palon, 0.0f);
+        d.toff[2] = 255.0f;
     }
-    glEnableVertexAttribArray((GLuint)a_pos);
-    glEnableVertexAttribArray((GLuint)a_col);
-    glEnableVertexAttribArray((GLuint)a_stq);
-    glVertexAttribPointer((GLuint)a_pos, 3, GL_FLOAT, GL_FALSE, sizeof(Vtx), &bv[0].x);
-    glVertexAttribPointer((GLuint)a_col, 4, GL_UNSIGNED_BYTE, GL_TRUE, sizeof(Vtx), &bv[0].c[0]);
-    glVertexAttribPointer((GLuint)a_stq, 3, GL_FLOAT, GL_FALSE, sizeof(Vtx), &bv[0].s);
     /* alpha test: KEEP discards; FB_ONLY / RGB_ONLY / ZB_ONLY: a second pass of the failing pixels, depth (or colour)
        untouched */
     int ate = (int)(k->test & 1), afail = (int)((k->test >> 12) & 3);
-    draw_pass(n, 0.0f);
-    if (ate && afail != 0 && ((k->test >> 1) & 7) != 1) {
-        if (afail == 2) glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
-        else glDepthMask(GL_FALSE);
-        draw_pass(n, 1.0f);
-    }
+    d.atest[0] = ate ? 1.0f : 0.0f; d.atest[1] = (float)((k->test >> 1) & 7); d.atest[2] = (float)((k->test >> 4) & 255);
+    if (ate && afail != 0 && ((k->test >> 1) & 7) != 1) d.pass2 = afail == 2 ? 1 : 2;
+    be_draw(&d, bv, n);
     cur_rt_for_pages = r;      /* memory lacks this drawing now: the pages under the primitives, inside the scissor */
     int mx0 = (int)bb_x0, my0 = (int)bb_y0, mx1 = (int)bb_x1, my1 = (int)bb_y1;
     if (mx0 < sx0) mx0 = sx0;
@@ -1098,14 +768,14 @@ void ff12_gpu_stats(void)
         (unsigned long long)cnt_direct, (unsigned long long)px_direct);
 }
 
-int ff12_gpu_display_tex(uint64_t dispfb, int w, int h, unsigned *tex, float uv[4])
+int ff12_gpu_display_tex(uint64_t dispfb, int w, int h, uintptr_t *tex, float uv[4])
 {
     if (!ff12_gpu_on) return 0;
     ff12_gpu_flush();
     Rt *r = display_rt(dispfb);
     if (!r) return 0;
     int dbx = (int)((dispfb >> 32) & 2047), dby = (int)((dispfb >> 43) & 2047);
-    *tex = r->tex;
+    *tex = be_rt_handle(r->be);
     uv[0] = (float)dbx / (float)r->w; uv[1] = (float)dby / (float)r->h;
     uv[2] = (float)(dbx + w) / (float)r->w; uv[3] = (float)(dby + h) / (float)r->h;
     static int every;
@@ -1124,8 +794,7 @@ int ff12_gpu_display_rgb(uint64_t dispfb, uint8_t *rgb, int w, int h)
     int dbx = (int)((dispfb >> 32) & 2047), dby = (int)((dispfb >> 43) & 2047);
     uint8_t *px = malloc((size_t)r->w * r->h * 4);
     if (!px) return 0;
-    glBindFramebuffer(GL_FRAMEBUFFER, r->fbo);
-    glReadPixels(0, 0, r->w, r->h, GL_RGBA, GL_UNSIGNED_BYTE, px);
+    be_rt_read(r->be, 0, 0, r->w, r->h, (uint32_t *)px);
     for (int y = 0; y < h; y++)
         for (int x = 0; x < w; x++) {
             int sx = x + dbx, sy = y + dby;

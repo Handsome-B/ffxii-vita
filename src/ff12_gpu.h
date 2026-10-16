@@ -1,4 +1,4 @@
-/* ff12_gpu.h - the GPU back-end of the GS model (OpenGL ES 2: vitaGL on the Vita, headless EGL + Mesa on the host).
+/* ff12_gpu.h - the GPU back-end of the GS model (above ff12_gpu_be.h: OpenGL ES 2 or sceGxm).
  *
  * The front end (ff12_gs.c) keeps GS registers, local memory and primitive assembly; with the back-end on, primitives go
  * here instead of the software rasteriser. Frame buffers become render-target textures; GS memory stays the home of
@@ -14,7 +14,7 @@ extern int ff12_gpu_on;
 /* how a render target takes GS memory's newer pages (args.txt --rtsync N): 0 drawn in through a scratch texture,
    1 glFinish + glTexSubImage2D + the texture attached again, 2 the same without glFinish */
 extern int ff12_gpu_rtsync;
-extern int ff12_gpu_disable;                       /* --gpu 0: the software rasteriser */                            /* 1: primitives go to the GPU (Vita default; host FF12_GPU=1) */
+extern int ff12_gpu_disable;                       /* --gpu 0: the software rasteriser */
 
 int ff12_gpu_init(void);                           /* 0 = no GPU context (the software path stays) */
 /* one primitive: prim = the PRIM attributes in effect, ctxt 0 / 1; nv = 1 (point), 2 (line, sprite), 3 (triangle) */
@@ -28,13 +28,13 @@ void ff12_gpu_mem_read(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, i
 void ff12_gpu_image(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, int h, const uint8_t *data);
 void ff12_gpu_flush(void);                         /* pending primitives to the GPU */
 void ff12_gpu_stats(void);                         /* the cost counters to the log, every 600 frames */
-/* the display buffer as a GL texture: its name and the texture rectangle (u0, v0, u1, v1); 0 when memory has the
-   newer picture (the caller decodes GS memory) */
-int ff12_gpu_display_tex(uint64_t dispfb, int w, int h, unsigned *tex, float uv[4]);
+/* the display buffer as the back-end's texture (be_rt_handle: a GL texture name, a SceGxmTexture *) and the texture
+   rectangle (u0, v0, u1, v1); 0 when memory has the newer picture (the caller decodes GS memory) */
+int ff12_gpu_display_tex(uint64_t dispfb, int w, int h, uintptr_t *tex, float uv[4]);
 /* the display buffer read back as RGB (host dumps); 0 = not a GPU buffer */
 int ff12_gpu_display_rgb(uint64_t dispfb, uint8_t *rgb, int w, int h);
 
-/* host: the GL context (src/host/ff12_gpu_egl.c); the Vita's platform layer makes its own (vitaGL) */
+/* the GL back-end's context: the host makes one (src/host/ff12_gpu_egl.c); the Vita's platform layer has vitaGL's */
 int ff12_gpu_context(void);
 
 #endif

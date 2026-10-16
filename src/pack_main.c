@@ -257,10 +257,10 @@ static void gs_frame_dump(uint64_t frame)
     }
 }
 
-/* the picture the GS shows now as a GL texture of the GPU back-end (name, rectangle u0 v0 u1 v1); 0 = not on the GPU
+/* the picture the GS shows now as a texture of the GPU back-end (be_rt_handle, rectangle u0 v0 u1 v1); 0 = not on the GPU
    (then hle_pack_display gives it as RGB) */
 #include "ff12_gpu.h"
-int hle_pack_display_tex(unsigned *tex, float uv[4])
+int hle_pack_display_tex(uintptr_t *tex, float uv[4])
 {
     if (!ff12_gpu_on) return 0;
     uint64_t pmode = hle_mem_read(NULL, 0x12000000u, 8);

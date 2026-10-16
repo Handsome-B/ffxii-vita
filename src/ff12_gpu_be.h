@@ -1,0 +1,60 @@
+/* ff12_gpu_be.h - the graphics API under the GPU back-end of the GS model. ff12_gpu.c keeps everything about the GS
+ * (page ownership, the texture cache, batching by GS state, the shader's uniforms); a back-end only makes textures,
+ * render targets and depth buffers and draws batches of triangles: ff12_gpu_gl.c (OpenGL ES 2: EGL + Mesa on the host,
+ * vitaGL on the Vita), src/vita/ff12_gpu_gxm.c (sceGxm).
+ *
+ * Conventions: (x, y) = GS pixel (x, y), row 0 first, no flips. Pixels are RGBA8 in memory order R G B A; a render
+ * target keeps alpha in the "alpha / 128" domain (0x80 -> 255). Rectangles of pixels are packed rows (stride = w). */
+#ifndef FF12_GPU_BE_H
+#define FF12_GPU_BE_H
+
+#include <stdint.h>
+
+typedef struct { float x, y, z; uint8_t c[4]; float s, t, q; } Vtx;   /* the shader's vertex (28 bytes) */
+
+typedef struct BeTex BeTex;                        /* a sampled texture */
+typedef struct BeRt BeRt;                          /* a render target: RGBA8 colour, sampled as a texture too */
+typedef struct BeZb BeZb;                          /* a depth buffer */
+
+enum { BE_RGBA8, BE_L8 };                          /* texture formats (L8: CLUT indices, the palette is a texture) */
+enum { BF_ZERO, BF_ONE, BF_SRC_ALPHA, BF_INV_SRC_ALPHA, BF_DST_ALPHA, BF_INV_DST_ALPHA, BF_DST_COLOR };
+enum { BE_ADD, BE_REVSUB };                        /* blend equations: src * S + dst * D, dst * D - src * S */
+enum { DT_OFF, DT_NEVER, DT_ALWAYS, DT_GEQUAL, DT_GREATER };
+
+typedef struct {
+    BeRt *rt;
+    BeZb *zb;                                      /* NULL: no depth buffer */
+    int depth, zwrite;                             /* DT_*, depth writes */
+    int blend, beq, bsrc, bdst;                    /* blend on, BE_ADD / BE_REVSUB, BF_* (alpha: written as is) */
+    int cmask;                                     /* colour channels written: 1 R, 2 G, 4 B, 8 A */
+    int sx, sy, sw, sh;                            /* scissor rectangle */
+    BeTex *tex;                                    /* the texture sampled, or */
+    BeRt *tex_rt;                                  /* a render target sampled (== rt: a copy of it before the draw) */
+    BeTex *pal;                                    /* the palette (palon) */
+    /* the fragment shader's uniforms (see the shaders in ff12_gpu_shaders.h) */
+    float tsize[4], toff[4], mode[4], atest[4], afix, palon;
+    int pass2;                                     /* the alpha test's failing pixels drawn again: 0 no, 1 without
+                                                      colour, 2 without depth */
+} BeDraw;
+
+int be_init(void);                                 /* 0: no back-end (the software rasteriser stays) */
+const char *be_name(void);                         /* for the log */
+
+BeTex *be_tex_new(int w, int h, int fmt, const void *px);   /* px NULL: undefined contents */
+void be_tex_write(BeTex *t, int x, int y, int w, int h, const void *px);
+void be_tex_free(BeTex *t);
+
+BeRt *be_rt_new(int w, int h);
+void be_rt_free(BeRt *r);
+/* GS memory's pixels into a target: begin, rectangles, end (the GPU's drawing into it before them is kept) */
+void be_rt_write_begin(BeRt *r);
+void be_rt_write(BeRt *r, int x, int y, int w, int h, const uint32_t *px);
+void be_rt_write_end(BeRt *r);
+void be_rt_read(BeRt *r, int x, int y, int w, int h, uint32_t *px);   /* waits for the GPU */
+uintptr_t be_rt_handle(BeRt *r);                   /* the platform layer's handle of its colour (display) */
+
+BeZb *be_zb_new(int w, int h);
+
+void be_draw(const BeDraw *d, const Vtx *v, int n);   /* n vertices, triangles */
+
+#endif

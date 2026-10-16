@@ -1,0 +1,144 @@
+/* ff12_gpu_shaders.h - the GS shaders of the GPU back-ends: GLSL (OpenGL ES 2) and Cg (the Vita). Included once, by
+ * the back-end. Uniforms: see BeDraw in ff12_gpu_be.h. */
+#ifndef FF12_GPU_SHADERS_H
+#define FF12_GPU_SHADERS_H
+
+static const char *const vs_src =
+    "attribute vec3 a_pos;\n"
+    "attribute vec4 a_col;\n"
+    "attribute vec3 a_stq;\n"
+    "uniform vec2 u_scale;\n"
+    "varying vec4 v_col;\n"
+    "varying vec3 v_stq;\n"
+    "void main() {\n"
+    "  v_col = a_col * 255.0;\n"
+    "  v_stq = a_stq;\n"
+    "  gl_Position = vec4(a_pos.x * u_scale.x - 1.0, a_pos.y * u_scale.y - 1.0, a_pos.z * 2.0 - 1.0, 1.0);\n"
+    "}\n";
+static const char *const fs_src =
+    "#ifdef GL_ES\nprecision highp float;\n#endif\n"
+    "uniform sampler2D u_tex;\n"
+    "uniform vec4 u_tsize;\n"      /* tw, th (the GS texture), the bound texture's width, height */
+    "uniform vec4 u_toff;\n"       /* offset x, y in the bound texture; alpha scale (255 decoded, 128 render target); TME */
+    "uniform vec4 u_mode;\n"       /* TFX, TCC, FST, wrap (wms + 2 * wmt, clamp bits) */
+    "uniform vec4 u_atest;\n"      /* ATE, ATST, AREF, invert */
+    "uniform float u_afix;\n"      /* >= 0: the alpha written (blend C = FIX) */
+    "uniform sampler2D u_pal;\n"   /* the CLUT, 256 x 1 (CLUT formats: the texture holds indices) */
+    "uniform float u_palon;\n"
+    "varying vec4 v_col;\n"
+    "varying vec3 v_stq;\n"
+    "void main() {\n"
+    "  vec4 c = floor(v_col);\n"
+    "  if (u_toff.w > 0.5) {\n"
+    "    vec2 uv = u_mode.z > 0.5 ? v_stq.xy : v_stq.xy / v_stq.z * u_tsize.xy;\n"
+    "    uv = floor(uv);\n"
+    "    if (mod(u_mode.w, 2.0) > 0.5) uv.x = clamp(uv.x, 0.0, u_tsize.x - 1.0); else uv.x = mod(uv.x, u_tsize.x);\n"
+    "    if (u_mode.w > 1.5) uv.y = clamp(uv.y, 0.0, u_tsize.y - 1.0); else uv.y = mod(uv.y, u_tsize.y);\n"
+    "    vec4 t = texture2D(u_tex, (uv + u_toff.xy + 0.5) / u_tsize.zw);\n"
+    "    if (u_palon > 0.5) t = texture2D(u_pal, vec2((floor(t.r * 255.0 + 0.5) + 0.5) / 256.0, 0.5));\n"
+    "    t = floor(vec4(t.rgb * 255.0, t.a * u_toff.z) + 0.5);\n"
+    "    if (u_mode.x < 0.5) { c.rgb = floor(t.rgb * c.rgb / 128.0); if (u_mode.y > 0.5) c.a = floor(t.a * c.a / 128.0); }\n"
+    "    else if (u_mode.x < 1.5) { c.rgb = t.rgb; if (u_mode.y > 0.5) c.a = t.a; }\n"
+    "    else { c.rgb = floor(t.rgb * c.rgb / 128.0) + c.a; if (u_mode.y > 0.5) c.a = u_mode.x < 2.5 ? t.a + c.a : t.a; }\n"
+    "    c = clamp(c, 0.0, 255.0);\n"
+    "  }\n"
+    "  if (u_atest.x > 0.5) {\n"
+    "    float a = c.a, r = u_atest.z, m = u_atest.y; bool pass;\n"
+    "    if (m < 0.5) pass = false; else if (m < 1.5) pass = true; else if (m < 2.5) pass = a < r;\n"
+    "    else if (m < 3.5) pass = a <= r; else if (m < 4.5) pass = a == r; else if (m < 5.5) pass = a >= r;\n"
+    "    else if (m < 6.5) pass = a > r; else pass = a != r;\n"
+    "    if (pass == (u_atest.w > 0.5)) discard;\n"
+    "  }\n"
+    "  if (u_afix >= 0.0) c.a = u_afix;\n"
+    "  gl_FragColor = vec4(c.rgb / 255.0, min(c.a / 128.0, 1.0));\n"
+    "}\n";
+
+/* the Vita: the same shaders in Cg, for the system's shader compiler (vitaGL's GLSL translator is not used) */
+static const char *const vs_cg =
+    "void main(float3 a_pos, float4 a_col, float3 a_stq, uniform float2 u_scale,\n"
+    "          float4 out v_position : POSITION, float4 out v_col : TEXCOORD0, float3 out v_stq : TEXCOORD1) {\n"
+    "  v_col = a_col * 255.0;\n"
+    "  v_stq = a_stq;\n"
+    "  v_position = float4(a_pos.x * u_scale.x - 1.0, a_pos.y * u_scale.y - 1.0, a_pos.z * 2.0 - 1.0, 1.0);\n"
+    "}\n";
+static const char *const fs_cg =
+    "float wrapc(float x, float n) { return x - n * floor(x / n); }\n"
+    "float4 main(float4 v_col : TEXCOORD0, float3 v_stq : TEXCOORD1, uniform sampler2D u_tex, uniform float4 u_tsize,\n"
+    "            uniform float4 u_toff, uniform float4 u_mode, uniform float4 u_atest, uniform float u_afix,\n"
+    "            uniform sampler2D u_pal, uniform float u_palon) : COLOR {\n"
+    "  float4 c = floor(v_col);\n"
+    "  if (u_toff.w > 0.5) {\n"
+    "    float2 uv = v_stq.xy;\n"
+    "    if (u_mode.z < 0.5) uv = v_stq.xy / v_stq.z * u_tsize.xy;\n"
+    "    uv = floor(uv);\n"
+    "    if (wrapc(u_mode.w, 2.0) > 0.5) uv.x = clamp(uv.x, 0.0, u_tsize.x - 1.0); else uv.x = wrapc(uv.x, u_tsize.x);\n"
+    "    if (u_mode.w > 1.5) uv.y = clamp(uv.y, 0.0, u_tsize.y - 1.0); else uv.y = wrapc(uv.y, u_tsize.y);\n"
+    "    float4 t = tex2D(u_tex, (uv + u_toff.xy + 0.5) / u_tsize.zw);\n"
+    "    if (u_palon > 0.5) t = tex2D(u_pal, float2((floor(t.r * 255.0 + 0.5) + 0.5) / 256.0, 0.5));\n"
+    "    t = floor(float4(t.rgb * 255.0, t.a * u_toff.z) + 0.5);\n"
+    "    if (u_mode.x < 0.5) { c.rgb = floor(t.rgb * c.rgb / 128.0); if (u_mode.y > 0.5) c.a = floor(t.a * c.a / 128.0); }\n"
+    "    else if (u_mode.x < 1.5) { c.rgb = t.rgb; if (u_mode.y > 0.5) c.a = t.a; }\n"
+    "    else { c.rgb = floor(t.rgb * c.rgb / 128.0) + c.a; if (u_mode.y > 0.5) { if (u_mode.x < 2.5) c.a = t.a + c.a; else c.a = t.a; } }\n"
+    "    c = clamp(c, 0.0, 255.0);\n"
+    "  }\n"
+    "  if (u_atest.x > 0.5) {\n"
+    "    float a = c.a, r = u_atest.z, m = u_atest.y, ok = 0.0;\n"   /* not \"pass\": a Cg keyword */
+    "    if (m < 0.5) ok = 0.0; else if (m < 1.5) ok = 1.0; else if (m < 2.5) ok = a < r ? 1.0 : 0.0;\n"
+    "    else if (m < 3.5) ok = a <= r ? 1.0 : 0.0; else if (m < 4.5) ok = a == r ? 1.0 : 0.0;\n"
+    "    else if (m < 5.5) ok = a >= r ? 1.0 : 0.0; else if (m < 6.5) ok = a > r ? 1.0 : 0.0; else ok = a != r ? 1.0 : 0.0;\n"
+    "    float inv = u_atest.w > 0.5 ? 1.0 : 0.0;\n"
+    "    if (ok == inv) discard;\n"
+    "  }\n"
+    "  if (u_afix >= 0.0) c.a = u_afix;\n"
+    "  return float4(c.rgb / 255.0, min(c.a / 128.0, 1.0));\n"
+    "}\n";
+
+/* sceGxm: the Cg shaders above (keep them in step) plus the scissor, which GXM clips only per tile: v_pix is the pixel
+   position (a_pos is in window coordinates already), u_sc the scissor (x0, y0, x1 + 1, y1 + 1; x0 < 0: off) */
+static const char *const vs_gxm =
+    "void main(float3 a_pos, float4 a_col, float3 a_stq, uniform float2 u_scale,\n"
+    "          float4 out v_position : POSITION, float4 out v_col : TEXCOORD0, float3 out v_stq : TEXCOORD1,\n"
+    "          float2 out v_pix : TEXCOORD2) {\n"
+    "  v_col = a_col * 255.0;\n"
+    "  v_stq = a_stq;\n"
+    "  v_pix = a_pos.xy;\n"
+    "  v_position = float4(a_pos.x * u_scale.x - 1.0, a_pos.y * u_scale.y - 1.0, a_pos.z * 2.0 - 1.0, 1.0);\n"
+    "}\n";
+static const char *const fs_gxm =
+    "float wrapc(float x, float n) { return x - n * floor(x / n); }\n"
+    "float4 main(float4 v_col : TEXCOORD0, float3 v_stq : TEXCOORD1, float2 v_pix : TEXCOORD2,\n"
+    "            uniform sampler2D u_tex, uniform float4 u_tsize,\n"
+    "            uniform float4 u_toff, uniform float4 u_mode, uniform float4 u_atest, uniform float u_afix,\n"
+    "            uniform sampler2D u_pal, uniform float u_palon, uniform float4 u_sc) : COLOR {\n"
+    "  if (u_sc.x >= 0.0) {\n"
+    "    float2 p = floor(v_pix);\n"
+    "    if (p.x < u_sc.x || p.y < u_sc.y || p.x >= u_sc.z || p.y >= u_sc.w) discard;\n"
+    "  }\n"
+    "  float4 c = floor(v_col);\n"
+    "  if (u_toff.w > 0.5) {\n"
+    "    float2 uv = v_stq.xy;\n"
+    "    if (u_mode.z < 0.5) uv = v_stq.xy / v_stq.z * u_tsize.xy;\n"
+    "    uv = floor(uv);\n"
+    "    if (wrapc(u_mode.w, 2.0) > 0.5) uv.x = clamp(uv.x, 0.0, u_tsize.x - 1.0); else uv.x = wrapc(uv.x, u_tsize.x);\n"
+    "    if (u_mode.w > 1.5) uv.y = clamp(uv.y, 0.0, u_tsize.y - 1.0); else uv.y = wrapc(uv.y, u_tsize.y);\n"
+    "    float4 t = tex2D(u_tex, (uv + u_toff.xy + 0.5) / u_tsize.zw);\n"
+    "    if (u_palon > 0.5) t = tex2D(u_pal, float2((floor(t.r * 255.0 + 0.5) + 0.5) / 256.0, 0.5));\n"
+    "    t = floor(float4(t.rgb * 255.0, t.a * u_toff.z) + 0.5);\n"
+    "    if (u_mode.x < 0.5) { c.rgb = floor(t.rgb * c.rgb / 128.0); if (u_mode.y > 0.5) c.a = floor(t.a * c.a / 128.0); }\n"
+    "    else if (u_mode.x < 1.5) { c.rgb = t.rgb; if (u_mode.y > 0.5) c.a = t.a; }\n"
+    "    else { c.rgb = floor(t.rgb * c.rgb / 128.0) + c.a; if (u_mode.y > 0.5) { if (u_mode.x < 2.5) c.a = t.a + c.a; else c.a = t.a; } }\n"
+    "    c = clamp(c, 0.0, 255.0);\n"
+    "  }\n"
+    "  if (u_atest.x > 0.5) {\n"
+    "    float a = c.a, r = u_atest.z, m = u_atest.y, ok = 0.0;\n"
+    "    if (m < 0.5) ok = 0.0; else if (m < 1.5) ok = 1.0; else if (m < 2.5) ok = a < r ? 1.0 : 0.0;\n"
+    "    else if (m < 3.5) ok = a <= r ? 1.0 : 0.0; else if (m < 4.5) ok = a == r ? 1.0 : 0.0;\n"
+    "    else if (m < 5.5) ok = a >= r ? 1.0 : 0.0; else if (m < 6.5) ok = a > r ? 1.0 : 0.0; else ok = a != r ? 1.0 : 0.0;\n"
+    "    float inv = u_atest.w > 0.5 ? 1.0 : 0.0;\n"
+    "    if (ok == inv) discard;\n"
+    "  }\n"
+    "  if (u_afix >= 0.0) c.a = u_afix;\n"
+    "  return float4(c.rgb / 255.0, min(c.a / 128.0, 1.0));\n"
+    "}\n";
+
+#endif
