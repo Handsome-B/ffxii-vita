@@ -703,7 +703,19 @@ void gs_gif(int path, const uint8_t *data, uint32_t n)
     PZ_SCOPE(gs);
     uint64_t prog = ff12_cur_prog;                   /* debug attribution: PATH2 / PATH3 draws count as program 2 / 3 */
     ff12_cur_prog = (uint64_t)(path & 3);
-    for (uint32_t i = 0; i < n; i++) gif_qword(path & 3, data + 16 * i);
+    GifPath *g = &gp[path & 3];
+    for (uint32_t i = 0; i < n;) {
+        if (g->active && g->flg >= 2) {              /* IMAGE data: the whole run in one transfer call */
+            uint32_t m = n - i < g->nloop ? n - i : g->nloop;
+            trx_data(data + 16 * i, 16 * m);
+            g->nloop -= m;
+            if (!g->nloop) g->active = 0;
+            i += m;
+            continue;
+        }
+        gif_qword(path & 3, data + 16 * i);
+        i++;
+    }
     ff12_cur_prog = prog;
 }
 
