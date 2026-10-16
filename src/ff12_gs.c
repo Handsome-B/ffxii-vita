@@ -188,6 +188,47 @@ static inline uint32_t texel_conv(int psm, uint32_t c, uint64_t ta)
     }
     return c;
 }
+/* a rectangle of a CLUT texture -> its indices, 8 bits each (out[y * stride + x]); block-wise as gs_decode_rgba */
+void gs_decode_index(int psm, uint32_t bp, uint32_t bw, int x0, int y0, int w, int h, uint8_t *out, int stride)
+{
+    uint8_t *b8 = (uint8_t *)gs_mem;
+    uint32_t pw = bw >> 1 ? bw >> 1 : 1;
+    for (int yy = 0; yy < h; yy++) {
+        int y = y0 + yy;
+        uint8_t *o = out + (size_t)yy * stride;
+        for (int x = x0; x < x0 + w;) {
+            int xe;
+            if (psm == T8) {
+                xe = (x | 15) + 1;
+                uint32_t base = (bp + ((uint32_t)(y >> 6) * pw + (uint32_t)(x >> 7)) * 32 + bt32[(y >> 4) & 3][(x >> 4) & 7]) * 256;
+                const uint8_t *row = ct8[y & 15];
+                for (; x < xe && x < x0 + w; x++) o[x - x0] = b8[(base + row[x & 15]) & 0x3FFFFFu];
+            } else if (psm == T4) {
+                xe = (x | 31) + 1;
+                uint32_t base = (bp + ((uint32_t)(y >> 7) * pw + (uint32_t)(x >> 7)) * 32 + bt16[(y >> 4) & 7][(x >> 5) & 3]) * 512 +
+                                ((y & 8) ? 256u : 0u);
+                const uint16_t *row = ct4h[y & 7];
+                for (; x < xe && x < x0 + w; x++) {
+                    uint32_t a = (base + row[x & 31]) & 0x7FFFFFu;
+                    o[x - x0] = (uint8_t)((b8[a >> 1] >> ((a & 1) * 4)) & 15);
+                }
+            } else {                                       /* T8H / T4HL / T4HH: in the top byte of 32-bit pixels */
+                xe = (x | 7) + 1;
+                uint32_t base = (bp + ((uint32_t)(y >> 5) * bw + (uint32_t)(x >> 6)) * 32 + bt32[(y >> 3) & 3][(x >> 3) & 7]) * 64;
+                const uint8_t *row = ct32[y & 7];
+                for (; x < xe && x < x0 + w; x++) {
+                    uint32_t c = gs_mem[W20(base + row[x & 7])];
+                    o[x - x0] = (uint8_t)(psm == T8H ? c >> 24 : psm == T4HL ? (c >> 24) & 15 : c >> 28);
+                }
+            }
+        }
+    }
+}
+/* the CLUT buffer as 256 RGBA8 entries, as a CLUT texture of that format looks them up (TEXA for 16-bit entries) */
+void gs_clut_rgba(int psm, uint64_t ta, uint32_t *out)
+{
+    for (int i = 0; i < 256; i++) out[i] = texel_conv(psm, (uint32_t)i, ta);
+}
 /* a rectangle of a texture -> RGBA8 rows (out[y * stride + x]); one block address per run of a block row, as the
    IMAGE upload path */
 void gs_decode_rgba(int psm, uint32_t bp, uint32_t bw, int x0, int y0, int w, int h, uint64_t ta, uint32_t *out,
@@ -267,6 +308,9 @@ static int trx_x, trx_y, trx_active;
 static uint64_t trx_bits;                          /* a partial 24-bit pixel's bits */
 static int trx_nbits;
 
+static uint8_t *cap;
+static size_t cap_len, cap_n, cap_max;
+static uint64_t cap_bb, cap_pos, cap_rg;
 static void trx_start(void)
 {
     uint64_t pos = gs_regs.trxpos;
@@ -280,6 +324,14 @@ static void trx_start(void)
         uint64_t bb = gs_regs.bitbltbuf, rg = gs_regs.trxreg;
         ff12_gpu_mem_written((uint32_t)((bb >> 32) & 0x3FFF), (uint32_t)((bb >> 48) & 63), (int)((bb >> 56) & 63), trx_x,
                              trx_y, (int)(rg & 4095), (int)((rg >> 32) & 4095));
+        cap_len = 0;
+        if (ff12_gpu_on) {                         /* capture the data linearly for the GPU's textures */
+            size_t n = ((size_t)(rg & 4095) * (size_t)((rg >> 32) & 4095) * (size_t)psm_bits((int)((bb >> 56) & 63)) + 7) / 8;
+            if (n && n <= (8u << 20)) {
+                if (n > cap_max) { free(cap); cap = malloc(n); cap_max = cap ? n : 0; }
+                if (cap) { cap_len = n; cap_n = 0; cap_bb = bb; cap_rg = rg; cap_pos = gs_regs.trxpos; }
+            }
+        }
     }
     if (dir == 2) {                                /* local -> local */
         uint64_t bb = gs_regs.bitbltbuf, rg = gs_regs.trxreg;
@@ -297,7 +349,25 @@ static void trx_start(void)
     }
 }
 
+/* the GPU back-end gets each host -> local transfer's data linearly as well (ff12_gpu_image): a texture of that layout
+   is updated from it without decoding GS memory */
+static void trx_data_mem(const uint8_t *p, uint32_t nbytes);
 static void trx_data(const uint8_t *p, uint32_t nbytes)
+{
+    if (cap_len && cap_n < cap_len) {
+        size_t k = nbytes < cap_len - cap_n ? nbytes : cap_len - cap_n;
+        memcpy(cap + cap_n, p, k);
+        cap_n += k;
+    }
+    trx_data_mem(p, nbytes);
+    if (cap_len && cap_n >= cap_len) {
+        uint64_t bb = cap_bb, rg = cap_rg, pos = cap_pos;
+        cap_len = 0;
+        ff12_gpu_image((uint32_t)((bb >> 32) & 0x3FFF), (uint32_t)((bb >> 48) & 63), (int)((bb >> 56) & 63),
+                       (int)((pos >> 32) & 2047), (int)((pos >> 48) & 2047), (int)(rg & 4095), (int)((rg >> 32) & 4095), cap);
+    }
+}
+static void trx_data_mem(const uint8_t *p, uint32_t nbytes)
 {
     PZ_SCOPE(gstrx);
     if (!trx_active || (gs_regs.trxdir & 3) != 0) return;

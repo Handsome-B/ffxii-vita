@@ -27,6 +27,8 @@ int ff12_gpu_on;
 uint32_t gs_rd_pix(int psm, uint32_t bp, uint32_t bw, int x, int y);
 void gs_decode_rgba(int psm, uint32_t bp, uint32_t bw, int x0, int y0, int w, int h, uint64_t ta, uint32_t *out,
                     int stride);
+void gs_decode_index(int psm, uint32_t bp, uint32_t bw, int x0, int y0, int w, int h, uint8_t *out, int stride);
+void gs_clut_rgba(int psm, uint64_t ta, uint32_t *out);
 void gs_wr_pix(int psm, uint32_t bp, uint32_t bw, int x, int y, uint32_t v);
 extern uint32_t gs_clut_ver;
 
@@ -64,6 +66,30 @@ static void for_pages(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, in
         for (int px = x / pw; px <= (x + w - 1) / pw + (int)extra; px++)
             fn((int)((p0 + (uint32_t)py * bwp + (uint32_t)px) & 511));
 }
+
+/* ------------------------------------------------------------------ texture cache entries */
+#define MAX_TEX 192
+typedef struct {
+    uint64_t tex0;                                 /* TBP TBW PSM TW TH */
+    uint64_t texa;
+    uint32_t clut_ver, stamp, used;
+    GLuint tex;
+    int idx;                                       /* a CLUT format: 8-bit indices (the palette is a texture) */
+    int direct;                                    /* valid before the transfer in progress: it updates it directly */
+} Tex;
+static uint64_t cnt_direct, px_direct;
+/* debug histograms: decoded pixels by texture layout, uploaded pixels by transfer layout (top entries logged) */
+typedef struct { uint64_t key, px, n; } Hist;
+static Hist hdec[64], hup[64];
+static void hist_add(Hist *h, uint64_t key, uint64_t px)
+{
+    int k = 0;
+    while (k < 64 && h[k].n && h[k].key != key) k++;
+    if (k == 64) return;
+    h[k].key = key; h[k].px += px; h[k].n++;
+}
+static Tex texs[MAX_TEX];
+static int ntex;
 
 /* ------------------------------------------------------------------ render targets */
 #define MAX_RT 32
@@ -248,8 +274,56 @@ void ff12_gpu_mem_written(uint32_t bp, uint32_t bw, int psm, int x, int y, int w
             rb_why = "?";
         }
     }
+    hist_add(hup, (uint64_t)bp | ((uint64_t)bw << 14) | ((uint64_t)psm << 20) | ((uint64_t)w << 32) | ((uint64_t)h << 44),
+             (uint64_t)w * h);
+    for (int k = 0; k < ntex; k++) {           /* textures of exactly this layout, valid now: updated directly */
+        Tex *e = &texs[k];
+        e->direct = 0;
+        if ((uint32_t)(e->tex0 & 0x3FFF) != bp || (uint32_t)((e->tex0 >> 14) & 63) != bw || (int)((e->tex0 >> 20) & 63) != psm)
+            continue;
+        if (psm != T8 && psm != T4 && psm != CT32) continue;
+        int tw = 1 << ((e->tex0 >> 26) & 15), th = 1 << ((e->tex0 >> 30) & 15);
+        max_ver_acc = 0;
+        for_pages(bp, bw, psm, 0, 0, tw > 1024 ? 1024 : tw, th > 1024 ? 1024 : th, acc_max_ver);
+        /* valid before this transfer, or entirely rewritten by it (FF12 reuses texture slots with other formats) */
+        e->direct = e->stamp >= max_ver_acc || (x == 0 && y == 0 && w >= (tw > 1024 ? 1024 : tw) && h >= (th > 1024 ? 1024 : th));
+    }
     stamp++;
     for_pages(bp, bw, psm, x, y, w, h, mark_mem);
+}
+
+void ff12_gpu_image(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, int h, const uint8_t *data)
+{
+    if (!ff12_gpu_on) return;
+    for (int k = 0; k < ntex; k++) {
+        Tex *e = &texs[k];
+        if (!e->direct) continue;
+        e->direct = 0;
+        int tw = 1 << ((e->tex0 >> 26) & 15), th = 1 << ((e->tex0 >> 30) & 15);
+        if (tw > 1024) tw = 1024;
+        if (th > 1024) th = 1024;
+        int cw = x + w > tw ? tw - x : w, ch = y + h > th ? th - y : h;
+        if (cw <= 0 || ch <= 0) continue;
+        glBindTexture(GL_TEXTURE_2D, e->tex);
+        if (psm == CT32 && cw == w) {
+            glTexSubImage2D(GL_TEXTURE_2D, 0, x, y, cw, ch, GL_RGBA, GL_UNSIGNED_BYTE, data);
+        } else if (psm == T8 && e->idx && cw == w) {
+            glTexSubImage2D(GL_TEXTURE_2D, 0, x, y, cw, ch, GL_LUMINANCE, GL_UNSIGNED_BYTE, data);
+        } else if (psm == T4 && e->idx) {          /* two pixels a byte, the first in the low nibble */
+            uint8_t *b = malloc((size_t)cw * ch);
+            if (!b) continue;
+            for (int yy = 0; yy < ch; yy++)
+                for (int xx = 0; xx < cw; xx++) {
+                    size_t i = (size_t)yy * w + xx;
+                    b[(size_t)yy * cw + xx] = (uint8_t)((data[i >> 1] >> ((i & 1) * 4)) & 15);
+                }
+            glTexSubImage2D(GL_TEXTURE_2D, 0, x, y, cw, ch, GL_LUMINANCE, GL_UNSIGNED_BYTE, b);
+            free(b);
+        } else continue;                           /* clipped rows of a wider transfer: decoded the usual way */
+        e->stamp = stamp;
+        cnt_direct++;
+        px_direct += (uint64_t)cw * ch;
+    }
 }
 
 void ff12_gpu_mem_read(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, int h)
@@ -266,15 +340,6 @@ void ff12_gpu_mem_read(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, i
 }
 
 /* ------------------------------------------------------------------ texture cache */
-#define MAX_TEX 192
-typedef struct {
-    uint64_t tex0;                                 /* TBP TBW PSM TW TH (+ CBP CPSM CSA for CLUT formats) */
-    uint64_t texa;
-    uint32_t clut_ver, stamp, used;
-    GLuint tex;
-} Tex;
-static Tex texs[MAX_TEX];
-static int ntex;
 
 static uint32_t texel_rgba(int psm, uint32_t tbp, uint32_t tbw, int x, int y, uint64_t ta)
 {
@@ -298,9 +363,9 @@ static GLuint tex_get(uint64_t t0, uint64_t texa, int *tw_out, int *th_out)
     if (th > 1024) th = 1024;
     *tw_out = tw; *th_out = th;
     int clutted = psm == T8 || psm == T8H || psm == T4 || psm == T4HL || psm == T4HH;
-    uint64_t key = t0 & (clutted ? 0x1FFFFFFFFFFFFFFFull : 0x3FFFFFFFFull) & ~(3ull << 35) & ~(1ull << 34);  /* not TFX/TCC */
-    uint64_t kta = (psm == CT24 || psm == CT16 || psm == CT16S || clutted) ? texa : 0;
-    uint32_t cv = clutted ? gs_clut_ver : 0;
+    uint64_t key = t0 & 0x3FFFFFFFFull;          /* TBP TBW PSM TW TH; a CLUT format's palette is a texture of its own */
+    uint64_t kta = (psm == CT24 || psm == CT16 || psm == CT16S) ? texa : 0;
+    uint32_t cv = 0;
     rb_why = "texture";
     {   /* debug: the textures that make read-backs (first 24 distinct TEX0 values) */
         static uint64_t seen[24];
@@ -339,9 +404,15 @@ static GLuint tex_get(uint64_t t0, uint64_t texa, int *tw_out, int *th_out)
                     int p = (int)(((tbp >> 5) + (uint32_t)py * bwp + (uint32_t)qx) & 511);
                     if (page_ver[p] <= e->stamp) continue;
                     int rw = pw < tw - qx * pw ? pw : tw - qx * pw, rh = ph < th - py * ph ? ph : th - py * ph;
-                    gs_decode_rgba(psm, tbp, tbw, qx * pw, py * ph, rw, rh, texa, px, rw);
-                    glTexSubImage2D(GL_TEXTURE_2D, 0, qx * pw, py * ph, rw, rh, GL_RGBA, GL_UNSIGNED_BYTE, px);
+                    if (e->idx) {
+                        gs_decode_index(psm, tbp, tbw, qx * pw, py * ph, rw, rh, (uint8_t *)px, rw);
+                        glTexSubImage2D(GL_TEXTURE_2D, 0, qx * pw, py * ph, rw, rh, GL_LUMINANCE, GL_UNSIGNED_BYTE, px);
+                    } else {
+                        gs_decode_rgba(psm, tbp, tbw, qx * pw, py * ph, rw, rh, texa, px, rw);
+                        glTexSubImage2D(GL_TEXTURE_2D, 0, qx * pw, py * ph, rw, rh, GL_RGBA, GL_UNSIGNED_BYTE, px);
+                    }
                     cnt_texdec++; px_texdec += (uint64_t)rw * rh;
+                    hist_add(hdec, (t0 & 0x3FFFFFFFFull) | (1ull << 63), (uint64_t)rw * rh);
                 }
             free(px);
             e->stamp = stamp;
@@ -350,6 +421,7 @@ static GLuint tex_get(uint64_t t0, uint64_t texa, int *tw_out, int *th_out)
         }
     }
     cnt_texdec++; px_texdec += (uint64_t)tw * th;
+    hist_add(hdec, t0 & 0x3FFFFFFFFull, (uint64_t)tw * th);
     if (!e) {
         if (ntex < MAX_TEX) e = &texs[ntex++];
         else {
@@ -365,12 +437,17 @@ static GLuint tex_get(uint64_t t0, uint64_t texa, int *tw_out, int *th_out)
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     }
-    e->tex0 = key; e->texa = kta; e->clut_ver = cv; e->stamp = stamp; e->used = ++use_clock;
+    e->tex0 = key; e->texa = kta; e->clut_ver = cv; e->stamp = stamp; e->used = ++use_clock; e->idx = clutted;
     uint32_t *px = malloc((size_t)tw * th * 4);
     if (px) {
-        gs_decode_rgba(psm, tbp, tbw, 0, 0, tw, th, texa, px, tw);
         glBindTexture(GL_TEXTURE_2D, e->tex);
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, tw, th, 0, GL_RGBA, GL_UNSIGNED_BYTE, px);
+        if (clutted) {
+            gs_decode_index(psm, tbp, tbw, 0, 0, tw, th, (uint8_t *)px, tw);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_LUMINANCE, tw, th, 0, GL_LUMINANCE, GL_UNSIGNED_BYTE, px);
+        } else {
+            gs_decode_rgba(psm, tbp, tbw, 0, 0, tw, th, texa, px, tw);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, tw, th, 0, GL_RGBA, GL_UNSIGNED_BYTE, px);
+        }
         free(px);
     }
     return e->tex;
@@ -414,6 +491,8 @@ static const char *fs_src =
     "uniform vec4 u_mode;\n"       /* TFX, TCC, FST, wrap (wms + 2 * wmt, clamp bits) */
     "uniform vec4 u_atest;\n"      /* ATE, ATST, AREF, invert */
     "uniform float u_afix;\n"      /* >= 0: the alpha written (blend C = FIX) */
+    "uniform sampler2D u_pal;\n"   /* the CLUT, 256 x 1 (CLUT formats: the texture holds indices) */
+    "uniform float u_palon;\n"
     "varying vec4 v_col;\n"
     "varying vec3 v_stq;\n"
     "void main() {\n"
@@ -424,6 +503,7 @@ static const char *fs_src =
     "    if (mod(u_mode.w, 2.0) > 0.5) uv.x = clamp(uv.x, 0.0, u_tsize.x - 1.0); else uv.x = mod(uv.x, u_tsize.x);\n"
     "    if (u_mode.w > 1.5) uv.y = clamp(uv.y, 0.0, u_tsize.y - 1.0); else uv.y = mod(uv.y, u_tsize.y);\n"
     "    vec4 t = texture2D(u_tex, (uv + u_toff.xy + 0.5) / u_tsize.zw);\n"
+    "    if (u_palon > 0.5) t = texture2D(u_pal, vec2((floor(t.r * 255.0 + 0.5) + 0.5) / 256.0, 0.5));\n"
     "    t = floor(vec4(t.rgb * 255.0, t.a * u_toff.z) + 0.5);\n"
     "    if (u_mode.x < 0.5) { c.rgb = floor(t.rgb * c.rgb / 128.0); if (u_mode.y > 0.5) c.a = floor(t.a * c.a / 128.0); }\n"
     "    else if (u_mode.x < 1.5) { c.rgb = t.rgb; if (u_mode.y > 0.5) c.a = t.a; }\n"
@@ -455,7 +535,8 @@ static const char *vs_cg =
 static const char *fs_cg =
     "float wrapc(float x, float n) { return x - n * floor(x / n); }\n"
     "float4 main(float4 v_col : TEXCOORD0, float3 v_stq : TEXCOORD1, uniform sampler2D u_tex, uniform float4 u_tsize,\n"
-    "            uniform float4 u_toff, uniform float4 u_mode, uniform float4 u_atest, uniform float u_afix) : COLOR {\n"
+    "            uniform float4 u_toff, uniform float4 u_mode, uniform float4 u_atest, uniform float u_afix,\n"
+    "            uniform sampler2D u_pal, uniform float u_palon) : COLOR {\n"
     "  float4 c = floor(v_col);\n"
     "  if (u_toff.w > 0.5) {\n"
     "    float2 uv = v_stq.xy;\n"
@@ -464,6 +545,7 @@ static const char *fs_cg =
     "    if (wrapc(u_mode.w, 2.0) > 0.5) uv.x = clamp(uv.x, 0.0, u_tsize.x - 1.0); else uv.x = wrapc(uv.x, u_tsize.x);\n"
     "    if (u_mode.w > 1.5) uv.y = clamp(uv.y, 0.0, u_tsize.y - 1.0); else uv.y = wrapc(uv.y, u_tsize.y);\n"
     "    float4 t = tex2D(u_tex, (uv + u_toff.xy + 0.5) / u_tsize.zw);\n"
+    "    if (u_palon > 0.5) t = tex2D(u_pal, float2((floor(t.r * 255.0 + 0.5) + 0.5) / 256.0, 0.5));\n"
     "    t = floor(float4(t.rgb * 255.0, t.a * u_toff.z) + 0.5);\n"
     "    if (u_mode.x < 0.5) { c.rgb = floor(t.rgb * c.rgb / 128.0); if (u_mode.y > 0.5) c.a = floor(t.a * c.a / 128.0); }\n"
     "    else if (u_mode.x < 1.5) { c.rgb = t.rgb; if (u_mode.y > 0.5) c.a = t.a; }\n"
@@ -485,7 +567,11 @@ static const char *fs_cg =
 #define FS_TYPE GL_FRAGMENT_SHADER
 #endif
 static GLuint prog;
-static GLint u_scale, u_tsize, u_toff, u_mode, u_atest, u_afix, u_tex, a_pos, a_col, a_stq;
+static GLint u_scale, u_tsize, u_toff, u_mode, u_atest, u_afix, u_tex, u_pal, u_palon, a_pos, a_col, a_stq;
+static GLuint pal_tex;
+static uint32_t pal_ver = ~0u;
+static uint64_t pal_texa;
+static int pal_psm = -1;
 
 static GLuint compile(GLenum type, const char *src)
 {
@@ -554,6 +640,16 @@ int ff12_gpu_init(void)
     u_atest = glGetUniformLocation(prog, "u_atest");
     u_afix = glGetUniformLocation(prog, "u_afix");
     u_tex = glGetUniformLocation(prog, "u_tex");
+    u_pal = glGetUniformLocation(prog, "u_pal");
+    u_palon = glGetUniformLocation(prog, "u_palon");
+    glGenTextures(1, &pal_tex);
+    glBindTexture(GL_TEXTURE_2D, pal_tex);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 256, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
     ff12_gpu_on = 1;
     LOG("GPU: back-end on (%s, %s)\n", (const char *)glGetString(GL_RENDERER), (const char *)glGetString(GL_VERSION));
     return 1;
@@ -667,6 +763,24 @@ void ff12_gpu_flush(void)
             tex = tex_get(k->tex0, k->texa, &tw, &th);
             bw = (float)tw; bh = (float)th; ascale = 255.0f; ox = oy = 0;
         }
+        int tpsm = (int)((k->tex0 >> 20) & 63);
+        int palon = !tr && (tpsm == T8 || tpsm == T8H || tpsm == T4 || tpsm == T4HL || tpsm == T4HH);
+        if (palon) {                               /* the palette as the GS looks it up now (the batch's CLUT) */
+            int ppsm = (tpsm == T4 || tpsm == T4HL || tpsm == T4HH) ? T4 : T8;
+            if (pal_ver != gs_clut_ver || pal_texa != k->texa || pal_psm != ppsm) {
+                uint32_t pal[256];
+                gs_clut_rgba(ppsm, k->texa, pal);
+                glActiveTexture(GL_TEXTURE1);
+                glBindTexture(GL_TEXTURE_2D, pal_tex);
+                glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 256, 1, GL_RGBA, GL_UNSIGNED_BYTE, pal);
+                pal_ver = gs_clut_ver; pal_texa = k->texa; pal_psm = ppsm;
+            }
+            glActiveTexture(GL_TEXTURE1);
+            glBindTexture(GL_TEXTURE_2D, pal_tex);
+            glActiveTexture(GL_TEXTURE0);
+        }
+        glUniform1i(u_pal, 1);
+        glUniform1f(u_palon, palon ? 1.0f : 0.0f);
         glBindTexture(GL_TEXTURE_2D, tex);
         glUniform4f(u_tsize, (float)tw, (float)th, bw, bh);
         glUniform4f(u_toff, (float)ox, (float)oy, ascale, 1.0f);
@@ -676,6 +790,7 @@ void ff12_gpu_flush(void)
     } else {
         glUniform4f(u_toff, 0, 0, 255.0f, 0.0f);
         glUniform4f(u_mode, 0, 0, 0, 0);
+        glUniform1f(u_palon, 0.0f);
     }
     glEnableVertexAttribArray((GLuint)a_pos);
     glEnableVertexAttribArray((GLuint)a_col);
@@ -829,14 +944,38 @@ void ff12_gpu_stats(void)
     static uint64_t last;
     if (hle_frame - last < 600) return;
     last = hle_frame;
+    if (getenv("FF12_GPU_HIST")) {
+        for (int pass = 0; pass < 2; pass++) {
+            Hist *h = pass ? hup : hdec;
+            for (int r = 0; r < 8; r++) {
+                int best = -1;
+                for (int k = 0; k < 64; k++) if (h[k].n && (best < 0 || h[k].px > h[best].px)) best = k;
+                if (best < 0) break;
+                uint64_t key = h[best].key;
+                if (pass == 0)
+                    LOG("  decoded %10llu px in %6llu: tbp %04llx tbw %llu psm %llu %dx%d%s\n", (unsigned long long)h[best].px,
+                        (unsigned long long)h[best].n, (unsigned long long)(key & 0x3FFF), (unsigned long long)((key >> 14) & 63),
+                        (unsigned long long)((key >> 20) & 63), 1 << ((key >> 26) & 15), 1 << ((key >> 30) & 15),
+                        (key >> 63) ? " (changed pages)" : "");
+                else
+                    LOG("  uploaded %9llu px in %6llu: dbp %04llx dbw %llu psm %llu %llux%llu\n", (unsigned long long)h[best].px,
+                        (unsigned long long)h[best].n, (unsigned long long)(key & 0x3FFF), (unsigned long long)((key >> 14) & 63),
+                        (unsigned long long)((key >> 20) & 63), (unsigned long long)((key >> 32) & 4095),
+                        (unsigned long long)((key >> 44) & 4095));
+                h[best].px = 0; h[best].n = 0;
+            }
+            memset(h, 0, sizeof hdec);
+        }
+    }
     LOG("GPU stats @frame %llu: %llu prims, %llu flushes, %llu tris; read-backs %llu (%llu px), RT uploads %llu "
         "(%llu px), texture decodes %llu (%llu px), cache hits %llu; %d RTs, %d textures; read-backs by upload %llu, "
-        "texture %llu, CLUT %llu, other %llu\n",
+        "texture %llu, CLUT %llu, other %llu; direct texture updates %llu (%llu px)\n",
         (unsigned long long)hle_frame, (unsigned long long)stat_draws, (unsigned long long)cnt_flush,
         (unsigned long long)stat_tris, (unsigned long long)cnt_readback, (unsigned long long)px_readback,
         (unsigned long long)cnt_rtup, (unsigned long long)px_rtup, (unsigned long long)cnt_texdec,
         (unsigned long long)px_texdec, (unsigned long long)cnt_texhit, nrt, ntex, (unsigned long long)rb_by[0],
-        (unsigned long long)rb_by[1], (unsigned long long)rb_by[2], (unsigned long long)rb_by[3]);
+        (unsigned long long)rb_by[1], (unsigned long long)rb_by[2], (unsigned long long)rb_by[3],
+        (unsigned long long)cnt_direct, (unsigned long long)px_direct);
 }
 
 int ff12_gpu_display_tex(uint64_t dispfb, int w, int h, unsigned *tex, float uv[4])

@@ -20,6 +20,8 @@ void ff12_gpu_mem_written(uint32_t bp, uint32_t bw, int psm, int x, int y, int w
 /* the CPU side is about to read GS memory there (texture decode, CLUT load, local copy source): pages drawn by the GPU
    are read back first */
 void ff12_gpu_mem_read(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, int h);
+/* a host -> local transfer completed: its data, linear (rows of w pixels in that format) */
+void ff12_gpu_image(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, int h, const uint8_t *data);
 void ff12_gpu_flush(void);                         /* pending primitives to the GPU */
 void ff12_gpu_stats(void);                         /* the cost counters to the log, every 600 frames */
 /* the display buffer as a GL texture: its name and the texture rectangle (u0, v0, u1, v1); 0 when memory has the
