@@ -12,6 +12,8 @@
 uint32_t *gs_mem;
 GsRegs gs_regs;
 uint32_t gs_clut[256];
+/* the CLUT entry of a 4-bit texture's index 0: TEX0.CSA * 16 (texel_conv, gs_clut_rgba: the caller sets it) */
+int gs_clut_off;
 uint64_t gs_stats[16];
 uint64_t gs_fbp_pixels[512], gs_reject[8];        /* debug: pixels per FRAME page, rejects by cause */
 /* debug: pixels by the VU1 program that drew them (ff12_vif1.c sets ff12_cur_prog; 0 = PATH2/3) */
@@ -178,7 +180,8 @@ static void wr_pix(int psm, uint32_t bp, uint32_t bw, int x, int y, uint32_t v)
 /* a texel's raw value -> RGBA8 (CLUT, TEXA as the GS applies them) */
 static inline uint32_t texel_conv(int psm, uint32_t c, uint64_t ta)
 {
-    if (psm == T8 || psm == T8H || psm == T4 || psm == T4HL || psm == T4HH) c = gs_clut[c & 255];
+    if (psm == T8 || psm == T8H) c = gs_clut[c & 255];
+    else if (psm == T4 || psm == T4HL || psm == T4HH) c = gs_clut[(gs_clut_off + c) & 255];
     else if (psm == CT16 || psm == CT16S) c |= 0x80000000u;
     else if (psm == CT24) c = (c & 0xFFFFFFu) | ((uint32_t)(ta & 255) << 24);
     if (c & 0x80000000u && psm != CT32 && (c & 0x7FFF0000u) == 0) {      /* a 16-bit texel (or 16-bit CLUT entry) */
@@ -484,6 +487,26 @@ static void trx_start(void)
     trx_bits = 0;
     cap_defer = 0;
     uint32_t dir = (uint32_t)gs_regs.trxdir & 3;
+    {   /* debug: FF12_TRXLOG=<frame>[:<dbp hex>]: transfers from that frame on (to that base only) */
+        static long long from = -2;
+        static uint32_t only = ~0u;
+        static int n;
+        if (from == -2) {
+            const char *e = getenv("FF12_TRXLOG"), *c = e ? strchr(e, ':') : NULL;
+            from = e ? atoll(e) : -1;
+            if (c) only = (uint32_t)strtoul(c + 1, NULL, 16);
+        }
+        uint64_t bb = gs_regs.bitbltbuf, rg = gs_regs.trxreg;
+        if (from >= 0 && (long long)hle_frame >= from && n < 400 &&
+            (only == ~0u || only == (uint32_t)((bb >> 32) & 0x3FFF))) {
+            n++;
+            LOG("TRX f%llu dir %u: src %04x bw %u psm %u (%u,%u) -> dst %04x bw %u psm %u (%d,%d) %ux%u\n",
+                (unsigned long long)hle_frame, dir, (unsigned)(bb & 0x3FFF), (unsigned)((bb >> 16) & 63),
+                (unsigned)((bb >> 24) & 63), (unsigned)(pos & 2047), (unsigned)((pos >> 16) & 2047),
+                (unsigned)((bb >> 32) & 0x3FFF), (unsigned)((bb >> 48) & 63), (unsigned)((bb >> 56) & 63), trx_x, trx_y,
+                (unsigned)(rg & 4095), (unsigned)((rg >> 32) & 4095));
+        }
+    }
     if (dir == 0) {                                /* host -> local: memory owns the destination */
         uint64_t bb = gs_regs.bitbltbuf, rg = gs_regs.trxreg;
         ff12_gpu_mem_written((uint32_t)((bb >> 32) & 0x3FFF), (uint32_t)((bb >> 48) & 63), (int)((bb >> 56) & 63), trx_x,
@@ -914,10 +937,19 @@ static uint32_t tex_sample(int ctxt, float u, float v)
     int psm = (int)((t0 >> 20) & 63), tw = 1 << ((t0 >> 26) & 15), th = 1 << ((t0 >> 30) & 15);
     int x = (int)u, y = (int)v;
     int wms = (int)(cl & 3), wmt = (int)((cl >> 2) & 3);
-    if (wms == 1) x = x < 0 ? 0 : x >= tw ? tw - 1 : x; else x &= tw - 1;
-    if (wmt == 1) y = y < 0 ? 0 : y >= th ? th - 1 : y; else y &= th - 1;
+    int minu = (int)((cl >> 4) & 1023), maxu = (int)((cl >> 14) & 1023), minv = (int)((cl >> 24) & 1023),
+        maxv = (int)((cl >> 34) & 1023);
+    if (wms == 0) x &= tw - 1;                     /* REPEAT, CLAMP, REGION_CLAMP, REGION_REPEAT */
+    else if (wms == 1) x = x < 0 ? 0 : x >= tw ? tw - 1 : x;
+    else if (wms == 2) x = x < minu ? minu : x > maxu ? maxu : x;
+    else x = (x & minu) | maxu;
+    if (wmt == 0) y &= th - 1;
+    else if (wmt == 1) y = y < 0 ? 0 : y >= th ? th - 1 : y;
+    else if (wmt == 2) y = y < minv ? minv : y > maxv ? maxv : y;
+    else y = (y & minv) | maxv;
     uint32_t c = rd_pix(psm, tbp, tbw, x, y);
-    if (psm == T8 || psm == T8H || psm == T4 || psm == T4HL || psm == T4HH) c = gs_clut[c & 255];
+    if (psm == T8 || psm == T8H) c = gs_clut[c & 255];
+    else if (psm == T4 || psm == T4HL || psm == T4HH) c = gs_clut[((uint32_t)((t0 >> 56) & 31) * 16 + c) & 255];   /* CSA */
     else if (psm == CT16 || psm == CT16S) c |= 0x80000000u;
     else if (psm == CT24) c = (c & 0xFFFFFFu) | ((uint32_t)(ta & 255) << 24);
     if (c & 0x80000000u && (psm != CT32) && ((c & 0x7FFF0000u) == 0)) {         /* a 16-bit texel -> RGBA */

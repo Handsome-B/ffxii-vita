@@ -158,7 +158,7 @@ static void tex_setup(SceGxmTexture *t, void *mem, int fmt, int w, int h)
 static SceGxmProgram *vs_prog, *fs_prog;
 static SceGxmShaderPatcherId fs_id;
 static SceGxmVertexProgram *vprog;
-static const SceGxmProgramParameter *p_scale, *p_tsize, *p_toff, *p_mode, *p_atest, *p_afix, *p_palon, *p_sc;
+static const SceGxmProgramParameter *p_scale, *p_tsize, *p_toff, *p_mode, *p_clamp, *p_atest, *p_afix, *p_palon, *p_sc;
 static unsigned s_tex, s_pal;
 typedef struct { uint32_t key; SceGxmFragmentProgram *fp; } Fp;
 static Fp fps[96];
@@ -228,11 +228,11 @@ int be_init(void)
     int e = sceGxmShaderPatcherCreateVertexProgram(hle_gxm_patcher, vs_id, at, 3, &st, 1, &vprog);
     if (e < 0) { LOG("GPU: vertex program: %08x\n", (unsigned)e); return 0; }
     p_scale = param(vs_prog, "u_scale");
-    p_tsize = param(fs_prog, "u_tsize"); p_toff = param(fs_prog, "u_toff"); p_mode = param(fs_prog, "u_mode");
+    p_tsize = param(fs_prog, "u_tsize"); p_toff = param(fs_prog, "u_toff"); p_mode = param(fs_prog, "u_mode"); p_clamp = param(fs_prog, "u_clamp");
     p_atest = param(fs_prog, "u_atest"); p_afix = param(fs_prog, "u_afix"); p_palon = param(fs_prog, "u_palon");
     p_sc = param(fs_prog, "u_sc");
     const SceGxmProgramParameter *pt = param(fs_prog, "u_tex"), *pp = param(fs_prog, "u_pal");
-    if (!p_scale || !p_tsize || !p_toff || !p_mode || !p_atest || !p_afix || !p_palon || !p_sc || !pt || !pp) return 0;
+    if (!p_scale || !p_tsize || !p_toff || !p_mode || !p_clamp || !p_atest || !p_afix || !p_palon || !p_sc || !pt || !pp) return 0;
     s_tex = sceGxmProgramParameterGetResourceIndex(pt);
     s_pal = sceGxmProgramParameterGetResourceIndex(pp);
 
@@ -338,9 +338,36 @@ void be_rt_free(BeRt *r)
     free(r);
 }
 
-void be_rt_write_begin(BeRt *r) { if (r->use == hle_gxm_epoch) finish(FW_RTWRITE); }
+/* GS memory's pixels into a target: drawn by the GPU from a copy in vertex memory (in order with the drawing queued
+   before, no wait), or with --rtsync 2 written by the CPU after a wait for the GPU */
+static void *arena_get(size_t n);
+static uint64_t cnt_rtblit;
+void be_rt_write_begin(BeRt *r) { if (ff12_gpu_rtsync == 2 && r->use == hle_gxm_epoch) finish(FW_RTWRITE); }
 void be_rt_write(BeRt *r, int x, int y, int w, int h, const uint32_t *px)
 {
+    if (ff12_gpu_rtsync != 2 && (w & 7) == 0) {
+        BeTex t;
+        memset(&t, 0, sizeof t);
+        t.w = w; t.h = h; t.fmt = BE_RGBA8; t.stride = w;
+        t.mem = arena_get((size_t)w * h * 4);
+        memcpy(t.mem, px, (size_t)w * h * 4);
+        tex_setup(&t.tex, t.mem, BE_RGBA8, w, h);
+        BeDraw d;
+        memset(&d, 0, sizeof d);
+        d.rt = r; d.cmask = 15; d.sw = r->w; d.sh = r->h; d.tex = &t;
+        d.tsize[0] = d.tsize[2] = (float)w; d.tsize[1] = d.tsize[3] = (float)h;
+        d.toff[2] = 128.0f; d.toff[3] = 1.0f;      /* the alpha is in the / 128 domain already */
+        d.mode[0] = 1.0f; d.mode[1] = 1.0f; d.mode[2] = 1.0f; d.mode[3] = 5.0f;   /* DECAL + alpha, texel coords, clamp */
+        d.afix = -1.0f;
+        float X0 = (float)x, Y0 = (float)y, X1 = (float)(x + w), Y1 = (float)(y + h), W = (float)w, H = (float)h;
+        Vtx q[6] = {{X0, Y0, 0, {255, 255, 255, 128}, 0, 0, 1}, {X1, Y0, 0, {255, 255, 255, 128}, W, 0, 1},
+                    {X0, Y1, 0, {255, 255, 255, 128}, 0, H, 1}, {X1, Y0, 0, {255, 255, 255, 128}, W, 0, 1},
+                    {X1, Y1, 0, {255, 255, 255, 128}, W, H, 1}, {X0, Y1, 0, {255, 255, 255, 128}, 0, H, 1}};
+        be_draw(&d, q, 6);
+        cnt_rtblit++;
+        return;
+    }
+    if (r->use == hle_gxm_epoch) finish(FW_RTWRITE);
     uint32_t *d = (uint32_t *)r->mem + (size_t)y * r->w + x;
     for (int k = 0; k < h; k++) memcpy(d + (size_t)k * r->w, px + (size_t)k * w, (size_t)w * 4);
 }
@@ -436,6 +463,7 @@ static void set_uniforms(const BeDraw *d, const float *atest)
     sceGxmSetUniformDataF(fb, p_tsize, 0, 4, d->tsize);
     sceGxmSetUniformDataF(fb, p_toff, 0, 4, d->toff);
     sceGxmSetUniformDataF(fb, p_mode, 0, 4, d->mode);
+    sceGxmSetUniformDataF(fb, p_clamp, 0, 4, d->clampr);
     sceGxmSetUniformDataF(fb, p_atest, 0, 4, atest);
     sceGxmSetUniformDataF(fb, p_afix, 0, 1, &d->afix);
     sceGxmSetUniformDataF(fb, p_palon, 0, 1, &d->palon);
@@ -490,9 +518,10 @@ void be_draw(const BeDraw *d, const Vtx *v, int n)
 
 void be_stats(void)
 {
-    LOG("GPU sceGxm: %llu scenes; waits for the GPU: RT write %llu, RT read %llu, texture part %llu, texture memory %llu, "
+    LOG("GPU sceGxm: %llu scenes, %llu render-target pages drawn in; waits for the GPU: RT write %llu, RT read %llu, texture part %llu, texture memory %llu, "
         "vertex memory %llu, self copy %llu; textures given new memory %llu; heaps: textures %u / %u KB, render targets "
-        "%u / %u KB; %d fragment programs\n", (unsigned long long)cnt_scenes, (unsigned long long)fw_cnt[FW_RTWRITE],
+        "%u / %u KB; %d fragment programs\n", (unsigned long long)cnt_scenes, (unsigned long long)cnt_rtblit,
+        (unsigned long long)fw_cnt[FW_RTWRITE],
         (unsigned long long)fw_cnt[FW_RTREAD], (unsigned long long)fw_cnt[FW_TEXPART], (unsigned long long)fw_cnt[FW_TEXMEM],
         (unsigned long long)fw_cnt[FW_ARENA], (unsigned long long)fw_cnt[FW_SELF], (unsigned long long)cnt_orphan,
         (unsigned)(texheap.used >> 10), (unsigned)(texheap.size >> 10), (unsigned)(rtheap.used >> 10),

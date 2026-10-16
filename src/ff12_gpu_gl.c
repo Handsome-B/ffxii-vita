@@ -28,7 +28,7 @@ struct BeZb { GLuint rb; };
 #define FS_TYPE GL_FRAGMENT_SHADER
 #endif
 static GLuint prog;
-static GLint u_scale, u_tsize, u_toff, u_mode, u_atest, u_afix, u_tex, u_pal, u_palon;
+static GLint u_scale, u_tsize, u_toff, u_mode, u_clamp, u_atest, u_afix, u_tex, u_pal, u_palon;
 enum { a_pos, a_col, a_stq };
 
 static GLuint compile(GLenum type, const char *src)
@@ -111,6 +111,7 @@ int be_init(void)
     u_tsize = glGetUniformLocation(prog, "u_tsize");
     u_toff = glGetUniformLocation(prog, "u_toff");
     u_mode = glGetUniformLocation(prog, "u_mode");
+    u_clamp = glGetUniformLocation(prog, "u_clamp");
     u_atest = glGetUniformLocation(prog, "u_atest");
     u_afix = glGetUniformLocation(prog, "u_afix");
     u_tex = glGetUniformLocation(prog, "u_tex");
@@ -214,7 +215,7 @@ static void rt_blit(BeRt *r, int x0, int y0, int w, int h, const uint32_t *px)
     glUniform1i(u_tex, 0);
     glUniform4f(u_tsize, (float)w, (float)h, (float)w, (float)h);
     glUniform4f(u_toff, 0, 0, 128.0f, 1.0f);       /* the alpha is in the / 128 domain already */
-    glUniform4f(u_mode, 1.0f, 1.0f, 1.0f, 3.0f);   /* DECAL with alpha, texel coordinates, clamp */
+    glUniform4f(u_mode, 1.0f, 1.0f, 1.0f, 5.0f);   /* DECAL with alpha, texel coordinates, clamp */
     glUniform4f(u_atest, 0, 0, 0, 0);
     glUniform1f(u_afix, -1.0f);
     glUniform1f(u_palon, 0.0f);
@@ -340,6 +341,7 @@ void be_draw(const BeDraw *d, const Vtx *v, int n)
     glUniform4fv(u_tsize, 1, d->tsize);
     glUniform4fv(u_toff, 1, d->toff);
     glUniform4fv(u_mode, 1, d->mode);
+    glUniform4fv(u_clamp, 1, d->clampr);
     set_attribs(v);
     PZ_SCOPE(gpudraw);
     glUniform4fv(u_atest, 1, d->atest);

@@ -127,22 +127,18 @@ static void rt_upload(Rt *r, int all)
     rt_page_dims(r, &pw, &ph);
     uint32_t *px = malloc((size_t)pw * ph * 4);
     if (!px) return;
+    static uint8_t a128[256];                      /* alpha -> the alpha / 128 domain */
+    if (!a128[1]) for (int a = 0; a < 256; a++) a128[a] = (uint8_t)(a >= 0x80 ? 255 : a * 255 / 128);
+    int psm = rt_is16(r) ? r->psm : CT32;
     be_rt_write_begin(r->be);
     RT_FOR_PAGES(r, p, x0, y0, pw, ph) {
         if (!all && (page_rt[p] || page_ver[p] <= r->synced)) continue;
         gs_need_why = 2;
-        gs_mem_need(r->fbp * 32, r->fbw, rt_is16(r) ? r->psm : CT32, x0, y0, pw, ph);
+        gs_mem_need(r->fbp * 32, r->fbw, psm, x0, y0, pw, ph);
         gs_need_why = 0;
-        for (int y = 0; y < ph; y++)
-            for (int x = 0; x < pw; x++) {
-                uint32_t c = gs_rd_pix(rt_is16(r) ? r->psm : CT32, r->fbp * 32, r->fbw, x0 + x, y0 + y), a;
-                if (rt_is16(r)) {
-                    a = (c & 0x8000) ? 0x80 : 0;
-                    c = ((c & 31) << 3) | (((c >> 5) & 31) << 11) | (((c >> 10) & 31) << 19);
-                } else a = c >> 24;
-                a = a >= 0x80 ? 255 : a * 255 / 128;   /* the alpha / 128 domain */
-                px[y * pw + x] = (c & 0xFFFFFFu) | (a << 24);
-            }
+        /* block-wise; a 16-bit target's alpha bit reads as 0x80 / 0 (TEXA 0x80 / 0) */
+        gs_decode_rgba(psm, r->fbp * 32, r->fbw, x0, y0, pw, ph, 0x8000000000ull, px, pw);
+        for (int i = 0; i < pw * ph; i++) px[i] = (px[i] & 0xFFFFFFu) | (uint32_t)a128[px[i] >> 24] << 24;
         be_rt_write(r->be, x0, y0, pw, ph, px);
         cnt_rtup++; px_rtup += (uint64_t)pw * ph;
     }
@@ -238,6 +234,8 @@ static void mark_gpu(int p) { page_rt[p] = (int16_t)(cur_rt_for_pages - rts + 1)
 static void mark_mem(int p) { page_rt[p] = 0; page_ver[p] = stamp; }
 static int dirty_rt_acc;
 static void find_dirty(int p) { if (page_rt[p] && !dirty_rt_acc) dirty_rt_acc = page_rt[p]; }
+static int other_rt;                               /* find_other: a page drawn by a target other than this one */
+static void find_other(int p) { if (page_rt[p] && page_rt[p] != other_rt && !dirty_rt_acc) dirty_rt_acc = page_rt[p]; }
 static void set_want(int p) { want[p] = 1; }
 static void clear_rt_pages(int p) { if (page_rt[p] == dirty_rt_acc) page_rt[p] = 0; }
 static void bump_ver(int p) { page_ver[p] = stamp; }
@@ -341,7 +339,8 @@ void ff12_gpu_mem_read(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, i
 static uint32_t texel_rgba(int psm, uint32_t tbp, uint32_t tbw, int x, int y, uint64_t ta)
 {
     uint32_t c = gs_rd_pix(psm, tbp, tbw, x, y);
-    if (psm == T8 || psm == T8H || psm == T4 || psm == T4HL || psm == T4HH) c = gs_clut[c & 255];
+    if (psm == T8 || psm == T8H) c = gs_clut[c & 255];
+    else if (psm == T4 || psm == T4HL || psm == T4HH) c = gs_clut[(gs_clut_off + c) & 255];
     else if (psm == CT16 || psm == CT16S) c |= 0x80000000u;
     else if (psm == CT24) c = (c & 0xFFFFFFu) | ((uint32_t)(ta & 255) << 24);
     if (c & 0x80000000u && psm != CT32 && (c & 0x7FFF0000u) == 0) {      /* a 16-bit texel (or 16-bit CLUT entry) */
@@ -453,13 +452,27 @@ static Rt *tex_from_rt(uint64_t t0, int *offx, int *offy)
     uint32_t tbp = (uint32_t)(t0 & 0x3FFF), tbw = (uint32_t)((t0 >> 14) & 63);
     if ((psm != CT32 && psm != CT24) || (tbp & 31)) return NULL;
     uint32_t pg = tbp >> 5;
-    if (!page_rt[pg & 511]) return NULL;
-    Rt *r = &rts[page_rt[pg & 511] - 1];
-    if (r->fbw != tbw || (r->psm != CT32 && r->psm != CT24) || pg < r->fbp) return NULL;
+    Rt *r = NULL;
+    if (page_rt[pg & 511]) r = &rts[page_rt[pg & 511] - 1];
+    else                                           /* memory owns the first page: a target of that width over it */
+        for (int k = 0; k < nrt && !r; k++)
+            if (rts[k].fbw == tbw && pg >= rts[k].fbp && pg < rts[k].fbp + rts[k].fbw * (uint32_t)(rts[k].h / 32))
+                r = &rts[k];
+    if (!r || r->fbw != tbw || (r->psm != CT32 && r->psm != CT24) || pg < r->fbp) return NULL;
     uint32_t rel = pg - r->fbp;
     *offx = (int)(rel % r->fbw) * 64;
     *offy = (int)(rel / r->fbw) * 32;
-    if (*offy >= r->h) return NULL;
+    int tw = 1 << ((t0 >> 26) & 15), th = 1 << ((t0 >> 30) & 15);
+    if (*offy >= r->h || *offx + tw > r->w || *offy + th > r->h) return NULL;
+    /* every page of the texture: this target's, or memory's (the target takes memory's newer pages first) */
+    int me = (int)(r - rts) + 1;
+    dirty_rt_acc = 0;
+    other_rt = me;
+    for_pages(tbp, tbw, psm, 0, 0, tw, th, find_other);
+    if (dirty_rt_acc) return NULL;
+    max_ver_acc = 0;
+    rt_pages(r, acc_max_ver);
+    if (max_ver_acc > r->synced) rt_upload(r, 0);
     return r;
 }
 
@@ -477,7 +490,7 @@ static float bb_x0 = 1e9f, bb_y0 = 1e9f, bb_x1 = -1e9f, bb_y1 = -1e9f;   /* the 
 static BeTex *pal_tex;
 static uint32_t pal_ver = ~0u;
 static uint64_t pal_texa;
-static int pal_psm = -1;
+static int pal_psm = -1, pal_off = -1;
 
 int ff12_gpu_init(void)
 {
@@ -555,8 +568,38 @@ void ff12_gpu_flush(void)
         float bw, bh, ascale;
         if (tr) {                                  /* a render target (the one drawn: the back-end copies it) */
             d.tex_rt = tr->be; bw = (float)tr->w; bh = (float)tr->h; ascale = 128.0f;
+            if (((k->tex0 >> 20) & 63) == CT24) ascale = -(float)(k->texa & 255) - 1.0f;   /* alpha: TEXA.TA0 */
             tw = 1 << ((k->tex0 >> 26) & 15); th = 1 << ((k->tex0 >> 30) & 15);
         } else {
+            {   /* debug: FF12_TEXDUMP=<frame>:<tbp hex>:<psm>:<file.pgm>: a CLUT texture's indices as drawn, once */
+                static long long from = -2;
+                static uint32_t tb;
+                static int tpsm;
+                static char path[256];
+                if (from == -2) {
+                    const char *e = getenv("FF12_TEXDUMP");
+                    from = -1;
+                    if (e && sscanf(e, "%lld:%x:%d:%255s", &from, &tb, &tpsm, path) != 4) from = -1;
+                }
+                int tp = (int)((k->tex0 >> 20) & 63);
+                if (from >= 0 && (long long)hle_frame >= from && (uint32_t)(k->tex0 & 0x3FFF) == tb && tp == tpsm && (tp == T4 || tp == T8)) {
+                    int w = 1 << ((k->tex0 >> 26) & 15), h = 1 << ((k->tex0 >> 30) & 15);
+                    uint8_t *ix = malloc((size_t)w * h);
+                    FILE *f = fopen(path, "wb");
+                    if (ix && f) {
+                        gs_mem_need(tb, (uint32_t)((k->tex0 >> 14) & 63), tp, 0, 0, w, h);
+                        gs_decode_index(tp, tb, (uint32_t)((k->tex0 >> 14) & 63), 0, 0, w, h, ix, w);
+                        if (tp == T4) for (int i = 0; i < w * h; i++) ix[i] = (uint8_t)(ix[i] * 17);
+                        fprintf(f, "P5\n%d %d\n255\n", w, h);
+                        fwrite(ix, 1, (size_t)w * h, f);
+                        LOG("texture dump: TEX0 %llx at frame %llu -> %s\n", (unsigned long long)k->tex0,
+                            (unsigned long long)hle_frame, path);
+                    }
+                    if (f) fclose(f);
+                    free(ix);
+                    from = -1;
+                }
+            }
             d.tex = tex_get(k->tex0, k->texa, &tw, &th);
             bw = (float)tw; bh = (float)th; ascale = 255.0f; ox = oy = 0;
         }
@@ -564,11 +607,14 @@ void ff12_gpu_flush(void)
         int palon = !tr && (tpsm == T8 || tpsm == T8H || tpsm == T4 || tpsm == T4HL || tpsm == T4HH);
         if (palon) {                               /* the palette as the GS looks it up now (the batch's CLUT) */
             int ppsm = (tpsm == T4 || tpsm == T4HL || tpsm == T4HH) ? T4 : T8;
-            if (pal_ver != gs_clut_ver || pal_texa != k->texa || pal_psm != ppsm) {
+            int off = ppsm == T4 ? (int)((k->tex0 >> 56) & 31) * 16 : 0;   /* CSA: a 4-bit texture's slice */
+            if (pal_ver != gs_clut_ver || pal_texa != k->texa || pal_psm != ppsm || pal_off != off) {
                 uint32_t pal[256];
+                gs_clut_off = off;
                 gs_clut_rgba(ppsm, k->texa, pal);
+                gs_clut_off = 0;
                 be_tex_write(pal_tex, 0, 0, 256, 1, pal);
-                pal_ver = gs_clut_ver; pal_texa = k->texa; pal_psm = ppsm;
+                pal_ver = gs_clut_ver; pal_texa = k->texa; pal_psm = ppsm; pal_off = off;
             }
             d.pal = pal_tex;
         }
@@ -577,7 +623,9 @@ void ff12_gpu_flush(void)
         d.toff[0] = (float)ox; d.toff[1] = (float)oy; d.toff[2] = ascale; d.toff[3] = 1.0f;
         int wms = (int)(k->clamp & 3), wmt = (int)((k->clamp >> 2) & 3);
         d.mode[0] = (float)((k->tex0 >> 35) & 3); d.mode[1] = (float)((k->tex0 >> 34) & 1);
-        d.mode[2] = (k->prim_bits & 256) ? 1.0f : 0.0f; d.mode[3] = (float)((wms & 1) + 2 * (wmt & 1));
+        d.mode[2] = (k->prim_bits & 256) ? 1.0f : 0.0f; d.mode[3] = (float)(wms + 4 * wmt);
+        d.clampr[0] = (float)((k->clamp >> 4) & 1023); d.clampr[1] = (float)((k->clamp >> 14) & 1023);
+        d.clampr[2] = (float)((k->clamp >> 24) & 1023); d.clampr[3] = (float)((k->clamp >> 34) & 1023);
     } else {
         d.toff[2] = 255.0f;
     }
@@ -665,8 +713,15 @@ void ff12_gpu_draw(uint32_t prim, int ctxt, const GsVertex *v, int nv)
     int type = (int)(prim & 7), fst = (prim & 256) != 0, iip = (prim & 8) != 0;
     {   /* debug: FF12_GPUDBG_Y=<y>: primitives that reach that row */
         static int dy = -2, n;
-        if (dy == -2) { const char *e = getenv("FF12_GPUDBG_Y"); dy = e ? atoi(e) : -1; }
-        if (dy >= 0 && n < 30) {
+        static uint64_t from;                      /* FF12_GPUDBG_FROM=<frame>: from that frame on */
+        if (dy == -2) {
+            const char *e = getenv("FF12_GPUDBG_Y"), *f = getenv("FF12_GPUDBG_FROM");
+            dy = e ? atoi(e) : -1;
+            from = f ? strtoull(f, NULL, 0) : 0;
+        }
+        static int cap = -1;                       /* FF12_GPUDBG_N: how many (default 60) */
+        if (cap < 0) { const char *c = getenv("FF12_GPUDBG_N"); cap = c ? atoi(c) : 60; }
+        if (dy >= 0 && n < cap && hle_frame >= from) {
             int ymin = 1 << 30, ymax = -(1 << 30);
             for (int i = 0; i < nv; i++) { int yy = v[i].y >> 4; if (yy < ymin) ymin = yy; if (yy > ymax) ymax = yy; }
             if (ymin <= dy && ymax >= dy) {
@@ -674,6 +729,15 @@ void ff12_gpu_draw(uint32_t prim, int ctxt, const GsVertex *v, int nv)
                 LOG("GPUDBG prim %03x nv %d y %d..%d x %d..%d FRAME %llx TEX0 %llx TEST %llx\n", prim, nv, ymin, ymax,
                     v[0].x >> 4, v[nv - 1].x >> 4, (unsigned long long)k.frame, (unsigned long long)k.tex0,
                     (unsigned long long)k.test);
+                if (((k.tex0 >> 20) & 63) == T4) {
+                    int o = (int)((k.tex0 >> 56) & 31) * 16;
+                    LOG("GPUDBG   CLAMP %llx CLUT (CSA %d, ver %u):", (unsigned long long)k.clamp, o / 16, gs_clut_ver);
+                    for (int i = 0; i < 16; i++) LOG(" %08x", gs_clut[(o + i) & 255]);
+                    LOG("\n");
+                }
+                for (int i = 0; i < nv; i++)
+                    LOG("GPUDBG   v%d xy %.2f %.2f uv %.2f %.2f st %g %g q %g rgba %d %d %d %d\n", i, v[i].x / 16.0,
+                        v[i].y / 16.0, v[i].u / 16.0, v[i].v / 16.0, v[i].s, v[i].t, v[i].q, v[i].r, v[i].g, v[i].b, v[i].a);
             }
         }
     }

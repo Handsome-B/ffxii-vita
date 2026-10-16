@@ -32,7 +32,7 @@ typedef struct {
     BeRt *tex_rt;                                  /* a render target sampled (== rt: a copy of it before the draw) */
     BeTex *pal;                                    /* the palette (palon) */
     /* the fragment shader's uniforms (see the shaders in ff12_gpu_shaders.h) */
-    float tsize[4], toff[4], mode[4], atest[4], afix, palon;
+    float tsize[4], toff[4], mode[4], clampr[4], atest[4], afix, palon;
     int pass2;                                     /* the alpha test's failing pixels drawn again: 0 no, 1 without
                                                       colour, 2 without depth */
 } BeDraw;

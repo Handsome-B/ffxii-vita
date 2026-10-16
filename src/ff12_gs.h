@@ -27,6 +27,7 @@ typedef struct {
 
 extern uint32_t *gs_mem;                           /* local memory */
 extern GsRegs gs_regs;
+extern int gs_clut_off;                            /* TEX0.CSA * 16 for 4-bit lookups */
 extern uint32_t gs_clut[256];                      /* the CLUT buffer (32-bit entries) */
 extern uint64_t gs_stats[16];
 extern int gs_raster;                              /* 0: draws are counted only */
