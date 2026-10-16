@@ -305,6 +305,20 @@ void hle_pack_gfx(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n)
         if (ff12_gpu_on) ff12_gpu_stats();
         gs_frame_dump(last_frame);
         last_frame = hle_frame;
+        {   /* debug: FF12_DISP_TRACE=<first>: per frame, the displayed buffer and its copyright row on the GPU */
+            static long long dt = -2;
+            if (dt == -2) { const char *e = getenv("FF12_DISP_TRACE"); dt = e ? atoll(e) : -1; }
+            if (dt >= 0 && (long long)hle_frame >= dt && (long long)hle_frame < dt + 24 && ff12_gpu_on) {
+                static uint8_t rgb[512 * 448 * 3];
+                uint64_t pm = hle_mem_read(NULL, 0x12000000u, 8);
+                uint64_t d1 = hle_mem_read(NULL, 0x12000070u, 8), d2 = hle_mem_read(NULL, 0x12000090u, 8);
+                long s1 = -1, s2 = -1;
+                if (ff12_gpu_display_rgb(d1, rgb, 512, 448)) { s1 = 0; for (int y = 418; y < 428; y++) for (int x = 100; x < 400; x++) s1 += rgb[3 * (y * 512 + x)]; }
+                if (ff12_gpu_display_rgb(d2, rgb, 512, 448)) { s2 = 0; for (int y = 418; y < 428; y++) for (int x = 100; x < 400; x++) s2 += rgb[3 * (y * 512 + x)]; }
+                LOG("DISP frame %llu PMODE %llx DISPFB1 %llx (copyright %ld) DISPFB2 %llx (copyright %ld)\n",
+                    (unsigned long long)hle_frame, (unsigned long long)pm, (unsigned long long)d1, s1, (unsigned long long)d2, s2);
+            }
+        }
         static int lt = -1;                          /* test of the Vita's display path: FF12_LIVE_TEST=<dir> */
         static char ld[256];
         if (lt < 0) { const char *e = getenv("FF12_LIVE_TEST"); lt = e != NULL; if (e) snprintf(ld, sizeof ld, "%s", e); }

@@ -122,6 +122,7 @@ static int rt_page_dims(const Rt *r, int *pw, int *ph) { psm_page(r->psm, pw, ph
 
 static int rt_is16(const Rt *r) { return r->psm == CT16 || r->psm == CT16S; }
 
+static void rt_blit(Rt *r, int x0, int y0, int w, int h, const uint32_t *px);
 /* GS memory -> render target texture: the pages memory wrote after the last sync (all of them when `all`) */
 static void rt_upload(Rt *r, int all)
 {
@@ -130,7 +131,6 @@ static void rt_upload(Rt *r, int all)
     rt_page_dims(r, &pw, &ph);
     uint32_t *px = malloc((size_t)pw * ph * 4);
     if (!px) return;
-    glBindTexture(GL_TEXTURE_2D, r->tex);
     RT_FOR_PAGES(r, p, x0, y0, pw, ph) {
         if (!all && (page_rt[p] || page_ver[p] <= r->synced)) continue;
         for (int y = 0; y < ph; y++)
@@ -143,7 +143,7 @@ static void rt_upload(Rt *r, int all)
                 a = a >= 0x80 ? 255 : a * 255 / 128;   /* the alpha / 128 domain */
                 px[y * pw + x] = (c & 0xFFFFFFu) | (a << 24);
             }
-        glTexSubImage2D(GL_TEXTURE_2D, 0, x0, y0, pw, ph, GL_RGBA, GL_UNSIGNED_BYTE, px);
+        rt_blit(r, x0, y0, pw, ph, px);            /* drawn in: the target's texture is never written directly */
         cnt_rtup++; px_rtup += (uint64_t)pw * ph;
     }
     free(px);
@@ -677,6 +677,58 @@ int ff12_gpu_init(void)
     ff12_gpu_on = 1;
     LOG("GPU: back-end on (%s, %s)\n", (const char *)glGetString(GL_RENDERER), (const char *)glGetString(GL_VERSION));
     return 1;
+}
+
+
+/* a rectangle of RGBA (alpha in the / 128 domain) drawn into a render target through a scratch texture: vitaGL may
+   give a texture new storage when it is written while a framebuffer uses it, so a target's texture is only ever drawn
+   into (writing it directly made the two frame buffers drift apart on the Vita: the flickering copyright line) */
+static GLuint blit_tex;
+static int blit_w, blit_h;
+static void rt_blit(Rt *r, int x0, int y0, int w, int h, const uint32_t *px)
+{
+    if (!blit_tex) {
+        glGenTextures(1, &blit_tex);
+        glBindTexture(GL_TEXTURE_2D, blit_tex);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    }
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, blit_tex);
+    if (w != blit_w || h != blit_h) {
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, px);
+        blit_w = w; blit_h = h;
+    } else glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, px);
+    glBindFramebuffer(GL_FRAMEBUFFER, r->fbo);
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, 0);
+    glViewport(0, 0, r->w, r->h);
+    glDisable(GL_SCISSOR_TEST);
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_BLEND);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    glDepthMask(GL_FALSE);
+    glUseProgram(prog);
+    glUniform2f(u_scale, 2.0f / (float)r->w, 2.0f / (float)r->h);
+    glUniform1i(u_tex, 0);
+    glUniform4f(u_tsize, (float)w, (float)h, (float)w, (float)h);
+    glUniform4f(u_toff, 0, 0, 128.0f, 1.0f);       /* the alpha is in the / 128 domain already */
+    glUniform4f(u_mode, 1.0f, 1.0f, 1.0f, 3.0f);   /* DECAL with alpha, texel coordinates, clamp */
+    glUniform4f(u_atest, 0, 0, 0, 0);
+    glUniform1f(u_afix, -1.0f);
+    glUniform1f(u_palon, 0.0f);
+    float X0 = (float)x0, Y0 = (float)y0, X1 = (float)(x0 + w), Y1 = (float)(y0 + h), W = (float)w, H = (float)h;
+    Vtx q[6] = {{X0, Y0, 0, {255, 255, 255, 128}, 0, 0, 1}, {X1, Y0, 0, {255, 255, 255, 128}, W, 0, 1},
+                {X0, Y1, 0, {255, 255, 255, 128}, 0, H, 1}, {X1, Y0, 0, {255, 255, 255, 128}, W, 0, 1},
+                {X1, Y1, 0, {255, 255, 255, 128}, W, H, 1}, {X0, Y1, 0, {255, 255, 255, 128}, 0, H, 1}};
+    glEnableVertexAttribArray((GLuint)a_pos);
+    glEnableVertexAttribArray((GLuint)a_col);
+    glEnableVertexAttribArray((GLuint)a_stq);
+    glVertexAttribPointer((GLuint)a_pos, 3, GL_FLOAT, GL_FALSE, sizeof(Vtx), &q[0].x);
+    glVertexAttribPointer((GLuint)a_col, 4, GL_UNSIGNED_BYTE, GL_TRUE, sizeof(Vtx), &q[0].c[0]);
+    glVertexAttribPointer((GLuint)a_stq, 3, GL_FLOAT, GL_FALSE, sizeof(Vtx), &q[0].s);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
 }
 
 static uint64_t stat_draws, stat_batches, stat_tris;
