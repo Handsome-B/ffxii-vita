@@ -193,7 +193,8 @@ static void gs_frame_dump(uint64_t frame)
         gs_raster = live && ph < 62;
         in_win = live && frame >= first && ph >= 60 && ph < 62;
     } else {
-        gs_raster = st == 1 && frame + 60 >= first && frame < first + count;
+        extern int ff12_live_display;
+        gs_raster = (st == 1 && frame + 60 >= first && frame < first + count) || ff12_live_display;
         in_win = st == 1 && frame >= first && frame < first + count;
     }
     if (!in_win) {
@@ -255,12 +256,21 @@ static void gs_frame_dump(uint64_t frame)
     }
 }
 
-/* the picture the GS shows now, RGB (the Vita platform puts it on the screen); 0 = none yet */
+/* the picture the GS shows now, RGB (the Vita platform puts it on the screen); 0 = none yet. The first call turns
+   rasterising on for good (without it the software GS draws only in FF12_GS_PPM windows) */
+int ff12_live_display;
 int hle_pack_display(const uint8_t **rgb, int *w, int *h)
 {
     static uint8_t buf[640 * 512 * 3];
     extern uint64_t gs_fbp_pixels[512];
+    extern int gs_raster;
+    ff12_live_display = 1;
+    gs_raster = 1;
     if (!gs_mem) return 0;
+    uint64_t pmode = hle_mem_read(NULL, 0x12000000u, 8);     /* the display registers, as the frame dump reads them */
+    uint32_t c2 = (pmode & 2) ? 1 : 0;
+    ff12_dispfb = hle_mem_read(NULL, c2 ? 0x12000090u : 0x12000070u, 8);
+    ff12_display = hle_mem_read(NULL, c2 ? 0x120000A0u : 0x12000080u, 8);
     int ok = gs_display_rgb(buf, 640, 512, w, h);
     memset(gs_fbp_pixels, 0, sizeof gs_fbp_pixels);          /* the next picture: the page drawn most from now on */
     *rgb = buf;
@@ -274,6 +284,20 @@ void hle_pack_gfx(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n)
     if (hle_frame != last_frame) {
         gs_frame_dump(last_frame);
         last_frame = hle_frame;
+        static int lt = -1;                          /* test of the Vita's display path: FF12_LIVE_TEST=<dir> */
+        static char ld[256];
+        if (lt < 0) { const char *e = getenv("FF12_LIVE_TEST"); lt = e != NULL; if (e) snprintf(ld, sizeof ld, "%s", e); }
+        if (lt && !(hle_frame & 1)) {
+            const uint8_t *rgb;
+            int w, h;
+            int ok = hle_pack_display(&rgb, &w, &h);
+            if (ok && hle_frame % 200 == 0) {
+                char p[300];
+                snprintf(p, sizeof p, "%s/live_%06llu.ppm", ld, (unsigned long long)hle_frame);
+                FILE *f = fopen(p, "wb");
+                if (f) { fprintf(f, "P6\n%d %d\n255\n", w, h); fwrite(rgb, 3, (size_t)w * h, f); fclose(f); }
+            }
+        }
     }
     if (ch == 1) {                                   /* VIF1: the TTE tag's upper half is two VIF codes */
         if (tag) ff12_vif1_data(tag + 8, 2);
