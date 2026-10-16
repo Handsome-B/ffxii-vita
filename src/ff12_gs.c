@@ -15,6 +15,13 @@ uint64_t gs_stats[16];
 uint64_t gs_fbp_pixels[512], gs_reject[8];        /* debug: pixels per FRAME page, rejects by cause */
 /* debug: pixels by the VU1 program that drew them (ff12_vif1.c sets ff12_cur_prog; 0 = PATH2/3) */
 uint64_t ff12_cur_prog;
+int ff12_seq(void)
+{
+    static long long f = -2;
+    static int n;
+    if (f == -2) { const char *e = getenv("FF12_SEQTRACE"); f = e ? atoll(e) : -1; LOG("SEQ trace frame %lld\n", f); }
+    return f >= 0 && (long long)hle_frame >= f && n++ < 3000;
+}
 static struct { uint64_t prog, drawn, zrej, prims; uint32_t zmin, zmax, zbmin, zbmax; uint64_t test, zbuf, frame, tex0, vsum, tsum, osum, nt; } pst[64];
 static int npst;
 static int pst_slot(void)
@@ -331,7 +338,20 @@ static void reg_write(int reg, uint64_t v)
         gs_z_cur = (uint32_t)(v >> 32);
         vertex_kick(reg == 0x05);
         break;
-    case 0x06: case 0x07: r->tex0[reg - 6] = v; clut_load(v); break;
+    case 0x06: case 0x07:
+        {   /* debug: FF12_PRIMDBG program: its texture register writes */
+            static uint64_t dbg_prog;
+            static int dbg_init, dbg_n;
+            if (!dbg_init) { const char *e = getenv("FF12_PRIMDBG"); dbg_prog = e ? strtoull(e, 0, 16) : 0; dbg_init = 1; }
+            if (dbg_prog && ff12_cur_prog == dbg_prog && dbg_n < 80) {
+                dbg_n++;
+                LOG("REGDBG TEX0_%d = %016llx (CLAMP %llx)\n", reg - 5, (unsigned long long)v,
+                    (unsigned long long)r->clamp[reg - 6]);
+            }
+        }
+        if (ff12_seq()) LOG("SEQ   TEX0_%d %016llx (prog %llx)\n", reg - 5, (unsigned long long)v,
+                            (unsigned long long)ff12_cur_prog);
+        r->tex0[reg - 6] = v; clut_load(v); break;
     case 0x08: case 0x09: r->clamp[reg - 8] = v; break;
     case 0x0a: r->fog = v >> 56; break;
     case 0x14: case 0x15: r->tex1[reg - 0x14] = v; break;
@@ -364,7 +384,12 @@ static void reg_write(int reg, uint64_t v)
     case 0x50: r->bitbltbuf = v; break;
     case 0x51: r->trxpos = v; break;
     case 0x52: r->trxreg = v; break;
-    case 0x53: r->trxdir = v; trx_start(); break;
+    case 0x53: r->trxdir = v;
+        if (ff12_seq()) LOG("SEQ   IMAGE dbp %llx dpsm %llx dir %llu (prog %llx)\n",
+                            (unsigned long long)((r->bitbltbuf >> 32) & 0x3FFF),
+                            (unsigned long long)((r->bitbltbuf >> 56) & 63), (unsigned long long)(v & 3),
+                            (unsigned long long)ff12_cur_prog);
+        trx_start(); break;
     case 0x54: trx_data((const uint8_t *)&v, 8); break;                     /* HWREG */
     default: break;
     }
@@ -450,7 +475,10 @@ static void gif_qword(int path, const uint8_t *q)
 void gs_gif(int path, const uint8_t *data, uint32_t n)
 {
     PZ_SCOPE(gs);
+    uint64_t prog = ff12_cur_prog;                   /* debug attribution: PATH2 / PATH3 draws count as program 2 / 3 */
+    ff12_cur_prog = (uint64_t)(path & 3);
     for (uint32_t i = 0; i < n; i++) gif_qword(path & 3, data + 16 * i);
+    ff12_cur_prog = prog;
 }
 
 /* ------------------------------------------------------------------ software rasteriser (host debug view) */
@@ -477,6 +505,7 @@ static uint32_t tex_sample(int ctxt, float u, float v)
 
 static int clamp8(int v) { return v < 0 ? 0 : v > 255 ? 255 : v; }
 
+extern uint8_t gs_owner[2][512 * 448];
 static void put_pixel(int ctxt, uint32_t prim, int x, int y, uint32_t z, int r, int g, int b, int a, float s,
                       float t, float q, int u, int v)
 {
@@ -496,6 +525,27 @@ static void put_pixel(int ctxt, uint32_t prim, int x, int y, uint32_t z, int r, 
         uint32_t c = tex_sample(ctxt, tu, tv);
         int tr = c & 255, tg = (c >> 8) & 255, tb = (c >> 16) & 255, tav = c >> 24;
         { int ps = pst_slot(); pst[ps].vsum += r + g + b; pst[ps].tsum += tr + tg + tb; pst[ps].nt++; pst[ps].tex0 = t0; }
+        {   /* debug: FF12_PRIMDBG program: the textures it samples (TEX0, count, mean texel, a sample) */
+            static uint64_t dbg_prog, tx[24], tn[24], ts[24];
+            static float tuv[24][5];
+            static uint64_t tcl[24], tpr[24];
+            static int dbg_init, ntx;
+            static uint64_t calls;
+            if (!dbg_init) { const char *e = getenv("FF12_PRIMDBG"); dbg_prog = e ? strtoull(e, 0, 16) : 0; dbg_init = 1; }
+            if (dbg_prog && ff12_cur_prog == dbg_prog) {
+                int k = 0;
+                while (k < ntx && tx[k] != t0) k++;
+                if (k == ntx && ntx < 24) { tx[ntx] = t0; tuv[ntx][0] = tu; tuv[ntx][1] = tv; tuv[ntx][2] = s; tuv[ntx][3] = t; tuv[ntx][4] = q; tcl[ntx] = gs_regs.clamp[ctxt]; tpr[ntx] = prim; ntx++; }
+                if (k < 24) { tn[k]++; ts[k] += tr + tg + tb; }
+                if (++calls % 2000000 == 0)
+                    for (int j = 0; j < ntx; j++)
+                        LOG("TEXDBG TEX0 %016llx: %llu texels, mean rgb sum %llu, first uv %.1f %.1f stq %g %g %g prim %llx CLAMP %llx\n",
+                            (unsigned long long)tx[j], (unsigned long long)tn[j],
+                            (unsigned long long)(tn[j] ? ts[j] / tn[j] : 0), (double)tuv[j][0], (double)tuv[j][1],
+                            (double)tuv[j][2], (double)tuv[j][3], (double)tuv[j][4], (unsigned long long)tpr[j],
+                            (unsigned long long)tcl[j]);
+            }
+        }
         int tfx = (int)((t0 >> 35) & 3), tcc = (int)((t0 >> 34) & 1);
         switch (tfx) {
         case 0: r = tr * r >> 7; g = tg * g >> 7; b = tb * b >> 7; a = tcc ? tav * a >> 7 : a; break;
@@ -579,7 +629,25 @@ static void put_pixel(int ctxt, uint32_t prim, int x, int y, uint32_t z, int r, 
     if (zwrite && ((te >> 16) & 1)) wr_pix(CT32, zbp, fbw, x, y, z);
     gs_stats[4]++;
     if (fwrite_) gs_fbp_pixels[fr & 511]++;
-    { int ps = pst_slot(); pst[ps].drawn++; pst[ps].osum += r + g + b; }
+    { int ps = pst_slot(); pst[ps].drawn++; pst[ps].osum += r + g + b;
+      if (fwrite_ && ((te >> 16) & 1) && ((fr & 511) == 0 || (fr & 511) == 0x70) && x >= 0 && x < 512 && y >= 0 && y < 448)
+          gs_owner[(fr & 511) ? 1 : 0][y * 512 + x] = (uint8_t)(ps + 1); }
+}
+
+/* debug: the program (pst slot + 1) that last wrote each pixel of the two draw buffers, as colours; the legend is
+   ff12_prog_stats_dump's order (slot k = colour k + 1) */
+uint8_t gs_owner[2][512 * 448];
+void gs_owner_rgb(uint8_t *rgb, int buf)
+{
+    static const uint8_t pal[16][3] = {{0, 0, 0}, {255, 0, 0}, {0, 255, 0}, {0, 0, 255}, {255, 255, 0}, {255, 0, 255},
+                                       {0, 255, 255}, {255, 128, 0}, {128, 0, 255}, {0, 128, 64}, {128, 128, 128},
+                                       {255, 255, 255}, {128, 64, 0}, {255, 128, 192}, {64, 64, 160}, {160, 255, 128}};
+    for (int i = 0; i < 512 * 448; i++) {
+        int o = gs_owner[buf][i];
+        const uint8_t *c = pal[o == 0 ? 0 : 1 + (o - 1) % 15];
+        rgb[3 * i] = c[0]; rgb[3 * i + 1] = c[1]; rgb[3 * i + 2] = c[2];
+    }
+    memset(gs_owner[buf], 0, sizeof gs_owner[buf]);
 }
 
 static float edge(float ax, float ay, float bx, float by, float px, float py)
@@ -592,6 +660,30 @@ void gs_draw(uint32_t prim, const GsVertex *v, int nv)
     if (!gs_raster) return;
     pst[pst_slot()].prims++;
     int ctxt = (int)((prim >> 9) & 1), type = (int)(prim & 7);
+    {   /* debug: FF12_SEQTRACE: a line whenever the (program, prim, texture) of the draws changes */
+        static uint64_t lp, lt;
+        static uint32_t lpr;
+        if ((ff12_cur_prog != lp || gs_regs.tex0[ctxt] != lt || prim != lpr) && ff12_seq()) {
+            LOG("SEQ   DRAW prog %llx prim %x TEX0_%d %016llx\n", (unsigned long long)ff12_cur_prog, prim, ctxt + 1,
+                (unsigned long long)gs_regs.tex0[ctxt]);
+            lp = ff12_cur_prog; lt = gs_regs.tex0[ctxt]; lpr = prim;
+        }
+    }
+    {   /* debug: FF12_PRIMDBG=<program hash, hex> logs that program's first primitives and the GS state */
+        static uint64_t dbg_prog;
+        static int dbg_init, dbg_n;
+        if (!dbg_init) { const char *e = getenv("FF12_PRIMDBG"); dbg_prog = e ? strtoull(e, 0, 16) : 0; dbg_init = 1; }
+        if (dbg_prog && ff12_cur_prog == dbg_prog && dbg_n < 40 && (prim & 0x60) == 0x20) {
+            dbg_n++;
+            LOG("PRIMDBG prim %03x ctxt %d nv %d: (%d,%d,%08x) (%d,%d,%08x) (%d,%d,%08x) rgba %d %d %d %d st %g %g q %g | "
+                "SCISSOR %llx XYOFFSET %llx FRAME %llx ZBUF %llx TEST %llx\n",
+                prim, ctxt, nv, v[0].x, v[0].y, v[0].z, nv > 1 ? v[1].x : 0, nv > 1 ? v[1].y : 0, nv > 1 ? v[1].z : 0,
+                nv > 2 ? v[2].x : 0, nv > 2 ? v[2].y : 0, nv > 2 ? v[2].z : 0, v[0].r, v[0].g, v[0].b, v[0].a,
+                (double)v[0].s, (double)v[0].t, (double)v[0].q, (unsigned long long)gs_regs.scissor[ctxt],
+                (unsigned long long)gs_regs.xyoffset[ctxt], (unsigned long long)gs_regs.frame[ctxt],
+                (unsigned long long)gs_regs.zbuf[ctxt], (unsigned long long)gs_regs.test[ctxt]);
+        }
+    }
     if (type == 6) {                                 /* sprite */
         int x0 = v[0].x >> 4, y0 = v[0].y >> 4, x1 = v[1].x >> 4, y1 = v[1].y >> 4;
         int sx = x0 < x1 ? 1 : -1, sy = y0 < y1 ? 1 : -1;

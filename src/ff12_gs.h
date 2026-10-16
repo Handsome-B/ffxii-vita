@@ -47,3 +47,6 @@ uint32_t gs_addr8(uint32_t bp, uint32_t bw, int x, int y);      /* byte index */
 uint32_t gs_addr4(uint32_t bp, uint32_t bw, int x, int y);      /* nibble index */
 
 #endif
+
+/* debug: FF12_SEQTRACE=<frame> logs that frame's GIF / VIF1 event order (ff12_seq returns 1 while tracing) */
+int ff12_seq(void);

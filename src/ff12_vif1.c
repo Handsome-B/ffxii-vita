@@ -26,10 +26,33 @@ static uint32_t cl = 1, wl = 1, mode, mask, row[4], col[4], base, ofst, tops, to
 static uint32_t *fifo;
 static size_t fifo_n, fifo_cap;
 
+static int cap_kick3c;                             /* debug (FF12_VU1CAP): this call kicked a PRIM 0x3c packet */
 void rt_vu1_xgkick(R5900Ctx *c, uint32_t qw)
 {
     (void)c;
     ff12_vu1_stats[3]++;
+    {
+        const uint32_t *t = (const uint32_t *)(data + 16 * (qw & 0x3FF));
+        if (((t[1] >> 14) & 1) && ((t[1] >> 15) & 0x7FF) == 0x3c) cap_kick3c = 1;
+    }
+    {   /* debug: FF12_KICKDBG=<program hash>: the first kicks of a raster window whose PRIM is 0x3c, raw */
+        static uint64_t dbg_prog;
+        static int dbg_init, dbg_n;
+        if (!dbg_init) { const char *e = getenv("FF12_KICKDBG"); dbg_prog = e ? strtoull(e, 0, 16) : 0; dbg_init = 1; }
+        extern int gs_raster;
+        const uint32_t *t = (const uint32_t *)(data + 16 * (qw & 0x3FF));
+        if (dbg_prog && img_hash == dbg_prog && gs_raster && dbg_n < 3 && ((t[1] >> 14) & 1) && ((t[1] >> 15) & 0x7FF) == 0x3c) {
+            dbg_n++;
+            LOG("KICKDBG qw %03x, ITOP %03x TOP %03x VI:", qw, itop, top);
+            for (int k = 0; k < 16; k++) LOG(" %x", c->vu0.vi[k]);
+            LOG("\n");
+            for (int k = 0; k < 14; k++) {
+                const uint32_t *w = (const uint32_t *)(data + 16 * ((qw + k) & 0x3FF));
+                LOG("KICKDBG  +%02d %08x %08x %08x %08x  (%g %g %g %g)\n", k, w[0], w[1], w[2], w[3], (double)*(const float *)&w[0],
+                    (double)*(const float *)&w[1], (double)*(const float *)&w[2], (double)*(const float *)&w[3]);
+            }
+        }
+    }
     gs_path1_kick(data, qw);
 }
 
@@ -65,10 +88,41 @@ static void mscal(uint32_t addr)
     }
     extern uint64_t ff12_cur_prog;                   /* debug: the GS counts pixels by program */
     ff12_cur_prog = img_hash;
+    /* debug: FF12_VU1CAP=<program hash>:<dir> saves the state before and after the first call of that program in a
+       raster window that kicks a PRIM 0x3c packet (oracle input: micro.bin data_in.bin regs.bin data_out.bin meta.txt) */
+    static uint64_t cap_prog;
+    static char cap_dir[256];
+    static int cap_init, cap_done;
+    if (!cap_init) {
+        const char *e = getenv("FF12_VU1CAP");
+        if (e && sscanf(e, "%llx:%255s", (unsigned long long *)&cap_prog, cap_dir) != 2) cap_prog = 0;
+        cap_init = 1;
+    }
+    extern int gs_raster;
+    int capturing = cap_prog && img_hash == cap_prog && gs_raster && !cap_done;
+    static uint8_t cap_data[16384];
+    static R5900VU0 cap_regs;
+    if (capturing) { memcpy(cap_data, data, sizeof cap_data); cap_regs = vu1.vu0; cap_kick3c = 0; }
     if (&ff12_vu1_progs[0] != NULL)
         for (const Ff12Vu1Prog *p = ff12_vu1_progs; p->run; p++)
             if (p->hash == img_hash && p->run(&vu1, addr) == 0) {
                 ff12_vu1_stats[1]++;
+                if (capturing && cap_kick3c) {
+                    char path[400];
+                    const struct { const char *n; const void *p; size_t len; } fl[] = {
+                        {"micro.bin", micro, 16384}, {"data_in.bin", cap_data, 16384}, {"regs.bin", &cap_regs, sizeof cap_regs},
+                        {"data_out.bin", data, 16384}, {"regs_out.bin", &vu1.vu0, sizeof vu1.vu0}};
+                    for (unsigned k = 0; k < sizeof fl / sizeof fl[0]; k++) {
+                        snprintf(path, sizeof path, "%s/%s", cap_dir, fl[k].n);
+                        FILE *f = fopen(path, "wb");
+                        if (f) { fwrite(fl[k].p, 1, fl[k].len, f); fclose(f); }
+                    }
+                    snprintf(path, sizeof path, "%s/meta.txt", cap_dir);
+                    FILE *f = fopen(path, "w");
+                    if (f) { fprintf(f, "entry %u\ntop %u\nitop %u\nregs_size %u\n", addr, top, itop, (unsigned)sizeof cap_regs); fclose(f); }
+                    LOG("VU1 capture of %016llx entry 0x%x -> %s\n", (unsigned long long)img_hash, addr, cap_dir);
+                    cap_done = 1;
+                }
                 return;
             }
     ff12_vu1_stats[2]++;
@@ -106,6 +160,26 @@ static void unpack(uint32_t cmd, uint32_t num, uint32_t imm, const uint32_t *w)
     const uint8_t *src = (const uint8_t *)w;
     uint32_t bitpos = 0;
     uint32_t c_cl = cl ? cl : 1, c_wl = wl ? wl : 1;
+    {   /* debug: FF12_PRIMDBG=<program hash> also logs the UNPACKs made while that image is loaded */
+        static uint64_t dbg_prog;
+        static int dbg_init, dbg_n;
+        if (!dbg_init) { const char *e = getenv("FF12_PRIMDBG"); dbg_prog = e ? strtoull(e, 0, 16) : 0; dbg_init = 1; }
+        if (img_dirty) { img_hash = fnv(micro, 16384); img_dirty = 0; }
+        extern int gs_raster;
+        if (dbg_prog && img_hash == dbg_prog && gs_raster && cmd == 0x6c && n == 4 && addr < 0x80 && dbg_n < 40) {
+            dbg_n++;
+            for (int k = 0; k < 4; k++)
+                LOG("UNPACKDBG mat @%03x row %d: %08x %08x %08x %08x (%g %g %g %g)\n", addr, k, w[4 * k], w[4 * k + 1],
+                    w[4 * k + 2], w[4 * k + 3], (double)*(const float *)&w[4 * k], (double)*(const float *)&w[4 * k + 1],
+                    (double)*(const float *)&w[4 * k + 2], (double)*(const float *)&w[4 * k + 3]);
+        }
+        if (dbg_prog && img_hash == dbg_prog && dbg_n < 0) {
+            dbg_n++;
+            LOG("UNPACKDBG cmd %02x num %u addr %03x (imm %04x usn %u flg %u tops %03x) cl %u wl %u mode %u m %u mask %08x "
+                "row %08x %08x %08x %08x | data %08x %08x %08x %08x\n", cmd, n, addr, imm, usn, (imm >> 15) & 1, tops, cl,
+                wl, mode, m, mask, row[0], row[1], row[2], row[3], w[0], w[1], w[2], w[3]);
+        }
+    }
     for (uint32_t i = 0; i < n; i++) {
         uint32_t cyc = i % c_wl, blk = i / c_wl;
         uint32_t qa = (addr + blk * (c_cl >= c_wl ? c_cl : c_wl) + cyc) & 0x3FF;
@@ -175,9 +249,14 @@ static void vif1_run(void)
         case 0x03: base = imm & 0x3FF; break;
         case 0x04: itops = imm & 0x3FF; break;
         case 0x05: mode = imm & 3; break;
-        case 0x06: case 0x07: break;                             /* MSKPATH3, MARK */
-        case 0x10: case 0x11: case 0x13: break;                  /* FLUSHE / FLUSH / FLUSHA: synchronous here */
-        case 0x14: case 0x15: mscal(imm * 8u); break;            /* MSCAL / MSCALF */
+        case 0x06: if (ff12_seq()) LOG("SEQ VIF1 MSKPATH3 %u\n", (imm >> 15) & 1); break;
+        case 0x07: break;                                        /* MARK */
+        case 0x10: case 0x11: case 0x13:                         /* FLUSHE / FLUSH / FLUSHA: synchronous here */
+            if (ff12_seq()) LOG("SEQ VIF1 FLUSH%s\n", cmd == 0x13 ? "A" : cmd == 0x11 ? "" : "E");
+            break;
+        case 0x14: case 0x15:                                    /* MSCAL / MSCALF */
+            if (ff12_seq()) LOG("SEQ VIF1 MSCAL %x\n", imm * 8u);
+            mscal(imm * 8u); break;
         case 0x17: mscal(vu1.vu0.vi[26] * 8u); break;            /* MSCNT: from TPC */
         case 0x20: mask = d[0]; break;
         case 0x30: memcpy(row, d, 16); break;
@@ -189,7 +268,9 @@ static void vif1_run(void)
             ff12_vu1_stats[5]++;
             break;
         }
-        case 0x50: case 0x51: gs_gif(2, (const uint8_t *)d, imm ? imm : 65536); break;
+        case 0x50: case 0x51:
+            if (ff12_seq()) LOG("SEQ VIF1 DIRECT %u qw\n", imm ? imm : 65536);
+            gs_gif(2, (const uint8_t *)d, imm ? imm : 65536); break;
         default:
             if (cmd >= 0x60) unpack(cmd, num, imm, d);
             break;

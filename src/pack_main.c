@@ -229,6 +229,11 @@ static void gs_frame_dump(uint64_t frame)
             snprintf(pp, sizeof pp, "%s/frame_%06llu_p%03x.ppm", dir, (unsigned long long)frame, pages[k]);
             FILE *pf = fopen(pp, "wb");
             if (pf) { fprintf(pf, "P6\n512 448\n255\n"); fwrite(rgb, 3, 512 * 448, pf); fclose(pf); }
+            extern void gs_owner_rgb(uint8_t *rgb, int buf);   /* which program wrote each pixel */
+            gs_owner_rgb(rgb, k);
+            snprintf(pp, sizeof pp, "%s/frame_%06llu_o%03x.ppm", dir, (unsigned long long)frame, pages[k]);
+            pf = fopen(pp, "wb");
+            if (pf) { fprintf(pf, "P6\n512 448\n255\n"); fwrite(rgb, 3, 512 * 448, pf); fclose(pf); }
         }
     }
     {                                                /* debug: where the pixels went, the GS memory */
@@ -262,6 +267,7 @@ void hle_pack_gfx(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n)
         if (tag) ff12_vif1_data(tag + 8, 2);
         else ff12_vif1_data(data, 4 * n);
     } else if (ch == 2 && !tag) {
+        if (ff12_seq()) LOG("SEQ GIF DMA %u qw\n", n);
         gs_gif(3, data, n);
     }
     static int st;
