@@ -521,6 +521,10 @@ static void blend_setup(BeDraw *d, uint64_t al)
     else if (A == 2 && B == 1 && D == 2) { s = BF_ZERO; t = BF_ZERO; }     /* -Cd * C, clamped: 0 */
     else if (A == 1 && B == 0 && D == 0) { s = icf; t = cf; }              /* (Cd - Cs) * C + Cs */
     else if (A == 1 && B == 2 && D == 0) { s = BF_ONE; t = cf; }           /* Cd * C + Cs */
+    else if (A == 1 && B == 2 && D == 1 && C != 1) {                       /* Cd * C + Cd: the shader's colour is C */
+        s = BF_DST_COLOR; t = BF_ONE;
+        d->afix = C == 2 ? -1000.0f - (float)((al >> 32) & 255) : -2.0f;
+    }
     else if (A == B) { s = D == 0 ? BF_ONE : BF_ZERO; t = D == 1 ? BF_ONE : BF_ZERO; }   /* D only */
     else {
         static int warned;

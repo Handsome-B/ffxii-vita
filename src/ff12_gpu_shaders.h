@@ -23,7 +23,7 @@ static const char *const fs_src __attribute__((unused)) =
     "uniform vec4 u_mode;\n"       /* TFX, TCC, FST, wrap (WMS + 4 * WMT) */
     "uniform vec4 u_clamp;\n"      /* MINU, MAXU, MINV, MAXV (region clamp / repeat) */
     "uniform vec4 u_atest;\n"      /* ATE, ATST, AREF, invert */
-    "uniform float u_afix;\n"      /* >= 0: the alpha written (blend C = FIX) */
+    "uniform float u_afix;\n"      /* >= 0: the alpha written (blend C = FIX); -2: colour = alpha / 128, -1000 - F: colour = F / 128 */
     "uniform sampler2D u_pal;\n"   /* the CLUT, 256 x 1 (CLUT formats: the texture holds indices) */
     "uniform float u_palon;\n"
     "varying vec4 v_col;\n"
@@ -53,6 +53,7 @@ static const char *const fs_src __attribute__((unused)) =
     "    else if (m < 6.5) pass = a > r; else pass = a != r;\n"
     "    if (pass == (u_atest.w > 0.5)) discard;\n"
     "  }\n"
+    "  if (u_afix < -1.5) { float k = u_afix < -999.0 ? -u_afix - 1000.0 : c.a; c.rgb = vec3(min(k * 255.0 / 128.0, 255.0)); }\n"
     "  if (u_afix >= 0.0) c.a = u_afix;\n"
     "  gl_FragColor = vec4(c.rgb / 255.0, min(c.a / 128.0, 1.0));\n"
     "}\n";
@@ -96,6 +97,7 @@ static const char *const fs_cg __attribute__((unused)) =
     "    float inv = u_atest.w > 0.5 ? 1.0 : 0.0;\n"
     "    if (ok == inv) discard;\n"
     "  }\n"
+    "  if (u_afix < -1.5) { float k = u_afix < -999.0 ? -u_afix - 1000.0 : c.a; c.rgb = float3(min(k * 255.0 / 128.0, 255.0)); }\n"
     "  if (u_afix >= 0.0) c.a = u_afix;\n"
     "  return float4(c.rgb / 255.0, min(c.a / 128.0, 1.0));\n"
     "}\n";
@@ -147,6 +149,7 @@ static const char *const fs_gxm __attribute__((unused)) =
     "    float inv = u_atest.w > 0.5 ? 1.0 : 0.0;\n"
     "    if (ok == inv) discard;\n"
     "  }\n"
+    "  if (u_afix < -1.5) { float k = u_afix < -999.0 ? -u_afix - 1000.0 : c.a; c.rgb = float3(min(k * 255.0 / 128.0, 255.0)); }\n"
     "  if (u_afix >= 0.0) c.a = u_afix;\n"
     "  return float4(c.rgb / 255.0, min(c.a / 128.0, 1.0));\n"
     "}\n";
