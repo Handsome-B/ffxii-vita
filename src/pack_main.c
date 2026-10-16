@@ -423,8 +423,9 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
 {
     if (!strcmp(argv[*i], "--rtsync") && *i + 1 < argc) { ff12_gpu_rtsync = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--gpu") && *i + 1 < argc) { ff12_gpu_disable = !atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--rtmem") && *i + 1 < argc) { ff12_gpu_rtmem = atoi(argv[++*i]); return 1; }
     return 0;
 }
 
 /* the renderer in use, for the Vita's status line */
-const char *hle_pack_renderer(void) { return ff12_gpu_on ? "GPU (VITAGL)" : "SOFTWARE DRAWING - GPU SHADERS FAILED"; }
+const char *hle_pack_renderer(void) { return ff12_gpu_on ? "GPU (SCEGXM)" : "SOFTWARE DRAWING - GPU FAILED (SEE RUN.LOG)"; }

@@ -18,7 +18,7 @@
 #include "ff12_gpu_be.h"
 
 int ff12_gpu_on;
-int ff12_gpu_rtsync = 1, ff12_gpu_disable;
+int ff12_gpu_rtsync = 1, ff12_gpu_disable, ff12_gpu_rtmem;
 
 uint32_t gs_rd_pix(int psm, uint32_t bp, uint32_t bw, int x, int y);
 void gs_decode_rgba(int psm, uint32_t bp, uint32_t bw, int x0, int y0, int w, int h, uint64_t ta, uint32_t *out,
@@ -766,6 +766,7 @@ void ff12_gpu_stats(void)
         (unsigned long long)px_texdec, (unsigned long long)cnt_texhit, nrt, ntex, (unsigned long long)rb_by[0],
         (unsigned long long)rb_by[1], (unsigned long long)rb_by[2], (unsigned long long)rb_by[3],
         (unsigned long long)cnt_direct, (unsigned long long)px_direct);
+    be_stats();
 }
 
 int ff12_gpu_display_tex(uint64_t dispfb, int w, int h, uintptr_t *tex, float uv[4])

@@ -56,5 +56,6 @@ uintptr_t be_rt_handle(BeRt *r);                   /* the platform layer's handl
 BeZb *be_zb_new(int w, int h);
 
 void be_draw(const BeDraw *d, const Vtx *v, int n);   /* n vertices, triangles */
+void be_stats(void);                               /* the back-end's own counters, to the log */
 
 #endif

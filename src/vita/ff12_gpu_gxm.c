@@ -1,0 +1,501 @@
+/* ff12_gpu_gxm.c - the sceGxm back-end of the GPU path (ff12_gpu_be.h), on the context of the Vita's platform layer
+ * (hle/vita/hle_vita_gxm.c).
+ *
+ * Memory: textures and render targets come from two heaps (one memory block each, CDRAM; render targets in main memory
+ * with --rtmem 1), carved in power-of-two classes with a free list per class. Memory the GPU may still use (it was
+ * used in the current epoch, see hle_vita_gxm.h) is freed or written only after the next wait for the GPU, except a
+ * texture rewritten entirely: it gets new memory at once (the old one is freed later).
+ * Render targets: a linear RGBA8 colour surface, also bound as a texture; GS (x, y) at pixel (x, y). One scene is open
+ * at a time, on the target being drawn (and its depth buffer); another target, or the CPU needing a target's pixels,
+ * ends it. Blending and the colour mask are part of a GXM fragment program: one per combination, made on first use.
+ * The GS scissor is a test in the fragment shader (GXM clips per tile only). */
+#include <stdlib.h>
+#include <string.h>
+#include <psp2/gxm.h>
+#include <psp2/kernel/sysmem.h>
+#include "hle.h"
+#include "hle_prof.h"
+#include "hle_vita_gxm.h"
+#include "ff12_gpu.h"
+#include "ff12_gpu_be.h"
+#include "ff12_gpu_shaders.h"
+
+#define ALIGN(x, a) (((x) + ((a) - 1)) & ~((size_t)(a) - 1))
+#define CTX hle_gxm_ctx
+
+/* ------------------------------------------------------------------ heaps */
+typedef struct {
+    const char *name;
+    uint8_t *base;
+    size_t size, top, used;
+    void **fl[32];
+    int nf[32], cf[32];
+} Heap;
+static Heap texheap = {"textures"}, rtheap = {"render targets"};
+
+static int cls_of(size_t n)
+{
+    int c = 8;
+    while (((size_t)1 << c) < n) c++;
+    return c;
+}
+static void heap_put(Heap *h, void *p, int c)
+{
+    if (h->nf[c] == h->cf[c]) {
+        h->cf[c] = h->cf[c] ? h->cf[c] * 2 : 16;
+        h->fl[c] = realloc(h->fl[c], (size_t)h->cf[c] * sizeof(void *));
+    }
+    h->fl[c][h->nf[c]++] = p;
+    h->used -= (size_t)1 << c;
+}
+static void *heap_take(Heap *h, size_t n, int *cls)
+{
+    int c = cls_of(n);
+    *cls = c;
+    void *p = NULL;
+    if (h->nf[c]) p = h->fl[c][--h->nf[c]];
+    else {
+        size_t sz = (size_t)1 << c, off = ALIGN(h->top, sz < 4096 ? sz : 4096);
+        if (off + sz > h->size) return NULL;
+        h->top = off + sz;
+        p = h->base + off;
+    }
+    h->used += (size_t)1 << c;
+    return p;
+}
+/* frees waiting for the GPU */
+typedef struct { Heap *h; void *p; int c; uint32_t ep; } Later;
+static Later *later;
+static int nlater, clater;
+static void heap_free(Heap *h, void *p, int c, uint32_t last_use)
+{
+    if (!p) return;
+    if (last_use != hle_gxm_epoch) { heap_put(h, p, c); return; }
+    if (nlater == clater) {
+        clater = clater ? clater * 2 : 256;
+        later = realloc(later, (size_t)clater * sizeof *later);
+    }
+    later[nlater++] = (Later){h, p, c, last_use};
+}
+static void reclaim(void)
+{
+    int w = 0;
+    for (int i = 0; i < nlater; i++)
+        if (later[i].ep != hle_gxm_epoch) heap_put(later[i].h, later[i].p, later[i].c);
+        else later[w++] = later[i];
+    nlater = w;
+}
+
+/* waits for the GPU, counted by reason */
+enum { FW_RTWRITE, FW_RTREAD, FW_TEXPART, FW_TEXMEM, FW_ARENA, FW_SELF, FW_N };
+static const char *const fw_name[FW_N] = {"RT write", "RT read", "texture part", "texture memory", "vertex memory",
+                                          "self copy"};
+static uint64_t fw_cnt[FW_N], cnt_orphan, cnt_scenes;
+static void finish(int why)
+{
+    fw_cnt[why]++;
+    hle_gxm_finish();
+    reclaim();
+}
+static void *alloc_or_wait(Heap *h, size_t n, int *cls)
+{
+    void *p = heap_take(h, n, cls);
+    if (!p && nlater) { finish(FW_TEXMEM); p = heap_take(h, n, cls); }
+    if (!p) {
+        static int warned;
+        if (warned++ < 4) LOG("GPU: the %s heap is full (%u KB used of %u KB), %u bytes asked\n", h->name,
+                              (unsigned)(h->used >> 10), (unsigned)(h->size >> 10), (unsigned)n);
+    }
+    return p;
+}
+
+/* per epoch: vertex data (and the index list, at the start of the block) */
+#define ARENA_SIZE (8u << 20)
+static uint8_t *arena;
+static size_t arena_top, arena_lo;
+static uint32_t arena_ep;
+static uint16_t *seq_idx;                          /* 0, 1, 2, ... */
+
+/* ------------------------------------------------------------------ objects */
+struct BeTex { SceGxmTexture tex; void *mem; int cls; int w, h, fmt, stride; uint32_t use; };
+struct BeRt { SceGxmTexture tex; SceGxmColorSurface surf; SceGxmRenderTarget *grt; void *mem; int cls, w, h; uint32_t use; };
+struct BeZb { SceGxmDepthStencilSurface ds; void *mem; int cls, w, h; };
+
+static SceGxmTexture dummy_tex;                    /* bound to samplers a draw does not use, or when memory ran out */
+
+static SceGxmRenderTarget *target_for(int w, int h)
+{
+    static struct { int w, h; SceGxmRenderTarget *t; } ts[16];
+    static int nts;
+    for (int i = 0; i < nts; i++) if (ts[i].w == w && ts[i].h == h) return ts[i].t;
+    if (nts == 16) return NULL;
+    SceGxmRenderTargetParams rp;
+    memset(&rp, 0, sizeof rp);
+    rp.width = (uint16_t)w;
+    rp.height = (uint16_t)h;
+    rp.scenesPerFrame = 8;                         /* scenes in flight on targets of this size (the maximum) */
+    rp.multisampleMode = SCE_GXM_MULTISAMPLE_NONE;
+    rp.driverMemBlock = -1;
+    SceGxmRenderTarget *t = NULL;
+    int e = sceGxmCreateRenderTarget(&rp, &t);
+    if (e < 0) { LOG("GPU: sceGxmCreateRenderTarget %dx%d: %08x\n", w, h, (unsigned)e); return NULL; }
+    ts[nts].w = w; ts[nts].h = h; ts[nts].t = t;
+    nts++;
+    return t;
+}
+
+static void tex_setup(SceGxmTexture *t, void *mem, int fmt, int w, int h)
+{
+    sceGxmTextureInitLinear(t, mem, fmt == BE_L8 ? SCE_GXM_TEXTURE_FORMAT_L8 : SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR,
+                            (unsigned)w, (unsigned)h, 0);
+    sceGxmTextureSetMinFilter(t, SCE_GXM_TEXTURE_FILTER_POINT);
+    sceGxmTextureSetMagFilter(t, SCE_GXM_TEXTURE_FILTER_POINT);
+    sceGxmTextureSetUAddrMode(t, SCE_GXM_TEXTURE_ADDR_CLAMP);
+    sceGxmTextureSetVAddrMode(t, SCE_GXM_TEXTURE_ADDR_CLAMP);
+}
+
+/* ------------------------------------------------------------------ programs */
+static SceGxmProgram *vs_prog, *fs_prog;
+static SceGxmShaderPatcherId fs_id;
+static SceGxmVertexProgram *vprog;
+static const SceGxmProgramParameter *p_scale, *p_tsize, *p_toff, *p_mode, *p_atest, *p_afix, *p_palon, *p_sc;
+static unsigned s_tex, s_pal;
+typedef struct { uint32_t key; SceGxmFragmentProgram *fp; } Fp;
+static Fp fps[96];
+static int nfps;
+
+static const SceGxmBlendFactor bfac[] = {
+    SCE_GXM_BLEND_FACTOR_ZERO, SCE_GXM_BLEND_FACTOR_ONE, SCE_GXM_BLEND_FACTOR_SRC_ALPHA,
+    SCE_GXM_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, SCE_GXM_BLEND_FACTOR_DST_ALPHA, SCE_GXM_BLEND_FACTOR_ONE_MINUS_DST_ALPHA,
+    SCE_GXM_BLEND_FACTOR_DST_COLOR};
+
+static SceGxmFragmentProgram *fprog(const BeDraw *d, int cmask)
+{
+    uint32_t key = (uint32_t)(d->blend ? 1 | d->beq << 1 | d->bsrc << 2 | d->bdst << 5 : 0) | (uint32_t)cmask << 8;
+    for (int i = 0; i < nfps; i++) if (fps[i].key == key) return fps[i].fp;
+    SceGxmBlendInfo bl;
+    memset(&bl, 0, sizeof bl);
+    bl.colorMask = (uint8_t)(((cmask & 1) ? SCE_GXM_COLOR_MASK_R : 0) | ((cmask & 2) ? SCE_GXM_COLOR_MASK_G : 0) |
+                             ((cmask & 4) ? SCE_GXM_COLOR_MASK_B : 0) | ((cmask & 8) ? SCE_GXM_COLOR_MASK_A : 0));
+    bl.colorFunc = d->blend ? (d->beq == BE_REVSUB ? SCE_GXM_BLEND_FUNC_REVERSE_SUBTRACT : SCE_GXM_BLEND_FUNC_ADD)
+                            : SCE_GXM_BLEND_FUNC_NONE;
+    bl.alphaFunc = d->blend ? SCE_GXM_BLEND_FUNC_ADD : SCE_GXM_BLEND_FUNC_NONE;
+    bl.colorSrc = d->blend ? bfac[d->bsrc] : SCE_GXM_BLEND_FACTOR_ONE;
+    bl.colorDst = d->blend ? bfac[d->bdst] : SCE_GXM_BLEND_FACTOR_ZERO;
+    bl.alphaSrc = SCE_GXM_BLEND_FACTOR_ONE;
+    bl.alphaDst = SCE_GXM_BLEND_FACTOR_ZERO;
+    SceGxmFragmentProgram *fp = NULL;
+    int e = sceGxmShaderPatcherCreateFragmentProgram(hle_gxm_patcher, fs_id, SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4,
+                                                     SCE_GXM_MULTISAMPLE_NONE, &bl, vs_prog, &fp);
+    if (e < 0) { LOG("GPU: fragment program %03x: %08x\n", key, (unsigned)e); return NULL; }
+    if (nfps < (int)(sizeof fps / sizeof fps[0])) { fps[nfps].key = key; fps[nfps].fp = fp; nfps++; }
+    return fp;
+}
+
+const char *be_name(void) { return "sceGxm"; }
+
+static const SceGxmProgramParameter *param(const SceGxmProgram *p, const char *n)
+{
+    const SceGxmProgramParameter *q = sceGxmProgramFindParameterByName(p, n);
+    if (!q) LOG("GPU: shader parameter %s not found\n", n);
+    return q;
+}
+
+int be_init(void)
+{
+    if (!hle_gxm_init()) return 0;
+    LOG("GPU: compiling the GS shaders\n");
+    hle_plat_log_flush();
+    vs_prog = hle_gxm_compile(vs_gxm, 0, "GS");
+    fs_prog = hle_gxm_compile(fs_gxm, 1, "GS");
+    if (!vs_prog || !fs_prog) return 0;
+    SceGxmShaderPatcherId vs_id = hle_gxm_register(vs_prog);
+    fs_id = hle_gxm_register(fs_prog);
+    if (!vs_id || !fs_id) return 0;
+    SceGxmVertexAttribute at[3];
+    memset(at, 0, sizeof at);
+    const char *an[3] = {"a_pos", "a_col", "a_stq"};
+    uint16_t off[3] = {0, 12, 16};
+    uint8_t fmt[3] = {SCE_GXM_ATTRIBUTE_FORMAT_F32, SCE_GXM_ATTRIBUTE_FORMAT_U8N, SCE_GXM_ATTRIBUTE_FORMAT_F32};
+    uint8_t cnt[3] = {3, 4, 3};
+    for (int i = 0; i < 3; i++) {
+        const SceGxmProgramParameter *q = param(vs_prog, an[i]);
+        if (!q) return 0;
+        at[i].offset = off[i]; at[i].format = fmt[i]; at[i].componentCount = cnt[i];
+        at[i].regIndex = (uint16_t)sceGxmProgramParameterGetResourceIndex(q);
+    }
+    SceGxmVertexStream st = {sizeof(Vtx), SCE_GXM_INDEX_SOURCE_INDEX_16BIT};
+    int e = sceGxmShaderPatcherCreateVertexProgram(hle_gxm_patcher, vs_id, at, 3, &st, 1, &vprog);
+    if (e < 0) { LOG("GPU: vertex program: %08x\n", (unsigned)e); return 0; }
+    p_scale = param(vs_prog, "u_scale");
+    p_tsize = param(fs_prog, "u_tsize"); p_toff = param(fs_prog, "u_toff"); p_mode = param(fs_prog, "u_mode");
+    p_atest = param(fs_prog, "u_atest"); p_afix = param(fs_prog, "u_afix"); p_palon = param(fs_prog, "u_palon");
+    p_sc = param(fs_prog, "u_sc");
+    const SceGxmProgramParameter *pt = param(fs_prog, "u_tex"), *pp = param(fs_prog, "u_pal");
+    if (!p_scale || !p_tsize || !p_toff || !p_mode || !p_atest || !p_afix || !p_palon || !p_sc || !pt || !pp) return 0;
+    s_tex = sceGxmProgramParameterGetResourceIndex(pt);
+    s_pal = sceGxmProgramParameterGetResourceIndex(pp);
+
+    /* memory: the vertex arena, the heaps (smaller when the system has less) */
+    SceUID uid;
+    arena = hle_gxm_mem_alloc(SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_NC_RW, ARENA_SIZE, &uid);
+    if (!arena) { LOG("GPU: no memory for vertex data\n"); return 0; }
+    seq_idx = (uint16_t *)arena;
+    for (int i = 0; i < 8192; i++) seq_idx[i] = (uint16_t)i;
+    uint32_t *dz = (uint32_t *)(arena + 16384);
+    memset(dz, 0, 8 * 8 * 4);
+    tex_setup(&dummy_tex, dz, BE_RGBA8, 8, 8);
+    arena_lo = arena_top = 16384 + 256;
+    Heap *hs[2] = {&texheap, &rtheap};
+    size_t want[2] = {40u << 20, 24u << 20};
+    for (int i = 0; i < 2; i++) {
+        unsigned type = (i == 1 && ff12_gpu_rtmem) ? SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_NC_RW
+                                                    : SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW;
+        for (size_t sz = want[i]; sz >= (4u << 20) && !hs[i]->base; sz /= 2) {
+            hs[i]->base = hle_gxm_mem_alloc(type, sz, &uid);
+            hs[i]->size = sz;
+        }
+        if (!hs[i]->base) { LOG("GPU: no memory for the %s heap\n", hs[i]->name); return 0; }
+        LOG("GPU: %s heap: %u KB of %s\n", hs[i]->name, (unsigned)(hs[i]->size >> 10),
+            type == SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW ? "CDRAM" : "main memory");
+    }
+    return 1;
+}
+
+/* ------------------------------------------------------------------ textures */
+BeTex *be_tex_new(int w, int h, int fmt, const void *px)
+{
+    BeTex *t = calloc(1, sizeof *t);
+    if (!t) return NULL;
+    t->w = w; t->h = h; t->fmt = fmt; t->stride = (int)ALIGN(w, 8);
+    t->mem = alloc_or_wait(&texheap, (size_t)t->stride * h * (fmt == BE_L8 ? 1 : 4), &t->cls);
+    if (t->mem) tex_setup(&t->tex, t->mem, fmt, w, h);
+    else t->tex = dummy_tex;
+    if (px) be_tex_write(t, 0, 0, w, h, px);
+    return t;
+}
+
+void be_tex_write(BeTex *t, int x, int y, int w, int h, const void *px)
+{
+    if (!t->mem) return;
+    int bpp = t->fmt == BE_L8 ? 1 : 4;
+    if (t->use == hle_gxm_epoch) {                 /* the GPU may still read it */
+        if (x == 0 && y == 0 && w == t->w && h == t->h) {   /* all of it: new memory, the old one freed later */
+            int c;
+            void *n = heap_take(&texheap, (size_t)t->stride * t->h * bpp, &c);
+            if (n) {
+                heap_free(&texheap, t->mem, t->cls, t->use);
+                t->mem = n; t->cls = c;
+                tex_setup(&t->tex, n, t->fmt, t->w, t->h);
+                cnt_orphan++;
+            } else finish(FW_TEXMEM);
+        } else finish(FW_TEXPART);
+    }
+    const uint8_t *s = px;
+    uint8_t *d = (uint8_t *)t->mem + ((size_t)y * t->stride + x) * bpp;
+    for (int r = 0; r < h; r++) memcpy(d + (size_t)r * t->stride * bpp, s + (size_t)r * w * bpp, (size_t)w * bpp);
+}
+
+void be_tex_free(BeTex *t)
+{
+    if (!t) return;
+    heap_free(&texheap, t->mem, t->cls, t->use);
+    free(t);
+}
+
+/* ------------------------------------------------------------------ render targets, depth */
+static BeRt *srt;                                  /* the open scene's target and depth buffer */
+static BeZb *szb;
+static void scene_end(void)
+{
+    if (!srt) return;
+    sceGxmEndScene(CTX, NULL, NULL);
+    srt = NULL;
+    szb = NULL;
+}
+
+BeRt *be_rt_new(int w, int h)
+{
+    BeRt *r = calloc(1, sizeof *r);
+    if (!r) return NULL;
+    r->w = w; r->h = h;
+    r->grt = target_for(w, h);
+    r->mem = alloc_or_wait(&rtheap, (size_t)w * h * 4, &r->cls);
+    if (!r->mem || !r->grt) { LOG("GPU: render target %dx%d not made\n", w, h); free(r); return NULL; }
+    memset(r->mem, 0, (size_t)w * h * 4);
+    sceGxmColorSurfaceInit(&r->surf, SCE_GXM_COLOR_FORMAT_U8U8U8U8_ABGR, SCE_GXM_COLOR_SURFACE_LINEAR,
+                           SCE_GXM_COLOR_SURFACE_SCALE_NONE, SCE_GXM_OUTPUT_REGISTER_SIZE_32BIT, (unsigned)w, (unsigned)h,
+                           (unsigned)w, r->mem);
+    tex_setup(&r->tex, r->mem, BE_RGBA8, w, h);
+    return r;
+}
+
+void be_rt_free(BeRt *r)
+{
+    if (!r) return;
+    if (srt == r) hle_gxm_close_scene();
+    heap_free(&rtheap, r->mem, r->cls, r->use);
+    free(r);
+}
+
+void be_rt_write_begin(BeRt *r) { if (r->use == hle_gxm_epoch) finish(FW_RTWRITE); }
+void be_rt_write(BeRt *r, int x, int y, int w, int h, const uint32_t *px)
+{
+    uint32_t *d = (uint32_t *)r->mem + (size_t)y * r->w + x;
+    for (int k = 0; k < h; k++) memcpy(d + (size_t)k * r->w, px + (size_t)k * w, (size_t)w * 4);
+}
+void be_rt_write_end(BeRt *r) { (void)r; }
+
+void be_rt_read(BeRt *r, int x, int y, int w, int h, uint32_t *px)
+{
+    if (r->use == hle_gxm_epoch) finish(FW_RTREAD);
+    const uint32_t *s = (const uint32_t *)r->mem + (size_t)y * r->w + x;
+    for (int k = 0; k < h; k++) memcpy(px + (size_t)k * w, s + (size_t)k * r->w, (size_t)w * 4);
+}
+
+uintptr_t be_rt_handle(BeRt *r)
+{
+    if (srt == r) hle_gxm_close_scene();           /* the screen's scene samples it next */
+    r->use = hle_gxm_epoch;
+    return (uintptr_t)&r->tex;
+}
+
+BeZb *be_zb_new(int w, int h)
+{
+    BeZb *z = calloc(1, sizeof *z);
+    if (!z) return NULL;
+    int aw = (int)ALIGN(w, 32), ah = (int)ALIGN(h, 32);
+    z->w = w; z->h = h;
+    z->mem = alloc_or_wait(&rtheap, (size_t)aw * ah * 4, &z->cls);
+    if (!z->mem) { free(z); return NULL; }
+    memset(z->mem, 0, (size_t)aw * ah * 4);
+    sceGxmDepthStencilSurfaceInit(&z->ds, SCE_GXM_DEPTH_STENCIL_FORMAT_DF32, SCE_GXM_DEPTH_STENCIL_SURFACE_TILED,
+                                  (unsigned)aw, z->mem, NULL);
+    sceGxmDepthStencilSurfaceSetForceLoadMode(&z->ds, SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_ENABLED);   /* kept between */
+    sceGxmDepthStencilSurfaceSetForceStoreMode(&z->ds, SCE_GXM_DEPTH_STENCIL_FORCE_STORE_ENABLED); /* scenes */
+    return z;
+}
+
+/* ------------------------------------------------------------------ drawing */
+static void scene_begin(BeRt *r, BeZb *z)
+{
+    if (srt == r && (!z || z == szb)) return;
+    hle_gxm_close_scene();
+    int e = sceGxmBeginScene(CTX, 0, r->grt, NULL, NULL, NULL, &r->surf, z ? &z->ds : NULL);
+    if (e < 0) {
+        static int warned;
+        if (warned++ < 8) LOG("GPU: sceGxmBeginScene %dx%d: %08x\n", r->w, r->h, (unsigned)e);
+        return;
+    }
+    hle_gxm_scene_owner(scene_end);
+    srt = r; szb = z;
+    cnt_scenes++;
+    sceGxmSetDefaultRegionClipAndViewport(CTX, (unsigned)r->w, (unsigned)r->h);
+    sceGxmSetViewport(CTX, r->w / 2.0f, r->w / 2.0f, r->h / 2.0f, r->h / 2.0f, 0.5f, 0.5f);   /* y down, z 0..1 */
+    sceGxmSetCullMode(CTX, SCE_GXM_CULL_NONE);
+    sceGxmSetVertexProgram(CTX, vprog);
+}
+
+/* a copy of the target, for drawing into it while sampling it */
+static BeRt *self_copy(BeRt *r)
+{
+    static BeRt *scratch;
+    if (scratch && (scratch->w != r->w || scratch->h != r->h)) { be_rt_free(scratch); scratch = NULL; }
+    if (!scratch) scratch = be_rt_new(r->w, r->h);
+    if (!scratch) return NULL;
+    finish(FW_SELF);
+    int e = sceGxmTransferCopy((uint32_t)r->w, (uint32_t)r->h, 0, 0, SCE_GXM_TRANSFER_COLORKEY_NONE,
+                               SCE_GXM_TRANSFER_FORMAT_U8U8U8U8_ABGR, SCE_GXM_TRANSFER_LINEAR, r->mem, 0, 0, r->w * 4,
+                               SCE_GXM_TRANSFER_FORMAT_U8U8U8U8_ABGR, SCE_GXM_TRANSFER_LINEAR, scratch->mem, 0, 0,
+                               r->w * 4, NULL, 0, NULL);
+    if (e < 0) memcpy(scratch->mem, r->mem, (size_t)r->w * r->h * 4);
+    else sceGxmTransferFinish();
+    return scratch;
+}
+
+static void *arena_get(size_t n)
+{
+    if (arena_ep != hle_gxm_epoch) { arena_ep = hle_gxm_epoch; arena_top = arena_lo; reclaim(); }
+    if (arena_top + n > ARENA_SIZE) {
+        finish(FW_ARENA);
+        arena_ep = hle_gxm_epoch;
+        arena_top = arena_lo;
+    }
+    void *p = arena + arena_top;
+    arena_top += ALIGN(n, 16);
+    return p;
+}
+
+static void set_uniforms(const BeDraw *d, const float *atest)
+{
+    void *vb, *fb;
+    sceGxmReserveVertexDefaultUniformBuffer(CTX, &vb);
+    float sc[2] = {2.0f / (float)d->rt->w, 2.0f / (float)d->rt->h};
+    sceGxmSetUniformDataF(vb, p_scale, 0, 2, sc);
+    sceGxmReserveFragmentDefaultUniformBuffer(CTX, &fb);
+    sceGxmSetUniformDataF(fb, p_tsize, 0, 4, d->tsize);
+    sceGxmSetUniformDataF(fb, p_toff, 0, 4, d->toff);
+    sceGxmSetUniformDataF(fb, p_mode, 0, 4, d->mode);
+    sceGxmSetUniformDataF(fb, p_atest, 0, 4, atest);
+    sceGxmSetUniformDataF(fb, p_afix, 0, 1, &d->afix);
+    sceGxmSetUniformDataF(fb, p_palon, 0, 1, &d->palon);
+    float s[4] = {(float)d->sx, (float)d->sy, (float)(d->sx + d->sw), (float)(d->sy + d->sh)};
+    if (d->sx <= 0 && d->sy <= 0 && d->sx + d->sw >= d->rt->w && d->sy + d->sh >= d->rt->h) s[0] = -1.0f;   /* all */
+    sceGxmSetUniformDataF(fb, p_sc, 0, 4, s);
+}
+
+static const SceGxmDepthFunc dfunc[] = {SCE_GXM_DEPTH_FUNC_ALWAYS, SCE_GXM_DEPTH_FUNC_NEVER, SCE_GXM_DEPTH_FUNC_ALWAYS,
+                                        SCE_GXM_DEPTH_FUNC_GREATER_EQUAL, SCE_GXM_DEPTH_FUNC_GREATER};
+
+void be_draw(const BeDraw *d, const Vtx *v, int n)
+{
+    BeRt *r = d->rt;
+    if (!r || n <= 0) return;
+    if (n > 8192) n = 8192;
+    const SceGxmTexture *tx = &dummy_tex;
+    if (d->tex_rt == r) { BeRt *c = self_copy(r); if (c) { tx = &c->tex; c->use = hle_gxm_epoch; } }
+    else if (d->tex_rt) { tx = &d->tex_rt->tex; d->tex_rt->use = hle_gxm_epoch; }
+    else if (d->tex) { tx = &d->tex->tex; d->tex->use = hle_gxm_epoch; }
+    void *vd = arena_get((size_t)n * sizeof(Vtx));
+    memcpy(vd, v, (size_t)n * sizeof(Vtx));
+    scene_begin(r, d->zb);
+    if (srt != r) return;
+    r->use = hle_gxm_epoch;
+    int zon = szb && d->zb && d->depth != DT_OFF;
+    sceGxmSetFrontDepthFunc(CTX, zon ? dfunc[d->depth] : SCE_GXM_DEPTH_FUNC_ALWAYS);
+    sceGxmSetFrontDepthWriteEnable(CTX, szb && d->zb && d->zwrite ? SCE_GXM_DEPTH_WRITE_ENABLED : SCE_GXM_DEPTH_WRITE_DISABLED);
+    SceGxmFragmentProgram *fp = fprog(d, d->cmask);
+    if (!fp) return;
+    sceGxmSetFragmentProgram(CTX, fp);
+    sceGxmSetFragmentTexture(CTX, s_tex, tx);
+    if (d->pal) d->pal->use = hle_gxm_epoch;
+    sceGxmSetFragmentTexture(CTX, s_pal, d->pal ? &d->pal->tex : &dummy_tex);
+    sceGxmSetVertexStream(CTX, 0, vd);
+    PZ_SCOPE(gpudraw);
+    set_uniforms(d, d->atest);
+    sceGxmDraw(CTX, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U16, seq_idx, (unsigned)n);
+    if (d->pass2) {                                /* the pixels that failed the alpha test */
+        float at[4] = {d->atest[0], d->atest[1], d->atest[2], 1.0f};
+        if (d->pass2 == 1) {
+            SceGxmFragmentProgram *f0 = fprog(d, 0);
+            if (!f0) return;
+            sceGxmSetFragmentProgram(CTX, f0);
+        } else sceGxmSetFrontDepthWriteEnable(CTX, SCE_GXM_DEPTH_WRITE_DISABLED);
+        sceGxmSetFragmentTexture(CTX, s_tex, tx);
+        sceGxmSetFragmentTexture(CTX, s_pal, d->pal ? &d->pal->tex : &dummy_tex);
+        set_uniforms(d, at);
+        sceGxmDraw(CTX, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U16, seq_idx, (unsigned)n);
+    }
+}
+
+void be_stats(void)
+{
+    LOG("GPU sceGxm: %llu scenes; waits for the GPU: RT write %llu, RT read %llu, texture part %llu, texture memory %llu, "
+        "vertex memory %llu, self copy %llu; textures given new memory %llu; heaps: textures %u / %u KB, render targets "
+        "%u / %u KB; %d fragment programs\n", (unsigned long long)cnt_scenes, (unsigned long long)fw_cnt[FW_RTWRITE],
+        (unsigned long long)fw_cnt[FW_RTREAD], (unsigned long long)fw_cnt[FW_TEXPART], (unsigned long long)fw_cnt[FW_TEXMEM],
+        (unsigned long long)fw_cnt[FW_ARENA], (unsigned long long)fw_cnt[FW_SELF], (unsigned long long)cnt_orphan,
+        (unsigned)(texheap.used >> 10), (unsigned)(texheap.size >> 10), (unsigned)(rtheap.used >> 10),
+        (unsigned)(rtheap.size >> 10), nfps);
+    (void)fw_name;
+}

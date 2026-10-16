@@ -15,6 +15,7 @@ extern int ff12_gpu_on;
    1 glFinish + glTexSubImage2D + the texture attached again, 2 the same without glFinish */
 extern int ff12_gpu_rtsync;
 extern int ff12_gpu_disable;                       /* --gpu 0: the software rasteriser */
+extern int ff12_gpu_rtmem;                         /* --rtmem 1: render targets in main memory (sceGxm; default CDRAM) */
 
 int ff12_gpu_init(void);                           /* 0 = no GPU context (the software path stays) */
 /* one primitive: prim = the PRIM attributes in effect, ctxt 0 / 1; nv = 1 (point), 2 (line, sprite), 3 (triangle) */
@@ -34,7 +35,7 @@ int ff12_gpu_display_tex(uint64_t dispfb, int w, int h, uintptr_t *tex, float uv
 /* the display buffer read back as RGB (host dumps); 0 = not a GPU buffer */
 int ff12_gpu_display_rgb(uint64_t dispfb, uint8_t *rgb, int w, int h);
 
-/* the GL back-end's context: the host makes one (src/host/ff12_gpu_egl.c); the Vita's platform layer has vitaGL's */
+/* the GL back-end's context (the host: src/host/ff12_gpu_egl.c) */
 int ff12_gpu_context(void);
 
 #endif

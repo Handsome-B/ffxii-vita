@@ -3,7 +3,7 @@
 #ifndef FF12_GPU_SHADERS_H
 #define FF12_GPU_SHADERS_H
 
-static const char *const vs_src =
+static const char *const vs_src __attribute__((unused)) =
     "attribute vec3 a_pos;\n"
     "attribute vec4 a_col;\n"
     "attribute vec3 a_stq;\n"
@@ -15,7 +15,7 @@ static const char *const vs_src =
     "  v_stq = a_stq;\n"
     "  gl_Position = vec4(a_pos.x * u_scale.x - 1.0, a_pos.y * u_scale.y - 1.0, a_pos.z * 2.0 - 1.0, 1.0);\n"
     "}\n";
-static const char *const fs_src =
+static const char *const fs_src __attribute__((unused)) =
     "#ifdef GL_ES\nprecision highp float;\n#endif\n"
     "uniform sampler2D u_tex;\n"
     "uniform vec4 u_tsize;\n"      /* tw, th (the GS texture), the bound texture's width, height */
@@ -54,14 +54,14 @@ static const char *const fs_src =
     "}\n";
 
 /* the Vita: the same shaders in Cg, for the system's shader compiler (vitaGL's GLSL translator is not used) */
-static const char *const vs_cg =
+static const char *const vs_cg __attribute__((unused)) =
     "void main(float3 a_pos, float4 a_col, float3 a_stq, uniform float2 u_scale,\n"
     "          float4 out v_position : POSITION, float4 out v_col : TEXCOORD0, float3 out v_stq : TEXCOORD1) {\n"
     "  v_col = a_col * 255.0;\n"
     "  v_stq = a_stq;\n"
     "  v_position = float4(a_pos.x * u_scale.x - 1.0, a_pos.y * u_scale.y - 1.0, a_pos.z * 2.0 - 1.0, 1.0);\n"
     "}\n";
-static const char *const fs_cg =
+static const char *const fs_cg __attribute__((unused)) =
     "float wrapc(float x, float n) { return x - n * floor(x / n); }\n"
     "float4 main(float4 v_col : TEXCOORD0, float3 v_stq : TEXCOORD1, uniform sampler2D u_tex, uniform float4 u_tsize,\n"
     "            uniform float4 u_toff, uniform float4 u_mode, uniform float4 u_atest, uniform float u_afix,\n"
@@ -95,7 +95,7 @@ static const char *const fs_cg =
 
 /* sceGxm: the Cg shaders above (keep them in step) plus the scissor, which GXM clips only per tile: v_pix is the pixel
    position (a_pos is in window coordinates already), u_sc the scissor (x0, y0, x1 + 1, y1 + 1; x0 < 0: off) */
-static const char *const vs_gxm =
+static const char *const vs_gxm __attribute__((unused)) =
     "void main(float3 a_pos, float4 a_col, float3 a_stq, uniform float2 u_scale,\n"
     "          float4 out v_position : POSITION, float4 out v_col : TEXCOORD0, float3 out v_stq : TEXCOORD1,\n"
     "          float2 out v_pix : TEXCOORD2) {\n"
@@ -104,7 +104,7 @@ static const char *const vs_gxm =
     "  v_pix = a_pos.xy;\n"
     "  v_position = float4(a_pos.x * u_scale.x - 1.0, a_pos.y * u_scale.y - 1.0, a_pos.z * 2.0 - 1.0, 1.0);\n"
     "}\n";
-static const char *const fs_gxm =
+static const char *const fs_gxm __attribute__((unused)) =
     "float wrapc(float x, float n) { return x - n * floor(x / n); }\n"
     "float4 main(float4 v_col : TEXCOORD0, float3 v_stq : TEXCOORD1, float2 v_pix : TEXCOORD2,\n"
     "            uniform sampler2D u_tex, uniform float4 u_tsize,\n"

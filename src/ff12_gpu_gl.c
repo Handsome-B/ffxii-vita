@@ -1,7 +1,7 @@
-/* ff12_gpu_gl.c - the OpenGL ES 2 back-end of the GPU path (ff12_gpu_be.h): EGL + Mesa on the host, vitaGL on the
- * Vita (unless FF12_GXM: the sceGxm back-end, src/vita/ff12_gpu_gxm.c). A render target is a texture + framebuffer
+/* ff12_gpu_gl.c - the OpenGL ES 2 back-end of the GPU path (ff12_gpu_be.h) on the host (EGL + Mesa); the Vita has
+ * src/vita/ff12_gpu_gxm.c. The Cg shader path (HLE_VITA) is the earlier vitaGL back-end's, kept for reference. A render target is a texture + framebuffer
  * object, GS (x, y) at texel (x, y); a depth buffer is a renderbuffer, attached when a draw uses it. */
-#if !defined(HLE_VITA) || !defined(FF12_GXM)
+#ifndef HLE_VITA
 #include <stdlib.h>
 #include <string.h>
 #ifdef HLE_VITA
@@ -283,6 +283,8 @@ static GLenum bf(int f)
     default: return GL_DST_COLOR;
     }
 }
+
+void be_stats(void) {}
 
 void be_draw(const BeDraw *d, const Vtx *v, int n)
 {
