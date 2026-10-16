@@ -361,6 +361,50 @@ static const char *fs_src =
     "  if (u_afix >= 0.0) c.a = u_afix;\n"
     "  gl_FragColor = vec4(c.rgb / 255.0, min(c.a / 128.0, 1.0));\n"
     "}\n";
+
+#ifdef HLE_VITA
+/* the Vita: the same shaders in Cg, compiled by the system's shader compiler without vitaGL's GLSL translator */
+#define VS_TYPE GL_CG_VERTEX_SHADER_EXT
+#define FS_TYPE GL_CG_FRAGMENT_SHADER_EXT
+static const char *vs_cg =
+    "void main(float3 a_pos, float4 a_col, float3 a_stq, uniform float2 u_scale,\n"
+    "          float4 out v_position : POSITION, float4 out v_col : TEXCOORD0, float3 out v_stq : TEXCOORD1) {\n"
+    "  v_col = a_col * 255.0;\n"
+    "  v_stq = a_stq;\n"
+    "  v_position = float4(a_pos.x * u_scale.x - 1.0, a_pos.y * u_scale.y - 1.0, a_pos.z * 2.0 - 1.0, 1.0);\n"
+    "}\n";
+static const char *fs_cg =
+    "float wrapc(float x, float n) { return x - n * floor(x / n); }\n"
+    "float4 main(float4 v_col : TEXCOORD0, float3 v_stq : TEXCOORD1, uniform sampler2D u_tex, uniform float4 u_tsize,\n"
+    "            uniform float4 u_toff, uniform float4 u_mode, uniform float4 u_atest, uniform float u_afix) : COLOR {\n"
+    "  float4 c = floor(v_col);\n"
+    "  if (u_toff.w > 0.5) {\n"
+    "    float2 uv = v_stq.xy;\n"
+    "    if (u_mode.z < 0.5) uv = v_stq.xy / v_stq.z * u_tsize.xy;\n"
+    "    uv = floor(uv);\n"
+    "    if (wrapc(u_mode.w, 2.0) > 0.5) uv.x = clamp(uv.x, 0.0, u_tsize.x - 1.0); else uv.x = wrapc(uv.x, u_tsize.x);\n"
+    "    if (u_mode.w > 1.5) uv.y = clamp(uv.y, 0.0, u_tsize.y - 1.0); else uv.y = wrapc(uv.y, u_tsize.y);\n"
+    "    float4 t = tex2D(u_tex, (uv + u_toff.xy + 0.5) / u_tsize.zw);\n"
+    "    t = floor(float4(t.rgb * 255.0, t.a * u_toff.z) + 0.5);\n"
+    "    if (u_mode.x < 0.5) { c.rgb = floor(t.rgb * c.rgb / 128.0); if (u_mode.y > 0.5) c.a = floor(t.a * c.a / 128.0); }\n"
+    "    else if (u_mode.x < 1.5) { c.rgb = t.rgb; if (u_mode.y > 0.5) c.a = t.a; }\n"
+    "    else { c.rgb = floor(t.rgb * c.rgb / 128.0) + c.a; if (u_mode.y > 0.5) { if (u_mode.x < 2.5) c.a = t.a + c.a; else c.a = t.a; } }\n"
+    "    c = clamp(c, 0.0, 255.0);\n"
+    "  }\n"
+    "  if (u_atest.x > 0.5) {\n"
+    "    float a = c.a, r = u_atest.z, m = u_atest.y, pass = 0.0;\n"
+    "    if (m < 0.5) pass = 0.0; else if (m < 1.5) pass = 1.0; else if (m < 2.5) pass = a < r ? 1.0 : 0.0;\n"
+    "    else if (m < 3.5) pass = a <= r ? 1.0 : 0.0; else if (m < 4.5) pass = a == r ? 1.0 : 0.0;\n"
+    "    else if (m < 5.5) pass = a >= r ? 1.0 : 0.0; else if (m < 6.5) pass = a > r ? 1.0 : 0.0; else pass = a != r ? 1.0 : 0.0;\n"
+    "    if ((pass > 0.5) == (u_atest.w > 0.5)) discard;\n"
+    "  }\n"
+    "  if (u_afix >= 0.0) c.a = u_afix;\n"
+    "  return float4(c.rgb / 255.0, min(c.a / 128.0, 1.0));\n"
+    "}\n";
+#else
+#define VS_TYPE GL_VERTEX_SHADER
+#define FS_TYPE GL_FRAGMENT_SHADER
+#endif
 static GLuint prog;
 static GLint u_scale, u_tsize, u_toff, u_mode, u_atest, u_afix, u_tex, a_pos, a_col, a_stq;
 
@@ -375,6 +419,7 @@ static GLuint compile(GLenum type, const char *src)
         char log[1024] = "";
         glGetShaderInfoLog(s, sizeof log, NULL, log);
         LOG("GPU: shader compile failed: %s\n", log);
+        return 0;
     }
     return s;
 }
@@ -394,7 +439,17 @@ static int bkey_ok;
 int ff12_gpu_init(void)
 {
     if (!ff12_gpu_context()) return 0;
-    GLuint vs = compile(GL_VERTEX_SHADER, vs_src), fs = compile(GL_FRAGMENT_SHADER, fs_src);
+#ifdef HLE_VITA
+    const char *vsrc = vs_cg, *fsrc = fs_cg;
+#else
+    const char *vsrc = vs_src, *fsrc = fs_src;
+#endif
+    LOG("GPU: compiling the GS shaders\n");
+    hle_plat_log_flush();                          /* a crash in the shader compiler must not lose the log */
+    GLuint vs = compile(VS_TYPE, vsrc), fs = compile(FS_TYPE, fsrc);
+    if (!vs || !fs) { hle_plat_log_flush(); return 0; }
+    LOG("GPU: linking\n");
+    hle_plat_log_flush();
     prog = glCreateProgram();
     glAttachShader(prog, vs);
     glAttachShader(prog, fs);
@@ -408,6 +463,7 @@ int ff12_gpu_init(void)
         char log[1024] = "";
         glGetProgramInfoLog(prog, sizeof log, NULL, log);
         LOG("GPU: shader link failed: %s\n", log);
+        hle_plat_log_flush();
         return 0;
     }
     a_pos = 0; a_col = 1; a_stq = 2;
