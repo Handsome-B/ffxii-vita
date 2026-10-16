@@ -856,6 +856,11 @@ static float zf(uint32_t z, int zpsm)
 static void put(const GsVertex *g, float x, float y, float z, const GsVertex *col, float s, float t, float q, int fst)
 {
     Vtx *o = &bv[nbv++];
+    /* the GS samples pixel (x, y) at the integer point and owns a primitive's top and left edges, not the bottom and
+       right ones; GL samples at x + 0.5 with its own tie rule. Half a pixel less a bias finer than the GS's 1/16:
+       no sample lies exactly on an edge, and an edge on a sample point goes to the primitive below / right of it. */
+    x += 0.5f - 1.0f / 64.0f;
+    y += 0.5f - 1.0f / 64.0f;
     o->x = x; o->y = y; o->z = z;
     if (x < bb_x0) bb_x0 = x;
     if (x > bb_x1) bb_x1 = x;
