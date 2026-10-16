@@ -43,7 +43,7 @@ cfg = "ps2rc.cfg"                          # the PSP run options file next to th
 # cfg_legacy = "old.cfg"                  # an older name of it: read only when cfg is not there (folders made by
                                            # an earlier version); a converter update moves its values into cfg
 psp_module = "PS2RC"                       # the PSP module name
-zones = [["vif1", "ff12.vif1", 0, 1], ["vu1", "ff12.vu1", 0, 1], ["gs", "ff12.gs", 0, 1], ["gstrx", "ff12.gs.upload", 0, 1], ["gsclut", "ff12.gs.clut", 0, 1], ["gsdraw", "ff12.gs.draw", 0, 1]]   # extra profiler zones of the pack's modules (id, display name, flags, rate)
+zones = [["vif1", "ff12.vif1", 0, 1], ["vu1", "ff12.vu1", 0, 1], ["gs", "ff12.gs", 0, 1], ["gstrx", "ff12.gs.upload", 0, 1], ["gsclut", "ff12.gs.clut", 0, 1], ["gsdraw", "ff12.gs.draw", 0, 1], ["gpu", "ff12.gpu.flush", 0, 1]]   # extra profiler zones of the pack's modules (id, display name, flags, rate)
 # boot_arg0 = 'cdrom0:\SLUS_000.00;1'      # argv[0] the kernel passes to main (default from boot_elf)
 
 # [symbols]                                # guest data addresses the core touches (named, see hle/core/hle_sce.c)
@@ -70,6 +70,7 @@ iop_modules = ["SIO2D.IRX={work}/iop/sio2d.c", "DBCMAN.IRX={work}/iop/dbcman.c",
 # audio_sources = []                       # compiled with AUDIO=1 only (a sound-driver model)
 defines = ["HLE_HAVE_VU0_MICRO"]                            # -D flags for the HLE sources
 # psp_ldflags = []                         # extra PSP link flags (e.g. -Wl,--wrap=...)
+host_ldflags = ["-lEGL", "-lGLESv2"]           # the GPU back-end on the host: headless EGL + OpenGL ES 2 (Mesa)
 # zones = "zones.def"                      # profiler zones on guest functions
 # textpatch = "textpatch.tsv"              # "<function>\t<old text>\t<new text>" patches of the generated C
 trapset = "{work}/trapset.txt"             # functions whose accesses may reach hardware registers

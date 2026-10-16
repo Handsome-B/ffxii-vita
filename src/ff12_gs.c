@@ -7,6 +7,7 @@
 #include "ff12_gs.h"
 #include "hle.h"
 #include "hle_prof.h"
+#include "ff12_gpu.h"
 
 uint32_t *gs_mem;
 GsRegs gs_regs;
@@ -173,6 +174,11 @@ static void wr_pix(int psm, uint32_t bp, uint32_t bw, int x, int y, uint32_t v)
     }
 }
 
+/* for the GPU back-end (ff12_gpu.c) */
+uint32_t gs_rd_pix(int psm, uint32_t bp, uint32_t bw, int x, int y) { return rd_pix(psm, bp, bw, x, y); }
+void gs_wr_pix(int psm, uint32_t bp, uint32_t bw, int x, int y, uint32_t v) { wr_pix(psm, bp, bw, x, y, v); }
+uint32_t gs_clut_ver;                              /* bumped when the CLUT buffer changes */
+
 static int psm_bits(int psm)
 {
     switch (psm) {
@@ -198,12 +204,19 @@ static void trx_start(void)
     trx_nbits = 0;
     trx_bits = 0;
     uint32_t dir = (uint32_t)gs_regs.trxdir & 3;
+    if (dir == 0) {                                /* host -> local: memory owns the destination */
+        uint64_t bb = gs_regs.bitbltbuf, rg = gs_regs.trxreg;
+        ff12_gpu_mem_written((uint32_t)((bb >> 32) & 0x3FFF), (uint32_t)((bb >> 48) & 63), (int)((bb >> 56) & 63), trx_x,
+                             trx_y, (int)(rg & 4095), (int)((rg >> 32) & 4095));
+    }
     if (dir == 2) {                                /* local -> local */
         uint64_t bb = gs_regs.bitbltbuf, rg = gs_regs.trxreg;
         int spsm = (int)((bb >> 24) & 63), dpsm = (int)((bb >> 56) & 63);
         uint32_t sbp = (uint32_t)(bb & 0x3FFF), sbw = (uint32_t)((bb >> 16) & 63);
         uint32_t dbp = (uint32_t)((bb >> 32) & 0x3FFF), dbw = (uint32_t)((bb >> 48) & 63);
         int sx = (int)(pos & 2047), sy = (int)((pos >> 16) & 2047), w = (int)(rg & 4095), h = (int)((rg >> 32) & 4095);
+        ff12_gpu_mem_read(sbp, sbw, spsm, sx, sy, w, h);
+        ff12_gpu_mem_written(dbp, dbw, dpsm, trx_x, trx_y, w, h);
         for (int y = 0; y < h; y++)
             for (int x = 0; x < w; x++)
                 wr_pix(dpsm, dbp, dbw, trx_x + x, trx_y + y, rd_pix(spsm, sbp, sbw, sx + x, sy + y));
@@ -308,6 +321,10 @@ static void clut_load(uint64_t tex0)
     if ((cld == 4 || cld == 5) && clut_tex0_cbp == cbp) return;
     clut_tex0_cbp = cbp;
     int n = (psm == T8 || psm == T8H) ? 256 : 16;
+    if (ff12_gpu_on) ff12_gpu_flush();             /* queued draws decode their textures with the CLUT they had */
+    ff12_gpu_mem_read(cbp, 1, cpsm == CT32 || cpsm == CT24 ? CT32 : cpsm, 0, 0, 16, 16);
+    uint32_t old[256];
+    memcpy(old, gs_clut, sizeof old);
     int base = (n == 16) ? csa * 16 : 0;
     for (int i = 0; i < n; i++) {
         int x, y;
@@ -329,6 +346,7 @@ static void clut_load(uint64_t tex0)
                                                    : 0x80000000u | rd_pix(cpsm, cbp, csm ? (uint32_t)((gs_regs.texclut >> 0) & 63) : 1, x, y);
         gs_clut[(base + i) & 255] = v;
     }
+    if (memcmp(old, gs_clut, sizeof old)) gs_clut_ver++;
 }
 
 /* ------------------------------------------------------------------ vertices and primitives */
@@ -721,6 +739,7 @@ static float edge(float ax, float ay, float bx, float by, float px, float py)
 void gs_draw(uint32_t prim, const GsVertex *v, int nv)
 {
     PZ_SCOPE(gsdraw);
+    if (ff12_gpu_on) { ff12_gpu_draw(prim, (int)((prim >> 9) & 1), v, nv); return; }
     if (!gs_raster) return;
     pst[pst_slot()].prims++;
     int ctxt = (int)((prim >> 9) & 1), type = (int)(prim & 7);
@@ -824,7 +843,14 @@ void gs_draw(uint32_t prim, const GsVertex *v, int nv)
 
 void gs_init(void)
 {
-    if (!gs_mem) gs_mem = calloc(GS_MEM_WORDS, 4);
+    if (!gs_mem) {
+        gs_mem = calloc(GS_MEM_WORDS, 4);
+#ifdef HLE_VITA
+        ff12_gpu_init();                           /* the Vita draws on its GPU */
+#else
+        if (getenv("FF12_GPU")) ff12_gpu_init();   /* host: FF12_GPU=1 checks the GPU back-end (EGL + Mesa) */
+#endif
+    }
     memset(&gs_regs, 0, sizeof gs_regs);
     gs_regs.prmodecont = 1;
     memset(gp, 0, sizeof gp);
@@ -853,6 +879,7 @@ int gs_display_rgb(uint8_t *rgb, int maxw, int maxh, int *w, int *h)
     if (W > maxw) W = maxw;
     if (H > maxh) H = maxh;
     int dbx = ff12_dispfb ? (int)((fb >> 32) & 2047) : 0, dby = ff12_dispfb ? (int)((fb >> 43) & 2047) : 0;
+    if (ff12_dispfb && ff12_gpu_display_rgb(ff12_dispfb, rgb, W, H)) { *w = W; *h = H; return 1; }
     for (int y = 0; y < H; y++)
         for (int x = 0; x < W; x++) {
             uint32_t c = rd_pix(psm == CT16 || psm == CT16S ? (int)psm : CT32, fbp, fbw, x + dbx, y + dby);

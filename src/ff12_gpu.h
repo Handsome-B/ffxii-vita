@@ -1,0 +1,33 @@
+/* ff12_gpu.h - the GPU back-end of the GS model (OpenGL ES 2: vitaGL on the Vita, headless EGL + Mesa on the host).
+ *
+ * The front end (ff12_gs.c) keeps GS registers, local memory and primitive assembly; with the back-end on, primitives go
+ * here instead of the software rasteriser. Frame buffers become render-target textures; GS memory stays the home of
+ * uploaded data (textures, CLUTs, IMAGE transfers). Each 8 KB page of GS memory is owned by memory or by a render
+ * target: uploads make memory the owner, drawing makes the GPU the owner, and the other side syncs when it needs it. */
+#ifndef FF12_GPU_H
+#define FF12_GPU_H
+
+#include <stdint.h>
+#include "ff12_gs.h"
+
+extern int ff12_gpu_on;                            /* 1: primitives go to the GPU (Vita default; host FF12_GPU=1) */
+
+int ff12_gpu_init(void);                           /* 0 = no GPU context (the software path stays) */
+/* one primitive: prim = the PRIM attributes in effect, ctxt 0 / 1; nv = 1 (point), 2 (line, sprite), 3 (triangle) */
+void ff12_gpu_draw(uint32_t prim, int ctxt, const GsVertex *v, int nv);
+/* GS memory written by the CPU side (IMAGE upload, local copy) in this rectangle of a buffer: memory owns those pages */
+void ff12_gpu_mem_written(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, int h);
+/* the CPU side is about to read GS memory there (texture decode, CLUT load, local copy source): pages drawn by the GPU
+   are read back first */
+void ff12_gpu_mem_read(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, int h);
+void ff12_gpu_flush(void);                         /* pending primitives to the GPU */
+/* the display buffer as a GL texture: its name and the texture rectangle (u0, v0, u1, v1); 0 when memory has the
+   newer picture (the caller decodes GS memory) */
+int ff12_gpu_display_tex(uint64_t dispfb, int w, int h, unsigned *tex, float uv[4]);
+/* the display buffer read back as RGB (host dumps); 0 = not a GPU buffer */
+int ff12_gpu_display_rgb(uint64_t dispfb, uint8_t *rgb, int w, int h);
+
+/* host: the GL context (src/host/ff12_gpu_egl.c); the Vita's platform layer makes its own (vitaGL) */
+int ff12_gpu_context(void);
+
+#endif
