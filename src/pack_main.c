@@ -47,8 +47,19 @@ int ff12_vu0_is_code(const void *code, uint32_t nbytes);
 void hle_pack_vcallms(R5900Ctx *c, uint32_t pc, uint32_t addr)
 {
     const uint8_t *micro = rt_vu0_mem - 0x4000;          /* VU0 micro memory (the core's VU memory at 0x11000000) */
-    if (ff12_vu0_is_code(micro, 4096) && ff12_vu0(c, addr) == 0) {
-        hle_stat_vcallms_hle++;
+    if (ff12_vu0_is_code(micro, 4096)) {
+        if (ff12_vu0(c, addr) == 0) {
+            hle_stat_vcallms_hle++;
+            return;
+        }
+        static uint32_t seen[8];                         /* the image is translated, this entry is not: add it */
+        static int nseen;
+        int k = 0;
+        while (k < nseen && seen[k] != addr) k++;
+        if (k == nseen && nseen < 8) {
+            seen[nseen++] = addr;
+            LOG("VCALLMS at %08x: VU0 entry %04x not translated (add it to --entries)\n", pc, addr);
+        }
         return;
     }
     static uint64_t img_hash[16];
@@ -68,13 +79,22 @@ void hle_pack_vcallms(R5900Ctx *c, uint32_t pc, uint32_t addr)
 }
 
 
-/* 00454f10 sceMpegGetPicture(mp, rgb32, mbcount): the IPU is not modelled. Report an error at once so
-   the game's movie player gives up (the movie is played from the port-time conversion instead). */
+/* 00454f10 sceMpegGetPicture(mp, rgb32, mbcount): the IPU is not modelled. Report the picture as decoded (0) so the
+   game's player keeps its 29.97 fps timeline (an error costs it ~6 vblanks per picture); the picture itself comes
+   from the port-time conversion (mov_<trailer>.mp4) on the Vita, and stays black on the host. */
 HLE_FN(ff12_mpeg_getpicture)
 {
     static int n;
-    if (n++ < 3) LOG("ff12 movie: sceMpegGetPicture(%08x, %08x, %u) -> -1 (no IPU)\n", ARG(0), ARG(1), ARG(2));
-    RET(-1);
+    static uint64_t calls, last_report;
+    if (n++ < 3) LOG("ff12 movie: sceMpegGetPicture(%08x, %08x, %u) -> 0 (no IPU: picture not decoded)\n", ARG(0),
+                     ARG(1), ARG(2));
+    calls++;
+    if (hle_frame >= last_report + 600) {                    /* debug: the player's pace, every 10 s */
+        LOG("ff12 movie: %llu GetPicture calls by frame %llu\n", (unsigned long long)calls,
+            (unsigned long long)hle_frame);
+        last_report = hle_frame;
+    }
+    RET(0);
 }
 
 /* 003b2480 movie start (a1 = movie id): movie N is files 2N (data) and 2N+1 (.mhe trailer) of disc archive 28; the
@@ -109,14 +129,27 @@ static void gs_frame_dump(uint64_t frame)
 {
     static int st;
     static char dir[256];
-    static unsigned long long first, count;
+    static unsigned long long first, count, stride;
     if (!st) {
         const char *e = getenv("FF12_GS_PPM");
-        st = (e && sscanf(e, "%255[^:]:%llu:%llu", dir, &first, &count) == 3) ? 1 : 2;
+        int n = e ? sscanf(e, "%255[^:]:%llu:%llu:%llu", dir, &first, &count, &stride) : 0;
+        st = n >= 3 ? 1 : 2;
+        if (n < 4 || stride < 64) stride = 0;
         LOG("GS frame dump: %s (FF12_GS_PPM=%s)\n", st == 1 ? "on" : "off", e ? e : "-");
     }
-    gs_raster = st == 1 && frame + 60 >= first && frame < first + count;   /* draw from 60 frames before */
-    if (st != 1 || frame < first || frame >= first + count) {
+    /* one window of `count` frames, or (stride) a 2-frame window every `stride` frames, `count` times; drawing starts
+       60 frames before a window */
+    int in_win;
+    if (stride) {
+        unsigned long long ph = (frame + 60 - first) % stride;
+        int live = st == 1 && frame + 60 >= first && frame < first + count * stride;
+        gs_raster = live && ph < 62;
+        in_win = live && frame >= first && ph >= 60 && ph < 62;
+    } else {
+        gs_raster = st == 1 && frame + 60 >= first && frame < first + count;
+        in_win = st == 1 && frame >= first && frame < first + count;
+    }
+    if (!in_win) {
         extern uint64_t gs_fbp_pixels[512];
         memset(gs_fbp_pixels, 0, sizeof gs_fbp_pixels);         /* per frame */
         return;
