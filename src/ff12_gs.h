@@ -48,5 +48,11 @@ uint32_t gs_addr4(uint32_t bp, uint32_t bw, int x, int y);      /* nibble index 
 
 #endif
 
+/* lazy uploads (GPU back-end): the CPU side is about to read GS memory there / everywhere */
+void gs_mem_need(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, int h);
+void gs_mem_need_all(void);
+extern uint64_t gs_lazy_stats[3], gs_need_by[6];
+extern int gs_need_why;
+
 /* debug: FF12_SEQTRACE=<frame> logs that frame's GIF / VIF1 event order (ff12_seq returns 1 while tracing) */
 int ff12_seq(void);

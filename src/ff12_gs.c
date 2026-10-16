@@ -311,6 +311,169 @@ static int trx_nbits;
 static uint8_t *cap;
 static size_t cap_len, cap_n, cap_max;
 static uint64_t cap_bb, cap_pos, cap_rg;
+static int cap_defer;                              /* this transfer is not swizzled into memory now (pending) */
+static void trx_data_mem(const uint8_t *p, uint32_t nbytes);
+
+/* ---- lazy uploads (GPU back-end): a host -> local transfer whose data the GPU's textures got directly is kept as it
+   came, "pending", instead of being swizzled into GS memory; whatever reads GS memory on the CPU side asks for the
+   pages it reads first (gs_mem_need) and the pending transfers are swizzled in then, oldest first. A later transfer
+   that covers all of an older one's pages replaces it (FF12 reuses its texture slots every frame). */
+#define PEND_PAGES 64
+typedef struct {
+    uint64_t bb, pos, rg;
+    uint8_t *data;
+    size_t len;
+    uint16_t left[PEND_PAGES];                     /* its pages no later transfer has rewritten entirely */
+    int nleft;                                     /* -1: too many pages to track (never dropped) */
+} Pend;
+#define MAX_PEND 256
+static Pend pend[MAX_PEND];
+static int npend;
+static size_t pend_bytes;
+static uint16_t page_pend[512];                    /* pending transfers touching each page */
+static int lazy_on = -1;
+uint64_t gs_lazy_stats[3];                         /* transfers deferred, swizzled later, dropped (replaced) */
+int gs_need_why;                                   /* debug: who asks (0 other, 1 texture, 2 RT sync, 3 CLUT, 4 copy, 5 display) */
+uint64_t gs_need_by[6];                            /* transfers swizzled by each asker */
+
+static void gpage_dims(int psm, int *pw, int *ph)
+{
+    switch (psm) {
+    case CT16: case CT16S: case Z16: case Z16S: *pw = 64; *ph = 64; break;
+    case T8: *pw = 128; *ph = 64; break;
+    case T4: *pw = 128; *ph = 128; break;
+    default: *pw = 64; *ph = 32; break;
+    }
+}
+/* the pages of a rectangle of a buffer (conservative for a base off a page boundary); full[i]: page i entirely
+   inside the rectangle */
+static int rect_pages(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, int h, uint16_t *out, uint8_t *full, int max)
+{
+    if (w <= 0 || h <= 0) return 0;
+    int pw, ph, n = 0;
+    gpage_dims(psm, &pw, &ph);
+    uint32_t bwp = (psm == T8 || psm == T4) ? (bw >> 1 ? bw >> 1 : 1) : (bw ? bw : 1);
+    int aligned = (bp & 31) == 0;
+    for (int py = y / ph; py <= (y + h - 1) / ph; py++)
+        for (int px = x / pw; px <= (x + w - 1) / pw + !aligned; px++) {
+            if (n >= max) return n;
+            out[n] = (uint16_t)(((bp >> 5) + (uint32_t)py * bwp + (uint32_t)px) & 511);
+            if (full) full[n] = aligned && x <= px * pw && x + w >= (px + 1) * pw && y <= py * ph && y + h >= (py + 1) * ph;
+            n++;
+        }
+    return n;
+}
+static int pend_pages(const Pend *e, uint16_t *out, uint8_t *full, int max)
+{
+    return rect_pages((uint32_t)((e->bb >> 32) & 0x3FFF), (uint32_t)((e->bb >> 48) & 63), (int)((e->bb >> 56) & 63),
+                      (int)((e->pos >> 32) & 2047), (int)((e->pos >> 48) & 2047), (int)(e->rg & 4095),
+                      (int)((e->rg >> 32) & 4095), out, full, max);
+}
+static void pend_count(const Pend *e, int delta)
+{
+    uint16_t pg[1024];
+    int n = pend_pages(e, pg, NULL, 1024);
+    for (int i = 0; i < n; i++) page_pend[pg[i]] = (uint16_t)(page_pend[pg[i]] + delta);
+}
+static void pend_remove(int k)
+{
+    pend_count(&pend[k], -1);
+    pend_bytes -= pend[k].len;
+    free(pend[k].data);
+    memmove(&pend[k], &pend[k + 1], (size_t)(npend - k - 1) * sizeof *pend);
+    npend--;
+}
+/* swizzle one pending transfer into memory and drop it */
+static void pend_apply_one(int k)
+{
+    Pend e = pend[k];
+    uint64_t sbb = gs_regs.bitbltbuf, spos = gs_regs.trxpos, srg = gs_regs.trxreg, sdir = gs_regs.trxdir;
+    int sx = trx_x, sy = trx_y, sa = trx_active, snb = trx_nbits;
+    uint64_t sbits = trx_bits;
+    gs_regs.bitbltbuf = e.bb; gs_regs.trxpos = e.pos; gs_regs.trxreg = e.rg; gs_regs.trxdir = 0;
+    trx_x = (int)((e.pos >> 32) & 2047); trx_y = (int)((e.pos >> 48) & 2047); trx_active = 1; trx_nbits = 0; trx_bits = 0;
+    trx_data_mem(e.data, (uint32_t)e.len);
+    gs_regs.bitbltbuf = sbb; gs_regs.trxpos = spos; gs_regs.trxreg = srg; gs_regs.trxdir = sdir;
+    trx_x = sx; trx_y = sy; trx_active = sa; trx_nbits = snb; trx_bits = sbits;
+    pend_remove(k);
+    gs_lazy_stats[1]++;
+    gs_need_by[gs_need_why < 6 ? gs_need_why : 0]++;
+}
+/* the oldest `n` pending transfers, oldest first */
+static void pend_apply(int n)
+{
+    PZ_SCOPE(gstrx);
+    for (int k = 0; k < n && npend; k++) pend_apply_one(0);
+}
+/* the CPU side reads GS memory in this rectangle: the pending transfers that touch it go in, with every older one that
+   overlaps them (so that each page receives its transfers in order); unrelated ones stay pending */
+void gs_mem_need(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, int h)
+{
+    if (!npend) return;
+    static uint8_t want[512];
+    uint16_t pg[1024];
+    int n = rect_pages(bp, bw, psm, x, y, w, h, pg, NULL, 1024), hit = 0;
+    for (int i = 0; i < n && !hit; i++) hit = page_pend[pg[i]] != 0;
+    if (!hit) return;
+    PZ_SCOPE(gstrx);
+    memset(want, 0, sizeof want);
+    for (int i = 0; i < n; i++) want[pg[i]] = 1;
+    static uint8_t sel[MAX_PEND];
+    memset(sel, 0, sizeof sel);
+    /* newest to oldest: a transfer on a wanted page is selected and its pages become wanted, so older transfers that
+       overlap it are selected too */
+    for (int k = npend - 1; k >= 0; k--) {
+        uint16_t q[1024];
+        int m = pend_pages(&pend[k], q, NULL, 1024);
+        for (int i = 0; i < m && !sel[k]; i++) if (want[q[i]]) sel[k] = 1;
+        if (sel[k]) for (int i = 0; i < m; i++) want[q[i]] = 1;
+    }
+    int idx[MAX_PEND], ni = 0;
+    for (int k = 0; k < npend; k++) if (sel[k]) idx[ni++] = k;
+    for (int i = 0; i < ni; i++) pend_apply_one(idx[i] - i);   /* oldest first; each removal shifts the rest */
+}
+void gs_mem_need_all(void) { pend_apply(npend); }
+static void pend_add(uint64_t bb, uint64_t pos, uint64_t rg, uint8_t *data, size_t len)
+{
+    Pend e;
+    memset(&e, 0, sizeof e);
+    e.bb = bb; e.pos = pos; e.rg = rg; e.data = data; e.len = len;
+    uint16_t pg[1024];
+    uint8_t full[1024], fullpage[512];
+    int n = pend_pages(&e, pg, full, 1024);
+    e.nleft = n <= PEND_PAGES ? n : -1;
+    if (e.nleft > 0) memcpy(e.left, pg, (size_t)n * sizeof pg[0]);
+    memset(fullpage, 0, sizeof fullpage);
+    for (int j = 0; j < n; j++) if (full[j]) fullpage[pg[j]] = 1;
+    /* older transfers: the pages this one rewrites entirely are not needed from them any more; one with none left is
+       dropped (an older transfer always goes into memory before a newer one that overlaps it, so the result is the same) */
+    for (int k = npend - 1; k >= 0; k--) {
+        Pend *o = &pend[k];
+        if (o->nleft <= 0) continue;
+        int w = 0;
+        for (int i = 0; i < o->nleft; i++) if (!fullpage[o->left[i]]) o->left[w++] = o->left[i];
+        o->nleft = w;
+        if (!w) { pend_remove(k); gs_lazy_stats[2]++; }
+    }
+    while (npend && (npend >= MAX_PEND || pend_bytes + len > (24u << 20))) {
+        static int shown;
+        if (shown < 40) {
+            shown++;
+            Pend *o = &pend[0];
+            LOG("LAZY cap (%d pending, %zu bytes): oldest dbp %04llx dbw %llu psm %llu at %llu,%llu %llux%llu, %d pages left\n", npend,
+                pend_bytes, (unsigned long long)((o->bb >> 32) & 0x3FFF), (unsigned long long)((o->bb >> 48) & 63),
+                (unsigned long long)((o->bb >> 56) & 63), (unsigned long long)((o->pos >> 32) & 2047),
+                (unsigned long long)((o->pos >> 48) & 2047), (unsigned long long)(o->rg & 4095),
+                (unsigned long long)((o->rg >> 32) & 4095), o->nleft);
+        }
+        pend_apply(1);
+    }
+    pend[npend++] = e;
+    pend_bytes += len;
+    pend_count(&e, +1);
+    gs_lazy_stats[0]++;
+}
+
 static void trx_start(void)
 {
     uint64_t pos = gs_regs.trxpos;
@@ -319,6 +482,7 @@ static void trx_start(void)
     trx_active = 1;
     trx_nbits = 0;
     trx_bits = 0;
+    cap_defer = 0;
     uint32_t dir = (uint32_t)gs_regs.trxdir & 3;
     if (dir == 0) {                                /* host -> local: memory owns the destination */
         uint64_t bb = gs_regs.bitbltbuf, rg = gs_regs.trxreg;
@@ -332,6 +496,13 @@ static void trx_start(void)
                 if (cap) { cap_len = n; cap_n = 0; cap_bb = bb; cap_rg = rg; cap_pos = gs_regs.trxpos; }
             }
         }
+        if (lazy_on < 0) lazy_on = getenv("FF12_NO_LAZY") == NULL;
+        /* GPU on: kept as it comes, swizzled when memory is read; small ones (CLUTs, which never cover whole pages and
+           are read at once) go in now */
+        cap_defer = cap_len && lazy_on && cap_len >= 4096;
+        if (!cap_defer)                            /* written now: older pending transfers on those pages go in first */
+            gs_mem_need((uint32_t)((bb >> 32) & 0x3FFF), (uint32_t)((bb >> 48) & 63), (int)((bb >> 56) & 63), trx_x, trx_y,
+                        (int)(rg & 4095), (int)((rg >> 32) & 4095));
     }
     if (dir == 2) {                                /* local -> local */
         uint64_t bb = gs_regs.bitbltbuf, rg = gs_regs.trxreg;
@@ -339,6 +510,10 @@ static void trx_start(void)
         uint32_t sbp = (uint32_t)(bb & 0x3FFF), sbw = (uint32_t)((bb >> 16) & 63);
         uint32_t dbp = (uint32_t)((bb >> 32) & 0x3FFF), dbw = (uint32_t)((bb >> 48) & 63);
         int sx = (int)(pos & 2047), sy = (int)((pos >> 16) & 2047), w = (int)(rg & 4095), h = (int)((rg >> 32) & 4095);
+        gs_need_why = 4;
+        gs_mem_need(sbp, sbw, spsm, sx, sy, w, h);
+        gs_mem_need(dbp, dbw, dpsm, trx_x, trx_y, w, h);
+        gs_need_why = 0;
         ff12_gpu_mem_read(sbp, sbw, spsm, sx, sy, w, h);
         ff12_gpu_mem_written(dbp, dbw, dpsm, trx_x, trx_y, w, h);
         for (int y = 0; y < h; y++)
@@ -359,12 +534,20 @@ static void trx_data(const uint8_t *p, uint32_t nbytes)
         memcpy(cap + cap_n, p, k);
         cap_n += k;
     }
-    trx_data_mem(p, nbytes);
+    if (!cap_defer) trx_data_mem(p, nbytes);
     if (cap_len && cap_n >= cap_len) {
         uint64_t bb = cap_bb, rg = cap_rg, pos = cap_pos;
+        size_t len = cap_len;
         cap_len = 0;
         ff12_gpu_image((uint32_t)((bb >> 32) & 0x3FFF), (uint32_t)((bb >> 48) & 63), (int)((bb >> 56) & 63),
                        (int)((pos >> 32) & 2047), (int)((pos >> 48) & 2047), (int)(rg & 4095), (int)((rg >> 32) & 4095), cap);
+        if (cap_defer) {                           /* the data becomes a pending transfer (a new capture buffer) */
+            cap_defer = 0;
+            trx_active = 0;
+            pend_add(bb, pos, rg, cap, len);
+            cap = NULL;
+            cap_max = 0;
+        }
     }
 }
 static void trx_data_mem(const uint8_t *p, uint32_t nbytes)
@@ -467,6 +650,10 @@ static void clut_load(uint64_t tex0)
     extern void ff12_gpu_why(const char *);
     ff12_gpu_why("clut");
     ff12_gpu_mem_read(cbp, 1, cpsm == CT32 || cpsm == CT24 ? CT32 : cpsm, 0, 0, 16, 16);
+    gs_need_why = 3;
+    if (csm) gs_mem_need(cbp, (uint32_t)(gs_regs.texclut & 63), cpsm, 0, 0, 1024, 1024);   /* CSM2: anywhere on a line */
+    else gs_mem_need(cbp, 1, cpsm == CT32 || cpsm == CT24 ? CT32 : cpsm, 0, 0, 16, 16);
+    gs_need_why = 0;
     ff12_gpu_why("?");
     uint32_t old[256];
     memcpy(old, gs_clut, sizeof old);
@@ -1038,6 +1225,9 @@ int gs_display_rgb(uint8_t *rgb, int maxw, int maxh, int *w, int *h)
     int dbx = ff12_dispfb ? (int)((fb >> 32) & 2047) : 0, dby = ff12_dispfb ? (int)((fb >> 43) & 2047) : 0;
     if (ff12_dispfb && ff12_gpu_display_rgb(ff12_dispfb, rgb, W, H)) { *w = W; *h = H; return 1; }
     if (ff12_gpu_on) ff12_gpu_mem_read(fbp, fbw, (int)psm, dbx, dby, W, H);   /* GPU-drawn pages back to memory */
+    gs_need_why = 5;
+    gs_mem_need(fbp, fbw, (int)psm, dbx, dby, W, H);
+    gs_need_why = 0;
     for (int y = 0; y < H; y++)
         for (int x = 0; x < W; x++) {
             uint32_t c = rd_pix(psm == CT16 || psm == CT16S ? (int)psm : CT32, fbp, fbw, x + dbx, y + dby);

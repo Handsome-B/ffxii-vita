@@ -252,6 +252,7 @@ static void gs_frame_dump(uint64_t frame)
         char mp[320];
         snprintf(mp, sizeof mp, "%s/gsmem_%06llu.bin", dir, (unsigned long long)frame);
         FILE *mf = fopen(mp, "wb");
+        gs_mem_need_all();                           /* pending transfers into memory first */
         if (mf) { fwrite(gs_mem, 4, GS_MEM_WORDS, mf); fclose(mf); }
     }
 }
@@ -416,6 +417,14 @@ HLE_FN(ff12_snd_cmd)
     }
 }
 
+
+/* the pack's options (host command line, Vita args.txt): --rtsync N (see ff12_gpu.h), --gpu 0 */
+int hle_pack_host_arg(int argc, char **argv, int *i)
+{
+    if (!strcmp(argv[*i], "--rtsync") && *i + 1 < argc) { ff12_gpu_rtsync = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--gpu") && *i + 1 < argc) { ff12_gpu_disable = !atoi(argv[++*i]); return 1; }
+    return 0;
+}
 
 /* the renderer in use, for the Vita's status line */
 const char *hle_pack_renderer(void) { return ff12_gpu_on ? "GPU (VITAGL)" : "SOFTWARE DRAWING - GPU SHADERS FAILED"; }

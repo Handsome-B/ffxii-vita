@@ -23,6 +23,7 @@
 #include "ff12_gpu.h"
 
 int ff12_gpu_on;
+int ff12_gpu_rtsync = 1, ff12_gpu_disable;
 
 uint32_t gs_rd_pix(int psm, uint32_t bp, uint32_t bw, int x, int y);
 void gs_decode_rgba(int psm, uint32_t bp, uint32_t bw, int x0, int y0, int w, int h, uint64_t ta, uint32_t *out,
@@ -131,8 +132,12 @@ static void rt_upload(Rt *r, int all)
     rt_page_dims(r, &pw, &ph);
     uint32_t *px = malloc((size_t)pw * ph * 4);
     if (!px) return;
+    int direct = 0;                                /* methods 1 / 2: the texture written, then attached again */
     RT_FOR_PAGES(r, p, x0, y0, pw, ph) {
         if (!all && (page_rt[p] || page_ver[p] <= r->synced)) continue;
+        gs_need_why = 2;
+        gs_mem_need(r->fbp * 32, r->fbw, rt_is16(r) ? r->psm : CT32, x0, y0, pw, ph);
+        gs_need_why = 0;
         for (int y = 0; y < ph; y++)
             for (int x = 0; x < pw; x++) {
                 uint32_t c = gs_rd_pix(rt_is16(r) ? r->psm : CT32, r->fbp * 32, r->fbw, x0 + x, y0 + y), a;
@@ -143,10 +148,20 @@ static void rt_upload(Rt *r, int all)
                 a = a >= 0x80 ? 255 : a * 255 / 128;   /* the alpha / 128 domain */
                 px[y * pw + x] = (c & 0xFFFFFFu) | (a << 24);
             }
-        rt_blit(r, x0, y0, pw, ph, px);            /* drawn in: the target's texture is never written directly */
+        if (ff12_gpu_rtsync == 0) rt_blit(r, x0, y0, pw, ph, px);   /* drawn in through a scratch texture */
+        else {
+            if (!direct && ff12_gpu_rtsync == 1) glFinish();   /* the GPU's drawing into it is complete */
+            if (!direct) glBindTexture(GL_TEXTURE_2D, r->tex);
+            direct = 1;
+            glTexSubImage2D(GL_TEXTURE_2D, 0, x0, y0, pw, ph, GL_RGBA, GL_UNSIGNED_BYTE, px);
+        }
         cnt_rtup++; px_rtup += (uint64_t)pw * ph;
     }
     free(px);
+    if (direct) {                                  /* vitaGL may have given the texture new storage */
+        glBindFramebuffer(GL_FRAMEBUFFER, r->fbo);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, r->tex, 0);
+    }
     r->synced = stamp;
 }
 
@@ -210,12 +225,24 @@ static void rt_readback(Rt *r)
     rt_upload(r, 0);
     int pw, ph, me = (int)(r - rts) + 1;
     rt_page_dims(r, &pw, &ph);
-    uint32_t *px = malloc((size_t)pw * ph * 4);
-    if (!px) return;
-    glBindFramebuffer(GL_FRAMEBUFFER, r->fbo);
+    /* one glReadPixels for the rectangle of the wanted pages (each read waits for the GPU to finish) */
+    int bx0 = 1 << 30, by0 = 1 << 30, bx1 = -1, by1 = -1;
     RT_FOR_PAGES(r, p, x0, y0, pw, ph) {
         if (page_rt[p] != me || !want[p]) continue;
-        glReadPixels(x0, y0, pw, ph, GL_RGBA, GL_UNSIGNED_BYTE, px);
+        if (x0 < bx0) bx0 = x0;
+        if (y0 < by0) by0 = y0;
+        if (x0 + pw > bx1) bx1 = x0 + pw;
+        if (y0 + ph > by1) by1 = y0 + ph;
+    }
+    if (bx1 < 0) { stamp++; r->synced = stamp; return; }
+    uint32_t *big = malloc((size_t)(bx1 - bx0) * (by1 - by0) * 4), *px = malloc((size_t)pw * ph * 4);
+    if (!big || !px) { free(big); free(px); return; }
+    glBindFramebuffer(GL_FRAMEBUFFER, r->fbo);
+    glReadPixels(bx0, by0, bx1 - bx0, by1 - by0, GL_RGBA, GL_UNSIGNED_BYTE, big);
+    RT_FOR_PAGES(r, p, x0, y0, pw, ph) {
+        if (page_rt[p] != me || !want[p]) continue;
+        for (int y = 0; y < ph; y++)
+            memcpy(px + (size_t)y * pw, big + (size_t)(y0 - by0 + y) * (bx1 - bx0) + (x0 - bx0), (size_t)pw * 4);
         cnt_readback++; px_readback += (uint64_t)pw * ph;
         rb_by[rb_why[0] == 'u' ? 0 : rb_why[0] == 't' ? 1 : rb_why[0] == 'c' ? 2 : 3]++;
         {
@@ -234,6 +261,7 @@ static void rt_readback(Rt *r)
         page_ver[p] = stamp + 1;                   /* memory changed there: textures decoded from it redo */
     }
     free(px);
+    free(big);
     stamp++;
     r->synced = stamp;                             /* it had memory's newer pages already (rt_upload above) */
 }
@@ -396,6 +424,9 @@ static GLuint tex_get(uint64_t t0, uint64_t texa, int *tw_out, int *th_out)
         if (texs[k].tex0 == key && texs[k].texa == kta && texs[k].clut_ver == cv) { e = &texs[k]; break; }
     if (e && e->stamp >= max_ver_acc) { e->used = ++use_clock; cnt_texhit++; return e->tex; }
     ff12_gpu_flush();                              /* the texture object changes: queued draws first */
+    gs_need_why = 1;
+    gs_mem_need(tbp, tbw, psm, 0, 0, tw, th);      /* pending transfers there go into memory now */
+    gs_need_why = 0;
     if (e && (tbp & 31) == 0) {                    /* known texture, page-aligned: only the pages that changed */
         int pw, ph;
         psm_page(psm, &pw, &ph);
@@ -615,7 +646,9 @@ static float bb_x0 = 1e9f, bb_y0 = 1e9f, bb_x1 = -1e9f, bb_y1 = -1e9f;   /* the 
 
 int ff12_gpu_init(void)
 {
+    if (ff12_gpu_disable) { LOG("GPU: off (--gpu 0)\n"); return 0; }
     if (!ff12_gpu_context()) return 0;
+    LOG("GPU: render-target sync method %d (--rtsync)\n", ff12_gpu_rtsync);
 #ifdef HLE_VITA
     const char *vsrc = vs_cg, *fsrc = fs_cg;
 #else
@@ -1026,6 +1059,11 @@ void ff12_gpu_stats(void)
     static uint64_t last;
     if (hle_frame - last < 600) return;
     last = hle_frame;
+    LOG("GPU lazy uploads: %llu kept as they came, %llu swizzled later, %llu replaced before use; swizzled for: texture %llu, "
+        "RT sync %llu, CLUT %llu, copy %llu, display %llu, other %llu\n",
+        (unsigned long long)gs_lazy_stats[0], (unsigned long long)gs_lazy_stats[1], (unsigned long long)gs_lazy_stats[2],
+        (unsigned long long)gs_need_by[1], (unsigned long long)gs_need_by[2], (unsigned long long)gs_need_by[3],
+        (unsigned long long)gs_need_by[4], (unsigned long long)gs_need_by[5], (unsigned long long)gs_need_by[0]);
     if (getenv("FF12_GPU_HIST")) {
         for (int pass = 0; pass < 2; pass++) {
             Hist *h = pass ? hup : hdec;

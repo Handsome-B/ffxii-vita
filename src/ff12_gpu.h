@@ -10,7 +10,11 @@
 #include <stdint.h>
 #include "ff12_gs.h"
 
-extern int ff12_gpu_on;                            /* 1: primitives go to the GPU (Vita default; host FF12_GPU=1) */
+extern int ff12_gpu_on;
+/* how a render target takes GS memory's newer pages (args.txt --rtsync N): 0 drawn in through a scratch texture,
+   1 glFinish + glTexSubImage2D + the texture attached again, 2 the same without glFinish */
+extern int ff12_gpu_rtsync;
+extern int ff12_gpu_disable;                       /* --gpu 0: the software rasteriser */                            /* 1: primitives go to the GPU (Vita default; host FF12_GPU=1) */
 
 int ff12_gpu_init(void);                           /* 0 = no GPU context (the software path stays) */
 /* one primitive: prim = the PRIM attributes in effect, ctxt 0 / 1; nv = 1 (point), 2 (line, sprite), 3 (triangle) */
