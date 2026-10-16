@@ -302,6 +302,7 @@ void hle_pack_gfx(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n)
     static uint64_t last_frame;
     if (!gs_mem) gs_init();
     if (hle_frame != last_frame) {
+        if (ff12_gpu_on) ff12_gpu_stats();
         gs_frame_dump(last_frame);
         last_frame = hle_frame;
         static int lt = -1;                          /* test of the Vita's display path: FF12_LIVE_TEST=<dir> */

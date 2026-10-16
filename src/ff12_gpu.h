@@ -21,6 +21,7 @@ void ff12_gpu_mem_written(uint32_t bp, uint32_t bw, int psm, int x, int y, int w
    are read back first */
 void ff12_gpu_mem_read(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, int h);
 void ff12_gpu_flush(void);                         /* pending primitives to the GPU */
+void ff12_gpu_stats(void);                         /* the cost counters to the log, every 600 frames */
 /* the display buffer as a GL texture: its name and the texture rectangle (u0, v0, u1, v1); 0 when memory has the
    newer picture (the caller decodes GS memory) */
 int ff12_gpu_display_tex(uint64_t dispfb, int w, int h, unsigned *tex, float uv[4]);

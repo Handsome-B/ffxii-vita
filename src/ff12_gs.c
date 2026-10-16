@@ -175,6 +175,78 @@ static void wr_pix(int psm, uint32_t bp, uint32_t bw, int x, int y, uint32_t v)
 }
 
 /* for the GPU back-end (ff12_gpu.c) */
+/* a texel's raw value -> RGBA8 (CLUT, TEXA as the GS applies them) */
+static inline uint32_t texel_conv(int psm, uint32_t c, uint64_t ta)
+{
+    if (psm == T8 || psm == T8H || psm == T4 || psm == T4HL || psm == T4HH) c = gs_clut[c & 255];
+    else if (psm == CT16 || psm == CT16S) c |= 0x80000000u;
+    else if (psm == CT24) c = (c & 0xFFFFFFu) | ((uint32_t)(ta & 255) << 24);
+    if (c & 0x80000000u && psm != CT32 && (c & 0x7FFF0000u) == 0) {      /* a 16-bit texel (or 16-bit CLUT entry) */
+        uint32_t p = c & 0xFFFF;
+        uint32_t a = (p & 0x8000) ? (uint32_t)((ta >> 32) & 255) : (uint32_t)(ta & 255);
+        c = ((p & 31) << 3) | (((p >> 5) & 31) << 11) | (((p >> 10) & 31) << 19) | (a << 24);
+    }
+    return c;
+}
+/* a rectangle of a texture -> RGBA8 rows (out[y * stride + x]); one block address per run of a block row, as the
+   IMAGE upload path */
+void gs_decode_rgba(int psm, uint32_t bp, uint32_t bw, int x0, int y0, int w, int h, uint64_t ta, uint32_t *out,
+                    int stride)
+{
+    uint8_t *b8 = (uint8_t *)gs_mem;
+    uint16_t *h16 = (uint16_t *)gs_mem;
+    uint32_t pw = bw >> 1 ? bw >> 1 : 1;
+    for (int yy = 0; yy < h; yy++) {
+        int y = y0 + yy;
+        uint32_t *o = out + (size_t)yy * stride;
+        for (int x = x0; x < x0 + w;) {
+            int xe;
+            switch (psm) {
+            case CT32: case CT24: case Z32: case Z24: case T8H: case T4HL: case T4HH: {
+                xe = (x | 7) + 1;
+                uint32_t base = (bp + ((uint32_t)(y >> 5) * bw + (uint32_t)(x >> 6)) * 32 + bt32[(y >> 3) & 3][(x >> 3) & 7]) * 64;
+                const uint8_t *row = ct32[y & 7];
+                for (; x < xe && x < x0 + w; x++) {
+                    uint32_t c = gs_mem[W20(base + row[x & 7])];
+                    if (psm == T8H) c >>= 24; else if (psm == T4HL) c = (c >> 24) & 15; else if (psm == T4HH) c >>= 28;
+                    o[x - x0] = texel_conv(psm, c, ta);
+                }
+                break;
+            }
+            case CT16: case Z16: case CT16S: case Z16S: {
+                xe = (x | 15) + 1;
+                const uint8_t (*bt)[4] = (psm == CT16S || psm == Z16S) ? bt16s : bt16;
+                uint32_t base = (bp + ((uint32_t)(y >> 6) * bw + (uint32_t)(x >> 6)) * 32 + bt[(y >> 3) & 7][(x >> 4) & 3]) * 128;
+                const uint8_t *row = ct16[y & 7];
+                for (; x < xe && x < x0 + w; x++) o[x - x0] = texel_conv(psm, h16[(base + row[x & 15]) & 0x1FFFFFu], ta);
+                break;
+            }
+            case T8: {
+                xe = (x | 15) + 1;
+                uint32_t base = (bp + ((uint32_t)(y >> 6) * pw + (uint32_t)(x >> 7)) * 32 + bt32[(y >> 4) & 3][(x >> 4) & 7]) * 256;
+                const uint8_t *row = ct8[y & 15];
+                for (; x < xe && x < x0 + w; x++) o[x - x0] = texel_conv(psm, b8[(base + row[x & 15]) & 0x3FFFFFu], ta);
+                break;
+            }
+            case T4: {
+                xe = (x | 31) + 1;
+                uint32_t base = (bp + ((uint32_t)(y >> 7) * pw + (uint32_t)(x >> 7)) * 32 + bt16[(y >> 4) & 7][(x >> 5) & 3]) * 512 +
+                                ((y & 8) ? 256u : 0u);
+                const uint16_t *row = ct4h[y & 7];
+                for (; x < xe && x < x0 + w; x++) {
+                    uint32_t a = (base + row[x & 31]) & 0x7FFFFFu;
+                    o[x - x0] = texel_conv(psm, (b8[a >> 1] >> ((a & 1) * 4)) & 15, ta);
+                }
+                break;
+            }
+            default:
+                o[x - x0] = 0;
+                x++;
+                break;
+            }
+        }
+    }
+}
 uint32_t gs_rd_pix(int psm, uint32_t bp, uint32_t bw, int x, int y) { return rd_pix(psm, bp, bw, x, y); }
 void gs_wr_pix(int psm, uint32_t bp, uint32_t bw, int x, int y, uint32_t v) { wr_pix(psm, bp, bw, x, y, v); }
 uint32_t gs_clut_ver;                              /* bumped when the CLUT buffer changes */
@@ -322,7 +394,10 @@ static void clut_load(uint64_t tex0)
     clut_tex0_cbp = cbp;
     int n = (psm == T8 || psm == T8H) ? 256 : 16;
     if (ff12_gpu_on) ff12_gpu_flush();             /* queued draws decode their textures with the CLUT they had */
+    extern void ff12_gpu_why(const char *);
+    ff12_gpu_why("clut");
     ff12_gpu_mem_read(cbp, 1, cpsm == CT32 || cpsm == CT24 ? CT32 : cpsm, 0, 0, 16, 16);
+    ff12_gpu_why("?");
     uint32_t old[256];
     memcpy(old, gs_clut, sizeof old);
     int base = (n == 16) ? csa * 16 : 0;
@@ -880,6 +955,7 @@ int gs_display_rgb(uint8_t *rgb, int maxw, int maxh, int *w, int *h)
     if (H > maxh) H = maxh;
     int dbx = ff12_dispfb ? (int)((fb >> 32) & 2047) : 0, dby = ff12_dispfb ? (int)((fb >> 43) & 2047) : 0;
     if (ff12_dispfb && ff12_gpu_display_rgb(ff12_dispfb, rgb, W, H)) { *w = W; *h = H; return 1; }
+    if (ff12_gpu_on) ff12_gpu_mem_read(fbp, fbw, (int)psm, dbx, dby, W, H);   /* GPU-drawn pages back to memory */
     for (int y = 0; y < H; y++)
         for (int x = 0; x < W; x++) {
             uint32_t c = rd_pix(psm == CT16 || psm == CT16S ? (int)psm : CT32, fbp, fbw, x + dbx, y + dby);

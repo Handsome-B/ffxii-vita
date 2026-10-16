@@ -25,6 +25,8 @@
 int ff12_gpu_on;
 
 uint32_t gs_rd_pix(int psm, uint32_t bp, uint32_t bw, int x, int y);
+void gs_decode_rgba(int psm, uint32_t bp, uint32_t bw, int x0, int y0, int w, int h, uint64_t ta, uint32_t *out,
+                    int stride);
 void gs_wr_pix(int psm, uint32_t bp, uint32_t bw, int x, int y, uint32_t v);
 extern uint32_t gs_clut_ver;
 
@@ -35,6 +37,10 @@ enum { CT32 = 0, CT24 = 1, CT16 = 2, CT16S = 10, T8 = 19, T4 = 20, T8H = 27, T4H
 static uint32_t page_ver[512];                     /* stamp of the last CPU-side write */
 static int16_t page_rt[512];                       /* render target (index + 1) whose drawing memory lacks; 0 = none */
 static uint32_t stamp;
+/* cost counters (FF12_GPU_STATS / the periodic log): read-backs, render-target uploads, texture decodes */
+static const char *rb_why = "?";                  /* who asked for the read-back in progress */
+static uint64_t rb_by[4];                          /* read-backs by reason: upload, texture, CLUT, other */
+static uint64_t cnt_readback, px_readback, cnt_rtup, px_rtup, cnt_texdec, px_texdec, cnt_texhit, cnt_flush;
 
 static void psm_page(int psm, int *pw, int *ph)
 {
@@ -111,6 +117,7 @@ static void rt_upload(Rt *r, int all)
                 px[y * pw + x] = (c & 0xFFFFFFu) | (a << 24);
             }
         glTexSubImage2D(GL_TEXTURE_2D, 0, x0, y0, pw, ph, GL_RGBA, GL_UNSIGNED_BYTE, px);
+        cnt_rtup++; px_rtup += (uint64_t)pw * ph;
     }
     free(px);
     r->synced = stamp;
@@ -168,6 +175,7 @@ static GLuint zb_get(uint32_t zbp, int w, int h)
 
 /* render target -> GS memory: the pages it drew that memory lacks (the CPU side is about to read them). The target
    first takes the pages memory has newer, so that afterwards both agree everywhere. */
+static uint8_t want[512];                          /* pages a read-back is for */
 static void rt_readback(Rt *r)
 {
     ff12_gpu_flush();
@@ -178,8 +186,14 @@ static void rt_readback(Rt *r)
     if (!px) return;
     glBindFramebuffer(GL_FRAMEBUFFER, r->fbo);
     RT_FOR_PAGES(r, p, x0, y0, pw, ph) {
-        if (page_rt[p] != me) continue;
+        if (page_rt[p] != me || !want[p]) continue;
         glReadPixels(x0, y0, pw, ph, GL_RGBA, GL_UNSIGNED_BYTE, px);
+        cnt_readback++; px_readback += (uint64_t)pw * ph;
+        rb_by[rb_why[0] == 'u' ? 0 : rb_why[0] == 't' ? 1 : rb_why[0] == 'c' ? 2 : 3]++;
+        {
+            static int shown;
+            if (shown < 12) { shown++; LOG("GPU read-back (%s): RT page %03x, page %03x\n", rb_why, r->fbp, p); }
+        }
         for (int y = 0; y < ph; y++)
             for (int x = 0; x < pw; x++) {
                 uint32_t c = px[y * pw + x], a = ((c >> 24) * 128 + 127) / 255;   /* back to 0..0x80 */
@@ -201,16 +215,39 @@ static void mark_gpu(int p) { page_rt[p] = (int16_t)(cur_rt_for_pages - rts + 1)
 static void mark_mem(int p) { page_rt[p] = 0; page_ver[p] = stamp; }
 static int dirty_rt_acc;
 static void find_dirty(int p) { if (page_rt[p] && !dirty_rt_acc) dirty_rt_acc = page_rt[p]; }
+static void set_want(int p) { want[p] = 1; }
 static void clear_rt_pages(int p) { if (page_rt[p] == dirty_rt_acc) page_rt[p] = 0; }
 static void bump_ver(int p) { page_ver[p] = stamp; }
 
 void ff12_gpu_mem_written(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, int h)
 {
     if (!ff12_gpu_on) return;
-    /* pages the GPU drew come back to memory first: the write may cover only part of them (a CLUT, a small texture
-       next to a frame buffer), and memory then owns the whole page. Also flushes the queued draws. */
-    ff12_gpu_mem_read(bp, bw, psm, x, y, w, h);
+    /* pages the GPU drew that the write covers only in part (a CLUT, a small texture next to a frame buffer) come
+       back to memory first, since memory then owns the whole page; pages it overwrites entirely need nothing */
     ff12_gpu_flush();
+    if (w > 0 && h > 0) {
+        int pw, ph;
+        psm_page(psm, &pw, &ph);
+        uint32_t bwp = (psm == T8 || psm == T4) ? (bw >> 1 ? bw >> 1 : 1) : (bw ? bw : 1);
+        int aligned = (bp & 31) == 0, any = 0;
+        memset(want, 0, sizeof want);
+        for (int py = y / ph; py <= (y + h - 1) / ph; py++)
+            for (int px = x / pw; px <= (x + w - 1) / pw + !aligned; px++) {
+                int p = (int)(((bp >> 5) + (uint32_t)py * bwp + (uint32_t)px) & 511);
+                int full = aligned && x <= px * pw && x + w >= (px + 1) * pw && y <= py * ph && y + h >= (py + 1) * ph;
+                if (page_rt[p] && !full) { want[p] = 1; any = 1; }
+            }
+        if (any) {
+            rb_why = "upload";
+            for (int guard = 0; guard < MAX_RT; guard++) {
+                int rt = 0;
+                for (int p = 0; p < 512 && !rt; p++) if (want[p] && page_rt[p]) rt = page_rt[p];
+                if (!rt) break;
+                rt_readback(&rts[rt - 1]);
+            }
+            rb_why = "?";
+        }
+    }
     stamp++;
     for_pages(bp, bw, psm, x, y, w, h, mark_mem);
 }
@@ -222,6 +259,8 @@ void ff12_gpu_mem_read(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, i
         dirty_rt_acc = 0;
         for_pages(bp, bw, psm, x, y, w, h, find_dirty);
         if (!dirty_rt_acc) return;
+        memset(want, 0, sizeof want);
+        for_pages(bp, bw, psm, x, y, w, h, set_want);   /* only the pages asked for */
         rt_readback(&rts[dirty_rt_acc - 1]);
     }
 }
@@ -262,14 +301,55 @@ static GLuint tex_get(uint64_t t0, uint64_t texa, int *tw_out, int *th_out)
     uint64_t key = t0 & (clutted ? 0x1FFFFFFFFFFFFFFFull : 0x3FFFFFFFFull) & ~(3ull << 35) & ~(1ull << 34);  /* not TFX/TCC */
     uint64_t kta = (psm == CT24 || psm == CT16 || psm == CT16S || clutted) ? texa : 0;
     uint32_t cv = clutted ? gs_clut_ver : 0;
+    rb_why = "texture";
+    {   /* debug: the textures that make read-backs (first 24 distinct TEX0 values) */
+        static uint64_t seen[24];
+        static int nseen;
+        dirty_rt_acc = 0;
+        for_pages(tbp, tbw, psm, 0, 0, tw, th, find_dirty);
+        if (dirty_rt_acc) {
+            int k = 0;
+            while (k < nseen && seen[k] != (t0 & 0x3FFFFFFFFull)) k++;
+            if (k == nseen && nseen < 24) {
+                seen[nseen++] = t0 & 0x3FFFFFFFFull;
+                Rt *dr = &rts[dirty_rt_acc - 1];
+                LOG("GPU texture read-back: TEX0 %016llx (tbp %04x tbw %u psm %d %dx%d) over RT page %03x fbw %u psm %d\n",
+                    (unsigned long long)t0, tbp, tbw, psm, tw, th, dr->fbp, dr->fbw, dr->psm);
+            }
+        }
+    }
     ff12_gpu_mem_read(tbp, tbw, psm, 0, 0, tw, th);  /* the GPU drew there: memory first */
+    rb_why = "?";
     max_ver_acc = 0;
     for_pages(tbp, tbw, psm, 0, 0, tw, th, acc_max_ver);
     Tex *e = NULL;
     for (int k = 0; k < ntex; k++)
         if (texs[k].tex0 == key && texs[k].texa == kta && texs[k].clut_ver == cv) { e = &texs[k]; break; }
-    if (e && e->stamp >= max_ver_acc) { e->used = ++use_clock; return e->tex; }
+    if (e && e->stamp >= max_ver_acc) { e->used = ++use_clock; cnt_texhit++; return e->tex; }
     ff12_gpu_flush();                              /* the texture object changes: queued draws first */
+    if (e && (tbp & 31) == 0) {                    /* known texture, page-aligned: only the pages that changed */
+        int pw, ph;
+        psm_page(psm, &pw, &ph);
+        uint32_t bwp = (psm == T8 || psm == T4) ? (tbw >> 1 ? tbw >> 1 : 1) : (tbw ? tbw : 1);
+        uint32_t *px = malloc((size_t)pw * ph * 4);
+        if (px) {
+            glBindTexture(GL_TEXTURE_2D, e->tex);
+            for (int py = 0; py * ph < th; py++)
+                for (int qx = 0; qx * pw < tw; qx++) {
+                    int p = (int)(((tbp >> 5) + (uint32_t)py * bwp + (uint32_t)qx) & 511);
+                    if (page_ver[p] <= e->stamp) continue;
+                    int rw = pw < tw - qx * pw ? pw : tw - qx * pw, rh = ph < th - py * ph ? ph : th - py * ph;
+                    gs_decode_rgba(psm, tbp, tbw, qx * pw, py * ph, rw, rh, texa, px, rw);
+                    glTexSubImage2D(GL_TEXTURE_2D, 0, qx * pw, py * ph, rw, rh, GL_RGBA, GL_UNSIGNED_BYTE, px);
+                    cnt_texdec++; px_texdec += (uint64_t)rw * rh;
+                }
+            free(px);
+            e->stamp = stamp;
+            e->used = ++use_clock;
+            return e->tex;
+        }
+    }
+    cnt_texdec++; px_texdec += (uint64_t)tw * th;
     if (!e) {
         if (ntex < MAX_TEX) e = &texs[ntex++];
         else {
@@ -288,8 +368,7 @@ static GLuint tex_get(uint64_t t0, uint64_t texa, int *tw_out, int *th_out)
     e->tex0 = key; e->texa = kta; e->clut_ver = cv; e->stamp = stamp; e->used = ++use_clock;
     uint32_t *px = malloc((size_t)tw * th * 4);
     if (px) {
-        for (int y = 0; y < th; y++)
-            for (int x = 0; x < tw; x++) px[y * tw + x] = texel_rgba(psm, tbp, tbw, x, y, texa);
+        gs_decode_rgba(psm, tbp, tbw, 0, 0, tw, th, texa, px, tw);
         glBindTexture(GL_TEXTURE_2D, e->tex);
         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, tw, th, 0, GL_RGBA, GL_UNSIGNED_BYTE, px);
         free(px);
@@ -435,6 +514,7 @@ static Vtx bv[BATCH_V];
 static int nbv;
 static Key bkey;
 static int bkey_ok;
+static float bb_x0 = 1e9f, bb_y0 = 1e9f, bb_x1 = -1e9f, bb_y1 = -1e9f;   /* the batch's bounding box (pixels) */
 
 int ff12_gpu_init(void)
 {
@@ -519,6 +599,7 @@ void ff12_gpu_flush(void)
 {
     if (!nbv) return;
     PZ_SCOPE(gpu);
+    cnt_flush++;
     int n = nbv;
     nbv = 0;
     const Key *k = &bkey;
@@ -562,7 +643,24 @@ void ff12_gpu_flush(void)
         Rt *tr = tex_from_rt(k->tex0, &ox, &oy);
         GLuint tex;
         float bw, bh, ascale;
-        if (tr && tr != r) {
+        if (tr == r) {                             /* sampling the target being drawn: a copy on the GPU */
+            static GLuint scratch;
+            static int sw, sh;
+            if (!scratch || sw != r->w || sh != r->h) {
+                if (!scratch) glGenTextures(1, &scratch);
+                glBindTexture(GL_TEXTURE_2D, scratch);
+                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, r->w, r->h, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+                sw = r->w; sh = r->h;
+            }
+            glBindTexture(GL_TEXTURE_2D, scratch);
+            glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, r->w, r->h);
+            tex = scratch; bw = (float)r->w; bh = (float)r->h; ascale = 128.0f;
+            tw = 1 << ((k->tex0 >> 26) & 15); th = 1 << ((k->tex0 >> 30) & 15);
+        } else if (tr) {
             tex = tr->tex; bw = (float)tr->w; bh = (float)tr->h; ascale = 128.0f;
             tw = 1 << ((k->tex0 >> 26) & 15); th = 1 << ((k->tex0 >> 30) & 15);
         } else {
@@ -594,9 +692,19 @@ void ff12_gpu_flush(void)
         else glDepthMask(GL_FALSE);
         draw_pass(n, 1.0f);
     }
-    cur_rt_for_pages = r;                          /* memory lacks this drawing now: the pages in the scissor */
-    int mx1 = sx1 < r->w ? sx1 : r->w - 1, my1 = sy1 < r->h ? sy1 : r->h - 1;
-    for_pages(fbp * 32, fbw, fpsm, sx0, sy0, mx1 - sx0 + 1, my1 - sy0 + 1, mark_gpu);
+    cur_rt_for_pages = r;      /* memory lacks this drawing now: the pages under the primitives, inside the scissor */
+    int mx0 = (int)bb_x0, my0 = (int)bb_y0, mx1 = (int)bb_x1, my1 = (int)bb_y1;
+    if (mx0 < sx0) mx0 = sx0;
+    if (my0 < sy0) my0 = sy0;
+    if (mx0 < 0) mx0 = 0;
+    if (my0 < 0) my0 = 0;
+    if (mx1 > sx1) mx1 = sx1;
+    if (my1 > sy1) my1 = sy1;
+    if (mx1 > r->w - 1) mx1 = r->w - 1;
+    if (my1 > r->h - 1) my1 = r->h - 1;
+    if (mx1 >= mx0 && my1 >= my0) for_pages(fbp * 32, fbw, fpsm, mx0, my0, mx1 - mx0 + 1, my1 - my0 + 1, mark_gpu);
+    bb_x0 = bb_y0 = 1e9f;
+    bb_x1 = bb_y1 = -1e9f;
     stat_batches++;
     stat_tris += (uint64_t)n / 3;
 }
@@ -634,6 +742,10 @@ static void put(const GsVertex *g, float x, float y, float z, const GsVertex *co
 {
     Vtx *o = &bv[nbv++];
     o->x = x; o->y = y; o->z = z;
+    if (x < bb_x0) bb_x0 = x;
+    if (x > bb_x1) bb_x1 = x;
+    if (y < bb_y0) bb_y0 = y;
+    if (y > bb_y1) bb_y1 = y;
     o->c[0] = col->r; o->c[1] = col->g; o->c[2] = col->b; o->c[3] = col->a;
     if (fst) { o->s = s; o->t = t; o->q = 1.0f; }
     else { o->s = s; o->t = t; o->q = q; }
@@ -699,10 +811,32 @@ void ff12_gpu_draw(uint32_t prim, int ctxt, const GsVertex *v, int nv)
 /* ------------------------------------------------------------------ display */
 static Rt *display_rt(uint64_t dispfb)
 {
+    /* the render target of that base and width, brought up to date with what memory has newer; none: memory has
+       the picture (the caller decodes GS memory, after ff12_gpu_mem_read) */
     uint32_t fbp = (uint32_t)(dispfb & 511), fbw = (uint32_t)((dispfb >> 9) & 63);
-    if (!page_rt[fbp]) return NULL;                /* memory has the newer picture */
-    Rt *r = &rts[page_rt[fbp] - 1];
-    return r->fbp == fbp && r->fbw == fbw ? r : NULL;
+    Rt *r = rt_find(fbp, fbw, 0, 0);
+    if (!r) return NULL;
+    max_ver_acc = 0;
+    rt_pages(r, acc_max_ver);
+    if (max_ver_acc > r->synced) rt_upload(r, 0);
+    return r;
+}
+
+void ff12_gpu_why(const char *w) { rb_why = w; }
+
+void ff12_gpu_stats(void)
+{
+    static uint64_t last;
+    if (hle_frame - last < 600) return;
+    last = hle_frame;
+    LOG("GPU stats @frame %llu: %llu prims, %llu flushes, %llu tris; read-backs %llu (%llu px), RT uploads %llu "
+        "(%llu px), texture decodes %llu (%llu px), cache hits %llu; %d RTs, %d textures; read-backs by upload %llu, "
+        "texture %llu, CLUT %llu, other %llu\n",
+        (unsigned long long)hle_frame, (unsigned long long)stat_draws, (unsigned long long)cnt_flush,
+        (unsigned long long)stat_tris, (unsigned long long)cnt_readback, (unsigned long long)px_readback,
+        (unsigned long long)cnt_rtup, (unsigned long long)px_rtup, (unsigned long long)cnt_texdec,
+        (unsigned long long)px_texdec, (unsigned long long)cnt_texhit, nrt, ntex, (unsigned long long)rb_by[0],
+        (unsigned long long)rb_by[1], (unsigned long long)rb_by[2], (unsigned long long)rb_by[3]);
 }
 
 int ff12_gpu_display_tex(uint64_t dispfb, int w, int h, unsigned *tex, float uv[4])
