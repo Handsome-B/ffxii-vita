@@ -79,22 +79,63 @@ void hle_pack_vcallms(R5900Ctx *c, uint32_t pc, uint32_t addr)
 }
 
 
-/* 00454f10 sceMpegGetPicture(mp, rgb32, mbcount): the IPU is not modelled. Report the picture as decoded (0) so the
-   game's player keeps its 29.97 fps timeline (an error costs it ~6 vblanks per picture); the picture itself comes
-   from the port-time conversion (mov_<trailer>.mp4) on the Vita, and stays black on the host. */
+/* 00454f10 sceMpegGetPicture(mp, rgb32, mbcount): the IPU is not modelled; the picture itself comes from the port-time
+   conversion (mov_<trailer>.mp4) on the Vita and stays black on the host. The video data is still consumed as the
+   real decoder would: libmpeg asks the player for bitstream through its "no data" callback (sceMpegCbNodata, the
+   player's fn_003b1a80: refill the video ring from the disc stream, send up to 4 KB to the IPU by DMA ch 4, and at the
+   end of the ring run the end-of-movie path and return 0). The callback is called until the data holds the start of
+   the next picture (MPEG-2 picture start code 00 00 01 00), so the stream, its audio and the end of the movie advance
+   with the pictures. Returns 0 (decoded) while there is data, -1 at the end. */
+#define FF12_MOV_RING 0x00582668u                    /* the player's video ring: +8 read pointer, +28 bytes sent */
+static uint32_t mov_roll;
+static uint64_t mov_pics_seen, mov_pics_done;
+static int mov_eos;
+static void mov_reset(void) { mov_roll = 0xFFFFFFFFu; mov_pics_seen = mov_pics_done = 0; mov_eos = 0; }
 HLE_FN(ff12_mpeg_getpicture)
 {
     static int n;
-    static uint64_t calls, last_report;
-    if (n++ < 3) LOG("ff12 movie: sceMpegGetPicture(%08x, %08x, %u) -> 0 (no IPU: picture not decoded)\n", ARG(0),
-                     ARG(1), ARG(2));
+    static uint64_t calls, last_report, bytes;
+    uint32_t mp = ARG(0);
+    uint32_t sys = hle_mem_read(c, mp + 64, 4);
+    uint32_t cb = hle_mem_read(c, sys + 12 + 12, 4), cbdata = hle_mem_read(c, sys + 16 + 12, 4);
+    uint64_t save[8];
+    for (int k = 0; k < 8; k++) save[k] = c->r[4 + k].d[0];
+    mov_pics_done++;
+    int fed = 0;
+    while (!mov_eos && mov_pics_seen <= mov_pics_done && fed < 256) {
+        /* this picture has started and the ring is empty: the decoder would not ask yet (the real IPU needs only the
+           picture's own bits; the next start code may not be demuxed yet) */
+        if (mov_pics_seen >= mov_pics_done && (int)hle_mem_read(c, FF12_MOV_RING + 20, 4) < 16) break;
+        uint32_t rp = hle_mem_read(c, FF12_MOV_RING + 8, 4);
+        uint32_t r = hle_call(c, cb, 3, mp, 0u, cbdata);
+        uint32_t len = hle_mem_read(c, FF12_MOV_RING + 28, 4);
+        static int dbg;
+        if (dbg++ < 60)
+            LOG("ff12 movie: nodata cb %08x(%08x, 0, %08x) -> %u: rp %08x len %u avail %d ring %08x+%x (pics %llu/%llu)\n",
+                cb, mp, cbdata, r, rp, len, (int)hle_mem_read(c, FF12_MOV_RING + 20, 4),
+                hle_mem_read(c, FF12_MOV_RING + 0, 4), hle_mem_read(c, FF12_MOV_RING + 16, 4),
+                (unsigned long long)mov_pics_seen, (unsigned long long)mov_pics_done);
+        if (r == 0) { mov_eos = 1; break; }
+        for (uint32_t k = 0; k < len; k++) {
+            mov_roll = (mov_roll << 8) | hle_mem_read(c, rp + k, 1);
+            if (mov_roll == 0x00000100u) mov_pics_seen++;
+        }
+        bytes += len;
+        fed++;
+    }
+    for (int k = 0; k < 8; k++) c->r[4 + k].d[0] = save[k];
+    int ret = fed || !mov_eos ? 0 : -1;
+    if (n++ < 3 || (mov_eos && fed))
+        LOG("ff12 movie: sceMpegGetPicture(%08x, %08x, %u) -> %d (picture %llu, %d chunks fed%s)\n", mp, ARG(1),
+            ARG(2), ret, (unsigned long long)mov_pics_done, fed, mov_eos ? ", end of stream" : "");
     calls++;
     if (hle_frame >= last_report + 600) {                    /* debug: the player's pace, every 10 s */
-        LOG("ff12 movie: %llu GetPicture calls by frame %llu\n", (unsigned long long)calls,
+        LOG("ff12 movie: %llu GetPicture calls, %llu pictures started, %llu bytes fed by frame %llu\n",
+            (unsigned long long)calls, (unsigned long long)mov_pics_seen, (unsigned long long)bytes,
             (unsigned long long)hle_frame);
         last_report = hle_frame;
     }
-    RET(0);
+    RET((uint32_t)ret);
 }
 
 /* 003b2480 movie start (a1 = movie id): movie N is files 2N (data) and 2N+1 (.mhe trailer) of disc archive 28; the
@@ -110,6 +151,7 @@ HLE_FN(ff12_movie_start)
     uint32_t trailer = hle_call(c, 0x003be0c0u, 2, 28u, 2u * id + 1u);
     for (int k = 0; k < 8; k++) c->r[4 + k].d[0] = save[k];
     LOG("ff12 movie: start id %u: data lsn %u, trailer lsn %u -> mov_%u.mp4\n", id, data, trailer, trailer);
+    mov_reset();
     GUEST_FN(ff12_movie_start)(c);
 }
 
@@ -228,4 +270,30 @@ void hle_pack_gfx(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n)
     memcpy(h + 4, &q, 4);
     fwrite(h, 1, 8, gfx_f);
     fwrite(tag ? tag : data, 16, q, gfx_f);
+}
+
+/* 00443328 the sound driver's command RPC (a0 = command, a1 = argument, *a2 = data length, a3 = data; the reply's length
+   goes back to *a2 and its data to a3): debug log of each (command, argument) whenever its reply changes */
+void fn_00443328__guest(R5900Ctx *c);
+HLE_FN(ff12_snd_cmd)
+{
+    uint32_t cmd = ARG(0), arg = ARG(1), plen = ARG(2), out = ARG(3);
+    GUEST_FN(ff12_snd_cmd)(c);
+    uint32_t ret = (uint32_t)c->r[2].d[0], len = hle_mem_read(c, plen, 4), w[8] = {0};
+    for (uint32_t k = 0; k < 8 && 4 * k < len && 4 * k < 128; k++) w[k] = hle_mem_read(c, out + 4 * k, 4);
+    uint64_t h = 0xCBF29CE484222325ull ^ ret ^ ((uint64_t)len << 32);
+    for (uint32_t k = 0; k < len && k < 128; k++) h = (h ^ hle_mem_read(c, out + k, 1)) * 0x100000001B3ull;
+    static struct { uint32_t cmd, arg; uint64_t h, n; } seen[64];
+    static int nseen;
+    int k = 0;
+    while (k < nseen && !(seen[k].cmd == cmd && seen[k].arg == arg)) k++;
+    if (k == nseen && nseen < 64) { seen[nseen].cmd = cmd; seen[nseen].arg = arg; seen[nseen].h = ~h; nseen++; }
+    if (k < 64) {
+        seen[k].n++;
+        if (seen[k].h != h)
+            LOG("ff12 snd: cmd %x arg %08x -> %x len %u: %08x %08x %08x %08x %08x %08x %08x %08x (call %llu, vtime %.2f s)\n",
+                cmd, arg, ret, len, w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], (unsigned long long)seen[k].n,
+                (double)hle_vtime / EE_HZ);
+        seen[k].h = h;
+    }
 }

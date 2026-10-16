@@ -140,3 +140,5 @@ HOOK(0044f298, sceSifSearchModuleByName)
 /* ---- movies: the IPU is not modelled; movies are converted at port time (tools/ff12_movies.py) */
 HOOK(00454f10, ff12_mpeg_getpicture)
 HOOK(003b2480, ff12_movie_start)
+/* ---- debug: the sound driver's command RPC (cmd, arg, length, data) -> reply word */
+HOOK(00443328, ff12_snd_cmd)
