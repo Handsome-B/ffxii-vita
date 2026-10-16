@@ -124,6 +124,11 @@ HLE_FN(ff12_mpeg_getpicture)
         fed++;
     }
     for (int k = 0; k < 8; k++) c->r[4 + k].d[0] = save[k];
+    {   /* host: the decoded picture (RGBA32, 16x16 per macroblock) is opaque black, not the buffer's old contents */
+        uint32_t out = ARG(1), bytes_out = ARG(2) * 16u * 16u * 4u;
+        if (out && bytes_out && out + bytes_out <= hle_ram_end)
+            for (uint32_t k = 0; k < bytes_out; k += 4) hle_ram[out + k + 3] = 0x80, hle_ram[out + k] = hle_ram[out + k + 1] = hle_ram[out + k + 2] = 0;
+    }
     int ret = fed || !mov_eos ? 0 : -1;
     if (n++ < 3 || (mov_eos && fed))
         LOG("ff12 movie: sceMpegGetPicture(%08x, %08x, %u) -> %d (picture %llu, %d chunks fed%s)\n", mp, ARG(1),
@@ -215,6 +220,17 @@ static void gs_frame_dump(uint64_t frame)
     fwrite(rgb, 3, (size_t)w * h, f);
     fclose(f);
     }
+    {                                                /* debug: the two draw buffers as they are */
+        extern void gs_page_rgb(uint8_t *rgb, uint32_t page, uint32_t fbw, int h);
+        static const uint32_t pages[2] = {0x000, 0x070};
+        for (int k = 0; k < 2; k++) {
+            gs_page_rgb(rgb, pages[k], 8, 448);
+            char pp[340];
+            snprintf(pp, sizeof pp, "%s/frame_%06llu_p%03x.ppm", dir, (unsigned long long)frame, pages[k]);
+            FILE *pf = fopen(pp, "wb");
+            if (pf) { fprintf(pf, "P6\n512 448\n255\n"); fwrite(rgb, 3, 512 * 448, pf); fclose(pf); }
+        }
+    }
     {                                                /* debug: where the pixels went, the GS memory */
         extern uint64_t gs_fbp_pixels[512], gs_reject[8];
         char line[512];
@@ -225,6 +241,8 @@ static void gs_frame_dump(uint64_t frame)
             (unsigned long long)gs_reject[1], (unsigned long long)gs_reject[2], (unsigned long long)gs_reject[3]);
         memset(gs_fbp_pixels, 0, sizeof gs_fbp_pixels);
         memset(gs_reject, 0, sizeof gs_reject);
+        extern void ff12_prog_stats_dump(void);
+        ff12_prog_stats_dump();
         char mp[320];
         snprintf(mp, sizeof mp, "%s/gsmem_%06llu.bin", dir, (unsigned long long)frame);
         FILE *mf = fopen(mp, "wb");
@@ -297,3 +315,4 @@ HLE_FN(ff12_snd_cmd)
         seen[k].h = h;
     }
 }
+

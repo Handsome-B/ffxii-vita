@@ -5,12 +5,38 @@
 #include <stdlib.h>
 #include <string.h>
 #include "ff12_gs.h"
+#include "hle.h"
+#include "hle_prof.h"
 
 uint32_t *gs_mem;
 GsRegs gs_regs;
 uint32_t gs_clut[256];
 uint64_t gs_stats[16];
 uint64_t gs_fbp_pixels[512], gs_reject[8];        /* debug: pixels per FRAME page, rejects by cause */
+/* debug: pixels by the VU1 program that drew them (ff12_vif1.c sets ff12_cur_prog; 0 = PATH2/3) */
+uint64_t ff12_cur_prog;
+static struct { uint64_t prog, drawn, zrej, prims; uint32_t zmin, zmax, zbmin, zbmax; uint64_t test, zbuf, frame, tex0, vsum, tsum, osum, nt; } pst[64];
+static int npst;
+static int pst_slot(void)
+{
+    for (int k = 0; k < npst; k++) if (pst[k].prog == ff12_cur_prog) return k;
+    if (npst == 64) return 63;
+    pst[npst].prog = ff12_cur_prog;
+    pst[npst].zmin = pst[npst].zbmin = 0xFFFFFFFFu;
+    return npst++;
+}
+void ff12_prog_stats_dump(void)
+{
+    for (int k = 0; k < npst; k++)
+        LOG("  prog %016llx: prims %llu drawn %llu zrej %llu vrgb %llu tex %llu out %llu TEX0 %llx | z %08x..%08x zbuf %08x..%08x TEST %llx ZBUF %llx FRAME %llx\n",
+            (unsigned long long)pst[k].prog, (unsigned long long)pst[k].prims, (unsigned long long)pst[k].drawn,
+            (unsigned long long)pst[k].zrej, (unsigned long long)(pst[k].nt ? pst[k].vsum / pst[k].nt : 0),
+            (unsigned long long)(pst[k].nt ? pst[k].tsum / pst[k].nt : 0),
+            (unsigned long long)(pst[k].drawn ? pst[k].osum / pst[k].drawn : 0), (unsigned long long)pst[k].tex0,
+            pst[k].zmin, pst[k].zmax, pst[k].zbmin, pst[k].zbmax,
+            (unsigned long long)pst[k].test, (unsigned long long)pst[k].zbuf, (unsigned long long)pst[k].frame);
+    npst = 0;
+}
 int gs_raster = 1;                                 /* 0: primitives are counted, not drawn (host speed) */
 
 /* ------------------------------------------------------------------ swizzle tables */
@@ -423,6 +449,7 @@ static void gif_qword(int path, const uint8_t *q)
 
 void gs_gif(int path, const uint8_t *data, uint32_t n)
 {
+    PZ_SCOPE(gs);
     for (uint32_t i = 0; i < n; i++) gif_qword(path & 3, data + 16 * i);
 }
 
@@ -468,6 +495,7 @@ static void put_pixel(int ctxt, uint32_t prim, int x, int y, uint32_t z, int r, 
         }
         uint32_t c = tex_sample(ctxt, tu, tv);
         int tr = c & 255, tg = (c >> 8) & 255, tb = (c >> 16) & 255, tav = c >> 24;
+        { int ps = pst_slot(); pst[ps].vsum += r + g + b; pst[ps].tsum += tr + tg + tb; pst[ps].nt++; pst[ps].tex0 = t0; }
         int tfx = (int)((t0 >> 35) & 3), tcc = (int)((t0 >> 34) & 1);
         switch (tfx) {
         case 0: r = tr * r >> 7; g = tg * g >> 7; b = tb * b >> 7; a = tcc ? tav * a >> 7 : a; break;
@@ -502,10 +530,16 @@ static void put_pixel(int ctxt, uint32_t prim, int x, int y, uint32_t z, int r, 
     uint32_t zbp = (uint32_t)(zb & 511) * 32;
     if ((te >> 16) & 1) {                            /* depth test (Z stored as CT32 at ZBP here) */
         uint32_t zo = rd_pix(CT32, zbp, fbw, x, y);
+        int ps = pst_slot();
+        if (z < pst[ps].zmin) pst[ps].zmin = z;
+        if (z > pst[ps].zmax) pst[ps].zmax = z;
+        if (zo < pst[ps].zbmin) pst[ps].zbmin = zo;
+        if (zo > pst[ps].zbmax) pst[ps].zbmax = zo;
+        pst[ps].test = te; pst[ps].zbuf = zb; pst[ps].frame = fr;
         switch ((te >> 17) & 3) {
         case 0: gs_reject[2]++; return;
-        case 2: if (z < zo) { gs_reject[3]++; return; } break;
-        case 3: if (z <= zo) { gs_reject[3]++; return; } break;
+        case 2: if (z < zo) { gs_reject[3]++; pst[ps].zrej++; return; } break;
+        case 3: if (z <= zo) { gs_reject[3]++; pst[ps].zrej++; return; } break;
         default: break;
         }
     }
@@ -545,6 +579,7 @@ static void put_pixel(int ctxt, uint32_t prim, int x, int y, uint32_t z, int r, 
     if (zwrite && ((te >> 16) & 1)) wr_pix(CT32, zbp, fbw, x, y, z);
     gs_stats[4]++;
     if (fwrite_) gs_fbp_pixels[fr & 511]++;
+    { int ps = pst_slot(); pst[ps].drawn++; pst[ps].osum += r + g + b; }
 }
 
 static float edge(float ax, float ay, float bx, float by, float px, float py)
@@ -555,6 +590,7 @@ static float edge(float ax, float ay, float bx, float by, float px, float py)
 void gs_draw(uint32_t prim, const GsVertex *v, int nv)
 {
     if (!gs_raster) return;
+    pst[pst_slot()].prims++;
     int ctxt = (int)((prim >> 9) & 1), type = (int)(prim & 7);
     if (type == 6) {                                 /* sprite */
         int x0 = v[0].x >> 4, y0 = v[0].y >> 4, x1 = v[1].x >> 4, y1 = v[1].y >> 4;
@@ -598,7 +634,15 @@ void gs_draw(uint32_t prim, const GsVertex *v, int nv)
     int maxx = (int)(ax > bx ? (ax > cx ? ax : cx) : (bx > cx ? bx : cx)) + 1;
     int miny = (int)(ay < by ? (ay < cy ? ay : cy) : (by < cy ? by : cy));
     int maxy = (int)(ay > by ? (ay > cy ? ay : cy) : (by > cy ? by : cy)) + 1;
-    if (maxx - minx > 2048 || maxy - miny > 2048) return;
+    {   /* only the part inside the scissor rectangle (large polygons reach far outside the screen) */
+        uint64_t sc = gs_regs.scissor[ctxt];
+        int sx0 = (int)(sc & 2047), sx1 = (int)((sc >> 16) & 2047), sy0 = (int)((sc >> 32) & 2047), sy1 = (int)((sc >> 48) & 2047);
+        if (minx < sx0) minx = sx0;
+        if (maxx > sx1) maxx = sx1;
+        if (miny < sy0) miny = sy0;
+        if (maxy > sy1) maxy = sy1;
+        if (minx > maxx || miny > maxy) return;
+    }
     for (int y = miny; y <= maxy; y++)
         for (int x = minx; x <= maxx; x++) {
             float px = x + 0.5f, py = y + 0.5f;
@@ -681,4 +725,15 @@ void gs_path1_kick(const uint8_t *vu1mem, uint32_t qw)
         if (was_tag && !g->active && g->eop) break;          /* an EOP tag with no data */
         if (!was_tag && !g->active && g->eop) break;         /* the EOP tag's data done */
     }
+}
+
+/* debug: one 32-bit frame buffer page (FBP in 2048-word units, width fbw * 64) as RGB, h lines */
+void gs_page_rgb(uint8_t *rgb, uint32_t page, uint32_t fbw, int h)
+{
+    for (int y = 0; y < h; y++)
+        for (int x = 0; x < (int)fbw * 64; x++) {
+            uint32_t c = rd_pix(CT32, page * 32, fbw, x, y);
+            uint8_t *o = rgb + 3 * (y * (int)fbw * 64 + x);
+            o[0] = (uint8_t)c; o[1] = (uint8_t)(c >> 8); o[2] = (uint8_t)(c >> 16);
+        }
 }

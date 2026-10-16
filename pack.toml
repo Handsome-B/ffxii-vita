@@ -43,7 +43,7 @@ cfg = "ps2rc.cfg"                          # the PSP run options file next to th
 # cfg_legacy = "old.cfg"                  # an older name of it: read only when cfg is not there (folders made by
                                            # an earlier version); a converter update moves its values into cfg
 psp_module = "PS2RC"                       # the PSP module name
-# zones = [["name", "zone.name", 0, 1]]    # extra profiler zones of the pack's modules (id, display name, flags, rate)
+zones = [["vif1", "ff12.vif1", 0, 1], ["vu1", "ff12.vu1", 0, 1], ["gs", "ff12.gs", 0, 1]]   # extra profiler zones of the pack's modules (id, display name, flags, rate)
 # boot_arg0 = 'cdrom0:\SLUS_000.00;1'      # argv[0] the kernel passes to main (default from boot_elf)
 
 # [symbols]                                # guest data addresses the core touches (named, see hle/core/hle_sce.c)

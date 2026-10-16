@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "hle.h"
+#include "hle_prof.h"
 #include "ff12_gs.h"
 
 typedef struct { uint64_t hash; int (*run)(R5900Ctx *c, uint32_t addr); } Ff12Vu1Prog;
@@ -50,6 +51,7 @@ static uint64_t fnv(const uint8_t *p, size_t n)
 
 static void mscal(uint32_t addr)
 {
+    PZ_SCOPE(vu1);
     top = tops;
     itop = itops;
     dbf ^= 1;
@@ -61,6 +63,8 @@ static void mscal(uint32_t addr)
         img_hash = fnv(micro, 16384);
         img_dirty = 0;
     }
+    extern uint64_t ff12_cur_prog;                   /* debug: the GS counts pixels by program */
+    ff12_cur_prog = img_hash;
     if (&ff12_vu1_progs[0] != NULL)
         for (const Ff12Vu1Prog *p = ff12_vu1_progs; p->run; p++)
             if (p->hash == img_hash && p->run(&vu1, addr) == 0) {
@@ -198,6 +202,7 @@ static void vif1_run(void)
 
 void ff12_vif1_data(const uint8_t *p, uint32_t nwords)
 {
+    PZ_SCOPE(vif1);
     if (!micro) vu1_init();
     if (fifo_n + nwords > fifo_cap) {
         fifo_cap = (fifo_n + nwords) * 2 + 4096;
