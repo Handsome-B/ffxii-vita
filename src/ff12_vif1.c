@@ -166,6 +166,11 @@ static void unpack(uint32_t cmd, uint32_t num, uint32_t imm, const uint32_t *w)
         if (!dbg_init) { const char *e = getenv("FF12_PRIMDBG"); dbg_prog = e ? strtoull(e, 0, 16) : 0; dbg_init = 1; }
         if (img_dirty) { img_hash = fnv(micro, 16384); img_dirty = 0; }
         extern int gs_raster;
+        if (ff12_seq() && addr < 0x40)
+            LOG("SEQ VIF1 UNPACK %02x num %u -> %03x (cl %u wl %u m %u) first %08x %08x %08x %08x (prog %llx) src %s %08x\n", cmd,
+                n, addr, cl, wl, m, w[0], w[1], w[2], w[3], (unsigned long long)img_hash,
+                ((const uint8_t *)w >= hle_ram && (const uint8_t *)w < hle_ram + HLE_RAM_SIZE) ? "ram" : "other",
+                (unsigned)((const uint8_t *)w - hle_ram));
         if (dbg_prog && img_hash == dbg_prog && gs_raster && cmd == 0x6c && n == 4 && addr < 0x80 && dbg_n < 40) {
             dbg_n++;
             for (int k = 0; k < 4; k++)
@@ -223,6 +228,18 @@ static void unpack(uint32_t cmd, uint32_t num, uint32_t imm, const uint32_t *w)
                 }
             }
             memcpy(q + 4 * k, &v, 4);
+        }
+    }
+    {   /* experiment: FF12_MAT0FIX=<program hash>: a V4-32 block of 4 at VU 0x000 whose rows 0-2 are zero gets the
+           identity there (tests whether that block is the transform that collapses the vertices) */
+        static uint64_t fx;
+        static int fx_init;
+        if (!fx_init) { const char *e = getenv("FF12_MAT0FIX"); fx = e ? strtoull(e, 0, 16) : 0; fx_init = 1; }
+        if (fx && img_hash == fx && cmd == 0x6c && n == 4 && addr == 0) {
+            uint32_t *q = (uint32_t *)data;
+            int zero = 1;
+            for (int k = 0; k < 12; k++) if (q[k]) zero = 0;
+            if (zero) for (int k = 0; k < 3; k++) q[4 * k + k] = 0x3f800000u;
         }
     }
     ff12_vu1_stats[4] += n;

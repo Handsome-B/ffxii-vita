@@ -255,6 +255,18 @@ static void gs_frame_dump(uint64_t frame)
     }
 }
 
+/* the picture the GS shows now, RGB (the Vita platform puts it on the screen); 0 = none yet */
+int hle_pack_display(const uint8_t **rgb, int *w, int *h)
+{
+    static uint8_t buf[640 * 512 * 3];
+    extern uint64_t gs_fbp_pixels[512];
+    if (!gs_mem) return 0;
+    int ok = gs_display_rgb(buf, 640, 512, w, h);
+    memset(gs_fbp_pixels, 0, sizeof gs_fbp_pixels);          /* the next picture: the page drawn most from now on */
+    *rgb = buf;
+    return ok;
+}
+
 void hle_pack_gfx(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n)
 {
     static uint64_t last_frame;
@@ -265,7 +277,30 @@ void hle_pack_gfx(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n)
     }
     if (ch == 1) {                                   /* VIF1: the TTE tag's upper half is two VIF codes */
         if (tag) ff12_vif1_data(tag + 8, 2);
-        else ff12_vif1_data(data, 4 * n);
+        else {
+            if (ff12_seq())                          /* debug: where the camera-matrix UNPACK (V4-32 x4 -> 0x3c) comes from */
+                for (uint32_t k = 0; k + 1 < 4 * n; k++)
+                    if (((const uint32_t *)data)[k] == 0x6c04003cu) {
+                        const uint8_t *p = data + 4 * k;
+                        int in_ram = p >= hle_ram && p < hle_ram + HLE_RAM_SIZE;
+                        int in_spr = p >= hle_spr && p < hle_spr + 0x4000;
+                        LOG("SEQ   cam-matrix UNPACK in a VIF1 DMA chunk at %s %08x, data %08x %08x\n",
+                            in_ram ? "RAM" : in_spr ? "SPR" : "host", in_ram ? (unsigned)(p - hle_ram) : in_spr ?
+                            (unsigned)(p - hle_spr) : 0u, ((const uint32_t *)data)[k + 1], ((const uint32_t *)data)[k + 2]);
+                        for (uint32_t o = 0; o + 8 <= 0x4000; o += 4)     /* the packet may still be in the scratchpad */
+                            if (!memcmp(hle_spr + o, p, 8))
+                                LOG("SEQ   ... same words in the scratchpad at %04x\n", o);
+                        extern uint8_t *rt_vu0_mem;
+                        const uint32_t *v = (const uint32_t *)rt_vu0_mem;
+                        LOG("SEQ   VU0 mem q0-1: %08x %08x %08x %08x | %08x %08x %08x %08x; q2 %08x, q3 %08x\n", v[0], v[1], v[2],
+                            v[3], v[4], v[5], v[6], v[7], v[8], v[12]);
+                        static int scanned;
+                        if (!scanned++)
+                            for (uint32_t a = 0; a + 64 <= HLE_RAM_SIZE; a += 16)
+                                if (!memcmp(hle_ram + a, rt_vu0_mem, 64)) LOG("SEQ   sine table copy in EE RAM at %08x\n", a);
+                    }
+            ff12_vif1_data(data, 4 * n);
+        }
     } else if (ch == 2 && !tag) {
         if (ff12_seq()) LOG("SEQ GIF DMA %u qw\n", n);
         gs_gif(3, data, n);
