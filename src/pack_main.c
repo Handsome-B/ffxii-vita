@@ -44,11 +44,23 @@ HLE_FN(hw_store_di)
    vu0_micro_<k>.bin in the run directory and its call skipped (logged) */
 int ff12_vu0(R5900Ctx *c, uint32_t addr);
 int ff12_vu0_is_code(const void *code, uint32_t nbytes);
+/* further images (the VU0 overlays FF12 uploads by VIF0), each translated with its own --sym: optional */
+int ff12_vu0b(R5900Ctx *c, uint32_t addr) __attribute__((weak));
+int ff12_vu0b_is_code(const void *code, uint32_t nbytes) __attribute__((weak));
+int ff12_vu0c(R5900Ctx *c, uint32_t addr) __attribute__((weak));
+int ff12_vu0c_is_code(const void *code, uint32_t nbytes) __attribute__((weak));
+int ff12_vu0d(R5900Ctx *c, uint32_t addr) __attribute__((weak));
+int ff12_vu0d_is_code(const void *code, uint32_t nbytes) __attribute__((weak));
 void hle_pack_vcallms(R5900Ctx *c, uint32_t pc, uint32_t addr)
 {
     const uint8_t *micro = rt_vu0_mem - 0x4000;          /* VU0 micro memory (the core's VU memory at 0x11000000) */
-    if (ff12_vu0_is_code(micro, 4096)) {
-        if (ff12_vu0(c, addr) == 0) {
+    int (*run)(R5900Ctx *, uint32_t) = NULL;
+    if (ff12_vu0_is_code(micro, 4096)) run = ff12_vu0;
+    else if (ff12_vu0b_is_code && ff12_vu0b_is_code(micro, 4096)) run = ff12_vu0b;
+    else if (ff12_vu0c_is_code && ff12_vu0c_is_code(micro, 4096)) run = ff12_vu0c;
+    else if (ff12_vu0d_is_code && ff12_vu0d_is_code(micro, 4096)) run = ff12_vu0d;
+    if (run) {
+        if (run(c, addr) == 0) {
             hle_stat_vcallms_hle++;
             return;
         }
@@ -75,7 +87,8 @@ void hle_pack_vcallms(R5900Ctx *c, uint32_t pc, uint32_t addr)
         LOG("VU0 micro image %d (fnv %016llx) not translated -> %s: %s\n", k, (unsigned long long)h, name,
             hle_plat_write_file(name, micro, 4096) == 0 ? "saved" : "NOT saved");
     }
-    LOG("VCALLMS at %08x: VU0 %04x in untranslated image %d skipped\n", pc, addr, k);
+    static unsigned n_skip;
+    if (n_skip++ < 40) LOG("VCALLMS at %08x: VU0 %04x in untranslated image %d skipped\n", pc, addr, k);
 }
 
 
@@ -375,6 +388,14 @@ void hle_pack_gfx(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n)
                                 if (!memcmp(hle_ram + a, rt_vu0_mem, 64)) LOG("SEQ   sine table copy in EE RAM at %08x\n", a);
                     }
             ff12_vif1_data(data, 4 * n);
+        }
+    } else if (ch == 0) {                            /* VIF0: VU0 micro-program overlays and data (FF12_VIF0=0: dropped) */
+        static int on = -1;
+        if (on < 0) { const char *e = getenv("FF12_VIF0"); on = !(e && !strcmp(e, "0")); }
+        extern void ff12_vif0_data(const uint8_t *p, uint32_t nwords);
+        if (on) {
+            if (tag) ff12_vif0_data(tag + 8, 2);
+            else ff12_vif0_data(data, 4 * n);
         }
     } else if (ch == 2 && !tag) {
         if (ff12_seq()) LOG("SEQ GIF DMA %u qw\n", n);
