@@ -2,9 +2,11 @@
  * (hle/vita/hle_vita_gxm.c).
  *
  * Memory: textures and render targets come from two heaps (one memory block each, CDRAM; render targets in main memory
- * with --rtmem 1), carved in power-of-two classes with a free list per class. Memory the GPU may still use (it was
- * used in the current epoch, see hle_vita_gxm.h) is freed or written only after the next wait for the GPU, except a
- * texture rewritten entirely: it gets new memory at once (the old one is freed later).
+ * with --rtmem 1), carved in power-of-two classes with a free list per class (a larger free block is split).
+ * Progress: the work is counted in epochs, one per scene; the GPU writes a scene's epoch into a notification word when
+ * its fragments are done. Memory last used in an epoch the GPU has not finished is freed only once it has, and a
+ * texture written then gets new memory at once (the old one is freed later); a render target the CPU writes or reads
+ * then waits for the GPU. Vertex data (and pixels drawn into targets) go to an arena of chunks reused in turn.
  * Render targets: a linear RGBA8 colour surface, also bound as a texture; GS (x, y) at pixel (x, y). One scene is open
  * at a time, on the target being drawn (and its depth buffer); another target, or the CPU needing a target's pixels,
  * ends it. Blending and the colour mask are part of a GXM fragment program: one per combination, made on first use.
@@ -39,13 +41,17 @@ static int cls_of(size_t n)
     while (((size_t)1 << c) < n) c++;
     return c;
 }
-static void heap_put(Heap *h, void *p, int c)
+static void fl_push(Heap *h, void *p, int c)
 {
     if (h->nf[c] == h->cf[c]) {
         h->cf[c] = h->cf[c] ? h->cf[c] * 2 : 16;
         h->fl[c] = realloc(h->fl[c], (size_t)h->cf[c] * sizeof(void *));
     }
     h->fl[c][h->nf[c]++] = p;
+}
+static void heap_put(Heap *h, void *p, int c)
+{
+    fl_push(h, p, c);
     h->used -= (size_t)1 << c;
 }
 static void *heap_take(Heap *h, size_t n, int *cls)
@@ -56,13 +62,33 @@ static void *heap_take(Heap *h, size_t n, int *cls)
     if (h->nf[c]) p = h->fl[c][--h->nf[c]];
     else {
         size_t sz = (size_t)1 << c, off = ALIGN(h->top, sz < 4096 ? sz : 4096);
-        if (off + sz > h->size) return NULL;
-        h->top = off + sz;
-        p = h->base + off;
+        if (off + sz <= h->size) {
+            h->top = off + sz;
+            p = h->base + off;
+        } else {                                   /* a larger free block: the low part, its halves above to the lists */
+            for (int k = c + 1; k < 32 && !p; k++)
+                if (h->nf[k]) {
+                    p = h->fl[k][--h->nf[k]];
+                    for (int j = k - 1; j >= c; j--) fl_push(h, (uint8_t *)p + ((size_t)1 << j), j);
+                }
+            if (!p) return NULL;
+        }
     }
     h->used += (size_t)1 << c;
     return p;
 }
+
+/* GPU progress: epochs (one per scene) and the last one the GPU has finished, from its notification word */
+static uint32_t ep_cur = 1, ep_done;
+static volatile unsigned int *fence;
+static int busy(uint32_t use)
+{
+    if (use <= ep_done) return 0;
+    uint32_t f = fence ? *fence : 0;
+    if (f > ep_done) ep_done = f;
+    return use > ep_done;
+}
+
 /* frees waiting for the GPU */
 typedef struct { Heap *h; void *p; int c; uint32_t ep; } Later;
 static Later *later;
@@ -70,7 +96,7 @@ static int nlater, clater;
 static void heap_free(Heap *h, void *p, int c, uint32_t last_use)
 {
     if (!p) return;
-    if (last_use != hle_gxm_epoch) { heap_put(h, p, c); return; }
+    if (!busy(last_use)) { heap_put(h, p, c); return; }
     if (nlater == clater) {
         clater = clater ? clater * 2 : 256;
         later = realloc(later, (size_t)clater * sizeof *later);
@@ -80,8 +106,9 @@ static void heap_free(Heap *h, void *p, int c, uint32_t last_use)
 static void reclaim(void)
 {
     int w = 0;
+    busy(ep_cur);                                  /* the GPU's progress read */
     for (int i = 0; i < nlater; i++)
-        if (later[i].ep != hle_gxm_epoch) heap_put(later[i].h, later[i].p, later[i].c);
+        if (later[i].ep <= ep_done) heap_put(later[i].h, later[i].p, later[i].c);
         else later[w++] = later[i];
     nlater = w;
 }
@@ -94,12 +121,14 @@ static uint64_t fw_cnt[FW_N], cnt_orphan, cnt_scenes;
 static void finish(int why)
 {
     fw_cnt[why]++;
-    hle_gxm_finish();
+    hle_gxm_finish();                              /* the open scene ends (a new epoch) and the GPU is idle */
+    ep_done = ep_cur++;
     reclaim();
 }
 static void *alloc_or_wait(Heap *h, size_t n, int *cls)
 {
     void *p = heap_take(h, n, cls);
+    if (!p && nlater) { reclaim(); p = heap_take(h, n, cls); }
     if (!p && nlater) { finish(FW_TEXMEM); p = heap_take(h, n, cls); }
     if (!p) {
         static int warned;
@@ -109,11 +138,15 @@ static void *alloc_or_wait(Heap *h, size_t n, int *cls)
     return p;
 }
 
-/* per epoch: vertex data (and the index list, at the start of the block) */
-#define ARENA_SIZE (8u << 20)
+/* vertex data in chunks used in turn, each free again once the GPU has finished its last epoch (the index list and
+   the dummy texture at the start of the block) */
+#define ARENA_SIZE (16u << 20)
+#define ACHUNK (2u << 20)
+#define NCHUNK (ARENA_SIZE / ACHUNK)
 static uint8_t *arena;
 static size_t arena_top, arena_lo;
-static uint32_t arena_ep;
+static uint32_t chunk_ep[NCHUNK];
+static int chunk_cur;
 static uint16_t *seq_idx;                          /* 0, 1, 2, ... */
 
 /* ------------------------------------------------------------------ objects */
@@ -246,6 +279,8 @@ int be_init(void)
     memset(dz, 0, 8 * 8 * 4);
     tex_setup(&dummy_tex, dz, BE_RGBA8, 8, 8);
     arena_lo = arena_top = 16384 + 256;
+    fence = sceGxmGetNotificationRegion();         /* word 0: the last epoch the GPU has finished */
+    if (fence) *fence = 0;
     Heap *hs[2] = {&texheap, &rtheap};
     size_t want[2] = {40u << 20, 24u << 20};
     for (int i = 0; i < 2; i++) {
@@ -279,7 +314,7 @@ void be_tex_write(BeTex *t, int x, int y, int w, int h, const void *px)
 {
     if (!t->mem) return;
     int bpp = t->fmt == BE_L8 ? 1 : 4;
-    if (t->use == hle_gxm_epoch) {                 /* the GPU may still read it: new memory, the old one freed later */
+    if (busy(t->use)) {                           /* the GPU may still read it: new memory, the old one freed later */
         int all = x == 0 && y == 0 && w == t->w && h == t->h, c;
         size_t sz = (size_t)t->stride * t->h * bpp;
         void *n = heap_take(&texheap, sz, &c);
@@ -310,7 +345,11 @@ static BeZb *szb;
 static void scene_end(void)
 {
     if (!srt) return;
-    sceGxmEndScene(CTX, NULL, NULL);
+    SceGxmNotification nf;                         /* the GPU writes the epoch once the scene's fragments are done */
+    nf.address = fence;
+    nf.value = ep_cur;
+    sceGxmEndScene(CTX, NULL, fence ? &nf : NULL);
+    ep_cur++;
     srt = NULL;
     szb = NULL;
 }
@@ -343,14 +382,15 @@ void be_rt_free(BeRt *r)
    before, no wait), or with --rtsync 2 written by the CPU after a wait for the GPU */
 static void *arena_get(size_t n);
 static uint64_t cnt_rtblit;
-void be_rt_write_begin(BeRt *r) { if (ff12_gpu_rtsync == 2 && r->use == hle_gxm_epoch) finish(FW_RTWRITE); }
+void be_rt_write_begin(BeRt *r) { if (ff12_gpu_rtsync == 2 && busy(r->use)) finish(FW_RTWRITE); }
 void be_rt_write(BeRt *r, int x, int y, int w, int h, const uint32_t *px)
 {
-    if (ff12_gpu_rtsync != 2 && (w & 7) == 0) {
+    void *m = ff12_gpu_rtsync != 2 && (w & 7) == 0 ? arena_get((size_t)w * h * 4) : NULL;
+    if (m) {
         BeTex t;
         memset(&t, 0, sizeof t);
         t.w = w; t.h = h; t.fmt = BE_RGBA8; t.stride = w;
-        t.mem = arena_get((size_t)w * h * 4);
+        t.mem = m;
         memcpy(t.mem, px, (size_t)w * h * 4);
         tex_setup(&t.tex, t.mem, BE_RGBA8, w, h);
         BeDraw d;
@@ -368,7 +408,7 @@ void be_rt_write(BeRt *r, int x, int y, int w, int h, const uint32_t *px)
         cnt_rtblit++;
         return;
     }
-    if (r->use == hle_gxm_epoch) finish(FW_RTWRITE);
+    if (busy(r->use)) finish(FW_RTWRITE);
     uint32_t *d = (uint32_t *)r->mem + (size_t)y * r->w + x;
     for (int k = 0; k < h; k++) memcpy(d + (size_t)k * r->w, px + (size_t)k * w, (size_t)w * 4);
 }
@@ -376,7 +416,7 @@ void be_rt_write_end(BeRt *r) { (void)r; }
 
 void be_rt_read(BeRt *r, int x, int y, int w, int h, uint32_t *px)
 {
-    if (r->use == hle_gxm_epoch) finish(FW_RTREAD);
+    if (busy(r->use)) finish(FW_RTREAD);
     const uint32_t *s = (const uint32_t *)r->mem + (size_t)y * r->w + x;
     for (int k = 0; k < h; k++) memcpy(px + (size_t)k * w, s + (size_t)k * r->w, (size_t)w * 4);
 }
@@ -384,7 +424,7 @@ void be_rt_read(BeRt *r, int x, int y, int w, int h, uint32_t *px)
 uintptr_t be_rt_handle(BeRt *r)
 {
     if (srt == r) hle_gxm_close_scene();           /* the screen's scene samples it next */
-    r->use = hle_gxm_epoch;
+    r->use = ep_cur;
     return (uintptr_t)&r->tex;
 }
 
@@ -443,15 +483,25 @@ static BeRt *self_copy(BeRt *r)
 
 static void *arena_get(size_t n)
 {
-    if (arena_ep != hle_gxm_epoch) { arena_ep = hle_gxm_epoch; arena_top = arena_lo; reclaim(); }
-    if (arena_top + n > ARENA_SIZE) {
-        finish(FW_ARENA);
-        arena_ep = hle_gxm_epoch;
-        arena_top = arena_lo;
+    n = ALIGN(n, 16);
+    if (n > ACHUNK - arena_lo) return NULL;        /* more than a chunk holds */
+    if (arena_top + n > (size_t)(chunk_cur + 1) * ACHUNK) {
+        int k = (chunk_cur + 1) % NCHUNK;
+        if (busy(chunk_ep[k])) finish(FW_ARENA);
+        chunk_cur = k;
+        arena_top = k ? (size_t)k * ACHUNK : arena_lo;
+        reclaim();
     }
     void *p = arena + arena_top;
-    arena_top += ALIGN(n, 16);
+    arena_top += n;
+    chunk_ep[chunk_cur] = ep_cur;
     return p;
+}
+/* arena memory a draw of the open scene reads */
+static void arena_use(const void *p)
+{
+    const uint8_t *q = p;
+    if (q >= arena + arena_lo && q < arena + ARENA_SIZE) chunk_ep[(q - arena) / ACHUNK] = ep_cur;
 }
 
 static void set_uniforms(const BeDraw *d, const float *atest)
@@ -482,14 +532,18 @@ void be_draw(const BeDraw *d, const Vtx *v, int n)
     if (!r || n <= 0) return;
     if (n > 8192) n = 8192;
     const SceGxmTexture *tx = &dummy_tex;
-    if (d->tex_rt == r) { BeRt *c = self_copy(r); if (c) { tx = &c->tex; c->use = hle_gxm_epoch; } }
-    else if (d->tex_rt) { tx = &d->tex_rt->tex; d->tex_rt->use = hle_gxm_epoch; }
-    else if (d->tex) { tx = &d->tex->tex; d->tex->use = hle_gxm_epoch; }
+    BeRt *cp = d->tex_rt == r ? self_copy(r) : NULL; /* the waits first (they end the scene) */
     void *vd = arena_get((size_t)n * sizeof(Vtx));
+    if (!vd) return;
     memcpy(vd, v, (size_t)n * sizeof(Vtx));
     scene_begin(r, d->zb);
     if (srt != r) return;
-    r->use = hle_gxm_epoch;
+    /* in use by this scene's epoch (scene_begin may have begun a new one) */
+    arena_use(vd);
+    if (cp) { tx = &cp->tex; cp->use = ep_cur; }
+    else if (d->tex_rt) { if (d->tex_rt != r) { tx = &d->tex_rt->tex; d->tex_rt->use = ep_cur; } }
+    else if (d->tex) { tx = &d->tex->tex; d->tex->use = ep_cur; arena_use(d->tex->mem); }
+    r->use = ep_cur;
     int zon = szb && d->zb && d->depth != DT_OFF;
     sceGxmSetFrontDepthFunc(CTX, zon ? dfunc[d->depth] : SCE_GXM_DEPTH_FUNC_ALWAYS);
     sceGxmSetFrontDepthWriteEnable(CTX, szb && d->zb && d->zwrite ? SCE_GXM_DEPTH_WRITE_ENABLED : SCE_GXM_DEPTH_WRITE_DISABLED);
@@ -497,7 +551,7 @@ void be_draw(const BeDraw *d, const Vtx *v, int n)
     if (!fp) return;
     sceGxmSetFragmentProgram(CTX, fp);
     sceGxmSetFragmentTexture(CTX, s_tex, tx);
-    if (d->pal) d->pal->use = hle_gxm_epoch;
+    if (d->pal) d->pal->use = ep_cur;
     sceGxmSetFragmentTexture(CTX, s_pal, d->pal ? &d->pal->tex : &dummy_tex);
     sceGxmSetVertexStream(CTX, 0, vd);
     PZ_SCOPE(gpudraw);
@@ -521,11 +575,12 @@ void be_stats(void)
 {
     LOG("GPU sceGxm: %llu scenes, %llu render-target pages drawn in; waits for the GPU: RT write %llu, RT read %llu, texture part %llu, texture memory %llu, "
         "vertex memory %llu, self copy %llu; textures given new memory %llu; heaps: textures %u / %u KB, render targets "
-        "%u / %u KB; %d fragment programs\n", (unsigned long long)cnt_scenes, (unsigned long long)cnt_rtblit,
+        "%u / %u KB (%d frees pending); epochs %u, the GPU done with %u; %d fragment programs\n",
+        (unsigned long long)cnt_scenes, (unsigned long long)cnt_rtblit,
         (unsigned long long)fw_cnt[FW_RTWRITE],
         (unsigned long long)fw_cnt[FW_RTREAD], (unsigned long long)fw_cnt[FW_TEXPART], (unsigned long long)fw_cnt[FW_TEXMEM],
         (unsigned long long)fw_cnt[FW_ARENA], (unsigned long long)fw_cnt[FW_SELF], (unsigned long long)cnt_orphan,
         (unsigned)(texheap.used >> 10), (unsigned)(texheap.size >> 10), (unsigned)(rtheap.used >> 10),
-        (unsigned)(rtheap.size >> 10), nfps);
+        (unsigned)(rtheap.size >> 10), nlater, (unsigned)ep_cur, (unsigned)(busy(ep_cur), ep_done), nfps);
     (void)fw_name;
 }

@@ -469,8 +469,8 @@ static void pend_add(uint64_t bb, uint64_t pos, uint64_t rg, uint8_t *data, size
         if (shown < 40) {
             shown++;
             Pend *o = &pend[0];
-            LOG("LAZY cap (%d pending, %zu bytes): oldest dbp %04llx dbw %llu psm %llu at %llu,%llu %llux%llu, %d pages left\n", npend,
-                pend_bytes, (unsigned long long)((o->bb >> 32) & 0x3FFF), (unsigned long long)((o->bb >> 48) & 63),
+            LOG("LAZY cap (%d pending, %lu bytes): oldest dbp %04llx dbw %llu psm %llu at %llu,%llu %llux%llu, %d pages left\n", npend,
+                (unsigned long)pend_bytes, (unsigned long long)((o->bb >> 32) & 0x3FFF), (unsigned long long)((o->bb >> 48) & 63),
                 (unsigned long long)((o->bb >> 56) & 63), (unsigned long long)((o->pos >> 32) & 2047),
                 (unsigned long long)((o->pos >> 48) & 2047), (unsigned long long)(o->rg & 4095),
                 (unsigned long long)((o->rg >> 32) & 4095), o->nleft);
