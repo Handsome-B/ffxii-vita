@@ -1075,6 +1075,19 @@ static void put_pixel(int ctxt, uint32_t prim, int x, int y, uint32_t z, int r, 
     uint64_t fr = gs_regs.frame[ctxt], zb = gs_regs.zbuf[ctxt], te = gs_regs.test[ctxt], sc = gs_regs.scissor[ctxt];
     if (x < (int)(sc & 2047) || x > (int)((sc >> 16) & 2047) || y < (int)((sc >> 32) & 2047) ||
         y > (int)((sc >> 48) & 2047)) { gs_reject[0]++; return; }
+    int pixdbg = 0;
+    {   /* debug: FF12_PIXDBG=<frame>:<x>:<y>: in that frame, every primitive that reaches the pixel (any target) */
+        static long long pf = -2;
+        static int px_, py_, n;
+        if (pf == -2) { const char *e = getenv("FF12_PIXDBG"); pf = -1; if (e) sscanf(e, "%lld:%d:%d", &pf, &px_, &py_); }
+        if (pf >= 0 && (long long)hle_frame == pf && x == px_ && y == py_ && n++ < 400) {
+            pixdbg = 1;
+            uint32_t zo = rd_pix(CT32, (uint32_t)(zb & 511) * 32, (uint32_t)((fr >> 16) & 63), x, y);
+            LOG("PIXDBG f%lld prog %016llx prim %x FRAME %llx ZBUF %llx TEST %llx z %08x (buffer %08x) rgba %d %d %d %d%s\n",
+                pf, (unsigned long long)ff12_cur_prog, prim, (unsigned long long)fr, (unsigned long long)zb,
+                (unsigned long long)te, z, zo, r, g, b, a, prim & 16 ? " tex" : "");
+        }
+    }
     uint32_t fbp = (uint32_t)(fr & 511) * 32, fbw = (uint32_t)((fr >> 16) & 63), fpsm = (uint32_t)((fr >> 24) & 63);
     if (prim & 16) {                                 /* texture */
         float tu, tv;
@@ -1117,8 +1130,9 @@ static void put_pixel(int ctxt, uint32_t prim, int x, int y, uint32_t z, int r, 
         default: r = (tr * r >> 7) + a; g = (tg * g >> 7) + a; b = (tb * b >> 7) + a; a = tcc ? tav : a; break;
         }
         r = clamp8(r); g = clamp8(g); b = clamp8(b); a = clamp8(a);
+        if (pixdbg) LOG("PIXDBG   texel %08x TEX0 %016llx -> rgba %d %d %d %d\n", c, (unsigned long long)t0, r, g, b, a);
     }
-    int zwrite = !((zb >> 32) & 1), fwrite_ = 1;
+    int zwrite = !((zb >> 32) & 1), fwrite_ = 1, rgb_only = 0;
     if (te & 1) {                                    /* alpha test */
         int aref = (int)((te >> 4) & 255), pass;
         switch ((te >> 1) & 7) {
@@ -1136,7 +1150,7 @@ static void put_pixel(int ctxt, uint32_t prim, int x, int y, uint32_t z, int r, 
             case 0: gs_reject[1]++; return;                   /* KEEP */
             case 1: zwrite = 0; break;                        /* FB_ONLY */
             case 2: fwrite_ = 0; break;                       /* ZB_ONLY */
-            default: zwrite = 0; break;                       /* RGB_ONLY (alpha kept: approximated) */
+            default: zwrite = 0; rgb_only = 1; break;         /* RGB_ONLY: the destination alpha is kept */
             }
         }
     }
@@ -1181,16 +1195,20 @@ static void put_pixel(int ctxt, uint32_t prim, int x, int y, uint32_t z, int r, 
         uint32_t msk = (uint32_t)(fr >> 32);
         if (fpsm == CT16 || fpsm == CT16S) {
             uint32_t p = (uint32_t)((r >> 3) | ((g >> 3) << 5) | ((b >> 3) << 10) | ((a & 0x80) << 8));
+            if (rgb_only) p = (p & 0x7FFFu) | (d & 0x8000u);
             wr_pix((int)fpsm, fbp, fbw, x, y, p);
         } else {
             uint32_t p = (uint32_t)r | ((uint32_t)g << 8) | ((uint32_t)b << 16) | ((uint32_t)a << 24);
             if (fpsm == CT24) p = (p & 0xFFFFFFu) | (d & 0xFF000000u);
+            if (rgb_only) msk |= 0xFF000000u;
             p = (p & ~msk) | (d & msk);
             wr_pix(CT32, fbp, fbw, x, y, p);
         }
     }
     if (zwrite && ((te >> 16) & 1)) wr_pix(CT32, zbp, fbw, x, y, z);
     gs_stats[4]++;
+    if (pixdbg) LOG("PIXDBG   written %08x (fwrite %d zwrite %d ALPHA %llx)\n", rd_pix(CT32, fbp, fbw, x, y), fwrite_, zwrite,
+                    (unsigned long long)gs_regs.alpha[ctxt]);
     if (fwrite_) gs_fbp_pixels[fr & 511]++;
     { int ps = pst_slot(); pst[ps].drawn++; pst[ps].osum += r + g + b;
       if (fwrite_ && ((te >> 16) & 1) && ((fr & 511) == 0 || (fr & 511) == 0x70) && x >= 0 && x < 512 && y >= 0 && y < 448)

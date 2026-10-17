@@ -1281,10 +1281,10 @@ void ff12_gpu_flush(void)
         d.toff[2] = 255.0f;
     }
     /* alpha test: KEEP discards; FB_ONLY / RGB_ONLY / ZB_ONLY: a second pass of the failing pixels, depth (or colour)
-       untouched */
+       untouched; RGB_ONLY keeps the destination alpha too */
     int ate = (int)(k->test & 1), afail = (int)((k->test >> 12) & 3);
     d.atest[0] = ate ? 1.0f : 0.0f; d.atest[1] = (float)((k->test >> 1) & 7); d.atest[2] = (float)((k->test >> 4) & 255);
-    if (ate && afail != 0 && ((k->test >> 1) & 7) != 1) d.pass2 = afail == 2 ? 1 : 2;
+    if (ate && afail != 0 && ((k->test >> 1) & 7) != 1) d.pass2 = afail == 2 ? 1 : afail == 3 ? 3 : 2;
     if (native) {                                  /* clip space: drawn within the scissor */
         be_draw_native(&d, &nun, nvb, nn_v, nib, nn_i);
         bb_x0 = bb_y0 = -1e9f;

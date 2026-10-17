@@ -773,7 +773,7 @@ static void draw_any(const BeDraw *d, const void *v, size_t vbytes, const uint16
     if (d->pass2) {                                /* the pixels that failed the alpha test */
         float at[4] = {d->atest[0], d->atest[1], d->atest[2], 1.0f};
         const Fs *f2 = fs_for(variant_of(d, at));
-        SceGxmFragmentProgram *fp2 = fprog(d, d->pass2 == 1 ? 0 : d->cmask, f2, native);
+        SceGxmFragmentProgram *fp2 = fprog(d, d->pass2 == 1 ? 0 : d->pass2 == 3 ? d->cmask & 7 : d->cmask, f2, native);
         if (!fp2) return;
         sceGxmSetFragmentProgram(CTX, fp2);
         if (d->pass2 != 1) sceGxmSetFrontDepthWriteEnable(CTX, SCE_GXM_DEPTH_WRITE_DISABLED);

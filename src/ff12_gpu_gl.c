@@ -415,6 +415,7 @@ static void draw_any(const BeDraw *d, const Vtx *v, int n, const VtxN *vn, const
     if (d->pass2) {                                /* the pixels that failed the alpha test */
         if (d->pass2 == 1) glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
         else glDepthMask(GL_FALSE);
+        if (d->pass2 == 3) glColorMask((d->cmask & 1) != 0, (d->cmask & 2) != 0, (d->cmask & 4) != 0, GL_FALSE);
         glUniform4f(u_atest, d->atest[0], d->atest[1], d->atest[2], 1.0f);
         if (u) glDrawElements(GL_TRIANGLES, ni, GL_UNSIGNED_SHORT, idx);
         else glDrawArrays(GL_TRIANGLES, 0, n);

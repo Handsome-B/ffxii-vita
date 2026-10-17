@@ -45,7 +45,7 @@ typedef struct {
     /* the fragment shader's uniforms (see the shaders in ff12_gpu_shaders.h) */
     float tsize[4], toff[4], mode[4], clampr[4], atest[4], afix, palon;
     int pass2;                                     /* the alpha test's failing pixels drawn again: 0 no, 1 without
-                                                      colour, 2 without depth */
+                                                      colour, 2 without depth, 3 without depth and alpha */
 } BeDraw;
 
 int be_init(void);                                 /* 0: no back-end (the software rasteriser stays) */
