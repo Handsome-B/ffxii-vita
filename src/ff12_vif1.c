@@ -103,9 +103,16 @@ static void mscal(uint32_t addr)
     static uint8_t cap_data[16384];
     static R5900VU0 cap_regs;
     if (capturing) { memcpy(cap_data, data, sizeof cap_data); cap_regs = vu1.vu0; cap_kick3c = 0; }
-    if (&ff12_vu1_progs[0] != NULL)
-        for (const Ff12Vu1Prog *p = ff12_vu1_progs; p->run; p++)
-            if (p->hash == img_hash && p->run(&vu1, addr) == 0) {
+    static const Ff12Vu1Prog *lp;                  /* the program of the last image looked up */
+    static uint64_t lh;
+    if (&ff12_vu1_progs[0] != NULL && (!lp || lh != img_hash)) {
+        lp = NULL;
+        lh = img_hash;
+        for (const Ff12Vu1Prog *p = ff12_vu1_progs; p->run; p++) if (p->hash == img_hash) { lp = p; break; }
+    }
+    if (lp)
+        for (const Ff12Vu1Prog *p = lp; p == lp; p++)
+            if (p->run(&vu1, addr) == 0) {
                 ff12_vu1_stats[1]++;
                 if (capturing && cap_kick3c) {
                     char path[400];
@@ -183,6 +190,51 @@ static void unpack(uint32_t cmd, uint32_t num, uint32_t imm, const uint32_t *w)
             LOG("UNPACKDBG cmd %02x num %u addr %03x (imm %04x usn %u flg %u tops %03x) cl %u wl %u mode %u m %u mask %08x "
                 "row %08x %08x %08x %08x | data %08x %08x %08x %08x\n", cmd, n, addr, imm, usn, (imm >> 15) & 1, tops, cl,
                 wl, mode, m, mask, row[0], row[1], row[2], row[3], w[0], w[1], w[2], w[3]);
+        }
+    }
+    {   /* debug: FF12_UNPACKHIST=<from frame>: vectors by format, mask, mode, write cycle (logged every 600 frames) */
+        static long long from = -2;
+        static uint64_t hist[256], last;
+        if (from == -2) { const char *e = getenv("FF12_UNPACKHIST"); from = e ? atoll(e) : -1; }
+        if (from >= 0 && (long long)hle_frame >= from) {
+            hist[(cmd & 15) | m << 4 | (mode ? 1u : 0u) << 5 | (c_wl == c_cl ? 0u : 1u) << 6 | (usn << 7)] += n;
+            if (hle_frame >= last + 300) {
+                last = hle_frame;
+                LOG("UNPACKHIST f%llu:", (unsigned long long)hle_frame);
+                for (int k = 0; k < 256; k++)
+                    if (hist[k]) LOG(" [V%u-%u%s%s%s%s] %llu", (k >> 2 & 3) + 1, 32 >> (k & 3), k & 16 ? " m" : "",
+                                     k & 32 ? " mode" : "", k & 64 ? " skip" : "", k & 128 ? " u" : "", (unsigned long long)hist[k]);
+                LOG("\n");
+                memset(hist, 0, sizeof hist);
+            }
+        }
+    }
+    if (!m && !mode && c_wl == c_cl && vn == 3) {   /* the common V4 forms, one vector after another */
+        if (vl == 0) {                                       /* V4-32 */
+            for (uint32_t i = 0; i < n; i++) memcpy(data + 16 * ((addr + i) & 0x3FF), src + 16 * i, 16);
+            ff12_vu1_stats[4] += n;
+            return;
+        }
+        if (vl == 1) {                                       /* V4-16 */
+            for (uint32_t i = 0; i < n; i++) {
+                int16_t h[4];
+                uint32_t v[4];
+                memcpy(h, src + 8 * i, 8);
+                for (int k = 0; k < 4; k++) v[k] = usn ? (uint16_t)h[k] : (uint32_t)(int32_t)h[k];
+                memcpy(data + 16 * ((addr + i) & 0x3FF), v, 16);
+            }
+            ff12_vu1_stats[4] += n;
+            return;
+        }
+        if (vl == 2) {                                       /* V4-8 */
+            for (uint32_t i = 0; i < n; i++) {
+                const uint8_t *b = src + 4 * i;
+                uint32_t v[4];
+                for (int k = 0; k < 4; k++) v[k] = usn ? b[k] : (uint32_t)(int32_t)(int8_t)b[k];
+                memcpy(data + 16 * ((addr + i) & 0x3FF), v, 16);
+            }
+            ff12_vu1_stats[4] += n;
+            return;
         }
     }
     for (uint32_t i = 0; i < n; i++) {
@@ -292,8 +344,12 @@ static void vif1_run(void)
         case 0x31: memcpy(col, d, 16); break;
         case 0x4A: {
             uint32_t a = (imm * 8u) & 0x3FFF, nb = 8u * (num ? num : 256);
-            for (uint32_t k = 0; k < nb; k++) micro[(a + k) & 0x3FFF] = ((const uint8_t *)d)[k];
-            img_dirty = 1;
+            if (a + nb <= 0x4000) {                              /* the same program again: nothing to hash */
+                if (memcmp(micro + a, d, nb)) { memcpy(micro + a, d, nb); img_dirty = 1; }
+            } else {
+                for (uint32_t k = 0; k < nb; k++) micro[(a + k) & 0x3FFF] = ((const uint8_t *)d)[k];
+                img_dirty = 1;
+            }
             ff12_vu1_stats[5]++;
             break;
         }

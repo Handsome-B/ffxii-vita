@@ -16,6 +16,8 @@ import sys
 
 from ps2rc.vu import micro_gen as G
 
+MODE = os.environ.get("FF12_VU1_MODE", "memory")   # "locals": the VU registers in C locals (fewer memory operations)
+
 
 def fnv(b):
     h = 0xCBF29CE484222325
@@ -62,14 +64,14 @@ def main(work, captures):
         good = []
         for e in sorted(entries[h]):                 # an entry the translator refuses stays captured / skipped
             try:
-                G.translate(code, [e // 8], sym, "memory", vu=1, timing="auto")
+                G.translate(code, [e // 8], sym, MODE, vu=1, timing="auto")
                 good.append(e)
             except G.Unsupported as ex:
                 failed.append((h, "entry 0x%x: %s" % (e, ex)))
         if not good:
             continue
         try:
-            src, stats = G.translate(code, [e // 8 for e in good], sym, "memory", vu=1, timing="auto")
+            src, stats = G.translate(code, [e // 8 for e in good], sym, MODE, vu=1, timing="auto")
         except G.Unsupported as ex:
             failed.append((h, str(ex)))
             continue
