@@ -56,6 +56,7 @@ void rt_vu1_xgkick(R5900Ctx *c, uint32_t qw)
     }
     extern void ff12_native_kick(const uint8_t *data, uint32_t qw);
     ff12_native_kick(data, qw);                    /* FF12_NATIVE=check */
+    PZ_SCOPE(path1);                               /* the GS's intake of the packet (apart from the VU1 code) */
     gs_path1_kick(data, qw);
 }
 
@@ -173,7 +174,9 @@ static void mscal(uint32_t addr)
     int nchk = ff12_native_pre(&vu1.vu0, micro, data, img_hash, addr, top);   /* FF12_NATIVE=check */
     extern int ff12_native_run(R5900VU0 *r, const uint8_t *micro, uint8_t *data, uint64_t img, uint32_t addr,
                                uint32_t top, void (*kick)(uint32_t qw));
-    if (ff12_native_run(&vu1.vu0, micro, data, img_hash, addr, top, native_kick)) {   /* FF12_NATIVE=on */
+    int nat;
+    { PZ_SCOPE(native); nat = ff12_native_run(&vu1.vu0, micro, data, img_hash, addr, top, native_kick); }
+    if (nat) {                                     /* a native render mode (FF12_NATIVE) */
         ff12_vu1_stats[1]++;
         return;
     }
@@ -428,6 +431,7 @@ static size_t vif1_exec(const uint32_t *buf, size_t n, const uint8_t *src)
         case 0x30: memcpy(row, d, 16); break;
         case 0x31: memcpy(col, d, 16); break;
         case 0x4A: {
+            PZ_SCOPE(vifmpg);
             uint32_t a = (imm * 8u) & 0x3FFF, nb = 8u * (num ? num : 256);
             if (a + nb <= 0x4000) {                              /* the same program again: nothing to hash */
                 if (memcmp(micro + a, d, nb)) { memcpy(micro + a, d, nb); mpg_note(a, d, nb, 1); }
@@ -445,7 +449,7 @@ static size_t vif1_exec(const uint32_t *buf, size_t n, const uint8_t *src)
             ff12_direct_buf = ff12_direct_src = NULL;
             break;
         default:
-            if (cmd >= 0x60) unpack(cmd, num, imm, d);
+            if (cmd >= 0x60) { PZ_SCOPE(vifunpk); unpack(cmd, num, imm, d); }
             break;
         }
         i += need;
