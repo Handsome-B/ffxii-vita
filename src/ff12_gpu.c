@@ -52,6 +52,7 @@ static const char *rb_why = "?";                  /* who asked for the read-back
 static uint64_t rb_by[4];                          /* read-backs by reason: upload, texture, CLUT, other */
 /* debug: FF12_RBHIST=<first frame>: read-back pages by (reason, what asked, the target), the most at each stats line */
 static uint64_t rb_key;                            /* what asked: TEX0 bits, an upload's rectangle, a CLUT's address */
+static int tfr_cols, tfr_rows;                     /* the texels a batch samples (0: all of the declared size) */
 static struct { char why; uint64_t key; uint32_t fbp, n; } rbh[96];
 static int nrbh, rbh_on = -1;
 static uint64_t rbh_from;
@@ -849,7 +850,10 @@ static BeTex *tex_get(uint64_t t0, uint64_t texa, int *tw_out, int *th_out)
             }
         }
     }
-    ff12_gpu_mem_read(tbp, tbw, psm, 0, 0, tw, th);  /* the GPU drew there: memory first */
+    /* the GPU drew there: memory first, where the batch samples (the rest stays the target's: a later batch that
+       samples it reads it back then, and the texture is decoded again) */
+    ff12_gpu_mem_read(tbp, tbw, psm, 0, 0, tfr_cols > 0 && tfr_cols < tw ? tfr_cols : tw,
+                      tfr_rows > 0 && tfr_rows < th ? tfr_rows : th);
     rb_why = "?";
     max_ver_acc = 0;
     for_pages(tbp, tbw, psm, 0, 0, tw, th, acc_max_ver);
@@ -943,7 +947,6 @@ static BeTex *tex_get(uint64_t t0, uint64_t texa, int *tw_out, int *th_out)
 
 /* a CT32 / CT24 texture that lies in a render target's area with its width: that target's texture and the offset */
 static Rt *tex_from_rt_(uint64_t t0, int *offx, int *offy, const char **why);
-static int tfr_cols, tfr_rows;                     /* the texels a batch samples (0: all of the declared size) */
 static float tfr_dbg[4];                           /* debug (TFRLOG): its s and t extents, CLAMP, vertices */
 static uint64_t tfr_clamp;
 static int tfr_n;
@@ -1165,7 +1168,6 @@ void ff12_gpu_flush(void)
             if (all) tfr_cols = tfr_rows = 0;
         }
         Rt *tr = tex_from_rt(k->tex0, &ox, &oy);
-        tfr_cols = tfr_rows = 0;
         float bw, bh, ascale;
         if (tr) {                                  /* a render target (the one drawn: the back-end copies it) */
             d.tex_rt = tr->be; bw = (float)tr->w; bh = (float)tr->h; ascale = 128.0f;
@@ -1204,6 +1206,7 @@ void ff12_gpu_flush(void)
             d.tex = tex_get(k->tex0, k->texa, &tw, &th);
             bw = (float)tw; bh = (float)th; ascale = 255.0f; ox = oy = 0;
         }
+        tfr_cols = tfr_rows = 0;
         int tpsm = (int)((k->tex0 >> 20) & 63);
         int palon = !tr && (tpsm == T8 || tpsm == T8H || tpsm == T4 || tpsm == T4HL || tpsm == T4HH);
         if (palon) {                               /* the palette as the GS looks it up now (the batch's CLUT) */

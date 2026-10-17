@@ -15,6 +15,7 @@
 #include <string.h>
 #include <psp2/gxm.h>
 #include <psp2/kernel/sysmem.h>
+#include <psp2/kernel/processmgr.h>
 #include "hle.h"
 #include "hle_prof.h"
 #include "hle_vita_gxm.h"
@@ -117,11 +118,14 @@ static void reclaim(void)
 enum { FW_RTWRITE, FW_RTREAD, FW_TEXPART, FW_TEXMEM, FW_ARENA, FW_SELF, FW_N };
 static const char *const fw_name[FW_N] = {"RT write", "RT read", "texture part", "texture memory", "vertex memory",
                                           "self copy"};
-static uint64_t fw_cnt[FW_N], cnt_orphan, cnt_scenes;
+static uint64_t fw_cnt[FW_N], fw_us[FW_N], fw_n[FW_N], cnt_orphan, cnt_scenes;   /* fw_us / fw_n: since the last stats */
 static void finish(int why)
 {
     fw_cnt[why]++;
+    fw_n[why]++;
+    SceInt64 t0 = sceKernelGetProcessTimeWide();
     hle_gxm_finish();                              /* the open scene ends (a new epoch) and the GPU is idle */
+    fw_us[why] += (uint64_t)(sceKernelGetProcessTimeWide() - t0);
     ep_done = ep_cur++;
     reclaim();
 }
@@ -582,5 +586,16 @@ void be_stats(void)
         (unsigned long long)fw_cnt[FW_ARENA], (unsigned long long)fw_cnt[FW_SELF], (unsigned long long)cnt_orphan,
         (unsigned)(texheap.used >> 10), (unsigned)(texheap.size >> 10), (unsigned)(rtheap.used >> 10),
         (unsigned)(rtheap.size >> 10), nlater, (unsigned)ep_cur, (unsigned)(busy(ep_cur), ep_done), nfps);
-    (void)fw_name;
+    {   /* the time the CPU waited for the GPU since the last stats line, by reason */
+        char line[400];
+        int o = 0;
+        uint64_t all = 0;
+        for (int k = 0; k < FW_N; k++) {
+            all += fw_us[k];
+            if (fw_n[k]) o += snprintf(line + o, sizeof line - (size_t)o, ", %s %llu in %llu ms", fw_name[k],
+                                       (unsigned long long)fw_n[k], (unsigned long long)(fw_us[k] / 1000));
+            fw_us[k] = fw_n[k] = 0;
+        }
+        LOG("GPU waits since the last stats: %llu ms%s\n", (unsigned long long)(all / 1000), line);
+    }
 }
