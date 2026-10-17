@@ -440,6 +440,7 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     if (!strcmp(argv[*i], "--gpu") && *i + 1 < argc) { ff12_gpu_disable = !atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--rtmem") && *i + 1 < argc) { ff12_gpu_rtmem = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--gpunull") && *i + 1 < argc) { ff12_gpu_null = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--fsvar") && *i + 1 < argc) { extern int ff12_gpu_fsvar; ff12_gpu_fsvar = atoi(argv[++*i]); return 1; }
     return 0;
 }
 
