@@ -29,7 +29,7 @@ struct BeZb { GLuint rb; };
 #endif
 static GLuint prog;
 static GLint u_scale, u_tsize, u_toff, u_mode, u_clamp, u_atest, u_afix, u_tex, u_pal, u_palon;
-enum { a_pos, a_col, a_stq };
+enum { a_pos, a_col, a_stq, a_w };
 
 static GLuint compile(GLenum type, const char *src)
 {
@@ -97,6 +97,7 @@ int be_init(void)
     glBindAttribLocation(prog, a_pos, "a_pos");
     glBindAttribLocation(prog, a_col, "a_col");
     glBindAttribLocation(prog, a_stq, "a_stq");
+    glBindAttribLocation(prog, a_w, "a_w");
     glLinkProgram(prog);
     GLint ok = 0;
     glGetProgramiv(prog, GL_LINK_STATUS, &ok);
@@ -179,9 +180,11 @@ static void set_attribs(const Vtx *v)
     glEnableVertexAttribArray(a_pos);
     glEnableVertexAttribArray(a_col);
     glEnableVertexAttribArray(a_stq);
+    glEnableVertexAttribArray(a_w);
     glVertexAttribPointer(a_pos, 3, GL_FLOAT, GL_FALSE, sizeof(Vtx), &v[0].x);
     glVertexAttribPointer(a_col, 4, GL_UNSIGNED_BYTE, GL_TRUE, sizeof(Vtx), &v[0].c[0]);
     glVertexAttribPointer(a_stq, 3, GL_FLOAT, GL_FALSE, sizeof(Vtx), &v[0].s);
+    glVertexAttribPointer(a_w, 1, GL_FLOAT, GL_FALSE, sizeof(Vtx), &v[0].w);
 }
 
 /* --rtsync 0: a rectangle drawn into the target through a scratch texture. vitaGL may give a texture new storage when
@@ -220,9 +223,9 @@ static void rt_blit(BeRt *r, int x0, int y0, int w, int h, const uint32_t *px)
     glUniform1f(u_afix, -1.0f);
     glUniform1f(u_palon, 0.0f);
     float X0 = (float)x0, Y0 = (float)y0, X1 = (float)(x0 + w), Y1 = (float)(y0 + h), W = (float)w, H = (float)h;
-    Vtx q[6] = {{X0, Y0, 0, {255, 255, 255, 128}, 0, 0, 1}, {X1, Y0, 0, {255, 255, 255, 128}, W, 0, 1},
-                {X0, Y1, 0, {255, 255, 255, 128}, 0, H, 1}, {X1, Y0, 0, {255, 255, 255, 128}, W, 0, 1},
-                {X1, Y1, 0, {255, 255, 255, 128}, W, H, 1}, {X0, Y1, 0, {255, 255, 255, 128}, 0, H, 1}};
+    Vtx q[6] = {{X0, Y0, 0, {255, 255, 255, 128}, 0, 0, 1, 1.0f}, {X1, Y0, 0, {255, 255, 255, 128}, W, 0, 1, 1.0f},
+                {X0, Y1, 0, {255, 255, 255, 128}, 0, H, 1, 1.0f}, {X1, Y0, 0, {255, 255, 255, 128}, W, 0, 1, 1.0f},
+                {X1, Y1, 0, {255, 255, 255, 128}, W, H, 1, 1.0f}, {X0, Y1, 0, {255, 255, 255, 128}, 0, H, 1, 1.0f}};
     set_attribs(q);
     glDrawArrays(GL_TRIANGLES, 0, 6);
 }

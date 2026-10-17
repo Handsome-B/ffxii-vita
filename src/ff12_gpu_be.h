@@ -10,7 +10,8 @@
 
 #include <stdint.h>
 
-typedef struct { float x, y, z; uint8_t c[4]; float s, t, q; } Vtx;   /* the shader's vertex (28 bytes) */
+typedef struct { float x, y, z; uint8_t c[4]; float s, t, q, w; } Vtx;   /* the shader's vertex (32 bytes): x y z s t q
+                                                                           pre-multiplied by w (1: window coordinates) */
 
 typedef struct BeTex BeTex;                        /* a sampled texture */
 typedef struct BeRt BeRt;                          /* a render target: RGBA8 colour, sampled as a texture too */

@@ -239,6 +239,18 @@ static void unpack(uint32_t cmd, uint32_t num, uint32_t imm, const uint32_t *w)
     const uint8_t *src = (const uint8_t *)w;
     uint32_t bitpos = 0;
     uint32_t c_cl = cl ? cl : 1, c_wl = wl ? wl : 1;
+    {   /* debug: FF12_UPDBG=<frame>:<qw>: in that frame, the UNPACKs whose range covers VU1 qword qw (and the data) */
+        static long long uf = -2;
+        static uint32_t uq;
+        if (uf == -2) { const char *e = getenv("FF12_UPDBG"); uf = -1; if (e) sscanf(e, "%lld:%x", &uf, &uq); }
+        uint32_t span = c_wl <= c_cl ? n : c_cl * (n / c_wl) + n % c_wl;   /* rough: the qwords written */
+        if (uf >= 0 && (long long)hle_frame == uf && uq >= addr && uq < addr + span + 8) {
+            LOG("UPDBG f%llu: UNPACK %02x num %u addr %03x (tops %03x) cl %u wl %u m %u mode %u mask %08x usn %u; ROW %08x %08x %08x %08x; data",
+                (unsigned long long)hle_frame, cmd, n, addr, tops, cl, wl, m, mode, mask, usn, row[0], row[1], row[2], row[3]);
+            for (uint32_t k = 0; k < (vn == 3 && vl == 0 ? n * 4 : 16) && k < 128; k++) LOG("%s %08x", k % 4 ? "" : " |", w[k]);
+            LOG("\n");
+        }
+    }
     {   /* debug: FF12_PRIMDBG=<program hash> also logs the UNPACKs made while that image is loaded */
         static uint64_t dbg_prog;
         static int dbg_init, dbg_n;

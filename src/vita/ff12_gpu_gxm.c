@@ -259,11 +259,11 @@ static void variant_src(char *buf, uint32_t v)
 {
     char *o = buf;
     cat(&o, "float wrapc(float x, float n) { return x - n * floor(x / n); }\n"
-            "float4 main(float4 v_col : TEXCOORD0, float3 v_stq : TEXCOORD1, float2 v_pix : TEXCOORD2,\n"
+            "float4 main(float4 v_col : TEXCOORD0, float3 v_stq : TEXCOORD1, float3 v_pix : TEXCOORD2,\n"
             "            uniform sampler2D u_tex, uniform float4 u_tsize, uniform float4 u_toff, uniform float4 u_clamp,\n"
             "            uniform float4 u_atest, uniform float u_afix, uniform sampler2D u_pal, uniform float4 u_sc) : COLOR {\n");
     if (v & V_SC)
-        cat(&o, "  { float2 p = floor(v_pix); if (p.x < u_sc.x || p.y < u_sc.y || p.x >= u_sc.z || p.y >= u_sc.w) discard; }\n");
+        cat(&o, "  { float2 p = floor(v_pix.xy / v_pix.z); if (p.x < u_sc.x || p.y < u_sc.y || p.x >= u_sc.z || p.y >= u_sc.w) discard; }\n");
     cat(&o, "  float4 c = floor(v_col);\n");
     if (v & V_TEX) {
         cat(&o, (v & V_FST) ? "  float2 uv = floor(v_stq.xy);\n" : "  float2 uv = floor(v_stq.xy / v_stq.z * u_tsize.xy);\n");
@@ -392,20 +392,21 @@ int be_init(void)
     SceGxmShaderPatcherId vs_id = hle_gxm_register(vs_prog);
     fs_id = hle_gxm_register(fs_prog);
     if (!vs_id || !fs_id) return 0;
-    SceGxmVertexAttribute at[3];
+    SceGxmVertexAttribute at[4];
     memset(at, 0, sizeof at);
-    const char *an[3] = {"a_pos", "a_col", "a_stq"};
-    uint16_t off[3] = {0, 12, 16};
-    uint8_t fmt[3] = {SCE_GXM_ATTRIBUTE_FORMAT_F32, SCE_GXM_ATTRIBUTE_FORMAT_U8N, SCE_GXM_ATTRIBUTE_FORMAT_F32};
-    uint8_t cnt[3] = {3, 4, 3};
-    for (int i = 0; i < 3; i++) {
+    const char *an[4] = {"a_pos", "a_col", "a_stq", "a_w"};
+    uint16_t off[4] = {0, 12, 16, 28};
+    uint8_t fmt[4] = {SCE_GXM_ATTRIBUTE_FORMAT_F32, SCE_GXM_ATTRIBUTE_FORMAT_U8N, SCE_GXM_ATTRIBUTE_FORMAT_F32,
+                      SCE_GXM_ATTRIBUTE_FORMAT_F32};
+    uint8_t cnt[4] = {3, 4, 3, 1};
+    for (int i = 0; i < 4; i++) {
         const SceGxmProgramParameter *q = param(vs_prog, an[i]);
         if (!q) return 0;
         at[i].offset = off[i]; at[i].format = fmt[i]; at[i].componentCount = cnt[i];
         at[i].regIndex = (uint16_t)sceGxmProgramParameterGetResourceIndex(q);
     }
     SceGxmVertexStream st = {sizeof(Vtx), SCE_GXM_INDEX_SOURCE_INDEX_16BIT};
-    int e = sceGxmShaderPatcherCreateVertexProgram(hle_gxm_patcher, vs_id, at, 3, &st, 1, &vprog);
+    int e = sceGxmShaderPatcherCreateVertexProgram(hle_gxm_patcher, vs_id, at, 4, &st, 1, &vprog);
     if (e < 0) { LOG("GPU: vertex program: %08x\n", (unsigned)e); return 0; }
     p_scale = param(vs_prog, "u_scale");
     p_tsize = param(fs_prog, "u_tsize"); p_toff = param(fs_prog, "u_toff"); p_mode = param(fs_prog, "u_mode"); p_clamp = param(fs_prog, "u_clamp");
@@ -550,9 +551,9 @@ void be_rt_write(BeRt *r, int x, int y, int w, int h, const uint32_t *px)
         d.mode[0] = 1.0f; d.mode[1] = 1.0f; d.mode[2] = 1.0f; d.mode[3] = 5.0f;   /* DECAL + alpha, texel coords, clamp */
         d.afix = -1.0f;
         float X0 = (float)x, Y0 = (float)y, X1 = (float)(x + w), Y1 = (float)(y + h), W = (float)w, H = (float)h;
-        Vtx q[6] = {{X0, Y0, 0, {255, 255, 255, 128}, 0, 0, 1}, {X1, Y0, 0, {255, 255, 255, 128}, W, 0, 1},
-                    {X0, Y1, 0, {255, 255, 255, 128}, 0, H, 1}, {X1, Y0, 0, {255, 255, 255, 128}, W, 0, 1},
-                    {X1, Y1, 0, {255, 255, 255, 128}, W, H, 1}, {X0, Y1, 0, {255, 255, 255, 128}, 0, H, 1}};
+        Vtx q[6] = {{X0, Y0, 0, {255, 255, 255, 128}, 0, 0, 1, 1.0f}, {X1, Y0, 0, {255, 255, 255, 128}, W, 0, 1, 1.0f},
+                    {X0, Y1, 0, {255, 255, 255, 128}, 0, H, 1, 1.0f}, {X1, Y0, 0, {255, 255, 255, 128}, W, 0, 1, 1.0f},
+                    {X1, Y1, 0, {255, 255, 255, 128}, W, H, 1, 1.0f}, {X0, Y1, 0, {255, 255, 255, 128}, 0, H, 1, 1.0f}};
         be_draw(&d, q, 6);
         cnt_rtblit++;
         return;

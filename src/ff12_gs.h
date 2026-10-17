@@ -16,6 +16,11 @@ typedef struct {
     uint16_t u, v;                                 /* 10.4 */
     uint8_t f;
 } GsVertex;
+typedef struct {                                   /* a vertex in clip space (see ff12_gpu_tris_h) */
+    float x, y, z, w;
+    uint8_t r, g, b, a;
+    float s, t, q;
+} GsHVertex;
 
 typedef struct {
     uint64_t prim, prmodecont, prmode, tex0[2], tex1[2], tex2[2], clamp[2], xyoffset[2], miptbp1[2], miptbp2[2];
@@ -40,6 +45,7 @@ void gs_gif(int path, const uint8_t *data, uint32_t n);
 /* a primitive is complete: the back-end draws it (prim = PRIM or PRMODE fields in effect, ctxt 0 / 1) */
 void gs_draw(uint32_t prim, const GsVertex *v, int nv);
 void gs_native_tris(uint64_t prim, int set_prim, const GsVertex *v, int nv, const uint8_t *adc);
+int gs_native_tris_h(uint64_t prim, const GsHVertex *v, int nv);
 /* host debug view: the display buffer (DISPFB2, else FRAME_1) as 24-bit RGB, w x h; returns 0 when none */
 int gs_display_rgb(uint8_t *rgb, int maxw, int maxh, int *w, int *h);
 void gs_path1_kick(const uint8_t *vu1mem, uint32_t qw);   /* XGKICK: one GIF packet from VU1 memory */

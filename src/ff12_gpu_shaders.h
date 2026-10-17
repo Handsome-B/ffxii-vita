@@ -7,13 +7,14 @@ static const char *const vs_src __attribute__((unused)) =
     "attribute vec3 a_pos;\n"
     "attribute vec4 a_col;\n"
     "attribute vec3 a_stq;\n"
+    "attribute float a_w;\n"
     "uniform vec2 u_scale;\n"
     "varying vec4 v_col;\n"
     "varying vec3 v_stq;\n"
     "void main() {\n"
     "  v_col = a_col * 255.0;\n"
     "  v_stq = a_stq;\n"
-    "  gl_Position = vec4(a_pos.x * u_scale.x - 1.0, a_pos.y * u_scale.y - 1.0, a_pos.z * 2.0 - 1.0, 1.0);\n"
+    "  gl_Position = vec4(a_pos.x * u_scale.x - a_w, a_pos.y * u_scale.y - a_w, a_pos.z * 2.0 - a_w, a_w);\n"
     "}\n";
 static const char *const fs_src __attribute__((unused)) =
     "#ifdef GL_ES\nprecision highp float;\n#endif\n"
@@ -105,22 +106,22 @@ static const char *const fs_cg __attribute__((unused)) =
 /* sceGxm: the Cg shaders above (keep them in step) plus the scissor, which GXM clips only per tile: v_pix is the pixel
    position (a_pos is in window coordinates already), u_sc the scissor (x0, y0, x1 + 1, y1 + 1; x0 < 0: off) */
 static const char *const vs_gxm __attribute__((unused)) =
-    "void main(float3 a_pos, float4 a_col, float3 a_stq, uniform float2 u_scale,\n"
+    "void main(float3 a_pos, float4 a_col, float3 a_stq, float a_w, uniform float2 u_scale,\n"
     "          float4 out v_position : POSITION, float4 out v_col : TEXCOORD0, float3 out v_stq : TEXCOORD1,\n"
-    "          float2 out v_pix : TEXCOORD2) {\n"
+    "          float3 out v_pix : TEXCOORD2) {\n"
     "  v_col = a_col * 255.0;\n"
     "  v_stq = a_stq;\n"
-    "  v_pix = a_pos.xy;\n"
-    "  v_position = float4(a_pos.x * u_scale.x - 1.0, a_pos.y * u_scale.y - 1.0, a_pos.z * 2.0 - 1.0, 1.0);\n"
+    "  v_pix = float3(a_pos.xy, a_w);\n"             /* x / w, y / w per pixel: the window position */
+    "  v_position = float4(a_pos.x * u_scale.x - a_w, a_pos.y * u_scale.y - a_w, a_pos.z * 2.0 - a_w, a_w);\n"
     "}\n";
 static const char *const fs_gxm __attribute__((unused)) =
     "float wrapc(float x, float n) { return x - n * floor(x / n); }\n"
-    "float4 main(float4 v_col : TEXCOORD0, float3 v_stq : TEXCOORD1, float2 v_pix : TEXCOORD2,\n"
+    "float4 main(float4 v_col : TEXCOORD0, float3 v_stq : TEXCOORD1, float3 v_pix : TEXCOORD2,\n"
     "            uniform sampler2D u_tex, uniform float4 u_tsize,\n"
     "            uniform float4 u_toff, uniform float4 u_mode, uniform float4 u_clamp, uniform float4 u_atest, uniform float u_afix,\n"
     "            uniform sampler2D u_pal, uniform float u_palon, uniform float4 u_sc) : COLOR {\n"
     "  if (u_sc.x >= 0.0) {\n"
-    "    float2 p = floor(v_pix);\n"
+    "    float2 p = floor(v_pix.xy / v_pix.z);\n"
     "    if (p.x < u_sc.x || p.y < u_sc.y || p.x >= u_sc.z || p.y >= u_sc.w) discard;\n"
     "  }\n"
     "  float4 c = floor(v_col);\n"

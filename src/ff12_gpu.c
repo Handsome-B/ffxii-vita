@@ -492,9 +492,9 @@ int ff12_gpu_copy(uint32_t sbp, uint32_t sbw, int spsm, int sx, int sy, uint32_t
     d.mode[0] = 1.0f; d.mode[1] = 1.0f; d.mode[2] = 1.0f; d.mode[3] = 5.0f;     /* DECAL + alpha, texel coords, clamp */
     d.afix = -1.0f;
     float X1 = (float)w, Y1 = (float)h, S0 = (float)sx, T0 = (float)sy, S1 = (float)(sx + w), T1 = (float)(sy + h);
-    Vtx q[6] = {{0, 0, 0, {255, 255, 255, 128}, S0, T0, 1}, {X1, 0, 0, {255, 255, 255, 128}, S1, T0, 1},
-                {0, Y1, 0, {255, 255, 255, 128}, S0, T1, 1}, {X1, 0, 0, {255, 255, 255, 128}, S1, T0, 1},
-                {X1, Y1, 0, {255, 255, 255, 128}, S1, T1, 1}, {0, Y1, 0, {255, 255, 255, 128}, S0, T1, 1}};
+    Vtx q[6] = {{0, 0, 0, {255, 255, 255, 128}, S0, T0, 1, 1.0f}, {X1, 0, 0, {255, 255, 255, 128}, S1, T0, 1, 1.0f},
+                {0, Y1, 0, {255, 255, 255, 128}, S0, T1, 1, 1.0f}, {X1, 0, 0, {255, 255, 255, 128}, S1, T0, 1, 1.0f},
+                {X1, Y1, 0, {255, 255, 255, 128}, S1, T1, 1, 1.0f}, {0, Y1, 0, {255, 255, 255, 128}, S0, T1, 1, 1.0f}};
     be_draw(&d, q, 6);
     c->live = 1; c->dbp = dbp; c->dbw = dbw; c->dx = dx; c->dy = dy; c->w = w; c->h = h;
     memset(c->dead, 0, sizeof c->dead);
@@ -1337,6 +1337,7 @@ static void put(const GsVertex *g, float x, float y, float z, const GsVertex *co
     o->c[0] = col->r; o->c[1] = col->g; o->c[2] = col->b; o->c[3] = col->a;
     if (fst) { o->s = s; o->t = t; o->q = 1.0f; }
     else { o->s = s; o->t = t; o->q = q; }
+    o->w = 1.0f;
     (void)g;
 }
 
@@ -1443,6 +1444,59 @@ void ff12_gpu_tris(uint32_t prim, int ctxt, const GsVertex *v, int nv, const uin
                 fst ? x->v / 16.0f : x->t, x->q, fst);
         }
         stat_draws++;
+    }
+}
+
+/* triangles in clip space, for the GPU to clip (a native render mode's triangles that cross the guard band: the PS2
+   clipped them with VU1 code). Per vertex: x, y, z, w as the VU's transform made them (GS screen coordinates times
+   w), colour, and S T Q times w (the GS's screen-linear S / Q comes out of the GPU's perspective interpolation). The
+   triangles' pixels are counted as drawn within the scissor. */
+void ff12_gpu_tris_h(uint32_t prim, int ctxt, const GsHVertex *v, int nv)
+{
+    Key k;
+    key_of(&k, prim, ctxt);
+    int type = (int)(prim & 7), iip = (prim & 8) != 0;
+    int zpsm = (int)((k.zbuf >> 24) & 15) | 0x30;
+    float zk = zpsm == Z24 ? 1.0f / 16777216.0f : (zpsm == Z16 || zpsm == Z16S) ? 1.0f / 65536.0f : 1.0f / 4294967296.0f;
+    float ox = (float)(gs_regs.xyoffset[ctxt] & 0xFFFF) / 16.0f, oy = (float)((gs_regs.xyoffset[ctxt] >> 32) & 0xFFFF) / 16.0f;
+    const float bias = 0.5f - 1.0f / 64.0f;        /* as put() */
+    int ntri = type == 3 ? nv / 3 : nv - 2;
+    int keyed = 0;
+    for (int t = 0; t < ntri; t++) {
+        const GsHVertex *a, *b, *cc;
+        if (type == 3) { a = &v[3 * t]; b = &v[3 * t + 1]; cc = &v[3 * t + 2]; }
+        else if (type == 5) { a = &v[0]; b = &v[t + 1]; cc = &v[t + 2]; }
+        else { a = &v[t]; b = &v[t + 1]; cc = &v[t + 2]; }
+        {   /* no area on the screen (its vertices' x y w are linearly dependent): the PS2's clipper draws nothing;
+               the GPU's could make a huge sliver of it where w crosses 0 */
+            double det = (double)a->x * ((double)b->y * cc->w - (double)b->w * cc->y) -
+                         (double)a->y * ((double)b->x * cc->w - (double)b->w * cc->x) +
+                         (double)a->w * ((double)b->x * cc->y - (double)b->y * cc->x);
+            double na = fabs(a->x) + fabs(a->y) + fabs(a->w), nb = fabs(b->x) + fabs(b->y) + fabs(b->w),
+                   nc = fabs(cc->x) + fabs(cc->y) + fabs(cc->w);
+            if (!(fabs(det) > 1e-5 * na * nb * nc)) continue;
+        }
+        if (!bkey_ok || nbv + 3 > BATCH_V || (!keyed && memcmp(&k, &bkey, sizeof k) != 0)) {
+            ff12_gpu_flush();
+            bkey = k;
+            bkey_ok = 1;
+        }
+        keyed = 1;
+        const GsHVertex *tri[3] = {a, b, cc};
+        for (int i = 0; i < 3; i++) {
+            const GsHVertex *s = tri[i], *col = iip ? s : cc;
+            Vtx *o = &bv[nbv++];
+            o->x = s->x - ox * s->w + bias * s->w;
+            o->y = s->y - oy * s->w + bias * s->w;
+            o->z = s->z * zk;
+            o->w = s->w;
+            o->c[0] = col->r; o->c[1] = col->g; o->c[2] = col->b; o->c[3] = col->a;
+            o->s = s->s; o->t = s->t; o->q = s->q;
+        }
+        stat_draws++;
+    }
+    if (ntri > 0) {                                /* clipped to the scissor in the flush's marking */
+        bb_x0 = -1e9f; bb_y0 = -1e9f; bb_x1 = 1e9f; bb_y1 = 1e9f;
     }
 }
 

@@ -19,6 +19,7 @@
 #include "hle.h"
 #include "r5900_rt.h"
 #include "ff12_gs.h"
+#include "ff12_gpu.h"
 
 static uint64_t fnv(const uint8_t *p, size_t n)
 {
@@ -103,9 +104,32 @@ static int vertex(const R5900VU0 *r, const uint8_t *data, uint32_t T, int j, Qw 
     return outside;
 }
 
+/* one vertex in clip space (for the GPU to clip): the transform's x y z w, the colour as the loop makes it, S T Q
+   times w (the loop's ST before it multiplies by Q) */
+static void vertex_h(const R5900VU0 *r, const uint8_t *data, uint32_t T, int j, GsHVertex *h)
+{
+    const uint32_t *pc = vq(data, T + 8 + j), *pp = vq(data, T + 40 + j), *ps = vq(data, T + 104 + j);
+    float p[4];
+    for (int i = 0; i < 4; i++)
+        p[i] = flt(r->vf[1].w[i]) * flt(pp[0]) + flt(r->vf[2].w[i]) * flt(pp[1]) + flt(r->vf[3].w[i]) * flt(pp[2]) +
+               flt(r->vf[4].w[i]) * flt(pp[3]);
+    float I = flt(r->vi[21]);
+    uint8_t c8[4];
+    for (int i = 0; i < 4; i++) {
+        float c = flt(r->vf[11].w[i]) * (float)(int32_t)pc[i];
+        c = c < 0.0f ? 0.0f : c > I ? I : c;
+        c8[i] = (uint8_t)(int32_t)c;
+    }
+    h->x = p[0]; h->y = p[1]; h->z = p[2]; h->w = p[3];
+    h->r = c8[0]; h->g = c8[1]; h->b = c8[2]; h->a = c8[3];
+    h->s = (float)(int32_t)ps[0] / 4096.0f + flt(r->vf[24].w[0]);
+    h->t = (float)(int32_t)ps[1] / 4096.0f + flt(r->vf[24].w[1]);
+    h->q = (float)(int32_t)ps[2] / 4096.0f;
+}
+
 /* ------------------------------------------------------------------ the native run */
-static int run_on = -1, direct;
-static uint64_t run_native, run_fallback;
+static int run_on = -1, direct, clip_on = -1;
+static uint64_t run_native, run_fallback, run_clipped;
 static Qw pkt[1024];
 
 /* render mode 1 without the microcode when no vertex needs the clipper (the same GS packet, kicked from where the
@@ -120,8 +144,11 @@ int ff12_native_run(R5900VU0 *r, const uint8_t *micro, uint8_t *data, uint64_t i
         direct = !e || strcmp(e, "packet") != 0;   /* FF12_NATIVE=packet: kick the GS packet instead */
     }
     if (!run_on || addr != 0x118 || (r->vi[1] & 0xFFFF) != M1_LOOP_A || !mode1_image(micro, img)) return 0;
+    if (clip_on < 0) { const char *e = getenv("FF12_NATIVE_CLIP"); clip_on = !e || strcmp(e, "0") != 0; }
     uint32_t T = top + 2, n = vq(data, T)[3] & 0xFFFF, k = 0, j = 0;
-    int np = 0;
+    int np = 0, ns = 0, any_out = 0;
+    static uint8_t sout[256];                      /* per strip: a vertex outside the guard band */
+    static uint32_t sfirst[256];                   /* per strip: its first vertex in the batch */
     while (j < n) {
         const uint32_t *tag = vq(data, T + k);
         uint32_t nloop = tag[0] & 0x7FFF;
@@ -131,20 +158,75 @@ int ff12_native_run(R5900VU0 *r, const uint8_t *micro, uint8_t *data, uint64_t i
             run_fallback++;
             return 0;
         }
+        if (ns == 256) { run_fallback++; return 0; }
+        sout[ns] = 0;
+        sfirst[ns] = j;
         memcpy(&pkt[np++], tag, 16);
         for (uint32_t v = 0; v < nloop && j < n; v++, j++, np += 3)
-            if (vertex(r, data, T, (int)j, &pkt[np])) { run_fallback++; return 0; }
+            if (vertex(r, data, T, (int)j, &pkt[np])) sout[ns] = 1;
+        any_out |= sout[ns];
+        ns++;
         k++;
     }
+    /* a strip that crosses the guard band: the PS2's clipper (the microcode) or, natively, the GPU in clip space */
+    if (any_out && (!direct || !clip_on || !ff12_gpu_on)) { run_fallback++; return 0; }
     if (direct) {                                  /* each strip straight to the GS's primitive intake */
         static GsVertex gv[1024];
-        for (int i = 0; i < np;) {
+        static GsHVertex hv[1024];
+        int si = 0;
+        for (int i = 0; i < np; si++) {
             const uint32_t *tag = pkt[i].w;
             uint32_t nloop = tag[0] & 0x7FFF;
             uint64_t prim = (tag[1] >> 15) & 0x7FF;
             int ctxt = (gs_regs.prmodecont & 1) ? (int)((prim >> 9) & 1) : (int)((gs_regs.prmode >> 9) & 1);
             int32_t ox = (int32_t)(gs_regs.xyoffset[ctxt] & 0xFFFF), oy = (int32_t)((gs_regs.xyoffset[ctxt] >> 32) & 0xFFFF);
             i++;
+            if (sout[si]) {                        /* in clip space: the GPU clips it */
+                for (uint32_t v = 0; v < nloop; v++) vertex_h(r, data, T, (int)(sfirst[si] + v), &hv[v]);
+                {   /* debug: FF12_HDBG=<from frame>: the first clip-space strips (vertices, the exact path's too) */
+                    static long long from = -2;
+                    static int lim = 6;
+                    if (from == -2) { const char *e = getenv("FF12_HDBG"); from = e ? atoll(e) : -1; }
+                    if (from >= 0 && (long long)hle_frame >= from && lim > 0) {
+                        lim--;
+                        LOG("HDBG f%llu: prim %llx, %u vertices; XYOFFSET %llx, FRAME %llx ZBUF %llx TEST %llx TEX0 %llx\n",
+                            (unsigned long long)hle_frame, (unsigned long long)prim, nloop,
+                            (unsigned long long)gs_regs.xyoffset[0], (unsigned long long)gs_regs.frame[0],
+                            (unsigned long long)gs_regs.zbuf[0], (unsigned long long)gs_regs.test[0],
+                            (unsigned long long)gs_regs.tex0[0]);
+                        if (lim == 5)
+                            for (uint32_t q = 40; q < 64; q++) {
+                                const uint32_t *m = vq(data, q);
+                                LOG("HDBG   mem %2u: %g %g %g %g\n", q, (double)flt(m[0]), (double)flt(m[1]), (double)flt(m[2]),
+                                    (double)flt(m[3]));
+                            }
+                        for (int col = 0; col < 4; col++) {   /* vf1..4 (columns) against B * A from VU memory 40..47 */
+                            float ba[4] = {0, 0, 0, 0};
+                            const uint32_t *ac = vq(data, 40 + (uint32_t)col);
+                            for (int kk = 0; kk < 4; kk++) {
+                                const uint32_t *bc = vq(data, 44 + (uint32_t)kk);
+                                for (int rr = 0; rr < 4; rr++) ba[rr] += flt(bc[rr]) * flt(ac[kk]);
+                            }
+                            LOG("HDBG   M col %d: vf%d %g %g %g %g | B*A %g %g %g %g\n", col, col + 1,
+                                (double)flt(r->vf[col + 1].w[0]), (double)flt(r->vf[col + 1].w[1]),
+                                (double)flt(r->vf[col + 1].w[2]), (double)flt(r->vf[col + 1].w[3]),
+                                (double)ba[0], (double)ba[1], (double)ba[2], (double)ba[3]);
+                        }
+                        for (uint32_t v = 0; v < nloop && v < 6; v++) {
+                            const uint32_t *xyz = pkt[i + 3 * (int)v + 2].w, *st = pkt[i + 3 * (int)v].w;
+                            LOG("HDBG   v%u: x %g y %g z %g w %g -> screen %g %g z %g | exact xyz %d %d %u st %g %g %g | rgba %d %d %d %d stq %g %g %g\n",
+                                v, (double)hv[v].x, (double)hv[v].y, (double)hv[v].z, (double)hv[v].w,
+                                (double)(hv[v].x / hv[v].w), (double)(hv[v].y / hv[v].w), (double)(hv[v].z / hv[v].w),
+                                (int)(xyz[0] & 0xFFFF), (int)(xyz[1] & 0xFFFF), (xyz[2] >> 4) & 0xFFFFFF,
+                                (double)flt(st[0]), (double)flt(st[1]), (double)flt(st[2]),
+                                hv[v].r, hv[v].g, hv[v].b, hv[v].a, (double)hv[v].s, (double)hv[v].t, (double)hv[v].q);
+                        }
+                    }
+                }
+                gs_native_tris_h(prim, hv, (int)nloop);
+                i += 3 * (int)nloop;
+                continue;
+            }
             for (uint32_t v = 0; v < nloop; v++, i += 3) {
                 const uint32_t *st = pkt[i].w, *c = pkt[i + 1].w, *xyz = pkt[i + 2].w;
                 GsVertex *g = &gv[v];
@@ -168,9 +250,10 @@ int ff12_native_run(R5900VU0 *r, const uint8_t *micro, uint8_t *data, uint64_t i
     }
     r->vi[1] = M1_LOOP_A;
     run_native++;
+    run_clipped += (uint64_t)any_out;
     if ((run_native + run_fallback) % 100000 == 0)
-        LOG("NATIVE: render mode 1 native %llu, microcode %llu (the clipper's)\n", (unsigned long long)run_native,
-            (unsigned long long)run_fallback);
+        LOG("NATIVE: render mode 1 native %llu (%llu with strips the GPU clips), microcode %llu\n",
+            (unsigned long long)run_native, (unsigned long long)run_clipped, (unsigned long long)run_fallback);
     return 1;
 }
 
