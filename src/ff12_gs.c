@@ -1164,6 +1164,99 @@ static float edge(float ax, float ay, float bx, float by, float px, float py)
     return (bx - ax) * (py - ay) - (by - ay) * (px - ax);
 }
 
+/* a run of triangle vertices (PRIM 3 list, 4 strip, 5 fan) as their kicks would draw them: the GPU takes the run
+   whole, the software GS one primitive at a time. set_prim: PRIM written first (a GIF tag's PRE; the queue starts
+   empty), else the queue must be empty already. adc: per vertex, its kick draws nothing (NULL: none). The queue and
+   the vertex registers are left as the kicks leave them. v[] in GS terms (XYOFFSET applied). */
+void gs_native_tris(uint64_t prim, int set_prim, const GsVertex *v, int nv, const uint8_t *adc)
+{
+    if (set_prim) gs_regs.prim = prim;
+    prim = gs_regs.prim;
+    vn = 0;
+    int ctxt = (gs_regs.prmodecont & 1) ? (int)((prim >> 9) & 1) : (int)((gs_regs.prmode >> 9) & 1);
+    uint32_t type = (uint32_t)prim & 7;
+    uint32_t attr = (gs_regs.prmodecont & 1) ? (uint32_t)prim : (((uint32_t)gs_regs.prmode & ~7u) | type);
+    if (nv <= 0) return;
+    int ntri = type == 3 ? nv / 3 : nv - 2;
+    if (ntri > 0) {
+        if (ff12_gpu_on) {
+            PZ_SCOPE(gsdraw);
+            ff12_gpu_tris(attr | type, ctxt, v, nv, adc);
+        } else
+            for (int t = 0; t < ntri; t++) {
+                int e = type == 3 ? 3 * t + 2 : t + 2;
+                if (adc && adc[e]) continue;
+                GsVertex tv[3] = {type == 3 ? v[e - 2] : type == 5 ? v[0] : v[e - 2], v[e - 1], v[e]};
+                gs_draw(attr | type, tv, 3);
+            }
+        for (int t = 0; t < ntri; t++) gs_stats[0] += !(adc && adc[type == 3 ? 3 * t + 2 : t + 2]);
+    }
+    if (type == 3) {                               /* the queue: a list's leftover, a strip's last two, a fan's centre */
+        vn = nv % 3;
+        for (int i = 0; i < vn; i++) vq[i] = v[nv - vn + i];
+    } else if (nv < 3) {
+        vn = nv;
+        for (int i = 0; i < vn; i++) vq[i] = v[i];
+    } else {
+        vq[0] = type == 5 ? v[0] : v[nv - 2];
+        vq[1] = v[nv - 1];
+        vn = 2;
+    }
+    const GsVertex *l = &v[nv - 1];                /* the registers as the last vertex leaves them */
+    union { float f; uint32_t u; } s, t, q;
+    s.f = l->s; t.f = l->t; q.f = l->q;
+    gs_regs.st = s.u | (uint64_t)t.u << 32;
+    gs_regs.rgbaq = l->r | (uint64_t)l->g << 8 | (uint64_t)l->b << 16 | (uint64_t)l->a << 24 | (uint64_t)q.u << 32;
+    gs_regs.fog = l->f;
+    memcpy(&gs_regs.q, &q.f, 4);
+}
+
+/* PATH1 fast path: a GIF tag of triangles in the usual packed layout (ST RGBAQ XYZF2) decoded in one loop and drawn as
+   one run; 0 = not such a tag (the general path takes it) */
+static int gif_fast_tris(const uint8_t *mem, uint32_t *qw)
+{
+    static int off = -1;                           /* debug: FF12_GIFFAST=0 turns it off */
+    if (off < 0) { const char *e = getenv("FF12_GIFFAST"); off = e && !strcmp(e, "0"); }
+    if (off) return 0;
+    const uint8_t *tq = mem + 16 * (*qw & 0x3FF);
+    uint64_t lo, hi;
+    memcpy(&lo, tq, 8);
+    memcpy(&hi, tq + 8, 8);
+    uint32_t nloop = (uint32_t)(lo & 0x7FFF), pre = (uint32_t)(lo >> 46) & 1;
+    if (!nloop || nloop > 1024 || ((lo >> 58) & 3) != 0 || (lo >> 60) != 3 || (hi & 0xFFF) != 0x412) return 0;
+    uint64_t prim = pre ? (lo >> 47) & 0x7FF : gs_regs.prim;
+    uint32_t type = (uint32_t)prim & 7;
+    if (type < 3 || type > 5 || (!pre && vn != 0)) return 0;
+    int ctxt = (gs_regs.prmodecont & 1) ? (int)((prim >> 9) & 1) : (int)((gs_regs.prmode >> 9) & 1);
+    int32_t ox = (int32_t)(gs_regs.xyoffset[ctxt] & 0xFFFF), oy = (int32_t)((gs_regs.xyoffset[ctxt] >> 32) & 0xFFFF);
+    static GsVertex gv[1024];
+    static uint8_t adc[1024];
+    int any_adc = 0;
+    uint16_t u = (uint16_t)(gs_regs.uv & 0x3FFF), vv = (uint16_t)((gs_regs.uv >> 16) & 0x3FFF);
+    for (uint32_t i = 0; i < nloop; i++) {
+        uint32_t st[4], c[4], xyz[4], base = *qw + 1 + 3 * i;
+        memcpy(st, mem + 16 * (base & 0x3FF), 16);
+        memcpy(c, mem + 16 * ((base + 1) & 0x3FF), 16);
+        memcpy(xyz, mem + 16 * ((base + 2) & 0x3FF), 16);
+        GsVertex *g = &gv[i];
+        memcpy(&g->s, &st[0], 4);
+        memcpy(&g->t, &st[1], 4);
+        memcpy(&g->q, &st[2], 4);
+        g->r = (uint8_t)c[0]; g->g = (uint8_t)c[1]; g->b = (uint8_t)c[2]; g->a = (uint8_t)c[3];
+        g->x = (int32_t)(xyz[0] & 0xFFFF) - ox;
+        g->y = (int32_t)(xyz[1] & 0xFFFF) - oy;
+        g->z = (xyz[2] >> 4) & 0xFFFFFF;
+        g->f = (uint8_t)(xyz[3] >> 4);
+        g->u = u; g->v = vv;
+        adc[i] = (uint8_t)((xyz[3] >> 15) & 1);
+        any_adc |= adc[i];
+    }
+    gs_stats[1]++;
+    gs_native_tris(prim, (int)pre, gv, (int)nloop, any_adc ? adc : NULL);
+    *qw += 1 + 3 * nloop;
+    return 1;
+}
+
 void gs_draw(uint32_t prim, const GsVertex *v, int nv)
 {
     PZ_SCOPE(gsdraw);
@@ -1338,6 +1431,14 @@ void gs_path1_kick(const uint8_t *vu1mem, uint32_t qw)
     GifPath *g = &gp[1];
     g->active = 0;
     for (int guard = 0; guard < 1024; guard++) {
+        if (!g->active) {                          /* the common triangle tags in one go */
+            uint64_t tlo;
+            memcpy(&tlo, vu1mem + 16 * (qw & 0x3FF), 8);
+            if (gif_fast_tris(vu1mem, &qw)) {
+                if ((tlo >> 15) & 1) break;        /* EOP */
+                continue;
+            }
+        }
         const uint8_t *q = vu1mem + 16 * (qw & 0x3FF);
         int was_tag = !g->active;
         gif_qword(1, q);

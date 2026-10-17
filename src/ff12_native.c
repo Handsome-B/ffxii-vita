@@ -18,6 +18,7 @@
 #include <math.h>
 #include "hle.h"
 #include "r5900_rt.h"
+#include "ff12_gs.h"
 
 static uint64_t fnv(const uint8_t *p, size_t n)
 {
@@ -103,7 +104,7 @@ static int vertex(const R5900VU0 *r, const uint8_t *data, uint32_t T, int j, Qw 
 }
 
 /* ------------------------------------------------------------------ the native run */
-static int run_on = -1;
+static int run_on = -1, direct;
 static uint64_t run_native, run_fallback;
 static Qw pkt[1024];
 
@@ -113,22 +114,58 @@ static Qw pkt[1024];
 int ff12_native_run(R5900VU0 *r, const uint8_t *micro, uint8_t *data, uint64_t img, uint32_t addr, uint32_t top,
                     void (*kick)(uint32_t qw))
 {
-    if (run_on < 0) { const char *e = getenv("FF12_NATIVE"); run_on = !e || !strcmp(e, "on"); }
+    if (run_on < 0) {
+        const char *e = getenv("FF12_NATIVE");
+        run_on = !e || !strcmp(e, "on") || !strcmp(e, "packet");
+        direct = !e || strcmp(e, "packet") != 0;   /* FF12_NATIVE=packet: kick the GS packet instead */
+    }
     if (!run_on || addr != 0x118 || (r->vi[1] & 0xFFFF) != M1_LOOP_A || !mode1_image(micro, img)) return 0;
     uint32_t T = top + 2, n = vq(data, T)[3] & 0xFFFF, k = 0, j = 0;
     int np = 0;
     while (j < n) {
         const uint32_t *tag = vq(data, T + k);
         uint32_t nloop = tag[0] & 0x7FFF;
-        if (!nloop || np + 1 + 3 * (int)nloop > 1000) { run_fallback++; return 0; }
+        /* a strip tag as the mode writes them: PRE, packed, ST RGBAQ XYZF2 */
+        if (!nloop || np + 1 + 3 * (int)nloop > 1000 || !((tag[1] >> 14) & 1) || ((tag[1] >> 26) & 3) != 0 ||
+            (tag[1] >> 28) != 3 || (tag[2] & 0xFFF) != 0x412) {
+            run_fallback++;
+            return 0;
+        }
         memcpy(&pkt[np++], tag, 16);
         for (uint32_t v = 0; v < nloop && j < n; v++, j++, np += 3)
             if (vertex(r, data, T, (int)j, &pkt[np])) { run_fallback++; return 0; }
         k++;
     }
-    uint32_t at = T + 0x88;
-    for (int i = 0; i < np; i++) memcpy(data + 16 * ((at + (uint32_t)i) & 0x3FF), &pkt[i], 16);
-    kick(at);
+    if (direct) {                                  /* each strip straight to the GS's primitive intake */
+        static GsVertex gv[1024];
+        for (int i = 0; i < np;) {
+            const uint32_t *tag = pkt[i].w;
+            uint32_t nloop = tag[0] & 0x7FFF;
+            uint64_t prim = (tag[1] >> 15) & 0x7FF;
+            int ctxt = (gs_regs.prmodecont & 1) ? (int)((prim >> 9) & 1) : (int)((gs_regs.prmode >> 9) & 1);
+            int32_t ox = (int32_t)(gs_regs.xyoffset[ctxt] & 0xFFFF), oy = (int32_t)((gs_regs.xyoffset[ctxt] >> 32) & 0xFFFF);
+            i++;
+            for (uint32_t v = 0; v < nloop; v++, i += 3) {
+                const uint32_t *st = pkt[i].w, *c = pkt[i + 1].w, *xyz = pkt[i + 2].w;
+                GsVertex *g = &gv[v];
+                memcpy(&g->s, &st[0], 4);
+                memcpy(&g->t, &st[1], 4);
+                memcpy(&g->q, &st[2], 4);
+                g->r = (uint8_t)c[0]; g->g = (uint8_t)c[1]; g->b = (uint8_t)c[2]; g->a = (uint8_t)c[3];
+                g->x = (int32_t)(xyz[0] & 0xFFFF) - ox;
+                g->y = (int32_t)(xyz[1] & 0xFFFF) - oy;
+                g->z = (xyz[2] >> 4) & 0xFFFFFF;
+                g->f = (uint8_t)(xyz[3] >> 4);
+                g->u = (uint16_t)(gs_regs.uv & 0x3FFF);
+                g->v = (uint16_t)((gs_regs.uv >> 16) & 0x3FFF);
+            }
+            gs_native_tris(prim, 1, gv, (int)nloop, NULL);
+        }
+    } else {                                       /* the packet, kicked as the loop would */
+        uint32_t at = T + 0x88;
+        for (int i = 0; i < np; i++) memcpy(data + 16 * ((at + (uint32_t)i) & 0x3FF), &pkt[i], 16);
+        kick(at);
+    }
     r->vi[1] = M1_LOOP_A;
     run_native++;
     if ((run_native + run_fallback) % 100000 == 0)

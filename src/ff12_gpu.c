@@ -1414,6 +1414,38 @@ void ff12_gpu_draw(uint32_t prim, int ctxt, const GsVertex *v, int nv)
     put(v, ax + nx, ay + ny, z, ca, sa, ta, a->q, fst);
 }
 
+/* a primitive run of one PRIM (triangle list 3, strip 4, fan 5) with the state key built once (the native render
+   modes; the same triangles as ff12_gpu_draw one by one) */
+void ff12_gpu_tris(uint32_t prim, int ctxt, const GsVertex *v, int nv, const uint8_t *adc)
+{
+    Key k;
+    key_of(&k, prim, ctxt);
+    int type = (int)(prim & 7), fst = (prim & 256) != 0, iip = (prim & 8) != 0;
+    int zpsm = (int)((k.zbuf >> 24) & 15) | 0x30;
+    int ntri = type == 3 ? nv / 3 : nv - 2;
+    int keyed = 0;
+    for (int t = 0; t < ntri; t++) {
+        if (adc && adc[type == 3 ? 3 * t + 2 : t + 2]) continue;   /* its last vertex has ADC: not drawn */
+        if (!bkey_ok || nbv + 3 > BATCH_V || (!keyed && memcmp(&k, &bkey, sizeof k) != 0)) {
+            ff12_gpu_flush();
+            bkey = k;
+            bkey_ok = 1;
+        }
+        keyed = 1;
+        const GsVertex *a, *b, *c;
+        if (type == 3) { a = &v[3 * t]; b = &v[3 * t + 1]; c = &v[3 * t + 2]; }
+        else if (type == 5) { a = &v[0]; b = &v[t + 1]; c = &v[t + 2]; }
+        else { a = &v[t]; b = &v[t + 1]; c = &v[t + 2]; }
+        const GsVertex *tri[3] = {a, b, c};
+        for (int i = 0; i < 3; i++) {
+            const GsVertex *x = tri[i];
+            put(x, x->x / 16.0f, x->y / 16.0f, zf(x->z, zpsm), iip ? x : c, fst ? x->u / 16.0f : x->s,
+                fst ? x->v / 16.0f : x->t, x->q, fst);
+        }
+        stat_draws++;
+    }
+}
+
 /* ------------------------------------------------------------------ display */
 static Rt *display_rt(uint64_t dispfb)
 {

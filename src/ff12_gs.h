@@ -39,6 +39,7 @@ void gs_init(void);
 void gs_gif(int path, const uint8_t *data, uint32_t n);
 /* a primitive is complete: the back-end draws it (prim = PRIM or PRMODE fields in effect, ctxt 0 / 1) */
 void gs_draw(uint32_t prim, const GsVertex *v, int nv);
+void gs_native_tris(uint64_t prim, int set_prim, const GsVertex *v, int nv, const uint8_t *adc);
 /* host debug view: the display buffer (DISPFB2, else FRAME_1) as 24-bit RGB, w x h; returns 0 when none */
 int gs_display_rgb(uint8_t *rgb, int maxw, int maxh, int *w, int *h);
 void gs_path1_kick(const uint8_t *vu1mem, uint32_t qw);   /* XGKICK: one GIF packet from VU1 memory */
