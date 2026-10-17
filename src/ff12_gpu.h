@@ -10,6 +10,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "ff12_gs.h"
+#include "ff12_gpu_be.h"
 
 extern int ff12_gpu_on;
 /* how a render target takes GS memory's newer pages (args.txt --rtsync N): 0 drawn in through a scratch texture,
@@ -33,6 +34,8 @@ int ff12_gpu_copy(uint32_t sbp, uint32_t sbw, int spsm, int sx, int sy, uint32_t
 void ff12_gpu_trx_done(void);
 void ff12_gpu_tris(uint32_t prim, int ctxt, const GsVertex *v, int nv, const uint8_t *adc);
 void ff12_gpu_tris_h(uint32_t prim, int ctxt, const GsHVertex *v, int nv);
+void ff12_gpu_native_tris(uint32_t prim, int ctxt, const BeNative *u, const VtxN *v, int nv);
+int ff12_gpu_native_ok(void);
 void ff12_gpu_image(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, int h, const uint8_t *data, size_t len);
 void ff12_gpu_flush(void);                         /* pending primitives to the GPU */
 void ff12_gpu_stats(void);                         /* the cost counters to the log, every 600 frames */

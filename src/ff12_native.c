@@ -128,7 +128,99 @@ static void vertex_h(const R5900VU0 *r, const uint8_t *data, uint32_t T, int j, 
 }
 
 /* ------------------------------------------------------------------ the native run */
-static int run_on = -1, direct, clip_on = -1;
+static int run_on = -1, direct, clip_on = -1, vs_on = -1;
+static uint64_t run_vs_calls, run_degenerate;
+
+/* every vertex of the call on one screen point (FF12 draws nothing visible so; in clip space the GPU's clipper could
+   make huge slivers of it where w crosses 0): three of its vertices transformed, within a tenth of a pixel */
+static int degenerate(const R5900VU0 *r, const uint8_t *data, uint32_t T, uint32_t n)
+{
+    if (n < 2) return 0;
+    uint32_t pick[3] = {0, n / 2, n - 1};
+    float sx[3], sy[3];
+    for (int i = 0; i < 3; i++) {
+        const uint32_t *pp = vq(data, T + 40 + pick[i]);
+        float p[4];
+        for (int q = 0; q < 4; q++)
+            p[q] = flt(r->vf[1].w[q]) * flt(pp[0]) + flt(r->vf[2].w[q]) * flt(pp[1]) + flt(r->vf[3].w[q]) * flt(pp[2]) +
+                   flt(r->vf[4].w[q]) * flt(pp[3]);
+        if (!(fabsf(p[3]) > 1e-20f)) return 0;
+        sx[i] = p[0] / p[3];
+        sy[i] = p[1] / p[3];
+    }
+    for (int i = 1; i < 3; i++)
+        if (!(fabsf(sx[i] - sx[0]) < 0.1f && fabsf(sy[i] - sy[0]) < 0.1f)) return 0;
+    return 1;
+}
+
+/* render mode 1 for the native vertex shader: the inputs as they are, the maths on the GPU (and its clipping) */
+static int run_vs(R5900VU0 *r, const uint8_t *data, uint32_t top)
+{
+    uint32_t T = top + 2, n = vq(data, T)[3] & 0xFFFF, k = 0, j = 0;
+    for (uint32_t jj = 0, kk = 0; jj < n; kk++) {  /* the strip tags as the mode writes them, first */
+        const uint32_t *tag = vq(data, T + kk);
+        uint32_t nloop = tag[0] & 0x7FFF;
+        if (!nloop || nloop > 1000 || kk > 255 || !((tag[1] >> 14) & 1) || ((tag[1] >> 26) & 3) != 0 ||
+            (tag[1] >> 28) != 3 || (tag[2] & 0xFFF) != 0x412)
+            return 0;
+        jj += nloop;
+    }
+    r->vi[1] = M1_LOOP_A;
+    run_vs_calls++;
+    if ((run_vs_calls & 0x1FFFF) == 0)
+        LOG("NATIVE: render mode 1 on the GPU's vertex shader: %llu calls (%llu with a degenerate transform, not drawn)\n",
+            (unsigned long long)run_vs_calls, (unsigned long long)run_degenerate);
+    if (degenerate(r, data, T, n)) { run_degenerate++; return 1; }
+    BeNative u;
+    for (int i = 0; i < 4; i++)
+        for (int q = 0; q < 4; q++) u.m[4 * i + q] = flt(r->vf[i + 1].w[q]);
+    for (int q = 0; q < 4; q++) u.cs[q] = flt(r->vf[11].w[q]);
+    u.par[0] = flt(r->vi[21]);
+    u.par[1] = flt(r->vf[24].w[0]);
+    u.par[2] = flt(r->vf[24].w[1]);
+    u.par[3] = 0.0f;
+    memset(u.xf, 0, sizeof u.xf);
+    static VtxN vv[1024];
+    while (j < n) {
+        const uint32_t *tag = vq(data, T + k);
+        uint32_t nloop = tag[0] & 0x7FFF;
+        uint64_t prim = (tag[1] >> 15) & 0x7FF;
+        for (uint32_t v = 0; v < nloop && j < n; v++, j++) {
+            const uint32_t *pc = vq(data, T + 8 + j), *pp = vq(data, T + 40 + j), *ps = vq(data, T + 104 + j);
+            VtxN *o = &vv[v];
+            o->x = flt(pp[0]); o->y = flt(pp[1]); o->z = flt(pp[2]); o->w = flt(pp[3]);
+            for (int q = 0; q < 4; q++) {
+                int32_t cc = (int32_t)pc[q];
+                o->c[q] = (uint8_t)(cc < 0 ? 0 : cc > 255 ? 255 : cc);
+            }
+            o->s = (float)(int32_t)ps[0] / 4096.0f;
+            o->t = (float)(int32_t)ps[1] / 4096.0f;
+            o->q = (float)(int32_t)ps[2] / 4096.0f;
+        }
+        {   /* debug: FF12_VSDBG=<from frame>: the first strips' vertex 0, the shader's maths on the CPU vs the loop's */
+            static long long from = -2;
+            static int lim = 6;
+            if (from == -2) { const char *e = getenv("FF12_VSDBG"); from = e ? atoll(e) : -1; }
+            if (from >= 0 && (long long)hle_frame >= from && lim > 0 && nloop) {
+                lim--;
+                Qw ex[3];
+                vertex(r, data, T, (int)(j - nloop), ex);
+                const VtxN *o = &vv[0];
+                float p[4];
+                for (int q = 0; q < 4; q++) p[q] = u.m[q] * o->x + u.m[4 + q] * o->y + u.m[8 + q] * o->z + u.m[12 + q] * o->w;
+                LOG("VSDBG f%llu prim %llx: pos %g %g %g %g col %d %d %d %d st %g %g %g | p/w %g %g %g (w %g) | exact xyz %g %g %u rgba %u %u %u %u stq %g %g %g\n",
+                    (unsigned long long)hle_frame, (unsigned long long)prim, (double)o->x, (double)o->y, (double)o->z,
+                    (double)o->w, o->c[0], o->c[1], o->c[2], o->c[3], (double)o->s, (double)o->t, (double)o->q,
+                    (double)(p[0] / p[3]), (double)(p[1] / p[3]), (double)(p[2] / p[3]), (double)p[3],
+                    (int32_t)ex[2].w[0] / 16.0, (int32_t)ex[2].w[1] / 16.0, ex[2].w[2] >> 4, ex[1].w[0], ex[1].w[1], ex[1].w[2],
+                    ex[1].w[3], (double)flt(ex[0].w[0]), (double)flt(ex[0].w[1]), (double)flt(ex[0].w[2]));
+            }
+        }
+        gs_native_vs(prim, &u, vv, (int)nloop);
+        k++;
+    }
+    return 1;
+}
 static uint64_t run_native, run_fallback, run_clipped;
 static Qw pkt[1024];
 
@@ -143,8 +235,33 @@ int ff12_native_run(R5900VU0 *r, const uint8_t *micro, uint8_t *data, uint64_t i
         run_on = !e || !strcmp(e, "on") || !strcmp(e, "packet");
         direct = !e || strcmp(e, "packet") != 0;   /* FF12_NATIVE=packet: kick the GS packet instead */
     }
+    {   /* debug: FF12_NATDBG: why calls at 0x118 are not taken (first 10) */
+        static int lim = -1;
+        if (lim < 0) lim = getenv("FF12_NATDBG") ? 10 : 0;
+        if (lim > 0 && addr == 0x118 && (!run_on || (r->vi[1] & 0xFFFF) != M1_LOOP_A || !mode1_image(micro, img))) {
+            lim--;
+            LOG("NATDBG f%llu: img %016llx run_on %d vi1 %x mode1 %d\n", (unsigned long long)hle_frame,
+                (unsigned long long)img, run_on, r->vi[1] & 0xFFFF, mode1_image(micro, img));
+        }
+    }
     if (!run_on || addr != 0x118 || (r->vi[1] & 0xFFFF) != M1_LOOP_A || !mode1_image(micro, img)) return 0;
     if (clip_on < 0) { const char *e = getenv("FF12_NATIVE_CLIP"); clip_on = !e || strcmp(e, "0") != 0; }
+    /* FF12_NATIVE_VS=1: the GPU's vertex shader instead of the C transform (not validated yet: so far every call of the
+       mode has a degenerate transform - FF12's environment, see the sine-constants bug) */
+    if (vs_on < 0) { const char *e = getenv("FF12_NATIVE_VS"); vs_on = e && strcmp(e, "1") == 0; }
+    if (vs_on && direct && ff12_gpu_on && ff12_gpu_native_ok() && run_vs(r, data, top)) return 1;
+    {   /* every vertex on one screen point: nothing is drawn (the GS draws no pixel of such triangles) */
+        uint32_t T0 = top + 2, n0 = vq(data, T0)[3] & 0xFFFF;
+        if (direct && degenerate(r, data, T0, n0)) {
+            r->vi[1] = M1_LOOP_A;
+            run_native++;
+            run_degenerate++;
+            if ((run_native + run_fallback) % 100000 == 0)
+                LOG("NATIVE: render mode 1 native %llu (%llu degenerate, not drawn), microcode %llu\n",
+                    (unsigned long long)run_native, (unsigned long long)run_degenerate, (unsigned long long)run_fallback);
+            return 1;
+        }
+    }
     uint32_t T = top + 2, n = vq(data, T)[3] & 0xFFFF, k = 0, j = 0;
     int np = 0, ns = 0, any_out = 0;
     static uint8_t sout[256];                      /* per strip: a vertex outside the guard band */

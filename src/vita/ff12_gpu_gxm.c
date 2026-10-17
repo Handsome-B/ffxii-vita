@@ -202,6 +202,10 @@ typedef struct {
 } Fs;
 static Fs fs_uber;
 static SceGxmVertexProgram *vprog;
+static SceGxmProgram *vsn_prog;                    /* the native render modes' vertex shader (NULL: none) */
+static SceGxmVertexProgram *vprog_n;
+static const SceGxmProgramParameter *pn_scale, *pn_m[4], *pn_cs, *pn_par, *pn_xf;
+static int vp_cur;                                 /* the vertex program set in the open scene: 0 GS, 1 native */
 static const SceGxmProgramParameter *p_scale, *p_tsize, *p_toff, *p_mode, *p_clamp, *p_atest, *p_afix, *p_palon, *p_sc;
 static unsigned s_tex, s_pal;
 typedef struct { uint64_t key; SceGxmFragmentProgram *fp; } Fp;
@@ -342,10 +346,10 @@ static const Fs *fs_for(uint32_t v)
     return x->state > 0 ? &x->fs : &fs_uber;
 }
 
-static SceGxmFragmentProgram *fprog(const BeDraw *d, int cmask, const Fs *f)
+static SceGxmFragmentProgram *fprog(const BeDraw *d, int cmask, const Fs *f, int native)
 {
     uint64_t key = (uint64_t)(d->blend ? 1 | d->beq << 1 | d->bsrc << 2 | d->bdst << 5 : 0) | (uint64_t)cmask << 8 |
-                   (uint64_t)(uintptr_t)f << 16;
+                   (uint64_t)(uintptr_t)f << 16 | (uint64_t)native << 63;
     uint32_t hsh = (uint32_t)((key * 0x9E3779B97F4A7C15ull) >> 54), slot = hsh;
     for (;;) {
         if (!fps[slot].fp) break;
@@ -366,7 +370,7 @@ static SceGxmFragmentProgram *fprog(const BeDraw *d, int cmask, const Fs *f)
     bl.alphaDst = SCE_GXM_BLEND_FACTOR_ZERO;
     SceGxmFragmentProgram *fp = NULL;
     int e = sceGxmShaderPatcherCreateFragmentProgram(hle_gxm_patcher, f->id, SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4,
-                                                     SCE_GXM_MULTISAMPLE_NONE, &bl, vs_prog, &fp);
+                                                     SCE_GXM_MULTISAMPLE_NONE, &bl, native ? vsn_prog : vs_prog, &fp);
     if (e < 0) { LOG("GPU: fragment program %03llx: %08x\n", (unsigned long long)(key & 0xFFFF), (unsigned)e); return NULL; }
     if (nfps < 900 && !fps[slot].fp) { fps[slot].key = key; fps[slot].fp = fp; nfps++; }
     return fp;
@@ -408,6 +412,35 @@ int be_init(void)
     SceGxmVertexStream st = {sizeof(Vtx), SCE_GXM_INDEX_SOURCE_INDEX_16BIT};
     int e = sceGxmShaderPatcherCreateVertexProgram(hle_gxm_patcher, vs_id, at, 4, &st, 1, &vprog);
     if (e < 0) { LOG("GPU: vertex program: %08x\n", (unsigned)e); return 0; }
+    vsn_prog = hle_gxm_compile(vs_native_gxm, 0, "GS native");   /* optional: without it the native modes draw as GS */
+    SceGxmShaderPatcherId vsn_id = vsn_prog ? hle_gxm_register(vsn_prog) : 0;
+    if (vsn_id) {
+        SceGxmVertexAttribute an_[3];
+        memset(an_, 0, sizeof an_);
+        const char *nn[3] = {"a_pos", "a_col", "a_st"};
+        uint16_t noff[3] = {0, 16, 20};
+        uint8_t nfmt[3] = {SCE_GXM_ATTRIBUTE_FORMAT_F32, SCE_GXM_ATTRIBUTE_FORMAT_U8, SCE_GXM_ATTRIBUTE_FORMAT_F32};
+        uint8_t ncnt[3] = {4, 4, 3};
+        int okn = 1;
+        for (int i = 0; i < 3; i++) {
+            const SceGxmProgramParameter *q = sceGxmProgramFindParameterByName(vsn_prog, nn[i]);
+            if (!q) { okn = 0; break; }
+            an_[i].offset = noff[i]; an_[i].format = nfmt[i]; an_[i].componentCount = ncnt[i];
+            an_[i].regIndex = (uint16_t)sceGxmProgramParameterGetResourceIndex(q);
+        }
+        SceGxmVertexStream nst = {sizeof(VtxN), SCE_GXM_INDEX_SOURCE_INDEX_16BIT};
+        if (okn && sceGxmShaderPatcherCreateVertexProgram(hle_gxm_patcher, vsn_id, an_, 3, &nst, 1, &vprog_n) < 0) vprog_n = NULL;
+        if (vprog_n) {
+            pn_scale = sceGxmProgramFindParameterByName(vsn_prog, "u_scale");
+            const char *mn[4] = {"u_m0", "u_m1", "u_m2", "u_m3"};
+            for (int i = 0; i < 4; i++) pn_m[i] = sceGxmProgramFindParameterByName(vsn_prog, mn[i]);
+            pn_cs = sceGxmProgramFindParameterByName(vsn_prog, "u_cs");
+            pn_par = sceGxmProgramFindParameterByName(vsn_prog, "u_par");
+            pn_xf = sceGxmProgramFindParameterByName(vsn_prog, "u_xf");
+            if (!pn_scale || !pn_m[0] || !pn_m[1] || !pn_m[2] || !pn_m[3] || !pn_cs || !pn_par || !pn_xf) vprog_n = NULL;
+        }
+    }
+    LOG("GPU: native vertex shader %s\n", vprog_n ? "ready" : "NOT available (the native modes draw as GS)");
     p_scale = param(vs_prog, "u_scale");
     p_tsize = param(fs_prog, "u_tsize"); p_toff = param(fs_prog, "u_toff"); p_mode = param(fs_prog, "u_mode"); p_clamp = param(fs_prog, "u_clamp");
     p_atest = param(fs_prog, "u_atest"); p_afix = param(fs_prog, "u_afix"); p_palon = param(fs_prog, "u_palon");
@@ -618,7 +651,10 @@ static void scene_begin(BeRt *r, BeZb *z)
     sceGxmSetViewport(CTX, r->w / 2.0f, r->w / 2.0f, r->h / 2.0f, r->h / 2.0f, 0.5f, 0.5f);   /* y down, z 0..1 */
     sceGxmSetCullMode(CTX, SCE_GXM_CULL_NONE);
     sceGxmSetVertexProgram(CTX, vprog);
+    vp_cur = 0;
 }
+
+int be_native_ok(void) { return vprog_n != NULL; }
 
 /* a copy of the target, for drawing into it while sampling it */
 static BeRt *self_copy(BeRt *r)
@@ -660,12 +696,18 @@ static void arena_use(const void *p)
     if (q >= arena + arena_lo && q < arena + ARENA_SIZE) chunk_ep[(q - arena) / ACHUNK] = ep_cur;
 }
 
-static void set_uniforms(const BeDraw *d, const float *atest, const Fs *f)
+static void set_uniforms(const BeDraw *d, const float *atest, const Fs *f, const BeNative *u)
 {
     void *vb, *fb;
     sceGxmReserveVertexDefaultUniformBuffer(CTX, &vb);
     float sc[2] = {2.0f / (float)d->rt->w, 2.0f / (float)d->rt->h};
-    sceGxmSetUniformDataF(vb, p_scale, 0, 2, sc);
+    if (u) {
+        sceGxmSetUniformDataF(vb, pn_scale, 0, 2, sc);
+        for (int i = 0; i < 4; i++) sceGxmSetUniformDataF(vb, pn_m[i], 0, 4, u->m + 4 * i);
+        sceGxmSetUniformDataF(vb, pn_cs, 0, 4, u->cs);
+        sceGxmSetUniformDataF(vb, pn_par, 0, 4, u->par);
+        sceGxmSetUniformDataF(vb, pn_xf, 0, 4, u->xf);
+    } else sceGxmSetUniformDataF(vb, p_scale, 0, 2, sc);
     sceGxmReserveFragmentDefaultUniformBuffer(CTX, &fb);
     if (f->tsize) sceGxmSetUniformDataF(fb, f->tsize, 0, 4, d->tsize);
     if (f->toff) sceGxmSetUniformDataF(fb, f->toff, 0, 4, d->toff);
@@ -684,20 +726,26 @@ static void set_uniforms(const BeDraw *d, const float *atest, const Fs *f)
 static const SceGxmDepthFunc dfunc[] = {SCE_GXM_DEPTH_FUNC_ALWAYS, SCE_GXM_DEPTH_FUNC_NEVER, SCE_GXM_DEPTH_FUNC_ALWAYS,
                                         SCE_GXM_DEPTH_FUNC_GREATER_EQUAL, SCE_GXM_DEPTH_FUNC_GREATER};
 
-void be_draw(const BeDraw *d, const Vtx *v, int n)
+/* a batch: GS vertices (u NULL; n of them, sequential triangles) or native ones (u; idx: ni indices) */
+static void draw_any(const BeDraw *d, const void *v, size_t vbytes, const uint16_t *idx, int n, const BeNative *u)
 {
     BeRt *r = d->rt;
     if (!r || n <= 0) return;
-    if (n > 8192) n = 8192;
+    if (!u && n > 8192) n = 8192;
     const SceGxmTexture *tx = &dummy_tex;
     BeRt *cp = d->tex_rt == r ? self_copy(r) : NULL; /* the waits first (they end the scene) */
-    void *vd = arena_get((size_t)n * sizeof(Vtx));
-    if (!vd) return;
-    memcpy(vd, v, (size_t)n * sizeof(Vtx));
+    void *vd = arena_get(vbytes);
+    void *id = idx ? arena_get((size_t)n * 2) : NULL;
+    if (!vd || (idx && !id)) return;
+    memcpy(vd, v, vbytes);
+    if (id) memcpy(id, idx, (size_t)n * 2);
     scene_begin(r, d->zb);
     if (srt != r) return;
     /* in use by this scene's epoch (scene_begin may have begun a new one) */
     arena_use(vd);
+    if (id) arena_use(id);
+    int native = u != NULL;
+    if (vp_cur != native) { sceGxmSetVertexProgram(CTX, native ? vprog_n : vprog); vp_cur = native; }
     if (cp) { tx = &cp->tex; cp->use = ep_cur; }
     else if (d->tex_rt) { if (d->tex_rt != r) { tx = &d->tex_rt->tex; d->tex_rt->use = ep_cur; } }
     else if (d->tex) { tx = &d->tex->tex; d->tex->use = ep_cur; arena_use(d->tex->mem); }
@@ -706,7 +754,7 @@ void be_draw(const BeDraw *d, const Vtx *v, int n)
     sceGxmSetFrontDepthFunc(CTX, zon ? dfunc[d->depth] : SCE_GXM_DEPTH_FUNC_ALWAYS);
     sceGxmSetFrontDepthWriteEnable(CTX, szb && d->zb && d->zwrite ? SCE_GXM_DEPTH_WRITE_ENABLED : SCE_GXM_DEPTH_WRITE_DISABLED);
     const Fs *f = fs_for(variant_of(d, d->atest));
-    SceGxmFragmentProgram *fp = fprog(d, d->cmask, f);
+    SceGxmFragmentProgram *fp = fprog(d, d->cmask, f, native);
     if (!fp) return;
     sceGxmSetFragmentProgram(CTX, fp);
     if (f->s_tex >= 0) sceGxmSetFragmentTexture(CTX, (unsigned)f->s_tex, tx);
@@ -715,24 +763,37 @@ void be_draw(const BeDraw *d, const Vtx *v, int n)
     sceGxmSetVertexStream(CTX, 0, vd);
     PZ_SCOPE(gpudraw);
     SceInt64 t0 = sceKernelGetProcessTimeWide();
-    set_uniforms(d, d->atest, f);
+    set_uniforms(d, d->atest, f, u);
     SceInt64 t1 = sceKernelGetProcessTimeWide();
-    if (!ff12_gpu_null) sceGxmDraw(CTX, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U16, seq_idx, (unsigned)n);
+    const void *ix = id ? id : seq_idx;
+    if (!ff12_gpu_null) sceGxmDraw(CTX, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U16, ix, (unsigned)n);
     dr_us[0] += (uint64_t)(t1 - t0);
     dr_us[1] += (uint64_t)(sceKernelGetProcessTimeWide() - t1);
     dr_n++;
     if (d->pass2) {                                /* the pixels that failed the alpha test */
         float at[4] = {d->atest[0], d->atest[1], d->atest[2], 1.0f};
         const Fs *f2 = fs_for(variant_of(d, at));
-        SceGxmFragmentProgram *fp2 = fprog(d, d->pass2 == 1 ? 0 : d->cmask, f2);
+        SceGxmFragmentProgram *fp2 = fprog(d, d->pass2 == 1 ? 0 : d->cmask, f2, native);
         if (!fp2) return;
         sceGxmSetFragmentProgram(CTX, fp2);
         if (d->pass2 != 1) sceGxmSetFrontDepthWriteEnable(CTX, SCE_GXM_DEPTH_WRITE_DISABLED);
         if (f2->s_tex >= 0) sceGxmSetFragmentTexture(CTX, (unsigned)f2->s_tex, tx);
         if (f2->s_pal >= 0) sceGxmSetFragmentTexture(CTX, (unsigned)f2->s_pal, d->pal ? &d->pal->tex : &dummy_tex);
-        set_uniforms(d, at, f2);
-        if (!ff12_gpu_null) sceGxmDraw(CTX, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U16, seq_idx, (unsigned)n);
+        set_uniforms(d, at, f2, u);
+        if (!ff12_gpu_null) sceGxmDraw(CTX, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U16, ix, (unsigned)n);
     }
+}
+
+void be_draw(const BeDraw *d, const Vtx *v, int n)
+{
+    if (n > 8192) n = 8192;
+    draw_any(d, v, (size_t)(n > 0 ? n : 0) * sizeof(Vtx), NULL, n, NULL);
+}
+
+void be_draw_native(const BeDraw *d, const BeNative *u, const VtxN *v, int nv, const uint16_t *idx, int ni)
+{
+    if (!vprog_n || nv <= 0 || ni <= 0) return;
+    draw_any(d, v, (size_t)nv * sizeof(VtxN), idx, ni, u);
 }
 
 void be_stats(void)

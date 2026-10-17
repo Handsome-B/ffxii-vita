@@ -1283,6 +1283,23 @@ int gs_native_tris_h(uint64_t prim, const GsHVertex *v, int nv)
     return 1;
 }
 
+/* a run of a native render mode's vertices for the native vertex shader (PRIM written first); 0 = not possible */
+int gs_native_vs(uint64_t prim, const void *u, const void *v, int nv)
+{
+    if (!ff12_gpu_on || !ff12_gpu_native_ok()) return 0;
+    gs_regs.prim = prim;
+    vn = 0;
+    int ctxt = (gs_regs.prmodecont & 1) ? (int)((prim >> 9) & 1) : (int)((gs_regs.prmode >> 9) & 1);
+    uint32_t type = (uint32_t)prim & 7;
+    uint32_t attr = (gs_regs.prmodecont & 1) ? (uint32_t)prim : (((uint32_t)gs_regs.prmode & ~7u) | type);
+    if (nv >= 3) {
+        PZ_SCOPE(gsdraw);
+        ff12_gpu_native_tris(attr | type, ctxt, (const BeNative *)u, (const VtxN *)v, nv);
+        gs_stats[0] += (uint64_t)(type == 3 ? nv / 3 : nv - 2);
+    }
+    return 1;
+}
+
 /* PATH1 fast path: a GIF tag of triangles in the usual packed layout (ST RGBAQ XYZF2) decoded in one loop and drawn as
    one run; 0 = not such a tag (the general path takes it) */
 static int gif_fast_tris(const uint8_t *mem, uint32_t *qw)

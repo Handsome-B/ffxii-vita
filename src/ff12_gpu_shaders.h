@@ -59,6 +59,37 @@ static const char *const fs_src __attribute__((unused)) =
     "  gl_FragColor = vec4(c.rgb / 255.0, min(c.a / 128.0, 1.0));\n"
     "}\n";
 
+/* a native render mode's vertex shader (BeNative): the VU transform loop's maths on the GPU, clip space out (the GPU
+   clips; S T Q times w as the GS's screen-linear S / Q needs) */
+static const char *const vs_native_src __attribute__((unused)) =
+    "attribute vec4 a_pos;\n"
+    "attribute vec4 a_col;\n"
+    "attribute vec3 a_st;\n"
+    "uniform vec2 u_scale;\n"
+    "uniform vec4 u_m0, u_m1, u_m2, u_m3, u_cs, u_par, u_xf;\n"
+    "varying vec4 v_col;\n"
+    "varying vec3 v_stq;\n"
+    "void main() {\n"
+    "  vec4 p = u_m0 * a_pos.x + u_m1 * a_pos.y + u_m2 * a_pos.z + u_m3 * a_pos.w;\n"
+    "  v_col = floor(clamp(u_cs * a_col, 0.0, u_par.x));\n"
+    "  v_stq = vec3(a_st.x + u_par.y, a_st.y + u_par.z, a_st.z);\n"
+    "  float xh = p.x + (u_xf.z - u_xf.x) * p.w, yh = p.y + (u_xf.z - u_xf.y) * p.w;\n"
+    "  gl_Position = vec4(xh * u_scale.x - p.w, yh * u_scale.y - p.w, p.z * u_xf.w * 2.0 - p.w, p.w);\n"
+    "}\n";
+static const char *const vs_native_gxm __attribute__((unused)) =
+    "void main(float4 a_pos, float4 a_col, float3 a_st, uniform float2 u_scale, uniform float4 u_m0, uniform float4 u_m1,\n"
+    "          uniform float4 u_m2, uniform float4 u_m3, uniform float4 u_cs, uniform float4 u_par, uniform float4 u_xf,\n"
+    "          float4 out v_position : POSITION, float4 out v_col : TEXCOORD0, float3 out v_stq : TEXCOORD1,\n"
+    "          float3 out v_pix : TEXCOORD2) {\n"
+    "  float4 p = u_m0 * a_pos.x + u_m1 * a_pos.y + u_m2 * a_pos.z + u_m3 * a_pos.w;\n"
+    "  v_col = floor(clamp(u_cs * a_col, 0.0, u_par.x));\n"
+    "  v_stq = float3(a_st.x + u_par.y, a_st.y + u_par.z, a_st.z);\n"
+    "  float xh = p.x + (u_xf.z - u_xf.x) * p.w;\n"
+    "  float yh = p.y + (u_xf.z - u_xf.y) * p.w;\n"
+    "  v_pix = float3(xh, yh, p.w);\n"
+    "  v_position = float4(xh * u_scale.x - p.w, yh * u_scale.y - p.w, p.z * u_xf.w * 2.0 - p.w, p.w);\n"
+    "}\n";
+
 /* the Vita: the same shaders in Cg, for the system's shader compiler (vitaGL's GLSL translator is not used) */
 static const char *const vs_cg __attribute__((unused)) =
     "void main(float3 a_pos, float4 a_col, float3 a_stq, uniform float2 u_scale,\n"

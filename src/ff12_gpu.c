@@ -1056,6 +1056,13 @@ typedef struct {                                   /* everything a draw's look d
 #define BATCH_V 6144
 static Vtx bv[BATCH_V];
 static int nbv;
+/* a native batch (the native vertex shader; one at a time, never beside GS vertices): vertices, triangle indices,
+   their uniforms, the S/Q T/Q extents (the texels sampled) */
+static VtxN nvb[BATCH_V];
+static uint16_t nib[3 * BATCH_V];
+static int nnv, nni;
+static BeNative nun;
+static float ns0 = 1e30f, ns1 = -1e30f, nt0 = 1e30f, nt1 = -1e30f;
 static Key bkey;
 static int bkey_ok;
 static float bb_x0 = 1e9f, bb_y0 = 1e9f, bb_x1 = -1e9f, bb_y1 = -1e9f;   /* the batch's bounding box (pixels) */
@@ -1108,11 +1115,15 @@ static void blend_setup(BeDraw *d, uint64_t al)
 
 void ff12_gpu_flush(void)
 {
-    if (!nbv) return;
+    if (!nbv && !nnv) return;
     PZ_SCOPE(gpu);
     cnt_flush++;
     int n = nbv;
     nbv = 0;
+    int native = nnv > 0, nn_v = nnv, nn_i = nni;  /* a native batch instead (never both) */
+    float es0 = ns0, es1 = ns1, et0 = nt0, et1 = nt1;
+    nnv = nni = 0;
+    ns0 = nt0 = 1e30f; ns1 = nt1 = -1e30f;
     const Key *k = &bkey;
     BeDraw d;
     memset(&d, 0, sizeof d);
@@ -1173,6 +1184,10 @@ void ff12_gpu_flush(void)
             int fst = (k->prim_bits & 256) != 0, wms = (int)(k->clamp & 3), wmt = (int)((k->clamp >> 2) & 3);
             float ftw = (float)(1 << ((k->tex0 >> 26) & 15)), fth = (float)(1 << ((k->tex0 >> 30) & 15));
             float smin = 0.0f, tmin = 0.0f, smax = 0.0f, tmax = 0.0f;
+            if (native && es1 >= es0) {            /* the native vertices' S/Q T/Q (normalised) */
+                smin = es0 * ftw < 0.0f ? es0 * ftw : 0.0f; smax = es1 * ftw;
+                tmin = et0 * fth < 0.0f ? et0 * fth : 0.0f; tmax = et1 * fth;
+            }
             for (int i = 0; i < n; i++) {
                 float s = bv[i].s, t = bv[i].t;
                 if (!fst) { float q = bv[i].q != 0.0f ? bv[i].q : 1.0f; s = s / q * ftw; t = t / q * fth; }
@@ -1270,7 +1285,11 @@ void ff12_gpu_flush(void)
     int ate = (int)(k->test & 1), afail = (int)((k->test >> 12) & 3);
     d.atest[0] = ate ? 1.0f : 0.0f; d.atest[1] = (float)((k->test >> 1) & 7); d.atest[2] = (float)((k->test >> 4) & 255);
     if (ate && afail != 0 && ((k->test >> 1) & 7) != 1) d.pass2 = afail == 2 ? 1 : 2;
-    be_draw(&d, bv, n);
+    if (native) {                                  /* clip space: drawn within the scissor */
+        be_draw_native(&d, &nun, nvb, nn_v, nib, nn_i);
+        bb_x0 = bb_y0 = -1e9f;
+        bb_x1 = bb_y1 = 1e9f;
+    } else be_draw(&d, bv, n);
     {   /* debug: FF12_PROBE=<frame>:<x>:<y>: in that frame, the pixel of target 070 after each batch drawn there */
         static int pf = -2, px_, py_;
         if (pf == -2) { const char *e = getenv("FF12_PROBE"); pf = -1; if (e) sscanf(e, "%d:%d:%d", &pf, &px_, &py_); }
@@ -1380,7 +1399,7 @@ void ff12_gpu_draw(uint32_t prim, int ctxt, const GsVertex *v, int nv)
 {
     Key k;
     key_of(&k, prim, ctxt);
-    if (!bkey_ok || memcmp(&k, &bkey, sizeof k) != 0 || nbv + 6 > BATCH_V) {
+    if (!bkey_ok || nnv || memcmp(&k, &bkey, sizeof k) != 0 || nbv + 6 > BATCH_V) {
         ff12_gpu_flush();
         bkey = k;
         bkey_ok = 1;
@@ -1462,7 +1481,7 @@ void ff12_gpu_tris(uint32_t prim, int ctxt, const GsVertex *v, int nv, const uin
     int keyed = 0;
     for (int t = 0; t < ntri; t++) {
         if (adc && adc[type == 3 ? 3 * t + 2 : t + 2]) continue;   /* its last vertex has ADC: not drawn */
-        if (!bkey_ok || nbv + 3 > BATCH_V || (!keyed && memcmp(&k, &bkey, sizeof k) != 0)) {
+        if (!bkey_ok || nnv || nbv + 3 > BATCH_V || (!keyed && memcmp(&k, &bkey, sizeof k) != 0)) {
             ff12_gpu_flush();
             bkey = k;
             bkey_ok = 1;
@@ -1511,7 +1530,7 @@ void ff12_gpu_tris_h(uint32_t prim, int ctxt, const GsHVertex *v, int nv)
                    nc = fabs(cc->x) + fabs(cc->y) + fabs(cc->w);
             if (!(fabs(det) > 1e-5 * na * nb * nc)) continue;
         }
-        if (!bkey_ok || nbv + 3 > BATCH_V || (!keyed && memcmp(&k, &bkey, sizeof k) != 0)) {
+        if (!bkey_ok || nnv || nbv + 3 > BATCH_V || (!keyed && memcmp(&k, &bkey, sizeof k) != 0)) {
             ff12_gpu_flush();
             bkey = k;
             bkey_ok = 1;
@@ -1533,6 +1552,48 @@ void ff12_gpu_tris_h(uint32_t prim, int ctxt, const GsHVertex *v, int nv)
     if (ntri > 0) {                                /* clipped to the scissor in the flush's marking */
         bb_x0 = -1e9f; bb_y0 = -1e9f; bb_x1 = 1e9f; bb_y1 = 1e9f;
     }
+}
+
+/* a native render mode's triangles (PRIM 3 list, 4 strip, 5 fan) for the native vertex shader: batched with the
+   neighbours of the same GS state and uniforms */
+int ff12_gpu_native_ok(void) { return be_native_ok(); }
+void ff12_gpu_native_tris(uint32_t prim, int ctxt, const BeNative *u0, const VtxN *v, int nv)
+{
+    int type = (int)(prim & 7), ntri = type == 3 ? nv / 3 : nv - 2;
+    if (ntri <= 0 || nv > BATCH_V) return;
+    Key k;
+    key_of(&k, prim, ctxt);
+    BeNative u = *u0;
+    int zpsm = (int)((k.zbuf >> 24) & 15) | 0x30;
+    u.xf[0] = (float)(gs_regs.xyoffset[ctxt] & 0xFFFF) / 16.0f;
+    u.xf[1] = (float)((gs_regs.xyoffset[ctxt] >> 32) & 0xFFFF) / 16.0f;
+    u.xf[2] = 0.5f - 1.0f / 64.0f;                 /* as put() */
+    u.xf[3] = zpsm == Z24 ? 1.0f / 16777216.0f : (zpsm == Z16 || zpsm == Z16S) ? 1.0f / 65536.0f : 1.0f / 4294967296.0f;
+    if (nbv || !bkey_ok || nnv + nv > BATCH_V || nni + 3 * ntri > 3 * BATCH_V || memcmp(&k, &bkey, sizeof k) != 0 ||
+        memcmp(&u, &nun, sizeof u) != 0) {
+        ff12_gpu_flush();
+        bkey = k;
+        bkey_ok = 1;
+        nun = u;
+    }
+    uint16_t base = (uint16_t)nnv;
+    memcpy(nvb + nnv, v, (size_t)nv * sizeof *v);
+    nnv += nv;
+    for (int t = 0; t < ntri; t++) {
+        uint16_t *o = nib + nni;
+        if (type == 3) { o[0] = (uint16_t)(base + 3 * t); o[1] = (uint16_t)(base + 3 * t + 1); o[2] = (uint16_t)(base + 3 * t + 2); }
+        else if (type == 5) { o[0] = base; o[1] = (uint16_t)(base + t + 1); o[2] = (uint16_t)(base + t + 2); }
+        else { o[0] = (uint16_t)(base + t); o[1] = (uint16_t)(base + t + 1); o[2] = (uint16_t)(base + t + 2); }
+        nni += 3;
+    }
+    for (int i = 0; i < nv; i++) {                 /* the texels sampled (S/Q, T/Q) */
+        float q = v[i].q != 0.0f ? v[i].q : 1.0f, s = (v[i].s + u.par[1]) / q, t = (v[i].t + u.par[2]) / q;
+        if (s < ns0) ns0 = s;
+        if (s > ns1) ns1 = s;
+        if (t < nt0) nt0 = t;
+        if (t > nt1) nt1 = t;
+    }
+    stat_draws += (uint64_t)ntri;
 }
 
 /* ------------------------------------------------------------------ display */

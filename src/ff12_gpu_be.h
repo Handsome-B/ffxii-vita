@@ -13,6 +13,16 @@
 typedef struct { float x, y, z; uint8_t c[4]; float s, t, q, w; } Vtx;   /* the shader's vertex (32 bytes): x y z s t q
                                                                            pre-multiplied by w (1: window coordinates) */
 
+/* a native render mode's vertex (32 bytes): the VU program's inputs - position, colour (0..255), S T Q (Q: the
+   loop's third ST lane) - transformed by the native vertex shader (BeNative) */
+typedef struct { float x, y, z, w; uint8_t c[4]; float s, t, q; } VtxN;
+typedef struct {                                   /* the native vertex shader's uniforms */
+    float m[16];                                   /* the transform: 4 columns (VU VF01..VF04): GS screen x y z w */
+    float cs[4];                                   /* colour scale (VF11) */
+    float par[4];                                  /* colour maximum (I), S offset, T offset, 0 */
+    float xf[4];                                   /* XYOFFSET x, y (pixels), the pixel-centre bias, Z scale */
+} BeNative;
+
 typedef struct BeTex BeTex;                        /* a sampled texture */
 typedef struct BeRt BeRt;                          /* a render target: RGBA8 colour, sampled as a texture too */
 typedef struct BeZb BeZb;                          /* a depth buffer */
@@ -57,6 +67,9 @@ uintptr_t be_rt_handle(BeRt *r);                   /* the platform layer's handl
 BeZb *be_zb_new(int w, int h);
 
 void be_draw(const BeDraw *d, const Vtx *v, int n);   /* n vertices, triangles */
+/* triangles of native vertices (indices into v, 3 per triangle), transformed by the native vertex shader */
+void be_draw_native(const BeDraw *d, const BeNative *u, const VtxN *v, int nv, const uint16_t *idx, int ni);
+int be_native_ok(void);                            /* the native vertex shader is there */
 void be_stats(void);                               /* the back-end's own counters, to the log */
 
 #endif

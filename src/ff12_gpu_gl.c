@@ -29,6 +29,22 @@ struct BeZb { GLuint rb; };
 #endif
 static GLuint prog;
 static GLint u_scale, u_tsize, u_toff, u_mode, u_clamp, u_atest, u_afix, u_tex, u_pal, u_palon;
+/* the native render modes' program (the same fragment shader): its uniform locations, swapped in by use_prog */
+static GLuint prog_g, prog_n;
+static GLint loc[2][10], un_m[4], un_cs, un_par, un_xf;
+static void use_prog(int native)
+{
+    GLint *l = loc[native];
+    prog = native ? prog_n : prog_g;
+    u_scale = l[0]; u_tsize = l[1]; u_toff = l[2]; u_mode = l[3]; u_clamp = l[4]; u_atest = l[5]; u_afix = l[6];
+    u_tex = l[7]; u_pal = l[8]; u_palon = l[9];
+}
+static void get_locs(GLuint p, GLint *l)
+{
+    static const char *const nm[10] = {"u_scale", "u_tsize", "u_toff", "u_mode", "u_clamp", "u_atest", "u_afix", "u_tex",
+                                       "u_pal", "u_palon"};
+    for (int i = 0; i < 10; i++) l[i] = glGetUniformLocation(p, nm[i]);
+}
 enum { a_pos, a_col, a_stq, a_w };
 
 static GLuint compile(GLenum type, const char *src)
@@ -107,6 +123,32 @@ int be_init(void)
         LOG("GPU: shader link failed: %s\n", log);
         hle_plat_log_flush();
         return 0;
+    }
+    prog_g = prog;
+    get_locs(prog_g, loc[0]);
+    {   /* the native render modes' vertex shader with the same fragment shader (optional) */
+        GLuint vn = compile(VS_TYPE, vs_native_src);
+        if (vn) {
+            prog_n = glCreateProgram();
+            glAttachShader(prog_n, vn);
+            glAttachShader(prog_n, fs);
+            glBindAttribLocation(prog_n, 0, "a_pos");
+            glBindAttribLocation(prog_n, 1, "a_col");
+            glBindAttribLocation(prog_n, 2, "a_st");
+            glLinkProgram(prog_n);
+            GLint okn = 0;
+            glGetProgramiv(prog_n, GL_LINK_STATUS, &okn);
+            if (!okn) prog_n = 0;
+            else {
+                get_locs(prog_n, loc[1]);
+                const char *mn[4] = {"u_m0", "u_m1", "u_m2", "u_m3"};
+                for (int i = 0; i < 4; i++) un_m[i] = glGetUniformLocation(prog_n, mn[i]);
+                un_cs = glGetUniformLocation(prog_n, "u_cs");
+                un_par = glGetUniformLocation(prog_n, "u_par");
+                un_xf = glGetUniformLocation(prog_n, "u_xf");
+            }
+        }
+        LOG("GPU: native vertex shader %s\n", prog_n ? "ready" : "NOT available");
     }
     u_scale = glGetUniformLocation(prog, "u_scale");
     u_tsize = glGetUniformLocation(prog, "u_tsize");
@@ -290,8 +332,16 @@ static GLenum bf(int f)
 
 void be_stats(void) {}
 
-void be_draw(const BeDraw *d, const Vtx *v, int n)
+static void draw_any(const BeDraw *d, const Vtx *v, int n, const VtxN *vn, const uint16_t *idx, int ni, const BeNative *u);
+void be_draw(const BeDraw *d, const Vtx *v, int n) { draw_any(d, v, n, NULL, NULL, 0, NULL); }
+int be_native_ok(void) { return prog_n != 0; }
+void be_draw_native(const BeDraw *d, const BeNative *u, const VtxN *v, int nv, const uint16_t *idx, int ni)
 {
+    if (prog_n && nv > 0 && ni > 0) draw_any(d, NULL, 0, v, idx, ni, u);
+}
+static void draw_any(const BeDraw *d, const Vtx *v, int n, const VtxN *vn, const uint16_t *idx, int ni, const BeNative *u)
+{
+    use_prog(u != NULL);
     BeRt *r = d->rt;
     glBindFramebuffer(GL_FRAMEBUFFER, r->fbo);
     glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, d->zb ? d->zb->rb : 0);
@@ -345,15 +395,29 @@ void be_draw(const BeDraw *d, const Vtx *v, int n)
     glUniform4fv(u_toff, 1, d->toff);
     glUniform4fv(u_mode, 1, d->mode);
     glUniform4fv(u_clamp, 1, d->clampr);
-    set_attribs(v);
+    if (u) {                                       /* native: the vertex shader's inputs and uniforms */
+        glEnableVertexAttribArray(0);
+        glEnableVertexAttribArray(1);
+        glEnableVertexAttribArray(2);
+        glDisableVertexAttribArray(3);
+        glVertexAttribPointer(0, 4, GL_FLOAT, GL_FALSE, sizeof(VtxN), &vn[0].x);
+        glVertexAttribPointer(1, 4, GL_UNSIGNED_BYTE, GL_FALSE, sizeof(VtxN), &vn[0].c[0]);
+        glVertexAttribPointer(2, 3, GL_FLOAT, GL_FALSE, sizeof(VtxN), &vn[0].s);
+        for (int i = 0; i < 4; i++) glUniform4fv(un_m[i], 1, u->m + 4 * i);
+        glUniform4fv(un_cs, 1, u->cs);
+        glUniform4fv(un_par, 1, u->par);
+        glUniform4fv(un_xf, 1, u->xf);
+    } else set_attribs(v);
     PZ_SCOPE(gpudraw);
     glUniform4fv(u_atest, 1, d->atest);
-    glDrawArrays(GL_TRIANGLES, 0, n);
+    if (u) glDrawElements(GL_TRIANGLES, ni, GL_UNSIGNED_SHORT, idx);
+    else glDrawArrays(GL_TRIANGLES, 0, n);
     if (d->pass2) {                                /* the pixels that failed the alpha test */
         if (d->pass2 == 1) glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
         else glDepthMask(GL_FALSE);
         glUniform4f(u_atest, d->atest[0], d->atest[1], d->atest[2], 1.0f);
-        glDrawArrays(GL_TRIANGLES, 0, n);
+        if (u) glDrawElements(GL_TRIANGLES, ni, GL_UNSIGNED_SHORT, idx);
+        else glDrawArrays(GL_TRIANGLES, 0, n);
     }
 }
 #endif
