@@ -54,6 +54,8 @@ void rt_vu1_xgkick(R5900Ctx *c, uint32_t qw)
             }
         }
     }
+    extern void ff12_native_kick(const uint8_t *data, uint32_t qw);
+    ff12_native_kick(data, qw);                    /* FF12_NATIVE=check */
     gs_path1_kick(data, qw);
 }
 
@@ -103,6 +105,8 @@ static int vu1_prof_run(const Ff12Vu1Prog *p, uint32_t addr, const struct timesp
     return r;
 }
 
+static void native_kick(uint32_t qw) { rt_vu1_xgkick(&vu1, qw); }
+
 static void mscal(uint32_t addr)
 {
     PZ_SCOPE(vu1);
@@ -141,6 +145,16 @@ static void mscal(uint32_t addr)
         lh = img_hash;
         for (const Ff12Vu1Prog *p = ff12_vu1_progs; p->run; p++) if (p->hash == img_hash) { lp = p; break; }
     }
+    extern int ff12_native_pre(const R5900VU0 *r, const uint8_t *micro, const uint8_t *data, uint64_t img,
+                               uint32_t addr, uint32_t top);
+    extern void ff12_native_post(const uint8_t *data);
+    int nchk = ff12_native_pre(&vu1.vu0, micro, data, img_hash, addr, top);   /* FF12_NATIVE=check */
+    extern int ff12_native_run(R5900VU0 *r, const uint8_t *micro, uint8_t *data, uint64_t img, uint32_t addr,
+                               uint32_t top, void (*kick)(uint32_t qw));
+    if (ff12_native_run(&vu1.vu0, micro, data, img_hash, addr, top, native_kick)) {   /* FF12_NATIVE=on */
+        ff12_vu1_stats[1]++;
+        return;
+    }
     static int vprof = -1;                         /* debug: FF12_VU1PROF: time by program (every 600 frames) */
     if (vprof < 0) vprof = getenv("FF12_VU1PROF") != NULL;
     struct timespec vt0;
@@ -149,6 +163,7 @@ static void mscal(uint32_t addr)
         for (const Ff12Vu1Prog *p = lp; p == lp; p++)
             if ((vprof ? vu1_prof_run(p, addr, &vt0) : p->run(&vu1, addr)) == 0) {
                 ff12_vu1_stats[1]++;
+                if (nchk) ff12_native_post(data);
                 if (capturing && cap_kick3c) {
                     char path[400];
                     const struct { const char *n; const void *p; size_t len; } fl[] = {

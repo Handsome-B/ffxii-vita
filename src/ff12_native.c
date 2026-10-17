@@ -1,0 +1,231 @@
+/* ff12_native.c - FF12's VU1 render modes done natively (the port's own code, not a translation of the microcode).
+ *
+ * FF12's VU1 images are built from a module library: a short entry routine per render mode calls a header module, a
+ * transform loop and the clipper. The first mode here: image entry 0x23 (MSCAL 0x118) = header 0x114, the plain
+ * transform loop 0x118 (4x4 matrix, 1/w, colour * VF11 clamped to I, 12-bit ST + VF24 times Q, XYZF with the
+ * guard-band ADC) and the clipper 0x4d1 (the flagged triangles, clipped). The mode is recognised by FNV-1a 64 hashes
+ * of its modules' code (no microcode in this file).
+ *
+ * Batch layout (VU1 data, T = TOP + 2): T + k = the GIF tag of strip k (NLOOP vertices; T.w = the vertices in all),
+ * colour (integers) at T + 8 + j, position (floats) at T + 40 + j, ST (12-bit fixed point) at T + 104 + j for the
+ * batch's vertex j. The loop writes per strip the tag, then per vertex ST, RGBA, XYZF2 at T + 0x88 on.
+ *
+ * Render mode 1 runs natively by default (FF12_NATIVE=off: the microcode always); FF12_NATIVE=check: the microcode
+ * runs and its kicked packet is compared with the native result on every such call (logged). */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+#include "hle.h"
+#include "r5900_rt.h"
+
+static uint64_t fnv(const uint8_t *p, size_t n)
+{
+    uint64_t h = 0xCBF29CE484222325ull;
+    for (size_t k = 0; k < n; k++) h = (h ^ p[k]) * 0x100000001B3ull;
+    return h;
+}
+
+/* the modules of render mode 1 (instruction index ranges and their hashes) */
+#define M1_LOOP_A 0x114
+#define M1_LOOP_B 0x17e
+#define M1_CHAIN_A 0x021
+#define M1_CHAIN_B 0x029
+#define M1_INIT_A 0x0ff
+#define M1_INIT_B 0x110
+#define M1_CLIP_A 0x4d1
+#define M1_CLIP_B 0x700
+static const uint64_t M1_LOOP = 0xb5e2256a46db48fbull, M1_CHAIN = 0x85e32e088b7e416eull,
+                      M1_INIT = 0x4965cc7736aebd70ull, M1_CLIP = 0xcc0309c1452d8ee0ull;
+
+/* is the image's render mode 1 present (cached per image hash) */
+static int mode1_image(const uint8_t *micro, uint64_t img)
+{
+    static uint64_t last = 0;
+    static int ok;
+    if (img == last) return ok;
+    last = img;
+    ok = fnv(micro + 8 * M1_LOOP_A, 8 * (M1_LOOP_B - M1_LOOP_A)) == M1_LOOP &&
+         fnv(micro + 8 * M1_CHAIN_A, 8 * (M1_CHAIN_B - M1_CHAIN_A)) == M1_CHAIN &&
+         fnv(micro + 8 * M1_INIT_A, 8 * (M1_INIT_B - M1_INIT_A)) == M1_INIT &&
+         fnv(micro + 8 * M1_CLIP_A, 8 * (M1_CLIP_B - M1_CLIP_A)) == M1_CLIP;
+    return ok;
+}
+
+static float flt(uint32_t u) { float f; memcpy(&f, &u, 4); return f; }
+static const uint32_t *vq(const uint8_t *data, uint32_t qw) { return (const uint32_t *)(data + 16 * (qw & 0x3FF)); }
+
+/* ------------------------------------------------------------------ the check */
+typedef struct { uint32_t w[4]; } Qw;
+static Qw ref[1024];
+static uint8_t refkind[1024];                      /* 0 GIF tag, 1 ST, 2 RGBA, 3 XYZF2 */
+static int nref, chk_on = -1;
+static uint32_t ref_at;
+static Qw kicked[1024];                            /* the call's first XGKICK (what the GS gets from the loop) */
+static int chk_active, kick_seen;
+static uint32_t kick_at;
+static uint64_t chk_calls, chk_bad, chk_vtx, chk_adc_v, chk_adc_calls;
+
+/* one vertex as the transform loop makes it: ST, RGBA, XYZF (no ADC bit); 1 = outside the guard band (the loop
+   flags its triangles for the clipper) */
+static int vertex(const R5900VU0 *r, const uint8_t *data, uint32_t T, int j, Qw out[3])
+{
+    const uint32_t *pc = vq(data, T + 8 + j), *pp = vq(data, T + 40 + j), *ps = vq(data, T + 104 + j);
+    float p[4];
+    for (int i = 0; i < 4; i++)
+        p[i] = flt(r->vf[1].w[i]) * flt(pp[0]) + flt(r->vf[2].w[i]) * flt(pp[1]) + flt(r->vf[3].w[i]) * flt(pp[2]) +
+               flt(r->vf[4].w[i]) * flt(pp[3]);
+    float q = 1.0f / p[3], I = flt(r->vi[21]);
+    for (int i = 0; i < 4; i++) {                  /* RGBA */
+        float c = flt(r->vf[11].w[i]) * (float)(int32_t)pc[i];
+        c = c < 0.0f ? 0.0f : c > I ? I : c;
+        out[1].w[i] = (uint32_t)(int32_t)c;
+    }
+    float st[3];
+    for (int i = 0; i < 3; i++) st[i] = (float)(int32_t)ps[i] / 4096.0f;
+    st[0] += flt(r->vf[24].w[0]);
+    st[1] += flt(r->vf[24].w[1]);
+    for (int i = 0; i < 3; i++) { float v = st[i] * q; memcpy(&out[0].w[i], &v, 4); }
+    out[0].w[3] = 0;
+    float fog = (flt(r->vf[13].w[3]) - p[3]) * flt(r->vf[13].w[2]);
+    if (fog < flt(r->vf[13].w[0])) fog = flt(r->vf[13].w[0]);
+    if (fog > I) fog = I;
+    out[2].w[0] = (uint32_t)(int32_t)(p[0] * q * 16.0f);
+    out[2].w[1] = (uint32_t)(int32_t)(p[1] * q * 16.0f);
+    out[2].w[2] = (uint32_t)(int32_t)(p[2] * q * 16.0f);
+    out[2].w[3] = (uint32_t)(int32_t)(fog * 16.0f) & 0xFFFFu;
+    int outside = 0;                               /* CLIPw.xyz of (xyz - VF30) * VF31 against 1 */
+    for (int i = 0; i < 3; i++) {
+        float c = (p[i] * q - flt(r->vf[30].w[i])) * flt(r->vf[31].w[i]);
+        if (!(fabsf(c) <= 1.0f)) outside = 1;
+    }
+    return outside;
+}
+
+/* ------------------------------------------------------------------ the native run */
+static int run_on = -1;
+static uint64_t run_native, run_fallback;
+static Qw pkt[1024];
+
+/* render mode 1 without the microcode when no vertex needs the clipper (the same GS packet, kicked from where the
+   loop puts it; VI01 as the mode's last instruction leaves it); 0 = run the microcode. On unless FF12_NATIVE is set
+   to something else (off, check) */
+int ff12_native_run(R5900VU0 *r, const uint8_t *micro, uint8_t *data, uint64_t img, uint32_t addr, uint32_t top,
+                    void (*kick)(uint32_t qw))
+{
+    if (run_on < 0) { const char *e = getenv("FF12_NATIVE"); run_on = !e || !strcmp(e, "on"); }
+    if (!run_on || addr != 0x118 || (r->vi[1] & 0xFFFF) != M1_LOOP_A || !mode1_image(micro, img)) return 0;
+    uint32_t T = top + 2, n = vq(data, T)[3] & 0xFFFF, k = 0, j = 0;
+    int np = 0;
+    while (j < n) {
+        const uint32_t *tag = vq(data, T + k);
+        uint32_t nloop = tag[0] & 0x7FFF;
+        if (!nloop || np + 1 + 3 * (int)nloop > 1000) { run_fallback++; return 0; }
+        memcpy(&pkt[np++], tag, 16);
+        for (uint32_t v = 0; v < nloop && j < n; v++, j++, np += 3)
+            if (vertex(r, data, T, (int)j, &pkt[np])) { run_fallback++; return 0; }
+        k++;
+    }
+    uint32_t at = T + 0x88;
+    for (int i = 0; i < np; i++) memcpy(data + 16 * ((at + (uint32_t)i) & 0x3FF), &pkt[i], 16);
+    kick(at);
+    r->vi[1] = M1_LOOP_A;
+    run_native++;
+    if ((run_native + run_fallback) % 100000 == 0)
+        LOG("NATIVE: render mode 1 native %llu, microcode %llu (the clipper's)\n", (unsigned long long)run_native,
+            (unsigned long long)run_fallback);
+    return 1;
+}
+
+/* before the call: the native result (when the call is render mode 1); 1 = checking this call */
+int ff12_native_pre(const R5900VU0 *r, const uint8_t *micro, const uint8_t *data, uint64_t img, uint32_t addr,
+                    uint32_t top)
+{
+    if (chk_on < 0) { const char *e = getenv("FF12_NATIVE"); chk_on = e && !strcmp(e, "check"); }
+    if (!chk_on || addr != 0x118 || (r->vi[1] & 0xFFFF) != M1_LOOP_A || !mode1_image(micro, img)) return 0;
+    uint32_t T = top + 2, n = vq(data, T)[3] & 0xFFFF, k = 0, j = 0;
+    nref = 0;
+    ref_at = T + 0x88;
+    chk_active = 1;
+    kick_seen = 0;
+    while (j < n && nref < 1000) {
+        const uint32_t *tag = vq(data, T + k);
+        uint32_t nloop = tag[0] & 0x7FFF;
+        refkind[nref] = 0;
+        memcpy(&ref[nref++], tag, 16);
+        for (uint32_t v = 0; v < nloop && j < n && nref + 3 <= 1000; v++, j++) {
+            vertex(r, data, T, (int)j, (Qw *)&ref[nref]);
+            refkind[nref] = 1; refkind[nref + 1] = 2; refkind[nref + 2] = 3;
+            nref += 3;
+        }
+        k++;
+        if (!nloop) break;
+    }
+    return 1;
+}
+
+static int near_f(uint32_t a, uint32_t b)
+{
+    float x = flt(a), y = flt(b);
+    return fabsf(x - y) <= 1e-4f * (fabsf(x) + fabsf(y)) + 1e-12f;
+}
+
+/* an XGKICK during a checked call: the first one is the loop's packet */
+void ff12_native_kick(const uint8_t *data, uint32_t qw)
+{
+    if (!chk_active || kick_seen) return;
+    kick_seen = 1;
+    kick_at = qw;
+    for (int i = 0; i < nref; i++) memcpy(&kicked[i], vq(data, qw + (uint32_t)i), 16);
+}
+
+/* after the call: the microcode's output against the native result */
+void ff12_native_post(const uint8_t *data)
+{
+    chk_calls++;
+    chk_active = 0;
+    int bad = -1, adc_call = 0;
+    static uint64_t no_kick, other_at;
+    if (!kick_seen) { if (!no_kick++) LOG("NATIVE check f%llu: no XGKICK\n", (unsigned long long)hle_frame); return; }
+    if (kick_at != ref_at && !other_at++)
+        LOG("NATIVE check f%llu: kicked at %03x, the loop writes at %03x\n", (unsigned long long)hle_frame, kick_at, ref_at);
+    (void)data;
+    for (int i = 0; i < nref && bad < 0; i++) {
+        const uint32_t *o = kicked[i].w;
+        const uint32_t *e = ref[i].w;
+        int ok = 1;
+        switch (refkind[i]) {
+        case 0:                                    /* a tag: exact */
+            ok = !memcmp(o, e, 16);
+            break;
+        case 1:                                    /* ST */
+            ok = near_f(o[0], e[0]) && near_f(o[1], e[1]) && near_f(o[2], e[2]);
+            break;
+        case 2:                                    /* RGBA */
+            for (int c = 0; c < 4; c++) ok &= abs((int32_t)o[c] - (int32_t)e[c]) <= 1;
+            break;
+        default:                                   /* XYZF: 1/8 pixel; F without the ADC bit */
+            for (int c = 0; c < 3; c++) ok &= abs((int32_t)o[c] - (int32_t)e[c]) <= 2;
+            ok &= abs((int32_t)(o[3] & 0x7FFF) - (int32_t)(e[3] & 0x7FFF)) <= 2;
+            chk_vtx++;
+            if (o[3] & 0x8000u) { chk_adc_v++; adc_call = 1; }
+        }
+        if (!ok) bad = i;
+    }
+    if (bad >= 0) {
+        chk_bad++;
+        if (chk_bad <= 8) {
+            LOG("NATIVE check f%llu: qword %d of %d differs\n", (unsigned long long)hle_frame, bad, nref);
+            for (int i = bad - 2 < 0 ? 0 : bad - 2; i < nref && i <= bad + 2; i++) {
+                const uint32_t *o = kicked[i].w;
+                LOG("  %c%3d vu %08x %08x %08x %08x  native %08x %08x %08x %08x\n", i == bad ? '>' : ' ', i, o[0], o[1],
+                    o[2], o[3], ref[i].w[0], ref[i].w[1], ref[i].w[2], ref[i].w[3]);
+            }
+        }
+    }
+    chk_adc_calls += (uint64_t)adc_call;
+    if (chk_calls % 20000 == 0)
+        LOG("NATIVE check: %llu calls, %llu differ, %llu vertices compared; ADC (the clipper's) %llu vertices in %llu "
+            "calls\n", (unsigned long long)chk_calls, (unsigned long long)chk_bad, (unsigned long long)chk_vtx,
+            (unsigned long long)chk_adc_v, (unsigned long long)chk_adc_calls);
+}
