@@ -232,7 +232,8 @@ extern int ff12_gpu_fsvar;                         /* --fsvar 0: the uber shader
 #define V_ATE (1u << 12)
 #define V_ATST(x) ((x) << 13)
 #define V_AINV (1u << 16)
-#define V_AFIX(x) ((x) << 17)                      /* 1: u_afix < -1.5 (alpha as the colour), 2: u_afix >= 0 */
+#define V_AFIX(x) ((x) << 17)                      /* 1: u_afix < -1.5 (alpha as the colour), 2: u_afix >= 0,
+                                                      3: -600 < u_afix < -400 (B = R, A = G) */
 
 static uint32_t variant_of(const BeDraw *d, const float *atest)
 {
@@ -253,7 +254,8 @@ static uint32_t variant_of(const BeDraw *d, const float *atest)
         v |= V_ATE | V_ATST((uint32_t)((int)atest[1] & 7));
         if (atest[3] > 0.5f) v |= V_AINV;
     }
-    if (d->afix < -1.5f) v |= V_AFIX(1u);
+    if (d->afix < -400.0f && d->afix > -600.0f) v |= V_AFIX(3u);
+    else if (d->afix < -1.5f) v |= V_AFIX(1u);
     else if (d->afix >= 0.0f) v |= V_AFIX(2u);
     return v;
 }
@@ -303,6 +305,7 @@ static void variant_src(char *buf, uint32_t v)
     int af = (int)((v >> 17) & 3);
     if (af == 1) cat(&o, "  { float k = u_afix < -999.0 ? -u_afix - 1000.0 : c.a; c.rgb = float3(min(k * 255.0 / 128.0, 255.0)); }\n");
     else if (af == 2) cat(&o, "  c.a = u_afix;\n");
+    else if (af == 3) cat(&o, "  c.b = c.r; c.a = c.g;\n");
     cat(&o, "  return float4(c.rgb / 255.0, min(c.a / 128.0, 1.0));\n}\n");
 }
 
