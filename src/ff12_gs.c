@@ -12,6 +12,7 @@
 uint32_t *gs_mem;
 GsRegs gs_regs;
 uint32_t gs_clut[256];
+uint8_t gs_clut16[256];
 /* the CLUT entry of a 4-bit texture's index 0: TEX0.CSA * 16 (texel_conv, gs_clut_rgba: the caller sets it) */
 int gs_clut_off;
 uint64_t gs_stats[16];
@@ -177,18 +178,23 @@ static void wr_pix(int psm, uint32_t bp, uint32_t bw, int x, int y, uint32_t v)
 }
 
 /* for the GPU back-end (ff12_gpu.c) */
+uint32_t gs_c16_rgba(uint32_t p, uint64_t ta)
+{
+    uint32_t a = (p & 0x8000) ? (uint32_t)((ta >> 32) & 255) : (uint32_t)(ta & 255);
+    return ((p & 31) << 3) | (((p >> 5) & 31) << 11) | (((p >> 10) & 31) << 19) | (a << 24);
+}
 /* a texel's raw value -> RGBA8 (CLUT, TEXA as the GS applies them) */
 static inline uint32_t texel_conv(int psm, uint32_t c, uint64_t ta)
 {
-    if (psm == T8 || psm == T8H) c = gs_clut[c & 255];
-    else if (psm == T4 || psm == T4HL || psm == T4HH) c = gs_clut[(gs_clut_off + c) & 255];
-    else if (psm == CT16 || psm == CT16S) c |= 0x80000000u;
-    else if (psm == CT24) c = (c & 0xFFFFFFu) | ((uint32_t)(ta & 255) << 24);
-    if (c & 0x80000000u && psm != CT32 && (c & 0x7FFF0000u) == 0) {      /* a 16-bit texel (or 16-bit CLUT entry) */
-        uint32_t p = c & 0xFFFF;
-        uint32_t a = (p & 0x8000) ? (uint32_t)((ta >> 32) & 255) : (uint32_t)(ta & 255);
-        c = ((p & 31) << 3) | (((p >> 5) & 31) << 11) | (((p >> 10) & 31) << 19) | (a << 24);
+    /* a CLUT entry's format is the load's, not guessed from its value: a CT32 entry 8000xxxx (alpha 0x80, blue 0) is
+       a colour of its own (the storybook's dark tones read as 16-bit were lime green) */
+    if (psm == T8 || psm == T8H) { c &= 255; return gs_clut16[c] ? gs_c16_rgba(gs_clut[c], ta) : gs_clut[c]; }
+    if (psm == T4 || psm == T4HL || psm == T4HH) {
+        c = (gs_clut_off + c) & 255;
+        return gs_clut16[c] ? gs_c16_rgba(gs_clut[c], ta) : gs_clut[c];
     }
+    if (psm == CT16 || psm == CT16S) return gs_c16_rgba(c, ta);
+    if (psm == CT24) c = (c & 0xFFFFFFu) | ((uint32_t)(ta & 255) << 24);
     return c;
 }
 /* a rectangle of a CLUT texture -> its indices, 8 bits each (out[y * stride + x]); block-wise as gs_decode_rgba */
@@ -542,6 +548,7 @@ static void trx_start(void)
         for (int y = 0; y < h; y++)
             for (int x = 0; x < w; x++)
                 wr_pix(dpsm, dbp, dbw, trx_x + x, trx_y + y, rd_pix(spsm, sbp, sbw, sx + x, sy + y));
+        if (ff12_gpu_on) ff12_gpu_image(dbp, dbw, dpsm, trx_x, trx_y, w, h, NULL);   /* blocks it writes through */
         trx_active = 0;
         gs_stats[3]++;
     }
@@ -679,7 +686,9 @@ static void clut_load(uint64_t tex0)
     gs_need_why = 0;
     ff12_gpu_why("?");
     uint32_t old[256];
+    uint8_t old16[256];
     memcpy(old, gs_clut, sizeof old);
+    memcpy(old16, gs_clut16, sizeof old16);
     int base = (n == 16) ? csa * 16 : 0;
     for (int i = 0; i < n; i++) {
         int x, y;
@@ -700,8 +709,9 @@ static void clut_load(uint64_t tex0)
         uint32_t v = (cpsm == CT32 || cpsm == CT24) ? rd_pix(CT32, cbp, 1, x, y)
                                                    : 0x80000000u | rd_pix(cpsm, cbp, csm ? (uint32_t)((gs_regs.texclut >> 0) & 63) : 1, x, y);
         gs_clut[(base + i) & 255] = v;
+        gs_clut16[(base + i) & 255] = !(cpsm == CT32 || cpsm == CT24);
     }
-    if (memcmp(old, gs_clut, sizeof old)) gs_clut_ver++;
+    if (memcmp(old, gs_clut, sizeof old) || memcmp(old16, gs_clut16, sizeof old16)) gs_clut_ver++;
 }
 
 /* ------------------------------------------------------------------ vertices and primitives */
@@ -948,15 +958,13 @@ static uint32_t tex_sample(int ctxt, float u, float v)
     else if (wmt == 2) y = y < minv ? minv : y > maxv ? maxv : y;
     else y = (y & minv) | maxv;
     uint32_t c = rd_pix(psm, tbp, tbw, x, y);
-    if (psm == T8 || psm == T8H) c = gs_clut[c & 255];
-    else if (psm == T4 || psm == T4HL || psm == T4HH) c = gs_clut[((uint32_t)((t0 >> 56) & 31) * 16 + c) & 255];   /* CSA */
-    else if (psm == CT16 || psm == CT16S) c |= 0x80000000u;
-    else if (psm == CT24) c = (c & 0xFFFFFFu) | ((uint32_t)(ta & 255) << 24);
-    if (c & 0x80000000u && (psm != CT32) && ((c & 0x7FFF0000u) == 0)) {         /* a 16-bit texel -> RGBA */
-        uint32_t p = c & 0xFFFF;
-        uint32_t a = (p & 0x8000) ? (uint32_t)((ta >> 32) & 255) : (uint32_t)(ta & 255);
-        c = ((p & 31) << 3) | (((p >> 5) & 31) << 11) | (((p >> 10) & 31) << 19) | (a << 24);
+    if (psm == T8 || psm == T8H) { c &= 255; return gs_clut16[c] ? gs_c16_rgba(gs_clut[c], ta) : gs_clut[c]; }
+    if (psm == T4 || psm == T4HL || psm == T4HH) {
+        c = ((uint32_t)((t0 >> 56) & 31) * 16 + c) & 255;                     /* CSA */
+        return gs_clut16[c] ? gs_c16_rgba(gs_clut[c], ta) : gs_clut[c];
     }
+    if (psm == CT16 || psm == CT16S) return gs_c16_rgba(c, ta);
+    if (psm == CT24) c = (c & 0xFFFFFFu) | ((uint32_t)(ta & 255) << 24);
     return c;
 }
 

@@ -29,6 +29,8 @@ extern uint32_t *gs_mem;                           /* local memory */
 extern GsRegs gs_regs;
 extern int gs_clut_off;                            /* TEX0.CSA * 16 for 4-bit lookups */
 extern uint32_t gs_clut[256];                      /* the CLUT buffer (32-bit entries) */
+extern uint8_t gs_clut16[256];                     /* 1: that entry is a 16-bit colour (its low half) */
+uint32_t gs_c16_rgba(uint32_t p, uint64_t ta);     /* a 16-bit colour -> RGBA8 (TEXA alphas) */
 extern uint64_t gs_stats[16];
 extern int gs_raster;                              /* 0: draws are counted only */
 
