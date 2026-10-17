@@ -37,6 +37,12 @@ static int16_t page_rt[512];                       /* render target (index + 1) 
 /* in a page a target drew: the blocks a later small CT32 upload wrote into both memory and the target (FF12 keeps
    CLUTs in the corner of a 256x224 work buffer), which memory holds current; bit n = block n */
 static uint32_t page_mblk[512];
+/* what a page holds, as a name: the transfers that wrote it since it was last written whole (their data hashed), or a
+   fresh number after the GPU drew there. FF12 sends its textures again every frame, several into the same memory in
+   turn (the storybook's backgrounds, the glyph page): a texture whose pages carry the same names as an earlier decode
+   is that decode, and is not decoded again */
+static uint64_t page_tag[512], tag_fresh = 1;
+static uint64_t tag_mix(uint64_t a, uint64_t b) { a ^= b + 0x9E3779B97F4A7C15ull + (a << 6) + (a >> 2); return a * 0xFF51AFD7ED558CCDull; }
 static uint32_t stamp;
 /* cost counters (FF12_GPU_STATS / the periodic log): read-backs, render-target uploads, texture decodes */
 static const char *rb_why = "?";                  /* who asked for the read-back in progress */
@@ -91,7 +97,7 @@ static void ct32_blocks(uint32_t bp, uint32_t bw, int x, int y, int w, int h)
 }
 
 /* ------------------------------------------------------------------ texture cache entries */
-#define MAX_TEX 192
+#define MAX_TEX 384
 typedef struct {
     uint64_t tex0;                                 /* TBP TBW PSM TW TH */
     uint64_t texa;
@@ -100,8 +106,9 @@ typedef struct {
     int idx;                                       /* a CLUT format: 8-bit indices (the palette is a texture) */
     int direct;                                    /* valid before the transfer in progress: it updates it directly */
     int tw, th;                                    /* the size of tex */
+    uint64_t ctag;                                 /* its pages' tags when decoded (0: unknown) */
 } Tex;
-static uint64_t cnt_direct, px_direct;
+static uint64_t cnt_direct, px_direct, cnt_ctag, px_ctag;
 /* debug histograms: decoded pixels by texture layout, uploaded pixels by transfer layout (top entries logged) */
 typedef struct { uint64_t key, px, n; } Hist;
 static Hist hdec[64], hup[64];
@@ -249,6 +256,7 @@ static void rt_readback(Rt *r)
             }
         page_rt[p] = 0;
         page_ver[p] = stamp + 1;                   /* memory changed there: textures decoded from it redo */
+        page_tag[p] = ++tag_fresh;
     }
     free(px);
     free(big);
@@ -257,7 +265,7 @@ static void rt_readback(Rt *r)
 }
 
 static Rt *cur_rt_for_pages;
-static void mark_gpu(int p) { page_rt[p] = (int16_t)(cur_rt_for_pages - rts + 1); page_mblk[p] = 0; }
+static void mark_gpu(int p) { page_rt[p] = (int16_t)(cur_rt_for_pages - rts + 1); page_mblk[p] = 0; page_tag[p] = ++tag_fresh; }
 static void mark_mem(int p) { page_rt[p] = 0; page_ver[p] = stamp; }
 static int dirty_rt_acc;
 static void find_dirty(int p) { if (page_rt[p] && !dirty_rt_acc) dirty_rt_acc = page_rt[p]; }
@@ -271,6 +279,29 @@ static void bump_ver(int p) { page_ver[p] = stamp; }
 static int16_t wt_page[512], wt_rt[512];
 static uint32_t wt_mask[512];
 static int wt_n;
+/* the transfer in progress: the pages it writes, whole or not, and their tags before it (named in ff12_gpu_image) */
+static int16_t up_page[512];
+static uint8_t up_whole[512];
+static uint64_t up_tag[512];
+static int up_n;
+static uint32_t up_bp, up_bw;
+static int up_psm, up_x, up_y, up_w, up_h;
+static int up_pw_, up_ph_, up_aligned;
+static uint32_t up_bwp;
+static void up_note(int p)
+{
+    for (int k = 0; k < up_n; k++) if (up_page[k] == p) return;
+    if (up_n == 512) return;
+    int whole = 0;
+    if (up_psm == CT32) whole = blk_full[p] == 0xFFFFFFFFu;
+    else if (up_aligned) {                         /* the page's place in the buffer: whole if the rectangle covers it */
+        uint32_t rel = ((uint32_t)p - (up_bp >> 5)) & 511;
+        int qx = (int)(rel % up_bwp), qy = (int)(rel / up_bwp);
+        whole = up_x <= qx * up_pw_ && up_x + up_w >= (qx + 1) * up_pw_ && up_y <= qy * up_ph_ && up_y + up_h >= (qy + 1) * up_ph_;
+    }
+    up_page[up_n] = (int16_t)p; up_whole[up_n] = (uint8_t)whole; up_tag[up_n++] = page_tag[p];
+    page_tag[p] = ++tag_fresh;                     /* until the data is known (ff12_gpu_image) */
+}
 
 void ff12_gpu_mem_written(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, int h)
 {
@@ -328,6 +359,15 @@ void ff12_gpu_mem_written(uint32_t bp, uint32_t bw, int psm, int x, int y, int w
             rb_why = "?";
         }
     }
+    up_n = 0;                                      /* after the read-backs: memory as the transfer finds it */
+    if (w > 0 && h > 0) {
+        up_bp = bp; up_bw = bw; up_psm = psm; up_x = x; up_y = y; up_w = w; up_h = h;
+        psm_page(psm, &up_pw_, &up_ph_);
+        up_bwp = (psm == T8 || psm == T4) ? (bw >> 1 ? bw >> 1 : 1) : (bw ? bw : 1);
+        up_aligned = (bp & 31) == 0;
+        if (ct32) for (int k = 0; k < blk_n; k++) up_note(blk_list[k]);
+        else for_pages(bp, bw, psm, x, y, w, h, up_note);
+    }
     hist_add(hup, (uint64_t)bp | ((uint64_t)bw << 14) | ((uint64_t)psm << 20) | ((uint64_t)w << 32) | ((uint64_t)h << 44),
              (uint64_t)w * h);
     for (int k = 0; k < ntex; k++) {           /* textures of exactly this layout, valid now: updated directly */
@@ -341,6 +381,8 @@ void ff12_gpu_mem_written(uint32_t bp, uint32_t bw, int psm, int x, int y, int w
         for_pages(bp, bw, psm, 0, 0, tw > 1024 ? 1024 : tw, th > 1024 ? 1024 : th, acc_max_ver);
         /* valid before this transfer, or entirely rewritten by it (FF12 reuses texture slots with other formats) */
         e->direct = e->stamp >= max_ver_acc || (x == 0 && y == 0 && w >= (tw > 1024 ? 1024 : tw) && h >= (th > 1024 ? 1024 : th));
+        for (int j = 0; j < k && e->direct; j++)   /* one copy of a layout follows the data */
+            if (texs[j].direct && texs[j].tex0 == e->tex0 && texs[j].texa == e->texa) e->direct = 0;
     }
     stamp++;
     if (ct32) {
@@ -352,7 +394,7 @@ void ff12_gpu_mem_written(uint32_t bp, uint32_t bw, int psm, int x, int y, int w
     } else for_pages(bp, bw, psm, x, y, w, h, mark_mem);
 }
 
-void ff12_gpu_image(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, int h, const uint8_t *data)
+void ff12_gpu_image(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, int h, const uint8_t *data, size_t len)
 {
     PZ_SCOPE(gpuimg);
     if (!ff12_gpu_on) return;
@@ -379,7 +421,20 @@ void ff12_gpu_image(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, int 
         }
         wt_n = 0;
     }
-    if (!data) return;
+    if (!data) { up_n = 0; return; }
+    if (up_n && up_bp == bp && up_bw == bw && up_psm == psm && up_x == x && up_y == y && up_w == w && up_h == h) {
+        uint64_t hsh = tag_mix((uint64_t)bp | (uint64_t)bw << 14 | (uint64_t)psm << 20, (uint64_t)x | (uint64_t)y << 16 |
+                               (uint64_t)w << 32 | (uint64_t)h << 48);
+        size_t i = 0;
+        for (; i + 8 <= len; i += 8) { uint64_t v; memcpy(&v, data + i, 8); hsh = (hsh ^ v) * 0x100000001B3ull; }
+        for (; i < len; i++) hsh = (hsh ^ data[i]) * 0x100000001B3ull;
+        for (int k = 0; k < up_n; k++) {
+            int p = up_page[k];
+            if (page_rt[p]) continue;              /* a target's still (blocks written through): stays fresh */
+            page_tag[p] = tag_mix(up_whole[k] ? 0x5EEDull : up_tag[k], hsh);
+        }
+    }
+    up_n = 0;
     for (int k = 0; k < ntex; k++) {
         Tex *e = &texs[k];
         if (!e->direct) continue;
@@ -405,6 +460,7 @@ void ff12_gpu_image(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, int 
             free(b);
         } else continue;                           /* clipped rows of a wider transfer: decoded the usual way */
         e->stamp = stamp;
+        e->ctag = 0;                               /* named on its next use */
         cnt_direct++;
         px_direct += (uint64_t)cw * ch;
     }
@@ -454,6 +510,15 @@ static uint32_t texel_rgba(int psm, uint32_t tbp, uint32_t tbw, int x, int y, ui
     return c;
 }
 
+static uint64_t ctag_acc;
+static void acc_tag(int p) { ctag_acc = tag_mix(ctag_acc, page_tag[p]); }
+static uint64_t tex_ctag(uint32_t tbp, uint32_t tbw, int psm, int tw, int th)
+{
+    ctag_acc = tag_mix((uint64_t)tbp, (uint64_t)tbw << 8 | (uint64_t)psm);
+    for_pages(tbp, tbw, psm, 0, 0, tw, th, acc_tag);
+    return ctag_acc ? ctag_acc : 1;
+}
+
 static BeTex *tex_get(uint64_t t0, uint64_t texa, int *tw_out, int *th_out)
 {
     PZ_SCOPE(gputex);
@@ -488,9 +553,35 @@ static BeTex *tex_get(uint64_t t0, uint64_t texa, int *tw_out, int *th_out)
     max_ver_acc = 0;
     for_pages(tbp, tbw, psm, 0, 0, tw, th, acc_max_ver);
     Tex *e = NULL;
-    for (int k = 0; k < ntex; k++)
-        if (texs[k].tex0 == key && texs[k].texa == kta && texs[k].clut_ver == cv) { e = &texs[k]; break; }
-    if (e && e->stamp >= max_ver_acc) { e->used = ++use_clock; cnt_texhit++; return e->tex; }
+    int ndup = 0;
+    for (int k = 0; k < ntex; k++) {
+        Tex *c = &texs[k];
+        if (c->tex0 != key || c->texa != kta || c->clut_ver != cv) continue;
+        if (c->stamp >= max_ver_acc) {
+            c->used = ++use_clock; cnt_texhit++;
+            if (!c->ctag) c->ctag = tex_ctag(tbp, tbw, psm, tw, th);
+            return c->tex;
+        }
+        ndup++;
+        if (!e || c->used > e->used) e = c;        /* the most recent copy */
+    }
+    uint64_t ct = tex_ctag(tbp, tbw, psm, tw, th);
+    for (int k = 0; k < ntex; k++) {               /* a copy decoded from what memory holds now */
+        Tex *c = &texs[k];
+        if (c->tex0 != key || c->texa != kta || c->clut_ver != cv || c->ctag != ct) continue;
+        c->stamp = stamp; c->used = ++use_clock;
+        cnt_ctag++; px_ctag += (uint64_t)tw * th;
+        return c->tex;
+    }
+    /* decoded anew: into a copy of its own while there are few (memory may hold one of them again), else over the
+       oldest copy, the pages that changed */
+    if (ndup < 4) e = NULL;
+    else {
+        for (int k = 0; k < ntex; k++) {
+            Tex *c = &texs[k];
+            if (c->tex0 == key && c->texa == kta && c->clut_ver == cv && c->used < e->used) e = c;
+        }
+    }
     ff12_gpu_flush();                              /* the texture object changes: queued draws first */
     gs_need_why = 1;
     gs_mem_need(tbp, tbw, psm, 0, 0, tw, th);      /* pending transfers there go into memory now */
@@ -518,6 +609,7 @@ static BeTex *tex_get(uint64_t t0, uint64_t texa, int *tw_out, int *th_out)
             free(px);
             e->stamp = stamp;
             e->used = ++use_clock;
+            e->ctag = ct;
             return e->tex;
         }
     }
@@ -536,7 +628,7 @@ static BeTex *tex_get(uint64_t t0, uint64_t texa, int *tw_out, int *th_out)
         e->tex = NULL;
     }
     e->tex0 = key; e->texa = kta; e->clut_ver = cv; e->stamp = stamp; e->used = ++use_clock; e->idx = clutted;
-    e->tw = tw; e->th = th;
+    e->tw = tw; e->th = th; e->ctag = ct;
     uint32_t *px = malloc((size_t)tw * th * 4);
     if (px) {
         if (clutted) gs_decode_index(psm, tbp, tbw, 0, 0, tw, th, (uint8_t *)px, tw);
@@ -975,13 +1067,14 @@ void ff12_gpu_stats(void)
     }
     LOG("GPU stats @frame %llu: %llu prims, %llu flushes, %llu tris; read-backs %llu (%llu px), RT uploads %llu "
         "(%llu px), texture decodes %llu (%llu px), cache hits %llu; %d RTs, %d textures; read-backs by upload %llu, "
-        "texture %llu, CLUT %llu, other %llu; direct texture updates %llu (%llu px); blocks written through %llu\n",
+        "texture %llu, CLUT %llu, other %llu; direct texture updates %llu (%llu px); blocks written through %llu; textures found by content %llu (%llu px)\n",
         (unsigned long long)hle_frame, (unsigned long long)stat_draws, (unsigned long long)cnt_flush,
         (unsigned long long)stat_tris, (unsigned long long)cnt_readback, (unsigned long long)px_readback,
         (unsigned long long)cnt_rtup, (unsigned long long)px_rtup, (unsigned long long)cnt_texdec,
         (unsigned long long)px_texdec, (unsigned long long)cnt_texhit, nrt, ntex, (unsigned long long)rb_by[0],
         (unsigned long long)rb_by[1], (unsigned long long)rb_by[2], (unsigned long long)rb_by[3],
-        (unsigned long long)cnt_direct, (unsigned long long)px_direct, (unsigned long long)cnt_wt);
+        (unsigned long long)cnt_direct, (unsigned long long)px_direct, (unsigned long long)cnt_wt,
+        (unsigned long long)cnt_ctag, (unsigned long long)px_ctag);
     be_stats();
 }
 

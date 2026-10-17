@@ -548,7 +548,7 @@ static void trx_start(void)
         for (int y = 0; y < h; y++)
             for (int x = 0; x < w; x++)
                 wr_pix(dpsm, dbp, dbw, trx_x + x, trx_y + y, rd_pix(spsm, sbp, sbw, sx + x, sy + y));
-        if (ff12_gpu_on) ff12_gpu_image(dbp, dbw, dpsm, trx_x, trx_y, w, h, NULL);   /* blocks it writes through */
+        if (ff12_gpu_on) ff12_gpu_image(dbp, dbw, dpsm, trx_x, trx_y, w, h, NULL, 0);   /* blocks it writes through */
         trx_active = 0;
         gs_stats[3]++;
     }
@@ -570,7 +570,8 @@ static void trx_data(const uint8_t *p, uint32_t nbytes)
         size_t len = cap_len;
         cap_len = 0;
         ff12_gpu_image((uint32_t)((bb >> 32) & 0x3FFF), (uint32_t)((bb >> 48) & 63), (int)((bb >> 56) & 63),
-                       (int)((pos >> 32) & 2047), (int)((pos >> 48) & 2047), (int)(rg & 4095), (int)((rg >> 32) & 4095), cap);
+                       (int)((pos >> 32) & 2047), (int)((pos >> 48) & 2047), (int)(rg & 4095), (int)((rg >> 32) & 4095), cap,
+                       len);
         if (cap_defer) {                           /* the data becomes a pending transfer (a new capture buffer) */
             cap_defer = 0;
             trx_active = 0;

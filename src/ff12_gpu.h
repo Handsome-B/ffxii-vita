@@ -7,6 +7,7 @@
 #ifndef FF12_GPU_H
 #define FF12_GPU_H
 
+#include <stddef.h>
 #include <stdint.h>
 #include "ff12_gs.h"
 
@@ -26,7 +27,7 @@ void ff12_gpu_mem_written(uint32_t bp, uint32_t bw, int psm, int x, int y, int w
    are read back first */
 void ff12_gpu_mem_read(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, int h);
 /* a host -> local transfer completed: its data, linear (rows of w pixels in that format) */
-void ff12_gpu_image(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, int h, const uint8_t *data);
+void ff12_gpu_image(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, int h, const uint8_t *data, size_t len);
 void ff12_gpu_flush(void);                         /* pending primitives to the GPU */
 void ff12_gpu_stats(void);                         /* the cost counters to the log, every 600 frames */
 /* the display buffer as the back-end's texture (be_rt_handle: a GL texture name, a SceGxmTexture *) and the texture
