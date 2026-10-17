@@ -393,20 +393,21 @@ static const uint8_t *fifo_src(size_t i)
     return NULL;
 }
 
-/* the VIF1 commands in the FIFO; returns when the next command's data has not arrived */
-static void vif1_run(void)
+/* the VIF1 commands in buf[0..n) (src: where buf[0] came from in EE memory, NULL: the FIFO's own runs); the words
+   used up (a command whose data has not all arrived stops it) */
+static size_t vif1_exec(const uint32_t *buf, size_t n, const uint8_t *src)
 {
     size_t i = 0;
-    while (i < fifo_n) {
-        uint32_t w = fifo[i], cmd = (w >> 24) & 0x7F, num = (w >> 16) & 0xFF, imm = w & 0xFFFF;
+    while (i < n) {
+        uint32_t w = buf[i], cmd = (w >> 24) & 0x7F, num = (w >> 16) & 0xFF, imm = w & 0xFFFF;
         size_t need = 1;
         if (cmd == 0x20) need = 2;
         else if (cmd == 0x30 || cmd == 0x31) need = 5;
         else if (cmd == 0x4A) need = 1 + 2 * (size_t)(num ? num : 256);
         else if (cmd == 0x50 || cmd == 0x51) need = 1 + 4 * (size_t)(imm ? imm : 65536);
         else if (cmd >= 0x60) need = 1 + unpack_words(cmd, num);
-        if (i + need > fifo_n) break;
-        const uint32_t *d = fifo + i + 1;
+        if (i + need > n) break;
+        const uint32_t *d = buf + i + 1;
         switch (cmd) {
         case 0x00: break;                                        /* NOP */
         case 0x01: cl = imm & 0xFF; wl = (imm >> 8) & 0xFF; break;
@@ -439,7 +440,7 @@ static void vif1_run(void)
         }
         case 0x50: case 0x51:
             if (ff12_seq()) LOG("SEQ VIF1 DIRECT %u qw\n", imm ? imm : 65536);
-            ff12_direct_buf = (const uint8_t *)d; ff12_direct_src = fifo_src(i + 1);
+            ff12_direct_buf = (const uint8_t *)d; ff12_direct_src = src ? src + 4 * (i + 1) : fifo_src(i + 1);
             gs_gif(2, (const uint8_t *)d, imm ? imm : 65536);
             ff12_direct_buf = ff12_direct_src = NULL;
             break;
@@ -449,6 +450,13 @@ static void vif1_run(void)
         }
         i += need;
     }
+    return i;
+}
+
+/* the VIF1 commands in the FIFO; returns when the next command's data has not arrived */
+static void vif1_run(void)
+{
+    size_t i = vif1_exec(fifo, fifo_n, NULL);
     memmove(fifo, fifo + i, (fifo_n - i) * 4);
     fifo_n -= i;
     int keep = 0;                                  /* the runs still in the FIFO, moved down by i words */
@@ -465,6 +473,13 @@ void ff12_vif1_data(const uint8_t *p, uint32_t nwords)
 {
     PZ_SCOPE(vif1);
     if (!micro) vu1_init();
+    if (!fifo_n && !((uintptr_t)p & 3)) {          /* nothing pending: the commands straight from the DMA data, only an
+                                                      unfinished one's words into the FIFO */
+        size_t used = vif1_exec((const uint32_t *)p, nwords, p);
+        p += 4 * used;
+        nwords -= (uint32_t)used;
+        if (!nwords) return;
+    }
     if (fifo_n + nwords > fifo_cap) {
         fifo_cap = (fifo_n + nwords) * 2 + 4096;
         fifo = realloc(fifo, fifo_cap * 4);
