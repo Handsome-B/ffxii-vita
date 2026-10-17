@@ -483,6 +483,28 @@ static void pend_add(uint64_t bb, uint64_t pos, uint64_t rg, uint8_t *data, size
     gs_lazy_stats[0]++;
 }
 
+/* debug: FF12_UPSRC=<first frame>[:<frames>]: each host -> local transfer with the EE address its data came from */
+static int src_pending, src_path;
+static void src_log(const uint8_t *p)
+{
+    static long long from = -2, upto;
+    if (from == -2) {
+        const char *e = getenv("FF12_UPSRC"), *c = e ? strchr(e, ':') : NULL;
+        from = e ? atoll(e) : -1;
+        upto = c ? from + atoll(c + 1) : from + 2;
+    }
+    src_pending = 0;
+    if (from < 0 || (long long)hle_frame < from || (long long)hle_frame >= upto) return;
+    uint64_t bb = gs_regs.bitbltbuf, rg = gs_regs.trxreg, pos = gs_regs.trxpos;
+    extern const uint8_t *ff12_direct_buf, *ff12_direct_src;
+    if (src_path == 2 && ff12_direct_buf && ff12_direct_src) p = ff12_direct_src + (p - ff12_direct_buf);
+    long long ea = p >= hle_ram && p < hle_ram + HLE_RAM_SIZE ? (long long)(p - hle_ram) : -1;
+    LOG("UPSRC f%llu path %d: dst %04x bw %u psm %u (%u,%u) %ux%u <- EE %08llx%s\n", (unsigned long long)hle_frame, src_path,
+        (unsigned)((bb >> 32) & 0x3FFF), (unsigned)((bb >> 48) & 63), (unsigned)((bb >> 56) & 63),
+        (unsigned)((pos >> 32) & 2047), (unsigned)((pos >> 48) & 2047), (unsigned)(rg & 4095), (unsigned)((rg >> 32) & 4095),
+        ea < 0 ? 0ull : (unsigned long long)ea, ea < 0 ? " (not EE RAM)" : "");
+}
+
 static void trx_start(void)
 {
     uint64_t pos = gs_regs.trxpos;
@@ -493,6 +515,7 @@ static void trx_start(void)
     trx_bits = 0;
     cap_defer = 0;
     uint32_t dir = (uint32_t)gs_regs.trxdir & 3;
+    src_pending = dir == 0;
     {   /* debug: FF12_TRXLOG=<frame>[:<dbp hex>]: transfers from that frame on (to that base only) */
         static long long from = -2;
         static uint32_t only = ~0u;
@@ -504,7 +527,7 @@ static void trx_start(void)
         }
         uint64_t bb = gs_regs.bitbltbuf, rg = gs_regs.trxreg;
         if (from >= 0 && (long long)hle_frame >= from && n < 400 &&
-            (only == ~0u || only == (uint32_t)((bb >> 32) & 0x3FFF))) {
+            (only == ~0u || only == (uint32_t)((bb >> 32) & 0x3FFF) || (only == 0xFFFFu && dir != 0))) {   /* :ffff - copies and reads only */
             n++;
             LOG("TRX f%llu dir %u: src %04x bw %u psm %u (%u,%u) -> dst %04x bw %u psm %u (%d,%d) %ux%u\n",
                 (unsigned long long)hle_frame, dir, (unsigned)(bb & 0x3FFF), (unsigned)((bb >> 16) & 63),
@@ -539,11 +562,26 @@ static void trx_start(void)
         uint32_t sbp = (uint32_t)(bb & 0x3FFF), sbw = (uint32_t)((bb >> 16) & 63);
         uint32_t dbp = (uint32_t)((bb >> 32) & 0x3FFF), dbw = (uint32_t)((bb >> 48) & 63);
         int sx = (int)(pos & 2047), sy = (int)((pos >> 16) & 2047), w = (int)(rg & 4095), h = (int)((rg >> 32) & 4095);
+        if (ff12_gpu_on) {                         /* older pending transfers there land before the copy */
+            gs_need_why = 4;
+            gs_mem_need(dbp, dbw, dpsm, trx_x, trx_y, w, h);
+            gs_need_why = 0;
+        }
+        if (ff12_gpu_on && ff12_gpu_copy(sbp, sbw, spsm, sx, sy, dbp, dbw, dpsm, trx_x, trx_y, w, h)) {
+            trx_active = 0;                        /* taken on the GPU (memory gets it when something needs it) */
+            gs_stats[3]++;
+            return;
+        }
         gs_need_why = 4;
         gs_mem_need(sbp, sbw, spsm, sx, sy, w, h);
         gs_mem_need(dbp, dbw, dpsm, trx_x, trx_y, w, h);
         gs_need_why = 0;
-        ff12_gpu_mem_read(sbp, sbw, spsm, sx, sy, w, h);
+        {
+            extern void ff12_gpu_why(const char *);
+            ff12_gpu_why("copy");
+            ff12_gpu_mem_read(sbp, sbw, spsm, sx, sy, w, h);
+            ff12_gpu_why("?");
+        }
         ff12_gpu_mem_written(dbp, dbw, dpsm, trx_x, trx_y, w, h);
         for (int y = 0; y < h; y++)
             for (int x = 0; x < w; x++)
@@ -579,6 +617,7 @@ static void trx_data(const uint8_t *p, uint32_t nbytes)
             cap = NULL;
             cap_max = 0;
         }
+        ff12_gpu_trx_done();
     }
 }
 static void trx_data_mem(const uint8_t *p, uint32_t nbytes)
@@ -914,6 +953,7 @@ static void gif_qword(int path, const uint8_t *q)
             }
         }
     } else {                                         /* IMAGE */
+        if (src_pending) { src_path = path; src_log(q); }
         trx_data(q, 16);
         if (--g->nloop == 0) g->active = 0;
     }
@@ -928,6 +968,7 @@ void gs_gif(int path, const uint8_t *data, uint32_t n)
     for (uint32_t i = 0; i < n;) {
         if (g->active && g->flg >= 2) {              /* IMAGE data: the whole run in one transfer call */
             uint32_t m = n - i < g->nloop ? n - i : g->nloop;
+            if (src_pending) { src_path = path & 3; src_log(data + 16 * i); }
             trx_data(data + 16 * i, 16 * m);
             g->nloop -= m;
             if (!g->nloop) g->active = 0;
@@ -1265,7 +1306,12 @@ int gs_display_rgb(uint8_t *rgb, int maxw, int maxh, int *w, int *h)
     if (H > maxh) H = maxh;
     int dbx = ff12_dispfb ? (int)((fb >> 32) & 2047) : 0, dby = ff12_dispfb ? (int)((fb >> 43) & 2047) : 0;
     if (ff12_dispfb && ff12_gpu_display_rgb(ff12_dispfb, rgb, W, H)) { *w = W; *h = H; return 1; }
-    if (ff12_gpu_on) ff12_gpu_mem_read(fbp, fbw, (int)psm, dbx, dby, W, H);   /* GPU-drawn pages back to memory */
+    if (ff12_gpu_on) {                                 /* GPU-drawn pages back to memory */
+        extern void ff12_gpu_why(const char *);
+        ff12_gpu_why("display");
+        ff12_gpu_mem_read(fbp, fbw, (int)psm, dbx, dby, W, H);
+        ff12_gpu_why("?");
+    }
     gs_need_why = 5;
     gs_mem_need(fbp, fbw, (int)psm, dbx, dby, W, H);
     gs_need_why = 0;

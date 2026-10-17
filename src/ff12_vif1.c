@@ -245,6 +245,18 @@ static void unpack(uint32_t cmd, uint32_t num, uint32_t imm, const uint32_t *w)
     ff12_vu1_stats[4] += n;
 }
 
+/* debug (FF12_UPSRC): where the FIFO's words came from - runs of words, each with its source pointer */
+static size_t seg_at[64];
+static const uint8_t *seg_src[64];
+static int nseg;
+const uint8_t *ff12_direct_buf, *ff12_direct_src;      /* the DIRECT data in progress, and where it came from */
+static const uint8_t *fifo_src(size_t i)
+{
+    for (int k = nseg - 1; k >= 0; k--)
+        if (i >= seg_at[k]) return seg_src[k] ? seg_src[k] + 4 * (i - seg_at[k]) : NULL;
+    return NULL;
+}
+
 /* the VIF1 commands in the FIFO; returns when the next command's data has not arrived */
 static void vif1_run(void)
 {
@@ -287,7 +299,10 @@ static void vif1_run(void)
         }
         case 0x50: case 0x51:
             if (ff12_seq()) LOG("SEQ VIF1 DIRECT %u qw\n", imm ? imm : 65536);
-            gs_gif(2, (const uint8_t *)d, imm ? imm : 65536); break;
+            ff12_direct_buf = (const uint8_t *)d; ff12_direct_src = fifo_src(i + 1);
+            gs_gif(2, (const uint8_t *)d, imm ? imm : 65536);
+            ff12_direct_buf = ff12_direct_src = NULL;
+            break;
         default:
             if (cmd >= 0x60) unpack(cmd, num, imm, d);
             break;
@@ -296,6 +311,14 @@ static void vif1_run(void)
     }
     memmove(fifo, fifo + i, (fifo_n - i) * 4);
     fifo_n -= i;
+    int keep = 0;                                  /* the runs still in the FIFO, moved down by i words */
+    for (int k = 0; k < nseg; k++) {
+        size_t end = k + 1 < nseg ? seg_at[k + 1] : (size_t)-1;
+        if (end <= i) continue;
+        seg_src[keep] = seg_src[k] && seg_at[k] < i ? seg_src[k] + 4 * (i - seg_at[k]) : seg_src[k];
+        seg_at[keep++] = seg_at[k] > i ? seg_at[k] - i : 0;
+    }
+    nseg = keep;
 }
 
 void ff12_vif1_data(const uint8_t *p, uint32_t nwords)
@@ -307,6 +330,8 @@ void ff12_vif1_data(const uint8_t *p, uint32_t nwords)
         fifo = realloc(fifo, fifo_cap * 4);
     }
     memcpy(fifo + fifo_n, p, (size_t)nwords * 4);
+    if (nseg == 64) { memmove(seg_at, seg_at + 1, 63 * sizeof *seg_at); memmove(seg_src, seg_src + 1, 63 * sizeof *seg_src); nseg--; }
+    seg_at[nseg] = fifo_n; seg_src[nseg++] = p;
     fifo_n += nwords;
     vif1_run();
 }

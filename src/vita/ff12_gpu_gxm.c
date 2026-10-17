@@ -279,17 +279,18 @@ void be_tex_write(BeTex *t, int x, int y, int w, int h, const void *px)
 {
     if (!t->mem) return;
     int bpp = t->fmt == BE_L8 ? 1 : 4;
-    if (t->use == hle_gxm_epoch) {                 /* the GPU may still read it */
-        if (x == 0 && y == 0 && w == t->w && h == t->h) {   /* all of it: new memory, the old one freed later */
-            int c;
-            void *n = heap_take(&texheap, (size_t)t->stride * t->h * bpp, &c);
-            if (n) {
-                heap_free(&texheap, t->mem, t->cls, t->use);
-                t->mem = n; t->cls = c;
-                tex_setup(&t->tex, n, t->fmt, t->w, t->h);
-                cnt_orphan++;
-            } else finish(FW_TEXMEM);
-        } else finish(FW_TEXPART);
+    if (t->use == hle_gxm_epoch) {                 /* the GPU may still read it: new memory, the old one freed later */
+        int all = x == 0 && y == 0 && w == t->w && h == t->h, c;
+        size_t sz = (size_t)t->stride * t->h * bpp;
+        void *n = heap_take(&texheap, sz, &c);
+        if (n) {
+            if (!all) memcpy(n, t->mem, sz);       /* a part: the rest as it was (cheaper than a wait for the GPU) */
+            heap_free(&texheap, t->mem, t->cls, t->use);
+            t->mem = n; t->cls = c;
+            tex_setup(&t->tex, n, t->fmt, t->w, t->h);
+            t->use = 0;                            /* the new memory: no draw has it yet (later writes go straight in) */
+            cnt_orphan++;
+        } else finish(all ? FW_TEXMEM : FW_TEXPART);
     }
     const uint8_t *s = px;
     uint8_t *d = (uint8_t *)t->mem + ((size_t)y * t->stride + x) * bpp;

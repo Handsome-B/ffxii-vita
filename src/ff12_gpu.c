@@ -10,6 +10,9 @@
  * checked against the version stamps of the pages they cover; a CT32 texture that is a render target is bound
  * directly. The GS texture functions, the alpha test and the coordinate wrap run in the fragment shader. */
 #include <math.h>
+#ifndef HLE_VITA
+#include <execinfo.h>
+#endif
 #include <stdlib.h>
 #include <string.h>
 #include "hle.h"
@@ -79,22 +82,43 @@ static const uint8_t blk32[4][8] = { { 0, 1, 4, 5, 16, 17, 20, 21 }, { 2, 3, 6, 
 static uint32_t blk_touch[512], blk_full[512];
 static int16_t blk_list[512];
 static int blk_n;
-static void ct32_blocks(uint32_t bp, uint32_t bw, int x, int y, int w, int h)
+/* the same for the other layouts: a block is 256 bytes in each (CT32 8x8, CT16 16x8, T8 16x16, T4 32x16); 0 if the
+   format has no table here (the caller then works by pages) */
+static const uint8_t blk16[8][4] = { { 0, 2, 8, 10 }, { 1, 3, 9, 11 }, { 4, 6, 12, 14 }, { 5, 7, 13, 15 },
+                                     { 16, 18, 24, 26 }, { 17, 19, 25, 27 }, { 20, 22, 28, 30 }, { 21, 23, 29, 31 } };
+static const uint8_t blk16s[8][4] = { { 0, 2, 16, 18 }, { 1, 3, 17, 19 }, { 8, 10, 24, 26 }, { 9, 11, 25, 27 },
+                                      { 4, 6, 20, 22 }, { 5, 7, 21, 23 }, { 12, 14, 28, 30 }, { 13, 15, 29, 31 } };
+static int any_blocks(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, int h)
 {
     for (int k = 0; k < blk_n; k++) blk_touch[blk_list[k]] = blk_full[blk_list[k]] = 0;
     blk_n = 0;
-    if (w <= 0 || h <= 0) return;
-    if (!bw) bw = 1;
-    for (int by = y >> 3; by <= (y + h - 1) >> 3; by++)
-        for (int bx = x >> 3; bx <= (x + w - 1) >> 3; bx++) {
-            uint32_t a = bp + ((uint32_t)(by >> 2) * bw + (uint32_t)(bx >> 3)) * 32u + blk32[by & 3][bx & 7];
+    int bxs, bys, wide;                            /* block width, height (log2); 32-bit-style table (8 x 4 blocks) */
+    uint32_t pw;                                   /* pages a row */
+    switch (psm) {
+    case CT32: case CT24: case Z32: case Z24: case T8H: case T4HL: case T4HH: bxs = 3; bys = 3; wide = 1; pw = bw; break;
+    case T8: bxs = 4; bys = 4; wide = 1; pw = bw >> 1; break;
+    case T4: bxs = 5; bys = 4; wide = 0; pw = bw >> 1; break;
+    case CT16: case Z16: case CT16S: case Z16S: bxs = 4; bys = 3; wide = 0; pw = bw; break;
+    default: return 0;
+    }
+    if (w <= 0 || h <= 0) return 1;
+    if (!pw) pw = 1;
+    const int s16 = psm == CT16S || psm == Z16S;
+    for (int by = y >> bys; by <= (y + h - 1) >> bys; by++)
+        for (int bx = x >> bxs; bx <= (x + w - 1) >> bxs; bx++) {
+            uint32_t a = wide ? bp + ((uint32_t)(by >> 2) * pw + (uint32_t)(bx >> 3)) * 32u + blk32[by & 3][bx & 7]
+                              : bp + ((uint32_t)(by >> 3) * pw + (uint32_t)(bx >> 2)) * 32u +
+                                    (s16 ? blk16s : blk16)[by & 7][bx & 3];
             int p = (int)((a >> 5) & 511);
             uint32_t bit = 1u << (a & 31);
             if (!blk_touch[p]) blk_list[blk_n++] = (int16_t)p;
             blk_touch[p] |= bit;
-            if (x <= bx * 8 && x + w >= bx * 8 + 8 && y <= by * 8 && y + h >= by * 8 + 8) blk_full[p] |= bit;
+            if (x <= (bx << bxs) && x + w >= ((bx + 1) << bxs) && y <= (by << bys) && y + h >= ((by + 1) << bys))
+                blk_full[p] |= bit;
         }
+    return 1;
 }
+static void ct32_blocks(uint32_t bp, uint32_t bw, int x, int y, int w, int h) { any_blocks(bp, bw, CT32, x, y, w, h); }
 
 /* ------------------------------------------------------------------ texture cache entries */
 #define MAX_TEX 384
@@ -244,7 +268,19 @@ static void rt_readback(Rt *r)
         rb_by[rb_why[0] == 'u' ? 0 : rb_why[0] == 't' ? 1 : rb_why[0] == 'c' ? 2 : 3]++;
         {
             static int shown;
-            if (shown < 12) { shown++; LOG("GPU read-back (%s): RT page %03x, page %03x\n", rb_why, r->fbp, p); }
+            static int other;
+            if (shown < 12 || (rb_why[0] != 'u' && rb_why[0] != 't' && other < 40)) {
+                if (shown < 12) shown++; else other++;
+                LOG("GPU read-back (%s) f%llu: RT page %03x fbw %u, page %03x\n", rb_why, (unsigned long long)hle_frame,
+                    r->fbp, r->fbw, p);
+#ifndef HLE_VITA
+                if (rb_why[0] == '?' && other < 3) {
+                    void *bt[10];
+                    int nb = backtrace(bt, 10);
+                    for (int i = 0; i < nb; i++) LOG("    bt %p (rt_readback %p)\n", bt[i], (void *)rt_readback);
+                }
+#endif
+            }
         }
         for (int y = 0; y < ph; y++)
             for (int x = 0; x < pw; x++) {
@@ -275,10 +311,187 @@ static void set_want(int p) { want[p] = 1; }
 static void clear_rt_pages(int p) { if (page_rt[p] == dirty_rt_acc) page_rt[p] = 0; }
 static void bump_ver(int p) { page_ver[p] = stamp; }
 
+/* ------------------------------------------------------------------ lazy local copies
+   A local -> local copy (CT32) out of a render target is taken on the GPU (a snapshot of the source rectangle, in order
+   with the drawing, no wait) and goes into GS memory only when something needs those pages: a read of memory (a
+   texture, a CLUT, the display, another copy), a draw there, or a transfer that writes them in part. A transfer that
+   overwrites every block it wrote first drops it unread (the title screen copies two strips of the frame into a
+   picture it sends again before drawing it: a read-back each, every other frame, before). */
+#define MAX_CPY 8
+typedef struct {
+    int live;
+    uint32_t dbp, dbw;
+    int dx, dy, w, h;
+    BeRt *snap;                                    /* w x h (rounded up), the source pixels at copy time */
+    int sw, sh;
+    uint32_t dead[512];                            /* its blocks written whole since by transfers: never go in */
+} Cpy;
+static Cpy cpys[MAX_CPY];
+static uint8_t page_cpy[512];                      /* pending copies that write the page */
+static int ncpy_live;
+static uint64_t cnt_cpy_gpu, cnt_cpy_mat, cnt_cpy_drop;
+
+static void cpy_unmark(Cpy *c)
+{
+    ct32_blocks(c->dbp, c->dbw, c->dx, c->dy, c->w, c->h);
+    for (int k = 0; k < blk_n; k++) if (page_cpy[blk_list[k]]) page_cpy[blk_list[k]]--;
+    c->live = 0;
+    ncpy_live--;
+}
+/* into GS memory now (waits for the GPU) */
+static void cpy_materialize(Cpy *c)
+{
+    PZ_SCOPE(gpurb);
+    ff12_gpu_flush();
+    uint32_t *px = malloc((size_t)c->sw * c->sh * 4);
+    if (px) {
+        be_rt_read(c->snap, 0, 0, c->sw, c->sh, px);
+        stamp++;
+        uint32_t bw1 = c->dbw ? c->dbw : 1;
+        for (int y = 0; y < c->h; y++)
+            for (int x = 0; x < c->w; x++) {
+                int X = c->dx + x, Y = c->dy + y;
+                uint32_t a8 = c->dbp + ((uint32_t)(Y >> 5) * bw1 + (uint32_t)(X >> 6)) * 32u + blk32[(Y >> 3) & 3][(X >> 3) & 7];
+                if (c->dead[(a8 >> 5) & 511] >> (a8 & 31) & 1) continue;
+                uint32_t v = px[(size_t)y * c->sw + x], a = ((v >> 24) * 128 + 127) / 255;
+                gs_wr_pix(CT32, c->dbp, c->dbw, X, Y, (v & 0xFFFFFFu) | (a << 24));
+            }
+        free(px);
+    }
+    /* the copy's blocks: memory's now (the save of the blocks' pages around them was taken by the copy's caller) */
+    uint32_t dbp = c->dbp, dbw = c->dbw;
+    int dx = c->dx, dy = c->dy, w = c->w, h = c->h;
+    cpy_unmark(c);
+    ct32_blocks(dbp, dbw, dx, dy, w, h);
+    for (int k = 0; k < blk_n; k++) {
+        int p = blk_list[k];
+        page_ver[p] = stamp;
+        page_tag[p] = ++tag_fresh;
+    }
+    cnt_cpy_mat++;
+}
+/* the pending copies that write any page of a rectangle of a buffer go into memory first */
+static int cpy_hit;
+static void cpy_acc(int p) { if (page_cpy[p]) cpy_hit = 1; }
+static void cpy_need(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, int h)
+{
+    if (!ncpy_live || w <= 0 || h <= 0) return;
+    cpy_hit = 0;
+    for_pages(bp, bw, psm, x, y, w, h, cpy_acc);
+    if (!cpy_hit) return;
+    static uint32_t mine[512];                     /* the blocks asked for (CT32: exact; else whole pages) */
+    memset(mine, 0, sizeof mine);
+    if (psm == CT32) {
+        ct32_blocks(bp, bw, x, y, w, h);
+        for (int i = 0; i < blk_n; i++) mine[blk_list[i]] = blk_touch[blk_list[i]];
+    } else {
+        int pw, ph;
+        psm_page(psm, &pw, &ph);
+        uint32_t bwp = (psm == T8 || psm == T4) ? (bw >> 1 ? bw >> 1 : 1) : (bw ? bw : 1);
+        for (int py = y / ph; py <= (y + h - 1) / ph; py++)
+            for (int px = x / pw; px <= (x + w - 1) / pw + ((bp & 31) != 0); px++)
+                mine[((bp >> 5) + (uint32_t)py * bwp + (uint32_t)px) & 511] = 0xFFFFFFFFu;
+    }
+    for (int k = 0; k < MAX_CPY; k++) {
+        Cpy *c = &cpys[k];
+        if (!c->live) continue;
+        ct32_blocks(c->dbp, c->dbw, c->dx, c->dy, c->w, c->h);
+        int touch = 0;
+        for (int i = 0; i < blk_n && !touch; i++)
+            touch = (mine[blk_list[i]] & blk_touch[blk_list[i]] & ~c->dead[blk_list[i]]) != 0;
+        if (touch) {
+            static int lim = -1;                   /* debug: FF12_CPYLOG: who needs a copy in memory (40 lines) */
+            if (lim < 0) lim = getenv("FF12_CPYLOG") ? 40 : 0;
+            if (lim > 0) {
+                lim--;
+                LOG("CPYLOG f%llu: copy to %04x bw %u (%d,%d) %dx%d needed by %04x bw %u psm %d (%d,%d) %dx%d (%s)\n",
+                    (unsigned long long)hle_frame, c->dbp, c->dbw, c->dx, c->dy, c->w, c->h, bp, bw, psm, x, y, w, h, rb_why);
+            }
+            cpy_materialize(c);
+        }
+    }
+}
+static void cpy_need_rt(const Rt *r) { if (ncpy_live) cpy_need(r->fbp * 32, r->fbw, r->psm, 0, 0, r->w, r->h); }
+/* a CT32 write about to happen: the copies' blocks it writes whole die (a copy all dead is dropped); one whose block
+   it writes in part goes into memory first */
+static void cpy_written_ct32(uint32_t bp, uint32_t bw, int x, int y, int w, int h)
+{
+    if (!ncpy_live || w <= 0 || h <= 0) return;
+    static uint32_t full[512], touch[512];
+    ct32_blocks(bp, bw, x, y, w, h);
+    memset(full, 0, sizeof full);
+    memset(touch, 0, sizeof touch);
+    for (int k = 0; k < blk_n; k++) { full[blk_list[k]] = blk_full[blk_list[k]]; touch[blk_list[k]] = blk_touch[blk_list[k]]; }
+    for (int k = 0; k < MAX_CPY; k++) {
+        Cpy *c = &cpys[k];
+        if (!c->live) continue;
+        ct32_blocks(c->dbp, c->dbw, c->dx, c->dy, c->w, c->h);
+        int partial = 0, alive = 0;
+        for (int i = 0; i < blk_n; i++) {
+            int p = blk_list[i];
+            uint32_t hit = blk_touch[p] & ~c->dead[p] & touch[p];
+            if (hit & ~full[p]) partial = 1;
+            c->dead[p] |= hit & full[p];
+            if (blk_touch[p] & ~c->dead[p]) alive = 1;
+        }
+        if (partial) cpy_materialize(c);
+        else if (!alive) { cpy_unmark(c); cnt_cpy_drop++; }
+    }
+}
+
+/* a local -> local copy: on the GPU when its source is a render target's, CT32 to CT32 in whole blocks; 1 if done */
+static Rt *rt_of_page(int p) { return page_rt[p] ? &rts[page_rt[p] - 1] : NULL; }
+int ff12_gpu_copy(uint32_t sbp, uint32_t sbw, int spsm, int sx, int sy, uint32_t dbp, uint32_t dbw, int dpsm, int dx,
+                  int dy, int w, int h)
+{
+    static int off = -1;
+    if (off < 0) off = getenv("FF12_NO_GPUCOPY") != NULL;
+    if (!ff12_gpu_on || off || spsm != CT32 || dpsm != CT32 || w <= 0 || h <= 0 || ((dx | dy | w | h) & 7) || (sbp & 31))
+        return 0;
+    Rt *rs = rt_of_page((int)((sbp >> 5) & 511));
+    if (!rs || rs->fbp != (sbp >> 5) || rs->fbw != sbw || rs->psm != CT32 || sx + w > rs->w || sy + h > rs->h) return 0;
+    int slot = -1;
+    for (int k = 0; k < MAX_CPY; k++) if (!cpys[k].live) { slot = k; break; }
+    if (slot < 0) return 0;
+    ff12_gpu_flush();
+    cpy_need(sbp, sbw, spsm, sx, sy, w, h);        /* its source: pending copies there first */
+    cpy_written_ct32(dbp, dbw, dx, dy, w, h);      /* an older copy to the same place: overwritten */
+    if (rt_of_page((int)((sbp >> 5) & 511)) != rs) return 0;
+    max_ver_acc = 0;                               /* the source as memory has it newer */
+    rt_pages(rs, acc_max_ver);
+    if (max_ver_acc > rs->synced) rt_upload(rs, 0);
+    /* the destination's pages: whole blocks only, none of them a render target's */
+    ct32_blocks(dbp, dbw, dx, dy, w, h);
+    for (int k = 0; k < blk_n; k++) if (page_rt[blk_list[k]] || blk_touch[blk_list[k]] != blk_full[blk_list[k]]) return 0;
+    Cpy *c = &cpys[slot];
+    int sw = (w + 7) & ~7, sh = (h + 7) & ~7;
+    if (!c->snap || c->sw != sw || c->sh != sh) { be_rt_free(c->snap); c->snap = be_rt_new(sw, sh); c->sw = sw; c->sh = sh; }
+    if (!c->snap) return 0;
+    BeDraw d;
+    memset(&d, 0, sizeof d);
+    d.rt = c->snap; d.cmask = 15; d.sw = sw; d.sh = sh; d.tex_rt = rs->be;
+    d.tsize[0] = d.tsize[2] = (float)rs->w; d.tsize[1] = d.tsize[3] = (float)rs->h;
+    d.toff[2] = 128.0f; d.toff[3] = 1.0f;
+    d.mode[0] = 1.0f; d.mode[1] = 1.0f; d.mode[2] = 1.0f; d.mode[3] = 5.0f;     /* DECAL + alpha, texel coords, clamp */
+    d.afix = -1.0f;
+    float X1 = (float)w, Y1 = (float)h, S0 = (float)sx, T0 = (float)sy, S1 = (float)(sx + w), T1 = (float)(sy + h);
+    Vtx q[6] = {{0, 0, 0, {255, 255, 255, 128}, S0, T0, 1}, {X1, 0, 0, {255, 255, 255, 128}, S1, T0, 1},
+                {0, Y1, 0, {255, 255, 255, 128}, S0, T1, 1}, {X1, 0, 0, {255, 255, 255, 128}, S1, T0, 1},
+                {X1, Y1, 0, {255, 255, 255, 128}, S1, T1, 1}, {0, Y1, 0, {255, 255, 255, 128}, S0, T1, 1}};
+    be_draw(&d, q, 6);
+    c->live = 1; c->dbp = dbp; c->dbw = dbw; c->dx = dx; c->dy = dy; c->w = w; c->h = h;
+    memset(c->dead, 0, sizeof c->dead);
+    ncpy_live++;
+    for (int k = 0; k < blk_n; k++) page_cpy[blk_list[k]]++;
+    cnt_cpy_gpu++;
+    return 1;
+}
+
 /* the transfer in progress writes these blocks through to their target (ff12_gpu_image, once memory has them) */
 static int16_t wt_page[512], wt_rt[512];
 static uint32_t wt_mask[512];
-static int wt_n;
+static int wt_n, wt_viamem;
+static void wt_apply(const uint8_t *data, uint32_t bp, uint32_t bw, int x, int y, int w, int h);
 /* the transfer in progress: the pages it writes, whole or not, and their tags before it (named in ff12_gpu_image) */
 static int16_t up_page[512];
 static uint8_t up_whole[512];
@@ -286,14 +499,14 @@ static uint64_t up_tag[512];
 static int up_n;
 static uint32_t up_bp, up_bw;
 static int up_psm, up_x, up_y, up_w, up_h;
-static int up_pw_, up_ph_, up_aligned;
+static int up_pw_, up_ph_, up_aligned, up_blocks;
 static uint32_t up_bwp;
 static void up_note(int p)
 {
     for (int k = 0; k < up_n; k++) if (up_page[k] == p) return;
     if (up_n == 512) return;
     int whole = 0;
-    if (up_psm == CT32) whole = blk_full[p] == 0xFFFFFFFFu;
+    if (up_blocks) whole = blk_full[p] == 0xFFFFFFFFu;
     else if (up_aligned) {                         /* the page's place in the buffer: whole if the rectangle covers it */
         uint32_t rel = ((uint32_t)p - (up_bp >> 5)) & 511;
         int qx = (int)(rel % up_bwp), qy = (int)(rel / up_bwp);
@@ -309,9 +522,14 @@ void ff12_gpu_mem_written(uint32_t bp, uint32_t bw, int psm, int x, int y, int w
     /* pages the GPU drew that the write covers only in part (a CLUT, a small texture next to a frame buffer) come
        back to memory first, since memory then owns the whole page; pages it overwrites entirely need nothing */
     ff12_gpu_flush();
-    wt_n = 0;
-    int ct32 = psm == CT32 && w > 0 && h > 0;
-    if (ct32) ct32_blocks(bp, bw, x, y, w, h);
+    if (wt_n) wt_apply(NULL, 0, 0, 0, 0, 0, 0);
+    if (ncpy_live && w > 0 && h > 0) {
+        if (psm == CT32) cpy_written_ct32(bp, bw, x, y, w, h);
+        else cpy_need(bp, bw, psm, x, y, w, h);
+    }
+    /* block-exact where the format's blocks are known (ct32: named for the first one) */
+    int ct32 = w > 0 && h > 0 && any_blocks(bp, bw, psm, x, y, w, h);
+    wt_viamem = psm != CT32;
     if (w > 0 && h > 0) {
         int pw, ph;
         psm_page(psm, &pw, &ph);
@@ -319,13 +537,13 @@ void ff12_gpu_mem_written(uint32_t bp, uint32_t bw, int psm, int x, int y, int w
         int aligned = (bp & 31) == 0, any = 0;
         memset(want, 0, sizeof want);
         if (ct32) {
-            /* block-exact. Whole blocks of a small transfer (written to memory at once, see ff12_gs.c) into a CT32
-               target's page go to both (ff12_gpu_image) and the page stays the target's */
-            int small = (size_t)w * h * 4 < 4096;
+            /* Whole blocks of a transfer into a CT32 target's page go to both and the page stays the target's: from
+               the transfer's data (CT32, ff12_gpu_image) or, another format, from memory once it has them
+               (ff12_gpu_trx_done: the blocks read as CT32) */
             for (int k = 0; k < blk_n; k++) {
                 int p = blk_list[k];
                 if (!page_rt[p] || blk_full[p] == 0xFFFFFFFFu) continue;
-                if (small && blk_touch[p] == blk_full[p] && rts[page_rt[p] - 1].psm == CT32) {
+                if (blk_touch[p] == blk_full[p] && rts[page_rt[p] - 1].psm == CT32) {
                     wt_page[wt_n] = (int16_t)p; wt_rt[wt_n] = page_rt[p]; wt_mask[wt_n++] = blk_full[p];
                 } else { want[p] = 1; any = 1; }
             }
@@ -365,6 +583,7 @@ void ff12_gpu_mem_written(uint32_t bp, uint32_t bw, int psm, int x, int y, int w
         psm_page(psm, &up_pw_, &up_ph_);
         up_bwp = (psm == T8 || psm == T4) ? (bw >> 1 ? bw >> 1 : 1) : (bw ? bw : 1);
         up_aligned = (bp & 31) == 0;
+        up_blocks = ct32;
         if (ct32) for (int k = 0; k < blk_n; k++) up_note(blk_list[k]);
         else for_pages(bp, bw, psm, x, y, w, h, up_note);
     }
@@ -394,33 +613,94 @@ void ff12_gpu_mem_written(uint32_t bp, uint32_t bw, int psm, int x, int y, int w
     } else for_pages(bp, bw, psm, x, y, w, h, mark_mem);
 }
 
-void ff12_gpu_image(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, int h, const uint8_t *data, size_t len)
+/* the blocks the transfer writes through into their targets: from its linear data (CT32, w x h at x, y of a buffer
+   at bp, bw), or (data NULL) from memory, which has them then */
+static void wt_apply(const uint8_t *data, uint32_t bp, uint32_t bw, int x, int y, int w, int h)
 {
-    PZ_SCOPE(gpuimg);
-    if (!ff12_gpu_on) return;
-    if (wt_n) {                                    /* memory has the blocks now: into their targets */
-        static uint8_t a128[256];
-        if (!a128[1]) for (int a = 0; a < 256; a++) a128[a] = (uint8_t)(a >= 0x80 ? 255 : a * 255 / 128);
-        for (int k = 0; k < wt_n; k++) {
-            int p = wt_page[k];
-            if (page_rt[p] != wt_rt[k]) continue;
-            Rt *r = &rts[wt_rt[k] - 1];
-            uint32_t off = ((uint32_t)p - r->fbp) & 511, fw = r->fbw ? r->fbw : 1;
-            int px0 = (int)(off % fw) * 64, py0 = (int)(off / fw) * 32;
-            be_rt_write_begin(r->be);
+    static uint8_t a128[256];
+    if (!a128[1]) for (int a = 0; a < 256; a++) a128[a] = (uint8_t)(a >= 0x80 ? 255 : a * 255 / 128);
+    static uint32_t *buf;
+    static size_t bufn;
+    for (int k = 0; k < wt_n; k++) {
+        int p = wt_page[k];
+        if (page_rt[p] != wt_rt[k]) continue;
+        Rt *r = &rts[wt_rt[k] - 1];
+        uint32_t off = ((uint32_t)p - r->fbp) & 511, fw = r->fbw ? r->fbw : 1;
+        int px0 = (int)(off % fw) * 64, py0 = (int)(off / fw) * 32;
+        be_rt_write_begin(r->be);
+        if (data && (bp & 31) == 0) {
+            /* a page-aligned buffer: the page's pixels are in the same places whatever the width; the transfer's part
+               of this page is one rectangle (cell qx, qy of the buffer) */
+            uint32_t bw1 = bw ? bw : 1, rel = ((uint32_t)p - (bp >> 5)) & 511;
+            int qx = (int)(rel % bw1), qy = (int)(rel / bw1);
+            int x0 = x > qx * 64 ? x : qx * 64, y0 = y > qy * 32 ? y : qy * 32;
+            int x1 = x + w < (qx + 1) * 64 ? x + w : (qx + 1) * 64, y1 = y + h < (qy + 1) * 32 ? y + h : (qy + 1) * 32;
+            if (x1 > x0 && y1 > y0) {
+                int cw = x1 - x0, ch = y1 - y0;
+                if (bufn < (size_t)cw * ch) { free(buf); bufn = (size_t)cw * ch; buf = malloc(bufn * 4); }
+                if (buf) {
+                    for (int j = 0; j < ch; j++) {
+                        const uint8_t *s = data + ((size_t)(y0 + j - y) * w + (size_t)(x0 - x)) * 4;
+                        for (int i = 0; i < cw; i++) {
+                            uint32_t v;
+                            memcpy(&v, s + 4 * i, 4);
+                            buf[(size_t)j * cw + i] = (v & 0xFFFFFFu) | (uint32_t)a128[v >> 24] << 24;
+                        }
+                    }
+                    be_rt_write(r->be, px0 + (x0 - qx * 64), py0 + (y0 - qy * 32), cw, ch, buf);
+                    cnt_wt += (uint64_t)(cw / 8) * (ch / 8);
+                }
+            }
+        } else if (data) {                         /* a base inside a page: block by block */
+            static int8_t inv[32][2];              /* block number -> its column and row in the page */
+            static int inv_ok;
+            if (!inv_ok) {
+                for (int by = 0; by < 4; by++)
+                    for (int bx = 0; bx < 8; bx++) { inv[blk32[by][bx]][0] = (int8_t)bx; inv[blk32[by][bx]][1] = (int8_t)by; }
+                inv_ok = 1;
+            }
+            uint32_t bw1 = bw ? bw : 1;
+            for (int by = y >> 3; by <= (y + h - 1) >> 3; by++)
+                for (int bx = x >> 3; bx <= (x + w - 1) >> 3; bx++) {
+                    uint32_t a = bp + ((uint32_t)(by >> 2) * bw1 + (uint32_t)(bx >> 3)) * 32u + blk32[by & 3][bx & 7];
+                    if ((int)((a >> 5) & 511) != p || !(wt_mask[k] >> (a & 31) & 1)) continue;
+                    uint32_t b[64];
+                    for (int j = 0; j < 8; j++)
+                        for (int i = 0; i < 8; i++) {
+                            uint32_t v;
+                            memcpy(&v, data + ((size_t)(by * 8 + j - y) * w + (size_t)(bx * 8 + i - x)) * 4, 4);
+                            b[j * 8 + i] = (v & 0xFFFFFFu) | (uint32_t)a128[v >> 24] << 24;
+                        }
+                    be_rt_write(r->be, px0 + inv[a & 31][0] * 8, py0 + inv[a & 31][1] * 8, 8, 8, b);
+                    cnt_wt++;
+                }
+        } else
             for (int by = 0; by < 4; by++)
                 for (int bx = 0; bx < 8; bx++) {
                     if (!(wt_mask[k] >> blk32[by][bx] & 1)) continue;
                     uint32_t b[64];
+                    gs_mem_need(r->fbp * 32, r->fbw, CT32, px0 + bx * 8, py0 + by * 8, 8, 8);
                     gs_decode_rgba(CT32, r->fbp * 32, r->fbw, px0 + bx * 8, py0 + by * 8, 8, 8, 0x8000000000ull, b, 8);
                     for (int i = 0; i < 64; i++) b[i] = (b[i] & 0xFFFFFFu) | (uint32_t)a128[b[i] >> 24] << 24;
                     be_rt_write(r->be, px0 + bx * 8, py0 + by * 8, 8, 8, b);
                     cnt_wt++;
                 }
-            be_rt_write_end(r->be);
-        }
-        wt_n = 0;
+        be_rt_write_end(r->be);
     }
+    wt_n = 0;
+}
+
+/* a host -> local transfer is complete (in memory or pending there) */
+void ff12_gpu_trx_done(void)
+{
+    if (ff12_gpu_on && wt_n) wt_apply(NULL, 0, 0, 0, 0, 0, 0);
+}
+
+void ff12_gpu_image(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, int h, const uint8_t *data, size_t len)
+{
+    PZ_SCOPE(gpuimg);
+    if (!ff12_gpu_on) return;
+    if (wt_n && (!data || !wt_viamem)) wt_apply(data, bp, bw, x, y, w, h);
     if (!data) { up_n = 0; return; }
     if (up_n && up_bp == bp && up_bw == bw && up_psm == psm && up_x == x && up_y == y && up_w == w && up_h == h) {
         uint64_t hsh = tag_mix((uint64_t)bp | (uint64_t)bw << 14 | (uint64_t)psm << 20, (uint64_t)x | (uint64_t)y << 16 |
@@ -469,8 +749,8 @@ void ff12_gpu_image(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, int 
 void ff12_gpu_mem_read(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, int h)
 {
     if (!ff12_gpu_on) return;
-    if (psm == CT32 && w > 0 && h > 0) {           /* block-exact: blocks memory holds current need nothing */
-        ct32_blocks(bp, bw, x, y, w, h);
+    cpy_need(bp, bw, psm, x, y, w, h);
+    if (w > 0 && h > 0 && any_blocks(bp, bw, psm, x, y, w, h)) {   /* block-exact: blocks memory has need nothing */
         memset(want, 0, sizeof want);
         for (int guard = 0; guard < MAX_RT; guard++) {
             int rt = 0;
@@ -746,6 +1026,14 @@ void ff12_gpu_flush(void)
     uint32_t fbp = (uint32_t)(k->frame & 511), fbw = (uint32_t)((k->frame >> 16) & 63);
     int fpsm = (int)((k->frame >> 24) & 63);
     Rt *r = rt_find(fbp, fbw, fpsm, 1);
+    if (ncpy_live) {                               /* pending copies into what this draws on or samples */
+        cpy_need_rt(r);
+        if (k->prim_bits & 16) {
+            int tps = (int)((k->tex0 >> 20) & 63), ttw = 1 << ((k->tex0 >> 26) & 15), tth = 1 << ((k->tex0 >> 30) & 15);
+            cpy_need((uint32_t)(k->tex0 & 0x3FFF), (uint32_t)((k->tex0 >> 14) & 63), tps, 0, 0, ttw > 1024 ? 1024 : ttw,
+                     tth > 1024 ? 1024 : tth);
+        }
+    }
     max_ver_acc = 0;
     rt_pages(r, acc_max_ver);
     if (max_ver_acc > r->synced) rt_upload(r, 0); /* memory got newer data there (an upload) */
@@ -767,6 +1055,27 @@ void ff12_gpu_flush(void)
     if (k->prim_bits & 64) blend_setup(&d, k->alpha);
     if (k->prim_bits & 16) {
         int tw, th, ox = 0, oy = 0;
+        {   /* debug: FF12_TBPLOG=<tbp hex>: the first batches that sample a texture based there */
+            static int tb = -2, lim = 4000;
+            if (tb == -2) { const char *e = getenv("FF12_TBPLOG"); tb = e ? (int)strtol(e, NULL, 16) : -1; }
+            int hit = 0;
+            if (tb >= 0 && lim > 0) {                  /* a texture over that block's page */
+                int tpw, tph, tps = (int)((k->tex0 >> 20) & 63);
+                psm_page(tps, &tpw, &tph);
+                uint32_t tbw_ = (uint32_t)((k->tex0 >> 14) & 63), bwp = (tps == T8 || tps == T4) ? (tbw_ >> 1 ? tbw_ >> 1 : 1) : (tbw_ ? tbw_ : 1);
+                int ttw = 1 << ((k->tex0 >> 26) & 15), tth = 1 << ((k->tex0 >> 30) & 15);
+                for (int py = 0; py * tph < tth && !hit; py++)
+                    for (int qx = 0; qx * tpw < ttw && !hit; qx++)
+                        if ((int)((((uint32_t)k->tex0 & 0x3FFF) >> 5) + (uint32_t)py * bwp + (uint32_t)qx) == (tb >> 5)) hit = 1;
+            }
+            if (hit) {
+                lim--;
+                LOG("TBPLOG f%llu: TEX0 %016llx CLAMP %llx FRAME %llx ALPHA %llx, %d verts, box %.1f,%.1f-%.1f,%.1f, st0 %g %g\n",
+                    (unsigned long long)hle_frame, (unsigned long long)k->tex0, (unsigned long long)k->clamp,
+                    (unsigned long long)k->frame, (unsigned long long)k->alpha, n, bb_x0, bb_y0, bb_x1, bb_y1,
+                    n ? bv[0].s : 0.0f, n ? bv[0].t : 0.0f);
+            }
+        }
         Rt *tr = tex_from_rt(k->tex0, &ox, &oy);
         float bw, bh, ascale;
         if (tr) {                                  /* a render target (the one drawn: the back-end copies it) */
@@ -1024,6 +1333,7 @@ static Rt *display_rt(uint64_t dispfb)
     uint32_t fbp = (uint32_t)(dispfb & 511), fbw = (uint32_t)((dispfb >> 9) & 63);
     Rt *r = rt_find(fbp, fbw, 0, 0);
     if (!r) return NULL;
+    cpy_need_rt(r);
     max_ver_acc = 0;
     rt_pages(r, acc_max_ver);
     if (max_ver_acc > r->synced) rt_upload(r, 0);
@@ -1067,14 +1377,15 @@ void ff12_gpu_stats(void)
     }
     LOG("GPU stats @frame %llu: %llu prims, %llu flushes, %llu tris; read-backs %llu (%llu px), RT uploads %llu "
         "(%llu px), texture decodes %llu (%llu px), cache hits %llu; %d RTs, %d textures; read-backs by upload %llu, "
-        "texture %llu, CLUT %llu, other %llu; direct texture updates %llu (%llu px); blocks written through %llu; textures found by content %llu (%llu px)\n",
+        "texture %llu, CLUT %llu, other %llu; direct texture updates %llu (%llu px); blocks written through %llu; textures found by content %llu (%llu px); copies on the GPU %llu (into memory %llu, dropped %llu)\n",
         (unsigned long long)hle_frame, (unsigned long long)stat_draws, (unsigned long long)cnt_flush,
         (unsigned long long)stat_tris, (unsigned long long)cnt_readback, (unsigned long long)px_readback,
         (unsigned long long)cnt_rtup, (unsigned long long)px_rtup, (unsigned long long)cnt_texdec,
         (unsigned long long)px_texdec, (unsigned long long)cnt_texhit, nrt, ntex, (unsigned long long)rb_by[0],
         (unsigned long long)rb_by[1], (unsigned long long)rb_by[2], (unsigned long long)rb_by[3],
         (unsigned long long)cnt_direct, (unsigned long long)px_direct, (unsigned long long)cnt_wt,
-        (unsigned long long)cnt_ctag, (unsigned long long)px_ctag);
+        (unsigned long long)cnt_ctag, (unsigned long long)px_ctag, (unsigned long long)cnt_cpy_gpu,
+        (unsigned long long)cnt_cpy_mat, (unsigned long long)cnt_cpy_drop);
     be_stats();
 }
 

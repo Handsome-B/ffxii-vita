@@ -27,6 +27,9 @@ void ff12_gpu_mem_written(uint32_t bp, uint32_t bw, int psm, int x, int y, int w
    are read back first */
 void ff12_gpu_mem_read(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, int h);
 /* a host -> local transfer completed: its data, linear (rows of w pixels in that format) */
+int ff12_gpu_copy(uint32_t sbp, uint32_t sbw, int spsm, int sx, int sy, uint32_t dbp, uint32_t dbw, int dpsm, int dx,
+                  int dy, int w, int h);
+void ff12_gpu_trx_done(void);
 void ff12_gpu_image(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, int h, const uint8_t *data, size_t len);
 void ff12_gpu_flush(void);                         /* pending primitives to the GPU */
 void ff12_gpu_stats(void);                         /* the cost counters to the log, every 600 frames */
