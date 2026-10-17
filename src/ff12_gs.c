@@ -343,7 +343,7 @@ static uint16_t page_pend[512];                    /* pending transfers touching
 static int lazy_on = -1;
 uint64_t gs_lazy_stats[3];                         /* transfers deferred, swizzled later, dropped (replaced) */
 int gs_need_why;                                   /* debug: who asks (0 other, 1 texture, 2 RT sync, 3 CLUT, 4 copy, 5 display) */
-uint64_t gs_need_by[6];                            /* transfers swizzled by each asker */
+uint64_t gs_need_by[9];                            /* transfers swizzled by each asker (6 small upload, 7 queue full, 8 write-through) */
 
 static void gpage_dims(int psm, int *pw, int *ph)
 {
@@ -406,7 +406,7 @@ static void pend_apply_one(int k)
     trx_x = sx; trx_y = sy; trx_active = sa; trx_nbits = snb; trx_bits = sbits;
     pend_remove(k);
     gs_lazy_stats[1]++;
-    gs_need_by[gs_need_why < 6 ? gs_need_why : 0]++;
+    gs_need_by[gs_need_why < 9 ? gs_need_why : 0]++;
 }
 /* the oldest `n` pending transfers, oldest first */
 static void pend_apply(int n)
@@ -475,7 +475,10 @@ static void pend_add(uint64_t bb, uint64_t pos, uint64_t rg, uint8_t *data, size
                 (unsigned long long)((o->pos >> 48) & 2047), (unsigned long long)(o->rg & 4095),
                 (unsigned long long)((o->rg >> 32) & 4095), o->nleft);
         }
+        int w0 = gs_need_why;
+        gs_need_why = 7;
         pend_apply(1);
+        gs_need_why = w0;
     }
     pend[npend++] = e;
     pend_bytes += len;
@@ -552,9 +555,12 @@ static void trx_start(void)
         /* GPU on: kept as it comes, swizzled when memory is read; small ones (CLUTs, which never cover whole pages and
            are read at once) go in now */
         cap_defer = cap_len && lazy_on && cap_len >= 4096;
-        if (!cap_defer)                            /* written now: older pending transfers on those pages go in first */
+        if (!cap_defer) {                          /* written now: older pending transfers on those pages go in first */
+            gs_need_why = 6;
             gs_mem_need((uint32_t)((bb >> 32) & 0x3FFF), (uint32_t)((bb >> 48) & 63), (int)((bb >> 56) & 63), trx_x, trx_y,
                         (int)(rg & 4095), (int)((rg >> 32) & 4095));
+            gs_need_why = 0;
+        }
     }
     if (dir == 2) {                                /* local -> local */
         uint64_t bb = gs_regs.bitbltbuf, rg = gs_regs.trxreg;

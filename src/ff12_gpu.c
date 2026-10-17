@@ -53,6 +53,7 @@ static uint64_t rb_by[4];                          /* read-backs by reason: uplo
 /* debug: FF12_RBHIST=<first frame>: read-back pages by (reason, what asked, the target), the most at each stats line */
 static uint64_t rb_key;                            /* what asked: TEX0 bits, an upload's rectangle, a CLUT's address */
 static int tfr_cols, tfr_rows;                     /* the texels a batch samples (0: all of the declared size) */
+static int tfr_c0, tfr_r0;                         /* ... from this column / row (with tfr_cols / tfr_rows) */
 static struct { char why; uint64_t key; uint32_t fbp, n; } rbh[96];
 static int nrbh, rbh_on = -1;
 static uint64_t rbh_from;
@@ -150,6 +151,7 @@ typedef struct {
     int direct;                                    /* valid before the transfer in progress: it updates it directly */
     int tw, th;                                    /* the size of tex */
     uint64_t ctag;                                 /* its pages' tags when decoded (0: unknown) */
+    uint32_t *pst;                                 /* page-aligned: each page's stamp when decoded (NULL: stamp for all) */
 } Tex;
 static uint64_t cnt_direct, px_direct, cnt_ctag, px_ctag;
 /* debug histograms: decoded pixels by texture layout, uploaded pixels by transfer layout (top entries logged) */
@@ -697,7 +699,9 @@ static void wt_apply(const uint8_t *data, uint32_t bp, uint32_t bw, int x, int y
                 for (int bx = 0; bx < 8; bx++) {
                     if (!(wt_mask[k] >> blk32[by][bx] & 1)) continue;
                     uint32_t b[64];
+                    gs_need_why = 8;
                     gs_mem_need(r->fbp * 32, r->fbw, CT32, px0 + bx * 8, py0 + by * 8, 8, 8);
+                    gs_need_why = 0;
                     gs_decode_rgba(CT32, r->fbp * 32, r->fbw, px0 + bx * 8, py0 + by * 8, 8, 8, 0x8000000000ull, b, 8);
                     for (int i = 0; i < 64; i++) b[i] = (b[i] & 0xFFFFFFu) | (uint32_t)a128[b[i] >> 24] << 24;
                     be_rt_write(r->be, px0 + bx * 8, py0 + by * 8, 8, 8, b);
@@ -854,14 +858,31 @@ static BeTex *tex_get(uint64_t t0, uint64_t texa, int *tw_out, int *th_out)
     rb_why = "?";
     max_ver_acc = 0;
     for_pages(tbp, tbw, psm, 0, 0, tw, th, acc_max_ver);
+    /* page-aligned: the pages the batch samples (a copy is good when those are up to date) */
+    int ppw, pph;
+    psm_page(psm, &ppw, &pph);
+    int pgx = (tw + ppw - 1) / ppw, pgy = (th + pph - 1) / pph;
+    uint32_t pbwp = (psm == T8 || psm == T4) ? (tbw >> 1 ? tbw >> 1 : 1) : (tbw ? tbw : 1);
+    int aligned = (tbp & 31) == 0 && pgx * pgy <= 512;
+    int sx0 = 0, sy0 = 0, sx1 = pgx - 1, sy1 = pgy - 1;   /* sampled pages (inclusive) */
+    if (aligned && tfr_cols > 0) { sx0 = tfr_c0 / ppw; sx1 = (tfr_cols - 1) / ppw; if (sx1 >= pgx) sx1 = pgx - 1; }
+    if (aligned && tfr_rows > 0) { sy0 = tfr_r0 / pph; sy1 = (tfr_rows - 1) / pph; if (sy1 >= pgy) sy1 = pgy - 1; }
+    int part = aligned && (sx0 > 0 || sy0 > 0 || sx1 < pgx - 1 || sy1 < pgy - 1);
     Tex *e = NULL;
     int ndup = 0;
     for (int k = 0; k < ntex; k++) {
         Tex *c = &texs[k];
         if (c->tex0 != key || c->texa != kta || c->clut_ver != cv) continue;
-        if (c->stamp >= max_ver_acc) {
+        int good = c->stamp >= max_ver_acc;
+        if (!good && part && c->pst) {             /* the sampled pages up to date in this copy */
+            good = 1;
+            for (int py = sy0; py <= sy1 && good; py++)
+                for (int qx = sx0; qx <= sx1; qx++)
+                    if (page_ver[((tbp >> 5) + (uint32_t)py * pbwp + (uint32_t)qx) & 511] > c->pst[py * pgx + qx]) { good = 0; break; }
+        }
+        if (good) {
             c->used = ++use_clock; cnt_texhit++;
-            if (!c->ctag) c->ctag = tex_ctag(tbp, tbw, psm, tw, th);
+            if (!c->ctag && c->stamp >= max_ver_acc) c->ctag = tex_ctag(tbp, tbw, psm, tw, th);   /* all of it current */
             return c->tex;
         }
         ndup++;
@@ -872,6 +893,7 @@ static BeTex *tex_get(uint64_t t0, uint64_t texa, int *tw_out, int *th_out)
         Tex *c = &texs[k];
         if (c->tex0 != key || c->texa != kta || c->clut_ver != cv || c->ctag != ct) continue;
         c->stamp = stamp; c->used = ++use_clock;
+        if (c->pst) for (int i = 0; i < pgx * pgy; i++) c->pst[i] = stamp;
         cnt_ctag++; px_ctag += (uint64_t)tw * th;
         return c->tex;
     }
@@ -886,18 +908,22 @@ static BeTex *tex_get(uint64_t t0, uint64_t texa, int *tw_out, int *th_out)
     }
     ff12_gpu_flush();                              /* the texture object changes: queued draws first */
     gs_need_why = 1;
-    gs_mem_need(tbp, tbw, psm, 0, 0, tw, th);      /* pending transfers there go into memory now */
+    if (e && part)                                 /* pending transfers there go into memory now (the sampled part) */
+        gs_mem_need(tbp, tbw, psm, sx0 * ppw, sy0 * pph, (sx1 + 1 - sx0) * ppw, (sy1 + 1 - sy0) * pph);
+    else gs_mem_need(tbp, tbw, psm, 0, 0, tw, th);
     gs_need_why = 0;
-    if (e && (tbp & 31) == 0) {                    /* known texture, page-aligned: only the pages that changed */
-        int pw, ph;
-        psm_page(psm, &pw, &ph);
-        uint32_t bwp = (psm == T8 || psm == T4) ? (tbw >> 1 ? tbw >> 1 : 1) : (tbw ? tbw : 1);
-        uint32_t *px = malloc((size_t)pw * ph * 4);
+    if (e && aligned) {                            /* known texture, page-aligned: only the (sampled) pages that changed */
+        int pw = ppw, ph = pph;
+        uint32_t bwp = pbwp;
+        if (!e->pst && (e->pst = malloc((size_t)pgx * pgy * sizeof *e->pst)) != NULL)
+            for (int i = 0; i < pgx * pgy; i++) e->pst[i] = e->stamp;
+        uint32_t *px = e->pst ? malloc((size_t)pw * ph * 4) : NULL;
         if (px) {
-            for (int py = 0; py * ph < th; py++)
-                for (int qx = 0; qx * pw < tw; qx++) {
+            for (int py = sy0; py <= sy1; py++)
+                for (int qx = sx0; qx <= sx1; qx++) {
                     int p = (int)(((tbp >> 5) + (uint32_t)py * bwp + (uint32_t)qx) & 511);
-                    if (page_ver[p] <= e->stamp) continue;
+                    if (page_ver[p] <= e->pst[py * pgx + qx]) continue;
+                    e->pst[py * pgx + qx] = stamp;
                     int rw = pw < tw - qx * pw ? pw : tw - qx * pw, rh = ph < th - py * ph ? ph : th - py * ph;
                     if (e->idx) {
                         gs_decode_index(psm, tbp, tbw, qx * pw, py * ph, rw, rh, (uint8_t *)px, rw);
@@ -909,9 +935,9 @@ static BeTex *tex_get(uint64_t t0, uint64_t texa, int *tw_out, int *th_out)
                     hist_add(hdec, (t0 & 0x3FFFFFFFFull) | (1ull << 63), (uint64_t)rw * rh);
                 }
             free(px);
-            e->stamp = stamp;
+            if (!part) e->stamp = stamp;           /* all of it is current (else the pages' stamps tell) */
             e->used = ++use_clock;
-            e->ctag = ct;
+            e->ctag = part ? 0 : ct;
             return e->tex;
         }
     }
@@ -924,11 +950,14 @@ static BeTex *tex_get(uint64_t t0, uint64_t texa, int *tw_out, int *th_out)
             for (int k = 1; k < MAX_TEX; k++) if (texs[k].used < e->used) e = &texs[k];
         }
         be_tex_free(e->tex);
+        free(e->pst);
         memset(e, 0, sizeof *e);
     } else if (e->idx != clutted || e->tw != tw || e->th != th) {   /* the same key: same size and format */
         be_tex_free(e->tex);
         e->tex = NULL;
     }
+    free(e->pst);                                  /* decoded whole below: one stamp for all */
+    e->pst = NULL;
     e->tex0 = key; e->texa = kta; e->clut_ver = cv; e->stamp = stamp; e->used = ++use_clock; e->idx = clutted;
     e->tw = tw; e->th = th; e->ctag = ct;
     uint32_t *px = malloc((size_t)tw * th * 4);
@@ -1156,6 +1185,11 @@ void ff12_gpu_flush(void)
             tfr_rows = (wmt == 1 || (wmt == 0 && tmin >= 0.0f && tmax <= fth)) ? (int)ceilf(tmax) : 0;
             if (wms == 2) tfr_cols = (int)((k->clamp >> 14) & 1023) + 1;   /* REGION_CLAMP: never past MAXU / MAXV */
             if (wmt == 2) tfr_rows = (int)((k->clamp >> 34) & 1023) + 1;
+            /* the first column / row sampled: REGION_CLAMP's MINU / MINV, else the coordinates' (clamped at 0) */
+            tfr_c0 = wms == 2 ? (int)((k->clamp >> 4) & 1023) : smin > 0.0f ? (int)floorf(smin) : 0;
+            tfr_r0 = wmt == 2 ? (int)((k->clamp >> 24) & 1023) : tmin > 0.0f ? (int)floorf(tmin) : 0;
+            if (tfr_cols <= 0 || tfr_c0 >= tfr_cols) tfr_c0 = 0;
+            if (tfr_rows <= 0 || tfr_r0 >= tfr_rows) tfr_r0 = 0;
             if (tfr_cols < 1) tfr_cols = 0;
             if (tfr_rows < 1) tfr_rows = 0;
             tfr_dbg[0] = smin; tfr_dbg[1] = smax; tfr_dbg[2] = tmin; tfr_dbg[3] = tmax;
@@ -1204,6 +1238,7 @@ void ff12_gpu_flush(void)
             bw = (float)tw; bh = (float)th; ascale = 255.0f; ox = oy = 0;
         }
         tfr_cols = tfr_rows = 0;
+        tfr_c0 = tfr_r0 = 0;
         int tpsm = (int)((k->tex0 >> 20) & 63);
         int palon = !tr && (tpsm == T8 || tpsm == T8H || tpsm == T4 || tpsm == T4HL || tpsm == T4HH);
         if (palon) {                               /* the palette as the GS looks it up now (the batch's CLUT) */
@@ -1533,10 +1568,11 @@ void ff12_gpu_stats(void)
         nrbh = 0;
     }
     LOG("GPU lazy uploads: %llu kept as they came, %llu swizzled later, %llu replaced before use; swizzled for: texture %llu, "
-        "RT sync %llu, CLUT %llu, copy %llu, display %llu, other %llu\n",
+        "RT sync %llu, CLUT %llu, copy %llu, display %llu, small upload %llu, queue full %llu, write-through %llu, other %llu\n",
         (unsigned long long)gs_lazy_stats[0], (unsigned long long)gs_lazy_stats[1], (unsigned long long)gs_lazy_stats[2],
         (unsigned long long)gs_need_by[1], (unsigned long long)gs_need_by[2], (unsigned long long)gs_need_by[3],
-        (unsigned long long)gs_need_by[4], (unsigned long long)gs_need_by[5], (unsigned long long)gs_need_by[0]);
+        (unsigned long long)gs_need_by[4], (unsigned long long)gs_need_by[5], (unsigned long long)gs_need_by[6],
+        (unsigned long long)gs_need_by[7], (unsigned long long)gs_need_by[8], (unsigned long long)gs_need_by[0]);
     if (getenv("FF12_GPU_HIST")) {
         for (int pass = 0; pass < 2; pass++) {
             Hist *h = pass ? hup : hdec;
