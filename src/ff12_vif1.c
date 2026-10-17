@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include "hle.h"
 #include "hle_prof.h"
 #include "ff12_gs.h"
@@ -72,6 +73,36 @@ static uint64_t fnv(const uint8_t *p, size_t n)
     return h;
 }
 
+/* debug (FF12_VU1PROF): a program's run, timed (with the GS work its XGKICKs do), by image and entry */
+static int vu1_prof_run(const Ff12Vu1Prog *p, uint32_t addr, const struct timespec *t0)
+{
+    static struct { uint64_t hash; uint32_t addr; uint64_t ns, n; } tab[64];
+    static uint64_t last;
+    int r = p->run(&vu1, addr);
+    struct timespec t1;
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    uint64_t ns = (uint64_t)(t1.tv_sec - t0->tv_sec) * 1000000000ull + (uint64_t)(t1.tv_nsec - t0->tv_nsec);
+    int k = 0;
+    while (k < 64 && tab[k].n && !(tab[k].hash == p->hash && tab[k].addr == addr)) k++;
+    if (k < 64) { tab[k].hash = p->hash; tab[k].addr = addr; tab[k].ns += ns; tab[k].n++; }
+    if (hle_frame >= last + 600) {
+        last = hle_frame;
+        LOG("VU1PROF f%llu:", (unsigned long long)hle_frame);
+        for (int j = 0; j < 8; j++) {
+            int b = -1;
+            for (int i = 0; i < 64; i++) if (tab[i].n && (b < 0 || tab[i].ns > tab[b].ns)) b = i;
+            if (b < 0) break;
+            LOG(" %016llx@%x %.0f ms/%llu", (unsigned long long)tab[b].hash, tab[b].addr, tab[b].ns / 1e6,
+                (unsigned long long)tab[b].n);
+            tab[b].ns = 0;
+            tab[b].n = 0;
+        }
+        LOG("\n");
+        memset(tab, 0, sizeof tab);
+    }
+    return r;
+}
+
 static void mscal(uint32_t addr)
 {
     PZ_SCOPE(vu1);
@@ -110,9 +141,13 @@ static void mscal(uint32_t addr)
         lh = img_hash;
         for (const Ff12Vu1Prog *p = ff12_vu1_progs; p->run; p++) if (p->hash == img_hash) { lp = p; break; }
     }
+    static int vprof = -1;                         /* debug: FF12_VU1PROF: time by program (every 600 frames) */
+    if (vprof < 0) vprof = getenv("FF12_VU1PROF") != NULL;
+    struct timespec vt0;
+    if (vprof) clock_gettime(CLOCK_MONOTONIC, &vt0);
     if (lp)
         for (const Ff12Vu1Prog *p = lp; p == lp; p++)
-            if (p->run(&vu1, addr) == 0) {
+            if ((vprof ? vu1_prof_run(p, addr, &vt0) : p->run(&vu1, addr)) == 0) {
                 ff12_vu1_stats[1]++;
                 if (capturing && cap_kick3c) {
                     char path[400];
