@@ -21,7 +21,7 @@
 #include "ff12_gpu_be.h"
 
 int ff12_gpu_on;
-int ff12_gpu_rtsync = 1, ff12_gpu_disable, ff12_gpu_rtmem;
+int ff12_gpu_rtsync = 1, ff12_gpu_disable, ff12_gpu_rtmem, ff12_gpu_null;
 
 uint32_t gs_rd_pix(int psm, uint32_t bp, uint32_t bw, int x, int y);
 void gs_decode_rgba(int psm, uint32_t bp, uint32_t bw, int x0, int y0, int w, int h, uint64_t ta, uint32_t *out,

@@ -16,6 +16,7 @@ extern int ff12_gpu_on;
    1 glFinish + glTexSubImage2D + the texture attached again, 2 the same without glFinish */
 extern int ff12_gpu_rtsync;
 extern int ff12_gpu_disable;                       /* --gpu 0: the software rasteriser */
+extern int ff12_gpu_null;                          /* --gpunull 1: draws set up but not issued (a GPU-load test) */
 extern int ff12_gpu_rtmem;                         /* --rtmem 1: render targets in main memory (sceGxm; default CDRAM) */
 
 int ff12_gpu_init(void);                           /* 0 = no GPU context (the software path stays) */

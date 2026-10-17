@@ -418,7 +418,8 @@ void be_rt_write(BeRt *r, int x, int y, int w, int h, const uint32_t *px)
 }
 void be_rt_write_end(BeRt *r) { (void)r; }
 
-static uint64_t rd_us, rd_px, rd_n;                 /* the CPU's reads of target memory since the last stats */
+static uint64_t rd_us, rd_px, rd_n;
+static uint64_t dr_us[2], dr_n;                    /* draws since the last stats: uniforms set up, sceGxmDraw (us) */                 /* the CPU's reads of target memory since the last stats */
 void be_rt_read(BeRt *r, int x, int y, int w, int h, uint32_t *px)
 {
     if (busy(r->use)) finish(FW_RTREAD);
@@ -564,8 +565,13 @@ void be_draw(const BeDraw *d, const Vtx *v, int n)
     sceGxmSetFragmentTexture(CTX, s_pal, d->pal ? &d->pal->tex : &dummy_tex);
     sceGxmSetVertexStream(CTX, 0, vd);
     PZ_SCOPE(gpudraw);
+    SceInt64 t0 = sceKernelGetProcessTimeWide();
     set_uniforms(d, d->atest);
-    sceGxmDraw(CTX, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U16, seq_idx, (unsigned)n);
+    SceInt64 t1 = sceKernelGetProcessTimeWide();
+    if (!ff12_gpu_null) sceGxmDraw(CTX, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U16, seq_idx, (unsigned)n);
+    dr_us[0] += (uint64_t)(t1 - t0);
+    dr_us[1] += (uint64_t)(sceKernelGetProcessTimeWide() - t1);
+    dr_n++;
     if (d->pass2) {                                /* the pixels that failed the alpha test */
         float at[4] = {d->atest[0], d->atest[1], d->atest[2], 1.0f};
         if (d->pass2 == 1) {
@@ -576,7 +582,7 @@ void be_draw(const BeDraw *d, const Vtx *v, int n)
         sceGxmSetFragmentTexture(CTX, s_tex, tx);
         sceGxmSetFragmentTexture(CTX, s_pal, d->pal ? &d->pal->tex : &dummy_tex);
         set_uniforms(d, at);
-        sceGxmDraw(CTX, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U16, seq_idx, (unsigned)n);
+        if (!ff12_gpu_null) sceGxmDraw(CTX, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U16, seq_idx, (unsigned)n);
     }
 }
 
@@ -605,5 +611,10 @@ void be_stats(void)
             (unsigned long long)(all / 1000), line, (unsigned long long)rd_n, (unsigned long long)rd_px,
             (unsigned long long)(rd_us / 1000));
         rd_us = rd_px = rd_n = 0;
+        LOG("GPU draws since the last stats: %llu; uniforms %llu ms, sceGxmDraw %llu ms%s\n", (unsigned long long)dr_n,
+            (unsigned long long)(dr_us[0] / 1000), (unsigned long long)(dr_us[1] / 1000),
+            ff12_gpu_null ? " (--gpunull: not issued)" : "");
+        dr_us[0] = dr_us[1] = 0;
+        dr_n = 0;
     }
 }

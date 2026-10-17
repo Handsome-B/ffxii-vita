@@ -894,6 +894,37 @@ static void gif_qword(int path, const uint8_t *q)
     memcpy(&lo, q, 8);
     memcpy(&hi, q + 8, 8);
     if (!g->active) {                                /* a GIFtag */
+        {   /* debug: FF12_TAGHIST=<from frame>: tags by path, mode, registers and PRIM type, weighted by NLOOP (every 600
+               frames; those the fast path takes do not come here) */
+            static long long from = -2;
+            static struct { uint64_t key, n, loops; } th[64];
+            static uint64_t last;
+            if (from == -2) { const char *e = getenv("FF12_TAGHIST"); from = e ? atoll(e) : -1; }
+            if (from >= 0 && (long long)hle_frame >= from) {
+                uint64_t pr = ((lo >> 46) & 1) ? (lo >> 47) & 7 : 8 | (gs_regs.prim & 7);
+                uint64_t key = (uint64_t)path << 60 | ((lo >> 58) & 3) << 56 | ((lo >> 60) & 15) << 52 |
+                               (hi & 0xFFFFFFFFFFull) << 8 | pr;
+                int k = 0;
+                while (k < 64 && th[k].n && th[k].key != key) k++;
+                if (k < 64) { th[k].key = key; th[k].n++; th[k].loops += lo & 0x7FFF; }
+                if (hle_frame >= last + 600) {
+                    last = hle_frame;
+                    for (int r = 0; r < 12; r++) {
+                        int b = -1;
+                        for (int i = 0; i < 64; i++) if (th[i].n && (b < 0 || th[i].loops > th[b].loops)) b = i;
+                        if (b < 0) break;
+                        uint64_t x = th[b].key;
+                        LOG("TAGHIST f%llu: path %llu flg %llu nreg %llu regs %010llx prim %s%llu: %llu tags, %llu loops\n",
+                            (unsigned long long)hle_frame, (unsigned long long)(x >> 60), (unsigned long long)((x >> 56) & 3),
+                            (unsigned long long)((x >> 52) & 15), (unsigned long long)((x >> 8) & 0xFFFFFFFFFFull),
+                            (x & 8) ? "cur " : "", (unsigned long long)(x & 7), (unsigned long long)th[b].n,
+                            (unsigned long long)th[b].loops);
+                        th[b].loops = 0;
+                    }
+                    memset(th, 0, sizeof th);
+                }
+            }
+        }
         g->nloop = (uint32_t)(lo & 0x7FFF);
         g->eop = (uint32_t)(lo >> 15) & 1;
         g->flg = (uint32_t)(lo >> 58) & 3;
