@@ -43,7 +43,7 @@ cfg = "ps2rc.cfg"                          # the PSP run options file next to th
 # cfg_legacy = "old.cfg"                  # an older name of it: read only when cfg is not there (folders made by
                                            # an earlier version); a converter update moves its values into cfg
 psp_module = "PS2RC"                       # the PSP module name
-zones = [["vif1", "ff12.vif1", 0, 1], ["vu1", "ff12.vu1", 0, 1], ["gs", "ff12.gs", 0, 1], ["gstrx", "ff12.gs.upload", 0, 1], ["gsclut", "ff12.gs.clut", 0, 1], ["gsdraw", "ff12.gs.draw", 4, 64], ["gpu", "ff12.gpu.flush", 0, 1], ["gputex", "ff12.gpu.texdecode", 0, 1], ["gpurb", "ff12.gpu.readback", 0, 1], ["gpurtup", "ff12.gpu.rtupload", 0, 1], ["gpudraw", "ff12.gpu.gldraw", 0, 1], ["gpuimg", "ff12.gpu.image", 0, 1]]   # extra profiler zones of the pack's modules (id, display name, flags, rate)
+zones = [["vif1", "ff12.vif1", 0, 1], ["vu1", "ff12.vu1", 0, 1], ["gs", "ff12.gs", 0, 1], ["gstrx", "ff12.gs.upload", 0, 1], ["gsclut", "ff12.gs.clut", 0, 1], ["gsdraw", "ff12.gs.draw", 4, 64], ["gpu", "ff12.gpu.flush", 0, 1], ["gputex", "ff12.gpu.texdecode", 0, 1], ["gpurb", "ff12.gpu.readback", 0, 1], ["gpurtup", "ff12.gpu.rtupload", 0, 1], ["gpudraw", "ff12.gpu.gldraw", 0, 1], ["gpuimg", "ff12.gpu.image", 0, 1], ["disp", "ff12.display.cpu", 0, 1], ["dispgpu", "ff12.display.gpu", 0, 1]]   # extra profiler zones of the pack's modules (id, display name, flags, rate)
 # boot_arg0 = 'cdrom0:\SLUS_000.00;1'      # argv[0] the kernel passes to main (default from boot_elf)
 
 # [symbols]                                # guest data addresses the core touches (named, see hle/core/hle_sce.c)

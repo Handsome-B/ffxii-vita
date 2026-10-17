@@ -260,9 +260,11 @@ static void gs_frame_dump(uint64_t frame)
 /* the picture the GS shows now as a texture of the GPU back-end (be_rt_handle, rectangle u0 v0 u1 v1); 0 = not on the GPU
    (then hle_pack_display gives it as RGB) */
 #include "ff12_gpu.h"
+#include "hle_prof.h"
 int hle_pack_display_tex(uintptr_t *tex, float uv[4])
 {
     if (!ff12_gpu_on) return 0;
+    PZ_SCOPE(dispgpu);
     uint64_t pmode = hle_mem_read(NULL, 0x12000000u, 8);
     uint32_t c2 = (pmode & 2) ? 1 : 0;
     uint64_t dispfb = hle_mem_read(NULL, c2 ? 0x12000090u : 0x12000070u, 8);
@@ -282,6 +284,7 @@ int hle_pack_display_tex(uintptr_t *tex, float uv[4])
 int ff12_live_display;
 int hle_pack_display(const uint8_t **rgb, int *w, int *h)
 {
+    PZ_SCOPE(disp);
     static uint8_t buf[640 * 512 * 3];
     extern uint64_t gs_fbp_pixels[512];
     extern int gs_raster;
@@ -304,6 +307,18 @@ void hle_pack_gfx(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n)
     if (!gs_mem) gs_init();
     if (hle_frame != last_frame) {
         if (ff12_gpu_on) ff12_gpu_stats();
+        if (ff12_gpu_on) {   /* the frames whose displayed buffer is no render target (shown from memory, on the CPU) */
+            extern int ff12_gpu_display_has_rt(uint64_t);
+            static uint64_t nort, from = ~0ull;
+            uint64_t pm = hle_mem_read(NULL, 0x12000000u, 8);
+            uint64_t df = hle_mem_read(NULL, (pm & 2) ? 0x12000090u : 0x12000070u, 8);
+            if (!ff12_gpu_display_has_rt(df)) { if (!nort++) from = hle_frame; }
+            if (hle_frame % 600 == 0 && nort) {
+                LOG("GPU display: %llu frames shown from memory since frame %llu (DISPFB %llx now)\n",
+                    (unsigned long long)nort, (unsigned long long)from, (unsigned long long)df);
+                nort = 0;
+            }
+        }
         gs_frame_dump(last_frame);
         last_frame = hle_frame;
         {   /* debug: FF12_DISP_TRACE=<first>: per frame, the displayed buffer and its copyright row on the GPU */

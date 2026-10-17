@@ -719,6 +719,8 @@ static void clut_load(uint64_t tex0)
     if (ff12_gpu_on) ff12_gpu_flush();             /* queued draws decode their textures with the CLUT they had */
     extern void ff12_gpu_why(const char *);
     ff12_gpu_why("clut");
+    extern void ff12_gpu_why_key(uint64_t);
+    ff12_gpu_why_key(cbp | (uint64_t)cpsm << 16 | (uint64_t)psm << 24);
     ff12_gpu_mem_read(cbp, 1, cpsm == CT32 || cpsm == CT24 ? CT32 : cpsm, 0, 0, 16, 16);
     gs_need_why = 3;
     if (csm) gs_mem_need(cbp, (uint32_t)(gs_regs.texclut & 63), cpsm, 0, 0, 1024, 1024);   /* CSM2: anywhere on a line */

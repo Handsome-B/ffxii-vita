@@ -50,6 +50,24 @@ static uint32_t stamp;
 /* cost counters (FF12_GPU_STATS / the periodic log): read-backs, render-target uploads, texture decodes */
 static const char *rb_why = "?";                  /* who asked for the read-back in progress */
 static uint64_t rb_by[4];                          /* read-backs by reason: upload, texture, CLUT, other */
+/* debug: FF12_RBHIST=<first frame>: read-back pages by (reason, what asked, the target), the most at each stats line */
+static uint64_t rb_key;                            /* what asked: TEX0 bits, an upload's rectangle, a CLUT's address */
+static struct { char why; uint64_t key; uint32_t fbp, n; } rbh[96];
+static int nrbh, rbh_on = -1;
+static uint64_t rbh_from;
+static void rbh_note(uint32_t fbp)
+{
+    if (rbh_on < 0) { const char *e = getenv("FF12_RBHIST"); rbh_on = e != NULL; rbh_from = e ? strtoull(e, NULL, 0) : 0; }
+    if (!rbh_on || hle_frame < rbh_from) return;
+    int k = 0;
+    while (k < nrbh && !(rbh[k].why == rb_why[0] && rbh[k].key == rb_key && rbh[k].fbp == fbp)) k++;
+    if (k == nrbh) {
+        if (nrbh == 96) return;
+        rbh[nrbh].why = rb_why[0]; rbh[nrbh].key = rb_key; rbh[nrbh].fbp = fbp; rbh[nrbh].n = 0;
+        nrbh++;
+    }
+    rbh[k].n++;
+}
 static uint64_t cnt_readback, px_readback, cnt_rtup, px_rtup, cnt_texdec, px_texdec, cnt_texhit, cnt_flush, cnt_wt;
 
 static void psm_page(int psm, int *pw, int *ph)
@@ -266,6 +284,7 @@ static void rt_readback(Rt *r)
             memcpy(px + (size_t)y * pw, big + (size_t)(y0 - by0 + y) * (bx1 - bx0) + (x0 - bx0), (size_t)pw * 4);
         cnt_readback++; px_readback += (uint64_t)pw * ph;
         rb_by[rb_why[0] == 'u' ? 0 : rb_why[0] == 't' ? 1 : rb_why[0] == 'c' ? 2 : 3]++;
+        rbh_note(r->fbp);
         {
             static int shown;
             static int other;
@@ -568,6 +587,7 @@ void ff12_gpu_mem_written(uint32_t bp, uint32_t bw, int psm, int x, int y, int w
                 }
             }
             rb_why = "upload";
+            rb_key = bp | (uint64_t)bw << 14 | (uint64_t)psm << 20 | (uint64_t)(w & 4095) << 26 | (uint64_t)(h & 4095) << 38;
             for (int guard = 0; guard < MAX_RT; guard++) {
                 int rt = 0;
                 for (int p = 0; p < 512 && !rt; p++) if (want[p] && page_rt[p]) rt = page_rt[p];
@@ -812,6 +832,7 @@ static BeTex *tex_get(uint64_t t0, uint64_t texa, int *tw_out, int *th_out)
     uint64_t kta = (psm == CT24 || psm == CT16 || psm == CT16S) ? texa : 0;
     uint32_t cv = 0;
     rb_why = "texture";
+    rb_key = t0 & 0x3FFFFFFFFull;
     {   /* debug: the textures that make read-backs (first 24 distinct TEX0 values) */
         static uint64_t seen[24];
         static int nseen;
@@ -921,7 +942,44 @@ static BeTex *tex_get(uint64_t t0, uint64_t texa, int *tw_out, int *th_out)
 }
 
 /* a CT32 / CT24 texture that lies in a render target's area with its width: that target's texture and the offset */
+static Rt *tex_from_rt_(uint64_t t0, int *offx, int *offy, const char **why);
+static int tfr_cols, tfr_rows;                     /* the texels a batch samples (0: all of the declared size) */
+static float tfr_dbg[4];                           /* debug (TFRLOG): its s and t extents, CLAMP, vertices */
+static uint64_t tfr_clamp;
+static int tfr_n;
+/* debug: FF12_TFRLOG=<first frame>: why a CT32/CT24 texture is not taken from a target (first 40) */
 static Rt *tex_from_rt(uint64_t t0, int *offx, int *offy)
+{
+    const char *why = "";
+    Rt *r = tex_from_rt_(t0, offx, offy, &why);
+    static int lim = -1;
+    static uint64_t from;
+    if (lim < 0) { const char *e = getenv("FF12_TFRLOG"); lim = e ? 40 : 0; from = e ? strtoull(e, NULL, 0) : 0; }
+    if (!r && *why && lim > 0 && hle_frame >= from) {
+        uint32_t pg = (uint32_t)(t0 & 0x3FFF) >> 5;
+        lim--;
+        LOG("TFRLOG f%llu: TEX0 %09llx not from a target: %s (page %03x owner rt%d), sampled %dx%d (s %g..%g t %g..%g CLAMP %llx, %d verts)\n",
+            (unsigned long long)hle_frame, (unsigned long long)(t0 & 0x3FFFFFFFFull), why, pg & 511, page_rt[pg & 511] - 1,
+            tfr_cols, tfr_rows, (double)tfr_dbg[0], (double)tfr_dbg[1], (double)tfr_dbg[2], (double)tfr_dbg[3],
+            (unsigned long long)tfr_clamp, tfr_n);
+        if (lim == 39 || lim == 20)
+            for (int k = 0; k < nrt; k++)
+                LOG("    rt%d page %03x fbw %u psm %d %dx%d\n", k, rts[k].fbp, rts[k].fbw, rts[k].psm, rts[k].w, rts[k].h);
+        if (lim == 39 || lim == 20) {               /* the owners of the pages from the texture's base on (rt index, . = memory) */
+            char line[16 * 9 + 1];
+            for (int row = 0; row < 16; row++) {
+                int o = 0;
+                for (int c = 0; c < 16; c++) {
+                    int q = page_rt[(pg + (uint32_t)(row * 16 + c)) & 511] - 1;
+                    o += snprintf(line + o, sizeof line - (size_t)o, "%c", q < 0 ? '.' : (char)('0' + q));
+                }
+                LOG("    pages %03x: %s\n", (pg + (uint32_t)row * 16) & 511, line);
+            }
+        }
+    }
+    return r;
+}
+static Rt *tex_from_rt_(uint64_t t0, int *offx, int *offy, const char **why)
 {
     int psm = (int)((t0 >> 20) & 63);
     uint32_t tbp = (uint32_t)(t0 & 0x3FFF), tbw = (uint32_t)((t0 >> 14) & 63);
@@ -934,21 +992,27 @@ static Rt *tex_from_rt(uint64_t t0, int *offx, int *offy)
         for (int k = 0; k < nrt && !r; k++)
             if (rts[k].fbw == tbw && pg >= rts[k].fbp && pg < rts[k].fbp + rts[k].fbw * (uint32_t)(rts[k].h / 32))
                 r = &rts[k], found = 1;
-    if (!r || r->fbw != tbw || (r->psm != CT32 && r->psm != CT24) || pg < r->fbp) return NULL;
+    if (!r || r->fbw != tbw || (r->psm != CT32 && r->psm != CT24) || pg < r->fbp) {
+        *why = !r ? "" : r->fbw != tbw ? "the page's target has another width" : pg < r->fbp ? "below the target"
+                                                                                  : "the target's format";
+        return NULL;
+    }
     uint32_t rel = pg - r->fbp;
     *offx = (int)(rel % r->fbw) * 64;
     *offy = (int)(rel / r->fbw) * 32;
-    if (*offy >= r->h) return NULL;
+    if (*offy >= r->h) { *why = "below the target's height"; return NULL; }
     if (!found) return r;                          /* the target drew the first page: as before, no further checks */
     /* the texture's part inside the target (FF12 declares 1024 x 1024 over its frame buffers): every page this
        target's, or memory's (the target takes memory's newer pages first) */
     int tw = 1 << ((t0 >> 26) & 15), th = 1 << ((t0 >> 30) & 15);
+    if (tfr_cols > 0 && tw > tfr_cols) tw = tfr_cols;   /* only what the batch samples (FF12 double-buffers 512 x 448 */
+    if (tfr_rows > 0 && th > tfr_rows) th = tfr_rows;   /* frames and samples one as 512 x 512) */
     if (tw > r->w - *offx) tw = r->w - *offx;
     if (th > r->h - *offy) th = r->h - *offy;
     other_rt = (int)(r - rts) + 1;
     dirty_rt_acc = 0;
     for_pages(tbp, tbw, psm, 0, 0, tw, th, find_other);
-    if (dirty_rt_acc) return NULL;
+    if (dirty_rt_acc) { *why = "another target's pages inside"; return NULL; }
     max_ver_acc = 0;
     rt_pages(r, acc_max_ver);
     if (max_ver_acc > r->synced) rt_upload(r, 0);
@@ -1076,7 +1140,32 @@ void ff12_gpu_flush(void)
                     n ? bv[0].s : 0.0f, n ? bv[0].t : 0.0f);
             }
         }
+        {   /* the texels the batch samples: its texture coordinates' extent, unless they repeat or go below 0 */
+            int fst = (k->prim_bits & 256) != 0, wms = (int)(k->clamp & 3), wmt = (int)((k->clamp >> 2) & 3);
+            float ftw = (float)(1 << ((k->tex0 >> 26) & 15)), fth = (float)(1 << ((k->tex0 >> 30) & 15));
+            float smin = 0.0f, tmin = 0.0f, smax = 0.0f, tmax = 0.0f;
+            for (int i = 0; i < n; i++) {
+                float s = bv[i].s, t = bv[i].t;
+                if (!fst) { float q = bv[i].q != 0.0f ? bv[i].q : 1.0f; s = s / q * ftw; t = t / q * fth; }
+                if (s < smin) smin = s;
+                if (t < tmin) tmin = t;
+                if (s > smax) smax = s;
+                if (t > tmax) tmax = t;
+            }
+            tfr_cols = (wms == 1 || (wms == 0 && smin >= 0.0f && smax <= ftw)) ? (int)ceilf(smax) : 0;
+            tfr_rows = (wmt == 1 || (wmt == 0 && tmin >= 0.0f && tmax <= fth)) ? (int)ceilf(tmax) : 0;
+            if (wms == 2) tfr_cols = (int)((k->clamp >> 14) & 1023) + 1;   /* REGION_CLAMP: never past MAXU / MAXV */
+            if (wmt == 2) tfr_rows = (int)((k->clamp >> 34) & 1023) + 1;
+            if (tfr_cols < 1) tfr_cols = 0;
+            if (tfr_rows < 1) tfr_rows = 0;
+            tfr_dbg[0] = smin; tfr_dbg[1] = smax; tfr_dbg[2] = tmin; tfr_dbg[3] = tmax;
+            tfr_clamp = k->clamp; tfr_n = n;
+            static int all = -1;                  /* debug: FF12_TFR_ALL=1 checks the declared size (as before) */
+            if (all < 0) all = getenv("FF12_TFR_ALL") != NULL;
+            if (all) tfr_cols = tfr_rows = 0;
+        }
         Rt *tr = tex_from_rt(k->tex0, &ox, &oy);
+        tfr_cols = tfr_rows = 0;
         float bw, bh, ascale;
         if (tr) {                                  /* a render target (the one drawn: the back-end copies it) */
             d.tex_rt = tr->be; bw = (float)tr->w; bh = (float)tr->h; ascale = 128.0f;
@@ -1341,12 +1430,22 @@ static Rt *display_rt(uint64_t dispfb)
 }
 
 void ff12_gpu_why(const char *w) { rb_why = w; }
+void ff12_gpu_why_key(uint64_t k) { rb_key = k; }
 
 void ff12_gpu_stats(void)
 {
     static uint64_t last;
     if (hle_frame - last < 600) return;
     last = hle_frame;
+    if (nrbh) {                                    /* FF12_RBHIST: the largest, then cleared */
+        for (int i = 0; i < nrbh; i++)
+            for (int j = i + 1; j < nrbh; j++)
+                if (rbh[j].n > rbh[i].n) { __typeof__(rbh[0]) t = rbh[i]; rbh[i] = rbh[j]; rbh[j] = t; }
+        for (int i = 0; i < nrbh && i < 16; i++)
+            LOG("RBHIST f%llu: %c key %011llx RT page %03x: %u pages\n", (unsigned long long)hle_frame, rbh[i].why,
+                (unsigned long long)rbh[i].key, rbh[i].fbp, rbh[i].n);
+        nrbh = 0;
+    }
     LOG("GPU lazy uploads: %llu kept as they came, %llu swizzled later, %llu replaced before use; swizzled for: texture %llu, "
         "RT sync %llu, CLUT %llu, copy %llu, display %llu, other %llu\n",
         (unsigned long long)gs_lazy_stats[0], (unsigned long long)gs_lazy_stats[1], (unsigned long long)gs_lazy_stats[2],
@@ -1387,6 +1486,12 @@ void ff12_gpu_stats(void)
         (unsigned long long)cnt_ctag, (unsigned long long)px_ctag, (unsigned long long)cnt_cpy_gpu,
         (unsigned long long)cnt_cpy_mat, (unsigned long long)cnt_cpy_drop);
     be_stats();
+}
+
+/* debug: is the displayed buffer a render target (no side effects) */
+int ff12_gpu_display_has_rt(uint64_t dispfb)
+{
+    return rt_find((uint32_t)(dispfb & 511), (uint32_t)((dispfb >> 9) & 63), 0, 0) != NULL;
 }
 
 int ff12_gpu_display_tex(uint64_t dispfb, int w, int h, uintptr_t *tex, float uv[4])
