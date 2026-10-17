@@ -129,6 +129,7 @@ static void vertex_h(const R5900VU0 *r, const uint8_t *data, uint32_t T, int j, 
 
 /* ------------------------------------------------------------------ the native run */
 static int run_on = -1, direct, clip_on = -1, vs_on = -1;
+int ff12_native_vs_opt = -1;                       /* --nativevs (pack_main.c); -1: FF12_NATIVE_VS */
 static uint64_t run_vs_calls, run_degenerate;
 
 /* every vertex of the call on one screen point (FF12 draws nothing visible so; in clip space the GPU's clipper could
@@ -248,7 +249,10 @@ int ff12_native_run(R5900VU0 *r, const uint8_t *micro, uint8_t *data, uint64_t i
     if (clip_on < 0) { const char *e = getenv("FF12_NATIVE_CLIP"); clip_on = !e || strcmp(e, "0") != 0; }
     /* FF12_NATIVE_VS=1: the GPU's vertex shader instead of the C transform (not validated yet: so far every call of the
        mode has a degenerate transform - FF12's environment, see the sine-constants bug) */
-    if (vs_on < 0) { const char *e = getenv("FF12_NATIVE_VS"); vs_on = e && strcmp(e, "1") == 0; }
+    if (vs_on < 0) {
+        const char *e = getenv("FF12_NATIVE_VS");
+        vs_on = ff12_native_vs_opt >= 0 ? ff12_native_vs_opt != 0 : e && strcmp(e, "1") == 0;
+    }
     if (vs_on && direct && ff12_gpu_on && ff12_gpu_native_ok() && run_vs(r, data, top)) return 1;
     {   /* every vertex on one screen point: nothing is drawn (the GS draws no pixel of such triangles) */
         uint32_t T0 = top + 2, n0 = vq(data, T0)[3] & 0xFFFF;
