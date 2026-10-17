@@ -396,6 +396,23 @@ static void pend_remove(int k)
 static void pend_apply_one(int k)
 {
     Pend e = pend[k];
+    {   /* debug: FF12_SWZDBG=<from frame>: why pending transfers are swizzled (first 30), with the asker's transfer */
+        static long long from = -2;
+        static int lim = 30;
+        if (from == -2) { const char *ev = getenv("FF12_SWZDBG"); from = ev ? atoll(ev) : -1; }
+        if (from >= 0 && (long long)hle_frame >= from && lim > 0 && gs_need_why == 6) {
+            lim--;
+            uint64_t bb = gs_regs.bitbltbuf, rg = gs_regs.trxreg, pos = gs_regs.trxpos;
+            LOG("SWZDBG f%llu: small upload dbp %04llx dbw %llu psm %llu at %llu,%llu %llux%llu forces pending dbp %04llx dbw %llu psm %llu at %llu,%llu %llux%llu\n",
+                (unsigned long long)hle_frame, (unsigned long long)((bb >> 32) & 0x3FFF), (unsigned long long)((bb >> 48) & 63),
+                (unsigned long long)((bb >> 56) & 63), (unsigned long long)((pos >> 32) & 2047),
+                (unsigned long long)((pos >> 48) & 2047), (unsigned long long)(rg & 4095), (unsigned long long)((rg >> 32) & 4095),
+                (unsigned long long)((e.bb >> 32) & 0x3FFF), (unsigned long long)((e.bb >> 48) & 63),
+                (unsigned long long)((e.bb >> 56) & 63), (unsigned long long)((e.pos >> 32) & 2047),
+                (unsigned long long)((e.pos >> 48) & 2047), (unsigned long long)(e.rg & 4095),
+                (unsigned long long)((e.rg >> 32) & 4095));
+        }
+    }
     uint64_t sbb = gs_regs.bitbltbuf, spos = gs_regs.trxpos, srg = gs_regs.trxreg, sdir = gs_regs.trxdir;
     int sx = trx_x, sy = trx_y, sa = trx_active, snb = trx_nbits;
     uint64_t sbits = trx_bits;
