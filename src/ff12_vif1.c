@@ -156,7 +156,7 @@ static void mscal(uint32_t addr)
         return;
     }
     static int vprof = -1;                         /* debug: FF12_VU1PROF: time by program (every 600 frames) */
-    if (vprof < 0) vprof = getenv("FF12_VU1PROF") != NULL;
+    if (vprof < 0) { extern int ff12_vu1prof_opt; vprof = ff12_vu1prof_opt || getenv("FF12_VU1PROF") != NULL; }
     struct timespec vt0;
     if (vprof) clock_gettime(CLOCK_MONOTONIC, &vt0);
     if (lp)

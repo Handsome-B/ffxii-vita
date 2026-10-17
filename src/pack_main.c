@@ -433,9 +433,12 @@ HLE_FN(ff12_snd_cmd)
 }
 
 
-/* the pack's options (host command line, Vita args.txt): --rtsync N (see ff12_gpu.h), --gpu 0 */
+/* the pack's options (host command line, Vita args.txt): --rtsync N (see ff12_gpu.h), --gpu 0, --rtmem 1,
+   --gpunull 1, --fsvar 0, --vu1prof 1 (VU1 time by program every 600 frames, as FF12_VU1PROF) */
+int ff12_vu1prof_opt;
 int hle_pack_host_arg(int argc, char **argv, int *i)
 {
+    if (!strcmp(argv[*i], "--vu1prof") && *i + 1 < argc) { ff12_vu1prof_opt = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--rtsync") && *i + 1 < argc) { ff12_gpu_rtsync = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--gpu") && *i + 1 < argc) { ff12_gpu_disable = !atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--rtmem") && *i + 1 < argc) { ff12_gpu_rtmem = atoi(argv[++*i]); return 1; }
