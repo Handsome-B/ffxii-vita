@@ -75,6 +75,31 @@ static uint64_t fnv(const uint8_t *p, size_t n)
     return h;
 }
 
+/* the image hash after MPG uploads, remembered: (the hash before, then each upload's address and data hash) -> the
+   hash after (FF12 swaps the same programs in and out; the 16 KB are hashed once per new combination) */
+static uint64_t mpg_chain;
+static int mpg_chain_ok;
+static struct { uint64_t key, hash; } mpg_memo[1024];
+static void mpg_note(uint32_t a, const void *d, uint32_t nb, int contiguous)
+{
+    if (!img_dirty) { mpg_chain = img_hash; mpg_chain_ok = 1; }
+    if (!contiguous) mpg_chain_ok = 0;
+    if (mpg_chain_ok) mpg_chain = (mpg_chain ^ fnv(d, nb) ^ ((uint64_t)a << 32 | nb)) * 0x100000001B3ull + 0x9E3779B97F4A7C15ull;
+    img_dirty = 1;
+}
+static void img_rehash(void)
+{
+    if (!img_dirty) return;
+    uint32_t slot = (uint32_t)(mpg_chain >> 54);
+    if (mpg_chain_ok && mpg_memo[slot].key == mpg_chain && mpg_memo[slot].hash) img_hash = mpg_memo[slot].hash;
+    else {
+        img_hash = fnv(micro, 16384);
+        if (mpg_chain_ok) { mpg_memo[slot].key = mpg_chain; mpg_memo[slot].hash = img_hash; }
+    }
+    img_dirty = 0;
+    mpg_chain_ok = 0;
+}
+
 /* debug (FF12_VU1PROF): a program's run, timed (with the GS work its XGKICKs do), by image and entry */
 static int vu1_prof_run(const Ff12Vu1Prog *p, uint32_t addr, const struct timespec *t0)
 {
@@ -117,10 +142,7 @@ static void mscal(uint32_t addr)
     rt_vu1_top = top;
     rt_vu1_itop = itop;
     ff12_vu1_stats[0]++;
-    if (img_dirty) {
-        img_hash = fnv(micro, 16384);
-        img_dirty = 0;
-    }
+    img_rehash();
     extern uint64_t ff12_cur_prog;                   /* debug: the GS counts pixels by program */
     ff12_cur_prog = img_hash;
     /* debug: FF12_VU1CAP=<program hash>:<dir> saves the state before and after the first call of that program in a
@@ -221,7 +243,7 @@ static void unpack(uint32_t cmd, uint32_t num, uint32_t imm, const uint32_t *w)
         static uint64_t dbg_prog;
         static int dbg_init, dbg_n;
         if (!dbg_init) { const char *e = getenv("FF12_PRIMDBG"); dbg_prog = e ? strtoull(e, 0, 16) : 0; dbg_init = 1; }
-        if (img_dirty) { img_hash = fnv(micro, 16384); img_dirty = 0; }
+        img_rehash();
         extern int gs_raster;
         if (ff12_seq() && addr < 0x40)
             LOG("SEQ VIF1 UNPACK %02x num %u -> %03x (cl %u wl %u m %u) first %08x %08x %08x %08x (prog %llx) src %s %08x\n", cmd,
@@ -395,10 +417,10 @@ static void vif1_run(void)
         case 0x4A: {
             uint32_t a = (imm * 8u) & 0x3FFF, nb = 8u * (num ? num : 256);
             if (a + nb <= 0x4000) {                              /* the same program again: nothing to hash */
-                if (memcmp(micro + a, d, nb)) { memcpy(micro + a, d, nb); img_dirty = 1; }
+                if (memcmp(micro + a, d, nb)) { memcpy(micro + a, d, nb); mpg_note(a, d, nb, 1); }
             } else {
                 for (uint32_t k = 0; k < nb; k++) micro[(a + k) & 0x3FFF] = ((const uint8_t *)d)[k];
-                img_dirty = 1;
+                mpg_note(a, d, nb, 0);
             }
             ff12_vu1_stats[5]++;
             break;
