@@ -418,11 +418,16 @@ void be_rt_write(BeRt *r, int x, int y, int w, int h, const uint32_t *px)
 }
 void be_rt_write_end(BeRt *r) { (void)r; }
 
+static uint64_t rd_us, rd_px, rd_n;                 /* the CPU's reads of target memory since the last stats */
 void be_rt_read(BeRt *r, int x, int y, int w, int h, uint32_t *px)
 {
     if (busy(r->use)) finish(FW_RTREAD);
+    SceInt64 t0 = sceKernelGetProcessTimeWide();
     const uint32_t *s = (const uint32_t *)r->mem + (size_t)y * r->w + x;
     for (int k = 0; k < h; k++) memcpy(px + (size_t)k * w, s + (size_t)k * r->w, (size_t)w * 4);
+    rd_us += (uint64_t)(sceKernelGetProcessTimeWide() - t0);
+    rd_px += (uint64_t)w * (uint64_t)h;
+    rd_n++;
 }
 
 uintptr_t be_rt_handle(BeRt *r)
@@ -596,6 +601,9 @@ void be_stats(void)
                                        (unsigned long long)fw_n[k], (unsigned long long)(fw_us[k] / 1000));
             fw_us[k] = fw_n[k] = 0;
         }
-        LOG("GPU waits since the last stats: %llu ms%s\n", (unsigned long long)(all / 1000), line);
+        LOG("GPU waits since the last stats: %llu ms%s; target memory read by the CPU: %llu reads, %llu px in %llu ms\n",
+            (unsigned long long)(all / 1000), line, (unsigned long long)rd_n, (unsigned long long)rd_px,
+            (unsigned long long)(rd_us / 1000));
+        rd_us = rd_px = rd_n = 0;
     }
 }

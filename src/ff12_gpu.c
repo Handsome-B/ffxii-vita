@@ -266,7 +266,7 @@ static void rt_readback(Rt *r)
     rt_upload(r, 0);
     int pw, ph, me = (int)(r - rts) + 1;
     rt_page_dims(r, &pw, &ph);
-    /* one read for the rectangle of the wanted pages (each read waits for the GPU to finish) */
+    /* any wanted page of this target (the first read waits for the GPU) */
     int bx0 = 1 << 30, by0 = 1 << 30, bx1 = -1, by1 = -1;
     RT_FOR_PAGES(r, p, x0, y0, pw, ph) {
         if (page_rt[p] != me || !want[p]) continue;
@@ -276,13 +276,11 @@ static void rt_readback(Rt *r)
         if (y0 + ph > by1) by1 = y0 + ph;
     }
     if (bx1 < 0) { stamp++; r->synced = stamp; return; }
-    uint32_t *big = malloc((size_t)(bx1 - bx0) * (by1 - by0) * 4), *px = malloc((size_t)pw * ph * 4);
-    if (!big || !px) { free(big); free(px); return; }
-    be_rt_read(r->be, bx0, by0, bx1 - bx0, by1 - by0, big);
-    RT_FOR_PAGES(r, p, x0, y0, pw, ph) {
+    uint32_t *px = malloc((size_t)pw * ph * 4);
+    if (!px) return;
+    RT_FOR_PAGES(r, p, x0, y0, pw, ph) {           /* page by page: CPU reads of GPU memory are slow (only the wanted) */
         if (page_rt[p] != me || !want[p]) continue;
-        for (int y = 0; y < ph; y++)
-            memcpy(px + (size_t)y * pw, big + (size_t)(y0 - by0 + y) * (bx1 - bx0) + (x0 - bx0), (size_t)pw * 4);
+        be_rt_read(r->be, x0, y0, pw, ph, px);
         cnt_readback++; px_readback += (uint64_t)pw * ph;
         rb_by[rb_why[0] == 'u' ? 0 : rb_why[0] == 't' ? 1 : rb_why[0] == 'c' ? 2 : 3]++;
         rbh_note(r->fbp);
@@ -315,7 +313,6 @@ static void rt_readback(Rt *r)
         page_tag[p] = ++tag_fresh;
     }
     free(px);
-    free(big);
     stamp++;
     r->synced = stamp;                             /* it had memory's newer pages already (rt_upload above) */
 }
@@ -1438,7 +1435,7 @@ void ff12_gpu_why_key(uint64_t k) { rb_key = k; }
 void ff12_gpu_stats(void)
 {
     static uint64_t last;
-    if (hle_frame - last < 600) return;
+    if (hle_frame - last < 300) return;
     last = hle_frame;
     if (nrbh) {                                    /* FF12_RBHIST: the largest, then cleared */
         for (int i = 0; i < nrbh; i++)
