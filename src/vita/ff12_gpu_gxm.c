@@ -215,7 +215,7 @@ static const SceGxmBlendFactor bfac[] = {
 
 /* ---- shader variants: the uber shader's code for one combination of the GS state it branches on, compiled on first
    use (the source made from the uber shader's own pieces); a variant that does not compile uses the uber shader */
-int ff12_gpu_fsvar = 1;                            /* --fsvar 0: the uber shader always */
+extern int ff12_gpu_fsvar;                         /* --fsvar 0: the uber shader always (ff12_gpu.c) */
 #define V_SC 1u                                    /* the scissor test (not the whole target) */
 #define V_TEX 2u
 #define V_FST 4u

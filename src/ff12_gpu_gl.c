@@ -355,4 +355,3 @@ void be_draw(const BeDraw *d, const Vtx *v, int n)
 }
 #endif
 
-int ff12_gpu_fsvar = 1;                            /* --fsvar: the sceGxm back-end's shader variants (none here) */
