@@ -186,7 +186,231 @@ typedef struct {
     int ndw;                                       /* the direct updates it holds since its last decode: rectangle and */
     int16_t dwr[4][4];                             /* data hash (FF12 sends the same data to the same slot every frame: */
     uint64_t dwh[4];                               /* an identical one is not written again) */
+    int pi;                                        /* --texpool: its pool entry + 1 (the pool owns tex); 0: owns tex */
 } Tex;
+
+/* ------------------------------------------------------------------ texture pool (--texpool N, host FF12_TEXPOOL=N; 0
+   off, 1 on with 24 MB, N > 1: N MB). GPU textures named by their content, wherever in GS memory it lies: FF12 cycles
+   several textures through the same GS slots every frame (each bind sends the texture again), so a slot's texture was
+   rewritten (direct update) or decoded again each time. With the pool, a texture entry points at a pooled GPU texture;
+   when what a slot holds after an upload, or what a texture decode would read, has the content name of a pooled
+   texture, the entry points at that one: nothing is decoded, swizzled or written.
+   Content names: per 256-byte block of GS memory (16384 blocks), what it holds. A host -> local transfer that writes a
+   block whole names it by the transfer (layout without its base, data hash) and the block's offset from the transfer's
+   base; every other write of memory (a block written in part, a 24-bit or high-bits format, a copy, a read-back, the GPU
+   drawing the page) gives it a name never used before (a page "epoch": all 32 blocks at once). A texture's content
+   name is the names of the blocks it covers, in order, with its PSM, TBW and size (and TEXA where the format uses it).
+   GS block addresses are linear in the base pointer, so the same transfer at another base gives the same names. */
+int ff12_texpool = -1;
+static void pool_init(void);
+static int tp_state = -1;
+static int texpool_on(void)
+{
+    if (tp_state >= 0) return tp_state;
+    if (ff12_texpool < 0) { const char *e = getenv("FF12_TEXPOOL"); ff12_texpool = e ? atoi(e) : 0; }
+    tp_state = ff12_texpool > 0;
+    if (tp_state) pool_init();
+    return tp_state;
+}
+static uint64_t bt_tag[16384];                     /* block names, valid while bt_ep[a] == pg_ep[its page] */
+static uint64_t bt_prev[16384];                    /* the transfer in progress: each block's name before it */
+/* a block's last write in part (its signature: transfer name and offset) and the name it gave: the same write again,
+   with nothing else in between, leaves the block as it is (FF12 sends the same small images to the same places) */
+static uint64_t bt_psig[16384], bt_pres[16384];
+static uint32_t bt_ep[16384], pg_ep[512], ep_ctr;
+static void page_fresh(int p) { pg_ep[p & 511] = ++ep_ctr; }
+static inline uint64_t bt_eff(uint32_t a)
+{
+    a &= 16383;
+    uint32_t e = pg_ep[a >> 5];
+    return bt_ep[a] == e ? bt_tag[a] : tag_mix(0xB10C0000ull + ((uint64_t)e << 16), a) | 1ull << 63;   /* bit 63: no name */
+}
+static inline void bt_set(uint32_t a, uint64_t v) { a &= 16383; bt_tag[a] = v; bt_ep[a] = pg_ep[a >> 5]; }
+/* block geometry of a format: block width / height (log2), 32-bit-style table, pages a row, CT16S/Z16S table; 0: none */
+static int blk_geom(int psm, uint32_t bw, int *bxs, int *bys, int *wide, uint32_t *pw, int *s16)
+{
+    *s16 = psm == CT16S || psm == Z16S;
+    switch (psm) {
+    case CT32: case CT24: case Z32: case Z24: case T8H: case T4HL: case T4HH: *bxs = 3; *bys = 3; *wide = 1; *pw = bw; break;
+    case T8: *bxs = 4; *bys = 4; *wide = 1; *pw = bw >> 1; break;
+    case T4: *bxs = 5; *bys = 4; *wide = 0; *pw = bw >> 1; break;
+    case CT16: case Z16: case CT16S: case Z16S: *bxs = 4; *bys = 3; *wide = 0; *pw = bw; break;
+    default: return 0;
+    }
+    if (!*pw) *pw = 1;
+    return 1;
+}
+static inline uint32_t blk_at(uint32_t bp, int bx, int by, int wide, uint32_t pw, int s16)
+{
+    return wide ? bp + ((uint32_t)(by >> 2) * pw + (uint32_t)(bx >> 3)) * 32u + blk32[by & 3][bx & 7]
+                : bp + ((uint32_t)(by >> 3) * pw + (uint32_t)(bx >> 2)) * 32u + (s16 ? blk16s : blk16)[by & 7][bx & 3];
+}
+/* the content name of a texture (0: not known - a format without a block table); cid_unnamed: its blocks with no
+   name of a transfer (debug counters) */
+static int cid_unnamed;
+static uint64_t tex_cid(uint32_t tbp, uint32_t tbw, int psm, int tw, int th, uint64_t kta)
+{
+    int bxs, bys, wide, s16;
+    uint32_t pw;
+    cid_unnamed = 0;
+    if (!blk_geom(psm, tbw, &bxs, &bys, &wide, &pw, &s16)) return 0;
+    uint64_t h = tag_mix((uint64_t)psm | (uint64_t)tbw << 8 | (uint64_t)tw << 16 | (uint64_t)th << 32, kta);
+    for (int by = 0; by <= (th - 1) >> bys; by++)
+        for (int bx = 0; bx <= (tw - 1) >> bxs; bx++) {
+            uint32_t a = blk_at(tbp, bx, by, wide, pw, s16) & 16383;
+            uint64_t t = bt_eff(a);
+            cid_unnamed += (int)(t >> 63);
+            h = tag_mix(h, t);
+        }
+    return h ? h : 1;
+}
+/* the transfer in progress (named in ff12_gpu_image when its data comes, if no page changed epoch meanwhile) */
+static int tp_on;
+static uint32_t tp_bp, tp_bw, tp_ep;
+static int tp_psm, tp_x, tp_y, tp_w, tp_h;
+
+/* pooled GPU textures: refs = texture entries pointing at it; an unreferenced one with a content name stays (least
+   recently used first out) until the budget needs its memory */
+#define MAX_POOL 2048
+#define POOL_HB 4096
+typedef struct {
+    BeTex *tex;
+    uint64_t cid;                                  /* its content's name (0: unknown - not findable) */
+    int idx, tw, th, refs, live;
+    int hnext;                                     /* chain of its hash bucket */
+    int lprev, lnext;                              /* the idle (refs 0) list, oldest first */
+    size_t bytes;
+} PoolE;
+static PoolE pool[MAX_POOL];
+static int pool_hb[POOL_HB], pool_free_head = -1, pool_n, pool_inited;
+static int idle_head = -1, idle_tail = -1;
+static size_t pool_bytes, pool_budget;
+static uint64_t cnt_pdir_hit, px_pdir_hit, cnt_pdir_same, px_pdir_same, cnt_pdir_new, cnt_pdir_shared, cnt_pdec_hit,
+    px_pdec_hit, cnt_pdec_miss, cnt_pmiss_unnamed, cnt_pmiss_gone, cnt_pmiss_first, cnt_pool_evict, cnt_pool_new, cnt_pool_reuse, cnt_pool_name, by_hash_skipped;
+static void pool_init(void)
+{
+    if (pool_inited) return;
+    pool_inited = 1;
+    for (int i = 0; i < POOL_HB; i++) pool_hb[i] = -1;
+    pool_budget = (size_t)(ff12_texpool > 1 ? ff12_texpool : 24) << 20;
+    LOG("GPU: texture pool on, %u MB (--texpool)\n", (unsigned)(pool_budget >> 20));
+}
+static void pool_unhash(int i)
+{
+    PoolE *q = &pool[i];
+    if (!q->cid) return;
+    int *pp = &pool_hb[q->cid & (POOL_HB - 1)];
+    while (*pp >= 0 && *pp != i) pp = &pool[*pp].hnext;
+    if (*pp == i) *pp = q->hnext;
+    q->cid = 0;
+}
+static void pool_name(int i, uint64_t cid)          /* its content is now `cid` (0: unknown) */
+{
+    if (pool[i].cid == cid) return;
+    pool_unhash(i);
+    if (!cid) return;
+    pool[i].cid = cid;
+    pool[i].hnext = pool_hb[cid & (POOL_HB - 1)];
+    pool_hb[cid & (POOL_HB - 1)] = i;
+    cnt_pool_name++;
+}
+static int pool_find(uint64_t cid, int idx, int tw, int th)
+{
+    if (!cid) return -1;
+    for (int i = pool_hb[cid & (POOL_HB - 1)]; i >= 0; i = pool[i].hnext)
+        if (pool[i].cid == cid && pool[i].idx == idx && pool[i].tw == tw && pool[i].th == th) return i;
+    return -1;
+}
+static void idle_unlink(int i)
+{
+    PoolE *q = &pool[i];
+    if (q->lprev >= 0) pool[q->lprev].lnext = q->lnext; else idle_head = q->lnext;
+    if (q->lnext >= 0) pool[q->lnext].lprev = q->lprev; else idle_tail = q->lprev;
+    q->lprev = q->lnext = -1;
+}
+static void pool_kill(int i, int keep_tex)         /* out of the pool (its GPU texture freed unless kept) */
+{
+    PoolE *q = &pool[i];
+    pool_unhash(i);
+    if (!keep_tex) be_tex_free(q->tex);
+    q->tex = NULL;
+    pool_bytes -= q->bytes;
+    q->live = 0;
+    q->hnext = pool_free_head;
+    pool_free_head = i;
+}
+static void pool_unref(int i)
+{
+    PoolE *q = &pool[i];
+    if (--q->refs > 0) return;
+    if (!q->cid) { pool_kill(i, 0); return; }      /* nothing would find it */
+    q->lprev = idle_tail; q->lnext = -1;            /* idle: newest at the tail */
+    if (idle_tail >= 0) pool[idle_tail].lnext = i; else idle_head = i;
+    idle_tail = i;
+}
+static int pool_new(int idx, int tw, int th)       /* a new entry (refs 1, no name), contents undefined */
+{
+    size_t sz = (size_t)tw * th * (idx ? 1 : 4);
+    BeTex *reuse = NULL;
+    while (idle_head >= 0 && (pool_bytes + sz > pool_budget || (pool_free_head < 0 && pool_n >= MAX_POOL))) {
+        int v = idle_head;
+        idle_unlink(v);
+        int same = !reuse && pool[v].idx == idx && pool[v].tw == tw && pool[v].th == th;
+        if (same) reuse = pool[v].tex;
+        pool_kill(v, same);
+        cnt_pool_evict++;
+    }
+    int i;
+    if (pool_free_head >= 0) { i = pool_free_head; pool_free_head = pool[i].hnext; }
+    else if (pool_n < MAX_POOL) i = pool_n++;
+    else { be_tex_free(reuse); return -1; }         /* every entry referenced: never with MAX_TEX < MAX_POOL */
+    PoolE *q = &pool[i];
+    memset(q, 0, sizeof *q);
+    q->hnext = q->lprev = q->lnext = -1;
+    q->idx = idx; q->tw = tw; q->th = th; q->refs = 1; q->live = 1; q->bytes = sz;
+    if (reuse) { q->tex = reuse; cnt_pool_reuse++; }
+    else { q->tex = be_tex_new(tw, th, idx ? BE_L8 : BE_RGBA8, NULL); cnt_pool_new++; }
+    pool_bytes += sz;
+    if (!q->tex) { pool_kill(i, 1); return -1; }   /* no texture memory: the caller makes one of its own */
+    return i;
+}
+/* a texture entry lets go of its GPU texture */
+static void tex_drop(Tex *e)
+{
+    if (e->pi) pool_unref(e->pi - 1);
+    else be_tex_free(e->tex);
+    e->tex = NULL;
+    e->pi = 0;
+}
+static void tex_attach(Tex *e, int i)              /* e's texture becomes pool entry i */
+{
+    if (e->pi == i + 1) return;
+    tex_drop(e);
+    if (pool[i].refs++ == 0) idle_unlink(i);
+    e->pi = i + 1;
+    e->tex = pool[i].tex;
+}
+/* e's texture may be written in place: its own (a pool entry referenced by e alone; the writer renames it) */
+static int tex_owned(Tex *e)
+{
+    if (!e->pi) return 1;
+    if (pool[e->pi - 1].refs != 1) return 0;
+    return 1;
+}
+/* e gets a texture of its own of this format and size (new: contents undefined), keeping any pooled one it had in the
+   pool for whoever comes back to that content */
+static void tex_fresh(Tex *e, int idx, int tw, int th)
+{
+    if (e->pi) {
+        PoolE *q = &pool[e->pi - 1];
+        if (q->refs == 1 && !q->cid && q->idx == idx && q->tw == tw && q->th == th) return;   /* nameless: reused */
+        tex_drop(e);
+    } else if (e->tex) { be_tex_free(e->tex); e->tex = NULL; }
+    int i = pool_new(idx, tw, th);
+    if (i < 0) { e->tex = be_tex_new(tw, th, idx ? BE_L8 : BE_RGBA8, NULL); return; }
+    e->pi = i + 1;
+    e->tex = pool[i].tex;
+}
 static uint64_t cnt_direct, px_direct, cnt_ctag, px_ctag, cnt_dskip, px_dskip, cnt_texlin;
 /* debug histograms: decoded pixels by texture layout, uploaded pixels by transfer layout (top entries logged) */
 typedef struct { uint64_t key, px, n; } Hist;
@@ -426,6 +650,7 @@ static void rt_readback(Rt *r)
         page_ver[p] = stamp + 1;                   /* memory changed there: textures decoded from it redo */
         pv_gen++;
         page_tag[p] = ++tag_fresh;
+        page_fresh(p);
     }
     free(px);
     stamp++;
@@ -433,7 +658,7 @@ static void rt_readback(Rt *r)
 }
 
 static Rt *cur_rt_for_pages;
-static void mark_gpu(int p) { page_rt[p] = (int16_t)(cur_rt_for_pages - rts + 1); page_mblk[p] = 0; page_tag[p] = ++tag_fresh; }
+static void mark_gpu(int p) { page_rt[p] = (int16_t)(cur_rt_for_pages - rts + 1); page_mblk[p] = 0; page_tag[p] = ++tag_fresh; page_fresh(p); }
 static void mark_mem(int p) { page_rt[p] = 0; page_ver[p] = stamp; pv_gen++; }
 static int dirty_rt_acc;
 static void find_dirty(int p) { if (page_rt[p] && !dirty_rt_acc) dirty_rt_acc = page_rt[p]; }
@@ -499,6 +724,7 @@ static void cpy_materialize(Cpy *c)
         int p = blk_list[k];
         page_ver[p] = stamp;
         page_tag[p] = ++tag_fresh;
+        page_fresh(p);
     }
     pv_gen++;
     cnt_cpy_mat++;
@@ -816,6 +1042,24 @@ void ff12_gpu_mem_written(uint32_t bp, uint32_t bw, int psm, int x, int y, int w
             if (texs[j].direct && texs[j].tex0 == e->tex0 && texs[j].texa == e->texa) e->direct = 0;
     }
     stamp++;
+    tp_on = 0;
+    if (texpool_on() && w > 0 && h > 0) {          /* the blocks it writes: unnamed until its data comes */
+        uint64_t f = tag_mix(++tag_fresh, 0xB10Cull);
+        if (ct32)
+            for (int k = 0; k < blk_n; k++) {
+                uint32_t p = (uint32_t)blk_list[k], m = blk_touch[p];
+                for (int b = 0; m; b++, m >>= 1)
+                    if (m & 1) {
+                        uint32_t a = p * 32 + (uint32_t)b;
+                        bt_prev[a] = bt_eff(a);
+                        bt_set(a, tag_mix(f, a) | 1ull << 63);   /* bit 63: no name (yet) */
+                    }
+            }
+        else for_pages(bp, bw, psm, x, y, w, h, page_fresh);
+        if (ct32) {                                /* named by its data (ff12_gpu_image) */
+            tp_on = 1; tp_bp = bp; tp_bw = bw; tp_psm = psm; tp_x = x; tp_y = y; tp_w = w; tp_h = h; tp_ep = ep_ctr;
+        }
+    }
     if (ct32) {
         for (int k = 0; k < blk_n; k++) mark_mem(blk_list[k]);
         for (int k = 0; k < wt_n; k++) {           /* still the target's; memory has these blocks too */
@@ -913,12 +1157,107 @@ void ff12_gpu_trx_done(void)
     if (ff12_gpu_on && wt_n) wt_apply(NULL, 0, 0, 0, 0, 0, 0);
 }
 
+/* --texpool: a transfer's data (ff12_gpu_image): hashed once, its pages and whole blocks named, and the textures of
+   its layout updated directly - by pointing at a pooled texture that holds the result already, else written */
+static void texpool_image(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, int h, const uint8_t *data, size_t len)
+{
+    uint64_t H = 0xCBF29CE484222325ull;
+    {
+        size_t i = 0;
+        for (; i + 8 <= len; i += 8) { uint64_t v; memcpy(&v, data + i, 8); H = (H ^ v) * 0x100000001B3ull; H ^= H >> 31; }
+        for (; i < len; i++) H = (H ^ data[i]) * 0x100000001B3ull;
+    }
+    if (up_n && up_bp == bp && up_bw == bw && up_psm == psm && up_x == x && up_y == y && up_w == w && up_h == h) {
+        uint64_t hsh = tag_mix(tag_mix((uint64_t)bp | (uint64_t)bw << 14 | (uint64_t)psm << 20, (uint64_t)x | (uint64_t)y << 16 |
+                                       (uint64_t)w << 32 | (uint64_t)h << 48), H);
+        for (int k = 0; k < up_n; k++) {
+            int p = up_page[k];
+            if (page_rt[p]) continue;
+            page_tag[p] = tag_mix(up_whole[k] ? 0x5EEDull : up_tag[k], hsh);
+        }
+    }
+    up_n = 0;
+    int bxs, bys, wide, s16;
+    uint32_t bpw;
+    if (tp_on && tp_ep == ep_ctr && tp_bp == bp && tp_bw == bw && tp_psm == psm && tp_x == x && tp_y == y && tp_w == w &&
+        tp_h == h && blk_geom(psm, bw, &bxs, &bys, &wide, &bpw, &s16)) {
+        /* its blocks: named by the transfer without its base and their offset from the base; a block it writes in
+           part (or a format that keeps some bits: 24-bit, the high-bit formats) with the name it had before as well */
+        uint64_t hb = tag_mix(tag_mix((uint64_t)bw | (uint64_t)psm << 8 | (uint64_t)x << 16 | (uint64_t)y << 32,
+                                      (uint64_t)w | (uint64_t)h << 16), H);
+        int bwid = 1 << bxs, bhgt = 1 << bys;
+        int keeps = psm == CT24 || psm == Z24 || psm == T8H || psm == T4HL || psm == T4HH;
+        for (int by = y >> bys; by <= (y + h - 1) >> bys; by++)
+            for (int bx = x >> bxs; bx <= (x + w - 1) >> bxs; bx++) {
+                uint32_t a = blk_at(bp, bx, by, wide, bpw, s16) & 16383;
+                if (page_rt[a >> 5]) continue;     /* a target's page: memory's blocks there stay unnamed */
+                int whole = !keeps && x <= bx * bwid && x + w >= (bx + 1) * bwid && y <= by * bhgt && y + h >= (by + 1) * bhgt;
+                uint64_t nm = tag_mix(hb, (a - bp) & 16383);
+                if (whole) bt_set(a, nm & ~(1ull << 63));
+                else if (bt_psig[a] == nm && bt_pres[a] == bt_prev[a]) bt_set(a, bt_prev[a]);   /* no change */
+                else {
+                    uint64_t r = (tag_mix(bt_prev[a], nm) & ~(1ull << 63)) | (bt_prev[a] & 1ull << 63);
+                    bt_set(a, r);
+                    bt_psig[a] = nm; bt_pres[a] = r;
+                }
+            }
+    }
+    tp_on = 0;
+    for (int k = 0; k < ntex; k++) {
+        Tex *e = &texs[k];
+        if (!e->direct) continue;
+        e->direct = 0;
+        int tw = 1 << ((e->tex0 >> 26) & 15), th = 1 << ((e->tex0 >> 30) & 15);
+        if (tw > 1024) tw = 1024;
+        if (th > 1024) th = 1024;
+        int cw = x + w > tw ? tw - x : w, ch = y + h > th ? th - y : h;
+        if (cw <= 0 || ch <= 0) continue;
+        if (!((psm == CT32 && cw == w) || (psm == T8 && e->idx && cw == w) || (psm == T4 && e->idx))) continue;
+        by_hash_skipped += len;                    /* (without the pool: a second hash of the data) */
+        uint64_t cid = tex_cid(bp, bw, psm, tw, th, 0);   /* what it holds after this transfer */
+        if (e->pi && pool[e->pi - 1].cid == cid) { /* that already */
+            e->stamp = stamp; e->ctag = 0;
+            cnt_pdir_same++; px_pdir_same += (uint64_t)cw * ch;
+            continue;
+        }
+        int i = pool_find(cid, e->idx, tw, th);
+        if (i >= 0) {                              /* a pooled texture holds it: no write */
+            tex_attach(e, i);
+            e->stamp = stamp; e->ctag = 0; e->ndw = 0;
+            cnt_pdir_hit++; px_pdir_hit += (uint64_t)cw * ch;
+            continue;
+        }
+        if (x == 0 && y == 0 && cw == tw && ch == th) { tex_fresh(e, e->idx, tw, th); cnt_pdir_new++; }   /* the old one stays pooled */
+        else if (!tex_owned(e)) { cnt_pdir_shared++; continue; }   /* shared: decoded again when next used */
+        if (!e->tex) continue;                     /* no texture memory: stays stale */
+        if (psm == CT32 || psm == T8) be_tex_write(e->tex, x, y, cw, ch, data);
+        else {                                     /* T4: two pixels a byte, the first in the low nibble */
+            uint8_t *b = malloc((size_t)cw * ch);
+            if (!b) { e->stamp = 0; if (e->pi) pool_name(e->pi - 1, 0); continue; }
+            for (int yy = 0; yy < ch; yy++)
+                for (int xx = 0; xx < cw; xx++) {
+                    size_t j = (size_t)yy * w + xx;
+                    b[(size_t)yy * cw + xx] = (uint8_t)((data[j >> 1] >> ((j & 1) * 4)) & 15);
+                }
+            be_tex_write(e->tex, x, y, cw, ch, b);
+            free(b);
+        }
+        if (e->pi) pool_name(e->pi - 1, cid);
+        e->ndw = 0;
+        e->stamp = stamp;
+        e->ctag = 0;
+        cnt_direct++;
+        px_direct += (uint64_t)cw * ch;
+    }
+}
+
 void ff12_gpu_image(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, int h, const uint8_t *data, size_t len)
 {
     PZ_SCOPE(gpuimg);
     if (!ff12_gpu_on) return;
     if (wt_n && (!data || !wt_viamem)) wt_apply(data, bp, bw, x, y, w, h);
-    if (!data) { up_n = 0; return; }
+    if (!data) { up_n = 0; tp_on = 0; return; }
+    if (texpool_on()) { texpool_image(bp, bw, psm, x, y, w, h, data, len); return; }
     if (up_n && up_bp == bp && up_bw == bw && up_psm == psm && up_x == x && up_y == y && up_w == w && up_h == h) {
         uint64_t hsh = tag_mix((uint64_t)bp | (uint64_t)bw << 14 | (uint64_t)psm << 20, (uint64_t)x | (uint64_t)y << 16 |
                                (uint64_t)w << 32 | (uint64_t)h << 48);
@@ -1135,6 +1474,46 @@ static BeTex *tex_get(uint64_t t0, uint64_t texa, int *tw_out, int *th_out)
             if (c->tex0 == key && c->texa == kta && c->clut_ver == cv && c->used < e->used) e = c;
         }
     }
+    uint64_t cid = 0;
+    if (texpool_on()) {                            /* --texpool: a pooled texture with this content */
+        cid = tex_cid(tbp, tbw, psm, tw, th, kta);
+        int i = pool_find(cid, clutted, tw, th);
+        if (i >= 0) {
+            if (!e) {
+                if (ntex < MAX_TEX) e = &texs[ntex++];
+                else {
+                    e = &texs[0];
+                    for (int k = 1; k < MAX_TEX; k++) if (texs[k].used < e->used) e = &texs[k];
+                }
+                tex_drop(e);
+                free(e->pst);
+                memset(e, 0, sizeof *e);
+            }
+            free(e->pst);
+            e->pst = NULL;
+            tex_attach(e, i);
+            e->tex0 = key; e->texa = kta; e->clut_ver = cv; e->stamp = stamp; e->used = ++use_clock; e->idx = clutted;
+            e->tw = tw; e->th = th; e->ctag = ct; e->ndw = 0; e->direct = 0;
+            cnt_pdec_hit++; px_pdec_hit += (uint64_t)tw * th;
+            return e->tex;
+        }
+        cnt_pdec_miss++;
+        {   /* why: blocks without a transfer's name, or a content not (or no longer) pooled; FF12_TEXPOOL_LOG=<frame> */
+            static uint64_t seen[4096];
+            static long long from = -2;
+            static int lim = 80;
+            if (from == -2) { const char *ev = getenv("FF12_TEXPOOL_LOG"); from = ev ? atoll(ev) : -1; }
+            int was = seen[cid & 4095] == cid;
+            if (cid_unnamed) cnt_pmiss_unnamed++; else if (was) cnt_pmiss_gone++; else cnt_pmiss_first++;
+            if (from >= 0 && (long long)hle_frame >= from && lim > 0) {
+                lim--;
+                LOG("TEXPOOL f%llu miss: TEX0 %09llx tbp %04x tbw %u psm %d %dx%d: %d blocks without a name%s, %d copies\n",
+                    (unsigned long long)hle_frame, (unsigned long long)key, tbp, tbw, psm, tw, th, cid_unnamed,
+                    was ? " (named so before)" : " (new name)", ndup);
+            }
+            seen[cid & 4095] = cid;
+        }
+    }
     ff12_gpu_flush();                              /* the texture object changes: queued draws first */
     int lst = 0;
     const uint8_t *lin = (psm == T8 || psm == T4 || psm == CT32) ? gs_pending_rect(tbp, tbw, psm, tw, th, &lst) : NULL;
@@ -1147,12 +1526,11 @@ static BeTex *tex_get(uint64_t t0, uint64_t texa, int *tw_out, int *th_out)
                 e = &texs[0];
                 for (int k = 1; k < MAX_TEX; k++) if (texs[k].used < e->used) e = &texs[k];
             }
-            be_tex_free(e->tex);
+            tex_drop(e);
             free(e->pst);
             memset(e, 0, sizeof *e);
         } else if (e->idx != clutted || e->tw != tw || e->th != th) {
-            be_tex_free(e->tex);
-            e->tex = NULL;
+            tex_drop(e);
         }
         free(e->pst);
         e->pst = NULL;
@@ -1169,8 +1547,10 @@ static BeTex *tex_get(uint64_t t0, uint64_t texa, int *tw_out, int *th_out)
                         o[(size_t)y * tw + x] = (uint8_t)((lin[i >> 1] >> ((i & 1) * 4)) & 15);
                     }
             } else for (int y = 0; y < th; y++) memcpy(px + (size_t)y * tw, lin + (size_t)y * lst * 4, (size_t)tw * 4);
+            if (cid) tex_fresh(e, clutted, tw, th);
             if (e->tex) be_tex_write(e->tex, 0, 0, tw, th, px);
             else e->tex = be_tex_new(tw, th, clutted ? BE_L8 : BE_RGBA8, px);
+            if (e->pi) pool_name(e->pi - 1, cid);
             free(px);
         }
         return e->tex;
@@ -1180,7 +1560,7 @@ static BeTex *tex_get(uint64_t t0, uint64_t texa, int *tw_out, int *th_out)
         gs_mem_need(tbp, tbw, psm, sx0 * ppw, sy0 * pph, (sx1 + 1 - sx0) * ppw, (sy1 + 1 - sy0) * pph);
     else gs_mem_need(tbp, tbw, psm, 0, 0, tw, th);
     gs_need_why = 0;
-    if (e && aligned) {                            /* known texture, page-aligned: only the (sampled) pages that changed */
+    if (e && aligned && tex_owned(e)) {            /* known texture, page-aligned: only the (sampled) pages that changed */
         int pw = ppw, ph = pph;
         uint32_t bwp = pbwp;
         if (!e->pst && (e->pst = malloc((size_t)pgx * pgy * sizeof *e->pst)) != NULL)
@@ -1207,6 +1587,7 @@ static BeTex *tex_get(uint64_t t0, uint64_t texa, int *tw_out, int *th_out)
             if (!part) e->stamp = stamp;           /* all of it is current (else the pages' stamps tell) */
             e->used = ++use_clock;
             e->ctag = part ? 0 : ct;
+            if (e->pi) pool_name(e->pi - 1, part ? 0 : cid);
             return e->tex;
         }
     }
@@ -1218,12 +1599,11 @@ static BeTex *tex_get(uint64_t t0, uint64_t texa, int *tw_out, int *th_out)
             e = &texs[0];
             for (int k = 1; k < MAX_TEX; k++) if (texs[k].used < e->used) e = &texs[k];
         }
-        be_tex_free(e->tex);
+        tex_drop(e);
         free(e->pst);
         memset(e, 0, sizeof *e);
     } else if (e->idx != clutted || e->tw != tw || e->th != th) {   /* the same key: same size and format */
-        be_tex_free(e->tex);
-        e->tex = NULL;
+        tex_drop(e);
     }
     free(e->pst);                                  /* decoded whole below: one stamp for all */
     e->pst = NULL;
@@ -1233,8 +1613,10 @@ static BeTex *tex_get(uint64_t t0, uint64_t texa, int *tw_out, int *th_out)
     if (px) {
         if (clutted) gs_decode_index(psm, tbp, tbw, 0, 0, tw, th, (uint8_t *)px, tw);
         else gs_decode_rgba(psm, tbp, tbw, 0, 0, tw, th, texa, px, tw);
+        if (texpool_on()) tex_fresh(e, clutted, tw, th);
         if (e->tex) be_tex_write(e->tex, 0, 0, tw, th, px);
         else e->tex = be_tex_new(tw, th, clutted ? BE_L8 : BE_RGBA8, px);
+        if (e->pi) pool_name(e->pi - 1, cid);
         free(px);
     }
     return e->tex;
@@ -2531,6 +2913,17 @@ void ff12_gpu_stats(void)
             "%llu; small transfers kept pending %llu\n", (unsigned long long)cnt_texlin,
             (unsigned long long)gs_lazyrd_stats[0], (unsigned long long)gs_lazyrd_stats[1],
             (unsigned long long)gs_lazyrd_stats[2]);
+    if (texpool_on())
+        LOG("GPU texture pool @frame %llu: %d entries, %u KB; direct updates: pooled %llu (%llu px), held already %llu "
+            "(%llu px), written into a new texture %llu, shared (left to decode) %llu; decodes: pooled %llu (%llu px), "
+            "decoded %llu (unnamed blocks %llu, no longer pooled %llu, new content %llu); new GPU textures %llu, reused %llu, evicted %llu, named %llu; second data hash skipped %llu KB\n",
+            (unsigned long long)hle_frame, pool_n, (unsigned)(pool_bytes >> 10), (unsigned long long)cnt_pdir_hit,
+            (unsigned long long)px_pdir_hit, (unsigned long long)cnt_pdir_same, (unsigned long long)px_pdir_same,
+            (unsigned long long)cnt_pdir_new, (unsigned long long)cnt_pdir_shared, (unsigned long long)cnt_pdec_hit,
+            (unsigned long long)px_pdec_hit, (unsigned long long)cnt_pdec_miss, (unsigned long long)cnt_pmiss_unnamed,
+            (unsigned long long)cnt_pmiss_gone, (unsigned long long)cnt_pmiss_first, (unsigned long long)cnt_pool_new,
+            (unsigned long long)cnt_pool_reuse, (unsigned long long)cnt_pool_evict, (unsigned long long)cnt_pool_name,
+            (unsigned long long)(by_hash_skipped >> 10));
     if (lz_on())
         LOG("GPU lazy target writes: %llu kept, %llu drawn in, %llu dropped, %d pending\n", (unsigned long long)cnt_lz_q,
             (unsigned long long)cnt_lz_flush, (unsigned long long)cnt_lz_drop, lz_n);

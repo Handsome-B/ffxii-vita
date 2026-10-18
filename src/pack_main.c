@@ -541,7 +541,8 @@ HLE_FN(ff12_snd_cmd)
    presents), --lazyrd 0 (small transfers swizzled at once; CLUTs and textures not read from pending transfers; default 2),
    --lazywt 1 (GS memory's pixels written into a render target only when the GPU next uses it: fewer scenes),
    --onepass 1 (two-pass alpha tests drawn as one pass where they can be: no batch split where their primitives
-   overlap; sceGxm reads the target's pixel for ZB_ONLY and RGB_ONLY) */
+   overlap; sceGxm reads the target's pixel for ZB_ONLY and RGB_ONLY),
+   --texpool N (GPU textures pooled by content: 1 on with 24 MB, N > 1: N MB; default 0, host FF12_TEXPOOL=N) */
 int ff12_vu1prof_opt, ff12_gsprof_opt;
 int hle_pack_host_arg(int argc, char **argv, int *i)
 {
@@ -556,6 +557,7 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     if (!strcmp(argv[*i], "--native2") && *i + 1 < argc) { extern int ff12_native2_opt; ff12_native2_opt = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--lazyrd") && *i + 1 < argc) { extern int gs_lazyrd; gs_lazyrd = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--lazywt") && *i + 1 < argc) { extern int ff12_gpu_lazywt; ff12_gpu_lazywt = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--texpool") && *i + 1 < argc) { extern int ff12_texpool; ff12_texpool = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--gsprof") && *i + 1 < argc) { ff12_gsprof_opt = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--gsthread") && *i + 1 < argc) { ff12_gfxq_on = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--onepass") && *i + 1 < argc) { extern int ff12_gpu_onepass; ff12_gpu_onepass = atoi(argv[++*i]); return 1; }
