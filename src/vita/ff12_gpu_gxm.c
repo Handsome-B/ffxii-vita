@@ -16,6 +16,7 @@
 #include <psp2/gxm.h>
 #include <psp2/kernel/sysmem.h>
 #include <psp2/kernel/processmgr.h>
+#include <psp2/kernel/threadmgr.h>
 #include "hle.h"
 #include "hle_prof.h"
 #include "hle_vita_gxm.h"
@@ -525,6 +526,41 @@ void be_tex_free(BeTex *t)
     free(t);
 }
 
+/* ------------------------------------------------------------------ GPU busy time (--gpubusy 1)
+   A thread on the third core polls the fence word every 50 us and timestamps each epoch's completion; a scene's GPU
+   work starts at the later of its submission (sceGxmEndScene) and the previous completion, so the busy time is the sum
+   of (completion - that start). Epochs that complete between two polls count as one span (an idle gap among them is
+   counted as busy: at most ~50 us each). The display's own scenes (no fence) fall into the next span. */
+extern int ff12_gpu_busy_opt;                      /* ff12_gpu.c */
+#define GB_RING 4096u
+static uint64_t gb_submit[GB_RING];               /* the CPU time each epoch was submitted (us) */
+static volatile uint64_t gb_busy_us;
+static volatile uint32_t gb_spans;
+static SceUID gb_thread = -1;
+static int gb_main(SceSize args, void *argp)
+{
+    (void)args; (void)argp;
+    uint32_t last = *(volatile uint32_t *)fence;
+    uint64_t last_t = (uint64_t)sceKernelGetProcessTimeWide();
+    for (;;) {
+        uint32_t v = *(volatile uint32_t *)fence;
+        if (v != last && v - last < GB_RING) {
+            uint64_t t = (uint64_t)sceKernelGetProcessTimeWide();
+            uint64_t s = gb_submit[(last + 1) % GB_RING];
+            uint64_t start = s > last_t ? s : last_t;
+            if (t > start) gb_busy_us += t - start;
+            gb_spans++;
+            last = v;
+            last_t = t;
+        } else if (v != last) {
+            last = v;
+            last_t = (uint64_t)sceKernelGetProcessTimeWide();
+        }
+        sceKernelDelayThread(50);
+    }
+    return 0;
+}
+
 /* ------------------------------------------------------------------ render targets, depth */
 static BeRt *srt;                                  /* the open scene's target and depth buffer */
 static BeZb *szb;
@@ -534,6 +570,14 @@ static void scene_end(void)
     SceGxmNotification nf;                         /* the GPU writes the epoch once the scene's fragments are done */
     nf.address = fence;
     nf.value = ep_cur;
+    if (ff12_gpu_busy_opt && fence) {
+        gb_submit[ep_cur % GB_RING] = (uint64_t)sceKernelGetProcessTimeWide();
+        if (gb_thread < 0) {
+            gb_thread = sceKernelCreateThread("ff12_gpubusy", gb_main, 0x40, 0x1000, 0, SCE_KERNEL_CPU_MASK_USER_2, NULL);
+            if (gb_thread >= 0) sceKernelStartThread(gb_thread, 0, NULL);
+            LOG("GPU busy monitor: %s\n", gb_thread >= 0 ? "started on core 2" : "NOT started");
+        }
+    }
     sceGxmEndScene(CTX, NULL, fence ? &nf : NULL);
     ep_cur++;
     srt = NULL;
@@ -824,6 +868,15 @@ void be_stats(void)
             (unsigned long long)(all / 1000), line, (unsigned long long)rd_n, (unsigned long long)rd_px,
             (unsigned long long)(rd_us / 1000));
         rd_us = rd_px = rd_n = 0;
+        if (ff12_gpu_busy_opt) {                   /* the GPU's busy time against the wall time since the last stats */
+            static uint64_t t_last, b_last;
+            uint64_t t = (uint64_t)sceKernelGetProcessTimeWide(), b = gb_busy_us;
+            if (t_last)
+                LOG("GPU busy since the last stats: %llu ms of %llu ms (%.1f%%), %u spans\n",
+                    (unsigned long long)((b - b_last) / 1000), (unsigned long long)((t - t_last) / 1000),
+                    100.0 * (double)(b - b_last) / (double)(t - t_last), (unsigned)gb_spans);
+            t_last = t; b_last = b; gb_spans = 0;
+        }
         LOG("GPU draws since the last stats: %llu; uniforms %llu ms, sceGxmDraw %llu ms%s\n", (unsigned long long)dr_n,
             (unsigned long long)(dr_us[0] / 1000), (unsigned long long)(dr_us[1] / 1000),
             ff12_gpu_null ? " (--gpunull: not issued)" : "");
