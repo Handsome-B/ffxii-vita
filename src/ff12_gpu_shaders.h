@@ -92,6 +92,53 @@ static const char *const vs_native_gxm __attribute__((unused)) =
     "  v_position = float4(xh * u_scale.x - p.w, yh * u_scale.y - p.w, p.z * u_xf.w * 2.0 - p.w, p.w);\n"
     "}\n";
 
+/* render mode 2's vertex shader (BeNative2): the transform, the lighting (two 4-direction light matrices, 6 light
+   colours and an ambient, times the vertex colour, clamped, by a flag at least the vertex colour) - the strip loop's
+   maths in float; S T 1 (the GS's S / Q, T / Q with Q = 1 / w) */
+static const char *const vs_native2_src __attribute__((unused)) =
+    "attribute vec3 a_pos;\n"
+    "attribute vec3 a_nrm;\n"
+    "attribute vec4 a_col;\n"
+    "attribute vec2 a_st;\n"
+    "uniform vec2 u_scale;\n"
+    "uniform vec4 u_m0, u_m1, u_m2, u_m3, u_l0, u_l1, u_l2, u_l3, u_l4, u_l5, u_k0, u_k1, u_k2, u_k3, u_k4, u_k5, u_k6;\n"
+    "uniform vec4 u_par, u_xf;\n"
+    "varying vec4 v_col;\n"
+    "varying vec3 v_stq;\n"
+    "void main() {\n"
+    "  vec4 p = u_m0 * a_pos.x + u_m1 * a_pos.y + u_m2 * a_pos.z + u_m3;\n"
+    "  vec4 la = max(u_l0 * a_nrm.x + u_l1 * a_nrm.y + u_l2 * a_nrm.z, 0.0);\n"
+    "  vec4 lb = max(u_l3 * a_nrm.x + u_l4 * a_nrm.y + u_l5 * a_nrm.z, 0.0);\n"
+    "  vec3 lit = u_k0.xyz * la.x + u_k1.xyz * la.y + u_k2.xyz * la.z + u_k3.xyz * lb.x + u_k4.xyz * lb.y + u_k5.xyz * lb.z + u_k6.xyz;\n"
+    "  vec4 c = clamp(a_col * vec4(lit, u_k6.w), 0.0, 1.0);\n"
+    "  if (u_par.x < 0.5) c.rgb = max(c.rgb, a_col.rgb);\n"
+    "  v_col = floor(c * 255.0);\n"
+    "  v_stq = vec3(a_st, 1.0);\n"
+    "  float xh = p.x + (u_xf.z - u_xf.x) * p.w, yh = p.y + (u_xf.z - u_xf.y) * p.w;\n"
+    "  gl_Position = vec4(xh * u_scale.x - p.w, yh * u_scale.y - p.w, p.z * u_xf.w * 2.0 - p.w, p.w);\n"
+    "}\n";
+static const char *const vs_native2_gxm __attribute__((unused)) =
+    "void main(float3 a_pos, float3 a_nrm, float4 a_col, float2 a_st, uniform float2 u_scale, uniform float4 u_m0,\n"
+    "          uniform float4 u_m1, uniform float4 u_m2, uniform float4 u_m3, uniform float4 u_l0, uniform float4 u_l1,\n"
+    "          uniform float4 u_l2, uniform float4 u_l3, uniform float4 u_l4, uniform float4 u_l5, uniform float4 u_k0,\n"
+    "          uniform float4 u_k1, uniform float4 u_k2, uniform float4 u_k3, uniform float4 u_k4, uniform float4 u_k5,\n"
+    "          uniform float4 u_k6, uniform float4 u_par, uniform float4 u_xf,\n"
+    "          float4 out v_position : POSITION, float4 out v_col : TEXCOORD0, float3 out v_stq : TEXCOORD1,\n"
+    "          float3 out v_pix : TEXCOORD2) {\n"
+    "  float4 p = u_m0 * a_pos.x + u_m1 * a_pos.y + u_m2 * a_pos.z + u_m3;\n"
+    "  float4 la = max(u_l0 * a_nrm.x + u_l1 * a_nrm.y + u_l2 * a_nrm.z, 0.0);\n"
+    "  float4 lb = max(u_l3 * a_nrm.x + u_l4 * a_nrm.y + u_l5 * a_nrm.z, 0.0);\n"
+    "  float3 lit = u_k0.xyz * la.x + u_k1.xyz * la.y + u_k2.xyz * la.z + u_k3.xyz * lb.x + u_k4.xyz * lb.y + u_k5.xyz * lb.z + u_k6.xyz;\n"
+    "  float4 c = clamp(a_col * float4(lit, u_k6.w), 0.0, 1.0);\n"
+    "  if (u_par.x < 0.5) c.xyz = max(c.xyz, a_col.xyz);\n"
+    "  v_col = floor(c * 255.0);\n"
+    "  v_stq = float3(a_st, 1.0);\n"
+    "  float xh = p.x + (u_xf.z - u_xf.x) * p.w;\n"
+    "  float yh = p.y + (u_xf.z - u_xf.y) * p.w;\n"
+    "  v_pix = float3(xh, yh, p.w);\n"
+    "  v_position = float4(xh * u_scale.x - p.w, yh * u_scale.y - p.w, p.z * u_xf.w * 2.0 - p.w, p.w);\n"
+    "}\n";
+
 /* the Vita: the same shaders in Cg, for the system's shader compiler (vitaGL's GLSL translator is not used) */
 static const char *const vs_cg __attribute__((unused)) =
     "void main(float3 a_pos, float4 a_col, float3 a_stq, uniform float2 u_scale,\n"

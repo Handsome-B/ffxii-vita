@@ -24,7 +24,7 @@
 #define Q_BYTES (16u << 20)
 #define Q_CHUNK (256u << 10)                       /* data bytes per record at most */
 #define GQ_AHEAD 2                                 /* presents the game may queue before it waits */
-enum { R_WRAP, R_DATA, R_TAG, R_PRESENT, R_GIF, R_PATH1, R_NVS, R_FRAME };
+enum { R_WRAP, R_DATA, R_TAG, R_PRESENT, R_GIF, R_PATH1, R_NVS, R_FRAME, R_NVS2 };
 typedef struct { uint32_t kind, a, nb, pad; uint64_t frame, b; uint8_t fill[32]; } Rec;   /* 64 bytes */
 
 extern int ff12_gfxq_on;                           /* --gsthread (pack_main.c) */
@@ -161,7 +161,7 @@ static int slot(const Rec *r)
     case R_PRESENT: return S_PRESENT;
     case R_GIF: return S_GIF0 + (int)(r->a & 3);
     case R_PATH1: return S_PATH1;
-    case R_NVS: return S_NVS;
+    case R_NVS: case R_NVS2: return S_NVS;
     default: return S_FRAME;
     }
 }
@@ -237,6 +237,13 @@ static int gs_main(SceSize args, void *argp)
         }
         case R_PATH1: { GZ_SCOPE(rec_path1); gs_path1_kick(d, 0); break; }
         case R_NVS: { GZ_SCOPE(rec_native); gs_native_vs(r->b, d, d + sizeof(BeNative), (int)r->a); break; }
+        case R_NVS2: {                             /* BeNative2, a vertices, then the indices (the rest) */
+            GZ_SCOPE(rec_native);
+            const uint8_t *vx = d + sizeof(BeNative2), *ix = vx + (size_t)r->a * sizeof(VtxN2);
+            int ni = (int)((r->nb - sizeof(BeNative2) - (size_t)r->a * sizeof(VtxN2)) / 2);
+            gs_native_vs2(r->b, d, vx, (int)r->a, (const uint16_t *)ix, ni);
+            break;
+        }
         case R_FRAME: { GZ_SCOPE(rec_vblank); ff12_frame_block(r->b, r->frame); break; }
         case R_PRESENT: {
             { GZ_SCOPE(rec_present); do_present(r); }
@@ -407,6 +414,18 @@ void ff12_gsq_native_vs(uint64_t prim, const void *u, const void *v, int nv)
     r->kind = R_NVS; r->a = (uint32_t)nv; r->nb = nb; r->b = prim;
     memcpy(r + 1, u, sizeof(BeNative));
     memcpy((uint8_t *)(r + 1) + sizeof(BeNative), v, (size_t)nv * sizeof(VtxN));
+    q_publish(&q2, rec_bytes(nb));
+}
+
+void ff12_gsq_native_vs2(uint64_t prim, const void *u, const void *v, int nv, const uint16_t *idx, int ni)
+{
+    uint32_t nb = (uint32_t)(sizeof(BeNative2) + (size_t)nv * sizeof(VtxN2) + (size_t)ni * 2);
+    Rec *r = q_reserve(&q2, rec_bytes(nb));
+    r->kind = R_NVS2; r->a = (uint32_t)nv; r->nb = nb; r->b = prim;
+    uint8_t *p = (uint8_t *)(r + 1);
+    memcpy(p, u, sizeof(BeNative2));
+    memcpy(p + sizeof(BeNative2), v, (size_t)nv * sizeof(VtxN2));
+    memcpy(p + sizeof(BeNative2) + (size_t)nv * sizeof(VtxN2), idx, (size_t)ni * 2);
     q_publish(&q2, rec_bytes(nb));
 }
 

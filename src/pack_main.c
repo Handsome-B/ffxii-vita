@@ -343,6 +343,7 @@ int ff12_gs_fwd;
 void ff12_gsq_gif(int path, const uint8_t *d, uint32_t nq) __attribute__((weak));
 void ff12_gsq_path1(const uint8_t *vu1mem, uint32_t qw) __attribute__((weak));
 void ff12_gsq_native_vs(uint64_t prim, const void *u, const void *v, int nv) __attribute__((weak));
+void ff12_gsq_native_vs2(uint64_t prim, const void *u, const void *v, int nv, const uint16_t *idx, int ni) __attribute__((weak));
 void ff12_gsq_frame(uint64_t prev, uint64_t frame) __attribute__((weak));
 void ff12_to_gif(int path, const uint8_t *d, uint32_t nq)
 {
@@ -358,6 +359,11 @@ void ff12_to_native_vs(uint64_t prim, const void *u, const void *v, int nv)
 {
     if (ff12_gs_fwd) ff12_gsq_native_vs(prim, u, v, nv);
     else gs_native_vs(prim, u, v, nv);
+}
+void ff12_to_native_vs2(uint64_t prim, const void *u, const void *v, int nv, const uint16_t *idx, int ni)
+{
+    if (ff12_gs_fwd) ff12_gsq_native_vs2(prim, u, v, nv, idx, ni);
+    else gs_native_vs2(prim, u, v, nv, idx, ni);
 }
 void ff12_to_frame(uint64_t prev, uint64_t frame) { ff12_gsq_frame(prev, frame); }
 
@@ -526,8 +532,9 @@ HLE_FN(ff12_snd_cmd)
 /* the pack's options (host command line, Vita args.txt): --rtsync N (see ff12_gpu.h), --gpu 0, --rtmem 1,
    --gpunull 1, --fsvar 0, --vu1prof 1 (VU1 time by program every 600 frames, as FF12_VU1PROF), --nativevs 1 (render
    mode 1 on the GPU's vertex shader, as FF12_NATIVE_VS=1), --native2 N (render mode 2 without its microcode: 1 the
-   same GS packets, 2 straight to the GS's primitive intake, 3 on the GPU's native vertex shader; as FF12_NATIVE2=N,
-   FF12_NATIVE2=check compares every call with the microcode), --gpubusy 1 (Vita: the GPU's busy time in the stats),
+   same GS packets, 2 straight to the GS's primitive intake, 3 transformed by the GPU (render mode 1's vertex
+   shader), 4 lit and transformed by its own vertex shader; as FF12_NATIVE2=N, FF12_NATIVE2=check compares every call
+   with the microcode), --gpubusy 1 (Vita: the GPU's busy time in the stats),
    --fbprobe 1 (Vita: which fragment-shader spelling reads the target's colour, logged at the first draw),
    --gsthread 1 (Vita: VIF1 / VU1 / GS / GPU work and the present on a thread of their own, core 1; 2: VIF1 / VU1 on
    core 1, GS / GPU and the present on core 2), --gsprof 1 (with --gsthread 2: the GS thread's time by zone, every 600

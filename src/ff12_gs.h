@@ -48,6 +48,8 @@ void gs_native_tris(uint64_t prim, int set_prim, const GsVertex *v, int nv, cons
 int gs_native_tris_h(uint64_t prim, const GsHVertex *v, int nv);
 struct BeNativeS;
 int gs_native_vs(uint64_t prim, const void *u, const void *v, int nv);   /* BeNative, VtxN (ff12_gpu_be.h) */
+/* render mode 2's triangles (ni indices into nv vertices) for its vertex shader: BeNative2, VtxN2 */
+int gs_native_vs2(uint64_t prim, const void *u, const void *v, int nv, const uint16_t *idx, int ni);
 /* the GS's intake from the VIF1 / VU1 side (pack_main.c): direct, or queued for the GS thread (--gsthread 2) */
 extern int ff12_gs_fwd;
 /* a pending transfer's linear data holding a rectangle at a buffer's origin (--lazyrd), or NULL */
@@ -57,6 +59,7 @@ extern uint64_t gs_lazyrd_stats[4];
 void ff12_to_gif(int path, const uint8_t *d, uint32_t nq);
 void ff12_to_path1(const uint8_t *vu1mem, uint32_t qw);
 void ff12_to_native_vs(uint64_t prim, const void *u, const void *v, int nv);
+void ff12_to_native_vs2(uint64_t prim, const void *u, const void *v, int nv, const uint16_t *idx, int ni);
 void ff12_to_frame(uint64_t prev, uint64_t frame);
 void ff12_frame_block(uint64_t prev, uint64_t frame);
 /* host debug view: the display buffer (DISPFB2, else FRAME_1) as 24-bit RGB, w x h; returns 0 when none */

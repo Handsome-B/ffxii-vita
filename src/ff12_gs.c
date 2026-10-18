@@ -1412,6 +1412,23 @@ int gs_native_vs(uint64_t prim, const void *u, const void *v, int nv)
     return 1;
 }
 
+/* render mode 2's triangles for its vertex shader (PRIM written first); 0 = not possible */
+int gs_native_vs2(uint64_t prim, const void *u, const void *v, int nv, const uint16_t *idx, int ni)
+{
+    if (!ff12_gpu_on || !ff12_gpu_native2_ok()) return 0;
+    gs_regs.prim = prim;
+    vn = 0;
+    int ctxt = (gs_regs.prmodecont & 1) ? (int)((prim >> 9) & 1) : (int)((gs_regs.prmode >> 9) & 1);
+    uint32_t type = (uint32_t)prim & 7;
+    uint32_t attr = (gs_regs.prmodecont & 1) ? (uint32_t)prim : (((uint32_t)gs_regs.prmode & ~7u) | type);
+    if (ni >= 3) {
+        PZ_SCOPE(gsdraw);
+        ff12_gpu_native2_tris(attr | type, ctxt, (const BeNative2 *)u, (const VtxN2 *)v, nv, idx, ni);
+        gs_stats[0] += (uint64_t)(ni / 3);
+    }
+    return 1;
+}
+
 /* PATH1 fast path, any packed layout of ST / RGBAQ / UV / XYZF2 / XYZ2 (one or more XYZ a loop) for triangles: the
    registers as gif_qword would set them, a vertex at each XYZ (as vertex_kick builds it), drawn as one run; the GS
    registers are left as the general path leaves them. 0 = not such a tag (FF12_GIFFAST=1: only ST RGBAQ XYZF2). */

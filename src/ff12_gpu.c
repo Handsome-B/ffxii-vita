@@ -35,6 +35,7 @@ static void sct_key(const void *k);               /* the batch's Key (flush) */
 #define be_draw(d, v, n) (sct_draw((d), 0, (n)), be_draw((d), (v), (n)))
 #define be_draw_native(d, u, v, nv, idx, ni) (sct_draw((d), 1, (ni)), be_draw_native((d), (u), (v), (nv), (idx), (ni)))
 #define be_draw_batch(d, v, nv, idx, ni, u)                                                                               (((u) || !(idx) ? sct_draw((d), (u) != NULL, (u) ? (ni) : (nv)) : (void)0),                                           be_draw_batch((d), (v), (nv), (idx), (ni), (u)))
+#define be_draw_native2(d, u, v, nv, idx, ni) (sct_draw((d), 1, (ni)), be_draw_native2((d), (u), (v), (nv), (idx), (ni)))
 #define be_rt_write(r, x, y, w, h, px) (sct_rt_write((r), (x), (y), (w), (h)), be_rt_write((r), (x), (y), (w), (h), (px)))
 #define be_rt_read(r, x, y, w, h, px) (sct_rt_read((r), (x), (y), (w), (h)), be_rt_read((r), (x), (y), (w), (h), (px)))
 #define be_rt_free(r) (sct_rt_free(r), be_rt_free(r))
@@ -1348,6 +1349,9 @@ static uint16_t nib[3 * BATCH_V];
 static int nnv, nni;
 static BeNative nun;
 static float ns0 = 1e30f, ns1 = -1e30f, nt0 = 1e30f, nt1 = -1e30f;
+static int nkind = 1;                              /* the native batch's shader: 1 render mode 1's, 2 render mode 2's */
+static VtxN2 nvb2[BATCH_V];                        /* (2: its vertices and uniforms) */
+static BeNative2 nun2;
 static Key bkey;
 static int bkey_ok;
 static float bb_x0 = 1e9f, bb_y0 = 1e9f, bb_x1 = -1e9f, bb_y1 = -1e9f;   /* the batch's bounding box (pixels) */
@@ -1710,7 +1714,8 @@ void ff12_gpu_flush(void)
     if (nrun) { d.nrun = nrun + 1; d.run = run_end; }
     lz_pre(&d);
     if (native) {                                  /* clip space: drawn within the scissor */
-        if (bv_placed) be_draw_batch(&d, nvb, nn_v, nib, nn_i, &nun);
+        if (nkind == 2) be_draw_native2(&d, &nun2, nvb2, nn_v, nib, nn_i);
+        else if (bv_placed) be_draw_batch(&d, nvb, nn_v, nib, nn_i, &nun);
         else be_draw_native(&d, &nun, nvb, nn_v, nib, nn_i);
         bb_x0 = bb_y0 = -1e9f;
         bb_x1 = bb_y1 = 1e9f;
@@ -2350,7 +2355,7 @@ void ff12_gpu_native_tris(uint32_t prim, int ctxt, const BeNative *u0, const Vtx
     u.xf[1] = (float)((gs_regs.xyoffset[ctxt] >> 32) & 0xFFFF) / 16.0f;
     u.xf[2] = 0.5f - 1.0f / 64.0f;                 /* as put() */
     u.xf[3] = zpsm == Z24 ? 1.0f / 16777216.0f : (zpsm == Z16 || zpsm == Z16S) ? 1.0f / 65536.0f : 1.0f / 4294967296.0f;
-    if (nbv || !bkey_ok || nnv + nv > BATCH_V || nni + 3 * ntri > 3 * BATCH_V || !kc_eq ||
+    if (nbv || !bkey_ok || nkind != 1 || nnv + nv > BATCH_V || nni + 3 * ntri > 3 * BATCH_V || !kc_eq ||
         memcmp(&u, &nun, sizeof u) != 0) {
         {   /* debug: FF12_NVHIST=<from frame>: why native batches end (every 300 frames) */
             static long long from = -2;
@@ -2376,6 +2381,7 @@ void ff12_gpu_native_tris(uint32_t prim, int ctxt, const BeNative *u0, const Vtx
         kc_eq = 1;
         bkey_ok = 1;
         nun = u;
+        nkind = 1;
     }
     uint16_t base = (uint16_t)nnv;
     memcpy(nvb + nnv, v, (size_t)nv * sizeof *v);
@@ -2395,6 +2401,43 @@ void ff12_gpu_native_tris(uint32_t prim, int ctxt, const BeNative *u0, const Vtx
         if (t > nt1) nt1 = t;
     }
     stat_draws += (uint64_t)ntri;
+}
+
+/* render mode 2's triangles (ni indices into its nv vertices) for its vertex shader: batched with the neighbours of
+   the same GS state and uniforms */
+int ff12_gpu_native2_ok(void) { return be_native2_ok(); }
+void ff12_gpu_native2_tris(uint32_t prim, int ctxt, const BeNative2 *u0, const VtxN2 *v, int nv, const uint16_t *idx, int ni)
+{
+    if (nv <= 0 || ni < 3 || nv > BATCH_V || ni > 3 * BATCH_V) return;
+    Key k;
+    key_cur(&k, prim, ctxt);
+    BeNative2 u = *u0;
+    int zpsm = (int)((k.zbuf >> 24) & 15) | 0x30;
+    u.xf[0] = (float)(gs_regs.xyoffset[ctxt] & 0xFFFF) / 16.0f;
+    u.xf[1] = (float)((gs_regs.xyoffset[ctxt] >> 32) & 0xFFFF) / 16.0f;
+    u.xf[2] = 0.5f - 1.0f / 64.0f;                 /* as put() */
+    u.xf[3] = zpsm == Z24 ? 1.0f / 16777216.0f : (zpsm == Z16 || zpsm == Z16S) ? 1.0f / 65536.0f : 1.0f / 4294967296.0f;
+    if (nbv || !bkey_ok || nkind != 2 || nnv + nv > BATCH_V || nni + ni > 3 * BATCH_V || !kc_eq ||
+        memcmp(&u, &nun2, sizeof u) != 0) {
+        ff12_gpu_flush();
+        bkey = k;
+        kc_eq = 1;
+        bkey_ok = 1;
+        nun2 = u;
+        nkind = 2;
+    }
+    uint16_t base = (uint16_t)nnv;
+    memcpy(nvb2 + nnv, v, (size_t)nv * sizeof *v);
+    nnv += nv;
+    for (int i = 0; i < ni; i++) nib[nni + i] = (uint16_t)(base + idx[i]);
+    nni += ni;
+    for (int i = 0; i < nv; i++) {                 /* the texels sampled (Q = 1) */
+        if (v[i].s < ns0) ns0 = v[i].s;
+        if (v[i].s > ns1) ns1 = v[i].s;
+        if (v[i].t < nt0) nt0 = v[i].t;
+        if (v[i].t > nt1) nt1 = v[i].t;
+    }
+    stat_draws += (uint64_t)(ni / 3);
 }
 
 /* ------------------------------------------------------------------ display */
@@ -2558,6 +2601,7 @@ int ff12_gpu_display_rgb(uint64_t dispfb, uint8_t *rgb, int w, int h)
 /* ------------------------------------------------------------------ scene trace (FF12_SCENETRACE, host debug) */
 #undef be_draw
 #undef be_draw_native
+#undef be_draw_native2
 #undef be_rt_write
 #undef be_rt_read
 #undef be_rt_free

@@ -30,12 +30,12 @@ struct BeZb { GLuint rb; };
 static GLuint prog;
 static GLint u_scale, u_tsize, u_toff, u_mode, u_clamp, u_atest, u_afix, u_tex, u_pal, u_palon;
 /* the native render modes' program (the same fragment shader): its uniform locations, swapped in by use_prog */
-static GLuint prog_g, prog_n;
-static GLint loc[2][10], un_m[4], un_cs, un_par, un_xf;
+static GLuint prog_g, prog_n, prog_n2;
+static GLint loc[3][10], un_m[4], un_cs, un_par, un_xf, u2_m[4], u2_l[6], u2_k[7], u2_par, u2_xf;
 static void use_prog(int native)
 {
     GLint *l = loc[native];
-    prog = native ? prog_n : prog_g;
+    prog = native == 2 ? prog_n2 : native ? prog_n : prog_g;
     u_scale = l[0]; u_tsize = l[1]; u_toff = l[2]; u_mode = l[3]; u_clamp = l[4]; u_atest = l[5]; u_afix = l[6];
     u_tex = l[7]; u_pal = l[8]; u_palon = l[9];
 }
@@ -149,6 +149,32 @@ int be_init(void)
             }
         }
         LOG("GPU: native vertex shader %s\n", prog_n ? "ready" : "NOT available");
+    }
+    {   /* render mode 2's vertex shader with the same fragment shader (optional) */
+        GLuint vn = compile(VS_TYPE, vs_native2_src);
+        if (vn) {
+            prog_n2 = glCreateProgram();
+            glAttachShader(prog_n2, vn);
+            glAttachShader(prog_n2, fs);
+            glBindAttribLocation(prog_n2, 0, "a_pos");
+            glBindAttribLocation(prog_n2, 1, "a_col");
+            glBindAttribLocation(prog_n2, 2, "a_st");
+            glBindAttribLocation(prog_n2, 3, "a_nrm");
+            glLinkProgram(prog_n2);
+            GLint okn = 0;
+            glGetProgramiv(prog_n2, GL_LINK_STATUS, &okn);
+            if (!okn) prog_n2 = 0;
+            else {
+                char nm[8];
+                get_locs(prog_n2, loc[2]);
+                for (int i = 0; i < 4; i++) { snprintf(nm, sizeof nm, "u_m%d", i); u2_m[i] = glGetUniformLocation(prog_n2, nm); }
+                for (int i = 0; i < 6; i++) { snprintf(nm, sizeof nm, "u_l%d", i); u2_l[i] = glGetUniformLocation(prog_n2, nm); }
+                for (int i = 0; i < 7; i++) { snprintf(nm, sizeof nm, "u_k%d", i); u2_k[i] = glGetUniformLocation(prog_n2, nm); }
+                u2_par = glGetUniformLocation(prog_n2, "u_par");
+                u2_xf = glGetUniformLocation(prog_n2, "u_xf");
+            }
+        }
+        LOG("GPU: render mode 2 vertex shader %s\n", prog_n2 ? "ready" : "NOT available");
     }
     u_scale = glGetUniformLocation(prog, "u_scale");
     u_tsize = glGetUniformLocation(prog, "u_tsize");
@@ -333,6 +359,8 @@ static GLenum bf(int f)
 void be_stats(void) {}
 
 static void draw_any(const BeDraw *d, const Vtx *v, int n, const VtxN *vn, const uint16_t *idx, int ni, const BeNative *u);
+static const VtxN2 *dv2;                           /* draw_any's render-mode-2 batch (with du2) */
+static const BeNative2 *du2;
 void be_draw(const BeDraw *d, const Vtx *v, int n) { draw_any(d, v, n, NULL, NULL, 0, NULL); }
 void be_draw_i(const BeDraw *d, const Vtx *v, int nv, const uint16_t *idx, int ni) { (void)nv; draw_any(d, v, 0, NULL, idx, ni, NULL); }
 int be_native_ok(void) { return prog_n != 0; }
@@ -360,11 +388,21 @@ void be_draw_batch(const BeDraw *d, const void *v, int nv, const uint16_t *idx, 
     else be_draw(d, v, nv);
 }
 int be_onepass_ok(int pass2, int zwrite, int cmask) { (void)pass2; (void)zwrite; (void)cmask; return 0; }   /* no fetch */
+int be_native2_ok(void) { return prog_n2 != 0; }
+void be_draw_native2(const BeDraw *d, const BeNative2 *u, const VtxN2 *v, int nv, const uint16_t *idx, int ni)
+{
+    if (!prog_n2 || nv <= 0 || ni <= 0) return;
+    dv2 = v;
+    du2 = u;
+    draw_any(d, NULL, 0, NULL, idx, ni, NULL);
+    dv2 = NULL;
+    du2 = NULL;
+}
 static void draw_any(const BeDraw *d, const Vtx *v, int n, const VtxN *vn, const uint16_t *idx, int ni, const BeNative *u)
 {
     extern int ff12_gpu_null;                      /* --gpunull 1: no GL work per batch (profiling the CPU side) */
     if (ff12_gpu_null) return;
-    use_prog(u != NULL);
+    use_prog(du2 ? 2 : u != NULL);
     BeRt *r = d->rt;
     glBindFramebuffer(GL_FRAMEBUFFER, r->fbo);
     glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, d->zb ? d->zb->rb : 0);
@@ -430,6 +468,17 @@ static void draw_any(const BeDraw *d, const Vtx *v, int n, const VtxN *vn, const
         glUniform4fv(un_cs, 1, u->cs);
         glUniform4fv(un_par, 1, u->par);
         glUniform4fv(un_xf, 1, u->xf);
+    } else if (du2) {                              /* render mode 2: its vertex shader's inputs and uniforms */
+        for (int i = 0; i < 4; i++) glEnableVertexAttribArray((GLuint)i);
+        glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(VtxN2), &dv2[0].x);
+        glVertexAttribPointer(1, 4, GL_FLOAT, GL_FALSE, sizeof(VtxN2), &dv2[0].c[0]);
+        glVertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, sizeof(VtxN2), &dv2[0].s);
+        glVertexAttribPointer(3, 3, GL_FLOAT, GL_FALSE, sizeof(VtxN2), &dv2[0].nx);
+        for (int i = 0; i < 4; i++) glUniform4fv(u2_m[i], 1, du2->m + 4 * i);
+        for (int i = 0; i < 6; i++) glUniform4fv(u2_l[i], 1, du2->l + 4 * i);
+        for (int i = 0; i < 7; i++) glUniform4fv(u2_k[i], 1, du2->k + 4 * i);
+        glUniform4fv(u2_par, 1, du2->par);
+        glUniform4fv(u2_xf, 1, du2->xf);
     } else set_attribs(v);
     PZ_SCOPE(gpudraw);
     int cnt = idx ? ni : n, nrun = d->pass2 && d->nrun > 1 ? d->nrun : 1;

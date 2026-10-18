@@ -11,24 +11,27 @@
  *                TEX0 (A+D) + one strip tag + ST RGBA XYZ2 a vertex, kicked; then, when mem[0].x > 0, a second pass
  *                with x negated, the next set of matrices, its own depth offset and lighting flag, after the GIF
  *                packet at quadword 0x22.
- * A variant of the strip loop with back-face culling (0x280-0x484, 2 images) is not done here. The mode is recognised by
- * FNV-1a 64 hashes of the modules' code (no microcode in this file). Data layout and maths: work/NATIVE_MODE2.md.
+ *   0x280-0x484  (2 images) the strip loop with back-face culling instead: the same per vertex, not pipelined, all
+ *                1/w by DIV, and each triangle's 2D cross product against mem[0].y (0x80; 0 in the mirrored pass).
+ * The mode is recognised by FNV-1a 64 hashes of the modules' code (no microcode in this file). Data layout and maths:
+ * work/NATIVE_MODE2.md.
  *
  * The native run reproduces the microcode's arithmetic exactly (the VU model of the translator: operands from memory
  * clamped, IEEE single in the FPU's round-toward-zero + flush-to-zero mode, products rounded before they are added)
- * and makes the same memory writes, so the packets are the same bits:
+ * and makes the same memory writes in the same order (the pipelined loops' loads between the stores included), so the
+ * packets and VU1 memory are the same bits:
  *   --native2 1 (FF12_NATIVE2=1)  the packets in VU1 memory, kicked as the microcode kicks them;
  *   --native2 2 (FF12_NATIVE2=2)  the same memory, the strips straight to the GS's primitive intake (no GIF parse;
  *                                 with --gsthread 2 the packets, as 1);
  *   --native2 3 (FF12_NATIVE2=3)  the GPU form: the skinning and the lighting here (exact), the transform on the GPU
  *                                 (the native vertex shader of render mode 1, its uniforms), the drawn triangles as a
  *                                 list; no packet (frames: float-level differences in the models' pixels);
+ *   --native2 4 (FF12_NATIVE2=4)  the GPU form with render mode 2's own vertex shader: the lighting on the GPU too
+ *                                 (BeNative2 / VtxN2; without that shader, 3);
  *   FF12_NATIVE2=check            the microcode runs; the native run on a copy of the VU1 state is compared with it
  *                                 on every call: the kicked packets bit for bit, VU1 data memory, the registers.
- * Known differences of 1 and 2 from the microcode, none in the packets: the registers are not left as the microcode
- * leaves them; the skinning pass's extra vertices (a vertex count that is not a multiple of the loop's 3 or 2: the
- * microcode transforms the words before the input) are written to the same places, but a matrix they read there may be
- * one the microcode reads before its last outputs are written (seen in about 0.1% of the calls). */
+ * The registers are not left as the microcode leaves them (FF12_N2POISON=1 sets them to junk after each native call:
+ * no later program was seen to read them). */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -52,22 +55,28 @@ static uint64_t fnv(const uint8_t *p, size_t n)
 #define SKIN_A 0x100
 #define LIT_A 0x280
 #define LIT_B 0x387
-static const uint64_t H_SETUP = 0xe9239b37486fe7cbull, H_LIT = 0x0f7806cce0f2ba1cull;
+#define LIT2_B 0x485                               /* the strip loop with back-face culling */
+static const uint64_t H_SETUP = 0xe9239b37486fe7cbull, H_LIT = 0x0f7806cce0f2ba1cull, H_LIT2 = 0xfa17721f2f92bcbcull;
 static const struct { u32 end; uint64_t hash; } skin_mod[3] = {
     {0x13a, 0xeba3a609dd830754ull},                /* rigid: one matrix a vertex */
     {0x14b, 0x2e8a01fb83ea7d01ull},                /* two weighted matrices */
     {0x161, 0xbb7872ec4f749fc3ull}};               /* three */
 
-/* render mode 2 in this image: the skinning module's matrices a vertex (1..3), 0 = not the mode (cached per image) */
+/* render mode 2 in this image: the skinning module's matrices a vertex (1..3) | 16 for the culling strip loop; 0 = not
+   the mode (cached per image) */
 static int mode2_image(const uint8_t *micro, uint64_t img)
 {
     static struct { uint64_t img; int v; } cache[64];
     static int next;
     for (int i = 0; i < 64; i++) if (cache[i].img == img && img) return cache[i].v;
-    int v = 0;
-    if (fnv(micro + 8 * SETUP_A, 8 * (SETUP_B - SETUP_A)) == H_SETUP && fnv(micro + 8 * LIT_A, 8 * (LIT_B - LIT_A)) == H_LIT)
+    int v = 0, lit = 0;
+    if (fnv(micro + 8 * SETUP_A, 8 * (SETUP_B - SETUP_A)) == H_SETUP) {
+        if (fnv(micro + 8 * LIT_A, 8 * (LIT_B - LIT_A)) == H_LIT) lit = 1;
+        else if (fnv(micro + 8 * LIT_A, 8 * (LIT2_B - LIT_A)) == H_LIT2) lit = 2;
+    }
+    if (lit)
         for (int k = 0; k < 3; k++)
-            if (fnv(micro + 8 * SKIN_A, 8 * (skin_mod[k].end - SKIN_A)) == skin_mod[k].hash) { v = k + 1; break; }
+            if (fnv(micro + 8 * SKIN_A, 8 * (skin_mod[k].end - SKIN_A)) == skin_mod[k].hash) { v = (k + 1) | (lit == 2 ? 16 : 0); break; }
     cache[next].img = img;
     cache[next].v = v;
     next = (next + 1) & 63;
@@ -166,36 +175,208 @@ static void m2_setup(uint8_t *d)
 /* ------------------------------------------------------------------ skinning (0x100) */
 /* input vertex j at mem[75].x + 4j: position (floats), normal (integers, 1.15), matrix offsets (x [, y, z]), weights;
    output at mem[77].x + 2j: position, normal (xyz); matrices (4 columns) at mem[77].z + offset */
+/* the matrix palette's columns, clamped, cached for a pass when its quadwords are not among the pass's outputs */
+static float pal_c[64][16];
+static uint8_t pal_ok[64];
+static int pal_on;
+static u32 pal_mb, pal_n;
+static void pal_init(u32 mb, u32 cnt, u32 out, u32 n, int per)
+{
+    int16_t sn = (int16_t)n;
+    int iters = sn > 0 ? (sn + per - 1) / per : 1;
+    int jmin = sn - per * iters;
+    int olo = (int)(out & 0x3FF) + 2 * jmin, ohi = (int)(out & 0x3FF) + 2 * sn;   /* outputs [olo, ohi) */
+    int plo = (int)(mb & 0x3FF), phi = plo + 4 * (int)cnt;                       /* palette [plo, phi) */
+    pal_on = cnt > 0 && cnt <= 64 && olo >= 0 && ohi <= 1024 && phi <= 1024 && (phi <= olo || plo >= ohi);
+    pal_mb = mb & 0x3FF;
+    pal_n = cnt;
+    if (pal_on) memset(pal_ok, 0, cnt);
+}
+/* the 4 columns at the palette offset (16 floats, clamped) */
+static inline const float *pal_get(const uint8_t *d0, u32 off, float tmp[16])
+{
+    uint8_t *d = (uint8_t *)d0;
+    if (pal_on && !(off & 3) && (off >> 2) < pal_n) {
+        float *c = pal_c[off >> 2];
+        if (!pal_ok[off >> 2]) {
+            for (int i = 0; i < 16; i++) c[i] = cf(qa(d, pal_mb + off + (u32)(i >> 2))[i & 3]);
+            pal_ok[off >> 2] = 1;
+        }
+        return c;
+    }
+    for (int i = 0; i < 16; i++) tmp[i] = cf(qa(d, pal_mb + off + (u32)(i >> 2))[i & 3]);
+    return tmp;
+}
+
+/* the loops' order of loads and stores, kept: the extra vertices before the input (a count that is not a multiple of
+   the loop's 3 or 2) read words there as matrix offsets, and a matrix there can overlap outputs - the microcode's
+   software-pipelined loops load the next turn's inputs (and the two-matrix loops the next turn's first matrix)
+   between the current turn's stores. VF18 / VF19 as the loops leave them go to the culling strip loop (cull_a / b). */
+static float cull_a[2], cull_b[2];                 /* VF18 / VF19 x y (the culling strip loop) */
+typedef struct { u32 w[4]; } Q4;
+static inline Q4 ldq(uint8_t *d, u32 qw) { Q4 q; memcpy(q.w, qa(d, qw), 16); return q; }
+static inline void lcol(uint8_t *d, u32 a, int c, float *dst)   /* column c of the matrix at a, clamped */
+{
+    const u32 *q = qa(d, a + (u32)c);
+    for (int l = 0; l < 4; l++) dst[l] = cf(q[l]);
+}
+static inline void lmat(uint8_t *d, u32 off, float *m)            /* the 4 columns at the palette offset */
+{
+    if (pal_on && !(off & 3) && (off >> 2) < pal_n) { memcpy(m, pal_get(d, off, m), 64); return; }
+    for (int c = 0; c < 4; c++) lcol(d, pal_mb + off, c, m + 4 * c);
+}
+static inline void sq3(uint8_t *d, u32 qw, const float v[3]) { u32 *o = qa(d, qw); o[0] = fb(v[0]); o[1] = fb(v[1]); o[2] = fb(v[2]); }
+/* p' = M (p, 1) and n' = M n (xyz), times the weight w unless rigid */
+static inline void xform(const float *m, const float p[3], const float n[3], float w, int weighted, float po[3], float no[3])
+{
+    for (int l = 0; l < 3; l++) {
+        float a = ((m[l] * p[0] + m[4 + l] * p[1]) + m[8 + l] * p[2]) + m[12 + l];
+        float b = (m[l] * n[0] + m[4 + l] * n[1]) + m[8 + l] * n[2];
+        if (weighted) { a = a * w; b = b * w; }
+        po[l] = a;
+        no[l] = b;
+    }
+}
+
 static void m2_skin(uint8_t *d, int bones)
 {
     u32 n = ilw(d, 76, 0), in = ilw(d, 75, 0), mb = ilw(d, 77, 2), out = ilw(d, 77, 0);
     float s = cf(qa(d, 1)[0]);                      /* x scale: 1, -1 (the second pass) */
     int per = bones == 1 ? 3 : 2;
-    u32 i = n;
-    do {
-        for (int k = per; k > 0; k--) {
-            u32 j = (i - (u32)k) & 0xFFFF;
-            u32 *P = qa(d, in + 4 * j), *N = qa(d, in + 4 * j + 1), *X = qa(d, in + 4 * j + 2), *W = qa(d, in + 4 * j + 3);
-            float px = cf(P[0]) * s, py = cf(P[1]), pz = cf(P[2]);
-            float nx = itof(N[0], 15) * s, ny = itof(N[1], 15), nz = itof(N[2], 15);
-            float po[3], no[3];
-            for (int b = 0; b < bones; b++) {
-                u32 a = (mb + (X[b] & 0xFFFF)) & 0xFFFF;
-                const u32 *c0 = qa(d, a), *c1 = qa(d, a + 1), *c2 = qa(d, a + 2), *c3 = qa(d, a + 3);
-                float wb = bones == 1 ? 1.0f : cf(W[b]);
-                for (int l = 0; l < 3; l++) {
-                    float p = ((cf(c0[l]) * px + cf(c1[l]) * py) + cf(c2[l]) * pz) + cf(c3[l]);
-                    float q = (cf(c0[l]) * nx + cf(c1[l]) * ny) + cf(c2[l]) * nz;
-                    if (bones > 1) { p = p * wb; q = q * wb; }
-                    if (b == 0) { po[l] = p; no[l] = q; }
-                    else { po[l] = po[l] + p; no[l] = no[l] + q; }
-                }
+    pal_init(mb, ilw(d, 77, 3), out, n, per);
+    pal_mb = mb;                                   /* (the palette base for every offset, cached or not) */
+    u32 i = n, v2 = (in + 4 * n) & 0xFFFF, v4 = (out + 2 * n) & 0xFFFF;
+    if (bones == 1) {                              /* rigid: 3 a turn (vertex 1 2 3 at -12 -8 -4: P, N, offset) */
+        Q4 N1 = ldq(d, v2 - 11), N2 = ldq(d, v2 - 7), N3 = ldq(d, v2 - 3);
+        u32 x1 = ilw(d, v2 - 10, 0), x2 = ilw(d, v2 - 6, 0), x3 = ilw(d, v2 - 2, 0);
+        Q4 P1 = ldq(d, v2 - 12), P2 = ldq(d, v2 - 8), P3 = ldq(d, v2 - 4);
+        do {
+            float p[3][3], nn[3][3];
+            const Q4 *PP[3] = {&P1, &P2, &P3}, *NN[3] = {&N1, &N2, &N3};
+            for (int k = 0; k < 3; k++) {
+                p[k][0] = cf(PP[k]->w[0]) * s; p[k][1] = cf(PP[k]->w[1]) * 1.0f; p[k][2] = cf(PP[k]->w[2]) * 1.0f;
+                nn[k][0] = itof(NN[k]->w[0], 15) * s; nn[k][1] = itof(NN[k]->w[1], 15) * 1.0f; nn[k][2] = itof(NN[k]->w[2], 15) * 1.0f;
             }
-            u32 *o = qa(d, out + 2 * j), *on = qa(d, out + 2 * j + 1);
-            for (int l = 0; l < 3; l++) o[l] = fb(po[l]);
-            for (int l = 0; l < 3; l++) on[l] = fb(no[l]);
+            float M1[16], M2[16], M3[16], po[3], no[3];
+            lmat(d, x1, M1);
+            lmat(d, x2, M2);
+            int c3 = !(pal_on && !(x3 & 3) && (x3 >> 2) < pal_n);   /* M3's column 3: after the first store */
+            if (!c3) lmat(d, x3, M3);
+            else for (int c = 0; c < 3; c++) lcol(d, pal_mb + x3, c, M3 + 4 * c);
+            xform(M1, p[0], nn[0], 1.0f, 0, po, no);
+            sq3(d, v4 - 6, po);
+            {
+                const u32 *q = qa(d, pal_mb + x3 + 3);
+                cull_a[0] = cf(q[0]); cull_a[1] = cf(q[1]);   /* VF18 = that column */
+                if (c3) for (int l = 0; l < 4; l++) M3[12 + l] = cf(q[l]);
+            }
+            v2 = (v2 - 12) & 0xFFFF;
+            N3 = ldq(d, v2 - 3);
+            sq3(d, v4 - 5, no);
+            N1 = ldq(d, v2 - 11);
+            P1 = ldq(d, v2 - 12);
+            xform(M2, p[1], nn[1], 1.0f, 0, po, no);
+            sq3(d, v4 - 4, po);
+            P2 = ldq(d, v2 - 8);
+            x1 = ilw(d, v2 - 10, 0);
+            x2 = ilw(d, v2 - 6, 0);
+            sq3(d, v4 - 3, no);
+            N2 = ldq(d, v2 - 7);
+            xform(M3, p[2], nn[2], 1.0f, 0, po, no);
+            sq3(d, v4 - 2, po);
+            P3 = ldq(d, v2 - 4);
+            sq3(d, v4 - 1, no);
+            x3 = ilw(d, v2 - 2, 0);
+            v4 = (v4 - 6) & 0xFFFF;
+            i = (i - 3) & 0xFFFF;
+        } while ((int16_t)i > 0);
+        return;
+    }
+    /* two or three weighted matrices: 2 a turn (vertex 1 2 at -8 -4: P, N, offsets, weights) */
+    Q4 N1 = ldq(d, v2 - 7), N2 = ldq(d, v2 - 3), P1 = ldq(d, v2 - 8), P2 = ldq(d, v2 - 4);
+    Q4 X1 = ldq(d, v2 - 6), W1 = ldq(d, v2 - 5), X2 = ldq(d, v2 - 2), W2 = ldq(d, v2 - 1);
+    float M10[16];
+    lmat(d, X1.w[0] & 0xFFFF, M10);
+    do {
+        float p1[3] = {cf(P1.w[0]) * s, cf(P1.w[1]), cf(P1.w[2])}, p2[3] = {cf(P2.w[0]) * s, cf(P2.w[1]), cf(P2.w[2])};
+        float n1[3] = {itof(N1.w[0], 15) * s, itof(N1.w[1], 15), itof(N1.w[2], 15)};
+        float n2[3] = {itof(N2.w[0], 15) * s, itof(N2.w[1], 15), itof(N2.w[2], 15)};
+        v2 = (v2 - 8) & 0xFFFF;
+        float M20[16], M11[16], M21[16], M12[16], M22[16], nM10[16];
+        Q4 nX1, nX2;
+        lmat(d, X2.w[0] & 0xFFFF, M20);
+        lmat(d, X1.w[1] & 0xFFFF, M11);
+        if (bones == 2) {
+            nX1 = ldq(d, v2 - 6);
+            lmat(d, X2.w[1] & 0xFFFF, M21);
+            nX2 = ldq(d, v2 - 2);
+        } else {
+            lmat(d, X2.w[1] & 0xFFFF, M21);
+            lmat(d, X1.w[2] & 0xFFFF, M12);
+            nX1 = ldq(d, v2 - 6);
+            lmat(d, X2.w[2] & 0xFFFF, M22);
+            nX2 = ldq(d, v2 - 2);
         }
-        i = (i - (u32)per) & 0xFFFF;
+        /* VF19: the last matrix of vertex 2, its column 0 */
+        {
+            const float *m = bones == 2 ? M21 : M22;
+            cull_b[0] = m[0]; cull_b[1] = m[1];
+        }
+        float t[3][3], u[3][3], P1o[3], N1o[3], P2o[3], N2o[3];
+        const float *m1[3] = {M10, M11, M12}, *m2[3] = {M20, M21, M22};
+        for (int b = 0; b < bones; b++) {
+            xform(m1[b], p1, n1, cf(W1.w[b]), 1, t[b], u[b]);
+        }
+        for (int l = 0; l < 3; l++) {
+            P1o[l] = t[0][l] + t[1][l];
+            N1o[l] = u[0][l] + u[1][l];
+            if (bones == 3) { P1o[l] = P1o[l] + t[2][l]; N1o[l] = N1o[l] + u[2][l]; }
+        }
+        for (int b = 0; b < bones; b++) xform(m2[b], p2, n2, cf(W2.w[b]), 1, t[b], u[b]);
+        for (int l = 0; l < 3; l++) {
+            P2o[l] = t[0][l] + t[1][l];
+            N2o[l] = u[0][l] + u[1][l];
+            if (bones == 3) { P2o[l] = P2o[l] + t[2][l]; N2o[l] = N2o[l] + u[2][l]; }
+        }
+        u32 a10 = pal_mb + (nX1.w[0] & 0xFFFF);
+        int cache10 = pal_on && !((nX1.w[0] & 0xFFFF) & 3) && ((nX1.w[0] & 0xFFFF) >> 2) < pal_n;
+        if (cache10) lmat(d, nX1.w[0] & 0xFFFF, nM10);
+        Q4 nW1, nN1, nP1, nN2, nP2, nW2;
+        if (bones == 2) {
+            nW1 = ldq(d, v2 - 5);
+            nN1 = ldq(d, v2 - 7);
+            sq3(d, v4 - 4, P1o);
+            nP1 = ldq(d, v2 - 8);
+            if (!cache10) lcol(d, a10, 0, nM10);
+            sq3(d, v4 - 3, N1o);
+            if (!cache10) lcol(d, a10, 1, nM10 + 4);
+            nN2 = ldq(d, v2 - 3);
+            nP2 = ldq(d, v2 - 4);
+            if (!cache10) lcol(d, a10, 2, nM10 + 8);
+            nW2 = ldq(d, v2 - 1);
+            if (!cache10) lcol(d, a10, 3, nM10 + 12);
+            sq3(d, v4 - 2, P2o);
+            sq3(d, v4 - 1, N2o);
+        } else {
+            if (!cache10) lcol(d, a10, 0, nM10);
+            nW1 = ldq(d, v2 - 5);
+            if (!cache10) lcol(d, a10, 1, nM10 + 4);
+            sq3(d, v4 - 4, P1o);
+            nN1 = ldq(d, v2 - 7);
+            nP1 = ldq(d, v2 - 8);
+            if (!cache10) { lcol(d, a10, 2, nM10 + 8); lcol(d, a10, 3, nM10 + 12); }
+            sq3(d, v4 - 3, N1o);
+            nN2 = ldq(d, v2 - 3);
+            nP2 = ldq(d, v2 - 4);
+            nW2 = ldq(d, v2 - 1);
+            sq3(d, v4 - 2, P2o);
+            sq3(d, v4 - 1, N2o);
+        }
+        cull_a[0] = N2o[0]; cull_a[1] = N2o[1];    /* VF18: vertex 2's normal */
+        memcpy(M10, nM10, sizeof M10);
+        X1 = nX1; X2 = nX2; W1 = nW1; W2 = nW2; N1 = nN1; P1 = nP1; N2 = nN2; P2 = nP2;
+        v4 = (v4 - 4) & 0xFFFF;
+        i = (i - 2) & 0xFFFF;
     } while ((int16_t)i > 0);
 }
 
@@ -249,6 +430,15 @@ static inline int lit_xyz(const Lit *c, const u32 *P, int efu, float v[3], float
         if (!((fb(0.0f - v[l]) >> 31) && (fb(v[l] - c->mx[l]) >> 31))) in = 0;
     return !in;
 }
+/* the culling strip loop's test of the triangle (X, Y, Z) (screen x y): the sign of its 2D cross product against
+   mem[0].y (0x80; 0 in the mirrored pass); 1 = culled (the ADC word of Z) */
+static inline int cull_test(const float X[2], const float Y[2], const float Z[2], u32 sense)
+{
+    float t1 = X[0] - Z[0], t2 = Y[1] - Z[1], t3 = X[1] - Z[1], t4 = Y[0] - Z[0];
+    float a = t1 * t2, b = t3 * t4, t = a - b;
+    return ((fb(t) >> 31) ? 0x80u : 0u) != sense;
+}
+
 /* a vertex's colour: normal Nr, vertex colour Cr */
 static inline void lit_rgba(const Lit *c, const u32 *Nr, const u32 *Cr, u32 rgba[4])
 {
@@ -272,10 +462,11 @@ static inline void lit_rgba(const Lit *c, const u32 *Nr, const u32 *Cr, u32 rgba
 
 /* the strip (the packet at mem[77].y - 2: A+D TEX0, the strip tag, 3 quadwords a vertex); returns mem[71].x as the
    microcode leaves it in VF01.x (the second pass copies it) */
-static u32 m2_lit(uint8_t *d, Direct *dv)
+static u32 m2_lit(uint8_t *d, Direct *dv, int cull)
 {
     Lit lc;
     lit_init(d, &lc);
+    u32 sense = ilw(d, 0, 1);
     u32 n = lc.n, ib = (lc.ib + n) & 0xFFFF, pb = lc.pb, cb = lc.cb, ub = lc.ub, adcw = lc.adcw;
     u32 o = (ilw(d, 77, 1) + 3 * n + 1) & 0xFFFF;  /* the end of the group (the vertices from the last group down) */
     int32_t ox = 0, oy = 0;
@@ -299,18 +490,32 @@ static u32 m2_lit(uint8_t *d, Direct *dv)
     do {
         u32 st[4][3], rgba[4][4], xyz[4][4];
         int out[4];
+        float sxy[4][2];
         for (int k = 0; k < 4; k++) {
             const u32 *e = qa(d, ib - 4 + (u32)k);
             u32 pa = (pb + (e[0] & 0xFFFF)) & 0xFFFF;
             const u32 *P = qa(d, pa), *Nr = qa(d, pa + 1), *Cr = qa(d, cb + (e[1] & 0xFFFF)), *U = qa(d, ub + (e[2] & 0xFFFF));
             float v[3], r;
-            out[k] = lit_xyz(&lc, P, k == 0, v, &r);
+            out[k] = lit_xyz(&lc, P, k == 0 && !cull, v, &r);
+            sxy[k][0] = v[0];
+            sxy[k][1] = v[1];
             for (int l = 0; l < 3; l++) st[k][l] = fb(cf(U[l]) * r);
             xyz[k][0] = vu0_ftoi(fb(v[0]), 4);
             xyz[k][1] = vu0_ftoi(fb(v[1]), 4);
             xyz[k][2] = vu0_ftoi(fb(v[2]), 0);
             xyz[k][3] = e[3];
             lit_rgba(&lc, Nr, Cr, rgba[k]);
+        }
+        /* culling (L2): the triangles (d, A, B), (c, d, A) of this group's last two and the next group's first two
+           (A B: VF18 VF19) - ADC 0x8000 at A / B -, (b, c, d) and (a, b, c): mem[33].w as d's / c's word */
+        int cdab = 0, ccda = 0;
+        if (cull) {
+            cdab = cull_test(sxy[3], cull_a, cull_b, sense);
+            ccda = cull_test(sxy[2], sxy[3], cull_a, sense);
+            if (cull_test(sxy[1], sxy[2], sxy[3], sense)) xyz[3][3] = adcw;
+            if (cull_test(sxy[0], sxy[1], sxy[2], sense)) xyz[2][3] = adcw;
+            cull_a[0] = sxy[0][0]; cull_a[1] = sxy[0][1];
+            cull_b[0] = sxy[1][0]; cull_b[1] = sxy[1][1];
         }
         /* the ADC word: a vertex outside, or one of the two before it in the group: mem[33].w; the two after a
            group's c / d (the group stored before this one): 0x8000 */
@@ -319,10 +524,17 @@ static u32 m2_lit(uint8_t *d, Direct *dv)
         if (out[2]) { xyz[2][3] = adcw; xyz[3][3] = adcw; }
         if (out[3]) xyz[3][3] = adcw;
         u32 *q;
-        q = qa(d, o - 9); q[0] = st[1][0]; q[1] = st[1][1]; q[2] = st[1][2];
-        q = qa(d, o - 12); q[0] = st[0][0]; q[1] = st[0][1]; q[2] = st[0][2];
+        if (cull) {                                /* (the store order of each loop) */
+            q = qa(d, o - 12); q[0] = st[0][0]; q[1] = st[0][1]; q[2] = st[0][2];
+            q = qa(d, o - 9); q[0] = st[1][0]; q[1] = st[1][1]; q[2] = st[1][2];
+        } else {
+            q = qa(d, o - 9); q[0] = st[1][0]; q[1] = st[1][1]; q[2] = st[1][2];
+            q = qa(d, o - 12); q[0] = st[0][0]; q[1] = st[0][1]; q[2] = st[0][2];
+        }
         q = qa(d, o - 6); q[0] = st[2][0]; q[1] = st[2][1]; q[2] = st[2][2];
         q = qa(d, o - 3); q[0] = st[3][0]; q[1] = st[3][1]; q[2] = st[3][2];
+        if (cdab) qa(d, o + 5)[3] = 0x8000;
+        if (ccda) qa(d, o + 2)[3] = 0x8000;
         memcpy(qa(d, o - 10), xyz[0], 16);
         memcpy(qa(d, o - 7), xyz[1], 16);
         if (out[2]) qa(d, o + 2)[3] = 0x8000;
@@ -350,8 +562,8 @@ static u32 m2_lit(uint8_t *d, Direct *dv)
                 dv->adc[vi] = (uint8_t)((xyz[k][3] >> 15) & 1);
                 dv->any_adc |= dv->adc[vi];
             }
-            if ((out[2] || out[3]) && v0 + 4 >= 0 && v0 + 4 < (int)n) { dv->adc[v0 + 4] = 1; dv->any_adc = 1; }
-            if (out[3] && v0 + 5 >= 0 && v0 + 5 < (int)n) { dv->adc[v0 + 5] = 1; dv->any_adc = 1; }
+            if ((out[2] || out[3] || ccda) && v0 + 4 >= 0 && v0 + 4 < (int)n) { dv->adc[v0 + 4] = 1; dv->any_adc = 1; }
+            if ((out[3] || cdab) && v0 + 5 >= 0 && v0 + 5 < (int)n) { dv->adc[v0 + 5] = 1; dv->any_adc = 1; }
         }
         ib = (ib - 4) & 0xFFFF;
         left = (left - 4) & 0xFFFF;
@@ -379,12 +591,14 @@ static u32 m2_lit(uint8_t *d, Direct *dv)
    not drawn, nor those with a vertex at w <= 0 (the GS would draw them projected through the eye; counted). The
    packet is not written. */
 static uint64_t vs_tris, vs_drawn, vs_behind, vs_runs;   /* (vs_runs: the batches) */
-static void m2_lit_vs(uint8_t *d)
+static void m2_lit_vs(uint8_t *d, int cull)
 {
     static VtxN vv[DV_MAX];
     static uint8_t outv[DV_MAX], adc[DV_MAX], beh[DV_MAX];
+    static float sxy[DV_MAX][2];
     Lit lc;
     lit_init(d, &lc);
+    u32 sense = ilw(d, 0, 1);
     u32 n = lc.n;
     const u32 *tag = qa(d, 31);
     uint64_t prim = (tag[1] >> 15) & 0x7FF;
@@ -408,7 +622,10 @@ static void m2_lit_vs(uint8_t *d)
         const u32 *P = qa(d, pa), *Nr = qa(d, pa + 1), *Cr = qa(d, lc.cb + (e[1] & 0xFFFF)), *U = qa(d, lc.ub + (e[2] & 0xFFFF));
         int k = (int)((v - n) & 3);                /* its place in the microcode's group of 4 (groups from the end) */
         float sv[3], r;
-        outv[v] = (uint8_t)lit_xyz(&lc, P, k == 0, sv, &r);
+        outv[v] = (uint8_t)lit_xyz(&lc, P, k == 0 && !cull, sv, &r);
+        sxy[v][0] = sv[0];
+        sxy[v][1] = sv[1];
+        int cl = cull && v >= 2 && cull_test(sxy[v - 2], sxy[v - 1], sxy[v], sense);
         {
             float w = ((lc.M[0][3] * cf(P[0]) + lc.M[1][3] * cf(P[1])) + lc.M[2][3] * cf(P[2])) + lc.M[3][3];
             beh[v] = !(w > 0.0f);
@@ -421,8 +638,8 @@ static void m2_lit_vs(uint8_t *d)
         o->s = cf(U[0]); o->t = cf(U[1]); o->q = cf(U[2]);
         /* the ADC word as the microcode leaves it: 0x8000 from the group before for the first two of a group, the
            box word (mem[33].w) when it or one of the two before it in its group is outside, else the table's */
-        int cross = v >= 2 && ((k == 0 && (outv[v - 1] || outv[v - 2])) || (k == 1 && outv[v - 2]));
-        int within = outv[v] || (k >= 1 && v >= 1 && outv[v - 1]) || (k >= 2 && v >= 2 && outv[v - 2]);
+        int cross = v >= 2 && ((k == 0 && (outv[v - 1] || outv[v - 2] || cl)) || (k == 1 && (outv[v - 2] || cl)));
+        int within = outv[v] || (k >= 1 && v >= 1 && outv[v - 1]) || (k >= 2 && v >= 2 && (outv[v - 2] || cl));
         u32 w = cross ? 0x8000u : within ? lc.adcw : e[3];
         adc[v] = (uint8_t)((w >> 15) & 1);
     }
@@ -440,6 +657,70 @@ static void m2_lit_vs(uint8_t *d)
     }
     vs_drawn += (uint64_t)nt;
     if (nt) { ff12_to_native_vs((prim & ~7ull) | 3, &u, tl, 3 * nt); vs_runs++; }
+}
+
+/* the strip for render mode 2's own vertex shader (--native2 4): as m2_lit_vs, but the lighting on the GPU too (the
+   vertices carry the skinned normal and the vertex colour, the light matrices are uniforms): the CPU keeps the
+   skinning and the box test (the transform and 1/w of each vertex, exact, for the ADC words); the strip's vertices
+   once, the drawn triangles as indices */
+static void m2_lit_vs2(uint8_t *d, int cull)
+{
+    static VtxN2 vv[DV_MAX];
+    static uint8_t outv[DV_MAX], beh[DV_MAX];
+    static uint16_t ix[3 * DV_MAX];
+    static float sxy[DV_MAX][2];
+    Lit lc;
+    lit_init(d, &lc);
+    u32 sense = ilw(d, 0, 1);
+    u32 n = lc.n;
+    const u32 *tag = qa(d, 31);
+    uint64_t prim = (tag[1] >> 15) & 0x7FF;
+    uint8_t ad[32];
+    memcpy(ad, qa(d, 30), 16);
+    u32 adq[4] = {qa(d, 71)[0], qa(d, 71)[1], 6, ONE};
+    memcpy(ad + 16, adq, 16);
+    ff12_to_gif(1, ad, 2);
+    if (n < 3 || n > DV_MAX) return;
+    BeNative2 u;
+    for (int i = 0; i < 4; i++)
+        for (int q = 0; q < 4; q++) u.m[4 * i + q] = lc.M[i][q];
+    for (int i = 0; i < 4; i++) u.m[4 * i + 2] += lc.zoff * lc.M[i][3];
+    for (int i = 0; i < 6; i++) for (int q = 0; q < 4; q++) u.l[4 * i + q] = lc.L[i][q];
+    for (int i = 0; i < 7; i++) for (int q = 0; q < 4; q++) u.k[4 * i + q] = lc.K[i][q];
+    u.par[0] = lc.keep ? 1.0f : 0.0f; u.par[1] = u.par[2] = u.par[3] = 0.0f;
+    memset(u.xf, 0, sizeof u.xf);
+    int ni = 0;
+    for (u32 v = 0; v < n; v++) {
+        const u32 *e = qa(d, lc.ib + v);
+        u32 pa = (lc.pb + (e[0] & 0xFFFF)) & 0xFFFF;
+        const u32 *P = qa(d, pa), *Nr = qa(d, pa + 1), *Cr = qa(d, lc.cb + (e[1] & 0xFFFF)), *U = qa(d, lc.ub + (e[2] & 0xFFFF));
+        int k = (int)((v - n) & 3);
+        float sv[3], r;
+        outv[v] = (uint8_t)lit_xyz(&lc, P, k == 0 && !cull, sv, &r);
+        sxy[v][0] = sv[0];
+        sxy[v][1] = sv[1];
+        int cl = cull && v >= 2 && cull_test(sxy[v - 2], sxy[v - 1], sxy[v], sense);
+        float px = cf(P[0]), py = cf(P[1]), pz = cf(P[2]);
+        float w = ((lc.M[0][3] * px + lc.M[1][3] * py) + lc.M[2][3] * pz) + lc.M[3][3];
+        beh[v] = !(w > 0.0f);
+        VtxN2 *o = &vv[v];
+        o->x = px; o->y = py; o->z = pz;
+        o->nx = cf(Nr[0]); o->ny = cf(Nr[1]); o->nz = cf(Nr[2]);
+        for (int l = 0; l < 4; l++) o->c[l] = cf(Cr[l]);
+        o->s = cf(U[0]); o->t = cf(U[1]);
+        int cross = v >= 2 && ((k == 0 && (outv[v - 1] || outv[v - 2] || cl)) || (k == 1 && (outv[v - 2] || cl)));
+        int within = outv[v] || (k >= 1 && v >= 1 && outv[v - 1]) || (k >= 2 && v >= 2 && (outv[v - 2] || cl));
+        u32 aw = cross ? 0x8000u : within ? lc.adcw : e[3];
+        if (v >= 2) {
+            vs_tris++;
+            if ((aw >> 15) & 1) continue;
+            if (beh[v] || beh[v - 1] || beh[v - 2]) { vs_behind++; continue; }
+            ix[ni] = (uint16_t)(v - 2); ix[ni + 1] = (uint16_t)(v - 1); ix[ni + 2] = (uint16_t)v;
+            ni += 3;
+        }
+    }
+    vs_drawn += (uint64_t)(ni / 3);
+    if (ni) { ff12_to_native_vs2((prim & ~7ull) | 3, &u, vv, (int)n, ix, ni); vs_runs++; }
 }
 
 /* ------------------------------------------------------------------ a call */
@@ -468,24 +749,30 @@ static void direct_kick(uint8_t *d, u32 at, Direct *dv)
 }
 
 /* the whole program from MSCAL 0 (bones: the skinning module) */
-static void m2_exec(uint8_t *d, int bones, KickFn kick, Direct *dv, int vs)
+static void m2_exec(uint8_t *d, int kind, const R5900VU0 *r, KickFn kick, Direct *dv, int vs)
 {
+    int bones = kind & 15, cull = kind >> 4;
+    if (cull) {                                    /* VF18 / VF19 as the caller leaves them */
+        for (int l = 0; l < 2; l++) { cull_a[l] = cf(r->vf[18].w[l]); cull_b[l] = cf(r->vf[19].w[l]); }
+    }
     m2_setup(d);
     for (int pass = 0;; pass++) {
         m2_skin(d, bones);
         if (pass) kick(d, 0x22);
         u32 v1x;
-        if (vs) {                                  /* the GPU form: no packet */
-            m2_lit_vs(d);
+        if (vs) {                                  /* the GPU forms: no packet */
+            if (vs == 2) m2_lit_vs2(d, cull);
+            else m2_lit_vs(d, cull);
             v1x = qa(d, 71)[0];
         } else {
-            v1x = m2_lit(d, dv);
+            v1x = m2_lit(d, dv, cull);
             if (dv) direct_kick(d, (ilw(d, 77, 1) - 2) & 0xFFFF, dv);
             else kick(d, (ilw(d, 77, 1) - 2) & 0xFFFF);
         }
         if ((int16_t)ilw(d, 0, 0) <= 0 || pass > 8) break;
         /* the second pass: mem[0].x = 0, depth offset mem[0].z, lighting flag mem[1].w, x negated, the next matrices */
         u32 *m0 = qa(d, 0), *m1 = qa(d, 1);
+        if (cull) m0[1] = 0;                       /* (the culling loop: the mirrored pass culls the other side) */
         m0[0] = 0;
         m0[3] = fb(1.0f * cf(m0[2]));
         u32 w = m1[3];
@@ -509,7 +796,8 @@ static void mode_init(void)
     else mode = ff12_native2_opt > 0 ? ff12_native2_opt : 0;
     if (mode) LOG("NATIVE2: render mode 2 %s\n", mode == 9 ? "checked against the microcode" : mode == 1 ? "native (packets)" :
                                                               mode == 2 ? "native (direct to the GS)" :
-                                                              "native (the GPU's vertex shader)");
+                                                              mode == 3 ? "native (the GPU's vertex shader)" :
+                                                              "native (lit and transformed by its own vertex shader)");
 }
 
 typedef struct { u32 at, n; } Kick;
@@ -521,6 +809,7 @@ static int nnk, nvk, chk_active;
 static uint8_t chk_mem[16384], chk_in[16384];
 static int chk_bones;
 static R5900VU0 chk_regs;
+static uint64_t chk_by_cull;
 static uint64_t chk_calls, chk_bad_pkt, chk_bad_mem, chk_bad_regs, chk_kick_bad, chk_vtx, chk_by_bones[4];
 static uint64_t chk_regmask[64];                   /* registers differing: VF 0-31, ACC 32, VI 33-48, others */
 
@@ -562,8 +851,9 @@ int ff12_native2_pre(const R5900VU0 *r, const uint8_t *micro, const uint8_t *dat
     chk_bones = bones;
     chk_regs = *r;
     nnk = nvk = 0;
-    m2_exec(chk_mem, bones, native_rec, NULL, 0);
-    chk_by_bones[bones]++;
+    m2_exec(chk_mem, bones, &chk_regs, native_rec, NULL, 0);
+    chk_by_bones[bones & 15]++;
+    chk_by_cull += (uint64_t)(bones >> 4);
     chk_active = 1;
     return 1;
 }
@@ -628,9 +918,12 @@ void ff12_native2_post(const R5900VU0 *r, const uint8_t *data)
     if (memcmp(&r->acc, &chk_regs.acc, 16)) { chk_regmask[32]++; rb = 1; }
     for (int i = 1; i < 32; i++) if (r->vi[i] != chk_regs.vi[i]) { chk_regmask[32 + i]++; rb = 1; }
     chk_bad_regs += (uint64_t)rb;
-    if (chk_calls % 20000 == 0) {
-        LOG("NATIVE2 check: %llu calls (rigid %llu, 2 matrices %llu, 3 %llu), packets differ %llu, memory differs %llu, "
-            "registers differ %llu; vertices %llu\n", (unsigned long long)chk_calls, (unsigned long long)chk_by_bones[1],
+    static uint64_t bucket;                        /* the totals every 50 frames too (windows of the run) */
+    if (chk_calls % 20000 == 0 || hle_frame / 50 != bucket) {
+        bucket = hle_frame / 50;
+        LOG("NATIVE2 check f%llu: %llu calls (rigid %llu, 2 matrices %llu, 3 %llu), packets differ %llu, memory differs %llu, "
+            "registers differ %llu; vertices %llu\n", (unsigned long long)hle_frame, (unsigned long long)chk_calls,
+            (unsigned long long)chk_by_bones[1],
             (unsigned long long)chk_by_bones[2], (unsigned long long)chk_by_bones[3], (unsigned long long)chk_bad_pkt,
             (unsigned long long)chk_bad_mem, (unsigned long long)chk_bad_regs, (unsigned long long)chk_vtx);
         LOG("NATIVE2 check: registers differing (calls):");
@@ -651,7 +944,7 @@ int ff12_native2_run(R5900VU0 *r, const uint8_t *micro, uint8_t *data, uint64_t 
                      void (*kick)(uint32_t qw))
 {
     mode_init();
-    if (mode != 1 && mode != 2 && mode != 3) return 0;
+    if (mode < 1 || mode > 4) return 0;
     if (addr != 0) return 0;
     int bones = mode2_image(micro, img);
     if (!bones) return 0;
@@ -673,10 +966,21 @@ int ff12_native2_run(R5900VU0 *r, const uint8_t *micro, uint8_t *data, uint64_t 
     }
     run_data = data;
     run_kick = kick;
-    int vs = mode == 3 && ff12_gpu_on && ff12_gpu_native_ok();
-    m2_exec(data, bones, kick_packet, mode == 2 && !ff12_gs_fwd ? &run_dv : NULL, vs);   /* (--gsthread 2: packets) */
+    int vs = mode == 4 && ff12_gpu_on && ff12_gpu_native2_ok() ? 2 : (mode == 3 || mode == 4) && ff12_gpu_on && ff12_gpu_native_ok();
+    m2_exec(data, bones, r, kick_packet, mode == 2 && !ff12_gs_fwd ? &run_dv : NULL, vs);   /* (--gsthread 2: packets) */
+    {   /* debug: FF12_N2POISON=1: the registers the microcode would leave (VF01-31, ACC, VI01-15, MAC, Q, P) set to
+           junk - a run whose frames stay the same shows that no later program reads them */
+        static int poison = -1;
+        if (poison < 0) poison = getenv("FF12_N2POISON") != NULL;
+        if (poison) {
+            for (int i = 1; i < 32; i++) for (int l = 0; l < 4; l++) r->vf[i].w[l] = 0x7F7FBADDu ^ (u32)(i << 8 | l);
+            for (int l = 0; l < 4; l++) r->acc.w[l] = 0xFF7FBADDu;
+            for (int i = 1; i < 16; i++) r->vi[i] = 0x3BAD ^ (u32)i;
+            r->vi[17] = 0xFF; r->vi[22] = 0x7F7FBADDu; r->vi[23] = 0x7F7FBADDu;
+        }
+    }
     run_calls++;
-    run_by_bones[bones]++;
+    run_by_bones[bones & 15]++;
     if (run_calls % 100000 == 0)
         LOG("NATIVE2: render mode 2 native %llu calls (rigid %llu, 2 matrices %llu, 3 %llu); vertex shader: %llu triangles, "
             "%llu drawn, %llu dropped with a vertex at w <= 0, %llu runs\n", (unsigned long long)run_calls,

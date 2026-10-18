@@ -24,6 +24,17 @@ typedef struct {                                   /* the native vertex shader's
     float xf[4];                                   /* XYOFFSET x, y (pixels), the pixel-centre bias, Z scale */
 } BeNative;
 
+/* render mode 2's vertex (48 bytes): the skinned position and normal, the vertex colour (the colour table's 0..1
+   floats), S T - lit and transformed by the mode-2 vertex shader (BeNative2) */
+typedef struct { float x, y, z, nx, ny, nz, c[4], s, t; } VtxN2;
+typedef struct {                                   /* the mode-2 vertex shader's uniforms */
+    float m[16];                                   /* the transform: 4 columns, GS screen x y z w (depth offset in z) */
+    float l[24];                                   /* the light directions: 6 columns (two 4-light matrices of 3) */
+    float k[28];                                   /* 6 light colours, the ambient (its w: the alpha factor) */
+    float par[4];                                  /* 1: no max with the vertex colour; 0, 0, 0 */
+    float xf[4];                                   /* XYOFFSET x, y (pixels), the pixel-centre bias, Z scale */
+} BeNative2;
+
 typedef struct BeTex BeTex;                        /* a sampled texture */
 typedef struct BeRt BeRt;                          /* a render target: RGBA8 colour, sampled as a texture too */
 typedef struct BeZb BeZb;                          /* a depth buffer */
@@ -88,6 +99,9 @@ void be_draw_batch(const BeDraw *d, const void *v, int nv, const uint16_t *idx, 
 /* the alpha test's second pass (BeDraw.pass2 1..3) can be drawn in the first one, given whether the draw writes depth
    and its colour mask (sceGxm with --onepass 1: the fragment program reads the target's pixel) */
 int be_onepass_ok(int pass2, int zwrite, int cmask);
+/* triangles of render mode 2's vertices (indices into v), lit and transformed by its vertex shader */
+void be_draw_native2(const BeDraw *d, const BeNative2 *u, const VtxN2 *v, int nv, const uint16_t *idx, int ni);
+int be_native2_ok(void);                           /* the mode-2 vertex shader is there */
 void be_stats(void);                               /* the back-end's own counters, to the log */
 
 #endif
