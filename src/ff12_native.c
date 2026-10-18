@@ -217,7 +217,7 @@ static int run_vs(R5900VU0 *r, const uint8_t *data, uint32_t top)
                     ex[1].w[3], (double)flt(ex[0].w[0]), (double)flt(ex[0].w[1]), (double)flt(ex[0].w[2]));
             }
         }
-        gs_native_vs(prim, &u, vv, (int)nloop);
+        ff12_to_native_vs(prim, &u, vv, (int)nloop);
         k++;
     }
     return 1;
@@ -266,6 +266,7 @@ int ff12_native_run(R5900VU0 *r, const uint8_t *micro, uint8_t *data, uint64_t i
             return 1;
         }
     }
+    if (ff12_gs_fwd) { run_fallback++; return 0; }   /* (--gsthread 2: GS state is the GS thread's) */
     uint32_t T = top + 2, n = vq(data, T)[3] & 0xFFFF, k = 0, j = 0;
     int np = 0, ns = 0, any_out = 0;
     static uint8_t sout[256];                      /* per strip: a vertex outside the guard band */

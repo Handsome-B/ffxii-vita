@@ -338,6 +338,29 @@ int hle_pack_display(const uint8_t **rgb, int *w, int *h)
     return ok;
 }
 
+/* GS work from the VIF1 / VU1 side: done here, or (--gsthread 2, ff12_gs_fwd) queued for the GS thread */
+int ff12_gs_fwd;
+void ff12_gsq_gif(int path, const uint8_t *d, uint32_t nq) __attribute__((weak));
+void ff12_gsq_path1(const uint8_t *vu1mem, uint32_t qw) __attribute__((weak));
+void ff12_gsq_native_vs(uint64_t prim, const void *u, const void *v, int nv) __attribute__((weak));
+void ff12_gsq_frame(uint64_t prev, uint64_t frame) __attribute__((weak));
+void ff12_to_gif(int path, const uint8_t *d, uint32_t nq)
+{
+    if (ff12_gs_fwd) ff12_gsq_gif(path, d, nq);
+    else gs_gif(path, d, nq);
+}
+void ff12_to_path1(const uint8_t *vu1mem, uint32_t qw)
+{
+    if (ff12_gs_fwd) ff12_gsq_path1(vu1mem, qw);
+    else gs_path1_kick(vu1mem, qw);
+}
+void ff12_to_native_vs(uint64_t prim, const void *u, const void *v, int nv)
+{
+    if (ff12_gs_fwd) ff12_gsq_native_vs(prim, u, v, nv);
+    else gs_native_vs(prim, u, v, nv);
+}
+void ff12_to_frame(uint64_t prev, uint64_t frame) { ff12_gsq_frame(prev, frame); }
+
 /* --gsthread 1 (Vita): VIF1 / GIF transfers go to the graphics thread (vita/ff12_gfxq.c), which calls ff12_gfx_do */
 int ff12_gfxq_on;
 int ff12_gfxq_put(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n) __attribute__((weak));
@@ -348,6 +371,55 @@ void hle_pack_gfx(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n)
     ff12_gfx_do(ch, tag, data, n, hle_frame);
 }
 
+/* once per vblank with graphics, before its first transfer (prev: the vblank before): stats and debug views. On the
+   GS side of the graphics threads (--gsthread 2), else where the transfers are done */
+void ff12_frame_block(uint64_t prev, uint64_t frame)
+{
+    (void)frame;
+    if (ff12_gpu_on) ff12_gpu_stats();
+    if (ff12_gpu_on) {   /* the frames whose displayed buffer is no render target (shown from memory, on the CPU) */
+        extern int ff12_gpu_display_has_rt(uint64_t);
+        static uint64_t nort, from = ~0ull;
+        uint64_t pm = hle_mem_read(NULL, 0x12000000u, 8);
+        uint64_t df = hle_mem_read(NULL, (pm & 2) ? 0x12000090u : 0x12000070u, 8);
+        if (!ff12_gpu_display_has_rt(df)) { if (!nort++) from = hle_frame; }
+        if (hle_frame % 600 == 0 && nort) {
+            LOG("GPU display: %llu frames shown from memory since frame %llu (DISPFB %llx now)\n",
+                (unsigned long long)nort, (unsigned long long)from, (unsigned long long)df);
+            nort = 0;
+        }
+    }
+    gs_frame_dump(prev);
+    {   /* debug: FF12_DISP_TRACE=<first>: per frame, the displayed buffer and its copyright row on the GPU */
+        static long long dt = -2;
+        if (dt == -2) { const char *e = getenv("FF12_DISP_TRACE"); dt = e ? atoll(e) : -1; }
+        if (dt >= 0 && (long long)hle_frame >= dt && (long long)hle_frame < dt + 24 && ff12_gpu_on) {
+            static uint8_t rgb[512 * 448 * 3];
+            uint64_t pm = hle_mem_read(NULL, 0x12000000u, 8);
+            uint64_t d1 = hle_mem_read(NULL, 0x12000070u, 8), d2 = hle_mem_read(NULL, 0x12000090u, 8);
+            long s1 = -1, s2 = -1;
+            if (ff12_gpu_display_rgb(d1, rgb, 512, 448)) { s1 = 0; for (int y = 418; y < 428; y++) for (int x = 100; x < 400; x++) s1 += rgb[3 * (y * 512 + x)]; }
+            if (ff12_gpu_display_rgb(d2, rgb, 512, 448)) { s2 = 0; for (int y = 418; y < 428; y++) for (int x = 100; x < 400; x++) s2 += rgb[3 * (y * 512 + x)]; }
+            LOG("DISP frame %llu PMODE %llx DISPFB1 %llx (copyright %ld) DISPFB2 %llx (copyright %ld)\n",
+                (unsigned long long)hle_frame, (unsigned long long)pm, (unsigned long long)d1, s1, (unsigned long long)d2, s2);
+        }
+    }
+    static int lt = -1;                          /* test of the Vita's display path: FF12_LIVE_TEST=<dir> */
+    static char ld[256];
+    if (lt < 0) { const char *e = getenv("FF12_LIVE_TEST"); lt = e != NULL; if (e) snprintf(ld, sizeof ld, "%s", e); }
+    if (lt && !(hle_frame & 1)) {
+        const uint8_t *rgb;
+        int w, h;
+        int ok = hle_pack_display(&rgb, &w, &h);
+        if (ok && hle_frame % 200 == 0) {
+            char p[300];
+            snprintf(p, sizeof p, "%s/live_%06llu.ppm", ld, (unsigned long long)hle_frame);
+            FILE *f = fopen(p, "wb");
+            if (f) { fprintf(f, "P6\n%d %d\n255\n", w, h); fwrite(rgb, 3, (size_t)w * h, f); fclose(f); }
+        }
+    }
+}
+
 /* one transfer's data (frame: the vblank it was sent in) */
 void ff12_gfx_do(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n, uint64_t frame)
 {
@@ -355,49 +427,10 @@ void ff12_gfx_do(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n, ui
     int vif0_aside = ch == 0 && ff12_gfxq_on;      /* VIF0 on the game's thread: none of the graphics thread's state */
     if (!gs_mem && !vif0_aside) gs_init();
     if (frame != last_frame && !vif0_aside) {
-        if (ff12_gpu_on) ff12_gpu_stats();
-        if (ff12_gpu_on) {   /* the frames whose displayed buffer is no render target (shown from memory, on the CPU) */
-            extern int ff12_gpu_display_has_rt(uint64_t);
-            static uint64_t nort, from = ~0ull;
-            uint64_t pm = hle_mem_read(NULL, 0x12000000u, 8);
-            uint64_t df = hle_mem_read(NULL, (pm & 2) ? 0x12000090u : 0x12000070u, 8);
-            if (!ff12_gpu_display_has_rt(df)) { if (!nort++) from = hle_frame; }
-            if (hle_frame % 600 == 0 && nort) {
-                LOG("GPU display: %llu frames shown from memory since frame %llu (DISPFB %llx now)\n",
-                    (unsigned long long)nort, (unsigned long long)from, (unsigned long long)df);
-                nort = 0;
-            }
-        }
-        gs_frame_dump(last_frame);
+        uint64_t prev = last_frame;
         last_frame = frame;
-        {   /* debug: FF12_DISP_TRACE=<first>: per frame, the displayed buffer and its copyright row on the GPU */
-            static long long dt = -2;
-            if (dt == -2) { const char *e = getenv("FF12_DISP_TRACE"); dt = e ? atoll(e) : -1; }
-            if (dt >= 0 && (long long)hle_frame >= dt && (long long)hle_frame < dt + 24 && ff12_gpu_on) {
-                static uint8_t rgb[512 * 448 * 3];
-                uint64_t pm = hle_mem_read(NULL, 0x12000000u, 8);
-                uint64_t d1 = hle_mem_read(NULL, 0x12000070u, 8), d2 = hle_mem_read(NULL, 0x12000090u, 8);
-                long s1 = -1, s2 = -1;
-                if (ff12_gpu_display_rgb(d1, rgb, 512, 448)) { s1 = 0; for (int y = 418; y < 428; y++) for (int x = 100; x < 400; x++) s1 += rgb[3 * (y * 512 + x)]; }
-                if (ff12_gpu_display_rgb(d2, rgb, 512, 448)) { s2 = 0; for (int y = 418; y < 428; y++) for (int x = 100; x < 400; x++) s2 += rgb[3 * (y * 512 + x)]; }
-                LOG("DISP frame %llu PMODE %llx DISPFB1 %llx (copyright %ld) DISPFB2 %llx (copyright %ld)\n",
-                    (unsigned long long)hle_frame, (unsigned long long)pm, (unsigned long long)d1, s1, (unsigned long long)d2, s2);
-            }
-        }
-        static int lt = -1;                          /* test of the Vita's display path: FF12_LIVE_TEST=<dir> */
-        static char ld[256];
-        if (lt < 0) { const char *e = getenv("FF12_LIVE_TEST"); lt = e != NULL; if (e) snprintf(ld, sizeof ld, "%s", e); }
-        if (lt && !(hle_frame & 1)) {
-            const uint8_t *rgb;
-            int w, h;
-            int ok = hle_pack_display(&rgb, &w, &h);
-            if (ok && hle_frame % 200 == 0) {
-                char p[300];
-                snprintf(p, sizeof p, "%s/live_%06llu.ppm", ld, (unsigned long long)hle_frame);
-                FILE *f = fopen(p, "wb");
-                if (f) { fprintf(f, "P6\n%d %d\n255\n", w, h); fwrite(rgb, 3, (size_t)w * h, f); fclose(f); }
-            }
-        }
+        if (ff12_gs_fwd) ff12_to_frame(prev, frame);
+        else ff12_frame_block(prev, frame);
     }
     if (ch == 1) {                                   /* VIF1: the TTE tag's upper half is two VIF codes */
         if (tag) ff12_vif1_data(tag + 8, 2);
@@ -435,7 +468,7 @@ void ff12_gfx_do(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n, ui
         }
     } else if (ch == 2 && !tag) {
         if (ff12_seq()) LOG("SEQ GIF DMA %u qw\n", n);
-        gs_gif(3, data, n);
+        ff12_to_gif(3, data, n);
     }
     static int st;
     if (!st) {
@@ -494,7 +527,8 @@ HLE_FN(ff12_snd_cmd)
    --gpunull 1, --fsvar 0, --vu1prof 1 (VU1 time by program every 600 frames, as FF12_VU1PROF), --nativevs 1 (render
    mode 1 on the GPU's vertex shader, as FF12_NATIVE_VS=1), --gpubusy 1 (Vita: the GPU's busy time in the stats),
    --fbprobe 1 (Vita: which fragment-shader spelling reads the target's colour, logged at the first draw),
-   --gsthread 1 (Vita: VIF1 / VU1 / GS / GPU work and the present on a thread of their own, core 1) */
+   --gsthread 1 (Vita: VIF1 / VU1 / GS / GPU work and the present on a thread of their own, core 1; 2: VIF1 / VU1 on
+   core 1, GS / GPU and the present on core 2) */
 int ff12_vu1prof_opt;
 int hle_pack_host_arg(int argc, char **argv, int *i)
 {

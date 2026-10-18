@@ -57,7 +57,7 @@ void rt_vu1_xgkick(R5900Ctx *c, uint32_t qw)
     extern void ff12_native_kick(const uint8_t *data, uint32_t qw);
     ff12_native_kick(data, qw);                    /* FF12_NATIVE=check */
     PZ_SCOPE(path1);                               /* the GS's intake of the packet (apart from the VU1 code) */
-    gs_path1_kick(data, qw);
+    ff12_to_path1(data, qw);
 }
 
 static void vu1_init(void)
@@ -453,7 +453,7 @@ static size_t vif1_exec(const uint32_t *buf, size_t n, const uint8_t *src)
         case 0x50: case 0x51:
             if (ff12_seq()) LOG("SEQ VIF1 DIRECT %u qw\n", imm ? imm : 65536);
             ff12_direct_buf = (const uint8_t *)d; ff12_direct_src = src ? src + 4 * (i + 1) : fifo_src(i + 1);
-            gs_gif(2, (const uint8_t *)d, imm ? imm : 65536);
+            ff12_to_gif(2, (const uint8_t *)d, imm ? imm : 65536);
             ff12_direct_buf = ff12_direct_src = NULL;
             break;
         default:

@@ -1,166 +1,241 @@
-/* ff12_gfxq.c - the graphics thread (--gsthread 1): VIF1 / VU1 / GS / GPU work on its own core.
+/* ff12_gfxq.c - the graphics threads (--gsthread 1 / 2): the GS's work on cores of its own.
  *
- * The game's thread copies each VIF1 / GIF DMA transfer (hle_pack_gfx, channels 1 and 2) into a ring and goes on; a
- * thread on core 1 takes the transfers in order and does what hle_pack_gfx did with them (ff12_gfx_do), and the
- * screen's present: the vblank that presents queues a record with the display registers as they are then, and the
- * graphics thread presents when it reaches it (the platform's present function, called back). Nothing flows back to
- * the game: its DMA completes at once as before and the VIF / GIF status reads idle. VIF0 (VU0 micro programs and
- * data, used by the game's own code) stays on the game's thread.
- * Back-pressure: the game's thread waits when the ring is full, or when it is more than GQ_AHEAD presents ahead.
- * The ring holds records of 64-byte units: a header (kind, channel, quadwords, the vblank) then the data. */
+ * The game's thread copies each VIF1 / GIF DMA transfer (hle_pack_gfx, channels 1 and 2) into a ring and goes on.
+ * --gsthread 1: a thread on core 1 takes the transfers in order and does what hle_pack_gfx did with them (ff12_gfx_do)
+ * and the screen's present. --gsthread 2: that thread (VIF1 / VU1) hands the GS's intake on - GIF packets (PATH1 kicks
+ * copied out of VU1 memory, DIRECT, PATH3), native vertex batches, the per-vblank stats, the presents - through a second
+ * ring to a thread on core 2 (the GS translation, the GPU back-end, the present).
+ * The present: the vblank that presents queues a record with the display registers as they are then, and the thread
+ * that draws presents when it reaches it (the platform's present function, called back). Nothing flows back to the
+ * game: its DMA completes at once as before and the VIF / GIF status reads idle. VIF0 (VU0 micro programs and data,
+ * used by the game's own code) stays on the game's thread.
+ * Back-pressure: a producer waits when its ring is full; the game waits when it is GQ_AHEAD presents ahead.
+ * Rings hold records of 64-byte units: a header (kind, a, bytes of data, the vblank, b), then the data. */
 #include <stdlib.h>
 #include <malloc.h>
 #include <string.h>
 #include <psp2/kernel/processmgr.h>
 #include <psp2/kernel/threadmgr.h>
 #include "hle.h"
+#include "ff12_gs.h"
+#include "ff12_gpu_be.h"
 
-#define GQ_BYTES (16u << 20)
-#define GQ_CHUNK 16384u                            /* quadwords per record at most (256 KB) */
+#define Q_BYTES (16u << 20)
+#define Q_CHUNK (256u << 10)                       /* data bytes per record at most */
 #define GQ_AHEAD 2                                 /* presents the game may queue before it waits */
-enum { GQ_WRAP, GQ_DATA, GQ_TAG, GQ_PRESENT };
-typedef struct { uint32_t kind, ch, nq, pad; uint64_t frame; uint64_t regs[5]; } GqHdr;   /* 64 bytes */
+enum { R_WRAP, R_DATA, R_TAG, R_PRESENT, R_GIF, R_PATH1, R_NVS, R_FRAME };
+typedef struct { uint32_t kind, a, nb, pad; uint64_t frame, b; uint8_t fill[32]; } Rec;   /* 64 bytes */
 
 extern int ff12_gfxq_on;                           /* --gsthread (pack_main.c) */
 void ff12_gfx_do(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n, uint64_t frame);
 extern uint64_t ff12_disp_snap[5];                 /* PMODE, DISPFB1, DISPLAY1, DISPFB2, DISPLAY2 for the present */
 extern int ff12_disp_snap_on;
 
-static uint8_t *gq;
-static volatile uint32_t gq_head, gq_tail;         /* bytes written / taken, modulo 2^32 (GQ_BYTES divides it) */
-static volatile int gq_presents;                   /* presents queued, not yet done */
-static volatile int cons_sleep, prod_sleep, gq_stop;
-static SceUID sem_data = -1, sem_space = -1, gq_thread = -1;
-static void (*present_fn)(void);
-static uint64_t st_waits_full, st_waits_ahead, st_wait_us, st_bytes, st_recs;
-
 static inline void mb(void) { __sync_synchronize(); }
 
-static int gq_main(SceSize args, void *argp)
+/* ------------------------------------------------------------------ a ring: one producer, one consumer */
+typedef struct {
+    uint8_t *buf;
+    volatile uint32_t head, tail;                  /* bytes written / taken, modulo 2^32 (Q_BYTES divides it) */
+    volatile int cons_sleep, prod_sleep;
+    SceUID sem_data, sem_space;
+    uint64_t waits, wait_us, bytes, recs;          /* the producer's waits for room; what went through */
+} Q;
+static Q q1, q2;                                   /* the game -> the VIF1 thread; the VIF1 thread -> the GS thread */
+static volatile int q_stop;
+
+static int q_init(Q *q, const char *name)
 {
-    (void)args; (void)argp;
-    LOG("GS thread: running on core 1\n");
+    q->buf = memalign(64, Q_BYTES);
+    q->sem_data = sceKernelCreateSema(name, 0, 0, 1, NULL);
+    q->sem_space = sceKernelCreateSema(name, 0, 0, 1, NULL);
+    return q->buf && q->sem_data >= 0 && q->sem_space >= 0;
+}
+static int q_room(const Q *q, uint32_t need) { return Q_BYTES - (q->head - q->tail) >= need; }
+static void q_wait_room(Q *q, uint32_t need)
+{
+    if (q_room(q, need)) return;
+    SceUInt64 t0 = sceKernelGetProcessTimeWide();
+    q->waits++;
     for (;;) {
-        uint32_t h = gq_head, t = gq_tail;
-        if (h == t) {
-            for (int spin = 0; spin < 2000 && gq_head == t; spin++) __asm__ volatile("yield");
-            if (gq_head == t) {
-                if (gq_stop) break;
-                cons_sleep = 1;
+        q->prod_sleep = 1;
+        mb();
+        if (q_room(q, need)) { q->prod_sleep = 0; break; }
+        sceKernelWaitSema(q->sem_space, 1, NULL);
+        if (q_room(q, need)) break;
+    }
+    q->wait_us += sceKernelGetProcessTimeWide() - t0;
+}
+static void q_wake(Q *q) { mb(); if (q->cons_sleep) sceKernelSignalSema(q->sem_data, 1); }
+/* room for a record of `bytes` (header included, a multiple of 64) at the head, contiguous */
+static Rec *q_reserve(Q *q, uint32_t bytes)
+{
+    uint32_t to_end = Q_BYTES - q->head % Q_BYTES;
+    if (to_end < bytes) {                          /* the rest of the ring is skipped */
+        q_wait_room(q, to_end);
+        ((Rec *)(q->buf + q->head % Q_BYTES))->kind = R_WRAP;
+        mb();
+        q->head += to_end;
+        q_wake(q);
+    }
+    q_wait_room(q, bytes);
+    return (Rec *)(q->buf + q->head % Q_BYTES);
+}
+static void q_publish(Q *q, uint32_t bytes)
+{
+    mb();
+    q->head += bytes;
+    q_wake(q);
+    q->bytes += bytes;
+    q->recs++;
+}
+static uint32_t rec_bytes(uint32_t nb) { return (64 + nb + 63) & ~63u; }
+/* the consumer: the next record (NULL: stopped and empty); q_done after it */
+static const Rec *q_next(Q *q)
+{
+    for (;;) {
+        uint32_t t = q->tail;
+        if (q->head == t) {
+            for (int spin = 0; spin < 2000 && q->head == t; spin++) __asm__ volatile("yield");
+            if (q->head == t) {
+                if (q_stop) return NULL;
+                q->cons_sleep = 1;
                 mb();
-                if (gq_head == t && !gq_stop) sceKernelWaitSema(sem_data, 1, NULL);
-                cons_sleep = 0;
+                if (q->head == t && !q_stop) sceKernelWaitSema(q->sem_data, 1, NULL);
+                q->cons_sleep = 0;
+                continue;
             }
-            continue;
         }
         mb();                                      /* the record's bytes after its head */
-        const GqHdr *r = (const GqHdr *)(gq + (t % GQ_BYTES));
-        uint32_t len = 64;
-        switch (r->kind) {
-        case GQ_WRAP: len = GQ_BYTES - t % GQ_BYTES; break;
-        case GQ_DATA:
-            ff12_gfx_do((int)r->ch, NULL, (const uint8_t *)(r + 1), r->nq, r->frame);
-            len += 16 * r->nq;
-            break;
-        case GQ_TAG:
-            ff12_gfx_do((int)r->ch, (const uint8_t *)(r + 1), NULL, 0, r->frame);
-            len += 16;
-            break;
-        case GQ_PRESENT:
-            memcpy(ff12_disp_snap, r->regs, sizeof ff12_disp_snap);
-            ff12_disp_snap_on = 1;
-            if (present_fn) present_fn();
-            ff12_disp_snap_on = 0;
-            __sync_fetch_and_sub(&gq_presents, 1);
-            break;
+        const Rec *r = (const Rec *)(q->buf + t % Q_BYTES);
+        if (r->kind == R_WRAP) {
+            mb();
+            q->tail = t + (Q_BYTES - t % Q_BYTES);
+            mb();
+            if (q->prod_sleep) { q->prod_sleep = 0; sceKernelSignalSema(q->sem_space, 1); }
+            continue;
         }
-        len = (len + 63) & ~63u;
-        mb();                                      /* done with the bytes before the tail moves */
-        gq_tail = t + len;
-        mb();
-        if (prod_sleep) { prod_sleep = 0; sceKernelSignalSema(sem_space, 1); }
+        return r;
     }
-    LOG("GS thread: stopped\n");
+}
+static void q_done(Q *q, const Rec *r)
+{
+    uint32_t len = rec_bytes(r->nb);
+    mb();                                          /* done with the bytes before the tail moves */
+    q->tail += len;
+    mb();
+    if (q->prod_sleep) { q->prod_sleep = 0; sceKernelSignalSema(q->sem_space, 1); }
+}
+
+/* ------------------------------------------------------------------ the threads */
+static SceUID th_vif = -1, th_gs = -1;
+static volatile int gq_presents;                   /* presents queued, not yet done */
+static volatile int present_wait;
+static SceUID sem_present = -1;
+static void (*present_fn)(void);
+
+static void do_present(const Rec *r)
+{
+    memcpy(ff12_disp_snap, r + 1, sizeof ff12_disp_snap);
+    ff12_disp_snap_on = 1;
+    if (present_fn) present_fn();
+    ff12_disp_snap_on = 0;
+    __sync_fetch_and_sub(&gq_presents, 1);
+    mb();
+    if (present_wait) { present_wait = 0; sceKernelSignalSema(sem_present, 1); }
+}
+
+/* a copy of a record into the GS thread's ring */
+static void fwd(const Rec *r)
+{
+    uint32_t bytes = rec_bytes(r->nb);
+    Rec *w = q_reserve(&q2, bytes);
+    memcpy(w, r, bytes);
+    q_publish(&q2, bytes);
+}
+
+static int vif_main(SceSize args, void *argp)
+{
+    (void)args; (void)argp;
+    LOG("GS threads: VIF1 / VU1%s on core 1\n", ff12_gs_fwd ? "" : " / GS / GPU");
+    const Rec *r;
+    while ((r = q_next(&q1)) != NULL) {
+        switch (r->kind) {
+        case R_DATA: ff12_gfx_do((int)r->a, NULL, (const uint8_t *)(r + 1), r->nb / 16, r->frame); break;
+        case R_TAG: ff12_gfx_do((int)r->a, (const uint8_t *)(r + 1), NULL, 0, r->frame); break;
+        case R_PRESENT: if (ff12_gs_fwd) fwd(r); else do_present(r); break;
+        }
+        q_done(&q1, r);
+    }
+    LOG("GS threads: the VIF1 thread stopped\n");
     return 0;
 }
 
+static int gs_main(SceSize args, void *argp)
+{
+    (void)args; (void)argp;
+    LOG("GS threads: GS / GPU on core 2\n");
+    const Rec *r;
+    while ((r = q_next(&q2)) != NULL) {
+        const uint8_t *d = (const uint8_t *)(r + 1);
+        switch (r->kind) {
+        case R_GIF: gs_gif((int)r->a, d, r->nb / 16); break;
+        case R_PATH1: gs_path1_kick(d, 0); break;
+        case R_NVS: gs_native_vs(r->b, d, d + sizeof(BeNative), (int)r->a); break;
+        case R_FRAME: ff12_frame_block(r->b, r->frame); break;
+        case R_PRESENT: do_present(r); break;
+        }
+        q_done(&q2, r);
+    }
+    LOG("GS threads: the GS thread stopped\n");
+    return 0;
+}
+
+static int started, failed;
 static int gq_start(void)
 {
-    if (gq_thread >= 0) return 1;
-    gq = memalign(64, GQ_BYTES);
-    sem_data = sceKernelCreateSema("ff12_gq_data", 0, 0, 1, NULL);
-    sem_space = sceKernelCreateSema("ff12_gq_space", 0, 0, 1, NULL);
-    if (gq && sem_data >= 0 && sem_space >= 0)
-        gq_thread = sceKernelCreateThread("ff12_gs", gq_main, 0x10000100, 4 << 20, 0, SCE_KERNEL_CPU_MASK_USER_1, NULL);
-    if (gq_thread < 0 || sceKernelStartThread(gq_thread, 0, NULL) < 0) {
-        LOG("GS thread: NOT started (%08x); graphics stay on the game's thread\n", (unsigned)gq_thread);
-        ff12_gfxq_on = 0;
+    if (started) return 1;
+    if (failed) return 0;
+    int split = ff12_gfxq_on == 2;
+    int ok = q_init(&q1, "ff12_q1") && (!split || q_init(&q2, "ff12_q2"));
+    sem_present = sceKernelCreateSema("ff12_present", 0, 0, 1, NULL);
+    if (ok && split) {
+        th_gs = sceKernelCreateThread("ff12_gs", gs_main, 0x10000100, 4 << 20, 0, SCE_KERNEL_CPU_MASK_USER_2, NULL);
+        ok = th_gs >= 0;
+        if (ok) ff12_gs_fwd = 1;                   /* before either thread runs */
+    }
+    if (ok) th_vif = sceKernelCreateThread("ff12_vif", vif_main, 0x10000100, 4 << 20, 0, SCE_KERNEL_CPU_MASK_USER_1, NULL);
+    ok = ok && th_vif >= 0 && sem_present >= 0;
+    if (ok && split) ok = sceKernelStartThread(th_gs, 0, NULL) >= 0;
+    if (ok) ok = sceKernelStartThread(th_vif, 0, NULL) >= 0;
+    if (!ok) {
+        LOG("GS threads: NOT started (%08x %08x); graphics stay on the game's thread\n", (unsigned)th_vif, (unsigned)th_gs);
+        ff12_gfxq_on = ff12_gs_fwd = 0;
+        failed = 1;
         return 0;
     }
+    started = 1;
     return 1;
 }
 
-/* the game's thread waits for the graphics thread while cond() holds */
-static int full_for(uint32_t need) { return GQ_BYTES - (gq_head - gq_tail) < need; }
-static void wait_while(int ahead, uint32_t need)
-{
-    SceUInt64 t0 = 0;
-    for (;;) {
-        int c = ahead ? gq_presents >= GQ_AHEAD : full_for(need);
-        if (!c) break;
-        if (!t0) { t0 = sceKernelGetProcessTimeWide(); if (ahead) st_waits_ahead++; else st_waits_full++; }
-        prod_sleep = 1;
-        mb();
-        c = ahead ? gq_presents >= GQ_AHEAD : full_for(need);
-        if (!c) { prod_sleep = 0; break; }
-        sceKernelWaitSema(sem_space, 1, NULL);
-    }
-    if (t0) st_wait_us += sceKernelGetProcessTimeWide() - t0;
-}
-
-/* room for a record of `bytes` (a multiple of 64) at the head, contiguous */
-static GqHdr *reserve(uint32_t bytes)
-{
-    uint32_t to_end = GQ_BYTES - gq_head % GQ_BYTES;
-    if (to_end < bytes) {                          /* the rest of the ring is skipped */
-        wait_while(0, to_end);
-        GqHdr *w = (GqHdr *)(gq + gq_head % GQ_BYTES);
-        w->kind = GQ_WRAP;
-        mb();
-        gq_head += to_end;
-        mb();
-        if (cons_sleep) sceKernelSignalSema(sem_data, 1);
-    }
-    wait_while(0, bytes);
-    return (GqHdr *)(gq + gq_head % GQ_BYTES);
-}
-static void publish(uint32_t bytes)
-{
-    mb();
-    gq_head += bytes;
-    mb();
-    if (cons_sleep) sceKernelSignalSema(sem_data, 1);
-    st_bytes += bytes;
-    st_recs++;
-}
-
-/* hle_pack_gfx's channels 1 and 2 when the thread is on: 1 = queued */
+/* ------------------------------------------------------------------ the game's thread */
+/* hle_pack_gfx's channels 1 and 2 when the threads are on: 1 = queued */
 int ff12_gfxq_put(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n)
 {
     if (!ff12_gfxq_on || !gq_start()) return 0;
     if (tag) {
-        GqHdr *r = reserve(128);
-        r->kind = GQ_TAG; r->ch = (uint32_t)ch; r->nq = 1; r->frame = hle_frame;
+        Rec *r = q_reserve(&q1, rec_bytes(16));
+        r->kind = R_TAG; r->a = (uint32_t)ch; r->nb = 16; r->frame = hle_frame;
         memcpy(r + 1, tag, 16);
-        publish(128);
+        q_publish(&q1, rec_bytes(16));
         return 1;
     }
     while (n) {
-        uint32_t k = n < GQ_CHUNK ? n : GQ_CHUNK, bytes = (64 + 16 * k + 63) & ~63u;
-        GqHdr *r = reserve(bytes);
-        r->kind = GQ_DATA; r->ch = (uint32_t)ch; r->nq = k; r->frame = hle_frame;
+        uint32_t k = n < Q_CHUNK / 16 ? n : Q_CHUNK / 16;
+        Rec *r = q_reserve(&q1, rec_bytes(16 * k));
+        r->kind = R_DATA; r->a = (uint32_t)ch; r->nb = 16 * k; r->frame = hle_frame;
         memcpy(r + 1, data, 16 * (size_t)k);
-        publish(bytes);
+        q_publish(&q1, rec_bytes(16 * k));
         data += 16 * (size_t)k;
         n -= k;
     }
@@ -170,38 +245,114 @@ int ff12_gfxq_put(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n)
 /* the platform's present (every second vblank): queued with the display registers as they are now; 1 = queued */
 int hle_pack_present_async(void (*fn)(void))
 {
-    if (!ff12_gfxq_on || gq_thread < 0) return 0;  /* (no graphics yet: the platform presents itself) */
+    if (!ff12_gfxq_on || !started) return 0;       /* (no graphics yet: the platform presents itself) */
     present_fn = fn;
-    wait_while(1, 0);
-    GqHdr *r = reserve(64);
-    r->kind = GQ_PRESENT; r->ch = 0; r->nq = 0; r->frame = hle_frame;
-    static const uint32_t a[5] = {0x12000000u, 0x12000070u, 0x12000080u, 0x12000090u, 0x120000A0u};
-    for (int k = 0; k < 5; k++) r->regs[k] = hle_mem_read(NULL, a[k], 8);
-    __sync_fetch_and_add(&gq_presents, 1);
-    publish(64);
-    {   /* every 600 presents: how much the game's thread waited for the graphics thread */
-        static unsigned np;
-        if (++np % 600 == 0) {
-            LOG("GS thread: %llu MB queued in %llu records; the game waited %llu ms (ring full %llu, %d presents ahead "
-                "%llu)\n", (unsigned long long)(st_bytes >> 20), (unsigned long long)st_recs,
-                (unsigned long long)(st_wait_us / 1000), (unsigned long long)st_waits_full, GQ_AHEAD,
-                (unsigned long long)st_waits_ahead);
-            st_bytes = st_recs = st_wait_us = st_waits_full = st_waits_ahead = 0;
+    static uint64_t waits, wait_us;
+    if (gq_presents >= GQ_AHEAD) {                 /* the game waits for the drawing */
+        SceUInt64 t0 = sceKernelGetProcessTimeWide();
+        for (;;) {
+            present_wait = 1;
+            mb();
+            if (gq_presents < GQ_AHEAD) { present_wait = 0; break; }
+            sceKernelWaitSema(sem_present, 1, NULL);
+            if (gq_presents < GQ_AHEAD) break;
         }
+        waits++;
+        wait_us += sceKernelGetProcessTimeWide() - t0;
     }
+    static unsigned np;
+    if (++np % 600 == 0) {                         /* every 600 presents: who waited for whom */
+        LOG("GS threads: the game waited for the drawing %llu times, %llu ms; queued %llu MB in %llu records",
+            (unsigned long long)waits, (unsigned long long)(wait_us / 1000), (unsigned long long)(q1.bytes >> 20),
+            (unsigned long long)q1.recs);
+        if (ff12_gs_fwd)
+            LOG("; VIF1 thread -> GS thread %llu MB in %llu records, the VIF1 thread waited for room %llu times, %llu ms\n",
+                (unsigned long long)(q2.bytes >> 20), (unsigned long long)q2.recs, (unsigned long long)q2.waits,
+                (unsigned long long)(q2.wait_us / 1000));
+        else LOG("\n");
+        waits = wait_us = 0;
+        q1.bytes = q1.recs = q2.bytes = q2.recs = q2.waits = q2.wait_us = 0;
+    }
+    Rec *r = q_reserve(&q1, rec_bytes(40));
+    r->kind = R_PRESENT; r->a = 0; r->nb = 40; r->frame = hle_frame;
+    static const uint32_t a[5] = {0x12000000u, 0x12000070u, 0x12000080u, 0x12000090u, 0x120000A0u};
+    uint64_t *regs = (uint64_t *)(r + 1);
+    for (int k = 0; k < 5; k++) regs[k] = hle_mem_read(NULL, a[k], 8);
+    __sync_fetch_and_add(&gq_presents, 1);
+    q_publish(&q1, rec_bytes(40));
     return 1;
 }
 
-/* the end of the run (the platform's exit, on the game's thread): the queue drained, the thread stopped; graphics go
+/* the end of the run (the platform's exit, on the game's thread): the rings drained, the threads stopped; graphics go
    back to the calling thread */
 void hle_pack_gfx_quiesce(void)
 {
-    if (gq_thread < 0 || sceKernelGetThreadId() == gq_thread) return;
-    while (gq_tail != gq_head) sceKernelDelayThread(1000);
-    gq_stop = 1;
+    if (!started) return;
+    SceUID me = sceKernelGetThreadId();
+    if (me == th_vif || me == th_gs) return;
+    while (q1.tail != q1.head || (ff12_gs_fwd && q2.tail != q2.head)) sceKernelDelayThread(1000);
+    q_stop = 1;
     mb();
-    sceKernelSignalSema(sem_data, 1);
-    sceKernelWaitThreadEnd(gq_thread, NULL, NULL);
-    gq_thread = -1;
-    ff12_gfxq_on = 0;
+    sceKernelSignalSema(q1.sem_data, 1);
+    sceKernelWaitThreadEnd(th_vif, NULL, NULL);
+    if (ff12_gs_fwd) { sceKernelSignalSema(q2.sem_data, 1); sceKernelWaitThreadEnd(th_gs, NULL, NULL); }
+    started = 0;
+    failed = 1;
+    ff12_gfxq_on = ff12_gs_fwd = 0;
+}
+
+/* ------------------------------------------------------------------ the VIF1 thread -> the GS thread (--gsthread 2) */
+void ff12_gsq_gif(int path, const uint8_t *d, uint32_t nq)
+{
+    while (nq) {
+        uint32_t k = nq < Q_CHUNK / 16 ? nq : Q_CHUNK / 16;
+        Rec *r = q_reserve(&q2, rec_bytes(16 * k));
+        r->kind = R_GIF; r->a = (uint32_t)path; r->nb = 16 * k;
+        memcpy(r + 1, d, 16 * (size_t)k);
+        q_publish(&q2, rec_bytes(16 * k));
+        d += 16 * (size_t)k;
+        nq -= k;
+    }
+}
+
+/* a PATH1 packet: its GIF tags walked to the EOP in VU1 memory (wrapping at 1024 quadwords, as gs_path1_kick reads
+   it), copied out from quadword 0 */
+void ff12_gsq_path1(const uint8_t *vu1mem, uint32_t qw)
+{
+    uint32_t n = 0;
+    for (int guard = 0; guard < 1024 && n < 1024; guard++) {
+        uint64_t t;
+        memcpy(&t, vu1mem + 16 * ((qw + n) & 0x3FF), 8);
+        uint32_t nloop = (uint32_t)(t & 0x7FFF), eop = (uint32_t)(t >> 15) & 1, flg = (uint32_t)(t >> 58) & 3;
+        uint32_t nreg = (uint32_t)(t >> 60) & 15;
+        if (!nreg) nreg = 16;
+        uint32_t data = flg == 0 ? nloop * nreg : flg == 1 ? (nloop * nreg + 1) / 2 : nloop;
+        n += 1 + data;
+        if (eop) break;
+    }
+    if (n > 1024) n = 1024;
+    Rec *r = q_reserve(&q2, rec_bytes(16 * 1024));
+    r->kind = R_PATH1; r->a = 0; r->nb = 16 * n;
+    uint8_t *o = (uint8_t *)(r + 1);
+    uint32_t s = qw & 0x3FF, first = 1024 - s < n ? 1024 - s : n;
+    memcpy(o, vu1mem + 16 * s, 16 * (size_t)first);
+    if (first < n) memcpy(o + 16 * first, vu1mem, 16 * (size_t)(n - first));
+    q_publish(&q2, rec_bytes(16 * n));
+}
+
+void ff12_gsq_native_vs(uint64_t prim, const void *u, const void *v, int nv)
+{
+    uint32_t nb = (uint32_t)(sizeof(BeNative) + (size_t)nv * sizeof(VtxN));
+    Rec *r = q_reserve(&q2, rec_bytes(nb));
+    r->kind = R_NVS; r->a = (uint32_t)nv; r->nb = nb; r->b = prim;
+    memcpy(r + 1, u, sizeof(BeNative));
+    memcpy((uint8_t *)(r + 1) + sizeof(BeNative), v, (size_t)nv * sizeof(VtxN));
+    q_publish(&q2, rec_bytes(nb));
+}
+
+void ff12_gsq_frame(uint64_t prev, uint64_t frame)
+{
+    Rec *r = q_reserve(&q2, rec_bytes(0));
+    r->kind = R_FRAME; r->a = 0; r->nb = 0; r->b = prev; r->frame = frame;
+    q_publish(&q2, rec_bytes(0));
 }
