@@ -730,6 +730,7 @@ static void trx_data_mem(const uint8_t *p, uint32_t nbytes)
 
 /* ------------------------------------------------------------------ CLUT */
 static uint64_t clut_tex0_cbp = ~0ull;
+uint64_t gs_clut_noflush;                          /* CLUT loads that left the queued draws queued */
 static void clut_load(uint64_t tex0)
 {
     PZ_SCOPE(gsclut);
@@ -740,7 +741,16 @@ static void clut_load(uint64_t tex0)
     if ((cld == 4 || cld == 5) && clut_tex0_cbp == cbp) return;
     clut_tex0_cbp = cbp;
     int n = (psm == T8 || psm == T8H) ? 256 : 16;
-    if (ff12_gpu_on) ff12_gpu_flush();             /* queued draws decode their textures with the CLUT they had */
+    /* queued draws decode their textures with the CLUT they had: they are drawn first when the CLUT changes, or when
+       they may draw where the CLUT is read (FF12_CLUTFLUSH=1: always, as before) */
+    int pend = 0;
+    if (ff12_gpu_on) {
+        static int always = -1;
+        if (always < 0) { const char *e = getenv("FF12_CLUTFLUSH"); always = e && !strcmp(e, "1"); }
+        extern int ff12_gpu_pending_overlaps(uint32_t page, int npages);
+        if (always || csm || ff12_gpu_pending_overlaps(cbp >> 5, 2)) ff12_gpu_flush();
+        else pend = 1;
+    }
     extern void ff12_gpu_why(const char *);
     ff12_gpu_why("clut");
     extern void ff12_gpu_why_key(uint64_t);
@@ -751,10 +761,10 @@ static void clut_load(uint64_t tex0)
     else gs_mem_need(cbp, 1, cpsm == CT32 || cpsm == CT24 ? CT32 : cpsm, 0, 0, 16, 16);
     gs_need_why = 0;
     ff12_gpu_why("?");
-    uint32_t old[256];
-    uint8_t old16[256];
-    memcpy(old, gs_clut, sizeof old);
-    memcpy(old16, gs_clut16, sizeof old16);
+    uint32_t nc[256];
+    uint8_t nc16[256];
+    memcpy(nc, gs_clut, sizeof nc);
+    memcpy(nc16, gs_clut16, sizeof nc16);
     int base = (n == 16) ? csa * 16 : 0;
     for (int i = 0; i < n; i++) {
         int x, y;
@@ -774,10 +784,19 @@ static void clut_load(uint64_t tex0)
         }
         uint32_t v = (cpsm == CT32 || cpsm == CT24) ? rd_pix(CT32, cbp, 1, x, y)
                                                    : 0x80000000u | rd_pix(cpsm, cbp, csm ? (uint32_t)((gs_regs.texclut >> 0) & 63) : 1, x, y);
-        gs_clut[(base + i) & 255] = v;
-        gs_clut16[(base + i) & 255] = !(cpsm == CT32 || cpsm == CT24);
+        nc[(base + i) & 255] = v;
+        nc16[(base + i) & 255] = !(cpsm == CT32 || cpsm == CT24);
     }
-    if (memcmp(old, gs_clut, sizeof old) || memcmp(old16, gs_clut16, sizeof old16)) gs_clut_ver++;
+    if (memcmp(nc, gs_clut, sizeof nc) || memcmp(nc16, gs_clut16, sizeof nc16)) {
+        if (pend) ff12_gpu_flush();
+        memcpy(gs_clut, nc, sizeof nc);
+        memcpy(gs_clut16, nc16, sizeof nc16);
+        gs_clut_ver++;
+    } else if (pend) {
+        extern void ff12_gpu_soft_boundary(void);
+        ff12_gpu_soft_boundary();
+        gs_clut_noflush++;
+    }
 }
 
 /* ------------------------------------------------------------------ vertices and primitives */
@@ -1319,6 +1338,82 @@ int gs_native_vs(uint64_t prim, const void *u, const void *v, int nv)
     return 1;
 }
 
+/* PATH1 fast path, any packed layout of ST / RGBAQ / UV / XYZF2 / XYZ2 (one or more XYZ a loop) for triangles: the
+   registers as gif_qword would set them, a vertex at each XYZ (as vertex_kick builds it), drawn as one run; the GS
+   registers are left as the general path leaves them. 0 = not such a tag (FF12_GIFFAST=1: only ST RGBAQ XYZF2). */
+static int gif_fast_any(const uint8_t *mem, uint32_t *qw, uint64_t lo, uint64_t hi)
+{
+    static int lvl = -1;
+    if (lvl < 0) { const char *e = getenv("FF12_GIFFAST"); lvl = e ? atoi(e) : 2; }
+    if (lvl < 2) return 0;
+    uint32_t nloop = (uint32_t)(lo & 0x7FFF), pre = (uint32_t)(lo >> 46) & 1, nreg = (uint32_t)(lo >> 60) & 15;
+    if (!nreg) nreg = 16;
+    uint8_t rl[16];
+    uint32_t nxyz = 0;
+    for (uint32_t j = 0; j < nreg; j++) {
+        rl[j] = (uint8_t)((hi >> (4 * j)) & 15);
+        if (rl[j] < 1 || rl[j] > 5) return 0;
+        nxyz += rl[j] >= 4;
+    }
+    if (!nxyz || nloop * nreg > 1024) return 0;
+    uint64_t prim = pre ? (lo >> 47) & 0x7FF : gs_regs.prim;
+    uint32_t type = (uint32_t)prim & 7;
+    if (type < 3 || type > 5 || (!pre && vn != 0)) return 0;
+    int ctxt = (gs_regs.prmodecont & 1) ? (int)((prim >> 9) & 1) : (int)((gs_regs.prmode >> 9) & 1);
+    int32_t ox = (int32_t)(gs_regs.xyoffset[ctxt] & 0xFFFF), oy = (int32_t)((gs_regs.xyoffset[ctxt] >> 32) & 0xFFFF);
+    static GsVertex gv[1024];
+    static uint8_t adc[1024];
+    int any_adc = 0, nv = 0;
+    uint32_t s0 = (uint32_t)gs_regs.st, t0 = (uint32_t)(gs_regs.st >> 32), qr;   /* ST, the Q register (gs_regs.q) */
+    memcpy(&qr, &gs_regs.q, 4);
+    uint64_t rgbaq = gs_regs.rgbaq, uv = gs_regs.uv, fog = gs_regs.fog, xyz = gs_xyz_cur;
+    uint32_t z = gs_z_cur;
+    uint32_t base = *qw + 1;
+    for (uint32_t i = 0; i < nloop; i++)
+        for (uint32_t j = 0; j < nreg; j++, base++) {
+            uint32_t w[4];
+            memcpy(w, mem + 16 * (base & 0x3FF), 16);
+            switch (rl[j]) {
+            case 1:
+                rgbaq = (uint64_t)(w[0] & 255) | ((uint64_t)(w[1] & 255) << 8) | ((uint64_t)(w[2] & 255) << 16) |
+                        ((uint64_t)(w[3] & 255) << 24) | ((uint64_t)qr << 32);
+                break;
+            case 2: s0 = w[0]; t0 = w[1]; qr = w[2]; rgbaq = (rgbaq & 0xFFFFFFFFull) | ((uint64_t)w[2] << 32); break;
+            case 3: uv = (uint64_t)(w[0] & 0x3FFF) | ((uint64_t)(w[1] & 0x3FFF) << 16); break;
+            default: {
+                xyz = (uint64_t)(w[0] & 0xFFFF) | ((uint64_t)(w[1] & 0xFFFF) << 16);
+                if (rl[j] == 4) { z = (w[2] >> 4) & 0xFFFFFF; fog = (w[3] >> 4) & 0xFF; }
+                else z = w[2];
+                GsVertex *g = &gv[nv];
+                uint32_t qq = (uint32_t)(rgbaq >> 32);
+                memcpy(&g->s, &s0, 4);
+                memcpy(&g->t, &t0, 4);
+                memcpy(&g->q, &qq, 4);
+                g->r = (uint8_t)rgbaq; g->g = (uint8_t)(rgbaq >> 8); g->b = (uint8_t)(rgbaq >> 16); g->a = (uint8_t)(rgbaq >> 24);
+                g->u = (uint16_t)(uv & 0x3FFF); g->v = (uint16_t)((uv >> 16) & 0x3FFF);
+                g->f = (uint8_t)fog;
+                g->x = (int32_t)(w[0] & 0xFFFF) - ox;
+                g->y = (int32_t)(w[1] & 0xFFFF) - oy;
+                g->z = z;
+                adc[nv] = (uint8_t)((w[3] >> 15) & 1);
+                any_adc |= adc[nv];
+                nv++;
+            }
+            }
+        }
+    gs_stats[1]++;
+    gs_native_tris(prim, (int)pre, gv, nv, any_adc ? adc : NULL);
+    gs_regs.st = (uint64_t)s0 | ((uint64_t)t0 << 32);              /* the registers as the general path leaves them */
+    memcpy(&gs_regs.q, &qr, 4);
+    gs_regs.rgbaq = rgbaq;
+    gs_regs.uv = uv;
+    gs_regs.fog = fog;
+    gs_xyz_cur = xyz;
+    gs_z_cur = z;
+    *qw += 1 + nloop * nreg;
+    return 1;
+}
+
 /* PATH1 fast path: a GIF tag of triangles in the usual packed layout (ST RGBAQ XYZF2) decoded in one loop and drawn as
    one run; 0 = not such a tag (the general path takes it) */
 static int gif_fast_tris(const uint8_t *mem, uint32_t *qw)
@@ -1331,7 +1426,8 @@ static int gif_fast_tris(const uint8_t *mem, uint32_t *qw)
     memcpy(&lo, tq, 8);
     memcpy(&hi, tq + 8, 8);
     uint32_t nloop = (uint32_t)(lo & 0x7FFF), pre = (uint32_t)(lo >> 46) & 1;
-    if (!nloop || nloop > 1024 || ((lo >> 58) & 3) != 0 || (lo >> 60) != 3 || (hi & 0xFFF) != 0x412) return 0;
+    if (!nloop || nloop > 1024 || ((lo >> 58) & 3) != 0) return 0;
+    if ((lo >> 60) != 3 || (hi & 0xFFF) != 0x412) return gif_fast_any(mem, qw, lo, hi);
     uint64_t prim = pre ? (lo >> 47) & 0x7FF : gs_regs.prim;
     uint32_t type = (uint32_t)prim & 7;
     if (type < 3 || type > 5 || (!pre && vn != 0)) return 0;

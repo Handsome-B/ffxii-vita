@@ -63,6 +63,7 @@ enum { CT32 = 0, CT24 = 1, CT16 = 2, CT16S = 10, T8 = 19, T4 = 20, T8H = 27, T4H
 
 /* ------------------------------------------------------------------ pages: ownership and versions */
 static uint32_t page_ver[512];                     /* stamp of the last CPU-side write */
+static uint32_t pv_gen;                            /* bumped whenever page_ver changes (a flush's target check) */
 static int16_t page_rt[512];                       /* render target (index + 1) whose drawing memory lacks; 0 = none */
 /* in a page a target drew: the blocks a later small CT32 upload wrote into both memory and the target (FF12 keeps
    CLUTs in the corner of a 256x224 work buffer), which memory holds current; bit n = block n */
@@ -206,6 +207,7 @@ typedef struct {
     BeRt *be;
     uint32_t synced;                               /* stamp of the memory contents last uploaded into it */
     uint32_t used;
+    uint32_t chk_gen, chk_synced;                  /* a flush found no page newer than synced at pv_gen chk_gen + 1 */
 } Rt;
 static Rt rts[MAX_RT];
 static int nrt;
@@ -419,6 +421,7 @@ static void rt_readback(Rt *r)
             }
         page_rt[p] = 0;
         page_ver[p] = stamp + 1;                   /* memory changed there: textures decoded from it redo */
+        pv_gen++;
         page_tag[p] = ++tag_fresh;
     }
     free(px);
@@ -428,14 +431,14 @@ static void rt_readback(Rt *r)
 
 static Rt *cur_rt_for_pages;
 static void mark_gpu(int p) { page_rt[p] = (int16_t)(cur_rt_for_pages - rts + 1); page_mblk[p] = 0; page_tag[p] = ++tag_fresh; }
-static void mark_mem(int p) { page_rt[p] = 0; page_ver[p] = stamp; }
+static void mark_mem(int p) { page_rt[p] = 0; page_ver[p] = stamp; pv_gen++; }
 static int dirty_rt_acc;
 static void find_dirty(int p) { if (page_rt[p] && !dirty_rt_acc) dirty_rt_acc = page_rt[p]; }
 static int other_rt;                               /* find_other: a page drawn by a target other than this one */
 static void find_other(int p) { if (page_rt[p] && page_rt[p] != other_rt && !dirty_rt_acc) dirty_rt_acc = page_rt[p]; }
 static void set_want(int p) { want[p] = 1; }
 static void clear_rt_pages(int p) { if (page_rt[p] == dirty_rt_acc) page_rt[p] = 0; }
-static void bump_ver(int p) { page_ver[p] = stamp; }
+static void bump_ver(int p) { page_ver[p] = stamp; pv_gen++; }
 
 /* ------------------------------------------------------------------ lazy local copies
    A local -> local copy (CT32) out of a render target is taken on the GPU (a snapshot of the source rectangle, in order
@@ -494,6 +497,7 @@ static void cpy_materialize(Cpy *c)
         page_ver[p] = stamp;
         page_tag[p] = ++tag_fresh;
     }
+    pv_gen++;
     cnt_cpy_mat++;
 }
 /* the pending copies that write any page of a rectangle of a buffer go into memory first */
@@ -1289,6 +1293,11 @@ static float ns0 = 1e30f, ns1 = -1e30f, nt0 = 1e30f, nt1 = -1e30f;
 static Key bkey;
 static int bkey_ok;
 static float bb_x0 = 1e9f, bb_y0 = 1e9f, bb_x1 = -1e9f, bb_y1 = -1e9f;   /* the batch's bounding box (pixels) */
+/* a soft boundary in a two-pass (alpha test AFAIL) batch: a CLUT load that changed nothing left it queued; the
+   primitives after it join the batch only where they cannot overlap those before it (sb box), else the batch is
+   drawn first: the second pass of the earlier ones must not draw over the later ones */
+static int sb_on, sb_nbv;                          /* sb_nbv: the vertices before the boundary */
+static float sb_x0, sb_y0, sb_x1, sb_y1;
 static BeTex *pal_tex;
 static uint32_t pal_ver = ~0u;
 static uint64_t pal_texa;
@@ -1341,6 +1350,25 @@ void ff12_gpu_flush(void)
     if (!nbv && !nnv) return;
     PZ_SCOPE(gpu);
     cnt_flush++;
+    {   /* debug: FF12_FLUSHHIST=<from frame>: flushes by caller (return address - ff12_gpu_flush), every 300 frames */
+        static long long from = -2;
+        static struct { intptr_t ra; uint64_t n; } fh[32];
+        static uint64_t last;
+        if (from == -2) { const char *e = getenv("FF12_FLUSHHIST"); from = e ? atoll(e) : -1; }
+        if (from >= 0 && (long long)hle_frame >= from) {
+            intptr_t ra = (intptr_t)((char *)__builtin_return_address(0) - (char *)ff12_gpu_flush);
+            int k = 0;
+            while (k < 32 && fh[k].n && fh[k].ra != ra) k++;
+            if (k < 32) { fh[k].ra = ra; fh[k].n++; }
+            if (hle_frame >= last + 300) {
+                last = hle_frame;
+                for (int i = 0; i < 32 && fh[i].n; i++)
+                    LOG("FLUSHHIST f%llu: caller ff12_gpu_flush%+lld: %llu\n", (unsigned long long)hle_frame,
+                        (long long)fh[i].ra, (unsigned long long)fh[i].n);
+                memset(fh, 0, sizeof fh);
+            }
+        }
+    }
     int n = nbv;
     nbv = 0;
     int native = nnv > 0, nn_v = nnv, nn_i = nni;  /* a native batch instead (never both) */
@@ -1361,9 +1389,12 @@ void ff12_gpu_flush(void)
                      tth > 1024 ? 1024 : tth);
         }
     }
-    max_ver_acc = 0;
-    rt_pages(r, acc_max_ver);
-    if (max_ver_acc > r->synced) rt_upload(r, 0); /* memory got newer data there (an upload) */
+    if (r->chk_gen != pv_gen + 1 || r->chk_synced != r->synced) {   /* no page version changed since: still none newer */
+        max_ver_acc = 0;
+        rt_pages(r, acc_max_ver);
+        if (max_ver_acc > r->synced) rt_upload(r, 0); /* memory got newer data there (an upload) */
+        else { r->chk_gen = pv_gen + 1; r->chk_synced = r->synced; }
+    }
     d.rt = r->be;
     /* depth */
     int zte = (int)((k->test >> 16) & 1), ztst = (int)((k->test >> 17) & 3);
@@ -1581,6 +1612,7 @@ void ff12_gpu_flush(void)
     }
     bb_x0 = bb_y0 = 1e9f;
     bb_x1 = bb_y1 = -1e9f;
+    sb_on = 0;
     stat_batches++;
     stat_tris += (uint64_t)n / 3;
 }
@@ -1634,7 +1666,15 @@ static void put(const GsVertex *g, float x, float y, float z, const GsVertex *co
     (void)g;
 }
 
+static void sb_check(int nbv0);
+static void gpu_draw_(uint32_t prim, int ctxt, const GsVertex *v, int nv);
 void ff12_gpu_draw(uint32_t prim, int ctxt, const GsVertex *v, int nv)
+{
+    int nbv0 = nbv;
+    gpu_draw_(prim, ctxt, v, nv);
+    sb_check(nbv0);                                /* (a flush in gpu_draw_ ended the soft boundary) */
+}
+static void gpu_draw_(uint32_t prim, int ctxt, const GsVertex *v, int nv)
 {
     Key k;
     key_of(&k, prim, ctxt);
@@ -1708,6 +1748,66 @@ void ff12_gpu_draw(uint32_t prim, int ctxt, const GsVertex *v, int nv)
     put(v, ax + nx, ay + ny, z, ca, sa, ta, a->q, fst);
 }
 
+/* a CLUT load reads pages page .. page + npages - 1: may the queued batch (not drawn yet) draw there? (its target's
+   pages, all 512 lines of it) */
+int ff12_gpu_pending_overlaps(uint32_t page, int npages)
+{
+    if (!nbv && !nnv) return 0;
+    if (!bkey_ok) return 1;
+    uint32_t fbp = (uint32_t)(bkey.frame & 511), fbw = (uint32_t)((bkey.frame >> 16) & 63);
+    uint32_t span = (fbw ? fbw : 1) * (RT_H / 32);
+    int ate = (int)(bkey.test & 1), afail = (int)((bkey.test >> 12) & 3);
+    int pass2 = ate && afail != 0 && ((bkey.test >> 1) & 7) != 1;
+    if (pass2 && (nnv || bb_x0 < -1e8f)) return 1;   /* no box to keep apart (native / clip-space vertices) */
+    if ((bkey.prim_bits & 16) && ((((uint32_t)(bkey.tex0 & 0x3FFF) >> 5) - fbp) & 511) < span) return 1;   /* samples its target */
+    for (int k = 0; k < npages; k++)
+        if ((((page + (uint32_t)k) - fbp) & 511) < span) return 1;
+    return 0;
+}
+/* the queued batch stays queued over a CLUT load that changed nothing (after ff12_gpu_pending_overlaps said 0) */
+void ff12_gpu_soft_boundary(void)
+{
+    if (!nbv) return;
+    int ate = (int)(bkey.test & 1), afail = (int)((bkey.test >> 12) & 3);
+    if (!(ate && afail != 0 && ((bkey.test >> 1) & 7) != 1)) return;   /* one pass: the GPU keeps the order */
+    sb_on = 1;
+    sb_nbv = nbv;
+    sb_x0 = bb_x0; sb_y0 = bb_y0; sb_x1 = bb_x1; sb_y1 = bb_y1;
+}
+/* a primitive after the soft boundary overlaps those before it: those are drawn now (as the flush at the CLUT load
+   would have drawn them), the ones after it stay queued as the next batch */
+static Vtx sb_tmp[BATCH_V];
+static void sb_split(void)
+{
+    int k = nbv - sb_nbv;
+    memcpy(sb_tmp, bv + sb_nbv, (size_t)k * sizeof *sb_tmp);
+    nbv = sb_nbv;
+    bb_x0 = sb_x0; bb_y0 = sb_y0; bb_x1 = sb_x1; bb_y1 = sb_y1;
+    ff12_gpu_flush();
+    memcpy(bv, sb_tmp, (size_t)k * sizeof *sb_tmp);
+    nbv = k;
+    for (int i = 0; i < k; i++) {                  /* as put() */
+        if (sb_tmp[i].x < bb_x0) bb_x0 = sb_tmp[i].x;
+        if (sb_tmp[i].x > bb_x1) bb_x1 = sb_tmp[i].x;
+        if (sb_tmp[i].y < bb_y0) bb_y0 = sb_tmp[i].y;
+        if (sb_tmp[i].y > bb_y1) bb_y1 = sb_tmp[i].y;
+    }
+}
+/* vertices nbv0 .. nbv - 1 just added: across a soft boundary they may not overlap the primitives before it */
+static void sb_check(int nbv0)
+{
+    if (!sb_on || nbv == nbv0) return;
+    float x0 = 1e30f, y0 = 1e30f, x1 = -1e30f, y1 = -1e30f;
+    for (int i = nbv0; i < nbv; i++) {
+        if (bv[i].x < x0) x0 = bv[i].x;
+        if (bv[i].x > x1) x1 = bv[i].x;
+        if (bv[i].y < y0) y0 = bv[i].y;
+        if (bv[i].y > y1) y1 = bv[i].y;
+    }
+    if (x0 > sb_x1 || x1 < sb_x0 || y0 > sb_y1 || y1 < sb_y0) return;   /* apart */
+    sb_split();
+}
+
 /* a primitive run of one PRIM (triangle list 3, strip 4, fan 5) with the state key built once (the native render
    modes; the same triangles as ff12_gpu_draw one by one) */
 void ff12_gpu_tris(uint32_t prim, int ctxt, const GsVertex *v, int nv, const uint8_t *adc)
@@ -1718,6 +1818,66 @@ void ff12_gpu_tris(uint32_t prim, int ctxt, const GsVertex *v, int nv, const uin
     int zpsm = (int)((k.zbuf >> 24) & 15) | 0x30;
     int ntri = type == 3 ? nv / 3 : nv - 2;
     int keyed = 0;
+    static int bulk = -1;                          /* debug: FF12_GPUBULK=0: one put() per triangle corner (as before) */
+    if (bulk < 0) { const char *e = getenv("FF12_GPUBULK"); bulk = !(e && !strcmp(e, "0")); }
+    static Vtx cv[1024];                           /* each vertex converted once (as put() makes it), then copied */
+    if (bulk && nv <= 1024 && ntri > 0) {
+        for (int i = 0; i < nv; i++) {
+            const GsVertex *x = &v[i];
+            Vtx *o = &cv[i];
+            o->x = x->x / 16.0f + (0.5f - 1.0f / 64.0f);
+            o->y = x->y / 16.0f + (0.5f - 1.0f / 64.0f);
+            o->z = zf(x->z, zpsm);
+            o->c[0] = x->r; o->c[1] = x->g; o->c[2] = x->b; o->c[3] = x->a;
+            if (fst) { o->s = x->u / 16.0f; o->t = x->v / 16.0f; o->q = 1.0f; }
+            else { o->s = x->s; o->t = x->t; o->q = x->q; }
+            o->w = 1.0f;
+        }
+        float x0 = bb_x0, y0 = bb_y0, x1 = bb_x1, y1 = bb_y1;
+        for (int t = 0; t < ntri; t++) {
+            int ia, ib, ic;
+            if (type == 3) { ia = 3 * t; ib = 3 * t + 1; ic = 3 * t + 2; }
+            else if (type == 5) { ia = 0; ib = t + 1; ic = t + 2; }
+            else { ia = t; ib = t + 1; ic = t + 2; }
+            if (adc && adc[ic]) continue;          /* its last vertex has ADC: not drawn */
+            if (!bkey_ok || nnv || nbv + 3 > BATCH_V || (!keyed && memcmp(&k, &bkey, sizeof k) != 0)) {
+                bb_x0 = x0; bb_y0 = y0; bb_x1 = x1; bb_y1 = y1;
+                ff12_gpu_flush();
+                x0 = bb_x0; y0 = bb_y0; x1 = bb_x1; y1 = bb_y1;
+                bkey = k;
+                bkey_ok = 1;
+            }
+            keyed = 1;
+            if (sb_on) {                           /* across a soft boundary: apart from the primitives before it */
+                float tx0 = cv[ia].x, tx1 = tx0, ty0 = cv[ia].y, ty1 = ty0;
+                const Vtx *cc[2] = {&cv[ib], &cv[ic]};
+                for (int i = 0; i < 2; i++) {
+                    if (cc[i]->x < tx0) tx0 = cc[i]->x;
+                    if (cc[i]->x > tx1) tx1 = cc[i]->x;
+                    if (cc[i]->y < ty0) ty0 = cc[i]->y;
+                    if (cc[i]->y > ty1) ty1 = cc[i]->y;
+                }
+                if (!(tx0 > sb_x1 || tx1 < sb_x0 || ty0 > sb_y1 || ty1 < sb_y0)) {
+                    bb_x0 = x0; bb_y0 = y0; bb_x1 = x1; bb_y1 = y1;
+                    sb_split();
+                    x0 = bb_x0; y0 = bb_y0; x1 = bb_x1; y1 = bb_y1;
+                }
+            }
+            Vtx *o = &bv[nbv];
+            o[0] = cv[ia]; o[1] = cv[ib]; o[2] = cv[ic];
+            if (!iip) { memcpy(o[0].c, cv[ic].c, 4); memcpy(o[1].c, cv[ic].c, 4); }
+            for (int i = 0; i < 3; i++) {          /* the batch's bounding box, as put() keeps it */
+                if (o[i].x < x0) x0 = o[i].x;
+                if (o[i].x > x1) x1 = o[i].x;
+                if (o[i].y < y0) y0 = o[i].y;
+                if (o[i].y > y1) y1 = o[i].y;
+            }
+            nbv += 3;
+            stat_draws++;
+        }
+        bb_x0 = x0; bb_y0 = y0; bb_x1 = x1; bb_y1 = y1;
+        return;
+    }
     for (int t = 0; t < ntri; t++) {
         if (adc && adc[type == 3 ? 3 * t + 2 : t + 2]) continue;   /* its last vertex has ADC: not drawn */
         if (!bkey_ok || nnv || nbv + 3 > BATCH_V || (!keyed && memcmp(&k, &bkey, sizeof k) != 0)) {
@@ -1731,11 +1891,13 @@ void ff12_gpu_tris(uint32_t prim, int ctxt, const GsVertex *v, int nv, const uin
         else if (type == 5) { a = &v[0]; b = &v[t + 1]; c = &v[t + 2]; }
         else { a = &v[t]; b = &v[t + 1]; c = &v[t + 2]; }
         const GsVertex *tri[3] = {a, b, c};
+        int nbv0 = nbv;
         for (int i = 0; i < 3; i++) {
             const GsVertex *x = tri[i];
             put(x, x->x / 16.0f, x->y / 16.0f, zf(x->z, zpsm), iip ? x : c, fst ? x->u / 16.0f : x->s,
                 fst ? x->v / 16.0f : x->t, x->q, fst);
         }
+        sb_check(nbv0);
         stat_draws++;
     }
 }
@@ -1769,6 +1931,7 @@ void ff12_gpu_tris_h(uint32_t prim, int ctxt, const GsHVertex *v, int nv)
                    nc = fabs(cc->x) + fabs(cc->y) + fabs(cc->w);
             if (!(fabs(det) > 1e-5 * na * nb * nc)) continue;
         }
+        if (sb_on && !keyed) sb_split();          /* clip space: no box to keep apart */
         if (!bkey_ok || nnv || nbv + 3 > BATCH_V || (!keyed && memcmp(&k, &bkey, sizeof k) != 0)) {
             ff12_gpu_flush();
             bkey = k;
@@ -1914,6 +2077,11 @@ void ff12_gpu_stats(void)
     if (lz_on())
         LOG("GPU lazy target writes: %llu kept, %llu drawn in, %llu dropped, %d pending\n", (unsigned long long)cnt_lz_q,
             (unsigned long long)cnt_lz_flush, (unsigned long long)cnt_lz_drop, lz_n);
+    {
+        extern uint64_t gs_clut_noflush;
+        LOG("GPU batching @frame %llu: CLUT loads without a flush %llu\n", (unsigned long long)hle_frame,
+            (unsigned long long)gs_clut_noflush);
+    }
     be_stats();
 }
 

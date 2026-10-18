@@ -341,6 +341,8 @@ void be_draw_native(const BeDraw *d, const BeNative *u, const VtxN *v, int nv, c
 }
 static void draw_any(const BeDraw *d, const Vtx *v, int n, const VtxN *vn, const uint16_t *idx, int ni, const BeNative *u)
 {
+    extern int ff12_gpu_null;                      /* --gpunull 1: no GL work per batch (profiling the CPU side) */
+    if (ff12_gpu_null) return;
     use_prog(u != NULL);
     BeRt *r = d->rt;
     glBindFramebuffer(GL_FRAMEBUFFER, r->fbo);
