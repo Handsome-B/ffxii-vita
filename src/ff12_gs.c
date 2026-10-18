@@ -522,13 +522,12 @@ static void pend_add(uint64_t bb, uint64_t pos, uint64_t rg, uint8_t *data, size
     for (int j = 0; j < n; j++) if (full[j]) fullpage[pg[j]] = 1;
     /* older transfers: the pages this one rewrites entirely are not needed from them any more; one with none left is
        dropped (an older transfer always goes into memory before a newer one that overlaps it, so the result is the same) */
-    uint32_t nbp = (uint32_t)((bb >> 32) & 0x3FFF), nbw = (uint32_t)((bb >> 48) & 63);
-    int npsm = (int)((bb >> 56) & 63), nx = (int)((pos >> 32) & 2047), ny = (int)((pos >> 48) & 2047);
+    const uint64_t DST = 0x3FFFFFFFull << 32;     /* DBP DBW DPSM */
+    int lzr = lazyrd_on(), nx = (int)((pos >> 32) & 2047), ny = (int)((pos >> 48) & 2047);
     int nw = (int)(rg & 4095), nh = (int)((rg >> 32) & 4095);
     for (int k = npend - 1; k >= 0; k--) {
         Pend *o = &pend[k];
-        if (lazyrd_on() && (uint32_t)((o->bb >> 32) & 0x3FFF) == nbp && (uint32_t)((o->bb >> 48) & 63) == nbw &&
-            (int)((o->bb >> 56) & 63) == npsm) {   /* (--lazyrd) a rectangle of the same buffer this one covers: replaced */
+        if (lzr && ((o->bb ^ bb) & DST) == 0) {   /* (--lazyrd) a rectangle of the same buffer this one covers: replaced */
             int ox = (int)((o->pos >> 32) & 2047), oy = (int)((o->pos >> 48) & 2047);
             int ow = (int)(o->rg & 4095), oh = (int)((o->rg >> 32) & 4095);
             if (nx <= ox && ny <= oy && nx + nw >= ox + ow && ny + nh >= oy + oh) { pend_remove(k); gs_lazy_stats[2]++; continue; }
@@ -631,8 +630,10 @@ static void trx_start(void)
            are read at once) go in now */
         int rw_ = (int)(rg & 4095), rh_ = (int)((rg >> 32) & 4095), rp_ = (int)((bb >> 56) & 63);
         int clut_shape = (rp_ == CT32 || rp_ == CT16 || rp_ == CT16S) && ((rw_ == 16 && rh_ == 16) || (rw_ == 8 && rh_ == 2));
-        cap_defer = cap_len && lazy_on && (cap_len >= 4096 || (lazyrd_on() && (clut_shape || gs_lazyrd == 2)));
-        /* (--lazyrd 1: CLUTs pending too; 2: every small transfer) */
+        cap_defer = cap_len && lazy_on && (cap_len >= 4096 ||
+                    (npend < MAX_PEND / 2 && lazyrd_on() && (clut_shape || gs_lazyrd == 2)));
+        /* (--lazyrd 1: CLUTs pending too; 2: every small transfer; while the queue is less than half full - a re-sent
+           one is usually replaced before anything reads it) */
         if (cap_defer && cap_len < 4096) gs_lazyrd_stats[2]++;
         if (!cap_defer) {                          /* written now: older pending transfers on those pages go in first */
             gs_need_why = 6;
