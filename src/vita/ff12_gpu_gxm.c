@@ -17,6 +17,7 @@
 #include <psp2/kernel/sysmem.h>
 #include <psp2/kernel/processmgr.h>
 #include <psp2/kernel/threadmgr.h>
+#include <vitashark.h>
 #include "hle.h"
 #include "hle_prof.h"
 #include "hle_vita_gxm.h"
@@ -773,9 +774,93 @@ static void set_uniforms(const BeDraw *d, const float *atest, const Fs *f, const
 static const SceGxmDepthFunc dfunc[] = {SCE_GXM_DEPTH_FUNC_ALWAYS, SCE_GXM_DEPTH_FUNC_NEVER, SCE_GXM_DEPTH_FUNC_ALWAYS,
                                         SCE_GXM_DEPTH_FUNC_GREATER_EQUAL, SCE_GXM_DEPTH_FUNC_GREATER};
 
+
+/* ------------------------------------------------------------------ --fbprobe 1: does a fragment program read the
+   target's colour (programmable blending)? An 8 x 8 target holds R 200, G 100, B 50, A 255; each candidate spelling of
+   the destination input is compiled (the compiler's messages logged) and drawn over it, returning the destination with
+   R and G swapped and B halved: a working one leaves R 100, G 200, B 25 (a fetch of 0 leaves 0s). Logged, nothing else
+   changes. */
+extern int ff12_gpu_fbprobe;
+static void fbp_log(const char *msg, shark_log_level lvl, int line)
+{
+    LOG("FBPROBE   compiler (%d, line %d): %s\n", (int)lvl, line, msg);
+}
+static void fbfetch_probe(void)
+{
+    static const struct { const char *name, *src; SceGxmOutputRegisterFormat fmt; } cand[] = {
+        {"float4 out, __regformat unsigned char4 in : FRAGCOLOR",
+         "float4 main(__regformat unsigned char4 dst : FRAGCOLOR) : COLOR\n"
+         "{ return float4(dst.g, dst.r, dst.b * 0.5, dst.a) / 255.0; }\n", SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4},
+        {"float4 out, unsigned char4 in : FRAGCOLOR",
+         "float4 main(unsigned char4 dst : FRAGCOLOR) : COLOR\n"
+         "{ return float4(dst.g, dst.r, dst.b * 0.5, dst.a) / 255.0; }\n", SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4},
+        {"float4 out, float4 in : FRAGCOLOR",
+         "float4 main(float4 dst : FRAGCOLOR) : COLOR\n"
+         "{ return float4(dst.g, dst.r, dst.b * 0.5, dst.a); }\n", SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4},
+        {"half4 out, half4 in : FRAGCOLOR",
+         "half4 main(half4 dst : FRAGCOLOR) : COLOR\n"
+         "{ return half4(dst.g, dst.r, dst.b * 0.5, dst.a); }\n", SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4},
+        {"__nativecolor __regformat unsigned char4 out and in",
+         "__nativecolor __regformat unsigned char4 main(__regformat unsigned char4 dst : FRAGCOLOR) : COLOR\n"
+         "{ return unsigned char4(dst.g, dst.r, dst.b / 2, dst.a); }\n", SCE_GXM_OUTPUT_REGISTER_FORMAT_DECLARED},
+        {"__nativecolor unsigned char4 out and in (UCHAR4 output)",
+         "__nativecolor __regformat unsigned char4 main(__regformat unsigned char4 dst : FRAGCOLOR) : COLOR\n"
+         "{ return unsigned char4(dst.g, dst.r, dst.b / 2, dst.a); }\n", SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4},
+    };
+    BeRt *r = be_rt_new(8, 8);
+    if (!r) { LOG("FBPROBE: no target\n"); return; }
+    shark_install_log_cb(fbp_log);
+    for (unsigned i = 0; i < sizeof cand / sizeof cand[0]; i++) {
+        hle_gxm_close_scene();
+        if (busy(r->use)) finish(FW_RTWRITE);
+        for (int k = 0; k < 64; k++) ((uint32_t *)r->mem)[k] = 0xFF3264C8u;   /* A 255, B 50, G 100, R 200 */
+        LOG("FBPROBE %u (%s): compiling\n", i, cand[i].name);
+        SceGxmProgram *p = hle_gxm_compile(cand[i].src, 1, "fbprobe");
+        if (!p) { LOG("FBPROBE %u: did not compile\n", i); continue; }
+        SceGxmShaderPatcherId id = hle_gxm_register(p);
+        if (!id) { LOG("FBPROBE %u: not registered\n", i); continue; }
+        SceGxmFragmentProgram *fp = NULL;
+        int e = sceGxmShaderPatcherCreateFragmentProgram(hle_gxm_patcher, id, cand[i].fmt, SCE_GXM_MULTISAMPLE_NONE, NULL,
+                                                         vs_prog, &fp);
+        if (e < 0 || !fp) { LOG("FBPROBE %u: fragment program: %08x\n", i, (unsigned)e); continue; }
+        Vtx *q = arena_get(6 * sizeof(Vtx));
+        if (!q) { LOG("FBPROBE %u: no vertex memory\n", i); continue; }
+        static const float xy[6][2] = {{0, 0}, {8, 0}, {0, 8}, {8, 0}, {8, 8}, {0, 8}};
+        for (int k = 0; k < 6; k++) {
+            memset(&q[k], 0, sizeof q[k]);
+            q[k].x = xy[k][0]; q[k].y = xy[k][1]; q[k].q = 1.0f; q[k].w = 1.0f;
+            q[k].c[0] = q[k].c[1] = q[k].c[2] = 255; q[k].c[3] = 128;
+        }
+        scene_begin(r, NULL);
+        sceGxmSetVertexProgram(CTX, vprog);
+        vp_cur = 0;
+        sceGxmSetFragmentProgram(CTX, fp);
+        void *vb;
+        sceGxmReserveVertexDefaultUniformBuffer(CTX, &vb);
+        float sc[2] = {2.0f / 8.0f, 2.0f / 8.0f};
+        sceGxmSetUniformDataF(vb, p_scale, 0, 2, sc);
+        sceGxmSetVertexStream(CTX, 0, q);
+        e = sceGxmDraw(CTX, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U16, seq_idx, 6);
+        r->use = ep_cur;
+        hle_gxm_close_scene();
+        uint32_t px[64];
+        be_rt_read(r, 0, 0, 8, 8, px);
+        LOG("FBPROBE %u: draw %08x; pixel (3,3) %08x (R %u G %u B %u A %u): %s\n", i, (unsigned)e, px[27], px[27] & 255,
+            (px[27] >> 8) & 255, (px[27] >> 16) & 255, px[27] >> 24,
+            ((px[27] & 255) == 100 && ((px[27] >> 8) & 255) == 200) ? "THE DESTINATION WAS READ" :
+            px[27] == 0xFF3264C8u ? "unchanged (not drawn)" : "drawn, destination not read");
+    }
+    shark_install_log_cb(NULL);
+    hle_plat_log_flush();
+}
+
 /* a batch: GS vertices (u NULL; n of them, sequential triangles) or native ones (u; idx: ni indices) */
 static void draw_any(const BeDraw *d, const void *v, size_t vbytes, const uint16_t *idx, int n, const BeNative *u)
 {
+    {   /* --fbprobe 1: once, before the first draw */
+        static int probed;
+        if (ff12_gpu_fbprobe && !probed) { probed = 1; fbfetch_probe(); }
+    }
     BeRt *r = d->rt;
     if (!r || n <= 0) return;
     if (!u && n > 8192) n = 8192;

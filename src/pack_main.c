@@ -472,7 +472,8 @@ HLE_FN(ff12_snd_cmd)
 
 /* the pack's options (host command line, Vita args.txt): --rtsync N (see ff12_gpu.h), --gpu 0, --rtmem 1,
    --gpunull 1, --fsvar 0, --vu1prof 1 (VU1 time by program every 600 frames, as FF12_VU1PROF), --nativevs 1 (render
-   mode 1 on the GPU's vertex shader, as FF12_NATIVE_VS=1), --gpubusy 1 (Vita: the GPU's busy time in the stats) */
+   mode 1 on the GPU's vertex shader, as FF12_NATIVE_VS=1), --gpubusy 1 (Vita: the GPU's busy time in the stats),
+   --fbprobe 1 (Vita: which fragment-shader spelling reads the target's colour, logged at the first draw) */
 int ff12_vu1prof_opt;
 int hle_pack_host_arg(int argc, char **argv, int *i)
 {
@@ -481,6 +482,7 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     if (!strcmp(argv[*i], "--gpu") && *i + 1 < argc) { ff12_gpu_disable = !atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--rtmem") && *i + 1 < argc) { ff12_gpu_rtmem = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--gpunull") && *i + 1 < argc) { ff12_gpu_null = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--fbprobe") && *i + 1 < argc) { extern int ff12_gpu_fbprobe; ff12_gpu_fbprobe = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--gpubusy") && *i + 1 < argc) { extern int ff12_gpu_busy_opt; ff12_gpu_busy_opt = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--nativevs") && *i + 1 < argc) { extern int ff12_native_vs_opt; ff12_native_vs_opt = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--fsvar") && *i + 1 < argc) { extern int ff12_gpu_fsvar; ff12_gpu_fsvar = atoi(argv[++*i]); return 1; }
