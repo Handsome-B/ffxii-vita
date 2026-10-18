@@ -1431,7 +1431,13 @@ static int gif_fast_tris(const uint8_t *mem, uint32_t *qw)
     memcpy(&hi, tq + 8, 8);
     uint32_t nloop = (uint32_t)(lo & 0x7FFF), pre = (uint32_t)(lo >> 46) & 1;
     if (!nloop || nloop > 1024 || ((lo >> 58) & 3) != 0) return 0;
-    if ((lo >> 60) != 3 || (hi & 0xFFF) != 0x412) return gif_fast_any(mem, qw, lo, hi);
+    if ((lo >> 60) != 3 || ((hi & 0xFFF) != 0x412 && (hi & 0xFFF) != 0x512)) return gif_fast_any(mem, qw, lo, hi);
+    int xyz2 = (hi & 0xFFF) == 0x512;              /* ST RGBAQ XYZ2: Z 32 bits, the fog register unchanged */
+    if (xyz2) {
+        static int lvl = -1;
+        if (lvl < 0) { const char *e = getenv("FF12_GIFFAST"); lvl = e ? atoi(e) : 2; }
+        if (lvl < 2) return 0;
+    }
     uint64_t prim = pre ? (lo >> 47) & 0x7FF : gs_regs.prim;
     uint32_t type = (uint32_t)prim & 7;
     if (type < 3 || type > 5 || (!pre && vn != 0)) return 0;
@@ -1453,8 +1459,8 @@ static int gif_fast_tris(const uint8_t *mem, uint32_t *qw)
         g->r = (uint8_t)c[0]; g->g = (uint8_t)c[1]; g->b = (uint8_t)c[2]; g->a = (uint8_t)c[3];
         g->x = (int32_t)(xyz[0] & 0xFFFF) - ox;
         g->y = (int32_t)(xyz[1] & 0xFFFF) - oy;
-        g->z = (xyz[2] >> 4) & 0xFFFFFF;
-        g->f = (uint8_t)(xyz[3] >> 4);
+        if (xyz2) { g->z = xyz[2]; g->f = (uint8_t)gs_regs.fog; }
+        else { g->z = (xyz[2] >> 4) & 0xFFFFFF; g->f = (uint8_t)(xyz[3] >> 4); }
         g->u = u; g->v = vv;
         adc[i] = (uint8_t)((xyz[3] >> 15) & 1);
         any_adc |= adc[i];
