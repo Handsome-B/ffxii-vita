@@ -145,6 +145,45 @@ static void do_present(const Rec *r)
     if (present_wait) { present_wait = 0; sceKernelSignalSema(sem_present, 1); }
 }
 
+/* each thread's time: waiting for records, and by the kind of record it worked on (us) */
+enum { S_CH0, S_CH1, S_CH2, S_TAG, S_PRESENT, S_GIF0, S_GIF1, S_GIF2, S_GIF3, S_PATH1, S_NVS, S_FRAME, S_N };
+static const char *const s_name[S_N] = {"VIF0", "VIF1 data", "GIF data", "DMA tags", "present", "GIF -", "GIF PATH1",
+                                        "GIF PATH2 (DIRECT)", "GIF PATH3", "PATH1 kicks", "native batches",
+                                        "vblank stats"};
+typedef struct { volatile uint64_t idle, busy[S_N]; uint64_t b_idle, b_busy[S_N]; } Tst;
+static Tst st_vif, st_gs;
+static int slot(const Rec *r)
+{
+    switch (r->kind) {
+    case R_DATA: return S_CH0 + (int)(r->a & 3) % 3;
+    case R_TAG: return S_TAG;
+    case R_PRESENT: return S_PRESENT;
+    case R_GIF: return S_GIF0 + (int)(r->a & 3);
+    case R_PATH1: return S_PATH1;
+    case R_NVS: return S_NVS;
+    default: return S_FRAME;
+    }
+}
+static uint64_t now_us(void) { return (uint64_t)sceKernelGetProcessTimeWide(); }
+/* one log line: a thread's time since the last one, the costliest kinds first */
+static void tst_log(const char *who, Tst *t)
+{
+    uint64_t d[S_N], idle = t->idle - t->b_idle, all = idle;
+    t->b_idle += idle;
+    for (int k = 0; k < S_N; k++) { d[k] = t->busy[k] - t->b_busy[k]; t->b_busy[k] += d[k]; all += d[k]; }
+    char line[600];
+    int o = snprintf(line, sizeof line, "GS threads: %s thread %llu ms: idle %llu ms (%.0f%%)", who,
+                     (unsigned long long)(all / 1000), (unsigned long long)(idle / 1000), all ? 100.0 * idle / all : 0.0);
+    for (int n = 0; n < S_N; n++) {
+        int best = -1;
+        for (int k = 0; k < S_N; k++) if (d[k] && (best < 0 || d[k] > d[best])) best = k;
+        if (best < 0 || d[best] < 1000) break;
+        o += snprintf(line + o, sizeof line - (size_t)o, ", %s %llu ms", s_name[best], (unsigned long long)(d[best] / 1000));
+        d[best] = 0;
+    }
+    LOG("%s\n", line);
+}
+
 /* a copy of a record into the GS thread's ring */
 static void fwd(const Rec *r)
 {
@@ -159,12 +198,17 @@ static int vif_main(SceSize args, void *argp)
     (void)args; (void)argp;
     LOG("GS threads: VIF1 / VU1%s on core 1\n", ff12_gs_fwd ? "" : " / GS / GPU");
     const Rec *r;
+    uint64_t t0 = now_us();
     while ((r = q_next(&q1)) != NULL) {
+        uint64_t t1 = now_us();
+        st_vif.idle += t1 - t0;
         switch (r->kind) {
         case R_DATA: ff12_gfx_do((int)r->a, NULL, (const uint8_t *)(r + 1), r->nb / 16, r->frame); break;
         case R_TAG: ff12_gfx_do((int)r->a, (const uint8_t *)(r + 1), NULL, 0, r->frame); break;
         case R_PRESENT: if (ff12_gs_fwd) fwd(r); else do_present(r); break;
         }
+        t0 = now_us();
+        st_vif.busy[slot(r)] += t0 - t1;
         q_done(&q1, r);
     }
     LOG("GS threads: the VIF1 thread stopped\n");
@@ -176,7 +220,10 @@ static int gs_main(SceSize args, void *argp)
     (void)args; (void)argp;
     LOG("GS threads: GS / GPU on core 2\n");
     const Rec *r;
+    uint64_t t0 = now_us();
     while ((r = q_next(&q2)) != NULL) {
+        uint64_t t1 = now_us();
+        st_gs.idle += t1 - t0;
         const uint8_t *d = (const uint8_t *)(r + 1);
         switch (r->kind) {
         case R_GIF: gs_gif((int)r->a, d, r->nb / 16); break;
@@ -185,6 +232,8 @@ static int gs_main(SceSize args, void *argp)
         case R_FRAME: ff12_frame_block(r->b, r->frame); break;
         case R_PRESENT: do_present(r); break;
         }
+        t0 = now_us();
+        st_gs.busy[slot(r)] += t0 - t1;
         q_done(&q2, r);
     }
     LOG("GS threads: the GS thread stopped\n");
@@ -262,14 +311,13 @@ int hle_pack_present_async(void (*fn)(void))
     }
     static unsigned np;
     if (++np % 600 == 0) {                         /* every 600 presents: who waited for whom */
-        LOG("GS threads: the game waited for the drawing %llu times, %llu ms; queued %llu MB in %llu records",
+        LOG("GS threads: the game waited for the drawing %llu times, %llu ms; queued %llu MB in %llu records; VIF1 "
+            "thread -> GS thread %llu MB in %llu records, the VIF1 thread waited for room %llu times, %llu ms\n",
             (unsigned long long)waits, (unsigned long long)(wait_us / 1000), (unsigned long long)(q1.bytes >> 20),
-            (unsigned long long)q1.recs);
-        if (ff12_gs_fwd)
-            LOG("; VIF1 thread -> GS thread %llu MB in %llu records, the VIF1 thread waited for room %llu times, %llu ms\n",
-                (unsigned long long)(q2.bytes >> 20), (unsigned long long)q2.recs, (unsigned long long)q2.waits,
-                (unsigned long long)(q2.wait_us / 1000));
-        else LOG("\n");
+            (unsigned long long)q1.recs, (unsigned long long)(q2.bytes >> 20), (unsigned long long)q2.recs,
+            (unsigned long long)q2.waits, (unsigned long long)(q2.wait_us / 1000));
+        tst_log("VIF1", &st_vif);
+        if (ff12_gs_fwd) tst_log("GS", &st_gs);
         waits = wait_us = 0;
         q1.bytes = q1.recs = q2.bytes = q2.recs = q2.waits = q2.wait_us = 0;
     }
