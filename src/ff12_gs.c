@@ -460,6 +460,54 @@ void gs_mem_need(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, int h)
     for (int i = 0; i < ni; i++) pend_apply_one(idx[i] - i);   /* oldest first; each removal shifts the rest */
 }
 void gs_mem_need_all(void) { pend_apply(npend); }
+
+/* --lazyrd (default 2; 0 or FF12_LAZYRD=0: off; 1: only CLUT-shaped small transfers): small transfers stay pending as well, and a reader that wants a
+   rectangle at the origin of a buffer takes it from a pending transfer's linear data when that transfer alone holds it
+   (gs_pending_rect), instead of swizzling it and every older transfer under it into memory. FF12 puts CLUTs and small
+   tiles over the first blocks of texture slots it is done with: each such upload forced the textures below into
+   memory, ~60% of the swizzles in gameplay. */
+int gs_lazyrd = -1;
+static int lazyrd_on(void)
+{
+    if (gs_lazyrd < 0) { const char *e = getenv("FF12_LAZYRD"); gs_lazyrd = e ? atoi(e) : 2; }
+    return gs_lazyrd;
+}
+uint64_t gs_lazyrd_stats[4];                       /* rectangles read from pending data, not (another transfer is
+                                                      newer there / it does not cover), small transfers kept pending */
+/* (bp, bw, psm) w x h at (0, 0): the newest pending transfer that touches its pages, if it wrote exactly there - at
+   (0, 0) of the same base and format, covering w x h, the same width or the rectangle inside the first page - else
+   NULL (memory: gs_mem_need first). *stride: its row length in pixels. Memory never holds anything newer than a
+   pending transfer on its pages (every writer of memory asks for the pending transfers there first). */
+const uint8_t *gs_pending_rect(uint32_t bp, uint32_t bw, int psm, int w, int h, int *stride)
+{
+    if (!npend || !lazyrd_on() || w <= 0 || h <= 0) return NULL;
+    static uint8_t mine[512];
+    uint16_t pg[1024];
+    int n = rect_pages(bp, bw, psm, 0, 0, w, h, pg, NULL, 1024), hit = 0;
+    for (int i = 0; i < n && !hit; i++) hit = page_pend[pg[i]] != 0;
+    if (!hit) return NULL;
+    for (int i = 0; i < n; i++) mine[pg[i]] = 1;
+    const uint8_t *r = NULL;
+    int found = 0;
+    for (int k = npend - 1; k >= 0 && !found; k--) {
+        const Pend *e = &pend[k];
+        uint16_t q[1024];
+        int m = pend_pages(e, q, NULL, 1024);
+        for (int i = 0; i < m && !found; i++) found = mine[q[i]];
+        if (!found) continue;
+        uint32_t ebp = (uint32_t)((e->bb >> 32) & 0x3FFF), ebw = (uint32_t)((e->bb >> 48) & 63);
+        int epsm = (int)((e->bb >> 56) & 63), ex = (int)((e->pos >> 32) & 2047), ey = (int)((e->pos >> 48) & 2047);
+        int ew = (int)(e->rg & 4095), eh = (int)((e->rg >> 32) & 4095), pw, ph;
+        gpage_dims(psm, &pw, &ph);
+        if (ebp == bp && epsm == psm && ex == 0 && ey == 0 && ew >= w && eh >= h && (ebw == bw || (w <= pw && h <= ph))) {
+            r = e->data;
+            *stride = ew;
+        }
+    }
+    for (int i = 0; i < n; i++) mine[pg[i]] = 0;
+    gs_lazyrd_stats[r ? 0 : 1]++;
+    return r;
+}
 static void pend_add(uint64_t bb, uint64_t pos, uint64_t rg, uint8_t *data, size_t len)
 {
     Pend e;
@@ -474,8 +522,17 @@ static void pend_add(uint64_t bb, uint64_t pos, uint64_t rg, uint8_t *data, size
     for (int j = 0; j < n; j++) if (full[j]) fullpage[pg[j]] = 1;
     /* older transfers: the pages this one rewrites entirely are not needed from them any more; one with none left is
        dropped (an older transfer always goes into memory before a newer one that overlaps it, so the result is the same) */
+    uint32_t nbp = (uint32_t)((bb >> 32) & 0x3FFF), nbw = (uint32_t)((bb >> 48) & 63);
+    int npsm = (int)((bb >> 56) & 63), nx = (int)((pos >> 32) & 2047), ny = (int)((pos >> 48) & 2047);
+    int nw = (int)(rg & 4095), nh = (int)((rg >> 32) & 4095);
     for (int k = npend - 1; k >= 0; k--) {
         Pend *o = &pend[k];
+        if (lazyrd_on() && (uint32_t)((o->bb >> 32) & 0x3FFF) == nbp && (uint32_t)((o->bb >> 48) & 63) == nbw &&
+            (int)((o->bb >> 56) & 63) == npsm) {   /* (--lazyrd) a rectangle of the same buffer this one covers: replaced */
+            int ox = (int)((o->pos >> 32) & 2047), oy = (int)((o->pos >> 48) & 2047);
+            int ow = (int)(o->rg & 4095), oh = (int)((o->rg >> 32) & 4095);
+            if (nx <= ox && ny <= oy && nx + nw >= ox + ow && ny + nh >= oy + oh) { pend_remove(k); gs_lazy_stats[2]++; continue; }
+        }
         if (o->nleft <= 0) continue;
         int w = 0;
         for (int i = 0; i < o->nleft; i++) if (!fullpage[o->left[i]]) o->left[w++] = o->left[i];
@@ -572,7 +629,11 @@ static void trx_start(void)
         if (lazy_on < 0) lazy_on = getenv("FF12_NO_LAZY") == NULL;
         /* GPU on: kept as it comes, swizzled when memory is read; small ones (CLUTs, which never cover whole pages and
            are read at once) go in now */
-        cap_defer = cap_len && lazy_on && cap_len >= 4096;
+        int rw_ = (int)(rg & 4095), rh_ = (int)((rg >> 32) & 4095), rp_ = (int)((bb >> 56) & 63);
+        int clut_shape = (rp_ == CT32 || rp_ == CT16 || rp_ == CT16S) && ((rw_ == 16 && rh_ == 16) || (rw_ == 8 && rh_ == 2));
+        cap_defer = cap_len && lazy_on && (cap_len >= 4096 || (lazyrd_on() && (clut_shape || gs_lazyrd == 2)));
+        /* (--lazyrd 1: CLUTs pending too; 2: every small transfer) */
+        if (cap_defer && cap_len < 4096) gs_lazyrd_stats[2]++;
         if (!cap_defer) {                          /* written now: older pending transfers on those pages go in first */
             gs_need_why = 6;
             gs_mem_need((uint32_t)((bb >> 32) & 0x3FFF), (uint32_t)((bb >> 48) & 63), (int)((bb >> 56) & 63), trx_x, trx_y,
@@ -756,9 +817,12 @@ static void clut_load(uint64_t tex0)
     extern void ff12_gpu_why_key(uint64_t);
     ff12_gpu_why_key(cbp | (uint64_t)cpsm << 16 | (uint64_t)psm << 24);
     ff12_gpu_mem_read(cbp, 1, cpsm == CT32 || cpsm == CT24 ? CT32 : cpsm, 0, 0, 16, 16);
+    int rpsm = cpsm == CT32 || cpsm == CT24 ? CT32 : cpsm, lst = 0;
+    const uint8_t *lin = csm ? NULL : gs_pending_rect(cbp, 1, rpsm, n == 256 ? 16 : 8, n == 256 ? 16 : 2, &lst);
     gs_need_why = 3;
-    if (csm) gs_mem_need(cbp, (uint32_t)(gs_regs.texclut & 63), cpsm, 0, 0, 1024, 1024);   /* CSM2: anywhere on a line */
-    else gs_mem_need(cbp, 1, cpsm == CT32 || cpsm == CT24 ? CT32 : cpsm, 0, 0, 16, 16);
+    if (lin) ;                                       /* the transfer that wrote it, still pending (--lazyrd) */
+    else if (csm) gs_mem_need(cbp, (uint32_t)(gs_regs.texclut & 63), cpsm, 0, 0, 1024, 1024);   /* CSM2: anywhere on a line */
+    else gs_mem_need(cbp, 1, rpsm, 0, 0, 16, 16);
     gs_need_why = 0;
     ff12_gpu_why("?");
     uint32_t nc[256];
@@ -782,8 +846,11 @@ static void clut_load(uint64_t tex0)
             x = (int)(tc & 63) * 16 + i;                          /* CSM2: a line of CT16 */
             y = (int)((tc >> 12) & 1023);
         }
-        uint32_t v = (cpsm == CT32 || cpsm == CT24) ? rd_pix(CT32, cbp, 1, x, y)
-                                                   : 0x80000000u | rd_pix(cpsm, cbp, csm ? (uint32_t)((gs_regs.texclut >> 0) & 63) : 1, x, y);
+        uint32_t v;
+        if (lin && rpsm == CT32) memcpy(&v, lin + ((size_t)y * (size_t)lst + (size_t)x) * 4, 4);
+        else if (lin) { uint16_t h16v; memcpy(&h16v, lin + ((size_t)y * (size_t)lst + (size_t)x) * 2, 2); v = 0x80000000u | h16v; }
+        else v = (cpsm == CT32 || cpsm == CT24) ? rd_pix(CT32, cbp, 1, x, y)
+                                                : 0x80000000u | rd_pix(cpsm, cbp, csm ? (uint32_t)((gs_regs.texclut >> 0) & 63) : 1, x, y);
         nc[(base + i) & 255] = v;
         nc16[(base + i) & 255] = !(cpsm == CT32 || cpsm == CT24);
     }

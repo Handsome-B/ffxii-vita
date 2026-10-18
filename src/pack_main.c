@@ -529,7 +529,8 @@ HLE_FN(ff12_snd_cmd)
    --fbprobe 1 (Vita: which fragment-shader spelling reads the target's colour, logged at the first draw),
    --gsthread 1 (Vita: VIF1 / VU1 / GS / GPU work and the present on a thread of their own, core 1; 2: VIF1 / VU1 on
    core 1, GS / GPU and the present on core 2), --gsprof 1 (with --gsthread 2: the GS thread's time by zone, every 600
-   presents), --lazywt 1 (GS memory's pixels written into a render target only when the GPU next uses it: fewer scenes) */
+   presents), --lazyrd 0 (small transfers swizzled at once; CLUTs and textures not read from pending transfers; default 2),
+   --lazywt 1 (GS memory's pixels written into a render target only when the GPU next uses it: fewer scenes) */
 int ff12_vu1prof_opt, ff12_gsprof_opt;
 int hle_pack_host_arg(int argc, char **argv, int *i)
 {
@@ -541,6 +542,7 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     if (!strcmp(argv[*i], "--fbprobe") && *i + 1 < argc) { extern int ff12_gpu_fbprobe; ff12_gpu_fbprobe = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--gpubusy") && *i + 1 < argc) { extern int ff12_gpu_busy_opt; ff12_gpu_busy_opt = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--nativevs") && *i + 1 < argc) { extern int ff12_native_vs_opt; ff12_native_vs_opt = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--lazyrd") && *i + 1 < argc) { extern int gs_lazyrd; gs_lazyrd = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--lazywt") && *i + 1 < argc) { extern int ff12_gpu_lazywt; ff12_gpu_lazywt = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--gsprof") && *i + 1 < argc) { ff12_gsprof_opt = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--gsthread") && *i + 1 < argc) { ff12_gfxq_on = atoi(argv[++*i]); return 1; }

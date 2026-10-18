@@ -50,6 +50,10 @@ struct BeNativeS;
 int gs_native_vs(uint64_t prim, const void *u, const void *v, int nv);   /* BeNative, VtxN (ff12_gpu_be.h) */
 /* the GS's intake from the VIF1 / VU1 side (pack_main.c): direct, or queued for the GS thread (--gsthread 2) */
 extern int ff12_gs_fwd;
+/* a pending transfer's linear data holding a rectangle at a buffer's origin (--lazyrd), or NULL */
+const uint8_t *gs_pending_rect(uint32_t bp, uint32_t bw, int psm, int w, int h, int *stride);
+extern int gs_lazyrd;
+extern uint64_t gs_lazyrd_stats[4];
 void ff12_to_gif(int path, const uint8_t *d, uint32_t nq);
 void ff12_to_path1(const uint8_t *vu1mem, uint32_t qw);
 void ff12_to_native_vs(uint64_t prim, const void *u, const void *v, int nv);

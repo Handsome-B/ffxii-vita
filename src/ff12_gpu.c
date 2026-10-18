@@ -184,7 +184,7 @@ typedef struct {
     int16_t dwr[4][4];                             /* data hash (FF12 sends the same data to the same slot every frame: */
     uint64_t dwh[4];                               /* an identical one is not written again) */
 } Tex;
-static uint64_t cnt_direct, px_direct, cnt_ctag, px_ctag, cnt_dskip, px_dskip;
+static uint64_t cnt_direct, px_direct, cnt_ctag, px_ctag, cnt_dskip, px_dskip, cnt_texlin;
 /* debug histograms: decoded pixels by texture layout, uploaded pixels by transfer layout (top entries logged) */
 typedef struct { uint64_t key, px, n; } Hist;
 static Hist hdec[64], hup[64];
@@ -1133,6 +1133,45 @@ static BeTex *tex_get(uint64_t t0, uint64_t texa, int *tw_out, int *th_out)
         }
     }
     ff12_gpu_flush();                              /* the texture object changes: queued draws first */
+    int lst = 0;
+    const uint8_t *lin = (psm == T8 || psm == T4 || psm == CT32) ? gs_pending_rect(tbp, tbw, psm, tw, th, &lst) : NULL;
+    if (lin) {                                     /* --lazyrd: decoded from the transfer, nothing swizzled */
+        cnt_texdec++; px_texdec += (uint64_t)tw * th; cnt_texlin++;
+        hist_add(hdec, t0 & 0x3FFFFFFFFull, (uint64_t)tw * th);
+        if (!e) {
+            if (ntex < MAX_TEX) e = &texs[ntex++];
+            else {
+                e = &texs[0];
+                for (int k = 1; k < MAX_TEX; k++) if (texs[k].used < e->used) e = &texs[k];
+            }
+            be_tex_free(e->tex);
+            free(e->pst);
+            memset(e, 0, sizeof *e);
+        } else if (e->idx != clutted || e->tw != tw || e->th != th) {
+            be_tex_free(e->tex);
+            e->tex = NULL;
+        }
+        free(e->pst);
+        e->pst = NULL;
+        e->tex0 = key; e->texa = kta; e->clut_ver = cv; e->stamp = stamp; e->used = ++use_clock; e->idx = clutted;
+        e->tw = tw; e->th = th; e->ctag = ct; e->ndw = 0;
+        uint32_t *px = malloc((size_t)tw * th * 4);
+        if (px) {
+            if (psm == T8) for (int y = 0; y < th; y++) memcpy((uint8_t *)px + (size_t)y * tw, lin + (size_t)y * lst, (size_t)tw);
+            else if (psm == T4) {
+                uint8_t *o = (uint8_t *)px;
+                for (int y = 0; y < th; y++)
+                    for (int x = 0; x < tw; x++) {
+                        size_t i = (size_t)y * lst + x;
+                        o[(size_t)y * tw + x] = (uint8_t)((lin[i >> 1] >> ((i & 1) * 4)) & 15);
+                    }
+            } else for (int y = 0; y < th; y++) memcpy(px + (size_t)y * tw, lin + (size_t)y * lst * 4, (size_t)tw * 4);
+            if (e->tex) be_tex_write(e->tex, 0, 0, tw, th, px);
+            else e->tex = be_tex_new(tw, th, clutted ? BE_L8 : BE_RGBA8, px);
+            free(px);
+        }
+        return e->tex;
+    }
     gs_need_why = 1;
     if (e && part)                                 /* pending transfers there go into memory now (the sampled part) */
         gs_mem_need(tbp, tbw, psm, sx0 * ppw, sy0 * pph, (sx1 + 1 - sx0) * ppw, (sy1 + 1 - sy0) * pph);
@@ -2205,6 +2244,11 @@ void ff12_gpu_stats(void)
         (unsigned long long)cnt_ctag, (unsigned long long)px_ctag, (unsigned long long)cnt_cpy_gpu,
         (unsigned long long)cnt_cpy_mat, (unsigned long long)cnt_cpy_drop, (unsigned long long)cnt_shuf,
         (unsigned long long)cnt_shuf_snap, (unsigned long long)cnt_dskip, (unsigned long long)px_dskip);
+    if (gs_lazyrd > 0)
+        LOG("GPU lazy reads (--lazyrd): textures decoded from pending data %llu, rectangles from pending data %llu, not "
+            "%llu; small transfers kept pending %llu\n", (unsigned long long)cnt_texlin,
+            (unsigned long long)gs_lazyrd_stats[0], (unsigned long long)gs_lazyrd_stats[1],
+            (unsigned long long)gs_lazyrd_stats[2]);
     if (lz_on())
         LOG("GPU lazy target writes: %llu kept, %llu drawn in, %llu dropped, %d pending\n", (unsigned long long)cnt_lz_q,
             (unsigned long long)cnt_lz_flush, (unsigned long long)cnt_lz_drop, lz_n);
