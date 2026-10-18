@@ -20,6 +20,7 @@
 #include <vitashark.h>
 #include "hle.h"
 #include "hle_prof.h"
+#include "ff12_gz.h"
 #include "hle_vita_gxm.h"
 #include "ff12_gpu.h"
 #include "ff12_gpu_be.h"

@@ -17,6 +17,7 @@
 #include <string.h>
 #include "hle.h"
 #include "hle_prof.h"
+#include "ff12_gz.h"
 #include "ff12_gpu.h"
 #include "ff12_gpu_be.h"
 

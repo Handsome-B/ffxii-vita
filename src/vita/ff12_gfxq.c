@@ -19,6 +19,7 @@
 #include "hle.h"
 #include "ff12_gs.h"
 #include "ff12_gpu_be.h"
+#include "ff12_gz.h"
 
 #define Q_BYTES (16u << 20)
 #define Q_CHUNK (256u << 10)                       /* data bytes per record at most */
@@ -219,6 +220,9 @@ static int gs_main(SceSize args, void *argp)
 {
     (void)args; (void)argp;
     LOG("GS threads: GS / GPU on core 2\n");
+    extern int ff12_gsprof_opt;
+    ff12_gz_on = ff12_gsprof_opt;                  /* --gsprof 1: the GS-side zones on this thread */
+    unsigned npresent = 0;
     const Rec *r;
     uint64_t t0 = now_us();
     while ((r = q_next(&q2)) != NULL) {
@@ -226,11 +230,19 @@ static int gs_main(SceSize args, void *argp)
         st_gs.idle += t1 - t0;
         const uint8_t *d = (const uint8_t *)(r + 1);
         switch (r->kind) {
-        case R_GIF: gs_gif((int)r->a, d, r->nb / 16); break;
-        case R_PATH1: gs_path1_kick(d, 0); break;
-        case R_NVS: gs_native_vs(r->b, d, d + sizeof(BeNative), (int)r->a); break;
-        case R_FRAME: ff12_frame_block(r->b, r->frame); break;
-        case R_PRESENT: do_present(r); break;
+        case R_GIF: {
+            if (r->a == 2) { GZ_SCOPE(rec_direct); gs_gif(2, d, r->nb / 16); }
+            else { GZ_SCOPE(rec_path3); gs_gif((int)r->a, d, r->nb / 16); }
+            break;
+        }
+        case R_PATH1: { GZ_SCOPE(rec_path1); gs_path1_kick(d, 0); break; }
+        case R_NVS: { GZ_SCOPE(rec_native); gs_native_vs(r->b, d, d + sizeof(BeNative), (int)r->a); break; }
+        case R_FRAME: { GZ_SCOPE(rec_vblank); ff12_frame_block(r->b, r->frame); break; }
+        case R_PRESENT: {
+            { GZ_SCOPE(rec_present); do_present(r); }
+            if (++npresent % 600 == 0) ff12_gz_report();
+            break;
+        }
         }
         t0 = now_us();
         st_gs.busy[slot(r)] += t0 - t1;
