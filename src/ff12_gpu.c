@@ -21,6 +21,32 @@
 #include "ff12_gpu.h"
 #include "ff12_gpu_be.h"
 
+#ifndef HLE_VITA
+/* debug (host): FF12_SCENETRACE=<file>:<first frame>:<frames>: a model of the sceGxm back-end's scenes (one open scene;
+   a draw into another target, a depth buffer change, a draw sampling its own target, a CPU read of a busy target, the
+   present every 2nd vblank end it) run on the back-end calls made here, and in that window every call written to
+   <file>: draws (target, depth, what is sampled, program, box), read-backs, scene ends with their reason. The model's
+   scene counts per presented frame are logged every 300 frames (SCENEMODEL lines) to check it against the device. */
+static void sct_draw(const BeDraw *d, int native, int nv);
+static void sct_rt_write(BeRt *r, int x, int y, int w, int h);
+static void sct_rt_read(BeRt *r, int x, int y, int w, int h);
+static void sct_rt_free(BeRt *r);
+static void sct_key(const void *k);               /* the batch's Key (flush) */
+#define be_draw(d, v, n) (sct_draw((d), 0, (n)), be_draw((d), (v), (n)))
+#define be_draw_native(d, u, v, nv, idx, ni) (sct_draw((d), 1, (ni)), be_draw_native((d), (u), (v), (nv), (idx), (ni)))
+#define be_rt_write(r, x, y, w, h, px) (sct_rt_write((r), (x), (y), (w), (h)), be_rt_write((r), (x), (y), (w), (h), (px)))
+#define be_rt_read(r, x, y, w, h, px) (sct_rt_read((r), (x), (y), (w), (h)), be_rt_read((r), (x), (y), (w), (h), (px)))
+#define be_rt_free(r) (sct_rt_free(r), be_rt_free(r))
+static BeRt *sct_rt_new(BeRt *r, int w, int h);
+#define be_rt_new(w, h) sct_rt_new(be_rt_new((w), (h)), (w), (h))
+static const char *sct_kind = "?";                /* what the next be_draw is: gs, nat, shuf, shufsnap, cpysnap */
+static int sct_box[4];                             /* its pixels (flush: box within the scissor) */
+static int sct_box_ok;
+static void sct_frame(void);
+#else
+#define sct_frame() ((void)0)
+#endif
+
 int ff12_gpu_on;
 int ff12_gpu_rtsync = 1, ff12_gpu_disable, ff12_gpu_rtmem, ff12_gpu_null, ff12_gpu_fsvar = 1, ff12_gpu_busy_opt, ff12_gpu_fbprobe;
 
@@ -188,6 +214,77 @@ typedef struct { uint32_t zbp; int w, h; BeZb *zb; } Zb;
 static Zb zbs[16];
 static int nzb;
 
+
+/* ------------------------------------------------------------------ lazy target writes (FF12_LAZYWT=1, host env; the
+   Vita: --lazywt 1 once wired). GS memory's pixels written into a target (rt_upload's pages, wt_apply's blocks written
+   through) are kept pending per target and drawn in only when the GPU next uses that target: a draw into it (its
+   scene then), a draw sampling it, the display, a CPU read. On GXM each such write is a draw into the target, i.e. a
+   scene of its own between the main target's (FF12 writes CLUTs into the corner of a 256-wide work buffer while it
+   draws the frame). A read-back of a CT32 target's page leaves the blocks memory holds current (page_mblk) as they
+   are, so it needs no pending write of that page. */
+int ff12_gpu_lazywt = -1;
+typedef struct LzW { BeRt *r; int x, y, w, h; uint32_t *px; struct LzW *next; } LzW;
+static LzW *lz_head, *lz_tail;
+static int lz_n;
+static uint64_t cnt_lz_q, cnt_lz_flush, cnt_lz_drop;
+static int lz_on(void)
+{
+    if (ff12_gpu_lazywt < 0) { const char *e = getenv("FF12_LAZYWT"); ff12_gpu_lazywt = e && *e == '1'; }
+    return ff12_gpu_lazywt;
+}
+static void lz_flush(BeRt *r)                      /* r's pending writes into it, in order (r NULL: all) */
+{
+    if (!lz_head) return;
+    LzW **pp = &lz_head, *prev = NULL;
+    int begun = 0;
+    BeRt *cur = NULL;
+    while (*pp) {
+        LzW *e = *pp;
+        if (r && e->r != r) { prev = e; pp = &e->next; continue; }
+        if (!begun || cur != e->r) { if (begun) be_rt_write_end(cur); be_rt_write_begin(e->r); begun = 1; cur = e->r; }
+        be_rt_write(e->r, e->x, e->y, e->w, e->h, e->px);
+        *pp = e->next;
+        if (lz_tail == e) lz_tail = prev;
+        free(e->px);
+        free(e);
+        lz_n--;
+        cnt_lz_flush++;
+    }
+    if (begun) be_rt_write_end(cur);
+}
+static int lz_has(BeRt *r) { for (LzW *e = lz_head; e; e = e->next) if (e->r == r) return 1; return 0; }
+static void lz_drop(BeRt *r)
+{
+    LzW **pp = &lz_head, *prev = NULL;
+    while (*pp) {
+        LzW *e = *pp;
+        if (e->r != r) { prev = e; pp = &e->next; continue; }
+        *pp = e->next;
+        if (lz_tail == e) lz_tail = prev;
+        free(e->px); free(e); lz_n--; cnt_lz_drop++;
+    }
+}
+static void lz_rt_write(BeRt *r, int x, int y, int w, int h, const uint32_t *px)
+{
+    if (!lz_on()) { be_rt_write(r, x, y, w, h, px); return; }
+    LzW *e = malloc(sizeof *e);
+    uint32_t *c = e ? malloc((size_t)w * h * 4) : NULL;
+    if (!c) { free(e); lz_flush(r); be_rt_write(r, x, y, w, h, px); return; }
+    memcpy(c, px, (size_t)w * h * 4);
+    e->r = r; e->x = x; e->y = y; e->w = w; e->h = h; e->px = c; e->next = NULL;
+    if (lz_tail) lz_tail->next = e; else lz_head = e;
+    lz_tail = e;
+    lz_n++;
+    cnt_lz_q++;
+    if (lz_n > 4096) lz_flush(NULL);               /* a bound on the memory held */
+}
+static void lz_pre(const BeDraw *d)                /* before a draw: what it samples, then what it draws into */
+{
+    if (!lz_head) return;
+    if (d->tex_rt && d->tex_rt != d->rt) lz_flush(d->tex_rt);
+    lz_flush(d->rt);
+}
+
 static void rt_pages(const Rt *r, void (*fn)(int)) { for_pages(r->fbp * 32, r->fbw, r->psm, 0, 0, r->w, r->h, fn); }
 
 static uint32_t max_ver_acc;
@@ -223,7 +320,7 @@ static void rt_upload(Rt *r, int all)
         /* block-wise; a 16-bit target's alpha bit reads as 0x80 / 0 (TEXA 0x80 / 0) */
         gs_decode_rgba(psm, r->fbp * 32, r->fbw, x0, y0, pw, ph, 0x8000000000ull, px, pw);
         for (int i = 0; i < pw * ph; i++) px[i] = (px[i] & 0xFFFFFFu) | (uint32_t)a128[px[i] >> 24] << 24;
-        be_rt_write(r->be, x0, y0, pw, ph, px);
+        lz_rt_write(r->be, x0, y0, pw, ph, px);
         rt_serial++;
         cnt_rtup++; px_rtup += (uint64_t)pw * ph;
     }
@@ -242,6 +339,7 @@ static Rt *rt_find(uint32_t fbp, uint32_t fbw, int psm, int create)
     else {                                         /* the least recently used one */
         r = &rts[0];
         for (int k = 1; k < MAX_RT; k++) if (rts[k].used < r->used) r = &rts[k];
+        lz_drop(r->be);
         be_rt_free(r->be);
     }
     memset(r, 0, sizeof *r);
@@ -288,6 +386,8 @@ static void rt_readback(Rt *r)
     if (!px) return;
     RT_FOR_PAGES(r, p, x0, y0, pw, ph) {           /* page by page: CPU reads of GPU memory are slow (only the wanted) */
         if (page_rt[p] != me || !want[p]) continue;
+        int skipm = lz_on() && r->psm == CT32;      /* memory's current blocks (page_mblk) are left as they are */
+        if (!skipm) lz_flush(r->be);
         be_rt_read(r->be, x0, y0, pw, ph, px);
         cnt_readback++; px_readback += (uint64_t)pw * ph;
         rb_by[rb_why[0] == 'u' ? 0 : rb_why[0] == 't' ? 1 : rb_why[0] == 'c' ? 2 : 3]++;
@@ -314,7 +414,8 @@ static void rt_readback(Rt *r)
                 if (rt_is16(r))
                     gs_wr_pix(r->psm, r->fbp * 32, r->fbw, x0 + x, y0 + y, ((c & 0xFF) >> 3) | (((c >> 11) & 31) << 5) |
                               (((c >> 19) & 31) << 10) | (a >= 0x40 ? 0x8000u : 0u));
-                else gs_wr_pix(CT32, r->fbp * 32, r->fbw, x0 + x, y0 + y, (c & 0xFFFFFFu) | (a << 24));
+                else if (!(skipm && (page_mblk[p] >> blk32[(y >> 3) & 3][(x >> 3) & 7] & 1)))
+                    gs_wr_pix(CT32, r->fbp * 32, r->fbw, x0 + x, y0 + y, (c & 0xFFFFFFu) | (a << 24));
             }
         page_rt[p] = 0;
         page_ver[p] = stamp + 1;                   /* memory changed there: textures decoded from it redo */
@@ -483,6 +584,10 @@ static void quad_copy(BeRt *dst, int dw, int dh, int x0, int y0, BeRt *src, int 
     Vtx q[6] = {{X0, Y0, 0, {255, 255, 255, 128}, S0, T0, 1, 1.0f}, {X1, Y0, 0, {255, 255, 255, 128}, S1, T0, 1, 1.0f},
                 {X0, Y1, 0, {255, 255, 255, 128}, S0, T1, 1, 1.0f}, {X1, Y0, 0, {255, 255, 255, 128}, S1, T0, 1, 1.0f},
                 {X1, Y1, 0, {255, 255, 255, 128}, S1, T1, 1, 1.0f}, {X0, Y1, 0, {255, 255, 255, 128}, S0, T1, 1, 1.0f}};
+#ifndef HLE_VITA
+    sct_kind = cmask == 15 ? "shufsnap" : "shuf";
+#endif
+    lz_pre(&d);
     be_draw(&d, q, 6);
 }
 
@@ -573,6 +678,10 @@ int ff12_gpu_copy(uint32_t sbp, uint32_t sbw, int spsm, int sx, int sy, uint32_t
     Vtx q[6] = {{0, 0, 0, {255, 255, 255, 128}, S0, T0, 1, 1.0f}, {X1, 0, 0, {255, 255, 255, 128}, S1, T0, 1, 1.0f},
                 {0, Y1, 0, {255, 255, 255, 128}, S0, T1, 1, 1.0f}, {X1, 0, 0, {255, 255, 255, 128}, S1, T0, 1, 1.0f},
                 {X1, Y1, 0, {255, 255, 255, 128}, S1, T1, 1, 1.0f}, {0, Y1, 0, {255, 255, 255, 128}, S0, T1, 1, 1.0f}};
+#ifndef HLE_VITA
+    sct_kind = "cpysnap";
+#endif
+    lz_pre(&d);
     be_draw(&d, q, 6);
     c->live = 1; c->dbp = dbp; c->dbw = dbw; c->dx = dx; c->dy = dy; c->w = w; c->h = h;
     memset(c->dead, 0, sizeof c->dead);
@@ -743,7 +852,7 @@ static void wt_apply(const uint8_t *data, uint32_t bp, uint32_t bw, int x, int y
                             buf[(size_t)j * cw + i] = (v & 0xFFFFFFu) | (uint32_t)a128[v >> 24] << 24;
                         }
                     }
-                    be_rt_write(r->be, px0 + (x0 - qx * 64), py0 + (y0 - qy * 32), cw, ch, buf);
+                    lz_rt_write(r->be, px0 + (x0 - qx * 64), py0 + (y0 - qy * 32), cw, ch, buf);
                     rt_serial++;
                     cnt_wt += (uint64_t)(cw / 8) * (ch / 8);
                 }
@@ -768,7 +877,7 @@ static void wt_apply(const uint8_t *data, uint32_t bp, uint32_t bw, int x, int y
                             memcpy(&v, data + ((size_t)(by * 8 + j - y) * w + (size_t)(bx * 8 + i - x)) * 4, 4);
                             b[j * 8 + i] = (v & 0xFFFFFFu) | (uint32_t)a128[v >> 24] << 24;
                         }
-                    be_rt_write(r->be, px0 + inv[a & 31][0] * 8, py0 + inv[a & 31][1] * 8, 8, 8, b);
+                    lz_rt_write(r->be, px0 + inv[a & 31][0] * 8, py0 + inv[a & 31][1] * 8, 8, 8, b);
                     rt_serial++;
                     cnt_wt++;
                 }
@@ -782,7 +891,7 @@ static void wt_apply(const uint8_t *data, uint32_t bp, uint32_t bw, int x, int y
                     gs_need_why = 0;
                     gs_decode_rgba(CT32, r->fbp * 32, r->fbw, px0 + bx * 8, py0 + by * 8, 8, 8, 0x8000000000ull, b, 8);
                     for (int i = 0; i < 64; i++) b[i] = (b[i] & 0xFFFFFFu) | (uint32_t)a128[b[i] >> 24] << 24;
-                    be_rt_write(r->be, px0 + bx * 8, py0 + by * 8, 8, 8, b);
+                    lz_rt_write(r->be, px0 + bx * 8, py0 + by * 8, 8, 8, b);
                     rt_serial++;
                     cnt_wt++;
                 }
@@ -1399,6 +1508,20 @@ void ff12_gpu_flush(void)
     int ate = (int)(k->test & 1), afail = (int)((k->test >> 12) & 3);
     d.atest[0] = ate ? 1.0f : 0.0f; d.atest[1] = (float)((k->test >> 1) & 7); d.atest[2] = (float)((k->test >> 4) & 255);
     if (ate && afail != 0 && ((k->test >> 1) & 7) != 1) d.pass2 = afail == 2 ? 1 : afail == 3 ? 3 : 2;
+#ifndef HLE_VITA
+    {   /* the scene trace: the batch's pixels within the scissor (as marked below) */
+        int bx0 = native ? sx0 : (int)ceilf(bb_x0 - 0.5f), by0 = native ? sy0 : (int)ceilf(bb_y0 - 0.5f);
+        int bx1 = native ? sx1 : (int)ceilf(bb_x1 - 0.5f) - 1, by1 = native ? sy1 : (int)ceilf(bb_y1 - 0.5f) - 1;
+        if (bx0 < sx0) bx0 = sx0;
+        if (by0 < sy0) by0 = sy0;
+        if (bx1 > sx1) bx1 = sx1;
+        if (by1 > sy1) by1 = sy1;
+        sct_box[0] = bx0; sct_box[1] = by0; sct_box[2] = bx1; sct_box[3] = by1; sct_box_ok = 1;
+        sct_kind = native ? "nat" : "gs";
+        sct_key(k);
+    }
+#endif
+    lz_pre(&d);
     if (native) {                                  /* clip space: drawn within the scissor */
         be_draw_native(&d, &nun, nvb, nn_v, nib, nn_i);
         bb_x0 = bb_y0 = -1e9f;
@@ -1410,6 +1533,7 @@ void ff12_gpu_flush(void)
         if (pf == -2) { const char *e = getenv("FF12_PROBE"); pf = -1; if (e) sscanf(e, "%d:%d:%d", &pf, &px_, &py_); }
         if (pf >= 0 && hle_frame == (uint64_t)pf && fbp == 0x70) {
             uint32_t c;
+            lz_flush(r->be);
             be_rt_read(r->be, px_, py_, 1, 1, &c);
             LOG("PROBE f%llu after %d verts TEX0 %llx ALPHA %llx TEST %llx FRAME %llx: %08x (from rt %d, palon %g, "
                 "clut ver %u [10] %08x, mode %g %g %g %g, toff %g %g %g, afix %g)\n", (unsigned long long)hle_frame,
@@ -1720,9 +1844,11 @@ static Rt *display_rt(uint64_t dispfb)
     Rt *r = rt_find(fbp, fbw, 0, 0);
     if (!r) return NULL;
     cpy_need_rt(r);
+    lz_flush(r->be);
     max_ver_acc = 0;
     rt_pages(r, acc_max_ver);
     if (max_ver_acc > r->synced) rt_upload(r, 0);
+    lz_flush(r->be);
     return r;
 }
 
@@ -1731,6 +1857,7 @@ void ff12_gpu_why_key(uint64_t k) { rb_key = k; }
 
 void ff12_gpu_stats(void)
 {
+    sct_frame();
     static uint64_t last;
     if (hle_frame - last < 300) return;
     last = hle_frame;
@@ -1784,6 +1911,9 @@ void ff12_gpu_stats(void)
         (unsigned long long)cnt_ctag, (unsigned long long)px_ctag, (unsigned long long)cnt_cpy_gpu,
         (unsigned long long)cnt_cpy_mat, (unsigned long long)cnt_cpy_drop, (unsigned long long)cnt_shuf,
         (unsigned long long)cnt_shuf_snap, (unsigned long long)cnt_dskip, (unsigned long long)px_dskip);
+    if (lz_on())
+        LOG("GPU lazy target writes: %llu kept, %llu drawn in, %llu dropped, %d pending\n", (unsigned long long)cnt_lz_q,
+            (unsigned long long)cnt_lz_flush, (unsigned long long)cnt_lz_drop, lz_n);
     be_stats();
 }
 
@@ -1819,6 +1949,7 @@ int ff12_gpu_display_rgb(uint64_t dispfb, uint8_t *rgb, int w, int h)
     int dbx = (int)((dispfb >> 32) & 2047), dby = (int)((dispfb >> 43) & 2047);
     uint8_t *px = malloc((size_t)r->w * r->h * 4);
     if (!px) return 0;
+    lz_flush(r->be);
     be_rt_read(r->be, 0, 0, r->w, r->h, (uint32_t *)px);
     for (int y = 0; y < h; y++)
         for (int x = 0; x < w; x++) {
@@ -1829,3 +1960,207 @@ int ff12_gpu_display_rgb(uint64_t dispfb, uint8_t *rgb, int w, int h)
     free(px);
     return 1;
 }
+
+#ifndef HLE_VITA
+/* ------------------------------------------------------------------ scene trace (FF12_SCENETRACE, host debug) */
+#undef be_draw
+#undef be_draw_native
+#undef be_rt_write
+#undef be_rt_read
+#undef be_rt_free
+#undef be_rt_new
+extern uint64_t ff12_cur_prog;
+static int sct_on = -1;                            /* 1: the model runs (the env var is set) */
+static FILE *sct_f;
+static uint64_t sct_first, sct_count;
+static int sct_parity = 1;
+static const Key *sct_kp;                          /* the flush's key for the next draw */
+static struct { BeRt *p; int w, h; uint32_t use; char name[16]; } sct_rt[96];
+static int sct_nrt;
+static BeRt *sct_srt;                              /* the model's open scene: target, depth buffer, draws, number */
+static BeZb *sct_szb;
+static int sct_sdraws;
+static uint64_t sct_scene;
+static uint32_t sct_ep = 1, sct_epdone;
+/* closes by (target size, reason) since the last SCENEMODEL line */
+enum { SR_SWITCH, SR_DEPTH, SR_SELF, SR_RTREAD, SR_RTWRITE, SR_PRESENT, SR_FREE, SR_N };
+static const char *const sr_name[SR_N] = {"switch", "depth", "self copy", "wait RT read", "wait RT write", "present", "free"};
+static struct { int w, h, why; uint64_t n, draws; } sct_cnt[64];
+static int sct_ncnt;
+static uint64_t sct_finish_noscene;
+
+static int sct_win(void) { return sct_f && hle_frame >= sct_first && hle_frame < sct_first + sct_count; }
+static void sct_init(void)
+{
+    if (sct_on >= 0) return;
+    const char *e = getenv("FF12_SCENETRACE");
+    sct_on = e != NULL;
+    if (!e) return;
+    char path[256] = "-";
+    unsigned long long a = 0, b = 0;
+    if (sscanf(e, "%255[^:]:%llu:%llu", path, &a, &b) == 3 && b) {
+        sct_f = fopen(path, "w");
+        sct_first = a; sct_count = b;
+    }
+    const char *pp = getenv("FF12_SCENETRACE_PARITY");
+    if (pp) sct_parity = atoi(pp) & 1;
+    LOG("SCENETRACE: model on, trace %s frames %llu+%llu, present on %s vblanks\n", sct_f ? path : "-", a, b,
+        sct_parity ? "odd" : "even");
+}
+static int sct_ix(BeRt *p)
+{
+    for (int i = 0; i < sct_nrt; i++) if (sct_rt[i].p == p) return i;
+    if (sct_nrt == 96) return 95;
+    sct_rt[sct_nrt].p = p; sct_rt[sct_nrt].w = sct_rt[sct_nrt].h = 0; sct_rt[sct_nrt].use = 0;
+    snprintf(sct_rt[sct_nrt].name, sizeof sct_rt[0].name, "x%d", sct_nrt);
+    return sct_nrt++;
+}
+static const char *sct_name(BeRt *p)
+{
+    for (int k = 0; k < nrt; k++)
+        if (rts[k].be == p) {
+            static char b[4][24];
+            static int bi;
+            char *o = b[bi++ & 3];
+            snprintf(o, 24, "%03x.%u.%d", rts[k].fbp, rts[k].fbw, rts[k].psm);
+            return o;
+        }
+    return sct_rt[sct_ix(p)].name;
+}
+static void sct_wh(BeRt *p, int *w, int *h)
+{
+    for (int k = 0; k < nrt; k++) if (rts[k].be == p) { *w = rts[k].w; *h = rts[k].h; return; }
+    int i = sct_ix(p);
+    *w = sct_rt[i].w; *h = sct_rt[i].h;
+}
+static BeRt *sct_rt_new(BeRt *r, int w, int h)
+{
+    sct_init();
+    if (r && sct_on) { int i = sct_ix(r); sct_rt[i].w = w; sct_rt[i].h = h; sct_rt[i].use = 0; }
+    return r;
+}
+static void sct_close(int why)
+{
+    if (!sct_srt) return;
+    int w, h;
+    sct_wh(sct_srt, &w, &h);
+    int k = 0;
+    while (k < sct_ncnt && !(sct_cnt[k].w == w && sct_cnt[k].h == h && sct_cnt[k].why == why)) k++;
+    if (k == sct_ncnt && sct_ncnt < 64) { sct_cnt[k].w = w; sct_cnt[k].h = h; sct_cnt[k].why = why; sct_ncnt++; }
+    if (k < 64) { sct_cnt[k].n++; sct_cnt[k].draws += (uint64_t)sct_sdraws; }
+    if (sct_win()) fprintf(sct_f, "E %llu %s %dx%d why=%s draws=%d\n", (unsigned long long)sct_scene, sct_name(sct_srt), w, h,
+                           sr_name[why], sct_sdraws);
+    sct_srt = NULL; sct_szb = NULL; sct_sdraws = 0;
+    sct_ep++;
+}
+static void sct_finish(int why)
+{
+    if (sct_srt) sct_close(why);
+    else { sct_finish_noscene++; sct_ep++; }
+    sct_epdone = sct_ep - 1;
+}
+static void sct_open(BeRt *r, BeZb *z)
+{
+    if (sct_srt == r && (!z || z == sct_szb)) return;
+    sct_close(sct_srt == r ? SR_DEPTH : SR_SWITCH);
+    sct_srt = r; sct_szb = z;
+    sct_scene++;
+}
+static void sct_key(const void *k) { sct_kp = (const Key *)k; }
+static void sct_draw(const BeDraw *d, int native, int nv)
+{
+    sct_init();
+    if (!sct_on || !d->rt) { sct_kp = NULL; sct_box_ok = 0; return; }
+    if (d->tex_rt == d->rt) sct_finish(SR_SELF);   /* self_copy: a wait, then the copy */
+    sct_open(d->rt, d->zb);
+    sct_rt[sct_ix(d->rt)].use = sct_ep;
+    if (d->tex_rt) sct_rt[sct_ix(d->tex_rt)].use = sct_ep;
+    sct_sdraws++;
+    if (sct_win()) {
+        int b0 = d->sx, b1 = d->sy, b2 = d->sx + d->sw - 1, b3 = d->sy + d->sh - 1;
+        if (sct_box_ok) { b0 = sct_box[0]; b1 = sct_box[1]; b2 = sct_box[2]; b3 = sct_box[3]; }
+        char tex[96] = "-";
+        if (d->tex_rt) {
+            int tw = (int)d->tsize[0], th = (int)d->tsize[1];
+            snprintf(tex, sizeof tex, "rt:%s+%d,%d:%dx%d", sct_name(d->tex_rt), (int)d->toff[0], (int)d->toff[1], tw, th);
+        } else if (d->tex && sct_kp) {
+            uint64_t t0 = sct_kp->tex0;
+            snprintf(tex, sizeof tex, "mem:%04x.%u.%u:%dx%d%s", (unsigned)(t0 & 0x3FFF), (unsigned)((t0 >> 14) & 63),
+                     (unsigned)((t0 >> 20) & 63), 1 << ((t0 >> 26) & 15), 1 << ((t0 >> 30) & 15), d->palon > 0.5f ? ":pal" : "");
+        } else if (d->tex) snprintf(tex, sizeof tex, "up");
+        fprintf(sct_f, "D %llu %s %s z=", (unsigned long long)sct_scene, sct_kind, sct_name(d->rt));
+        if (d->zb && sct_kp) fprintf(sct_f, "%03x", (unsigned)(sct_kp->zbuf & 511));
+        else fprintf(sct_f, "%s", d->zb ? "?" : "-");
+        fprintf(sct_f, " dt=%d zw=%d prog=%llx tex=%s box=%d,%d,%d,%d n=%d bl=%d", d->depth, d->zwrite,
+                (unsigned long long)(sct_kp ? ff12_cur_prog : 0), tex, b0, b1, b2, b3, nv, d->blend);
+        if (sct_kp)
+            fprintf(sct_f, " alpha=%llx test=%llx fbmsk=%08x fba=%d tex0=%llx clamp=%llx",
+                    (unsigned long long)sct_kp->alpha, (unsigned long long)sct_kp->test,
+                    (unsigned)(sct_kp->frame >> 32), (int)(sct_kp->fba & 1), (unsigned long long)sct_kp->tex0,
+                    (unsigned long long)sct_kp->clamp);
+        else fprintf(sct_f, " cmask=%d", d->cmask);
+        fprintf(sct_f, "%s\n", native ? " native" : "");
+    }
+    sct_kp = NULL; sct_box_ok = 0; sct_kind = "?";
+}
+static void sct_rt_write(BeRt *r, int x, int y, int w, int h)
+{
+    sct_init();
+    if (!sct_on) return;
+    if ((w & 7) == 0 && ff12_gpu_rtsync != 2) {   /* GXM: drawn into the target from vertex memory */
+        sct_open(r, NULL);
+        sct_rt[sct_ix(r)].use = sct_ep;
+        sct_sdraws++;
+        if (sct_win()) fprintf(sct_f, "W %llu %s %d,%d,%d,%d\n", (unsigned long long)sct_scene, sct_name(r), x, y, w, h);
+    } else if (sct_rt[sct_ix(r)].use > sct_epdone) sct_finish(SR_RTWRITE);
+}
+static void sct_rt_read(BeRt *r, int x, int y, int w, int h)
+{
+    sct_init();
+    if (!sct_on) return;
+    int busy = sct_rt[sct_ix(r)].use > sct_epdone;
+    if (busy) sct_finish(SR_RTREAD);
+    if (sct_win()) fprintf(sct_f, "R %s %d,%d,%d,%d why=%s key=%llx%s\n", sct_name(r), x, y, w, h, rb_why,
+                           (unsigned long long)rb_key, busy ? " wait" : "");
+}
+static void sct_rt_free(BeRt *r)
+{
+    sct_init();
+    if (!sct_on || !r) return;
+    if (sct_srt == r) sct_close(SR_FREE);
+    int i = sct_ix(r);
+    if (sct_win()) fprintf(sct_f, "X free %s\n", sct_name(r));
+    sct_rt[i].p = (BeRt *)(uintptr_t)1;            /* the slot is dead (the pointer may come back) */
+}
+static void sct_frame(void)
+{
+    sct_init();
+    if (!sct_on) return;
+    if (sct_win()) fprintf(sct_f, "F %llu\n", (unsigned long long)hle_frame);
+    if ((int)(hle_frame & 1) == sct_parity) {     /* the Vita's present (hle_pack_display_tex) every 2nd vblank */
+        uint64_t pm = hle_mem_read(NULL, 0x12000000u, 8);
+        uint64_t df = hle_mem_read(NULL, (pm & 2) ? 0x12000090u : 0x12000070u, 8);
+        ff12_gpu_flush();
+        Rt *r = display_rt(df);
+        if (r) {
+            if (sct_srt == r->be) sct_close(SR_PRESENT);
+            sct_rt[sct_ix(r->be)].use = sct_ep;
+            if (sct_win()) fprintf(sct_f, "P %s\n", sct_name(r->be));
+        }
+    }
+    static uint64_t last;
+    if (hle_frame - last >= 300) {
+        last = hle_frame;
+        for (int k = 0; k < sct_ncnt; k++) {
+            if (!sct_cnt[k].n) continue;
+            LOG("SCENEMODEL f%llu: %4dx%-4d %-14s %6llu scenes %7llu draws\n", (unsigned long long)hle_frame, sct_cnt[k].w,
+                sct_cnt[k].h, sr_name[sct_cnt[k].why], (unsigned long long)sct_cnt[k].n, (unsigned long long)sct_cnt[k].draws);
+            sct_cnt[k].n = sct_cnt[k].draws = 0;
+        }
+        LOG("SCENEMODEL f%llu: waits with no open scene %llu\n", (unsigned long long)hle_frame,
+            (unsigned long long)sct_finish_noscene);
+        sct_finish_noscene = 0;
+        if (sct_f) fflush(sct_f);
+    }
+}
+#endif
