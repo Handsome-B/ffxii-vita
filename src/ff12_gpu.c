@@ -387,6 +387,20 @@ static int pool_new(int idx, int tw, int th)       /* a new entry (refs 1, no na
     if (!q->tex) { pool_kill(i, 1); return -1; }   /* no texture memory: the caller makes one of its own */
     return i;
 }
+/* the back-end is short of texture memory: up to n idle pooled textures freed (the oldest first); how many */
+int ff12_gpu_tex_evict(int n)
+{
+    int k = 0;
+    while (k < n && idle_head >= 0) {
+        int v = idle_head;
+        idle_unlink(v);
+        pool_kill(v, 0);
+        cnt_pool_evict++;
+        cnt_pool_nomem++;
+        k++;
+    }
+    return k;
+}
 /* a texture entry lets go of its GPU texture */
 static void tex_drop(Tex *e)
 {

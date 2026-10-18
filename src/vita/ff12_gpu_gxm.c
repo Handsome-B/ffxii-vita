@@ -201,6 +201,14 @@ static void *alloc_or_wait(Heap *h, size_t n, int *cls)
     void *p = heap_take(h, n, cls);
     if (!p && nlater) { reclaim(); p = heap_take(h, n, cls); }
     if (!p && nlater) { finish(FW_TEXMEM); p = heap_take(h, n, cls); }
+    if (!p && h == &texheap) {                     /* idle pooled textures out (--texpool), a few at a time */
+        extern int ff12_gpu_tex_evict(int n);
+        while (!p && ff12_gpu_tex_evict(8)) {
+            reclaim();
+            p = heap_take(h, n, cls);
+            if (!p && nlater) { finish(FW_TEXMEM); p = heap_take(h, n, cls); }
+        }
+    }
     if (!p) {
         static int warned;
         if (warned++ < 4) LOG("GPU: the %s heap is full (%u KB used of %u KB), %u bytes asked\n", h->name,
