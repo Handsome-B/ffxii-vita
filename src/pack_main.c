@@ -55,10 +55,26 @@ void hle_pack_vcallms(R5900Ctx *c, uint32_t pc, uint32_t addr)
 {
     const uint8_t *micro = rt_vu0_mem - 0x4000;          /* VU0 micro memory (the core's VU memory at 0x11000000) */
     int (*run)(R5900Ctx *, uint32_t) = NULL;
-    if (ff12_vu0_is_code(micro, 4096)) run = ff12_vu0;
-    else if (ff12_vu0b_is_code && ff12_vu0b_is_code(micro, 4096)) run = ff12_vu0b;
-    else if (ff12_vu0c_is_code && ff12_vu0c_is_code(micro, 4096)) run = ff12_vu0c;
-    else if (ff12_vu0d_is_code && ff12_vu0d_is_code(micro, 4096)) run = ff12_vu0d;
+    /* the images seen, by content (memcmp instead of hashing 4 KB per call: the images alternate within a frame) */
+    static struct { uint8_t code[4096]; int (*run)(R5900Ctx *, uint32_t); } known[4];
+    static int nknown, last;
+    if (nknown && !memcmp(micro, known[last].code, 4096)) run = known[last].run;
+    else {
+        for (int k = 0; k < nknown && !run; k++)
+            if (k != last && !memcmp(micro, known[k].code, 4096)) { run = known[k].run; last = k; }
+        if (!run) {
+            if (ff12_vu0_is_code(micro, 4096)) run = ff12_vu0;
+            else if (ff12_vu0b_is_code && ff12_vu0b_is_code(micro, 4096)) run = ff12_vu0b;
+            else if (ff12_vu0c_is_code && ff12_vu0c_is_code(micro, 4096)) run = ff12_vu0c;
+            else if (ff12_vu0d_is_code && ff12_vu0d_is_code(micro, 4096)) run = ff12_vu0d;
+            if (run) {
+                int k = nknown < 4 ? nknown++ : (last + 1) & 3;
+                memcpy(known[k].code, micro, 4096);
+                known[k].run = run;
+                last = k;
+            }
+        }
+    }
     if (run) {
         if (run(c, addr) == 0) {
             hle_stat_vcallms_hle++;
