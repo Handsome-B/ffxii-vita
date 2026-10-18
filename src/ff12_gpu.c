@@ -199,6 +199,7 @@ static int rt_page_dims(const Rt *r, int *pw, int *ph) { psm_page(r->psm, pw, ph
 static int rt_is16(const Rt *r) { return r->psm == CT16 || r->psm == CT16S; }
 
 /* GS memory -> render target texture: the pages memory wrote after the last sync (all of them when `all`) */
+static uint64_t rt_serial;                         /* render-target content changes (gpu_shuffle's snapshot) */
 static void rt_upload(Rt *r, int all)
 {
     PZ_SCOPE(gpurtup);
@@ -219,6 +220,7 @@ static void rt_upload(Rt *r, int all)
         gs_decode_rgba(psm, r->fbp * 32, r->fbw, x0, y0, pw, ph, 0x8000000000ull, px, pw);
         for (int i = 0; i < pw * ph; i++) px[i] = (px[i] & 0xFFFFFFu) | (uint32_t)a128[px[i] >> 24] << 24;
         be_rt_write(r->be, x0, y0, pw, ph, px);
+        rt_serial++;
         cnt_rtup++; px_rtup += (uint64_t)pw * ph;
     }
     free(px);
@@ -482,13 +484,17 @@ static void quad_copy(BeRt *dst, int dw, int dh, int x0, int y0, BeRt *src, int 
 
 /* FF12's channel shuffle (the Nalbina floor's light mask, TBP 3fc0): per 256-byte block of a CT32 render target, a CT16
    self-copy (0,0)-(7,7) -> (8,0) inside the block, which in CT32 terms is B = R, A = G for the block's 8 x 8 pixels
-   (derived from the swizzle tables). Done on the GPU: the block to a snapshot, then back with B and A written from R
-   and G (the alpha as the target keeps it: values over 0x80 clamp). 1 if done. FF12_NO_GPUSHUF: off. */
-static uint64_t cnt_shuf;
+   (derived from the swizzle tables). Done on the GPU: a snapshot of the whole target (taken again only when something
+   else has written a render target since: the shuffle writes B and A only, so the snapshot's R and G stay right), then
+   each block drawn back with B and A from R and G (the alpha as the target keeps it: values over 0x80 clamp). The
+   blocks follow each other into the same target (on GXM a target switch is a scene). 1 if done. FF12_NO_GPUSHUF: off. */
+static uint64_t cnt_shuf, cnt_shuf_snap;
 static int gpu_shuffle(uint32_t bp)
 {
     static int off = -1;
-    static BeRt *snap;
+    static BeRt *snap, *snap_of;
+    static int snap_w, snap_h;
+    static uint64_t snap_serial;
     static const uint8_t bt32i[32][2] = {{0, 0}, {1, 0}, {0, 1}, {1, 1}, {2, 0}, {3, 0}, {2, 1}, {3, 1}, {0, 2}, {1, 2},
                                          {0, 3}, {1, 3}, {2, 2}, {3, 2}, {2, 3}, {3, 3}, {4, 0}, {5, 0}, {4, 1}, {5, 1},
                                          {6, 0}, {7, 0}, {6, 1}, {7, 1}, {4, 2}, {5, 2}, {4, 3}, {5, 3}, {6, 2}, {7, 2},
@@ -501,14 +507,22 @@ static int gpu_shuffle(uint32_t bp)
     if (pg < 0) return 0;
     int x = (pg % (int)rs->fbw) * 64 + bt32i[bp & 31][0] * 8, y = (pg / (int)rs->fbw) * 32 + bt32i[bp & 31][1] * 8;
     if (x + 8 > rs->w || y + 8 > rs->h) return 0;
-    if (!snap) snap = be_rt_new(8, 8);
-    if (!snap) return 0;
     ff12_gpu_flush();
     max_ver_acc = 0;                               /* memory newer than the target: the target first */
     rt_pages(rs, acc_max_ver);
     if (max_ver_acc > rs->synced) rt_upload(rs, 0);
-    quad_copy(snap, 8, 8, 0, 0, rs->be, rs->w, rs->h, x, y, 8, 8, 15, -1.0f);
-    quad_copy(rs->be, rs->w, rs->h, x, y, snap, 8, 8, 0, 0, 8, 8, 4 | 8, -500.0f);
+    if (!snap || snap_of != rs->be || snap_serial != rt_serial || snap_w != rs->w || snap_h != rs->h) {
+        if (!snap || snap_w != rs->w || snap_h != rs->h) {
+            be_rt_free(snap);
+            snap = be_rt_new(rs->w, rs->h);
+            snap_w = rs->w; snap_h = rs->h;
+        }
+        if (!snap) return 0;
+        quad_copy(snap, rs->w, rs->h, 0, 0, rs->be, rs->w, rs->h, 0, 0, rs->w, rs->h, 15, -1.0f);
+        snap_of = rs->be; snap_serial = rt_serial;
+        cnt_shuf_snap++;
+    }
+    quad_copy(rs->be, rs->w, rs->h, x, y, snap, rs->w, rs->h, x, y, 8, 8, 4 | 8, -500.0f);
     cur_rt_for_pages = rs;                         /* memory lacks this now */
     for_pages(rs->fbp * 32, rs->fbw, CT32, x, y, 8, 8, mark_gpu);
     cnt_shuf++;
@@ -726,6 +740,7 @@ static void wt_apply(const uint8_t *data, uint32_t bp, uint32_t bw, int x, int y
                         }
                     }
                     be_rt_write(r->be, px0 + (x0 - qx * 64), py0 + (y0 - qy * 32), cw, ch, buf);
+                    rt_serial++;
                     cnt_wt += (uint64_t)(cw / 8) * (ch / 8);
                 }
             }
@@ -750,6 +765,7 @@ static void wt_apply(const uint8_t *data, uint32_t bp, uint32_t bw, int x, int y
                             b[j * 8 + i] = (v & 0xFFFFFFu) | (uint32_t)a128[v >> 24] << 24;
                         }
                     be_rt_write(r->be, px0 + inv[a & 31][0] * 8, py0 + inv[a & 31][1] * 8, 8, 8, b);
+                    rt_serial++;
                     cnt_wt++;
                 }
         } else
@@ -763,6 +779,7 @@ static void wt_apply(const uint8_t *data, uint32_t bp, uint32_t bw, int x, int y
                     gs_decode_rgba(CT32, r->fbp * 32, r->fbw, px0 + bx * 8, py0 + by * 8, 8, 8, 0x8000000000ull, b, 8);
                     for (int i = 0; i < 64; i++) b[i] = (b[i] & 0xFFFFFFu) | (uint32_t)a128[b[i] >> 24] << 24;
                     be_rt_write(r->be, px0 + bx * 8, py0 + by * 8, 8, 8, b);
+                    rt_serial++;
                     cnt_wt++;
                 }
         be_rt_write_end(r->be);
@@ -1348,6 +1365,7 @@ void ff12_gpu_flush(void)
         bb_x0 = bb_y0 = -1e9f;
         bb_x1 = bb_y1 = 1e9f;
     } else be_draw(&d, bv, n);
+    rt_serial++;
     {   /* debug: FF12_PROBE=<frame>:<x>:<y>: in that frame, the pixel of target 070 after each batch drawn there */
         static int pf = -2, px_, py_;
         if (pf == -2) { const char *e = getenv("FF12_PROBE"); pf = -1; if (e) sscanf(e, "%d:%d:%d", &pf, &px_, &py_); }
@@ -1717,7 +1735,7 @@ void ff12_gpu_stats(void)
     }
     LOG("GPU stats @frame %llu: %llu prims, %llu flushes, %llu tris; read-backs %llu (%llu px), RT uploads %llu "
         "(%llu px), texture decodes %llu (%llu px), cache hits %llu; %d RTs, %d textures; read-backs by upload %llu, "
-        "texture %llu, CLUT %llu, other %llu; direct texture updates %llu (%llu px); blocks written through %llu; textures found by content %llu (%llu px); copies on the GPU %llu (into memory %llu, dropped %llu), block shuffles %llu\n",
+        "texture %llu, CLUT %llu, other %llu; direct texture updates %llu (%llu px); blocks written through %llu; textures found by content %llu (%llu px); copies on the GPU %llu (into memory %llu, dropped %llu), block shuffles %llu (snapshots %llu)\n",
         (unsigned long long)hle_frame, (unsigned long long)stat_draws, (unsigned long long)cnt_flush,
         (unsigned long long)stat_tris, (unsigned long long)cnt_readback, (unsigned long long)px_readback,
         (unsigned long long)cnt_rtup, (unsigned long long)px_rtup, (unsigned long long)cnt_texdec,
@@ -1725,7 +1743,8 @@ void ff12_gpu_stats(void)
         (unsigned long long)rb_by[1], (unsigned long long)rb_by[2], (unsigned long long)rb_by[3],
         (unsigned long long)cnt_direct, (unsigned long long)px_direct, (unsigned long long)cnt_wt,
         (unsigned long long)cnt_ctag, (unsigned long long)px_ctag, (unsigned long long)cnt_cpy_gpu,
-        (unsigned long long)cnt_cpy_mat, (unsigned long long)cnt_cpy_drop, (unsigned long long)cnt_shuf);
+        (unsigned long long)cnt_cpy_mat, (unsigned long long)cnt_cpy_drop, (unsigned long long)cnt_shuf,
+        (unsigned long long)cnt_shuf_snap);
     be_stats();
 }
 
