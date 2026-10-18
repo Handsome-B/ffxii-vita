@@ -108,7 +108,9 @@ void rt_vu1_xgkick(R5900Ctx *c, uint32_t qw)
         }
     }
     extern void ff12_native_kick(const uint8_t *data, uint32_t qw);
+    extern void ff12_native2_kick(const uint8_t *data, uint32_t qw);
     ff12_native_kick(data, qw);                    /* FF12_NATIVE=check */
+    ff12_native2_kick(data, qw);                   /* FF12_NATIVE2=check */
     PZ_SCOPE(path1);                               /* the GS's intake of the packet (apart from the VU1 code) */
     ff12_to_path1(data, qw);
 }
@@ -235,10 +237,19 @@ static void mscal(uint32_t addr)
                                uint32_t addr, uint32_t top);
     extern void ff12_native_post(const uint8_t *data);
     int nchk = ff12_native_pre(&vu1.vu0, micro, data, img_hash, addr, top);   /* FF12_NATIVE=check */
+    extern int ff12_native2_pre(const R5900VU0 *r, const uint8_t *micro, const uint8_t *data, uint64_t img, uint32_t addr);
+    extern void ff12_native2_post(const R5900VU0 *r, const uint8_t *data);
+    extern int ff12_native2_run(R5900VU0 *r, const uint8_t *micro, uint8_t *data, uint64_t img, uint32_t addr,
+                                void (*kick)(uint32_t qw));
+    int n2chk = ff12_native2_pre(&vu1.vu0, micro, data, img_hash, addr);      /* FF12_NATIVE2=check */
     extern int ff12_native_run(R5900VU0 *r, const uint8_t *micro, uint8_t *data, uint64_t img, uint32_t addr,
                                uint32_t top, void (*kick)(uint32_t qw));
     int nat;
-    { PZ_SCOPE(native); nat = ff12_native_run(&vu1.vu0, micro, data, img_hash, addr, top, native_kick); }
+    {
+        PZ_SCOPE(native);
+        nat = ff12_native_run(&vu1.vu0, micro, data, img_hash, addr, top, native_kick);
+        if (!nat) nat = ff12_native2_run(&vu1.vu0, micro, data, img_hash, addr, native_kick);   /* --native2 */
+    }
     if (nat) {                                     /* a native render mode (FF12_NATIVE) */
         ff12_vu1_stats[1]++;
         return;
@@ -252,6 +263,7 @@ static void mscal(uint32_t addr)
             if ((vprof ? vu1_prof_run(p, addr, &vt0) : p->run(&vu1, addr)) == 0) {
                 ff12_vu1_stats[1]++;
                 if (nchk) ff12_native_post(data);
+                if (n2chk) ff12_native2_post(&vu1.vu0, data);
                 if (capturing && cap_kick3c) {
                     char path[400];
                     const struct { const char *n; const void *p; size_t len; } fl[] = {

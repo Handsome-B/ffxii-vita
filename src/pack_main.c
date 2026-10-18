@@ -542,6 +542,7 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     if (!strcmp(argv[*i], "--fbprobe") && *i + 1 < argc) { extern int ff12_gpu_fbprobe; ff12_gpu_fbprobe = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--gpubusy") && *i + 1 < argc) { extern int ff12_gpu_busy_opt; ff12_gpu_busy_opt = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--nativevs") && *i + 1 < argc) { extern int ff12_native_vs_opt; ff12_native_vs_opt = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--native2") && *i + 1 < argc) { extern int ff12_native2_opt; ff12_native2_opt = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--lazyrd") && *i + 1 < argc) { extern int gs_lazyrd; gs_lazyrd = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--lazywt") && *i + 1 < argc) { extern int ff12_gpu_lazywt; ff12_gpu_lazywt = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--gsprof") && *i + 1 < argc) { ff12_gsprof_opt = atoi(argv[++*i]); return 1; }
