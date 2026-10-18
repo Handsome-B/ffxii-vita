@@ -969,6 +969,13 @@ void be_draw(const BeDraw *d, const Vtx *v, int n)
     draw_any(d, v, (size_t)(n > 0 ? n : 0) * sizeof(Vtx), NULL, n, NULL);
 }
 
+/* GS vertices shared by triangles (strips, fans): ni indices into nv vertices */
+void be_draw_i(const BeDraw *d, const Vtx *v, int nv, const uint16_t *idx, int ni)
+{
+    if (nv <= 0 || ni <= 0) return;
+    draw_any(d, v, (size_t)nv * sizeof(Vtx), idx, ni > 8192 ? 8192 : ni, NULL);
+}
+
 void be_draw_native(const BeDraw *d, const BeNative *u, const VtxN *v, int nv, const uint16_t *idx, int ni)
 {
     if (!vprog_n || nv <= 0 || ni <= 0) return;

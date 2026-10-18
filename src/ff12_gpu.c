@@ -1283,6 +1283,11 @@ typedef struct {                                   /* everything a draw's look d
 #define BATCH_V 6144
 static Vtx bv[BATCH_V];
 static int nbv;
+/* the batch's triangles as indices into bv (BATCH_V of them at most: as many triangles a batch as before); bseq: they
+   are 0, 1, 2, ... (each triangle its own three vertices), else strips and fans share vertices */
+static uint16_t bi[BATCH_V];
+static int nbi, bseq = 1;
+static uint64_t cnt_bv, cnt_bi;                    /* GS vertices / indices drawn */
 /* a native batch (the native vertex shader; one at a time, never beside GS vertices): vertices, triangle indices,
    their uniforms, the S/Q T/Q extents (the texels sampled) */
 static VtxN nvb[BATCH_V];
@@ -1296,8 +1301,24 @@ static float bb_x0 = 1e9f, bb_y0 = 1e9f, bb_x1 = -1e9f, bb_y1 = -1e9f;   /* the 
 /* a soft boundary in a two-pass (alpha test AFAIL) batch: a CLUT load that changed nothing left it queued; the
    primitives after it join the batch only where they cannot overlap those before it (sb box), else the batch is
    drawn first: the second pass of the earlier ones must not draw over the later ones */
-static int sb_on, sb_nbv;                          /* sb_nbv: the vertices before the boundary */
-static float sb_x0, sb_y0, sb_x1, sb_y1;
+/* the batch's texture coordinate extents as the flush measures them (S, T; or S/Q, T/Q unless FST), kept as the
+   vertices are added (debug: FF12_EXTCHECK=1 checks them against the vertices at each flush) */
+static float ex_s0 = INFINITY, ex_s1 = -INFINITY, ex_t0 = INFINITY, ex_t1 = -INFINITY;
+static void ext_add(const Vtx *v, int n, int fst)
+{
+    float s0 = ex_s0, s1 = ex_s1, t0 = ex_t0, t1 = ex_t1;
+    for (int i = 0; i < n; i++) {
+        float s = v[i].s, t = v[i].t;
+        if (!fst) { float q = v[i].q != 0.0f ? v[i].q : 1.0f; s = s / q; t = t / q; }
+        if (s < s0) s0 = s;
+        if (t < t0) t0 = t;
+        if (s > s1) s1 = s;
+        if (t > t1) t1 = t;
+    }
+    ex_s0 = s0; ex_s1 = s1; ex_t0 = t0; ex_t1 = t1;
+}
+static int sb_on, sb_nbv, sb_nbi;                  /* sb_nbv / sb_nbi: the vertices / indices before the boundary */
+static float sb_x0, sb_y0, sb_x1, sb_y1, sb_ex[4];   /* sb_ex: the extents before the boundary */
 static BeTex *pal_tex;
 static uint32_t pal_ver = ~0u;
 static uint64_t pal_texa;
@@ -1369,8 +1390,11 @@ void ff12_gpu_flush(void)
             }
         }
     }
-    int n = nbv;
-    nbv = 0;
+    int n = nbv, ni = nbi, seq = bseq;
+    nbv = 0; nbi = 0; bseq = 1;
+    cnt_bv += (uint64_t)n; cnt_bi += (uint64_t)ni;
+    float ex_keep[4] = {ex_s0, ex_s1, ex_t0, ex_t1};
+    ex_s0 = ex_t0 = INFINITY; ex_s1 = ex_t1 = -INFINITY;
     int native = nnv > 0, nn_v = nnv, nn_i = nni;  /* a native batch instead (never both) */
     float es0 = ns0, es1 = ns1, et0 = nt0, et1 = nt1;
     nnv = nni = 0;
@@ -1442,13 +1466,30 @@ void ff12_gpu_flush(void)
                 smin = es0 * ftw < 0.0f ? es0 * ftw : 0.0f; smax = es1 * ftw;
                 tmin = et0 * fth < 0.0f ? et0 * fth : 0.0f; tmax = et1 * fth;
             }
-            for (int i = 0; i < n; i++) {
-                float s = bv[i].s, t = bv[i].t;
-                if (!fst) { float q = bv[i].q != 0.0f ? bv[i].q : 1.0f; s = s / q * ftw; t = t / q * fth; }
-                if (s < smin) smin = s;
-                if (t < tmin) tmin = t;
-                if (s > smax) smax = s;
-                if (t > tmax) tmax = t;
+            if (n) {                               /* the extents kept as the vertices came (x 2^k: order kept) */
+                float a0 = fst ? ex_keep[0] : ex_keep[0] * ftw, a1 = fst ? ex_keep[1] : ex_keep[1] * ftw;
+                float b0 = fst ? ex_keep[2] : ex_keep[2] * fth, b1 = fst ? ex_keep[3] : ex_keep[3] * fth;
+                static int chk = -1;
+                if (chk < 0) { const char *e = getenv("FF12_EXTCHECK"); chk = e && !strcmp(e, "1"); }
+                if (chk) {
+                    float c0 = INFINITY, c1 = -INFINITY, d0 = INFINITY, d1 = -INFINITY;
+                    for (int i = 0; i < n; i++) {
+                        float s = bv[i].s, t = bv[i].t;
+                        if (!fst) { float q = bv[i].q != 0.0f ? bv[i].q : 1.0f; s = s / q * ftw; t = t / q * fth; }
+                        if (s < c0) c0 = s;
+                        if (t < d0) d0 = t;
+                        if (s > c1) c1 = s;
+                        if (t > d1) d1 = t;
+                    }
+                    static int bad;
+                    if ((c0 != a0 || c1 != a1 || d0 != b0 || d1 != b1) && bad++ < 20)
+                        LOG("EXTCHECK f%llu: %d verts: kept %g %g %g %g, measured %g %g %g %g\n", (unsigned long long)hle_frame,
+                            n, a0, a1, b0, b1, c0, c1, d0, d1);
+                }
+                if (a0 < smin) smin = a0;
+                if (b0 < tmin) tmin = b0;
+                if (a1 > smax) smax = a1;
+                if (b1 > tmax) tmax = b1;
             }
             tfr_cols = (wms == 1 || (wms == 0 && smin >= 0.0f && smax <= ftw)) ? (int)ceilf(smax) : 0;
             tfr_rows = (wmt == 1 || (wmt == 0 && tmin >= 0.0f && tmax <= fth)) ? (int)ceilf(tmax) : 0;
@@ -1557,7 +1598,8 @@ void ff12_gpu_flush(void)
         be_draw_native(&d, &nun, nvb, nn_v, nib, nn_i);
         bb_x0 = bb_y0 = -1e9f;
         bb_x1 = bb_y1 = 1e9f;
-    } else be_draw(&d, bv, n);
+    } else if (seq) be_draw(&d, bv, n);
+    else be_draw_i(&d, bv, n, bi, ni);
     rt_serial++;
     {   /* debug: FF12_PROBE=<frame>:<x>:<y>: in that frame, the pixel of target 070 after each batch drawn there */
         static int pf = -2, px_, py_;
@@ -1614,7 +1656,7 @@ void ff12_gpu_flush(void)
     bb_x1 = bb_y1 = -1e9f;
     sb_on = 0;
     stat_batches++;
-    stat_tris += (uint64_t)n / 3;
+    stat_tris += (uint64_t)ni / 3;
 }
 
 static void key_of(Key *k, uint32_t prim, int ctxt)
@@ -1637,6 +1679,25 @@ static void key_of(Key *k, uint32_t prim, int ctxt)
     }
 }
 
+/* the key of the GS state now, rebuilt only when a register in it was written (gs_key_ver), the CLUT changed or the
+   PRIM bits / context differ; kc_eq: it equals the batch's key (bkey) (debug: FF12_KEYCACHE=0 builds it every time) */
+extern uint32_t gs_key_ver;
+static Key kc;
+static uint32_t kc_ver, kc_cv, kc_bits;
+static int kc_ctxt = -1, kc_eq;
+static void key_cur(Key *k, uint32_t prim, int ctxt)
+{
+    static int off = -1;
+    if (off < 0) { const char *e = getenv("FF12_KEYCACHE"); off = e && !strcmp(e, "0"); }
+    uint32_t bits = prim & (16 | 64 | 256);
+    if (off || kc_ctxt != ctxt || kc_ver != gs_key_ver || kc_bits != bits || kc_cv != gs_clut_ver) {
+        key_of(&kc, prim, ctxt);
+        kc_ctxt = ctxt; kc_ver = gs_key_ver; kc_bits = bits; kc_cv = gs_clut_ver;
+        kc_eq = bkey_ok && memcmp(&kc, &bkey, sizeof kc) == 0;
+    }
+    *k = kc;
+}
+
 static float zf(uint32_t z, int zpsm)
 {
     switch (zpsm) {
@@ -1648,6 +1709,7 @@ static float zf(uint32_t z, int zpsm)
 
 static void put(const GsVertex *g, float x, float y, float z, const GsVertex *col, float s, float t, float q, int fst)
 {
+    bi[nbi++] = (uint16_t)nbv;
     Vtx *o = &bv[nbv++];
     /* the GS samples pixel (x, y) at the integer point and owns a primitive's top and left edges, not the bottom and
        right ones; GL samples at x + 0.5 with its own tie rule. Half a pixel less a bias finer than the GS's 1/16:
@@ -1671,16 +1733,21 @@ static void gpu_draw_(uint32_t prim, int ctxt, const GsVertex *v, int nv);
 void ff12_gpu_draw(uint32_t prim, int ctxt, const GsVertex *v, int nv)
 {
     int nbv0 = nbv;
+    uint64_t f0 = cnt_flush;
     gpu_draw_(prim, ctxt, v, nv);
+    if (cnt_flush != f0) nbv0 = 0;                 /* (it flushed first) */
+    int kn = nbv - nbv0;
     sb_check(nbv0);                                /* (a flush in gpu_draw_ ended the soft boundary) */
+    if (prim & 16) ext_add(bv + nbv - kn, kn, (prim & 256) != 0);   /* the new ones are the last (after a split too) */
 }
 static void gpu_draw_(uint32_t prim, int ctxt, const GsVertex *v, int nv)
 {
     Key k;
-    key_of(&k, prim, ctxt);
-    if (!bkey_ok || nnv || memcmp(&k, &bkey, sizeof k) != 0 || nbv + 6 > BATCH_V) {
+    key_cur(&k, prim, ctxt);
+    if (!bkey_ok || nnv || !kc_eq || nbi + 6 > BATCH_V) {
         ff12_gpu_flush();
         bkey = k;
+        kc_eq = 1;
         bkey_ok = 1;
     }
     stat_draws++;
@@ -1772,20 +1839,31 @@ void ff12_gpu_soft_boundary(void)
     if (!(ate && afail != 0 && ((bkey.test >> 1) & 7) != 1)) return;   /* one pass: the GPU keeps the order */
     sb_on = 1;
     sb_nbv = nbv;
+    sb_nbi = nbi;
+    sb_ex[0] = ex_s0; sb_ex[1] = ex_s1; sb_ex[2] = ex_t0; sb_ex[3] = ex_t1;
     sb_x0 = bb_x0; sb_y0 = bb_y0; sb_x1 = bb_x1; sb_y1 = bb_y1;
 }
 /* a primitive after the soft boundary overlaps those before it: those are drawn now (as the flush at the CLUT load
    would have drawn them), the ones after it stay queued as the next batch */
 static Vtx sb_tmp[BATCH_V];
+static uint16_t sb_itmp[BATCH_V];
 static void sb_split(void)
 {
-    int k = nbv - sb_nbv;
+    int k = nbv - sb_nbv, ki = nbi - sb_nbi;
     memcpy(sb_tmp, bv + sb_nbv, (size_t)k * sizeof *sb_tmp);
+    int sq = ki == k;                              /* the rest's indices, from 0 */
+    for (int i = 0; i < ki; i++) { sb_itmp[i] = (uint16_t)(bi[sb_nbi + i] - sb_nbv); sq &= sb_itmp[i] == i; }
     nbv = sb_nbv;
+    nbi = sb_nbi;
     bb_x0 = sb_x0; bb_y0 = sb_y0; bb_x1 = sb_x1; bb_y1 = sb_y1;
+    ex_s0 = sb_ex[0]; ex_s1 = sb_ex[1]; ex_t0 = sb_ex[2]; ex_t1 = sb_ex[3];
     ff12_gpu_flush();
     memcpy(bv, sb_tmp, (size_t)k * sizeof *sb_tmp);
     nbv = k;
+    memcpy(bi, sb_itmp, (size_t)ki * sizeof *bi);
+    nbi = ki;
+    bseq = sq;
+    if (bkey.prim_bits & 16) ext_add(bv, k, (bkey.prim_bits & 256) != 0);
     for (int i = 0; i < k; i++) {                  /* as put() */
         if (sb_tmp[i].x < bb_x0) bb_x0 = sb_tmp[i].x;
         if (sb_tmp[i].x > bb_x1) bb_x1 = sb_tmp[i].x;
@@ -1813,7 +1891,7 @@ static void sb_check(int nbv0)
 void ff12_gpu_tris(uint32_t prim, int ctxt, const GsVertex *v, int nv, const uint8_t *adc)
 {
     Key k;
-    key_of(&k, prim, ctxt);
+    key_cur(&k, prim, ctxt);
     int type = (int)(prim & 7), fst = (prim & 256) != 0, iip = (prim & 8) != 0;
     int zpsm = (int)((k.zbuf >> 24) & 15) | 0x30;
     int ntri = type == 3 ? nv / 3 : nv - 2;
@@ -1834,17 +1912,61 @@ void ff12_gpu_tris(uint32_t prim, int ctxt, const GsVertex *v, int nv, const uin
             o->w = 1.0f;
         }
         float x0 = bb_x0, y0 = bb_y0, x1 = bb_x1, y1 = bb_y1;
+        if (!adc && !sb_on && bkey_ok && kc_eq && !nnv && nbi + 3 * ntri <= BATCH_V) {
+            /* no flush inside the run: the triangles copied in blocks, the box from the vertices they use (all of a
+               strip's or fan's, a list's but its leftover) */
+            int used = type == 3 ? 3 * ntri : nv;
+            for (int i = 0; i < used; i++) {
+                if (cv[i].x < x0) x0 = cv[i].x;
+                if (cv[i].x > x1) x1 = cv[i].x;
+                if (cv[i].y < y0) y0 = cv[i].y;
+                if (cv[i].y > y1) y1 = cv[i].y;
+            }
+            Vtx *o = &bv[nbv];
+            uint16_t *ix = &bi[nbi];
+            static int shared = -1;                /* debug: FF12_GPUIDX=0: strips and fans as separate triangles */
+            if (shared < 0) { const char *e = getenv("FF12_GPUIDX"); shared = !(e && !strcmp(e, "0")); }
+            if (iip && type != 3 && shared) {      /* a strip / fan: its vertices once, the triangles as indices */
+                memcpy(o, cv, (size_t)nv * sizeof *o);
+                uint16_t b = (uint16_t)nbv;
+                for (int t = 0; t < ntri; t++) {
+                    ix[3 * t] = type == 5 ? b : (uint16_t)(b + t);
+                    ix[3 * t + 1] = (uint16_t)(b + t + 1);
+                    ix[3 * t + 2] = (uint16_t)(b + t + 2);
+                }
+                if (prim & 16) ext_add(cv, used, fst);
+                nbv += nv;
+                nbi += 3 * ntri;
+                bseq = 0;
+                stat_draws += (uint64_t)ntri;
+                bb_x0 = x0; bb_y0 = y0; bb_x1 = x1; bb_y1 = y1;
+                return;
+            }
+            if (type == 3) memcpy(o, cv, (size_t)used * sizeof *o);
+            else if (type == 4) for (int t = 0; t < ntri; t++) memcpy(o + 3 * t, cv + t, 3 * sizeof *o);
+            else for (int t = 0; t < ntri; t++) { o[3 * t] = cv[0]; memcpy(o + 3 * t + 1, cv + t + 1, 2 * sizeof *o); }
+            if (!iip)
+                for (int t = 0; t < ntri; t++) { memcpy(o[3 * t].c, o[3 * t + 2].c, 4); memcpy(o[3 * t + 1].c, o[3 * t + 2].c, 4); }
+            if (prim & 16) ext_add(cv, used, fst);
+            for (int i = 0; i < 3 * ntri; i++) ix[i] = (uint16_t)(nbv + i);
+            nbi += 3 * ntri;
+            nbv += 3 * ntri;
+            stat_draws += (uint64_t)ntri;
+            bb_x0 = x0; bb_y0 = y0; bb_x1 = x1; bb_y1 = y1;
+            return;
+        }
         for (int t = 0; t < ntri; t++) {
             int ia, ib, ic;
             if (type == 3) { ia = 3 * t; ib = 3 * t + 1; ic = 3 * t + 2; }
             else if (type == 5) { ia = 0; ib = t + 1; ic = t + 2; }
             else { ia = t; ib = t + 1; ic = t + 2; }
             if (adc && adc[ic]) continue;          /* its last vertex has ADC: not drawn */
-            if (!bkey_ok || nnv || nbv + 3 > BATCH_V || (!keyed && memcmp(&k, &bkey, sizeof k) != 0)) {
+            if (!bkey_ok || nnv || nbi + 3 > BATCH_V || (!keyed && !kc_eq)) {
                 bb_x0 = x0; bb_y0 = y0; bb_x1 = x1; bb_y1 = y1;
                 ff12_gpu_flush();
                 x0 = bb_x0; y0 = bb_y0; x1 = bb_x1; y1 = bb_y1;
                 bkey = k;
+        kc_eq = 1;
                 bkey_ok = 1;
             }
             keyed = 1;
@@ -1872,6 +1994,9 @@ void ff12_gpu_tris(uint32_t prim, int ctxt, const GsVertex *v, int nv, const uin
                 if (o[i].y < y0) y0 = o[i].y;
                 if (o[i].y > y1) y1 = o[i].y;
             }
+            if (prim & 16) ext_add(o, 3, fst);
+            bi[nbi] = (uint16_t)nbv; bi[nbi + 1] = (uint16_t)(nbv + 1); bi[nbi + 2] = (uint16_t)(nbv + 2);
+            nbi += 3;
             nbv += 3;
             stat_draws++;
         }
@@ -1880,9 +2005,10 @@ void ff12_gpu_tris(uint32_t prim, int ctxt, const GsVertex *v, int nv, const uin
     }
     for (int t = 0; t < ntri; t++) {
         if (adc && adc[type == 3 ? 3 * t + 2 : t + 2]) continue;   /* its last vertex has ADC: not drawn */
-        if (!bkey_ok || nnv || nbv + 3 > BATCH_V || (!keyed && memcmp(&k, &bkey, sizeof k) != 0)) {
+        if (!bkey_ok || nnv || nbi + 3 > BATCH_V || (!keyed && !kc_eq)) {
             ff12_gpu_flush();
             bkey = k;
+        kc_eq = 1;
             bkey_ok = 1;
         }
         keyed = 1;
@@ -1898,6 +2024,7 @@ void ff12_gpu_tris(uint32_t prim, int ctxt, const GsVertex *v, int nv, const uin
                 fst ? x->v / 16.0f : x->t, x->q, fst);
         }
         sb_check(nbv0);
+        if (prim & 16) ext_add(bv + nbv - 3, 3, fst);
         stat_draws++;
     }
 }
@@ -1909,7 +2036,7 @@ void ff12_gpu_tris(uint32_t prim, int ctxt, const GsVertex *v, int nv, const uin
 void ff12_gpu_tris_h(uint32_t prim, int ctxt, const GsHVertex *v, int nv)
 {
     Key k;
-    key_of(&k, prim, ctxt);
+    key_cur(&k, prim, ctxt);
     int type = (int)(prim & 7), iip = (prim & 8) != 0;
     int zpsm = (int)((k.zbuf >> 24) & 15) | 0x30;
     float zk = zpsm == Z24 ? 1.0f / 16777216.0f : (zpsm == Z16 || zpsm == Z16S) ? 1.0f / 65536.0f : 1.0f / 4294967296.0f;
@@ -1932,15 +2059,17 @@ void ff12_gpu_tris_h(uint32_t prim, int ctxt, const GsHVertex *v, int nv)
             if (!(fabs(det) > 1e-5 * na * nb * nc)) continue;
         }
         if (sb_on && !keyed) sb_split();          /* clip space: no box to keep apart */
-        if (!bkey_ok || nnv || nbv + 3 > BATCH_V || (!keyed && memcmp(&k, &bkey, sizeof k) != 0)) {
+        if (!bkey_ok || nnv || nbi + 3 > BATCH_V || (!keyed && !kc_eq)) {
             ff12_gpu_flush();
             bkey = k;
+        kc_eq = 1;
             bkey_ok = 1;
         }
         keyed = 1;
         const GsHVertex *tri[3] = {a, b, cc};
         for (int i = 0; i < 3; i++) {
             const GsHVertex *s = tri[i], *col = iip ? s : cc;
+            bi[nbi++] = (uint16_t)nbv;
             Vtx *o = &bv[nbv++];
             o->x = s->x - ox * s->w + bias * s->w;
             o->y = s->y - oy * s->w + bias * s->w;
@@ -1949,6 +2078,7 @@ void ff12_gpu_tris_h(uint32_t prim, int ctxt, const GsHVertex *v, int nv)
             o->c[0] = col->r; o->c[1] = col->g; o->c[2] = col->b; o->c[3] = col->a;
             o->s = s->s; o->t = s->t; o->q = s->q;
         }
+        if (prim & 16) ext_add(bv + nbv - 3, 3, (prim & 256) != 0);
         stat_draws++;
     }
     if (ntri > 0) {                                /* clipped to the scissor in the flush's marking */
@@ -1964,17 +2094,18 @@ void ff12_gpu_native_tris(uint32_t prim, int ctxt, const BeNative *u0, const Vtx
     int type = (int)(prim & 7), ntri = type == 3 ? nv / 3 : nv - 2;
     if (ntri <= 0 || nv > BATCH_V) return;
     Key k;
-    key_of(&k, prim, ctxt);
+    key_cur(&k, prim, ctxt);
     BeNative u = *u0;
     int zpsm = (int)((k.zbuf >> 24) & 15) | 0x30;
     u.xf[0] = (float)(gs_regs.xyoffset[ctxt] & 0xFFFF) / 16.0f;
     u.xf[1] = (float)((gs_regs.xyoffset[ctxt] >> 32) & 0xFFFF) / 16.0f;
     u.xf[2] = 0.5f - 1.0f / 64.0f;                 /* as put() */
     u.xf[3] = zpsm == Z24 ? 1.0f / 16777216.0f : (zpsm == Z16 || zpsm == Z16S) ? 1.0f / 65536.0f : 1.0f / 4294967296.0f;
-    if (nbv || !bkey_ok || nnv + nv > BATCH_V || nni + 3 * ntri > 3 * BATCH_V || memcmp(&k, &bkey, sizeof k) != 0 ||
+    if (nbv || !bkey_ok || nnv + nv > BATCH_V || nni + 3 * ntri > 3 * BATCH_V || !kc_eq ||
         memcmp(&u, &nun, sizeof u) != 0) {
         ff12_gpu_flush();
         bkey = k;
+        kc_eq = 1;
         bkey_ok = 1;
         nun = u;
     }
@@ -2079,8 +2210,9 @@ void ff12_gpu_stats(void)
             (unsigned long long)cnt_lz_flush, (unsigned long long)cnt_lz_drop, lz_n);
     {
         extern uint64_t gs_clut_noflush;
-        LOG("GPU batching @frame %llu: CLUT loads without a flush %llu\n", (unsigned long long)hle_frame,
-            (unsigned long long)gs_clut_noflush);
+        LOG("GPU batching @frame %llu: CLUT loads without a flush %llu; GS vertices %llu for %llu triangle corners\n",
+            (unsigned long long)hle_frame, (unsigned long long)gs_clut_noflush, (unsigned long long)cnt_bv,
+            (unsigned long long)cnt_bi);
     }
     be_stats();
 }

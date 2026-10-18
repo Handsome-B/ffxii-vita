@@ -334,6 +334,7 @@ void be_stats(void) {}
 
 static void draw_any(const BeDraw *d, const Vtx *v, int n, const VtxN *vn, const uint16_t *idx, int ni, const BeNative *u);
 void be_draw(const BeDraw *d, const Vtx *v, int n) { draw_any(d, v, n, NULL, NULL, 0, NULL); }
+void be_draw_i(const BeDraw *d, const Vtx *v, int nv, const uint16_t *idx, int ni) { (void)nv; draw_any(d, v, 0, NULL, idx, ni, NULL); }
 int be_native_ok(void) { return prog_n != 0; }
 void be_draw_native(const BeDraw *d, const BeNative *u, const VtxN *v, int nv, const uint16_t *idx, int ni)
 {
@@ -412,14 +413,14 @@ static void draw_any(const BeDraw *d, const Vtx *v, int n, const VtxN *vn, const
     } else set_attribs(v);
     PZ_SCOPE(gpudraw);
     glUniform4fv(u_atest, 1, d->atest);
-    if (u) glDrawElements(GL_TRIANGLES, ni, GL_UNSIGNED_SHORT, idx);
+    if (idx) glDrawElements(GL_TRIANGLES, ni, GL_UNSIGNED_SHORT, idx);
     else glDrawArrays(GL_TRIANGLES, 0, n);
     if (d->pass2) {                                /* the pixels that failed the alpha test */
         if (d->pass2 == 1) glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
         else glDepthMask(GL_FALSE);
         if (d->pass2 == 3) glColorMask((d->cmask & 1) != 0, (d->cmask & 2) != 0, (d->cmask & 4) != 0, GL_FALSE);
         glUniform4f(u_atest, d->atest[0], d->atest[1], d->atest[2], 1.0f);
-        if (u) glDrawElements(GL_TRIANGLES, ni, GL_UNSIGNED_SHORT, idx);
+        if (idx) glDrawElements(GL_TRIANGLES, ni, GL_UNSIGNED_SHORT, idx);
         else glDrawArrays(GL_TRIANGLES, 0, n);
     }
 }

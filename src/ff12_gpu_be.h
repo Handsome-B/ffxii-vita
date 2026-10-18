@@ -67,6 +67,7 @@ uintptr_t be_rt_handle(BeRt *r);                   /* the platform layer's handl
 BeZb *be_zb_new(int w, int h);
 
 void be_draw(const BeDraw *d, const Vtx *v, int n);   /* n vertices, triangles */
+void be_draw_i(const BeDraw *d, const Vtx *v, int nv, const uint16_t *idx, int ni);   /* triangles: ni indices into v */
 /* triangles of native vertices (indices into v, 3 per triangle), transformed by the native vertex shader */
 void be_draw_native(const BeDraw *d, const BeNative *u, const VtxN *v, int nv, const uint16_t *idx, int ni);
 int be_native_ok(void);                            /* the native vertex shader is there */

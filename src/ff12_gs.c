@@ -850,9 +850,13 @@ static void vertex_kick(int draw)
 uint64_t gs_xyz_cur;
 uint32_t gs_z_cur;
 
+uint32_t gs_key_ver;                               /* bumped by writes of the registers in the GPU's batch key */
 static void reg_write(int reg, uint64_t v)
 {
     GsRegs *r = &gs_regs;
+    if ((reg >= 0x06 && reg <= 0x09) || reg == 0x16 || reg == 0x17 || reg == 0x3b || (reg >= 0x40 && reg <= 0x43) ||
+        (reg >= 0x46 && reg <= 0x4f))
+        gs_key_ver++;
     switch (reg) {
     case 0x00: r->prim = v; vn = 0; break;
     case 0x01: r->rgbaq = v; break;
