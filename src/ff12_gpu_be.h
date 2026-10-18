@@ -8,6 +8,7 @@
 #ifndef FF12_GPU_BE_H
 #define FF12_GPU_BE_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 typedef struct { float x, y, z; uint8_t c[4]; float s, t, q, w; } Vtx;   /* the shader's vertex (32 bytes): x y z s t q
@@ -46,6 +47,11 @@ typedef struct {
     float tsize[4], toff[4], mode[4], clampr[4], atest[4], afix, palon;
     int pass2;                                     /* the alpha test's failing pixels drawn again: 0 no, 1 without
                                                       colour, 2 without depth, 3 without depth and alpha */
+    int onepass;                                   /* pass2 done in the same pass (be_onepass_ok said so) */
+    /* pass2 without onepass: the triangles in nrun runs (nrun > 1; run[k]: run k's last index + 1, the last one the
+       draw's count), each drawn with both passes before the next (a later run's may overlap an earlier one's) */
+    int nrun;
+    const int *run;
 } BeDraw;
 
 int be_init(void);                                 /* 0: no back-end (the software rasteriser stays) */
@@ -71,6 +77,17 @@ void be_draw_i(const BeDraw *d, const Vtx *v, int nv, const uint16_t *idx, int n
 /* triangles of native vertices (indices into v, 3 per triangle), transformed by the native vertex shader */
 void be_draw_native(const BeDraw *d, const BeNative *u, const VtxN *v, int nv, const uint16_t *idx, int ni);
 int be_native_ok(void);                            /* the native vertex shader is there */
+/* a batch's vertices written in place: be_batch_mem gives room for `bytes` of vertex data (Vtx, or VtxN for the native
+   vertex shader) in the back-end's own memory, the caller fills it and draws it with be_draw_batch, which takes it
+   without a copy (sceGxm: memory the GPU reads; GL: the back-end's buffer). The room is the caller's until that draw
+   (other draws may come between); then the next batch asks again. NULL: no room (use be_draw / be_draw_i). */
+void *be_batch_mem(size_t bytes);
+/* the batch in be_batch_mem's room: nv vertices; triangles as ni indices into them (idx NULL: 0, 1, 2, ..., ni = nv);
+   u set: native vertices for the native vertex shader */
+void be_draw_batch(const BeDraw *d, const void *v, int nv, const uint16_t *idx, int ni, const BeNative *u);
+/* the alpha test's second pass (BeDraw.pass2 1..3) can be drawn in the first one, given whether the draw writes depth
+   and its colour mask (sceGxm with --onepass 1: the fragment program reads the target's pixel) */
+int be_onepass_ok(int pass2, int zwrite, int cmask);
 void be_stats(void);                               /* the back-end's own counters, to the log */
 
 #endif

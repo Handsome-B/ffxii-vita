@@ -171,15 +171,19 @@ static void *alloc_or_wait(Heap *h, size_t n, int *cls)
 }
 
 /* vertex data in chunks used in turn, each free again once the GPU has finished its last epoch (the index list and
-   the dummy texture at the start of the block) */
+   the dummy texture at the start of the block). Two rings of chunks: the batches' vertices (be_batch_mem: room taken
+   before the batch is built, only its used part kept at the draw) and everything else (copied in: indices, other
+   draws' vertices, pixels into targets) */
 #define ARENA_SIZE (16u << 20)
 #define ACHUNK (2u << 20)
 #define NCHUNK (ARENA_SIZE / ACHUNK)
 static uint8_t *arena;
-static size_t arena_top, arena_lo;
+static size_t arena_lo;
 static uint32_t chunk_ep[NCHUNK];
-static int chunk_cur;
-static uint16_t *seq_idx;                          /* 0, 1, 2, ... */
+typedef struct { int c0, nc, cur; size_t top; } Ring;   /* chunks c0 .. c0 + nc - 1; the one in use, its next byte */
+static Ring ring_g = {0, NCHUNK / 2, 0, 0}, ring_v = {NCHUNK / 2, NCHUNK / 2, NCHUNK / 2, (size_t)(NCHUNK / 2) * ACHUNK};
+#define SEQ_N 16384                                /* a draw's most indices (a batch: two runs of 6144) */
+static uint16_t *seq_idx;                          /* 0, 1, 2, ... (SEQ_N of them) */
 
 /* ------------------------------------------------------------------ objects */
 struct BeTex { SceGxmTexture tex; void *mem; int cls; int w, h, fmt, stride; uint32_t use; };
@@ -262,10 +266,20 @@ extern int ff12_gpu_fsvar;                         /* --fsvar 0: the uber shader
 #define V_AINV (1u << 16)
 #define V_AFIX(x) ((x) << 17)                      /* 1: u_afix < -1.5 (alpha as the colour), 2: u_afix >= 0,
                                                       3: -600 < u_afix < -400 (B = R, A = G) */
+/* --onepass 1: the alpha test's second pass in the first one. The fragment program reads the target's pixel
+   (__nativecolor, FRAGCOLOR) and writes it back where the test fails (V_OP 1: ZB_ONLY, the colour kept, the depth
+   written as the draw writes it) or its alpha (V_OP 2: RGB_ONLY, no depth writes); so the blend and the colour mask
+   are the shader's (V_BL..V_CM) and the fragment program has none */
+#define V_OP(x) ((uint64_t)(x) << 19)
+#define V_BL (1ull << 21)                          /* blending on */
+#define V_BREV (1ull << 22)                        /* reverse subtract */
+#define V_BS(x) ((uint64_t)(x) << 23)              /* BF_* source factor */
+#define V_BD(x) ((uint64_t)(x) << 26)              /* BF_* destination factor */
+#define V_CM(x) ((uint64_t)(x) << 29)              /* colour channels written */
 
-static uint32_t variant_of(const BeDraw *d, const float *atest)
+static uint64_t variant_of(const BeDraw *d, const float *atest, int op)
 {
-    uint32_t v = 0;
+    uint64_t v = 0;
     if (!(d->sx <= 0 && d->sy <= 0 && d->sx + d->sw >= d->rt->w && d->sy + d->sh >= d->rt->h)) v |= V_SC;
     if (d->toff[3] > 0.5f) {
         v |= V_TEX;
@@ -285,16 +299,23 @@ static uint32_t variant_of(const BeDraw *d, const float *atest)
     if (d->afix < -400.0f && d->afix > -600.0f) v |= V_AFIX(3u);
     else if (d->afix < -1.5f) v |= V_AFIX(1u);
     else if (d->afix >= 0.0f) v |= V_AFIX(2u);
+    if (op) {
+        v |= V_OP(d->pass2 == 1 ? 1 : 2) | V_CM((unsigned)d->cmask & 15);
+        if (d->blend) v |= V_BL | (d->beq == BE_REVSUB ? V_BREV : 0) | V_BS((unsigned)d->bsrc & 7) | V_BD((unsigned)d->bdst & 7);
+    }
     return v;
 }
 
 static void cat(char **o, const char *s) { size_t n = strlen(s); memcpy(*o, s, n); *o += n; **o = 0; }
-static void variant_src(char *buf, uint32_t v)
+static void variant_src(char *buf, uint64_t v)
 {
     char *o = buf;
-    cat(&o, "float wrapc(float x, float n) { return x - n * floor(x / n); }\n"
-            "float4 main(float4 v_col : TEXCOORD0, float3 v_stq : TEXCOORD1, float3 v_pix : TEXCOORD2,\n"
-            "            uniform sampler2D u_tex, uniform float4 u_tsize, uniform float4 u_toff, uniform float4 u_clamp,\n"
+    int op = (int)((v >> 19) & 3);
+    cat(&o, "float wrapc(float x, float n) { return x - n * floor(x / n); }\n");
+    cat(&o, op ? "__nativecolor __regformat unsigned char4 main(" : "float4 main(");
+    cat(&o, "float4 v_col : TEXCOORD0, float3 v_stq : TEXCOORD1, float3 v_pix : TEXCOORD2,\n");
+    if (op) cat(&o, "            __regformat unsigned char4 dst : FRAGCOLOR,\n");
+    cat(&o, "            uniform sampler2D u_tex, uniform float4 u_tsize, uniform float4 u_toff, uniform float4 u_clamp,\n"
             "            uniform float4 u_atest, uniform float u_afix, uniform sampler2D u_pal, uniform float4 u_sc) : COLOR {\n");
     if (v & V_SC)
         cat(&o, "  { float2 p = floor(v_pix.xy / v_pix.z); if (p.x < u_sc.x || p.y < u_sc.y || p.x >= u_sc.z || p.y >= u_sc.w) discard; }\n");
@@ -326,15 +347,44 @@ static void variant_src(char *buf, uint32_t v)
         static const char *const ok[8] = {"false", "true", "c.a < u_atest.z", "c.a <= u_atest.z", "c.a == u_atest.z",
                                           "c.a >= u_atest.z", "c.a > u_atest.z", "c.a != u_atest.z"};
         const char *e = ok[(v >> 13) & 7];
-        cat(&o, (v & V_AINV) ? "  if (" : "  if (!(");
-        cat(&o, e);
-        cat(&o, (v & V_AINV) ? ") discard;\n" : ")) discard;\n");
-    }
+        if (op) {                                  /* one pass: the result, not a discard */
+            cat(&o, "  float ok = (");
+            cat(&o, e);
+            cat(&o, ") ? 1.0 : 0.0;\n");
+        } else {
+            cat(&o, (v & V_AINV) ? "  if (" : "  if (!(");
+            cat(&o, e);
+            cat(&o, (v & V_AINV) ? ") discard;\n" : ")) discard;\n");
+        }
+    } else if (op) cat(&o, "  float ok = 1.0;\n");
     int af = (int)((v >> 17) & 3);
     if (af == 1) cat(&o, "  { float k = u_afix < -999.0 ? -u_afix - 1000.0 : c.a; c.rgb = float3(min(k * 255.0 / 128.0, 255.0)); }\n");
     else if (af == 2) cat(&o, "  c.a = u_afix;\n");
     else if (af == 3) cat(&o, "  c.b = c.r; c.a = c.g;\n");
-    cat(&o, "  return float4(c.rgb / 255.0, min(c.a / 128.0, 1.0));\n}\n");
+    if (!op) {
+        cat(&o, "  return float4(c.rgb / 255.0, min(c.a / 128.0, 1.0));\n}\n");
+        return;
+    }
+    /* one pass: the colour as the UCHAR4 output register would hold it (alpha in the / 128 domain), the blend unit's
+       sum, the colour mask, the failing pixels' destination */
+    cat(&o, "  float4 s = floor(clamp(float4(c.rgb, min(c.a / 128.0, 1.0) * 255.0), 0.0, 255.0) + 0.5) / 255.0;\n"
+            "  float4 d = float4(dst) / 255.0;\n"
+            "  float4 r = s;\n");
+    if (v & V_BL) {
+        static const char *const fac[7] = {"0.0", "1.0", "s.a", "(1.0 - s.a)", "d.a", "(1.0 - d.a)", "d.rgb"};
+        int bs = (int)((v >> 23) & 7), bd = (int)((v >> 26) & 7);
+        if (bs > 6) bs = 1;
+        if (bd > 6) bd = 0;
+        cat(&o, "  r.rgb = clamp(");
+        if (v & V_BREV) { cat(&o, "d.rgb * "); cat(&o, fac[bd]); cat(&o, " - s.rgb * "); cat(&o, fac[bs]); }
+        else { cat(&o, "s.rgb * "); cat(&o, fac[bs]); cat(&o, " + d.rgb * "); cat(&o, fac[bd]); }
+        cat(&o, ", 0.0, 1.0);\n");
+    }
+    int cm = (int)((v >> 29) & 15);
+    static const char *const keep[4] = {"  r.r = d.r;\n", "  r.g = d.g;\n", "  r.b = d.b;\n", "  r.a = d.a;\n"};
+    for (int i = 0; i < 4; i++) if (!(cm & (1 << i))) cat(&o, keep[i]);
+    cat(&o, op == 1 ? "  if (ok < 0.5) r = d;\n" : "  if (ok < 0.5) r.a = d.a;\n");
+    cat(&o, "  return unsigned char4(floor(r * 255.0 + 0.5));\n}\n");
 }
 
 static const SceGxmProgramParameter *param_opt(const SceGxmProgram *p, const char *n)
@@ -351,10 +401,10 @@ static void fs_params(Fs *f, const SceGxmProgram *p)
     f->s_pal = pp ? (int)sceGxmProgramParameterGetResourceIndex(pp) : -1;
 }
 
-typedef struct { uint32_t v; int state; Fs fs; } Var;   /* state 1 compiled, -1 failed */
-static Var vars[256];
+typedef struct { uint64_t v; int state; Fs fs; } Var;   /* state 1 compiled, -1 failed */
+static Var vars[512];
 static int nvars, nvar_fail;
-static const Fs *fs_for(uint32_t v)
+static const Fs *fs_for(uint64_t v)
 {
     if (!ff12_gpu_fsvar) return &fs_uber;
     for (int i = 0; i < nvars; i++) if (vars[i].v == v) return vars[i].state > 0 ? &vars[i].fs : &fs_uber;
@@ -370,16 +420,19 @@ static const Fs *fs_for(uint32_t v)
         SceGxmShaderPatcherId id = hle_gxm_register(p);
         if (id) { x->fs.id = id; fs_params(&x->fs, p); x->state = 1; }
     }
-    if (x->state < 0 && nvar_fail++ < 4) LOG("GPU: shader variant %05x did not compile; the uber shader instead\n", v);
+    if (x->state < 0 && nvar_fail++ < 4)
+        LOG("GPU: shader variant %09llx did not compile; the uber shader instead\n", (unsigned long long)v);
     if (nvars <= 64 || (nvars & 15) == 0)
-        LOG("GPU: shader variant %05x %s in %llu ms (%d variants)\n", v, x->state > 0 ? "compiled" : "failed",
+        LOG("GPU: shader variant %09llx %s in %llu ms (%d variants)\n", (unsigned long long)v, x->state > 0 ? "compiled" : "failed",
             (unsigned long long)((sceKernelGetProcessTimeWide() - t0) / 1000), nvars);
     return x->state > 0 ? &x->fs : &fs_uber;
 }
 
-static SceGxmFragmentProgram *fprog(const BeDraw *d, int cmask, const Fs *f, int native)
+/* op: a one-pass variant (its own blend and colour mask: none here) */
+static SceGxmFragmentProgram *fprog(const BeDraw *d, int cmask, const Fs *f, int native, int op)
 {
-    uint64_t key = (uint64_t)(d->blend ? 1 | d->beq << 1 | d->bsrc << 2 | d->bdst << 5 : 0) | (uint64_t)cmask << 8 |
+    uint64_t key = op ? (uint64_t)1 << 62 | (uint64_t)(uintptr_t)f << 16 | (uint64_t)native << 63 :
+                   (uint64_t)(d->blend ? 1 | d->beq << 1 | d->bsrc << 2 | d->bdst << 5 : 0) | (uint64_t)cmask << 8 |
                    (uint64_t)(uintptr_t)f << 16 | (uint64_t)native << 63;
     uint32_t hsh = (uint32_t)((key * 0x9E3779B97F4A7C15ull) >> 54), slot = hsh;
     for (;;) {
@@ -401,7 +454,8 @@ static SceGxmFragmentProgram *fprog(const BeDraw *d, int cmask, const Fs *f, int
     bl.alphaDst = SCE_GXM_BLEND_FACTOR_ZERO;
     SceGxmFragmentProgram *fp = NULL;
     int e = sceGxmShaderPatcherCreateFragmentProgram(hle_gxm_patcher, f->id, SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4,
-                                                     SCE_GXM_MULTISAMPLE_NONE, &bl, native ? vsn_prog : vs_prog, &fp);
+                                                     SCE_GXM_MULTISAMPLE_NONE, op ? NULL : &bl,
+                                                     native ? vsn_prog : vs_prog, &fp);
     if (e < 0) { LOG("GPU: fragment program %03llx: %08x\n", (unsigned long long)(key & 0xFFFF), (unsigned)e); return NULL; }
     if (nfps < 900 && !fps[slot].fp) { fps[slot].key = key; fps[slot].fp = fp; nfps++; }
     return fp;
@@ -488,11 +542,11 @@ int be_init(void)
     arena = hle_gxm_mem_alloc(SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_NC_RW, ARENA_SIZE, &uid);
     if (!arena) { LOG("GPU: no memory for vertex data\n"); return 0; }
     seq_idx = (uint16_t *)arena;
-    for (int i = 0; i < 8192; i++) seq_idx[i] = (uint16_t)i;
-    uint32_t *dz = (uint32_t *)(arena + 16384);
+    for (int i = 0; i < SEQ_N; i++) seq_idx[i] = (uint16_t)i;
+    uint32_t *dz = (uint32_t *)(arena + SEQ_N * 2);
     memset(dz, 0, 8 * 8 * 4);
     tex_setup(&dummy_tex, dz, BE_RGBA8, 8, 8);
-    arena_lo = arena_top = 16384 + 256;
+    arena_lo = ring_g.top = SEQ_N * 2 + 256;
     fence = sceGxmGetNotificationRegion();         /* word 0: the last epoch the GPU has finished */
     if (fence) *fence = 0;
     Heap *hs[2] = {&texheap, &rtheap};
@@ -765,21 +819,36 @@ static BeRt *self_copy(BeRt *r)
     return scratch;
 }
 
-static void *arena_get(size_t n)
+/* n bytes of a ring (take 0: only room for them, the ring's top unchanged: ring_v's batch room) */
+static void *ring_get(Ring *g, size_t n, int take)
 {
     n = ALIGN(n, 16);
     if (n > ACHUNK - arena_lo) return NULL;        /* more than a chunk holds */
-    if (arena_top + n > (size_t)(chunk_cur + 1) * ACHUNK) {
-        int k = (chunk_cur + 1) % NCHUNK;
+    if (g->top + n > (size_t)(g->cur + 1) * ACHUNK) {
+        int k = g->c0 + (g->cur - g->c0 + 1) % g->nc;
         if (busy(chunk_ep[k])) finish(FW_ARENA);
-        chunk_cur = k;
-        arena_top = k ? (size_t)k * ACHUNK : arena_lo;
+        g->cur = k;
+        g->top = k ? (size_t)k * ACHUNK : arena_lo;
         reclaim();
     }
-    void *p = arena + arena_top;
-    arena_top += n;
-    chunk_ep[chunk_cur] = ep_cur;
+    void *p = arena + g->top;
+    if (take) {
+        g->top += n;
+        chunk_ep[g->cur] = ep_cur;
+    }
     return p;
+}
+static void *arena_get(size_t n) { return ring_get(&ring_g, n, 1); }
+
+/* a batch's vertices in place (ff12_gpu_be.h): room at ring_v's top, kept at the draw as far as it is used */
+static uint8_t *bm_room;
+static size_t bm_size;
+static uint64_t cnt_bm, cnt_bm_copy;
+void *be_batch_mem(size_t bytes)
+{
+    bm_room = ring_get(&ring_v, bytes, 0);
+    bm_size = bm_room ? bytes : 0;
+    return bm_room;
 }
 /* arena memory a draw of the open scene reads */
 static void arena_use(const void *p)
@@ -900,23 +969,73 @@ static void fbfetch_probe(void)
     hle_plat_log_flush();
 }
 
-/* a batch: GS vertices (u NULL; n of them, sequential triangles) or native ones (u; idx: ni indices) */
-static void draw_any(const BeDraw *d, const void *v, size_t vbytes, const uint16_t *idx, int n, const BeNative *u)
+/* --onepass 1 (ff12_gpu.c): the alpha test's second pass drawn in the first one where it can be (the batching then
+   needs no split of two-pass batches whose primitives overlap). ZB_ONLY (pass2 1): the failing pixels keep the
+   target's colour, their depth written as the draw writes it. RGB_ONLY (pass2 3) without depth writes: they keep its
+   alpha. FB_ONLY (pass2 2) with depth writes cannot: a pixel's depth write is skipped only by a discard, which drops
+   its colour too (without depth writes ff12_gpu.c draws it as one pass with no test, like the other cases where both
+   passes write the same). op_ok: the reading fragment program compiled (checked at the first draw). */
+extern int ff12_gpu_onepass;
+static int op_ok = -1;
+static uint64_t cnt_op, cnt_op_fail, cnt_runs;
+int be_onepass_ok(int pass2, int zwrite, int cmask)
+{
+    (void)cmask;
+    if (!ff12_gpu_onepass || !op_ok) return 0;
+    return pass2 == 1 || (pass2 == 3 && !zwrite);
+}
+static void op_check(void)
+{
+    uint64_t v = V_ATE | V_ATST(6u) | V_OP(1) | V_CM(15u) | V_BL | V_BS((uint64_t)BF_SRC_ALPHA) | V_BD((uint64_t)BF_INV_SRC_ALPHA);
+    op_ok = fs_for(v) != &fs_uber;
+    LOG("GPU: --onepass %d: the fragment program reading the target %s\n", ff12_gpu_onepass,
+        op_ok ? "compiled (one-pass alpha test on)" : "did NOT compile (two passes)");
+    if (!op_ok) ff12_gpu_onepass = 0;
+}
+
+/* a batch: GS vertices (u NULL; n of them, sequential triangles) or native ones (u; idx: ni indices). placed: v is in
+   the arena already (be_batch_mem's room, kept by be_draw_batch). A two-pass batch in runs (BeDraw.nrun): both passes
+   of each run before the next, each run's indices from a 16-byte boundary of their own */
+static void draw_any(const BeDraw *d, const void *v, size_t vbytes, const uint16_t *idx, int n, const BeNative *u,
+                     int placed)
 {
     {   /* --fbprobe 1: once, before the first draw */
         static int probed;
         if (ff12_gpu_fbprobe && !probed) { probed = 1; fbfetch_probe(); }
+        if (op_ok < 0) { op_ok = 0; if (ff12_gpu_onepass) op_check(); }
     }
     BeRt *r = d->rt;
     if (!r || n <= 0) return;
-    if (!u && n > 8192) n = 8192;
+    if (!u && n > SEQ_N) n = SEQ_N;
     const SceGxmTexture *tx = &dummy_tex;
     BeRt *cp = d->tex_rt == r ? self_copy(r) : NULL; /* the waits first (they end the scene) */
-    void *vd = arena_get(vbytes);
-    void *id = idx ? arena_get((size_t)n * 2) : NULL;
+    int nrun = d->pass2 && d->nrun > 1 ? d->nrun : 1;
+    void *vd = placed ? (void *)v : arena_get(vbytes);
+    void *id = NULL;
+    uint16_t *rid[64];                             /* each run's indices */
+    if (nrun > 64) nrun = 1;
+    if (nrun > 1) {
+        size_t tot = 0;
+        for (int k = 0; k < nrun; k++) {
+            int i0 = k ? d->run[k - 1] : 0, i1 = k < nrun - 1 ? d->run[k] : n;
+            tot += ALIGN((size_t)(i1 > i0 ? i1 - i0 : 0) * 2, 16);
+        }
+        uint8_t *m = arena_get(tot);
+        if (!m) return;
+        for (int k = 0; k < nrun; k++) {
+            int i0 = k ? d->run[k - 1] : 0, i1 = k < nrun - 1 ? d->run[k] : n;
+            rid[k] = (uint16_t *)m;
+            if (i1 <= i0) continue;
+            if (idx) memcpy(m, idx + i0, (size_t)(i1 - i0) * 2);
+            else for (int i = i0; i < i1; i++) ((uint16_t *)m)[i - i0] = (uint16_t)i;
+            m += ALIGN((size_t)(i1 - i0) * 2, 16);
+        }
+        id = rid[0];
+    }
+    if (idx && nrun == 1) id = arena_get((size_t)n * 2);
     if (!vd || (idx && !id)) return;
-    memcpy(vd, v, vbytes);
-    if (id) memcpy(id, idx, (size_t)n * 2);
+    if (!placed) memcpy(vd, v, vbytes);
+    if (idx && nrun == 1) memcpy(id, idx, (size_t)n * 2);
     scene_begin(r, d->zb);
     if (srt != r) return;
     /* in use by this scene's epoch (scene_begin may have begun a new one) */
@@ -929,57 +1048,96 @@ static void draw_any(const BeDraw *d, const void *v, size_t vbytes, const uint16
     else if (d->tex) { tx = &d->tex->tex; d->tex->use = ep_cur; arena_use(d->tex->mem); }
     r->use = ep_cur;
     int zon = szb && d->zb && d->depth != DT_OFF;
+    SceGxmDepthWriteMode zw = szb && d->zb && d->zwrite ? SCE_GXM_DEPTH_WRITE_ENABLED : SCE_GXM_DEPTH_WRITE_DISABLED;
     sceGxmSetFrontDepthFunc(CTX, zon ? dfunc[d->depth] : SCE_GXM_DEPTH_FUNC_ALWAYS);
-    sceGxmSetFrontDepthWriteEnable(CTX, szb && d->zb && d->zwrite ? SCE_GXM_DEPTH_WRITE_ENABLED : SCE_GXM_DEPTH_WRITE_DISABLED);
-    const Fs *f = fs_for(variant_of(d, d->atest));
-    SceGxmFragmentProgram *fp = fprog(d, d->cmask, f, native);
+    sceGxmSetFrontDepthWriteEnable(CTX, zw);
+    int op = d->pass2 && d->onepass;               /* the second pass in this one (a reading fragment program) */
+    const Fs *f = fs_for(variant_of(d, d->atest, op));
+    if (op && f == &fs_uber) {                     /* that variant did not compile: two passes after all */
+        op = 0;
+        cnt_op_fail++;
+        f = fs_for(variant_of(d, d->atest, 0));
+    }
+    cnt_op += (uint64_t)op;
+    SceGxmFragmentProgram *fp = fprog(d, d->cmask, f, native, op);
     if (!fp) return;
-    sceGxmSetFragmentProgram(CTX, fp);
-    if (f->s_tex >= 0) sceGxmSetFragmentTexture(CTX, (unsigned)f->s_tex, tx);
-    if (d->pal) d->pal->use = ep_cur;
-    if (f->s_pal >= 0) sceGxmSetFragmentTexture(CTX, (unsigned)f->s_pal, d->pal ? &d->pal->tex : &dummy_tex);
+    const Fs *f2 = NULL;                           /* the second pass's */
+    SceGxmFragmentProgram *fp2 = NULL;
+    float at[4] = {d->atest[0], d->atest[1], d->atest[2], 1.0f};
+    if (d->pass2 && !op) {
+        f2 = fs_for(variant_of(d, at, 0));
+        fp2 = fprog(d, d->pass2 == 1 ? 0 : d->pass2 == 3 ? d->cmask & 7 : d->cmask, f2, native, 0);
+    }
+    if (nrun > 1) cnt_runs += (uint64_t)(nrun - 1);
     sceGxmSetVertexStream(CTX, 0, vd);
+    if (d->pal) d->pal->use = ep_cur;
     PZ_SCOPE(gpudraw);
-    SceInt64 t0 = sceKernelGetProcessTimeWide();
-    set_uniforms(d, d->atest, f, u);
-    SceInt64 t1 = sceKernelGetProcessTimeWide();
-    const void *ix = id ? id : seq_idx;
-    if (!ff12_gpu_null) sceGxmDraw(CTX, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U16, ix, (unsigned)n);
-    dr_us[0] += (uint64_t)(t1 - t0);
-    dr_us[1] += (uint64_t)(sceKernelGetProcessTimeWide() - t1);
-    dr_n++;
-    se_draws++;
-    if (d->pass2) {                                /* the pixels that failed the alpha test */
-        float at[4] = {d->atest[0], d->atest[1], d->atest[2], 1.0f};
-        const Fs *f2 = fs_for(variant_of(d, at));
-        SceGxmFragmentProgram *fp2 = fprog(d, d->pass2 == 1 ? 0 : d->pass2 == 3 ? d->cmask & 7 : d->cmask, f2, native);
-        if (!fp2) return;
-        sceGxmSetFragmentProgram(CTX, fp2);
-        if (d->pass2 != 1) sceGxmSetFrontDepthWriteEnable(CTX, SCE_GXM_DEPTH_WRITE_DISABLED);
-        if (f2->s_tex >= 0) sceGxmSetFragmentTexture(CTX, (unsigned)f2->s_tex, tx);
-        if (f2->s_pal >= 0) sceGxmSetFragmentTexture(CTX, (unsigned)f2->s_pal, d->pal ? &d->pal->tex : &dummy_tex);
-        set_uniforms(d, at, f2, u);
-        if (!ff12_gpu_null) sceGxmDraw(CTX, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U16, ix, (unsigned)n);
+    for (int k = 0; k < nrun; k++) {
+        int i0 = nrun > 1 && k ? d->run[k - 1] : 0, i1 = nrun > 1 && k < nrun - 1 ? d->run[k] : n;
+        const void *ix = nrun > 1 ? (const void *)rid[k] : id ? id : seq_idx;
+        if (i1 <= i0) continue;
+        if (k) sceGxmSetFrontDepthWriteEnable(CTX, zw);   /* the first pass's state again */
+        sceGxmSetFragmentProgram(CTX, fp);
+        if (f->s_tex >= 0) sceGxmSetFragmentTexture(CTX, (unsigned)f->s_tex, tx);
+        if (f->s_pal >= 0) sceGxmSetFragmentTexture(CTX, (unsigned)f->s_pal, d->pal ? &d->pal->tex : &dummy_tex);
+        SceInt64 t0 = sceKernelGetProcessTimeWide();
+        set_uniforms(d, d->atest, f, u);
+        SceInt64 t1 = sceKernelGetProcessTimeWide();
+        if (!ff12_gpu_null) sceGxmDraw(CTX, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U16, ix, (unsigned)(i1 - i0));
+        dr_us[0] += (uint64_t)(t1 - t0);
+        dr_us[1] += (uint64_t)(sceKernelGetProcessTimeWide() - t1);
+        dr_n++;
+        se_draws++;
+        if (fp2) {                                 /* the pixels that failed the alpha test */
+            sceGxmSetFragmentProgram(CTX, fp2);
+            if (d->pass2 != 1) sceGxmSetFrontDepthWriteEnable(CTX, SCE_GXM_DEPTH_WRITE_DISABLED);
+            if (f2->s_tex >= 0) sceGxmSetFragmentTexture(CTX, (unsigned)f2->s_tex, tx);
+            if (f2->s_pal >= 0) sceGxmSetFragmentTexture(CTX, (unsigned)f2->s_pal, d->pal ? &d->pal->tex : &dummy_tex);
+            set_uniforms(d, at, f2, u);
+            if (!ff12_gpu_null) sceGxmDraw(CTX, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U16, ix, (unsigned)(i1 - i0));
+        }
     }
 }
 
 void be_draw(const BeDraw *d, const Vtx *v, int n)
 {
-    if (n > 8192) n = 8192;
-    draw_any(d, v, (size_t)(n > 0 ? n : 0) * sizeof(Vtx), NULL, n, NULL);
+    if (n > SEQ_N) n = SEQ_N;
+    draw_any(d, v, (size_t)(n > 0 ? n : 0) * sizeof(Vtx), NULL, n, NULL, 0);
 }
 
 /* GS vertices shared by triangles (strips, fans): ni indices into nv vertices */
 void be_draw_i(const BeDraw *d, const Vtx *v, int nv, const uint16_t *idx, int ni)
 {
     if (nv <= 0 || ni <= 0) return;
-    draw_any(d, v, (size_t)nv * sizeof(Vtx), idx, ni > 8192 ? 8192 : ni, NULL);
+    draw_any(d, v, (size_t)nv * sizeof(Vtx), idx, ni > SEQ_N ? SEQ_N : ni, NULL, 0);
 }
 
 void be_draw_native(const BeDraw *d, const BeNative *u, const VtxN *v, int nv, const uint16_t *idx, int ni)
 {
     if (!vprog_n || nv <= 0 || ni <= 0) return;
-    draw_any(d, v, (size_t)nv * sizeof(VtxN), idx, ni, u);
+    draw_any(d, v, (size_t)nv * sizeof(VtxN), idx, ni, u, 0);
+}
+
+/* the batch be_batch_mem's room holds: its used part kept in ring_v (no copy); anything else is copied as before */
+void be_draw_batch(const BeDraw *d, const void *v, int nv, const uint16_t *idx, int ni, const BeNative *u)
+{
+    size_t vb = (size_t)(nv > 0 ? nv : 0) * (u ? sizeof(VtxN) : sizeof(Vtx));
+    if (!bm_room || (const uint8_t *)v != bm_room || vb > bm_size) {
+        cnt_bm_copy++;
+        if (u) be_draw_native(d, u, v, nv, idx, ni);
+        else if (idx) be_draw_i(d, v, nv, idx, ni);
+        else be_draw(d, v, nv);
+        return;
+    }
+    ring_v.top = (size_t)(bm_room - arena) + ALIGN(vb, 16);   /* the room's used part stays the GPU's */
+    chunk_ep[ring_v.cur] = ep_cur;
+    bm_room = NULL;
+    bm_size = 0;
+    cnt_bm++;
+    if (nv <= 0) return;
+    if (u) { if (vprog_n && ni > 0) draw_any(d, v, vb, idx, ni, u, 1); }
+    else if (idx) { if (ni > 0) draw_any(d, v, vb, idx, ni > SEQ_N ? SEQ_N : ni, NULL, 1); }
+    else draw_any(d, v, vb, NULL, nv > SEQ_N ? SEQ_N : nv, NULL, 1);
 }
 
 void be_stats(void)
@@ -1045,6 +1203,9 @@ void be_stats(void)
         LOG("GPU draws since the last stats: %llu; uniforms %llu ms, sceGxmDraw %llu ms%s\n", (unsigned long long)dr_n,
             (unsigned long long)(dr_us[0] / 1000), (unsigned long long)(dr_us[1] / 1000),
             ff12_gpu_null ? " (--gpunull: not issued)" : "");
+        LOG("GPU batches written in place %llu (copied %llu); one-pass alpha tests %llu (fell back to two passes %llu); "
+            "two-pass runs after the first %llu\n", (unsigned long long)cnt_bm, (unsigned long long)cnt_bm_copy,
+            (unsigned long long)cnt_op, (unsigned long long)cnt_op_fail, (unsigned long long)cnt_runs);
         dr_us[0] = dr_us[1] = 0;
         dr_n = 0;
     }

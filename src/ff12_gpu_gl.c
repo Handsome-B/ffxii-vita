@@ -340,6 +340,26 @@ void be_draw_native(const BeDraw *d, const BeNative *u, const VtxN *v, int nv, c
 {
     if (prog_n && nv > 0 && ni > 0) draw_any(d, NULL, 0, v, idx, ni, u);
 }
+/* a batch's vertices in place: one buffer (GL takes client arrays at the draw) */
+void *be_batch_mem(size_t bytes)
+{
+    static void *buf;
+    static size_t cap;
+    if (bytes > cap) {
+        void *n = realloc(buf, bytes);
+        if (!n) return NULL;
+        buf = n;
+        cap = bytes;
+    }
+    return buf;
+}
+void be_draw_batch(const BeDraw *d, const void *v, int nv, const uint16_t *idx, int ni, const BeNative *u)
+{
+    if (u) be_draw_native(d, u, v, nv, idx, ni);
+    else if (idx) be_draw_i(d, v, nv, idx, ni);
+    else be_draw(d, v, nv);
+}
+int be_onepass_ok(int pass2, int zwrite, int cmask) { (void)pass2; (void)zwrite; (void)cmask; return 0; }   /* no fetch */
 static void draw_any(const BeDraw *d, const Vtx *v, int n, const VtxN *vn, const uint16_t *idx, int ni, const BeNative *u)
 {
     extern int ff12_gpu_null;                      /* --gpunull 1: no GL work per batch (profiling the CPU side) */
@@ -412,16 +432,24 @@ static void draw_any(const BeDraw *d, const Vtx *v, int n, const VtxN *vn, const
         glUniform4fv(un_xf, 1, u->xf);
     } else set_attribs(v);
     PZ_SCOPE(gpudraw);
-    glUniform4fv(u_atest, 1, d->atest);
-    if (idx) glDrawElements(GL_TRIANGLES, ni, GL_UNSIGNED_SHORT, idx);
-    else glDrawArrays(GL_TRIANGLES, 0, n);
-    if (d->pass2) {                                /* the pixels that failed the alpha test */
-        if (d->pass2 == 1) glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
-        else glDepthMask(GL_FALSE);
-        if (d->pass2 == 3) glColorMask((d->cmask & 1) != 0, (d->cmask & 2) != 0, (d->cmask & 4) != 0, GL_FALSE);
-        glUniform4f(u_atest, d->atest[0], d->atest[1], d->atest[2], 1.0f);
-        if (idx) glDrawElements(GL_TRIANGLES, ni, GL_UNSIGNED_SHORT, idx);
-        else glDrawArrays(GL_TRIANGLES, 0, n);
+    int cnt = idx ? ni : n, nrun = d->pass2 && d->nrun > 1 ? d->nrun : 1;
+    for (int k = 0; k < nrun; k++) {               /* runs: each with both passes before the next */
+        int i0 = k ? d->run[k - 1] : 0, i1 = k < nrun - 1 ? d->run[k] : cnt;
+        if (k) {                                   /* the first pass's state again */
+            glColorMask(cm[0], cm[1], cm[2], cm[3]);
+            glDepthMask(d->zb && d->zwrite ? GL_TRUE : GL_FALSE);
+        }
+        glUniform4fv(u_atest, 1, d->atest);
+        if (idx) glDrawElements(GL_TRIANGLES, i1 - i0, GL_UNSIGNED_SHORT, idx + i0);
+        else glDrawArrays(GL_TRIANGLES, i0, i1 - i0);
+        if (d->pass2) {                            /* the pixels that failed the alpha test */
+            if (d->pass2 == 1) glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+            else glDepthMask(GL_FALSE);
+            if (d->pass2 == 3) glColorMask((d->cmask & 1) != 0, (d->cmask & 2) != 0, (d->cmask & 4) != 0, GL_FALSE);
+            glUniform4f(u_atest, d->atest[0], d->atest[1], d->atest[2], 1.0f);
+            if (idx) glDrawElements(GL_TRIANGLES, i1 - i0, GL_UNSIGNED_SHORT, idx + i0);
+            else glDrawArrays(GL_TRIANGLES, i0, i1 - i0);
+        }
     }
 }
 #endif

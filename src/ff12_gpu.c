@@ -34,6 +34,7 @@ static void sct_rt_free(BeRt *r);
 static void sct_key(const void *k);               /* the batch's Key (flush) */
 #define be_draw(d, v, n) (sct_draw((d), 0, (n)), be_draw((d), (v), (n)))
 #define be_draw_native(d, u, v, nv, idx, ni) (sct_draw((d), 1, (ni)), be_draw_native((d), (u), (v), (nv), (idx), (ni)))
+#define be_draw_batch(d, v, nv, idx, ni, u)                                                                               (((u) || !(idx) ? sct_draw((d), (u) != NULL, (u) ? (ni) : (nv)) : (void)0),                                           be_draw_batch((d), (v), (nv), (idx), (ni), (u)))
 #define be_rt_write(r, x, y, w, h, px) (sct_rt_write((r), (x), (y), (w), (h)), be_rt_write((r), (x), (y), (w), (h), (px)))
 #define be_rt_read(r, x, y, w, h, px) (sct_rt_read((r), (x), (y), (w), (h)), be_rt_read((r), (x), (y), (w), (h), (px)))
 #define be_rt_free(r) (sct_rt_free(r), be_rt_free(r))
@@ -49,6 +50,7 @@ static void sct_frame(void);
 
 int ff12_gpu_on;
 int ff12_gpu_rtsync = 1, ff12_gpu_disable, ff12_gpu_rtmem, ff12_gpu_null, ff12_gpu_fsvar = 1, ff12_gpu_busy_opt, ff12_gpu_fbprobe;
+int ff12_gpu_onepass;                              /* --onepass 1: two-pass alpha tests in one pass where they can be */
 
 uint32_t gs_rd_pix(int psm, uint32_t bp, uint32_t bw, int x, int y);
 void gs_decode_rgba(int psm, uint32_t bp, uint32_t bw, int x0, int y0, int w, int h, uint64_t ta, uint32_t *out,
@@ -1320,16 +1322,28 @@ typedef struct {                                   /* everything a draw's look d
     uint32_t prim_bits, clut_ver;                  /* TME FST ABE (+ IIP handled per vertex) */
 } Key;
 #define BATCH_V 6144
-static Vtx bv[BATCH_V];
-static int nbv;
+/* the batch's vertices: in the back-end's memory (be_batch_mem: written in place, drawn without a copy), or here
+   (bv_own, nvb_own: the back-end copies them; debug FF12_BATCHMEM=0). Written only: read back as little as possible
+   (on the Vita it is uncached memory) */
+#define BATCH_ROOM (2 * BATCH_V)                   /* a batch's room: runs (sb_split) of up to BATCH_V indices each */
+static Vtx bv_own[BATCH_ROOM], *bv = bv_own;
+static int nbv, bv_placed;
 /* the batch's triangles as indices into bv (BATCH_V of them at most: as many triangles a batch as before); bseq: they
    are 0, 1, 2, ... (each triangle its own three vertices), else strips and fans share vertices */
-static uint16_t bi[BATCH_V];
+static uint16_t bi[BATCH_ROOM];
+/* a two-pass batch's runs: where a primitive after a soft boundary overlaps those before it, the batch is not drawn
+   then (as before) but goes on in a new run; each run is drawn with both passes before the next (the same draws as
+   flushes there, without a flush's work). sg_end[k]: run k's last index + 1, sg_box[k]: its box (pages marked drawn);
+   sg_nbi: the current run's first index (a run holds BATCH_V indices at most, as a batch did). Debug: FF12_SBRUNS=0
+   flushes there (as before) */
+#define MAX_RUN 64
+static int sg_n, sg_nbi, sg_end[MAX_RUN];
+static float sg_box[MAX_RUN][4];
 static int nbi, bseq = 1;
 static uint64_t cnt_bv, cnt_bi;                    /* GS vertices / indices drawn */
 /* a native batch (the native vertex shader; one at a time, never beside GS vertices): vertices, triangle indices,
    their uniforms, the S/Q T/Q extents (the texels sampled) */
-static VtxN nvb[BATCH_V];
+static VtxN nvb_own[BATCH_V], *nvb = nvb_own;      /* the same memory as bv when placed (never both in use) */
 static uint16_t nib[3 * BATCH_V];
 static int nnv, nni;
 static BeNative nun;
@@ -1363,18 +1377,34 @@ static uint32_t pal_ver = ~0u;
 static uint64_t pal_texa;
 static int pal_psm = -1, pal_off = -1;
 
+/* the next batch's vertex memory */
+static void batch_mem(void)
+{
+    static int off = -1;
+    if (off < 0) { const char *e = getenv("FF12_BATCHMEM"); off = e && !strcmp(e, "0"); }
+    _Static_assert(sizeof(Vtx) == sizeof(VtxN), "one room for both kinds of batch");
+    void *m = off ? NULL : be_batch_mem((size_t)BATCH_ROOM * sizeof(Vtx));
+    bv_placed = m != NULL;
+    bv = m ? (Vtx *)m : bv_own;
+    nvb = m ? (VtxN *)m : nvb_own;
+}
+
 int ff12_gpu_init(void)
 {
     if (ff12_gpu_disable) { LOG("GPU: off (--gpu 0)\n"); return 0; }
     LOG("GPU: render-target sync method %d (--rtsync)\n", ff12_gpu_rtsync);
     if (!be_init()) return 0;
     pal_tex = be_tex_new(256, 1, BE_RGBA8, NULL);
+    batch_mem();
     ff12_gpu_on = 1;
     LOG("GPU: back-end on (%s)\n", be_name());
     return 1;
 }
 
 static uint64_t stat_draws, stat_batches, stat_tris;
+static uint64_t cnt_onepass[4];
+static uint64_t cnt_p2[4][2];                      /* batches drawn in two passes: by pass2, depth writes */
+static uint64_t cnt_runs_drawn;                    /* runs after the first of two-pass batches drawn */                    /* two-pass alpha tests drawn: as two, as one (key_onepass) */
 
 /* the GS blend (A - B) * C + D as a blend equation; C = FIX: the shader writes FIX as its alpha, the factor is source
    alpha */
@@ -1405,6 +1435,35 @@ static void blend_setup(BeDraw *d, uint64_t al)
     d->blend = 1; d->beq = eq; d->bsrc = s; d->bdst = t;
 }
 
+/* a key's alpha test: 0 one pass (none, KEEP, ATST ALWAYS), else BeDraw.pass2: its failing pixels drawn again
+   (1 without colour: ZB_ONLY, 2 without depth: FB_ONLY, 3 without depth and alpha: RGB_ONLY) */
+static int key_pass2(const Key *k)
+{
+    int ate = (int)(k->test & 1), afail = (int)((k->test >> 12) & 3);
+    if (!ate || afail == 0 || ((k->test >> 1) & 7) == 1) return 0;
+    return afail == 2 ? 1 : afail == 3 ? 3 : 2;
+}
+/* --onepass 1: how a two-pass alpha test (pass2) is drawn as one pass, so its batch needs no split where its
+   primitives overlap: 0 it is not (two passes), 1 with no test (both passes write the same channels of their pixels),
+   2 the first pass alone (the second writes nothing), 3 the back-end's one pass (be_onepass_ok) */
+static int key_onepass(const Key *k, int pass2)
+{
+    if (!ff12_gpu_onepass || !pass2) return 0;
+    int zw = (int)((k->test >> 16) & 1) && !((k->zbuf >> 32) & 1);
+    uint32_t fbmsk = (uint32_t)(k->frame >> 32);
+    int cmask = ((fbmsk & 0xFF) != 0xFF) | ((fbmsk & 0xFF00) != 0xFF00) << 1 | ((fbmsk & 0xFF0000) != 0xFF0000) << 2 |
+                ((fbmsk & 0xFF000000u) != 0xFF000000u) << 3;
+    if ((pass2 == 2 && !zw) || (pass2 == 3 && !zw && !(cmask & 8)) || (pass2 == 1 && !cmask)) return 1;
+    if (pass2 == 1 && !zw) return 2;
+    return be_onepass_ok(pass2, zw, cmask) ? 3 : 0;
+}
+/* the batch's primitives must not overlap across a soft boundary: a second pass over them all follows */
+static int two_pass(const Key *k)
+{
+    int p2 = key_pass2(k);
+    return p2 && !key_onepass(k, p2);
+}
+
 void ff12_gpu_flush(void)
 {
     if (!nbv && !nnv) return;
@@ -1431,6 +1490,14 @@ void ff12_gpu_flush(void)
     }
     int n = nbv, ni = nbi, seq = bseq;
     nbv = 0; nbi = 0; bseq = 1;
+    int nrun = sg_n, run_end[MAX_RUN];             /* the two-pass batch's runs (sb_split) */
+    float run_box[MAX_RUN][4];
+    if (nrun) {
+        memcpy(run_end, sg_end, (size_t)nrun * sizeof *run_end);
+        memcpy(run_box, sg_box, (size_t)nrun * sizeof *run_box);
+        run_end[nrun] = ni;
+    }
+    sg_n = 0; sg_nbi = 0;
     cnt_bv += (uint64_t)n; cnt_bi += (uint64_t)ni;
     float ex_keep[4] = {ex_s0, ex_s1, ex_t0, ex_t1};
     ex_s0 = ex_t0 = INFINITY; ex_s1 = ex_t1 = -INFINITY;
@@ -1616,9 +1683,17 @@ void ff12_gpu_flush(void)
     }
     /* alpha test: KEEP discards; FB_ONLY / RGB_ONLY / ZB_ONLY: a second pass of the failing pixels, depth (or colour)
        untouched; RGB_ONLY keeps the destination alpha too */
-    int ate = (int)(k->test & 1), afail = (int)((k->test >> 12) & 3);
+    int ate = (int)(k->test & 1);
     d.atest[0] = ate ? 1.0f : 0.0f; d.atest[1] = (float)((k->test >> 1) & 7); d.atest[2] = (float)((k->test >> 4) & 255);
-    if (ate && afail != 0 && ((k->test >> 1) & 7) != 1) d.pass2 = afail == 2 ? 1 : afail == 3 ? 3 : 2;
+    d.pass2 = key_pass2(k);
+    if (d.pass2) {                                 /* --onepass 1 */
+        int op = key_onepass(k, d.pass2);
+        if (op == 1) { d.pass2 = 0; d.atest[0] = 0.0f; }
+        else if (op == 2) d.pass2 = 0;
+        else if (op == 3) d.onepass = 1;
+        cnt_onepass[op]++;
+        if (!op) cnt_p2[d.pass2 & 3][d.zwrite != 0]++;
+    }
 #ifndef HLE_VITA
     {   /* the scene trace: the batch's pixels within the scissor (as marked below) */
         int bx0 = native ? sx0 : (int)ceilf(bb_x0 - 0.5f), by0 = native ? sy0 : (int)ceilf(bb_y0 - 0.5f);
@@ -1632,13 +1707,17 @@ void ff12_gpu_flush(void)
         sct_key(k);
     }
 #endif
+    if (nrun) { d.nrun = nrun + 1; d.run = run_end; }
     lz_pre(&d);
     if (native) {                                  /* clip space: drawn within the scissor */
-        be_draw_native(&d, &nun, nvb, nn_v, nib, nn_i);
+        if (bv_placed) be_draw_batch(&d, nvb, nn_v, nib, nn_i, &nun);
+        else be_draw_native(&d, &nun, nvb, nn_v, nib, nn_i);
         bb_x0 = bb_y0 = -1e9f;
         bb_x1 = bb_y1 = 1e9f;
-    } else if (seq) be_draw(&d, bv, n);
+    } else if (bv_placed) be_draw_batch(&d, bv, n, seq ? NULL : bi, seq ? n : ni, NULL);
+    else if (seq) be_draw(&d, bv, n);
     else be_draw_i(&d, bv, n, bi, ni);
+    if (bv_placed) batch_mem();                    /* the back-end has that room now: the next batch's */
     rt_serial++;
     {   /* debug: FF12_PROBE=<frame>:<x>:<y>: in that frame, the pixel of target 070 after each batch drawn there */
         static int pf = -2, px_, py_;
@@ -1657,17 +1736,22 @@ void ff12_gpu_flush(void)
     cur_rt_for_pages = r;      /* memory lacks this drawing now: the pages under the primitives, inside the scissor */
     /* the pixels whose centres (x + 0.5) the box covers: a sprite to y = 224 ends at row 223, and the page below it
        (where FF12 keeps CLUTs) stays memory's */
-    int mx0 = (int)ceilf(bb_x0 - 0.5f), my0 = (int)ceilf(bb_y0 - 0.5f);
-    int mx1 = (int)ceilf(bb_x1 - 0.5f) - 1, my1 = (int)ceilf(bb_y1 - 0.5f) - 1;
-    if (mx0 < sx0) mx0 = sx0;
-    if (my0 < sy0) my0 = sy0;
-    if (mx0 < 0) mx0 = 0;
-    if (my0 < 0) my0 = 0;
-    if (mx1 > sx1) mx1 = sx1;
-    if (my1 > sy1) my1 = sy1;
-    if (mx1 > r->w - 1) mx1 = r->w - 1;
-    if (my1 > r->h - 1) my1 = r->h - 1;
-    if (mx1 >= mx0 && my1 >= my0) for_pages(fbp * 32, fbw, fpsm, mx0, my0, mx1 - mx0 + 1, my1 - my0 + 1, mark_gpu);
+    int mx0 = 0, my0 = 0, mx1 = -1, my1 = -1;
+    for (int ru = 0; ru <= nrun; ru++) {           /* each run's box (as each was a batch of its own) */
+        const float *b = ru < nrun ? run_box[ru] : NULL;
+        float b0 = b ? b[0] : bb_x0, b1 = b ? b[1] : bb_y0, b2 = b ? b[2] : bb_x1, b3 = b ? b[3] : bb_y1;
+        mx0 = (int)ceilf(b0 - 0.5f); my0 = (int)ceilf(b1 - 0.5f);
+        mx1 = (int)ceilf(b2 - 0.5f) - 1; my1 = (int)ceilf(b3 - 0.5f) - 1;
+        if (mx0 < sx0) mx0 = sx0;
+        if (my0 < sy0) my0 = sy0;
+        if (mx0 < 0) mx0 = 0;
+        if (my0 < 0) my0 = 0;
+        if (mx1 > sx1) mx1 = sx1;
+        if (my1 > sy1) my1 = sy1;
+        if (mx1 > r->w - 1) mx1 = r->w - 1;
+        if (my1 > r->h - 1) my1 = r->h - 1;
+        if (mx1 >= mx0 && my1 >= my0) for_pages(fbp * 32, fbw, fpsm, mx0, my0, mx1 - mx0 + 1, my1 - my0 + 1, mark_gpu);
+    }
     {   /* debug: FF12_MARKLOG=<first frame>:<page hex>: the batches that mark that page drawn (30 lines) */
         static int lim = -1;
         static uint64_t from;
@@ -1696,6 +1780,7 @@ void ff12_gpu_flush(void)
     sb_on = 0;
     stat_batches++;
     stat_tris += (uint64_t)ni / 3;
+    cnt_runs_drawn += (uint64_t)nrun;
 }
 
 static void key_of(Key *k, uint32_t prim, int ctxt)
@@ -1746,6 +1831,10 @@ static float zf(uint32_t z, int zpsm)
     }
 }
 
+/* the primitive put() makes (put_begin .. put_end): its box (a soft boundary's test), whether the texture extents are
+   kept (TME). The batch's memory is only written here (on the Vita it is uncached): box and extents from the values */
+static float pb_x0, pb_y0, pb_x1, pb_y1;
+static int pb_tme;
 static void put(const GsVertex *g, float x, float y, float z, const GsVertex *col, float s, float t, float q, int fst)
 {
     bi[nbi++] = (uint16_t)nbv;
@@ -1760,30 +1849,49 @@ static void put(const GsVertex *g, float x, float y, float z, const GsVertex *co
     if (x > bb_x1) bb_x1 = x;
     if (y < bb_y0) bb_y0 = y;
     if (y > bb_y1) bb_y1 = y;
+    if (x < pb_x0) pb_x0 = x;
+    if (x > pb_x1) pb_x1 = x;
+    if (y < pb_y0) pb_y0 = y;
+    if (y > pb_y1) pb_y1 = y;
     o->c[0] = col->r; o->c[1] = col->g; o->c[2] = col->b; o->c[3] = col->a;
     if (fst) { o->s = s; o->t = t; o->q = 1.0f; }
     else { o->s = s; o->t = t; o->q = q; }
     o->w = 1.0f;
+    if (pb_tme) {                                  /* as ext_add */
+        if (!fst) { float qq = q != 0.0f ? q : 1.0f; s = s / qq; t = t / qq; }
+        if (s < ex_s0) ex_s0 = s;
+        if (t < ex_t0) ex_t0 = t;
+        if (s > ex_s1) ex_s1 = s;
+        if (t > ex_t1) ex_t1 = t;
+    }
     (void)g;
 }
-
-static void sb_check(int nbv0);
+static void put_begin(int tme)
+{
+    pb_x0 = pb_y0 = 1e30f;
+    pb_x1 = pb_y1 = -1e30f;
+    pb_tme = tme;
+}
+static void sb_split(void);
+/* across a soft boundary the primitive just put may not overlap the primitives before it (else those are drawn first;
+   a flush while it was put ended the soft boundary) */
+static void put_end(void)
+{
+    pb_tme = 0;
+    if (sb_on && !(pb_x0 > sb_x1 || pb_x1 < sb_x0 || pb_y0 > sb_y1 || pb_y1 < sb_y0)) sb_split();
+}
 static void gpu_draw_(uint32_t prim, int ctxt, const GsVertex *v, int nv);
 void ff12_gpu_draw(uint32_t prim, int ctxt, const GsVertex *v, int nv)
 {
-    int nbv0 = nbv;
-    uint64_t f0 = cnt_flush;
+    put_begin((prim & 16) != 0);
     gpu_draw_(prim, ctxt, v, nv);
-    if (cnt_flush != f0) nbv0 = 0;                 /* (it flushed first) */
-    int kn = nbv - nbv0;
-    sb_check(nbv0);                                /* (a flush in gpu_draw_ ended the soft boundary) */
-    if (prim & 16) ext_add(bv + nbv - kn, kn, (prim & 256) != 0);   /* the new ones are the last (after a split too) */
+    put_end();
 }
 static void gpu_draw_(uint32_t prim, int ctxt, const GsVertex *v, int nv)
 {
     Key k;
     key_cur(&k, prim, ctxt);
-    if (!bkey_ok || nnv || !kc_eq || nbi + 6 > BATCH_V) {
+    if (!bkey_ok || nnv || !kc_eq || nbi - sg_nbi + 6 > BATCH_V) {
         ff12_gpu_flush();
         bkey = k;
         kc_eq = 1;
@@ -1862,9 +1970,7 @@ int ff12_gpu_pending_overlaps(uint32_t page, int npages)
     if (!bkey_ok) return 1;
     uint32_t fbp = (uint32_t)(bkey.frame & 511), fbw = (uint32_t)((bkey.frame >> 16) & 63);
     uint32_t span = (fbw ? fbw : 1) * (RT_H / 32);
-    int ate = (int)(bkey.test & 1), afail = (int)((bkey.test >> 12) & 3);
-    int pass2 = ate && afail != 0 && ((bkey.test >> 1) & 7) != 1;
-    if (pass2 && (nnv || bb_x0 < -1e8f)) return 1;   /* no box to keep apart (native / clip-space vertices) */
+    if (two_pass(&bkey) && (nnv || bb_x0 < -1e8f)) return 1;   /* no box to keep apart (native / clip-space vertices) */
     if ((bkey.prim_bits & 16) && ((((uint32_t)(bkey.tex0 & 0x3FFF) >> 5) - fbp) & 511) < span) return 1;   /* samples its target */
     for (int k = 0; k < npages; k++)
         if ((((page + (uint32_t)k) - fbp) & 511) < span) return 1;
@@ -1874,8 +1980,7 @@ int ff12_gpu_pending_overlaps(uint32_t page, int npages)
 void ff12_gpu_soft_boundary(void)
 {
     if (!nbv) return;
-    int ate = (int)(bkey.test & 1), afail = (int)((bkey.test >> 12) & 3);
-    if (!(ate && afail != 0 && ((bkey.test >> 1) & 7) != 1)) return;   /* one pass: the GPU keeps the order */
+    if (!two_pass(&bkey)) return;                  /* one pass: the GPU keeps the order */
     sb_on = 1;
     sb_nbv = nbv;
     sb_nbi = nbi;
@@ -1884,10 +1989,47 @@ void ff12_gpu_soft_boundary(void)
 }
 /* a primitive after the soft boundary overlaps those before it: those are drawn now (as the flush at the CLUT load
    would have drawn them), the ones after it stay queued as the next batch */
-static Vtx sb_tmp[BATCH_V];
-static uint16_t sb_itmp[BATCH_V];
+static Vtx sb_tmp[BATCH_ROOM];
+static uint16_t sb_itmp[BATCH_ROOM];
 static void sb_split(void)
 {
+    {   /* debug: FF12_SBHIST=<from frame>: the splits by AFAIL, depth write, alpha written, blend (every 300 frames) */
+        static long long from = -2;
+        static uint64_t h[64], last;
+        if (from == -2) { const char *e = getenv("FF12_SBHIST"); from = e ? atoll(e) : -1; }
+        if (from >= 0 && (long long)hle_frame >= from) {
+            int afail = (int)((bkey.test >> 12) & 3), zw = (int)((bkey.test >> 16) & 1) && !((bkey.zbuf >> 32) & 1);
+            int aw = ((uint32_t)(bkey.frame >> 32) & 0xFF000000u) != 0xFF000000u, bl = (bkey.prim_bits & 64) != 0;
+            h[afail * 8 + zw * 4 + aw * 2 + bl]++;
+            if (hle_frame >= last + 300) {
+                last = hle_frame;
+                for (int i = 0; i < 32; i++)
+                    if (h[i]) LOG("SBHIST f%llu: AFAIL %d zwrite %d alpha written %d blend %d: %llu splits\n",
+                                  (unsigned long long)hle_frame, i / 8, (i >> 2) & 1, (i >> 1) & 1, i & 1,
+                                  (unsigned long long)h[i]);
+                memset(h, 0, sizeof h);
+            }
+        }
+    }
+    static int runs = -1;
+    if (runs < 0) { const char *e = getenv("FF12_SBRUNS"); runs = !(e && !strcmp(e, "0")); }
+    if (runs && sg_n < MAX_RUN - 1 && nbi <= BATCH_V) {   /* room for a whole run after it: a new run */
+        sg_end[sg_n] = sb_nbi;
+        sg_box[sg_n][0] = sb_x0; sg_box[sg_n][1] = sb_y0; sg_box[sg_n][2] = sb_x1; sg_box[sg_n][3] = sb_y1;
+        sg_n++;
+        sg_nbi = sb_nbi;
+        sb_on = 0;
+        bb_x0 = bb_y0 = 1e9f;                      /* the new run's box: its vertices so far (as the flush left it) */
+        bb_x1 = bb_y1 = -1e9f;
+        for (int i = sb_nbv; i < nbv; i++) {       /* (read back: rare, and short) */
+            float x = bv[i].x, y = bv[i].y;
+            if (x < bb_x0) bb_x0 = x;
+            if (x > bb_x1) bb_x1 = x;
+            if (y < bb_y0) bb_y0 = y;
+            if (y > bb_y1) bb_y1 = y;
+        }
+        return;
+    }
     int k = nbv - sb_nbv, ki = nbi - sb_nbi;
     memcpy(sb_tmp, bv + sb_nbv, (size_t)k * sizeof *sb_tmp);
     int sq = ki == k;                              /* the rest's indices, from 0 */
@@ -1909,20 +2051,6 @@ static void sb_split(void)
         if (sb_tmp[i].y < bb_y0) bb_y0 = sb_tmp[i].y;
         if (sb_tmp[i].y > bb_y1) bb_y1 = sb_tmp[i].y;
     }
-}
-/* vertices nbv0 .. nbv - 1 just added: across a soft boundary they may not overlap the primitives before it */
-static void sb_check(int nbv0)
-{
-    if (!sb_on || nbv == nbv0) return;
-    float x0 = 1e30f, y0 = 1e30f, x1 = -1e30f, y1 = -1e30f;
-    for (int i = nbv0; i < nbv; i++) {
-        if (bv[i].x < x0) x0 = bv[i].x;
-        if (bv[i].x > x1) x1 = bv[i].x;
-        if (bv[i].y < y0) y0 = bv[i].y;
-        if (bv[i].y > y1) y1 = bv[i].y;
-    }
-    if (x0 > sb_x1 || x1 < sb_x0 || y0 > sb_y1 || y1 < sb_y0) return;   /* apart */
-    sb_split();
 }
 
 /* a primitive run of one PRIM (triangle list 3, strip 4, fan 5) with the state key built once (the native render
@@ -1951,46 +2079,126 @@ void ff12_gpu_tris(uint32_t prim, int ctxt, const GsVertex *v, int nv, const uin
             o->w = 1.0f;
         }
         float x0 = bb_x0, y0 = bb_y0, x1 = bb_x1, y1 = bb_y1;
-        if (!adc && !sb_on && bkey_ok && kc_eq && !nnv && nbi + 3 * ntri <= BATCH_V) {
+        {   /* debug: FF12_TRISHIST=<from frame>: why runs take the per-triangle loop (every 300 frames) */
+            static long long from = -2;
+            static uint64_t h[8], last;
+            if (from == -2) { const char *e = getenv("FF12_TRISHIST"); from = e ? atoll(e) : -1; }
+            if (from >= 0 && (long long)hle_frame >= from) {
+                h[adc ? 1 : sb_on ? 2 : !bkey_ok || !kc_eq || nnv ? 3 : nbi - sg_nbi + 3 * ntri > BATCH_V ? 4 : 0] += (uint64_t)ntri;
+                if (adc) { h[5 + (type == 3 ? 0 : iip ? 1 : 2)] += (uint64_t)ntri; }
+                static uint64_t hv, hr, hd;
+                if (adc) { hv += (uint64_t)nv; hr++; for (int i = 0; i < nv; i++) hd += adc[i]; }
+                if (hle_frame >= last + 300 && hr) LOG("TRISHIST ADC runs %llu, vertices %llu, ADC vertices %llu; list %llu strip/fan iip %llu flat %llu\n",
+                    (unsigned long long)hr, (unsigned long long)hv, (unsigned long long)hd, (unsigned long long)h[5], (unsigned long long)h[6], (unsigned long long)h[7]);
+                if (hle_frame >= last + 300) {
+                    last = hle_frame;
+                    LOG("TRISHIST f%llu: triangles: fast %llu, ADC %llu, soft boundary %llu, key %llu, full %llu\n",
+                        (unsigned long long)hle_frame, (unsigned long long)h[0], (unsigned long long)h[1],
+                        (unsigned long long)h[2], (unsigned long long)h[3], (unsigned long long)h[4]);
+                    memset(h, 0, sizeof h);
+                }
+            }
+        }
+        /* the triangles drawn (ADC: a triangle whose last vertex has it is not) and the vertices they use */
+        static uint8_t used_v[1024];
+        int ndraw = ntri;
+        if (adc) {
+            ndraw = 0;
+            memset(used_v, 0, (size_t)nv);
+            for (int t = 0; t < ntri; t++) {
+                int ia = type == 3 ? 3 * t : type == 5 ? 0 : t, ib = type == 3 ? 3 * t + 1 : t + 1, ic = ib + 1;
+                if (adc[ic]) continue;
+                ndraw++;
+                used_v[ia] = used_v[ib] = used_v[ic] = 1;
+            }
+            if (!ndraw) return;                    /* (nothing drawn: no flush either) */
+        }
+        if (!sb_on && (!bkey_ok || nnv || !kc_eq)) {   /* the batch changes at the first triangle: first, then */
+            ff12_gpu_flush();
+            x0 = bb_x0; y0 = bb_y0; x1 = bb_x1; y1 = bb_y1;
+            bkey = k;
+            kc_eq = 1;
+            bkey_ok = 1;
+        }
+        if (!sb_on && nbi - sg_nbi + 3 * ndraw <= BATCH_V) {
             /* no flush inside the run: the triangles copied in blocks, the box from the vertices they use (all of a
-               strip's or fan's, a list's but its leftover) */
+               strip's or fan's, a list's but its leftover; with ADC those of the triangles drawn) */
             int used = type == 3 ? 3 * ntri : nv;
-            for (int i = 0; i < used; i++) {
-                if (cv[i].x < x0) x0 = cv[i].x;
-                if (cv[i].x > x1) x1 = cv[i].x;
-                if (cv[i].y < y0) y0 = cv[i].y;
-                if (cv[i].y > y1) y1 = cv[i].y;
+            if (!adc) {
+                for (int i = 0; i < used; i++) {
+                    if (cv[i].x < x0) x0 = cv[i].x;
+                    if (cv[i].x > x1) x1 = cv[i].x;
+                    if (cv[i].y < y0) y0 = cv[i].y;
+                    if (cv[i].y > y1) y1 = cv[i].y;
+                }
+                if (prim & 16) ext_add(cv, used, fst);
+            } else {                               /* the box and (TME) extents of the vertices used, as ext_add */
+                int tme = (prim & 16) != 0;
+                float s0 = ex_s0, s1 = ex_s1, t0 = ex_t0, t1 = ex_t1;
+                for (int i = 0; i < used; i++) {
+                    if (!used_v[i]) continue;
+                    const Vtx *c = &cv[i];
+                    if (c->x < x0) x0 = c->x;
+                    if (c->x > x1) x1 = c->x;
+                    if (c->y < y0) y0 = c->y;
+                    if (c->y > y1) y1 = c->y;
+                    if (!tme) continue;
+                    float es = c->s, et = c->t;
+                    if (!fst) { float q = c->q != 0.0f ? c->q : 1.0f; es = es / q; et = et / q; }
+                    if (es < s0) s0 = es;
+                    if (et < t0) t0 = et;
+                    if (es > s1) s1 = es;
+                    if (et > t1) t1 = et;
+                }
+                ex_s0 = s0; ex_s1 = s1; ex_t0 = t0; ex_t1 = t1;
             }
             Vtx *o = &bv[nbv];
             uint16_t *ix = &bi[nbi];
             static int shared = -1;                /* debug: FF12_GPUIDX=0: strips and fans as separate triangles */
             if (shared < 0) { const char *e = getenv("FF12_GPUIDX"); shared = !(e && !strcmp(e, "0")); }
             if (iip && type != 3 && shared) {      /* a strip / fan: its vertices once, the triangles as indices */
-                memcpy(o, cv, (size_t)nv * sizeof *o);
                 uint16_t b = (uint16_t)nbv;
-                for (int t = 0; t < ntri; t++) {
-                    ix[3 * t] = type == 5 ? b : (uint16_t)(b + t);
-                    ix[3 * t + 1] = (uint16_t)(b + t + 1);
-                    ix[3 * t + 2] = (uint16_t)(b + t + 2);
+                if (!adc) {
+                    memcpy(o, cv, (size_t)nv * sizeof *o);
+                    for (int t = 0; t < ntri; t++) {
+                        ix[3 * t] = type == 5 ? b : (uint16_t)(b + t);
+                        ix[3 * t + 1] = (uint16_t)(b + t + 1);
+                        ix[3 * t + 2] = (uint16_t)(b + t + 2);
+                    }
+                    nbv += nv;
+                } else {                           /* the vertices used only (no more vertices than indices) */
+                    static uint16_t re[1024];
+                    int nu = 0;
+                    for (int i = 0; i < nv; i++)
+                        if (used_v[i]) { re[i] = (uint16_t)(b + nu); memcpy(o + nu, cv + i, sizeof *o); nu++; }
+                    for (int t = 0, w = 0; t < ntri; t++) {
+                        if (adc[t + 2]) continue;
+                        ix[w++] = re[type == 5 ? 0 : t];
+                        ix[w++] = re[t + 1];
+                        ix[w++] = re[t + 2];
+                    }
+                    nbv += nu;
                 }
-                if (prim & 16) ext_add(cv, used, fst);
-                nbv += nv;
-                nbi += 3 * ntri;
+                nbi += 3 * ndraw;
                 bseq = 0;
-                stat_draws += (uint64_t)ntri;
+                stat_draws += (uint64_t)ndraw;
                 bb_x0 = x0; bb_y0 = y0; bb_x1 = x1; bb_y1 = y1;
                 return;
             }
-            if (type == 3) memcpy(o, cv, (size_t)used * sizeof *o);
-            else if (type == 4) for (int t = 0; t < ntri; t++) memcpy(o + 3 * t, cv + t, 3 * sizeof *o);
-            else for (int t = 0; t < ntri; t++) { o[3 * t] = cv[0]; memcpy(o + 3 * t + 1, cv + t + 1, 2 * sizeof *o); }
-            if (!iip)
-                for (int t = 0; t < ntri; t++) { memcpy(o[3 * t].c, o[3 * t + 2].c, 4); memcpy(o[3 * t + 1].c, o[3 * t + 2].c, 4); }
-            if (prim & 16) ext_add(cv, used, fst);
-            for (int i = 0; i < 3 * ntri; i++) ix[i] = (uint16_t)(nbv + i);
-            nbi += 3 * ntri;
-            nbv += 3 * ntri;
-            stat_draws += (uint64_t)ntri;
+            if (type == 3 && iip && !adc) memcpy(o, cv, (size_t)used * sizeof *o);
+            else if (type == 4 && iip && !adc) for (int t = 0; t < ntri; t++) memcpy(o + 3 * t, cv + t, 3 * sizeof *o);
+            else
+                for (int t = 0, w = 0; t < ntri; t++) {   /* (built here: the batch's memory is written, not read) */
+                    int ia = type == 3 ? 3 * t : type == 5 ? 0 : t, ib = type == 3 ? 3 * t + 1 : t + 1, ic = ib + 1;
+                    if (adc && adc[ic]) continue;
+                    Vtx tri[3] = {cv[ia], cv[ib], cv[ic]};
+                    if (!iip) { memcpy(tri[0].c, cv[ic].c, 4); memcpy(tri[1].c, cv[ic].c, 4); }
+                    memcpy(o + 3 * w++, tri, sizeof tri);
+                }
+            for (int i = 0; i < 3 * ndraw; i++) ix[i] = (uint16_t)(nbv + i);
+            nbi += 3 * ndraw;
+            nbv += 3 * ndraw;
+            stat_draws += (uint64_t)ndraw;
             bb_x0 = x0; bb_y0 = y0; bb_x1 = x1; bb_y1 = y1;
             return;
         }
@@ -2000,7 +2208,7 @@ void ff12_gpu_tris(uint32_t prim, int ctxt, const GsVertex *v, int nv, const uin
             else if (type == 5) { ia = 0; ib = t + 1; ic = t + 2; }
             else { ia = t; ib = t + 1; ic = t + 2; }
             if (adc && adc[ic]) continue;          /* its last vertex has ADC: not drawn */
-            if (!bkey_ok || nnv || nbi + 3 > BATCH_V || (!keyed && !kc_eq)) {
+            if (!bkey_ok || nnv || nbi - sg_nbi + 3 > BATCH_V || (!keyed && !kc_eq)) {
                 bb_x0 = x0; bb_y0 = y0; bb_x1 = x1; bb_y1 = y1;
                 ff12_gpu_flush();
                 x0 = bb_x0; y0 = bb_y0; x1 = bb_x1; y1 = bb_y1;
@@ -2024,9 +2232,9 @@ void ff12_gpu_tris(uint32_t prim, int ctxt, const GsVertex *v, int nv, const uin
                     x0 = bb_x0; y0 = bb_y0; x1 = bb_x1; y1 = bb_y1;
                 }
             }
-            Vtx *o = &bv[nbv];
-            o[0] = cv[ia]; o[1] = cv[ib]; o[2] = cv[ic];
+            Vtx o[3] = {cv[ia], cv[ib], cv[ic]};
             if (!iip) { memcpy(o[0].c, cv[ic].c, 4); memcpy(o[1].c, cv[ic].c, 4); }
+            memcpy(bv + nbv, o, sizeof o);
             for (int i = 0; i < 3; i++) {          /* the batch's bounding box, as put() keeps it */
                 if (o[i].x < x0) x0 = o[i].x;
                 if (o[i].x > x1) x1 = o[i].x;
@@ -2044,7 +2252,7 @@ void ff12_gpu_tris(uint32_t prim, int ctxt, const GsVertex *v, int nv, const uin
     }
     for (int t = 0; t < ntri; t++) {
         if (adc && adc[type == 3 ? 3 * t + 2 : t + 2]) continue;   /* its last vertex has ADC: not drawn */
-        if (!bkey_ok || nnv || nbi + 3 > BATCH_V || (!keyed && !kc_eq)) {
+        if (!bkey_ok || nnv || nbi - sg_nbi + 3 > BATCH_V || (!keyed && !kc_eq)) {
             ff12_gpu_flush();
             bkey = k;
         kc_eq = 1;
@@ -2056,14 +2264,13 @@ void ff12_gpu_tris(uint32_t prim, int ctxt, const GsVertex *v, int nv, const uin
         else if (type == 5) { a = &v[0]; b = &v[t + 1]; c = &v[t + 2]; }
         else { a = &v[t]; b = &v[t + 1]; c = &v[t + 2]; }
         const GsVertex *tri[3] = {a, b, c};
-        int nbv0 = nbv;
+        put_begin((prim & 16) != 0);
         for (int i = 0; i < 3; i++) {
             const GsVertex *x = tri[i];
             put(x, x->x / 16.0f, x->y / 16.0f, zf(x->z, zpsm), iip ? x : c, fst ? x->u / 16.0f : x->s,
                 fst ? x->v / 16.0f : x->t, x->q, fst);
         }
-        sb_check(nbv0);
-        if (prim & 16) ext_add(bv + nbv - 3, 3, fst);
+        put_end();
         stat_draws++;
     }
 }
@@ -2098,7 +2305,7 @@ void ff12_gpu_tris_h(uint32_t prim, int ctxt, const GsHVertex *v, int nv)
             if (!(fabs(det) > 1e-5 * na * nb * nc)) continue;
         }
         if (sb_on && !keyed) sb_split();          /* clip space: no box to keep apart */
-        if (!bkey_ok || nnv || nbi + 3 > BATCH_V || (!keyed && !kc_eq)) {
+        if (!bkey_ok || nnv || nbi - sg_nbi + 3 > BATCH_V || (!keyed && !kc_eq)) {
             ff12_gpu_flush();
             bkey = k;
         kc_eq = 1;
@@ -2106,10 +2313,11 @@ void ff12_gpu_tris_h(uint32_t prim, int ctxt, const GsHVertex *v, int nv)
         }
         keyed = 1;
         const GsHVertex *tri[3] = {a, b, cc};
+        Vtx t3[3];
         for (int i = 0; i < 3; i++) {
             const GsHVertex *s = tri[i], *col = iip ? s : cc;
-            bi[nbi++] = (uint16_t)nbv;
-            Vtx *o = &bv[nbv++];
+            bi[nbi++] = (uint16_t)(nbv + i);
+            Vtx *o = &t3[i];
             o->x = s->x - ox * s->w + bias * s->w;
             o->y = s->y - oy * s->w + bias * s->w;
             o->z = s->z * zk;
@@ -2117,7 +2325,9 @@ void ff12_gpu_tris_h(uint32_t prim, int ctxt, const GsHVertex *v, int nv)
             o->c[0] = col->r; o->c[1] = col->g; o->c[2] = col->b; o->c[3] = col->a;
             o->s = s->s; o->t = s->t; o->q = s->q;
         }
-        if (prim & 16) ext_add(bv + nbv - 3, 3, (prim & 256) != 0);
+        memcpy(bv + nbv, t3, sizeof t3);
+        nbv += 3;
+        if (prim & 16) ext_add(t3, 3, (prim & 256) != 0);
         stat_draws++;
     }
     if (ntri > 0) {                                /* clipped to the scissor in the flush's marking */
@@ -2142,6 +2352,25 @@ void ff12_gpu_native_tris(uint32_t prim, int ctxt, const BeNative *u0, const Vtx
     u.xf[3] = zpsm == Z24 ? 1.0f / 16777216.0f : (zpsm == Z16 || zpsm == Z16S) ? 1.0f / 65536.0f : 1.0f / 4294967296.0f;
     if (nbv || !bkey_ok || nnv + nv > BATCH_V || nni + 3 * ntri > 3 * BATCH_V || !kc_eq ||
         memcmp(&u, &nun, sizeof u) != 0) {
+        {   /* debug: FF12_NVHIST=<from frame>: why native batches end (every 300 frames) */
+            static long long from = -2;
+            static uint64_t h[8], last;
+            if (from == -2) { const char *e = getenv("FF12_NVHIST"); from = e ? atoll(e) : -1; }
+            if (from >= 0 && (long long)hle_frame >= from && nnv) {
+                int w = !kc_eq ? 0 : nnv + nv > BATCH_V || nni + 3 * ntri > 3 * BATCH_V ? 1
+                      : memcmp(u.m, nun.m, sizeof u.m) ? 2 : memcmp(u.cs, nun.cs, sizeof u.cs) ? 3
+                      : memcmp(u.par, nun.par, sizeof u.par) ? 4 : 5;
+                h[w]++;
+                if (hle_frame >= last + 300) {
+                    static const char *const nm[6] = {"GS state", "full", "matrix", "colour scale", "colour max / ST offset",
+                                                      "XYOFFSET / Z scale"};
+                    last = hle_frame;
+                    for (int i = 0; i < 6; i++)
+                        if (h[i]) LOG("NVHIST f%llu: %s: %llu\n", (unsigned long long)hle_frame, nm[i], (unsigned long long)h[i]);
+                    memset(h, 0, sizeof h);
+                }
+            }
+        }
         ff12_gpu_flush();
         bkey = k;
         kc_eq = 1;
@@ -2158,7 +2387,7 @@ void ff12_gpu_native_tris(uint32_t prim, int ctxt, const BeNative *u0, const Vtx
         else { o[0] = (uint16_t)(base + t); o[1] = (uint16_t)(base + t + 1); o[2] = (uint16_t)(base + t + 2); }
         nni += 3;
     }
-    for (int i = 0; i < nv; i++) {                 /* the texels sampled (S/Q, T/Q) */
+    for (int i = 0; i < nv && (prim & 16); i++) {  /* the texels sampled (S/Q, T/Q; only a textured batch's) */
         float q = v[i].q != 0.0f ? v[i].q : 1.0f, s = (v[i].s + u.par[1]) / q, t = (v[i].t + u.par[2]) / q;
         if (s < ns0) ns0 = s;
         if (s > ns1) ns1 = s;
@@ -2267,6 +2496,16 @@ void ff12_gpu_stats(void)
         LOG("GPU batching @frame %llu: CLUT loads without a flush %llu; GS vertices %llu for %llu triangle corners\n",
             (unsigned long long)hle_frame, (unsigned long long)gs_clut_noflush, (unsigned long long)cnt_bv,
             (unsigned long long)cnt_bi);
+        LOG("GPU two-pass batches @frame %llu: runs instead of flushes %llu; batches (with depth writes): ZB_ONLY "
+            "%llu (%llu), FB_ONLY %llu (%llu), RGB_ONLY %llu (%llu)\n", (unsigned long long)hle_frame,
+            (unsigned long long)cnt_runs_drawn, (unsigned long long)(cnt_p2[1][0] + cnt_p2[1][1]),
+            (unsigned long long)cnt_p2[1][1], (unsigned long long)(cnt_p2[2][0] + cnt_p2[2][1]),
+            (unsigned long long)cnt_p2[2][1], (unsigned long long)(cnt_p2[3][0] + cnt_p2[3][1]),
+            (unsigned long long)cnt_p2[3][1]);
+        if (ff12_gpu_onepass)
+            LOG("GPU one-pass alpha tests @frame %llu: two passes %llu, no test %llu, first pass only %llu, the back-end's "
+                "one pass %llu\n", (unsigned long long)hle_frame, (unsigned long long)cnt_onepass[0],
+                (unsigned long long)cnt_onepass[1], (unsigned long long)cnt_onepass[2], (unsigned long long)cnt_onepass[3]);
     }
     be_stats();
 }
