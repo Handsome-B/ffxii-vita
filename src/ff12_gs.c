@@ -345,6 +345,7 @@ static int lazy_on = -1;
 uint64_t gs_lazy_stats[3];                         /* transfers deferred, swizzled later, dropped (replaced) */
 int gs_need_why;                                   /* debug: who asks (0 other, 1 texture, 2 RT sync, 3 CLUT, 4 copy, 5 display) */
 uint64_t gs_need_by[9];                            /* transfers swizzled by each asker (6 small upload, 7 queue full, 8 write-through) */
+uint64_t gs_need_bytes[10];                        /* ... their bytes; [9]: bytes swizzled as they came (not pending) */
 
 static void gpage_dims(int psm, int *pw, int *ph)
 {
@@ -425,6 +426,7 @@ static void pend_apply_one(int k)
     pend_remove(k);
     gs_lazy_stats[1]++;
     gs_need_by[gs_need_why < 9 ? gs_need_why : 0]++;
+    gs_need_bytes[gs_need_why < 9 ? gs_need_why : 0] += e.len;
 }
 /* the oldest `n` pending transfers, oldest first */
 static void pend_apply(int n)
@@ -688,7 +690,7 @@ static void trx_data(const uint8_t *p, uint32_t nbytes)
         memcpy(cap + cap_n, p, k);
         cap_n += k;
     }
-    if (!cap_defer) trx_data_mem(p, nbytes);
+    if (!cap_defer) { trx_data_mem(p, nbytes); gs_need_bytes[9] += nbytes; }
     if (cap_len && cap_n >= cap_len) {
         uint64_t bb = cap_bb, rg = cap_rg, pos = cap_pos;
         size_t len = cap_len;

@@ -2203,6 +2203,16 @@ void ff12_gpu_stats(void)
                 (unsigned long long)rbh[i].key, rbh[i].fbp, rbh[i].n);
         nrbh = 0;
     }
+    {
+        extern uint64_t gs_need_bytes[10];
+        LOG("GPU swizzled KB: texture %llu, RT sync %llu, CLUT %llu, copy %llu, display %llu, small upload %llu, queue full %llu, "
+            "write-through %llu, other %llu; as they came %llu\n", (unsigned long long)(gs_need_bytes[1] >> 10),
+            (unsigned long long)(gs_need_bytes[2] >> 10), (unsigned long long)(gs_need_bytes[3] >> 10),
+            (unsigned long long)(gs_need_bytes[4] >> 10), (unsigned long long)(gs_need_bytes[5] >> 10),
+            (unsigned long long)(gs_need_bytes[6] >> 10), (unsigned long long)(gs_need_bytes[7] >> 10),
+            (unsigned long long)(gs_need_bytes[8] >> 10), (unsigned long long)(gs_need_bytes[0] >> 10),
+            (unsigned long long)(gs_need_bytes[9] >> 10));
+    }
     LOG("GPU lazy uploads: %llu kept as they came, %llu swizzled later, %llu replaced before use; swizzled for: texture %llu, "
         "RT sync %llu, CLUT %llu, copy %llu, display %llu, small upload %llu, queue full %llu, write-through %llu, other %llu\n",
         (unsigned long long)gs_lazy_stats[0], (unsigned long long)gs_lazy_stats[1], (unsigned long long)gs_lazy_stats[2],
