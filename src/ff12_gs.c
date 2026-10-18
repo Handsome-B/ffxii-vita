@@ -335,9 +335,11 @@ typedef struct {
     size_t len;
     uint16_t left[PEND_PAGES];                     /* its pages no later transfer has rewritten entirely */
     int nleft;                                     /* -1: too many pages to track (never dropped) */
+    uint16_t *pg;                                  /* its pages (made when it became pending) */
+    int npg;
 } Pend;
-#define MAX_PEND 256
-static Pend pend[MAX_PEND];
+#define MAX_PEND 1024
+static Pend *pend[MAX_PEND];
 static int npend;
 static size_t pend_bytes;
 static uint16_t page_pend[512];                    /* pending transfers touching each page */
@@ -374,7 +376,7 @@ static int rect_pages(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, in
         }
     return n;
 }
-static int pend_pages(const Pend *e, uint16_t *out, uint8_t *full, int max)
+static int pend_rect_pages(const Pend *e, uint16_t *out, uint8_t *full, int max)
 {
     return rect_pages((uint32_t)((e->bb >> 32) & 0x3FFF), (uint32_t)((e->bb >> 48) & 63), (int)((e->bb >> 56) & 63),
                       (int)((e->pos >> 32) & 2047), (int)((e->pos >> 48) & 2047), (int)(e->rg & 4095),
@@ -382,22 +384,23 @@ static int pend_pages(const Pend *e, uint16_t *out, uint8_t *full, int max)
 }
 static void pend_count(const Pend *e, int delta)
 {
-    uint16_t pg[1024];
-    int n = pend_pages(e, pg, NULL, 1024);
-    for (int i = 0; i < n; i++) page_pend[pg[i]] = (uint16_t)(page_pend[pg[i]] + delta);
+    for (int i = 0; i < e->npg; i++) page_pend[e->pg[i]] = (uint16_t)(page_pend[e->pg[i]] + delta);
 }
 static void pend_remove(int k)
 {
-    pend_count(&pend[k], -1);
-    pend_bytes -= pend[k].len;
-    free(pend[k].data);
+    Pend *e = pend[k];
+    pend_count(e, -1);
+    pend_bytes -= e->len;
+    free(e->data);
+    free(e->pg);
+    free(e);
     memmove(&pend[k], &pend[k + 1], (size_t)(npend - k - 1) * sizeof *pend);
     npend--;
 }
 /* swizzle one pending transfer into memory and drop it */
 static void pend_apply_one(int k)
 {
-    Pend e = pend[k];
+    Pend e = *pend[k];
     {   /* debug: FF12_SWZDBG=<from frame>: why pending transfers are swizzled (first 30), with the asker's transfer */
         static long long from = -2;
         static int lim = 30;
@@ -452,8 +455,8 @@ void gs_mem_need(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, int h)
     /* newest to oldest: a transfer on a wanted page is selected and its pages become wanted, so older transfers that
        overlap it are selected too */
     for (int k = npend - 1; k >= 0; k--) {
-        uint16_t q[1024];
-        int m = pend_pages(&pend[k], q, NULL, 1024);
+        const uint16_t *q = pend[k]->pg;
+        int m = pend[k]->npg;
         for (int i = 0; i < m && !sel[k]; i++) if (want[q[i]]) sel[k] = 1;
         if (sel[k]) for (int i = 0; i < m; i++) want[q[i]] = 1;
     }
@@ -492,10 +495,8 @@ const uint8_t *gs_pending_rect(uint32_t bp, uint32_t bw, int psm, int w, int h, 
     const uint8_t *r = NULL;
     int found = 0;
     for (int k = npend - 1; k >= 0 && !found; k--) {
-        const Pend *e = &pend[k];
-        uint16_t q[1024];
-        int m = pend_pages(e, q, NULL, 1024);
-        for (int i = 0; i < m && !found; i++) found = mine[q[i]];
+        const Pend *e = pend[k];
+        for (int i = 0; i < e->npg && !found; i++) found = mine[e->pg[i]];
         if (!found) continue;
         uint32_t ebp = (uint32_t)((e->bb >> 32) & 0x3FFF), ebw = (uint32_t)((e->bb >> 48) & 63);
         int epsm = (int)((e->bb >> 56) & 63), ex = (int)((e->pos >> 32) & 2047), ey = (int)((e->pos >> 48) & 2047);
@@ -517,7 +518,7 @@ static void pend_add(uint64_t bb, uint64_t pos, uint64_t rg, uint8_t *data, size
     e.bb = bb; e.pos = pos; e.rg = rg; e.data = data; e.len = len;
     uint16_t pg[1024];
     uint8_t full[1024], fullpage[512];
-    int n = pend_pages(&e, pg, full, 1024);
+    int n = pend_rect_pages(&e, pg, full, 1024);
     e.nleft = n <= PEND_PAGES ? n : -1;
     if (e.nleft > 0) memcpy(e.left, pg, (size_t)n * sizeof pg[0]);
     memset(fullpage, 0, sizeof fullpage);
@@ -528,7 +529,7 @@ static void pend_add(uint64_t bb, uint64_t pos, uint64_t rg, uint8_t *data, size
     int lzr = lazyrd_on(), nx = (int)((pos >> 32) & 2047), ny = (int)((pos >> 48) & 2047);
     int nw = (int)(rg & 4095), nh = (int)((rg >> 32) & 4095);
     for (int k = npend - 1; k >= 0; k--) {
-        Pend *o = &pend[k];
+        Pend *o = pend[k];
         if (lzr && ((o->bb ^ bb) & DST) == 0) {   /* (--lazyrd) a rectangle of the same buffer this one covers: replaced */
             int ox = (int)((o->pos >> 32) & 2047), oy = (int)((o->pos >> 48) & 2047);
             int ow = (int)(o->rg & 4095), oh = (int)((o->rg >> 32) & 4095);
@@ -544,7 +545,7 @@ static void pend_add(uint64_t bb, uint64_t pos, uint64_t rg, uint8_t *data, size
         static int shown;
         if (shown < 40) {
             shown++;
-            Pend *o = &pend[0];
+            Pend *o = pend[0];
             LOG("LAZY cap (%d pending, %lu bytes): oldest dbp %04llx dbw %llu psm %llu at %llu,%llu %llux%llu, %d pages left\n", npend,
                 (unsigned long)pend_bytes, (unsigned long long)((o->bb >> 32) & 0x3FFF), (unsigned long long)((o->bb >> 48) & 63),
                 (unsigned long long)((o->bb >> 56) & 63), (unsigned long long)((o->pos >> 32) & 2047),
@@ -556,7 +557,26 @@ static void pend_add(uint64_t bb, uint64_t pos, uint64_t rg, uint8_t *data, size
         pend_apply(1);
         gs_need_why = w0;
     }
-    pend[npend++] = e;
+    Pend *ne = malloc(sizeof *ne);
+    uint16_t *npg = n > 0 ? malloc((size_t)n * sizeof *npg) : NULL;
+    if (!ne || (n > 0 && !npg)) {                  /* no memory: swizzled now */
+        free(ne); free(npg);
+        uint64_t sbb = gs_regs.bitbltbuf, spos = gs_regs.trxpos, srg = gs_regs.trxreg;
+        int sx = trx_x, sy = trx_y, sa = trx_active, snb = trx_nbits;
+        uint64_t sbits = trx_bits;
+        gs_regs.bitbltbuf = bb; gs_regs.trxpos = pos; gs_regs.trxreg = rg;
+        trx_x = nx; trx_y = ny; trx_active = 1; trx_nbits = 0; trx_bits = 0;
+        trx_data_mem(data, (uint32_t)len);
+        gs_regs.bitbltbuf = sbb; gs_regs.trxpos = spos; gs_regs.trxreg = srg;
+        trx_x = sx; trx_y = sy; trx_active = sa; trx_nbits = snb; trx_bits = sbits;
+        free(data);
+        return;
+    }
+    if (n > 0) memcpy(npg, pg, (size_t)n * sizeof *npg);
+    e.pg = npg;
+    e.npg = n;
+    *ne = e;
+    pend[npend++] = ne;
     pend_bytes += len;
     pend_count(&e, +1);
     gs_lazy_stats[0]++;
@@ -584,6 +604,13 @@ static void src_log(const uint8_t *p)
         ea < 0 ? 0ull : (unsigned long long)ea, ea < 0 ? " (not EE RAM)" : "");
 }
 
+/* small transfers stay pending while fewer than this are (FF12_LAZYQ; the queue holds MAX_PEND) */
+static int lazyq(void)
+{
+    static int q = -1;
+    if (q < 0) { const char *e = getenv("FF12_LAZYQ"); q = e ? atoi(e) : 128; }
+    return q;
+}
 static void trx_start(void)
 {
     uint64_t pos = gs_regs.trxpos;
@@ -633,7 +660,7 @@ static void trx_start(void)
         int rw_ = (int)(rg & 4095), rh_ = (int)((rg >> 32) & 4095), rp_ = (int)((bb >> 56) & 63);
         int clut_shape = (rp_ == CT32 || rp_ == CT16 || rp_ == CT16S) && ((rw_ == 16 && rh_ == 16) || (rw_ == 8 && rh_ == 2));
         cap_defer = cap_len && lazy_on && (cap_len >= 4096 ||
-                    (npend < MAX_PEND / 2 && lazyrd_on() && (clut_shape || gs_lazyrd == 2)));
+                    (npend < lazyq() && lazyrd_on() && (clut_shape || gs_lazyrd == 2)));
         /* (--lazyrd 1: CLUTs pending too; 2: every small transfer; while the queue is less than half full - a re-sent
            one is usually replaced before anything reads it) */
         if (cap_defer && cap_len < 4096) gs_lazyrd_stats[2]++;
@@ -795,6 +822,10 @@ static void trx_data_mem(const uint8_t *p, uint32_t nbytes)
 /* ------------------------------------------------------------------ CLUT */
 static uint64_t clut_tex0_cbp = ~0ull;
 uint64_t gs_clut_noflush;                          /* CLUT loads that left the queued draws queued */
+#define CLUT_MEMO 256
+typedef struct { uint64_t key, nkey; uint32_t v[256]; } ClutMemo;
+static ClutMemo clut_memo[CLUT_MEMO];
+uint64_t gs_clut_memo[2];                          /* --texpool: CLUT loads remembered, not */
 static void clut_load(uint64_t tex0)
 {
     PZ_SCOPE(gsclut);
@@ -815,12 +846,35 @@ static void clut_load(uint64_t tex0)
         if (always || csm || ff12_gpu_pending_overlaps(cbp >> 5, 2)) ff12_gpu_flush();
         else pend = 1;
     }
+    int rpsm = cpsm == CT32 || cpsm == CT24 ? CT32 : cpsm, lst = 0;
+    int base = (n == 16) ? csa * 16 : 0;
+    uint32_t nc[256];
+    uint8_t nc16[256];
+    /* --texpool: GS memory's blocks there have content names; a load from the same contents with the same layout gives
+       the same entries (remembered): no read, so no swizzle of the pending transfers below */
+    extern uint64_t ff12_gpu_mem_name(uint32_t bp, uint32_t bw, int psm, int w, int h);
+    uint64_t nm = csm ? 0 : ff12_gpu_mem_name(cbp, 1, rpsm, n == 256 ? 16 : 8, n == 256 ? 16 : 2);
+    ClutMemo *cm = NULL;
+    if (nm) {
+        uint64_t key = nm ^ ((uint64_t)cpsm << 1 | (uint64_t)n << 8 | (uint64_t)base << 20) * 0x9E3779B97F4A7C15ull;
+        cm = &clut_memo[(key >> 40) & (CLUT_MEMO - 1)];
+        if (cm->key == key) {
+            memcpy(nc, gs_clut, sizeof nc);
+            memcpy(nc16, gs_clut16, sizeof nc16);
+            memcpy(nc + (base & 255), cm->v, (size_t)n * sizeof nc[0]);
+            memset(nc16 + (base & 255), !(cpsm == CT32 || cpsm == CT24), (size_t)n);
+            gs_clut_memo[0]++;
+            goto have;
+        }
+        cm->key = 0;
+        cm->nkey = key;
+        gs_clut_memo[1]++;
+    }
     extern void ff12_gpu_why(const char *);
     ff12_gpu_why("clut");
     extern void ff12_gpu_why_key(uint64_t);
     ff12_gpu_why_key(cbp | (uint64_t)cpsm << 16 | (uint64_t)psm << 24);
     ff12_gpu_mem_read(cbp, 1, cpsm == CT32 || cpsm == CT24 ? CT32 : cpsm, 0, 0, 16, 16);
-    int rpsm = cpsm == CT32 || cpsm == CT24 ? CT32 : cpsm, lst = 0;
     const uint8_t *lin = csm ? NULL : gs_pending_rect(cbp, 1, rpsm, n == 256 ? 16 : 8, n == 256 ? 16 : 2, &lst);
     gs_need_why = 3;
     if (lin) ;                                       /* the transfer that wrote it, still pending (--lazyrd) */
@@ -828,11 +882,8 @@ static void clut_load(uint64_t tex0)
     else gs_mem_need(cbp, 1, rpsm, 0, 0, 16, 16);
     gs_need_why = 0;
     ff12_gpu_why("?");
-    uint32_t nc[256];
-    uint8_t nc16[256];
     memcpy(nc, gs_clut, sizeof nc);
     memcpy(nc16, gs_clut16, sizeof nc16);
-    int base = (n == 16) ? csa * 16 : 0;
     for (int i = 0; i < n; i++) {
         int x, y;
         if (csm == 0) {
@@ -857,6 +908,8 @@ static void clut_load(uint64_t tex0)
         nc[(base + i) & 255] = v;
         nc16[(base + i) & 255] = !(cpsm == CT32 || cpsm == CT24);
     }
+    if (cm) { memcpy(cm->v, nc + (base & 255), (size_t)n * sizeof nc[0]); cm->key = cm->nkey; }
+have:
     if (memcmp(nc, gs_clut, sizeof nc) || memcmp(nc16, gs_clut16, sizeof nc16)) {
         if (pend) ff12_gpu_flush();
         memcpy(gs_clut, nc, sizeof nc);

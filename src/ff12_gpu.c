@@ -264,6 +264,13 @@ static uint64_t tex_cid(uint32_t tbp, uint32_t tbw, int psm, int tw, int th, uin
         }
     return h ? h : 1;
 }
+/* --texpool: the content name of w x h at the origin of a buffer (0: not known - the pool off, a format without a block
+   table); the same name, the same contents of GS memory there (the CPU side's, pending transfers included) */
+uint64_t ff12_gpu_mem_name(uint32_t bp, uint32_t bw, int psm, int w, int h)
+{
+    if (!texpool_on()) return 0;
+    return tex_cid(bp, bw, psm, w, h, 0xC1D7ull);
+}
 /* the transfer in progress (named in ff12_gpu_image when its data comes, if no page changed epoch meanwhile) */
 static int tp_on;
 static uint32_t tp_bp, tp_bw, tp_ep;
@@ -2951,6 +2958,11 @@ void ff12_gpu_stats(void)
             (unsigned long long)cnt_pmiss_gone, (unsigned long long)cnt_pmiss_first, (unsigned long long)cnt_pool_new,
             (unsigned long long)cnt_pool_reuse, (unsigned long long)cnt_pool_evict, (unsigned long long)cnt_pool_nomem, (unsigned long long)cnt_pool_name,
             (unsigned long long)(by_hash_skipped >> 10));
+    if (texpool_on()) {
+        extern uint64_t gs_clut_memo[2];
+        LOG("GS CLUT loads (--texpool): remembered %llu, read %llu\n", (unsigned long long)gs_clut_memo[0],
+            (unsigned long long)gs_clut_memo[1]);
+    }
     if (lz_on())
         LOG("GPU lazy target writes: %llu kept, %llu drawn in, %llu dropped, %d pending\n", (unsigned long long)cnt_lz_q,
             (unsigned long long)cnt_lz_flush, (unsigned long long)cnt_lz_drop, lz_n);
