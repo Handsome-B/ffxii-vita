@@ -290,14 +290,22 @@ static void gs_frame_dump(uint64_t frame)
    (then hle_pack_display gives it as RGB) */
 #include "ff12_gpu.h"
 #include "hle_prof.h"
+uint64_t ff12_disp_snap[5];                        /* PMODE, DISPFB1, DISPLAY1, DISPFB2, DISPLAY2 as the present was */
+int ff12_disp_snap_on;                             /* queued (the graphics thread, --gsthread 1) */
+static uint64_t disp_reg(uint32_t a)
+{
+    if (ff12_disp_snap_on)
+        return ff12_disp_snap[a == 0x12000000u ? 0 : a == 0x12000070u ? 1 : a == 0x12000080u ? 2 : a == 0x12000090u ? 3 : 4];
+    return hle_mem_read(NULL, a, 8);
+}
 int hle_pack_display_tex(uintptr_t *tex, float uv[4])
 {
     if (!ff12_gpu_on) return 0;
     PZ_SCOPE(dispgpu);
-    uint64_t pmode = hle_mem_read(NULL, 0x12000000u, 8);
+    uint64_t pmode = disp_reg(0x12000000u);
     uint32_t c2 = (pmode & 2) ? 1 : 0;
-    uint64_t dispfb = hle_mem_read(NULL, c2 ? 0x12000090u : 0x12000070u, 8);
-    uint64_t display = hle_mem_read(NULL, c2 ? 0x120000A0u : 0x12000080u, 8);
+    uint64_t dispfb = disp_reg(c2 ? 0x12000090u : 0x12000070u);
+    uint64_t display = disp_reg(c2 ? 0x120000A0u : 0x12000080u);
     int W = (int)((dispfb >> 9) & 63) * 64, H = 448;
     if (display) {
         int dw = (int)((display >> 32) & 4095) + 1, magh = (int)((display >> 23) & 15) + 1;
@@ -330,11 +338,23 @@ int hle_pack_display(const uint8_t **rgb, int *w, int *h)
     return ok;
 }
 
+/* --gsthread 1 (Vita): VIF1 / GIF transfers go to the graphics thread (vita/ff12_gfxq.c), which calls ff12_gfx_do */
+int ff12_gfxq_on;
+int ff12_gfxq_put(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n) __attribute__((weak));
+void ff12_gfx_do(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n, uint64_t frame);
 void hle_pack_gfx(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n)
 {
+    if (ch != 0 && ff12_gfxq_on && ff12_gfxq_put && ff12_gfxq_put(ch, tag, data, n)) return;
+    ff12_gfx_do(ch, tag, data, n, hle_frame);
+}
+
+/* one transfer's data (frame: the vblank it was sent in) */
+void ff12_gfx_do(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n, uint64_t frame)
+{
     static uint64_t last_frame;
-    if (!gs_mem) gs_init();
-    if (hle_frame != last_frame) {
+    int vif0_aside = ch == 0 && ff12_gfxq_on;      /* VIF0 on the game's thread: none of the graphics thread's state */
+    if (!gs_mem && !vif0_aside) gs_init();
+    if (frame != last_frame && !vif0_aside) {
         if (ff12_gpu_on) ff12_gpu_stats();
         if (ff12_gpu_on) {   /* the frames whose displayed buffer is no render target (shown from memory, on the CPU) */
             extern int ff12_gpu_display_has_rt(uint64_t);
@@ -349,7 +369,7 @@ void hle_pack_gfx(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n)
             }
         }
         gs_frame_dump(last_frame);
-        last_frame = hle_frame;
+        last_frame = frame;
         {   /* debug: FF12_DISP_TRACE=<first>: per frame, the displayed buffer and its copyright row on the GPU */
             static long long dt = -2;
             if (dt == -2) { const char *e = getenv("FF12_DISP_TRACE"); dt = e ? atoll(e) : -1; }
@@ -473,7 +493,8 @@ HLE_FN(ff12_snd_cmd)
 /* the pack's options (host command line, Vita args.txt): --rtsync N (see ff12_gpu.h), --gpu 0, --rtmem 1,
    --gpunull 1, --fsvar 0, --vu1prof 1 (VU1 time by program every 600 frames, as FF12_VU1PROF), --nativevs 1 (render
    mode 1 on the GPU's vertex shader, as FF12_NATIVE_VS=1), --gpubusy 1 (Vita: the GPU's busy time in the stats),
-   --fbprobe 1 (Vita: which fragment-shader spelling reads the target's colour, logged at the first draw) */
+   --fbprobe 1 (Vita: which fragment-shader spelling reads the target's colour, logged at the first draw),
+   --gsthread 1 (Vita: VIF1 / VU1 / GS / GPU work and the present on a thread of their own, core 1) */
 int ff12_vu1prof_opt;
 int hle_pack_host_arg(int argc, char **argv, int *i)
 {
@@ -485,6 +506,7 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     if (!strcmp(argv[*i], "--fbprobe") && *i + 1 < argc) { extern int ff12_gpu_fbprobe; ff12_gpu_fbprobe = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--gpubusy") && *i + 1 < argc) { extern int ff12_gpu_busy_opt; ff12_gpu_busy_opt = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--nativevs") && *i + 1 < argc) { extern int ff12_native_vs_opt; ff12_native_vs_opt = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--gsthread") && *i + 1 < argc) { ff12_gfxq_on = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--fsvar") && *i + 1 < argc) { extern int ff12_gpu_fsvar; ff12_gpu_fsvar = atoi(argv[++*i]); return 1; }
     return 0;
 }
