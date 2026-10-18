@@ -116,6 +116,28 @@ static void reclaim(void)
     nlater = w;
 }
 
+/* why scenes end, by the ended target's size: scenes, draws and (--gpubusy 1) GPU time. se_why is set just before a
+   scene may be closed; the scene's end takes it and resets it to SE_PRESENT (the only other closer: the screen's scene). */
+enum { SE_NONE, SE_SWITCH, SE_DEPTH, SE_DISPLAY, SE_FREE, SE_PRESENT, SE_PROBE, SE_WAIT /* + FW_* */ };
+static const char *const se_name[] = {"-", "switch", "depth", "display", "free", "present", "probe", "wait RT write",
+                                      "wait RT read", "wait texture part", "wait texture memory", "wait vertex memory",
+                                      "wait self copy"};
+static int se_why = SE_PRESENT;
+typedef struct { int16_t w, h; uint8_t why; uint64_t scenes, draws, small, us, b[4], d[4]; } SeEnt; /* b: at the last stats */
+static SeEnt se_tab[64];                           /* [0]: epochs with no scene */
+static int se_n = 1;
+static uint32_t se_draws;                          /* draws in the open scene */
+static int se_key(int w, int h, int why)
+{
+    for (int i = 1; i < se_n; i++)
+        if (se_tab[i].w == w && se_tab[i].h == h && se_tab[i].why == why) return i;
+    if (se_n == 64) return 0;
+    se_tab[se_n].w = (int16_t)w; se_tab[se_n].h = (int16_t)h; se_tab[se_n].why = (uint8_t)why;
+    return se_n++;
+}
+#define GB_RING 4096u
+static uint8_t gb_key[GB_RING];                    /* each epoch's se_tab entry */
+
 /* waits for the GPU, counted by reason */
 enum { FW_RTWRITE, FW_RTREAD, FW_TEXPART, FW_TEXMEM, FW_ARENA, FW_SELF, FW_N };
 static const char *const fw_name[FW_N] = {"RT write", "RT read", "texture part", "texture memory", "vertex memory",
@@ -126,8 +148,11 @@ static void finish(int why)
     fw_cnt[why]++;
     fw_n[why]++;
     SceInt64 t0 = sceKernelGetProcessTimeWide();
+    se_why = SE_WAIT + why;
     hle_gxm_finish();                              /* the open scene ends (a new epoch) and the GPU is idle */
+    se_why = SE_PRESENT;
     fw_us[why] += (uint64_t)(sceKernelGetProcessTimeWide() - t0);
+    gb_key[ep_cur % GB_RING] = 0;                  /* an epoch with no scene */
     ep_done = ep_cur++;
     reclaim();
 }
@@ -533,7 +558,6 @@ void be_tex_free(BeTex *t)
    of (completion - that start). Epochs that complete between two polls count as one span (an idle gap among them is
    counted as busy: at most ~50 us each). The display's own scenes (no fence) fall into the next span. */
 extern int ff12_gpu_busy_opt;                      /* ff12_gpu.c */
-#define GB_RING 4096u
 static uint64_t gb_submit[GB_RING];               /* the CPU time each epoch was submitted (us) */
 static volatile uint64_t gb_busy_us;
 static volatile uint32_t gb_spans;
@@ -549,7 +573,11 @@ static int gb_main(SceSize args, void *argp)
             uint64_t t = (uint64_t)sceKernelGetProcessTimeWide();
             uint64_t s = gb_submit[(last + 1) % GB_RING];
             uint64_t start = s > last_t ? s : last_t;
-            if (t > start) gb_busy_us += t - start;
+            if (t > start) {
+                gb_busy_us += t - start;
+                uint64_t per = (t - start) / (v - last);  /* shared evenly by the epochs done in this span */
+                for (uint32_t e = last + 1; e != v + 1; e++) se_tab[gb_key[e % GB_RING]].us += per;
+            }
             gb_spans++;
             last = v;
             last_t = t;
@@ -571,6 +599,15 @@ static void scene_end(void)
     SceGxmNotification nf;                         /* the GPU writes the epoch once the scene's fragments are done */
     nf.address = fence;
     nf.value = ep_cur;
+    {
+        int k = se_key(srt->w, srt->h, se_why);
+        se_tab[k].scenes++;
+        se_tab[k].draws += se_draws;
+        if (se_draws <= 2) se_tab[k].small++;
+        gb_key[ep_cur % GB_RING] = (uint8_t)k;
+        se_draws = 0;
+        se_why = SE_PRESENT;
+    }
     if (ff12_gpu_busy_opt && fence) {
         gb_submit[ep_cur % GB_RING] = (uint64_t)sceKernelGetProcessTimeWide();
         if (gb_thread < 0) {
@@ -604,7 +641,9 @@ BeRt *be_rt_new(int w, int h)
 void be_rt_free(BeRt *r)
 {
     if (!r) return;
+    se_why = SE_FREE;
     if (srt == r) hle_gxm_close_scene();
+    se_why = SE_PRESENT;
     heap_free(&rtheap, r->mem, r->cls, r->use);
     free(r);
 }
@@ -660,7 +699,9 @@ void be_rt_read(BeRt *r, int x, int y, int w, int h, uint32_t *px)
 
 uintptr_t be_rt_handle(BeRt *r)
 {
+    se_why = SE_DISPLAY;
     if (srt == r) hle_gxm_close_scene();           /* the screen's scene samples it next */
+    se_why = SE_PRESENT;
     r->use = ep_cur;
     return (uintptr_t)&r->tex;
 }
@@ -685,7 +726,9 @@ BeZb *be_zb_new(int w, int h)
 static void scene_begin(BeRt *r, BeZb *z)
 {
     if (srt == r && (!z || z == szb)) return;
+    se_why = srt == r ? SE_DEPTH : SE_SWITCH;
     hle_gxm_close_scene();
+    se_why = SE_PRESENT;
     int e = sceGxmBeginScene(CTX, 0, r->grt, NULL, NULL, NULL, &r->surf, z ? &z->ds : NULL);
     if (e < 0) {
         static int warned;
@@ -811,6 +854,7 @@ static void fbfetch_probe(void)
     if (!r) { LOG("FBPROBE: no target\n"); return; }
     shark_install_log_cb(fbp_log);
     for (unsigned i = 0; i < sizeof cand / sizeof cand[0]; i++) {
+        se_why = SE_PROBE;
         hle_gxm_close_scene();
         if (busy(r->use)) finish(FW_RTWRITE);
         for (int k = 0; k < 64; k++) ((uint32_t *)r->mem)[k] = 0xFF3264C8u;   /* A 255, B 50, G 100, R 200 */
@@ -842,6 +886,7 @@ static void fbfetch_probe(void)
         sceGxmSetVertexStream(CTX, 0, q);
         e = sceGxmDraw(CTX, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U16, seq_idx, 6);
         r->use = ep_cur;
+        se_why = SE_PROBE;
         hle_gxm_close_scene();
         uint32_t px[64];
         be_rt_read(r, 0, 0, 8, 8, px);
@@ -902,6 +947,7 @@ static void draw_any(const BeDraw *d, const void *v, size_t vbytes, const uint16
     dr_us[0] += (uint64_t)(t1 - t0);
     dr_us[1] += (uint64_t)(sceKernelGetProcessTimeWide() - t1);
     dr_n++;
+    se_draws++;
     if (d->pass2) {                                /* the pixels that failed the alpha test */
         float at[4] = {d->atest[0], d->atest[1], d->atest[2], 1.0f};
         const Fs *f2 = fs_for(variant_of(d, at));
@@ -961,6 +1007,32 @@ void be_stats(void)
                     (unsigned long long)((b - b_last) / 1000), (unsigned long long)((t - t_last) / 1000),
                     100.0 * (double)(b - b_last) / (double)(t - t_last), (unsigned)gb_spans);
             t_last = t; b_last = b; gb_spans = 0;
+        }
+        {   /* scene ends since the last stats, by the ended target's size and the reason, the costliest first */
+            uint64_t ts = 0, tu = 0;
+            int ord[64], no = 0;
+            for (int i = 0; i < se_n; i++) {
+                SeEnt *e = &se_tab[i];
+                uint64_t now[4] = {e->scenes, e->draws, e->small, e->us};
+                for (int k = 0; k < 4; k++) { e->d[k] = now[k] - e->b[k]; e->b[k] = now[k]; }
+                ts += e->d[0]; tu += e->d[3];
+                if (e->d[0] || e->d[3]) ord[no++] = i;
+            }
+            for (int a = 1; a < no; a++)
+                for (int b = a; b > 0; b--) {
+                    SeEnt *x = &se_tab[ord[b - 1]], *y = &se_tab[ord[b]];
+                    if (x->d[ff12_gpu_busy_opt ? 3 : 0] >= y->d[ff12_gpu_busy_opt ? 3 : 0]) break;
+                    int t = ord[b]; ord[b] = ord[b - 1]; ord[b - 1] = t;
+                }
+            LOG("GPU scene ends since the last stats: %llu, GPU %llu ms; by target and reason (scenes, draws, scenes of "
+                "<= 2 draws, GPU ms, GPU us per scene):\n", (unsigned long long)ts, (unsigned long long)(tu / 1000));
+            for (int a = 0; a < no && a < 24; a++) {
+                SeEnt *e = &se_tab[ord[a]];
+                LOG("  SCENES %4dx%-4d %-20s %7llu scenes %8llu draws %7llu small %7llu ms %6llu us\n", e->w, e->h,
+                    se_name[e->why], (unsigned long long)e->d[0], (unsigned long long)e->d[1],
+                    (unsigned long long)e->d[2], (unsigned long long)(e->d[3] / 1000),
+                    (unsigned long long)(e->d[0] ? e->d[3] / e->d[0] : 0));
+            }
         }
         LOG("GPU draws since the last stats: %llu; uniforms %llu ms, sceGxmDraw %llu ms%s\n", (unsigned long long)dr_n,
             (unsigned long long)(dr_us[0] / 1000), (unsigned long long)(dr_us[1] / 1000),
