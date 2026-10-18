@@ -30,12 +30,17 @@
 #define CTX hle_gxm_ctx
 
 /* ------------------------------------------------------------------ heaps */
+/* a buddy heap: blocks of 2^c bytes (c >= 8) at offsets (from base) that are multiples of their size; a freed block
+   joins its free buddy (offset ^ size) into the block of the next size, so freed memory does not stay in pieces too
+   small for a large texture (FF12's 1024 x 1024 atlases: 1 MB) */
 typedef struct {
     const char *name;
     uint8_t *base;
     size_t size, top, used;
-    void **fl[32];
+    uint32_t *fl[32];                              /* the free blocks of each size (offsets) */
     int nf[32], cf[32];
+    int32_t *fpos;                                 /* per 256 bytes: a free block starting there, its place in fl */
+    uint8_t *fcls;                                 /* per 256 bytes: that block's size class + 1 (0: none) */
 } Heap;
 static Heap texheap = {"textures"}, rtheap = {"render targets"};
 
@@ -45,41 +50,75 @@ static int cls_of(size_t n)
     while (((size_t)1 << c) < n) c++;
     return c;
 }
-static void fl_push(Heap *h, void *p, int c)
+static int heap_tables(Heap *h)
+{
+    if (h->fcls) return 1;
+    size_t u = h->size >> 8;
+    h->fpos = malloc(u * sizeof *h->fpos);
+    h->fcls = calloc(u, 1);
+    return h->fpos && h->fcls;
+}
+static void fl_push(Heap *h, size_t off, int c)
 {
     if (h->nf[c] == h->cf[c]) {
         h->cf[c] = h->cf[c] ? h->cf[c] * 2 : 16;
-        h->fl[c] = realloc(h->fl[c], (size_t)h->cf[c] * sizeof(void *));
+        h->fl[c] = realloc(h->fl[c], (size_t)h->cf[c] * sizeof *h->fl[c]);
     }
-    h->fl[c][h->nf[c]++] = p;
+    h->fpos[off >> 8] = h->nf[c];
+    h->fcls[off >> 8] = (uint8_t)(c + 1);
+    h->fl[c][h->nf[c]++] = (uint32_t)off;
+}
+static void fl_remove(Heap *h, size_t off, int c)
+{
+    int i = h->fpos[off >> 8];
+    uint32_t last = h->fl[c][--h->nf[c]];
+    h->fl[c][i] = last;
+    h->fpos[last >> 8] = i;
+    h->fcls[off >> 8] = 0;
+}
+static size_t fl_pop(Heap *h, int c)
+{
+    size_t off = h->fl[c][h->nf[c] - 1];
+    fl_remove(h, off, c);
+    return off;
 }
 static void heap_put(Heap *h, void *p, int c)
 {
-    fl_push(h, p, c);
+    size_t off = (size_t)((uint8_t *)p - h->base);
     h->used -= (size_t)1 << c;
+    for (; c < 31; c++) {                          /* joined with its free buddy while there is one */
+        size_t sz = (size_t)1 << c, b = off ^ sz;
+        if (b + sz > h->top || h->fcls[b >> 8] != c + 1) break;
+        fl_remove(h, b, c);
+        off &= ~sz;
+    }
+    fl_push(h, off, c);
 }
 static void *heap_take(Heap *h, size_t n, int *cls)
 {
     int c = cls_of(n);
     *cls = c;
-    void *p = NULL;
-    if (h->nf[c]) p = h->fl[c][--h->nf[c]];
-    else {
-        size_t sz = (size_t)1 << c, off = ALIGN(h->top, sz < 4096 ? sz : 4096);
-        if (off + sz <= h->size) {
-            h->top = off + sz;
-            p = h->base + off;
-        } else {                                   /* a larger free block: the low part, its halves above to the lists */
-            for (int k = c + 1; k < 32 && !p; k++)
-                if (h->nf[k]) {
-                    p = h->fl[k][--h->nf[k]];
-                    for (int j = k - 1; j >= c; j--) fl_push(h, (uint8_t *)p + ((size_t)1 << j), j);
-                }
-            if (!p) return NULL;
+    if (!heap_tables(h)) return NULL;
+    size_t sz = (size_t)1 << c, off;
+    if (h->nf[c]) off = fl_pop(h, c);
+    else if (ALIGN(h->top, sz) + sz <= h->size) {  /* new memory; the gap below it to the free lists */
+        off = ALIGN(h->top, sz);
+        for (size_t t = h->top; t < off;) {
+            int g = 8;
+            while (g < c && !(t & ((size_t)1 << g)) && t + ((size_t)2 << g) <= off) g++;
+            fl_push(h, t, g);
+            t += (size_t)1 << g;
         }
+        h->top = off + sz;
+    } else {                                       /* a larger free block: the low part, its upper halves to the lists */
+        int k = c + 1;
+        while (k < 32 && !h->nf[k]) k++;
+        if (k == 32) return NULL;
+        off = fl_pop(h, k);
+        for (int j = k - 1; j >= c; j--) fl_push(h, off + ((size_t)1 << j), j);
     }
-    h->used += (size_t)1 << c;
-    return p;
+    h->used += sz;
+    return h->base + off;
 }
 
 /* GPU progress: epochs (one per scene) and the last one the GPU has finished, from its notification word */
@@ -634,6 +673,7 @@ void be_tex_write(BeTex *t, int x, int y, int w, int h, const void *px)
     for (int r = 0; r < h; r++) memcpy(d + (size_t)r * t->stride * bpp, s + (size_t)r * w * bpp, (size_t)w * bpp);
 }
 
+int be_tex_ok(const BeTex *t) { return t && t->mem; }
 void be_tex_free(BeTex *t)
 {
     if (!t) return;

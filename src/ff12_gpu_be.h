@@ -71,6 +71,7 @@ const char *be_name(void);                         /* for the log */
 BeTex *be_tex_new(int w, int h, int fmt, const void *px);   /* px NULL: undefined contents */
 void be_tex_write(BeTex *t, int x, int y, int w, int h, const void *px);
 void be_tex_free(BeTex *t);
+int be_tex_ok(const BeTex *t);                     /* it has its memory (sceGxm: not when the heap was full) */
 
 BeRt *be_rt_new(int w, int h);
 void be_rt_free(BeRt *r);

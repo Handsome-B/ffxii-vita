@@ -210,6 +210,7 @@ void be_tex_write(BeTex *t, int x, int y, int w, int h, const void *px)
     glTexSubImage2D(GL_TEXTURE_2D, 0, x, y, w, h, t->fmt == BE_L8 ? GL_LUMINANCE : GL_RGBA, GL_UNSIGNED_BYTE, px);
 }
 
+int be_tex_ok(const BeTex *t) { return t != NULL; }
 void be_tex_free(BeTex *t)
 {
     if (!t) return;

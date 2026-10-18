@@ -286,7 +286,7 @@ static int pool_hb[POOL_HB], pool_free_head = -1, pool_n, pool_inited;
 static int idle_head = -1, idle_tail = -1;
 static size_t pool_bytes, pool_budget;
 static uint64_t cnt_pdir_hit, px_pdir_hit, cnt_pdir_same, px_pdir_same, cnt_pdir_new, cnt_pdir_shared, cnt_pdec_hit,
-    px_pdec_hit, cnt_pdec_miss, cnt_pmiss_unnamed, cnt_pmiss_gone, cnt_pmiss_first, cnt_pool_evict, cnt_pool_new, cnt_pool_reuse, cnt_pool_name, by_hash_skipped;
+    px_pdec_hit, cnt_pdec_miss, cnt_pmiss_unnamed, cnt_pmiss_gone, cnt_pmiss_first, cnt_pool_evict, cnt_pool_nomem, cnt_pool_new, cnt_pool_reuse, cnt_pool_name, by_hash_skipped;
 static void pool_init(void)
 {
     if (pool_inited) return;
@@ -369,7 +369,20 @@ static int pool_new(int idx, int tw, int th)       /* a new entry (refs 1, no na
     q->hnext = q->lprev = q->lnext = -1;
     q->idx = idx; q->tw = tw; q->th = th; q->refs = 1; q->live = 1; q->bytes = sz;
     if (reuse) { q->tex = reuse; cnt_pool_reuse++; }
-    else { q->tex = be_tex_new(tw, th, idx ? BE_L8 : BE_RGBA8, NULL); cnt_pool_new++; }
+    else {
+        q->tex = be_tex_new(tw, th, idx ? BE_L8 : BE_RGBA8, NULL);
+        while (!be_tex_ok(q->tex) && idle_head >= 0) {   /* no memory for it (sceGxm's heap): idle ones out, again */
+            be_tex_free(q->tex);
+            int v = idle_head;
+            idle_unlink(v);
+            pool_kill(v, 0);
+            cnt_pool_evict++;
+            cnt_pool_nomem++;
+            q->tex = be_tex_new(tw, th, idx ? BE_L8 : BE_RGBA8, NULL);
+        }
+        if (q->tex && !be_tex_ok(q->tex)) { be_tex_free(q->tex); q->tex = NULL; }
+        cnt_pool_new++;
+    }
     pool_bytes += sz;
     if (!q->tex) { pool_kill(i, 1); return -1; }   /* no texture memory: the caller makes one of its own */
     return i;
@@ -2916,13 +2929,13 @@ void ff12_gpu_stats(void)
     if (texpool_on())
         LOG("GPU texture pool @frame %llu: %d entries, %u KB; direct updates: pooled %llu (%llu px), held already %llu "
             "(%llu px), written into a new texture %llu, shared (left to decode) %llu; decodes: pooled %llu (%llu px), "
-            "decoded %llu (unnamed blocks %llu, no longer pooled %llu, new content %llu); new GPU textures %llu, reused %llu, evicted %llu, named %llu; second data hash skipped %llu KB\n",
+            "decoded %llu (unnamed blocks %llu, no longer pooled %llu, new content %llu); new GPU textures %llu, reused %llu, evicted %llu (%llu for want of GPU memory), named %llu; second data hash skipped %llu KB\n",
             (unsigned long long)hle_frame, pool_n, (unsigned)(pool_bytes >> 10), (unsigned long long)cnt_pdir_hit,
             (unsigned long long)px_pdir_hit, (unsigned long long)cnt_pdir_same, (unsigned long long)px_pdir_same,
             (unsigned long long)cnt_pdir_new, (unsigned long long)cnt_pdir_shared, (unsigned long long)cnt_pdec_hit,
             (unsigned long long)px_pdec_hit, (unsigned long long)cnt_pdec_miss, (unsigned long long)cnt_pmiss_unnamed,
             (unsigned long long)cnt_pmiss_gone, (unsigned long long)cnt_pmiss_first, (unsigned long long)cnt_pool_new,
-            (unsigned long long)cnt_pool_reuse, (unsigned long long)cnt_pool_evict, (unsigned long long)cnt_pool_name,
+            (unsigned long long)cnt_pool_reuse, (unsigned long long)cnt_pool_evict, (unsigned long long)cnt_pool_nomem, (unsigned long long)cnt_pool_name,
             (unsigned long long)(by_hash_skipped >> 10));
     if (lz_on())
         LOG("GPU lazy target writes: %llu kept, %llu drawn in, %llu dropped, %d pending\n", (unsigned long long)cnt_lz_q,
