@@ -182,7 +182,7 @@ static uint8_t gb_key[GB_RING];                    /* each epoch's se_tab entry 
 enum { FW_RTWRITE, FW_RTREAD, FW_TEXPART, FW_TEXMEM, FW_ARENA, FW_SELF, FW_N };
 static const char *const fw_name[FW_N] = {"RT write", "RT read", "texture part", "texture memory", "vertex memory",
                                           "self copy"};
-static uint64_t fw_cnt[FW_N], fw_us[FW_N], fw_n[FW_N], cnt_orphan, cnt_scenes, orph_kb, orph_us, tw_kb, tw_us;   /* fw_us / fw_n: since the last stats */
+static uint64_t fw_cnt[FW_N], fw_us[FW_N], fw_n[FW_N], cnt_orphan, cnt_scenes, orph_kb, orph_us, tw_kb, tw_us, sh_new, sh_hit;   /* fw_us / fw_n: since the last stats */
 static void finish(int why)
 {
     fw_cnt[why]++;
@@ -233,7 +233,7 @@ static Ring ring_g = {0, NCHUNK / 2, 0, 0}, ring_v = {NCHUNK / 2, NCHUNK / 2, NC
 static uint16_t *seq_idx;                          /* 0, 1, 2, ... (SEQ_N of them) */
 
 /* ------------------------------------------------------------------ objects */
-struct BeTex { SceGxmTexture tex; void *mem; int cls; int w, h, fmt, stride; uint32_t use; };
+struct BeTex { SceGxmTexture tex; void *mem; int cls; int w, h, fmt, stride; uint32_t use; uint8_t *sh; };
 struct BeRt { SceGxmTexture tex; SceGxmColorSurface surf; SceGxmRenderTarget *grt; void *mem; int cls, w, h; uint32_t use; };
 struct BeZb { SceGxmDepthStencilSurface ds; void *mem; int cls, w, h; };
 
@@ -659,6 +659,10 @@ BeTex *be_tex_new(int w, int h, int fmt, const void *px)
     return t;
 }
 
+/* textures written in part while the GPU may read them get a copy in main memory (cached): their next such write copies
+   the old contents into the new memory from it, not from CDRAM (~64 MB/s for the CPU to read; a 1 MB atlas: ~16 ms) */
+#define SHADOW_MAX (8u << 20)
+static size_t sh_bytes;
 void be_tex_write(BeTex *t, int x, int y, int w, int h, const void *px)
 {
     if (!t->mem) return;
@@ -670,7 +674,13 @@ void be_tex_write(BeTex *t, int x, int y, int w, int h, const void *px)
         if (n) {
             if (!all) {                            /* a part: the rest as it was (cheaper than a wait for the GPU) */
                 SceInt64 t0 = sceKernelGetProcessTimeWide();
-                memcpy(n, t->mem, sz);
+                if (t->sh) sh_hit++;
+                else if (sh_bytes + sz <= SHADOW_MAX && (t->sh = malloc(sz)) != NULL) {
+                    memcpy(t->sh, t->mem, sz);
+                    sh_bytes += sz;
+                    sh_new++;
+                }
+                memcpy(n, t->sh ? t->sh : (const uint8_t *)t->mem, sz);
                 orph_us += (uint64_t)(sceKernelGetProcessTimeWide() - t0);
                 orph_kb += sz >> 10;
             }
@@ -685,6 +695,10 @@ void be_tex_write(BeTex *t, int x, int y, int w, int h, const void *px)
     uint8_t *d = (uint8_t *)t->mem + ((size_t)y * t->stride + x) * bpp;
     SceInt64 t0 = sceKernelGetProcessTimeWide();
     for (int r = 0; r < h; r++) memcpy(d + (size_t)r * t->stride * bpp, s + (size_t)r * w * bpp, (size_t)w * bpp);
+    if (t->sh) {                                   /* the copy follows */
+        uint8_t *e = t->sh + ((size_t)y * t->stride + x) * bpp;
+        for (int r = 0; r < h; r++) memcpy(e + (size_t)r * t->stride * bpp, s + (size_t)r * w * bpp, (size_t)w * bpp);
+    }
     tw_us += (uint64_t)(sceKernelGetProcessTimeWide() - t0);
     tw_kb += ((uint64_t)w * h * bpp) >> 10;
 }
@@ -694,6 +708,7 @@ void be_tex_free(BeTex *t)
 {
     if (!t) return;
     heap_free(&texheap, t->mem, t->cls, t->use);
+    if (t->sh) { free(t->sh); sh_bytes -= (size_t)t->stride * t->h * (t->fmt == BE_L8 ? 1 : 4); }
     free(t);
 }
 
@@ -1257,9 +1272,11 @@ void be_stats(void)
         (unsigned long long)fw_cnt[FW_ARENA], (unsigned long long)fw_cnt[FW_SELF], (unsigned long long)cnt_orphan,
         (unsigned)(texheap.used >> 10), (unsigned)(texheap.size >> 10), (unsigned)(rtheap.used >> 10),
         (unsigned)(rtheap.size >> 10), nlater, (unsigned)ep_cur, (unsigned)(busy(ep_cur), ep_done), nfps, nvars);
-    LOG("GPU texture writes: %llu KB in %llu ms; busy textures given new memory: %llu KB of the old contents copied in %llu ms\n",
+    LOG("GPU texture writes: %llu KB in %llu ms; busy textures given new memory: %llu KB of the old contents copied in %llu ms (from a copy in main memory "
+        "%llu times; copies made %llu, %u KB now)\n",
         (unsigned long long)tw_kb, (unsigned long long)(tw_us / 1000), (unsigned long long)orph_kb,
-        (unsigned long long)(orph_us / 1000));
+        (unsigned long long)(orph_us / 1000), (unsigned long long)sh_hit, (unsigned long long)sh_new,
+        (unsigned)(sh_bytes >> 10));
     {   /* the time the CPU waited for the GPU since the last stats line, by reason */
         char line[400];
         int o = 0;
