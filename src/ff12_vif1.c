@@ -81,11 +81,19 @@ static uint64_t fnv(const uint8_t *p, size_t n)
 static uint64_t mpg_chain;
 static int mpg_chain_ok;
 static struct { uint64_t key, hash; } mpg_memo[1024];
+static uint64_t hash64w(const uint8_t *p, size_t n)  /* the memo key's data hash: 8 bytes a step (MPG data is in 8s) */
+{
+    uint64_t h = 0xCBF29CE484222325ull, v;
+    size_t k = 0;
+    for (; k + 8 <= n; k += 8) { memcpy(&v, p + k, 8); h = (h ^ v) * 0x100000001B3ull; h ^= h >> 29; }
+    for (; k < n; k++) h = (h ^ p[k]) * 0x100000001B3ull;
+    return h;
+}
 static void mpg_note(uint32_t a, const void *d, uint32_t nb, int contiguous)
 {
     if (!img_dirty) { mpg_chain = img_hash; mpg_chain_ok = 1; }
     if (!contiguous) mpg_chain_ok = 0;
-    if (mpg_chain_ok) mpg_chain = (mpg_chain ^ fnv(d, nb) ^ ((uint64_t)a << 32 | nb)) * 0x100000001B3ull + 0x9E3779B97F4A7C15ull;
+    if (mpg_chain_ok) mpg_chain = (mpg_chain ^ hash64w(d, nb) ^ ((uint64_t)a << 32 | nb)) * 0x100000001B3ull + 0x9E3779B97F4A7C15ull;
     img_dirty = 1;
 }
 static void img_rehash(void)

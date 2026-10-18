@@ -106,7 +106,9 @@ static size_t vif0_exec(const uint32_t *buf, size_t n)
         case 0x4A: {
             uint8_t *micro = rt_vu0_mem - 0x4000;
             uint32_t a = imm * 8u, nb = 8u * (num ? num : 256);
-            for (uint32_t k = 0; k < nb; k++) micro[(a + k) & 0xFFF] = ((const uint8_t *)d)[k];
+            a &= 0xFFF;
+            if (a + nb <= 0x1000) memcpy(micro + a, d, nb);
+            else for (uint32_t k = 0; k < nb; k++) micro[(a + k) & 0xFFF] = ((const uint8_t *)d)[k];
             ff12_vif0_stats[0]++;
             break;
         }
