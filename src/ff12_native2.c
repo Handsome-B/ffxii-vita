@@ -18,9 +18,17 @@
  * clamped, IEEE single in the FPU's round-toward-zero + flush-to-zero mode, products rounded before they are added)
  * and makes the same memory writes, so the packets are the same bits:
  *   --native2 1 (FF12_NATIVE2=1)  the packets in VU1 memory, kicked as the microcode kicks them;
- *   --native2 2 (FF12_NATIVE2=2)  the same memory, the strips straight to the GS's primitive intake (no GIF parse);
+ *   --native2 2 (FF12_NATIVE2=2)  the same memory, the strips straight to the GS's primitive intake (no GIF parse;
+ *                                 with --gsthread 2 the packets, as 1);
+ *   --native2 3 (FF12_NATIVE2=3)  the GPU form: the skinning and the lighting here (exact), the transform on the GPU
+ *                                 (the native vertex shader of render mode 1, its uniforms), the drawn triangles as a
+ *                                 list; no packet (frames: float-level differences in the models' pixels);
  *   FF12_NATIVE2=check            the microcode runs; the native run on a copy of the VU1 state is compared with it
- *                                 on every call: the kicked packets bit for bit, VU1 data memory, the registers. */
+ *                                 on every call: the kicked packets bit for bit, VU1 data memory, the registers.
+ * Known differences of 1 and 2 from the microcode, none in the packets: the registers are not left as the microcode
+ * leaves them; the skinning pass's extra vertices (a vertex count that is not a multiple of the loop's 3 or 2: the
+ * microcode transforms the words before the input) are written to the same places, but a matrix they read there may be
+ * one the microcode reads before its last outputs are written (seen in about 0.1% of the calls). */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -192,27 +200,101 @@ static void m2_skin(uint8_t *d, int bones)
 }
 
 /* ------------------------------------------------------------------ the strip loop (0x280-0x386) */
-typedef struct {
-    GsVertex *gv;                                  /* the direct form: the strip's vertices, ADC flags (NULL: none) */
-    uint8_t *adc;
+#define DV_MAX 1024
+typedef struct {                                   /* the direct form: the strip as GS vertices */
+    GsVertex gv[DV_MAX];
+    uint8_t adc[DV_MAX];                           /* per vertex: its kick draws nothing */
+    int n, ok, any_adc;
+    uint64_t prim;
 } Direct;
+
+/* the strip loop's inputs: the index table (an entry a vertex: x position / normal, y colour, z UV, w the ADC word),
+   the tables, the transform (mem[57..60]), the depth offset (mem[0].w), the box (mem[28]), the light directions
+   (mem[44..49]), colours and ambient (mem[50..56]), the lighting flag (mem[1].z) */
+typedef struct {
+    u32 n, ib, pb, cb, ub, adcw;
+    float zoff, M[4][4], L[6][4], K[7][4], mx[3], aw;
+    int keep;                                      /* mem[1].z > 0: no max with the vertex colour */
+} Lit;
+static void lit_init(uint8_t *d, Lit *c)
+{
+    c->n = ilw(d, 76, 3);
+    c->ib = ilw(d, 75, 3);
+    c->pb = ilw(d, 77, 0);
+    c->cb = ilw(d, 75, 1);
+    c->ub = ilw(d, 75, 2);
+    c->zoff = cf(qa(d, 0)[3]);
+    for (int i = 0; i < 4; i++) for (int l = 0; l < 4; l++) c->M[i][l] = cf(qa(d, 57 + (u32)i)[l]);
+    for (int i = 0; i < 6; i++) for (int l = 0; l < 4; l++) c->L[i][l] = cf(qa(d, 44 + (u32)i)[l]);
+    for (int i = 0; i < 7; i++) for (int l = 0; l < 4; l++) c->K[i][l] = cf(qa(d, 50 + (u32)i)[l]);
+    for (int l = 0; l < 3; l++) c->mx[l] = cf(qa(d, 28)[l]);
+    c->adcw = qa(d, 33)[3];
+    c->aw = cf(qa(d, 56)[3]);
+    c->keep = (int16_t)ilw(d, 1, 2) > 0;
+}
+/* a vertex's screen position (x y z, the 1/w r; efu: ERCPR's reciprocal - the group's first vertex - else DIV's);
+   1 = outside the box (0, mem[28]) in x, y or z */
+static inline int lit_xyz(const Lit *c, const u32 *P, int efu, float v[3], float *rr)
+{
+    float px = cf(P[0]), py = cf(P[1]), pz = cf(P[2]), p[4];
+    for (int l = 0; l < 4; l++) p[l] = ((c->M[0][l] * px + c->M[1][l] * py) + c->M[2][l] * pz) + c->M[3][l] * 1.0f;
+    float r = efu ? rcp_efu(p[3]) : rcp_div(p[3]);
+    v[0] = p[0] * r;
+    v[1] = p[1] * r;
+    v[2] = p[2] * r;
+    v[2] = v[2] + c->zoff;
+    *rr = r;
+    int in = 1;
+    for (int l = 0; l < 3; l++)
+        if (!((fb(0.0f - v[l]) >> 31) && (fb(v[l] - c->mx[l]) >> 31))) in = 0;
+    return !in;
+}
+/* a vertex's colour: normal Nr, vertex colour Cr */
+static inline void lit_rgba(const Lit *c, const u32 *Nr, const u32 *Cr, u32 rgba[4])
+{
+    float nx = cf(Nr[0]), ny = cf(Nr[1]), nz = cf(Nr[2]), a[4], b[4];
+    for (int l = 0; l < 4; l++) {
+        a[l] = uf(vu0_max(fb((c->L[0][l] * nx + c->L[1][l] * ny) + c->L[2][l] * nz), 0));
+        b[l] = uf(vu0_max(fb((c->L[3][l] * nx + c->L[4][l] * ny) + c->L[5][l] * nz), 0));
+    }
+    float lit[4];
+    for (int l = 0; l < 3; l++)
+        lit[l] = (((((c->K[0][l] * a[0] + c->K[1][l] * a[1]) + c->K[2][l] * a[2]) + c->K[3][l] * b[0]) + c->K[4][l] * b[1]) +
+                  c->K[5][l] * b[2]) + c->K[6][l] * 1.0f;
+    lit[3] = c->aw;
+    for (int l = 0; l < 4; l++) {
+        u32 x = fb(cf(Cr[l]) * lit[l]);
+        x = vu0_mini(vu0_max(x, 0), ONE);
+        if (!c->keep && l < 3) x = vu0_max(x, Cr[l]);
+        rgba[l] = vu0_ftoi(fb(cf(x) * 255.0f), 0);
+    }
+}
 
 /* the strip (the packet at mem[77].y - 2: A+D TEX0, the strip tag, 3 quadwords a vertex); returns mem[71].x as the
    microcode leaves it in VF01.x (the second pass copies it) */
 static u32 m2_lit(uint8_t *d, Direct *dv)
 {
-    u32 n = ilw(d, 76, 3), ib = (ilw(d, 75, 3) + n) & 0xFFFF;
-    u32 pb = ilw(d, 77, 0), cb = ilw(d, 75, 1), ub = ilw(d, 75, 2);
+    Lit lc;
+    lit_init(d, &lc);
+    u32 n = lc.n, ib = (lc.ib + n) & 0xFFFF, pb = lc.pb, cb = lc.cb, ub = lc.ub, adcw = lc.adcw;
     u32 o = (ilw(d, 77, 1) + 3 * n + 1) & 0xFFFF;  /* the end of the group (the vertices from the last group down) */
-    float zoff = cf(qa(d, 0)[3]);
-    float M[4][4], L[6][4], K[7][4], mx[3];
-    for (int c = 0; c < 4; c++) for (int l = 0; l < 4; l++) M[c][l] = cf(qa(d, 57 + c)[l]);
-    for (int c = 0; c < 6; c++) for (int l = 0; l < 4; l++) L[c][l] = cf(qa(d, 44 + c)[l]);
-    for (int c = 0; c < 7; c++) for (int l = 0; l < 4; l++) K[c][l] = cf(qa(d, 50 + c)[l]);
-    for (int l = 0; l < 3; l++) mx[l] = cf(qa(d, 28)[l]);
-    u32 adcw = qa(d, 33)[3];
-    float aw = cf(qa(d, 56)[3]);
-    int keep = (int16_t)ilw(d, 1, 2) > 0;          /* > 0: no max with the vertex colour */
+    int32_t ox = 0, oy = 0;
+    uint16_t gu = 0, gvv = 0;
+    uint8_t gf = 0;
+    if (dv) {                                      /* the GS state the strip's vertices take (as the GIF parse) */
+        const u32 *t = qa(d, 31);
+        uint64_t prim = (t[1] >> 15) & 0x7FF;
+        int ctxt = (gs_regs.prmodecont & 1) ? (int)((prim >> 9) & 1) : (int)((gs_regs.prmode >> 9) & 1);
+        ox = (int32_t)(gs_regs.xyoffset[ctxt] & 0xFFFF);
+        oy = (int32_t)((gs_regs.xyoffset[ctxt] >> 32) & 0xFFFF);
+        gu = (uint16_t)(gs_regs.uv & 0x3FFF);
+        gvv = (uint16_t)((gs_regs.uv >> 16) & 0x3FFF);
+        gf = (uint8_t)gs_regs.fog;
+        dv->prim = prim;
+        dv->n = (int)n;
+        dv->ok = n >= 1 && n <= DV_MAX && (prim & 7) >= 3 && (prim & 7) <= 5;
+        dv->any_adc = 0;
+    }
     u32 left = n;
     do {
         u32 st[4][3], rgba[4][4], xyz[4][4];
@@ -221,38 +303,14 @@ static u32 m2_lit(uint8_t *d, Direct *dv)
             const u32 *e = qa(d, ib - 4 + (u32)k);
             u32 pa = (pb + (e[0] & 0xFFFF)) & 0xFFFF;
             const u32 *P = qa(d, pa), *Nr = qa(d, pa + 1), *Cr = qa(d, cb + (e[1] & 0xFFFF)), *U = qa(d, ub + (e[2] & 0xFFFF));
-            float px = cf(P[0]), py = cf(P[1]), pz = cf(P[2]), p[4];
-            for (int l = 0; l < 4; l++) p[l] = ((M[0][l] * px + M[1][l] * py) + M[2][l] * pz) + M[3][l] * 1.0f;
-            float r = k == 0 ? rcp_efu(p[3]) : rcp_div(p[3]);
-            float x = p[0] * r, y = p[1] * r, z = p[2] * r;
-            z = z + zoff;
+            float v[3], r;
+            out[k] = lit_xyz(&lc, P, k == 0, v, &r);
             for (int l = 0; l < 3; l++) st[k][l] = fb(cf(U[l]) * r);
-            float v[3] = {x, y, z};
-            int in = 1;
-            for (int l = 0; l < 3; l++)
-                if (!((fb(0.0f - v[l]) >> 31) && (fb(v[l] - mx[l]) >> 31))) in = 0;
-            out[k] = !in;
-            xyz[k][0] = vu0_ftoi(fb(x), 4);
-            xyz[k][1] = vu0_ftoi(fb(y), 4);
-            xyz[k][2] = vu0_ftoi(fb(z), 0);
+            xyz[k][0] = vu0_ftoi(fb(v[0]), 4);
+            xyz[k][1] = vu0_ftoi(fb(v[1]), 4);
+            xyz[k][2] = vu0_ftoi(fb(v[2]), 0);
             xyz[k][3] = e[3];
-            /* lighting */
-            float nx = cf(Nr[0]), ny = cf(Nr[1]), nz = cf(Nr[2]), a[4], b[4];
-            for (int l = 0; l < 4; l++) {
-                a[l] = uf(vu0_max(fb((L[0][l] * nx + L[1][l] * ny) + L[2][l] * nz), 0));
-                b[l] = uf(vu0_max(fb((L[3][l] * nx + L[4][l] * ny) + L[5][l] * nz), 0));
-            }
-            float lit[4];
-            for (int l = 0; l < 3; l++)
-                lit[l] = (((((K[0][l] * a[0] + K[1][l] * a[1]) + K[2][l] * a[2]) + K[3][l] * b[0]) + K[4][l] * b[1]) +
-                          K[5][l] * b[2]) + K[6][l] * 1.0f;
-            lit[3] = aw;
-            for (int l = 0; l < 4; l++) {
-                u32 c = fb(cf(Cr[l]) * lit[l]);
-                c = vu0_mini(vu0_max(c, 0), ONE);
-                if (!keep && l < 3) c = vu0_max(c, Cr[l]);
-                rgba[k][l] = vu0_ftoi(fb(cf(c) * 255.0f), 0);
-            }
+            lit_rgba(&lc, Nr, Cr, rgba[k]);
         }
         /* the ADC word: a vertex outside, or one of the two before it in the group: mem[33].w; the two after a
            group's c / d (the group stored before this one): 0x8000 */
@@ -275,11 +333,30 @@ static u32 m2_lit(uint8_t *d, Direct *dv)
         memcpy(qa(d, o - 8), rgba[1], 16);
         memcpy(qa(d, o - 5), rgba[2], 16);
         memcpy(qa(d, o - 2), rgba[3], 16);
+        if (dv && dv->ok) {                        /* the strip's vertices (strip order: the group's from left - 4) */
+            int v0 = (int16_t)left - 4;
+            for (int k = 0; k < 4; k++) {
+                int vi = v0 + k;
+                if (vi < 0 || vi >= (int)n) continue;
+                GsVertex *g = &dv->gv[vi];
+                g->x = (int32_t)(xyz[k][0] & 0xFFFF) - ox;
+                g->y = (int32_t)(xyz[k][1] & 0xFFFF) - oy;
+                g->z = xyz[k][2];
+                g->r = (uint8_t)rgba[k][0]; g->g = (uint8_t)rgba[k][1]; g->b = (uint8_t)rgba[k][2]; g->a = (uint8_t)rgba[k][3];
+                memcpy(&g->s, &st[k][0], 4);
+                memcpy(&g->t, &st[k][1], 4);
+                memcpy(&g->q, &st[k][2], 4);
+                g->u = gu; g->v = gvv; g->f = gf;
+                dv->adc[vi] = (uint8_t)((xyz[k][3] >> 15) & 1);
+                dv->any_adc |= dv->adc[vi];
+            }
+            if ((out[2] || out[3]) && v0 + 4 >= 0 && v0 + 4 < (int)n) { dv->adc[v0 + 4] = 1; dv->any_adc = 1; }
+            if (out[3] && v0 + 5 >= 0 && v0 + 5 < (int)n) { dv->adc[v0 + 5] = 1; dv->any_adc = 1; }
+        }
         ib = (ib - 4) & 0xFFFF;
         left = (left - 4) & 0xFFFF;
         o = (o - 12) & 0xFFFF;
     } while ((int16_t)left > 0);
-    (void)dv;
     /* the packet's head: A+D (TEX0_1 = mem[71].xy), the strip tag (mem[31], NLOOP = the vertices, EOP) */
     u32 h = ilw(d, 77, 1);
     memcpy(qa(d, h - 2), qa(d, 30), 16);
@@ -295,18 +372,117 @@ static u32 m2_lit(uint8_t *d, Direct *dv)
     return t71[0];
 }
 
+/* ------------------------------------------------------------------ the GPU form */
+/* the strip for the native vertex shader: the colours as the microcode makes them (the lighting here, exact), the
+   positions (the skinned ones) and S T 1 as they are, the transform (and the depth offset) as the shader's uniforms;
+   the triangles the microcode's ADC words leave out (a vertex outside the box, the index table's strip starts) are
+   not drawn, nor those with a vertex at w <= 0 (the GS would draw them projected through the eye; counted). The
+   packet is not written. */
+static uint64_t vs_tris, vs_drawn, vs_behind, vs_runs;   /* (vs_runs: the batches) */
+static void m2_lit_vs(uint8_t *d)
+{
+    static VtxN vv[DV_MAX];
+    static uint8_t outv[DV_MAX], adc[DV_MAX], beh[DV_MAX];
+    Lit lc;
+    lit_init(d, &lc);
+    u32 n = lc.n;
+    const u32 *tag = qa(d, 31);
+    uint64_t prim = (tag[1] >> 15) & 0x7FF;
+    /* the A+D quadword (TEX0_1 = mem[71].xy) as the packet's head gives it */
+    uint8_t ad[32];
+    memcpy(ad, qa(d, 30), 16);
+    u32 adq[4] = {qa(d, 71)[0], qa(d, 71)[1], 6, ONE};
+    memcpy(ad + 16, adq, 16);
+    ff12_to_gif(1, ad, 2);
+    if (n < 3 || n > DV_MAX) return;
+    BeNative u;
+    for (int i = 0; i < 4; i++)
+        for (int q = 0; q < 4; q++) u.m[4 * i + q] = lc.M[i][q];
+    for (int i = 0; i < 4; i++) u.m[4 * i + 2] += lc.zoff * lc.M[i][3];   /* z / w + the offset */
+    for (int q = 0; q < 4; q++) u.cs[q] = 1.0f;
+    u.par[0] = 255.0f; u.par[1] = 0.0f; u.par[2] = 0.0f; u.par[3] = 0.0f;
+    memset(u.xf, 0, sizeof u.xf);
+    for (u32 v = 0; v < n; v++) {
+        const u32 *e = qa(d, lc.ib + v);
+        u32 pa = (lc.pb + (e[0] & 0xFFFF)) & 0xFFFF;
+        const u32 *P = qa(d, pa), *Nr = qa(d, pa + 1), *Cr = qa(d, lc.cb + (e[1] & 0xFFFF)), *U = qa(d, lc.ub + (e[2] & 0xFFFF));
+        int k = (int)((v - n) & 3);                /* its place in the microcode's group of 4 (groups from the end) */
+        float sv[3], r;
+        outv[v] = (uint8_t)lit_xyz(&lc, P, k == 0, sv, &r);
+        {
+            float w = ((lc.M[0][3] * cf(P[0]) + lc.M[1][3] * cf(P[1])) + lc.M[2][3] * cf(P[2])) + lc.M[3][3];
+            beh[v] = !(w > 0.0f);
+        }
+        u32 rgba[4];
+        lit_rgba(&lc, Nr, Cr, rgba);
+        VtxN *o = &vv[v];
+        o->x = cf(P[0]); o->y = cf(P[1]); o->z = cf(P[2]); o->w = 1.0f;
+        for (int l = 0; l < 4; l++) o->c[l] = (uint8_t)rgba[l];
+        o->s = cf(U[0]); o->t = cf(U[1]); o->q = cf(U[2]);
+        /* the ADC word as the microcode leaves it: 0x8000 from the group before for the first two of a group, the
+           box word (mem[33].w) when it or one of the two before it in its group is outside, else the table's */
+        int cross = v >= 2 && ((k == 0 && (outv[v - 1] || outv[v - 2])) || (k == 1 && outv[v - 2]));
+        int within = outv[v] || (k >= 1 && v >= 1 && outv[v - 1]) || (k >= 2 && v >= 2 && outv[v - 2]);
+        u32 w = cross ? 0x8000u : within ? lc.adcw : e[3];
+        adc[v] = (uint8_t)((w >> 15) & 1);
+    }
+    /* the triangles drawn, as a list (the strips are short: one batch a pass) */
+    static VtxN tl[3 * DV_MAX];
+    int nt = 0;
+    for (u32 v = 2; v < n; v++) {
+        vs_tris++;
+        if (adc[v]) continue;
+        if (beh[v] || beh[v - 1] || beh[v - 2]) { vs_behind++; continue; }
+        tl[3 * nt] = vv[v - 2];
+        tl[3 * nt + 1] = vv[v - 1];
+        tl[3 * nt + 2] = vv[v];
+        nt++;
+    }
+    vs_drawn += (uint64_t)nt;
+    if (nt) { ff12_to_native_vs((prim & ~7ull) | 3, &u, tl, 3 * nt); vs_runs++; }
+}
+
 /* ------------------------------------------------------------------ a call */
 typedef void (*KickFn)(uint8_t *d, u32 qw);
+static void (*run_kick)(uint32_t qw);
+
+/* the direct form's kick of the strip packet: the A+D quadword through the GIF model, the strip straight to the GS's
+   primitive intake (as the PATH1 fast path takes such a tag); another shape: the packet kicked */
+static void direct_kick(uint8_t *d, u32 at, Direct *dv)
+{
+    const u32 *t0 = qa(d, at), *t1 = qa(d, at + 2);
+    uint64_t lo0 = t0[0] | (uint64_t)t0[1] << 32, hi0 = t0[2] | (uint64_t)t0[3] << 32;
+    uint64_t lo1 = t1[0] | (uint64_t)t1[1] << 32, hi1 = t1[2] | (uint64_t)t1[3] << 32;
+    if (!dv->ok || (lo0 & 0xFFFF) != 1 || ((lo0 >> 46) & 1) || ((lo0 >> 58) & 3) || (lo0 >> 60) != 1 || (hi0 & 15) != 14 ||
+        (lo1 & 0x7FFF) != (uint64_t)dv->n || !((lo1 >> 15) & 1) || !((lo1 >> 46) & 1) || ((lo1 >> 47) & 0x7FF) != dv->prim ||
+        ((lo1 >> 58) & 3) || (lo1 >> 60) != 3 || (hi1 & 0xFFF) != 0x512) {
+        run_kick(at);
+        return;
+    }
+    uint8_t ad[32];
+    memcpy(ad, t0, 16);
+    memcpy(ad + 16, qa(d, at + 1), 16);
+    gs_gif(1, ad, 2);
+    gs_stats[1]++;
+    gs_native_tris(dv->prim, 1, dv->gv, dv->n, dv->any_adc ? dv->adc : NULL);
+}
 
 /* the whole program from MSCAL 0 (bones: the skinning module) */
-static void m2_exec(uint8_t *d, int bones, KickFn kick, Direct *dv)
+static void m2_exec(uint8_t *d, int bones, KickFn kick, Direct *dv, int vs)
 {
     m2_setup(d);
     for (int pass = 0;; pass++) {
         m2_skin(d, bones);
         if (pass) kick(d, 0x22);
-        u32 v1x = m2_lit(d, dv);
-        kick(d, (ilw(d, 77, 1) - 2) & 0xFFFF);
+        u32 v1x;
+        if (vs) {                                  /* the GPU form: no packet */
+            m2_lit_vs(d);
+            v1x = qa(d, 71)[0];
+        } else {
+            v1x = m2_lit(d, dv);
+            if (dv) direct_kick(d, (ilw(d, 77, 1) - 2) & 0xFFFF, dv);
+            else kick(d, (ilw(d, 77, 1) - 2) & 0xFFFF);
+        }
         if ((int16_t)ilw(d, 0, 0) <= 0 || pass > 8) break;
         /* the second pass: mem[0].x = 0, depth offset mem[0].z, lighting flag mem[1].w, x negated, the next matrices */
         u32 *m0 = qa(d, 0), *m1 = qa(d, 1);
@@ -332,7 +508,8 @@ static void mode_init(void)
     else if (e) mode = atoi(e);
     else mode = ff12_native2_opt > 0 ? ff12_native2_opt : 0;
     if (mode) LOG("NATIVE2: render mode 2 %s\n", mode == 9 ? "checked against the microcode" : mode == 1 ? "native (packets)" :
-                                                              "native (direct to the GS)");
+                                                              mode == 2 ? "native (direct to the GS)" :
+                                                              "native (the GPU's vertex shader)");
 }
 
 typedef struct { u32 at, n; } Kick;
@@ -385,7 +562,7 @@ int ff12_native2_pre(const R5900VU0 *r, const uint8_t *micro, const uint8_t *dat
     chk_bones = bones;
     chk_regs = *r;
     nnk = nvk = 0;
-    m2_exec(chk_mem, bones, native_rec, NULL);
+    m2_exec(chk_mem, bones, native_rec, NULL, 0);
     chk_by_bones[bones]++;
     chk_active = 1;
     return 1;
@@ -467,14 +644,14 @@ void ff12_native2_post(const R5900VU0 *r, const uint8_t *data)
 /* the native run: 1 = done (the microcode does not run) */
 static uint64_t run_calls, run_by_bones[4];
 static uint8_t *run_data;
-static void (*run_kick)(uint32_t qw);
+static Direct run_dv;
 static void kick_packet(uint8_t *d, u32 qw) { (void)d; run_kick(qw); }
 
 int ff12_native2_run(R5900VU0 *r, const uint8_t *micro, uint8_t *data, uint64_t img, uint32_t addr,
                      void (*kick)(uint32_t qw))
 {
     mode_init();
-    if (mode != 1 && mode != 2) return 0;
+    if (mode != 1 && mode != 2 && mode != 3) return 0;
     if (addr != 0) return 0;
     int bones = mode2_image(micro, img);
     if (!bones) return 0;
@@ -496,11 +673,15 @@ int ff12_native2_run(R5900VU0 *r, const uint8_t *micro, uint8_t *data, uint64_t 
     }
     run_data = data;
     run_kick = kick;
-    m2_exec(data, bones, kick_packet, NULL);
+    int vs = mode == 3 && ff12_gpu_on && ff12_gpu_native_ok();
+    m2_exec(data, bones, kick_packet, mode == 2 && !ff12_gs_fwd ? &run_dv : NULL, vs);   /* (--gsthread 2: packets) */
     run_calls++;
     run_by_bones[bones]++;
     if (run_calls % 100000 == 0)
-        LOG("NATIVE2: render mode 2 native %llu calls (rigid %llu, 2 matrices %llu, 3 %llu)\n", (unsigned long long)run_calls,
-            (unsigned long long)run_by_bones[1], (unsigned long long)run_by_bones[2], (unsigned long long)run_by_bones[3]);
+        LOG("NATIVE2: render mode 2 native %llu calls (rigid %llu, 2 matrices %llu, 3 %llu); vertex shader: %llu triangles, "
+            "%llu drawn, %llu dropped with a vertex at w <= 0, %llu runs\n", (unsigned long long)run_calls,
+            (unsigned long long)run_by_bones[1], (unsigned long long)run_by_bones[2], (unsigned long long)run_by_bones[3],
+            (unsigned long long)vs_tris, (unsigned long long)vs_drawn, (unsigned long long)vs_behind,
+            (unsigned long long)vs_runs);
     return 1;
 }

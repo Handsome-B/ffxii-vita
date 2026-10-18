@@ -525,7 +525,9 @@ HLE_FN(ff12_snd_cmd)
 
 /* the pack's options (host command line, Vita args.txt): --rtsync N (see ff12_gpu.h), --gpu 0, --rtmem 1,
    --gpunull 1, --fsvar 0, --vu1prof 1 (VU1 time by program every 600 frames, as FF12_VU1PROF), --nativevs 1 (render
-   mode 1 on the GPU's vertex shader, as FF12_NATIVE_VS=1), --gpubusy 1 (Vita: the GPU's busy time in the stats),
+   mode 1 on the GPU's vertex shader, as FF12_NATIVE_VS=1), --native2 N (render mode 2 without its microcode: 1 the
+   same GS packets, 2 straight to the GS's primitive intake, 3 on the GPU's native vertex shader; as FF12_NATIVE2=N,
+   FF12_NATIVE2=check compares every call with the microcode), --gpubusy 1 (Vita: the GPU's busy time in the stats),
    --fbprobe 1 (Vita: which fragment-shader spelling reads the target's colour, logged at the first draw),
    --gsthread 1 (Vita: VIF1 / VU1 / GS / GPU work and the present on a thread of their own, core 1; 2: VIF1 / VU1 on
    core 1, GS / GPU and the present on core 2), --gsprof 1 (with --gsthread 2: the GS thread's time by zone, every 600
