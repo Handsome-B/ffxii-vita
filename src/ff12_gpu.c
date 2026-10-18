@@ -152,8 +152,11 @@ typedef struct {
     int tw, th;                                    /* the size of tex */
     uint64_t ctag;                                 /* its pages' tags when decoded (0: unknown) */
     uint32_t *pst;                                 /* page-aligned: each page's stamp when decoded (NULL: stamp for all) */
+    int ndw;                                       /* the direct updates it holds since its last decode: rectangle and */
+    int16_t dwr[4][4];                             /* data hash (FF12 sends the same data to the same slot every frame: */
+    uint64_t dwh[4];                               /* an identical one is not written again) */
 } Tex;
-static uint64_t cnt_direct, px_direct, cnt_ctag, px_ctag;
+static uint64_t cnt_direct, px_direct, cnt_ctag, px_ctag, cnt_dskip, px_dskip;
 /* debug histograms: decoded pixels by texture layout, uploaded pixels by transfer layout (top entries logged) */
 typedef struct { uint64_t key, px, n; } Hist;
 static Hist hdec[64], hup[64];
@@ -812,6 +815,10 @@ void ff12_gpu_image(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, int 
         }
     }
     up_n = 0;
+    static int noskip = -1;                        /* FF12_NO_DSKIP: every direct update written */
+    if (noskip < 0) noskip = getenv("FF12_NO_DSKIP") != NULL;
+    uint64_t dh = 0;
+    int have_dh = 0;
     for (int k = 0; k < ntex; k++) {
         Tex *e = &texs[k];
         if (!e->direct) continue;
@@ -821,6 +828,23 @@ void ff12_gpu_image(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, int 
         if (th > 1024) th = 1024;
         int cw = x + w > tw ? tw - x : w, ch = y + h > th ? th - y : h;
         if (cw <= 0 || ch <= 0) continue;
+        if (!have_dh) {                            /* the data's hash, 8 bytes a step */
+            uint64_t hh = 0xCBF29CE484222325ull ^ (uint64_t)psm;
+            size_t i = 0;
+            for (; i + 8 <= len; i += 8) { uint64_t v; memcpy(&v, data + i, 8); hh = (hh ^ v) * 0x100000001B3ull; hh ^= hh >> 31; }
+            for (; i < len; i++) hh = (hh ^ data[i]) * 0x100000001B3ull;
+            dh = hh; have_dh = 1;
+        }
+        int same = 0;
+        for (int j = 0; j < e->ndw && !noskip; j++)
+            if (e->dwh[j] == dh && e->dwr[j][0] == x && e->dwr[j][1] == y && e->dwr[j][2] == cw && e->dwr[j][3] == ch) same = 1;
+        if (same) {                                /* it holds exactly this already */
+            e->stamp = stamp;
+            e->ctag = 0;
+            cnt_dskip++;
+            px_dskip += (uint64_t)cw * ch;
+            continue;
+        }
         if (psm == CT32 && cw == w) {
             be_tex_write(e->tex, x, y, cw, ch, data);
         } else if (psm == T8 && e->idx && cw == w) {
@@ -836,6 +860,19 @@ void ff12_gpu_image(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, int 
             be_tex_write(e->tex, x, y, cw, ch, b);
             free(b);
         } else continue;                           /* clipped rows of a wider transfer: decoded the usual way */
+        {   /* the updates it holds: this one replaces those it overlaps */
+            int n = 0;
+            for (int j = 0; j < e->ndw; j++) {
+                int16_t *r = e->dwr[j];
+                if (r[0] < x + cw && x < r[0] + r[2] && r[1] < y + ch && y < r[1] + r[3]) continue;
+                if (n != j) { memcpy(e->dwr[n], r, sizeof e->dwr[n]); e->dwh[n] = e->dwh[j]; }
+                n++;
+            }
+            if (n == 4) { memmove(e->dwr[0], e->dwr[1], 3 * sizeof e->dwr[0]); memmove(e->dwh, e->dwh + 1, 3 * sizeof e->dwh[0]); n = 3; }
+            e->dwr[n][0] = (int16_t)x; e->dwr[n][1] = (int16_t)y; e->dwr[n][2] = (int16_t)cw; e->dwr[n][3] = (int16_t)ch;
+            e->dwh[n] = dh;
+            e->ndw = n + 1;
+        }
         e->stamp = stamp;
         e->ctag = 0;                               /* named on its next use */
         cnt_direct++;
@@ -1006,6 +1043,7 @@ static BeTex *tex_get(uint64_t t0, uint64_t texa, int *tw_out, int *th_out)
                         gs_decode_rgba(psm, tbp, tbw, qx * pw, py * ph, rw, rh, texa, px, rw);
                     }
                     be_tex_write(e->tex, qx * pw, py * ph, rw, rh, px);
+                    e->ndw = 0;
                     cnt_texdec++; px_texdec += (uint64_t)rw * rh;
                     hist_add(hdec, (t0 & 0x3FFFFFFFFull) | (1ull << 63), (uint64_t)rw * rh);
                 }
@@ -1034,7 +1072,7 @@ static BeTex *tex_get(uint64_t t0, uint64_t texa, int *tw_out, int *th_out)
     free(e->pst);                                  /* decoded whole below: one stamp for all */
     e->pst = NULL;
     e->tex0 = key; e->texa = kta; e->clut_ver = cv; e->stamp = stamp; e->used = ++use_clock; e->idx = clutted;
-    e->tw = tw; e->th = th; e->ctag = ct;
+    e->tw = tw; e->th = th; e->ctag = ct; e->ndw = 0;
     uint32_t *px = malloc((size_t)tw * th * 4);
     if (px) {
         if (clutted) gs_decode_index(psm, tbp, tbw, 0, 0, tw, th, (uint8_t *)px, tw);
@@ -1735,7 +1773,7 @@ void ff12_gpu_stats(void)
     }
     LOG("GPU stats @frame %llu: %llu prims, %llu flushes, %llu tris; read-backs %llu (%llu px), RT uploads %llu "
         "(%llu px), texture decodes %llu (%llu px), cache hits %llu; %d RTs, %d textures; read-backs by upload %llu, "
-        "texture %llu, CLUT %llu, other %llu; direct texture updates %llu (%llu px); blocks written through %llu; textures found by content %llu (%llu px); copies on the GPU %llu (into memory %llu, dropped %llu), block shuffles %llu (snapshots %llu)\n",
+        "texture %llu, CLUT %llu, other %llu; direct texture updates %llu (%llu px); blocks written through %llu; textures found by content %llu (%llu px); copies on the GPU %llu (into memory %llu, dropped %llu), block shuffles %llu (snapshots %llu); direct updates skipped (same data) %llu (%llu px)\n",
         (unsigned long long)hle_frame, (unsigned long long)stat_draws, (unsigned long long)cnt_flush,
         (unsigned long long)stat_tris, (unsigned long long)cnt_readback, (unsigned long long)px_readback,
         (unsigned long long)cnt_rtup, (unsigned long long)px_rtup, (unsigned long long)cnt_texdec,
@@ -1744,7 +1782,7 @@ void ff12_gpu_stats(void)
         (unsigned long long)cnt_direct, (unsigned long long)px_direct, (unsigned long long)cnt_wt,
         (unsigned long long)cnt_ctag, (unsigned long long)px_ctag, (unsigned long long)cnt_cpy_gpu,
         (unsigned long long)cnt_cpy_mat, (unsigned long long)cnt_cpy_drop, (unsigned long long)cnt_shuf,
-        (unsigned long long)cnt_shuf_snap);
+        (unsigned long long)cnt_shuf_snap, (unsigned long long)cnt_dskip, (unsigned long long)px_dskip);
     be_stats();
 }
 
