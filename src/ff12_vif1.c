@@ -28,10 +28,63 @@ static uint32_t *fifo;
 static size_t fifo_n, fifo_cap;
 
 static int cap_kick3c;                             /* debug (FF12_VU1CAP): this call kicked a PRIM 0x3c packet */
+/* debug: FF12_KICKPROF=<first frame>:<frames>: per VU1 program (image hash, MSCAL address) the calls, XGKICKs, GIF
+   quadwords, primitives' vertices (NLOOP of PRE packed tags) and the PRIM types, logged once at the window's end */
+static uint32_t kp_addr;                           /* the MSCAL address of the call in progress */
+typedef struct { uint64_t img; uint32_t addr; uint64_t calls, kicks, qw, verts, prims[8]; } Kp;
+static Kp kp[64];
+static int nkp, kp_state = -1;
+static long long kp_from, kp_n;
+static Kp *kp_cur(void)
+{
+    if (kp_state < 0) {
+        const char *e = getenv("FF12_KICKPROF");
+        kp_state = e != NULL;
+        if (e) { kp_from = atoll(e); const char *c = strchr(e, ':'); kp_n = c ? atoll(c + 1) : 600; }
+    }
+    if (kp_state != 1 || (long long)hle_frame < kp_from) return NULL;
+    if ((long long)hle_frame >= kp_from + kp_n) {
+        kp_state = 2;                              /* the table, the most quadwords first */
+        for (int i = 0; i < nkp; i++)
+            for (int j = i + 1; j < nkp; j++) if (kp[j].qw > kp[i].qw) { Kp t = kp[i]; kp[i] = kp[j]; kp[j] = t; }
+        for (int i = 0; i < nkp; i++)
+            LOG("KICKPROF %016llx@%x: calls %llu kicks %llu qw %llu verts %llu; prim types pt/ln/ls/tri/strip/fan/spr: "
+                "%llu %llu %llu %llu %llu %llu %llu\n", (unsigned long long)kp[i].img, kp[i].addr,
+                (unsigned long long)kp[i].calls, (unsigned long long)kp[i].kicks, (unsigned long long)kp[i].qw,
+                (unsigned long long)kp[i].verts, (unsigned long long)kp[i].prims[0], (unsigned long long)kp[i].prims[1],
+                (unsigned long long)kp[i].prims[2], (unsigned long long)kp[i].prims[3], (unsigned long long)kp[i].prims[4],
+                (unsigned long long)kp[i].prims[5], (unsigned long long)kp[i].prims[6]);
+        return NULL;
+    }
+    for (int i = 0; i < nkp; i++) if (kp[i].img == img_hash && kp[i].addr == kp_addr) return &kp[i];
+    if (nkp == 64) return NULL;
+    memset(&kp[nkp], 0, sizeof kp[nkp]);
+    kp[nkp].img = img_hash; kp[nkp].addr = kp_addr;
+    return &kp[nkp++];
+}
+static void kp_kick(uint32_t qw)
+{
+    Kp *k = kp_cur();
+    if (!k) return;
+    k->kicks++;
+    for (int guard = 0, n = 0; guard < 1024 && n < 1024; guard++) {
+        uint64_t t;
+        memcpy(&t, data + 16 * ((qw + n) & 0x3FF), 8);
+        uint32_t nloop = (uint32_t)(t & 0x7FFF), eop = (uint32_t)(t >> 15) & 1, pre = (uint32_t)(t >> 46) & 1;
+        uint32_t flg = (uint32_t)(t >> 58) & 3, nreg = (uint32_t)(t >> 60) & 15, prim = (uint32_t)(t >> 47) & 7;
+        if (!nreg) nreg = 16;
+        uint32_t d = flg == 0 ? nloop * nreg : flg == 1 ? (nloop * nreg + 1) / 2 : nloop;
+        if (flg == 0 && pre) { k->verts += nloop; k->prims[prim]++; }
+        n += 1 + d;
+        k->qw += 1 + d;
+        if (eop) break;
+    }
+}
 void rt_vu1_xgkick(R5900Ctx *c, uint32_t qw)
 {
     (void)c;
     ff12_vu1_stats[3]++;
+    if (kp_state) kp_kick(qw);
     {
         const uint32_t *t = (const uint32_t *)(data + 16 * (qw & 0x3FF));
         if (((t[1] >> 14) & 1) && ((t[1] >> 15) & 0x7FF) == 0x3c) cap_kick3c = 1;
@@ -152,6 +205,8 @@ static void mscal(uint32_t addr)
     rt_vu1_itop = itop;
     ff12_vu1_stats[0]++;
     img_rehash();
+    kp_addr = addr;
+    if (kp_state) { Kp *k = kp_cur(); if (k) k->calls++; }
     extern uint64_t ff12_cur_prog;                   /* debug: the GS counts pixels by program */
     ff12_cur_prog = img_hash;
     /* debug: FF12_VU1CAP=<program hash>:<dir> saves the state before and after the first call of that program in a
