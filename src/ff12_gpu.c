@@ -40,9 +40,10 @@ static void sct_rt_read(BeRt *r, int x, int y, int w, int h);
 static void sct_rt_free(BeRt *r);
 static void sct_key(const void *k);               /* the batch's Key (flush) */
 #define be_draw(d, v, n) (SHUF_SYNC(), sct_draw((d), 0, (n)), be_draw((d), (v), (n)))
-#define be_draw_i(d, v, nv, idx, ni) (SHUF_SYNC(), be_draw_i((d), (v), (nv), (idx), (ni)))
+#define be_draw_i(d, v, nv, idx, ni) (SHUF_SYNC(), sct_draw((d), 0, (ni)), be_draw_i((d), (v), (nv), (idx), (ni)))
 #define be_draw_native(d, u, v, nv, idx, ni) (SHUF_SYNC(), sct_draw((d), 1, (ni)), be_draw_native((d), (u), (v), (nv), (idx), (ni)))
-#define be_draw_batch(d, v, nv, idx, ni, u)                                                                               (SHUF_SYNC(), ((u) || !(idx) ? sct_draw((d), (u) != NULL, (u) ? (ni) : (nv)) : (void)0),                              be_draw_batch((d), (v), (nv), (idx), (ni), (u)))
+/* (indexed GS batches are the model's draws too: 8f77514's model did not count them - the shadow projection's) */
+#define be_draw_batch(d, v, nv, idx, ni, u)                                                                               (SHUF_SYNC(), sct_draw((d), (u) != NULL, (u) || (idx) ? (ni) : (nv)),                              be_draw_batch((d), (v), (nv), (idx), (ni), (u)))
 #define be_draw_native2(d, u, v, nv, idx, ni) (SHUF_SYNC(), sct_draw((d), 1, (ni)), be_draw_native2((d), (u), (v), (nv), (idx), (ni)))
 #define be_rt_write_begin(r) (SHUF_SYNC(), be_rt_write_begin(r))
 #define be_rt_write(r, x, y, w, h, px) (SHUF_SYNC(), sct_rt_write((r), (x), (y), (w), (h)), be_rt_write((r), (x), (y), (w), (h), (px)))

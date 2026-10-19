@@ -26,10 +26,10 @@
  *             the same order: the same packets, VU1 memory and registers. The clipper natively when no triangle needs
  *             it (it then only saves, scans and restores), else the translated microcode from 0x4d1 on the loop's
  *             state.
- *   2 GPU     as 1 (the same arithmetic, in-place writes and registers) but no packet: the camera transform again on
+ *   2 GPU     as 1 (the same arithmetic, memory and registers) but the packet not kicked: the camera transform on
  *             the GPU (render mode 1's native vertex shader: VF01..04; S T Q = the light x y z), the triangles not
- *             culled as one list a call. A call that needs the clipper runs as 1 (its memory and registers restored
- *             first). The clipper's EOP-tag kick is kept. Frames: float-level differences in the shadow pixels.
+ *             culled as one list a call. A call that needs the clipper is kicked and clipped as in 1 (the loop
+ *             not run twice). The clipper's EOP-tag kick is kept. Frames: float-level differences in the shadow pixels.
  *   3 GPU, clipping too  as 2, and a call that needs the clipper is drawn the same way (the GPU clips its triangles);
  *             the clipper's own packet is not made (its memory keeps what it held), the VI registers its scan leaves
  *             are not the microcode's.
@@ -505,6 +505,24 @@ static int taken(R5900VU0 *r, uint8_t *d, u32 top)
 
 /* the call natively (form 1) on context c (registers c->vu0, memory d = rt_vu1_mem); prog runs the translated image
    (the clipper when a triangle needs it); 1 = done */
+/* after the loop (packet written): its kick, the registers, the clipper (natively when no triangle needs it, else
+   translated from 0x4d1 on the loop's state) */
+static void x6_tail(R5900Ctx *c, uint8_t *d, u32 top, const St *s, float h, void (*kick)(uint32_t qw),
+                    int (*prog)(R5900Ctx *, uint32_t))
+{
+    R5900VU0 *r = &c->vu0;
+    kick(s->vi12);
+    st_regs(r, s, h);
+    Scan sc;
+    if (clip_scan(d, top, r->vi[13] & 0xFFFF, &sc)) {
+        n_clip++;
+        r->vi[1] = 0x4D1;
+        r->vi[15] = 0xE5;
+        if (!prog || prog(c, 0x4D1 * 8) != 0) LOG("NATIVE6E8: the clipper did not run (f%llu)\n", (unsigned long long)hle_frame);
+        return;
+    }
+    clip_none(r, d, top, s, &sc, kick);
+}
 static int x6_call(R5900Ctx *c, uint8_t *d, u32 top, void (*kick)(uint32_t qw), int (*prog)(R5900Ctx *, uint32_t))
 {
     R5900VU0 *r = &c->vu0;
@@ -512,17 +530,7 @@ static int x6_call(R5900Ctx *c, uint8_t *d, u32 top, void (*kick)(uint32_t qw), 
     float h = (r->vi[1] & 0xFFFF) == 0x110 ? 1.0f : -1.0f;
     St s;
     x6_loop(r, d, top, h, 1, &s, NULL);
-    kick(s.vi12);
-    st_regs(r, &s, h);
-    Scan sc;
-    if (clip_scan(d, top, r->vi[13] & 0xFFFF, &sc)) {   /* the clipper translated, from 0x4d1 on the loop's state */
-        n_clip++;
-        r->vi[1] = 0x4D1;
-        r->vi[15] = 0xE5;
-        if (!prog || prog(c, 0x4D1 * 8) != 0) LOG("NATIVE6E8: the clipper did not run (f%llu)\n", (unsigned long long)hle_frame);
-        return 1;
-    }
-    clip_none(r, d, top, &s, &sc, kick);
+    x6_tail(c, d, top, &s, h, kick, prog);
     return 1;
 }
 
@@ -546,27 +554,23 @@ static int x6_gpu(R5900Ctx *c, uint8_t *d, u32 top, void (*kick)(uint32_t qw), i
         if (sum != n) return 0;
         ntag = (int)k;
     }
-    static R5900VU0 r0;                            /* the state before: back to it if the clipper is needed */
-    static uint8_t m0[16 * 0x88];
-    r0 = *r;
-    memcpy(m0, qa(d, T), sizeof m0);
     static Gpu6 g;
     g.n = 0; g.ns = 0;
     float h = (r->vi[1] & 0xFFFF) == 0x110 ? 1.0f : -1.0f;
     St s;
-    x6_loop(r, d, top, h, 0, &s, &g);
+    x6_loop(r, d, top, h, 1, &s, &g);              /* (the packet written too: a call the GPU form does not take is
+                                                      then form 1's, without running the loop again) */
     Scan sc;
-    int need = g.ns == ntag && g.n == (int)n ? clip_scan(d, top, r->vi[13] & 0xFFFF, &sc) : 1;
-    if (need && mode == 3 && g.ns == ntag && g.n == (int)n) {   /* --native6e8 3: the GPU clips them too */
+    int ok = g.ns == ntag && g.n == (int)n, need = ok ? clip_scan(d, top, r->vi[13] & 0xFFFF, &sc) : 1;
+    if (need && mode == 3 && ok) {                 /* --native6e8 3: the GPU clips them too */
         memset(&sc, 0, sizeof sc);                 /* (the scan's VI registers: not as the microcode leaves them) */
         n_gpu_clip++;
         need = 0;
     }
     if (need) {
-        *r = r0;
-        memcpy(qa(d, T), m0, sizeof m0);
         n_gpu_fall++;
-        return x6_call(c, d, top, kick, prog);
+        x6_tail(c, d, top, &s, h, kick, prog);
+        return 1;
     }
     st_regs(r, &s, h);
     BeNative u;
