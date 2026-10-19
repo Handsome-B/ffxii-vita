@@ -1,0 +1,50 @@
+/* ff12_intake.h - --intake N: the content hash of each host -> local transfer (texture / CLUT upload) made on the
+ * producer side of the GS intake (the VIF1 thread with --gsthread 2; inline before gs_gif without threads), so that the
+ * GS thread gets it for free (ff12_intake.c). */
+#ifndef FF12_INTAKE_H
+#define FF12_INTAKE_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+extern int ff12_intake;                            /* --intake N (host FF12_INTAKE=N); 0 off (default) */
+extern int ff12_intake_mb;                         /* --intakemb N: the --intake 2 cache's budget (MB, default 16) */
+int ff12_intake_on(void);                          /* 0 off, 1 hash on the producer side, 2 also reused when unchanged */
+
+/* the producer side: a GIF stream of nq quadwords on PATH `path` (2 DIRECT, 3 GIF DMA), before it goes to the GS;
+   src: where its first quadword came from (EE memory, a key only; NULL unknown) */
+void ff12_intake_scan(int path, const uint8_t *d, uint32_t nq, const uint8_t *src);
+
+/* the GS side: the hash of transfer number `ord` of PATH `path` (its TRXDIR writes counted from 1) if the producer made
+   it for exactly this destination and length; 1 = *H set */
+int ff12_intake_take(int path, uint32_t ord, uint64_t bb, uint64_t pos, uint64_t rg, size_t len, uint64_t *H);
+
+/* the upload hash (as texpool_image's): FNV-1a 64 by 8-byte words with a fold, then the tail bytes */
+#define FF12_IMG_H0 0xCBF29CE484222325ull
+static inline uint64_t ff12_img_hash_words(uint64_t H, const uint8_t *p, size_t nwords)
+{
+    for (size_t i = 0; i < nwords; i++) {
+        uint64_t v;
+        __builtin_memcpy(&v, p + 8 * i, 8);
+        H = (H ^ v) * 0x100000001B3ull;
+        H ^= H >> 31;
+    }
+    return H;
+}
+static inline uint64_t ff12_img_hash_tail(uint64_t H, const uint8_t *p, size_t n)
+{
+    for (size_t i = 0; i < n; i++) H = (H ^ p[i]) * 0x100000001B3ull;
+    return H;
+}
+static inline uint64_t ff12_img_hash(const uint8_t *p, size_t len)
+{
+    return ff12_img_hash_tail(ff12_img_hash_words(FF12_IMG_H0, p, len / 8), p + (len & ~(size_t)7), len & 7);
+}
+
+/* stats (the log line: ff12_intake_log, every 50 vblanks with FF12_INTAKE_LOG) */
+extern uint64_t ff12_in_gif[4], ff12_in_img[4];    /* GS side: GIF bytes by PATH, of which IMAGE data */
+extern uint64_t ff12_in_trx[6];                    /* GS side: host->local transfers, captured bytes, hashed on the GS
+                                                      side (bytes), hints taken, hints missing, check mismatches */
+void ff12_intake_log(void);
+
+#endif

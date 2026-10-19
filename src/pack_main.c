@@ -290,6 +290,9 @@ static void gs_frame_dump(uint64_t frame)
    (then hle_pack_display gives it as RGB) */
 #include "ff12_gpu.h"
 #include "hle_prof.h"
+#include "ff12_gz.h"
+#include "ff12_intake.h"
+#include <stddef.h>
 uint64_t ff12_disp_snap[5];                        /* PMODE, DISPFB1, DISPLAY1, DISPFB2, DISPLAY2 as the present was */
 int ff12_disp_snap_on;                             /* queued (the graphics thread, --gsthread 1) */
 static uint64_t disp_reg(uint32_t a)
@@ -345,8 +348,17 @@ void ff12_gsq_path1(const uint8_t *vu1mem, uint32_t qw) __attribute__((weak));
 void ff12_gsq_native_vs(uint64_t prim, const void *u, const void *v, int nv) __attribute__((weak));
 void ff12_gsq_native_vs2(uint64_t prim, const void *u, const void *v, int nv, const uint16_t *idx, int ni) __attribute__((weak));
 void ff12_gsq_frame(uint64_t prev, uint64_t frame) __attribute__((weak));
+const uint8_t *ff12_gif3_src;                      /* where the PATH3 data in progress came from (a key, --intake 2) */
+ptrdiff_t ff12_gfx_src_delta;                      /* (--gsthread) the DMA data's EE address minus its ring copy's */
 void ff12_to_gif(int path, const uint8_t *d, uint32_t nq)
 {
+    if (path >= 2 && ff12_intake_on()) {           /* --intake: the uploads' hashes made here (the VIF1 side) */
+        extern const uint8_t *ff12_direct_src;
+#ifndef HLE_VITA                                   /* (the zone stack is the GS thread's: not on the VIF1 thread) */
+        GZ_SCOPE(inscan);
+#endif
+        ff12_intake_scan(path, d, nq, path == 2 ? ff12_direct_src : ff12_gif3_src);
+    }
     if (ff12_gs_fwd) ff12_gsq_gif(path, d, nq);
     else gs_gif(path, d, nq);
 }
@@ -382,6 +394,24 @@ void hle_pack_gfx(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n)
 void ff12_frame_block(uint64_t prev, uint64_t frame)
 {
     (void)frame;
+    if (hle_frame % 50 == 0) ff12_intake_log();
+#ifndef HLE_VITA
+    {   /* host: FF12_GSPROF_AT=<f1>,<f2>,...: the GS-side zones' self times (the whole program) reported at those vblanks */
+        static int n = -1, k;
+        static long long at[16];
+        if (n < 0) {
+            n = 0;
+            const char *e = getenv("FF12_GSPROF_AT");
+            while (e && *e && n < 16) { at[n++] = atoll(e); e = strchr(e, ','); if (e) e++; }
+            if (n) ff12_gz_on = 1;
+        }
+        while (k < n && (long long)hle_frame >= at[k]) {
+            LOG("GSPROF at f%llu (since the last)\n", (unsigned long long)hle_frame);
+            ff12_gz_report();
+            k++;
+        }
+    }
+#endif
     if (ff12_gpu_on) ff12_gpu_stats();
     if (ff12_gpu_on) {   /* the frames whose displayed buffer is no render target (shown from memory, on the CPU) */
         extern int ff12_gpu_display_has_rt(uint64_t);
@@ -474,7 +504,9 @@ void ff12_gfx_do(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n, ui
         }
     } else if (ch == 2 && !tag) {
         if (ff12_seq()) LOG("SEQ GIF DMA %u qw\n", n);
+        ff12_gif3_src = data + ff12_gfx_src_delta;
         ff12_to_gif(3, data, n);
+        ff12_gif3_src = NULL;
     }
     static int st;
     if (!st) {
@@ -549,7 +581,9 @@ HLE_FN(ff12_snd_cmd)
    region as CLAMP: fewer flushes; default 0, host FF12_KEYNORM=1), --clutrun 1 (a queued native two-pass batch kept over a CLUT load that changes nothing, as a
    new run: fewer flushes; default 0, host FF12_CLUTRUN=1), --gxmcache 1 (Vita: GXM state set only where it changed,
    uniforms written directly, no per-draw timing; default 0), --flushwhy 1 (key changes by field in the stats;
-   host FF12_FLUSHWHY=1) */
+   host FF12_FLUSHWHY=1), --intake N (uploads' content hashes made on the VIF1 side, not the GS thread: 1; 2 also reused for
+   unchanged re-sends; default 0, host FF12_INTAKE=N), --intakemb N (--intake 2's cache of the uploads' last data: N MB,
+   default 16, host FF12_INTAKE_MB=N) */
 int ff12_vu1prof_opt, ff12_gsprof_opt, ff12_gsnull_opt;   /* (--gsnull: vita/ff12_gfxq.c) */
 int hle_pack_host_arg(int argc, char **argv, int *i)
 {
@@ -565,6 +599,8 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     if (!strcmp(argv[*i], "--lazyrd") && *i + 1 < argc) { extern int gs_lazyrd; gs_lazyrd = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--lazywt") && *i + 1 < argc) { extern int ff12_gpu_lazywt; ff12_gpu_lazywt = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--texpool") && *i + 1 < argc) { extern int ff12_texpool; ff12_texpool = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--intake") && *i + 1 < argc) { ff12_intake = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--intakemb") && *i + 1 < argc) { ff12_intake_mb = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--gsmem") && *i + 1 < argc) { extern int ff12_gsmem; ff12_gsmem = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--gpureint") && *i + 1 < argc) { extern int ff12_gpu_reint; ff12_gpu_reint = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--gsprof") && *i + 1 < argc) { ff12_gsprof_opt = atoi(argv[++*i]); return 1; }

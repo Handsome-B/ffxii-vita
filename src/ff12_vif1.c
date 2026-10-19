@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <stddef.h>
 #include "hle.h"
 #include "hle_prof.h"
 #include "ff12_gs.h"
@@ -464,6 +465,7 @@ static size_t seg_at[64];
 static const uint8_t *seg_src[64];
 static int nseg;
 const uint8_t *ff12_direct_buf, *ff12_direct_src;      /* the DIRECT data in progress, and where it came from */
+extern ptrdiff_t ff12_gfx_src_delta;                   /* (pack_main.c) */
 static const uint8_t *fifo_src(size_t i)
 {
     for (int k = nseg - 1; k >= 0; k--)
@@ -554,7 +556,7 @@ void ff12_vif1_data(const uint8_t *p, uint32_t nwords)
     if (!micro) vu1_init();
     if (!fifo_n && !((uintptr_t)p & 3)) {          /* nothing pending: the commands straight from the DMA data, only an
                                                       unfinished one's words into the FIFO */
-        size_t used = vif1_exec((const uint32_t *)p, nwords, p);
+        size_t used = vif1_exec((const uint32_t *)p, nwords, p + ff12_gfx_src_delta);
         p += 4 * used;
         nwords -= (uint32_t)used;
         if (!nwords) return;
@@ -565,7 +567,7 @@ void ff12_vif1_data(const uint8_t *p, uint32_t nwords)
     }
     memcpy(fifo + fifo_n, p, (size_t)nwords * 4);
     if (nseg == 64) { memmove(seg_at, seg_at + 1, 63 * sizeof *seg_at); memmove(seg_src, seg_src + 1, 63 * sizeof *seg_src); nseg--; }
-    seg_at[nseg] = fifo_n; seg_src[nseg++] = p;
+    seg_at[nseg] = fifo_n; seg_src[nseg++] = p + ff12_gfx_src_delta;
     fifo_n += nwords;
     vif1_run();
 }

@@ -209,7 +209,13 @@ static int vif_main(SceSize args, void *argp)
         st_vif.idle += t1 - t0;
         if (ff12_gsnull_opt >= 2 && (r->kind == R_DATA || r->kind == R_TAG)) goto done1;
         switch (r->kind) {
-        case R_DATA: ff12_gfx_do((int)r->a, NULL, (const uint8_t *)(r + 1), r->nb / 16, r->frame); break;
+        case R_DATA: {                             /* (the data's EE address: a key for --intake 2) */
+            extern ptrdiff_t ff12_gfx_src_delta;
+            ff12_gfx_src_delta = (ptrdiff_t)((intptr_t)r->b - (intptr_t)(r + 1));
+            ff12_gfx_do((int)r->a, NULL, (const uint8_t *)(r + 1), r->nb / 16, r->frame);
+            ff12_gfx_src_delta = 0;
+            break;
+        }
         case R_TAG: ff12_gfx_do((int)r->a, (const uint8_t *)(r + 1), NULL, 0, r->frame); break;
         case R_PRESENT: if (ff12_gs_fwd) fwd(r); else do_present(r); break;
         }
@@ -309,7 +315,7 @@ int ff12_gfxq_put(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n)
     while (n) {
         uint32_t k = n < Q_CHUNK / 16 ? n : Q_CHUNK / 16;
         Rec *r = q_reserve(&q1, rec_bytes(16 * k));
-        r->kind = R_DATA; r->a = (uint32_t)ch; r->nb = 16 * k; r->frame = hle_frame;
+        r->kind = R_DATA; r->a = (uint32_t)ch; r->nb = 16 * k; r->frame = hle_frame; r->b = (uint64_t)(uintptr_t)data;
         memcpy(r + 1, data, 16 * (size_t)k);
         q_publish(&q1, rec_bytes(16 * k));
         data += 16 * (size_t)k;

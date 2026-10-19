@@ -9,6 +9,7 @@
 #include "hle_prof.h"
 #include "ff12_gz.h"
 #include "ff12_gpu.h"
+#include "ff12_intake.h"
 
 uint32_t *gs_mem;
 GsRegs gs_regs;
@@ -322,6 +323,15 @@ static uint8_t *cap;
 static size_t cap_len, cap_n, cap_max;
 static uint64_t cap_bb, cap_pos, cap_rg;
 static int cap_defer;                              /* this transfer is not swizzled into memory now (pending) */
+/* --intake: which transfer of which PATH the capture is (TRXDIR writes of PATH2 / PATH3 counted as ff12_intake.c
+   counts them), and whether all its data came from that PATH's IMAGE stream */
+static int gif_cur_path;                           /* the PATH whose GIF data is being taken (0: none) */
+static int trx_feed;                               /* the PATH feeding trx_data now (-1: HWREG) */
+static uint32_t trx_ord[4];
+static int cap_path, cap_pure;
+static uint32_t cap_ord;
+int ff12_img_hint_ok;                              /* (ff12_gpu.c) the hash of the data ff12_gpu_image gets */
+uint64_t ff12_img_hint;
 static void trx_data_mem(const uint8_t *p, uint32_t nbytes);
 
 /* ---- lazy uploads (GPU back-end): a host -> local transfer whose data the GPU's textures got directly is kept as it
@@ -930,6 +940,8 @@ static int lazyq(void)
 static void trx_start(void)
 {
     uint64_t pos = gs_regs.trxpos;
+    int tpath = gif_cur_path;
+    uint32_t tord = tpath == 2 || tpath == 3 ? ++trx_ord[tpath] : 0;
     trx_x = (int)((pos >> 32) & 2047);
     trx_y = (int)((pos >> 48) & 2047);
     trx_active = 1;
@@ -968,9 +980,14 @@ static void trx_start(void)
             size_t n = ((size_t)(rg & 4095) * (size_t)((rg >> 32) & 4095) * (size_t)psm_bits((int)((bb >> 56) & 63)) + 7) / 8;
             if (n && n <= (8u << 20)) {
                 if (n > cap_max) { free(cap); cap = malloc(n); cap_max = cap ? n : 0; }
-                if (cap) { cap_len = n; cap_n = 0; cap_bb = bb; cap_rg = rg; cap_pos = gs_regs.trxpos; }
+                if (cap) {
+                    cap_len = n; cap_n = 0; cap_bb = bb; cap_rg = rg; cap_pos = gs_regs.trxpos;
+                    cap_path = tpath; cap_ord = tord; cap_pure = tord != 0;
+                    ff12_in_trx[1] += n;
+                }
             }
         }
+        ff12_in_trx[0]++;
         if (lazy_on < 0) lazy_on = getenv("FF12_NO_LAZY") == NULL;
         /* GPU on: kept as it comes, swizzled when memory is read; small ones (CLUTs, which never cover whole pages and
            are read at once) go in now */
@@ -1083,6 +1100,8 @@ static void trx_data(const uint8_t *p, uint32_t nbytes)
 {
     if (cap_len && cap_n < cap_len) {
         size_t k = nbytes < cap_len - cap_n ? nbytes : cap_len - cap_n;
+        if (trx_feed != cap_path) cap_pure = 0;
+        GZ_SCOPE(gscap);
         memcpy(cap + cap_n, p, k);
         cap_n += k;
     }
@@ -1095,9 +1114,14 @@ static void trx_data(const uint8_t *p, uint32_t nbytes)
         uint64_t bb = cap_bb, rg = cap_rg, pos = cap_pos;
         size_t len = cap_len;
         cap_len = 0;
+        if (ff12_intake_on()) {                    /* the hash the producer made of these bytes, if it did */
+            ff12_img_hint_ok = cap_pure && ff12_intake_take(cap_path, cap_ord, bb, pos, rg, len, &ff12_img_hint);
+            ff12_in_trx[ff12_img_hint_ok ? 3 : 4]++;
+        }
         ff12_gpu_image((uint32_t)((bb >> 32) & 0x3FFF), (uint32_t)((bb >> 48) & 63), (int)((bb >> 56) & 63),
                        (int)((pos >> 32) & 2047), (int)((pos >> 48) & 2047), (int)(rg & 4095), (int)((rg >> 32) & 4095), cap,
                        len);
+        ff12_img_hint_ok = 0;
         if (cap_defer) {                           /* the data becomes a pending transfer (a new capture buffer) */
             cap_defer = 0;
             trx_active = 0;
@@ -1440,7 +1464,7 @@ static void reg_write(int reg, uint64_t v)
                             (unsigned long long)((r->bitbltbuf >> 56) & 63), (unsigned long long)(v & 3),
                             (unsigned long long)ff12_cur_prog);
         trx_start(); break;
-    case 0x54: trx_data((const uint8_t *)&v, 8); break;                     /* HWREG */
+    case 0x54: trx_feed = -1; trx_data((const uint8_t *)&v, 8); break;      /* HWREG */
     default: break;
     }
 }
@@ -1452,6 +1476,7 @@ static GifPath gp[4];
 static void gif_qword(int path, const uint8_t *q)
 {
     GifPath *g = &gp[path];
+    gif_cur_path = path;
     uint64_t lo, hi;
     memcpy(&lo, q, 8);
     memcpy(&hi, q + 8, 8);
@@ -1549,6 +1574,8 @@ static void gif_qword(int path, const uint8_t *q)
         }
     } else {                                         /* IMAGE */
         if (src_pending) { src_path = path; src_log(q); }
+        trx_feed = path;
+        ff12_in_img[path & 3] += 16;
         trx_data(q, 16);
         if (--g->nloop == 0) g->active = 0;
     }
@@ -1560,10 +1587,13 @@ void gs_gif(int path, const uint8_t *data, uint32_t n)
     uint64_t prog = ff12_cur_prog;                   /* debug attribution: PATH2 / PATH3 draws count as program 2 / 3 */
     ff12_cur_prog = (uint64_t)(path & 3);
     GifPath *g = &gp[path & 3];
+    ff12_in_gif[path & 3] += 16 * (uint64_t)n;
     for (uint32_t i = 0; i < n;) {
         if (g->active && g->flg >= 2) {              /* IMAGE data: the whole run in one transfer call */
             uint32_t m = n - i < g->nloop ? n - i : g->nloop;
             if (src_pending) { src_path = path & 3; src_log(data + 16 * i); }
+            gif_cur_path = trx_feed = path & 3;
+            ff12_in_img[path & 3] += 16 * (uint64_t)m;
             trx_data(data + 16 * i, 16 * m);
             g->nloop -= m;
             if (!g->nloop) g->active = 0;
@@ -1573,6 +1603,7 @@ void gs_gif(int path, const uint8_t *data, uint32_t n)
         gif_qword(path & 3, data + 16 * i);
         i++;
     }
+    gif_cur_path = 0;
     ff12_cur_prog = prog;
 }
 

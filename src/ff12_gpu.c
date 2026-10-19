@@ -20,6 +20,7 @@
 #include "ff12_gz.h"
 #include "ff12_gpu.h"
 #include "ff12_gpu_be.h"
+#include "ff12_intake.h"
 
 #ifndef HLE_VITA
 /* debug (host): FF12_SCENETRACE=<file>:<first frame>:<frames>: a model of the sceGxm back-end's scenes (one open scene;
@@ -1503,11 +1504,19 @@ void ff12_gpu_trx_done(void)
    its layout updated directly - by pointing at a pooled texture that holds the result already, else written */
 static void texpool_image(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, int h, const uint8_t *data, size_t len)
 {
-    uint64_t H = 0xCBF29CE484222325ull;
-    {
-        size_t i = 0;
-        for (; i + 8 <= len; i += 8) { uint64_t v; memcpy(&v, data + i, 8); H = (H ^ v) * 0x100000001B3ull; H ^= H >> 31; }
-        for (; i < len; i++) H = (H ^ data[i]) * 0x100000001B3ull;
+    extern int ff12_img_hint_ok;                   /* --intake: the producer side hashed these bytes */
+    extern uint64_t ff12_img_hint;
+    uint64_t H;
+    if (ff12_img_hint_ok) {
+        H = ff12_img_hint;
+        static int chk = -1;                       /* debug: FF12_INTAKE_CHECK=1: hashed here too and compared */
+        if (chk < 0) chk = getenv("FF12_INTAKE_CHECK") != NULL;
+        if (chk && ff12_img_hash(data, len) != H && ff12_in_trx[5]++ < 20)
+            LOG("INTAKE hash mismatch: bp %04x bw %u psm %d %d,%d %dx%d len %lu\n", bp, bw, psm, x, y, w, h, (unsigned long)len);
+    } else {
+        GZ_SCOPE(imghash);
+        H = ff12_img_hash(data, len);
+        ff12_in_trx[2] += len;
     }
     if (up_n && up_bp == bp && up_bw == bw && up_psm == psm && up_x == x && up_y == y && up_w == w && up_h == h) {
         uint64_t hsh = tag_mix(tag_mix((uint64_t)bp | (uint64_t)bw << 14 | (uint64_t)psm << 20, (uint64_t)x | (uint64_t)y << 16 |
