@@ -1220,6 +1220,8 @@ static void clut_load(uint64_t tex0)
         else pend = 1;
     }
     int rpsm = cpsm == CT32 || cpsm == CT24 ? CT32 : cpsm, lst = 0, gpu = 0;
+    extern int ff12_gpu_reint_on(void);
+    const int reint = ff12_gpu_on && ff12_gpu_reint_on();   /* --gpureint (else none of its work per load) */
     int base = (n == 16) ? csa * 16 : 0;
     uint32_t nc[256];
     uint8_t nc16[256];
@@ -1250,7 +1252,7 @@ static void clut_load(uint64_t tex0)
     /* --gpureint 1: entries only a render target holds are looked up on the GPU (no read-back; their values here are
        placeholders, the load always counts as a change) */
     extern int ff12_gpu_clut_probe(uint32_t cbp, int cpsm, int csm, int n, int base, int cx, int cy);
-    gpu = ff12_gpu_on ? ff12_gpu_clut_probe(cbp, cpsm, csm, n, base, (int)(gs_regs.texclut & 63) * 16,
+    gpu = reint ? ff12_gpu_clut_probe(cbp, cpsm, csm, n, base, (int)(gs_regs.texclut & 63) * 16,
                                                 (int)((gs_regs.texclut >> 12) & 1023)) : 0;
     if (!gpu) ff12_gpu_mem_read(cbp, 1, cpsm == CT32 || cpsm == CT24 ? CT32 : cpsm, 0, 0, 16, 16);
     const uint8_t *lin = csm ? NULL : gs_pending_rect(cbp, 1, rpsm, n == 256 ? 16 : 8, n == 256 ? 16 : 2, &lst);
@@ -1293,13 +1295,13 @@ static void clut_load(uint64_t tex0)
 have:;
     int gold = 0;                                    /* --gpureint: entries of this load the GPU held (placeholders) */
     extern int ff12_gpu_clut_gpu(int e);
-    if (ff12_gpu_on) for (int i = 0; i < n && !gold; i++) gold = ff12_gpu_clut_gpu(base + i);
+    if (reint) for (int i = 0; i < n && !gold; i++) gold = ff12_gpu_clut_gpu(base + i);
     if (gpu || gold || memcmp(nc, gs_clut, sizeof nc) || memcmp(nc16, gs_clut16, sizeof nc16)) {
         if (pend) ff12_gpu_flush();
         memcpy(gs_clut, nc, sizeof nc);
         memcpy(gs_clut16, nc16, sizeof nc16);
         extern void ff12_gpu_clut_commit(int n, int base, int gpu);
-        if (ff12_gpu_on) ff12_gpu_clut_commit(n, base, gpu);
+        if (reint) ff12_gpu_clut_commit(n, base, gpu);
         gs_clut_ver++;
     } else if (pend) {
         extern void ff12_gpu_soft_boundary(void);
