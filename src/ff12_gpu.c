@@ -258,7 +258,74 @@ typedef struct {
     int16_t dwr[4][4];                             /* data hash (FF12 sends the same data to the same slot every frame: */
     uint64_t dwh[4];                               /* an identical one is not written again) */
     int pi;                                        /* --texpool: its pool entry + 1 (the pool owns tex); 0: owns tex */
+    int npst;                                      /* --fontcache: pages in pst with a snapshot serial each after the
+                                                      stamps (0: none) */
 } Tex;
+
+/* ------------------------------------------------------------------ --fontcache 1 (host FF12_FONTCACHE=1; default 0):
+   a page of a page-aligned texture whose version moved is decoded again only if GS memory's page differs, byte for
+   byte, from what it held when that page of the texture was last decoded. FF12's font atlas (T4 at 2a00 / 2aa0, TBW
+   10) shares its GS pages with other textures: each frame CLUTs and T8 / T4 images are sent into 2a00-2bff, then the
+   atlas is sent again (four transfers, the same data every frame) before the text is drawn. Each transfer moved the
+   pages' versions, so the atlas's sampled pages were decoded again every frame although memory held the same bytes
+   by then (the GS thread's largest texture cost). Memory's page as it was at a decode is kept (a snapshot, 8 KB, at most FC_MAXPG pages); its serial changes
+   whenever the snapshot is taken with other bytes. A texture page decoded from memory equal to snapshot serial s holds
+   the decode of those bytes for as long as nothing else writes that texture (a direct update or a pool texture swap
+   drops its serials: fc_inval). */
+int ff12_gpu_fontcache = -1;
+static int fc_state = -1;
+static int fc_on(void)
+{
+    if (fc_state >= 0) return fc_state;
+    if (ff12_gpu_fontcache < 0) { const char *e = getenv("FF12_FONTCACHE"); ff12_gpu_fontcache = e ? atoi(e) : 0; }
+    fc_state = ff12_gpu_fontcache > 0;
+    return fc_state;
+}
+#define FC_MAXPG 256                               /* 2 MB of snapshots */
+static uint8_t *fc_snap[512];
+static uint32_t fc_ser[512], fc_serctr;
+static int fc_npg;
+static uint64_t cnt_fc_same, px_fc_same, cnt_fc_snap, cnt_fc_nosnap;
+/* page p was just decoded from memory: its snapshot serial (0: no snapshot) */
+static uint32_t fc_take(int p)
+{
+    const uint8_t *m = (const uint8_t *)(gs_mem + (size_t)p * 2048);
+    if (!fc_snap[p]) {
+        if (fc_npg >= FC_MAXPG || !(fc_snap[p] = malloc(8192))) { fc_snap[p] = NULL; cnt_fc_nosnap++; return 0; }
+        fc_npg++;
+    } else if (fc_ser[p] && !memcmp(fc_snap[p], m, 8192)) return fc_ser[p];
+    memcpy(fc_snap[p], m, 8192);
+    cnt_fc_snap++;
+    if (!++fc_serctr) ++fc_serctr;
+    return fc_ser[p] = fc_serctr;
+}
+/* debug: FF12_FONTLOG=<frame>: for that frame and the next two, the transfers into pages that a page-wise texture
+   decode read (fc_watch) and those decodes (500 lines) */
+static uint8_t fc_watch[512];
+static long long fc_log_from = -2;
+static int fc_log_lim = 500, fc_hit;
+static int fc_log_on(void)
+{
+    if (fc_log_from == -2) { const char *e = getenv("FF12_FONTLOG"); fc_log_from = e ? atoll(e) : -1; }
+    return fc_log_from >= 0 && fc_log_lim > 0 && (long long)hle_frame >= fc_log_from && (long long)hle_frame <= fc_log_from + 2;
+}
+static void fc_acc(int p) { if (fc_watch[p]) fc_hit = 1; }
+static void fc_log_image(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, int h, const uint8_t *data, size_t len)
+{
+    fc_hit = 0;
+    for_pages(bp, bw, psm, x, y, w, h, fc_acc);
+    if (!fc_hit) return;
+    uint64_t hh = 0xCBF29CE484222325ull;
+    for (size_t i = 0; data && i < len; i++) hh = (hh ^ data[i]) * 0x100000001B3ull;
+    fc_log_lim--;
+    LOG("FONTLOG f%llu image bp %04x bw %u psm %d %d,%d %dx%d len %lu hash %016llx\n", (unsigned long long)hle_frame, bp,
+        bw, psm, x, y, w, h, (unsigned long)len, (unsigned long long)hh);
+}
+/* e's texture was written (or replaced) other than by its page decodes: its pages' serials no longer describe it */
+static void fc_inval(Tex *e)
+{
+    if (e->pst && e->npst) memset(e->pst + e->npst, 0, (size_t)e->npst * sizeof *e->pst);
+}
 
 /* ------------------------------------------------------------------ texture pool (--texpool N, host FF12_TEXPOOL=N; 0
    off, 1 on with 24 MB, N > 1: N MB). GPU textures named by their content, wherever in GS memory it lies: FF12 cycles
@@ -1672,6 +1739,7 @@ static void texpool_image(uint32_t bp, uint32_t bw, int psm, int x, int y, int w
         Tex *e = &texs[k];
         if (!e->direct) continue;
         e->direct = 0;
+        fc_inval(e);                               /* (its texture may be written below) */
         int tw = 1 << ((e->tex0 >> 26) & 15), th = 1 << ((e->tex0 >> 30) & 15);
         if (tw > 1024) tw = 1024;
         if (th > 1024) th = 1024;
@@ -1720,6 +1788,7 @@ void ff12_gpu_image(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, int 
 {
     PZ_SCOPE(gpuimg);
     if (!ff12_gpu_on) return;
+    if (fc_log_on()) fc_log_image(bp, bw, psm, x, y, w, h, data, len);
     if (wt_n && (!data || !wt_viamem)) wt_apply(data, bp, bw, x, y, w, h);
     if (!data) { up_n = 0; tp_on = 0; return; }
     if (texpool_on()) { texpool_image(bp, bw, psm, x, y, w, h, data, len); return; }
@@ -1744,6 +1813,7 @@ void ff12_gpu_image(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, int 
         Tex *e = &texs[k];
         if (!e->direct) continue;
         e->direct = 0;
+        fc_inval(e);
         int tw = 1 << ((e->tex0 >> 26) & 15), th = 1 << ((e->tex0 >> 30) & 15);
         if (tw > 1024) tw = 1024;
         if (th > 1024) th = 1024;
@@ -2043,15 +2113,37 @@ static BeTex *tex_get(uint64_t t0, uint64_t texa, int *tw_out, int *th_out)
     if (e && aligned && e->tex && tex_owned(e)) {   /* known texture, page-aligned: only the (sampled) pages that changed */
         int pw = ppw, ph = pph;
         uint32_t bwp = pbwp;
-        if (!e->pst && (e->pst = malloc((size_t)pgx * pgy * sizeof *e->pst)) != NULL)
+        const int fc = fc_on();
+        if (!e->pst && (e->pst = malloc((size_t)pgx * pgy * (fc ? 2 : 1) * sizeof *e->pst)) != NULL) {
             for (int i = 0; i < pgx * pgy; i++) e->pst[i] = e->stamp;
+            e->npst = fc ? pgx * pgy : 0;          /* --fontcache: each page's snapshot serial after the stamps */
+            if (fc) memset(e->pst + pgx * pgy, 0, (size_t)pgx * pgy * sizeof *e->pst);
+        }
         uint32_t *px = e->pst ? dec_buf((size_t)pw * ph * 4) : NULL;
         if (px) {
+            uint32_t *ser = e->npst == pgx * pgy ? e->pst + pgx * pgy : NULL;
             for (int py = sy0; py <= sy1; py++)
                 for (int qx = sx0; qx <= sx1; qx++) {
                     int p = (int)(((tbp >> 5) + (uint32_t)py * bwp + (uint32_t)qx) & 511);
                     if (page_ver[p] <= e->pst[py * pgx + qx]) continue;
                     e->pst[py * pgx + qx] = stamp;
+                    fc_watch[p] = 1;
+                    if (fc_log_on()) {
+                        fc_log_lim--;
+                        LOG("FONTLOG f%llu page decode TEX0 %09llx page %d,%d = %03x: serial %u now %u, memory %s\n",
+                            (unsigned long long)hle_frame, (unsigned long long)key, qx, py, p, ser ? ser[py * pgx + qx] : 0,
+                            fc_ser[p], fc_snap[p] ? (memcmp(fc_snap[p], gs_mem + (size_t)p * 2048, 8192) ? "differs" : "same")
+                                                  : "no snapshot");
+                    }
+                    /* --fontcache: memory's page byte for byte as when this page of the texture was last decoded (its
+                       snapshot unchanged since): the same texels, nothing to decode or write */
+                    if (ser && ser[py * pgx + qx] && ser[py * pgx + qx] == fc_ser[p] &&
+                        !memcmp(fc_snap[p], gs_mem + (size_t)p * 2048, 8192)) {
+                        cnt_fc_same++;
+                        px_fc_same += (uint64_t)(pw < tw - qx * pw ? pw : tw - qx * pw) * (ph < th - py * ph ? ph : th - py * ph);
+                        e->ndw = 0;
+                        continue;
+                    }
                     int rw = pw < tw - qx * pw ? pw : tw - qx * pw, rh = ph < th - py * ph ? ph : th - py * ph;
                     if (e->idx) {
                         gs_decode_index(psm, tbp, tbw, qx * pw, py * ph, rw, rh, (uint8_t *)px, rw);
@@ -2062,6 +2154,7 @@ static BeTex *tex_get(uint64_t t0, uint64_t texa, int *tw_out, int *th_out)
                     e->ndw = 0;
                     cnt_texdec++; px_texdec += (uint64_t)rw * rh;
                     hist_add(hdec, (t0 & 0x3FFFFFFFFull) | (1ull << 63), (uint64_t)rw * rh);
+                    if (ser) ser[py * pgx + qx] = fc_take(p);
                 }
             if (!part) e->stamp = stamp;           /* all of it is current (else the pages' stamps tell) */
             e->used = ++use_clock;
@@ -3771,6 +3864,11 @@ void ff12_gpu_stats(void)
         LOG("GS CLUT loads (--texpool): remembered %llu, read %llu\n", (unsigned long long)gs_clut_memo[0],
             (unsigned long long)gs_clut_memo[1]);
     }
+    if (fc_on())
+        LOG("GPU font cache (--fontcache) @frame %llu: texture pages unchanged in memory (not decoded) %llu (%llu px), "
+            "snapshots taken %llu, pages kept %d, no room %llu\n", (unsigned long long)hle_frame,
+            (unsigned long long)cnt_fc_same, (unsigned long long)px_fc_same, (unsigned long long)cnt_fc_snap, fc_npg,
+            (unsigned long long)cnt_fc_nosnap);
     if (lz_on())
         LOG("GPU lazy target writes: %llu kept, %llu drawn in, %llu dropped, %d pending\n", (unsigned long long)cnt_lz_q,
             (unsigned long long)cnt_lz_flush, (unsigned long long)cnt_lz_drop, lz_n);

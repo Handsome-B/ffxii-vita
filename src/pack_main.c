@@ -646,7 +646,9 @@ HLE_FN(ff12_snd_cmd)
    64 CT16 8 x 8 self-copies - as one draw: 1 from a snapshot of the target, 2 in place where the back-end has a
    fragment program reading the target (sceGxm), else as 1; default 0: a draw per block; host FF12_SHUFFLE=N),
    --zalways 1 (draws with ZTST ALWAYS and no Z writes take no depth buffer: no scene break for the light masks' shared
-   depth buffer; default 0, host FF12_ZALWAYS=1) */
+   depth buffer; default 0, host FF12_ZALWAYS=1), --fontcache 1 (a texture page whose version moved is decoded again
+   only if GS memory's page differs byte for byte from its last decode: FF12's font atlas, rewritten with the same
+   glyphs every frame; default 0, host FF12_FONTCACHE=1) */
 int ff12_vu1prof_opt, ff12_gsprof_opt, ff12_gsnull_opt;   /* (--gsnull: vita/ff12_gfxq.c) */
 int hle_pack_host_arg(int argc, char **argv, int *i)
 {
@@ -665,6 +667,7 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     if (!strcmp(argv[*i], "--lazyrd") && *i + 1 < argc) { extern int gs_lazyrd; gs_lazyrd = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--lazywt") && *i + 1 < argc) { extern int ff12_gpu_lazywt; ff12_gpu_lazywt = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--texpool") && *i + 1 < argc) { extern int ff12_texpool; ff12_texpool = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--fontcache") && *i + 1 < argc) { extern int ff12_gpu_fontcache; ff12_gpu_fontcache = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--intake") && *i + 1 < argc) { ff12_intake = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--intakemb") && *i + 1 < argc) { ff12_intake_mb = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--gsmem") && *i + 1 < argc) { extern int ff12_gsmem; ff12_gsmem = atoi(argv[++*i]); return 1; }
