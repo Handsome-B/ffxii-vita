@@ -808,7 +808,7 @@ static void *sh_take(size_t sz, int *cls)
 }
 void be_tex_write(BeTex *t, int x, int y, int w, int h, const void *px)
 {
-    if (!t->mem) return;
+    if (!t || !t->mem) return;
     int bpp = t->fmt == BE_L8 ? 1 : 4;
     if (busy(t->use)) {                           /* the GPU may still read it: new memory, the old one freed later */
         int all = x == 0 && y == 0 && w == t->w && h == t->h, c;

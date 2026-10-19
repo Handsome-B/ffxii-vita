@@ -1854,6 +1854,21 @@ static uint64_t tex_ctag(uint32_t tbp, uint32_t tbw, int psm, int tw, int th)
     return ctag_acc ? ctag_acc : 1;
 }
 
+/* tex_get's decode buffer: kept and grown, not taken from the heap per decode (a 1-4 MB malloc fails on the Vita's
+   fragmented heap; an entry then kept its key without a texture) */
+static uint32_t *dec_px;
+static size_t dec_cap;
+static uint32_t *dec_buf(size_t bytes)
+{
+    if (bytes > dec_cap) {
+        free(dec_px);
+        dec_px = malloc(bytes);
+        dec_cap = dec_px ? bytes : 0;
+        if (!dec_px) LOG("GPU: no memory for a %u KB texture decode buffer\n", (unsigned)(bytes >> 10));
+    }
+    return dec_px;
+}
+#define TEX_NONE (~0ull)                           /* an entry's key when it has no texture: found by nothing */
 static BeTex *tex_get(uint64_t t0, uint64_t texa, int *tw_out, int *th_out)
 {
     PZ_SCOPE(gputex);
@@ -2001,7 +2016,7 @@ static BeTex *tex_get(uint64_t t0, uint64_t texa, int *tw_out, int *th_out)
         e->pst = NULL;
         e->tex0 = key; e->texa = kta; e->clut_ver = cv; e->stamp = stamp; e->used = ++use_clock; e->idx = clutted;
         e->tw = tw; e->th = th; e->ctag = ct; e->ndw = 0;
-        uint32_t *px = malloc((size_t)tw * th * 4);
+        uint32_t *px = dec_buf((size_t)tw * th * 4);
         if (px) {
             if (psm == T8) for (int y = 0; y < th; y++) memcpy((uint8_t *)px + (size_t)y * tw, lin + (size_t)y * lst, (size_t)tw);
             else if (psm == T4) {
@@ -2016,8 +2031,8 @@ static BeTex *tex_get(uint64_t t0, uint64_t texa, int *tw_out, int *th_out)
             if (e->tex) be_tex_write(e->tex, 0, 0, tw, th, px);
             else e->tex = be_tex_new(tw, th, clutted ? BE_L8 : BE_RGBA8, px);
             if (e->pi) pool_name(e->pi - 1, cid);
-            free(px);
         }
+        if (!e->tex) e->tex0 = TEX_NONE;
         return e->tex;
     }
     gs_need_why = 1;
@@ -2025,12 +2040,12 @@ static BeTex *tex_get(uint64_t t0, uint64_t texa, int *tw_out, int *th_out)
         gs_mem_need(tbp, tbw, psm, sx0 * ppw, sy0 * pph, (sx1 + 1 - sx0) * ppw, (sy1 + 1 - sy0) * pph);
     else gs_mem_need(tbp, tbw, psm, 0, 0, tw, th);
     gs_need_why = 0;
-    if (e && aligned && tex_owned(e)) {            /* known texture, page-aligned: only the (sampled) pages that changed */
+    if (e && aligned && e->tex && tex_owned(e)) {   /* known texture, page-aligned: only the (sampled) pages that changed */
         int pw = ppw, ph = pph;
         uint32_t bwp = pbwp;
         if (!e->pst && (e->pst = malloc((size_t)pgx * pgy * sizeof *e->pst)) != NULL)
             for (int i = 0; i < pgx * pgy; i++) e->pst[i] = e->stamp;
-        uint32_t *px = e->pst ? malloc((size_t)pw * ph * 4) : NULL;
+        uint32_t *px = e->pst ? dec_buf((size_t)pw * ph * 4) : NULL;
         if (px) {
             for (int py = sy0; py <= sy1; py++)
                 for (int qx = sx0; qx <= sx1; qx++) {
@@ -2048,7 +2063,6 @@ static BeTex *tex_get(uint64_t t0, uint64_t texa, int *tw_out, int *th_out)
                     cnt_texdec++; px_texdec += (uint64_t)rw * rh;
                     hist_add(hdec, (t0 & 0x3FFFFFFFFull) | (1ull << 63), (uint64_t)rw * rh);
                 }
-            free(px);
             if (!part) e->stamp = stamp;           /* all of it is current (else the pages' stamps tell) */
             e->used = ++use_clock;
             e->ctag = part ? 0 : ct;
@@ -2074,7 +2088,7 @@ static BeTex *tex_get(uint64_t t0, uint64_t texa, int *tw_out, int *th_out)
     e->pst = NULL;
     e->tex0 = key; e->texa = kta; e->clut_ver = cv; e->stamp = stamp; e->used = ++use_clock; e->idx = clutted;
     e->tw = tw; e->th = th; e->ctag = ct; e->ndw = 0;
-    uint32_t *px = malloc((size_t)tw * th * 4);
+    uint32_t *px = dec_buf((size_t)tw * th * 4);
     if (px) {
         if (clutted) gs_decode_index(psm, tbp, tbw, 0, 0, tw, th, (uint8_t *)px, tw);
         else gs_decode_rgba(psm, tbp, tbw, 0, 0, tw, th, texa, px, tw);
@@ -2082,8 +2096,8 @@ static BeTex *tex_get(uint64_t t0, uint64_t texa, int *tw_out, int *th_out)
         if (e->tex) be_tex_write(e->tex, 0, 0, tw, th, px);
         else e->tex = be_tex_new(tw, th, clutted ? BE_L8 : BE_RGBA8, px);
         if (e->pi) pool_name(e->pi - 1, cid);
-        free(px);
     }
+    if (!e->tex) e->tex0 = TEX_NONE;
     return e->tex;
 }
 
