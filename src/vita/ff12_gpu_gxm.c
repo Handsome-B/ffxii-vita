@@ -276,10 +276,10 @@ static SceGxmShaderPatcherId fs_id;
 /* a fragment shader and its parameters (NULL: the shader does not use it) */
 typedef struct {
     SceGxmShaderPatcherId id;
-    const SceGxmProgramParameter *tsize, *toff, *mode, *clamp, *atest, *afix, *palon, *sc;
-    int s_tex, s_pal;                              /* sampler resource indices (-1: unused) */
+    const SceGxmProgramParameter *tsize, *toff, *mode, *clamp, *atest, *afix, *palon, *sc, *prtsz;
+    int s_tex, s_pal, s_pidx, s_prt;               /* sampler resource indices (-1: unused) */
 } Fs;
-static Fs fs_uber;
+static Fs fs_uber, fs_uber_gpal;                  /* (fs_uber_gpal: --gpureint 1, id 0 when not compiled) */
 static SceGxmVertexProgram *vprog;
 static SceGxmProgram *vsn_prog;                    /* the native render modes' vertex shader (NULL: none) */
 static SceGxmVertexProgram *vprog_n;
@@ -327,6 +327,7 @@ extern int ff12_gpu_fsvar;                         /* --fsvar 0: the uber shader
 #define V_BS(x) ((uint64_t)(x) << 23)              /* BF_* source factor */
 #define V_BD(x) ((uint64_t)(x) << 26)              /* BF_* destination factor */
 #define V_CM(x) ((uint64_t)(x) << 29)              /* colour channels written */
+#define V_GPAL (1ull << 33)                        /* --gpureint 1: palette entries from a target (u_palon 2) */
 
 static uint64_t variant_of(const BeDraw *d, const float *atest, int op)
 {
@@ -338,6 +339,7 @@ static uint64_t variant_of(const BeDraw *d, const float *atest, int op)
         int m = (int)d->mode[3];
         v |= V_WS((uint32_t)(m & 3)) | V_WT((uint32_t)((m >> 2) & 3));
         if (d->palon > 0.5f) v |= V_PAL;
+        if (d->palon > 1.5f && d->pidx && d->pal_rt) v |= V_GPAL;
         if (d->toff[2] < 0.0f) v |= V_CT24;
         int tfx = (int)d->mode[0];
         v |= V_TFX((uint32_t)(tfx & 3));
@@ -367,7 +369,9 @@ static void variant_src(char *buf, uint64_t v)
     cat(&o, "float4 v_col : TEXCOORD0, float3 v_stq : TEXCOORD1, float3 v_pix : TEXCOORD2,\n");
     if (op) cat(&o, "            __regformat unsigned char4 dst : FRAGCOLOR,\n");
     cat(&o, "            uniform sampler2D u_tex, uniform float4 u_tsize, uniform float4 u_toff, uniform float4 u_clamp,\n"
-            "            uniform float4 u_atest, uniform float u_afix, uniform sampler2D u_pal, uniform float4 u_sc) : COLOR {\n");
+            "            uniform float4 u_atest, uniform float u_afix, uniform sampler2D u_pal, uniform float4 u_sc");
+    cat(&o, (v & V_GPAL) ? ",\n            uniform sampler2D u_pidx, uniform sampler2D u_prt, uniform float4 u_prtsz) : COLOR {\n"
+                         : ") : COLOR {\n");
     if (v & V_SC)
         cat(&o, "  { float2 p = floor(v_pix.xy / v_pix.z); if (p.x < u_sc.x || p.y < u_sc.y || p.x >= u_sc.z || p.y >= u_sc.w) discard; }\n");
     cat(&o, "  float4 c = floor(v_col);\n");
@@ -382,7 +386,8 @@ static void variant_src(char *buf, uint64_t v)
         cat(&o, ws[(v >> 3) & 3]);
         cat(&o, wt[(v >> 5) & 3]);
         cat(&o, "  float4 t = tex2D(u_tex, (uv + u_toff.xy + 0.5) / u_tsize.zw);\n");
-        if (v & V_PAL) cat(&o, "  t = tex2D(u_pal, float2((floor(t.r * 255.0 + 0.5) + 0.5) / 256.0, 0.5));\n");
+        if (v & V_GPAL) cat(&o, GPAL_CG);
+        else if (v & V_PAL) cat(&o, "  t = tex2D(u_pal, float2((floor(t.r * 255.0 + 0.5) + 0.5) / 256.0, 0.5));\n");
         cat(&o, (v & V_CT24) ? "  t = floor(float4(t.rgb * 255.0, -u_toff.z - 1.0) + 0.5);\n"
                              : "  t = floor(float4(t.rgb * 255.0, t.a * u_toff.z) + 0.5);\n");
         int tfx = (int)((v >> 9) & 3), tcc = (v & V_TCC) != 0;
@@ -450,20 +455,25 @@ static void fs_params(Fs *f, const SceGxmProgram *p)
     const SceGxmProgramParameter *pt = param_opt(p, "u_tex"), *pp = param_opt(p, "u_pal");
     f->s_tex = pt ? (int)sceGxmProgramParameterGetResourceIndex(pt) : -1;
     f->s_pal = pp ? (int)sceGxmProgramParameterGetResourceIndex(pp) : -1;
+    f->prtsz = param_opt(p, "u_prtsz");            /* --gpureint 1 (V_GPAL variants and the uber shader) */
+    const SceGxmProgramParameter *pi = param_opt(p, "u_pidx"), *pr = param_opt(p, "u_prt");
+    f->s_pidx = pi ? (int)sceGxmProgramParameterGetResourceIndex(pi) : -1;
+    f->s_prt = pr ? (int)sceGxmProgramParameterGetResourceIndex(pr) : -1;
 }
 
+static const Fs *uber_for(uint64_t v) { return (v & V_GPAL) && fs_uber_gpal.id ? &fs_uber_gpal : &fs_uber; }
 typedef struct { uint64_t v; int state; Fs fs; } Var;   /* state 1 compiled, -1 failed */
 static Var vars[512];
 static int nvars, nvar_fail;
 static const Fs *fs_for(uint64_t v)
 {
-    if (!ff12_gpu_fsvar) return &fs_uber;
-    for (int i = 0; i < nvars; i++) if (vars[i].v == v) return vars[i].state > 0 ? &vars[i].fs : &fs_uber;
-    if (nvars == (int)(sizeof vars / sizeof vars[0])) return &fs_uber;
+    if (!ff12_gpu_fsvar) return uber_for(v);
+    for (int i = 0; i < nvars; i++) if (vars[i].v == v) return vars[i].state > 0 ? &vars[i].fs : uber_for(v);
+    if (nvars == (int)(sizeof vars / sizeof vars[0])) return uber_for(v);
     Var *x = &vars[nvars++];
     x->v = v;
     x->state = -1;
-    static char src[4096];
+    static char src[6144];
     variant_src(src, v);
     SceInt64 t0 = sceKernelGetProcessTimeWide();
     SceGxmProgram *p = hle_gxm_compile(src, 1, "GS variant");
@@ -476,7 +486,7 @@ static const Fs *fs_for(uint64_t v)
     if (nvars <= 64 || (nvars & 15) == 0)
         LOG("GPU: shader variant %09llx %s in %llu ms (%d variants)\n", (unsigned long long)v, x->state > 0 ? "compiled" : "failed",
             (unsigned long long)((sceKernelGetProcessTimeWide() - t0) / 1000), nvars);
-    return x->state > 0 ? &x->fs : &fs_uber;
+    return x->state > 0 ? &x->fs : uber_for(v);
 }
 
 /* op: a one-pass variant (its own blend and colour mask: none here) */
@@ -617,6 +627,17 @@ int be_init(void)
     s_pal = sceGxmProgramParameterGetResourceIndex(pp);
     fs_uber.id = fs_id;
     fs_params(&fs_uber, fs_prog);
+    {   /* --gpureint 1: the uber shader with the GPU CLUT lookup (else the option is turned off) */
+        extern int ff12_gpu_reint_on(void);
+        extern int ff12_gpu_reint;
+        if (ff12_gpu_reint_on()) {
+            SceGxmProgram *pg = hle_gxm_compile(fs_gxm_gpal, 1, "GS GPU CLUT");
+            SceGxmShaderPatcherId gid = pg ? hle_gxm_register(pg) : 0;
+            if (gid) { fs_uber_gpal.id = gid; fs_params(&fs_uber_gpal, pg); }
+            else ff12_gpu_reint = 0;
+            LOG("GPU: GPU CLUT shader %s\n", gid ? "ready (--gpureint 1)" : "did NOT compile: --gpureint off");
+        }
+    }
 
     /* memory: the vertex arena, the heaps (smaller when the system has less) */
     SceUID uid;
@@ -1004,6 +1025,7 @@ static void set_uniforms(const BeDraw *d, const float *atest, const Fs *f, const
     if (f->atest) sceGxmSetUniformDataF(fb, f->atest, 0, 4, atest);
     if (f->afix) sceGxmSetUniformDataF(fb, f->afix, 0, 1, &d->afix);
     if (f->palon) sceGxmSetUniformDataF(fb, f->palon, 0, 1, &d->palon);
+    if (f->prtsz) sceGxmSetUniformDataF(fb, f->prtsz, 0, 4, d->prtsz);
     if (f->sc) {
         float s[4] = {(float)d->sx, (float)d->sy, (float)(d->sx + d->sw), (float)(d->sy + d->sh)};
         if (d->sx <= 0 && d->sy <= 0 && d->sx + d->sw >= d->rt->w && d->sy + d->sh >= d->rt->h) s[0] = -1.0f;   /* all */
@@ -1123,6 +1145,12 @@ static void op_check(void)
 /* a batch: GS vertices (u NULL; n of them, sequential triangles) or native ones (u; idx: ni indices). placed: v is in
    the arena already (be_batch_mem's room, kept by be_draw_batch). A two-pass batch in runs (BeDraw.nrun): both passes
    of each run before the next, each run's indices from a 16-byte boundary of their own */
+/* --gpureint 1: the GPU CLUT's samplers (the entry table, the target its entries are in) */
+static void gpal_bind(const BeDraw *d, const Fs *f)
+{
+    if (f->s_pidx >= 0) sceGxmSetFragmentTexture(CTX, (unsigned)f->s_pidx, d->pidx ? &d->pidx->tex : &dummy_tex);
+    if (f->s_prt >= 0) sceGxmSetFragmentTexture(CTX, (unsigned)f->s_prt, d->pal_rt ? &d->pal_rt->tex : &dummy_tex);
+}
 static void draw_any(const BeDraw *d, const void *v, size_t vbytes, const uint16_t *idx, int n, const BeNative *u,
                      int placed)
 {
@@ -1180,7 +1208,7 @@ static void draw_any(const BeDraw *d, const void *v, size_t vbytes, const uint16
     sceGxmSetFrontDepthWriteEnable(CTX, zw);
     int op = d->pass2 && d->onepass;               /* the second pass in this one (a reading fragment program) */
     const Fs *f = fs_for(variant_of(d, d->atest, op));
-    if (op && f == &fs_uber) {                     /* that variant did not compile: two passes after all */
+    if (op && (f == &fs_uber || f == &fs_uber_gpal)) {   /* that variant did not compile: two passes after all */
         op = 0;
         cnt_op_fail++;
         f = fs_for(variant_of(d, d->atest, 0));
@@ -1198,6 +1226,8 @@ static void draw_any(const BeDraw *d, const void *v, size_t vbytes, const uint16
     if (nrun > 1) cnt_runs += (uint64_t)(nrun - 1);
     sceGxmSetVertexStream(CTX, 0, vd);
     if (d->pal) d->pal->use = ep_cur;
+    if (d->pidx) d->pidx->use = ep_cur;
+    if (d->pal_rt) d->pal_rt->use = ep_cur;
     PZ_SCOPE(gpudraw);
     for (int k = 0; k < nrun; k++) {
         int i0 = nrun > 1 && k ? d->run[k - 1] : 0, i1 = nrun > 1 && k < nrun - 1 ? d->run[k] : n;
@@ -1207,6 +1237,7 @@ static void draw_any(const BeDraw *d, const void *v, size_t vbytes, const uint16
         sceGxmSetFragmentProgram(CTX, fp);
         if (f->s_tex >= 0) sceGxmSetFragmentTexture(CTX, (unsigned)f->s_tex, tx);
         if (f->s_pal >= 0) sceGxmSetFragmentTexture(CTX, (unsigned)f->s_pal, d->pal ? &d->pal->tex : &dummy_tex);
+        gpal_bind(d, f);
         SceInt64 t0 = sceKernelGetProcessTimeWide();
         set_uniforms(d, d->atest, f, u);
         SceInt64 t1 = sceKernelGetProcessTimeWide();
@@ -1220,6 +1251,7 @@ static void draw_any(const BeDraw *d, const void *v, size_t vbytes, const uint16
             if (d->pass2 != 1) sceGxmSetFrontDepthWriteEnable(CTX, SCE_GXM_DEPTH_WRITE_DISABLED);
             if (f2->s_tex >= 0) sceGxmSetFragmentTexture(CTX, (unsigned)f2->s_tex, tx);
             if (f2->s_pal >= 0) sceGxmSetFragmentTexture(CTX, (unsigned)f2->s_pal, d->pal ? &d->pal->tex : &dummy_tex);
+            gpal_bind(d, f2);
             set_uniforms(d, at, f2, u);
             if (!ff12_gpu_null) sceGxmDraw(CTX, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U16, ix, (unsigned)(i1 - i0));
         }

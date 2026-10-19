@@ -60,6 +60,8 @@ void gs_decode_index(int psm, uint32_t bp, uint32_t bw, int x0, int y0, int w, i
 void gs_clut_rgba(int psm, uint64_t ta, uint32_t *out);
 void gs_wr_pix(int psm, uint32_t bp, uint32_t bw, int x, int y, uint32_t v);
 extern uint32_t gs_clut_ver;
+extern uint32_t gs_clut[256];
+extern uint8_t gs_clut16[256];
 
 enum { CT32 = 0, CT24 = 1, CT16 = 2, CT16S = 10, T8 = 19, T4 = 20, T8H = 27, T4HL = 36, T4HH = 44,
        Z32 = 48, Z24 = 49, Z16 = 50, Z16S = 58 };
@@ -102,6 +104,23 @@ static void rbh_note(uint32_t fbp)
     rbh[k].n++;
 }
 static uint64_t cnt_readback, px_readback, cnt_rtup, px_rtup, cnt_texdec, px_texdec, cnt_texhit, cnt_flush, cnt_wt;
+/* debug: FF12_RBINV=<first frame>[:<last frame>]: one line per read-back (RBI) and per copy put into memory (RBM):
+   frame, reason, what asked (rb_key), the target, pages and pixels (work/readback/inv.py sums them) */
+static int rbi_on = -1;
+static uint64_t rbi_from, rbi_to;
+static int rbi_win(void)
+{
+    if (rbi_on < 0) {
+        const char *e = getenv("FF12_RBINV");
+        rbi_on = e != NULL;
+        if (e) { char *q; rbi_from = strtoull(e, &q, 0); rbi_to = *q == ':' ? strtoull(q + 1, NULL, 0) : ~0ull; }
+    }
+    return rbi_on && hle_frame >= rbi_from && hle_frame <= rbi_to;
+}
+/* RT syncs (memory -> target, rt_upload) by caller: create, read-back, shuffle, copy, texture from a target, draw,
+   display, CLUT (--gpureint); calls and pixels */
+static int rtup_by = 5;
+static uint64_t rtup_n[8], rtup_px[8];
 
 static void psm_page(int psm, int *pw, int *ph)
 {
@@ -541,6 +560,8 @@ typedef struct LzW { BeRt *r; int x, y, w, h; uint32_t *px; struct LzW *next; } 
 static LzW *lz_head, *lz_tail;
 static int lz_n;
 static uint64_t cnt_lz_q, cnt_lz_flush, cnt_lz_drop;
+static void gcl_guard(BeRt *r, int x0, int y0, int x1, int y1);   /* --gpureint: a target's texels about to change */
+static int gbox[4], gbox_on;                       /* the next draw's pixels (lz_pre's guard; else its scissor) */
 static int lz_on(void)
 {
     if (ff12_gpu_lazywt < 0) { const char *e = getenv("FF12_LAZYWT"); ff12_gpu_lazywt = e && *e == '1'; }
@@ -580,6 +601,7 @@ static void lz_drop(BeRt *r)
 }
 static void lz_rt_write(BeRt *r, int x, int y, int w, int h, const uint32_t *px)
 {
+    gcl_guard(r, x, y, x + w, y + h);
     if (!lz_on()) { be_rt_write(r, x, y, w, h, px); return; }
     LzW *e = malloc(sizeof *e);
     uint32_t *c = e ? malloc((size_t)w * h * 4) : NULL;
@@ -594,6 +616,9 @@ static void lz_rt_write(BeRt *r, int x, int y, int w, int h, const uint32_t *px)
 }
 static void lz_pre(const BeDraw *d)                /* before a draw: what it samples, then what it draws into */
 {
+    if (gbox_on) gcl_guard(d->rt, gbox[0], gbox[1], gbox[2], gbox[3]);
+    else gcl_guard(d->rt, d->sx, d->sy, d->sx + d->sw, d->sy + d->sh);
+    gbox_on = 0;
     if (!lz_head) return;
     if (d->tex_rt && d->tex_rt != d->rt) lz_flush(d->tex_rt);
     lz_flush(d->rt);
@@ -637,10 +662,12 @@ static void rt_upload(Rt *r, int all)
         lz_rt_write(r->be, x0, y0, pw, ph, px);
         rt_serial++;
         cnt_rtup++; px_rtup += (uint64_t)pw * ph;
+        rtup_n[rtup_by & 7]++; rtup_px[rtup_by & 7] += (uint64_t)pw * ph;
     }
     free(px);
     be_rt_write_end(r->be);
     r->synced = stamp;
+    rtup_by = 5;                                   /* (the draw's, unless a caller says otherwise) */
 }
 
 static Rt *rt_find(uint32_t fbp, uint32_t fbw, int psm, int create)
@@ -653,13 +680,14 @@ static Rt *rt_find(uint32_t fbp, uint32_t fbw, int psm, int create)
     else {                                         /* the least recently used one */
         r = &rts[0];
         for (int k = 1; k < MAX_RT; k++) if (rts[k].used < r->used) r = &rts[k];
+        if (r->be) gcl_guard(r->be, 0, 0, r->w, r->h);   /* --gpureint: GPU CLUT entries there into the snapshot */
         lz_drop(r->be);
         be_rt_free(r->be);
     }
     memset(r, 0, sizeof *r);
     r->fbp = fbp; r->fbw = fbw; r->psm = psm; r->w = (int)(fbw ? fbw : 1) * 64; r->h = RT_H;
     r->be = be_rt_new(r->w, r->h);
-    rt_upload(r, 1);                               /* starts as what GS memory holds there */
+    rtup_by = 0; rt_upload(r, 1);                               /* starts as what GS memory holds there */
     r->used = ++use_clock;
     LOG("GPU: render target %d: page %03x, %dx%d, psm %d\n", (int)(r - rts), fbp, r->w, r->h, psm);
     return r;
@@ -683,7 +711,7 @@ static void rt_readback(Rt *r)
 {
     PZ_SCOPE(gpurb);
     ff12_gpu_flush();
-    rt_upload(r, 0);
+    rtup_by = 1; rt_upload(r, 0);
     int pw, ph, me = (int)(r - rts) + 1;
     rt_page_dims(r, &pw, &ph);
     /* any wanted page of this target (the first read waits for the GPU) */
@@ -698,8 +726,10 @@ static void rt_readback(Rt *r)
     if (bx1 < 0) { stamp++; r->synced = stamp; return; }
     uint32_t *px = malloc((size_t)pw * ph * 4);
     if (!px) return;
+    int rbi_pages = 0, rbi_p0 = -1;
     RT_FOR_PAGES(r, p, x0, y0, pw, ph) {           /* page by page: CPU reads of GPU memory are slow (only the wanted) */
         if (page_rt[p] != me || !want[p]) continue;
+        if (!rbi_pages++) rbi_p0 = p;
         int skipm = lz_on() && r->psm == CT32;      /* memory's current blocks (page_mblk) are left as they are */
         if (!skipm) lz_flush(r->be);
         be_rt_read(r->be, x0, y0, pw, ph, px);
@@ -740,6 +770,9 @@ static void rt_readback(Rt *r)
     free(px);
     stamp++;
     r->synced = stamp;                             /* it had memory's newer pages already (rt_upload above) */
+    if (rbi_win())
+        LOG("RBI f%llu %s key %011llx rt %03x fbw %u psm %d pages %d first %03x px %d\n", (unsigned long long)hle_frame,
+            rb_why, (unsigned long long)rb_key, r->fbp, r->fbw, r->psm, rbi_pages, rbi_p0, rbi_pages * pw * ph);
 }
 
 static Rt *cur_rt_for_pages;
@@ -785,6 +818,9 @@ static void cpy_materialize(Cpy *c)
 {
     PZ_SCOPE(gpurb);
     ff12_gpu_flush();
+    if (rbi_win())
+        LOG("RBM f%llu %s key %011llx copy to %04x bw %u %d,%d %dx%d\n", (unsigned long long)hle_frame, rb_why,
+            (unsigned long long)rb_key, c->dbp, c->dbw, c->dx, c->dy, c->w, c->h);
     uint32_t *px = malloc((size_t)c->sw * c->sh * 4);
     if (px) {
         be_rt_read(c->snap, 0, 0, c->sw, c->sh, px);
@@ -915,6 +951,10 @@ static void quad_copy(BeRt *dst, int dw, int dh, int x0, int y0, BeRt *src, int 
    else has written a render target since: the shuffle writes B and A only, so the snapshot's R and G stay right), then
    each block drawn back with B and A from R and G (the alpha as the target keeps it: values over 0x80 clamp). The
    blocks follow each other into the same target (on GXM a target switch is a scene). 1 if done. FF12_NO_GPUSHUF: off. */
+static const uint8_t bt32i[32][2] = {{0, 0}, {1, 0}, {0, 1}, {1, 1}, {2, 0}, {3, 0}, {2, 1}, {3, 1}, {0, 2}, {1, 2},
+                                     {0, 3}, {1, 3}, {2, 2}, {3, 2}, {2, 3}, {3, 3}, {4, 0}, {5, 0}, {4, 1}, {5, 1},
+                                     {6, 0}, {7, 0}, {6, 1}, {7, 1}, {4, 2}, {5, 2}, {4, 3}, {5, 3}, {6, 2}, {7, 2},
+                                     {6, 3}, {7, 3}};   /* block -> (x, y) in 8 x 8 units in its CT32 page */
 static uint64_t cnt_shuf, cnt_shuf_snap;
 static int gpu_shuffle(uint32_t bp)
 {
@@ -922,10 +962,6 @@ static int gpu_shuffle(uint32_t bp)
     static BeRt *snap, *snap_of;
     static int snap_w, snap_h;
     static uint64_t snap_serial;
-    static const uint8_t bt32i[32][2] = {{0, 0}, {1, 0}, {0, 1}, {1, 1}, {2, 0}, {3, 0}, {2, 1}, {3, 1}, {0, 2}, {1, 2},
-                                         {0, 3}, {1, 3}, {2, 2}, {3, 2}, {2, 3}, {3, 3}, {4, 0}, {5, 0}, {4, 1}, {5, 1},
-                                         {6, 0}, {7, 0}, {6, 1}, {7, 1}, {4, 2}, {5, 2}, {4, 3}, {5, 3}, {6, 2}, {7, 2},
-                                         {6, 3}, {7, 3}};   /* block -> (x, y) in 8 x 8 units in its CT32 page */
     if (off < 0) off = getenv("FF12_NO_GPUSHUF") != NULL;
     if (off) return 0;
     Rt *rs = rt_of_page((int)((bp >> 5) & 511));
@@ -937,7 +973,7 @@ static int gpu_shuffle(uint32_t bp)
     ff12_gpu_flush();
     max_ver_acc = 0;                               /* memory newer than the target: the target first */
     rt_pages(rs, acc_max_ver);
-    if (max_ver_acc > rs->synced) rt_upload(rs, 0);
+    if (max_ver_acc > rs->synced) { rtup_by = 2; rt_upload(rs, 0); }
     if (!snap || snap_of != rs->be || snap_serial != rt_serial || snap_w != rs->w || snap_h != rs->h) {
         if (!snap || snap_w != rs->w || snap_h != rs->h) {
             be_rt_free(snap);
@@ -977,7 +1013,7 @@ int ff12_gpu_copy(uint32_t sbp, uint32_t sbw, int spsm, int sx, int sy, uint32_t
     if (rt_of_page((int)((sbp >> 5) & 511)) != rs) return 0;
     max_ver_acc = 0;                               /* the source as memory has it newer */
     rt_pages(rs, acc_max_ver);
-    if (max_ver_acc > rs->synced) rt_upload(rs, 0);
+    if (max_ver_acc > rs->synced) { rtup_by = 3; rt_upload(rs, 0); }
     /* the destination's pages: whole blocks only, none of them a render target's */
     ct32_blocks(dbp, dbw, dx, dy, w, h);
     for (int k = 0; k < blk_n; k++) if (page_rt[blk_list[k]] || blk_touch[blk_list[k]] != blk_full[blk_list[k]]) return 0;
@@ -1007,6 +1043,194 @@ int ff12_gpu_copy(uint32_t sbp, uint32_t sbw, int spsm, int sx, int sy, uint32_t
     for (int k = 0; k < blk_n; k++) page_cpy[blk_list[k]]++;
     cnt_cpy_gpu++;
     return 1;
+}
+
+/* ------------------------------------------------------------------ GPU CLUTs (--gpureint 1, host FF12_GPUREINT=1)
+   A CLUT load (CT32 / CT24 entries, CSM1 or CSM2) whose entries lie in blocks only a CT32 render target holds (the GPU
+   drew them, memory lacks them) does not read the target back. Each entry is a pixel of the CLUT (CSM1 T8: 16 x 16
+   with index bits 3 and 4 swapped, T4: 8 x 2 at entry CSA * 16; CSM2: a row of the buffer from TEXCLUT), addressed as
+   the CPU load reads it (rd_pix CT32, width 1): its block's page in the target and its place in the page (bt32i) give
+   its texel. Entries in blocks memory has are read from memory as before; the others are looked up on the GPU: the
+   batch's palette gets a per-entry table (pidx_tex: the entry's texel) and the shader samples the target there
+   (u_palon 2). The GS latched the CLUT at the load: before anything writes those texels of the target (a draw over
+   them, a write into the target there, its eviction) they are copied on the GPU into a 16 x 16 snapshot (entry e at
+   (e & 15, e >> 4), gcl_snap) and looked up there. No CPU wait, no CPU decode, and the target need not first take
+   memory's newer pages (the read-back's RT sync); the cost is a small GPU copy when the target changes there. */
+int ff12_gpu_reint = -1;
+static int reint_on(void)
+{
+    if (ff12_gpu_reint < 0) {
+        const char *e = getenv("FF12_GPUREINT");
+        ff12_gpu_reint = e ? atoi(e) : 0;
+    }
+    return ff12_gpu_reint > 0;
+}
+int ff12_gpu_reint_on(void) { return reint_on(); }
+static BeRt *gcl_src;                              /* the texture the GPU entries are in: gcl_rt's, or gcl_snap */
+static Rt *gcl_rt;                                 /* (NULL: the snapshot) */
+static uint8_t gcl_on[256];                        /* the CLUT buffer's entries looked up on the GPU */
+static int16_t gcl_x[256], gcl_y[256];             /* their texels in gcl_src */
+static int gcl_n;                                  /* how many */
+static int gcl_bx0, gcl_by0, gcl_bx1, gcl_by1;     /* their texels' box (a quick test for the guard) */
+static BeRt *gcl_snap;                             /* 16 x 16 */
+static uint32_t gcl_gen = 1;                       /* bumped when gcl_* change (the batch's pidx_tex follows) */
+static Rt *gpr_rt;                                 /* the last probe's answer: its target, entries, texels */
+static uint8_t gpr_on[256];
+static int16_t gpr_x[256], gpr_y[256];
+static int gpr_n;
+/* loads with GPU entries, entries, snapshots, CPU fallbacks (no snapshot memory), probes refused: target not CT32,
+   two targets, outside the target, a pending copy there */
+static uint64_t cnt_gcl[8];
+static void gcl_box(void)
+{
+    gcl_bx0 = gcl_by0 = 1 << 30; gcl_bx1 = gcl_by1 = -1;
+    for (int e = 0; e < 256; e++) {
+        if (!gcl_on[e]) continue;
+        if (gcl_x[e] < gcl_bx0) gcl_bx0 = gcl_x[e];
+        if (gcl_y[e] < gcl_by0) gcl_by0 = gcl_y[e];
+        if (gcl_x[e] + 1 > gcl_bx1) gcl_bx1 = gcl_x[e] + 1;
+        if (gcl_y[e] + 1 > gcl_by1) gcl_by1 = gcl_y[e] + 1;
+    }
+}
+/* w x 1 texels of src (sw x sh) from (x, y) into the snapshot at (X, Y) (a GPU copy; the source's pending lazy writes
+   are not needed: GPU-only blocks have none) */
+static void gcl_run(BeRt *src, int sw, int sh, int X, int Y, int x, int y, int w)
+{
+    BeDraw d;
+    memset(&d, 0, sizeof d);
+    d.rt = gcl_snap; d.cmask = 15; d.sx = X; d.sy = Y; d.sw = w; d.sh = 1; d.tex_rt = src;
+    d.tsize[0] = d.tsize[2] = (float)sw; d.tsize[1] = d.tsize[3] = (float)sh;
+    d.toff[2] = 128.0f; d.toff[3] = 1.0f;
+    d.mode[0] = 1.0f; d.mode[1] = 1.0f; d.mode[2] = 1.0f; d.mode[3] = 5.0f;     /* DECAL + alpha, texel coords, clamp */
+    d.afix = -1.0f;
+    float X0 = (float)X, Y0 = (float)Y, X1 = (float)(X + w), Y1 = (float)(Y + 1);
+    float S0 = (float)x, T0 = (float)y, S1 = (float)(x + w), T1 = (float)(y + 1);
+    Vtx q[6] = {{X0, Y0, 0, {255, 255, 255, 128}, S0, T0, 1, 1.0f}, {X1, Y0, 0, {255, 255, 255, 128}, S1, T0, 1, 1.0f},
+                {X0, Y1, 0, {255, 255, 255, 128}, S0, T1, 1, 1.0f}, {X1, Y0, 0, {255, 255, 255, 128}, S1, T0, 1, 1.0f},
+                {X1, Y1, 0, {255, 255, 255, 128}, S1, T1, 1, 1.0f}, {X0, Y1, 0, {255, 255, 255, 128}, S0, T1, 1, 1.0f}};
+#ifndef HLE_VITA
+    sct_kind = "gclsnap";
+#endif
+    be_draw(&d, q, 6);
+}
+/* entries (on[e]) at texels (x[e], y[e]) of src into the snapshot: runs of consecutive texels per row of 16 */
+static void gcl_copy(BeRt *src, int sw, int sh, const uint8_t *on, int16_t *x, int16_t *y)
+{
+    for (int row = 0; row < 16; row++)
+        for (int i = 0; i < 16;) {
+            int e = row * 16 + i;
+            if (!on[e]) { i++; continue; }
+            int j = i + 1;
+            while (j < 16 && on[row * 16 + j] && x[row * 16 + j] == x[e] + (j - i) && y[row * 16 + j] == y[e]) j++;
+            gcl_run(src, sw, sh, i, row, x[e], y[e], j - i);
+            for (int k = i; k < j; k++) { x[row * 16 + k] = (int16_t)k; y[row * 16 + k] = (int16_t)row; }
+            i = j;
+        }
+}
+/* no snapshot memory: the GPU entries read back into the CLUT buffer (the old way: waits for the GPU) */
+static void gcl_to_cpu(void)
+{
+    for (int e = 0; e < 256; e++) {
+        if (!gcl_on[e]) continue;
+        uint32_t c;
+        be_rt_read(gcl_src, gcl_x[e], gcl_y[e], 1, 1, &c);
+        uint32_t a = ((c >> 24) * 128 + 127) / 255;
+        gs_clut[e] = (c & 0xFFFFFFu) | a << 24;
+        gs_clut16[e] = 0;
+        gcl_on[e] = 0;
+    }
+    gcl_n = 0; gcl_src = NULL; gcl_rt = NULL; gcl_gen++;
+    gs_clut_ver++;
+    cnt_gcl[3]++;
+}
+/* the GPU entries into the snapshot (their texels in the target are about to change, or a second source joins) */
+static void gcl_to_snap(void)
+{
+    if (!gcl_n || !gcl_rt) return;
+    if (!gcl_snap) gcl_snap = be_rt_new(16, 16);
+    if (!gcl_snap) { gcl_to_cpu(); return; }
+    gcl_copy(gcl_src, gcl_rt->w, gcl_rt->h, gcl_on, gcl_x, gcl_y);
+    gcl_src = gcl_snap; gcl_rt = NULL; gcl_gen++;
+    gcl_box();
+    cnt_gcl[2]++;
+}
+/* r's texels [x0, x1) x [y0, y1) are about to change */
+static void gcl_guard(BeRt *r, int x0, int y0, int x1, int y1)
+{
+    if (!gcl_n || !gcl_rt || r != gcl_src) return;
+    if (gcl_bx0 >= x1 || gcl_bx1 <= x0 || gcl_by0 >= y1 || gcl_by1 <= y0) return;
+    for (int e = 0; e < 256; e++)
+        if (gcl_on[e] && gcl_x[e] >= x0 && gcl_x[e] < x1 && gcl_y[e] >= y0 && gcl_y[e] < y1) { gcl_to_snap(); return; }
+}
+/* a CLUT load (ff12_gs.c clut_load: cbp, cpsm, CSM, n entries into the buffer from entry base; CSM2: from (cx, cy) of a
+   row): the number of entries the GPU gives (gpr_*), 0 when the load needs only memory or cannot go to the GPU (then
+   it reads as before) */
+int ff12_gpu_clut_probe(uint32_t cbp, int cpsm, int csm, int n, int base, int cx, int cy)
+{
+    gpr_n = 0; gpr_rt = NULL;
+    if (!ff12_gpu_on || !reint_on() || (cpsm != CT32 && cpsm != CT24) || n <= 0 || n > 256) return 0;
+    Rt *r = NULL;
+    memset(gpr_on, 0, sizeof gpr_on);
+    for (int i = 0; i < n; i++) {
+        int x, y;                                  /* the CLUT pixel, as clut_load reads it (CT32, width 1) */
+        if (!csm) {
+            if (n == 256) { int p = (i & 0xE7) | ((i & 0x08) << 1) | ((i & 0x10) >> 1); x = p & 15; y = p >> 4; }
+            else { x = i & 7; y = i >> 3; }
+        } else { x = cx + i; y = cy; }
+        uint32_t a = (cbp + ((uint32_t)(y >> 5) + (uint32_t)(x >> 6)) * 32u + blk32[(y >> 3) & 3][(x >> 3) & 7]) & 0x3FFFu;
+        int p = (int)(a >> 5), b = (int)(a & 31);
+        if (ncpy_live && page_cpy[p]) { cnt_gcl[7]++; return 0; }   /* a pending copy writes there: as before */
+        if (!page_rt[p] || (page_mblk[p] >> b & 1)) continue;        /* memory has this block */
+        Rt *q = &rts[page_rt[p] - 1];
+        if (q->psm != CT32 || !q->fbw) { cnt_gcl[4]++; return 0; }
+        if (r && q != r) { cnt_gcl[5]++; return 0; }
+        r = q;
+        uint32_t rel = ((uint32_t)p - r->fbp) & 511;
+        int tx = (int)(rel % r->fbw) * 64 + bt32i[b][0] * 8 + (x & 7), ty = (int)(rel / r->fbw) * 32 + bt32i[b][1] * 8 + (y & 7);
+        if (tx >= r->w || ty >= r->h) { cnt_gcl[6]++; return 0; }
+        int e = (base + i) & 255;
+        gpr_on[e] = 1; gpr_x[e] = (int16_t)tx; gpr_y[e] = (int16_t)ty;
+        gpr_n++;
+    }
+    gpr_rt = r;
+    return gpr_n;
+}
+/* the GPU entries now (the CLUT buffer's other entries are the CPU's) */
+int ff12_gpu_clut_gpu(int e) { return gcl_on[e & 255]; }
+/* the load is in the CLUT buffer now (after the flush of the draws queued with the old one): its entries (n from base)
+   are memory's values, or (gpu: the probe's answer is for this load) the GPU's where the probe said */
+void ff12_gpu_clut_commit(int n, int base, int gpu)
+{
+    if (!ff12_gpu_on) return;
+    int had = 0;
+    for (int i = 0; i < n && i < 256; i++) {       /* the entries this load wrote: no longer the old GPU ones */
+        int e = (base + i) & 255;
+        if (gcl_on[e]) { gcl_on[e] = 0; gcl_n--; had = 1; }
+    }
+    if (!gpu || !gpr_rt || !gpr_n) {
+        if (had) { gcl_gen++; if (!gcl_n) { gcl_src = NULL; gcl_rt = NULL; } else gcl_box(); }
+        return;
+    }
+    cnt_gcl[0]++;
+    cnt_gcl[1] += (uint64_t)gpr_n;
+    if (gcl_n && gcl_src != gpr_rt->be) {          /* two sources: the older entries into the snapshot, these too */
+        gcl_to_snap();
+        if (gcl_n && gcl_src == gcl_snap) {
+            int16_t x[256], y[256];
+            memcpy(x, gpr_x, sizeof x); memcpy(y, gpr_y, sizeof y);
+            gcl_copy(gpr_rt->be, gpr_rt->w, gpr_rt->h, gpr_on, x, y);
+            for (int e = 0; e < 256; e++)
+                if (gpr_on[e]) { gcl_on[e] = 1; gcl_x[e] = x[e]; gcl_y[e] = y[e]; gcl_n++; }
+            gcl_gen++;
+            gcl_box();
+            return;
+        }
+    }
+    if (!gcl_n) { gcl_src = gpr_rt->be; gcl_rt = gpr_rt; }
+    for (int e = 0; e < 256; e++)
+        if (gpr_on[e]) { gcl_on[e] = 1; gcl_x[e] = gpr_x[e]; gcl_y[e] = gpr_y[e]; gcl_n++; }
+    gcl_gen++;
+    gcl_box();
 }
 
 /* the transfer in progress writes these blocks through to their target (ff12_gpu_image, once memory has them) */
@@ -1780,7 +2004,7 @@ static Rt *tex_from_rt_(uint64_t t0, int *offx, int *offy, const char **why)
     if (dirty_rt_acc) { *why = "another target's pages inside"; return NULL; }
     max_ver_acc = 0;
     rt_pages(r, acc_max_ver);
-    if (max_ver_acc > r->synced) rt_upload(r, 0);
+    if (max_ver_acc > r->synced) { rtup_by = 4; rt_upload(r, 0); }
     return r;
 }
 
@@ -1844,6 +2068,10 @@ static void ext_add(const Vtx *v, int n, int fst)
 static int sb_on, sb_nbv, sb_nbi;                  /* sb_nbv / sb_nbi: the vertices / indices before the boundary */
 static float sb_x0, sb_y0, sb_x1, sb_y1, sb_ex[4];   /* sb_ex: the extents before the boundary */
 static BeTex *pal_tex;
+static BeTex *pidx_tex;                            /* --gpureint: the GPU CLUT entries' texels (palon 2) */
+static uint32_t pidx_gen;
+static int pidx_off, pidx_n;
+static uint64_t cnt_gcl_draws;
 static uint32_t pal_ver = ~0u;
 static uint64_t pal_texa;
 static int pal_psm = -1, pal_off = -1;
@@ -1866,6 +2094,10 @@ int ff12_gpu_init(void)
     LOG("GPU: render-target sync method %d (--rtsync)\n", ff12_gpu_rtsync);
     if (!be_init()) return 0;
     pal_tex = be_tex_new(256, 1, BE_RGBA8, NULL);
+    if (reint_on()) {
+        pidx_tex = be_tex_new(256, 1, BE_RGBA8, NULL);
+        LOG("GPU: --gpureint %d (CLUTs in render targets looked up on the GPU, not read back)\n", ff12_gpu_reint);
+    }
     batch_mem();
     ff12_gpu_on = 1;
     LOG("GPU: back-end on (%s)\n", be_name());
@@ -2010,6 +2242,26 @@ void ff12_gpu_flush(void)
     uint32_t fbmsk = (uint32_t)(k->frame >> 32);
     d.cmask = ((fbmsk & 0xFF) != 0xFF) | ((fbmsk & 0xFF00) != 0xFF00) << 1 | ((fbmsk & 0xFF0000) != 0xFF0000) << 2 |
               ((fbmsk & 0xFF000000u) != 0xFF000000u) << 3;
+    if (gcl_n && gcl_rt == r) {                    /* --gpureint: the GPU CLUT's texels in this target, drawn over? */
+        int gx0 = sx0, gy0 = sy0, gx1 = sx1 + 1, gy1 = sy1 + 1;
+        if (!native && bb_x0 > -1e8f) {            /* the batch's box (all its runs) within the scissor */
+            float b0 = bb_x0, b1 = bb_y0, b2 = bb_x1, b3 = bb_y1;
+            for (int ru = 0; ru < nrun; ru++) {
+                if (run_box[ru][0] < b0) b0 = run_box[ru][0];
+                if (run_box[ru][1] < b1) b1 = run_box[ru][1];
+                if (run_box[ru][2] > b2) b2 = run_box[ru][2];
+                if (run_box[ru][3] > b3) b3 = run_box[ru][3];
+            }
+            int m0 = (int)floorf(b0) - 1, m1 = (int)floorf(b1) - 1, m2 = (int)ceilf(b2) + 1, m3 = (int)ceilf(b3) + 1;
+            if (m0 > gx0) gx0 = m0;
+            if (m1 > gy0) gy0 = m1;
+            if (m2 < gx1) gx1 = m2;
+            if (m3 < gy1) gy1 = m3;
+        }
+        gcl_guard(r->be, gx0, gy0, gx1, gy1);
+        gbox[0] = gx0; gbox[1] = gy0; gbox[2] = gx1; gbox[3] = gy1;
+        gbox_on = 1;                               /* (lz_pre's guard: the same box) */
+    }
     d.afix = -1.0f;
     if (k->prim_bits & 64) blend_setup(&d, k->alpha);
     if (k->prim_bits & 16) {
@@ -2142,6 +2394,32 @@ void ff12_gpu_flush(void)
             d.pal = pal_tex;
         }
         d.palon = palon ? 1.0f : 0.0f;
+        if (palon && gcl_n && pidx_tex) {          /* --gpureint: entries from a target (or the snapshot) */
+            int ppsm = (tpsm == T4 || tpsm == T4HL || tpsm == T4HH) ? T4 : T8;
+            int off = ppsm == T4 ? (int)((k->tex0 >> 56) & 31) * 16 : 0;
+            int ne = ppsm == T4 ? 16 : 256, any = 0;
+            for (int i = 0; i < ne && !any; i++) any = gcl_on[(off + i) & 255];
+            if (any && gcl_src == d.rt) gcl_to_snap();   /* never sample the target being drawn */
+            if (any && gcl_n) {
+                if (pidx_gen != gcl_gen || pidx_off != off || pidx_n != ne) {
+                    static uint32_t pi[256];
+                    memset(pi, 0, sizeof pi);
+                    for (int i = 0; i < ne; i++) {
+                        int e = (off + i) & 255;
+                        if (!gcl_on[e]) continue;
+                        uint32_t x = (uint32_t)gcl_x[e], y = (uint32_t)gcl_y[e];
+                        pi[i] = (x & 255) | ((x >> 8) & 15) << 8 | ((y >> 8) & 15) << 12 | (y & 255) << 16 | 0xFF000000u;
+                    }
+                    be_tex_write(pidx_tex, 0, 0, 256, 1, pi);
+                    pidx_gen = gcl_gen; pidx_off = off; pidx_n = ne;
+                }
+                d.palon = 2.0f;
+                d.pidx = pidx_tex;
+                d.pal_rt = gcl_src;
+                d.prtsz[0] = (float)(gcl_rt ? gcl_rt->w : 16); d.prtsz[1] = (float)(gcl_rt ? gcl_rt->h : 16);
+                cnt_gcl_draws++;
+            }
+        }
         d.tsize[0] = (float)tw; d.tsize[1] = (float)th; d.tsize[2] = bw; d.tsize[3] = bh;
         d.toff[0] = (float)ox; d.toff[1] = (float)oy; d.toff[2] = ascale; d.toff[3] = 1.0f;
         int wms = (int)(k->clamp & 3), wmt = (int)((k->clamp >> 2) & 3);
@@ -2919,7 +3197,7 @@ static Rt *display_rt(uint64_t dispfb)
     lz_flush(r->be);
     max_ver_acc = 0;
     rt_pages(r, acc_max_ver);
-    if (max_ver_acc > r->synced) rt_upload(r, 0);
+    if (max_ver_acc > r->synced) { rtup_by = 6; rt_upload(r, 0); }
     lz_flush(r->be);
     return r;
 }
@@ -3002,6 +3280,20 @@ void ff12_gpu_stats(void)
             memset(h, 0, sizeof hdec);
         }
     }
+    LOG("GPU RT syncs by caller (calls/Kpx): create %llu/%llu, read-back %llu/%llu, shuffle %llu/%llu, copy %llu/%llu, "
+        "texture from target %llu/%llu, draw %llu/%llu, display %llu/%llu, CLUT %llu/%llu\n",
+        (unsigned long long)rtup_n[0], (unsigned long long)(rtup_px[0] >> 10), (unsigned long long)rtup_n[1],
+        (unsigned long long)(rtup_px[1] >> 10), (unsigned long long)rtup_n[2], (unsigned long long)(rtup_px[2] >> 10),
+        (unsigned long long)rtup_n[3], (unsigned long long)(rtup_px[3] >> 10), (unsigned long long)rtup_n[4],
+        (unsigned long long)(rtup_px[4] >> 10), (unsigned long long)rtup_n[5], (unsigned long long)(rtup_px[5] >> 10),
+        (unsigned long long)rtup_n[6], (unsigned long long)(rtup_px[6] >> 10), (unsigned long long)rtup_n[7],
+        (unsigned long long)(rtup_px[7] >> 10));
+    if (ff12_gpu_reint > 0)
+        LOG("GPU CLUTs on the GPU (--gpureint): loads %llu, entries %llu, batches %llu, snapshots %llu, read back (no "
+            "snapshot) %llu; as before: target not CT32 %llu, two targets %llu, outside %llu, pending copy %llu\n",
+            (unsigned long long)cnt_gcl[0], (unsigned long long)cnt_gcl[1], (unsigned long long)cnt_gcl_draws,
+            (unsigned long long)cnt_gcl[2], (unsigned long long)cnt_gcl[3], (unsigned long long)cnt_gcl[4],
+            (unsigned long long)cnt_gcl[5], (unsigned long long)cnt_gcl[6], (unsigned long long)cnt_gcl[7]);
     LOG("GPU stats @frame %llu: %llu prims, %llu flushes, %llu tris; read-backs %llu (%llu px), RT uploads %llu "
         "(%llu px), texture decodes %llu (%llu px), cache hits %llu; %d RTs, %d textures; read-backs by upload %llu, "
         "texture %llu, CLUT %llu, other %llu; direct texture updates %llu (%llu px); blocks written through %llu; textures found by content %llu (%llu px); copies on the GPU %llu (into memory %llu, dropped %llu), block shuffles %llu (snapshots %llu); direct updates skipped (same data) %llu (%llu px)\n",

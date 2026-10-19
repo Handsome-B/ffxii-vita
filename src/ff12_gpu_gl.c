@@ -28,22 +28,22 @@ struct BeZb { GLuint rb; };
 #define FS_TYPE GL_FRAGMENT_SHADER
 #endif
 static GLuint prog;
-static GLint u_scale, u_tsize, u_toff, u_mode, u_clamp, u_atest, u_afix, u_tex, u_pal, u_palon;
+static GLint u_scale, u_tsize, u_toff, u_mode, u_clamp, u_atest, u_afix, u_tex, u_pal, u_palon, u_pidx, u_prt, u_prtsz;
 /* the native render modes' program (the same fragment shader): its uniform locations, swapped in by use_prog */
 static GLuint prog_g, prog_n, prog_n2;
-static GLint loc[3][10], un_m[4], un_cs, un_par, un_xf, u2_m[4], u2_l[6], u2_k[7], u2_par, u2_xf;
+static GLint loc[3][13], un_m[4], un_cs, un_par, un_xf, u2_m[4], u2_l[6], u2_k[7], u2_par, u2_xf;
 static void use_prog(int native)
 {
     GLint *l = loc[native];
     prog = native == 2 ? prog_n2 : native ? prog_n : prog_g;
     u_scale = l[0]; u_tsize = l[1]; u_toff = l[2]; u_mode = l[3]; u_clamp = l[4]; u_atest = l[5]; u_afix = l[6];
-    u_tex = l[7]; u_pal = l[8]; u_palon = l[9];
+    u_tex = l[7]; u_pal = l[8]; u_palon = l[9]; u_pidx = l[10]; u_prt = l[11]; u_prtsz = l[12];
 }
 static void get_locs(GLuint p, GLint *l)
 {
-    static const char *const nm[10] = {"u_scale", "u_tsize", "u_toff", "u_mode", "u_clamp", "u_atest", "u_afix", "u_tex",
-                                       "u_pal", "u_palon"};
-    for (int i = 0; i < 10; i++) l[i] = glGetUniformLocation(p, nm[i]);
+    static const char *const nm[13] = {"u_scale", "u_tsize", "u_toff", "u_mode", "u_clamp", "u_atest", "u_afix", "u_tex",
+                                       "u_pal", "u_palon", "u_pidx", "u_prt", "u_prtsz"};
+    for (int i = 0; i < 13; i++) l[i] = glGetUniformLocation(p, nm[i]);
 }
 enum { a_pos, a_col, a_stq, a_w };
 
@@ -186,6 +186,9 @@ int be_init(void)
     u_tex = glGetUniformLocation(prog, "u_tex");
     u_pal = glGetUniformLocation(prog, "u_pal");
     u_palon = glGetUniformLocation(prog, "u_palon");
+    u_pidx = glGetUniformLocation(prog, "u_pidx");
+    u_prt = glGetUniformLocation(prog, "u_prt");
+    u_prtsz = glGetUniformLocation(prog, "u_prtsz");
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
     return 1;
 }
@@ -448,6 +451,15 @@ static void draw_any(const BeDraw *d, const Vtx *v, int n, const VtxN *vn, const
         if (d->palon > 0.5f && d->pal) {
             glActiveTexture(GL_TEXTURE1);
             glBindTexture(GL_TEXTURE_2D, d->pal->tex);
+            if (d->palon > 1.5f && d->pidx && d->pal_rt) {   /* --gpureint: entries from a target's texels */
+                glActiveTexture(GL_TEXTURE2);
+                glBindTexture(GL_TEXTURE_2D, d->pidx->tex);
+                glActiveTexture(GL_TEXTURE3);
+                glBindTexture(GL_TEXTURE_2D, d->pal_rt->tex);
+                glUniform1i(u_pidx, 2);
+                glUniform1i(u_prt, 3);
+                glUniform4fv(u_prtsz, 1, d->prtsz);
+            }
             glActiveTexture(GL_TEXTURE0);
         }
         glBindTexture(GL_TEXTURE_2D, tex);

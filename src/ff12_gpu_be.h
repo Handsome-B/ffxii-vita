@@ -54,6 +54,12 @@ typedef struct {
     BeTex *tex;                                    /* the texture sampled, or */
     BeRt *tex_rt;                                  /* a render target sampled (== rt: a copy of it before the draw) */
     BeTex *pal;                                    /* the palette (palon) */
+    /* palon 2 (--gpureint 1, a CLUT on the GPU): entry i's texel in pal_rt where pidx's entry i has alpha 255 (R: x low
+       8 bits, G: x >> 8 | (y >> 8) << 4, B: y low 8 bits); its alpha in the target's / 128 domain. prtsz: pal_rt's
+       width, height */
+    BeTex *pidx;
+    BeRt *pal_rt;
+    float prtsz[4];
     /* the fragment shader's uniforms (see the shaders in ff12_gpu_shaders.h) */
     float tsize[4], toff[4], mode[4], clampr[4], atest[4], afix, palon;
     int pass2;                                     /* the alpha test's failing pixels drawn again: 0 no, 1 without

@@ -544,7 +544,8 @@ HLE_FN(ff12_snd_cmd)
    overlap; sceGxm reads the target's pixel for ZB_ONLY and RGB_ONLY),
    --texpool N (GPU textures pooled by content: 1 on with 24 MB, N > 1: N MB; default 0, host FF12_TEXPOOL=N),
    --gsmem 1 (GS memory written block by block when read: pending uploads swizzled only where read; default 0, host
-   FF12_GSMEM=1) */
+   FF12_GSMEM=1), --gpureint 1 (CLUTs that lie in GPU-drawn blocks of a render target looked up on the GPU instead of
+   read back; default 0, host FF12_GPUREINT=1) */
 int ff12_vu1prof_opt, ff12_gsprof_opt, ff12_gsnull_opt;   /* (--gsnull: vita/ff12_gfxq.c) */
 int hle_pack_host_arg(int argc, char **argv, int *i)
 {
@@ -561,6 +562,7 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     if (!strcmp(argv[*i], "--lazywt") && *i + 1 < argc) { extern int ff12_gpu_lazywt; ff12_gpu_lazywt = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--texpool") && *i + 1 < argc) { extern int ff12_texpool; ff12_texpool = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--gsmem") && *i + 1 < argc) { extern int ff12_gsmem; ff12_gsmem = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--gpureint") && *i + 1 < argc) { extern int ff12_gpu_reint; ff12_gpu_reint = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--gsprof") && *i + 1 < argc) { ff12_gsprof_opt = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--gsnull") && *i + 1 < argc) { ff12_gsnull_opt = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--gsthread") && *i + 1 < argc) { ff12_gfxq_on = atoi(argv[++*i]); return 1; }

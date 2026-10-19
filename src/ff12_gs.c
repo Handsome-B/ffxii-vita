@@ -1060,6 +1060,9 @@ static void trx_start(void)
         {
             extern void ff12_gpu_why(const char *);
             ff12_gpu_why("copy");
+            extern void ff12_gpu_why_key(uint64_t);
+            ff12_gpu_why_key(sbp | (uint64_t)spsm << 14 | (uint64_t)dpsm << 20 | (uint64_t)(w & 4095) << 26 |
+                             (uint64_t)(h & 4095) << 38);
             ff12_gpu_mem_read(sbp, sbw, spsm, sx, sy, w, h);
             ff12_gpu_why("?");
         }
@@ -1216,7 +1219,7 @@ static void clut_load(uint64_t tex0)
         if (always || csm || ff12_gpu_pending_overlaps(cbp >> 5, 2)) ff12_gpu_flush();
         else pend = 1;
     }
-    int rpsm = cpsm == CT32 || cpsm == CT24 ? CT32 : cpsm, lst = 0;
+    int rpsm = cpsm == CT32 || cpsm == CT24 ? CT32 : cpsm, lst = 0, gpu = 0;
     int base = (n == 16) ? csa * 16 : 0;
     uint32_t nc[256];
     uint8_t nc16[256];
@@ -1243,8 +1246,13 @@ static void clut_load(uint64_t tex0)
     extern void ff12_gpu_why(const char *);
     ff12_gpu_why("clut");
     extern void ff12_gpu_why_key(uint64_t);
-    ff12_gpu_why_key(cbp | (uint64_t)cpsm << 16 | (uint64_t)psm << 24);
-    ff12_gpu_mem_read(cbp, 1, cpsm == CT32 || cpsm == CT24 ? CT32 : cpsm, 0, 0, 16, 16);
+    ff12_gpu_why_key(cbp | (uint64_t)cpsm << 16 | (uint64_t)psm << 24 | (uint64_t)csm << 30 | (uint64_t)csa << 32);
+    /* --gpureint 1: entries only a render target holds are looked up on the GPU (no read-back; their values here are
+       placeholders, the load always counts as a change) */
+    extern int ff12_gpu_clut_probe(uint32_t cbp, int cpsm, int csm, int n, int base, int cx, int cy);
+    gpu = ff12_gpu_on ? ff12_gpu_clut_probe(cbp, cpsm, csm, n, base, (int)(gs_regs.texclut & 63) * 16,
+                                                (int)((gs_regs.texclut >> 12) & 1023)) : 0;
+    if (!gpu) ff12_gpu_mem_read(cbp, 1, cpsm == CT32 || cpsm == CT24 ? CT32 : cpsm, 0, 0, 16, 16);
     const uint8_t *lin = csm ? NULL : gs_pending_rect(cbp, 1, rpsm, n == 256 ? 16 : 8, n == 256 ? 16 : 2, &lst);
     gs_need_why = 3;
     if (lin) ;                                       /* the transfer that wrote it, still pending (--lazyrd) */
@@ -1281,12 +1289,17 @@ static void clut_load(uint64_t tex0)
         nc[(base + i) & 255] = v;
         nc16[(base + i) & 255] = !(cpsm == CT32 || cpsm == CT24);
     }
-    if (cm) { memcpy(cm->v, nc + (base & 255), (size_t)n * sizeof nc[0]); cm->key = cm->nkey; }
-have:
-    if (memcmp(nc, gs_clut, sizeof nc) || memcmp(nc16, gs_clut16, sizeof nc16)) {
+    if (cm && !gpu) { memcpy(cm->v, nc + (base & 255), (size_t)n * sizeof nc[0]); cm->key = cm->nkey; }
+have:;
+    int gold = 0;                                    /* --gpureint: entries of this load the GPU held (placeholders) */
+    extern int ff12_gpu_clut_gpu(int e);
+    if (ff12_gpu_on) for (int i = 0; i < n && !gold; i++) gold = ff12_gpu_clut_gpu(base + i);
+    if (gpu || gold || memcmp(nc, gs_clut, sizeof nc) || memcmp(nc16, gs_clut16, sizeof nc16)) {
         if (pend) ff12_gpu_flush();
         memcpy(gs_clut, nc, sizeof nc);
         memcpy(gs_clut16, nc16, sizeof nc16);
+        extern void ff12_gpu_clut_commit(int n, int base, int gpu);
+        if (ff12_gpu_on) ff12_gpu_clut_commit(n, base, gpu);
         gs_clut_ver++;
     } else if (pend) {
         extern void ff12_gpu_soft_boundary(void);
