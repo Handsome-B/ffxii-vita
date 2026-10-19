@@ -591,6 +591,7 @@ static u32 m2_lit(uint8_t *d, Direct *dv, int cull)
    not drawn, nor those with a vertex at w <= 0 (the GS would draw them projected through the eye; counted). The
    packet is not written. */
 static uint64_t vs_tris, vs_drawn, vs_behind, vs_runs;   /* (vs_runs: the batches) */
+static uint64_t n2_entries, n2_uniq;                 /* debug: FF12_N2STAT */
 static void m2_lit_vs(uint8_t *d, int cull)
 {
     static VtxN vv[DV_MAX];
@@ -663,6 +664,12 @@ static void m2_lit_vs(uint8_t *d, int cull)
    vertices carry the skinned normal and the vertex colour, the light matrices are uniforms): the CPU keeps the
    skinning and the box test (the transform and 1/w of each vertex, exact, for the ADC words); the strip's vertices
    once, the drawn triangles as indices */
+/* per skinned vertex (its VU1 quadword), within one pass: a strip uses its vertices ~1.8 times (FF12_N2STAT: 7.44M
+   entries, 4.12M distinct, frames to 5400) - the clamped position and normal, w > 0, and the box test and screen x y
+   by each reciprocal, computed once (the same inputs: the same results) */
+typedef struct { uint32_t stamp; uint8_t have, beh, out[2]; float p[3], n[3], sxy[2][2]; } Xc;
+static Xc xc[1024];
+static uint32_t xc_cur;
 static void m2_lit_vs2(uint8_t *d, int cull)
 {
     static VtxN2 vv[DV_MAX];
@@ -690,22 +697,36 @@ static void m2_lit_vs2(uint8_t *d, int cull)
     u.par[0] = lc.keep ? 1.0f : 0.0f; u.par[1] = u.par[2] = u.par[3] = 0.0f;
     memset(u.xf, 0, sizeof u.xf);
     int ni = 0;
+    if (++xc_cur == 0) { memset(xc, 0, sizeof xc); xc_cur = 1; }
     for (u32 v = 0; v < n; v++) {
         const u32 *e = qa(d, lc.ib + v);
         u32 pa = (lc.pb + (e[0] & 0xFFFF)) & 0xFFFF;
         const u32 *P = qa(d, pa), *Nr = qa(d, pa + 1), *Cr = qa(d, lc.cb + (e[1] & 0xFFFF)), *U = qa(d, lc.ub + (e[2] & 0xFFFF));
-        int k = (int)((v - n) & 3);
-        float sv[3], r;
-        outv[v] = (uint8_t)lit_xyz(&lc, P, k == 0 && !cull, sv, &r);
-        sxy[v][0] = sv[0];
-        sxy[v][1] = sv[1];
+        int k = (int)((v - n) & 3), efu = k == 0 && !cull;
+        Xc *x = &xc[pa & 0x3FF];                   /* the vertex's own results, once a pass (the same memory) */
+        if (x->stamp != xc_cur) {
+            x->stamp = xc_cur;
+            x->have = 0;
+            x->p[0] = cf(P[0]); x->p[1] = cf(P[1]); x->p[2] = cf(P[2]);
+            x->n[0] = cf(Nr[0]); x->n[1] = cf(Nr[1]); x->n[2] = cf(Nr[2]);
+            float w = ((lc.M[0][3] * x->p[0] + lc.M[1][3] * x->p[1]) + lc.M[2][3] * x->p[2]) + lc.M[3][3];
+            x->beh = !(w > 0.0f);
+        }
+        if (!(x->have & (1 << efu))) {             /* the screen position: by ERCPR (a group's first) or DIV */
+            float sv[3], r;
+            x->out[efu] = (uint8_t)lit_xyz(&lc, P, efu, sv, &r);
+            x->sxy[efu][0] = sv[0];
+            x->sxy[efu][1] = sv[1];
+            x->have |= (uint8_t)(1 << efu);
+        }
+        outv[v] = x->out[efu];
+        sxy[v][0] = x->sxy[efu][0];
+        sxy[v][1] = x->sxy[efu][1];
         int cl = cull && v >= 2 && cull_test(sxy[v - 2], sxy[v - 1], sxy[v], sense);
-        float px = cf(P[0]), py = cf(P[1]), pz = cf(P[2]);
-        float w = ((lc.M[0][3] * px + lc.M[1][3] * py) + lc.M[2][3] * pz) + lc.M[3][3];
-        beh[v] = !(w > 0.0f);
+        beh[v] = x->beh;
         VtxN2 *o = &vv[v];
-        o->x = px; o->y = py; o->z = pz;
-        o->nx = cf(Nr[0]); o->ny = cf(Nr[1]); o->nz = cf(Nr[2]);
+        o->x = x->p[0]; o->y = x->p[1]; o->z = x->p[2];
+        o->nx = x->n[0]; o->ny = x->n[1]; o->nz = x->n[2];
         for (int l = 0; l < 4; l++) o->c[l] = cf(Cr[l]);
         o->s = cf(U[0]); o->t = cf(U[1]);
         int cross = v >= 2 && ((k == 0 && (outv[v - 1] || outv[v - 2] || cl)) || (k == 1 && (outv[v - 2] || cl)));
@@ -720,6 +741,19 @@ static void m2_lit_vs2(uint8_t *d, int cull)
         }
     }
     vs_drawn += (uint64_t)(ni / 3);
+    {   /* debug: FF12_N2STAT=1: strip entries against the distinct vertices they use (logged with the call count) */
+        static int on = -1;
+        static uint32_t stamp[1024], cur;
+        if (on < 0) on = getenv("FF12_N2STAT") != NULL;
+        if (on) {
+            cur++;
+            for (u32 v = 0; v < n; v++) {
+                u32 pa = (lc.pb + (qa(d, lc.ib + v)[0] & 0xFFFF)) & 0x3FF;
+                if (stamp[pa] != cur) { stamp[pa] = cur; n2_uniq++; }
+            }
+            n2_entries += n;
+        }
+    }
     if (ni) { ff12_to_native_vs2((prim & ~7ull) | 3, &u, vv, (int)n, ix, ni); vs_runs++; }
 }
 
@@ -987,5 +1021,8 @@ int ff12_native2_run(R5900VU0 *r, const uint8_t *micro, uint8_t *data, uint64_t 
             (unsigned long long)run_by_bones[1], (unsigned long long)run_by_bones[2], (unsigned long long)run_by_bones[3],
             (unsigned long long)vs_tris, (unsigned long long)vs_drawn, (unsigned long long)vs_behind,
             (unsigned long long)vs_runs);
+    if (run_calls % 100000 == 0 && n2_entries)
+        LOG("NATIVE2: strip entries %llu, distinct vertices %llu (FF12_N2STAT)\n", (unsigned long long)n2_entries,
+            (unsigned long long)n2_uniq);
     return 1;
 }

@@ -350,6 +350,11 @@ void ff12_gsq_native_vs2(uint64_t prim, const void *u, const void *v, int nv, co
 void ff12_gsq_frame(uint64_t prev, uint64_t frame) __attribute__((weak));
 const uint8_t *ff12_gif3_src;                      /* where the PATH3 data in progress came from (a key, --intake 2) */
 ptrdiff_t ff12_gfx_src_delta;                      /* (--gsthread) the DMA data's EE address minus its ring copy's */
+extern int ff12_split_on;                          /* FF12_VIF1SPLIT: the GS work done here is timed (and left out) */
+extern uint64_t ff12_split_gs_ns;
+uint64_t ff12_split_now(void);
+#define GSW(x) do { if (ff12_split_on == 1) { uint64_t t_ = ff12_split_now(); x; ff12_split_gs_ns += ff12_split_now() - t_; } \
+                    else { x; } } while (0)
 void ff12_to_gif(int path, const uint8_t *d, uint32_t nq)
 {
     if (path >= 2 && ff12_intake_on()) {           /* --intake: the uploads' hashes made here (the VIF1 side) */
@@ -360,27 +365,28 @@ void ff12_to_gif(int path, const uint8_t *d, uint32_t nq)
         ff12_intake_scan(path, d, nq, path == 2 ? ff12_direct_src : ff12_gif3_src);
     }
     if (ff12_gs_fwd) ff12_gsq_gif(path, d, nq);
-    else gs_gif(path, d, nq);
+    else GSW(gs_gif(path, d, nq));
 }
 void ff12_to_path1(const uint8_t *vu1mem, uint32_t qw)
 {
     if (ff12_gs_fwd) ff12_gsq_path1(vu1mem, qw);
-    else gs_path1_kick(vu1mem, qw);
+    else GSW(gs_path1_kick(vu1mem, qw));
 }
 void ff12_to_native_vs(uint64_t prim, const void *u, const void *v, int nv)
 {
     if (ff12_gs_fwd) ff12_gsq_native_vs(prim, u, v, nv);
-    else gs_native_vs(prim, u, v, nv);
+    else GSW(gs_native_vs(prim, u, v, nv));
 }
 void ff12_to_native_vs2(uint64_t prim, const void *u, const void *v, int nv, const uint16_t *idx, int ni)
 {
     if (ff12_gs_fwd) ff12_gsq_native_vs2(prim, u, v, nv, idx, ni);
-    else gs_native_vs2(prim, u, v, nv, idx, ni);
+    else GSW(gs_native_vs2(prim, u, v, nv, idx, ni));
 }
 void ff12_to_frame(uint64_t prev, uint64_t frame) { ff12_gsq_frame(prev, frame); }
 
 /* --gsthread 1 (Vita): VIF1 / GIF transfers go to the graphics thread (vita/ff12_gfxq.c), which calls ff12_gfx_do */
 int ff12_gfxq_on;
+int ff12_gfxq_batch;                                /* --gfxbatch (vita/ff12_gfxq.c) */
 int ff12_gfxq_put(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n) __attribute__((weak));
 void ff12_gfx_do(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n, uint64_t frame);
 void hle_pack_gfx(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n)
@@ -456,6 +462,49 @@ void ff12_frame_block(uint64_t prev, uint64_t frame)
     }
 }
 
+/* debug (host): FF12_VIF1SPLIT=<first frame>:<frames>: the VIF1 work's time (the GS work it does here left out) by what
+   started it - a DMA tag's two VIF codes (the Vita's "DMA tags") or a transfer's data ("VIF1 data") - and its MSCALs,
+   logged at the window's end */
+#include <time.h>
+int ff12_split_on = -1;                            /* -1 not read, 0 off, 1 in the window, 2 done */
+static long long split_from, split_n;
+uint64_t ff12_split_gs_ns, ff12_split_mscal[2], ff12_split_unpack_qw[2];
+static uint64_t split_ns[2], split_calls[2];
+int ff12_split_src;                                /* 0 tag, 1 data: the call in progress */
+uint64_t ff12_split_now(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec;
+}
+static int split_check(void)
+{
+    if (ff12_split_on < 0) {
+        const char *e = getenv("FF12_VIF1SPLIT");
+        ff12_split_on = 0;
+        if (e) { split_from = atoll(e); const char *c = strchr(e, ':'); split_n = c ? atoll(c + 1) : 500; ff12_split_on = 3; }
+    }
+    if (ff12_split_on == 0 || ff12_split_on == 2) return 0;
+    if ((long long)hle_frame < split_from) { ff12_split_on = 3; return 0; }
+    if ((long long)hle_frame >= split_from + split_n) {
+        ff12_split_on = 2;
+        double all = (double)(split_ns[0] + split_ns[1]);
+        LOG("VIF1SPLIT frames %lld-%lld: DMA tags %.1f ms (%.1f%%, %llu calls, %llu MSCAL, %llu UNPACK qw), VIF1 data %.1f ms "
+            "(%.1f%%, %llu calls, %llu MSCAL, %llu UNPACK qw); GS work left out %.1f ms\n", split_from, split_from + split_n,
+            split_ns[0] / 1e6, all ? 100.0 * split_ns[0] / all : 0.0, (unsigned long long)split_calls[0],
+            (unsigned long long)ff12_split_mscal[0], (unsigned long long)ff12_split_unpack_qw[0], split_ns[1] / 1e6,
+            all ? 100.0 * split_ns[1] / all : 0.0, (unsigned long long)split_calls[1], (unsigned long long)ff12_split_mscal[1],
+            (unsigned long long)ff12_split_unpack_qw[1], ff12_split_gs_ns / 1e6);
+        return 0;
+    }
+    ff12_split_on = 1;
+    return 1;
+}
+#define SPLIT_T0(k) int sp_on = ff12_split_on != 0 && ff12_split_on != 2 && split_check(); uint64_t sp_t = 0, sp_gs = 0; \
+    if (sp_on) { ff12_split_src = (k); sp_t = ff12_split_now(); sp_gs = ff12_split_gs_ns; }
+#define SPLIT_T1(k) if (sp_on) { split_ns[k] += ff12_split_now() - sp_t - (ff12_split_gs_ns - sp_gs); \
+    split_calls[k]++; }
+
 /* one transfer's data (frame: the vblank it was sent in) */
 void ff12_gfx_do(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n, uint64_t frame)
 {
@@ -469,7 +518,7 @@ void ff12_gfx_do(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n, ui
         else ff12_frame_block(prev, frame);
     }
     if (ch == 1) {                                   /* VIF1: the TTE tag's upper half is two VIF codes */
-        if (tag) ff12_vif1_data(tag + 8, 2);
+        if (tag) { SPLIT_T0(0); ff12_vif1_data(tag + 8, 2); SPLIT_T1(0); }
         else {
             if (ff12_seq())                          /* debug: where the camera-matrix UNPACK (V4-32 x4 -> 0x3c) comes from */
                 for (uint32_t k = 0; k + 1 < 4 * n; k++)
@@ -492,7 +541,9 @@ void ff12_gfx_do(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n, ui
                             for (uint32_t a = 0; a + 64 <= HLE_RAM_SIZE; a += 16)
                                 if (!memcmp(hle_ram + a, rt_vu0_mem, 64)) LOG("SEQ   sine table copy in EE RAM at %08x\n", a);
                     }
+            SPLIT_T0(1);
             ff12_vif1_data(data, 4 * n);
+            SPLIT_T1(1);
         }
     } else if (ch == 0) {                            /* VIF0: VU0 micro-program overlays and data (FF12_VIF0=0: dropped) */
         static int on = -1;
@@ -583,7 +634,12 @@ HLE_FN(ff12_snd_cmd)
    uniforms written directly, no per-draw timing; default 0), --flushwhy 1 (key changes by field in the stats;
    host FF12_FLUSHWHY=1), --intake N (uploads' content hashes made on the VIF1 side, not the GS thread: 1; 2 also reused for
    unchanged re-sends; default 0, host FF12_INTAKE=N), --intakemb N (--intake 2's cache of the uploads' last data: N MB,
-   default 16, host FF12_INTAKE_MB=N) */
+   default 16, host FF12_INTAKE_MB=N),
+   --vif1fifo 1 (the VIF1 data of a command begun in a DMA tag copied into the VIF1 FIFO whole, as before; default 0:
+   run from where the data is), --vif1unpk 0 (the old UNPACK; default 1: every format but the filling writes and the
+   4-bit forms by one decode switch, the plain ones as copies; host FF12_UNPACKCHK=1 runs both and compares),
+   --gfxbatch 1 (with --gsthread: small DMA tags / transfers and the VIF1 thread's GS records sent packed in batch
+   records - fewer ring records, wake-up checks and clock reads) */
 int ff12_vu1prof_opt, ff12_gsprof_opt, ff12_gsnull_opt;   /* (--gsnull: vita/ff12_gfxq.c) */
 int hle_pack_host_arg(int argc, char **argv, int *i)
 {
@@ -607,6 +663,9 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     if (!strcmp(argv[*i], "--gsnull") && *i + 1 < argc) { ff12_gsnull_opt = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--gsthread") && *i + 1 < argc) { ff12_gfxq_on = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--onepass") && *i + 1 < argc) { extern int ff12_gpu_onepass; ff12_gpu_onepass = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--gfxbatch") && *i + 1 < argc) { ff12_gfxq_batch = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--vif1unpk") && *i + 1 < argc) { extern int ff12_vif1_unpk_slow; ff12_vif1_unpk_slow = !atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--vif1fifo") && *i + 1 < argc) { extern int ff12_vif1_fifo_copy; ff12_vif1_fifo_copy = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--fsvar") && *i + 1 < argc) { extern int ff12_gpu_fsvar; ff12_gpu_fsvar = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--keynorm") && *i + 1 < argc) { extern int ff12_gpu_keynorm; ff12_gpu_keynorm = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--clutrun") && *i + 1 < argc) { extern int ff12_gpu_clutrun; ff12_gpu_clutrun = atoi(argv[++*i]); return 1; }

@@ -10,7 +10,11 @@
  * game: its DMA completes at once as before and the VIF / GIF status reads idle. VIF0 (VU0 micro programs and data,
  * used by the game's own code) stays on the game's thread.
  * Back-pressure: a producer waits when its ring is full; the game waits when it is GQ_AHEAD presents ahead.
- * Rings hold records of 64-byte units: a header (kind, a, bytes of data, the vblank, b), then the data. */
+ * Rings hold records of 64-byte units: a header (kind, a, bytes of data, the vblank, b), then the data.
+ * --gfxbatch 1: small transfers and GS records travel packed in batch records (R_BATCH: items of a 32-byte header and
+ * their data, up to B_CAP bytes) - one ring record, one wake-up check and one pair of clock reads for many DMA tags,
+ * PATH1 kicks or native strips. A batch is published when full, before any record sent alone, at a present, when
+ * the VIF1 thread runs out of work, and at the end. */
 #include <stdlib.h>
 #include <malloc.h>
 #include <string.h>
@@ -24,7 +28,7 @@
 #define Q_BYTES (16u << 20)
 #define Q_CHUNK (256u << 10)                       /* data bytes per record at most */
 #define GQ_AHEAD 2                                 /* presents the game may queue before it waits */
-enum { R_WRAP, R_DATA, R_TAG, R_PRESENT, R_GIF, R_PATH1, R_NVS, R_FRAME, R_NVS2 };
+enum { R_WRAP, R_DATA, R_TAG, R_PRESENT, R_GIF, R_PATH1, R_NVS, R_FRAME, R_NVS2, R_BATCH };
 typedef struct { uint32_t kind, a, nb, pad; uint64_t frame, b; uint8_t fill[32]; } Rec;   /* 64 bytes */
 
 extern int ff12_gfxq_on;                           /* --gsthread (pack_main.c) */
@@ -33,6 +37,9 @@ extern uint64_t ff12_disp_snap[5];                 /* PMODE, DISPFB1, DISPLAY1, 
 extern int ff12_disp_snap_on;
 
 static inline void mb(void) { __sync_synchronize(); }
+#ifndef cpu_yield
+#define cpu_yield() __asm__ volatile("yield")
+#endif
 
 /* ------------------------------------------------------------------ a ring: one producer, one consumer */
 typedef struct {
@@ -91,13 +98,50 @@ static void q_publish(Q *q, uint32_t bytes)
     q->recs++;
 }
 static uint32_t rec_bytes(uint32_t nb) { return (64 + nb + 63) & ~63u; }
+
+/* --gfxbatch: a batch being filled at the ring's head (reserved, not published: nothing else may be reserved on that
+   ring until it is published - every lone record's writer publishes it first) */
+#define B_CAP (64u << 10)
+typedef struct { uint32_t kind, a, nb, pad; uint64_t b, frame; } Item;   /* 32 bytes, then the data, 16-aligned */
+typedef struct { Rec *r; uint32_t used; } Bat;
+static Bat b1, b2;                                 /* the game's (ring 1), the VIF1 thread's (ring 2) */
+extern int ff12_gfxq_batch;                        /* --gfxbatch (pack_main.c) */
+static uint64_t bat_recs, bat_items;               /* (ring 1 and 2 together, for the log) */
+static uint32_t item_bytes(uint32_t nb) { return (uint32_t)((sizeof(Item) + nb + 15) & ~15u); }
+static void bat_flush(Q *q, Bat *bt)
+{
+    if (!bt->r) return;
+    bt->r->kind = R_BATCH;
+    bt->r->a = 0;
+    bt->r->nb = bt->used;
+    bt->r->b = 0;
+    bt->r->frame = 0;
+    q_publish(q, rec_bytes(bt->used));
+    bt->r = NULL;
+    bt->used = 0;
+    bat_recs++;
+}
+/* an item's data space in the open batch (one opened if none); NULL: batches off or the item too large - it goes
+   alone (the open batch published first) */
+static uint8_t *bat_item(Q *q, Bat *bt, uint32_t kind, uint32_t a, uint32_t nb, uint64_t b, uint64_t frame)
+{
+    uint32_t ib = item_bytes(nb);
+    if (!ff12_gfxq_batch || ib > B_CAP / 4) { bat_flush(q, bt); return NULL; }
+    if (bt->r && bt->used + ib > B_CAP) bat_flush(q, bt);
+    if (!bt->r) { bt->r = q_reserve(q, rec_bytes(B_CAP)); bt->used = 0; }
+    Item *it = (Item *)((uint8_t *)(bt->r + 1) + bt->used);
+    it->kind = kind; it->a = a; it->nb = nb; it->pad = 0; it->b = b; it->frame = frame;
+    bt->used += ib;
+    bat_items++;
+    return (uint8_t *)(it + 1);
+}
 /* the consumer: the next record (NULL: stopped and empty); q_done after it */
 static const Rec *q_next(Q *q)
 {
     for (;;) {
         uint32_t t = q->tail;
         if (q->head == t) {
-            for (int spin = 0; spin < 2000 && q->head == t; spin++) __asm__ volatile("yield");
+            for (int spin = 0; spin < 2000 && q->head == t; spin++) cpu_yield();
             if (q->head == t) {
                 if (q_stop) return NULL;
                 q->cons_sleep = 1;
@@ -147,10 +191,10 @@ static void do_present(const Rec *r)
 }
 
 /* each thread's time: waiting for records, and by the kind of record it worked on (us) */
-enum { S_CH0, S_CH1, S_CH2, S_TAG, S_PRESENT, S_GIF0, S_GIF1, S_GIF2, S_GIF3, S_PATH1, S_NVS, S_FRAME, S_N };
+enum { S_CH0, S_CH1, S_CH2, S_TAG, S_PRESENT, S_GIF0, S_GIF1, S_GIF2, S_GIF3, S_PATH1, S_NVS, S_FRAME, S_BATCH, S_N };
 static const char *const s_name[S_N] = {"VIF0", "VIF1 data", "GIF data", "DMA tags", "present", "GIF -", "GIF PATH1",
                                         "GIF PATH2 (DIRECT)", "GIF PATH3", "PATH1 kicks", "native batches",
-                                        "vblank stats"};
+                                        "vblank stats", "batches (--gfxbatch)"};
 typedef struct { volatile uint64_t idle, busy[S_N]; uint64_t b_idle, b_busy[S_N]; } Tst;
 static Tst st_vif, st_gs;
 static int slot(const Rec *r)
@@ -162,6 +206,7 @@ static int slot(const Rec *r)
     case R_GIF: return S_GIF0 + (int)(r->a & 3);
     case R_PATH1: return S_PATH1;
     case R_NVS: case R_NVS2: return S_NVS;
+    case R_BATCH: return S_BATCH;
     default: return S_FRAME;
     }
 }
@@ -188,6 +233,7 @@ static void tst_log(const char *who, Tst *t)
 /* a copy of a record into the GS thread's ring */
 static void fwd(const Rec *r)
 {
+    bat_flush(&q2, &b2);
     uint32_t bytes = rec_bytes(r->nb);
     Rec *w = q_reserve(&q2, bytes);
     memcpy(w, r, bytes);
@@ -204,10 +250,12 @@ static int vif_main(SceSize args, void *argp)
     LOG("GS threads: VIF1 / VU1%s on core 1\n", ff12_gs_fwd ? "" : " / GS / GPU");
     const Rec *r;
     uint64_t t0 = now_us();
-    while ((r = q_next(&q1)) != NULL) {
+    for (;;) {
+        if (q1.head == q1.tail) bat_flush(&q2, &b2);   /* out of work: what is batched goes to the GS thread */
+        if ((r = q_next(&q1)) == NULL) break;
         uint64_t t1 = now_us();
         st_vif.idle += t1 - t0;
-        if (ff12_gsnull_opt >= 2 && (r->kind == R_DATA || r->kind == R_TAG)) goto done1;
+        if (ff12_gsnull_opt >= 2 && (r->kind == R_DATA || r->kind == R_TAG || r->kind == R_BATCH)) goto done1;
         switch (r->kind) {
         case R_DATA: {                             /* (the data's EE address: a key for --intake 2) */
             extern ptrdiff_t ff12_gfx_src_delta;
@@ -218,14 +266,47 @@ static int vif_main(SceSize args, void *argp)
         }
         case R_TAG: ff12_gfx_do((int)r->a, (const uint8_t *)(r + 1), NULL, 0, r->frame); break;
         case R_PRESENT: if (ff12_gs_fwd) fwd(r); else do_present(r); break;
+        case R_BATCH:
+            for (uint32_t o = 0; o < r->nb;) {
+                const Item *it = (const Item *)((const uint8_t *)(r + 1) + o);
+                const uint8_t *d = (const uint8_t *)(it + 1);
+                if (it->kind == R_TAG) ff12_gfx_do((int)it->a, d, NULL, 0, it->frame);
+                else ff12_gfx_do((int)it->a, NULL, d, it->nb / 16, it->frame);
+                o += item_bytes(it->nb);
+            }
+            break;
         }
     done1:
         t0 = now_us();
         st_vif.busy[slot(r)] += t0 - t1;
         q_done(&q1, r);
     }
+    bat_flush(&q2, &b2);
     LOG("GS threads: the VIF1 thread stopped\n");
     return 0;
+}
+
+/* one GS-side record's work (a lone record or a batch item); gsnull: the drawing dropped */
+static void gs_do(uint32_t kind, uint32_t a, uint32_t nb, uint64_t b, uint64_t frame, const uint8_t *d)
+{
+    if (ff12_gsnull_opt && (kind == R_GIF || kind == R_PATH1 || kind == R_NVS || kind == R_NVS2)) return;
+    switch (kind) {
+    case R_GIF: {
+        if (a == 2) { GZ_SCOPE(rec_direct); gs_gif(2, d, nb / 16); }
+        else { GZ_SCOPE(rec_path3); gs_gif((int)a, d, nb / 16); }
+        break;
+    }
+    case R_PATH1: { GZ_SCOPE(rec_path1); gs_path1_kick(d, 0); break; }
+    case R_NVS: { GZ_SCOPE(rec_native); gs_native_vs(b, d, d + sizeof(BeNative), (int)a); break; }
+    case R_NVS2: {                                 /* BeNative2, a vertices, then the indices (the rest) */
+        GZ_SCOPE(rec_native);
+        const uint8_t *vx = d + sizeof(BeNative2), *ix = vx + (size_t)a * sizeof(VtxN2);
+        int ni = (int)((nb - sizeof(BeNative2) - (size_t)a * sizeof(VtxN2)) / 2);
+        gs_native_vs2(b, d, vx, (int)a, (const uint16_t *)ix, ni);
+        break;
+    }
+    case R_FRAME: { GZ_SCOPE(rec_vblank); ff12_frame_block(b, frame); break; }
+    }
 }
 
 static int gs_main(SceSize args, void *argp)
@@ -241,30 +322,21 @@ static int gs_main(SceSize args, void *argp)
         uint64_t t1 = now_us();
         st_gs.idle += t1 - t0;
         const uint8_t *d = (const uint8_t *)(r + 1);
-        if (ff12_gsnull_opt && (r->kind == R_GIF || r->kind == R_PATH1 || r->kind == R_NVS || r->kind == R_NVS2)) goto done2;
         switch (r->kind) {
-        case R_GIF: {
-            if (r->a == 2) { GZ_SCOPE(rec_direct); gs_gif(2, d, r->nb / 16); }
-            else { GZ_SCOPE(rec_path3); gs_gif((int)r->a, d, r->nb / 16); }
-            break;
-        }
-        case R_PATH1: { GZ_SCOPE(rec_path1); gs_path1_kick(d, 0); break; }
-        case R_NVS: { GZ_SCOPE(rec_native); gs_native_vs(r->b, d, d + sizeof(BeNative), (int)r->a); break; }
-        case R_NVS2: {                             /* BeNative2, a vertices, then the indices (the rest) */
-            GZ_SCOPE(rec_native);
-            const uint8_t *vx = d + sizeof(BeNative2), *ix = vx + (size_t)r->a * sizeof(VtxN2);
-            int ni = (int)((r->nb - sizeof(BeNative2) - (size_t)r->a * sizeof(VtxN2)) / 2);
-            gs_native_vs2(r->b, d, vx, (int)r->a, (const uint16_t *)ix, ni);
-            break;
-        }
-        case R_FRAME: { GZ_SCOPE(rec_vblank); ff12_frame_block(r->b, r->frame); break; }
         case R_PRESENT: {
             { GZ_SCOPE(rec_present); do_present(r); }
             if (++npresent % 600 == 0) ff12_gz_report();
             break;
         }
+        case R_BATCH:
+            for (uint32_t o = 0; o < r->nb;) {
+                const Item *it = (const Item *)(d + o);
+                gs_do(it->kind, it->a, it->nb, it->b, it->frame, (const uint8_t *)(it + 1));
+                o += item_bytes(it->nb);
+            }
+            break;
+        default: gs_do(r->kind, r->a, r->nb, r->b, r->frame, d); break;
         }
-    done2:
         t0 = now_us();
         st_gs.busy[slot(r)] += t0 - t1;
         q_done(&q2, r);
@@ -306,6 +378,8 @@ int ff12_gfxq_put(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n)
 {
     if (!ff12_gfxq_on || !gq_start()) return 0;
     if (tag) {
+        uint8_t *bd = bat_item(&q1, &b1, R_TAG, (uint32_t)ch, 16, 0, hle_frame);
+        if (bd) { memcpy(bd, tag, 16); return 1; }
         Rec *r = q_reserve(&q1, rec_bytes(16));
         r->kind = R_TAG; r->a = (uint32_t)ch; r->nb = 16; r->frame = hle_frame;
         memcpy(r + 1, tag, 16);
@@ -314,6 +388,8 @@ int ff12_gfxq_put(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n)
     }
     while (n) {
         uint32_t k = n < Q_CHUNK / 16 ? n : Q_CHUNK / 16;
+        uint8_t *bd = bat_item(&q1, &b1, R_DATA, (uint32_t)ch, 16 * k, 0, hle_frame);
+        if (bd) { memcpy(bd, data, 16 * (size_t)k); data += 16 * (size_t)k; n -= k; continue; }
         Rec *r = q_reserve(&q1, rec_bytes(16 * k));
         r->kind = R_DATA; r->a = (uint32_t)ch; r->nb = 16 * k; r->frame = hle_frame; r->b = (uint64_t)(uintptr_t)data;
         memcpy(r + 1, data, 16 * (size_t)k);
@@ -328,6 +404,7 @@ int ff12_gfxq_put(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n)
 int hle_pack_present_async(void (*fn)(void))
 {
     if (!ff12_gfxq_on || !started) return 0;       /* (no graphics yet: the platform presents itself) */
+    bat_flush(&q1, &b1);                           /* the frame's transfers on their way before the present */
     present_fn = fn;
     static uint64_t waits, wait_us;
     if (gq_presents >= GQ_AHEAD) {                 /* the game waits for the drawing */
@@ -349,6 +426,9 @@ int hle_pack_present_async(void (*fn)(void))
             (unsigned long long)waits, (unsigned long long)(wait_us / 1000), (unsigned long long)(q1.bytes >> 20),
             (unsigned long long)q1.recs, (unsigned long long)(q2.bytes >> 20), (unsigned long long)q2.recs,
             (unsigned long long)q2.waits, (unsigned long long)(q2.wait_us / 1000));
+        if (ff12_gfxq_batch)
+            LOG("GS threads: --gfxbatch: %llu batch records, %llu items\n", (unsigned long long)bat_recs,
+                (unsigned long long)bat_items);
         tst_log("VIF1", &st_vif);
         if (ff12_gs_fwd) tst_log("GS", &st_gs);
         waits = wait_us = 0;
@@ -371,6 +451,7 @@ void hle_pack_gfx_quiesce(void)
     if (!started) return;
     SceUID me = sceKernelGetThreadId();
     if (me == th_vif || me == th_gs) return;
+    bat_flush(&q1, &b1);
     while (q1.tail != q1.head || (ff12_gs_fwd && q2.tail != q2.head)) sceKernelDelayThread(1000);
     q_stop = 1;
     mb();
@@ -387,6 +468,8 @@ void ff12_gsq_gif(int path, const uint8_t *d, uint32_t nq)
 {
     while (nq) {
         uint32_t k = nq < Q_CHUNK / 16 ? nq : Q_CHUNK / 16;
+        uint8_t *bd = bat_item(&q2, &b2, R_GIF, (uint32_t)path, 16 * k, 0, 0);
+        if (bd) { memcpy(bd, d, 16 * (size_t)k); d += 16 * (size_t)k; nq -= k; continue; }
         Rec *r = q_reserve(&q2, rec_bytes(16 * k));
         r->kind = R_GIF; r->a = (uint32_t)path; r->nb = 16 * k;
         memcpy(r + 1, d, 16 * (size_t)k);
@@ -412,10 +495,16 @@ void ff12_gsq_path1(const uint8_t *vu1mem, uint32_t qw)
         if (eop) break;
     }
     if (n > 1024) n = 1024;
+    uint32_t s = qw & 0x3FF, first = 1024 - s < n ? 1024 - s : n;
+    uint8_t *o = bat_item(&q2, &b2, R_PATH1, 0, 16 * n, 0, 0);
+    if (o) {
+        memcpy(o, vu1mem + 16 * s, 16 * (size_t)first);
+        if (first < n) memcpy(o + 16 * first, vu1mem, 16 * (size_t)(n - first));
+        return;
+    }
     Rec *r = q_reserve(&q2, rec_bytes(16 * 1024));
     r->kind = R_PATH1; r->a = 0; r->nb = 16 * n;
-    uint8_t *o = (uint8_t *)(r + 1);
-    uint32_t s = qw & 0x3FF, first = 1024 - s < n ? 1024 - s : n;
+    o = (uint8_t *)(r + 1);
     memcpy(o, vu1mem + 16 * s, 16 * (size_t)first);
     if (first < n) memcpy(o + 16 * first, vu1mem, 16 * (size_t)(n - first));
     q_publish(&q2, rec_bytes(16 * n));
@@ -424,6 +513,8 @@ void ff12_gsq_path1(const uint8_t *vu1mem, uint32_t qw)
 void ff12_gsq_native_vs(uint64_t prim, const void *u, const void *v, int nv)
 {
     uint32_t nb = (uint32_t)(sizeof(BeNative) + (size_t)nv * sizeof(VtxN));
+    uint8_t *bd = bat_item(&q2, &b2, R_NVS, (uint32_t)nv, nb, prim, 0);
+    if (bd) { memcpy(bd, u, sizeof(BeNative)); memcpy(bd + sizeof(BeNative), v, (size_t)nv * sizeof(VtxN)); return; }
     Rec *r = q_reserve(&q2, rec_bytes(nb));
     r->kind = R_NVS; r->a = (uint32_t)nv; r->nb = nb; r->b = prim;
     memcpy(r + 1, u, sizeof(BeNative));
@@ -434,17 +525,22 @@ void ff12_gsq_native_vs(uint64_t prim, const void *u, const void *v, int nv)
 void ff12_gsq_native_vs2(uint64_t prim, const void *u, const void *v, int nv, const uint16_t *idx, int ni)
 {
     uint32_t nb = (uint32_t)(sizeof(BeNative2) + (size_t)nv * sizeof(VtxN2) + (size_t)ni * 2);
-    Rec *r = q_reserve(&q2, rec_bytes(nb));
-    r->kind = R_NVS2; r->a = (uint32_t)nv; r->nb = nb; r->b = prim;
-    uint8_t *p = (uint8_t *)(r + 1);
+    uint8_t *p = bat_item(&q2, &b2, R_NVS2, (uint32_t)nv, nb, prim, 0);
+    Rec *r = NULL;
+    if (!p) {
+        r = q_reserve(&q2, rec_bytes(nb));
+        r->kind = R_NVS2; r->a = (uint32_t)nv; r->nb = nb; r->b = prim;
+        p = (uint8_t *)(r + 1);
+    }
     memcpy(p, u, sizeof(BeNative2));
     memcpy(p + sizeof(BeNative2), v, (size_t)nv * sizeof(VtxN2));
     memcpy(p + sizeof(BeNative2) + (size_t)nv * sizeof(VtxN2), idx, (size_t)ni * 2);
-    q_publish(&q2, rec_bytes(nb));
+    if (r) q_publish(&q2, rec_bytes(nb));
 }
 
 void ff12_gsq_frame(uint64_t prev, uint64_t frame)
 {
+    if (bat_item(&q2, &b2, R_FRAME, 0, 0, prev, frame)) return;
     Rec *r = q_reserve(&q2, rec_bytes(0));
     r->kind = R_FRAME; r->a = 0; r->nb = 0; r->b = prev; r->frame = frame;
     q_publish(&q2, rec_bytes(0));

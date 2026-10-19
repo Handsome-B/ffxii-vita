@@ -13,6 +13,9 @@
 #include "hle_prof.h"
 #include "ff12_gs.h"
 
+extern int ff12_split_on, ff12_split_src;          /* debug: FF12_VIF1SPLIT (pack_main.c) */
+extern uint64_t ff12_split_mscal[2], ff12_split_unpack_qw[2];
+
 typedef struct { uint64_t hash; int (*run)(R5900Ctx *c, uint32_t addr); } Ff12Vu1Prog;
 extern const Ff12Vu1Prog ff12_vu1_progs[] __attribute__((weak));     /* generated: ends with { 0, 0 } */
 
@@ -207,6 +210,7 @@ static void mscal(uint32_t addr)
     rt_vu1_top = top;
     rt_vu1_itop = itop;
     ff12_vu1_stats[0]++;
+    if (ff12_split_on == 1) ff12_split_mscal[ff12_split_src]++;   /* debug: FF12_VIF1SPLIT (pack_main.c) */
     img_rehash();
     kp_addr = addr;
     if (kp_state) { Kp *k = kp_cur(); if (k) k->calls++; }
@@ -311,13 +315,117 @@ static uint32_t unpack_words(uint32_t cmd, uint32_t num)
     return (nvec * bits + 31) / 32;
 }
 
+static void unpack_slow(uint32_t cmd, uint32_t num, uint32_t imm, const uint32_t *w);
+static void mat0fix(uint32_t cmd, uint32_t n, uint32_t addr);
+int ff12_vif1_unpk_slow;                           /* --vif1unpk 0: the old UNPACK only */
+static int unpk_chk = -1;                          /* FF12_UNPACKCHK: both, compared */
+
+#define UP_AI2 static inline __attribute__((always_inline))
+/* one vector of format f (cmd & 15; not the 4-bit forms 3 / 7 / 11) from s, as the old UNPACK makes it */
+UP_AI2 void up_decode(uint32_t f, uint32_t usn, const uint8_t *s, uint32_t c[4])
+{
+    uint32_t a;
+    uint16_t h[4];
+    switch (f) {
+    case 0: memcpy(&a, s, 4); c[0] = c[1] = c[2] = c[3] = a; break;                         /* S-32 */
+    case 1: memcpy(h, s, 2); c[0] = c[1] = c[2] = c[3] = usn ? h[0] : (uint32_t)(int32_t)(int16_t)h[0]; break;
+    case 2: c[0] = c[1] = c[2] = c[3] = usn ? s[0] : (uint32_t)(int32_t)(int8_t)s[0]; break;
+    case 4: memcpy(c, s, 8); c[2] = c[0]; c[3] = c[1]; break;                               /* V2-32 */
+    case 5: memcpy(h, s, 4);
+        for (int k = 0; k < 2; k++) c[k] = usn ? h[k] : (uint32_t)(int32_t)(int16_t)h[k];
+        c[2] = c[0]; c[3] = c[1]; break;
+    case 6: for (int k = 0; k < 2; k++) c[k] = usn ? s[k] : (uint32_t)(int32_t)(int8_t)s[k];
+        c[2] = c[0]; c[3] = c[1]; break;
+    case 8: memcpy(c, s, 12); c[3] = 0; break;                                              /* V3-32 */
+    case 9: memcpy(h, s, 6);
+        for (int k = 0; k < 3; k++) c[k] = usn ? h[k] : (uint32_t)(int32_t)(int16_t)h[k];
+        c[3] = 0; break;
+    case 10: for (int k = 0; k < 3; k++) c[k] = usn ? s[k] : (uint32_t)(int32_t)(int8_t)s[k];
+        c[3] = 0; break;
+    case 12: memcpy(c, s, 16); break;                                                       /* V4-32 */
+    case 13: memcpy(h, s, 8);
+        for (int k = 0; k < 4; k++) c[k] = usn ? h[k] : (uint32_t)(int32_t)(int16_t)h[k];
+        break;
+    case 14: for (int k = 0; k < 4; k++) c[k] = usn ? s[k] : (uint32_t)(int32_t)(int8_t)s[k]; break;
+    default: memcpy(h, s, 2);                                                               /* V4-5 */
+        c[0] = (h[0] & 31) << 3; c[1] = ((h[0] >> 5) & 31) << 3; c[2] = ((h[0] >> 10) & 31) << 3; c[3] = (h[0] >> 15) << 7;
+        break;
+    }
+}
+
+/* UNPACK without filling writes (WL <= CL): each vector's bytes at a fixed stride, the format decoded by one switch;
+   the mask, ROW / COL and the modes as the old form applies them */
+/* the loops for one format (f constant once inlined: the decode switch folds away) */
+#define UP_AI static inline __attribute__((always_inline))
+UP_AI uint32_t up_vb(uint32_t f) { return f == 15 ? 2 : ((f >> 2) + 1) * (4u >> (f & 3)); }
+UP_AI void up_plain(uint32_t f, uint32_t usn, uint32_t addr, uint32_t n, const uint8_t *src)
+{
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t c[4];
+        up_decode(f, usn, src + up_vb(f) * i, c);
+        memcpy(data + 16 * ((addr + i) & 0x3FF), c, 16);
+    }
+}
+UP_AI void up_general(uint32_t f, uint32_t usn, uint32_t addr, uint32_t n, uint32_t m, const uint8_t *src)
+{
+    uint32_t c_cl = cl ? cl : 1, c_wl = wl ? wl : 1;
+    uint8_t sel[4][4];                             /* per write cycle (0..3) and field: 0 data, 1 ROW, 2 COL, 3 protected */
+    for (int r = 0; r < 4; r++)
+        for (int k = 0; k < 4; k++) sel[r][k] = (uint8_t)(m ? (mask >> (2 * (4 * r + k))) & 3 : 0);
+    for (uint32_t i = 0, cyc = 0, qa = addr; i < n; i++) {
+        uint32_t c[4];
+        up_decode(f, usn, src + up_vb(f) * i, c);
+        uint8_t *q = data + 16 * (qa & 0x3FF);
+        uint32_t ri = cyc < 3 ? cyc : 3;
+        for (int k = 0; k < 4; k++) {
+            uint32_t sk = sel[ri][k], v;
+            if (sk == 3) continue;
+            if (sk == 1) v = row[k];
+            else if (sk == 2) v = col[ri];
+            else {
+                v = c[k];
+                if (mode == 1) v += row[k];
+                else if (mode == 2) { v += row[k]; row[k] = v; }
+            }
+            memcpy(q + 4 * k, &v, 4);
+        }
+        if (++cyc == c_wl) { cyc = 0; qa += c_cl - c_wl + 1; } else qa++;
+    }
+}
+#define UP_FORMATS(X) X(0) X(1) X(2) X(4) X(5) X(6) X(8) X(9) X(10) X(12) X(13) X(14) X(15)
+
+/* UNPACK without filling writes (WL <= CL): each vector's bytes at a fixed stride, a loop per format (and sign
+   extension); the mask, ROW / COL and the modes as the old form applies them */
+static void unpack_fast(uint32_t f, uint32_t usn, uint32_t addr, uint32_t n, uint32_t m, const uint8_t *src)
+{
+    if (!m && !mode && cl == wl) {                 /* one vector after another */
+        if (f == 12 && (addr & 0x3FF) + n <= 1024) { memcpy(data + 16 * (addr & 0x3FF), src, 16 * (size_t)n); return; }
+        switch (f) {
+#define X(k) case k: if (usn) up_plain(k, 1, addr, n, src); else up_plain(k, 0, addr, n, src); break;
+        UP_FORMATS(X)
+#undef X
+        }
+        return;
+    }
+    switch (f) {
+#define X(k) case k: if (usn) up_general(k, 1, addr, n, m, src); else up_general(k, 0, addr, n, m, src); break;
+    UP_FORMATS(X)
+#undef X
+    }
+}
+
+static int up_dbg = -1;                           /* an UNPACK debug variable is set */
 static void unpack(uint32_t cmd, uint32_t num, uint32_t imm, const uint32_t *w)
 {
     uint32_t vn = (cmd >> 2) & 3, vl = cmd & 3, n = num ? num : 256, m = (cmd >> 4) & 1;
     uint32_t usn = (imm >> 14) & 1, addr = (imm & 0x3FF) + ((imm >> 15) & 1 ? tops : 0);
     const uint8_t *src = (const uint8_t *)w;
-    uint32_t bitpos = 0;
     uint32_t c_cl = cl ? cl : 1, c_wl = wl ? wl : 1;
+    if (up_dbg < 0)                                /* any of the debug variables below (read once) */
+        up_dbg = getenv("FF12_UPDBG") || getenv("FF12_PRIMDBG") || getenv("FF12_UNPACKHIST") || getenv("FF12_SEQTRACE") ||
+                 getenv("FF12_MAT0FIX");
+    if (ff12_split_on == 1) ff12_split_unpack_qw[ff12_split_src] += n;
+    if (up_dbg) {
     {   /* debug: FF12_UPDBG=<frame>:<qw>: in that frame, the UNPACKs whose range covers VU1 qword qw (and the data) */
         static long long uf = -2;
         static uint32_t uq;
@@ -372,10 +480,44 @@ static void unpack(uint32_t cmd, uint32_t num, uint32_t imm, const uint32_t *w)
             }
         }
     }
+    }
+    if (!ff12_vif1_unpk_slow && (vl != 3 || vn == 3) && c_wl <= c_cl) {
+        if (unpk_chk < 0) unpk_chk = getenv("FF12_UNPACKCHK") != NULL;
+        if (unpk_chk) {                            /* debug: the fast form against the old one on every call */
+            static uint8_t mem0[16384], mem1[16384];
+            uint32_t row0[4], row1[4];
+            memcpy(mem0, data, 16384);
+            memcpy(row0, row, 16);
+            unpack_fast(cmd & 15, usn, addr, n, m, src);
+            memcpy(mem1, data, 16384);
+            memcpy(row1, row, 16);
+            memcpy(data, mem0, 16384);
+            memcpy(row, row0, 16);
+            unpack_slow(cmd, num, imm, w);
+            static uint64_t calls, bad;
+            calls++;
+            if (memcmp(mem1, data, 16384) || memcmp(row1, row, 16)) {
+                if (bad++ < 20)
+                    LOG("UNPACKCHK: differs: cmd %02x num %u addr %03x cl %u wl %u mode %u mask %08x\n", cmd, n, addr, cl, wl, mode, mask);
+            }
+            if (calls % 200000 == 0) LOG("UNPACKCHK: %llu calls, %llu differ\n", (unsigned long long)calls, (unsigned long long)bad);
+        } else unpack_fast(cmd & 15, usn, addr, n, m, src);
+    } else unpack_slow(cmd, num, imm, w);
+    if (up_dbg) mat0fix(cmd, n, addr);
+    ff12_vu1_stats[4] += n;
+}
+
+/* the old UNPACK (--vif1unpk 0, and the formats the fast one leaves: filling writes, the 4-bit forms) */
+static void unpack_slow(uint32_t cmd, uint32_t num, uint32_t imm, const uint32_t *w)
+{
+    uint32_t vn = (cmd >> 2) & 3, vl = cmd & 3, n = num ? num : 256, m = (cmd >> 4) & 1;
+    uint32_t usn = (imm >> 14) & 1, addr = (imm & 0x3FF) + ((imm >> 15) & 1 ? tops : 0);
+    const uint8_t *src = (const uint8_t *)w;
+    uint32_t bitpos = 0;
+    uint32_t c_cl = cl ? cl : 1, c_wl = wl ? wl : 1;
     if (!m && !mode && c_wl == c_cl && vn == 3) {   /* the common V4 forms, one vector after another */
         if (vl == 0) {                                       /* V4-32 */
             for (uint32_t i = 0; i < n; i++) memcpy(data + 16 * ((addr + i) & 0x3FF), src + 16 * i, 16);
-            ff12_vu1_stats[4] += n;
             return;
         }
         if (vl == 1) {                                       /* V4-16 */
@@ -386,7 +528,6 @@ static void unpack(uint32_t cmd, uint32_t num, uint32_t imm, const uint32_t *w)
                 for (int k = 0; k < 4; k++) v[k] = usn ? (uint16_t)h[k] : (uint32_t)(int32_t)h[k];
                 memcpy(data + 16 * ((addr + i) & 0x3FF), v, 16);
             }
-            ff12_vu1_stats[4] += n;
             return;
         }
         if (vl == 2) {                                       /* V4-8 */
@@ -396,7 +537,6 @@ static void unpack(uint32_t cmd, uint32_t num, uint32_t imm, const uint32_t *w)
                 for (int k = 0; k < 4; k++) v[k] = usn ? b[k] : (uint32_t)(int32_t)(int8_t)b[k];
                 memcpy(data + 16 * ((addr + i) & 0x3FF), v, 16);
             }
-            ff12_vu1_stats[4] += n;
             return;
         }
     }
@@ -445,6 +585,10 @@ static void unpack(uint32_t cmd, uint32_t num, uint32_t imm, const uint32_t *w)
             memcpy(q + 4 * k, &v, 4);
         }
     }
+}
+
+static void mat0fix(uint32_t cmd, uint32_t n, uint32_t addr)
+{
     {   /* experiment: FF12_MAT0FIX=<program hash>: a V4-32 block of 4 at VU 0x000 whose rows 0-2 are zero gets the
            identity there (tests whether that block is the transform that collapses the vertices) */
         static uint64_t fx;
@@ -457,7 +601,6 @@ static void unpack(uint32_t cmd, uint32_t num, uint32_t imm, const uint32_t *w)
             if (zero) for (int k = 0; k < 3; k++) q[4 * k + k] = 0x3f800000u;
         }
     }
-    ff12_vu1_stats[4] += n;
 }
 
 /* debug (FF12_UPSRC): where the FIFO's words came from - runs of words, each with its source pointer */
@@ -475,19 +618,21 @@ static const uint8_t *fifo_src(size_t i)
 
 /* the VIF1 commands in buf[0..n) (src: where buf[0] came from in EE memory, NULL: the FIFO's own runs); the words
    used up (a command whose data has not all arrived stops it) */
-static size_t vif1_exec(const uint32_t *buf, size_t n, const uint8_t *src)
+static size_t cmd_need(uint32_t w)
 {
-    size_t i = 0;
-    while (i < n) {
-        uint32_t w = buf[i], cmd = (w >> 24) & 0x7F, num = (w >> 16) & 0xFF, imm = w & 0xFFFF;
-        size_t need = 1;
-        if (cmd == 0x20) need = 2;
-        else if (cmd == 0x30 || cmd == 0x31) need = 5;
-        else if (cmd == 0x4A) need = 1 + 2 * (size_t)(num ? num : 256);
-        else if (cmd == 0x50 || cmd == 0x51) need = 1 + 4 * (size_t)(imm ? imm : 65536);
-        else if (cmd >= 0x60) need = 1 + unpack_words(cmd, num);
-        if (i + need > n) break;
-        const uint32_t *d = buf + i + 1;
+    uint32_t cmd = (w >> 24) & 0x7F, num = (w >> 16) & 0xFF, imm = w & 0xFFFF;
+    if (cmd == 0x20) return 2;
+    if (cmd == 0x30 || cmd == 0x31) return 5;
+    if (cmd == 0x4A) return 1 + 2 * (size_t)(num ? num : 256);
+    if (cmd == 0x50 || cmd == 0x51) return 1 + 4 * (size_t)(imm ? imm : 65536);
+    if (cmd >= 0x60) return 1 + unpack_words(cmd, num);
+    return 1;
+}
+
+static void vif1_cmd(uint32_t w, const uint32_t *d, const uint8_t *dsrc)
+{
+    uint32_t cmd = (w >> 24) & 0x7F, num = (w >> 16) & 0xFF, imm = w & 0xFFFF;
+    {
         switch (cmd) {
         case 0x00: break;                                        /* NOP */
         case 0x01: cl = imm & 0xFF; wl = (imm >> 8) & 0xFF; break;
@@ -521,7 +666,7 @@ static size_t vif1_exec(const uint32_t *buf, size_t n, const uint8_t *src)
         }
         case 0x50: case 0x51:
             if (ff12_seq()) LOG("SEQ VIF1 DIRECT %u qw\n", imm ? imm : 65536);
-            ff12_direct_buf = (const uint8_t *)d; ff12_direct_src = src ? src + 4 * (i + 1) : fifo_src(i + 1);
+            ff12_direct_buf = (const uint8_t *)d; ff12_direct_src = dsrc;
             ff12_to_gif(2, (const uint8_t *)d, imm ? imm : 65536);
             ff12_direct_buf = ff12_direct_src = NULL;
             break;
@@ -529,6 +674,16 @@ static size_t vif1_exec(const uint32_t *buf, size_t n, const uint8_t *src)
             if (cmd >= 0x60) { PZ_SCOPE(vifunpk); unpack(cmd, num, imm, d); }
             break;
         }
+    }
+}
+
+static size_t vif1_exec(const uint32_t *buf, size_t n, const uint8_t *src)
+{
+    size_t i = 0;
+    while (i < n) {
+        size_t need = cmd_need(buf[i]);
+        if (i + need > n) break;
+        vif1_cmd(buf[i], buf + i + 1, src ? src + 4 * (i + 1) : fifo_src(i + 1));
         i += need;
     }
     return i;
@@ -550,10 +705,38 @@ static void vif1_run(void)
     nseg = keep;
 }
 
+int ff12_vif1_fifo_copy;                           /* --vif1fifo 1: the old way (a transfer after an unfinished command copied
+                                                      into the FIFO whole) */
 void ff12_vif1_data(const uint8_t *p, uint32_t nwords)
 {
     PZ_SCOPE(vif1);
     if (!micro) vu1_init();
+    if (fifo_n && nwords && !((uintptr_t)p & 3) && !ff12_vif1_fifo_copy) {
+        /* the FIFO holds the start of one command (vif1_run leaves no more): when only its code is there (a DMA tag's
+           VIF code, the data REF'd), it runs with its data where they are; else its missing words go into the FIFO */
+        size_t need = cmd_need(fifo[0]);
+        if (fifo_n == 1 && need - 1 <= nwords) {
+            vif1_cmd(fifo[0], (const uint32_t *)p, p);
+            p += 4 * (need - 1);
+            nwords -= (uint32_t)(need - 1);
+            fifo_n = 0;
+            nseg = 0;
+        } else if (need > fifo_n) {
+            size_t take = need - fifo_n < nwords ? need - fifo_n : nwords;
+            if (fifo_n + take > fifo_cap) {
+                fifo_cap = (fifo_n + take) * 2 + 4096;
+                fifo = realloc(fifo, fifo_cap * 4);
+            }
+            memcpy(fifo + fifo_n, p, take * 4);
+            if (nseg == 64) { memmove(seg_at, seg_at + 1, 63 * sizeof *seg_at); memmove(seg_src, seg_src + 1, 63 * sizeof *seg_src); nseg--; }
+            seg_at[nseg] = fifo_n; seg_src[nseg++] = p;
+            fifo_n += take;
+            p += 4 * take;
+            nwords -= (uint32_t)take;
+            vif1_run();
+        }
+        if (!nwords) return;
+    }
     if (!fifo_n && !((uintptr_t)p & 3)) {          /* nothing pending: the commands straight from the DMA data, only an
                                                       unfinished one's words into the FIFO */
         size_t used = vif1_exec((const uint32_t *)p, nwords, p + ff12_gfx_src_delta);
