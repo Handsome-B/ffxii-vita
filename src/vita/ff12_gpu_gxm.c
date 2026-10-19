@@ -42,7 +42,7 @@ typedef struct {
     int32_t *fpos;                                 /* per 256 bytes: a free block starting there, its place in fl */
     uint8_t *fcls;                                 /* per 256 bytes: that block's size class + 1 (0: none) */
 } Heap;
-static Heap texheap = {"textures"}, rtheap = {"render targets"};
+static Heap texheap = {"textures"}, rtheap = {"render targets"}, shheap = {"texture copies"};
 
 static int cls_of(size_t n)
 {
@@ -233,7 +233,7 @@ static Ring ring_g = {0, NCHUNK / 2, 0, 0}, ring_v = {NCHUNK / 2, NCHUNK / 2, NC
 static uint16_t *seq_idx;                          /* 0, 1, 2, ... (SEQ_N of them) */
 
 /* ------------------------------------------------------------------ objects */
-struct BeTex { SceGxmTexture tex; void *mem; int cls; int w, h, fmt, stride; uint32_t use; uint8_t *sh; };
+struct BeTex { SceGxmTexture tex; void *mem; int cls; int w, h, fmt, stride; uint32_t use; uint8_t *sh; int shcls; };
 struct BeRt { SceGxmTexture tex; SceGxmColorSurface surf; SceGxmRenderTarget *grt; void *mem; int cls, w, h; uint32_t use; };
 struct BeZb { SceGxmDepthStencilSurface ds; void *mem; int cls, w, h; };
 
@@ -661,8 +661,23 @@ BeTex *be_tex_new(int w, int h, int fmt, const void *px)
 
 /* textures written in part while the GPU may read them get a copy in main memory (cached): their next such write copies
    the old contents into the new memory from it, not from CDRAM (~64 MB/s for the CPU to read; a 1 MB atlas: ~16 ms) */
-#define SHADOW_MAX (8u << 20)
+#define SHADOW_HEAP (24u << 20)                    /* their own block of cached main memory (a buddy heap) */
 static size_t sh_bytes;
+static int sh_state;                               /* 0 not yet, 1 there, -1 no memory for it */
+static void *sh_take(size_t sz, int *cls)
+{
+    if (!sh_state) {
+        SceUID id = sceKernelAllocMemBlock("ff12_texcopies", SCE_KERNEL_MEMBLOCK_TYPE_USER_RW, SHADOW_HEAP, NULL);
+        void *b = NULL;
+        if (id >= 0 && sceKernelGetMemBlockBase(id, &b) >= 0 && b) { shheap.base = b; shheap.size = SHADOW_HEAP; sh_state = 1; }
+        else sh_state = -1;
+        LOG("GPU: texture copies in main memory: %s\n", sh_state > 0 ? "24 MB" : "no memory");
+    }
+    if (sh_state < 0) return NULL;
+    void *q = heap_take(&shheap, sz, cls);
+    if (q) sh_bytes += (size_t)1 << *cls;
+    return q;
+}
 void be_tex_write(BeTex *t, int x, int y, int w, int h, const void *px)
 {
     if (!t->mem) return;
@@ -675,7 +690,7 @@ void be_tex_write(BeTex *t, int x, int y, int w, int h, const void *px)
             if (!all) {                            /* a part: the rest as it was (cheaper than a wait for the GPU) */
                 SceInt64 t0 = sceKernelGetProcessTimeWide();
                 if (t->sh) sh_hit++;
-                else if (sh_bytes + sz <= SHADOW_MAX && (t->sh = malloc(sz)) != NULL) {
+                else if ((t->sh = sh_take(sz, &t->shcls)) != NULL) {
                     memcpy(t->sh, t->mem, sz);
                     sh_bytes += sz;
                     sh_new++;
@@ -708,7 +723,7 @@ void be_tex_free(BeTex *t)
 {
     if (!t) return;
     heap_free(&texheap, t->mem, t->cls, t->use);
-    if (t->sh) { free(t->sh); sh_bytes -= (size_t)t->stride * t->h * (t->fmt == BE_L8 ? 1 : 4); }
+    if (t->sh) { heap_put(&shheap, t->sh, t->shcls); sh_bytes -= (size_t)1 << t->shcls; }
     free(t);
 }
 
