@@ -1216,7 +1216,9 @@ static void clut_load(uint64_t tex0)
         static int always = -1;
         if (always < 0) { const char *e = getenv("FF12_CLUTFLUSH"); always = e && !strcmp(e, "1"); }
         extern int ff12_gpu_pending_overlaps(uint32_t page, int npages);
-        if (always || csm || ff12_gpu_pending_overlaps(cbp >> 5, 2)) ff12_gpu_flush();
+        extern void ff12_gpu_flush_r(int why);
+        if (always || csm) ff12_gpu_flush_r(3);
+        else if (ff12_gpu_pending_overlaps(cbp >> 5, 2)) ff12_gpu_flush_r(1);
         else pend = 1;
     }
     int rpsm = cpsm == CT32 || cpsm == CT24 ? CT32 : cpsm, lst = 0, gpu = 0;
@@ -1297,7 +1299,9 @@ have:;
     extern int ff12_gpu_clut_gpu(int e);
     if (reint) for (int i = 0; i < n && !gold; i++) gold = ff12_gpu_clut_gpu(base + i);
     if (gpu || gold || memcmp(nc, gs_clut, sizeof nc) || memcmp(nc16, gs_clut16, sizeof nc16)) {
-        if (pend) ff12_gpu_flush();
+        extern void ff12_gpu_flush_r(int why);
+        extern int ff12_gpu_pending_clut(void);
+        if (pend && ff12_gpu_pending_clut()) ff12_gpu_flush_r(2);   /* (--keynorm 1: a batch without a CLUT stays) */
         memcpy(gs_clut, nc, sizeof nc);
         memcpy(gs_clut16, nc16, sizeof nc16);
         extern void ff12_gpu_clut_commit(int n, int base, int gpu);

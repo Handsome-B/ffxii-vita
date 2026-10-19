@@ -545,7 +545,11 @@ HLE_FN(ff12_snd_cmd)
    --texpool N (GPU textures pooled by content: 1 on with 24 MB, N > 1: N MB; default 0, host FF12_TEXPOOL=N),
    --gsmem 1 (GS memory written block by block when read: pending uploads swizzled only where read; default 0, host
    FF12_GSMEM=1), --gpureint 1 (CLUTs that lie in GPU-drawn blocks of a render target looked up on the GPU instead of
-   read back; default 0, host FF12_GPUREINT=1) */
+   read back; default 0, host FF12_GPUREINT=1), --keynorm 1 (the GPU batch key without GS state the draw does not use, REGION_CLAMP kept inside its
+   region as CLAMP: fewer flushes; default 0, host FF12_KEYNORM=1), --clutrun 1 (a queued native two-pass batch kept over a CLUT load that changes nothing, as a
+   new run: fewer flushes; default 0, host FF12_CLUTRUN=1), --gxmcache 1 (Vita: GXM state set only where it changed,
+   uniforms written directly, no per-draw timing; default 0), --flushwhy 1 (key changes by field in the stats;
+   host FF12_FLUSHWHY=1) */
 int ff12_vu1prof_opt, ff12_gsprof_opt, ff12_gsnull_opt;   /* (--gsnull: vita/ff12_gfxq.c) */
 int hle_pack_host_arg(int argc, char **argv, int *i)
 {
@@ -568,6 +572,12 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     if (!strcmp(argv[*i], "--gsthread") && *i + 1 < argc) { ff12_gfxq_on = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--onepass") && *i + 1 < argc) { extern int ff12_gpu_onepass; ff12_gpu_onepass = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--fsvar") && *i + 1 < argc) { extern int ff12_gpu_fsvar; ff12_gpu_fsvar = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--keynorm") && *i + 1 < argc) { extern int ff12_gpu_keynorm; ff12_gpu_keynorm = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--clutrun") && *i + 1 < argc) { extern int ff12_gpu_clutrun; ff12_gpu_clutrun = atoi(argv[++*i]); return 1; }
+#ifdef HLE_VITA
+    if (!strcmp(argv[*i], "--gxmcache") && *i + 1 < argc) { extern int ff12_gpu_gxmcache; ff12_gpu_gxmcache = atoi(argv[++*i]); return 1; }
+#endif
+    if (!strcmp(argv[*i], "--flushwhy") && *i + 1 < argc) { extern int ff12_gpu_flushwhy; ff12_gpu_flushwhy = atoi(argv[++*i]); return 1; }
     return 0;
 }
 

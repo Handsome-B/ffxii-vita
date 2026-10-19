@@ -278,6 +278,8 @@ typedef struct {
     SceGxmShaderPatcherId id;
     const SceGxmProgramParameter *tsize, *toff, *mode, *clamp, *atest, *afix, *palon, *sc, *prtsz;
     int s_tex, s_pal, s_pidx, s_prt;               /* sampler resource indices (-1: unused) */
+    int fast;                                      /* --gxmcache 1: the uniforms written directly (offsets checked) */
+    int16_t o_tsize, o_toff, o_mode, o_clamp, o_atest, o_afix, o_palon, o_sc;   /* their offsets (floats; -1: unused) */
 } Fs;
 static Fs fs_uber, fs_uber_gpal;                  /* (fs_uber_gpal: --gpureint 1, id 0 when not compiled) */
 static SceGxmVertexProgram *vprog;
@@ -443,6 +445,63 @@ static void variant_src(char *buf, uint64_t v)
     cat(&o, "  return unsigned char4(floor(r * 255.0 + 0.5));\n}\n");
 }
 
+/* --gxmcache 1 (default 0): per draw, the GXM state set only where it changed since the last draw of the open scene
+   (depth function, depth writes, fragment program, textures: compared by their 16-byte control words), the uniforms
+   written straight into the reserved default uniform buffers at the parameters' offsets (each offset checked once
+   against sceGxmSetUniformDataF's own write into a scratch buffer; a parameter that differs keeps the call), no
+   per-draw timing (the stats' uniform / sceGxmDraw ms are then 0), and the shader-variant lookup hashed */
+int ff12_gpu_gxmcache;
+static uint64_t gc_skip[4], gc_set[4];             /* state sets skipped / made: depth, fragment program, textures, - */
+static struct { int valid, dfunc, dwrite; const SceGxmFragmentProgram *fp; SceGxmTexture tx[2]; int txv[2]; } gc;
+static void gc_reset(void) { memset(&gc, 0, sizeof gc); }
+static void gc_depth(SceGxmDepthFunc f, SceGxmDepthWriteMode w)
+{
+    if (ff12_gpu_gxmcache && gc.valid && gc.dfunc == (int)f && gc.dwrite == (int)w) { gc_skip[0]++; return; }
+    sceGxmSetFrontDepthFunc(CTX, f);
+    sceGxmSetFrontDepthWriteEnable(CTX, w);
+    gc.dfunc = (int)f; gc.dwrite = (int)w; gc.valid = 1;
+    gc_set[0]++;
+}
+static void gc_dwrite(SceGxmDepthWriteMode w)
+{
+    if (ff12_gpu_gxmcache && gc.valid && gc.dwrite == (int)w) { gc_skip[0]++; return; }
+    sceGxmSetFrontDepthWriteEnable(CTX, w);
+    gc.dwrite = (int)w;
+    gc_set[0]++;
+}
+static void gc_fp(const SceGxmFragmentProgram *fp)
+{
+    if (ff12_gpu_gxmcache && gc.fp == fp) { gc_skip[1]++; return; }
+    sceGxmSetFragmentProgram(CTX, fp);
+    gc.fp = fp;
+    gc_set[1]++;
+}
+static void gc_tex(unsigned slot, const SceGxmTexture *t)
+{
+    int k = slot & 1;
+    if (ff12_gpu_gxmcache && slot < 2 && gc.txv[k] && !memcmp(&gc.tx[k], t, sizeof *t)) { gc_skip[2]++; return; }
+    sceGxmSetFragmentTexture(CTX, slot, t);
+    if (slot < 2) { gc.tx[k] = *t; gc.txv[k] = 1; }
+    gc_set[2]++;
+}
+/* a uniform's offset in floats in its program's default uniform buffer, checked: sceGxmSetUniformDataF's write of a
+   pattern into a scratch buffer must be the pattern there and nothing else (-1: not so; the call stays) */
+static int uf_off(const SceGxmProgram *p, const SceGxmProgramParameter *q, int comps)
+{
+    if (!q) return -1;
+    if (sceGxmProgramParameterGetCategory(q) != SCE_GXM_PARAMETER_CATEGORY_UNIFORM) return -1;
+    unsigned sz = sceGxmProgramGetDefaultUniformBufferSize(p), ix = sceGxmProgramParameterGetResourceIndex(q);
+    if (sz > 4096 || (ix + (unsigned)comps) * 4 > sz) return -1;
+    static float a[1024], b[1024];
+    float pat[4] = {1.25f, -2.5f, 3.0625f, 1000.5f};
+    memset(a, 0x5A, sizeof a); memset(b, 0x5A, sizeof b);
+    if (sceGxmSetUniformDataF(a, q, 0, (unsigned)comps, pat) < 0) return -1;
+    memcpy(b + ix, pat, (size_t)comps * 4);
+    return memcmp(a, b, sz) ? -1 : (int)ix;
+}
+static int16_t vo_scale = -1, vo_n[8] = {-1, -1, -1, -1, -1, -1, -1, -1}, vo_2[21];   /* the vertex programs' offsets */
+static int vfast[3];                               /* GS, mode 1, mode 2: all its offsets good */
+static uint64_t uf_fast, uf_slow;
 static const SceGxmProgramParameter *param_opt(const SceGxmProgram *p, const char *n)
 {
     return sceGxmProgramFindParameterByName(p, n);
@@ -459,13 +518,33 @@ static void fs_params(Fs *f, const SceGxmProgram *p)
     const SceGxmProgramParameter *pi = param_opt(p, "u_pidx"), *pr = param_opt(p, "u_prt");
     f->s_pidx = pi ? (int)sceGxmProgramParameterGetResourceIndex(pi) : -1;
     f->s_prt = pr ? (int)sceGxmProgramParameterGetResourceIndex(pr) : -1;
+    const SceGxmProgramParameter *const qs[8] = {f->tsize, f->toff, f->mode, f->clamp, f->atest, f->afix, f->palon, f->sc};
+    static const int nc[8] = {4, 4, 4, 4, 4, 1, 1, 4};
+    int16_t *os[8] = {&f->o_tsize, &f->o_toff, &f->o_mode, &f->o_clamp, &f->o_atest, &f->o_afix, &f->o_palon, &f->o_sc};
+    f->fast = 1;
+    for (int i = 0; i < 8; i++) {
+        *os[i] = (int16_t)(qs[i] ? uf_off(p, qs[i], nc[i]) : -1);
+        if (qs[i] && *os[i] < 0) f->fast = 0;
+    }
+    if (f->prtsz) f->fast = 0;                     /* (--gpureint's u_prtsz: set_uniforms_fast does not write it) */
 }
 
 static const Fs *uber_for(uint64_t v) { return (v & V_GPAL) && fs_uber_gpal.id ? &fs_uber_gpal : &fs_uber; }
 typedef struct { uint64_t v; int state; Fs fs; } Var;   /* state 1 compiled, -1 failed */
 static Var vars[512];
 static int nvars, nvar_fail;
+static const Fs *fs_for_(uint64_t v);
 static const Fs *fs_for(uint64_t v)
+{
+    static struct { uint64_t v; const Fs *f; } fc[256];
+    if (!ff12_gpu_gxmcache || !ff12_gpu_fsvar) return fs_for_(v);
+    unsigned h = (unsigned)((v * 0x9E3779B97F4A7C15ull) >> 56);
+    if (fc[h].f && fc[h].v == v) return fc[h].f;
+    const Fs *f = fs_for_(v);
+    fc[h].v = v; fc[h].f = f;
+    return f;
+}
+static const Fs *fs_for_(uint64_t v)
 {
     if (!ff12_gpu_fsvar) return uber_for(v);
     for (int i = 0; i < nvars; i++) if (vars[i].v == v) return vars[i].state > 0 ? &vars[i].fs : uber_for(v);
@@ -638,6 +717,25 @@ int be_init(void)
             LOG("GPU: GPU CLUT shader %s\n", gid ? "ready (--gpureint 1)" : "did NOT compile: --gpureint off");
         }
     }
+    vo_scale = (int16_t)uf_off(vs_prog, p_scale, 2);
+    vfast[0] = vo_scale >= 0;
+    if (vsn_prog && pn_scale) {
+        const SceGxmProgramParameter *q[8] = {pn_scale, pn_m[0], pn_m[1], pn_m[2], pn_m[3], pn_cs, pn_par, pn_xf};
+        vfast[1] = 1;
+        for (int i = 0; i < 8; i++) { vo_n[i] = (int16_t)uf_off(vsn_prog, q[i], i ? 4 : 2); vfast[1] &= vo_n[i] >= 0; }
+    }
+    if (vsn2_prog && p2_scale) {
+        const SceGxmProgramParameter *q[21];
+        q[0] = p2_scale;
+        for (int i = 0; i < 4; i++) q[1 + i] = p2_m[i];
+        for (int i = 0; i < 6; i++) q[5 + i] = p2_l[i];
+        for (int i = 0; i < 7; i++) q[11 + i] = p2_k[i];
+        q[18] = p2_par; q[19] = p2_xf; q[20] = NULL;
+        vfast[2] = 1;
+        for (int i = 0; i < 20; i++) { vo_2[i] = (int16_t)uf_off(vsn2_prog, q[i], i ? 4 : 2); vfast[2] &= vo_2[i] >= 0; }
+    }
+    LOG("GPU: --gxmcache %d: direct uniform writes: GS %d, mode 1 %d, mode 2 %d, uber fragment %d\n", ff12_gpu_gxmcache,
+        vfast[0], vfast[1], vfast[2], fs_uber.fast);
 
     /* memory: the vertex arena, the heaps (smaller when the system has less) */
     SceUID uid;
@@ -939,6 +1037,7 @@ static void scene_begin(BeRt *r, BeZb *z)
     sceGxmSetCullMode(CTX, SCE_GXM_CULL_NONE);
     sceGxmSetVertexProgram(CTX, vprog);
     vp_cur = 0;
+    gc_reset();
 }
 
 int be_native_ok(void) { return vprog_n != NULL; }
@@ -998,8 +1097,44 @@ static void arena_use(const void *p)
     if (q >= arena + arena_lo && q < arena + ARENA_SIZE) chunk_ep[(q - arena) / ACHUNK] = ep_cur;
 }
 
+#define UW(buf, o, src, n) memcpy((float *)(buf) + (o), (src), (size_t)(n) * 4)
+static void set_uniforms_fast(const BeDraw *d, const float *atest, const Fs *f, const BeNative *u)
+{
+    void *vb, *fb;
+    sceGxmReserveVertexDefaultUniformBuffer(CTX, &vb);
+    float sc[2] = {2.0f / (float)d->rt->w, 2.0f / (float)d->rt->h};
+    if (du2) {
+        UW(vb, vo_2[0], sc, 2);
+        for (int i = 0; i < 4; i++) UW(vb, vo_2[1 + i], du2->m + 4 * i, 4);
+        for (int i = 0; i < 6; i++) UW(vb, vo_2[5 + i], du2->l + 4 * i, 4);
+        for (int i = 0; i < 7; i++) UW(vb, vo_2[11 + i], du2->k + 4 * i, 4);
+        UW(vb, vo_2[18], du2->par, 4);
+        UW(vb, vo_2[19], du2->xf, 4);
+    } else if (u) {
+        UW(vb, vo_n[0], sc, 2);
+        for (int i = 0; i < 4; i++) UW(vb, vo_n[1 + i], u->m + 4 * i, 4);
+        UW(vb, vo_n[5], u->cs, 4);
+        UW(vb, vo_n[6], u->par, 4);
+        UW(vb, vo_n[7], u->xf, 4);
+    } else UW(vb, vo_scale, sc, 2);
+    sceGxmReserveFragmentDefaultUniformBuffer(CTX, &fb);
+    if (f->o_tsize >= 0) UW(fb, f->o_tsize, d->tsize, 4);
+    if (f->o_toff >= 0) UW(fb, f->o_toff, d->toff, 4);
+    if (f->o_mode >= 0) UW(fb, f->o_mode, d->mode, 4);
+    if (f->o_clamp >= 0) UW(fb, f->o_clamp, d->clampr, 4);
+    if (f->o_atest >= 0) UW(fb, f->o_atest, atest, 4);
+    if (f->o_afix >= 0) UW(fb, f->o_afix, &d->afix, 1);
+    if (f->o_palon >= 0) UW(fb, f->o_palon, &d->palon, 1);
+    if (f->o_sc >= 0) {
+        float s[4] = {(float)d->sx, (float)d->sy, (float)(d->sx + d->sw), (float)(d->sy + d->sh)};
+        if (d->sx <= 0 && d->sy <= 0 && d->sx + d->sw >= d->rt->w && d->sy + d->sh >= d->rt->h) s[0] = -1.0f;   /* all */
+        UW(fb, f->o_sc, s, 4);
+    }
+}
 static void set_uniforms(const BeDraw *d, const float *atest, const Fs *f, const BeNative *u)
 {
+    if (ff12_gpu_gxmcache && f->fast && vfast[du2 ? 2 : u ? 1 : 0]) { uf_fast++; set_uniforms_fast(d, atest, f, u); return; }
+    uf_slow++;
     void *vb, *fb;
     sceGxmReserveVertexDefaultUniformBuffer(CTX, &vb);
     float sc[2] = {2.0f / (float)d->rt->w, 2.0f / (float)d->rt->h};
@@ -1150,6 +1285,8 @@ static void gpal_bind(const BeDraw *d, const Fs *f)
 {
     if (f->s_pidx >= 0) sceGxmSetFragmentTexture(CTX, (unsigned)f->s_pidx, d->pidx ? &d->pidx->tex : &dummy_tex);
     if (f->s_prt >= 0) sceGxmSetFragmentTexture(CTX, (unsigned)f->s_prt, d->pal_rt ? &d->pal_rt->tex : &dummy_tex);
+    if (f->s_pidx >= 0 && f->s_pidx < 2) gc.txv[f->s_pidx] = 0;   /* (--gxmcache: that slot is not what it remembers) */
+    if (f->s_prt >= 0 && f->s_prt < 2) gc.txv[f->s_prt] = 0;
 }
 static void draw_any(const BeDraw *d, const void *v, size_t vbytes, const uint16_t *idx, int n, const BeNative *u,
                      int placed)
@@ -1197,15 +1334,14 @@ static void draw_any(const BeDraw *d, const void *v, size_t vbytes, const uint16
     arena_use(vd);
     if (id) arena_use(id);
     int native = du2 ? 2 : u != NULL;
-    if (vp_cur != native) { sceGxmSetVertexProgram(CTX, native == 2 ? vprog_n2 : native ? vprog_n : vprog); vp_cur = native; }
+    if (vp_cur != native) { sceGxmSetVertexProgram(CTX, native == 2 ? vprog_n2 : native ? vprog_n : vprog); vp_cur = native; gc.fp = NULL; }
     if (cp) { tx = &cp->tex; cp->use = ep_cur; }
     else if (d->tex_rt) { if (d->tex_rt != r) { tx = &d->tex_rt->tex; d->tex_rt->use = ep_cur; } }
     else if (d->tex) { tx = &d->tex->tex; d->tex->use = ep_cur; arena_use(d->tex->mem); }
     r->use = ep_cur;
     int zon = szb && d->zb && d->depth != DT_OFF;
     SceGxmDepthWriteMode zw = szb && d->zb && d->zwrite ? SCE_GXM_DEPTH_WRITE_ENABLED : SCE_GXM_DEPTH_WRITE_DISABLED;
-    sceGxmSetFrontDepthFunc(CTX, zon ? dfunc[d->depth] : SCE_GXM_DEPTH_FUNC_ALWAYS);
-    sceGxmSetFrontDepthWriteEnable(CTX, zw);
+    gc_depth(zon ? dfunc[d->depth] : SCE_GXM_DEPTH_FUNC_ALWAYS, zw);
     int op = d->pass2 && d->onepass;               /* the second pass in this one (a reading fragment program) */
     const Fs *f = fs_for(variant_of(d, d->atest, op));
     if (op && (f == &fs_uber || f == &fs_uber_gpal)) {   /* that variant did not compile: two passes after all */
@@ -1233,24 +1369,29 @@ static void draw_any(const BeDraw *d, const void *v, size_t vbytes, const uint16
         int i0 = nrun > 1 && k ? d->run[k - 1] : 0, i1 = nrun > 1 && k < nrun - 1 ? d->run[k] : n;
         const void *ix = nrun > 1 ? (const void *)rid[k] : id ? id : seq_idx;
         if (i1 <= i0) continue;
-        if (k) sceGxmSetFrontDepthWriteEnable(CTX, zw);   /* the first pass's state again */
-        sceGxmSetFragmentProgram(CTX, fp);
-        if (f->s_tex >= 0) sceGxmSetFragmentTexture(CTX, (unsigned)f->s_tex, tx);
-        if (f->s_pal >= 0) sceGxmSetFragmentTexture(CTX, (unsigned)f->s_pal, d->pal ? &d->pal->tex : &dummy_tex);
+        if (k) gc_dwrite(zw);                      /* the first pass's state again */
+        gc_fp(fp);
+        if (f->s_tex >= 0) gc_tex((unsigned)f->s_tex, tx);
+        if (f->s_pal >= 0) gc_tex((unsigned)f->s_pal, d->pal ? &d->pal->tex : &dummy_tex);
         gpal_bind(d, f);
-        SceInt64 t0 = sceKernelGetProcessTimeWide();
-        set_uniforms(d, d->atest, f, u);
-        SceInt64 t1 = sceKernelGetProcessTimeWide();
-        if (!ff12_gpu_null) sceGxmDraw(CTX, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U16, ix, (unsigned)(i1 - i0));
-        dr_us[0] += (uint64_t)(t1 - t0);
-        dr_us[1] += (uint64_t)(sceKernelGetProcessTimeWide() - t1);
+        if (ff12_gpu_gxmcache) {                   /* (no timing) */
+            set_uniforms(d, d->atest, f, u);
+            if (!ff12_gpu_null) sceGxmDraw(CTX, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U16, ix, (unsigned)(i1 - i0));
+        } else {
+            SceInt64 t0 = sceKernelGetProcessTimeWide();
+            set_uniforms(d, d->atest, f, u);
+            SceInt64 t1 = sceKernelGetProcessTimeWide();
+            if (!ff12_gpu_null) sceGxmDraw(CTX, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U16, ix, (unsigned)(i1 - i0));
+            dr_us[0] += (uint64_t)(t1 - t0);
+            dr_us[1] += (uint64_t)(sceKernelGetProcessTimeWide() - t1);
+        }
         dr_n++;
         se_draws++;
         if (fp2) {                                 /* the pixels that failed the alpha test */
-            sceGxmSetFragmentProgram(CTX, fp2);
-            if (d->pass2 != 1) sceGxmSetFrontDepthWriteEnable(CTX, SCE_GXM_DEPTH_WRITE_DISABLED);
-            if (f2->s_tex >= 0) sceGxmSetFragmentTexture(CTX, (unsigned)f2->s_tex, tx);
-            if (f2->s_pal >= 0) sceGxmSetFragmentTexture(CTX, (unsigned)f2->s_pal, d->pal ? &d->pal->tex : &dummy_tex);
+            gc_fp(fp2);
+            if (d->pass2 != 1) gc_dwrite(SCE_GXM_DEPTH_WRITE_DISABLED);
+            if (f2->s_tex >= 0) gc_tex((unsigned)f2->s_tex, tx);
+            if (f2->s_pal >= 0) gc_tex((unsigned)f2->s_pal, d->pal ? &d->pal->tex : &dummy_tex);
             gpal_bind(d, f2);
             set_uniforms(d, at, f2, u);
             if (!ff12_gpu_null) sceGxmDraw(CTX, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U16, ix, (unsigned)(i1 - i0));
@@ -1379,6 +1520,11 @@ void be_stats(void)
         LOG("GPU batches written in place %llu (copied %llu); one-pass alpha tests %llu (fell back to two passes %llu); "
             "two-pass runs after the first %llu\n", (unsigned long long)cnt_bm, (unsigned long long)cnt_bm_copy,
             (unsigned long long)cnt_op, (unsigned long long)cnt_op_fail, (unsigned long long)cnt_runs);
+        if (ff12_gpu_gxmcache)
+            LOG("GPU --gxmcache: state sets skipped / made: depth %llu / %llu, fragment program %llu / %llu, textures %llu / "
+                "%llu; uniforms written directly %llu, by call %llu\n", (unsigned long long)gc_skip[0], (unsigned long long)gc_set[0],
+                (unsigned long long)gc_skip[1], (unsigned long long)gc_set[1], (unsigned long long)gc_skip[2],
+                (unsigned long long)gc_set[2], (unsigned long long)uf_fast, (unsigned long long)uf_slow);
         dr_us[0] = dr_us[1] = 0;
         dr_n = 0;
     }
