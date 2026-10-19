@@ -218,14 +218,22 @@ static uint64_t bt_prev[16384];                    /* the transfer in progress: 
    with nothing else in between, leaves the block as it is (FF12 sends the same small images to the same places) */
 static uint64_t bt_psig[16384], bt_pres[16384];
 static uint32_t bt_ep[16384], pg_ep[512], ep_ctr;
-static void page_fresh(int p) { pg_ep[p & 511] = ++ep_ctr; }
+static uint32_t pg_chg[512], chg_ctr;               /* when a block name on the page last changed (tex_cid's cache) */
+static void page_fresh(int p) { pg_ep[p & 511] = ++ep_ctr; pg_chg[p & 511] = ++chg_ctr; }
 static inline uint64_t bt_eff(uint32_t a)
 {
     a &= 16383;
     uint32_t e = pg_ep[a >> 5];
     return bt_ep[a] == e ? bt_tag[a] : tag_mix(0xB10C0000ull + ((uint64_t)e << 16), a) | 1ull << 63;   /* bit 63: no name */
 }
-static inline void bt_set(uint32_t a, uint64_t v) { a &= 16383; bt_tag[a] = v; bt_ep[a] = pg_ep[a >> 5]; }
+static inline void bt_set(uint32_t a, uint64_t v)
+{
+    a &= 16383;
+    if (bt_tag[a] == v && bt_ep[a] == pg_ep[a >> 5]) return;
+    bt_tag[a] = v;
+    bt_ep[a] = pg_ep[a >> 5];
+    pg_chg[a >> 5] = ++chg_ctr;
+}
 /* block geometry of a format: block width / height (log2), 32-bit-style table, pages a row, CT16S/Z16S table; 0: none */
 static int blk_geom(int psm, uint32_t bw, int *bxs, int *bys, int *wide, uint32_t *pw, int *s16)
 {
@@ -248,12 +256,37 @@ static inline uint32_t blk_at(uint32_t bp, int bx, int by, int wide, uint32_t pw
 /* the content name of a texture (0: not known - a format without a block table); cid_unnamed: its blocks with no
    name of a transfer (debug counters) */
 static int cid_unnamed;
+/* names computed before, kept while no block name on their pages changed (a 1024 x 1024 T4 texture: 2048 blocks to
+   name, 64 pages to check) */
+#define CID_CACHE 1024
+#define CID_PAGES 64
+typedef struct {
+    uint32_t tbp, tbw, tw, th, at;                 /* at: chg_ctr when named */
+    int psm, unnamed, npg;                         /* npg 0: empty */
+    uint64_t kta, cid;
+    uint16_t pg[CID_PAGES];
+} CidC;
+static CidC cidc[CID_CACHE];
+static uint64_t cnt_cid_hit, cnt_cid_miss;
 static uint64_t tex_cid(uint32_t tbp, uint32_t tbw, int psm, int tw, int th, uint64_t kta)
 {
     int bxs, bys, wide, s16;
     uint32_t pw;
     cid_unnamed = 0;
     if (!blk_geom(psm, tbw, &bxs, &bys, &wide, &pw, &s16)) return 0;
+    uint64_t key = tag_mix((uint64_t)psm | (uint64_t)tbw << 8 | (uint64_t)tw << 16 | (uint64_t)th << 32 |
+                           (uint64_t)tbp << 46, kta);
+    CidC *c = &cidc[(key >> 32) & (CID_CACHE - 1)];
+    if (c->npg && c->tbp == tbp && c->tbw == tbw && c->psm == psm && c->tw == (uint32_t)tw && c->th == (uint32_t)th &&
+        c->kta == kta) {
+        int i = 0;
+        while (i < c->npg && pg_chg[c->pg[i]] <= c->at) i++;
+        if (i == c->npg) { cid_unnamed = c->unnamed; cnt_cid_hit++; return c->cid; }
+    }
+    cnt_cid_miss++;
+    static uint8_t seen[512];
+    uint16_t pgs[CID_PAGES];
+    int npg = 0;
     uint64_t h = tag_mix((uint64_t)psm | (uint64_t)tbw << 8 | (uint64_t)tw << 16 | (uint64_t)th << 32, kta);
     for (int by = 0; by <= (th - 1) >> bys; by++)
         for (int bx = 0; bx <= (tw - 1) >> bxs; bx++) {
@@ -261,8 +294,26 @@ static uint64_t tex_cid(uint32_t tbp, uint32_t tbw, int psm, int tw, int th, uin
             uint64_t t = bt_eff(a);
             cid_unnamed += (int)(t >> 63);
             h = tag_mix(h, t);
+            uint32_t pg = a >> 5;
+            if (!seen[pg]) {
+                seen[pg] = 1;
+                if (npg < CID_PAGES) pgs[npg] = (uint16_t)pg;
+                npg++;
+            }
         }
-    return h ? h : 1;
+    for (int i = 0; i < npg && i < CID_PAGES; i++) seen[pgs[i]] = 0;
+    if (npg > CID_PAGES) {                         /* (too many pages to keep: the marks cleared the slow way) */
+        memset(seen, 0, sizeof seen);
+        npg = 0;
+    }
+    h = h ? h : 1;
+    c->npg = npg;
+    if (npg) {
+        c->tbp = tbp; c->tbw = tbw; c->psm = psm; c->tw = (uint32_t)tw; c->th = (uint32_t)th; c->kta = kta;
+        c->cid = h; c->unnamed = cid_unnamed; c->at = chg_ctr;
+        memcpy(c->pg, pgs, (size_t)npg * sizeof pgs[0]);
+    }
+    return h;
 }
 /* --texpool: the content name of w x h at the origin of a buffer (0: not known - the pool off, a format without a block
    table); the same name, the same contents of GS memory there (the CPU side's, pending transfers included) */
@@ -2950,13 +3001,14 @@ void ff12_gpu_stats(void)
     if (texpool_on())
         LOG("GPU texture pool @frame %llu: %d entries, %u KB; direct updates: pooled %llu (%llu px), held already %llu "
             "(%llu px), written into a new texture %llu, shared (left to decode) %llu; decodes: pooled %llu (%llu px), "
-            "decoded %llu (unnamed blocks %llu, no longer pooled %llu, new content %llu); new GPU textures %llu, reused %llu, evicted %llu (%llu for want of GPU memory), named %llu; second data hash skipped %llu KB\n",
+            "decoded %llu (unnamed blocks %llu, no longer pooled %llu, new content %llu); new GPU textures %llu, reused %llu, evicted %llu (%llu for want of GPU memory), named %llu; names kept %llu, computed %llu; second data hash skipped %llu KB\n",
             (unsigned long long)hle_frame, pool_n, (unsigned)(pool_bytes >> 10), (unsigned long long)cnt_pdir_hit,
             (unsigned long long)px_pdir_hit, (unsigned long long)cnt_pdir_same, (unsigned long long)px_pdir_same,
             (unsigned long long)cnt_pdir_new, (unsigned long long)cnt_pdir_shared, (unsigned long long)cnt_pdec_hit,
             (unsigned long long)px_pdec_hit, (unsigned long long)cnt_pdec_miss, (unsigned long long)cnt_pmiss_unnamed,
             (unsigned long long)cnt_pmiss_gone, (unsigned long long)cnt_pmiss_first, (unsigned long long)cnt_pool_new,
-            (unsigned long long)cnt_pool_reuse, (unsigned long long)cnt_pool_evict, (unsigned long long)cnt_pool_nomem, (unsigned long long)cnt_pool_name,
+            (unsigned long long)cnt_pool_reuse, (unsigned long long)cnt_pool_evict, (unsigned long long)cnt_pool_nomem, (unsigned long long)cnt_pool_name, (unsigned long long)cnt_cid_hit,
+            (unsigned long long)cnt_cid_miss,
             (unsigned long long)(by_hash_skipped >> 10));
     if (texpool_on()) {
         extern uint64_t gs_clut_memo[2];
