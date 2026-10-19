@@ -194,6 +194,10 @@ static void fwd(const Rec *r)
     q_publish(&q2, bytes);
 }
 
+/* --gsnull N (a measurement, not for play): 1 the GS thread drops its drawing work (GS, PATH1, native batches; vblanks
+   and presents kept), 2 the VIF1 thread drops the VIF1 / GIF data as well - how fast the game's own threads run when
+   graphics cost nothing (nothing flows back from these threads to the game) */
+extern int ff12_gsnull_opt;
 static int vif_main(SceSize args, void *argp)
 {
     (void)args; (void)argp;
@@ -203,11 +207,13 @@ static int vif_main(SceSize args, void *argp)
     while ((r = q_next(&q1)) != NULL) {
         uint64_t t1 = now_us();
         st_vif.idle += t1 - t0;
+        if (ff12_gsnull_opt >= 2 && (r->kind == R_DATA || r->kind == R_TAG)) goto done1;
         switch (r->kind) {
         case R_DATA: ff12_gfx_do((int)r->a, NULL, (const uint8_t *)(r + 1), r->nb / 16, r->frame); break;
         case R_TAG: ff12_gfx_do((int)r->a, (const uint8_t *)(r + 1), NULL, 0, r->frame); break;
         case R_PRESENT: if (ff12_gs_fwd) fwd(r); else do_present(r); break;
         }
+    done1:
         t0 = now_us();
         st_vif.busy[slot(r)] += t0 - t1;
         q_done(&q1, r);
@@ -229,6 +235,7 @@ static int gs_main(SceSize args, void *argp)
         uint64_t t1 = now_us();
         st_gs.idle += t1 - t0;
         const uint8_t *d = (const uint8_t *)(r + 1);
+        if (ff12_gsnull_opt && (r->kind == R_GIF || r->kind == R_PATH1 || r->kind == R_NVS || r->kind == R_NVS2)) goto done2;
         switch (r->kind) {
         case R_GIF: {
             if (r->a == 2) { GZ_SCOPE(rec_direct); gs_gif(2, d, r->nb / 16); }
@@ -251,6 +258,7 @@ static int gs_main(SceSize args, void *argp)
             break;
         }
         }
+    done2:
         t0 = now_us();
         st_gs.busy[slot(r)] += t0 - t1;
         q_done(&q2, r);
