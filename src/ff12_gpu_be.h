@@ -69,6 +69,9 @@ typedef struct {
        draw's count), each drawn with both passes before the next (a later run's may overlap an earlier one's) */
     int nrun;
     const int *run;
+    int shuf;                                      /* 1: the channel shuffle in place, no texture: B = the target's R,
+                                                      A = its G (as a CT32 alpha: G / 128, clamped), R G kept
+                                                      (be_shuffle_ok) */
 } BeDraw;
 
 int be_init(void);                                 /* 0: no back-end (the software rasteriser stays) */
@@ -109,6 +112,7 @@ int be_onepass_ok(int pass2, int zwrite, int cmask);
 /* triangles of render mode 2's vertices (indices into v), lit and transformed by its vertex shader */
 void be_draw_native2(const BeDraw *d, const BeNative2 *u, const VtxN2 *v, int nv, const uint16_t *idx, int ni);
 int be_native2_ok(void);                           /* the mode-2 vertex shader is there */
+int be_shuffle_ok(void);                           /* BeDraw.shuf works (sceGxm: a fragment program reading the target) */
 void be_stats(void);                               /* the back-end's own counters, to the log */
 
 #endif

@@ -639,7 +639,14 @@ HLE_FN(ff12_snd_cmd)
    run from where the data is), --vif1unpk 0 (the old UNPACK; default 1: every format but the filling writes and the
    4-bit forms by one decode switch, the plain ones as copies; host FF12_UNPACKCHK=1 runs both and compares),
    --gfxbatch 1 (with --gsthread: small DMA tags / transfers and the VIF1 thread's GS records sent packed in batch
-   records - fewer ring records, wake-up checks and clock reads) */
+   records - fewer ring records, wake-up checks and clock reads), --native6e8 N (the shadow projection, VU1 MSCAL 0x6e8, without its microcode: 1 the same packets,
+   memory and registers, 2 transformed by the GPU (render mode 1's vertex shader; calls that need the clipper as 1),
+   3 as 2 with those calls clipped by the GPU too; default 0, host FF12_NATIVE6E8=N,
+   FF12_NATIVE6E8=check compares every call with the microcode), --shuffle N (the light mask's channel-shuffle sweep -
+   64 CT16 8 x 8 self-copies - as one draw: 1 from a snapshot of the target, 2 in place where the back-end has a
+   fragment program reading the target (sceGxm), else as 1; default 0: a draw per block; host FF12_SHUFFLE=N),
+   --zalways 1 (draws with ZTST ALWAYS and no Z writes take no depth buffer: no scene break for the light masks' shared
+   depth buffer; default 0, host FF12_ZALWAYS=1) */
 int ff12_vu1prof_opt, ff12_gsprof_opt, ff12_gsnull_opt;   /* (--gsnull: vita/ff12_gfxq.c) */
 int hle_pack_host_arg(int argc, char **argv, int *i)
 {
@@ -652,6 +659,9 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     if (!strcmp(argv[*i], "--gpubusy") && *i + 1 < argc) { extern int ff12_gpu_busy_opt; ff12_gpu_busy_opt = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--nativevs") && *i + 1 < argc) { extern int ff12_native_vs_opt; ff12_native_vs_opt = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--native2") && *i + 1 < argc) { extern int ff12_native2_opt; ff12_native2_opt = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--native6e8") && *i + 1 < argc) { extern int ff12_native6e8_opt; ff12_native6e8_opt = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--shuffle") && *i + 1 < argc) { extern int ff12_gpu_shuffle_opt; ff12_gpu_shuffle_opt = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--zalways") && *i + 1 < argc) { extern int ff12_gpu_zalways_opt; ff12_gpu_zalways_opt = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--lazyrd") && *i + 1 < argc) { extern int gs_lazyrd; gs_lazyrd = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--lazywt") && *i + 1 < argc) { extern int ff12_gpu_lazywt; ff12_gpu_lazywt = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--texpool") && *i + 1 < argc) { extern int ff12_texpool; ff12_texpool = atoi(argv[++*i]); return 1; }

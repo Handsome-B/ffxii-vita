@@ -84,9 +84,11 @@ static void kp_kick(uint32_t qw)
         if (eop) break;
     }
 }
+void (*ff12_vu1_kick_hook)(uint32_t qw);           /* set: kicks recorded there instead of sent (FF12_NATIVE6E8=check) */
 void rt_vu1_xgkick(R5900Ctx *c, uint32_t qw)
 {
     (void)c;
+    if (ff12_vu1_kick_hook) { ff12_vu1_kick_hook(qw); return; }
     ff12_vu1_stats[3]++;
     if (kp_state) kp_kick(qw);
     {
@@ -113,8 +115,10 @@ void rt_vu1_xgkick(R5900Ctx *c, uint32_t qw)
     }
     extern void ff12_native_kick(const uint8_t *data, uint32_t qw);
     extern void ff12_native2_kick(const uint8_t *data, uint32_t qw);
+    extern void ff12_native6e8_kick(const uint8_t *data, uint32_t qw);
     ff12_native_kick(data, qw);                    /* FF12_NATIVE=check */
     ff12_native2_kick(data, qw);                   /* FF12_NATIVE2=check */
+    ff12_native6e8_kick(data, qw);                 /* FF12_NATIVE6E8=check */
     PZ_SCOPE(path1);                               /* the GS's intake of the packet (apart from the VU1 code) */
     ff12_to_path1(data, qw);
 }
@@ -247,6 +251,12 @@ static void mscal(uint32_t addr)
     extern int ff12_native2_run(R5900VU0 *r, const uint8_t *micro, uint8_t *data, uint64_t img, uint32_t addr,
                                 void (*kick)(uint32_t qw));
     int n2chk = ff12_native2_pre(&vu1.vu0, micro, data, img_hash, addr);      /* FF12_NATIVE2=check */
+    extern int ff12_native6e8_pre(R5900Ctx *c, const uint8_t *micro, uint8_t *data, uint64_t img, uint32_t addr,
+                                  uint32_t top, int (*prog)(R5900Ctx *, uint32_t));
+    extern void ff12_native6e8_post(const R5900VU0 *r, const uint8_t *data);
+    extern int ff12_native6e8_run(R5900Ctx *c, const uint8_t *micro, uint8_t *data, uint64_t img, uint32_t addr,
+                                  uint32_t top, void (*kick)(uint32_t qw), int (*prog)(R5900Ctx *, uint32_t));
+    int n6chk = ff12_native6e8_pre(&vu1, micro, data, img_hash, addr, top, lp ? lp->run : NULL);   /* FF12_NATIVE6E8=check */
     extern int ff12_native_run(R5900VU0 *r, const uint8_t *micro, uint8_t *data, uint64_t img, uint32_t addr,
                                uint32_t top, void (*kick)(uint32_t qw));
     int nat;
@@ -254,6 +264,7 @@ static void mscal(uint32_t addr)
         PZ_SCOPE(native);
         nat = ff12_native_run(&vu1.vu0, micro, data, img_hash, addr, top, native_kick);
         if (!nat) nat = ff12_native2_run(&vu1.vu0, micro, data, img_hash, addr, native_kick);   /* --native2 */
+        if (!nat) nat = ff12_native6e8_run(&vu1, micro, data, img_hash, addr, top, native_kick, lp ? lp->run : NULL);
     }
     if (nat) {                                     /* a native render mode (FF12_NATIVE) */
         ff12_vu1_stats[1]++;
@@ -269,6 +280,7 @@ static void mscal(uint32_t addr)
                 ff12_vu1_stats[1]++;
                 if (nchk) ff12_native_post(data);
                 if (n2chk) ff12_native2_post(&vu1.vu0, data);
+                if (n6chk) ff12_native6e8_post(&vu1.vu0, data);
                 if (capturing && cap_kick3c) {
                     char path[400];
                     const struct { const char *n; const void *p; size_t len; } fl[] = {

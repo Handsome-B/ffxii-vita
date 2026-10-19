@@ -22,6 +22,12 @@
 #include "ff12_gpu_be.h"
 #include "ff12_intake.h"
 
+/* --shuffle N: FF12's channel-shuffle sweeps (CT16 8 x 8 self-copies, gpu_shuffle) collected and drawn as one draw
+   when anything else touches the GPU (SHUF_SYNC before every back-end call here; ff12_gpu_flush) */
+static int shuf_n;
+static int nbv, nnv;                               /* (the batch: its GS / native vertices, below) */
+static void shuf_flush(void);
+#define SHUF_SYNC() (shuf_n ? shuf_flush() : (void)0)
 #ifndef HLE_VITA
 /* debug (host): FF12_SCENETRACE=<file>:<first frame>:<frames>: a model of the sceGxm back-end's scenes (one open scene;
    a draw into another target, a depth buffer change, a draw sampling its own target, a CPU read of a busy target, the
@@ -33,13 +39,18 @@ static void sct_rt_write(BeRt *r, int x, int y, int w, int h);
 static void sct_rt_read(BeRt *r, int x, int y, int w, int h);
 static void sct_rt_free(BeRt *r);
 static void sct_key(const void *k);               /* the batch's Key (flush) */
-#define be_draw(d, v, n) (sct_draw((d), 0, (n)), be_draw((d), (v), (n)))
-#define be_draw_native(d, u, v, nv, idx, ni) (sct_draw((d), 1, (ni)), be_draw_native((d), (u), (v), (nv), (idx), (ni)))
-#define be_draw_batch(d, v, nv, idx, ni, u)                                                                               (((u) || !(idx) ? sct_draw((d), (u) != NULL, (u) ? (ni) : (nv)) : (void)0),                                           be_draw_batch((d), (v), (nv), (idx), (ni), (u)))
-#define be_draw_native2(d, u, v, nv, idx, ni) (sct_draw((d), 1, (ni)), be_draw_native2((d), (u), (v), (nv), (idx), (ni)))
-#define be_rt_write(r, x, y, w, h, px) (sct_rt_write((r), (x), (y), (w), (h)), be_rt_write((r), (x), (y), (w), (h), (px)))
-#define be_rt_read(r, x, y, w, h, px) (sct_rt_read((r), (x), (y), (w), (h)), be_rt_read((r), (x), (y), (w), (h), (px)))
-#define be_rt_free(r) (sct_rt_free(r), be_rt_free(r))
+#define be_draw(d, v, n) (SHUF_SYNC(), sct_draw((d), 0, (n)), be_draw((d), (v), (n)))
+#define be_draw_i(d, v, nv, idx, ni) (SHUF_SYNC(), be_draw_i((d), (v), (nv), (idx), (ni)))
+#define be_draw_native(d, u, v, nv, idx, ni) (SHUF_SYNC(), sct_draw((d), 1, (ni)), be_draw_native((d), (u), (v), (nv), (idx), (ni)))
+#define be_draw_batch(d, v, nv, idx, ni, u)                                                                               (SHUF_SYNC(), ((u) || !(idx) ? sct_draw((d), (u) != NULL, (u) ? (ni) : (nv)) : (void)0),                              be_draw_batch((d), (v), (nv), (idx), (ni), (u)))
+#define be_draw_native2(d, u, v, nv, idx, ni) (SHUF_SYNC(), sct_draw((d), 1, (ni)), be_draw_native2((d), (u), (v), (nv), (idx), (ni)))
+#define be_rt_write_begin(r) (SHUF_SYNC(), be_rt_write_begin(r))
+#define be_rt_write(r, x, y, w, h, px) (SHUF_SYNC(), sct_rt_write((r), (x), (y), (w), (h)), be_rt_write((r), (x), (y), (w), (h), (px)))
+#define be_rt_read(r, x, y, w, h, px) (SHUF_SYNC(), sct_rt_read((r), (x), (y), (w), (h)), be_rt_read((r), (x), (y), (w), (h), (px)))
+#define be_rt_free(r) (SHUF_SYNC(), sct_rt_free(r), be_rt_free(r))
+#define be_rt_handle(r) (SHUF_SYNC(), be_rt_handle(r))
+static int sct_skip;                               /* the next draw is not the model's (--shuffle 2 without a reading
+                                                      fragment program: sceGxm would draw no snapshot) */
 static BeRt *sct_rt_new(BeRt *r, int w, int h);
 #define be_rt_new(w, h) sct_rt_new(be_rt_new((w), (h)), (w), (h))
 static const char *sct_kind = "?";                /* what the next be_draw is: gs, nat, shuf, shufsnap, cpysnap */
@@ -48,6 +59,16 @@ static int sct_box_ok;
 static void sct_frame(void);
 #else
 #define sct_frame() ((void)0)
+#define be_draw(d, v, n) (SHUF_SYNC(), be_draw((d), (v), (n)))
+#define be_draw_i(d, v, nv, idx, ni) (SHUF_SYNC(), be_draw_i((d), (v), (nv), (idx), (ni)))
+#define be_draw_native(d, u, v, nv, idx, ni) (SHUF_SYNC(), be_draw_native((d), (u), (v), (nv), (idx), (ni)))
+#define be_draw_batch(d, v, nv, idx, ni, u) (SHUF_SYNC(), be_draw_batch((d), (v), (nv), (idx), (ni), (u)))
+#define be_draw_native2(d, u, v, nv, idx, ni) (SHUF_SYNC(), be_draw_native2((d), (u), (v), (nv), (idx), (ni)))
+#define be_rt_write_begin(r) (SHUF_SYNC(), be_rt_write_begin(r))
+#define be_rt_write(r, x, y, w, h, px) (SHUF_SYNC(), be_rt_write((r), (x), (y), (w), (h), (px)))
+#define be_rt_read(r, x, y, w, h, px) (SHUF_SYNC(), be_rt_read((r), (x), (y), (w), (h), (px)))
+#define be_rt_free(r) (SHUF_SYNC(), be_rt_free(r))
+#define be_rt_handle(r) (SHUF_SYNC(), be_rt_handle(r))
 #endif
 
 int ff12_gpu_on;
@@ -81,6 +102,7 @@ static int flushwhy_on(void)
 enum { FR_OTHER, FR_KEY, FR_FULL, FR_G2N, FR_N2G, FR_NKIND, FR_NUNI, FR_SBSPLIT, FR_CLUT_PRE, FR_CLUT_CHG, FR_MEMW,
        FR_RB, FR_CPY, FR_COPY, FR_SHUF, FR_DISPLAY, FR_N };
 static int fr_cur;                                 /* the next flush's reason (set just before the call) */
+int ff12_gpu_zalways_opt;                          /* --zalways 1: ZTST ALWAYS + ZMSK draws without a depth buffer */
 
 uint32_t gs_rd_pix(int psm, uint32_t bp, uint32_t bw, int x, int y);
 void gs_decode_rgba(int psm, uint32_t bp, uint32_t bw, int x0, int y0, int w, int h, uint64_t ta, uint32_t *out,
@@ -986,26 +1008,12 @@ static const uint8_t bt32i[32][2] = {{0, 0}, {1, 0}, {0, 1}, {1, 1}, {2, 0}, {3,
                                      {0, 3}, {1, 3}, {2, 2}, {3, 2}, {2, 3}, {3, 3}, {4, 0}, {5, 0}, {4, 1}, {5, 1},
                                      {6, 0}, {7, 0}, {6, 1}, {7, 1}, {4, 2}, {5, 2}, {4, 3}, {5, 3}, {6, 2}, {7, 2},
                                      {6, 3}, {7, 3}};   /* block -> (x, y) in 8 x 8 units in its CT32 page */
-static uint64_t cnt_shuf, cnt_shuf_snap;
-static int gpu_shuffle(uint32_t bp)
+static uint64_t cnt_shuf, cnt_shuf_snap, cnt_shuf_draws, cnt_shuf_ip;
+static BeRt *snap, *snap_of;                       /* the shuffle's snapshot of a target */
+static int snap_w, snap_h;
+static uint64_t snap_serial;
+static int shuf_snapshot(Rt *rs, int model_skip)   /* the snapshot of rs, taken again if anything drew since */
 {
-    static int off = -1;
-    static BeRt *snap, *snap_of;
-    static int snap_w, snap_h;
-    static uint64_t snap_serial;
-    if (off < 0) off = getenv("FF12_NO_GPUSHUF") != NULL;
-    if (off) return 0;
-    Rt *rs = rt_of_page((int)((bp >> 5) & 511));
-    if (!rs || rs->psm != CT32 || !rs->fbw) return 0;
-    int pg = (int)((bp >> 5) - rs->fbp);
-    if (pg < 0) return 0;
-    int x = (pg % (int)rs->fbw) * 64 + bt32i[bp & 31][0] * 8, y = (pg / (int)rs->fbw) * 32 + bt32i[bp & 31][1] * 8;
-    if (x + 8 > rs->w || y + 8 > rs->h) return 0;
-    fr_cur = FR_SHUF;
-    ff12_gpu_flush();
-    max_ver_acc = 0;                               /* memory newer than the target: the target first */
-    rt_pages(rs, acc_max_ver);
-    if (max_ver_acc > rs->synced) { rtup_by = 2; rt_upload(rs, 0); }
     if (!snap || snap_of != rs->be || snap_serial != rt_serial || snap_w != rs->w || snap_h != rs->h) {
         if (!snap || snap_w != rs->w || snap_h != rs->h) {
             be_rt_free(snap);
@@ -1013,14 +1021,119 @@ static int gpu_shuffle(uint32_t bp)
             snap_w = rs->w; snap_h = rs->h;
         }
         if (!snap) return 0;
+#ifndef HLE_VITA
+        sct_skip = model_skip;                     /* (the scene model: sceGxm would draw it in place) */
+#else
+        (void)model_skip;
+#endif
         quad_copy(snap, rs->w, rs->h, 0, 0, rs->be, rs->w, rs->h, 0, 0, rs->w, rs->h, 15, -1.0f);
         snap_of = rs->be; snap_serial = rt_serial;
         cnt_shuf_snap++;
     }
+    return 1;
+}
+/* --shuffle N (host FF12_SHUFFLE=N): 0 a draw per block (above); 1 the blocks of a sweep collected (the target's page
+   bookkeeping at once, as before) and drawn as one draw when anything else touches the GPU - from the snapshot; 2 as 1,
+   in place where the back-end has a fragment program reading the target (sceGxm; no snapshot, so no scene of its own),
+   else as 1 (the host's scene model then counts it as sceGxm would) */
+int ff12_gpu_shuffle_opt = -1;
+static int shuf_mode = -1;
+static Rt *shuf_rt;
+#define SHUF_MAX 1024
+static uint16_t shuf_xy[SHUF_MAX][2];
+static uint64_t shuf_bits[SHUF_MAX / 64 * 4];      /* blocks collected (index y / 8 * w / 8 + x / 8) */
+static void shuf_flush(void)
+{
+    int n = shuf_n;
+    Rt *rs = shuf_rt;
+    shuf_n = 0;
+    if (!n || !rs || !rs->be) return;
+    static Vtx q[6 * SHUF_MAX];
+    int ip = shuf_mode == 2 && be_shuffle_ok();
+    if (!ip && !shuf_snapshot(rs, shuf_mode == 2)) return;
+    for (int i = 0; i < n; i++) {
+        int x = shuf_xy[i][0], y = shuf_xy[i][1], bi = (y >> 3) * (rs->w >> 3) + (x >> 3);
+        shuf_bits[bi >> 6] &= ~(1ull << (bi & 63));
+        float X0 = (float)x, Y0 = (float)y, X1 = (float)(x + 8), Y1 = (float)(y + 8);
+        Vtx *o = &q[6 * i];
+        const float c[6][2] = {{X0, Y0}, {X1, Y0}, {X0, Y1}, {X1, Y0}, {X1, Y1}, {X0, Y1}};
+        for (int k = 0; k < 6; k++) {
+            Vtx v = {c[k][0], c[k][1], 0, {255, 255, 255, 128}, c[k][0], c[k][1], 1, 1.0f};
+            o[k] = v;
+        }
+    }
+    BeDraw d;
+    memset(&d, 0, sizeof d);
+    d.rt = rs->be; d.cmask = 4 | 8; d.sx = 0; d.sy = 0; d.sw = rs->w; d.sh = rs->h;
+    if (ip) d.shuf = 1;
+    else {
+        d.tex_rt = snap;
+        d.tsize[0] = d.tsize[2] = (float)rs->w; d.tsize[1] = d.tsize[3] = (float)rs->h;
+        d.toff[2] = 128.0f; d.toff[3] = 1.0f;
+        d.mode[0] = 1.0f; d.mode[1] = 1.0f; d.mode[2] = 1.0f; d.mode[3] = 5.0f;   /* DECAL + alpha, texel coords, clamp */
+        d.afix = -500.0f;
+    }
+#ifndef HLE_VITA
+    sct_kind = "shuf";
+#endif
+    lz_pre(&d);
+    be_draw(&d, q, 6 * n);
+    cnt_shuf_draws++;
+    cnt_shuf_ip += (uint64_t)ip;
+}
+static int gpu_shuffle(uint32_t bp)
+{
+    static int off = -1;
+    static const uint8_t bt32i[32][2] = {{0, 0}, {1, 0}, {0, 1}, {1, 1}, {2, 0}, {3, 0}, {2, 1}, {3, 1}, {0, 2}, {1, 2},
+                                         {0, 3}, {1, 3}, {2, 2}, {3, 2}, {2, 3}, {3, 3}, {4, 0}, {5, 0}, {4, 1}, {5, 1},
+                                         {6, 0}, {7, 0}, {6, 1}, {7, 1}, {4, 2}, {5, 2}, {4, 3}, {5, 3}, {6, 2}, {7, 2},
+                                         {6, 3}, {7, 3}};   /* block -> (x, y) in 8 x 8 units in its CT32 page */
+    if (off < 0) off = getenv("FF12_NO_GPUSHUF") != NULL;
+    if (off) return 0;
+    if (shuf_mode < 0) {
+        const char *e = getenv("FF12_SHUFFLE");
+        shuf_mode = e ? atoi(e) : ff12_gpu_shuffle_opt > 0 ? ff12_gpu_shuffle_opt : 0;
+        if (shuf_mode) LOG("GPU: --shuffle %d: a channel-shuffle sweep as one draw%s\n", shuf_mode,
+                           shuf_mode == 2 ? " (in place where the back-end can)" : "");
+    }
+    Rt *rs = rt_of_page((int)((bp >> 5) & 511));
+    if (!rs || rs->psm != CT32 || !rs->fbw) return 0;
+    int pg = (int)((bp >> 5) - rs->fbp);
+    if (pg < 0) return 0;
+    int x = (pg % (int)rs->fbw) * 64 + bt32i[bp & 31][0] * 8, y = (pg / (int)rs->fbw) * 32 + bt32i[bp & 31][1] * 8;
+    if (x + 8 > rs->w || y + 8 > rs->h) return 0;
+    if (shuf_mode > 0 && (rs->w >> 3) * ((rs->h + 7) >> 3) <= SHUF_MAX) {
+        if (shuf_n && (shuf_rt != rs || shuf_n == SHUF_MAX)) shuf_flush();
+        if (nbv || nnv) { fr_cur = FR_SHUF; ff12_gpu_flush(); }   /* a batch before it (the collected blocks before that) */
+        if (!shuf_n) {
+            max_ver_acc = 0;                       /* memory newer than the target: the target first */
+            rt_pages(rs, acc_max_ver);
+            if (max_ver_acc > rs->synced) { rtup_by = 2; rt_upload(rs, 0); }
+        }
+        int bi = (y >> 3) * (rs->w >> 3) + (x >> 3);
+        if (!((shuf_bits[bi >> 6] >> (bi & 63)) & 1)) {   /* (twice the same block: the same result - B, A from R, G) */
+            shuf_bits[bi >> 6] |= 1ull << (bi & 63);
+            shuf_xy[shuf_n][0] = (uint16_t)x;
+            shuf_xy[shuf_n][1] = (uint16_t)y;
+            shuf_n++;
+        }
+        shuf_rt = rs;
+        cur_rt_for_pages = rs;                     /* memory lacks this now */
+        for_pages(rs->fbp * 32, rs->fbw, CT32, x, y, 8, 8, mark_gpu);
+        cnt_shuf++;
+        return 1;
+    }
+    fr_cur = FR_SHUF;
+    ff12_gpu_flush();
+    max_ver_acc = 0;                               /* memory newer than the target: the target first */
+    rt_pages(rs, acc_max_ver);
+    if (max_ver_acc > rs->synced) { rtup_by = 2; rt_upload(rs, 0); }
+    if (!shuf_snapshot(rs, 0)) return 0;
     quad_copy(rs->be, rs->w, rs->h, x, y, snap, rs->w, rs->h, x, y, 8, 8, 4 | 8, -500.0f);
     cur_rt_for_pages = rs;                         /* memory lacks this now */
     for_pages(rs->fbp * 32, rs->fbw, CT32, x, y, 8, 8, mark_gpu);
     cnt_shuf++;
+    cnt_shuf_draws++;
     return 1;
 }
 
@@ -2295,6 +2408,7 @@ void ff12_gpu_flush(void)
 {
     int why = fr_cur;
     fr_cur = FR_OTHER;
+    SHUF_SYNC();
     if (!nbv && !nnv) return;
     PZ_SCOPE(gpu);
     cnt_flush++;
@@ -2360,7 +2474,11 @@ void ff12_gpu_flush(void)
     int zte = (int)((k->test >> 16) & 1), ztst = (int)((k->test >> 17) & 3);
     uint32_t zbp = (uint32_t)(k->zbuf & 511);
     int zmsk = (int)((k->zbuf >> 32) & 1);
-    d.zb = zte ? zb_get(zbp, r->w, r->h) : NULL;
+    /* --zalways 1 (host FF12_ZALWAYS=1): ZTST ALWAYS without Z writes needs no depth buffer (the light masks' draws:
+       a draw without one keeps the scene of a target whose depth buffer differs) */
+    static int zal = -1;
+    if (zal < 0) { const char *e = getenv("FF12_ZALWAYS"); zal = e ? atoi(e) : ff12_gpu_zalways_opt > 0; }
+    d.zb = zte && !(zal && ztst == 1 && zmsk) ? zb_get(zbp, r->w, r->h) : NULL;
     d.depth = !d.zb ? DT_OFF : ztst == 0 ? DT_NEVER : ztst == 1 ? DT_ALWAYS : ztst == 2 ? DT_GEQUAL : DT_GREATER;
     d.zwrite = d.zb && !zmsk;
     uint64_t sc = k->scissor;
@@ -3602,7 +3720,7 @@ void ff12_gpu_stats(void)
             (unsigned long long)cnt_gcl[5], (unsigned long long)cnt_gcl[6], (unsigned long long)cnt_gcl[7]);
     LOG("GPU stats @frame %llu: %llu prims, %llu flushes, %llu tris; read-backs %llu (%llu px), RT uploads %llu "
         "(%llu px), texture decodes %llu (%llu px), cache hits %llu; %d RTs, %d textures; read-backs by upload %llu, "
-        "texture %llu, CLUT %llu, other %llu; direct texture updates %llu (%llu px); blocks written through %llu; textures found by content %llu (%llu px); copies on the GPU %llu (into memory %llu, dropped %llu), block shuffles %llu (snapshots %llu); direct updates skipped (same data) %llu (%llu px)\n",
+        "texture %llu, CLUT %llu, other %llu; direct texture updates %llu (%llu px); blocks written through %llu; textures found by content %llu (%llu px); copies on the GPU %llu (into memory %llu, dropped %llu), block shuffles %llu (snapshots %llu, draws %llu, in place %llu); direct updates skipped (same data) %llu (%llu px)\n",
         (unsigned long long)hle_frame, (unsigned long long)stat_draws, (unsigned long long)cnt_flush,
         (unsigned long long)stat_tris, (unsigned long long)cnt_readback, (unsigned long long)px_readback,
         (unsigned long long)cnt_rtup, (unsigned long long)px_rtup, (unsigned long long)cnt_texdec,
@@ -3611,7 +3729,8 @@ void ff12_gpu_stats(void)
         (unsigned long long)cnt_direct, (unsigned long long)px_direct, (unsigned long long)cnt_wt,
         (unsigned long long)cnt_ctag, (unsigned long long)px_ctag, (unsigned long long)cnt_cpy_gpu,
         (unsigned long long)cnt_cpy_mat, (unsigned long long)cnt_cpy_drop, (unsigned long long)cnt_shuf,
-        (unsigned long long)cnt_shuf_snap, (unsigned long long)cnt_dskip, (unsigned long long)px_dskip);
+        (unsigned long long)cnt_shuf_snap, (unsigned long long)cnt_shuf_draws, (unsigned long long)cnt_shuf_ip,
+        (unsigned long long)cnt_dskip, (unsigned long long)px_dskip);
     if (gs_lazyrd > 0)
         LOG("GPU lazy reads (--lazyrd): textures decoded from pending data %llu, rectangles from pending data %llu, not "
             "%llu; small transfers kept pending %llu\n", (unsigned long long)cnt_texlin,
@@ -3857,7 +3976,7 @@ static void sct_key(const void *k) { sct_kp = (const Key *)k; }
 static void sct_draw(const BeDraw *d, int native, int nv)
 {
     sct_init();
-    if (!sct_on || !d->rt) { sct_kp = NULL; sct_box_ok = 0; return; }
+    if (!sct_on || !d->rt || sct_skip) { sct_kp = NULL; sct_box_ok = 0; sct_skip = 0; return; }
     if (d->tex_rt == d->rt) sct_finish(SR_SELF);   /* self_copy: a wait, then the copy */
     sct_open(d->rt, d->zb);
     sct_rt[sct_ix(d->rt)].use = sct_ep;

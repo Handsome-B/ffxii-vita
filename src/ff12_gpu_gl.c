@@ -393,6 +393,7 @@ void be_draw_batch(const BeDraw *d, const void *v, int nv, const uint16_t *idx, 
 }
 int be_onepass_ok(int pass2, int zwrite, int cmask) { (void)pass2; (void)zwrite; (void)cmask; return 0; }   /* no fetch */
 int be_native2_ok(void) { return prog_n2 != 0; }
+int be_shuffle_ok(void) { return 0; }             /* (OpenGL ES 2 reads no target in a fragment shader) */
 void be_draw_native2(const BeDraw *d, const BeNative2 *u, const VtxN2 *v, int nv, const uint16_t *idx, int ni)
 {
     if (!prog_n2 || nv <= 0 || ni <= 0) return;

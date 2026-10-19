@@ -334,6 +334,7 @@ extern int ff12_gpu_fsvar;                         /* --fsvar 0: the uber shader
 static uint64_t variant_of(const BeDraw *d, const float *atest, int op)
 {
     uint64_t v = 0;
+    if (d->shuf) return V_OP(3);                   /* the channel shuffle in place (nothing else of the state) */
     if (!(d->sx <= 0 && d->sy <= 0 && d->sx + d->sw >= d->rt->w && d->sy + d->sh >= d->rt->h)) v |= V_SC;
     if (d->toff[3] > 0.5f) {
         v |= V_TEX;
@@ -366,6 +367,14 @@ static void variant_src(char *buf, uint64_t v)
 {
     char *o = buf;
     int op = (int)((v >> 19) & 3);
+    if (op == 3) {                                 /* BeDraw.shuf: B = R, A = G (as a target's alpha: / 128, clamped) */
+        cat(&o, "__nativecolor __regformat unsigned char4 main(float4 v_col : TEXCOORD0, float3 v_stq : TEXCOORD1,\n"
+                "            float3 v_pix : TEXCOORD2, __regformat unsigned char4 dst : FRAGCOLOR) : COLOR {\n"
+                "  float4 d = float4(dst);\n"
+                "  float a = floor(min(d.g / 128.0, 1.0) * 255.0 + 0.5);\n"
+                "  return unsigned char4(float4(d.r, d.g, d.r, a));\n}\n");
+        return;
+    }
     cat(&o, "float wrapc(float x, float n) { return x - n * floor(x / n); }\n");
     cat(&o, op ? "__nativecolor __regformat unsigned char4 main(" : "float4 main(");
     cat(&o, "float4 v_col : TEXCOORD0, float3 v_stq : TEXCOORD1, float3 v_pix : TEXCOORD2,\n");
@@ -1342,8 +1351,9 @@ static void draw_any(const BeDraw *d, const void *v, size_t vbytes, const uint16
     int zon = szb && d->zb && d->depth != DT_OFF;
     SceGxmDepthWriteMode zw = szb && d->zb && d->zwrite ? SCE_GXM_DEPTH_WRITE_ENABLED : SCE_GXM_DEPTH_WRITE_DISABLED;
     gc_depth(zon ? dfunc[d->depth] : SCE_GXM_DEPTH_FUNC_ALWAYS, zw);
-    int op = d->pass2 && d->onepass;               /* the second pass in this one (a reading fragment program) */
+    int op = d->shuf ? 3 : d->pass2 && d->onepass;   /* the second pass in this one (a reading fragment program) */
     const Fs *f = fs_for(variant_of(d, d->atest, op));
+    if (op == 3 && (f == &fs_uber || f == &fs_uber_gpal)) return;   /* (be_shuffle_ok said no: not asked for) */
     if (op && (f == &fs_uber || f == &fs_uber_gpal)) {   /* that variant did not compile: two passes after all */
         op = 0;
         cnt_op_fail++;
@@ -1441,6 +1451,20 @@ void be_draw_batch(const BeDraw *d, const void *v, int nv, const uint16_t *idx, 
 }
 
 int be_native2_ok(void) { return vprog_n2 != NULL; }
+/* the channel shuffle in place (BeDraw.shuf): its reading fragment program compiles (checked once) */
+int be_shuffle_ok(void)
+{
+    static int ok = -1;
+    if (ok < 0) {
+        BeDraw d;
+        memset(&d, 0, sizeof d);
+        d.shuf = 1;
+        ok = ff12_gpu_fsvar && fs_for(variant_of(&d, d.atest, 3)) != &fs_uber;
+        LOG("GPU: the channel shuffle in place %s\n", ok ? "on (a fragment program reading the target)" :
+                                                     "NOT available (a snapshot of the target instead)");
+    }
+    return ok;
+}
 void be_draw_native2(const BeDraw *d, const BeNative2 *u, const VtxN2 *v, int nv, const uint16_t *idx, int ni)
 {
     if (!vprog_n2 || nv <= 0 || ni <= 0) return;
