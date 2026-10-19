@@ -1696,7 +1696,13 @@ static void texpool_image(uint32_t bp, uint32_t bw, int psm, int x, int y, int w
             LOG("INTAKE hash mismatch: bp %04x bw %u psm %d %d,%d %dx%d len %lu\n", bp, bw, psm, x, y, w, h, (unsigned long)len);
     } else {
         GZ_SCOPE(imghash);
+#ifndef HLE_VITA
+        int ic = ff12_icount_begin(1);             /* (host debug FF12_INTAKE_ICOUNT=1) */
         H = ff12_img_hash(data, len);
+        if (ic) ff12_icount_end(1);
+#else
+        H = ff12_img_hash(data, len);
+#endif
         ff12_in_trx[2] += len;
     }
     if (up_n && up_bp == bp && up_bw == bw && up_psm == psm && up_x == x && up_y == y && up_w == w && up_h == h) {
@@ -3786,6 +3792,7 @@ void ff12_gpu_stats(void)
             (unsigned long long)gs_pend_scan[1], (unsigned long long)gs_pend_scan[0], (unsigned long long)gs_pend_scan[3],
             (unsigned long long)gs_pend_scan[2], (unsigned long long)gs_pend_scan[4], (unsigned long long)(gs_pend_scan[5] >> 10));
     }
+    ff12_intake_stats();                           /* --intake: the producer's counters */
     LOG("GPU lazy uploads: %llu kept as they came, %llu swizzled later, %llu replaced before use; swizzled for: texture %llu, "
         "RT sync %llu, CLUT %llu, copy %llu, display %llu, small upload %llu, queue full %llu, write-through %llu, other %llu\n",
         (unsigned long long)gs_lazy_stats[0], (unsigned long long)gs_lazy_stats[1], (unsigned long long)gs_lazy_stats[2],

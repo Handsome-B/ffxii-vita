@@ -633,8 +633,11 @@ HLE_FN(ff12_snd_cmd)
    new run: fewer flushes; default 0, host FF12_CLUTRUN=1), --gxmcache 1 (Vita: GXM state set only where it changed,
    uniforms written directly, no per-draw timing; default 0), --flushwhy 1 (key changes by field in the stats;
    host FF12_FLUSHWHY=1), --intake N (uploads' content hashes made on the VIF1 side, not the GS thread: 1; 2 also reused for
-   unchanged re-sends; default 0, host FF12_INTAKE=N), --intakemb N (--intake 2's cache of the uploads' last data: N MB,
-   default 16, host FF12_INTAKE_MB=N),
+   unchanged re-sends; 3 as 2 with uploads that are not reused left to the GS thread; default 0, host FF12_INTAKE=N),
+   --intakemb N (--intake 2/3's cache of the uploads' last data: N MB, default 16, host FF12_INTAKE_MB=N), --intakemin N
+   (uploads under N bytes left to the GS thread; default 0, host FF12_INTAKE_MIN=N), --intakepaths M (bit 2 PATH2, bit 3
+   PATH3; default 12, host FF12_INTAKE_PATHS=M), --intakecmp 0 (the producer's compare as before: scalar, no prefetch;
+   default 1, host FF12_INTAKE_CMP=0),
    --vif1fifo 1 (the VIF1 data of a command begun in a DMA tag copied into the VIF1 FIFO whole, as before; default 0:
    run from where the data is), --vif1unpk 0 (the old UNPACK; default 1: every format but the filling writes and the
    4-bit forms by one decode switch, the plain ones as copies; host FF12_UNPACKCHK=1 runs both and compares),
@@ -670,6 +673,9 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     if (!strcmp(argv[*i], "--fontcache") && *i + 1 < argc) { extern int ff12_gpu_fontcache; ff12_gpu_fontcache = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--intake") && *i + 1 < argc) { ff12_intake = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--intakemb") && *i + 1 < argc) { ff12_intake_mb = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--intakemin") && *i + 1 < argc) { ff12_intake_min = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--intakepaths") && *i + 1 < argc) { ff12_intake_paths = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--intakecmp") && *i + 1 < argc) { extern int ff12_intake_cmp; ff12_intake_cmp = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--gsmem") && *i + 1 < argc) { extern int ff12_gsmem; ff12_gsmem = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--gpureint") && *i + 1 < argc) { extern int ff12_gpu_reint; ff12_gpu_reint = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--gsprof") && *i + 1 < argc) { ff12_gsprof_opt = atoi(argv[++*i]); return 1; }

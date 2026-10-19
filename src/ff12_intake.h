@@ -8,8 +8,11 @@
 #include <stdint.h>
 
 extern int ff12_intake;                            /* --intake N (host FF12_INTAKE=N); 0 off (default) */
-extern int ff12_intake_mb;                         /* --intakemb N: the --intake 2 cache's budget (MB, default 16) */
-int ff12_intake_on(void);                          /* 0 off, 1 hash on the producer side, 2 also reused when unchanged */
+extern int ff12_intake_mb;                         /* --intakemb N: the --intake 2/3 cache's budget (MB, default 16) */
+extern int ff12_intake_min;                        /* --intakemin N: uploads under N bytes left to the GS side (0) */
+extern int ff12_intake_paths;                      /* --intakepaths M: bit 2 PATH2, bit 3 PATH3 (default 12) */
+int ff12_intake_on(void);                          /* 0 off, 1 hash on the producer side, 2 also reused when unchanged,
+                                                      3 as 2 with the uploads that are not reused left to the GS side */
 
 /* the producer side: a GIF stream of nq quadwords on PATH `path` (2 DIRECT, 3 GIF DMA), before it goes to the GS;
    src: where its first quadword came from (EE memory, a key only; NULL unknown) */
@@ -46,5 +49,8 @@ extern uint64_t ff12_in_gif[4], ff12_in_img[4];    /* GS side: GIF bytes by PATH
 extern uint64_t ff12_in_trx[6];                    /* GS side: host->local transfers, captured bytes, hashed on the GS
                                                       side (bytes), hints taken, hints missing, check mismatches */
 void ff12_intake_log(void);
+void ff12_intake_stats(void);
+int ff12_icount_begin(int k);                      /* host debug FF12_INTAKE_ICOUNT=1 (k 0 producer, 1 GS-side hash) */
+void ff12_icount_end(int k);                      /* the producer's counters in the stats block (host and Vita) */
 
 #endif

@@ -14,47 +14,87 @@
  * upload is compared with it (memcmp-like, no multiplies) and its hash reused when every byte is equal; when a byte
  * differs, the equal prefix is hashed from the copy and the rest from the stream (the copy updated). Exact: a reused
  * hash is always the hash of the same bytes.
+ * --intake 3: as 2, but an upload that is not a reuse is left to the GS side (no producer hash, no hint); an entry's
+ * hash is made from its copy at its first reuse. One-off and changing uploads then cost the producer a copy only.
+ *
+ * Producer-side cost controls (all exact: they only choose which side hashes):
+ *   --intakemin N (host FF12_INTAKE_MIN): uploads shorter than N bytes are left to the GS side (default 0);
+ *   --intakepaths M (host FF12_INTAKE_PATHS): bit 2 PATH2, bit 3 PATH3 (default 12, both);
+ *   the cache evicts only entries not used for 2 vblanks (else the new upload is not cached), so a working set larger
+ *   than the budget keeps a stable part that hits instead of every upload evicting the next one (LRU on a cycle);
+ *   budget eviction from an LRU list (no scan of the table); an entry whose data changed is compared / copied again
+ *   only after a back-off (1, 3, 7 .. 31 uploads; hashed here or left to the GS side meanwhile);
+ *   the compare prefetches both sides and compares 16 bytes at a time (same(); --intakecmp 0: the scalar loop);
+ *   GIF loops that cannot write a transfer register (REGLIST, PACKED without A+D) are passed over whole;
+ *   the hint table's writer uses store barriers (dmb ishst on ARM) instead of full ones.
  *
  * Threads: the producer writes a slot (seqlock: its number zeroed, the fields, the number) before the ring record
  * that completes the transfer is published (the ring's barrier orders them); the GS side reads it seqlock-wise. A slot
  * overwritten before the GS side read it (the producer >4096 transfers ahead) is a miss: hashed on the GS side. */
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include "hle.h"
 #include "ff12_intake.h"
 
 int ff12_intake = -1;
 int ff12_intake_mb = -1;
+int ff12_intake_min = -1;
+int ff12_intake_paths = -1;
 static int in_state = -1;
+static size_t in_min;
+static int in_paths;
+static int envi(const char *n, int def) { const char *e = getenv(n); return e ? atoi(e) : def; }
 int ff12_intake_on(void)
 {
     if (in_state >= 0) return in_state;
-    if (ff12_intake < 0) { const char *e = getenv("FF12_INTAKE"); ff12_intake = e ? atoi(e) : 0; }
-    in_state = ff12_intake > 0 ? ff12_intake : 0;
-    if (in_state) LOG("GS: --intake %d (upload hashes made on the producer side%s)\n", in_state,
-                      in_state >= 2 ? ", reused for unchanged re-sends" : "");
+    if (ff12_intake < 0) ff12_intake = envi("FF12_INTAKE", 0);
+    if (ff12_intake_min < 0) ff12_intake_min = envi("FF12_INTAKE_MIN", 0);
+    if (ff12_intake_paths < 0) ff12_intake_paths = envi("FF12_INTAKE_PATHS", 12);
+    in_min = (size_t)ff12_intake_min;
+    in_paths = ff12_intake_paths & 12;
+    in_state = ff12_intake > 0 ? (ff12_intake > 3 ? 3 : ff12_intake) : 0;
+    if (in_state) LOG("GS: --intake %d (upload hashes made on the producer side%s), --intakemin %d, --intakepaths %d\n",
+                      in_state, in_state == 2 ? ", reused for unchanged re-sends" :
+                      in_state == 3 ? ", reused for unchanged re-sends, others left to the GS side" : "",
+                      ff12_intake_min, in_paths);
     return in_state;
 }
 
 uint64_t ff12_in_gif[4], ff12_in_img[4], ff12_in_trx[6];
-/* producer: [0] transfers hashed, [1] bytes hashed, [2] transfers reused (cache), [3] bytes compared, [4] bytes copied
-   into the cache, [5] cache entries made, [6] evicted, [7] uploads not cached (too big / no memory), [8] cache bytes */
-static uint64_t pr[9];
+/* producer counters by PATH (2, 3); written by the producer only, read by the stats (a torn read on a 32-bit core is
+   possible and harmless: display only) */
+enum { C_SEEN, C_SKIP, C_HIT, C_CHG, C_NEW, C_NOCACHE, C_BACKOFF, C_EVB, C_EVP, C_HINT, C_CMP, C_HASH, C_COPY, C_N };
+static uint64_t pc[4][C_N];
+static uint64_t pr_bytes_max, pr_us, pr_calls, pr_malloc;
+#define PC(path, c) pc[path][c]
 
 /* ------------------------------------------------------------------ the hint table */
 #define HN 4096
 typedef struct { volatile uint32_t ord; uint32_t pad; uint64_t bb, pos, rg, len, H; } Hint;
 static Hint hints[2][HN];                          /* PATH2, PATH3 */
 static inline void mb(void) { __sync_synchronize(); }
+/* the writer's barriers only order stores (the seqlock's number, the fields, the number): a store barrier is enough */
+static inline void wmb(void)
+{
+#if defined(__arm__)
+    __asm__ volatile("dmb ishst" ::: "memory");
+#elif defined(__x86_64__) || defined(__i386__)
+    __asm__ volatile("" ::: "memory");             /* (x86 keeps stores in order) */
+#else
+    __sync_synchronize();
+#endif
+}
 
 static void hint_put(int path, uint32_t ord, uint64_t bb, uint64_t pos, uint64_t rg, uint64_t len, uint64_t H)
 {
     Hint *h = &hints[path - 2][ord % HN];
     h->ord = 0;
-    mb();
+    wmb();
     h->bb = bb; h->pos = pos; h->rg = rg; h->len = len; h->H = H;
-    mb();
+    wmb();
     h->ord = ord;
+    PC(path, C_HINT)++;
 }
 
 int ff12_intake_take(int path, uint32_t ord, uint64_t bb, uint64_t pos, uint64_t rg, size_t len, uint64_t *H)
@@ -71,76 +111,162 @@ int ff12_intake_take(int path, uint32_t ord, uint64_t bb, uint64_t pos, uint64_t
     return 1;
 }
 
-/* ------------------------------------------------------------------ --intake 2: the last data of each upload */
+/* ------------------------------------------------------------------ --intake 2/3: the last data of each upload */
 typedef struct {
     const uint8_t *src;
     uint64_t bb, pos, rg;
     size_t len;
     uint8_t *data;
-    uint64_t H, used;
-    int valid;                                     /* data and H are one upload's (0 while being rewritten) */
+    uint64_t H;
+    uint32_t lastf;                                /* the vblank of its last use */
+    int16_t prev, next;                            /* the LRU list (most recent first) */
+    uint8_t valid;                                 /* data is one upload's (0 while being rewritten) */
+    uint8_t hok;                                   /* H is data's hash */
+    uint8_t fails, skip;                           /* changed uploads in a row; uploads left before the next compare */
 } Ent;
 #define EN 4096                                    /* entries (open addressing, 8 probes) */
+#define IDLE_F 2u                                  /* an entry used in the last IDLE_F vblanks is not evicted */
 static Ent ents[EN];
+static int lru_head = -1, lru_tail = -1;
 static size_t ent_bytes, ent_budget;
-static uint64_t ent_clock;
 static Ent *pin[4];                                /* the entries an unfinished upload of a path is using */
 static int pinned(const Ent *e) { return e == pin[2] || e == pin[3]; }
+static inline uint32_t frame_now(void) { return *(volatile const uint32_t *)&hle_frame; }   /* (low word, a heuristic) */
 
+static void lru_unlink(Ent *e)
+{
+    int i = (int)(e - ents);
+    if (e->prev >= 0) ents[e->prev].next = e->next; else if (lru_head == i) lru_head = e->next;
+    if (e->next >= 0) ents[e->next].prev = e->prev; else if (lru_tail == i) lru_tail = e->prev;
+    e->prev = e->next = -1;
+}
+static void lru_front(Ent *e)
+{
+    int i = (int)(e - ents);
+    if (lru_head == i) return;
+    lru_unlink(e);
+    e->next = (int16_t)lru_head;
+    if (lru_head >= 0) ents[lru_head].prev = (int16_t)i;
+    lru_head = i;
+    if (lru_tail < 0) lru_tail = i;
+}
 static uint32_t ent_slot(const uint8_t *src, uint64_t bb, uint64_t pos, uint64_t rg, size_t len)
 {
-    uint64_t k = (uint64_t)(uintptr_t)src * 0x9E3779B97F4A7C15ull ^ (bb >> 32) * 0xC2B2AE3D27D4EB4Full ^
-                 pos * 0x165667B19E3779F9ull ^ rg * 0x27D4EB2F165667C5ull ^ (uint64_t)len;
-    return (uint32_t)(k >> 40) % EN;
+    uint32_t k = (uint32_t)(uintptr_t)src * 0x9E3779B1u ^ (uint32_t)(bb >> 32) * 0x85EBCA77u ^
+                 ((uint32_t)pos ^ (uint32_t)(pos >> 32)) * 0xC2B2AE3Du ^ ((uint32_t)rg ^ (uint32_t)(rg >> 32)) * 0x27D4EB2Fu ^
+                 (uint32_t)len * 0x165667B1u;
+    k ^= k >> 15;
+    k *= 0x2C1B3C6Du;
+    return (k >> 12) % EN;
 }
 static void ent_free(Ent *e)
 {
-    if (e->data) { free(e->data); ent_bytes -= e->len; pr[6]++; }
+    if (e->data) { free(e->data); ent_bytes -= e->len; lru_unlink(e); }
     memset(e, 0, sizeof *e);
+    e->prev = e->next = -1;
 }
 /* the entry of this upload, or a new one (NULL: not cached); *found: it holds this upload's last data */
-static Ent *ent_get(const uint8_t *src, uint64_t bb, uint64_t pos, uint64_t rg, size_t len, int *found)
+static Ent *ent_get(int path, const uint8_t *src, uint64_t bb, uint64_t pos, uint64_t rg, size_t len, int *found)
 {
     *found = 0;
     if (!ent_budget) {                             /* --intakemb N (host FF12_INTAKE_MB=N), default 16 */
-        if (ff12_intake_mb <= 0) { const char *e = getenv("FF12_INTAKE_MB"); ff12_intake_mb = e ? atoi(e) : 16; }
+        if (ff12_intake_mb <= 0) ff12_intake_mb = envi("FF12_INTAKE_MB", 16);
         ent_budget = (size_t)(ff12_intake_mb > 0 ? ff12_intake_mb : 16) << 20;
-        LOG("GS: --intake 2 cache budget %d MB\n", (int)(ent_budget >> 20));
+        for (int i = 0; i < EN; i++) ents[i].prev = ents[i].next = -1;
+        LOG("GS: --intake %d cache budget %d MB\n", in_state, (int)(ent_budget >> 20));
     }
-    if (len > ent_budget / 8) { pr[7]++; return NULL; }
-    uint32_t s = ent_slot(src, bb, pos, rg, len);
-    Ent *victim = NULL;
+    if (len > ent_budget / 8) { PC(path, C_NOCACHE)++; return NULL; }
+    uint32_t s = ent_slot(src, bb, pos, rg, len), now = frame_now();
+    Ent *victim = NULL, *empty = NULL;
     for (int k = 0; k < 8; k++) {
         Ent *e = &ents[(s + (uint32_t)k) % EN];
-        if (e->data && e->src == src && e->bb == bb && e->pos == pos && e->rg == rg && e->len == len) {
-            if (pinned(e)) { pr[7]++; return NULL; }   /* (the other path's unfinished upload) */
-            e->used = ++ent_clock;
+        if (!e->data) { if (!empty) empty = e; continue; }
+        if (e->src == src && e->bb == bb && e->pos == pos && e->rg == rg && e->len == len) {
+            if (pinned(e)) { PC(path, C_NOCACHE)++; return NULL; }   /* (the other path's unfinished upload) */
+            e->lastf = now;
+            lru_front(e);
             *found = e->valid;
             return e;
         }
         if (pinned(e)) continue;
-        if (!victim || !e->data || (victim->data && e->used < victim->used)) victim = e;
+        if (!victim || (int32_t)(e->lastf - victim->lastf) < 0) victim = e;
     }
-    if (!victim) { pr[7]++; return NULL; }
-    ent_free(victim);                              /* the least recently used of the probes */
-    while (ent_bytes + len > ent_budget) {         /* over the budget: the least recently used anywhere */
-        Ent *o = NULL;
-        for (int i = 0; i < EN; i++)
-            if (ents[i].data && &ents[i] != victim && !pinned(&ents[i]) && (!o || ents[i].used < o->used)) o = &ents[i];
-        if (!o) break;
+    Ent *t = empty;
+    if (!t) {                                      /* the probes are full: the least recently used, if idle */
+        if (!victim || now - victim->lastf < IDLE_F) { PC(path, C_NOCACHE)++; return NULL; }
+        ent_free(victim);
+        PC(path, C_EVP)++;
+        t = victim;
+    }
+    while (ent_bytes + len > ent_budget) {         /* over the budget: the least recently used anywhere, if idle */
+        Ent *o = lru_tail >= 0 ? &ents[lru_tail] : NULL;
+        while (o && pinned(o)) o = o->prev >= 0 ? &ents[o->prev] : NULL;
+        if (!o || now - o->lastf < IDLE_F) { PC(path, C_NOCACHE)++; return NULL; }
         ent_free(o);
+        PC(path, C_EVB)++;
     }
     uint8_t *d = malloc(len);
-    if (!d) { pr[7]++; return NULL; }
-    victim->src = src; victim->bb = bb; victim->pos = pos; victim->rg = rg; victim->len = len;
-    victim->data = d; victim->used = ++ent_clock; victim->valid = 0;
+    pr_malloc++;
+    if (!d) { PC(path, C_NOCACHE)++; return NULL; }
+    t->src = src; t->bb = bb; t->pos = pos; t->rg = rg; t->len = len;
+    t->data = d; t->lastf = now; t->valid = 0; t->hok = 0; t->fails = 0; t->skip = 0;
+    t->prev = t->next = -1;
+    lru_front(t);
     ent_bytes += len;
-    pr[5]++;
-    if ((uint64_t)ent_bytes > pr[8]) pr[8] = ent_bytes;
-    return victim;
+    PC(path, C_NEW)++;
+    if ((uint64_t)ent_bytes > pr_bytes_max) pr_bytes_max = ent_bytes;
+    return t;
 }
-/* equal bytes (8 at a time, early out per 64 bytes) */
+/* equal bytes. The cached copy is cold (it was last read a vblank ago) and so, usually, is the stream: a plain
+   load loop may wait for each cache line in turn (whether the Vita's L2 prefetches on its own is not known), so the lines 256 bytes
+   ahead of both are asked for first (PLD / prefetch: no fault past the end), and the bytes are compared 16 at a time
+   (NEON / SSE2 by the vector extension) with one check per 256 bytes (a NEON -> core register move is slow on the A9).
+   --intakecmp 0 (host FF12_INTAKE_CMP=0): the scalar loop of before, 8 bytes at a time, a check per 64 bytes. */
+typedef uint32_t v4u __attribute__((vector_size(16)));
+/* the upload hash (ff12_img_hash_words, the same arithmetic) with the lines 256 bytes ahead asked for first */
+static uint64_t hash_pf(uint64_t H, const uint8_t *p, size_t nwords)
+{
+#if !defined(__arm__)
+    return ff12_img_hash_words(H, p, nwords);      /* (x86: hardware prefetch) */
+#endif
+    size_t i = 0;
+    for (; i + 32 <= nwords; i += 32) {
+        for (int k = 256; k < 512; k += 32) __builtin_prefetch(p + 8 * i + k);
+        H = ff12_img_hash_words(H, p + 8 * i, 32);
+    }
+    return ff12_img_hash_words(H, p + 8 * i, nwords - i);
+}
+static int same_old(const uint8_t *a, const uint8_t *b, size_t n);
+int ff12_intake_cmp = -1;
 static int same(const uint8_t *a, const uint8_t *b, size_t n)
+{
+    if (ff12_intake_cmp != 1) {
+        if (ff12_intake_cmp < 0) ff12_intake_cmp = envi("FF12_INTAKE_CMP", 1) ? 1 : 0;
+        if (!ff12_intake_cmp) return same_old(a, b, n);
+    }
+    size_t i = 0;
+    for (; i + 256 <= n; i += 256) {
+        v4u acc = {0, 0, 0, 0};
+        for (int k = 0; k < 256; k += 64) {
+            __builtin_prefetch(a + i + k + 256);
+            __builtin_prefetch(a + i + k + 288);
+            __builtin_prefetch(b + i + k + 256);
+            __builtin_prefetch(b + i + k + 288);
+            v4u x0, x1, x2, x3, y0, y1, y2, y3;
+            __builtin_memcpy(&x0, a + i + k, 16); __builtin_memcpy(&y0, b + i + k, 16);
+            __builtin_memcpy(&x1, a + i + k + 16, 16); __builtin_memcpy(&y1, b + i + k + 16, 16);
+            __builtin_memcpy(&x2, a + i + k + 32, 16); __builtin_memcpy(&y2, b + i + k + 32, 16);
+            __builtin_memcpy(&x3, a + i + k + 48, 16); __builtin_memcpy(&y3, b + i + k + 48, 16);
+            acc |= (x0 ^ y0) | (x1 ^ y1) | (x2 ^ y2) | (x3 ^ y3);
+        }
+        uint64_t lo, hi;
+        __builtin_memcpy(&lo, &acc, 8);
+        __builtin_memcpy(&hi, (const uint8_t *)&acc + 8, 8);
+        if (lo | hi) return 0;
+    }
+    return same_old(a + i, b + i, n - i);
+}
+static int same_old(const uint8_t *a, const uint8_t *b, size_t n)
 {
     size_t i = 0;
     for (; i + 64 <= n; i += 64) {
@@ -157,7 +283,8 @@ static int same(const uint8_t *a, const uint8_t *b, size_t n)
 }
 
 /* ------------------------------------------------------------------ the producer's walk of the GIF stream */
-typedef struct { int active; uint32_t nloop, nreg, flg, regi; uint64_t regs; } SG;
+typedef struct { int active; uint32_t nloop, nreg, flg, regi, skipq, admask; uint64_t regs; } SG;   /* skipq: quadwords that
+                                                   cannot write a transfer register; admask: the A+D descriptors */
 typedef struct {
     int on, bad;
     uint32_t ord;                                  /* TRXDIR writes on this path */
@@ -165,6 +292,8 @@ typedef struct {
     size_t len, done;
     Ent *e;
     int cmp;                                       /* still equal to e's data so far */
+    int hash;                                      /* this upload's hash made here */
+    int found;                                     /* e held an earlier upload's data (a compare was made) */
 } ST;
 static SG sg[4];
 static ST st[4];
@@ -181,7 +310,7 @@ static int bits_of(int psm)
     }
 }
 
-static void trx_begin(int path, uint64_t dir, const uint8_t *src)
+static void trx_begin(int path, uint64_t dir)
 {
     ST *t = &st[path];
     if (t->on && t->e && !t->cmp) t->e->valid = 0; /* (an unfinished rewrite) */
@@ -191,9 +320,10 @@ static void trx_begin(int path, uint64_t dir, const uint8_t *src)
     if ((dir & 3) != 0) return;
     size_t n = ((size_t)(s_rg & 4095) * (size_t)((s_rg >> 32) & 4095) * (size_t)bits_of((int)((s_bb >> 56) & 63)) + 7) / 8;
     if (!n || n > (8u << 20)) return;              /* (as trx_start's capture) */
+    PC(path, C_SEEN)++;
+    if (n < in_min || !(in_paths >> path & 1)) { PC(path, C_SKIP)++; return; }   /* left to the GS side */
     t->on = 1; t->bad = 0; t->bb = s_bb; t->pos = s_pos; t->rg = s_rg; t->len = n; t->done = 0; t->H = FF12_IMG_H0;
-    t->e = NULL; t->cmp = 0;
-    (void)src;
+    t->e = NULL; t->cmp = 0; t->hash = 0; t->found = 0;
 }
 
 /* IMAGE data of this path: k bytes (a multiple of 16) at p, from EE address src (NULL: unknown) */
@@ -201,44 +331,138 @@ static void trx_bytes(int path, const uint8_t *p, size_t k, const uint8_t *src)
 {
     ST *t = &st[path];
     if (!t->on) return;
-    if (t->done == 0 && in_state >= 2) {           /* the first data: its source is the key */
-        int found;
-        t->e = ent_get(src, t->bb, t->pos, t->rg, t->len, &found);
-        pin[path] = t->e;
-        t->cmp = found;
-        if (t->e && !found) t->e->valid = 0;
+    if (t->done == 0) {                            /* the first data: its source is the key */
+        t->hash = in_state != 3;
+        if (in_state >= 2) {
+            int found;
+            Ent *e = ent_get(path, src, t->bb, t->pos, t->rg, t->len, &found);
+            if (e && e->skip) {                    /* changed lately: not compared / copied this time */
+                e->skip--;
+                PC(path, C_BACKOFF)++;
+                e = NULL;
+            }
+            t->e = e;
+            pin[path] = e;
+            t->cmp = t->found = e && found;
+            if (e && !found) e->valid = 0;
+        }
+        if (!t->hash && !t->e) { t->on = 0; return; }   /* (--intake 3: left to the GS side) */
     }
     size_t r = t->len - t->done, m = k < r ? k : r;
     if (t->cmp) {
-        pr[3] += m;
+        PC(path, C_CMP) += m;
         if (same(t->e->data + t->done, p, m)) goto adv;
         t->cmp = 0;                                /* differs: the equal prefix from the copy, the rest below */
         t->e->valid = 0;
-        t->H = ff12_img_hash_words(FF12_IMG_H0, t->e->data, t->done / 8);
-        pr[1] += t->done;
+        if (t->hash) {
+            t->H = hash_pf(FF12_IMG_H0, t->e->data, t->done / 8);
+            PC(path, C_HASH) += t->done;
+        }
     }
-    if (t->e) { memcpy(t->e->data + t->done, p, m); pr[4] += m; }
-    if (m == r) t->H = ff12_img_hash_tail(ff12_img_hash_words(t->H, p, m / 8), p + (m & ~(size_t)7), m & 7);
-    else t->H = ff12_img_hash_words(t->H, p, m / 8);
-    pr[1] += m;
+    if (t->e) { memcpy(t->e->data + t->done, p, m); PC(path, C_COPY) += m; }
+    if (t->hash) {
+        if (m == r) t->H = ff12_img_hash_tail(hash_pf(t->H, p, m / 8), p + (m & ~(size_t)7), m & 7);
+        else t->H = hash_pf(t->H, p, m / 8);
+        PC(path, C_HASH) += m;
+    }
 adv:
     t->done += m;
     if (t->done < t->len) return;
     t->on = 0;
     pin[path] = NULL;
-    if (t->cmp) { t->H = t->e->H; pr[2]++; }
-    else {
-        if (t->e) { t->e->H = t->H; t->e->valid = 1; }
-        pr[0]++;
+    Ent *e = t->e;
+    int give = t->hash;
+    if (t->cmp) {                                  /* every byte equal: the stored hash */
+        if (!e->hok) { e->H = ff12_img_hash_tail(hash_pf(FF12_IMG_H0, e->data, e->len / 8), e->data + (e->len & ~(size_t)7), e->len & 7); e->hok = 1; PC(path, C_HASH) += e->len; }
+        t->H = e->H;
+        e->fails = 0;
+        give = 1;
+        PC(path, C_HIT)++;
+    } else if (e) {
+        e->valid = 1;
+        e->hok = (uint8_t)t->hash;
+        if (t->hash) e->H = t->H;
+        if (t->found) {                            /* changed: back off */
+            if (e->fails < 5) e->fails++;
+            e->skip = (uint8_t)((1u << e->fails) - 1);
+            PC(path, C_CHG)++;
+        }
     }
-    if (!t->bad) hint_put(path, t->ord, t->bb, t->pos, t->rg, t->len, t->H);
+    if (give && !t->bad) hint_put(path, t->ord, t->bb, t->pos, t->rg, t->len, t->H);
+}
+
+#ifndef HLE_VITA
+/* host debug FF12_INTAKE_ICOUNT=1: exact user-mode instructions of the producer (k 0) and of the GS side's upload hash
+   (k 1), a perf counter of this thread enabled around them (each pair's own fixed cost measured and taken off) */
+#include <linux/perf_event.h>
+#include <sys/ioctl.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+static int ic_on = -1, ic_fd[2] = {-1, -1};
+static uint64_t ic_pairs[2], ic_pair_cost;
+static uint64_t ic_read(int k) { uint64_t v = 0; if (read(ic_fd[k], &v, 8) != 8) v = 0; return v; }
+int ff12_icount_begin(int k)
+{
+    if (ic_on < 0) {
+        ic_on = getenv("FF12_INTAKE_ICOUNT") != NULL;
+        for (int i = 0; ic_on && i < 2; i++) {
+            struct perf_event_attr a;
+            memset(&a, 0, sizeof a);
+            a.type = PERF_TYPE_HARDWARE; a.size = sizeof a; a.config = PERF_COUNT_HW_INSTRUCTIONS;
+            a.disabled = 1; a.exclude_kernel = 1; a.exclude_hv = 1;
+            ic_fd[i] = (int)syscall(SYS_perf_event_open, &a, 0, -1, -1, 0);
+            if (ic_fd[i] < 0) ic_on = 0;
+        }
+        if (ic_on) {                               /* the cost of an empty pair */
+            for (int n = 0; n < 1000; n++) { ioctl(ic_fd[0], PERF_EVENT_IOC_ENABLE, 0); ioctl(ic_fd[0], PERF_EVENT_IOC_DISABLE, 0); }
+            ic_pair_cost = ic_read(0) / 1000;
+            ioctl(ic_fd[0], PERF_EVENT_IOC_RESET, 0);
+            LOG("GS intake: FF12_INTAKE_ICOUNT on (an empty pair counts %llu instructions)\n", (unsigned long long)ic_pair_cost);
+        }
+    }
+    if (!ic_on) return 0;
+    ic_pairs[k]++;
+    ioctl(ic_fd[k], PERF_EVENT_IOC_ENABLE, 0);
+    return 1;
+}
+void ff12_icount_end(int k) { ioctl(ic_fd[k], PERF_EVENT_IOC_DISABLE, 0); }
+static void ic_log(void)
+{
+    if (ic_on <= 0) return;
+    for (int k = 0; k < 2; k++) {
+        uint64_t v = ic_read(k), c = ic_pairs[k] * ic_pair_cost;
+        LOG("GS intake ICOUNT f%llu: %s %llu instructions in %llu calls\n", (unsigned long long)hle_frame,
+            k ? "GS-side upload hash" : "producer (ff12_intake_scan)", (unsigned long long)(v > c ? v - c : 0),
+            (unsigned long long)ic_pairs[k]);
+    }
+}
+#else
+static void ic_log(void) {}
+#endif
+
+static uint64_t now_us(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000u + (uint64_t)ts.tv_nsec / 1000u;
 }
 
 void ff12_intake_scan(int path, const uint8_t *d, uint32_t nq, const uint8_t *src)
 {
     if (path < 2 || path > 3 || !ff12_intake_on()) return;
+#ifndef HLE_VITA
+    int ic = ff12_icount_begin(0);
+#endif
+    extern int ff12_gsprof_opt;                    /* --gsprof 1: the producer's time as well (two clock reads a call) */
+    uint64_t t0 = ff12_gsprof_opt ? now_us() : 0;
     SG *g = &sg[path];
     for (uint32_t i = 0; i < nq;) {
+        if (g->skipq) {                            /* a REGLIST or a PACKED loop without A+D: passed over whole */
+            uint32_t m = nq - i < g->skipq ? nq - i : g->skipq;
+            g->skipq -= m;
+            i += m;
+            continue;
+        }
         const uint8_t *q = d + 16 * (size_t)i;
         if (g->active && g->flg >= 2) {            /* IMAGE: the whole run */
             uint32_t m = nq - i < g->nloop ? nq - i : g->nloop;
@@ -260,26 +484,56 @@ void ff12_intake_scan(int path, const uint8_t *d, uint32_t nq, const uint8_t *sr
             g->regs = hi;
             g->regi = 0;
             g->active = g->nloop != 0;
+            if (g->active && g->flg < 2) {
+                uint32_t n = g->nloop * g->nreg, m = 0;
+                if (g->flg == 0)
+                    for (uint32_t k = 0; k < g->nreg; k++) m |= (uint32_t)(((hi >> (4 * k)) & 15) == 0xe) << k;
+                g->admask = m;
+                if (!m) { g->skipq = g->flg == 1 ? (n + 1) / 2 : n; g->active = 0; }   /* (REGLIST: two a quadword) */
+            }
             continue;
         }
         if (g->flg == 0) {                         /* PACKED: only A+D can reach the transfer registers */
-            int r = (int)((g->regs >> (4 * g->regi)) & 15);
-            if (r == 0xe) {
+            if (g->admask >> g->regi & 1) {
                 switch ((int)(hi & 0xFF)) {
                 case 0x50: s_bb = lo; break;
                 case 0x51: s_pos = lo; break;
                 case 0x52: s_rg = lo; break;
-                case 0x53: trx_begin(path, lo, src); break;
+                case 0x53: trx_begin(path, lo); break;
                 case 0x54: st[path].bad = 1; break;  /* HWREG: not the IMAGE stream (the GS side hashes) */
                 default: break;
                 }
             }
             if (++g->regi == g->nreg) { g->regi = 0; if (--g->nloop == 0) g->active = 0; }
-        } else {                                   /* REGLIST: 4-bit registers only, two per quadword */
-            for (int k = 0; k < 2 && g->active; k++)
-                if (++g->regi == g->nreg) { g->regi = 0; if (--g->nloop == 0) g->active = 0; }
         }
     }
+    pr_calls++;
+    if (t0) pr_us += now_us() - t0;
+#ifndef HLE_VITA
+    if (ic) ff12_icount_end(0);
+#endif
+}
+
+/* the stats block (ff12_gpu_stats, every 300 vblanks; host and Vita): totals since the start */
+void ff12_intake_stats(void)
+{
+    if (!in_state) return;
+    static const char *const cn[C_N] = {"seen", "small/off", "hits", "changed", "new", "not cached", "backed off",
+                                        "evicted (budget)", "evicted (probe)", "hints", "cmp KB", "hashed KB", "copied KB"};
+    for (int p = 2; p <= 3; p++) {
+        char l[512];
+        int o = snprintf(l, sizeof l, "GS intake PATH%d (producer):", p);
+        for (int c = 0; c < C_N && o < (int)sizeof l - 40; c++)
+            o += snprintf(l + o, sizeof l - o, " %s %llu%s", cn[c],
+                          (unsigned long long)(c >= C_CMP ? pc[p][c] >> 10 : pc[p][c]), c + 1 < C_N ? "," : "");
+        LOG("%s\n", l);
+    }
+    LOG("GS intake: cache %llu KB (peak %llu KB) of %llu KB, mallocs %llu; producer calls %llu, %llu ms (--gsprof 1); "
+        "GS side: transfers %llu, %llu KB captured, %llu KB hashed there, hints taken %llu, not %llu\n",
+        (unsigned long long)(ent_bytes >> 10), (unsigned long long)(pr_bytes_max >> 10),
+        (unsigned long long)(ent_budget >> 10), (unsigned long long)pr_malloc, (unsigned long long)pr_calls,
+        (unsigned long long)(pr_us / 1000), (unsigned long long)ff12_in_trx[0], (unsigned long long)(ff12_in_trx[1] >> 10),
+        (unsigned long long)(ff12_in_trx[2] >> 10), (unsigned long long)ff12_in_trx[3], (unsigned long long)ff12_in_trx[4]);
 }
 
 void ff12_intake_log(void)
@@ -287,13 +541,18 @@ void ff12_intake_log(void)
     static int on = -1;
     if (on < 0) on = getenv("FF12_INTAKE_LOG") != NULL;
     if (!on) return;
+    ic_log();
+    uint64_t s[C_N] = {0};
+    for (int c = 0; c < C_N; c++) s[c] = pc[2][c] + pc[3][c];
     LOG("INTAKE f%llu: gif p1 %llu p2 %llu p3 %llu, image p2 %llu p3 %llu, trx %llu cap %llu gshash %llu hint %llu miss %llu "
-        "bad %llu; prod hashed %llu/%llu B, reused %llu, cmp %llu B, copied %llu B, ents %llu evict %llu nocache %llu "
-        "maxbytes %llu\n", (unsigned long long)hle_frame,
+        "bad %llu; prod seen %llu small %llu hits %llu chg %llu new %llu nocache %llu backoff %llu evict %llu+%llu, "
+        "hashed %llu B, cmp %llu B, copied %llu B, maxbytes %llu\n", (unsigned long long)hle_frame,
         (unsigned long long)ff12_in_gif[1], (unsigned long long)ff12_in_gif[2], (unsigned long long)ff12_in_gif[3],
         (unsigned long long)ff12_in_img[2], (unsigned long long)ff12_in_img[3], (unsigned long long)ff12_in_trx[0],
         (unsigned long long)ff12_in_trx[1], (unsigned long long)ff12_in_trx[2], (unsigned long long)ff12_in_trx[3],
-        (unsigned long long)ff12_in_trx[4], (unsigned long long)ff12_in_trx[5], (unsigned long long)pr[0],
-        (unsigned long long)pr[1], (unsigned long long)pr[2], (unsigned long long)pr[3], (unsigned long long)pr[4],
-        (unsigned long long)pr[5], (unsigned long long)pr[6], (unsigned long long)pr[7], (unsigned long long)pr[8]);
+        (unsigned long long)ff12_in_trx[4], (unsigned long long)ff12_in_trx[5], (unsigned long long)s[C_SEEN],
+        (unsigned long long)s[C_SKIP], (unsigned long long)s[C_HIT], (unsigned long long)s[C_CHG],
+        (unsigned long long)s[C_NEW], (unsigned long long)s[C_NOCACHE], (unsigned long long)s[C_BACKOFF],
+        (unsigned long long)s[C_EVB], (unsigned long long)s[C_EVP], (unsigned long long)s[C_HASH],
+        (unsigned long long)s[C_CMP], (unsigned long long)s[C_COPY], (unsigned long long)pr_bytes_max);
 }

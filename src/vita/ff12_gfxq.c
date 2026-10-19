@@ -271,7 +271,12 @@ static int vif_main(SceSize args, void *argp)
                 const Item *it = (const Item *)((const uint8_t *)(r + 1) + o);
                 const uint8_t *d = (const uint8_t *)(it + 1);
                 if (it->kind == R_TAG) ff12_gfx_do((int)it->a, d, NULL, 0, it->frame);
-                else ff12_gfx_do((int)it->a, NULL, d, it->nb / 16, it->frame);
+                else {                             /* (the data's EE address, as R_DATA's: the --intake 2 key) */
+                    extern ptrdiff_t ff12_gfx_src_delta;
+                    ff12_gfx_src_delta = (ptrdiff_t)((intptr_t)it->b - (intptr_t)d);
+                    ff12_gfx_do((int)it->a, NULL, d, it->nb / 16, it->frame);
+                    ff12_gfx_src_delta = 0;
+                }
                 o += item_bytes(it->nb);
             }
             break;
@@ -388,7 +393,7 @@ int ff12_gfxq_put(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n)
     }
     while (n) {
         uint32_t k = n < Q_CHUNK / 16 ? n : Q_CHUNK / 16;
-        uint8_t *bd = bat_item(&q1, &b1, R_DATA, (uint32_t)ch, 16 * k, 0, hle_frame);
+        uint8_t *bd = bat_item(&q1, &b1, R_DATA, (uint32_t)ch, 16 * k, (uint64_t)(uintptr_t)data, hle_frame);
         if (bd) { memcpy(bd, data, 16 * (size_t)k); data += 16 * (size_t)k; n -= k; continue; }
         Rec *r = q_reserve(&q1, rec_bytes(16 * k));
         r->kind = R_DATA; r->a = (uint32_t)ch; r->nb = 16 * k; r->frame = hle_frame; r->b = (uint64_t)(uintptr_t)data;
