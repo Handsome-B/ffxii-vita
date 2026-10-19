@@ -2951,6 +2951,27 @@ void ff12_gpu_stats(void)
             (unsigned long long)(gs_need_bytes[6] >> 10), (unsigned long long)(gs_need_bytes[7] >> 10),
             (unsigned long long)(gs_need_bytes[8] >> 10), (unsigned long long)(gs_need_bytes[0] >> 10),
             (unsigned long long)(gs_need_bytes[9] >> 10));
+        /* readers of GS memory (gs_mem_need): calls / with pending transfers on their pages / KB of their rectangles */
+        extern uint64_t gs_rq_calls[10], gs_rq_hit[10], gs_rq_bytes[10], gs_plin[4], gs_gsmem_stats[8];
+        static const char *const rqn[9] = { "other", "texture", "RT sync", "CLUT", "copy", "display", "small upload",
+                                            "queue full", "write-through" };
+        char rl[640];
+        int o = snprintf(rl, sizeof rl, "GS readers (calls/pending/KB):");
+        for (int i = 0; i < 9 && o < (int)sizeof rl - 64; i++)
+            if (gs_rq_calls[i])
+                o += snprintf(rl + o, sizeof rl - o, " %s %llu/%llu/%llu,", rqn[i], (unsigned long long)gs_rq_calls[i],
+                              (unsigned long long)gs_rq_hit[i], (unsigned long long)(gs_rq_bytes[i] >> 10));
+        LOG("%s from pending data %llu (%llu KB), refused %llu\n", rl, (unsigned long long)gs_plin[0],
+            (unsigned long long)(gs_plin[1] >> 10), (unsigned long long)gs_plin[2]);
+        LOG("GSMEM: blocks swizzled for readers %llu, transfers whole %llu / in part %llu; writes at once: blocks whole %llu, "
+            "in part with pending data %llu, without a table %llu; races %llu, incomplete %llu\n",
+            (unsigned long long)gs_gsmem_stats[0], (unsigned long long)gs_gsmem_stats[1], (unsigned long long)gs_gsmem_stats[2],
+            (unsigned long long)gs_gsmem_stats[3], (unsigned long long)gs_gsmem_stats[4], (unsigned long long)gs_gsmem_stats[7],
+            (unsigned long long)gs_gsmem_stats[5], (unsigned long long)gs_gsmem_stats[6]);
+        extern uint64_t gs_pend_scan[6];
+        LOG("GS pending scans: %llu flushes over %llu transfers, %llu adds over %llu; peak %llu transfers, %llu KB\n",
+            (unsigned long long)gs_pend_scan[1], (unsigned long long)gs_pend_scan[0], (unsigned long long)gs_pend_scan[3],
+            (unsigned long long)gs_pend_scan[2], (unsigned long long)gs_pend_scan[4], (unsigned long long)(gs_pend_scan[5] >> 10));
     }
     LOG("GPU lazy uploads: %llu kept as they came, %llu swizzled later, %llu replaced before use; swizzled for: texture %llu, "
         "RT sync %llu, CLUT %llu, copy %llu, display %llu, small upload %llu, queue full %llu, write-through %llu, other %llu\n",

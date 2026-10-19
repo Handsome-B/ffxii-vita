@@ -337,6 +337,9 @@ typedef struct {
     int nleft;                                     /* -1: too many pages to track (never dropped) */
     uint16_t *pg;                                  /* its pages (made when it became pending) */
     int npg;
+    uint32_t seq;                                  /* --gsmem: its place in the order of writes (blk_mseq) */
+    int nlb;                                       /* --gsmem: its blocks not yet put into memory (an upper bound) */
+    uint64_t pgm[8];                               /* --gsmem: its pages as a bit set */
 } Pend;
 #define MAX_PEND 1024
 static Pend *pend[MAX_PEND];
@@ -348,6 +351,269 @@ uint64_t gs_lazy_stats[3];                         /* transfers deferred, swizzl
 int gs_need_why;                                   /* debug: who asks (0 other, 1 texture, 2 RT sync, 3 CLUT, 4 copy, 5 display) */
 uint64_t gs_need_by[9];                            /* transfers swizzled by each asker (6 small upload, 7 queue full, 8 write-through) */
 uint64_t gs_need_bytes[10];                        /* ... their bytes; [9]: bytes swizzled as they came (not pending) */
+/* reader inventory (both modes): calls of gs_mem_need by asker, those that found pending transfers on their pages, and
+   the bytes of the rectangles they read (w x h at the format's depth) */
+uint64_t gs_rq_calls[10], gs_rq_hit[10], gs_rq_bytes[10];
+uint64_t gs_plin[4];                               /* gs_pending_rect answers: hits, their bytes, refused by --gsmem */
+
+/* ---- --gsmem 1 (host FF12_GSMEM=1; default 0): GS memory as a lazily made backing store, block by block.
+   Every 256-byte block of GS memory has a write sequence number blk_mseq: the newest write memory holds there. Each
+   transfer gets a number (gseq) when it becomes pending or is written at once. A pending transfer's write to a block is
+   still owed while its number is above the block's. So:
+   - a reader asks for the blocks of its rectangle only: the pending transfers that touch those blocks are swizzled into
+     those blocks only (oldest first, each block in the order of its writers), not whole and not with every older
+     transfer that overlaps them (the page-wise rule's chains);
+   - a transfer written at once (a small one past the queue limit) needs from the pending transfers only the blocks it
+     writes in part; the blocks it writes whole take its number, and the older pending transfers skip them for good;
+   - a transfer is swizzled whole (as before) when none of its blocks was taken by a newer write.
+   Pending transfers must have a block table and no wrapping or aliasing (bgeo precise); others are written at once. */
+int ff12_gsmem = -1;
+static int gsm_state = -1;
+static int gsmem_on(void)
+{
+    if (gsm_state >= 0) return gsm_state;
+    if (ff12_gsmem < 0) { const char *e = getenv("FF12_GSMEM"); ff12_gsmem = e ? atoi(e) : 0; }
+    gsm_state = ff12_gsmem > 0;
+    if (gsm_state) LOG("GS: --gsmem %d (GS memory written block by block when read)\n", ff12_gsmem);
+    return gsm_state;
+}
+static uint32_t blk_mseq[16384], gseq = 1;
+/* [0] blocks swizzled for readers, [1] transfers swizzled whole, [2] in part, [3] blocks a write at once wrote whole
+   (nothing owed swizzled there), [4] its blocks written in part that needed pending data, [5] a reader while a write at
+   once was incomplete, [6] a write at once never completed, [7] transfers written at once without a block table */
+uint64_t gs_gsmem_stats[8];
+uint64_t gs_pend_scan[6];                         /* ... [4] most pending transfers, [5] most pending bytes */                         /* pending transfers scanned: by flushes, flushes, by pend_add, adds */
+typedef struct { uint32_t bp, pw; int psm, bxs, bys, wide, s16, bx0, bx1, by0, by1, x, y, w, h, bits, precise; } BGeo;
+static int psm_bits(int psm);
+/* the block geometry of a rectangle of a buffer (0: a format without a block table); precise: every block it touches is
+   at one place of its block grid (no wrap, nothing past the buffer's width) */
+static int bgeo(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, int h, BGeo *g)
+{
+    g->bp = bp; g->psm = psm; g->x = x; g->y = y; g->w = w; g->h = h; g->precise = 0; g->s16 = 0;
+    switch (psm) {
+    case CT32: case CT24: case Z32: case Z24: case T8H: case T4HL: case T4HH: g->bxs = 3; g->bys = 3; g->wide = 1; g->pw = bw; break;
+    case T8: g->bxs = 4; g->bys = 4; g->wide = 1; g->pw = bw >> 1 ? bw >> 1 : 1; break;
+    case T4: g->bxs = 5; g->bys = 4; g->wide = 0; g->pw = bw >> 1 ? bw >> 1 : 1; break;
+    case CT16S: case Z16S: g->s16 = 1; /* fall through */
+    case CT16: case Z16: g->bxs = 4; g->bys = 3; g->wide = 0; g->pw = bw; break;
+    default: return 0;
+    }
+    g->bits = psm_bits(psm);
+    if (w <= 0 || h <= 0) { g->bx0 = g->by0 = 0; g->bx1 = g->by1 = -1; return 1; }
+    g->bx0 = x >> g->bxs; g->bx1 = (x + w - 1) >> g->bxs; g->by0 = y >> g->bys; g->by1 = (y + h - 1) >> g->bys;
+    int bpr = g->wide ? 8 : 4, bpc = g->wide ? 4 : 8;
+    g->precise = g->pw > 0 && g->bx1 < (int)g->pw * bpr;
+    if (g->precise && bp + ((uint32_t)(g->by1 / bpc) * g->pw + (uint32_t)(g->bx1 / bpr)) * 32u + 31u >= 16384u) {
+        /* near the top of memory: no block of its last page row past it (unwrapped addresses) */
+        uint32_t top = 0;
+        for (int by = g->by1 - (g->by1 % bpc); by <= g->by1; by++)
+            for (int bx = g->bx0; bx <= g->bx1; bx++) {
+                uint32_t a = g->wide ? bp + ((uint32_t)(by >> 2) * g->pw + (uint32_t)(bx >> 3)) * 32u + bt32[by & 3][bx & 7]
+                                     : bp + ((uint32_t)(by >> 3) * g->pw + (uint32_t)(bx >> 2)) * 32u +
+                                           (g->s16 ? bt16s : bt16)[by & 7][bx & 3];
+                if (a > top) top = a;
+            }
+        g->precise = top < 16384u;
+    }
+    return 1;
+}
+static inline uint32_t bg_at(const BGeo *g, int bx, int by)
+{
+    return (g->wide ? g->bp + ((uint32_t)(by >> 2) * g->pw + (uint32_t)(bx >> 3)) * 32u + bt32[by & 3][bx & 7]
+                    : g->bp + ((uint32_t)(by >> 3) * g->pw + (uint32_t)(bx >> 2)) * 32u + (g->s16 ? bt16s : bt16)[by & 7][bx & 3])
+           & 16383u;
+}
+/* block a -> its place in a precise geometry's grid; 1 if the rectangle touches it */
+static int bg_inv(const BGeo *g, uint32_t a, int *bx, int *by)
+{
+    static int8_t inv[3][32][2];                   /* bt32, bt16, bt16s: block number -> column, row in the page */
+    static int ok;
+    if (!ok) {
+        for (int r = 0; r < 4; r++) for (int c = 0; c < 8; c++) { inv[0][bt32[r][c]][0] = (int8_t)c; inv[0][bt32[r][c]][1] = (int8_t)r; }
+        for (int r = 0; r < 8; r++) for (int c = 0; c < 4; c++) {
+            inv[1][bt16[r][c]][0] = (int8_t)c; inv[1][bt16[r][c]][1] = (int8_t)r;
+            inv[2][bt16s[r][c]][0] = (int8_t)c; inv[2][bt16s[r][c]][1] = (int8_t)r;
+        }
+        ok = 1;
+    }
+    uint32_t rel = (a - g->bp) & 16383u, pg = rel >> 5;
+    const int8_t *t = inv[g->wide ? 0 : g->s16 ? 2 : 1][rel & 31];
+    int X = (int)(pg % g->pw) * (g->wide ? 8 : 4) + t[0], Y = (int)(pg / g->pw) * (g->wide ? 4 : 8) + t[1];
+    *bx = X; *by = Y;
+    return X >= g->bx0 && X <= g->bx1 && Y >= g->by0 && Y <= g->by1;
+}
+static void wr_pix(int psm, uint32_t bp, uint32_t bw, int x, int y, uint32_t v);
+/* a pending transfer's pixels inside block (bx, by) of its grid, from its linear data into memory (the addresses of
+   trx_data_mem / wr_pix); returns the bytes */
+static size_t blk_swz(const Pend *e, const BGeo *g, int bx, int by)
+{
+    int X0 = bx << g->bxs, Y0 = by << g->bys, X1 = X0 + (1 << g->bxs), Y1 = Y0 + (1 << g->bys);
+    if (X0 < g->x) X0 = g->x;
+    if (Y0 < g->y) Y0 = g->y;
+    if (X1 > g->x + g->w) X1 = g->x + g->w;
+    if (Y1 > g->y + g->h) Y1 = g->y + g->h;
+    if (X1 <= X0 || Y1 <= Y0) return 0;
+    const uint8_t *d = e->data;
+    uint32_t blk = bg_at(g, bx, by);
+    uint8_t *b8 = (uint8_t *)gs_mem;
+    uint16_t *h16 = (uint16_t *)gs_mem;
+    uint32_t bw = (uint32_t)((e->bb >> 48) & 63);
+    for (int y = Y0; y < Y1; y++) {
+        size_t i = (size_t)(y - g->y) * (size_t)g->w + (size_t)(X0 - g->x);
+        switch (g->psm) {
+        case CT32: case Z32: {
+            const uint8_t *row = ct32[y & 7];
+            for (int x = X0; x < X1; x++, i++) { uint32_t v; memcpy(&v, d + i * 4, 4); gs_mem[blk * 64 + row[x & 7]] = v; }
+            break;
+        }
+        case CT16: case Z16: case CT16S: case Z16S: {
+            const uint8_t *row = ct16[y & 7];
+            for (int x = X0; x < X1; x++, i++) { uint16_t v; memcpy(&v, d + i * 2, 2); h16[blk * 128 + row[x & 15]] = v; }
+            break;
+        }
+        case T8: {
+            const uint8_t *row = ct8[y & 15];
+            for (int x = X0; x < X1; x++, i++) b8[blk * 256 + row[x & 15]] = d[i];
+            break;
+        }
+        case T4: {
+            const uint16_t *row = ct4h[y & 7];
+            uint32_t base = blk * 512 + ((y & 8) ? 256u : 0u);
+            for (int x = X0; x < X1; x++, i++) {
+                uint32_t a = base + row[x & 31], v = (d[i >> 1] >> ((i & 1) * 4)) & 15u;
+                b8[a >> 1] = (uint8_t)((b8[a >> 1] & (0xF0 >> ((a & 1) * 4))) | (v << ((a & 1) * 4)));
+            }
+            break;
+        }
+        default:                                   /* 24-bit and the high-bit formats: the generic writer */
+            for (int x = X0; x < X1; x++, i++) {
+                uint32_t v;
+                if (g->bits == 24) v = (uint32_t)d[i * 3] | (uint32_t)d[i * 3 + 1] << 8 | (uint32_t)d[i * 3 + 2] << 16;
+                else if (g->bits == 8) v = d[i];
+                else v = (d[i >> 1] >> ((i & 1) * 4)) & 15u;
+                wr_pix(g->psm, g->bp, bw, x, y, v);
+            }
+            break;
+        }
+    }
+    gs_stats[2] += (uint64_t)(X1 - X0) * (uint64_t)(Y1 - Y0) * (uint64_t)g->bits / 8;
+    return (size_t)(X1 - X0) * (size_t)(Y1 - Y0) * (size_t)g->bits / 8;
+}
+static void pend_bgeo(const Pend *e, BGeo *g)
+{
+    bgeo((uint32_t)((e->bb >> 32) & 0x3FFF), (uint32_t)((e->bb >> 48) & 63), (int)((e->bb >> 56) & 63),
+         (int)((e->pos >> 32) & 2047), (int)((e->pos >> 48) & 2047), (int)(e->rg & 4095), (int)((e->rg >> 32) & 4095), g);
+}
+/* the wanted blocks of a --gsmem materialisation */
+static uint8_t gw_b[16384], gw_p[512], gw_done[16384];
+static uint64_t gw_pm[8];                          /* gw_p as a bit set */
+static uint16_t gw_l[16384];
+static int gw_n;
+static void gw_add(uint32_t a) { a &= 16383u; if (!gw_b[a]) { gw_b[a] = 1; gw_p[a >> 5] = 1; gw_pm[a >> 11] |= 1ull << ((a >> 5) & 63); gw_l[gw_n++] = (uint16_t)a; } }
+static void gw_clear(void) { for (int i = 0; i < gw_n; i++) { gw_b[gw_l[i]] = 0; gw_p[gw_l[i] >> 5] = 0; gw_done[gw_l[i]] = 0; } gw_n = 0; memset(gw_pm, 0, sizeof gw_pm); }
+static int rect_pages(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, int h, uint16_t *out, uint8_t *full, int max);
+static void gw_rect(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, int h)   /* a rectangle's blocks */
+{
+    BGeo g;
+    if (w <= 0 || h <= 0) return;
+    if (bgeo(bp, bw, psm, x, y, w, h, &g)) {
+        for (int by = g.by0; by <= g.by1; by++) for (int bx = g.bx0; bx <= g.bx1; bx++) gw_add(bg_at(&g, bx, by));
+        return;
+    }
+    uint16_t pg[1024];                             /* no table: every block of its pages */
+    int n = rect_pages(bp, bw, psm, x, y, w, h, pg, NULL, 1024);
+    for (int i = 0; i < n; i++) for (uint32_t b = 0; b < 32; b++) gw_add((uint32_t)pg[i] * 32 + b);
+}
+static void pend_remove(int k);
+static int dw_on;                                  /* a transfer written at once is in progress (--gsmem) */
+/* the wanted blocks into memory: every pending transfer that still owes one of them writes its part of it, oldest
+   first; then they are memory's (a number newer than any pending transfer) */
+/* blk_owed[a]: pending transfers that still owe block a (number above blk_mseq[a], not yet written there). A writer
+   that puts its part of a block into memory sets the block's number to its own, so it no longer owes it. */
+static uint16_t blk_owed[16384];
+static uint8_t ow_b[16384];
+static uint16_t ow_l[16384];
+static uint64_t ow_pm[8];
+static int gsm_flush(void)                         /* 1 if something was owed there */
+{
+    int no = 0;
+    unsigned owed = 0;
+    for (int i = 0; i < gw_n; i++) {
+        uint32_t a = gw_l[i];
+        if (!blk_owed[a]) continue;
+        owed += blk_owed[a];
+        ow_b[a] = 1;
+        ow_l[no++] = (uint16_t)a;
+        ow_pm[a >> 11] |= 1ull << ((a >> 5) & 63);
+    }
+    if (!no) return 0;
+    if (dw_on) gs_gsmem_stats[5]++;
+    gs_pend_scan[1]++;
+    int w = gs_need_why < 9 ? gs_need_why : 0;
+    for (int k = 0; k < npend && owed; k++) {
+        Pend *e = pend[k];
+        gs_pend_scan[0]++;
+        uint64_t hit = 0;
+        for (int i = 0; i < 8; i++) hit |= e->pgm[i] & ow_pm[i];
+        if (!hit) continue;
+        BGeo g;
+        pend_bgeo(e, &g);
+        size_t bytes = 0;
+        int nb = (g.bx1 - g.bx0 + 1) * (g.by1 - g.by0 + 1);
+        if (no < nb) {
+            for (int i = 0; i < no; i++) {
+                uint32_t a = ow_l[i];
+                int bx, by;
+                if (blk_mseq[a] >= e->seq || !bg_inv(&g, a, &bx, &by)) continue;
+                bytes += blk_swz(e, &g, bx, by);
+                blk_mseq[a] = e->seq;
+                if (blk_owed[a]) blk_owed[a]--;
+                owed--;
+                gw_done[a] = 1;
+                e->nlb--;
+            }
+        } else {
+            for (int by = g.by0; by <= g.by1; by++)
+                for (int bx = g.bx0; bx <= g.bx1; bx++) {
+                    uint32_t a = bg_at(&g, bx, by);
+                    if (!ow_b[a] || blk_mseq[a] >= e->seq) continue;
+                    bytes += blk_swz(e, &g, bx, by);
+                    blk_mseq[a] = e->seq;
+                    if (blk_owed[a]) blk_owed[a]--;
+                    owed--;
+                    gw_done[a] = 1;
+                    e->nlb--;
+                }
+        }
+        if (bytes) {
+            gs_need_by[w]++;
+            gs_need_bytes[w] += bytes;
+            gs_gsmem_stats[2]++;
+        }
+        if (e->nlb <= 0) { pend_remove(k); k--; gs_lazy_stats[1]++; }
+    }
+    for (int i = 0; i < no; i++) {
+        uint32_t a = ow_l[i];
+        gs_gsmem_stats[0] += gw_done[a];
+        ow_b[a] = 0;
+        blk_owed[a] = 0;                           /* (all of them wrote it) */
+    }
+    memset(ow_pm, 0, sizeof ow_pm);
+    return 1;
+}
+/* --gsmem bookkeeping of a pending transfer: its blocks owed (delta +1 when it becomes pending, -1 when it leaves the
+   queue: only those it still owes) */
+static void pend_owe(const Pend *e, int delta)
+{
+    BGeo g;
+    pend_bgeo(e, &g);
+    for (int by = g.by0; by <= g.by1; by++)
+        for (int bx = g.bx0; bx <= g.bx1; bx++) {
+            uint32_t a = bg_at(&g, bx, by);
+            if (delta > 0) blk_owed[a]++;
+            else if (blk_mseq[a] < e->seq && blk_owed[a]) blk_owed[a]--;
+        }
+}
 
 static void gpage_dims(int psm, int *pw, int *ph)
 {
@@ -389,6 +655,7 @@ static void pend_count(const Pend *e, int delta)
 static void pend_remove(int k)
 {
     Pend *e = pend[k];
+    if (gsmem_on()) pend_owe(e, -1);
     pend_count(e, -1);
     pend_bytes -= e->len;
     free(e->data);
@@ -418,6 +685,26 @@ static void pend_apply_one(int k)
                 (unsigned long long)((e.rg >> 32) & 4095));
         }
     }
+    if (gsmem_on()) {                              /* the blocks no newer write took; whole when that is all of them */
+        BGeo g;
+        pend_bgeo(&e, &g);
+        int taken = 0;
+        for (int by = g.by0; by <= g.by1 && !taken; by++)
+            for (int bx = g.bx0; bx <= g.bx1; bx++) if (blk_mseq[bg_at(&g, bx, by)] >= e.seq) { taken = 1; break; }
+        if (taken) {
+            size_t bytes = 0;
+            for (int by = g.by0; by <= g.by1; by++)
+                for (int bx = g.bx0; bx <= g.bx1; bx++)
+                    if (blk_mseq[bg_at(&g, bx, by)] < e.seq) bytes += blk_swz(&e, &g, bx, by);
+            pend_remove(k);
+            gs_lazy_stats[1]++;
+            gs_gsmem_stats[2]++;
+            gs_need_by[gs_need_why < 9 ? gs_need_why : 0]++;
+            gs_need_bytes[gs_need_why < 9 ? gs_need_why : 0] += bytes;
+            return;
+        }
+        gs_gsmem_stats[1]++;
+    }
     uint64_t sbb = gs_regs.bitbltbuf, spos = gs_regs.trxpos, srg = gs_regs.trxreg, sdir = gs_regs.trxdir;
     int sx = trx_x, sy = trx_y, sa = trx_active, snb = trx_nbits;
     uint64_t sbits = trx_bits;
@@ -441,6 +728,9 @@ static void pend_apply(int n)
    overlaps them (so that each page receives its transfers in order); unrelated ones stay pending */
 void gs_mem_need(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, int h)
 {
+    int why = gs_need_why < 10 ? gs_need_why : 0;
+    gs_rq_calls[why]++;
+    if (w > 0 && h > 0) gs_rq_bytes[why] += (uint64_t)w * (uint64_t)h * (uint64_t)psm_bits(psm) / 8;
     if (!npend) return;
     static uint8_t want[512];
     uint16_t pg[1024];
@@ -448,6 +738,13 @@ void gs_mem_need(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, int h)
     for (int i = 0; i < n && !hit; i++) hit = page_pend[pg[i]] != 0;
     if (!hit) return;
     PZ_SCOPE(gstrx);
+    if (gsmem_on()) {                              /* block by block (--gsmem) */
+        gw_rect(bp, bw, psm, x, y, w, h);
+        gs_rq_hit[why] += (uint64_t)gsm_flush();
+        gw_clear();
+        return;
+    }
+    gs_rq_hit[why]++;
     memset(want, 0, sizeof want);
     for (int i = 0; i < n; i++) want[pg[i]] = 1;
     static uint8_t sel[MAX_PEND];
@@ -505,10 +802,18 @@ const uint8_t *gs_pending_rect(uint32_t bp, uint32_t bw, int psm, int w, int h, 
         if (ebp == bp && epsm == psm && ex == 0 && ey == 0 && ew >= w && eh >= h && (ebw == bw || (w <= pw && h <= ph))) {
             r = e->data;
             *stride = ew;
+            if (gsmem_on()) {                      /* --gsmem: no newer write in memory on any of its blocks */
+                BGeo g;
+                bgeo(bp, bw, psm, 0, 0, w, h, &g);
+                for (int by = g.by0; by <= g.by1 && r; by++)
+                    for (int bx = g.bx0; bx <= g.bx1; bx++)
+                        if (blk_mseq[bg_at(&g, bx, by)] >= e->seq) { r = NULL; gs_plin[2]++; break; }
+            }
         }
     }
     for (int i = 0; i < n; i++) mine[pg[i]] = 0;
     gs_lazyrd_stats[r ? 0 : 1]++;
+    if (r) { gs_plin[0]++; gs_plin[1] += (uint64_t)w * (uint64_t)h * (uint64_t)psm_bits(psm) / 8; }
     return r;
 }
 static void pend_add(uint64_t bb, uint64_t pos, uint64_t rg, uint8_t *data, size_t len)
@@ -528,6 +833,7 @@ static void pend_add(uint64_t bb, uint64_t pos, uint64_t rg, uint8_t *data, size
     const uint64_t DST = 0x3FFFFFFFull << 32;     /* DBP DBW DPSM */
     int lzr = lazyrd_on(), nx = (int)((pos >> 32) & 2047), ny = (int)((pos >> 48) & 2047);
     int nw = (int)(rg & 4095), nh = (int)((rg >> 32) & 4095);
+    gs_pend_scan[2] += (uint64_t)npend; gs_pend_scan[3]++;
     for (int k = npend - 1; k >= 0; k--) {
         Pend *o = pend[k];
         if (lzr && ((o->bb ^ bb) & DST) == 0) {   /* (--lazyrd) a rectangle of the same buffer this one covers: replaced */
@@ -575,9 +881,19 @@ static void pend_add(uint64_t bb, uint64_t pos, uint64_t rg, uint8_t *data, size
     if (n > 0) memcpy(npg, pg, (size_t)n * sizeof *npg);
     e.pg = npg;
     e.npg = n;
+    e.seq = ++gseq;
+    for (int i = 0; i < n; i++) e.pgm[pg[i] >> 6] |= 1ull << (pg[i] & 63);
+    {
+        BGeo g;
+        pend_bgeo(&e, &g);
+        e.nlb = (g.bx1 - g.bx0 + 1) * (g.by1 - g.by0 + 1);
+    }
     *ne = e;
     pend[npend++] = ne;
+    if (gsmem_on()) pend_owe(ne, +1);
     pend_bytes += len;
+    if ((uint64_t)npend > gs_pend_scan[4]) gs_pend_scan[4] = (uint64_t)npend;
+    if ((uint64_t)pend_bytes > gs_pend_scan[5]) gs_pend_scan[5] = (uint64_t)pend_bytes;
     pend_count(&e, +1);
     gs_lazy_stats[0]++;
 }
@@ -620,6 +936,7 @@ static void trx_start(void)
     trx_nbits = 0;
     trx_bits = 0;
     cap_defer = 0;
+    if (dw_on) { gs_gsmem_stats[6]++; dw_on = 0; }   /* (--gsmem) the last write at once never completed */
     uint32_t dir = (uint32_t)gs_regs.trxdir & 3;
     src_pending = dir == 0;
     {   /* debug: FF12_TRXLOG=<frame>[:<dbp hex>]: transfers from that frame on (to that base only) */
@@ -663,8 +980,57 @@ static void trx_start(void)
                     (npend < lazyq() && lazyrd_on() && (clut_shape || gs_lazyrd == 2)));
         /* (--lazyrd 1: CLUTs pending too; 2: every small transfer; while the queue is less than half full - a re-sent
            one is usually replaced before anything reads it) */
+        BGeo wg;
+        int wtab = 0;
+        if (gsmem_on()) {                          /* --gsmem: only transfers with a precise block grid stay pending */
+            wtab = bgeo((uint32_t)((bb >> 32) & 0x3FFF), (uint32_t)((bb >> 48) & 63), rp_, trx_x, trx_y, rw_, rh_, &wg);
+            if ((!wtab || !wg.precise) && cap_defer) {
+                static int lim = -1;               /* debug: FF12_GSMEM_LOG: transfers kept from pending (40) */
+                if (lim < 0) lim = getenv("FF12_GSMEM_LOG") ? 40 : 0;
+                if (lim > 0) {
+                    lim--;
+                    LOG("GSMEM f%llu: not pending (no precise grid): dbp %04llx dbw %llu psm %d at %d,%d %dx%d\n",
+                        (unsigned long long)hle_frame, (unsigned long long)((bb >> 32) & 0x3FFF),
+                        (unsigned long long)((bb >> 48) & 63), rp_, trx_x, trx_y, rw_, rh_);
+                }
+                cap_defer = 0;
+            }
+        }
         if (cap_defer && cap_len < 4096) gs_lazyrd_stats[2]++;
-        if (!cap_defer) {                          /* written now: older pending transfers on those pages go in first */
+        if (!cap_defer && gsmem_on()) {            /* written now: the blocks it writes in part get what is owed there
+                                                      first; those it writes whole are its own (older writes skip them) */
+            if (npend) {
+                int keeps = rp_ == CT24 || rp_ == Z24 || rp_ == T8H || rp_ == T4HL || rp_ == T4HH;
+                if (wtab && wg.precise) {
+                    for (int by = wg.by0; by <= wg.by1; by++)
+                        for (int bx = wg.bx0; bx <= wg.bx1; bx++) {
+                            int whole = !keeps && (bx << wg.bxs) >= trx_x && ((bx + 1) << wg.bxs) <= trx_x + rw_ &&
+                                        (by << wg.bys) >= trx_y && ((by + 1) << wg.bys) <= trx_y + rh_;
+                            if (whole) gs_gsmem_stats[3]++;
+                            else gw_add(bg_at(&wg, bx, by));
+                        }
+                } else {
+                    gs_gsmem_stats[7]++;
+                    gw_rect((uint32_t)((bb >> 32) & 0x3FFF), (uint32_t)((bb >> 48) & 63), rp_, trx_x, trx_y, rw_, rh_);
+                }
+                gs_gsmem_stats[4] += (uint64_t)gw_n;
+                gs_need_why = 6;
+                gs_rq_calls[6]++;
+                gsm_flush();
+                gs_need_why = 0;
+                gw_clear();
+            }
+            if (wtab && wg.precise) {              /* its blocks: its number (after what the flush gave) */
+                uint32_t s = ++gseq;
+                for (int by = wg.by0; by <= wg.by1; by++)
+                    for (int bx = wg.bx0; bx <= wg.bx1; bx++) {
+                        uint32_t a = bg_at(&wg, bx, by);
+                        blk_mseq[a] = s;
+                        blk_owed[a] = 0;           /* (what was owed in part went in above; whole: skipped for good) */
+                    }
+            }
+            dw_on = 1;
+        } else if (!cap_defer) {                   /* written now: older pending transfers on those pages go in first */
             gs_need_why = 6;
             gs_mem_need((uint32_t)((bb >> 32) & 0x3FFF), (uint32_t)((bb >> 48) & 63), (int)((bb >> 56) & 63), trx_x, trx_y,
                         (int)(rg & 4095), (int)((rg >> 32) & 4095));
@@ -717,7 +1083,11 @@ static void trx_data(const uint8_t *p, uint32_t nbytes)
         memcpy(cap + cap_n, p, k);
         cap_n += k;
     }
-    if (!cap_defer) { trx_data_mem(p, nbytes); gs_need_bytes[9] += nbytes; }
+    if (!cap_defer) {
+        trx_data_mem(p, nbytes);
+        gs_need_bytes[9] += nbytes;
+        if (dw_on && trx_y >= (int)((gs_regs.trxpos >> 48) & 2047) + (int)((gs_regs.trxreg >> 32) & 4095)) dw_on = 0;
+    }
     if (cap_len && cap_n >= cap_len) {
         uint64_t bb = cap_bb, rg = cap_rg, pos = cap_pos;
         size_t len = cap_len;
@@ -878,6 +1248,9 @@ static void clut_load(uint64_t tex0)
     const uint8_t *lin = csm ? NULL : gs_pending_rect(cbp, 1, rpsm, n == 256 ? 16 : 8, n == 256 ? 16 : 2, &lst);
     gs_need_why = 3;
     if (lin) ;                                       /* the transfer that wrote it, still pending (--lazyrd) */
+    else if (csm && gsmem_on())                      /* (--gsmem) CSM2: the pixels the loop below reads */
+        gs_mem_need(cbp, (uint32_t)(gs_regs.texclut & 63), cpsm, (int)(gs_regs.texclut & 63) * 16,
+                    (int)((gs_regs.texclut >> 12) & 1023), n, 1);
     else if (csm) gs_mem_need(cbp, (uint32_t)(gs_regs.texclut & 63), cpsm, 0, 0, 1024, 1024);   /* CSM2: anywhere on a line */
     else gs_mem_need(cbp, 1, rpsm, 0, 0, 16, 16);
     gs_need_why = 0;
