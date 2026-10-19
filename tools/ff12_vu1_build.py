@@ -25,6 +25,9 @@ from ps2rc.vu import micro_gen as G
 
 MODE = os.environ.get("FF12_VU1_MODE", "memory")   # "locals": the VU registers in C locals (fewer memory operations)
 PART_BYTES = int(os.environ.get("FF12_VU1_PART_BYTES", str(2 << 20)))
+# the translator's runaway guard: backward jumps per program call (PS2RC default when unset; 0 = no guard)
+LIMIT = os.environ.get("FF12_VU1_BACKEDGE_LIMIT")
+GUARD = {"backedge_limit": int(LIMIT)} if LIMIT else {}
 
 
 class Changed(io.StringIO):
@@ -133,14 +136,14 @@ def main(work, captures):
         good = []
         for e in sorted(entries[h]):                 # an entry the translator refuses stays captured / skipped
             try:
-                G.translate(code, [e // 8], sym, MODE, vu=1, timing="auto")
+                G.translate(code, [e // 8], sym, MODE, vu=1, timing="auto", **GUARD)
                 good.append(e)
             except G.Unsupported as ex:
                 failed.append((h, "entry 0x%x: %s" % (e, ex)))
         if not good:
             continue
         try:
-            src, stats = G.translate(code, [e // 8 for e in good], sym, MODE, vu=1, timing="auto")
+            src, stats = G.translate(code, [e // 8 for e in good], sym, MODE, vu=1, timing="auto", **GUARD)
         except G.Unsupported as ex:
             failed.append((h, str(ex)))
             continue

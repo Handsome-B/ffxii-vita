@@ -76,7 +76,15 @@ void hle_pack_vcallms(R5900Ctx *c, uint32_t pc, uint32_t addr)
         }
     }
     if (run) {
-        if (run(c, addr) == 0) {
+        int r = run(c, addr);
+        if (r == 2) {                                    /* ended by the translator's runaway guard: logged, goes on */
+            static uint64_t n_run;
+            n_run++;
+            if (n_run <= 20 || !(n_run & (n_run - 1)))
+                LOG("VU0 runaway: VCALLMS at %08x entry 0x%x after %u back-edges (TPC 0x%x, runaway #%llu)\n", pc, addr,
+                    c->vu_backedges, c->vu0.vi[26], (unsigned long long)n_run);
+        }
+        if (r == 0 || r == 2) {
             hle_stat_vcallms_hle++;
             return;
         }

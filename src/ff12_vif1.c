@@ -23,7 +23,8 @@ static R5900Ctx vu1;                               /* VU1 registers (its .vu0 me
 static uint8_t *micro, *data;                      /* VU1 micro (16 KB) and data (16 KB) memory */
 static uint64_t img_hash;
 static int img_dirty = 1;
-uint64_t ff12_vu1_stats[8];                        /* MSCAL, translated runs, skipped, XGKICK, UNPACK qw, MPG */
+uint64_t ff12_vu1_stats[8];                        /* MSCAL, translated runs, skipped, XGKICK, UNPACK qw, MPG,
+                                                      runaways, most back-edges in one call */
 
 /* VIF1 registers */
 static uint32_t cl = 1, wl = 1, mode, mask, row[4], col[4], base, ofst, tops, top, itops, itop, dbf;
@@ -204,6 +205,40 @@ static int vu1_prof_run(const Ff12Vu1Prog *p, uint32_t addr, const struct timesp
 
 static void native_kick(uint32_t qw) { rt_vu1_xgkick(&vu1, qw); }
 
+/* a translated program's result: 0 ended, 2 ended by the translator's runaway guard (more backward jumps in one call
+   than its limit: the program would have looped forever, e.g. on VU memory a skipped program left unprepared) -
+   logged (the first 20, then every power of two) and counted, the frame goes on; 1 = entry not translated. Every
+   call's count of backward jumps feeds the maximum (stats[7]); debug FF12_VU1BK=1 logs each image / entry's new
+   maximum (the measure of the legitimate counts). */
+static uint64_t vu1_bk_sum, vu1_bk_calls;          /* debug (FF12_VU1BK): back-edges and calls in all */
+static int vu1_ran(int r, uint32_t addr)
+{
+    uint32_t n = vu1.vu_backedges;
+    if (r != 0 && r != 2) return 0;
+    if (n > ff12_vu1_stats[7]) ff12_vu1_stats[7] = n;
+    if (r == 2) {
+        uint64_t k = ++ff12_vu1_stats[6];
+        if (k <= 20 || !(k & (k - 1)))
+            LOG("VU1 runaway: image %016llx entry 0x%x after %u back-edges (TPC 0x%x, f%llu, runaway #%llu)\n",
+                (unsigned long long)img_hash, addr, n, vu1.vu0.vi[26], (unsigned long long)hle_frame,
+                (unsigned long long)k);
+    }
+    static int bk = -1;
+    if (bk < 0) bk = getenv("FF12_VU1BK") != NULL;
+    if (bk) {
+        vu1_bk_sum += n;
+        vu1_bk_calls++;
+        static struct { uint64_t img; uint32_t addr, max; } t[1024];
+        unsigned h = (unsigned)((img_hash ^ (img_hash >> 29) ^ addr * 0x9E3779B1u) & 1023), j = 0;
+        while (j < 1024 && t[h].max && !(t[h].img == img_hash && t[h].addr == addr)) { h = (h + 1) & 1023; j++; }
+        if (j < 1024 && n > t[h].max) {
+            t[h].img = img_hash; t[h].addr = addr; t[h].max = n;
+            LOG("VU1BK %016llx@%x max %u f%llu\n", (unsigned long long)img_hash, addr, n, (unsigned long long)hle_frame);
+        }
+    }
+    return 1;
+}
+
 static void mscal(uint32_t addr)
 {
     PZ_SCOPE(vu1);
@@ -274,9 +309,27 @@ static void mscal(uint32_t addr)
     if (vprof < 0) { extern int ff12_vu1prof_opt; vprof = ff12_vu1prof_opt || getenv("FF12_VU1PROF") != NULL; }
     struct timespec vt0;
     if (vprof) clock_gettime(CLOCK_MONOTONIC, &vt0);
-    if (lp)
+    /* test: FF12_VU1SKIP=<image hash>:<entry>[,...] runs those entries as if they were not translated (skipped), to
+       reproduce a program started on VU memory a skipped one left unprepared (the runaway guard's host test) */
+    static uint64_t skip_img[8];
+    static uint32_t skip_addr[8];
+    static int nskip = -1;
+    if (nskip < 0) {
+        nskip = 0;
+        const char *e = getenv("FF12_VU1SKIP");
+        while (e && nskip < 8) {
+            unsigned long long h; unsigned a;
+            if (sscanf(e, "%llx:%x", &h, &a) != 2) break;
+            skip_img[nskip] = h; skip_addr[nskip++] = a;
+            e = strchr(e, ',');
+            if (e) e++;
+        }
+    }
+    int skip = 0;
+    for (int k = 0; k < nskip; k++) if (skip_img[k] == img_hash && skip_addr[k] == addr) skip = 1;
+    if (lp && !skip)
         for (const Ff12Vu1Prog *p = lp; p == lp; p++)
-            if ((vprof ? vu1_prof_run(p, addr, &vt0) : p->run(&vu1, addr)) == 0) {
+            if (vu1_ran(vprof ? vu1_prof_run(p, addr, &vt0) : p->run(&vu1, addr), addr)) {
                 ff12_vu1_stats[1]++;
                 if (nchk) ff12_native_post(data);
                 if (n2chk) ff12_native2_post(&vu1.vu0, data);
@@ -769,10 +822,14 @@ void ff12_vif1_data(const uint8_t *p, uint32_t nwords)
 
 void ff12_vif1_report(void)
 {
-    LOG("VU1: MSCAL %llu (translated %llu, skipped %llu), XGKICK %llu, UNPACK %llu vectors, MPG %llu; GS: %llu "
-        "primitives, %llu GIF tags, %llu image bytes, %llu pixels\n",
+    if (vu1_bk_calls)
+        LOG("VU1BK: %llu back-edges in %llu translated calls\n", (unsigned long long)vu1_bk_sum,
+            (unsigned long long)vu1_bk_calls);
+    LOG("VU1: MSCAL %llu (translated %llu, skipped %llu, runaway %llu, back-edges max %llu), XGKICK %llu, UNPACK %llu "
+        "vectors, MPG %llu; GS: %llu primitives, %llu GIF tags, %llu image bytes, %llu pixels\n",
         (unsigned long long)ff12_vu1_stats[0], (unsigned long long)ff12_vu1_stats[1],
-        (unsigned long long)ff12_vu1_stats[2], (unsigned long long)ff12_vu1_stats[3],
+        (unsigned long long)ff12_vu1_stats[2], (unsigned long long)ff12_vu1_stats[6],
+        (unsigned long long)ff12_vu1_stats[7], (unsigned long long)ff12_vu1_stats[3],
         (unsigned long long)ff12_vu1_stats[4], (unsigned long long)ff12_vu1_stats[5],
         (unsigned long long)gs_stats[0], (unsigned long long)gs_stats[1], (unsigned long long)gs_stats[2],
         (unsigned long long)gs_stats[4]);
