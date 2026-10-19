@@ -687,4 +687,10 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
 }
 
 /* the renderer in use, for the Vita's status line */
-const char *hle_pack_renderer(void) { return ff12_gpu_on ? "GPU (SCEGXM)" : "SOFTWARE DRAWING - GPU FAILED (SEE RUN.LOG)"; }
+const char *hle_pack_renderer(void)
+{
+    extern volatile int ff12_gpu_state;
+    if (ff12_gpu_on) return "GPU (SCEGXM)";
+    if (ff12_gpu_state >= 0) return "GPU STARTING (COMPILING SHADERS)";
+    return "SOFTWARE DRAWING - GPU FAILED (SEE RUN.LOG)";
+}

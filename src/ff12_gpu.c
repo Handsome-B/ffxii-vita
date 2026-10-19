@@ -2260,11 +2260,13 @@ static void batch_mem(void)
     nvb = m ? (VtxN *)m : nvb_own;
 }
 
+volatile int ff12_gpu_state;                       /* for the status line: 0 not started, 1 starting, 2 on, -1 failed */
 int ff12_gpu_init(void)
 {
-    if (ff12_gpu_disable) { LOG("GPU: off (--gpu 0)\n"); return 0; }
+    if (ff12_gpu_disable) { LOG("GPU: off (--gpu 0)\n"); ff12_gpu_state = -1; return 0; }
+    ff12_gpu_state = 1;
     LOG("GPU: render-target sync method %d (--rtsync)\n", ff12_gpu_rtsync);
-    if (!be_init()) return 0;
+    if (!be_init()) { ff12_gpu_state = -1; return 0; }
     pal_tex = be_tex_new(256, 1, BE_RGBA8, NULL);
     if (reint_on()) {
         pidx_tex = be_tex_new(256, 1, BE_RGBA8, NULL);
@@ -2272,6 +2274,7 @@ int ff12_gpu_init(void)
     }
     batch_mem();
     ff12_gpu_on = 1;
+    ff12_gpu_state = 2;
     LOG("GPU: back-end on (%s)\n", be_name());
     return 1;
 }
