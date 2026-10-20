@@ -197,6 +197,7 @@ static const char *const s_name[S_N] = {"VIF0", "VIF1 data", "GIF data", "DMA ta
                                         "vblank stats", "batches (--gfxbatch)"};
 typedef struct { volatile uint64_t idle, busy[S_N]; uint64_t b_idle, b_busy[S_N]; } Tst;
 static Tst st_vif, st_gs;
+static int started, failed;
 static int slot(const Rec *r)
 {
     switch (r->kind) {
@@ -211,6 +212,16 @@ static int slot(const Rec *r)
     }
 }
 static uint64_t now_us(void) { return (uint64_t)sceKernelGetProcessTimeWide(); }
+/* the --netlog heartbeat (ff12_netlog_hb.c, another thread: the counters read as they are): the VIF1 and GS threads'
+   busy time so far (us), the presents queued; 0 when the threads are not running */
+int ff12_gfxq_hb(uint64_t *vif_busy, uint64_t *gs_busy, int *presents)
+{
+    if (!started) return 0;
+    uint64_t v = 0, g = 0;
+    for (int k = 0; k < S_N; k++) { v += st_vif.busy[k]; g += st_gs.busy[k]; }
+    *vif_busy = v, *gs_busy = g, *presents = gq_presents;
+    return 1;
+}
 /* one log line: a thread's time since the last one, the costliest kinds first */
 static void tst_log(const char *who, Tst *t)
 {
@@ -350,7 +361,6 @@ static int gs_main(SceSize args, void *argp)
     return 0;
 }
 
-static int started, failed;
 static int gq_start(void)
 {
     if (started) return 1;
