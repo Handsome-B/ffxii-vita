@@ -248,8 +248,9 @@ static void psm_page(int psm, int *pw, int *ph)
     }
 }
 /* calls fn(page) for every page a rectangle of a buffer touches (conservative: a base not on a page boundary adds the
-   next page of each row) */
-static void for_pages(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, int h, void (*fn)(int))
+   next page of each row). Inlined at each call: fn is a constant there and is inlined too (no indirect call a page:
+   a batch's flush marks every page under it and checks every page of its target) */
+static inline __attribute__((always_inline)) void for_pages(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, int h, void (*fn)(int))
 {
     if (w <= 0 || h <= 0) return;
     int pw, ph;
@@ -754,9 +755,36 @@ static int lz_on(void)
     if (ff12_gpu_lazywt < 0) { const char *e = getenv("FF12_LAZYWT"); ff12_gpu_lazywt = e && *e == '1'; }
     return ff12_gpu_lazywt;
 }
+/* the pending writes' count by target: a flush of a target that has none returns at once instead of walking the list
+   (which holds other targets' writes: ~190 of them all the time in gameplay, walked twice a batch); the walk would find
+   nothing. LZC_MAX targets with writes at most, else (lzc_ovf) the counts are not kept and every flush walks, as
+   before, until the list is empty again */
+#define LZC_MAX 64
+static struct { BeRt *r; int n; } lzc[LZC_MAX];
+static int lzc_n, lzc_ovf;
+static int lzc_find(BeRt *r) { for (int i = 0; i < lzc_n; i++) if (lzc[i].r == r) return i; return -1; }
+static void lzc_add(BeRt *r)
+{
+    if (lzc_ovf) return;
+    int i = lzc_find(r);
+    if (i < 0) {
+        if (lzc_n == LZC_MAX) { lzc_ovf = 1; return; }
+        i = lzc_n++;
+        lzc[i].r = r; lzc[i].n = 0;
+    }
+    lzc[i].n++;
+}
+static void lzc_none(BeRt *r)                      /* r has no pending write now */
+{
+    if (!lz_head) { lzc_n = 0; lzc_ovf = 0; return; }
+    if (lzc_ovf) return;
+    int i = lzc_find(r);
+    if (i >= 0) lzc[i] = lzc[--lzc_n];
+}
 static void lz_flush(BeRt *r)                      /* r's pending writes into it, in order (r NULL: all) */
 {
     if (!lz_head) return;
+    if (r && !lzc_ovf && lzc_find(r) < 0) return;  /* none of r's (exact: see lzc) */
     LzW **pp = &lz_head, *prev = NULL;
     int begun = 0;
     BeRt *cur = NULL;
@@ -773,6 +801,7 @@ static void lz_flush(BeRt *r)                      /* r's pending writes into it
         cnt_lz_flush++;
     }
     if (begun) be_rt_write_end(cur);
+    lzc_none(r);                                   /* (r NULL: the list is empty) */
 }
 static int lz_has(BeRt *r) { for (LzW *e = lz_head; e; e = e->next) if (e->r == r) return 1; return 0; }
 static void lz_drop(BeRt *r)
@@ -785,6 +814,7 @@ static void lz_drop(BeRt *r)
         if (lz_tail == e) lz_tail = prev;
         free(e->px); free(e); lz_n--; cnt_lz_drop++;
     }
+    lzc_none(r);
 }
 static void lz_rt_write(BeRt *r, int x, int y, int w, int h, const uint32_t *px)
 {
@@ -798,6 +828,7 @@ static void lz_rt_write(BeRt *r, int x, int y, int w, int h, const uint32_t *px)
     if (lz_tail) lz_tail->next = e; else lz_head = e;
     lz_tail = e;
     lz_n++;
+    lzc_add(r);
     cnt_lz_q++;
     if (lz_n > 4096) lz_flush(NULL);               /* a bound on the memory held */
 }
@@ -1480,6 +1511,7 @@ int ff12_gpu_clut_probe(uint32_t cbp, int cpsm, int csm, int n, int base, int cx
 }
 /* the GPU entries now (the CLUT buffer's other entries are the CPU's) */
 int ff12_gpu_clut_gpu(int e) { return gcl_on[e & 255]; }
+int ff12_gpu_clut_gpu_n(void) { return gcl_n; }            /* how many (0: ff12_gpu_clut_gpu is 0 for all) */
 /* the load is in the CLUT buffer now (after the flush of the draws queued with the old one): its entries (n from base)
    are memory's values, or (gpu: the probe's answer is for this load) the GPU's where the probe said */
 void ff12_gpu_clut_commit(int n, int base, int gpu)

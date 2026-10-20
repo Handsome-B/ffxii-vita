@@ -21,13 +21,20 @@ uint64_t gs_stats[16];
 uint64_t gs_fbp_pixels[512], gs_reject[8];        /* debug: pixels per FRAME page, rejects by cause */
 /* debug: pixels by the VU1 program that drew them (ff12_vif1.c sets ff12_cur_prog; 0 = PATH2/3) */
 uint64_t ff12_cur_prog;
+static int seq_off;                                /* FF12_SEQTRACE not set (known after ff12_seq's first call) */
 int ff12_seq(void)
 {
     static long long f = -2;
     static int n;
-    if (f == -2) { const char *e = getenv("FF12_SEQTRACE"); f = e ? atoll(e) : -1; LOG("SEQ trace frame %lld\n", f); }
+    if (f == -2) {
+        const char *e = getenv("FF12_SEQTRACE");
+        f = e ? atoll(e) : -1;
+        LOG("SEQ trace frame %lld\n", f);
+        seq_off = f < 0;
+    }
     return f >= 0 && (long long)hle_frame >= f && n++ < 3000;
 }
+#define SEQ() (!seq_off && ff12_seq())            /* (no call once known off: ff12_seq is then 0 with no side effect) */
 static struct { uint64_t prog, drawn, zrej, prims; uint32_t zmin, zmax, zbmin, zbmax; uint64_t test, zbuf, frame, tex0, vsum, tsum, osum, nt; } pst[64];
 static int npst;
 static int pst_slot(void)
@@ -1249,8 +1256,12 @@ static void clut_load(uint64_t tex0)
     extern int ff12_gpu_reint_on(void);
     const int reint = ff12_gpu_on && ff12_gpu_reint_on();   /* --gpureint (else none of its work per load) */
     int base = (n == 16) ? csa * 16 : 0;
-    uint32_t nc[256];
-    uint8_t nc16[256];
+    /* the entries this load writes: b0 .. b0 + n - 1 of the CLUT buffer (a 4-bit load's CSA slice never wraps), all of
+       them 16-bit or not (f16); ne: their new values. The buffer's other entries stay as they are, so only this range
+       is compared (and the buffer copied whole only when it changes) */
+    const int b0 = base & 255;
+    const uint8_t f16 = !(cpsm == CT32 || cpsm == CT24);
+    uint32_t ne[256];
     /* --texpool: GS memory's blocks there have content names; a load from the same contents with the same layout gives
        the same entries (remembered): no read, so no swizzle of the pending transfers below */
     extern uint64_t ff12_gpu_mem_name(uint32_t bp, uint32_t bw, int psm, int w, int h);
@@ -1260,10 +1271,7 @@ static void clut_load(uint64_t tex0)
         uint64_t key = nm ^ ((uint64_t)cpsm << 1 | (uint64_t)n << 8 | (uint64_t)base << 20) * 0x9E3779B97F4A7C15ull;
         cm = &clut_memo[(key >> 40) & (CLUT_MEMO - 1)];
         if (cm->key == key) {
-            memcpy(nc, gs_clut, sizeof nc);
-            memcpy(nc16, gs_clut16, sizeof nc16);
-            memcpy(nc + (base & 255), cm->v, (size_t)n * sizeof nc[0]);
-            memset(nc16 + (base & 255), !(cpsm == CT32 || cpsm == CT24), (size_t)n);
+            memcpy(ne, cm->v, (size_t)n * sizeof ne[0]);
             gs_clut_memo[0]++;
             goto have;
         }
@@ -1291,8 +1299,6 @@ static void clut_load(uint64_t tex0)
     else gs_mem_need(cbp, 1, rpsm, 0, 0, 16, 16);
     gs_need_why = 0;
     ff12_gpu_why("?");
-    memcpy(nc, gs_clut, sizeof nc);
-    memcpy(nc16, gs_clut16, sizeof nc16);
     for (int i = 0; i < n; i++) {
         int x, y;
         if (csm == 0) {
@@ -1314,15 +1320,23 @@ static void clut_load(uint64_t tex0)
         else if (lin) { uint16_t h16v; memcpy(&h16v, lin + ((size_t)y * (size_t)lst + (size_t)x) * 2, 2); v = 0x80000000u | h16v; }
         else v = (cpsm == CT32 || cpsm == CT24) ? rd_pix(CT32, cbp, 1, x, y)
                                                 : 0x80000000u | rd_pix(cpsm, cbp, csm ? (uint32_t)((gs_regs.texclut >> 0) & 63) : 1, x, y);
-        nc[(base + i) & 255] = v;
-        nc16[(base + i) & 255] = !(cpsm == CT32 || cpsm == CT24);
+        ne[i] = v;
     }
-    if (cm && !gpu) { memcpy(cm->v, nc + (base & 255), (size_t)n * sizeof nc[0]); cm->key = cm->nkey; }
+    if (cm && !gpu) { memcpy(cm->v, ne, (size_t)n * sizeof ne[0]); cm->key = cm->nkey; }
 have:;
     int gold = 0;                                    /* --gpureint: entries of this load the GPU held (placeholders) */
     extern int ff12_gpu_clut_gpu(int e);
-    if (reint) for (int i = 0; i < n && !gold; i++) gold = ff12_gpu_clut_gpu(base + i);
-    if (gpu || gold || memcmp(nc, gs_clut, sizeof nc) || memcmp(nc16, gs_clut16, sizeof nc16)) {
+    extern int ff12_gpu_clut_gpu_n(void);
+    if (reint && ff12_gpu_clut_gpu_n()) for (int i = 0; i < n && !gold; i++) gold = ff12_gpu_clut_gpu(base + i);
+    int same = !gpu && !gold && !memcmp(ne, gs_clut + b0, (size_t)n * sizeof ne[0]);
+    for (int i = 0; same && i < n; i++) same = gs_clut16[b0 + i] == f16;
+    if (!same) {
+        uint32_t nc[256];                            /* the buffer as it is now with this load's entries */
+        uint8_t nc16[256];
+        memcpy(nc, gs_clut, sizeof nc);
+        memcpy(nc16, gs_clut16, sizeof nc16);
+        memcpy(nc + b0, ne, (size_t)n * sizeof nc[0]);
+        memset(nc16 + b0, f16, (size_t)n);
         extern void ff12_gpu_flush_r(int why);
         extern int ff12_gpu_pending_clut(void);
         if (pend && ff12_gpu_pending_clut()) ff12_gpu_flush_r(2);   /* (--keynorm 1: a batch without a CLUT stays) */
@@ -1393,9 +1407,9 @@ uint32_t gs_key_ver;                               /* bumped by writes of the re
 static void reg_write(int reg, uint64_t v)
 {
     GsRegs *r = &gs_regs;
-    if ((reg >= 0x06 && reg <= 0x09) || reg == 0x16 || reg == 0x17 || reg == 0x3b || (reg >= 0x40 && reg <= 0x43) ||
-        (reg >= 0x46 && reg <= 0x4f))
-        gs_key_ver++;
+    /* the registers in the GPU's batch key: 06-09, 16, 17, 3b, 40-43, 46-4f (a bit each; reg is A+D's byte, or < 0x10) */
+    static const uint64_t keyreg[2] = {0x0800000000C003C0ull, 0xFFCFull};
+    if ((unsigned)reg < 0x80 && (keyreg[reg >> 6] >> (reg & 63) & 1)) gs_key_ver++;
     switch (reg) {
     case 0x00: r->prim = v; vn = 0; break;
     case 0x01: r->rgbaq = v; break;
@@ -1423,7 +1437,7 @@ static void reg_write(int reg, uint64_t v)
                     (unsigned long long)r->clamp[reg - 6]);
             }
         }
-        if (ff12_seq()) LOG("SEQ   TEX0_%d %016llx (prog %llx)\n", reg - 5, (unsigned long long)v,
+        if (SEQ()) LOG("SEQ   TEX0_%d %016llx (prog %llx)\n", reg - 5, (unsigned long long)v,
                             (unsigned long long)ff12_cur_prog);
         r->tex0[reg - 6] = v; clut_load(v); break;
     case 0x08: case 0x09: r->clamp[reg - 8] = v; break;
@@ -1459,7 +1473,7 @@ static void reg_write(int reg, uint64_t v)
     case 0x51: r->trxpos = v; break;
     case 0x52: r->trxreg = v; break;
     case 0x53: r->trxdir = v;
-        if (ff12_seq()) LOG("SEQ   IMAGE dbp %llx dpsm %llx dir %llu (prog %llx)\n",
+        if (SEQ()) LOG("SEQ   IMAGE dbp %llx dpsm %llx dir %llu (prog %llx)\n",
                             (unsigned long long)((r->bitbltbuf >> 32) & 0x3FFF),
                             (unsigned long long)((r->bitbltbuf >> 56) & 63), (unsigned long long)(v & 3),
                             (unsigned long long)ff12_cur_prog);
@@ -2050,7 +2064,7 @@ void gs_draw(uint32_t prim, const GsVertex *v, int nv)
     {   /* debug: FF12_SEQTRACE: a line whenever the (program, prim, texture) of the draws changes */
         static uint64_t lp, lt;
         static uint32_t lpr;
-        if ((ff12_cur_prog != lp || gs_regs.tex0[ctxt] != lt || prim != lpr) && ff12_seq()) {
+        if ((ff12_cur_prog != lp || gs_regs.tex0[ctxt] != lt || prim != lpr) && SEQ()) {
             LOG("SEQ   DRAW prog %llx prim %x TEX0_%d %016llx\n", (unsigned long long)ff12_cur_prog, prim, ctxt + 1,
                 (unsigned long long)gs_regs.tex0[ctxt]);
             lp = ff12_cur_prog; lt = gs_regs.tex0[ctxt]; lpr = prim;
