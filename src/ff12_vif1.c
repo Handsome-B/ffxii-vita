@@ -339,6 +339,9 @@ static void mscal(uint32_t addr)
     if (kp_state) { Kp *k = kp_cur(); if (k) k->calls++; }
     extern uint64_t ff12_cur_prog;                   /* debug: the GS counts pixels by program */
     ff12_cur_prog = img_hash;
+#ifndef HLE_VITA
+    { extern uint32_t ff12_cur_entry; ff12_cur_entry = addr; }   /* (host debug, FF12_B1*) */
+#endif
     /* debug: FF12_VU1CAP=<program hash>:<dir> saves the state before and after the first call of that program in a
        raster window that kicks a PRIM 0x3c packet (oracle input: micro.bin data_in.bin regs.bin data_out.bin meta.txt) */
     static uint64_t cap_prog;

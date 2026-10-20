@@ -21,6 +21,7 @@ uint64_t gs_stats[16];
 uint64_t gs_fbp_pixels[512], gs_reject[8];        /* debug: pixels per FRAME page, rejects by cause */
 /* debug: pixels by the VU1 program that drew them (ff12_vif1.c sets ff12_cur_prog; 0 = PATH2/3) */
 uint64_t ff12_cur_prog;
+uint32_t ff12_cur_entry;                           /* (host, FF12_B1*: its MSCAL address) */
 static int seq_off;                                /* FF12_SEQTRACE not set (known after ff12_seq's first call) */
 int ff12_seq(void)
 {
@@ -306,6 +307,7 @@ void gs_decode_rgba(int psm, uint32_t bp, uint32_t bw, int x0, int y0, int w, in
         }
     }
 }
+uint32_t gs_addr16s(uint32_t bp, uint32_t bw, int x, int y) { return addr16s(bp, bw, x, y); }   /* (ff12_b1.c) */
 uint32_t gs_rd_pix(int psm, uint32_t bp, uint32_t bw, int x, int y) { return rd_pix(psm, bp, bw, x, y); }
 void gs_wr_pix(int psm, uint32_t bp, uint32_t bw, int x, int y, uint32_t v) { wr_pix(psm, bp, bw, x, y, v); }
 uint32_t gs_clut_ver;                              /* bumped when the CLUT buffer changes */

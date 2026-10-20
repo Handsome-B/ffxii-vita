@@ -21,6 +21,9 @@
 #include "ff12_gpu.h"
 #include "ff12_gpu_be.h"
 #include "ff12_intake.h"
+#ifndef HLE_VITA
+#include "ff12_b1.h"                               /* host debug: path B's checker (FF12_B1CHECK) */
+#endif
 
 /* debug (host): FF12_TEXCHECK=<frame>[:<frames>]: a CPU copy of every GPU texture's contents; each CLUT-texture batch
    in the window compares the texels it samples with GS memory's (stale texture contents logged with how they came) */
@@ -3010,6 +3013,9 @@ void ff12_gpu_flush(void)
     }
 #endif
     if (nrun) { d.nrun = nrun + 1; d.run = run_end; }
+#ifndef HLE_VITA
+    if (ff12_b1_on > 0) ff12_b1_flush(native, d.tex_rt != NULL, (int)d.palon, d.pass2, nrun, d.onepass);
+#endif
     lz_pre(&d);
     if (native) {                                  /* clip space: drawn within the scissor */
         if (nkind == 2) be_draw_native2(&d, &nun2, nvb2, nn_v, nib, nn_i);

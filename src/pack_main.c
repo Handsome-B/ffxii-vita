@@ -361,10 +361,18 @@ ptrdiff_t ff12_gfx_src_delta;                      /* (--gsthread) the DMA data'
 extern int ff12_split_on;                          /* FF12_VIF1SPLIT: the GS work done here is timed (and left out) */
 extern uint64_t ff12_split_gs_ns;
 uint64_t ff12_split_now(void);
+#ifndef HLE_VITA                                   /* host debug: path B's records and checker (FF12_B1CHECK / FF12_B1REC) */
+#include "ff12_b1.h"
+extern const uint8_t *ff12_direct_src;
+#define B1(x) do { if (ff12_b1_on) x; } while (0)
+#else
+#define B1(x) do { } while (0)
+#endif
 #define GSW(x) do { if (ff12_split_on == 1) { uint64_t t_ = ff12_split_now(); x; ff12_split_gs_ns += ff12_split_now() - t_; } \
                     else { x; } } while (0)
 void ff12_to_gif(int path, const uint8_t *d, uint32_t nq)
 {
+    B1(ff12_b1_gif(path, d, nq, path == 2 ? ff12_direct_src : path == 3 ? ff12_gif3_src : NULL));
     if (path >= 2 && ff12_intake_on()) {           /* --intake: the uploads' hashes made here (the VIF1 side) */
         extern const uint8_t *ff12_direct_src;
 #ifndef HLE_VITA                                   /* (the zone stack is the GS thread's: not on the VIF1 thread) */
@@ -377,18 +385,23 @@ void ff12_to_gif(int path, const uint8_t *d, uint32_t nq)
 }
 void ff12_to_path1(const uint8_t *vu1mem, uint32_t qw)
 {
+    B1(ff12_b1_path1(vu1mem, qw));
     if (ff12_gs_fwd) ff12_gsq_path1(vu1mem, qw);
     else GSW(gs_path1_kick(vu1mem, qw));
 }
 void ff12_to_native_vs(uint64_t prim, const void *u, const void *v, int nv)
 {
+    B1(ff12_b1_native(0, prim, u, v, nv, NULL, 0));
     if (ff12_gs_fwd) ff12_gsq_native_vs(prim, u, v, nv);
     else GSW(gs_native_vs(prim, u, v, nv));
+    B1(ff12_b1_native_done());
 }
 void ff12_to_native_vs2(uint64_t prim, const void *u, const void *v, int nv, const uint16_t *idx, int ni)
 {
+    B1(ff12_b1_native(1, prim, u, v, nv, idx, ni));
     if (ff12_gs_fwd) ff12_gsq_native_vs2(prim, u, v, nv, idx, ni);
     else GSW(gs_native_vs2(prim, u, v, nv, idx, ni));
+    B1(ff12_b1_native_done());
 }
 void ff12_to_frame(uint64_t prev, uint64_t frame) { ff12_gsq_frame(prev, frame); }
 
