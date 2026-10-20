@@ -593,6 +593,31 @@ void ff12_gfx_do(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n, ui
     fwrite(tag ? tag : data, 16, q, gfx_f);
 }
 
+/* --shadows 0 (default 1; host also FF12_SHADOWS=0): the character shadows off, for an A/B of what they cost.
+   00380710 renders the light masks of the frame (up to 32 lights, 100-byte entries at 005808a0: per light the 64 x 64
+   mask - the casters' silhouettes, 1fe, the channel shuffle's 64 local copies); with 0 it returns at once (it returns
+   nothing its callers read), so none of that work is built, sent or drawn. The projection that reads the masks
+   (f66ab@0x6e8, ff12_native6e8.c) is skipped on the VIF1 side as well, so no stale mask is drawn. A line every 600
+   skipped frames (and the first) counts both. */
+int ff12_shadows = 1;
+uint64_t ff12_shadow_skip_proj;                    /* projection calls skipped (ff12_native6e8.c) */
+static int shadows_on(void)
+{
+    static int env = -2;
+    if (env == -2) { const char *e = getenv("FF12_SHADOWS"); env = e ? atoi(e) : -1; }
+    return env >= 0 ? env != 0 : ff12_shadows != 0;
+}
+int ff12_shadows_off(void) { return !shadows_on(); }
+void fn_00380710__guest(R5900Ctx *c);
+HLE_FN(ff12_shadow_masks)
+{
+    if (shadows_on()) { GUEST_FN(ff12_shadow_masks)(c); return; }
+    static uint64_t n;
+    if (n++ % 600 == 0)
+        LOG("SHADOWS off (--shadows 0): light-mask passes skipped %llu, projection calls skipped %llu (frame %llu)\n",
+            (unsigned long long)n, (unsigned long long)ff12_shadow_skip_proj, (unsigned long long)hle_frame);
+}
+
 /* 00443328 the sound driver's command RPC (a0 = command, a1 = argument, *a2 = data length, a3 = data; the reply's length
    goes back to *a2 and its data to a3): debug log of each (command, argument) whenever its reply changes */
 void fn_00443328__guest(R5900Ctx *c);
@@ -659,7 +684,8 @@ HLE_FN(ff12_snd_cmd)
    --zalways 1 (draws with ZTST ALWAYS and no Z writes take no depth buffer: no scene break for the light masks' shared
    depth buffer; default 0, host FF12_ZALWAYS=1), --fontcache 1 (a texture page whose version moved is decoded again
    only if GS memory's page differs byte for byte from its last decode: FF12's font atlas, rewritten with the same
-   glyphs every frame; default 0, host FF12_FONTCACHE=1) */
+   glyphs every frame; default 0, host FF12_FONTCACHE=1), --shadows 0 (the character shadows off: the light masks
+   (00380710) and their projection (f66ab@0x6e8) skipped, for an A/B of their cost; default 1, host FF12_SHADOWS=0) */
 int ff12_vu1prof_opt, ff12_gsprof_opt, ff12_gsnull_opt;   /* (--gsnull: vita/ff12_gfxq.c) */
 int hle_pack_host_arg(int argc, char **argv, int *i)
 {
@@ -674,6 +700,7 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     if (!strcmp(argv[*i], "--native2") && *i + 1 < argc) { extern int ff12_native2_opt; ff12_native2_opt = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--native6e8") && *i + 1 < argc) { extern int ff12_native6e8_opt; ff12_native6e8_opt = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--shuffle") && *i + 1 < argc) { extern int ff12_gpu_shuffle_opt; ff12_gpu_shuffle_opt = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--shadows") && *i + 1 < argc) { extern int ff12_shadows; ff12_shadows = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--zalways") && *i + 1 < argc) { extern int ff12_gpu_zalways_opt; ff12_gpu_zalways_opt = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--lazyrd") && *i + 1 < argc) { extern int gs_lazyrd; gs_lazyrd = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--lazywt") && *i + 1 < argc) { extern int ff12_gpu_lazywt; ff12_gpu_lazywt = atoi(argv[++*i]); return 1; }

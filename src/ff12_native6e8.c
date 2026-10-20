@@ -760,7 +760,13 @@ int ff12_native6e8_run(R5900Ctx *c, const uint8_t *micro, uint8_t *data, uint64_
                        void (*kick)(uint32_t qw), int (*prog)(R5900Ctx *, uint32_t))
 {
     mode_init();
-    if ((mode < 1 || mode > 3) || addr != 0x6E8 || !x6_image(micro, img)) return 0;
+    if (addr != 0x6E8) return 0;
+    {   /* --shadows 0: the projection skipped (its masks are not drawn); VI01 as the call leaves it (FF12_X6SKIP) */
+        extern int ff12_shadows_off(void);
+        extern uint64_t ff12_shadow_skip_proj;
+        if (ff12_shadows_off() && x6_image(micro, img)) { c->vu0.vi[1] = 0x112; ff12_shadow_skip_proj++; return 1; }
+    }
+    if ((mode < 1 || mode > 3) || !x6_image(micro, img)) return 0;
     {   /* debug: FF12_X6SKIP=1: the call does nothing (what the projection contributes to a frame) */
         static int skip = -1;
         if (skip < 0) skip = getenv("FF12_X6SKIP") != NULL;
