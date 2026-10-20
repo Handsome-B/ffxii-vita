@@ -22,6 +22,70 @@
 #include "ff12_gpu_be.h"
 #include "ff12_intake.h"
 
+/* debug (host): FF12_TEXCHECK=<frame>[:<frames>]: a CPU copy of every GPU texture's contents; each CLUT-texture batch
+   in the window compares the texels it samples with GS memory's (stale texture contents logged with how they came) */
+#ifndef HLE_VITA
+static int tc_state = -1;
+static long long tc_from, tc_n = 1;
+static int tc_on(void)
+{
+    if (tc_state < 0) {
+        const char *ev = getenv("FF12_TEXCHECK");
+        tc_state = ev != NULL;
+        if (ev) { tc_from = atoll(ev); const char *c = strchr(ev, ':'); if (c) tc_n = atoll(c + 1); }
+    }
+    return tc_state;
+}
+typedef struct { BeTex *t; int w, h, bpp; uint8_t *px; } TcSh;
+#define TC_N 8192
+static TcSh tc_sh[TC_N];
+static TcSh *tc_find(BeTex *t, int make)
+{
+    if (!t) return NULL;
+    uint32_t h = (uint32_t)(((uintptr_t)t >> 4) * 2654435761u) & (TC_N - 1);
+    for (int i = 0; i < TC_N; i++, h = (h + 1) & (TC_N - 1)) {
+        if (tc_sh[h].t == t) return &tc_sh[h];
+        if (!tc_sh[h].t) { if (!make) return NULL; tc_sh[h].t = t; return &tc_sh[h]; }
+    }
+    return NULL;
+}
+static BeTex *tc_tex_new(int w, int h, int fmt, const void *px)
+{
+    BeTex *t = be_tex_new(w, h, fmt, px);
+    if (t && tc_on()) {
+        TcSh *c = tc_find(t, 1);
+        if (c) {
+            free(c->px);
+            c->w = w; c->h = h; c->bpp = fmt == BE_L8 ? 1 : 4;
+            c->px = calloc((size_t)w * h, (size_t)c->bpp);
+            if (c->px && px) memcpy(c->px, px, (size_t)w * h * c->bpp);
+        }
+    }
+    return t;
+}
+static void tc_tex_write(BeTex *t, int x, int y, int w, int h, const void *px)
+{
+    be_tex_write(t, x, y, w, h, px);
+    TcSh *c = tc_on() ? tc_find(t, 0) : NULL;
+    if (!c || !c->px) return;
+    for (int yy = 0; yy < h; yy++)
+        if (y + yy < c->h && x < c->w)
+            memcpy(c->px + ((size_t)(y + yy) * c->w + x) * c->bpp, (const uint8_t *)px + (size_t)yy * w * c->bpp,
+                   (size_t)(x + w <= c->w ? w : c->w - x) * c->bpp);
+}
+static void tc_tex_free(BeTex *t)
+{
+    TcSh *c = tc_on() ? tc_find(t, 0) : NULL;
+    if (c) {   /* (deleted the simple way: the slot keeps a tombstone pointer that is never a live texture again) */
+        free(c->px); c->px = NULL; c->w = c->h = 0;
+    }
+    be_tex_free(t);
+}
+#define be_tex_new tc_tex_new
+#define be_tex_write tc_tex_write
+#define be_tex_free tc_tex_free
+#endif
+
 /* --shuffle N: FF12's channel-shuffle sweeps (CT16 8 x 8 self-copies, gpu_shuffle) collected and drawn as one draw
    when anything else touches the GPU (SHUF_SYNC before every back-end call here; ff12_gpu_flush) */
 static int shuf_n;
@@ -476,6 +540,8 @@ typedef struct {
     int hnext;                                     /* chain of its hash bucket */
     int lprev, lnext;                              /* the idle (refs 0) list, oldest first */
     size_t bytes;
+    int nm_line;                                   /* debug (FF12_TEXCHECK): where and when it was named */
+    unsigned long long nm_frame;
 } PoolE;
 static PoolE pool[MAX_POOL];
 static int pool_hb[POOL_HB], pool_free_head = -1, pool_n, pool_inited;
@@ -500,8 +566,9 @@ static void pool_unhash(int i)
     if (*pp == i) *pp = q->hnext;
     q->cid = 0;
 }
-static void pool_name(int i, uint64_t cid)          /* its content is now `cid` (0: unknown) */
+static void pool_name_(int i, uint64_t cid, int line)   /* its content is now `cid` (0: unknown) */
 {
+    pool[i].nm_line = line; pool[i].nm_frame = (unsigned long long)hle_frame;
     if (pool[i].cid == cid) return;
     pool_unhash(i);
     if (!cid) return;
@@ -510,6 +577,7 @@ static void pool_name(int i, uint64_t cid)          /* its content is now `cid` 
     pool_hb[cid & (POOL_HB - 1)] = i;
     cnt_pool_name++;
 }
+#define pool_name(i, c) pool_name_(i, c, __LINE__)
 static int pool_find(uint64_t cid, int idx, int tw, int th)
 {
     if (!cid) return -1;
@@ -1796,6 +1864,18 @@ void ff12_gpu_image(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, int 
     PZ_SCOPE(gpuimg);
     if (!ff12_gpu_on) return;
     if (fc_log_on()) fc_log_image(bp, bw, psm, x, y, w, h, data, len);
+    {   /* debug: FF12_TEXLOG window: every transfer and the textures it updates directly */
+        static long long tlf = -2, tln = 1;
+        if (tlf == -2) { const char *ev = getenv("FF12_TEXLOG"); tlf = -1; if (ev) { tlf = atoll(ev); const char *c = strchr(ev, ':'); if (c) tln = atoll(c + 1); } }
+        if (tlf >= 0 && (long long)hle_frame >= tlf && (long long)hle_frame < tlf + tln) {
+            uint64_t hh = 0xCBF29CE484222325ull;
+            for (size_t i = 0; data && i < len; i++) hh = (hh ^ data[i]) * 0x100000001B3ull;
+            char dl[256]; int o = 0; dl[0] = 0;
+            for (int k = 0; k < ntex && o < 200; k++) if (texs[k].direct) o += snprintf(dl + o, sizeof dl - o, " %09llx(pi%d own%d)", (unsigned long long)texs[k].tex0, texs[k].pi, tex_owned(&texs[k]));
+            LOG("TEXLOG f%llu: image bp %04x bw %u psm %d %d,%d %dx%d %s hash %016llx direct:%s\n", (unsigned long long)hle_frame,
+                bp, bw, psm, x, y, w, h, data ? "data" : "copy", (unsigned long long)hh, dl);
+        }
+    }
     if (wt_n && (!data || !wt_viamem)) wt_apply(data, bp, bw, x, y, w, h);
     if (!data) { up_n = 0; tp_on = 0; return; }
     if (texpool_on()) { texpool_image(bp, bw, psm, x, y, w, h, data, len); return; }
@@ -1946,8 +2026,11 @@ static uint32_t *dec_buf(size_t bytes)
     return dec_px;
 }
 #define TEX_NONE (~0ull)                           /* an entry's key when it has no texture: found by nothing */
+static const char *tl_how = "-";                   /* debug (FF12_TEXLOG): how tex_get found the texture */
+static int tl_npg;
 static BeTex *tex_get(uint64_t t0, uint64_t texa, int *tw_out, int *th_out)
 {
+    tl_how = "?"; tl_npg = 0;
     PZ_SCOPE(gputex);
     int psm = (int)((t0 >> 20) & 63), tw = 1 << ((t0 >> 26) & 15), th = 1 << ((t0 >> 30) & 15);
     uint32_t tbp = (uint32_t)(t0 & 0x3FFF), tbw = (uint32_t)((t0 >> 14) & 63);
@@ -2006,7 +2089,7 @@ static BeTex *tex_get(uint64_t t0, uint64_t texa, int *tw_out, int *th_out)
                     if (page_ver[((tbp >> 5) + (uint32_t)py * pbwp + (uint32_t)qx) & 511] > c->pst[py * pgx + qx]) { good = 0; break; }
         }
         if (good) {
-            c->used = ++use_clock; cnt_texhit++;
+            c->used = ++use_clock; cnt_texhit++; tl_how = c->stamp >= max_ver_acc ? "hit" : "hit-pages";
             if (!c->ctag && c->stamp >= max_ver_acc) c->ctag = tex_ctag(tbp, tbw, psm, tw, th);   /* all of it current */
             return c->tex;
         }
@@ -2019,7 +2102,7 @@ static BeTex *tex_get(uint64_t t0, uint64_t texa, int *tw_out, int *th_out)
         if (c->tex0 != key || c->texa != kta || c->clut_ver != cv || c->ctag != ct) continue;
         c->stamp = stamp; c->used = ++use_clock;
         if (c->pst) for (int i = 0; i < pgx * pgy; i++) c->pst[i] = stamp;
-        cnt_ctag++; px_ctag += (uint64_t)tw * th;
+        cnt_ctag++; px_ctag += (uint64_t)tw * th; tl_how = "ctag";
         return c->tex;
     }
     /* decoded anew: into a copy of its own while there are few (memory may hold one of them again), else over the
@@ -2051,7 +2134,7 @@ static BeTex *tex_get(uint64_t t0, uint64_t texa, int *tw_out, int *th_out)
             tex_attach(e, i);
             e->tex0 = key; e->texa = kta; e->clut_ver = cv; e->stamp = stamp; e->used = ++use_clock; e->idx = clutted;
             e->tw = tw; e->th = th; e->ctag = ct; e->ndw = 0; e->direct = 0;
-            cnt_pdec_hit++; px_pdec_hit += (uint64_t)tw * th;
+            cnt_pdec_hit++; px_pdec_hit += (uint64_t)tw * th; tl_how = "pool";
             return e->tex;
         }
         cnt_pdec_miss++;
@@ -2075,7 +2158,7 @@ static BeTex *tex_get(uint64_t t0, uint64_t texa, int *tw_out, int *th_out)
     int lst = 0;
     const uint8_t *lin = (psm == T8 || psm == T4 || psm == CT32) ? gs_pending_rect(tbp, tbw, psm, tw, th, &lst) : NULL;
     if (lin) {                                     /* --lazyrd: decoded from the transfer, nothing swizzled */
-        cnt_texdec++; px_texdec += (uint64_t)tw * th; cnt_texlin++;
+        cnt_texdec++; px_texdec += (uint64_t)tw * th; cnt_texlin++; tl_how = "lazyrd";
         hist_add(hdec, t0 & 0x3FFFFFFFFull, (uint64_t)tw * th);
         if (!e) {
             if (ntex < MAX_TEX) e = &texs[ntex++];
@@ -2113,7 +2196,8 @@ static BeTex *tex_get(uint64_t t0, uint64_t texa, int *tw_out, int *th_out)
         return e->tex;
     }
     gs_need_why = 1;
-    if (e && part)                                 /* pending transfers there go into memory now (the sampled part) */
+    const int need_part = e && part;               /* (only the page-wise decode below may stop at the sampled part) */
+    if (need_part)                                 /* pending transfers there go into memory now (the sampled part) */
         gs_mem_need(tbp, tbw, psm, sx0 * ppw, sy0 * pph, (sx1 + 1 - sx0) * ppw, (sy1 + 1 - sy0) * pph);
     else gs_mem_need(tbp, tbw, psm, 0, 0, tw, th);
     gs_need_why = 0;
@@ -2159,10 +2243,11 @@ static BeTex *tex_get(uint64_t t0, uint64_t texa, int *tw_out, int *th_out)
                     }
                     be_tex_write(e->tex, qx * pw, py * ph, rw, rh, px);
                     e->ndw = 0;
-                    cnt_texdec++; px_texdec += (uint64_t)rw * rh;
+                    cnt_texdec++; px_texdec += (uint64_t)rw * rh; tl_npg++;
                     hist_add(hdec, (t0 & 0x3FFFFFFFFull) | (1ull << 63), (uint64_t)rw * rh);
                     if (ser) ser[py * pgx + qx] = fc_take(p);
                 }
+            tl_how = part ? "pages-part" : "pages";
             if (!part) e->stamp = stamp;           /* all of it is current (else the pages' stamps tell) */
             e->used = ++use_clock;
             e->ctag = part ? 0 : ct;
@@ -2170,7 +2255,13 @@ static BeTex *tex_get(uint64_t t0, uint64_t texa, int *tw_out, int *th_out)
             return e->tex;
         }
     }
-    cnt_texdec++; px_texdec += (uint64_t)tw * th;
+    if (need_part) {                               /* decoded whole (a shared pooled texture, no page stamps): all of
+                                                      it from memory, pending transfers outside the sampled part too */
+        gs_need_why = 1;
+        gs_mem_need(tbp, tbw, psm, 0, 0, tw, th);
+        gs_need_why = 0;
+    }
+    cnt_texdec++; px_texdec += (uint64_t)tw * th; tl_how = "whole";
     hist_add(hdec, t0 & 0x3FFFFFFFFull, (uint64_t)tw * th);
     if (!e) {
         if (ntex < MAX_TEX) e = &texs[ntex++];
@@ -2737,6 +2828,52 @@ void ff12_gpu_flush(void)
                 }
             }
             d.tex = tex_get(k->tex0, k->texa, &tw, &th);
+            {   /* debug: FF12_TEXLOG=<frame>[:<n frames>]: every CLUT-texture batch and how its texture was found */
+                static long long tlf = -2, tln = 1;
+                if (tlf == -2) { const char *ev = getenv("FF12_TEXLOG"); tlf = -1; if (ev) { tlf = atoll(ev); const char *c = strchr(ev, ':'); if (c) tln = atoll(c + 1); } }
+                int tps = (int)((k->tex0 >> 20) & 63);
+                if (tlf >= 0 && (long long)hle_frame >= tlf && (long long)hle_frame < tlf + tln && (tps == T4 || tps == T8))
+                    LOG("TEXLOG f%llu: TEX0 %016llx CLAMP %llx box %.0f,%.0f-%.0f,%.0f s %g..%g t %g..%g cols %d..%d rows %d..%d: %s (%d pages) tex %p\n",
+                        (unsigned long long)hle_frame, (unsigned long long)k->tex0, (unsigned long long)k->clamp,
+                        bb_x0, bb_y0, bb_x1, bb_y1, (double)tfr_dbg[0], (double)tfr_dbg[1], (double)tfr_dbg[2], (double)tfr_dbg[3],
+                        tfr_c0, tfr_cols, tfr_r0, tfr_rows, tl_how, tl_npg, (void *)d.tex);
+            }
+#ifndef HLE_VITA
+            if (tc_on() && (long long)hle_frame >= tc_from && (long long)hle_frame < tc_from + tc_n && d.tex) {
+                int tps = (int)((k->tex0 >> 20) & 63);
+                TcSh *c = (tps == T4 || tps == T8) ? tc_find(d.tex, 0) : NULL;
+                if (c && c->px && c->bpp == 1) {
+                    uint32_t tb = (uint32_t)(k->tex0 & 0x3FFF), tbw_ = (uint32_t)((k->tex0 >> 14) & 63);
+                    int x0 = tfr_c0, y0 = tfr_r0, x1 = tfr_cols > 0 ? tfr_cols : tw, y1 = tfr_rows > 0 ? tfr_rows : th;
+                    if (x1 > c->w) x1 = c->w;
+                    if (y1 > c->h) y1 = c->h;
+                    if (x1 > x0 && y1 > y0) {
+                        static uint8_t *ix;
+                        static size_t ixn;
+                        size_t nn = (size_t)(x1 - x0) * (y1 - y0);
+                        if (nn > ixn) { free(ix); ix = malloc(nn); ixn = ix ? nn : 0; }
+                        if (ix) {
+                            gs_mem_need(tb, tbw_, tps, x0, y0, x1 - x0, y1 - y0);
+                            gs_decode_index(tps, tb, tbw_, x0, y0, x1 - x0, y1 - y0, ix, x1 - x0);
+                            int bad = 0, fx = -1, fy = -1;
+                            for (int yy = y0; yy < y1; yy++)
+                                for (int xx = x0; xx < x1; xx++)
+                                    if (ix[(size_t)(yy - y0) * (x1 - x0) + (xx - x0)] != c->px[(size_t)yy * c->w + xx]) { if (!bad++) { fx = xx; fy = yy; } }
+                            static int lim = 400;
+                            if (bad && lim > 0) {
+                                lim--;
+                                int pi = -1;
+                                for (int q = 0; q < pool_n; q++) if (pool[q].live && pool[q].tex == d.tex) { pi = q; break; }
+                                LOG("TEXCHECK f%llu: TEX0 %09llx rect %d,%d-%d,%d: %d texels differ (first %d,%d), found by %s; pool entry %d named at line %d frame %llu cid %016llx refs %d\n",
+                                    (unsigned long long)hle_frame, (unsigned long long)(k->tex0 & 0x3FFFFFFFFull), x0, y0, x1, y1, bad, fx, fy,
+                                    tl_how, pi, pi >= 0 ? pool[pi].nm_line : 0, pi >= 0 ? pool[pi].nm_frame : 0ull,
+                                    pi >= 0 ? (unsigned long long)pool[pi].cid : 0ull, pi >= 0 ? pool[pi].refs : 0);
+                            }
+                        }
+                    }
+                }
+            }
+#endif
             bw = (float)tw; bh = (float)th; ascale = 255.0f; ox = oy = 0;
         }
         tfr_cols = tfr_rows = 0;
