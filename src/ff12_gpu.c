@@ -142,6 +142,7 @@ static void sct_frame(void);
 int ff12_gpu_on;
 int ff12_gpu_rtsync = 1, ff12_gpu_disable, ff12_gpu_rtmem, ff12_gpu_null, ff12_gpu_fsvar = 1, ff12_gpu_busy_opt, ff12_gpu_fbprobe;
 int ff12_gpu_onepass;                              /* --onepass 1: two-pass alpha tests in one pass where they can be */
+int ff12_gpu_twopass;                              /* --twopass N: how second passes are drawn (key_p2_none, back-ends) */
 /* --keynorm 1 (host FF12_KEYNORM=1, default 0): the batch key holds only the GS state the draw uses (see key_norm), and
    a REGION_CLAMP whose primitive samples inside its region is a plain CLAMP (glyphs: one batch, not one per glyph) */
 int ff12_gpu_keynorm = -1;
@@ -2568,7 +2569,7 @@ int ff12_gpu_init(void)
 }
 
 static uint64_t stat_draws, stat_batches, stat_tris;
-static uint64_t cnt_onepass[4], cnt_onepass_approx;   /* (approx: --onepass 2's FB_ONLY with depth writes) */
+static uint64_t cnt_onepass[5], cnt_onepass_approx;   /* (approx: --onepass 2's FB_ONLY with depth writes) */
 static uint64_t cnt_p2[4][2];                      /* batches drawn in two passes: by pass2, depth writes */
 static uint64_t cnt_runs_drawn;                    /* runs after the first of two-pass batches drawn */                    /* two-pass alpha tests drawn: as two, as one (key_onepass) */
 
@@ -2612,9 +2613,45 @@ static int key_pass2(const Key *k)
 /* --onepass 1: how a two-pass alpha test (pass2) is drawn as one pass, so its batch needs no split where its
    primitives overlap: 0 it is not (two passes), 1 with no test (both passes write the same channels of their pixels),
    2 the first pass alone (the second writes nothing), 3 the back-end's one pass (be_onepass_ok) */
+/* --twopass 2 / 3: a pass that provably writes nothing (exact): 1 the test never fails (ATST GEQUAL with AREF 0: no
+   test), 2 the second pass writes nothing (the first pass alone), 4 the first pass writes nothing (ATST NEVER: every
+   pixel fails, so the second pass alone - no test, its depth writes and colour mask), else 0. The fragment's alpha is an integer
+   >= 0 in every shader (floor, clamp), so with GREATER 0, GEQUAL 1 or NOTEQUAL 0 the failing pixels have alpha 0: the
+   source alpha the blend reads is 0 (no FIX, no colour-from-alpha form), and Cs * 0 + Cd, Cd * 1 +- Cs * 0 (blend
+   (Cs - Cd) * As + Cd, Cs * As + Cd, Cd - Cs * As) or a D-only blend leave the colour as it was; FB_ONLY must not
+   write the alpha (it would write 0), RGB_ONLY never does. ZB_ONLY writes depth: never. */
+static uint64_t cnt_tp_none[5];                    /* --twopass 2: drawn as before, by key_p2_none's result */
+static int key_p2_none(const Key *k, int pass2)
+{
+    if (!(ff12_gpu_twopass & 2) || ff12_gpu_twopass > 3 || !pass2) return 0;
+    int atst = (int)((k->test >> 1) & 7), aref = (int)((k->test >> 4) & 255);
+    if (atst == 0) return 4;
+    if (pass2 != 2 && pass2 != 3) return 0;
+    if (atst == 5 && aref == 0) return 1;
+    if (!((atst == 6 && aref == 0) || (atst == 5 && aref == 1) || (atst == 7 && aref == 0))) return 0;
+    uint32_t fbmsk = (uint32_t)(k->frame >> 32);
+    int rgb = (fbmsk & 0xFFFFFF) != 0xFFFFFF, aw = (fbmsk & 0xFF000000u) != 0xFF000000u;
+    if (pass2 == 2 && aw) return 0;
+    if (!rgb) return 2;
+    if (!(k->prim_bits & 64)) return 0;            /* no blend: the failing pixels' colour is written */
+    uint64_t al = k->alpha;
+    int A = (int)(al & 3), B = (int)((al >> 2) & 3), C = (int)((al >> 4) & 3), D = (int)((al >> 6) & 3);
+    if (A == B && D == 1) return 2;                /* Cd */
+    if (C != 0 || D != 1) return 0;
+    return (A == 0 && (B == 1 || B == 2)) || (A == 2 && B == 0) ? 2 : 0;
+}
+static int key_onepass_(const Key *k, int pass2);
 static int key_onepass(const Key *k, int pass2)
 {
-    if (!ff12_gpu_onepass || !pass2) return 0;
+    if (!pass2) return 0;
+    int r = key_onepass_(k, pass2), none = key_p2_none(k, pass2);
+    if (r == 1 || none == 1) return 1;             /* no test: the best */
+    if (none == 4) return 4;                       /* no test either (rather than --onepass's reading one pass) */
+    return r ? r : none;                           /* (--onepass's one pass reads the target: no discard) */
+}
+static int key_onepass_(const Key *k, int pass2)
+{
+    if (!ff12_gpu_onepass) return 0;
     int zw = (int)((k->test >> 16) & 1) && !((k->zbuf >> 32) & 1);
     uint32_t fbmsk = (uint32_t)(k->frame >> 32);
     int cmask = ((fbmsk & 0xFF) != 0xFF) | ((fbmsk & 0xFF00) != 0xFF00) << 1 | ((fbmsk & 0xFF0000) != 0xFF0000) << 2 |
@@ -2626,6 +2663,49 @@ static int key_onepass(const Key *k, int pass2)
     if (ff12_gpu_onepass >= 2 && pass2 == 2 && zw) return 1;
     return be_onepass_ok(pass2, zw, cmask) ? 3 : 0;
 }
+/* debug: FF12_P2HIST=<from frame>: the two-pass draws by their pass-2 state (pass2, depth writes, depth test, alpha
+   test and reference, blend, alpha fix, colour mask, native kind, texture kind, TFX/TCC), with batches, runs and
+   triangles, the most triangles first (every 300 frames) */
+typedef struct { uint64_t key, n, runs, tris; } P2h;
+static void p2hist(const BeDraw *d, int nat, int nrun, int ni)
+{
+    static long long from = -2;
+    static P2h h[256];
+    static uint64_t last;
+    if (from == -2) { const char *e = getenv("FF12_P2HIST"); from = e ? atoll(e) : -1; }
+    if (from < 0 || (long long)hle_frame < from) return;
+    int af = d->afix < -400.0f && d->afix > -600.0f ? 3 : d->afix < -1.5f ? 1 : d->afix >= 0.0f ? 2 : 0;
+    int tk = d->tex_rt ? 3 : d->palon > 1.5f ? 4 : d->palon > 0.5f ? 2 : d->tex ? 1 : 0;
+    uint64_t key = (uint64_t)d->pass2 | (uint64_t)(d->zwrite != 0) << 2 | (uint64_t)d->depth << 3 |
+                   (uint64_t)((int)d->atest[1] & 7) << 6 | (uint64_t)((int)d->atest[2] & 255) << 9 |
+                   (uint64_t)(d->blend != 0) << 17 | (uint64_t)(d->beq & 1) << 18 | (uint64_t)(d->bsrc & 7) << 19 |
+                   (uint64_t)(d->bdst & 7) << 22 | (uint64_t)af << 25 | (uint64_t)(d->cmask & 15) << 27 |
+                   (uint64_t)nat << 31 | (uint64_t)tk << 33 | (uint64_t)((int)d->mode[0] & 3) << 36 |
+                   (uint64_t)(d->mode[1] > 0.5f) << 38 | (uint64_t)(d->date & 3) << 39;
+    unsigned s = (unsigned)((key * 0x9E3779B97F4A7C15ull) >> 56);
+    for (int i = 0; i < 256; i++, s = (s + 1) & 255)
+        if (!h[s].n || h[s].key == key) {
+            h[s].key = key; h[s].n++; h[s].runs += (uint64_t)(nrun + 1); h[s].tris += (uint64_t)ni / 3;
+            break;
+        }
+    if (hle_frame < last + 300) return;
+    last = hle_frame;
+    for (int out = 0; out < 24; out++) {
+        int b = -1;
+        for (int i = 0; i < 256; i++) if (h[i].n && (b < 0 || h[i].tris > h[b].tris)) b = i;
+        if (b < 0) break;
+        uint64_t k = h[b].key;
+        LOG("P2HIST f%llu: pass2 %d zw %d ztst %d atst %d aref %3d blend %d eq %d s %d d %d afix %d cmask %x nat %d tex %d "
+            "tfx %d tcc %d date %d: %llu batches %llu runs %llu tris\n", (unsigned long long)hle_frame, (int)(k & 3),
+            (int)(k >> 2 & 1), (int)(k >> 3 & 7), (int)(k >> 6 & 7), (int)(k >> 9 & 255), (int)(k >> 17 & 1),
+            (int)(k >> 18 & 1), (int)(k >> 19 & 7), (int)(k >> 22 & 7), (int)(k >> 25 & 3), (int)(k >> 27 & 15),
+            (int)(k >> 31 & 3), (int)(k >> 33 & 7), (int)(k >> 36 & 3), (int)(k >> 38 & 1), (int)(k >> 39 & 3),
+            (unsigned long long)h[b].n, (unsigned long long)h[b].runs, (unsigned long long)h[b].tris);
+        h[b].n = 0;
+    }
+    memset(h, 0, sizeof h);
+}
+
 /* the batch's primitives must not overlap across a soft boundary: a second pass over them all follows */
 static int two_pass(const Key *k)
 {
@@ -3040,9 +3120,16 @@ void ff12_gpu_flush(void)
         if (op == 1 && d.pass2 == 2 && d.zwrite) cnt_onepass_approx++;   /* (--onepass 2) */
         if (op == 1) { d.pass2 = 0; d.atest[0] = 0.0f; }
         else if (op == 2) d.pass2 = 0;
+        else if (op == 4) {                        /* --twopass 2, ATST NEVER: the second pass alone, no test */
+            if (d.pass2 == 1) d.cmask = 0;
+            else { d.zwrite = 0; if (d.pass2 == 3) d.cmask &= 7; }
+            d.pass2 = 0; d.atest[0] = 0.0f;
+        }
         else if (op == 3) d.onepass = 1;
         cnt_onepass[op]++;
         if (!op) cnt_p2[d.pass2 & 3][d.zwrite != 0]++;
+        if (!op) p2hist(&d, native ? nkind : 0, nrun, native ? nn_i : seq ? n : ni);
+        if (ff12_gpu_twopass & 2) { int none = key_p2_none(k, key_pass2(k)); cnt_tp_none[none && op == none ? none : 0]++; }
     }
     /* the destination alpha test: the back-end reads the target's alpha MSB (the light masks: a silhouette drawn
        only where no other was (DATM 0), then a sprite only over the silhouettes (DATM 1)) */
@@ -4160,6 +4247,11 @@ void ff12_gpu_stats(void)
             (unsigned long long)cnt_p2[1][1], (unsigned long long)(cnt_p2[2][0] + cnt_p2[2][1]),
             (unsigned long long)cnt_p2[2][1], (unsigned long long)(cnt_p2[3][0] + cnt_p2[3][1]),
             (unsigned long long)cnt_p2[3][1], (unsigned long long)cnt_nrun, (unsigned long long)cnt_ksoft);
+        if (ff12_gpu_twopass & 2)
+            LOG("GPU --twopass %d @frame %llu: passes that write nothing: drawn without the test %llu, the first pass alone "
+                "%llu, the second pass alone (ATST NEVER) %llu; two-pass batches otherwise %llu\n", ff12_gpu_twopass,
+                (unsigned long long)hle_frame, (unsigned long long)cnt_tp_none[1], (unsigned long long)cnt_tp_none[2],
+                (unsigned long long)cnt_tp_none[4], (unsigned long long)cnt_tp_none[0]);
         if (ff12_gpu_onepass)
             LOG("GPU one-pass alpha tests @frame %llu: two passes %llu, no test %llu, first pass only %llu, the back-end's "
                 "one pass %llu; --onepass 2 approximations (FB_ONLY with depth writes, no test) %llu\n",

@@ -334,7 +334,12 @@ extern int ff12_gpu_fsvar;                         /* --fsvar 0: the uber shader
    (alpha 255 in the / 128 domain) is not DATM - per pixel in drawing order, as the GS tests it; like the one-pass
    variants it blends and masks in the shader (V_BL..V_CM) */
 #define V_DATE(x) ((uint64_t)(x) << 34)
+/* --twopass 1: the second pass of a two-pass alpha test (FB_ONLY / RGB_ONLY: no depth writes) without a discard: the
+   fragment program reads the target's pixel and writes it back where the test passes (or outside the scissor), the
+   blended colour where it fails; like the one-pass variants it blends and masks in the shader (V_BL..V_CM) */
+#define V_P2 (1ull << 36)
 
+/* op: 0 none, 1 the back-end's one pass (--onepass), 3 the channel shuffle, 4 a second pass reading the target */
 static uint64_t variant_of(const BeDraw *d, const float *atest, int op, int cmask)
 {
     uint64_t v = 0;
@@ -361,7 +366,8 @@ static uint64_t variant_of(const BeDraw *d, const float *atest, int op, int cmas
     else if (d->afix >= 0.0f) v |= V_AFIX(2u);
     if (d->date) v |= V_DATE((uint64_t)(d->date & 3));
     if (op || d->date) {
-        if (op) v |= V_OP(d->pass2 == 1 ? 1 : 2);
+        if (op == 4) v |= V_P2;
+        else if (op) v |= V_OP(d->pass2 == 1 ? 1 : 2);
         v |= V_CM((unsigned)cmask & 15);
         if (d->blend) v |= V_BL | (d->beq == BE_REVSUB ? V_BREV : 0) | V_BS((unsigned)d->bsrc & 7) | V_BD((unsigned)d->bdst & 7);
     }
@@ -381,7 +387,7 @@ static void variant_src(char *buf, uint64_t v)
                 "  return unsigned char4(float4(d.r, d.g, d.r, a));\n}\n");
         return;
     }
-    int date = (int)((v >> 34) & 3), rd = op || date;   /* rd: the program reads the target */
+    int date = (int)((v >> 34) & 3), p2 = (v & V_P2) != 0, rd = op || date || p2;   /* rd: it reads the target */
     cat(&o, "float wrapc(float x, float n) { return x - n * floor(x / n); }\n");
     cat(&o, rd ? "__nativecolor __regformat unsigned char4 main(" : "float4 main(");
     cat(&o, "float4 v_col : TEXCOORD0, float3 v_stq : TEXCOORD1, float3 v_pix : TEXCOORD2,\n");
@@ -390,7 +396,10 @@ static void variant_src(char *buf, uint64_t v)
             "            uniform float4 u_atest, uniform float u_afix, uniform sampler2D u_pal, uniform float4 u_sc");
     cat(&o, (v & V_GPAL) ? ",\n            uniform sampler2D u_pidx, uniform sampler2D u_prt, uniform float4 u_prtsz) : COLOR {\n"
                          : ") : COLOR {\n");
-    if (v & V_SC)
+    if (p2) cat(&o, "  float keep = 0.0;\n");   /* (--twopass 1: outside the scissor the pixel is kept, not discarded) */
+    if ((v & V_SC) && p2)
+        cat(&o, "  { float2 p = floor(v_pix.xy / v_pix.z); if (p.x < u_sc.x || p.y < u_sc.y || p.x >= u_sc.z || p.y >= u_sc.w) keep = 1.0; }\n");
+    else if (v & V_SC)
         cat(&o, "  { float2 p = floor(v_pix.xy / v_pix.z); if (p.x < u_sc.x || p.y < u_sc.y || p.x >= u_sc.z || p.y >= u_sc.w) discard; }\n");
     if (date) cat(&o, date == 1 ? "  if (float4(dst).a > 254.5) discard;\n" : "  if (float4(dst).a < 254.5) discard;\n");
     cat(&o, "  float4 c = floor(v_col);\n");
@@ -425,7 +434,7 @@ static void variant_src(char *buf, uint64_t v)
         static const char *const ok[8] = {"c.a < -1.0", "true", "c.a < u_atest.z", "c.a <= u_atest.z", "c.a == u_atest.z",
                                           "c.a >= u_atest.z", "c.a > u_atest.z", "c.a != u_atest.z"};
         const char *e = ok[(v >> 13) & 7];
-        if (op) {                                  /* one pass: the result, not a discard */
+        if (op || p2) {                            /* one pass / a second pass reading: the result, not a discard */
             cat(&o, "  float ok = (");
             cat(&o, e);
             cat(&o, ") ? 1.0 : 0.0;\n");
@@ -434,7 +443,7 @@ static void variant_src(char *buf, uint64_t v)
             cat(&o, e);
             cat(&o, (v & V_AINV) ? ") discard;\n" : ")) discard;\n");
         }
-    } else if (op) cat(&o, "  float ok = 1.0;\n");
+    } else if (op || p2) cat(&o, "  float ok = 1.0;\n");
     int af = (int)((v >> 17) & 3);
     if (af == 1) cat(&o, "  { float k = u_afix < -999.0 ? -u_afix - 1000.0 : c.a; c.rgb = float3(min(k * 255.0 / 128.0, 255.0)); }\n");
     else if (af == 2) cat(&o, "  c.a = u_afix;\n");
@@ -462,6 +471,7 @@ static void variant_src(char *buf, uint64_t v)
     static const char *const keep[4] = {"  r.r = d.r;\n", "  r.g = d.g;\n", "  r.b = d.b;\n", "  r.a = d.a;\n"};
     for (int i = 0; i < 4; i++) if (!(cm & (1 << i))) cat(&o, keep[i]);
     if (op) cat(&o, op == 1 ? "  if (ok < 0.5) r = d;\n" : "  if (ok < 0.5) r.a = d.a;\n");
+    if (p2) cat(&o, "  if (ok > 0.5 || keep > 0.5) r = d;\n");   /* the second pass: only its failing pixels change */
     cat(&o, "  return unsigned char4(floor(r * 255.0 + 0.5));\n}\n");
 }
 
@@ -1302,6 +1312,15 @@ static void fbfetch_probe(void)
    its colour too (without depth writes ff12_gpu.c draws it as one pass with no test, like the other cases where both
    passes write the same). op_ok: the reading fragment program compiled (checked at the first draw). */
 extern int ff12_gpu_onepass;
+/* --twopass N (ff12_gpu.c; default 0): how the second pass of a two-pass alpha test is drawn. Exact: bit 1 (1, 3) -
+   FB_ONLY / RGB_ONLY (no depth writes in the second pass) by a fragment program that reads the target and has no
+   discard (V_P2; a variant that does not compile keeps the discard, counted); bit 2 (2, 3) is the front end's (a
+   second pass that provably writes nothing is not drawn). Diagnostics only (NOT exact, for a GPU-time A/B): 7 the first
+   pass without its alpha test (no discard), the second as before; 8 the second pass with the depth test NEVER (its
+   geometry, no fragments); 9 no second pass */
+extern int ff12_gpu_twopass;
+static uint64_t cnt_tp[4];                         /* second passes: reading the target, with a discard, reading
+                                                      variant failed (discard kept), not drawn (--twopass 9) */
 static int op_ok = -1;
 static uint64_t cnt_op, cnt_op_fail, cnt_runs, cnt_date_lost;   /* (cnt_date_lost: DATE draws without a variant) */
 int be_onepass_ok(int pass2, int zwrite, int cmask)
@@ -1323,6 +1342,7 @@ static void op_check(void)
 /* a batch: GS vertices (u NULL; n of them, sequential triangles) or native ones (u; idx: ni indices). placed: v is in
    the arena already (be_batch_mem's room, kept by be_draw_batch). A two-pass batch in runs (BeDraw.nrun): both passes
    of each run before the next, each run's indices from a 16-byte boundary of their own */
+static void tp_probe(void);
 /* --gpureint 1: the GPU CLUT's samplers (the entry table, the target its entries are in) */
 static void gpal_bind(const BeDraw *d, const Fs *f)
 {
@@ -1337,6 +1357,7 @@ static void draw_any(const BeDraw *d, const void *v, size_t vbytes, const uint16
     {   /* --fbprobe 1: once, before the first draw */
         static int probed;
         if (ff12_gpu_fbprobe == 2 && !probed) { probed = 1; depth_probe(); }
+        else if (ff12_gpu_fbprobe == 3 && !probed) { probed = 1; tp_probe(); }
         else if (ff12_gpu_fbprobe && !probed) { probed = 1; fbfetch_probe(); }
         if (op_ok < 0) { op_ok = 0; if (ff12_gpu_onepass) op_check(); }
     }
@@ -1397,16 +1418,29 @@ static void draw_any(const BeDraw *d, const void *v, size_t vbytes, const uint16
     cnt_op += (uint64_t)op;
     int rd = (op || d->date) && f != &fs_uber && f != &fs_uber_gpal;   /* (DATE: the uber shader draws without it) */
     if (d->date && !rd) cnt_date_lost++;
+    int tp = d->pass2 && !op ? ff12_gpu_twopass : 0;
+    if (tp == 7) {                                 /* (diagnostic) the first pass without its alpha test */
+        float no[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        const Fs *fn = fs_for(variant_of(d, no, 0, d->cmask));
+        rd = d->date && fn != &fs_uber && fn != &fs_uber_gpal;
+        f = fn;
+    }
     SceGxmFragmentProgram *fp = fprog(d, d->cmask, f, native, rd);
     if (!fp) return;
     const Fs *f2 = NULL;                           /* the second pass's */
     SceGxmFragmentProgram *fp2 = NULL;
     float at[4] = {d->atest[0], d->atest[1], d->atest[2], 1.0f};
-    if (d->pass2 && !op) {
+    if (d->pass2 && !op && tp != 9) {
         int cm2 = d->pass2 == 1 ? 0 : d->pass2 == 3 ? d->cmask & 7 : d->cmask;
-        f2 = fs_for(variant_of(d, at, 0, cm2));
-        fp2 = fprog(d, cm2, f2, native, d->date && f2 != &fs_uber && f2 != &fs_uber_gpal);
-    }
+        int p2rd = (tp == 1 || tp == 3) && d->pass2 != 1 && ff12_gpu_fsvar;   /* --twopass 1: no discard */
+        if (p2rd) {
+            f2 = fs_for(variant_of(d, d->atest, 4, cm2));
+            if (f2 == &fs_uber || f2 == &fs_uber_gpal) { p2rd = 0; cnt_tp[2]++; }
+        }
+        if (!p2rd) f2 = fs_for(variant_of(d, at, 0, cm2));
+        fp2 = fprog(d, cm2, f2, native, p2rd || (d->date && f2 != &fs_uber && f2 != &fs_uber_gpal));
+        cnt_tp[p2rd ? 0 : 1]++;
+    } else if (d->pass2 && !op) cnt_tp[3]++;
     if (nrun > 1) cnt_runs += (uint64_t)(nrun - 1);
     sceGxmSetVertexStream(CTX, 0, vd);
     if (d->pal) d->pal->use = ep_cur;
@@ -1417,7 +1451,8 @@ static void draw_any(const BeDraw *d, const void *v, size_t vbytes, const uint16
         int i0 = nrun > 1 && k ? d->run[k - 1] : 0, i1 = nrun > 1 && k < nrun - 1 ? d->run[k] : n;
         const void *ix = nrun > 1 ? (const void *)rid[k] : id ? id : seq_idx;
         if (i1 <= i0) continue;
-        if (k) gc_dwrite(zw);                      /* the first pass's state again */
+        if (k && tp == 8) gc_depth(zon ? dfunc[d->depth] : SCE_GXM_DEPTH_FUNC_ALWAYS, zw);
+        else if (k) gc_dwrite(zw);                 /* the first pass's state again */
         gc_fp(fp);
         if (f->s_tex >= 0) gc_tex((unsigned)f->s_tex, tx);
         if (f->s_pal >= 0) gc_tex((unsigned)f->s_pal, d->pal ? &d->pal->tex : &dummy_tex);
@@ -1437,7 +1472,8 @@ static void draw_any(const BeDraw *d, const void *v, size_t vbytes, const uint16
         se_draws++;
         if (fp2) {                                 /* the pixels that failed the alpha test */
             gc_fp(fp2);
-            if (d->pass2 != 1) gc_dwrite(SCE_GXM_DEPTH_WRITE_DISABLED);
+            if (tp == 8) gc_depth(SCE_GXM_DEPTH_FUNC_NEVER, d->pass2 != 1 ? SCE_GXM_DEPTH_WRITE_DISABLED : zw);
+            else if (d->pass2 != 1) gc_dwrite(SCE_GXM_DEPTH_WRITE_DISABLED);
             if (f2->s_tex >= 0) gc_tex((unsigned)f2->s_tex, tx);
             if (f2->s_pal >= 0) gc_tex((unsigned)f2->s_pal, d->pal ? &d->pal->tex : &dummy_tex);
             gpal_bind(d, f2);
@@ -1486,6 +1522,101 @@ void be_draw_batch(const BeDraw *d, const void *v, int nv, const uint16_t *idx, 
     if (u) { if (vprog_n && ni > 0) draw_any(d, v, vb, idx, ni, u, 1); }
     else if (idx) { if (ni > 0) draw_any(d, v, vb, idx, ni > SEQ_N ? SEQ_N : ni, NULL, 1); }
     else draw_any(d, v, vb, NULL, nv > SEQ_N ? SEQ_N : nv, NULL, 1);
+}
+
+/* --fbprobe 3: is --twopass 1's second pass (a fragment program reading the target, no discard) pixel for pixel the
+   second pass with a discard and the blend unit? Two 256 x 256 targets get the same destination pattern and the same
+   two-pass draw (a 256 x 256 texture: R x, G y, B 3x + y, A x ^ 5y; DECAL with TCC, so the colour is the texel), one
+   with --twopass 0 and one with 1; the targets are read back and compared. Eight blend / mask / test / scissor cases,
+   two destination patterns each. Logged ("TPPROBE"), nothing else changes. */
+static void tp_probe(void)
+{
+    static const struct { int pass2, blend, bsrc, bdst, beq, cmask, atst, aref, sc; } cs[] = {
+        {2, 1, BF_SRC_ALPHA, BF_INV_SRC_ALPHA, BE_ADD, 15, 6, 64, 0},    /* the characters' form: blend 0x44, GREATER */
+        {2, 1, BF_SRC_ALPHA, BF_INV_SRC_ALPHA, BE_ADD, 15, 6, 0, 0},
+        {2, 1, BF_SRC_ALPHA, BF_ONE, BE_ADD, 15, 5, 32, 0},
+        {2, 1, BF_SRC_ALPHA, BF_ONE, BE_REVSUB, 15, 2, 100, 0},
+        {2, 0, BF_ONE, BF_ZERO, BE_ADD, 15, 5, 128, 0},
+        {3, 1, BF_SRC_ALPHA, BF_INV_SRC_ALPHA, BE_ADD, 15, 6, 64, 0},   /* RGB_ONLY */
+        {2, 1, BF_SRC_ALPHA, BF_INV_SRC_ALPHA, BE_ADD, 7, 6, 64, 1},    /* alpha masked, a scissor */
+        {2, 1, BF_DST_ALPHA, BF_INV_DST_ALPHA, BE_ADD, 15, 7, 128, 0},
+    };
+    enum { W = 256 };
+    static uint32_t px[W * W], pa[W * W], pb[W * W];
+    BeRt *ra = be_rt_new(W, W), *rb = be_rt_new(W, W);
+    for (int i = 0; i < W * W; i++) {
+        uint32_t x = (uint32_t)(i % W), y = (uint32_t)(i / W);
+        px[i] = x | y << 8 | ((x * 3 + y) & 255) << 16 | ((x ^ (y * 5)) & 255) << 24;
+    }
+    BeTex *t = be_tex_new(W, W, BE_RGBA8, px);
+    if (!ra || !rb || !t || !be_tex_ok(t)) { LOG("TPPROBE: no targets / texture\n"); return; }
+    int save = ff12_gpu_twopass;
+    uint64_t all = 0, bad_all = 0;
+    for (unsigned c = 0; c < sizeof cs / sizeof cs[0]; c++)
+        for (int k = 0; k < 2; k++) {
+            BeRt *rr[2] = {ra, rb};
+            for (int j = 0; j < 2; j++) {          /* the destination pattern, written by the CPU */
+                se_why = SE_PROBE;
+                hle_gxm_close_scene();
+                if (busy(rr[j]->use)) finish(FW_RTWRITE);
+                uint32_t *m = (uint32_t *)rr[j]->mem;
+                for (int i = 0; i < W * W; i++) {
+                    uint32_t x = (uint32_t)(i % W), y = (uint32_t)(i / W);
+                    m[i] = ((y + 37u * (uint32_t)k) & 255) | ((255 - x + 11u * (uint32_t)k) & 255) << 8 |
+                           ((x * 7 + y * 3 + (uint32_t)k) & 255) << 16 | ((x + y + 91u * (uint32_t)k) & 255) << 24;
+                }
+            }
+            for (int j = 0; j < 2; j++) {
+                BeDraw d;
+                memset(&d, 0, sizeof d);
+                d.rt = rr[j]; d.depth = DT_OFF;
+                d.blend = cs[c].blend; d.bsrc = cs[c].bsrc; d.bdst = cs[c].bdst; d.beq = cs[c].beq;
+                d.cmask = cs[c].cmask;
+                d.sx = cs[c].sc ? 16 : 0; d.sy = cs[c].sc ? 16 : 0; d.sw = cs[c].sc ? 224 : W; d.sh = cs[c].sc ? 224 : W;
+                d.tex = t;
+                d.tsize[0] = d.tsize[1] = d.tsize[2] = d.tsize[3] = (float)W;
+                d.toff[2] = 255.0f; d.toff[3] = 1.0f;
+                d.mode[0] = 1.0f; d.mode[1] = 1.0f; d.mode[2] = 1.0f;
+                d.atest[0] = 1.0f; d.atest[1] = (float)cs[c].atst; d.atest[2] = (float)cs[c].aref;
+                d.afix = -1.0f;
+                d.pass2 = cs[c].pass2;
+                Vtx v[6];
+                static const float xy[6][2] = {{0, 0}, {W, 0}, {0, W}, {W, 0}, {W, W}, {0, W}};
+                for (int q = 0; q < 6; q++) {
+                    memset(&v[q], 0, sizeof v[q]);
+                    v[q].x = xy[q][0]; v[q].y = xy[q][1]; v[q].s = xy[q][0]; v[q].t = xy[q][1];
+                    v[q].q = 1.0f; v[q].w = 1.0f;
+                    v[q].c[0] = v[q].c[1] = v[q].c[2] = v[q].c[3] = 128;
+                }
+                ff12_gpu_twopass = j;
+                be_draw(&d, v, 6);
+            }
+            ff12_gpu_twopass = save;
+            be_rt_read(ra, 0, 0, W, W, pa);
+            be_rt_read(rb, 0, 0, W, W, pb);
+            int bad = 0;
+            for (int i = 0; i < W * W; i++)
+                if (pa[i] != pb[i]) {
+                    if (bad < 3)
+                        LOG("TPPROBE case %u/%d: pixel (%d,%d): two passes %08x, reading second pass %08x (texel %08x)\n", c, k,
+                            i % W, i / W, pa[i], pb[i], px[i]);
+                    bad++;
+                }
+            LOG("TPPROBE case %u/%d (pass2 %d blend %d %d/%d eq %d cmask %x ATST %d AREF %d scissor %d): %d of %d pixels differ\n",
+                c, k, cs[c].pass2, cs[c].blend, cs[c].bsrc, cs[c].bdst, cs[c].beq, cs[c].cmask, cs[c].atst, cs[c].aref,
+                cs[c].sc, bad, W * W);
+            all += (uint64_t)W * W;
+            bad_all += (uint64_t)bad;
+        }
+    LOG("TPPROBE: %llu of %llu pixels differ (second passes read %llu, with a discard %llu)\n", (unsigned long long)bad_all,
+        (unsigned long long)all, (unsigned long long)cnt_tp[0], (unsigned long long)cnt_tp[1]);
+    memset(cnt_tp, 0, sizeof cnt_tp);
+    se_why = SE_PROBE;
+    hle_gxm_close_scene();
+    be_tex_free(t);
+    be_rt_free(ra);
+    be_rt_free(rb);
+    hle_plat_log_flush();
 }
 
 int be_native2_ok(void) { return vprog_n2 != NULL; }
@@ -1583,6 +1714,10 @@ void be_stats(void)
             "two-pass runs after the first %llu; DATE draws without their variant %llu\n", (unsigned long long)cnt_bm,
             (unsigned long long)cnt_bm_copy, (unsigned long long)cnt_op, (unsigned long long)cnt_op_fail,
             (unsigned long long)cnt_runs, (unsigned long long)cnt_date_lost);
+        if (ff12_gpu_twopass)
+            LOG("GPU --twopass %d: second passes reading the target %llu, with a discard %llu (reading variant failed %llu), "
+                "not drawn (diagnostic) %llu\n", ff12_gpu_twopass, (unsigned long long)cnt_tp[0],
+                (unsigned long long)cnt_tp[1], (unsigned long long)cnt_tp[2], (unsigned long long)cnt_tp[3]);
         if (ff12_gpu_gxmcache)
             LOG("GPU --gxmcache: state sets skipped / made: depth %llu / %llu, fragment program %llu / %llu, textures %llu / "
                 "%llu; uniforms written directly %llu, by call %llu\n", (unsigned long long)gc_skip[0], (unsigned long long)gc_set[0],

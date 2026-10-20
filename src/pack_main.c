@@ -691,13 +691,18 @@ HLE_FN(ff12_snd_cmd)
    same GS packets, 2 straight to the GS's primitive intake, 3 transformed by the GPU (render mode 1's vertex
    shader), 4 lit and transformed by its own vertex shader; as FF12_NATIVE2=N, FF12_NATIVE2=check compares every call
    with the microcode), --gpubusy 1 (Vita: the GPU's busy time in the stats),
-   --fbprobe 1 (Vita: which fragment-shader spelling reads the target's colour, logged at the first draw),
+   --fbprobe 1 (Vita: which fragment-shader spelling reads the target's colour, logged at the first draw; 3: whether
+   --twopass 1's reading second pass draws the same pixels as the second pass with a discard, logged as TPPROBE),
    --gsthread 1 (Vita: VIF1 / VU1 / GS / GPU work and the present on a thread of their own, core 1; 2: VIF1 / VU1 on
    core 1, GS / GPU and the present on core 2), --gsprof 1 (with --gsthread 2: the GS thread's time by zone, every 600
    presents), --lazyrd 0 (small transfers swizzled at once; CLUTs and textures not read from pending transfers; default 2),
    --lazywt 1 (GS memory's pixels written into a render target only when the GPU next uses it: fewer scenes),
    --onepass 1 (two-pass alpha tests drawn as one pass where they can be: no batch split where their primitives
    overlap; sceGxm reads the target's pixel for ZB_ONLY and RGB_ONLY),
+   --twopass N (two-pass alpha tests' second passes; exact: 1 sceGxm draws FB_ONLY / RGB_ONLY second passes with a
+   fragment program reading the target instead of a discard, 2 a second pass that provably writes nothing is not
+   drawn, 3 both; diagnostics, NOT exact: 7 the first pass without its test, 8 the second pass with the depth test
+   NEVER, 9 no second pass; default 0),
    --texpool N (GPU textures pooled by content: 1 on with 24 MB, N > 1: N MB; default 0, host FF12_TEXPOOL=N),
    --gsmem 1 (GS memory written block by block when read: pending uploads swizzled only where read; default 0, host
    FF12_GSMEM=1), --gpureint 1 (CLUTs that lie in GPU-drawn blocks of a render target looked up on the GPU instead of
@@ -760,6 +765,7 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     if (!strcmp(argv[*i], "--gsnull") && *i + 1 < argc) { ff12_gsnull_opt = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--gsthread") && *i + 1 < argc) { ff12_gfxq_on = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--onepass") && *i + 1 < argc) { extern int ff12_gpu_onepass; ff12_gpu_onepass = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--twopass") && *i + 1 < argc) { extern int ff12_gpu_twopass; ff12_gpu_twopass = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--gfxbatch") && *i + 1 < argc) { ff12_gfxq_batch = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--vif1unpk") && *i + 1 < argc) { extern int ff12_vif1_unpk_slow; ff12_vif1_unpk_slow = !atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--vif1fifo") && *i + 1 < argc) { extern int ff12_vif1_fifo_copy; ff12_vif1_fifo_copy = atoi(argv[++*i]); return 1; }
