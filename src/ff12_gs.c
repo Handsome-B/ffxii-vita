@@ -332,6 +332,11 @@ static uint8_t *cap;
 static size_t cap_len, cap_n, cap_max;
 static uint64_t cap_bb, cap_pos, cap_rg;
 static int cap_defer;                              /* this transfer is not swizzled into memory now (pending) */
+/* --texmgr 2: the data gs_gif reads are a cached copy's (gs_gif_ref); a transfer whose data all come in one piece from
+   it is captured by reference (cap_ref, cap_rp), not copied */
+static TmBuf *gif_ref;
+static TmBuf *cap_ref;
+static const uint8_t *cap_rp;
 /* --intake: which transfer of which PATH the capture is (TRXDIR writes of PATH2 / PATH3 counted as ff12_intake.c
    counts them), and whether all its data came from that PATH's IMAGE stream */
 static int gif_cur_path;                           /* the PATH whose GIF data is being taken (0: none) */
@@ -351,6 +356,7 @@ static void trx_data_mem(const uint8_t *p, uint32_t nbytes);
 typedef struct {
     uint64_t bb, pos, rg;
     uint8_t *data;
+    TmBuf *ref;                                    /* --texmgr 2: data is this copy's (a reference), else malloc'd */
     size_t len;
     uint16_t left[PEND_PAGES];                     /* its pages no later transfer has rewritten entirely */
     int nleft;                                     /* -1: too many pages to track (never dropped) */
@@ -677,7 +683,8 @@ static void pend_remove(int k)
     if (gsmem_on()) pend_owe(e, -1);
     pend_count(e, -1);
     pend_bytes -= e->len;
-    free(e->data);
+    if (e->ref) ff12_tm_unref(e->ref);
+    else free(e->data);
     free(e->pg);
     free(e);
     memmove(&pend[k], &pend[k + 1], (size_t)(npend - k - 1) * sizeof *pend);
@@ -835,11 +842,11 @@ const uint8_t *gs_pending_rect(uint32_t bp, uint32_t bw, int psm, int w, int h, 
     if (r) { gs_plin[0]++; gs_plin[1] += (uint64_t)w * (uint64_t)h * (uint64_t)psm_bits(psm) / 8; }
     return r;
 }
-static void pend_add(uint64_t bb, uint64_t pos, uint64_t rg, uint8_t *data, size_t len)
+static void pend_add(uint64_t bb, uint64_t pos, uint64_t rg, uint8_t *data, size_t len, TmBuf *ref)
 {
     Pend e;
     memset(&e, 0, sizeof e);
-    e.bb = bb; e.pos = pos; e.rg = rg; e.data = data; e.len = len;
+    e.bb = bb; e.pos = pos; e.rg = rg; e.data = data; e.len = len; e.ref = ref;
     uint16_t pg[1024];
     uint8_t full[1024], fullpage[512];
     int n = pend_rect_pages(&e, pg, full, 1024);
@@ -894,7 +901,8 @@ static void pend_add(uint64_t bb, uint64_t pos, uint64_t rg, uint8_t *data, size
         trx_data_mem(data, (uint32_t)len);
         gs_regs.bitbltbuf = sbb; gs_regs.trxpos = spos; gs_regs.trxreg = srg;
         trx_x = sx; trx_y = sy; trx_active = sa; trx_nbits = snb; trx_bits = sbits;
-        free(data);
+        if (ref) ff12_tm_unref(ref);
+        else free(data);
         return;
     }
     if (n > 0) memcpy(npg, pg, (size_t)n * sizeof *npg);
@@ -1110,8 +1118,17 @@ static void trx_data(const uint8_t *p, uint32_t nbytes)
     if (cap_len && cap_n < cap_len) {
         size_t k = nbytes < cap_len - cap_n ? nbytes : cap_len - cap_n;
         if (trx_feed != cap_path) cap_pure = 0;
-        GZ_SCOPE(gscap);
-        memcpy(cap + cap_n, p, k);
+        if (gif_ref && cap_n == 0 && k == cap_len && p >= gif_ref->data && p + k <= gif_ref->data + gif_ref->len) {
+            cap_ref = gif_ref;                     /* (--texmgr 2) all of it from the cached copy: by reference */
+            ff12_tm_ref(cap_ref);
+            cap_rp = p;
+            ff12_tm_st[5]++;
+            ff12_tm_st[6] += k;
+        } else {
+            if (gif_ref) ff12_tm_st[7]++;
+            GZ_SCOPE(gscap);
+            memcpy(cap + cap_n, p, k);
+        }
         cap_n += k;
     }
     if (!cap_defer) {
@@ -1127,17 +1144,24 @@ static void trx_data(const uint8_t *p, uint32_t nbytes)
             ff12_img_hint_ok = cap_pure && ff12_intake_take(cap_path, cap_ord, bb, pos, rg, len, &ff12_img_hint);
             ff12_in_trx[ff12_img_hint_ok ? 3 : 4]++;
         }
+        TmBuf *ref = cap_ref;
+        const uint8_t *cd = ref ? cap_rp : cap;
+        cap_ref = NULL;
         ff12_gpu_image((uint32_t)((bb >> 32) & 0x3FFF), (uint32_t)((bb >> 48) & 63), (int)((bb >> 56) & 63),
-                       (int)((pos >> 32) & 2047), (int)((pos >> 48) & 2047), (int)(rg & 4095), (int)((rg >> 32) & 4095), cap,
+                       (int)((pos >> 32) & 2047), (int)((pos >> 48) & 2047), (int)(rg & 4095), (int)((rg >> 32) & 4095), cd,
                        len);
         ff12_img_hint_ok = 0;
-        if (cap_defer) {                           /* the data becomes a pending transfer (a new capture buffer) */
+        if (cap_defer) {                           /* the data becomes a pending transfer (a new capture buffer; by
+                                                      reference: the copy's reference goes with it) */
             cap_defer = 0;
             trx_active = 0;
-            pend_add(bb, pos, rg, cap, len);
-            cap = NULL;
-            cap_max = 0;
-        }
+            if (ref) pend_add(bb, pos, rg, (uint8_t *)cd, len, ref);
+            else {
+                pend_add(bb, pos, rg, cap, len, NULL);
+                cap = NULL;
+                cap_max = 0;
+            }
+        } else if (ref) ff12_tm_unref(ref);
         ff12_gpu_trx_done();
     }
 }
@@ -1621,6 +1645,16 @@ void gs_gif(int path, const uint8_t *data, uint32_t n)
     }
     gif_cur_path = 0;
     ff12_cur_prog = prog;
+}
+
+/* --texmgr 2: GIF data that are a cached copy's (the producer compared them equal to the stream's); the reference is
+   dropped after (a pending transfer captured by reference keeps its own) */
+void gs_gif_ref(int path, TmBuf *b, uint32_t off, uint32_t nq)
+{
+    gif_ref = b;
+    gs_gif(path, b->data + off, nq);
+    gif_ref = NULL;
+    ff12_tm_unref(b);
 }
 
 /* ------------------------------------------------------------------ software rasteriser (host debug view) */

@@ -370,18 +370,45 @@ extern const uint8_t *ff12_direct_src;
 #endif
 #define GSW(x) do { if (ff12_split_on == 1) { uint64_t t_ = ff12_split_now(); x; ff12_split_gs_ns += ff12_split_now() - t_; } \
                     else { x; } } while (0)
+void ff12_gsq_gifref(int path, TmBuf *b, uint32_t off, uint32_t nq) __attribute__((weak));
+static void to_gif_copy(int path, const uint8_t *d, uint32_t nq)
+{
+    if (!nq) return;
+    if (ff12_gs_fwd) ff12_gsq_gif(path, d, nq);
+    else GSW(gs_gif(path, d, nq));
+}
 void ff12_to_gif(int path, const uint8_t *d, uint32_t nq)
 {
     B1(ff12_b1_gif(path, d, nq, path == 2 ? ff12_direct_src : path == 3 ? ff12_gif3_src : NULL));
+    int nseg = 0;
+    const TmSeg *sg = NULL;
     if (path >= 2 && ff12_intake_on()) {           /* --intake: the uploads' hashes made here (the VIF1 side) */
         extern const uint8_t *ff12_direct_src;
 #ifndef HLE_VITA                                   /* (the zone stack is the GS thread's: not on the VIF1 thread) */
         GZ_SCOPE(inscan);
 #endif
         ff12_intake_scan(path, d, nq, path == 2 ? ff12_direct_src : ff12_gif3_src);
+        static int tm2 = -1;
+        if (tm2 < 0) tm2 = ff12_texmgr_on() >= 2;
+        if (tm2) nseg = ff12_intake_segs(&sg);
     }
-    if (ff12_gs_fwd) ff12_gsq_gif(path, d, nq);
-    else GSW(gs_gif(path, d, nq));
+    if (!nseg) { to_gif_copy(path, d, nq); return; }
+    /* --texmgr 2: the IMAGE runs equal to a cached copy go on as references to it, the rest as before (the GS side's
+       GIF stream is the same bytes in the same order, in more pieces) */
+    static int chk = -1;                           /* debug: FF12_TEXMGR_CHECK=1: each reference compared with the data */
+    if (chk < 0) chk = getenv("FF12_TEXMGR_CHECK") != NULL;
+    uint32_t i = 0;
+    for (int k = 0; k < nseg; k++) {
+        to_gif_copy(path, d + 16 * (size_t)i, sg[k].q0 - i);
+        if (chk && memcmp(sg[k].buf->data + sg[k].off, d + 16 * (size_t)sg[k].q0, 16 * (size_t)sg[k].nq) &&
+            ff12_tm_st[4]++ < 20)
+            LOG("TEXMGR reference differs from the data: path %d, %u quadwords\n", path, sg[k].nq);
+        if (ff12_gs_fwd && ff12_gsq_gifref) ff12_gsq_gifref(path, sg[k].buf, sg[k].off, sg[k].nq);
+        else if (ff12_gs_fwd) { ff12_gsq_gif(path, d + 16 * (size_t)sg[k].q0, sg[k].nq); ff12_tm_unref(sg[k].buf); }
+        else GSW(gs_gif_ref(path, sg[k].buf, sg[k].off, sg[k].nq));
+        i = sg[k].q0 + sg[k].nq;
+    }
+    to_gif_copy(path, d + 16 * (size_t)i, nq - i);
 }
 void ff12_to_path1(const uint8_t *vu1mem, uint32_t qw)
 {
@@ -683,7 +710,9 @@ HLE_FN(ff12_snd_cmd)
    --intakemb N (--intake 2/3's cache of the uploads' last data: N MB, default 16, host FF12_INTAKE_MB=N), --intakemin N
    (uploads under N bytes left to the GS thread; default 0, host FF12_INTAKE_MIN=N), --intakepaths M (bit 2 PATH2, bit 3
    PATH3; default 12, host FF12_INTAKE_PATHS=M), --intakecmp 0 (the producer's compare as before: scalar, no prefetch;
-   default 1, host FF12_INTAKE_CMP=0),
+   default 1, host FF12_INTAKE_CMP=0), --texmgr N (uploads keyed by their EE source: 1 the Vita threads' DIRECT data
+   keyed by the EE address (so --intake 2 can hit); 2 also unchanged uploads sent on by reference to the --intake 2
+   cache's copy, not copied (needs --intake 2); default 0, host FF12_TEXMGR=N),
    --vif1fifo 1 (the VIF1 data of a command begun in a DMA tag copied into the VIF1 FIFO whole, as before; default 0:
    run from where the data is), --vif1unpk 0 (the old UNPACK; default 1: every format but the filling writes and the
    4-bit forms by one decode switch, the plain ones as copies; host FF12_UNPACKCHK=1 runs both and compares),
@@ -723,6 +752,7 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     if (!strcmp(argv[*i], "--intakemb") && *i + 1 < argc) { ff12_intake_mb = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--intakemin") && *i + 1 < argc) { ff12_intake_min = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--intakepaths") && *i + 1 < argc) { ff12_intake_paths = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--texmgr") && *i + 1 < argc) { ff12_texmgr = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--intakecmp") && *i + 1 < argc) { extern int ff12_intake_cmp; ff12_intake_cmp = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--gsmem") && *i + 1 < argc) { extern int ff12_gsmem; ff12_gsmem = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--gpureint") && *i + 1 < argc) { extern int ff12_gpu_reint; ff12_gpu_reint = atoi(argv[++*i]); return 1; }

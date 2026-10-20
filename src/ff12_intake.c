@@ -45,6 +45,39 @@ static int in_state = -1;
 static size_t in_min;
 static int in_paths;
 static int envi(const char *n, int def) { const char *e = getenv(n); return e ? atoi(e) : def; }
+int ff12_texmgr = -1;
+static int tm_state = -1;
+int ff12_texmgr_on(void)
+{
+    if (tm_state >= 0) return tm_state;
+    if (ff12_texmgr < 0) ff12_texmgr = envi("FF12_TEXMGR", 0);
+    tm_state = ff12_texmgr > 0 ? (ff12_texmgr > 2 ? 2 : ff12_texmgr) : 0;
+    if (tm_state) LOG("GS: --texmgr %d (uploads keyed by their EE source%s)\n", tm_state,
+                      tm_state >= 2 ? "; unchanged ones read by reference from the --intake 2 cache" : "");
+    return tm_state;
+}
+uint64_t ff12_tm_st[8];
+volatile int ff12_tm_live;
+static TmBuf *tm_alloc(size_t len)
+{
+    TmBuf *b = malloc(sizeof(TmBuf) + len);
+    if (!b) return NULL;
+    b->refs = 1;
+    b->len = (uint32_t)len;
+    __atomic_add_fetch(&ff12_tm_live, 1, __ATOMIC_RELAXED);
+    ff12_tm_st[3]++;
+    return b;
+}
+void ff12_tm_ref(TmBuf *b) { __atomic_add_fetch(&b->refs, 1, __ATOMIC_RELAXED); }
+void ff12_tm_unref(TmBuf *b)
+{
+    if (!b) return;
+    if (__atomic_sub_fetch(&b->refs, 1, __ATOMIC_ACQ_REL) == 0) {   /* (the last reader's reads done before the free) */
+        __atomic_sub_fetch(&ff12_tm_live, 1, __ATOMIC_RELAXED);
+        free(b);
+    }
+}
+static int tm_shared(TmBuf *b) { return __atomic_load_n(&b->refs, __ATOMIC_ACQUIRE) > 1; }
 int ff12_intake_on(void)
 {
     if (in_state >= 0) return in_state;
@@ -116,7 +149,8 @@ typedef struct {
     const uint8_t *src;
     uint64_t bb, pos, rg;
     size_t len;
-    uint8_t *data;
+    TmBuf *buf;                                    /* the copy (reference counted: --texmgr 2 lends it) */
+    uint8_t *data;                                 /* buf->data */
     uint64_t H;
     uint32_t lastf;                                /* the vblank of its last use */
     int16_t prev, next;                            /* the LRU list (most recent first) */
@@ -161,7 +195,7 @@ static uint32_t ent_slot(const uint8_t *src, uint64_t bb, uint64_t pos, uint64_t
 }
 static void ent_free(Ent *e)
 {
-    if (e->data) { free(e->data); ent_bytes -= e->len; lru_unlink(e); }
+    if (e->data) { ff12_tm_unref(e->buf); ent_bytes -= e->len; lru_unlink(e); }
     memset(e, 0, sizeof *e);
     e->prev = e->next = -1;
 }
@@ -205,11 +239,11 @@ static Ent *ent_get(int path, const uint8_t *src, uint64_t bb, uint64_t pos, uin
         ent_free(o);
         PC(path, C_EVB)++;
     }
-    uint8_t *d = malloc(len);
+    TmBuf *nb = tm_alloc(len);
     pr_malloc++;
-    if (!d) { PC(path, C_NOCACHE)++; return NULL; }
+    if (!nb) { PC(path, C_NOCACHE)++; return NULL; }
     t->src = src; t->bb = bb; t->pos = pos; t->rg = rg; t->len = len;
-    t->data = d; t->lastf = now; t->valid = 0; t->hok = 0; t->fails = 0; t->skip = 0;
+    t->buf = nb; t->data = nb->data; t->lastf = now; t->valid = 0; t->hok = 0; t->fails = 0; t->skip = 0;
     t->prev = t->next = -1;
     lru_front(t);
     ent_bytes += len;
@@ -217,6 +251,21 @@ static Ent *ent_get(int path, const uint8_t *src, uint64_t bb, uint64_t pos, uin
     if ((uint64_t)ent_bytes > pr_bytes_max) pr_bytes_max = ent_bytes;
     return t;
 }
+/* e's copy may be written: its own (a shared copy - a reference lent to the GS side - is left to its holders and
+   replaced by a new one with the first `keep` bytes); 0: no memory */
+static int ent_own(Ent *e, size_t keep)
+{
+    if (!tm_shared(e->buf)) return 1;
+    TmBuf *nb = tm_alloc(e->len);
+    if (!nb) return 0;
+    if (keep) memcpy(nb->data, e->data, keep);
+    ff12_tm_unref(e->buf);
+    e->buf = nb;
+    e->data = nb->data;
+    ff12_tm_st[2]++;
+    return 1;
+}
+
 /* equal bytes. The cached copy is cold (it was last read a vblank ago) and so, usually, is the stream: a plain
    load loop may wait for each cache line in turn (whether the Vita's L2 prefetches on its own is not known), so the lines 256 bytes
    ahead of both are asked for first (PLD / prefetch: no fault past the end), and the bytes are compared 16 at a time
@@ -326,8 +375,9 @@ static void trx_begin(int path, uint64_t dir)
     t->e = NULL; t->cmp = 0; t->hash = 0; t->found = 0;
 }
 
-/* IMAGE data of this path: k bytes (a multiple of 16) at p, from EE address src (NULL: unknown) */
-static void trx_bytes(int path, const uint8_t *p, size_t k, const uint8_t *src)
+/* IMAGE data of this path: k bytes (a multiple of 16) at p, from EE address src (NULL: unknown); *rb (--texmgr 2):
+   the cached copy that holds all k bytes (at *roff), compared equal */
+static void trx_bytes(int path, const uint8_t *p, size_t k, const uint8_t *src, TmBuf **rb, size_t *roff)
 {
     ST *t = &st[path];
     if (!t->on) return;
@@ -351,13 +401,21 @@ static void trx_bytes(int path, const uint8_t *p, size_t k, const uint8_t *src)
     size_t r = t->len - t->done, m = k < r ? k : r;
     if (t->cmp) {
         PC(path, C_CMP) += m;
-        if (same(t->e->data + t->done, p, m)) goto adv;
+        if (same(t->e->data + t->done, p, m)) {
+            if (rb && m == k) { *rb = t->e->buf; *roff = t->done; }
+            goto adv;
+        }
         t->cmp = 0;                                /* differs: the equal prefix from the copy, the rest below */
         t->e->valid = 0;
         if (t->hash) {
             t->H = hash_pf(FF12_IMG_H0, t->e->data, t->done / 8);
             PC(path, C_HASH) += t->done;
         }
+    }
+    if (t->e && !ent_own(t->e, t->done)) {      /* (no memory for a copy of its own: not cached this time) */
+        t->e->valid = 0;
+        t->e = NULL;
+        pin[path] = NULL;
     }
     if (t->e) { memcpy(t->e->data + t->done, p, m); PC(path, C_COPY) += m; }
     if (t->hash) {
@@ -447,9 +505,17 @@ static uint64_t now_us(void)
     return (uint64_t)ts.tv_sec * 1000000u + (uint64_t)ts.tv_nsec / 1000u;
 }
 
+#define TM_SEGS 64
+#define TM_MIN 256                                 /* runs shorter than this are copied on (cheaper than a reference) */
+static TmSeg tm_seg[TM_SEGS];
+static int tm_nseg;
+int ff12_intake_segs(const TmSeg **s) { *s = tm_seg; int n = tm_nseg; tm_nseg = 0; return n; }
+
 void ff12_intake_scan(int path, const uint8_t *d, uint32_t nq, const uint8_t *src)
 {
+    tm_nseg = 0;
     if (path < 2 || path > 3 || !ff12_intake_on()) return;
+    int tm = ff12_texmgr_on() >= 2 && in_state >= 2;
 #ifndef HLE_VITA
     int ic = ff12_icount_begin(0);
 #endif
@@ -466,7 +532,18 @@ void ff12_intake_scan(int path, const uint8_t *d, uint32_t nq, const uint8_t *sr
         const uint8_t *q = d + 16 * (size_t)i;
         if (g->active && g->flg >= 2) {            /* IMAGE: the whole run */
             uint32_t m = nq - i < g->nloop ? nq - i : g->nloop;
-            trx_bytes(path, q, 16 * (size_t)m, src ? src + 16 * (size_t)i : NULL);
+            TmBuf *rb = NULL;
+            size_t roff = 0;
+            int ask = tm && 16 * (size_t)m >= TM_MIN && tm_nseg < TM_SEGS;
+            trx_bytes(path, q, 16 * (size_t)m, src ? src + 16 * (size_t)i : NULL, ask ? &rb : NULL, &roff);
+            if (rb) {                              /* (the reference taken now: the copy may change later in this call) */
+                ff12_tm_ref(rb);
+                tm_seg[tm_nseg].q0 = i; tm_seg[tm_nseg].nq = m; tm_seg[tm_nseg].off = (uint32_t)roff;
+                tm_seg[tm_nseg].buf = rb;
+                tm_nseg++;
+                ff12_tm_st[0]++;
+                ff12_tm_st[1] += 16 * (uint64_t)m;
+            }
             g->nloop -= m;
             if (!g->nloop) g->active = 0;
             i += m;
@@ -534,6 +611,13 @@ void ff12_intake_stats(void)
         (unsigned long long)(ent_budget >> 10), (unsigned long long)pr_malloc, (unsigned long long)pr_calls,
         (unsigned long long)(pr_us / 1000), (unsigned long long)ff12_in_trx[0], (unsigned long long)(ff12_in_trx[1] >> 10),
         (unsigned long long)(ff12_in_trx[2] >> 10), (unsigned long long)ff12_in_trx[3], (unsigned long long)ff12_in_trx[4]);
+    if (tm_state > 0)
+        LOG("GS texmgr (--texmgr %d): producer references %llu (%llu KB not copied on), copies on write %llu, copies made "
+            "%llu, check mismatches %llu; GS side: captures by reference %llu (%llu KB not copied), copied %llu; copies "
+            "alive %d\n", tm_state, (unsigned long long)ff12_tm_st[0], (unsigned long long)(ff12_tm_st[1] >> 10),
+            (unsigned long long)ff12_tm_st[2], (unsigned long long)ff12_tm_st[3], (unsigned long long)ff12_tm_st[4],
+            (unsigned long long)ff12_tm_st[5], (unsigned long long)(ff12_tm_st[6] >> 10),
+            (unsigned long long)ff12_tm_st[7], (int)ff12_tm_live);
 }
 
 void ff12_intake_log(void)

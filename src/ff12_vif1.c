@@ -13,6 +13,7 @@
 #include "hle.h"
 #include "hle_prof.h"
 #include "ff12_gs.h"
+#include "ff12_intake.h"
 
 extern int ff12_split_on, ff12_split_src;          /* debug: FF12_VIF1SPLIT (pack_main.c) */
 extern uint64_t ff12_split_mscal[2], ff12_split_unpack_qw[2];
@@ -875,8 +876,12 @@ void ff12_vif1_data(const uint8_t *p, uint32_t nwords)
         /* the FIFO holds the start of one command (vif1_run leaves no more): when only its code is there (a DMA tag's
            VIF code, the data REF'd), it runs with its data where they are; else its missing words go into the FIFO */
         size_t need = cmd_need(fifo[0]);
+        /* (--texmgr: where p came from in EE memory - the ring copy's address is not a key on the Vita's threads) */
+        static int tmk = -1;
+        if (tmk < 0) tmk = ff12_texmgr_on();
+        const uint8_t *psrc = tmk ? p + ff12_gfx_src_delta : p;
         if (fifo_n == 1 && need - 1 <= nwords) {
-            vif1_cmd(fifo[0], (const uint32_t *)p, p);
+            vif1_cmd(fifo[0], (const uint32_t *)p, psrc);
             p += 4 * (need - 1);
             nwords -= (uint32_t)(need - 1);
             fifo_n = 0;
@@ -889,7 +894,7 @@ void ff12_vif1_data(const uint8_t *p, uint32_t nwords)
             }
             memcpy(fifo + fifo_n, p, take * 4);
             if (nseg == 64) { memmove(seg_at, seg_at + 1, 63 * sizeof *seg_at); memmove(seg_src, seg_src + 1, 63 * sizeof *seg_src); nseg--; }
-            seg_at[nseg] = fifo_n; seg_src[nseg++] = p;
+            seg_at[nseg] = fifo_n; seg_src[nseg++] = psrc;
             fifo_n += take;
             p += 4 * take;
             nwords -= (uint32_t)take;

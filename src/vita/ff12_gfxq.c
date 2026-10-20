@@ -24,11 +24,15 @@
 #include "ff12_gs.h"
 #include "ff12_gpu_be.h"
 #include "ff12_gz.h"
+#include "ff12_intake.h"
 
 #define Q_BYTES (16u << 20)
 #define Q_CHUNK (256u << 10)                       /* data bytes per record at most */
 #define GQ_AHEAD 2                                 /* presents the game may queue before it waits */
-enum { R_WRAP, R_DATA, R_TAG, R_PRESENT, R_GIF, R_PATH1, R_NVS, R_FRAME, R_NVS2, R_BATCH };
+enum { R_WRAP, R_DATA, R_TAG, R_PRESENT, R_GIF, R_PATH1, R_NVS, R_FRAME, R_NVS2, R_BATCH, R_GIFREF };
+/* R_GIFREF (--texmgr 2): GIF data of PATH a by reference - a TmBuf *, the offset and quadwords (GifRef), the
+   reference passed on with the record (the GS side drops it) */
+typedef struct { uint64_t buf; uint32_t off, nq; } GifRef;
 typedef struct { uint32_t kind, a, nb, pad; uint64_t frame, b; uint8_t fill[32]; } Rec;   /* 64 bytes */
 
 extern int ff12_gfxq_on;                           /* --gsthread (pack_main.c) */
@@ -204,7 +208,7 @@ static int slot(const Rec *r)
     case R_DATA: return S_CH0 + (int)(r->a & 3) % 3;
     case R_TAG: return S_TAG;
     case R_PRESENT: return S_PRESENT;
-    case R_GIF: return S_GIF0 + (int)(r->a & 3);
+    case R_GIF: case R_GIFREF: return S_GIF0 + (int)(r->a & 3);
     case R_PATH1: return S_PATH1;
     case R_NVS: case R_NVS2: return S_NVS;
     case R_BATCH: return S_BATCH;
@@ -305,6 +309,15 @@ static int vif_main(SceSize args, void *argp)
 /* one GS-side record's work (a lone record or a batch item); gsnull: the drawing dropped */
 static void gs_do(uint32_t kind, uint32_t a, uint32_t nb, uint64_t b, uint64_t frame, const uint8_t *d)
 {
+    if (kind == R_GIFREF) {
+        GifRef x;
+        memcpy(&x, d, sizeof x);
+        TmBuf *tb = (TmBuf *)(uintptr_t)x.buf;
+        if (ff12_gsnull_opt) { ff12_tm_unref(tb); return; }
+        if (a == 2) { GZ_SCOPE(rec_direct); gs_gif_ref(2, tb, x.off, x.nq); }
+        else { GZ_SCOPE(rec_path3); gs_gif_ref((int)a, tb, x.off, x.nq); }
+        return;
+    }
     if (ff12_gsnull_opt && (kind == R_GIF || kind == R_PATH1 || kind == R_NVS || kind == R_NVS2)) return;
     switch (kind) {
     case R_GIF: {
@@ -492,6 +505,18 @@ void ff12_gsq_gif(int path, const uint8_t *d, uint32_t nq)
         d += 16 * (size_t)k;
         nq -= k;
     }
+}
+
+/* --texmgr 2: GIF data that are a cached copy's, by reference (the caller's reference goes with the record) */
+void ff12_gsq_gifref(int path, TmBuf *b, uint32_t off, uint32_t nq)
+{
+    GifRef x = {(uint64_t)(uintptr_t)b, off, nq};
+    uint8_t *bd = bat_item(&q2, &b2, R_GIFREF, (uint32_t)path, sizeof x, 0, 0);
+    if (bd) { memcpy(bd, &x, sizeof x); return; }
+    Rec *r = q_reserve(&q2, rec_bytes(sizeof x));
+    r->kind = R_GIFREF; r->a = (uint32_t)path; r->nb = sizeof x;
+    memcpy(r + 1, &x, sizeof x);
+    q_publish(&q2, rec_bytes(sizeof x));
 }
 
 /* a PATH1 packet: its GIF tags walked to the EOP in VU1 memory (wrapping at 1024 quadwords, as gs_path1_kick reads

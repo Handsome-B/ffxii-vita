@@ -719,6 +719,64 @@ static void hist_add(Hist *h, uint64_t key, uint64_t px)
 }
 static Tex texs[MAX_TEX];
 static int ntex;
+/* tex_get's candidates by key (TEX0's TBP TBW PSM TW TH, TEXA where used, CLUT version): a hash index over texs[]
+   instead of a scan of all of it per textured batch. The candidates come back in array order, as the scan met them, so
+   every choice is the same. FF12_TEXIDX=0: the scan; FF12_TEXIDX=check: both, compared (mismatches counted). */
+#define TIX_B 512
+static int16_t tix_head[TIX_B];                    /* bucket: first entry + 1 (0: empty) */
+static int16_t tix_next[MAX_TEX], tix_in[MAX_TEX]; /* chain; the bucket an entry is in + 1 (0: none) */
+static int tix_mode = -1;                          /* 0 scan, 1 index, 2 both (check) */
+static uint64_t cnt_tix_q, cnt_tix_cand, cnt_tix_bad;
+static unsigned tix_hash(uint64_t key, uint64_t kta, uint32_t cv)
+{
+    uint64_t h = (key ^ (kta * 0x9E3779B97F4A7C15ull) ^ ((uint64_t)cv << 40)) * 0xD6E8FEB86659FD93ull;
+    return (unsigned)(h >> 55) & (TIX_B - 1);
+}
+/* e's key was set: its place in the index */
+static void tix_set(Tex *e)
+{
+    int i = (int)(e - texs);
+    if (tix_in[i]) {
+        int16_t *pp = &tix_head[tix_in[i] - 1];
+        while (*pp && *pp != i + 1) pp = &tix_next[*pp - 1];
+        if (*pp) *pp = tix_next[i];
+        tix_in[i] = 0;
+    }
+    unsigned b = tix_hash(e->tex0, e->texa, e->clut_ver);
+    tix_next[i] = tix_head[b];
+    tix_head[b] = (int16_t)(i + 1);
+    tix_in[i] = (int16_t)(b + 1);
+}
+/* the entries with this key, in array order */
+static int tix_find(uint64_t key, uint64_t kta, uint32_t cv, int *out)
+{
+    if (tix_mode < 0) {
+        const char *ev = getenv("FF12_TEXIDX");
+        tix_mode = !ev ? 1 : !strcmp(ev, "check") ? 2 : atoi(ev) ? 1 : 0;
+    }
+    int n = 0;
+    cnt_tix_q++;
+    if (tix_mode != 1) {
+        for (int k = 0; k < ntex; k++)
+            if (texs[k].tex0 == key && texs[k].texa == kta && texs[k].clut_ver == cv) out[n++] = k;
+        if (tix_mode == 0) { cnt_tix_cand += (uint64_t)n; return n; }
+    }
+    static int alt[MAX_TEX];
+    int *o = tix_mode == 2 ? alt : out, m = 0;
+    for (int j = tix_head[tix_hash(key, kta, cv)]; j; j = tix_next[j - 1]) {
+        const Tex *c = &texs[j - 1];
+        if (c->tex0 != key || c->texa != kta || c->clut_ver != cv) continue;
+        int k = j - 1, q = m++;
+        while (q > 0 && o[q - 1] > k) { o[q] = o[q - 1]; q--; }   /* (array order) */
+        o[q] = k;
+    }
+    cnt_tix_cand += (uint64_t)m;
+    if (tix_mode == 2) {
+        if (m != n || memcmp(alt, out, (size_t)n * sizeof *out)) cnt_tix_bad++;
+        return n;
+    }
+    return m;
+}
 
 /* ------------------------------------------------------------------ render targets */
 #define MAX_RT 32
@@ -2113,9 +2171,10 @@ static BeTex *tex_get(uint64_t t0, uint64_t texa, int *tw_out, int *th_out)
     int part = aligned && (sx0 > 0 || sy0 > 0 || sx1 < pgx - 1 || sy1 < pgy - 1);
     Tex *e = NULL;
     int ndup = 0;
-    for (int k = 0; k < ntex; k++) {
-        Tex *c = &texs[k];
-        if (c->tex0 != key || c->texa != kta || c->clut_ver != cv) continue;
+    static int cand[MAX_TEX];
+    int ncand = tix_find(key, kta, cv, cand);
+    for (int j = 0; j < ncand; j++) {
+        Tex *c = &texs[cand[j]];
         int good = c->stamp >= max_ver_acc;
         if (!good && part && c->pst) {             /* the sampled pages up to date in this copy */
             good = 1;
@@ -2132,9 +2191,9 @@ static BeTex *tex_get(uint64_t t0, uint64_t texa, int *tw_out, int *th_out)
         if (!e || c->used > e->used) e = c;        /* the most recent copy */
     }
     uint64_t ct = tex_ctag(tbp, tbw, psm, tw, th);
-    for (int k = 0; k < ntex; k++) {               /* a copy decoded from what memory holds now */
-        Tex *c = &texs[k];
-        if (c->tex0 != key || c->texa != kta || c->clut_ver != cv || c->ctag != ct) continue;
+    for (int j = 0; j < ncand; j++) {              /* a copy decoded from what memory holds now */
+        Tex *c = &texs[cand[j]];
+        if (c->ctag != ct) continue;
         c->stamp = stamp; c->used = ++use_clock;
         if (c->pst) for (int i = 0; i < pgx * pgy; i++) c->pst[i] = stamp;
         cnt_ctag++; px_ctag += (uint64_t)tw * th; tl_how = "ctag";
@@ -2144,9 +2203,9 @@ static BeTex *tex_get(uint64_t t0, uint64_t texa, int *tw_out, int *th_out)
        oldest copy, the pages that changed */
     if (ndup < 4) e = NULL;
     else {
-        for (int k = 0; k < ntex; k++) {
-            Tex *c = &texs[k];
-            if (c->tex0 == key && c->texa == kta && c->clut_ver == cv && c->used < e->used) e = c;
+        for (int j = 0; j < ncand; j++) {
+            Tex *c = &texs[cand[j]];
+            if (c->used < e->used) e = c;
         }
     }
     uint64_t cid = 0;
@@ -2169,6 +2228,7 @@ static BeTex *tex_get(uint64_t t0, uint64_t texa, int *tw_out, int *th_out)
             tex_attach(e, i);
             e->tex0 = key; e->texa = kta; e->clut_ver = cv; e->stamp = stamp; e->used = ++use_clock; e->idx = clutted;
             e->tw = tw; e->th = th; e->ctag = ct; e->ndw = 0; e->direct = 0;
+            tix_set(e);
             cnt_pdec_hit++; px_pdec_hit += (uint64_t)tw * th; tl_how = "pool";
             return e->tex;
         }
@@ -2211,6 +2271,7 @@ static BeTex *tex_get(uint64_t t0, uint64_t texa, int *tw_out, int *th_out)
         e->pst = NULL;
         e->tex0 = key; e->texa = kta; e->clut_ver = cv; e->stamp = stamp; e->used = ++use_clock; e->idx = clutted;
         e->tw = tw; e->th = th; e->ctag = ct; e->ndw = 0;
+        tix_set(e);
         uint32_t *px = dec_buf((size_t)tw * th * 4);
         if (px) {
             if (psm == T8) for (int y = 0; y < th; y++) memcpy((uint8_t *)px + (size_t)y * tw, lin + (size_t)y * lst, (size_t)tw);
@@ -2227,7 +2288,7 @@ static BeTex *tex_get(uint64_t t0, uint64_t texa, int *tw_out, int *th_out)
             else e->tex = be_tex_new(tw, th, clutted ? BE_L8 : BE_RGBA8, px);
             if (e->pi) pool_name(e->pi - 1, cid);
         }
-        if (!e->tex) e->tex0 = TEX_NONE;
+        if (!e->tex) { e->tex0 = TEX_NONE; tix_set(e); }
         return e->tex;
     }
     gs_need_why = 1;
@@ -2314,6 +2375,7 @@ static BeTex *tex_get(uint64_t t0, uint64_t texa, int *tw_out, int *th_out)
     e->pst = NULL;
     e->tex0 = key; e->texa = kta; e->clut_ver = cv; e->stamp = stamp; e->used = ++use_clock; e->idx = clutted;
     e->tw = tw; e->th = th; e->ctag = ct; e->ndw = 0;
+    tix_set(e);
     uint32_t *px = dec_buf((size_t)tw * th * 4);
     if (px) {
         if (clutted) gs_decode_index(psm, tbp, tbw, 0, 0, tw, th, (uint8_t *)px, tw);
@@ -2323,7 +2385,7 @@ static BeTex *tex_get(uint64_t t0, uint64_t texa, int *tw_out, int *th_out)
         else e->tex = be_tex_new(tw, th, clutted ? BE_L8 : BE_RGBA8, px);
         if (e->pi) pool_name(e->pi - 1, cid);
     }
-    if (!e->tex) e->tex0 = TEX_NONE;
+    if (!e->tex) { e->tex0 = TEX_NONE; tix_set(e); }
     return e->tex;
 }
 
@@ -4077,6 +4139,8 @@ void ff12_gpu_stats(void)
         LOG("GS CLUT loads (--texpool): remembered %llu, read %llu\n", (unsigned long long)gs_clut_memo[0],
             (unsigned long long)gs_clut_memo[1]);
     }
+    LOG("GPU texture lookups (FF12_TEXIDX %d): %llu, candidates %llu (%d entries), index mismatches %llu\n", tix_mode,
+        (unsigned long long)cnt_tix_q, (unsigned long long)cnt_tix_cand, ntex, (unsigned long long)cnt_tix_bad);
     if (fc_on())
         LOG("GPU font cache (--fontcache) @frame %llu: texture pages unchanged in memory (not decoded) %llu (%llu px), "
             "snapshots taken %llu, pages kept %d, no room %llu\n", (unsigned long long)hle_frame,

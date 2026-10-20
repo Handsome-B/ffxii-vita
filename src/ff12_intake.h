@@ -44,6 +44,30 @@ static inline uint64_t ff12_img_hash(const uint8_t *p, size_t len)
     return ff12_img_hash_tail(ff12_img_hash_words(FF12_IMG_H0, p, len / 8), p + (len & ~(size_t)7), len & 7);
 }
 
+/* --texmgr N (host FF12_TEXMGR=N; default 0): uploads identified by their EE source (texture manager, TEXMGR step 2).
+   1: the EE source of DIRECT data begun by a DMA tag's VIF code is the EE address on the Vita's graphics threads too
+      (before, the ring copy's address: every --intake 2 key was new, no PATH2 upload ever hit);
+   2: as 1, and the IMAGE data of an upload whose bytes the --intake 2 cache holds (every byte compared equal) is not
+      copied on: the GS side reads the cache's copy by reference (no ring copy, no capture copy; the pending transfer
+      keeps the copy). Exact: the GS side gets the same bytes. Needs --intake 2 or 3. */
+extern int ff12_texmgr;
+int ff12_texmgr_on(void);
+/* a reference-counted copy of an upload's data (the --intake 2/3 cache's entries; immutable while shared: the
+   producer rewrites an entry's copy in place only when it is the only holder, else it takes a new one) */
+typedef struct TmBuf { volatile int refs; uint32_t len; uint32_t pad[2]; uint8_t data[]; } TmBuf;
+void ff12_tm_ref(TmBuf *b);
+void ff12_tm_unref(TmBuf *b);
+/* the IMAGE runs of the last ff12_intake_scan call that equal a cached copy: quadwords [q0, q0 + nq) of its data are
+   buf->data[off .. off + 16 nq) (each holds a reference for the caller to pass on or drop) */
+typedef struct { uint32_t q0, nq, off; TmBuf *buf; } TmSeg;
+int ff12_intake_segs(const TmSeg **s);
+extern uint64_t ff12_tm_st[8];                     /* producer: references, their bytes, copies on write, copies made,
+                                                      check mismatches; GS side: captures by reference, their bytes,
+                                                      captures copied while a reference was read */
+extern volatile int ff12_tm_live;                  /* copies alive */
+/* the GS side: a GIF stream whose data are a cached copy's (gs_gif, the capture by reference); drops the reference */
+void gs_gif_ref(int path, TmBuf *b, uint32_t off, uint32_t nq);
+
 /* stats (the log line: ff12_intake_log, every 50 vblanks with FF12_INTAKE_LOG) */
 extern uint64_t ff12_in_gif[4], ff12_in_img[4];    /* GS side: GIF bytes by PATH, of which IMAGE data */
 extern uint64_t ff12_in_trx[6];                    /* GS side: host->local transfers, captured bytes, hashed on the GS
