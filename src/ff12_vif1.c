@@ -1,9 +1,10 @@
 /* ff12_vif1.c - VIF1 and VU1 of the pack's renderer boundary: the VIF1 command stream (from hle_pack_gfx) unpacks
  * into VU1 data memory, uploads micro programs and starts them; a started program runs as its port-time
- * translation (work/patch/ff12_vu1.c: micro_gen --vu 1 of each micro-memory image the game uses, found by the
- * image's FNV-1a 64) or, for an image not translated yet, is captured to vu1/vu1img_<hash>.bin (+ its entries in
- * vu1/entries.txt) in the run directory for the next port step, and skipped. DIRECT data goes to the GS model
- * (PATH2), XGKICK to PATH1. */
+ * translation (work/patch/ff12_vu1.c: micro_gen --vu 1 units, each keyed by its entries and the uploaded code it
+ * needs - address, size, hash of the bytes - whatever else micro memory holds; see vu1_find) or, for an entry no
+ * unit matches, is captured to vu1img_<hash>.bin (+ vu1_entries.txt, + vu1_uploads.txt: the MPG uploads live in that
+ * image) in the run directory for the next port step (tools/ff12_vu1_build.py), and skipped. DIRECT data goes to the
+ * GS model (PATH2), XGKICK to PATH1. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -16,8 +17,17 @@
 extern int ff12_split_on, ff12_split_src;          /* debug: FF12_VIF1SPLIT (pack_main.c) */
 extern uint64_t ff12_split_mscal[2], ff12_split_unpack_qw[2];
 
-typedef struct { uint64_t hash; int (*run)(R5900Ctx *c, uint32_t addr); } Ff12Vu1Prog;
-extern const Ff12Vu1Prog ff12_vu1_progs[] __attribute__((weak));     /* generated: ends with { 0, 0 } */
+/* generated (work/patch/ff12_vu1.c): the units' requirements (micro memory holds `size` bytes at `addr` whose
+   hash64w is `hash`), the units (their requirements are ff12_vu1_unit_reqs[req0 .. req0 + nreq)) and the index
+   entry -> unit, sorted by entry, the most specific unit (most bytes required) first */
+typedef struct { uint16_t addr, size; uint64_t hash; } Ff12Vu1Req;
+typedef struct { int (*run)(R5900Ctx *c, uint32_t addr); uint64_t id; uint16_t req0, nreq; } Ff12Vu1Unit;
+typedef struct { uint16_t entry, unit; } Ff12Vu1Ent;
+extern const Ff12Vu1Req ff12_vu1_reqs[] __attribute__((weak));
+extern const uint16_t ff12_vu1_unit_reqs[] __attribute__((weak));
+extern const Ff12Vu1Unit ff12_vu1_units[] __attribute__((weak));
+extern const Ff12Vu1Ent ff12_vu1_ents[] __attribute__((weak));
+extern const unsigned ff12_vu1_nents __attribute__((weak)), ff12_vu1_nreqs __attribute__((weak));
 
 static R5900Ctx vu1;                               /* VU1 registers (its .vu0 member) */
 static uint8_t *micro, *data;                      /* VU1 micro (16 KB) and data (16 KB) memory */
@@ -173,8 +183,82 @@ static void img_rehash(void)
     mpg_chain_ok = 0;
 }
 
-/* debug (FF12_VU1PROF): a program's run, timed (with the GS work its XGKICKs do), by image and entry */
-static int vu1_prof_run(const Ff12Vu1Prog *p, uint32_t addr, const struct timespec *t0)
+/* the translation of an entry on the current micro memory: the first unit of that entry (most specific first) whose
+   requirements micro memory holds. Memoised by (image hash, entry) - the image hash names the whole of micro memory,
+   so a memo entry stays true for good - and each requirement's result by the image it was checked on: an MSCAL
+   costs a hash-table probe; a new (image, entry) hashes the required ranges once. */
+static struct { uint64_t img; uint32_t addr; const Ff12Vu1Unit *u; } vu1_memo[1024];
+static uint64_t *req_img;                          /* per requirement: the image hash it was last checked on ... */
+static uint8_t *req_ok;                            /* ... and the result */
+static const Ff12Vu1Unit *vu1_find(uint32_t addr)
+{
+    if (&ff12_vu1_nents == NULL) return NULL;            /* no generated table linked */
+    unsigned s = (unsigned)((img_hash ^ (img_hash >> 31) ^ addr * 0x9E3779B1u) & 1023);
+    if (vu1_memo[s].img == img_hash && vu1_memo[s].addr == addr + 1) return vu1_memo[s].u;
+    if (!req_img) {
+        req_img = calloc(ff12_vu1_nreqs + 1, sizeof *req_img);
+        req_ok = calloc(ff12_vu1_nreqs + 1, 1);
+    }
+    unsigned lo = 0, hi = ff12_vu1_nents;          /* the first index entry of addr */
+    while (lo < hi) {
+        unsigned mid = (lo + hi) / 2;
+        if (ff12_vu1_ents[mid].entry < addr) lo = mid + 1; else hi = mid;
+    }
+    const Ff12Vu1Unit *found = NULL;
+    for (; lo < ff12_vu1_nents && ff12_vu1_ents[lo].entry == addr && !found; lo++) {
+        const Ff12Vu1Unit *u = &ff12_vu1_units[ff12_vu1_ents[lo].unit];
+        int ok = 1;
+        for (unsigned k = 0; k < u->nreq && ok; k++) {
+            unsigned r = ff12_vu1_unit_reqs[u->req0 + k];
+            if (req_img[r] != img_hash || !req_ok[r]) {   /* req_ok: 0 not checked on this image, 1 no, 2 yes */
+                const Ff12Vu1Req *q = &ff12_vu1_reqs[r];
+                req_img[r] = img_hash;
+                req_ok[r] = q->addr + q->size <= 16384 && hash64w(micro + q->addr, q->size) == q->hash ? 2 : 1;
+            }
+            ok = req_ok[r] == 2;
+        }
+        if (ok) found = u;
+    }
+    vu1_memo[s].img = img_hash;
+    vu1_memo[s].addr = addr + 1;
+    vu1_memo[s].u = found;
+    return found;
+}
+
+/* the MPG uploads live in micro memory (an overlapping upload clips the older ones), written with a captured image
+   (vu1_uploads.txt): the pieces tools/ff12_vu1_build.py keys that capture's translation by. An MPG only logs its range
+   (mpg_log: the last 64); the live table is worked out from the log when an image is captured (older uploads are not
+   in it: the build tool then finds them as ELF packets) */
+static struct { uint16_t a, n; } mpg_ring[64], live[32];
+static uint32_t mpg_ring_n;
+static int nlive;
+static inline void mpg_log(uint32_t a, uint32_t n)
+{
+    mpg_ring[mpg_ring_n & 63].a = (uint16_t)a;
+    mpg_ring[mpg_ring_n++ & 63].n = (uint16_t)n;
+}
+static void live_note(uint32_t a, uint32_t n)
+{
+    uint32_t e = a + n;
+    for (int i = 0; i < nlive; i++) {
+        uint32_t la = live[i].a, le = la + live[i].n;
+        if (le <= a || la >= e) continue;
+        if (la == a && le == e) return;            /* the same upload again */
+        if (la < a && le > e && nlive < 32) {      /* split: the part after the new one is a piece of its own */
+            live[nlive].a = (uint16_t)e;
+            live[nlive++].n = (uint16_t)(le - e);
+        }
+        if (la < a) live[i].n = (uint16_t)(a - la);
+        else if (le > e) { live[i].a = (uint16_t)e; live[i].n = (uint16_t)(le - e); }
+        else { live[i--] = live[--nlive]; }        /* covered: removed */
+    }
+    if (nlive == 32) { live[0] = live[--nlive]; } /* full: one goes (a capture then keys by ELF packets) */
+    live[nlive].a = (uint16_t)a;
+    live[nlive++].n = (uint16_t)n;
+}
+
+/* debug (FF12_VU1PROF): a program's run, timed (with the GS work its XGKICKs do), by unit and entry */
+static int vu1_prof_run(const Ff12Vu1Unit *p, uint32_t addr, const struct timespec *t0)
 {
     static struct { uint64_t hash; uint32_t addr; uint64_t ns, n; } tab[64];
     static uint64_t last;
@@ -183,8 +267,8 @@ static int vu1_prof_run(const Ff12Vu1Prog *p, uint32_t addr, const struct timesp
     clock_gettime(CLOCK_MONOTONIC, &t1);
     uint64_t ns = (uint64_t)(t1.tv_sec - t0->tv_sec) * 1000000000ull + (uint64_t)(t1.tv_nsec - t0->tv_nsec);
     int k = 0;
-    while (k < 64 && tab[k].n && !(tab[k].hash == p->hash && tab[k].addr == addr)) k++;
-    if (k < 64) { tab[k].hash = p->hash; tab[k].addr = addr; tab[k].ns += ns; tab[k].n++; }
+    while (k < 64 && tab[k].n && !(tab[k].hash == p->id && tab[k].addr == addr)) k++;
+    if (k < 64) { tab[k].hash = p->id; tab[k].addr = addr; tab[k].ns += ns; tab[k].n++; }
     if (hle_frame >= last + 600) {
         last = hle_frame;
         LOG("VU1PROF f%llu:", (unsigned long long)hle_frame);
@@ -270,13 +354,7 @@ static void mscal(uint32_t addr)
     static uint8_t cap_data[16384];
     static R5900VU0 cap_regs;
     if (capturing) { memcpy(cap_data, data, sizeof cap_data); cap_regs = vu1.vu0; cap_kick3c = 0; }
-    static const Ff12Vu1Prog *lp;                  /* the program of the last image looked up */
-    static uint64_t lh;
-    if (&ff12_vu1_progs[0] != NULL && (!lp || lh != img_hash)) {
-        lp = NULL;
-        lh = img_hash;
-        for (const Ff12Vu1Prog *p = ff12_vu1_progs; p->run; p++) if (p->hash == img_hash) { lp = p; break; }
-    }
+    const Ff12Vu1Unit *lp = vu1_find(addr);        /* the translation of this entry on this micro memory */
     extern int ff12_native_pre(const R5900VU0 *r, const uint8_t *micro, const uint8_t *data, uint64_t img,
                                uint32_t addr, uint32_t top);
     extern void ff12_native_post(const uint8_t *data);
@@ -328,7 +406,7 @@ static void mscal(uint32_t addr)
     int skip = 0;
     for (int k = 0; k < nskip; k++) if (skip_img[k] == img_hash && skip_addr[k] == addr) skip = 1;
     if (lp && !skip)
-        for (const Ff12Vu1Prog *p = lp; p == lp; p++)
+        for (const Ff12Vu1Unit *p = lp; p == lp; p++)
             if (vu1_ran(vprof ? vu1_prof_run(p, addr, &vt0) : p->run(&vu1, addr), addr)) {
                 ff12_vu1_stats[1]++;
                 if (nchk) ff12_native_post(data);
@@ -366,6 +444,17 @@ static void mscal(uint32_t addr)
         static FILE *ents;
         if (!ents) ents = fopen("vu1_entries.txt", "a");
         if (ents) { fprintf(ents, "%016llx 0x%x\n", (unsigned long long)img_hash, addr); fflush(ents); }
+        static FILE *ups;                          /* the live uploads of the image (the pieces of its translation) */
+        if (!ups) ups = fopen("vu1_uploads.txt", "a");
+        if (ups) {
+            fprintf(ups, "%016llx", (unsigned long long)img_hash);
+            nlive = 0;
+            for (uint32_t k = mpg_ring_n > 64 ? mpg_ring_n - 64 : 0; k < mpg_ring_n; k++)
+                live_note(mpg_ring[k & 63].a, mpg_ring[k & 63].n);
+            for (int k = 0; k < nlive; k++) fprintf(ups, " %x:%x", live[k].a, live[k].n);
+            fprintf(ups, "\n");
+            fflush(ups);
+        }
         LOG("VU1 image %016llx entry 0x%x not translated -> %s: %s\n", (unsigned long long)img_hash, addr, name,
             saved ? "saved" : "NOT saved");
     }
@@ -722,9 +811,12 @@ static void vif1_cmd(uint32_t w, const uint32_t *d, const uint8_t *dsrc)
             uint32_t a = (imm * 8u) & 0x3FFF, nb = 8u * (num ? num : 256);
             if (a + nb <= 0x4000) {                              /* the same program again: nothing to hash */
                 if (memcmp(micro + a, d, nb)) { memcpy(micro + a, d, nb); mpg_note(a, d, nb, 1); }
+                mpg_log(a, nb);
             } else {
                 for (uint32_t k = 0; k < nb; k++) micro[(a + k) & 0x3FFF] = ((const uint8_t *)d)[k];
                 mpg_note(a, d, nb, 0);
+                mpg_log(a, 0x4000 - a);
+                mpg_log(0, a + nb - 0x4000);
             }
             ff12_vu1_stats[5]++;
             break;
