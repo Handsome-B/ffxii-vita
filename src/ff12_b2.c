@@ -1,0 +1,483 @@
+/* ff12_b2.c - path B, step B2: render mode 1's draw calls batched on the VIF1 side into self-contained records (see
+ * ff12_b2.h). This file is the VIF1 side: the register shadow (B1's B side without its GS memory), the batch being
+ * built, the barriers, and the hand-over (a direct call on the host and with --gsthread 0/1, a ring record with
+ * --gsthread 2).
+ *
+ * Exactness: a record holds the key, uniforms, vertices, indices, extents and soft boundaries ff12_gpu_native_tris
+ * would have made from the same calls, and the GS side draws it before anything that came after its last call
+ * can draw, read a texture or CLUT it uses, or change the GS model's PRIM / vertex queue (the barriers). Where B2 ends
+ * a batch the GS model would have continued (a barrier, the vblank), the triangles are drawn in the same order with
+ * the same state; only a two-pass alpha-test batch whose triangles overlap across that point could differ (the
+ * second pass of the earlier ones then comes before the later ones' first: the hardware's per-primitive order).
+ *
+ * Host debug: FF12_B2CHECK=1 compares each call's key from the shadow with the GS model's (host without the GS thread:
+ * the GS model has taken everything before the call); FF12_B2STAT=1 logs the counters every 600 vblanks. */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "hle.h"
+#include "ff12_gs.h"
+#include "ff12_gpu.h"
+#include "ff12_b2.h"
+#include "ff12_icount.h"
+
+int ff12_b2_opt = -1;
+int ff12_b2_live;
+static int b2_state = -1;                          /* -1 not read, else the mode (0 off, 1 render mode 1) */
+static int b2_check, b2_stat;
+
+enum { CT32 = 0, CT24 = 1, CT16 = 2, CT16S = 10, T8 = 19, T4 = 20, T8H = 27, T4HL = 36, T4HH = 44,
+       Z32 = 48, Z24 = 49, Z16 = 50, Z16S = 58 };
+#define BATCH_V 6144                               /* as ff12_gpu.c's */
+#define MAX_SOFT 2048
+
+int ff12_gpu_keynorm_on(void);                     /* ff12_gpu.c */
+
+/* counters (the VIF1 side; read by the log line) */
+enum { BR_PRIM, BR_KICK, BR_TRX, BR_CLUT, BR_NATIVE, BR_SYNC, BR_N };
+static const char *const br_name[BR_N] = {"PRIM write", "vertex kick", "transfer", "CLUT load", "other native call",
+                                          "vblank / present"};
+static uint64_t c_calls, c_tris, c_batches, c_verts, c_fallback, c_soft, c_bar[BR_N], c_end_key, c_end_uni,
+                c_end_room, c_end_kind, c_clut_pass, c_calls2, c_tris2, c_fallback2, c_chk, c_chk_bad, c_pk[2][2], c_pk_qw[2][2];
+
+/* ------------------------------------------------------------------ the register shadow (B1's, without memory) */
+typedef struct {
+    uint64_t prim, prmodecont, prmode, tex0[2], clamp[2], xyoffset[2], texa, scissor[2], alpha[2], colclamp, test[2],
+             pabe, fba[2], frame[2], zbuf[2];
+} B2Regs;
+static B2Regs br;
+typedef struct { int active; uint32_t nloop, nreg, flg, regi, eop; uint64_t regs; } BGif;
+static BGif bg[4];
+static unsigned bar;                               /* barrier events in the packet being read (1 << BR_*) */
+
+static void reg(int r, uint64_t v)
+{
+    switch (r) {
+    case 0x00: br.prim = v; bar |= 1u << BR_PRIM; break;
+    case 0x04: case 0x05: case 0x0c: case 0x0d: bar |= 1u << BR_KICK; break;
+    case 0x06: case 0x07: br.tex0[r - 6] = v; if ((v >> 61) & 7) bar |= 1u << BR_CLUT; break;
+    case 0x08: case 0x09: br.clamp[r - 8] = v; break;
+    case 0x16: case 0x17: {                        /* TEX2: TEX0's PSM, CBP, CPSM, CSM, CSA, CLD */
+        uint64_t m = (63ull << 20) | (0x3FFFull << 37) | (15ull << 51) | (1ull << 55) | (31ull << 56) | (7ull << 61);
+        br.tex0[r - 0x16] = (br.tex0[r - 0x16] & ~m) | (v & m);
+        if ((v >> 61) & 7) bar |= 1u << BR_CLUT;
+        break;
+    }
+    case 0x18: case 0x19: br.xyoffset[r - 0x18] = v; break;
+    case 0x1a: br.prmodecont = v; break;
+    case 0x1b: br.prmode = v; break;
+    case 0x3b: br.texa = v; break;
+    case 0x40: case 0x41: br.scissor[r - 0x40] = v; break;
+    case 0x42: case 0x43: br.alpha[r - 0x42] = v; break;
+    case 0x46: br.colclamp = v; break;
+    case 0x47: case 0x48: br.test[r - 0x47] = v; break;
+    case 0x49: br.pabe = v; break;
+    case 0x4a: case 0x4b: br.fba[r - 0x4a] = v; break;
+    case 0x4c: case 0x4d: br.frame[r - 0x4c] = v; break;
+    case 0x4e: case 0x4f: br.zbuf[r - 0x4e] = v; break;
+    case 0x53: case 0x54: bar |= 1u << BR_TRX; break;   /* TRXDIR, HWREG */
+    default: break;                                /* (the GS model's other registers: plain stores, or none) */
+    }
+}
+
+static void qword(int path, const uint8_t *q)
+{
+    BGif *g = &bg[path];
+    uint64_t lo, hi;
+    memcpy(&lo, q, 8);
+    memcpy(&hi, q + 8, 8);
+    if (!g->active) {                              /* a GIFtag */
+        g->nloop = (uint32_t)(lo & 0x7FFF);
+        g->eop = (uint32_t)(lo >> 15) & 1;
+        g->flg = (uint32_t)(lo >> 58) & 3;
+        g->nreg = (uint32_t)(lo >> 60) & 15;
+        if (!g->nreg) g->nreg = 16;
+        g->regs = hi;
+        g->regi = 0;
+        if ((lo >> 46) & 1) reg(0x00, (lo >> 47) & 0x7FF);
+        g->active = g->nloop != 0;
+        return;
+    }
+    if (g->flg == 0) {                             /* PACKED */
+        int r = (int)((g->regs >> (4 * g->regi)) & 15);
+        switch (r) {
+        case 0x0: reg(0x00, lo & 0x7FF); break;
+        case 0x1: case 0x2: case 0x3: case 0xa: case 0xf: break;
+        case 0x4: reg((hi >> 47) & 1 ? 0x0c : 0x04, 0); break;
+        case 0x5: reg((hi >> 47) & 1 ? 0x0d : 0x05, 0); break;
+        case 0xe: reg((int)(hi & 0xFF), lo); break;
+        default: reg(r, lo); break;
+        }
+        if (++g->regi == g->nreg) { g->regi = 0; if (--g->nloop == 0) g->active = 0; }
+    } else if (g->flg == 1) {                      /* REGLIST */
+        for (int k = 0; k < 2 && g->active; k++) {
+            int r = (int)((g->regs >> (4 * g->regi)) & 15);
+            if (r != 0xe && r != 0xf) reg(r, k ? hi : lo);
+            if (++g->regi == g->nreg) { g->regi = 0; if (--g->nloop == 0) g->active = 0; }
+        }
+    } else {                                       /* IMAGE */
+        bar |= 1u << BR_TRX;
+        if (--g->nloop == 0) g->active = 0;
+    }
+}
+
+/* ------------------------------------------------------------------ the batch key (ff12_gpu.c's key_of / key_norm) */
+typedef struct { uint64_t frame, zbuf, test, alpha, scissor, fba, pabe, colclamp, tex0, clamp, texa; uint32_t bits, pad; } BKey;
+static void key_of(BKey *k, uint32_t attr, int c)
+{
+    memset(k, 0, sizeof *k);
+    k->frame = br.frame[c]; k->zbuf = br.zbuf[c]; k->test = br.test[c]; k->alpha = br.alpha[c];
+    k->scissor = br.scissor[c]; k->fba = br.fba[c]; k->pabe = br.pabe; k->colclamp = br.colclamp;
+    k->bits = attr & (16 | 64 | 256);
+    if (attr & 16) { k->tex0 = br.tex0[c]; k->clamp = br.clamp[c]; k->texa = br.texa; }
+}
+static void key_norm(BKey *k)
+{
+    k->fba &= 1;
+    k->pabe = k->colclamp = 0;
+    if (!(k->test & (1ull << 14))) k->test &= ~(1ull << 15);
+    if (!(k->test & 1)) k->test &= ~0x3FFEull;
+    if (!(k->bits & 64)) k->alpha = 0;
+    else if (((k->alpha >> 4) & 3) != 2) k->alpha &= 0xFFull;
+    if (!(k->bits & 16)) { k->bits &= ~256u; return; }
+    int psm = (int)((k->tex0 >> 20) & 63);
+    int pal = psm == T8 || psm == T8H || psm == T4 || psm == T4HL || psm == T4HH, p4 = pal && psm != T8 && psm != T8H;
+    k->tex0 &= 0x1FFFFFFFFFull | (p4 ? 31ull << 56 : 0);
+    if (psm == CT32) k->texa = 0;
+    if ((k->clamp & 3) < 2) k->clamp &= ~(0xFFFFFull << 4);
+    if (((k->clamp >> 2) & 3) < 2) k->clamp &= ~(0xFFFFFull << 24);
+}
+/* ------------------------------------------------------------------ the batch being built */
+static struct {
+    int n;                                         /* calls in it (0: none) */
+    BKey kn, kr, kr0;                              /* its key (normalised as the GS side does), the last / first call's raw key */
+    int kind;                                      /* 1 render mode 1, 2 render mode 2 */
+    BeNative u;
+    BeNative2 u2;
+    uint64_t last_prim;
+    uint32_t nv, ni, ntri, nsoft;
+    float ext[4];                                  /* the current segment's extents */
+    int keynorm;
+} pb;
+static uint8_t pv[BATCH_V * sizeof(VtxN2)];         /* VtxN or VtxN2 */
+static uint16_t pidx[3 * BATCH_V];
+static B2Soft psoft[MAX_SOFT];
+static uint8_t *rec_buf;
+static uint32_t rec_cap;
+
+static void ext_reset(float *e) { e[0] = e[2] = 1e30f; e[1] = e[3] = -1e30f; }
+
+static void send(void)
+{
+    if (!pb.n) return;
+    uint32_t nb = b2_rec_bytes((uint32_t)pb.kind, pb.nsoft, pb.nv, pb.ni);
+    if (nb > rec_cap) {
+        free(rec_buf);
+        rec_cap = nb + 4096;
+        rec_buf = malloc(rec_cap);
+        if (!rec_buf) { LOG("B2: no memory for a record (%u bytes)\n", nb); abort(); }
+    }
+    B2Hdr *h = (B2Hdr *)rec_buf;
+    memset(h, 0, sizeof *h);
+    h->frame = pb.kr.frame; h->zbuf = pb.kr.zbuf; h->test = pb.kr.test; h->alpha = pb.kr.alpha;
+    h->scissor = pb.kr.scissor; h->fba = pb.kr.fba; h->pabe = pb.kr.pabe; h->colclamp = pb.kr.colclamp;
+    h->tex0 = pb.kr.tex0; h->clamp = pb.kr.clamp; h->texa = pb.kr.texa;
+    {
+        const BKey *a = &pb.kr0;
+        uint64_t r0[11] = {a->frame, a->zbuf, a->test, a->alpha, a->scissor, a->fba, a->pabe, a->colclamp, a->tex0, a->clamp, a->texa};
+        memcpy(h->r0, r0, sizeof r0);
+    }
+    h->last_prim = pb.last_prim;
+    h->prim_bits = pb.kr.bits;
+    h->nv = pb.nv; h->ni = pb.ni; h->ntri = pb.ntri; h->nsoft = pb.nsoft; h->ncalls = (uint32_t)pb.n;
+    memcpy(h->ext, pb.ext, sizeof h->ext);
+    h->kind = (uint32_t)pb.kind;
+    if (pb.kind == 2) h->u2 = pb.u2;
+    else h->u = pb.u;
+    uint8_t *p = rec_buf + sizeof *h;
+    memcpy(p, psoft, pb.nsoft * sizeof(B2Soft)); p += pb.nsoft * sizeof(B2Soft);
+    memcpy(p, pv, pb.nv * b2_vtx_bytes((uint32_t)pb.kind)); p += pb.nv * b2_vtx_bytes((uint32_t)pb.kind);
+    memcpy(p, pidx, pb.ni * 2u);
+    c_batches++;
+    c_verts += pb.nv;
+    pb.n = 0;
+    if (ff12_gs_fwd && ff12_gsq_b2) ff12_gsq_b2(rec_buf, nb);
+    else ICW(ff12_ic_gs, ff12_ic_n_gs, gs_b2_native(rec_buf));
+}
+
+/* a barrier: the queued batch goes to the GS side first (bits: the events) */
+static void barrier(unsigned bits)
+{
+    if (!pb.n) return;
+    /* (a CLUT load is always one: the GS model decides at the load whether the queued batch is drawn first - it may draw
+       where the CLUT is read - and it must have the batch queued then) */
+    for (int k = 0; k < BR_N; k++) if (bits & (1u << k)) { c_bar[k]++; break; }
+    send();
+}
+
+static void stat_log(void)
+{
+    static uint64_t last;
+    if (!b2_stat || hle_frame < last + 600) return;
+    last = hle_frame;
+    ff12_b2_report();
+}
+
+/* ------------------------------------------------------------------ the hooks */
+int ff12_b2_init(void)
+{
+    if (b2_state >= 0) return b2_state;
+    const char *e = getenv("FF12_B2");
+    int m = ff12_b2_opt >= 0 ? ff12_b2_opt : e ? atoi(e) : 0;
+    b2_state = m <= 0 ? 0 : m >= 2 ? 2 : 1;
+    b2_check = getenv("FF12_B2CHECK") != NULL;
+    b2_stat = getenv("FF12_B2STAT") != NULL;
+    if (b2_state) {
+        LOG("B2: --b2 %d: render mode 1%s drawn from the VIF1 side's batch records\n", m,
+            b2_state >= 2 ? " and render mode 2" : "");
+        ff12_b2_live = 1;
+        ext_reset(pb.ext);
+    }
+    return b2_state;
+}
+
+void ff12_b2_gif(int path, const uint8_t *d, uint32_t nq)
+{
+    path &= 3;
+    BGif *g = &bg[path];
+    bar = 0;
+    for (uint32_t i = 0; i < nq;) {
+        if (g->active && g->flg >= 2) {            /* IMAGE data: skipped (a transfer: a barrier) */
+            uint32_t m = nq - i < g->nloop ? nq - i : g->nloop;
+            bar |= 1u << BR_TRX;
+            g->nloop -= m;
+            if (!g->nloop) g->active = 0;
+            i += m;
+            continue;
+        }
+        qword(path, d + 16 * (size_t)i);
+        i++;
+    }
+    c_pk[0][bar == 0]++; c_pk_qw[0][bar == 0] += nq;   /* (GIF packets: register-only or not, with a batch queued) */
+    if (bar) barrier(bar);
+}
+
+void ff12_b2_path1(const uint8_t *vu1mem, uint32_t qw)
+{
+    BGif *g = &bg[1];
+    g->active = 0;
+    bar = 0;
+    for (int guard = 0; guard < 1024; guard++) {
+        const uint8_t *q = vu1mem + 16 * (qw & 0x3FF);
+        int was_tag = !g->active;
+        qword(1, q);
+        qw++;
+        if (!g->active && g->eop) break;
+        (void)was_tag;
+    }
+    c_pk[1][bar == 0]++;
+    if (bar) barrier(bar);
+}
+
+void ff12_b2_native_other(uint64_t prim)
+{
+    br.prim = prim;
+    barrier(1u << BR_NATIVE);
+}
+
+void ff12_b2_sync(void)
+{
+    stat_log();
+    barrier(1u << BR_SYNC);
+}
+
+/* host FF12_B2CHECK (no GS thread): the GS model has taken everything before this call: the same key? */
+static void check_key(const BKey *kr, uint32_t attr, int c)
+{
+    BKey kg;
+    memset(&kg, 0, sizeof kg);
+    kg.frame = gs_regs.frame[c]; kg.zbuf = gs_regs.zbuf[c]; kg.test = gs_regs.test[c]; kg.alpha = gs_regs.alpha[c];
+    kg.scissor = gs_regs.scissor[c]; kg.fba = gs_regs.fba[c]; kg.pabe = gs_regs.pabe; kg.colclamp = gs_regs.colclamp;
+    kg.bits = attr & (16 | 64 | 256);
+    if (attr & 16) { kg.tex0 = gs_regs.tex0[c]; kg.clamp = gs_regs.clamp[c]; kg.texa = gs_regs.texa; }
+    c_chk++;
+    if (memcmp(&kg, kr, sizeof kg) || gs_regs.xyoffset[c] != br.xyoffset[c]) {
+        if (c_chk_bad++ < 20)
+            LOG("B2CHECK f%llu: the shadow's key differs from the GS model's: FRAME %llx/%llx TEX0 %llx/%llx TEST %llx/%llx "
+                "ALPHA %llx/%llx XYOFFSET %llx/%llx\n", (unsigned long long)hle_frame, (unsigned long long)kr->frame,
+                (unsigned long long)kg.frame, (unsigned long long)kr->tex0, (unsigned long long)kg.tex0,
+                (unsigned long long)kr->test, (unsigned long long)kg.test, (unsigned long long)kr->alpha,
+                (unsigned long long)kg.alpha, (unsigned long long)br.xyoffset[c], (unsigned long long)gs_regs.xyoffset[c]);
+    }
+}
+
+/* the soft boundary of a raw key change under an equal normalised key (ff12_gpu.c key_soft); 0: no room (send) */
+static int soft_point(void)
+{
+    if (pb.nsoft >= MAX_SOFT) return 0;
+    B2Soft *sp = &psoft[pb.nsoft++];
+    sp->v = pb.nv; sp->i = pb.ni;
+    memcpy(sp->ext, pb.ext, sizeof sp->ext);
+    ext_reset(pb.ext);
+    c_soft++;
+    return 1;
+}
+
+int ff12_b2_m2(uint64_t prim, const BeNative2 *u0, const VtxN2 *v, int nv, const uint16_t *idx, int ni)
+{
+    if (b2_state < 2) return 0;
+    br.prim = prim;                                /* (gs_native_vs2 writes PRIM first) */
+    if (!ff12_gpu_on || !ff12_gpu_native2_ok() || nv <= 0 || ni < 3 || nv > BATCH_V || ni > 3 * BATCH_V) {
+        barrier(1u << BR_NATIVE);
+        c_fallback2++;
+        return 0;
+    }
+    int type = (int)(prim & 7);
+    int ctxt = (br.prmodecont & 1) ? (int)((prim >> 9) & 1) : (int)((br.prmode >> 9) & 1);
+    uint32_t attr = (br.prmodecont & 1) ? (uint32_t)prim : (((uint32_t)br.prmode & ~7u) | (uint32_t)type);
+    BKey kr, kn;
+    key_of(&kr, attr, ctxt);
+    kn = kr;
+    int norm = ff12_gpu_keynorm_on();
+    if (norm) key_norm(&kn);
+    if (b2_check && !ff12_gs_fwd) check_key(&kr, attr, ctxt);
+    BeNative2 u = *u0;
+    int zpsm = (int)((kn.zbuf >> 24) & 15) | 0x30;
+    u.xf[0] = (float)(br.xyoffset[ctxt] & 0xFFFF) / 16.0f;
+    u.xf[1] = (float)((br.xyoffset[ctxt] >> 32) & 0xFFFF) / 16.0f;
+    u.xf[2] = 0.5f - 1.0f / 64.0f;
+    u.xf[3] = zpsm == Z24 ? 1.0f / 16777216.0f : (zpsm == Z16 || zpsm == Z16S) ? 1.0f / 65536.0f : 1.0f / 4294967296.0f;
+    int go_on = pb.n > 0;                          /* (as ff12_gpu_native2_tris) */
+    if (go_on && pb.kind != 2) { go_on = 0; c_end_kind++; }
+    else if (go_on && memcmp(&kn, &pb.kn, sizeof kn)) { go_on = 0; c_end_key++; }
+    else if (go_on && (pb.nv + (uint32_t)nv > BATCH_V || pb.ni + (uint32_t)ni > 3u * BATCH_V)) { go_on = 0; c_end_room++; }
+    else if (go_on && memcmp(&u, &pb.u2, sizeof u)) { go_on = 0; c_end_uni++; }
+    if (go_on && norm && memcmp(&kr, &pb.kr, sizeof kr) && !soft_point()) { send(); go_on = 0; }
+    if (!go_on) {
+        send();
+        pb.kind = 2;
+        pb.kn = kn;
+        pb.kr0 = kr;
+        pb.u2 = u;
+        pb.nv = pb.ni = pb.ntri = pb.nsoft = 0;
+        pb.keynorm = norm;
+        ext_reset(pb.ext);
+    }
+    pb.kr = kr;
+    pb.last_prim = prim;
+    uint16_t base = (uint16_t)pb.nv;
+    memcpy((VtxN2 *)pv + pb.nv, v, (size_t)nv * sizeof *v);
+    pb.nv += (uint32_t)nv;
+    for (int i = 0; i < ni; i++) pidx[pb.ni + (uint32_t)i] = (uint16_t)(base + idx[i]);
+    pb.ni += (uint32_t)ni;
+    for (int i = 0; i < nv; i++) {                 /* the texels sampled (Q = 1) */
+        if (v[i].s < pb.ext[0]) pb.ext[0] = v[i].s;
+        if (v[i].s > pb.ext[1]) pb.ext[1] = v[i].s;
+        if (v[i].t < pb.ext[2]) pb.ext[2] = v[i].t;
+        if (v[i].t > pb.ext[3]) pb.ext[3] = v[i].t;
+    }
+    pb.ntri += (uint32_t)(ni / 3);
+    pb.n++;
+    c_calls2++;
+    c_tris2 += (uint64_t)(ni / 3);
+    return 1;
+}
+
+int ff12_b2_m1(uint64_t prim, const BeNative *u0, const VtxN *v, int nv)
+{
+    br.prim = prim;                                /* (gs_native_vs writes PRIM first) */
+    int type = (int)(prim & 7), ntri = type == 3 ? nv / 3 : nv - 2;
+    if (!ff12_gpu_on || !ff12_gpu_native_ok() || nv < 3 || ntri <= 0 || nv > BATCH_V) {
+        barrier(1u << BR_NATIVE);                  /* as before (the GS model sets PRIM, draws nothing or all) */
+        c_fallback++;
+        return 0;
+    }
+    int ctxt = (br.prmodecont & 1) ? (int)((prim >> 9) & 1) : (int)((br.prmode >> 9) & 1);
+    uint32_t attr = (br.prmodecont & 1) ? (uint32_t)prim : (((uint32_t)br.prmode & ~7u) | (uint32_t)type);
+    BKey kr, kn;
+    key_of(&kr, attr, ctxt);
+    kn = kr;
+    int norm = ff12_gpu_keynorm_on();
+    if (norm) key_norm(&kn);
+    if (b2_check && !ff12_gs_fwd) check_key(&kr, attr, ctxt);
+    BeNative u = *u0;
+    int zpsm = (int)((kn.zbuf >> 24) & 15) | 0x30;
+    u.xf[0] = (float)(br.xyoffset[ctxt] & 0xFFFF) / 16.0f;
+    u.xf[1] = (float)((br.xyoffset[ctxt] >> 32) & 0xFFFF) / 16.0f;
+    u.xf[2] = 0.5f - 1.0f / 64.0f;                 /* as put() */
+    u.xf[3] = zpsm == Z24 ? 1.0f / 16777216.0f : (zpsm == Z16 || zpsm == Z16S) ? 1.0f / 65536.0f : 1.0f / 4294967296.0f;
+    int go_on = pb.n > 0;
+    if (go_on && pb.kind != 1) { go_on = 0; c_end_kind++; }
+    else if (go_on && memcmp(&kn, &pb.kn, sizeof kn)) { go_on = 0; c_end_key++; }
+    else if (go_on && (pb.nv + (uint32_t)nv > BATCH_V || pb.ni + 3u * (uint32_t)ntri > 3u * BATCH_V)) { go_on = 0; c_end_room++; }
+    else if (go_on && memcmp(&u, &pb.u, sizeof u)) { go_on = 0; c_end_uni++; }
+    if (go_on && norm && memcmp(&kr, &pb.kr, sizeof kr)) {   /* a raw key change: a soft boundary (ff12_gpu.c key_soft) */
+        if (pb.nsoft < MAX_SOFT) {
+            B2Soft *s = &psoft[pb.nsoft++];
+            s->v = pb.nv; s->i = pb.ni;
+            memcpy(s->ext, pb.ext, sizeof s->ext);
+            ext_reset(pb.ext);
+            c_soft++;
+        } else { send(); go_on = 0; }
+    }
+    if (!go_on) {
+        send();
+        pb.kind = 1;
+        pb.kn = kn;
+        pb.kr0 = kr;
+        pb.u = u;
+        pb.nv = pb.ni = pb.ntri = pb.nsoft = 0;
+        pb.keynorm = norm;
+        ext_reset(pb.ext);
+    }
+    pb.kr = kr;
+    pb.last_prim = prim;
+    uint16_t base = (uint16_t)pb.nv;
+    memcpy((VtxN *)pv + pb.nv, v, (size_t)nv * sizeof *v);
+    pb.nv += (uint32_t)nv;
+    uint16_t *o = pidx + pb.ni;
+    for (int t = 0; t < ntri; t++, o += 3) {
+        if (type == 3) { o[0] = (uint16_t)(base + 3 * t); o[1] = (uint16_t)(base + 3 * t + 1); o[2] = (uint16_t)(base + 3 * t + 2); }
+        else if (type == 5) { o[0] = base; o[1] = (uint16_t)(base + t + 1); o[2] = (uint16_t)(base + t + 2); }
+        else { o[0] = (uint16_t)(base + t); o[1] = (uint16_t)(base + t + 1); o[2] = (uint16_t)(base + t + 2); }
+    }
+    pb.ni += 3u * (uint32_t)ntri;
+    if (attr & 16)                                 /* the texels sampled (S/Q, T/Q), as ff12_gpu_native_tris */
+        for (int i = 0; i < nv; i++) {
+            float q = v[i].q != 0.0f ? v[i].q : 1.0f, s = (v[i].s + u.par[1]) / q, t = (v[i].t + u.par[2]) / q;
+            if (s < pb.ext[0]) pb.ext[0] = s;
+            if (s > pb.ext[1]) pb.ext[1] = s;
+            if (t < pb.ext[2]) pb.ext[2] = t;
+            if (t > pb.ext[3]) pb.ext[3] = t;
+        }
+    pb.ntri += (uint32_t)ntri;
+    pb.n++;
+    c_calls++;
+    c_tris += (uint64_t)ntri;
+    return 1;
+}
+
+void ff12_b2_report(void)
+{
+    if (!b2_state) return;
+    LOG("B2 f%llu: render mode 1: %llu calls, %llu triangles in %llu batch records (%.1f calls each, %llu vertices); "
+        "not taken %llu; batches ended by key %llu, uniforms %llu, room %llu; soft boundaries %llu; barriers: %s %llu, "
+        "%s %llu, %s %llu, %s %llu, %s %llu, %s %llu (CLUT loads passed %llu)%s\n",
+        (unsigned long long)hle_frame, (unsigned long long)c_calls, (unsigned long long)c_tris,
+        (unsigned long long)c_batches, c_batches ? (double)c_calls / (double)c_batches : 0.0, (unsigned long long)c_verts,
+        (unsigned long long)c_fallback, (unsigned long long)c_end_key, (unsigned long long)c_end_uni,
+        (unsigned long long)c_end_room, (unsigned long long)c_soft, br_name[0], (unsigned long long)c_bar[0], br_name[1],
+        (unsigned long long)c_bar[1], br_name[2], (unsigned long long)c_bar[2], br_name[3], (unsigned long long)c_bar[3],
+        br_name[4], (unsigned long long)c_bar[4], br_name[5], (unsigned long long)c_bar[5],
+        (unsigned long long)c_clut_pass, b2_check ? "" : "");
+    LOG("B2 f%llu: render mode 2: %llu passes, %llu triangles, not taken %llu; batches ended by kind %llu\n",
+        (unsigned long long)hle_frame, (unsigned long long)c_calls2, (unsigned long long)c_tris2,
+        (unsigned long long)c_fallback2, (unsigned long long)c_end_kind);
+    LOG("B2 f%llu: GIF packets register-only %llu (%llu qw), others %llu (%llu qw); PATH1 kicks register-only %llu, "
+        "others %llu\n", (unsigned long long)hle_frame, (unsigned long long)c_pk[0][1], (unsigned long long)c_pk_qw[0][1],
+        (unsigned long long)c_pk[0][0], (unsigned long long)c_pk_qw[0][0], (unsigned long long)c_pk[1][1],
+        (unsigned long long)c_pk[1][0]);
+    if (b2_check)
+        LOG("B2CHECK f%llu: %llu calls checked, %llu with a key differing from the GS model's\n",
+            (unsigned long long)hle_frame, (unsigned long long)c_chk, (unsigned long long)c_chk_bad);
+}

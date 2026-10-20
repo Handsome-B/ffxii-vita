@@ -21,10 +21,19 @@
 #include "ff12_gpu.h"
 #include "ff12_gpu_be.h"
 #include "ff12_intake.h"
+#include "ff12_b2.h"
 #ifndef HLE_VITA
 #include "ff12_b1.h"                               /* host debug: path B's checker (FF12_B1CHECK) */
 #endif
 
+/* host FF12_ICOUNT: the back-end's own instructions (the GL driver's work on this thread: vertex shading, state,
+   texture uploads), counted apart from the GS side's (the Vita's sceGxm back-end costs differently) */
+#include "ff12_icount.h"
+#ifndef HLE_VITA
+static uint64_t icb_t;
+static inline void icb_begin(void) { if (ff12_ic_on == 1) icb_t = ff12_ic_read(); }
+static inline void icb_end(void) { if (ff12_ic_on == 1) { ff12_ic_be += ff12_ic_read() - icb_t - ff12_ic_pair; ff12_ic_n_be++; } }
+#endif
 /* debug (host): FF12_TEXCHECK=<frame>[:<frames>]: a CPU copy of every GPU texture's contents; each CLUT-texture batch
    in the window compares the texels it samples with GS memory's (stale texture contents logged with how they came) */
 #ifndef HLE_VITA
@@ -54,7 +63,9 @@ static TcSh *tc_find(BeTex *t, int make)
 }
 static BeTex *tc_tex_new(int w, int h, int fmt, const void *px)
 {
+    icb_begin();
     BeTex *t = be_tex_new(w, h, fmt, px);
+    icb_end();
     if (t && tc_on()) {
         TcSh *c = tc_find(t, 1);
         if (c) {
@@ -68,7 +79,9 @@ static BeTex *tc_tex_new(int w, int h, int fmt, const void *px)
 }
 static void tc_tex_write(BeTex *t, int x, int y, int w, int h, const void *px)
 {
+    icb_begin();
     be_tex_write(t, x, y, w, h, px);
+    icb_end();
     TcSh *c = tc_on() ? tc_find(t, 0) : NULL;
     if (!c || !c->px) return;
     for (int yy = 0; yy < h; yy++)
@@ -82,7 +95,9 @@ static void tc_tex_free(BeTex *t)
     if (c) {   /* (deleted the simple way: the slot keeps a tombstone pointer that is never a live texture again) */
         free(c->px); c->px = NULL; c->w = c->h = 0;
     }
+    icb_begin();
     be_tex_free(t);
+    icb_end();
 }
 #define be_tex_new tc_tex_new
 #define be_tex_write tc_tex_write
@@ -106,15 +121,15 @@ static void sct_rt_write(BeRt *r, int x, int y, int w, int h);
 static void sct_rt_read(BeRt *r, int x, int y, int w, int h);
 static void sct_rt_free(BeRt *r);
 static void sct_key(const void *k);               /* the batch's Key (flush) */
-#define be_draw(d, v, n) (SHUF_SYNC(), sct_draw((d), 0, (n)), be_draw((d), (v), (n)))
-#define be_draw_i(d, v, nv, idx, ni) (SHUF_SYNC(), sct_draw((d), 0, (ni)), be_draw_i((d), (v), (nv), (idx), (ni)))
-#define be_draw_native(d, u, v, nv, idx, ni) (SHUF_SYNC(), sct_draw((d), 1, (ni)), be_draw_native((d), (u), (v), (nv), (idx), (ni)))
+#define be_draw(d, v, n) (SHUF_SYNC(), sct_draw((d), 0, (n)), icb_begin(), be_draw((d), (v), (n)), icb_end())
+#define be_draw_i(d, v, nv, idx, ni) (SHUF_SYNC(), sct_draw((d), 0, (ni)), icb_begin(), be_draw_i((d), (v), (nv), (idx), (ni)), icb_end())
+#define be_draw_native(d, u, v, nv, idx, ni) (SHUF_SYNC(), sct_draw((d), 1, (ni)), icb_begin(), be_draw_native((d), (u), (v), (nv), (idx), (ni)), icb_end())
 /* (indexed GS batches are the model's draws too: 8f77514's model did not count them - the shadow projection's) */
-#define be_draw_batch(d, v, nv, idx, ni, u)                                                                               (SHUF_SYNC(), sct_draw((d), (u) != NULL, (u) || (idx) ? (ni) : (nv)),                              be_draw_batch((d), (v), (nv), (idx), (ni), (u)))
-#define be_draw_native2(d, u, v, nv, idx, ni) (SHUF_SYNC(), sct_draw((d), 1, (ni)), be_draw_native2((d), (u), (v), (nv), (idx), (ni)))
+#define be_draw_batch(d, v, nv, idx, ni, u)                                                                               (SHUF_SYNC(), sct_draw((d), (u) != NULL, (u) || (idx) ? (ni) : (nv)), icb_begin(), be_draw_batch((d), (v), (nv), (idx), (ni), (u)), icb_end())
+#define be_draw_native2(d, u, v, nv, idx, ni) (SHUF_SYNC(), sct_draw((d), 1, (ni)), icb_begin(), be_draw_native2((d), (u), (v), (nv), (idx), (ni)), icb_end())
 #define be_rt_write_begin(r) (SHUF_SYNC(), be_rt_write_begin(r))
-#define be_rt_write(r, x, y, w, h, px) (SHUF_SYNC(), sct_rt_write((r), (x), (y), (w), (h)), be_rt_write((r), (x), (y), (w), (h), (px)))
-#define be_rt_read(r, x, y, w, h, px) (SHUF_SYNC(), sct_rt_read((r), (x), (y), (w), (h)), be_rt_read((r), (x), (y), (w), (h), (px)))
+#define be_rt_write(r, x, y, w, h, px) (SHUF_SYNC(), sct_rt_write((r), (x), (y), (w), (h)), icb_begin(), be_rt_write((r), (x), (y), (w), (h), (px)), icb_end())
+#define be_rt_read(r, x, y, w, h, px) (SHUF_SYNC(), sct_rt_read((r), (x), (y), (w), (h)), icb_begin(), be_rt_read((r), (x), (y), (w), (h), (px)), icb_end())
 #define be_rt_free(r) (SHUF_SYNC(), sct_rt_free(r), be_rt_free(r))
 #define be_rt_handle(r) (SHUF_SYNC(), be_rt_handle(r))
 static int sct_skip;                               /* the next draw is not the model's (--shuffle 2 without a reading
@@ -154,6 +169,7 @@ static int keynorm_on(void)
     if (ff12_gpu_keynorm < 0) { const char *e = getenv("FF12_KEYNORM"); ff12_gpu_keynorm = e && *e == '1'; }
     return ff12_gpu_keynorm;
 }
+int ff12_gpu_keynorm_on(void) { return keynorm_on(); }   /* (B2's VIF1 side: the same key) */
 /* --clutrun 1 (host FF12_CLUTRUN=1, default 0): a queued native batch with a two-pass alpha test stays queued over a CLUT
    load that changes nothing, the primitives after it in a new run (both passes of each run in order: the draws the
    flush there made, without the flush) */
@@ -169,7 +185,7 @@ static int flushwhy_on(void)
     return ff12_gpu_flushwhy;
 }
 enum { FR_OTHER, FR_KEY, FR_FULL, FR_G2N, FR_N2G, FR_NKIND, FR_NUNI, FR_SBSPLIT, FR_CLUT_PRE, FR_CLUT_CHG, FR_MEMW,
-       FR_RB, FR_CPY, FR_COPY, FR_SHUF, FR_DISPLAY, FR_N };
+       FR_RB, FR_CPY, FR_COPY, FR_SHUF, FR_DISPLAY, FR_B2, FR_B2PRE, FR_N };
 static int fr_cur;                                 /* the next flush's reason (set just before the call) */
 int ff12_gpu_zalways_opt;                          /* --zalways 1: ZTST ALWAYS + ZMSK draws without a depth buffer */
 
@@ -659,6 +675,7 @@ static int pool_new(int idx, int tw, int th)       /* a new entry (refs 1, no na
 /* the back-end is short of texture memory: up to n idle pooled textures freed (the oldest first); how many */
 int ff12_gpu_tex_evict(int n)
 {
+    ff12_gs_ev++;                                  /* (B2: GS-side work) */
     int k = 0;
     while (k < n && idle_head >= 0) {
         int v = idle_head;
@@ -1370,6 +1387,7 @@ static int gpu_shuffle(uint32_t bp)
 int ff12_gpu_copy(uint32_t sbp, uint32_t sbw, int spsm, int sx, int sy, uint32_t dbp, uint32_t dbw, int dpsm, int dx,
                   int dy, int w, int h)
 {
+    ff12_gs_ev++;                                  /* (B2: GS-side work) */
     static int off = -1;
     if (off < 0) off = getenv("FF12_NO_GPUCOPY") != NULL;
     if (ff12_gpu_on && !off && spsm == CT16 && dpsm == CT16 && sbp == dbp && !sx && !sy && dx == 8 && !dy && w == 8 &&
@@ -1543,6 +1561,7 @@ static void gcl_guard(BeRt *r, int x0, int y0, int x1, int y1)
    it reads as before) */
 int ff12_gpu_clut_probe(uint32_t cbp, int cpsm, int csm, int n, int base, int cx, int cy)
 {
+    ff12_gs_ev++;                                  /* (B2: GS-side work) */
     gpr_n = 0; gpr_rt = NULL;
     if (!ff12_gpu_on || !reint_on() || (cpsm != CT32 && cpsm != CT24) || n <= 0 || n > 256) return 0;
     Rt *r = NULL;
@@ -1578,6 +1597,7 @@ int ff12_gpu_clut_gpu_n(void) { return gcl_n; }            /* how many (0: ff12_
    are memory's values, or (gpu: the probe's answer is for this load) the GPU's where the probe said */
 void ff12_gpu_clut_commit(int n, int base, int gpu)
 {
+    ff12_gs_ev++;                                  /* (B2: GS-side work) */
     if (!ff12_gpu_on) return;
     int had = 0;
     for (int i = 0; i < n && i < 256; i++) {       /* the entries this load wrote: no longer the old GPU ones */
@@ -1641,6 +1661,7 @@ static void up_note(int p)
 
 void ff12_gpu_mem_written(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, int h)
 {
+    ff12_gs_ev++;                                  /* (B2: GS-side work) */
     if (!ff12_gpu_on) return;
     /* pages the GPU drew that the write covers only in part (a CLUT, a small texture next to a frame buffer) come
        back to memory first, since memory then owns the whole page; pages it overwrites entirely need nothing */
@@ -1841,6 +1862,7 @@ static void wt_apply(const uint8_t *data, uint32_t bp, uint32_t bw, int x, int y
 /* a host -> local transfer is complete (in memory or pending there) */
 void ff12_gpu_trx_done(void)
 {
+    ff12_gs_ev++;                                  /* (B2: GS-side work) */
     if (ff12_gpu_on && wt_n) wt_apply(NULL, 0, 0, 0, 0, 0, 0);
 }
 
@@ -1955,6 +1977,7 @@ static void texpool_image(uint32_t bp, uint32_t bw, int psm, int x, int y, int w
 
 void ff12_gpu_image(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, int h, const uint8_t *data, size_t len)
 {
+    ff12_gs_ev++;                                  /* (B2: GS-side work) */
     PZ_SCOPE(gpuimg);
     if (!ff12_gpu_on) return;
     if (fc_log_on()) fc_log_image(bp, bw, psm, x, y, w, h, data, len);
@@ -2054,6 +2077,7 @@ void ff12_gpu_image(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, int 
 
 void ff12_gpu_mem_read(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, int h)
 {
+    ff12_gs_ev++;                                  /* (B2: GS-side work) */
     if (!ff12_gpu_on) return;
     cpy_need(bp, bw, psm, x, y, w, h);
     if (w > 0 && h > 0 && any_blocks(bp, bw, psm, x, y, w, h)) {   /* block-exact: blocks memory has need nothing */
@@ -2716,7 +2740,7 @@ static int two_pass(const Key *k)
 /* ---- why batches end (flushes by reason; the reason is set just before the flush call) */
 static const char *const fr_name[FR_N] = {"other", "key", "full", "GS->native", "native->GS", "native kind",
     "native uniforms", "soft-boundary split", "CLUT load (CSM2/overlap)", "CLUT changed", "memory written",
-    "read-back", "copy materialised", "GPU copy", "block shuffle", "display"};
+    "read-back", "copy materialised", "GPU copy", "block shuffle", "display", "B2 record", "B2: the queued batch first"};
 static uint64_t fr_cnt[FR_N], fr_draws;            /* flushes by reason; back-end draws (passes x runs) */
 /* key changes by field (--flushwhy): bit masks of the fields that differ */
 enum { KF_FB, KF_FBMSK, KF_ZBUF, KF_TEST, KF_ALPHA, KF_TEX, KF_TFX, KF_CLUTF, KF_CLAMP, KF_SCISSOR, KF_TEXA, KF_CLUTV,
@@ -2776,8 +2800,19 @@ static void fr_nat(const Key *k, int kind, int full, int part)
     else { fr_cur = FR_NUNI; if (part >= 0) nu_cnt[kind - 1][part & 7]++; }
 }
 extern uint64_t po_why[6];
+/* B2's fast flush (ff12_gpu_b2_native; host FF12_B2FAST=0: off): a B2 record that comes right after the last one's
+   flush - no GS-side work between (ff12_gs_ev: bumped by every GS-side entry but B2 records) - with the same key is
+   drawn with that flush's BeDraw: the same target, depth buffer, blend, texture and palette (its sampled texels
+   inside the last flush's), without their lookups; the page marking and the lazy writes as the flush does them */
+uint32_t ff12_gs_ev;
+static struct { int ok; uint32_t ev; Key key; BeDraw d; Rt *r; int tfr[4]; } b2c;
+static int b2_tfr[4];
+static uint64_t cnt_b2_fast;
+static int b2_q;                                   /* the queued native batch holds B2 records */
+static int b2_fast(int why);
 void ff12_gpu_flush_r(int why)                     /* ff12_gs.c's: 1 CLUT load (overlap), 2 CLUT changed, 3 CSM2 */
 {
+    ff12_gs_ev++;                                  /* (B2: GS-side work) */
     fr_cur = why == 2 ? FR_CLUT_CHG : FR_CLUT_PRE;
     if (why == 3 && (nbv || nnv)) po_why[5]++;
     ff12_gpu_flush();
@@ -2799,6 +2834,9 @@ void ff12_gpu_flush(void)
     fr_cur = FR_OTHER;
     SHUF_SYNC();
     if (!nbv && !nnv) return;
+    int b2q = b2_q;
+    b2_q = 0;
+    if (b2q && !nbv && b2_fast(why)) return;     /* B2: the last B2 flush's state still holds */
     PZ_SCOPE(gpu);
     cnt_flush++;
     fr_cnt[why]++;
@@ -2876,7 +2914,9 @@ void ff12_gpu_flush(void)
     uint32_t fbmsk = (uint32_t)(k->frame >> 32);
     d.cmask = ((fbmsk & 0xFF) != 0xFF) | ((fbmsk & 0xFF00) != 0xFF00) << 1 | ((fbmsk & 0xFF0000) != 0xFF0000) << 2 |
               ((fbmsk & 0xFF000000u) != 0xFF000000u) << 3;
+    int gcl_hit = 0;                               /* (B2's fast flush: not after a guard) */
     if (gcl_n && gcl_rt == r) {                    /* --gpureint: the GPU CLUT's texels in this target, drawn over? */
+        gcl_hit = 1;
         int gx0 = sx0, gy0 = sy0, gx1 = sx1 + 1, gy1 = sy1 + 1;
         if (!native && bb_x0 > -1e8f) {            /* the batch's box (all its runs) within the scissor */
             float b0 = bb_x0, b1 = bb_y0, b2 = bb_x1, b3 = bb_y1;
@@ -3056,6 +3096,7 @@ void ff12_gpu_flush(void)
 #endif
             bw = (float)tw; bh = (float)th; ascale = 255.0f; ox = oy = 0;
         }
+        b2_tfr[0] = tfr_c0; b2_tfr[1] = tfr_cols; b2_tfr[2] = tfr_r0; b2_tfr[3] = tfr_rows;   /* (B2's fast flush) */
         tfr_cols = tfr_rows = 0;
         tfr_c0 = tfr_r0 = 0;
         int tpsm = (int)((k->tex0 >> 20) & 63);
@@ -3165,6 +3206,11 @@ void ff12_gpu_flush(void)
         sct_key(k);
     }
 #endif
+    if (b2q && native) {                           /* B2's fast flush: this BeDraw for the next B2 batch with this key */
+        b2c.ok = !gcl_hit && !d.tex_rt && d.palon != 2.0f && !ncpy_live;
+        b2c.ev = ff12_gs_ev; b2c.key = *k; b2c.d = d; b2c.r = r;
+        memcpy(b2c.tfr, b2_tfr, sizeof b2c.tfr);
+    } else b2c.ok = 0;
     if (nrun) { d.nrun = nrun + 1; d.run = run_end; }
 #ifndef HLE_VITA
     if (ff12_b1_on > 0) ff12_b1_flush(native, d.tex_rt != NULL, (int)d.palon, d.pass2, nrun, d.onepass);
@@ -3448,6 +3494,7 @@ static void rc_log(const char *where, const Key *k, uint32_t prim, const GsVerte
 static void gpu_draw_(uint32_t prim, int ctxt, const GsVertex *v, int nv);
 void ff12_gpu_draw(uint32_t prim, int ctxt, const GsVertex *v, int nv)
 {
+    ff12_gs_ev++;                                  /* (B2: GS-side work) */
     put_begin((prim & 16) != 0);
     gpu_draw_(prim, ctxt, v, nv);
     put_end();
@@ -3674,6 +3721,7 @@ static void sb_split(void)
    modes; the same triangles as ff12_gpu_draw one by one) */
 void ff12_gpu_tris(uint32_t prim, int ctxt, const GsVertex *v, int nv, const uint8_t *adc)
 {
+    ff12_gs_ev++;                                  /* (B2: GS-side work) */
     Key k;
     key_cur(&k, prim, ctxt);
     int type = (int)(prim & 7), fst = (prim & 256) != 0, iip = (prim & 8) != 0;
@@ -3910,6 +3958,7 @@ void ff12_gpu_tris(uint32_t prim, int ctxt, const GsVertex *v, int nv, const uin
    triangles' pixels are counted as drawn within the scissor. */
 void ff12_gpu_tris_h(uint32_t prim, int ctxt, const GsHVertex *v, int nv)
 {
+    ff12_gs_ev++;                                  /* (B2: GS-side work) */
     Key k;
     key_cur(&k, prim, ctxt);
     int type = (int)(prim & 7), iip = (prim & 8) != 0;
@@ -3972,6 +4021,7 @@ void ff12_gpu_tris_h(uint32_t prim, int ctxt, const GsHVertex *v, int nv)
 int ff12_gpu_native_ok(void) { return be_native_ok(); }
 void ff12_gpu_native_tris(uint32_t prim, int ctxt, const BeNative *u0, const VtxN *v, int nv)
 {
+    ff12_gs_ev++;                                  /* (B2: GS-side work) */
     int type = (int)(prim & 7), ntri = type == 3 ? nv / 3 : nv - 2;
     if (ntri <= 0 || nv > BATCH_V) return;
     Key k;
@@ -4035,11 +4085,162 @@ void ff12_gpu_native_tris(uint32_t prim, int ctxt, const BeNative *u0, const Vtx
     stat_draws += (uint64_t)ntri;
 }
 
+/* B2 (ff12_b2.h): a batch of render mode 1's calls made on the VIF1 side - the key from its register shadow, the
+   uniforms, vertices, indices, extents and soft boundaries ff12_gpu_native_tris would have made - drawn now, after the
+   GS model's queued batch (one submission order). The key's CLUT version is the GS model's now: nothing between the
+   calls and this record could change the CLUT the batch uses (the VIF1 side's barriers) */
+static uint64_t cnt_b2_rec, cnt_b2_calls, cnt_b2_pre;
+/* B2's fast flush (see b2c): 1 = the queued native batch drawn with the last B2 flush's BeDraw; 0 = flush it */
+static int b2_fast(int why)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("FF12_B2FAST"); on = !(e && *e == '0'); }
+    if (!on || !b2c.ok || b2c.ev != ff12_gs_ev || ncpy_live || !nnv || nbv || memcmp(&b2c.key, &bkey, sizeof bkey)) return 0;
+    if (gcl_n && gcl_rt == b2c.r) return 0;
+    const Key *k = &bkey;
+    if (k->prim_bits & 16) {                       /* the texels sampled (as the flush's tfr_*): inside the last flush's */
+        int wms = (int)(k->clamp & 3), wmt = (int)((k->clamp >> 2) & 3);
+        float ftw = (float)(1 << ((k->tex0 >> 26) & 15)), fth = (float)(1 << ((k->tex0 >> 30) & 15));
+        float smin = 0.0f, tmin = 0.0f, smax = 0.0f, tmax = 0.0f;
+        if (ns1 >= ns0) {
+            smin = ns0 * ftw < 0.0f ? ns0 * ftw : 0.0f; smax = ns1 * ftw;
+            tmin = nt0 * fth < 0.0f ? nt0 * fth : 0.0f; tmax = nt1 * fth;
+        }
+        int cols = (wms == 1 || (wms == 0 && smin >= 0.0f && smax <= ftw)) ? (int)ceilf(smax) : 0;
+        int rows = (wmt == 1 || (wmt == 0 && tmin >= 0.0f && tmax <= fth)) ? (int)ceilf(tmax) : 0;
+        if (wms == 2) cols = (int)((k->clamp >> 14) & 1023) + 1;
+        if (wmt == 2) rows = (int)((k->clamp >> 34) & 1023) + 1;
+        int c0 = wms == 2 ? (int)((k->clamp >> 4) & 1023) : smin > 0.0f ? (int)floorf(smin) : 0;
+        int r0 = wmt == 2 ? (int)((k->clamp >> 24) & 1023) : tmin > 0.0f ? (int)floorf(tmin) : 0;
+        if (cols <= 0 || c0 >= cols) c0 = 0;
+        if (rows <= 0 || r0 >= rows) r0 = 0;
+        if (cols < 1) cols = 0;
+        if (rows < 1) rows = 0;
+        static int all = -1;
+        if (all < 0) all = getenv("FF12_TFR_ALL") != NULL;
+        if (all) cols = rows = 0;
+        const int *p = b2c.tfr;                    /* [c0, cols) x [r0, rows), 0: the declared size */
+        if (p[1] && (!cols || c0 < p[0] || cols > p[1])) return 0;
+        if (p[3] && (!rows || r0 < p[2] || rows > p[3])) return 0;
+    }
+    PZ_SCOPE(gpu);
+    cnt_flush++;
+    fr_cnt[why]++;
+    cnt_b2_fast++;
+    int nrun = sg_n, run_end[MAX_RUN];
+    if (nrun) { memcpy(run_end, sg_end, (size_t)nrun * sizeof *run_end); run_end[nrun] = nni; }
+    sg_n = 0; sg_nbi = 0;
+    int nn_v = nnv, nn_i = nni;
+    nnv = nni = 0;
+    ns0 = nt0 = 1e30f; ns1 = nt1 = -1e30f;
+    Rt *r = b2c.r;
+    BeDraw d = b2c.d;
+    d.nrun = 0; d.run = NULL;
+    cnt_date += d.date != 0;
+    uint64_t sc = k->scissor;
+    int sx0 = (int)(sc & 2047), sx1 = (int)((sc >> 16) & 2047), sy0 = (int)((sc >> 32) & 2047), sy1 = (int)((sc >> 48) & 2047);
+#ifndef HLE_VITA
+    sct_box[0] = sx0; sct_box[1] = sy0; sct_box[2] = sx1; sct_box[3] = sy1; sct_box_ok = 1;
+    sct_kind = "nat";
+    sct_key(k);
+#endif
+    if (nrun) { d.nrun = nrun + 1; d.run = run_end; }
+#ifndef HLE_VITA
+    if (ff12_b1_on > 0) ff12_b1_flush(1, 0, (int)d.palon, d.pass2, nrun, d.onepass);
+#endif
+    lz_pre(&d);
+    if (nkind == 2) be_draw_native2(&d, &nun2, nvb2, nn_v, nib, nn_i);
+    else if (bv_placed) be_draw_batch(&d, nvb, nn_v, nib, nn_i, &nun);
+    else be_draw_native(&d, &nun, nvb, nn_v, nib, nn_i);
+    if (bv_placed) batch_mem();
+    {
+        int nr = 1;
+        if (d.pass2 && nrun) { nr = 0; for (int q = 0; q <= nrun; q++) nr += run_end[q] > (q ? run_end[q - 1] : 0); }
+        fr_draws += (uint64_t)(nr * (d.pass2 && !d.onepass ? 2 : 1));
+    }
+    rt_serial++;
+    cur_rt_for_pages = r;                          /* the pages under the batch (each run's box: the scissor's) */
+    uint32_t fbp = (uint32_t)(k->frame & 511), fbw = (uint32_t)((k->frame >> 16) & 63);
+    int fpsm = (int)((k->frame >> 24) & 63);
+    int mx0 = sx0 < 0 ? 0 : sx0, my0 = sy0 < 0 ? 0 : sy0, mx1 = sx1 > r->w - 1 ? r->w - 1 : sx1, my1 = sy1 > r->h - 1 ? r->h - 1 : sy1;
+    for (int ru = 0; ru <= nrun; ru++)
+        if (mx1 >= mx0 && my1 >= my0) for_pages(fbp * 32, fbw, fpsm, mx0, my0, mx1 - mx0 + 1, my1 - my0 + 1, mark_gpu);
+    bb_x0 = bb_y0 = 1e9f;
+    bb_x1 = bb_y1 = -1e9f;
+    sb_on = 0;
+    stat_batches++;
+    cnt_runs_drawn += (uint64_t)nrun;
+    return 1;
+}
+void ff12_gpu_b2_native(const B2Hdr *h, const B2Soft *s, const void *vv, const uint16_t *idx)
+{
+    Key kr, k0;                                    /* the last and the first call's raw keys */
+    memset(&kr, 0, sizeof kr);
+    kr.frame = h->frame; kr.zbuf = h->zbuf; kr.test = h->test; kr.alpha = h->alpha; kr.scissor = h->scissor;
+    kr.fba = h->fba; kr.pabe = h->pabe; kr.colclamp = h->colclamp;
+    kr.prim_bits = h->prim_bits;
+    if (h->prim_bits & 16) { kr.tex0 = h->tex0; kr.clamp = h->clamp; kr.texa = h->texa; kr.clut_ver = gs_clut_ver; }
+    k0 = kr;
+    k0.frame = h->r0[0]; k0.zbuf = h->r0[1]; k0.test = h->r0[2]; k0.alpha = h->r0[3]; k0.scissor = h->r0[4];
+    k0.fba = h->r0[5]; k0.pabe = h->r0[6]; k0.colclamp = h->r0[7];
+    if (h->prim_bits & 16) { k0.tex0 = h->r0[8]; k0.clamp = h->r0[9]; k0.texa = h->r0[10]; }
+    Key k = kr;
+    int norm = keynorm_on();
+    if (norm) key_norm(&k);
+    int k2 = h->kind == 2, kind = k2 ? 2 : 1;
+    const void *u = k2 ? (const void *)&h->u2 : (const void *)&h->u;
+    size_t usz = k2 ? sizeof h->u2 : sizeof h->u;
+    /* as ff12_gpu_native_tris / native2_tris for its first call (the rest of the record joined it on the VIF1 side) */
+    int go_on = !(nbv || !bkey_ok || nkind != kind || nnv + (int)h->nv > BATCH_V || nni + (int)h->ni > 3 * BATCH_V ||
+                  memcmp(&k, &bkey, sizeof k) || memcmp(u, k2 ? (const void *)&nun2 : (const void *)&nun, usz));
+    int tp = norm && two_pass(&k);
+    if (go_on && nnv && norm && memcmp(&k0, &bkr, sizeof k0)) {   /* key_soft */
+        bkr = k0;
+        if (tp) { cnt_ksoft++; ff12_gpu_soft_boundary(); }
+    }
+    if (!go_on) {
+        if (nbv || nnv) { fr_cur = FR_B2; cnt_b2_pre++; ff12_gpu_flush(); }
+        fr_newkey();
+        bkey = k; bkr = k0; bkr_gen = kc_gen;
+        bkey_ok = 1;
+        if (k2) nun2 = h->u2;
+        else nun = h->u;
+        nkind = kind;
+    }
+    kc_ctxt = -1;                                  /* the key cache: rebuilt (and compared with bkey) at the next draw */
+    const VtxN *v = (const VtxN *)vv;
+    const VtxN2 *v2 = (const VtxN2 *)vv;
+    uint32_t v0 = 0, i0 = 0;
+    for (uint32_t j = 0; j <= h->nsoft; j++) {
+        uint32_t v1 = j < h->nsoft ? s[j].v : h->nv, i1 = j < h->nsoft ? s[j].i : h->ni;
+        const float *e = j < h->nsoft ? s[j].ext : h->ext;
+        if (j > 0 && tp && nnv) { cnt_ksoft++; ff12_gpu_soft_boundary(); }   /* the record's own soft boundaries */
+        int base = nnv - (int)v0;
+        if (k2) memcpy(nvb2 + nnv, v2 + v0, (size_t)(v1 - v0) * sizeof *v2);
+        else memcpy(nvb + nnv, v + v0, (size_t)(v1 - v0) * sizeof *v);
+        for (uint32_t i = i0; i < i1; i++) nib[nni++] = (uint16_t)(idx[i] + base);
+        nnv += (int)(v1 - v0);
+        if (h->prim_bits & 16) {
+            if (e[0] < ns0) ns0 = e[0];
+            if (e[1] > ns1) ns1 = e[1];
+            if (e[2] < nt0) nt0 = e[2];
+            if (e[3] > nt1) nt1 = e[3];
+        }
+        v0 = v1; i0 = i1;
+    }
+    bkr = kr;
+    b2_q = 1;
+    stat_draws += h->ntri;
+    cnt_b2_rec++;
+    cnt_b2_calls += h->ncalls;
+}
+
 /* render mode 2's triangles (ni indices into its nv vertices) for its vertex shader: batched with the neighbours of
    the same GS state and uniforms */
 int ff12_gpu_native2_ok(void) { return be_native2_ok(); }
 void ff12_gpu_native2_tris(uint32_t prim, int ctxt, const BeNative2 *u0, const VtxN2 *v, int nv, const uint16_t *idx, int ni)
 {
+    ff12_gs_ev++;                                  /* (B2: GS-side work) */
     if (nv <= 0 || ni < 3 || nv > BATCH_V || ni > 3 * BATCH_V) return;
     Key k;
     key_cur(&k, prim, ctxt);
@@ -4104,6 +4305,10 @@ void ff12_gpu_stats(void)
     static uint64_t last;
     if (hle_frame - last < 300) return;
     last = hle_frame;
+    if (cnt_b2_rec)
+        LOG("GPU B2: %llu records (%llu native calls) taken, %llu of them after drawing the queued batch; %llu batches "
+            "drawn with the last B2 batch's state (fast flush)\n", (unsigned long long)cnt_b2_rec,
+            (unsigned long long)cnt_b2_calls, (unsigned long long)cnt_b2_pre, (unsigned long long)cnt_b2_fast);
     if (nrbh) {                                    /* FF12_RBHIST: the largest, then cleared */
         for (int i = 0; i < nrbh; i++)
             for (int j = i + 1; j < nrbh; j++)
@@ -4315,6 +4520,7 @@ int ff12_gpu_display_has_rt(uint64_t dispfb)
 
 int ff12_gpu_display_tex(uint64_t dispfb, int w, int h, uintptr_t *tex, float uv[4])
 {
+    ff12_gs_ev++;                                  /* (B2: GS-side work) */
     if (!ff12_gpu_on) return 0;
     fr_cur = FR_DISPLAY;
     ff12_gpu_flush();
@@ -4333,6 +4539,7 @@ int ff12_gpu_display_tex(uint64_t dispfb, int w, int h, uintptr_t *tex, float uv
 
 int ff12_gpu_display_rgb(uint64_t dispfb, uint8_t *rgb, int w, int h)
 {
+    ff12_gs_ev++;                                  /* (B2: GS-side work) */
     if (!ff12_gpu_on) return 0;
     fr_cur = FR_DISPLAY;
     ff12_gpu_flush();

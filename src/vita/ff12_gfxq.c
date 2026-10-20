@@ -24,12 +24,13 @@
 #include "ff12_gs.h"
 #include "ff12_gpu_be.h"
 #include "ff12_gz.h"
+#include "ff12_b2.h"
 #include "ff12_intake.h"
 
 #define Q_BYTES (16u << 20)
 #define Q_CHUNK (256u << 10)                       /* data bytes per record at most */
 #define GQ_AHEAD 2                                 /* presents the game may queue before it waits */
-enum { R_WRAP, R_DATA, R_TAG, R_PRESENT, R_GIF, R_PATH1, R_NVS, R_FRAME, R_NVS2, R_BATCH, R_GIFREF };
+enum { R_WRAP, R_DATA, R_TAG, R_PRESENT, R_GIF, R_PATH1, R_NVS, R_FRAME, R_NVS2, R_BATCH, R_GIFREF, R_B2 };
 /* R_GIFREF (--texmgr 2): GIF data of PATH a by reference - a TmBuf *, the offset and quadwords (GifRef), the
    reference passed on with the record (the GS side drops it) */
 typedef struct { uint64_t buf; uint32_t off, nq; } GifRef;
@@ -195,10 +196,10 @@ static void do_present(const Rec *r)
 }
 
 /* each thread's time: waiting for records, and by the kind of record it worked on (us) */
-enum { S_CH0, S_CH1, S_CH2, S_TAG, S_PRESENT, S_GIF0, S_GIF1, S_GIF2, S_GIF3, S_PATH1, S_NVS, S_FRAME, S_BATCH, S_N };
+enum { S_CH0, S_CH1, S_CH2, S_TAG, S_PRESENT, S_GIF0, S_GIF1, S_GIF2, S_GIF3, S_PATH1, S_NVS, S_FRAME, S_BATCH, S_B2, S_N };
 static const char *const s_name[S_N] = {"VIF0", "VIF1 data", "GIF data", "DMA tags", "present", "GIF -", "GIF PATH1",
                                         "GIF PATH2 (DIRECT)", "GIF PATH3", "PATH1 kicks", "native batches",
-                                        "vblank stats", "batches (--gfxbatch)"};
+                                        "vblank stats", "batches (--gfxbatch)", "B2 records"};
 typedef struct { volatile uint64_t idle, busy[S_N]; uint64_t b_idle, b_busy[S_N]; } Tst;
 static Tst st_vif, st_gs;
 static int started, failed;
@@ -212,6 +213,7 @@ static int slot(const Rec *r)
     case R_PATH1: return S_PATH1;
     case R_NVS: case R_NVS2: return S_NVS;
     case R_BATCH: return S_BATCH;
+    case R_B2: return S_B2;
     default: return S_FRAME;
     }
 }
@@ -280,7 +282,10 @@ static int vif_main(SceSize args, void *argp)
             break;
         }
         case R_TAG: ff12_gfx_do((int)r->a, (const uint8_t *)(r + 1), NULL, 0, r->frame); break;
-        case R_PRESENT: if (ff12_gs_fwd) fwd(r); else do_present(r); break;
+        case R_PRESENT:
+            if (ff12_b2_live) ff12_b2_sync();      /* --b2: the queued batch before the present */
+            if (ff12_gs_fwd) fwd(r); else do_present(r);
+            break;
         case R_BATCH:
             for (uint32_t o = 0; o < r->nb;) {
                 const Item *it = (const Item *)((const uint8_t *)(r + 1) + o);
@@ -318,7 +323,7 @@ static void gs_do(uint32_t kind, uint32_t a, uint32_t nb, uint64_t b, uint64_t f
         else { GZ_SCOPE(rec_path3); gs_gif_ref((int)a, tb, x.off, x.nq); }
         return;
     }
-    if (ff12_gsnull_opt && (kind == R_GIF || kind == R_PATH1 || kind == R_NVS || kind == R_NVS2)) return;
+    if (ff12_gsnull_opt && (kind == R_GIF || kind == R_PATH1 || kind == R_NVS || kind == R_NVS2 || kind == R_B2)) return;
     switch (kind) {
     case R_GIF: {
         if (a == 2) { GZ_SCOPE(rec_direct); gs_gif(2, d, nb / 16); }
@@ -335,6 +340,7 @@ static void gs_do(uint32_t kind, uint32_t a, uint32_t nb, uint64_t b, uint64_t f
         break;
     }
     case R_FRAME: { GZ_SCOPE(rec_vblank); ff12_frame_block(b, frame); break; }
+    case R_B2: { GZ_SCOPE(rec_b2); gs_b2_native(d); break; }
     }
 }
 
@@ -584,4 +590,15 @@ void ff12_gsq_frame(uint64_t prev, uint64_t frame)
     Rec *r = q_reserve(&q2, rec_bytes(0));
     r->kind = R_FRAME; r->a = 0; r->nb = 0; r->b = prev; r->frame = frame;
     q_publish(&q2, rec_bytes(0));
+}
+
+/* --b2: a batch record of render mode 1's calls (ff12_b2.c): in the open batch when small, else alone */
+void ff12_gsq_b2(const void *rec, uint32_t nb)
+{
+    uint8_t *bd = bat_item(&q2, &b2, R_B2, 0, nb, 0, 0);
+    if (bd) { memcpy(bd, rec, nb); return; }
+    Rec *r = q_reserve(&q2, rec_bytes(nb));
+    r->kind = R_B2; r->a = 0; r->nb = nb; r->b = 0;
+    memcpy(r + 1, rec, nb);
+    q_publish(&q2, rec_bytes(nb));
 }

@@ -8,11 +8,14 @@
 #include <stdlib.h>
 #include <string.h>
 #include "hle.h"
+#include "ff12_b2.h"
+#include "ff12_icount.h"
 
 /* boot, after the IOP: the pack's modules (renderer boundary, tunables), its code-overlay table:
  *     rc_overlay_lookup[id] = ov<id>_rc_lookup; rc_overlay_lo / rc_overlay_hi = the overlay window */
 void hle_pack_boot_init(void)
 {
+    ff12_b2_init();                                /* --b2 N (host FF12_B2=N) */
 }
 
 /* end of run: the pack's report lines */
@@ -20,6 +23,7 @@ void ff12_vif1_report(void);
 void hle_pack_report(void)
 {
     ff12_vif1_report();
+    ff12_b2_report();
 }
 
 /* the game's IOP-side services (SIF RPC servers): hle_rpc_register(server_id, handler) */
@@ -309,8 +313,17 @@ static uint64_t disp_reg(uint32_t a)
         return ff12_disp_snap[a == 0x12000000u ? 0 : a == 0x12000070u ? 1 : a == 0x12000080u ? 2 : a == 0x12000090u ? 3 : 4];
     return hle_mem_read(NULL, a, 8);
 }
+static int display_tex(uintptr_t *tex, float uv[4]);
 int hle_pack_display_tex(uintptr_t *tex, float uv[4])
 {
+    if (ff12_b2_live && !ff12_gs_fwd) ff12_b2_sync();   /* --b2: the queued batch before the picture is shown */
+    int r;
+    ICW(ff12_ic_disp, ff12_ic_n_disp, r = display_tex(tex, uv));
+    return r;
+}
+static int display_tex(uintptr_t *tex, float uv[4])
+{
+    ff12_gs_ev++;                                  /* (B2: GS-side work) */
     if (!ff12_gpu_on) return 0;
     PZ_SCOPE(dispgpu);
     uint64_t pmode = disp_reg(0x12000000u);
@@ -332,6 +345,8 @@ int hle_pack_display_tex(uintptr_t *tex, float uv[4])
 int ff12_live_display;
 int hle_pack_display(const uint8_t **rgb, int *w, int *h)
 {
+    if (ff12_b2_live && !ff12_gs_fwd) ff12_b2_sync();
+    ff12_gs_ev++;
     PZ_SCOPE(disp);
     static uint8_t buf[640 * 512 * 3];
     extern uint64_t gs_fbp_pixels[512];
@@ -369,7 +384,7 @@ extern const uint8_t *ff12_direct_src;
 #define B1(x) do { } while (0)
 #endif
 #define GSW(x) do { if (ff12_split_on == 1) { uint64_t t_ = ff12_split_now(); x; ff12_split_gs_ns += ff12_split_now() - t_; } \
-                    else { x; } } while (0)
+                    else ICW(ff12_ic_gs, ff12_ic_n_gs, x); } while (0)
 void ff12_gsq_gifref(int path, TmBuf *b, uint32_t off, uint32_t nq) __attribute__((weak));
 static void to_gif_copy(int path, const uint8_t *d, uint32_t nq)
 {
@@ -380,6 +395,7 @@ static void to_gif_copy(int path, const uint8_t *d, uint32_t nq)
 void ff12_to_gif(int path, const uint8_t *d, uint32_t nq)
 {
     B1(ff12_b1_gif(path, d, nq, path == 2 ? ff12_direct_src : path == 3 ? ff12_gif3_src : NULL));
+    if (ff12_b2_live) ff12_b2_gif(path, d, nq);    /* --b2: the shadow; its queued batch first at a barrier */
     int nseg = 0;
     const TmSeg *sg = NULL;
     if (path >= 2 && ff12_intake_on()) {           /* --intake: the uploads' hashes made here (the VIF1 side) */
@@ -413,11 +429,13 @@ void ff12_to_gif(int path, const uint8_t *d, uint32_t nq)
 void ff12_to_path1(const uint8_t *vu1mem, uint32_t qw)
 {
     B1(ff12_b1_path1(vu1mem, qw));
+    if (ff12_b2_live) ff12_b2_path1(vu1mem, qw);
     if (ff12_gs_fwd) ff12_gsq_path1(vu1mem, qw);
     else GSW(gs_path1_kick(vu1mem, qw));
 }
 void ff12_to_native_vs(uint64_t prim, const void *u, const void *v, int nv)
 {
+    if (ff12_b2_live) ff12_b2_native_other(prim);
     B1(ff12_b1_native(0, prim, u, v, nv, NULL, 0));
     if (ff12_gs_fwd) ff12_gsq_native_vs(prim, u, v, nv);
     else GSW(gs_native_vs(prim, u, v, nv));
@@ -425,12 +443,22 @@ void ff12_to_native_vs(uint64_t prim, const void *u, const void *v, int nv)
 }
 void ff12_to_native_vs2(uint64_t prim, const void *u, const void *v, int nv, const uint16_t *idx, int ni)
 {
+    if (ff12_b2_live) {                            /* --b2 2: render mode 2's passes batched on this side */
+        if (ff12_b2_m2(prim, (const BeNative2 *)u, (const VtxN2 *)v, nv, idx, ni)) return;
+        ff12_b2_native_other(prim);
+    }
     B1(ff12_b1_native(1, prim, u, v, nv, idx, ni));
     if (ff12_gs_fwd) ff12_gsq_native_vs2(prim, u, v, nv, idx, ni);
     else GSW(gs_native_vs2(prim, u, v, nv, idx, ni));
     B1(ff12_b1_native_done());
 }
 void ff12_to_frame(uint64_t prev, uint64_t frame) { ff12_gsq_frame(prev, frame); }
+/* render mode 1's strips (ff12_native.c): --b2 batches them on this side (B2), else as any native call */
+void ff12_to_native_m1(uint64_t prim, const void *u, const void *v, int nv)
+{
+    if (ff12_b2_live && ff12_b2_m1(prim, (const BeNative *)u, (const VtxN *)v, nv)) return;
+    ff12_to_native_vs(prim, u, v, nv);
+}
 
 /* --gsthread 1 (Vita): VIF1 / GIF transfers go to the graphics thread (vita/ff12_gfxq.c), which calls ff12_gfx_do */
 int ff12_gfxq_on;
@@ -440,7 +468,8 @@ void ff12_gfx_do(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n, ui
 void hle_pack_gfx(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n)
 {
     if (ch != 0 && ff12_gfxq_on && ff12_gfxq_put && ff12_gfxq_put(ch, tag, data, n)) return;
-    ff12_gfx_do(ch, tag, data, n, hle_frame);
+    if (ch != 0) ICW(ff12_ic_all, ff12_ic_n_all, ff12_gfx_do(ch, tag, data, n, hle_frame));   /* (host FF12_ICOUNT) */
+    else ff12_gfx_do(ch, tag, data, n, hle_frame);
 }
 
 /* once per vblank with graphics, before its first transfer (prev: the vblank before): stats and debug views. On the
@@ -448,6 +477,7 @@ void hle_pack_gfx(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n)
 void ff12_frame_block(uint64_t prev, uint64_t frame)
 {
     (void)frame;
+    ff12_gs_ev++;                                  /* (B2: GS-side work) */
     if (hle_frame % 50 == 0) ff12_intake_log();
 #ifndef HLE_VITA
     {   /* host: FF12_GSPROF_AT=<f1>,<f2>,...: the GS-side zones' self times (the whole program) reported at those vblanks */
@@ -562,8 +592,9 @@ void ff12_gfx_do(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n, ui
     if (frame != last_frame && !vif0_aside) {
         uint64_t prev = last_frame;
         last_frame = frame;
+        if (ff12_b2_live) ff12_b2_sync();          /* --b2: the queued batch before the vblank block */
         if (ff12_gs_fwd) ff12_to_frame(prev, frame);
-        else ff12_frame_block(prev, frame);
+        else ICW(ff12_ic_gs, ff12_ic_n_gs, ff12_frame_block(prev, frame));
     }
     if (ch == 1) {                                   /* VIF1: the TTE tag's upper half is two VIF codes */
         if (tag) { SPLIT_T0(0); ff12_vif1_data(tag + 8, 2); SPLIT_T1(0); }
@@ -732,7 +763,10 @@ HLE_FN(ff12_snd_cmd)
    depth buffer; default 0, host FF12_ZALWAYS=1), --fontcache 1 (a texture page whose version moved is decoded again
    only if GS memory's page differs byte for byte from its last decode: FF12's font atlas, rewritten with the same
    glyphs every frame; default 0, host FF12_FONTCACHE=1), --shadows 0 (the character shadows off: the light masks
-   (00380710) and their projection (f66ab@0x6e8) skipped, for an A/B of their cost; default 1, host FF12_SHADOWS=0) */
+   (00380710) and their projection (f66ab@0x6e8) skipped, for an A/B of their cost; default 1, host FF12_SHADOWS=0),
+   --b2 N (path B, B2: render mode 1's calls (1), and render mode 2's passes (2), batched on the VIF1 side into
+   self-contained records the GS side draws without its per-call intake (ff12_b2.h); needs --nativevs 1 (and --native2
+   4 for 2); default 0, host FF12_B2=N) */
 int ff12_vu1prof_opt, ff12_gsprof_opt, ff12_gsnull_opt;   /* (--gsnull: vita/ff12_gfxq.c) */
 int hle_pack_host_arg(int argc, char **argv, int *i)
 {
@@ -775,6 +809,7 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
 #ifdef HLE_VITA
     if (!strcmp(argv[*i], "--gxmcache") && *i + 1 < argc) { extern int ff12_gpu_gxmcache; ff12_gpu_gxmcache = atoi(argv[++*i]); return 1; }
 #endif
+    if (!strcmp(argv[*i], "--b2") && *i + 1 < argc) { ff12_b2_opt = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--flushwhy") && *i + 1 < argc) { extern int ff12_gpu_flushwhy; ff12_gpu_flushwhy = atoi(argv[++*i]); return 1; }
     return 0;
 }

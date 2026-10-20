@@ -217,7 +217,7 @@ static int run_vs(R5900VU0 *r, const uint8_t *data, uint32_t top)
                     ex[1].w[3], (double)flt(ex[0].w[0]), (double)flt(ex[0].w[1]), (double)flt(ex[0].w[2]));
             }
         }
-        ff12_to_native_vs(prim, &u, vv, (int)nloop);
+        ff12_to_native_m1(prim, &u, vv, (int)nloop);
         k++;
     }
     return 1;

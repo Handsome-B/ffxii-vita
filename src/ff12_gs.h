@@ -59,6 +59,7 @@ extern uint64_t gs_lazyrd_stats[4];
 void ff12_to_gif(int path, const uint8_t *d, uint32_t nq);
 void ff12_to_path1(const uint8_t *vu1mem, uint32_t qw);
 void ff12_to_native_vs(uint64_t prim, const void *u, const void *v, int nv);
+void ff12_to_native_m1(uint64_t prim, const void *u, const void *v, int nv);   /* render mode 1 (--b2: B2) */
 void ff12_to_native_vs2(uint64_t prim, const void *u, const void *v, int nv, const uint16_t *idx, int ni);
 void ff12_to_frame(uint64_t prev, uint64_t frame);
 void ff12_frame_block(uint64_t prev, uint64_t frame);

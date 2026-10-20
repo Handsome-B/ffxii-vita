@@ -10,6 +10,7 @@
 #include "ff12_gz.h"
 #include "ff12_gpu.h"
 #include "ff12_intake.h"
+#include "ff12_b2.h"
 
 uint32_t *gs_mem;
 GsRegs gs_regs;
@@ -1959,6 +1960,23 @@ int gs_native_vs2(uint64_t prim, const void *u, const void *v, int nv, const uin
         gs_stats[0] += (uint64_t)(ni / 3);
     }
     return 1;
+}
+
+/* B2 (ff12_b2.h): a batch record of render mode 1's calls from the VIF1 side - the GS registers as the calls left them
+   (PRIM, the vertex queue), its triangles drawn at once */
+void gs_b2_native(const void *rec)
+{
+    const B2Hdr *h = (const B2Hdr *)rec;
+    gs_regs.prim = h->last_prim;
+    vn = 0;
+    if (!ff12_gpu_on || !(h->kind == 2 ? ff12_gpu_native2_ok() : ff12_gpu_native_ok())) return;
+    GZ_SCOPE(b2draw);
+    const uint8_t *p = (const uint8_t *)rec + sizeof *h;
+    const B2Soft *s = (const B2Soft *)p;
+    const uint8_t *v = p + h->nsoft * sizeof(B2Soft);
+    const uint16_t *idx = (const uint16_t *)(v + h->nv * b2_vtx_bytes(h->kind));
+    ff12_gpu_b2_native(h, s, v, idx);
+    gs_stats[0] += h->ntri;
 }
 
 /* PATH1 fast path, any packed layout of ST / RGBAQ / UV / XYZF2 / XYZ2 (one or more XYZ a loop) for triangles: the
