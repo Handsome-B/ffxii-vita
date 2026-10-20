@@ -456,7 +456,7 @@ def main(work, captures):
     packets = elf_packets(elf)
     log("%s: %d MPG packets" % (elf, len(packets)))
     tasks, failed = [], []
-    origin = {}
+    origin, cap_imgs = {}, {}
     for src_name, ents, folder in (("capture", entries, store), ("static", st_entries, static)):
         for h in sorted(ents):
             path = os.path.join(folder, "vu1img_%s.bin" % h)
@@ -477,6 +477,8 @@ def main(work, captures):
                 if (h, e) not in origin:
                     tasks.append((h, e, img, pcs))
                     origin[(h, e)] = src_name
+                    if src_name == "capture":
+                        cap_imgs[h] = img
     log("%d images, %d (image, entry) pairs" % (len({t[0] for t in tasks}), len(tasks)))
     with mp.Pool(JOBS) as pool:
         res = minimal_sets(tasks, packets, pool, log)
@@ -572,6 +574,31 @@ def main(work, captures):
         for e, _, _, i in idx:
             f.write("    {0x%x, %d},\n" % (e, i))
         f.write("    {0xFFFF, 0xFFFF}\n};\nconst unsigned ff12_vu1_nents = %d, ff12_vu1_nreqs = %d;\n" % (len(idx), len(reqs)))
+        # the per-image table of the runtime before this keying (src/ff12_vif1.c up to 3cc6404: ff12_vu1_progs, by the
+        # FNV-1a 64 of all of micro memory), so a branch made before it and built against this work/patch still runs
+        # the captured images translated instead of skipping them: per captured image, each indexed address goes to
+        # the first unit (index order) whose pieces that image holds
+        compat = []
+        for h, img in sorted(cap_imgs.items()):
+            cases, ok = {}, {}
+            for e, _, _, i in idx:
+                if e in cases:
+                    continue
+                if i not in ok:
+                    ok[i] = all(img[a:a + len(b)] == b for a, b in table[i][1]["pieces"])
+                if ok[i]:
+                    cases[e] = table[i][1]["sym"]
+            if cases:
+                compat.append(h)
+                f.write("\nstatic int ff12_vu1_img_%s(R5900Ctx *c, uint32_t addr)\n{\n    switch (addr) {\n" % h)
+                for e in sorted(cases):
+                    f.write("    case 0x%x: return %s(c, addr);\n" % (e, cases[e]))
+                f.write("    default: return 1;\n    }\n}\n")
+        f.write("\ntypedef struct { uint64_t hash; int (*run)(R5900Ctx *c, uint32_t addr); } Ff12Vu1Prog;\n"
+                "const Ff12Vu1Prog ff12_vu1_progs[] = {\n")
+        for h in compat:
+            f.write("    {0x%sull, ff12_vu1_img_%s},\n" % (h, h))
+        f.write("    {0, 0}\n};\n")
     json.dump([dict(sym=u["sym"], entries=sorted(u["entries"]), pieces=[[a, len(b), "%016x" % hash64w(b)]
                                                                          for a, b in u["pieces"]],
                     images=sorted(u["images"]), static=u["static"], why=u["why"]) for _, u in table],

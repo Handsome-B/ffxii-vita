@@ -193,7 +193,13 @@ static uint64_t *req_img;                          /* per requirement: the image
 static uint8_t *req_ok;                            /* ... and the result */
 static const Ff12Vu1Unit *vu1_find(uint32_t addr)
 {
-    if (&ff12_vu1_nents == NULL) return NULL;            /* no generated table linked */
+    if (&ff12_vu1_nents == NULL) {                 /* no generated table linked: said once, loudly */
+        static int said;
+        if (!said++)
+            LOG("VU1: WARNING no translated-program table (work/patch/ff12_vu1.c from another ff12_vu1_build.py?): "
+                "every VU1 program is skipped\n");
+        return NULL;
+    }
     unsigned s = (unsigned)((img_hash ^ (img_hash >> 31) ^ addr * 0x9E3779B1u) & 1023);
     if (vu1_memo[s].img == img_hash && vu1_memo[s].addr == addr + 1) return vu1_memo[s].u;
     if (!req_img) {
