@@ -28,22 +28,24 @@ struct BeZb { GLuint rb; };
 #define FS_TYPE GL_FRAGMENT_SHADER
 #endif
 static GLuint prog;
-static GLint u_scale, u_tsize, u_toff, u_mode, u_clamp, u_atest, u_afix, u_tex, u_pal, u_palon, u_pidx, u_prt, u_prtsz;
+static GLint u_scale, u_tsize, u_toff, u_mode, u_clamp, u_atest, u_afix, u_tex, u_pal, u_palon, u_pidx, u_prt, u_prtsz,
+    u_date, u_dtex;
 /* the native render modes' program (the same fragment shader): its uniform locations, swapped in by use_prog */
 static GLuint prog_g, prog_n, prog_n2;
-static GLint loc[3][13], un_m[4], un_cs, un_par, un_xf, u2_m[4], u2_l[6], u2_k[7], u2_par, u2_xf;
+static GLint loc[3][15], un_m[4], un_cs, un_par, un_xf, u2_m[4], u2_l[6], u2_k[7], u2_par, u2_xf;
 static void use_prog(int native)
 {
     GLint *l = loc[native];
     prog = native == 2 ? prog_n2 : native ? prog_n : prog_g;
     u_scale = l[0]; u_tsize = l[1]; u_toff = l[2]; u_mode = l[3]; u_clamp = l[4]; u_atest = l[5]; u_afix = l[6];
     u_tex = l[7]; u_pal = l[8]; u_palon = l[9]; u_pidx = l[10]; u_prt = l[11]; u_prtsz = l[12];
+    u_date = l[13]; u_dtex = l[14];
 }
 static void get_locs(GLuint p, GLint *l)
 {
-    static const char *const nm[13] = {"u_scale", "u_tsize", "u_toff", "u_mode", "u_clamp", "u_atest", "u_afix", "u_tex",
-                                       "u_pal", "u_palon", "u_pidx", "u_prt", "u_prtsz"};
-    for (int i = 0; i < 13; i++) l[i] = glGetUniformLocation(p, nm[i]);
+    static const char *const nm[15] = {"u_scale", "u_tsize", "u_toff", "u_mode", "u_clamp", "u_atest", "u_afix", "u_tex",
+                                       "u_pal", "u_palon", "u_pidx", "u_prt", "u_prtsz", "u_date", "u_dtex"};
+    for (int i = 0; i < 15; i++) l[i] = glGetUniformLocation(p, nm[i]);
 }
 enum { a_pos, a_col, a_stq, a_w };
 
@@ -189,6 +191,8 @@ int be_init(void)
     u_pidx = glGetUniformLocation(prog, "u_pidx");
     u_prt = glGetUniformLocation(prog, "u_prt");
     u_prtsz = glGetUniformLocation(prog, "u_prtsz");
+    u_date = glGetUniformLocation(prog, "u_date");
+    u_dtex = glGetUniformLocation(prog, "u_dtex");
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
     return 1;
 }
@@ -294,6 +298,7 @@ static void rt_blit(BeRt *r, int x0, int y0, int w, int h, const uint32_t *px)
     glUniform4f(u_atest, 0, 0, 0, 0);
     glUniform1f(u_afix, -1.0f);
     glUniform1f(u_palon, 0.0f);
+    glUniform4f(u_date, 0, 0, 0, 0);
     float X0 = (float)x0, Y0 = (float)y0, X1 = (float)(x0 + w), Y1 = (float)(y0 + h), W = (float)w, H = (float)h;
     Vtx q[6] = {{X0, Y0, 0, {255, 255, 255, 128}, 0, 0, 1, 1.0f}, {X1, Y0, 0, {255, 255, 255, 128}, W, 0, 1, 1.0f},
                 {X0, Y1, 0, {255, 255, 255, 128}, 0, H, 1, 1.0f}, {X1, Y0, 0, {255, 255, 255, 128}, W, 0, 1, 1.0f},
@@ -466,6 +471,25 @@ static void draw_any(const BeDraw *d, const Vtx *v, int n, const VtxN *vn, const
         glBindTexture(GL_TEXTURE_2D, tex);
     }
     glUniform1f(u_palon, d->palon);
+    if (d->date) {                                 /* DATE: the target's alpha before the draw, from a copy */
+        static GLuint dcopy;
+        static int dw, dh;
+        if (!dcopy || dw != r->w || dh != r->h) {
+            if (!dcopy) glGenTextures(1, &dcopy);
+            glBindTexture(GL_TEXTURE_2D, dcopy);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, r->w, r->h, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+            tex_params();
+            dw = r->w; dh = r->h;
+        }
+        glActiveTexture(GL_TEXTURE4);
+        glBindTexture(GL_TEXTURE_2D, dcopy);
+        int x0 = d->sx < 0 ? 0 : d->sx, y0 = d->sy < 0 ? 0 : d->sy;
+        int x1 = d->sx + d->sw > r->w ? r->w : d->sx + d->sw, y1 = d->sy + d->sh > r->h ? r->h : d->sy + d->sh;
+        if (x1 > x0 && y1 > y0) glCopyTexSubImage2D(GL_TEXTURE_2D, 0, x0, y0, x0, y0, x1 - x0, y1 - y0);
+        glActiveTexture(GL_TEXTURE0);
+        glUniform1i(u_dtex, 4);
+        glUniform4f(u_date, (float)d->date, (float)r->w, (float)r->h, 0.0f);
+    } else glUniform4f(u_date, 0, 0, 0, 0);
     glUniform4fv(u_tsize, 1, d->tsize);
     glUniform4fv(u_toff, 1, d->toff);
     glUniform4fv(u_mode, 1, d->mode);

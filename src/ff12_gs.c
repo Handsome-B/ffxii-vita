@@ -1724,6 +1724,11 @@ static void put_pixel(int ctxt, uint32_t prim, int x, int y, uint32_t z, int r, 
             }
         }
     }
+    if (((te >> 14) & 1) && fpsm != CT24) {          /* destination alpha test: DATM = the alpha MSB a pixel needs */
+        uint32_t d = rd_pix((int)fpsm == CT16 ? CT16 : CT32, fbp, fbw, x, y);
+        int msb = fpsm == CT16 || fpsm == CT16S ? (int)((d >> 15) & 1) : (int)(d >> 31);
+        if (msb != (int)((te >> 15) & 1)) { gs_reject[1]++; return; }
+    }
     uint32_t zbp = (uint32_t)(zb & 511) * 32;
     if ((te >> 16) & 1) {                            /* depth test (Z stored as CT32 at ZBP here) */
         uint32_t zo = rd_pix(CT32, zbp, fbw, x, y);
@@ -1763,6 +1768,7 @@ static void put_pixel(int ctxt, uint32_t prim, int x, int y, uint32_t z, int r, 
             r = out[0]; g = out[1]; b = out[2];
         }
         uint32_t msk = (uint32_t)(fr >> 32);
+        if (gs_regs.fba[ctxt] & 1) a |= 0x80;        /* FBA: the alpha MSB written as 1 (after the blend) */
         if (fpsm == CT16 || fpsm == CT16S) {
             uint32_t p = (uint32_t)((r >> 3) | ((g >> 3) << 5) | ((b >> 3) << 10) | ((a & 0x80) << 8));
             if (rgb_only) p = (p & 0x7FFFu) | (d & 0x8000u);

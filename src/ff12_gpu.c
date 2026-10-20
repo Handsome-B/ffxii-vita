@@ -759,6 +759,7 @@ static int rt_is16(const Rt *r) { return r->psm == CT16 || r->psm == CT16S; }
 
 /* GS memory -> render target texture: the pages memory wrote after the last sync (all of them when `all`) */
 static uint64_t rt_serial;                         /* render-target content changes (gpu_shuffle's snapshot) */
+static uint64_t cnt_date, cnt_fba, cnt_fba_skip;   /* draws with DATE, with FBA (its MSB not set: skip) */
 static void rt_upload(Rt *r, int all)
 {
     PZ_SCOPE(gpurtup);
@@ -2805,6 +2806,27 @@ void ff12_gpu_flush(void)
         cnt_onepass[op]++;
         if (!op) cnt_p2[d.pass2 & 3][d.zwrite != 0]++;
     }
+    /* the destination alpha test: the back-end reads the target's alpha MSB (the light masks: a silhouette drawn
+       only where no other was (DATM 0), then a sprite only over the silhouettes (DATM 1)) */
+    if (((k->test >> 14) & 1) && fpsm != CT24) d.date = 1 + (int)((k->test >> 15) & 1);
+    /* FBA: the alpha written with its MSB set, i.e. 0x80 or more: the target's 1.0, as alpha FIX 0x80 writes it -
+       unless the blend reads the source alpha below 0x80 (then the alpha is written as it was; counted) */
+    if (k->fba & 1) {
+        int sa = d.blend && (d.bsrc == BF_SRC_ALPHA || d.bsrc == BF_INV_SRC_ALPHA || d.bdst == BF_SRC_ALPHA ||
+                             d.bdst == BF_INV_SRC_ALPHA);
+        if (d.afix == -1.0f && !sa) d.afix = 128.0f;
+        else if (d.afix >= 0.0f && d.afix < 128.0f) {
+            static int warned;
+            cnt_fba_skip++;
+            if (warned++ < 4) LOG("GPU: FBA with ALPHA %llx (FIX below 0x80): the alpha MSB not set\n", (unsigned long long)k->alpha);
+        } else if (d.afix < 0.0f) {
+            static int warned;
+            cnt_fba_skip++;
+            if (warned++ < 4) LOG("GPU: FBA with ALPHA %llx (afix %g): the alpha MSB not set\n", (unsigned long long)k->alpha, d.afix);
+        }
+        cnt_fba++;
+    }
+    cnt_date += d.date != 0;
 #ifndef HLE_VITA
     {   /* the scene trace: the batch's pixels within the scissor (as marked below) */
         int bx0 = native ? sx0 : (int)ceilf(bb_x0 - 0.5f), by0 = native ? sy0 : (int)ceilf(bb_y0 - 0.5f);
@@ -2921,15 +2943,17 @@ static void key_of(Key *k, uint32_t prim, int ctxt)
 }
 
 /* --keynorm 1: a key without the GS state its draw does not use (ff12_gpu_flush and the shaders do not read it), so
-   that a change there does not end the batch: FBA / PABE / COLCLAMP and DATE / DATM (not drawn); ATST AREF AFAIL
-   without ATE; ALPHA without ABE (FIX unless C = FIX); FST without TME; a texture without a CLUT: TEX0's CLUT fields and
-   the CLUT's contents; a CLUT texture: CBP CPSM CSM CLD (the CLUT's contents count) and CSA unless 4-bit; TEXA for CT32;
-   CLAMP's MINU MAXU (MINV MAXV) unless REGION_CLAMP / REGION_REPEAT. A two-pass alpha test's batch must not take
-   primitives that overlap others across a change of its raw key (key_soft: a soft boundary there, as at a CLUT load) */
+   that a change there does not end the batch: PABE / COLCLAMP (not drawn), FBA's other bits, DATM without DATE; ATST
+   AREF AFAIL without ATE; ALPHA without ABE (FIX unless C = FIX); FST without TME; a texture without a CLUT: TEX0's CLUT
+   fields and the CLUT's contents; a CLUT texture: CBP CPSM CSM CLD (the CLUT's contents count) and CSA unless 4-bit; TEXA
+   for CT32; CLAMP's MINU MAXU (MINV MAXV) unless REGION_CLAMP / REGION_REPEAT. A two-pass alpha test's batch must not
+   take primitives that overlap others across a change of its raw key (key_soft: a soft boundary there, as at a CLUT
+   load) */
 static void key_norm(Key *k)
 {
-    k->fba = k->pabe = k->colclamp = 0;
-    k->test &= ~(3ull << 14);
+    k->fba &= 1;
+    k->pabe = k->colclamp = 0;
+    if (!(k->test & (1ull << 14))) k->test &= ~(1ull << 15);
     if (!(k->test & 1)) k->test &= ~0x3FFEull;
     if (!(k->prim_bits & 64)) k->alpha = 0;
     else if (((k->alpha >> 4) & 3) != 2) k->alpha &= 0xFFull;
@@ -3849,6 +3873,9 @@ void ff12_gpu_stats(void)
         (unsigned long long)cnt_cpy_mat, (unsigned long long)cnt_cpy_drop, (unsigned long long)cnt_shuf,
         (unsigned long long)cnt_shuf_snap, (unsigned long long)cnt_shuf_draws, (unsigned long long)cnt_shuf_ip,
         (unsigned long long)cnt_dskip, (unsigned long long)px_dskip);
+    if (cnt_date || cnt_fba)
+        LOG("GPU destination alpha: draws with DATE %llu, with FBA %llu (MSB not set %llu)\n", (unsigned long long)cnt_date,
+            (unsigned long long)cnt_fba, (unsigned long long)cnt_fba_skip);
     if (gs_lazyrd > 0)
         LOG("GPU lazy reads (--lazyrd): textures decoded from pending data %llu, rectangles from pending data %llu, not "
             "%llu; small transfers kept pending %llu\n", (unsigned long long)cnt_texlin,

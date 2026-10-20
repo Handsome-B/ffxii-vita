@@ -31,9 +31,14 @@ static const char *const fs_src __attribute__((unused)) =
     "uniform sampler2D u_pidx;\n"  /* 256 x 1: alpha 255 = the entry is texel (R + 256 (G % 16), B + 256 (G / 16)) of u_prt */
     "uniform sampler2D u_prt;\n"   /* the render target (or snapshot) the GPU CLUT entries are in (alpha / 128) */
     "uniform vec4 u_prtsz;\n"      /* its width, height */
+    "uniform vec4 u_date;\n"       /* DATE (BeDraw.date: 1 drawn where the target's alpha MSB is 0, 2 where it is 1),
+                                      the target's width, height; u_dtex: a copy of the target (window position) */
+    "uniform sampler2D u_dtex;\n"
     "varying vec4 v_col;\n"
     "varying vec3 v_stq;\n"
     "void main() {\n"
+    "  if (u_date.x > 0.5 && (texture2D(u_dtex, gl_FragCoord.xy / u_date.yz).a > 254.5 / 255.0) != (u_date.x > 1.5))\n"
+    "    discard;\n"
     "  vec4 c = floor(v_col);\n"
     "  if (u_toff.w > 0.5) {\n"
     "    vec2 uv = u_mode.z > 0.5 ? v_stq.xy : v_stq.xy / v_stq.z * u_tsize.xy;\n"

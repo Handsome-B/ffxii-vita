@@ -330,8 +330,12 @@ extern int ff12_gpu_fsvar;                         /* --fsvar 0: the uber shader
 #define V_BD(x) ((uint64_t)(x) << 26)              /* BF_* destination factor */
 #define V_CM(x) ((uint64_t)(x) << 29)              /* colour channels written */
 #define V_GPAL (1ull << 33)                        /* --gpureint 1: palette entries from a target (u_palon 2) */
+/* DATE (BeDraw.date 1 / 2): the fragment program reads the target's pixel (FRAGCOLOR) and discards where its alpha MSB
+   (alpha 255 in the / 128 domain) is not DATM - per pixel in drawing order, as the GS tests it; like the one-pass
+   variants it blends and masks in the shader (V_BL..V_CM) */
+#define V_DATE(x) ((uint64_t)(x) << 34)
 
-static uint64_t variant_of(const BeDraw *d, const float *atest, int op)
+static uint64_t variant_of(const BeDraw *d, const float *atest, int op, int cmask)
 {
     uint64_t v = 0;
     if (d->shuf) return V_OP(3);                   /* the channel shuffle in place (nothing else of the state) */
@@ -355,8 +359,10 @@ static uint64_t variant_of(const BeDraw *d, const float *atest, int op)
     if (d->afix < -400.0f && d->afix > -600.0f) v |= V_AFIX(3u);
     else if (d->afix < -1.5f) v |= V_AFIX(1u);
     else if (d->afix >= 0.0f) v |= V_AFIX(2u);
-    if (op) {
-        v |= V_OP(d->pass2 == 1 ? 1 : 2) | V_CM((unsigned)d->cmask & 15);
+    if (d->date) v |= V_DATE((uint64_t)(d->date & 3));
+    if (op || d->date) {
+        if (op) v |= V_OP(d->pass2 == 1 ? 1 : 2);
+        v |= V_CM((unsigned)cmask & 15);
         if (d->blend) v |= V_BL | (d->beq == BE_REVSUB ? V_BREV : 0) | V_BS((unsigned)d->bsrc & 7) | V_BD((unsigned)d->bdst & 7);
     }
     return v;
@@ -375,16 +381,18 @@ static void variant_src(char *buf, uint64_t v)
                 "  return unsigned char4(float4(d.r, d.g, d.r, a));\n}\n");
         return;
     }
+    int date = (int)((v >> 34) & 3), rd = op || date;   /* rd: the program reads the target */
     cat(&o, "float wrapc(float x, float n) { return x - n * floor(x / n); }\n");
-    cat(&o, op ? "__nativecolor __regformat unsigned char4 main(" : "float4 main(");
+    cat(&o, rd ? "__nativecolor __regformat unsigned char4 main(" : "float4 main(");
     cat(&o, "float4 v_col : TEXCOORD0, float3 v_stq : TEXCOORD1, float3 v_pix : TEXCOORD2,\n");
-    if (op) cat(&o, "            __regformat unsigned char4 dst : FRAGCOLOR,\n");
+    if (rd) cat(&o, "            __regformat unsigned char4 dst : FRAGCOLOR,\n");
     cat(&o, "            uniform sampler2D u_tex, uniform float4 u_tsize, uniform float4 u_toff, uniform float4 u_clamp,\n"
             "            uniform float4 u_atest, uniform float u_afix, uniform sampler2D u_pal, uniform float4 u_sc");
     cat(&o, (v & V_GPAL) ? ",\n            uniform sampler2D u_pidx, uniform sampler2D u_prt, uniform float4 u_prtsz) : COLOR {\n"
                          : ") : COLOR {\n");
     if (v & V_SC)
         cat(&o, "  { float2 p = floor(v_pix.xy / v_pix.z); if (p.x < u_sc.x || p.y < u_sc.y || p.x >= u_sc.z || p.y >= u_sc.w) discard; }\n");
+    if (date) cat(&o, date == 1 ? "  if (float4(dst).a > 254.5) discard;\n" : "  if (float4(dst).a < 254.5) discard;\n");
     cat(&o, "  float4 c = floor(v_col);\n");
     if (v & V_TEX) {
         cat(&o, (v & V_FST) ? "  float2 uv = floor(v_stq.xy);\n" : "  float2 uv = floor(v_stq.xy / v_stq.z * u_tsize.xy);\n");
@@ -428,7 +436,7 @@ static void variant_src(char *buf, uint64_t v)
     if (af == 1) cat(&o, "  { float k = u_afix < -999.0 ? -u_afix - 1000.0 : c.a; c.rgb = float3(min(k * 255.0 / 128.0, 255.0)); }\n");
     else if (af == 2) cat(&o, "  c.a = u_afix;\n");
     else if (af == 3) cat(&o, "  c.b = c.r; c.a = c.g;\n");
-    if (!op) {
+    if (!rd) {
         cat(&o, "  return float4(c.rgb / 255.0, min(c.a / 128.0, 1.0));\n}\n");
         return;
     }
@@ -450,7 +458,7 @@ static void variant_src(char *buf, uint64_t v)
     int cm = (int)((v >> 29) & 15);
     static const char *const keep[4] = {"  r.r = d.r;\n", "  r.g = d.g;\n", "  r.b = d.b;\n", "  r.a = d.a;\n"};
     for (int i = 0; i < 4; i++) if (!(cm & (1 << i))) cat(&o, keep[i]);
-    cat(&o, op == 1 ? "  if (ok < 0.5) r = d;\n" : "  if (ok < 0.5) r.a = d.a;\n");
+    if (op) cat(&o, op == 1 ? "  if (ok < 0.5) r = d;\n" : "  if (ok < 0.5) r.a = d.a;\n");
     cat(&o, "  return unsigned char4(floor(r * 255.0 + 0.5));\n}\n");
 }
 
@@ -1270,7 +1278,7 @@ static void fbfetch_probe(void)
    passes write the same). op_ok: the reading fragment program compiled (checked at the first draw). */
 extern int ff12_gpu_onepass;
 static int op_ok = -1;
-static uint64_t cnt_op, cnt_op_fail, cnt_runs;
+static uint64_t cnt_op, cnt_op_fail, cnt_runs, cnt_date_lost;   /* (cnt_date_lost: DATE draws without a variant) */
 int be_onepass_ok(int pass2, int zwrite, int cmask)
 {
     (void)cmask;
@@ -1352,22 +1360,25 @@ static void draw_any(const BeDraw *d, const void *v, size_t vbytes, const uint16
     SceGxmDepthWriteMode zw = szb && d->zb && d->zwrite ? SCE_GXM_DEPTH_WRITE_ENABLED : SCE_GXM_DEPTH_WRITE_DISABLED;
     gc_depth(zon ? dfunc[d->depth] : SCE_GXM_DEPTH_FUNC_ALWAYS, zw);
     int op = d->shuf ? 3 : d->pass2 && d->onepass;   /* the second pass in this one (a reading fragment program) */
-    const Fs *f = fs_for(variant_of(d, d->atest, op));
+    const Fs *f = fs_for(variant_of(d, d->atest, op, d->cmask));
     if (op == 3 && (f == &fs_uber || f == &fs_uber_gpal)) return;   /* (be_shuffle_ok said no: not asked for) */
     if (op && (f == &fs_uber || f == &fs_uber_gpal)) {   /* that variant did not compile: two passes after all */
         op = 0;
         cnt_op_fail++;
-        f = fs_for(variant_of(d, d->atest, 0));
+        f = fs_for(variant_of(d, d->atest, 0, d->cmask));
     }
     cnt_op += (uint64_t)op;
-    SceGxmFragmentProgram *fp = fprog(d, d->cmask, f, native, op);
+    int rd = (op || d->date) && f != &fs_uber && f != &fs_uber_gpal;   /* (DATE: the uber shader draws without it) */
+    if (d->date && !rd) cnt_date_lost++;
+    SceGxmFragmentProgram *fp = fprog(d, d->cmask, f, native, rd);
     if (!fp) return;
     const Fs *f2 = NULL;                           /* the second pass's */
     SceGxmFragmentProgram *fp2 = NULL;
     float at[4] = {d->atest[0], d->atest[1], d->atest[2], 1.0f};
     if (d->pass2 && !op) {
-        f2 = fs_for(variant_of(d, at, 0));
-        fp2 = fprog(d, d->pass2 == 1 ? 0 : d->pass2 == 3 ? d->cmask & 7 : d->cmask, f2, native, 0);
+        int cm2 = d->pass2 == 1 ? 0 : d->pass2 == 3 ? d->cmask & 7 : d->cmask;
+        f2 = fs_for(variant_of(d, at, 0, cm2));
+        fp2 = fprog(d, cm2, f2, native, d->date && f2 != &fs_uber && f2 != &fs_uber_gpal);
     }
     if (nrun > 1) cnt_runs += (uint64_t)(nrun - 1);
     sceGxmSetVertexStream(CTX, 0, vd);
@@ -1459,7 +1470,7 @@ int be_shuffle_ok(void)
         BeDraw d;
         memset(&d, 0, sizeof d);
         d.shuf = 1;
-        ok = ff12_gpu_fsvar && fs_for(variant_of(&d, d.atest, 3)) != &fs_uber;
+        ok = ff12_gpu_fsvar && fs_for(variant_of(&d, d.atest, 3, 0)) != &fs_uber;
         LOG("GPU: the channel shuffle in place %s\n", ok ? "on (a fragment program reading the target)" :
                                                      "NOT available (a snapshot of the target instead)");
     }
@@ -1542,8 +1553,9 @@ void be_stats(void)
             (unsigned long long)(dr_us[0] / 1000), (unsigned long long)(dr_us[1] / 1000),
             ff12_gpu_null ? " (--gpunull: not issued)" : "");
         LOG("GPU batches written in place %llu (copied %llu); one-pass alpha tests %llu (fell back to two passes %llu); "
-            "two-pass runs after the first %llu\n", (unsigned long long)cnt_bm, (unsigned long long)cnt_bm_copy,
-            (unsigned long long)cnt_op, (unsigned long long)cnt_op_fail, (unsigned long long)cnt_runs);
+            "two-pass runs after the first %llu; DATE draws without their variant %llu\n", (unsigned long long)cnt_bm,
+            (unsigned long long)cnt_bm_copy, (unsigned long long)cnt_op, (unsigned long long)cnt_op_fail,
+            (unsigned long long)cnt_runs, (unsigned long long)cnt_date_lost);
         if (ff12_gpu_gxmcache)
             LOG("GPU --gxmcache: state sets skipped / made: depth %llu / %llu, fragment program %llu / %llu, textures %llu / "
                 "%llu; uniforms written directly %llu, by call %llu\n", (unsigned long long)gc_skip[0], (unsigned long long)gc_set[0],

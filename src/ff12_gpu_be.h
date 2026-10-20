@@ -69,6 +69,9 @@ typedef struct {
        draw's count), each drawn with both passes before the next (a later run's may overlap an earlier one's) */
     int nrun;
     const int *run;
+    int date;                                      /* the destination alpha test (TEST.DATE): 0 off, 1 drawn only where
+                                                      the target's alpha MSB is 0 (DATM 0), 2 only where it is 1 (DATM
+                                                      1); MSB 1 = the target's alpha >= 0x80, stored as 255 */
     int shuf;                                      /* 1: the channel shuffle in place, no texture: B = the target's R,
                                                       A = its G (as a CT32 alpha: G / 128, clamped), R G kept
                                                       (be_shuffle_ok) */
