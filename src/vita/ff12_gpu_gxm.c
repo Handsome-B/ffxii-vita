@@ -419,7 +419,10 @@ static void variant_src(char *buf, uint64_t v)
         cat(&o, "  c = clamp(c, 0.0, 255.0);\n");
     }
     if (v & V_ATE) {                               /* pass when ok; the second pass (AINV) draws those that fail */
-        static const char *const ok[8] = {"false", "true", "c.a < u_atest.z", "c.a <= u_atest.z", "c.a == u_atest.z",
+        /* NEVER as "c.a < -1.0" (never true: c is 0..255), not "false": the device's compiler failed a --gpureint
+           palette variant whose test was a constant discard ("fatal internal error", 1019-2258 / 1020-0758:
+           200001883), and after one failed compile every later one fails too */
+        static const char *const ok[8] = {"c.a < -1.0", "true", "c.a < u_atest.z", "c.a <= u_atest.z", "c.a == u_atest.z",
                                           "c.a >= u_atest.z", "c.a > u_atest.z", "c.a != u_atest.z"};
         const char *e = ok[(v >> 13) & 7];
         if (op) {                                  /* one pass: the result, not a discard */
