@@ -1202,6 +1202,28 @@ static void fbp_log(const char *msg, shark_log_level lvl, int line)
 {
     LOG("FBPROBE   compiler (%d, line %d): %s\n", (int)lvl, line, msg);
 }
+/* --fbprobe 2: can a fragment program write its own depth (a DEPTH output)? That would make the alpha tests that write
+   depth only where they pass (FB_ONLY / RGB_ONLY with depth writes) one exact pass. Each spelling is compiled and the
+   result logged, nothing drawn. A compile that fails can break the compiler for the rest of the run (device log
+   1019-2258), so this is a probe for a short run with the shader cache warm. */
+static void depth_probe(void)
+{
+    static const struct { const char *name, *src; } cand[] = {
+        {"out float : DEPTH",
+         "float4 main(float4 v_col : TEXCOORD0, out float dep : DEPTH) : COLOR\n"
+         "{ dep = 0.5; return v_col; }\n"},
+        {"struct with DEPTH",
+         "struct O { float4 c : COLOR; float d : DEPTH; };\n"
+         "O main(float4 v_col : TEXCOORD0) { O o; o.c = v_col; o.d = 0.5; return o; }\n"},
+    };
+    shark_install_log_cb(fbp_log);
+    for (unsigned i = 0; i < sizeof cand / sizeof cand[0]; i++) {
+        LOG("DEPTHPROBE %u (%s): compiling\n", i, cand[i].name);
+        SceGxmProgram *p = hle_gxm_compile(cand[i].src, 1, "depthprobe");
+        LOG("DEPTHPROBE %u (%s): %s\n", i, cand[i].name, p ? "compiled" : "did not compile");
+        free(p);
+    }
+}
 static void fbfetch_probe(void)
 {
     static const struct { const char *name, *src; SceGxmOutputRegisterFormat fmt; } cand[] = {
@@ -1286,7 +1308,8 @@ int be_onepass_ok(int pass2, int zwrite, int cmask)
 {
     (void)cmask;
     if (!ff12_gpu_onepass || !op_ok) return 0;
-    return pass2 == 1 || (pass2 == 3 && !zwrite);
+    /* --onepass 2 (a quality lever, not exact): RGB_ONLY with depth writes as well - its failing pixels write depth */
+    return pass2 == 1 || (pass2 == 3 && (!zwrite || ff12_gpu_onepass >= 2));
 }
 static void op_check(void)
 {
@@ -1313,7 +1336,8 @@ static void draw_any(const BeDraw *d, const void *v, size_t vbytes, const uint16
 {
     {   /* --fbprobe 1: once, before the first draw */
         static int probed;
-        if (ff12_gpu_fbprobe && !probed) { probed = 1; fbfetch_probe(); }
+        if (ff12_gpu_fbprobe == 2 && !probed) { probed = 1; depth_probe(); }
+        else if (ff12_gpu_fbprobe && !probed) { probed = 1; fbfetch_probe(); }
         if (op_ok < 0) { op_ok = 0; if (ff12_gpu_onepass) op_check(); }
     }
     BeRt *r = d->rt;

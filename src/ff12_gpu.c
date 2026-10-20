@@ -2506,7 +2506,7 @@ int ff12_gpu_init(void)
 }
 
 static uint64_t stat_draws, stat_batches, stat_tris;
-static uint64_t cnt_onepass[4];
+static uint64_t cnt_onepass[4], cnt_onepass_approx;   /* (approx: --onepass 2's FB_ONLY with depth writes) */
 static uint64_t cnt_p2[4][2];                      /* batches drawn in two passes: by pass2, depth writes */
 static uint64_t cnt_runs_drawn;                    /* runs after the first of two-pass batches drawn */                    /* two-pass alpha tests drawn: as two, as one (key_onepass) */
 
@@ -2559,6 +2559,9 @@ static int key_onepass(const Key *k, int pass2)
                 ((fbmsk & 0xFF000000u) != 0xFF000000u) << 3;
     if ((pass2 == 2 && !zw) || (pass2 == 3 && !zw && !(cmask & 8)) || (pass2 == 1 && !cmask)) return 1;
     if (pass2 == 1 && !zw) return 2;
+    /* --onepass 2 (a quality lever, not exact): FB_ONLY with depth writes drawn once with no test - its failing pixels
+       write depth too (a see-through fringe then hides what is drawn behind it later) */
+    if (ff12_gpu_onepass >= 2 && pass2 == 2 && zw) return 1;
     return be_onepass_ok(pass2, zw, cmask) ? 3 : 0;
 }
 /* the batch's primitives must not overlap across a soft boundary: a second pass over them all follows */
@@ -2972,6 +2975,7 @@ void ff12_gpu_flush(void)
     d.pass2 = key_pass2(k);
     if (d.pass2) {                                 /* --onepass 1 */
         int op = key_onepass(k, d.pass2);
+        if (op == 1 && d.pass2 == 2 && d.zwrite) cnt_onepass_approx++;   /* (--onepass 2) */
         if (op == 1) { d.pass2 = 0; d.atest[0] = 0.0f; }
         else if (op == 2) d.pass2 = 0;
         else if (op == 3) d.onepass = 1;
@@ -4094,8 +4098,10 @@ void ff12_gpu_stats(void)
             (unsigned long long)cnt_p2[3][1], (unsigned long long)cnt_nrun, (unsigned long long)cnt_ksoft);
         if (ff12_gpu_onepass)
             LOG("GPU one-pass alpha tests @frame %llu: two passes %llu, no test %llu, first pass only %llu, the back-end's "
-                "one pass %llu\n", (unsigned long long)hle_frame, (unsigned long long)cnt_onepass[0],
-                (unsigned long long)cnt_onepass[1], (unsigned long long)cnt_onepass[2], (unsigned long long)cnt_onepass[3]);
+                "one pass %llu; --onepass 2 approximations (FB_ONLY with depth writes, no test) %llu\n",
+                (unsigned long long)hle_frame, (unsigned long long)cnt_onepass[0], (unsigned long long)cnt_onepass[1],
+                (unsigned long long)cnt_onepass[2], (unsigned long long)cnt_onepass[3],
+                (unsigned long long)cnt_onepass_approx);
     }
     {   /* why batches end (cumulative) */
         char line[1024];
