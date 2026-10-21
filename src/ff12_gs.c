@@ -1072,6 +1072,18 @@ static void trx_start(void)
             gs_need_why = 0;
         }
     }
+    if (dir == 1) {                                /* local -> host through the GIF: the data would leave by BUSDIR and a
+                                                      VIF1 read, which only sceGsExecStoreImage does (hooked: it never
+                                                      gets here). Logged in case another caller turns up */
+        static int n1;
+        if (n1++ < 8) {
+            uint64_t bb = gs_regs.bitbltbuf, rg = gs_regs.trxreg;
+            LOG("GS: TRXDIR 1 (local -> host) through the GIF, nothing read: f%llu src %04x bw %u psm %u (%u,%u) %ux%u\n",
+                (unsigned long long)hle_frame, (unsigned)(bb & 0x3FFF), (unsigned)((bb >> 16) & 63),
+                (unsigned)((bb >> 24) & 63), (unsigned)(pos & 2047), (unsigned)((pos >> 16) & 2047), (unsigned)(rg & 4095),
+                (unsigned)((rg >> 32) & 4095));
+        }
+    }
     if (dir == 2) {                                /* local -> local */
         uint64_t bb = gs_regs.bitbltbuf, rg = gs_regs.trxreg;
         int spsm = (int)((bb >> 24) & 63), dpsm = (int)((bb >> 56) & 63);
@@ -2308,4 +2320,57 @@ void gs_page_rgb(uint8_t *rgb, uint32_t page, uint32_t fbw, int h)
             uint8_t *o = rgb + 3 * (y * (int)fbw * 64 + x);
             o[0] = (uint8_t)c; o[1] = (uint8_t)(c >> 8); o[2] = (uint8_t)(c >> 16);
         }
+}
+
+/* ------------------------------------------------------------------ local -> host (TRXDIR 1)
+   sceGsExecStoreImage (pack_main.c ff12_gs_storeimage): the rectangle of BITBLTBUF's source buffer (SBP / SBW / SPSM)
+   at TRXPOS (SSAX, SSAY), TRXREG wide and high, in the order a host transfer of that format carries it (rows of w
+   pixels; 32 bits a pixel for CT32 / Z32, 24 packed for CT24 / Z24, 16 for the 16-bit formats, a byte for T8 / T8H,
+   two pixels a byte (the first in the low nibble) for the 4-bit ones). Called on the GS side, in order with the GS
+   work queued before it: pending uploads there go in, render-target pages drawn by the GPU are read back (the GPU's
+   queued draws flushed first: rt_readback). Returns the bytes written (0: nothing - an empty or too large rectangle). */
+uint64_t gs_store_stats[4];                        /* calls, bytes, pixels, calls refused */
+size_t gs_store_image(uint64_t bb, uint64_t pos, uint64_t rg, uint8_t *dst, size_t cap)
+{
+    if (!gs_mem) gs_init();
+    ff12_gs_ev++;                                  /* (B2: GS-side work) */
+    int spsm = (int)((bb >> 24) & 63);
+    uint32_t sbp = (uint32_t)(bb & 0x3FFF), sbw = (uint32_t)((bb >> 16) & 63);
+    int sx = (int)(pos & 2047), sy = (int)((pos >> 16) & 2047), w = (int)(rg & 4095), h = (int)((rg >> 32) & 4095);
+    int bits = psm_bits(spsm);
+    size_t n = ((size_t)w * (size_t)h * (size_t)bits + 7) / 8;
+    gs_store_stats[0]++;
+    if (!w || !h || n > cap) { gs_store_stats[3]++; return 0; }
+    {
+        PZ_SCOPE(gstrx);
+        gs_need_why = 4;                           /* (counted with the copies' reads) */
+        gs_mem_need(sbp, sbw, spsm, sx, sy, w, h);
+        gs_need_why = 0;
+    }
+    if (ff12_gpu_on) {
+        extern void ff12_gpu_why(const char *);
+        ff12_gpu_why("store image");
+        ff12_gpu_mem_read(sbp, sbw, spsm, sx, sy, w, h);
+        ff12_gpu_why("?");
+    }
+    uint8_t *o = dst;
+    if (bits == 4) {
+        size_t k = 0;
+        for (int y = 0; y < h; y++)
+            for (int x = 0; x < w; x++, k++) {
+                uint32_t v = rd_pix(spsm, sbp, sbw, sx + x, sy + y) & 15;
+                if (k & 1) o[k >> 1] = (uint8_t)(o[k >> 1] | (v << 4));
+                else o[k >> 1] = (uint8_t)v;
+            }
+    } else {
+        int nb = bits / 8;
+        for (int y = 0; y < h; y++)
+            for (int x = 0; x < w; x++) {
+                uint32_t v = rd_pix(spsm, sbp, sbw, sx + x, sy + y);
+                for (int b = 0; b < nb; b++) *o++ = (uint8_t)(v >> (8 * b));
+            }
+    }
+    gs_store_stats[1] += n;
+    gs_store_stats[2] += (uint64_t)w * (uint64_t)h;
+    return n;
 }

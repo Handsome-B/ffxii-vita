@@ -766,7 +766,8 @@ HLE_FN(ff12_snd_cmd)
    (00380710) and their projection (f66ab@0x6e8) skipped, for an A/B of their cost; default 1, host FF12_SHADOWS=0),
    --b2 N (path B, B2: render mode 1's calls (1), and render mode 2's passes (2), batched on the VIF1 side into
    self-contained records the GS side draws without its per-call intake (ff12_b2.h); needs --nativevs 1 (and --native2
-   4 for 2); default 0, host FF12_B2=N) */
+   4 for 2); default 0, host FF12_B2=N), --storeimg 0 (sceGsExecStoreImage leaves its destination as it is, the old
+   stub; default 1: the GS memory read back into it, ff12_gs_storeimage) */
 int ff12_vu1prof_opt, ff12_gsprof_opt, ff12_gsnull_opt;   /* (--gsnull: vita/ff12_gfxq.c) */
 int hle_pack_host_arg(int argc, char **argv, int *i)
 {
@@ -811,7 +812,100 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
 #endif
     if (!strcmp(argv[*i], "--b2") && *i + 1 < argc) { ff12_b2_opt = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--flushwhy") && *i + 1 < argc) { extern int ff12_gpu_flushwhy; ff12_gpu_flushwhy = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--storeimg") && *i + 1 < argc) { extern int ff12_storeimg_opt; ff12_storeimg_opt = atoi(argv[++*i]); return 1; }
     return 0;
+}
+
+/* 00445230 sceGsExecStoreImage(sceGsStoreImage *img, u_long128 *dst): GS local memory -> EE memory (TRXDIR 1). The
+   game captures the picture with it for its scene transitions (a fade / wipe draws the captured copy as a texture), so
+   the destination must get what the GS holds there. img is a GIF packet: a GIFtag (A+D, packed) and its register
+   writes - BITBLTBUF (SBP / SBW / SPSM), TRXPOS (SSAX / SSAY), TRXREG (RRW / RRH), FINISH, TRXDIR (1); the rectangle
+   goes to dst as a host transfer of that format carries it (gs_store_image). With the graphics threads (--gsthread)
+   the read is queued behind the GS work sent before the call and the game waits for it (ff12_gfxq_store); without
+   them that work is done already (the DMA completes at once), so it is read here. No virtual time is charged (as the
+   old stub: the guest timeline stays the same). --storeimg 0: the old stub (destination left unchanged). */
+int ff12_storeimg_opt = 1;
+HLE_FN(ff12_gs_storeimage)
+{
+    uint32_t sp = ARG(0), dp = ARG(1);
+    static unsigned nlog;
+    if (!ff12_storeimg_opt) {
+        if (nlog++ < 8) LOG("sceGsExecStoreImage(%08x -> %08x): --storeimg 0, destination left unchanged\n", sp, dp);
+        RET(0);
+        return;
+    }
+    uint64_t bb = 0, pos = 0, rg = 0, dir = ~0ull;
+    int seen = 0;
+    for (uint32_t t = sp; t < sp + 48 && !seen; t += 16) {      /* the GIFtag (after a DMA tag, if the packet has one) */
+        uint64_t tag = hle_mem_read(c, t, 8), regs = hle_mem_read(c, t + 8, 8);
+        unsigned nloop = (unsigned)(tag & 0x7FFF), flg = (unsigned)((tag >> 58) & 3), nreg = (unsigned)((tag >> 60) & 15);
+        if (flg != 0 || nreg != 1 || (regs & 15) != 0xE || !nloop) continue;   /* A+D: an address in each high half */
+        for (unsigned k = 0; k < nloop && k < 16; k++) {
+            uint64_t d = hle_mem_read(c, t + 16 + 16 * k, 8);
+            switch ((unsigned)(hle_mem_read(c, t + 24 + 16 * k, 8) & 0xFF)) {
+            case 0x50: bb = d; seen |= 1; break;
+            case 0x51: pos = d; seen |= 2; break;
+            case 0x52: rg = d; seen |= 4; break;
+            case 0x53: dir = d; seen |= 8; break;
+            }
+        }
+    }
+    if ((seen & 7) != 7) {                         /* not understood: the packet's first qwords to the log */
+        static int nd;
+        if (nd++ < 4)
+            for (uint32_t t = sp; t < sp + 128; t += 16)
+                LOG("STOREIMG packet %08x: %016llx %016llx\n", t, (unsigned long long)hle_mem_read(c, t, 8),
+                    (unsigned long long)hle_mem_read(c, t + 8, 8));
+    }
+    int spsm = (int)((bb >> 24) & 63);
+    int w = (int)(rg & 4095), h = (int)((rg >> 32) & 4095);
+    int bits = spsm == 0 || spsm == 48 ? 32 : spsm == 1 || spsm == 49 ? 24 : spsm == 2 || spsm == 10 || spsm == 50 ||
+               spsm == 58 ? 16 : spsm == 19 || spsm == 27 ? 8 : 4;
+    size_t n = ((size_t)w * (size_t)h * (size_t)bits + 7) / 8;
+    uint32_t seg = dp >> 28, phys = dp & 0x0FFFFFFFu;            /* (KSEG0 / KSEG1 / the uncached mirrors: RAM) */
+    int ram = (seg == 0 || seg == 2 || seg == 3 || seg == 8 || seg == 9 || seg == 0xA || seg == 0xB) &&
+              phys < hle_ram_end && n <= hle_ram_end - phys;
+    long got = -1;
+    uint64_t t0 = ff12_split_now();
+    if ((seen & 7) == 7 && ram && n) {
+        if (ff12_gfxq_store) got = ff12_gfxq_store(bb, pos, rg, hle_ram + phys, n);   /* -1: the threads are off */
+        if (got < 0) {
+            if (ff12_b2_live) ff12_b2_sync();      /* --b2: the queued batch before the read */
+            got = (long)gs_store_image(bb, pos, rg, hle_ram + phys, n);
+        }
+    }
+    uint64_t us = (ff12_split_now() - t0) / 1000;
+#ifndef HLE_VITA
+    {   /* debug (host): FF12_STOREIMG_DUMP=<dir>: each 24 / 32-bit capture as <dir>/store_<frame>_<dst>.ppm */
+        const char *e = getenv("FF12_STOREIMG_DUMP");
+        if (e && got > 0 && (bits == 24 || bits == 32)) {
+            char p[320];
+            snprintf(p, sizeof p, "%s/store_%06llu_%08x.ppm", e, (unsigned long long)hle_frame, dp);
+            FILE *f = fopen(p, "wb");
+            if (f) {
+                fprintf(f, "P6\n%d %d\n255\n", w, h);
+                for (long k = 0; k < (long)w * h; k++) fwrite(hle_ram + phys + (size_t)k * (size_t)(bits / 8), 1, 3, f);
+                fclose(f);
+            }
+        }
+    }
+#endif
+    static uint64_t calls, bytes, tot_us, max_us;
+    calls++;
+    bytes += got > 0 ? (uint64_t)got : 0;
+    tot_us += us;
+    if (us > max_us) max_us = us;
+    if (nlog++ < 200 || got <= 0) {
+        uint32_t sum = 2166136261u;                /* (FNV-1a of what was written: a capture that changes shows) */
+        for (long k = 0; k < got; k += 61) sum = (sum ^ hle_ram[phys + (size_t)k]) * 16777619u;
+        LOG("STOREIMG f%llu: %08x -> %08x: sbp %04x sbw %u spsm %d at %d,%d %dx%d (TRXDIR %lld%s): %ld bytes, %llu us, "
+            "sum %08x; %llu calls, %llu KB, %llu ms, max %llu us\n", (unsigned long long)hle_frame, sp, dp,
+            (unsigned)(bb & 0x3FFF), (unsigned)((bb >> 16) & 63), spsm, (int)(pos & 2047), (int)((pos >> 16) & 2047), w, h,
+            (seen & 8) ? (long long)(dir & 3) : -1ll, (seen & 7) != 7 ? ", PACKET NOT UNDERSTOOD" : !ram ?
+            ", DESTINATION NOT RAM" : "", got, (unsigned long long)us, sum, (unsigned long long)calls,
+            (unsigned long long)(bytes >> 10), (unsigned long long)(tot_us / 1000), (unsigned long long)max_us);
+    }
+    RET(0);
 }
 
 /* the renderer in use, for the Vita's status line */

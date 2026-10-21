@@ -30,7 +30,9 @@
 #define Q_BYTES (16u << 20)
 #define Q_CHUNK (256u << 10)                       /* data bytes per record at most */
 #define GQ_AHEAD 2                                 /* presents the game may queue before it waits */
-enum { R_WRAP, R_DATA, R_TAG, R_PRESENT, R_GIF, R_PATH1, R_NVS, R_FRAME, R_NVS2, R_BATCH, R_GIFREF, R_B2 };
+enum { R_WRAP, R_DATA, R_TAG, R_PRESENT, R_GIF, R_PATH1, R_NVS, R_FRAME, R_NVS2, R_BATCH, R_GIFREF, R_B2, R_STORE };
+/* R_STORE: sceGsExecStoreImage (StoreReq): GS memory -> EE memory on the thread that does the GS work, after all the
+   records before it; the game waits for it (ff12_gfxq_store) */
 /* R_GIFREF (--texmgr 2): GIF data of PATH a by reference - a TmBuf *, the offset and quadwords (GifRef), the
    reference passed on with the record (the GS side drops it) */
 typedef struct { uint64_t buf; uint32_t off, nq; } GifRef;
@@ -257,6 +259,19 @@ static void fwd(const Rec *r)
     q_publish(&q2, bytes);
 }
 
+/* R_STORE's work, on the thread that does the GS work (the GS thread; with --gsthread 1 the VIF1 thread) */
+typedef struct { uint64_t bb, pos, rg, dst, cap, pad; } StoreReq;
+static SceUID sem_store = -1;
+static volatile long store_res;
+static void store_do(const Rec *r)
+{
+    StoreReq q;
+    memcpy(&q, r + 1, sizeof q);
+    store_res = (long)gs_store_image(q.bb, q.pos, q.rg, (uint8_t *)(uintptr_t)q.dst, (size_t)q.cap);
+    mb();                                          /* the destination's bytes before the game goes on */
+    sceKernelSignalSema(sem_store, 1);
+}
+
 /* --gsnull N (a measurement, not for play): 1 the GS thread drops its drawing work (GS, PATH1, native batches; vblanks
    and presents kept), 2 the VIF1 thread drops the VIF1 / GIF data as well - how fast the game's own threads run when
    graphics cost nothing (nothing flows back from these threads to the game) */
@@ -285,6 +300,10 @@ static int vif_main(SceSize args, void *argp)
         case R_PRESENT:
             if (ff12_b2_live) ff12_b2_sync();      /* --b2: the queued batch before the present */
             if (ff12_gs_fwd) fwd(r); else do_present(r);
+            break;
+        case R_STORE:
+            if (ff12_b2_live) ff12_b2_sync();      /* --b2: the queued batch before the read */
+            if (ff12_gs_fwd) fwd(r); else store_do(r);
             break;
         case R_BATCH:
             for (uint32_t o = 0; o < r->nb;) {
@@ -363,6 +382,7 @@ static int gs_main(SceSize args, void *argp)
             if (++npresent % 600 == 0) ff12_gz_report();
             break;
         }
+        case R_STORE: store_do(r); break;
         case R_BATCH:
             for (uint32_t o = 0; o < r->nb;) {
                 const Item *it = (const Item *)(d + o);
@@ -476,6 +496,25 @@ int hle_pack_present_async(void (*fn)(void))
     __sync_fetch_and_add(&gq_presents, 1);
     q_publish(&q1, rec_bytes(40));
     return 1;
+}
+
+/* sceGsExecStoreImage with the threads running (pack_main.c ff12_gs_storeimage): a record behind every transfer the
+   game sent before the call, done where the GS work is done; the game waits until it is (the destination is the
+   game's memory). -1: the threads are not running - the caller reads GS memory itself */
+long ff12_gfxq_store(uint64_t bb, uint64_t pos, uint64_t rg, uint8_t *dst, size_t cap)
+{
+    if (!ff12_gfxq_on || !started) return -1;
+    if (sem_store < 0) sem_store = sceKernelCreateSema("ff12_store", 0, 0, 1, NULL);
+    if (sem_store < 0) return -1;
+    bat_flush(&q1, &b1);                           /* the transfers before it on their way first */
+    StoreReq q = {bb, pos, rg, (uint64_t)(uintptr_t)dst, (uint64_t)cap, 0};
+    Rec *r = q_reserve(&q1, rec_bytes(sizeof q));
+    r->kind = R_STORE; r->a = 0; r->nb = sizeof q; r->frame = hle_frame; r->b = 0;
+    memcpy(r + 1, &q, sizeof q);
+    q_publish(&q1, rec_bytes(sizeof q));
+    sceKernelWaitSema(sem_store, 1, NULL);
+    mb();
+    return store_res;
 }
 
 /* the end of the run (the platform's exit, on the game's thread): the rings drained, the threads stopped; graphics go

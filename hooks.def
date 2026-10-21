@@ -41,7 +41,7 @@ HOOK(00444450, sceGsResetGraph)
 HOOK(004445f0, sceGsResetPath)
 HOOK(004449d8, sceGsSyncV)
 HOOK(00444a70, sceGsSyncPath)
-HOOK(00445230, sceGsExecStoreImage)
+HOOK(00445230, ff12_gs_storeimage)              /* sceGsExecStoreImage, done by the pack's GS model (pack_main.c) */
 HOOK(00446aa8, write)
 HOOK(00446b28, read)
 HOOK(00446d30, _sceSDC)

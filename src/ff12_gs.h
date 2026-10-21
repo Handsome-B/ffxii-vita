@@ -83,3 +83,14 @@ extern int gs_need_why;
 
 /* debug: FF12_SEQTRACE=<frame> logs that frame's GIF / VIF1 event order (ff12_seq returns 1 while tracing) */
 int ff12_seq(void);
+
+/* local -> host (sceGsExecStoreImage, pack_main.c): the rectangle BITBLTBUF / TRXPOS / TRXREG name, as a host transfer
+   of the source format carries it, into dst (at most cap bytes); on the GS side, after the GS work queued before it.
+   Returns the bytes written */
+#include <stddef.h>
+size_t gs_store_image(uint64_t bitbltbuf, uint64_t trxpos, uint64_t trxreg, uint8_t *dst, size_t cap);
+extern uint64_t gs_store_stats[4];                 /* calls, bytes, pixels, calls refused */
+/* --gsthread 1 / 2 (vita/ff12_gfxq.c): the same queued behind the GS work before it, the caller waiting for it;
+   -1 = the threads are not running (the caller does it itself) */
+long ff12_gfxq_store(uint64_t bitbltbuf, uint64_t trxpos, uint64_t trxreg, uint8_t *dst, size_t cap)
+    __attribute__((weak));
