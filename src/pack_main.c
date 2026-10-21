@@ -294,7 +294,16 @@ static void gs_frame_dump(uint64_t frame)
         snprintf(mp, sizeof mp, "%s/gsmem_%06llu.bin", dir, (unsigned long long)frame);
         FILE *mf = fopen(mp, "wb");
         gs_mem_need_all();                           /* pending transfers into memory first */
+        /* FF12_GSMEM_EFF=1: the memory the targets' pages stand for (their pixels in, as a read-back would put them) */
+#ifndef HLE_VITA
+        extern void *ff12_gpu_mem_eff_begin(void);
+        extern void ff12_gpu_mem_eff_end(void *save);
+        void *eff = getenv("FF12_GSMEM_EFF") ? ff12_gpu_mem_eff_begin() : NULL;
+#endif
         if (mf) { fwrite(gs_mem, 4, GS_MEM_WORDS, mf); fclose(mf); }
+#ifndef HLE_VITA
+        ff12_gpu_mem_eff_end(eff);
+#endif
     }
 }
 
@@ -766,7 +775,9 @@ HLE_FN(ff12_snd_cmd)
    ones with the same bytes as when its snapshot was taken, is not put into memory, compared or decoded; default 0,
    host FF12_FONTCACHE=N), --glyphbatch 1 (with --keynorm 1: a REGION_CLAMP draw's clamp
    rectangle per vertex and clamped in the fragment shader, so a string's glyphs are one batch, not a flush each;
-   default 0, host FF12_GLYPHBATCH=1), --shadows 0 (the character shadows off: the light masks
+   default 0, host FF12_GLYPHBATCH=1), --uppart 1 (a CT32 transfer that writes blocks of a CT32 render target's page in
+   part - FF12's 8 x 2 CLUTs into its effect targets - written through to the target on the GPU, those pixels kept as
+   memory's, the page left the target's: no read-back (a GPU wait) for it; default 0, host FF12_UPPART=1), --shadows 0 (the character shadows off: the light masks
    (00380710) and their projection (f66ab@0x6e8) skipped, for an A/B of their cost; default 1, host FF12_SHADOWS=0),
    --b2 N (path B, B2: render mode 1's calls (1), and render mode 2's passes (2), batched on the VIF1 side into
    self-contained records the GS side draws without its per-call intake (ff12_b2.h); needs --nativevs 1 (and --native2
@@ -797,6 +808,7 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     if (!strcmp(argv[*i], "--texpool") && *i + 1 < argc) { extern int ff12_texpool; ff12_texpool = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--fontcache") && *i + 1 < argc) { extern int ff12_gpu_fontcache; ff12_gpu_fontcache = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--glyphbatch") && *i + 1 < argc) { extern int ff12_gpu_glyphbatch; ff12_gpu_glyphbatch = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--uppart") && *i + 1 < argc) { extern int ff12_gpu_uppart; ff12_gpu_uppart = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--intake") && *i + 1 < argc) { ff12_intake = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--intakemb") && *i + 1 < argc) { ff12_intake_mb = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--intakemin") && *i + 1 < argc) { ff12_intake_min = atoi(argv[++*i]); return 1; }

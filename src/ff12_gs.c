@@ -2234,7 +2234,9 @@ static void clut_load(uint64_t tex0)
     extern int ff12_gpu_clut_probe(uint32_t cbp, int cpsm, int csm, int n, int base, int cx, int cy);
     gpu = reint ? ff12_gpu_clut_probe(cbp, cpsm, csm, n, base, (int)(gs_regs.texclut & 63) * 16,
                                                 (int)((gs_regs.texclut >> 12) & 1023)) : 0;
-    if (!gpu && !dlin) ff12_gpu_mem_read(cbp, 1, cpsm == CT32 || cpsm == CT24 ? CT32 : cpsm, 0, 0, 16, 16);
+    extern int ff12_gpu_uppart_on(void);           /* --uppart: a 16-entry load reads its 8 x 2 only */
+    const int r8x2 = !csm && n == 16 && ff12_gpu_uppart_on();
+    if (!gpu && !dlin) ff12_gpu_mem_read(cbp, 1, cpsm == CT32 || cpsm == CT24 ? CT32 : cpsm, 0, 0, r8x2 ? 8 : 16, r8x2 ? 2 : 16);
     const uint8_t *lin = dlin ? dlin : csm ? NULL : gs_pending_rect(cbp, 1, rpsm, n == 256 ? 16 : 8, n == 256 ? 16 : 2, &lst);
     if (dlin) lst = dlst;
     gs_need_why = 3;
