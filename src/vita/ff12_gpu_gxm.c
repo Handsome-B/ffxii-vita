@@ -1733,7 +1733,7 @@ void be_stats(void)
         (unsigned long long)(orph_us / 1000), (unsigned long long)sh_hit, (unsigned long long)sh_new,
         (unsigned)(sh_bytes >> 10));
     {   /* the time the CPU waited for the GPU since the last stats line, by reason */
-        char line[400];
+        char line[400] = "";                       /* (empty when nothing waited) */
         int o = 0;
         uint64_t all = 0;
         for (int k = 0; k < FW_N; k++) {
