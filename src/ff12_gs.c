@@ -1234,7 +1234,10 @@ typedef struct {
     uint64_t H;
     uint64_t pm[8];                                /* its pages */
     int slot;                                      /* its number in blk_def (1 .. MAX_DEF) */
-    int dirty;                                     /* a newer deferred transfer touched its pages */
+    int kind;                                      /* 0 a T8 / T4 texture, 1 a CLUT (CT32 / CT16 16 x 16 or 8 x 2), 2 a CT32 /
+                                                      CT16 image up to 256 x 256 */
+    int used;                                      /* its data were taken by identity (a texture, a CLUT load) */
+    uint32_t mark;                                 /* (b2t_finish: met already) */
     int aligned;                                   /* its rectangle is whole blocks of its grid */
     int left;                                      /* its blocks no newer one has written whole (while it was the
                                                       newest there; 0: dropped) */
@@ -1248,16 +1251,28 @@ static int def_free_n = -1;
 static uint16_t def_free_l[MAX_DEF];
 static uint16_t blk_def[16384];                    /* the newest deferred transfer that writes each block (slot; 0 none) */
 static uint64_t def_pm[8];                         /* their pages */
+static uint16_t def_pgc[512];                      /* deferred transfers on each page (def_pm: the pages with some) */
+static Def *def_spare;                             /* Def structures to reuse (a list through ->data) */
+/* --b2tex adapts (exact either way): per kind, the outcome of the last deferred transfers - dropped or taken by identity
+   (worth it) against taken into the GS model unused (the GS model's path plus the deferral's cost). When most are
+   unused, transfers of that kind are not deferred for a while (the intro's storybook, menus), then tried again. */
+static struct { uint32_t good, bad, streak; uint64_t until; } b2t_ad[3];
+#define B2T_AD_N 256                               /* outcomes judged at a time */
+#define B2T_AD_PAUSE 64                            /* vblanks that kind is not deferred after a bad judgement (doubled
+                                                      for each further one in a row, up to 8 x) */
 static size_t def_own;                             /* bytes of their own copies (not references) */
 static uint32_t def_gen;                           /* bumped when the deferred transfers change (gs_b2t_query's memo) */
 static uint64_t defc_pm[8];                        /* the transfer being taken: its pages and grid */
 static BGeo defc_g;
+static int defc_kind;
 /* [0] deferred, [1] their bytes, [2] dropped (a newer one covered them), [3] materialised, [4] their bytes, [5] taken
    whole after all (incomplete, other data), [6] not eligible: pages (render target, copy, write-through), [7] not
    eligible: format / grid / size / path, [8] CLUT loads from deferred data, [9] GS-side hashes (bytes), [10] decodes
    from deferred data (texels), [11] most deferred, [12] most own bytes */
 uint64_t gs_b2t_st[16];
 uint64_t gs_b2t_by[8];                             /* transfers materialised by asker (gs_b2t_why) */
+uint64_t gs_b2t_ad[6];                             /* adaptation: pauses (T8 / T4, CLUTs, CT images), transfers not
+                                                      deferred while paused (the same kinds) */
 static void trx_data(const uint8_t *p, uint32_t nbytes);
 static void b2t_need_pm(const uint64_t *want, int why);
 
@@ -1289,10 +1304,32 @@ static int pm_any(const uint64_t *a, const uint64_t *b)
     for (int i = 0; i < 8; i++) r |= a[i] & b[i];
     return r != 0;
 }
-static void def_pm_make(void)
+static void def_pm_add(const Def *d, int delta)  /* its pages into / out of def_pgc and def_pm */
 {
-    memset(def_pm, 0, sizeof def_pm);
-    for (int k = 0; k < gs_b2t_ndef; k++) for (int i = 0; i < 8; i++) def_pm[i] |= defs[k]->pm[i];
+    for (int i = 0; i < 8; i++)
+        for (uint64_t m = d->pm[i]; m; m &= m - 1) {
+            int p = i * 64 + __builtin_ctzll(m);
+            def_pgc[p] = (uint16_t)(def_pgc[p] + delta);
+            if (def_pgc[p]) def_pm[i] |= 1ull << (p & 63);
+            else def_pm[i] &= ~(1ull << (p & 63));
+        }
+}
+/* the outcome of a deferred transfer that leaves (dropped: 2, taken into the GS model: 1) for the adaptation */
+static void def_outcome(const Def *d, int dropped)
+{
+    int k = d->kind;
+    if (dropped || d->used) b2t_ad[k].good++;
+    else b2t_ad[k].bad++;
+    if (b2t_ad[k].good + b2t_ad[k].bad >= B2T_AD_N) {
+        if (b2t_ad[k].bad * 8 > (b2t_ad[k].good + b2t_ad[k].bad) * 7 && !(gs_b2t_dbg & 256)) {   /* (7 in 8 unused) */
+            /* longer after each bad judgement in a row: a scene with nothing to gain probes rarely; by time, so that a
+               new scene is tried within ~8 s */
+            b2t_ad[k].until = hle_frame + ((uint64_t)B2T_AD_PAUSE << (b2t_ad[k].streak < 3 ? b2t_ad[k].streak : 3));
+            b2t_ad[k].streak++;
+            gs_b2t_ad[k]++;
+        } else b2t_ad[k].streak = 0;
+        b2t_ad[k].good = b2t_ad[k].bad = 0;
+    }
 }
 /* its blocks no longer its (it leaves) */
 static void def_unmark(const Def *d)
@@ -1305,12 +1342,14 @@ static void def_unmark(const Def *d)
         }
     def_slot[d->slot] = NULL;
     def_free_l[def_free_n++] = (uint16_t)d->slot;
+    def_pm_add(d, -1);
 }
 static void def_release(Def *d)
 {
     if (d->ref) ff12_tm_unref(d->ref);
     else { free(d->data); def_own -= d->len; }
-    free(d);
+    d->data = (uint8_t *)def_spare;                /* (kept for the next one) */
+    def_spare = d;
 }
 /* the GS model takes one deferred transfer now (it has left the list): its TRXDIR as trx_start does it for a transfer
    to memory, then its data; everything of the transfer in progress (if any) kept aside */
@@ -1401,11 +1440,10 @@ static void b2t_need_pm(const uint64_t *want, int why)
     Def *todo[MAX_DEF];
     int nt = 0, m = 0;
     for (int k = 0; k < gs_b2t_ndef; k++) {
-        if (sel[k]) { todo[nt++] = defs[k]; def_unmark(defs[k]); }
+        if (sel[k]) { todo[nt++] = defs[k]; def_unmark(defs[k]); def_outcome(defs[k], 0); }
         else defs[m++] = defs[k];
     }
     gs_b2t_ndef = m;
-    def_pm_make();
     def_gen++;
     int sw = gs_b2t_why;
     gs_b2t_why = why;
@@ -1445,9 +1483,15 @@ static int b2t_defer(int tpath, uint32_t tord)
     uint32_t dbp = (uint32_t)((bb >> 32) & 0x3FFF), dbw = (uint32_t)((bb >> 48) & 63);
     size_t n = ((size_t)w * (size_t)h * (size_t)psm_bits(psm) + 7) / 8;
     BGeo g;
-    if (!lazy_on || (tpath != 2 && tpath != 3) || !tord || w <= 0 || h <= 0 || n > (8u << 20) ||
-        !(psm == CT32 || psm == CT16 || psm == CT16S || psm == T8 || psm == T4) ||
-        !bgeo(dbp, dbw, psm, trx_x, trx_y, w, h, &g) || !g.precise) { gs_b2t_st[7]++; return 0; }
+    /* what can be taken by identity: T8 / T4 textures, CLUTs (16 x 16 or 8 x 2 at a buffer's origin), CT32 / CT16 images
+       up to 256 x 256 (sampled as T8 / T4 in 3D); not larger ones (frames, FMV: only the GS model reads those) */
+    int ct = psm == CT32 || psm == CT16 || psm == CT16S;
+    int kind = psm == T8 || psm == T4 ? 0 : ct && trx_x == 0 && trx_y == 0 && ((w == 16 && h == 16) || (w == 8 && h == 2)) ? 1
+             : ct && w <= 256 && h <= 256 ? 2 : -1;   /* (2: a CT32 / CT16 image a T8 / T4 texture may sample - adapted
+                                                         like the rest; never a frame-sized one: FMV, the storybook) */
+    if (!lazy_on || (tpath != 2 && tpath != 3) || !tord || w <= 0 || h <= 0 || n > (8u << 20) || kind < 0) { gs_b2t_st[7]++; return 0; }
+    if (hle_frame < b2t_ad[kind].until) { gs_b2t_ad[3 + kind]++; return 0; }   /* (adapting: not now) */
+    if (!bgeo(dbp, dbw, psm, trx_x, trx_y, w, h, &g) || !g.precise) { gs_b2t_st[7]++; return 0; }
     uint64_t pm[8];
     pm_rect(dbp, dbw, psm, trx_x, trx_y, w, h, pm);
     extern int ff12_gpu_b2t_ok(const uint64_t *pm);
@@ -1473,13 +1517,18 @@ static int b2t_defer(int tpath, uint32_t tord)
     def_cap = 1;
     memcpy(defc_pm, pm, sizeof pm);
     defc_g = g;
+    defc_kind = kind;
     return 1;
 }
 /* the deferred transfer's data are all here: into the list */
 static void b2t_finish(void)
 {
     if (def_free_n < 0) { for (int i = 0; i < MAX_DEF; i++) def_free_l[i] = (uint16_t)(MAX_DEF - i); def_free_n = MAX_DEF; }
-    Def *d = def_free_n ? calloc(1, sizeof *d) : NULL;
+    Def *d = NULL;
+    if (def_free_n) {
+        if (def_spare) { d = def_spare; def_spare = (Def *)d->data; memset(d, 0, sizeof *d); }
+        else d = calloc(1, sizeof *d);
+    }
     if (!d) { b2t_abort(); return; }               /* (no memory, no number: the GS model takes it now) */
     uint64_t bb = cap_bb, rg = cap_rg, pos = cap_pos;
     size_t len = cap_len;
@@ -1494,14 +1543,20 @@ static void b2t_finish(void)
     d->bb = bb; d->pos = pos; d->rg = rg; d->len = len; d->path = cap_path; d->ord = cap_ord;
     memcpy(d->pm, defc_pm, sizeof d->pm);
     d->g = defc_g;
+    d->kind = defc_kind;
     {
         const BGeo *g = &d->g;
         int bwid = 1 << g->bxs, bhgt = 1 << g->bys;
         d->aligned = !(g->x & (bwid - 1)) && !(g->y & (bhgt - 1)) && !(g->w & (bwid - 1)) && !(g->h & (bhgt - 1));
     }
     cap_len = 0; cap_defer = 0; trx_active = 0;
-    /* the blocks it writes whole: an older one that was the newest there has one block less of its own (none left:
-       dropped below - memory ends the same without it) */
+    /* the blocks it writes whole: an older one that was the newest there has one block less of its own; the older ones
+       met (the newest on one of its blocks) are then dropped when none is left or when they are a rectangle of the same
+       buffer inside this one's (memory ends the same without them) - no walk of the whole list */
+    static uint32_t mk;
+    Def *met[64];
+    int nmet = 0, metfull = 0;
+    mk++;
     {
         const BGeo *g = &d->g;
         int bwid = 1 << g->bxs, bhgt = 1 << g->bys;
@@ -1514,33 +1569,41 @@ static void b2t_finish(void)
                 if (!o) continue;
                 o->lost++;
                 if (X0 >= g->x && Y0 >= g->y && X0 + bwid <= g->x + g->w && Y0 + bhgt <= g->y + g->h) o->left--;
+                if (o->mark != mk) { o->mark = mk; if (nmet < 64) met[nmet++] = o; else metfull = 1; }
             }
     }
-    /* older ones: one of the same buffer inside this one's rectangle, or with no block of its own left, is written
-       again entirely (dropped); one that shares a page is no longer known to own all its blocks (dirty) */
     const uint64_t DST = 0x3FFFFFFFull << 32;
-    int nx = d->g.x, ny = d->g.y, nw = d->g.w, nh = d->g.h, m = 0;
-    for (int k = 0; k < gs_b2t_ndef; k++) {
-        Def *o = defs[k];
-        if (pm_any(o->pm, d->pm)) {
-            if (!(gs_b2t_dbg & 4) && (o->left <= 0 || (((o->bb ^ bb) & DST) == 0 && nx <= o->g.x && ny <= o->g.y &&
-                                                       nx + nw >= o->g.x + o->g.w && ny + nh >= o->g.y + o->g.h))) {
+    int nx = d->g.x, ny = d->g.y, nw = d->g.w, nh = d->g.h, ndrop = 0;
+    for (int i = 0; i < nmet; i++) {
+        Def *o = met[i];
+        if (!(gs_b2t_dbg & 4) && (o->left <= 0 || (((o->bb ^ bb) & DST) == 0 && nx <= o->g.x && ny <= o->g.y &&
+                                                   nx + nw >= o->g.x + o->g.w && ny + nh >= o->g.y + o->g.h))) {
+            o->mark = ~0u;                         /* (dropped below) */
+            ndrop++;
+        }
+    }
+    (void)metfull;
+    int m = 0;
+    if (ndrop) {                                   /* (the list compacted only when something leaves) */
+        for (int k = 0; k < gs_b2t_ndef; k++) {
+            Def *o = defs[k];
+            if (o->mark == ~0u) {
                 def_unmark(o);
+                def_outcome(o, 1);
                 def_release(o);
                 gs_b2t_st[2]++;
                 continue;
             }
-            o->dirty = 1;
+            defs[m++] = o;
         }
-        defs[m++] = o;
-    }
+    } else m = gs_b2t_ndef;
     gs_b2t_ndef = m;
     d->slot = def_free_l[--def_free_n];
     def_slot[d->slot] = d;
     for (int by = d->g.by0; by <= d->g.by1; by++)
         for (int bx = d->g.bx0; bx <= d->g.bx1; bx++) blk_def[bg_at(&d->g, bx, by)] = (uint16_t)d->slot;
     defs[gs_b2t_ndef++] = d;
-    def_pm_make();
+    def_pm_add(d, +1);
     def_gen++;
     gs_b2t_st[0]++;
     gs_b2t_st[1] += len;
@@ -1644,6 +1707,7 @@ static int b2t_owned(uint32_t tbp, uint32_t tbw, int psm, const int *C, uint64_t
             some++;
             Def *d = blk_whole(a);
             if (!d) return -1;
+            d->used = 1;
             x = b2t_mix(b2t_mix(x, def_ident(d)), (a - (uint32_t)((d->bb >> 32) & 0x3FFF)) & 16383u);
         }
     *h = x;
@@ -1691,6 +1755,7 @@ int gs_b2t_query(uint32_t tbp, uint32_t tbw, int psm, int tw, int th, int c0, in
             *key = b2t_mix(b2t_mix(def_ident(d0), tk), (uint64_t)C[0] | (uint64_t)C[1] << 16 | (uint64_t)C[2] << 32 |
                                                        (uint64_t)C[3] << 48);
             q_fast = d0;
+            d0->used = 1;
             q = 1;
         } else {
             int pw, ph;
@@ -1826,7 +1891,7 @@ uint64_t gs_b2t_selfcheck(int psm, uint32_t tbp, uint32_t tbw, const int *C, con
 /* a CLUT load (not CSM2) of w x h at cbp, format rpsm: its entries from a deferred transfer's data when that one wrote
    them all and is the newest on their blocks (*lin, *lst its row length; 1), else the deferred transfers on those pages
    into the GS model (0) */
-static int b2t_clut(uint32_t cbp, int rpsm, int w, int h, const uint8_t **lin, int *lst)
+static int b2t_clut(uint32_t cbp, int rpsm, int w, int h, const uint8_t **lin, int *lst, uint64_t *idk)
 {
     if (def_cap) b2t_abort();
     if (!gs_b2t_ndef || b2t_busy) return 0;
@@ -1849,6 +1914,8 @@ static int b2t_clut(uint32_t cbp, int rpsm, int w, int h, const uint8_t **lin, i
         d->g.y == 0 && d->g.w >= w && d->g.h >= h && ((uint32_t)((d->bb >> 48) & 63) == 1 || (w <= pw && h <= ph))) {
         *lin = d->data;
         *lst = d->g.w;
+        *idk = b2t_mix(def_ident(d), 0xC1D7B2ull) | 1;   /* (a name for the CLUT memo: these bytes, this layout) */
+        d->used = 1;
         gs_b2t_st[8]++;
         return 1;
     }
@@ -2142,8 +2209,9 @@ static void clut_load(uint64_t tex0)
     /* --b2tex: entries a deferred transfer wrote, from its data (no name, no memory read); else it goes in first */
     const uint8_t *dlin = NULL;
     int dlst = 0;
-    if (B2T_LIVE() && !csm) b2t_clut(cbp, rpsm, n == 256 ? 16 : 8, n == 256 ? 16 : 2, &dlin, &dlst);
-    uint64_t nm = csm || dlin ? 0 : ff12_gpu_mem_name(cbp, 1, rpsm, n == 256 ? 16 : 8, n == 256 ? 16 : 2);
+    uint64_t dk = 0;
+    if (B2T_LIVE() && !csm) b2t_clut(cbp, rpsm, n == 256 ? 16 : 8, n == 256 ? 16 : 2, &dlin, &dlst, &dk);
+    uint64_t nm = csm ? 0 : dlin ? dk : ff12_gpu_mem_name(cbp, 1, rpsm, n == 256 ? 16 : 8, n == 256 ? 16 : 2);
     ClutMemo *cm = NULL;
     if (nm) {
         uint64_t key = nm ^ ((uint64_t)cpsm << 1 | (uint64_t)n << 8 | (uint64_t)base << 20) * 0x9E3779B97F4A7C15ull;

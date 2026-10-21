@@ -2491,6 +2491,12 @@ static void b2t_stats(void)
         (unsigned long long)gs_b2t_by[7], (unsigned long long)gs_b2t_st[5], (unsigned long long)gs_b2t_st[6],
         (unsigned long long)gs_b2t_st[7], (unsigned long long)gs_b2t_st[8], (unsigned long long)gs_b2t_st[11],
         (unsigned long long)(gs_b2t_st[12] >> 10), (unsigned long long)(gs_b2t_st[9] >> 10));
+    {
+        extern uint64_t gs_b2t_ad[6];
+        LOG("GS b2tex adapting: paused %llu / %llu / %llu times (T8 T4 / CLUTs / CT images); not deferred while paused %llu / "
+            "%llu / %llu\n", (unsigned long long)gs_b2t_ad[0], (unsigned long long)gs_b2t_ad[1], (unsigned long long)gs_b2t_ad[2],
+            (unsigned long long)gs_b2t_ad[3], (unsigned long long)gs_b2t_ad[4], (unsigned long long)gs_b2t_ad[5]);
+    }
     LOG("GPU b2tex textures: batches %llu: none deferred %llu, some only %llu (GS model), by identity %llu (pool hits "
         "%llu, of them by the GS model's name %llu; decoded %llu, %llu Ktexels), no texture %llu; query memo %llu / %llu; "
         "GS-model entries of other contents let go %llu\n",
