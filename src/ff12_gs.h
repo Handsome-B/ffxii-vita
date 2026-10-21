@@ -90,6 +90,31 @@ int ff12_seq(void);
 #include <stddef.h>
 size_t gs_store_image(uint64_t bitbltbuf, uint64_t trxpos, uint64_t trxreg, uint8_t *dst, size_t cap);
 extern uint64_t gs_store_stats[4];                 /* calls, bytes, pixels, calls refused */
+/* where a store's time goes (ns, ff12_split_now; the STOREIMG log line): the game queued it / the VIF1 thread reached it /
+   the GS side started / finished it (gfxq; without the threads all four are the call's start / end), and inside
+   gs_store_image: pending uploads swizzled in (need), the GPU's part (ff12_gpu_mem_read: the read-back of the target's
+   pages - its flush, the target's sync from memory, the CPU's reads of target memory (the first one waits for the
+   GPU), the pixels into GS memory), the pixels packed into the destination */
+#ifndef FF12_GS_STORE_SPLIT
+#define FF12_GS_STORE_SPLIT
+typedef struct {
+    uint64_t t_enq, t_vif, t_beg, t_end;
+    uint64_t need, gpu, pack;
+    uint64_t rb_flush, rb_up, rb_read1, rb_read, rb_swz;
+    uint32_t rb_pages, rb_calls;
+} GsStoreSplit;
+extern GsStoreSplit gs_store_split;
+uint64_t ff12_split_now(void);
+/* rt_readback's running totals (ff12_gpu.c): ns of the flush, the sync from memory, the first page's read (the GPU
+   wait), the other pages' reads, the pixels into GS memory; pages read; calls */
+extern uint64_t ff12_rb_ns[5];
+extern uint32_t ff12_rb_pages, ff12_rb_calls;
+#endif
+/* a rectangle of 32-bit pixels (rows of px, stride apart) into GS memory as CT32, block by block (x0, y0, w, h in
+   whole 8x8 blocks); the blocks whose number in their page (0..31) is set in skip are left as they are; amap (or NULL):
+   each pixel's top byte through it */
+void gs_put_rect32(uint32_t bp, uint32_t bw, int x0, int y0, int w, int h, const uint32_t *px, int stride, uint32_t skip,
+                   const uint8_t *amap);
 /* --gsthread 1 / 2 (vita/ff12_gfxq.c): the same queued behind the GS work before it, the caller waiting for it;
    -1 = the threads are not running (the caller does it itself) */
 long ff12_gfxq_store(uint64_t bitbltbuf, uint64_t trxpos, uint64_t trxreg, uint8_t *dst, size_t cap)

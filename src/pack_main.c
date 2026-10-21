@@ -876,11 +876,14 @@ HLE_FN(ff12_gs_storeimage)
     if ((seen & 7) == 7 && ram && n) {
         if (ff12_gfxq_store) got = ff12_gfxq_store(bb, pos, rg, hle_ram + phys, n);   /* -1: the threads are off */
         if (got < 0) {
+            gs_store_split.t_enq = gs_store_split.t_vif = t0;
             if (ff12_b2_live) ff12_b2_sync();      /* --b2: the queued batch before the read */
+            gs_store_split.t_beg = ff12_split_now();
             got = (long)gs_store_image(bb, pos, rg, hle_ram + phys, n);
+            gs_store_split.t_end = ff12_split_now();
         }
     }
-    uint64_t us = (ff12_split_now() - t0) / 1000;
+    uint64_t t_ret = ff12_split_now(), us = (t_ret - t0) / 1000;
 #ifndef HLE_VITA
     {   /* debug (host): FF12_STOREIMG_DUMP=<dir>: each 24 / 32-bit capture as <dir>/store_<frame>_<dst>.ppm */
         const char *e = getenv("FF12_STOREIMG_DUMP");
@@ -910,6 +913,17 @@ HLE_FN(ff12_gs_storeimage)
             (seen & 8) ? (long long)(dir & 3) : -1ll, (seen & 7) != 7 ? ", PACKET NOT UNDERSTOOD" : !ram ?
             ", DESTINATION NOT RAM" : "", got, (unsigned long long)us, sum, (unsigned long long)calls,
             (unsigned long long)(bytes >> 10), (unsigned long long)(tot_us / 1000), (unsigned long long)max_us);
+        if (got > 0) {                             /* where the time went (us): ff12_gs.h GsStoreSplit */
+            const GsStoreSplit *q = &gs_store_split;
+#define SU(a) (unsigned long long)((a) / 1000)
+            LOG("STOREIMG f%llu split (us): wait %llu (VIF1 thread %llu, GS thread %llu), GS side %llu (pending uploads "
+                "%llu, GPU %llu: flush %llu, target sync %llu, first read %llu, reads %llu, into GS memory %llu, %u pages "
+                "in %u read-backs; packing %llu), wake-up %llu\n", (unsigned long long)hle_frame,
+                SU(q->t_beg - q->t_enq), SU(q->t_vif - q->t_enq), SU(q->t_beg - q->t_vif), SU(q->t_end - q->t_beg),
+                SU(q->need), SU(q->gpu), SU(q->rb_flush), SU(q->rb_up), SU(q->rb_read1), SU(q->rb_read), SU(q->rb_swz),
+                q->rb_pages, q->rb_calls, SU(q->pack), SU(t_ret - q->t_end));
+#undef SU
+        }
     }
     RET(0);
 }

@@ -206,6 +206,8 @@ void gs_decode_rgba(int psm, uint32_t bp, uint32_t bw, int x0, int y0, int w, in
 void gs_decode_index(int psm, uint32_t bp, uint32_t bw, int x0, int y0, int w, int h, uint8_t *out, int stride);
 void gs_clut_rgba(int psm, uint64_t ta, uint32_t *out);
 void gs_wr_pix(int psm, uint32_t bp, uint32_t bw, int x, int y, uint32_t v);
+void gs_put_rect32(uint32_t bp, uint32_t bw, int x0, int y0, int w, int h, const uint32_t *px, int stride, uint32_t skip,
+                   const uint8_t *amap);
 extern uint32_t gs_clut_ver;
 extern uint32_t gs_clut[256];
 extern uint8_t gs_clut16[256];
@@ -1067,13 +1069,22 @@ static BeZb *zb_get(uint32_t zbp, int w, int h)
 /* render target -> GS memory: the pages it drew that memory lacks (the CPU side is about to read them). The target
    first takes the pages memory has newer, so that afterwards both agree everywhere. */
 static uint8_t want[512];                          /* pages a read-back is for */
+uint64_t ff12_rb_ns[5];                            /* (ff12_gs.h: the STOREIMG line's split) */
+uint32_t ff12_rb_pages, ff12_rb_calls;
+uint64_t ff12_split_now(void);
 static void rt_readback(Rt *r)
 {
     PZ_SCOPE(gpurb);
+    uint64_t tq0 = ff12_split_now(), tq1;
+    ff12_rb_calls++;
     fr_cur = FR_RB;
     ff12_gpu_flush();
+    tq1 = ff12_split_now();
+    ff12_rb_ns[0] += tq1 - tq0;
     rt_b2t(r);                                     /* (none inside ff12_gpu_mem_written / _read: done before) */
     rtup_by = 1; rt_upload(r, 0);
+    tq0 = ff12_split_now();
+    ff12_rb_ns[1] += tq0 - tq1;
     int pw, ph, me = (int)(r - rts) + 1;
     rt_page_dims(r, &pw, &ph);
     /* any wanted page of this target (the first read waits for the GPU) */
@@ -1093,8 +1104,12 @@ static void rt_readback(Rt *r)
         if (page_rt[p] != me || !want[p]) continue;
         if (!rbi_pages++) rbi_p0 = p;
         int skipm = lz_on() && r->psm == CT32;      /* memory's current blocks (page_mblk) are left as they are */
+        tq0 = ff12_split_now();
         if (!skipm) lz_flush(r->be);
         be_rt_read(r->be, x0, y0, pw, ph, px);
+        tq1 = ff12_split_now();
+        ff12_rb_ns[rbi_pages == 1 ? 2 : 3] += tq1 - tq0;
+        ff12_rb_pages++;
         cnt_readback++; px_readback += (uint64_t)pw * ph;
         rb_by[rb_why[0] == 'u' ? 0 : rb_why[0] == 't' ? 1 : rb_why[0] == 'c' ? 2 : 3]++;
         rbh_note(r->fbp);
@@ -1114,15 +1129,20 @@ static void rt_readback(Rt *r)
 #endif
             }
         }
-        for (int y = 0; y < ph; y++)
-            for (int x = 0; x < pw; x++) {
-                uint32_t c = px[y * pw + x], a = ((c >> 24) * 128 + 127) / 255;   /* back to 0..0x80 */
-                if (rt_is16(r))
+        if (rt_is16(r)) {
+            for (int y = 0; y < ph; y++)
+                for (int x = 0; x < pw; x++) {
+                    uint32_t c = px[y * pw + x], a = ((c >> 24) * 128 + 127) / 255;   /* back to 0..0x80 */
                     gs_wr_pix(r->psm, r->fbp * 32, r->fbw, x0 + x, y0 + y, ((c & 0xFF) >> 3) | (((c >> 11) & 31) << 5) |
                               (((c >> 19) & 31) << 10) | (a >= 0x40 ? 0x8000u : 0u));
-                else if (!(skipm && (page_mblk[p] >> blk32[(y >> 3) & 3][(x >> 3) & 7] & 1)))
-                    gs_wr_pix(CT32, r->fbp * 32, r->fbw, x0 + x, y0 + y, (c & 0xFFFFFFu) | (a << 24));
-            }
+                }
+        } else {                                   /* CT32: the alpha back to 0..0x80, then block by block (memory's
+                                                      current blocks, page_mblk, left as they are) */
+            static uint8_t a80[256];
+            if (!a80[255]) for (int a = 0; a < 256; a++) a80[a] = (uint8_t)((a * 128 + 127) / 255);
+            gs_put_rect32(r->fbp * 32, r->fbw, x0, y0, pw, ph, px, pw, skipm ? (uint32_t)page_mblk[p] : 0u, a80);
+        }
+        ff12_rb_ns[4] += ff12_split_now() - tq1;
         page_rt[p] = 0;
         page_ver[p] = stamp + 1;                   /* memory changed there: textures decoded from it redo */
         pv_gen++;

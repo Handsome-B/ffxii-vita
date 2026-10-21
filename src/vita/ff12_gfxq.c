@@ -262,12 +262,16 @@ static void fwd(const Rec *r)
 /* R_STORE's work, on the thread that does the GS work (the GS thread; with --gsthread 1 the VIF1 thread) */
 typedef struct { uint64_t bb, pos, rg, dst, cap, pad; } StoreReq;
 static SceUID sem_store = -1;
+static uint64_t store_idle_from, store_idle_frame;   /* (vif_main: the VIF1 thread's idle time after a store) */
 static volatile long store_res;
 static void store_do(const Rec *r)
 {
     StoreReq q;
     memcpy(&q, r + 1, sizeof q);
+    uint64_t tb = ff12_split_now();
     store_res = (long)gs_store_image(q.bb, q.pos, q.rg, (uint8_t *)(uintptr_t)q.dst, (size_t)q.cap);
+    gs_store_split.t_beg = tb;
+    gs_store_split.t_end = ff12_split_now();
     mb();                                          /* the destination's bytes before the game goes on */
     sceKernelSignalSema(sem_store, 1);
 }
@@ -286,6 +290,12 @@ static int vif_main(SceSize args, void *argp)
         if (q1.head == q1.tail) bat_flush(&q2, &b2);   /* out of work: what is batched goes to the GS thread */
         if ((r = q_next(&q1)) == NULL) break;
         uint64_t t1 = now_us();
+        if (store_idle_from) {                     /* the first record after a store: how long this thread (the
+                                                      bottleneck) had nothing to do - the store's real cost here */
+            LOG("STOREIMG f%llu: the VIF1 thread idle %llu us after it (the GS side's store, the game's wake-up and "
+                "its next transfer)\n", (unsigned long long)store_idle_frame, (unsigned long long)(t1 - store_idle_from));
+            store_idle_from = 0;
+        }
         st_vif.idle += t1 - t0;
         if (ff12_gsnull_opt >= 2 && (r->kind == R_DATA || r->kind == R_TAG || r->kind == R_BATCH)) goto done1;
         switch (r->kind) {
@@ -302,8 +312,11 @@ static int vif_main(SceSize args, void *argp)
             if (ff12_gs_fwd) fwd(r); else do_present(r);
             break;
         case R_STORE:
+            gs_store_split.t_vif = ff12_split_now();   /* (the STOREIMG line: the VIF1 thread's part of the wait) */
             if (ff12_b2_live) ff12_b2_sync();      /* --b2: the queued batch before the read */
             if (ff12_gs_fwd) fwd(r); else store_do(r);
+            store_idle_from = now_us();
+            store_idle_frame = r->frame;
             break;
         case R_BATCH:
             for (uint32_t o = 0; o < r->nb;) {
@@ -506,6 +519,7 @@ long ff12_gfxq_store(uint64_t bb, uint64_t pos, uint64_t rg, uint8_t *dst, size_
     if (!ff12_gfxq_on || !started) return -1;
     if (sem_store < 0) sem_store = sceKernelCreateSema("ff12_store", 0, 0, 1, NULL);
     if (sem_store < 0) return -1;
+    gs_store_split.t_enq = ff12_split_now();
     bat_flush(&q1, &b1);                           /* the transfers before it on their way first */
     StoreReq q = {bb, pos, rg, (uint64_t)(uintptr_t)dst, (uint64_t)cap, 0};
     Rec *r = q_reserve(&q1, rec_bytes(sizeof q));

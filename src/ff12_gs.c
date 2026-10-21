@@ -309,6 +309,31 @@ void gs_decode_rgba(int psm, uint32_t bp, uint32_t bw, int x0, int y0, int w, in
     }
 }
 uint32_t gs_addr16s(uint32_t bp, uint32_t bw, int x, int y) { return addr16s(bp, bw, x, y); }   /* (ff12_b1.c) */
+/* (ff12_gs.h) the read-back's pixels into memory: one block address per 8x8 block, its rows by the column table (the
+   64 words of a block are contiguous: W20 wraps at block boundaries only) */
+void gs_put_rect32(uint32_t bp, uint32_t bw, int x0, int y0, int w, int h, const uint32_t *px, int stride, uint32_t skip,
+                   const uint8_t *amap)
+{
+    for (int by = 0; by < h; by += 8) {
+        int y = y0 + by;
+        for (int bx = 0; bx < w; bx += 8) {
+            int x = x0 + bx, bn = bt32[(y >> 3) & 3][(x >> 3) & 7];
+            if ((skip >> bn) & 1) continue;
+            uint32_t *blk = gs_mem + W20((bp + ((uint32_t)(y >> 5) * bw + (uint32_t)(x >> 6)) * 32 + (uint32_t)bn) * 64);
+            const uint32_t *s = px + (size_t)by * stride + bx;
+            if (amap)                              /* the top byte through amap */
+                for (int r = 0; r < 8; r++, s += stride) {
+                    const uint8_t *col = ct32[(y + r) & 7];
+                    for (int c = 0; c < 8; c++) blk[col[c]] = (s[c] & 0xFFFFFFu) | (uint32_t)amap[s[c] >> 24] << 24;
+                }
+            else
+                for (int r = 0; r < 8; r++, s += stride) {
+                    const uint8_t *col = ct32[(y + r) & 7];
+                    for (int c = 0; c < 8; c++) blk[col[c]] = s[c];
+                }
+        }
+    }
+}
 uint32_t gs_rd_pix(int psm, uint32_t bp, uint32_t bw, int x, int y) { return rd_pix(psm, bp, bw, x, y); }
 void gs_wr_pix(int psm, uint32_t bp, uint32_t bw, int x, int y, uint32_t v) { wr_pix(psm, bp, bw, x, y, v); }
 uint32_t gs_clut_ver;                              /* bumped when the CLUT buffer changes */
@@ -3026,8 +3051,14 @@ void gs_page_rgb(uint8_t *rgb, uint32_t page, uint32_t fbw, int h)
    work queued before it: pending uploads there go in, render-target pages drawn by the GPU are read back (the GPU's
    queued draws flushed first: rt_readback). Returns the bytes written (0: nothing - an empty or too large rectangle). */
 uint64_t gs_store_stats[4];                        /* calls, bytes, pixels, calls refused */
+GsStoreSplit gs_store_split;
 size_t gs_store_image(uint64_t bb, uint64_t pos, uint64_t rg, uint8_t *dst, size_t cap)
 {
+    GsStoreSplit *sp = &gs_store_split;
+    uint64_t t0 = ff12_split_now(), t1, t2;
+    sp->need = sp->gpu = sp->pack = 0;
+    sp->rb_flush = sp->rb_up = sp->rb_read1 = sp->rb_read = sp->rb_swz = 0;
+    sp->rb_pages = sp->rb_calls = 0;
     if (!gs_mem) gs_init();
     ff12_gs_ev++;                                  /* (B2: GS-side work) */
     int spsm = (int)((bb >> 24) & 63);
@@ -3043,14 +3074,64 @@ size_t gs_store_image(uint64_t bb, uint64_t pos, uint64_t rg, uint8_t *dst, size
         gs_mem_need(sbp, sbw, spsm, sx, sy, w, h);
         gs_need_why = 0;
     }
+    t1 = ff12_split_now();
+    sp->need = t1 - t0;
     if (ff12_gpu_on) {
         extern void ff12_gpu_why(const char *);
+        uint64_t rb0[5];
+        uint32_t pg0 = ff12_rb_pages, nc0 = ff12_rb_calls;
+        memcpy(rb0, ff12_rb_ns, sizeof rb0);
         ff12_gpu_why("store image");
         ff12_gpu_mem_read(sbp, sbw, spsm, sx, sy, w, h);
         ff12_gpu_why("?");
+        sp->rb_flush = ff12_rb_ns[0] - rb0[0]; sp->rb_up = ff12_rb_ns[1] - rb0[1];
+        sp->rb_read1 = ff12_rb_ns[2] - rb0[2]; sp->rb_read = ff12_rb_ns[3] - rb0[3]; sp->rb_swz = ff12_rb_ns[4] - rb0[4];
+        sp->rb_pages = ff12_rb_pages - pg0; sp->rb_calls = ff12_rb_calls - nc0;
     }
+    t2 = ff12_split_now();
+    sp->gpu = t2 - t1;
     uint8_t *o = dst;
-    if (bits == 4) {
+    if (spsm == CT32 || spsm == CT24 || spsm == Z32 || spsm == Z24) {
+        /* the 32-bit layouts: one block address per run of 8 pixels of a row (rd_pix's address, the same words) */
+        int nb = bits / 8, xend = sx + w;
+        for (int yy = 0; yy < h; yy++) {
+            int y = sy + yy;
+            const uint8_t *col = ct32[y & 7];
+            uint32_t rowp = (uint32_t)(y >> 5) * sbw, rowb = (uint32_t)((y >> 3) & 3);
+            for (int x = sx; x < xend;) {
+                int xe = (x | 7) + 1;
+                if (xe > xend) xe = xend;
+                uint32_t base = (sbp + (rowp + (uint32_t)(x >> 6)) * 32 + bt32[rowb][(x >> 3) & 7]) * 64;
+                if (!(x & 7) && xe - x == 8) {     /* a whole run: the block row's 8 words */
+                    const uint32_t *blk = gs_mem + W20(base);
+                    if (nb == 4)
+                        for (int k = 0; k < 8; k++, o += 4) {
+                            uint32_t v = blk[col[k]];
+                            o[0] = (uint8_t)v; o[1] = (uint8_t)(v >> 8); o[2] = (uint8_t)(v >> 16); o[3] = (uint8_t)(v >> 24);
+                        }
+                    else {                         /* 8 pixels' 24 bytes as 6 little-endian words */
+                        uint32_t v0 = blk[col[0]], v1 = blk[col[1]], v2 = blk[col[2]], v3 = blk[col[3]];
+                        uint32_t v4 = blk[col[4]], v5 = blk[col[5]], v6 = blk[col[6]], v7 = blk[col[7]];
+                        uint32_t wd[6] = {(v0 & 0xFFFFFFu) | v1 << 24, (v1 >> 8 & 0xFFFFu) | v2 << 16,
+                                          (v2 >> 16 & 0xFFu) | v3 << 8, (v4 & 0xFFFFFFu) | v5 << 24,
+                                          (v5 >> 8 & 0xFFFFu) | v6 << 16, (v6 >> 16 & 0xFFu) | v7 << 8};
+                        memcpy(o, wd, 24);         /* (host and Vita are little-endian) */
+                        o += 24;
+                    }
+                    x = xe;
+                } else if (nb == 4)
+                    for (; x < xe; x++, o += 4) {
+                        uint32_t v = gs_mem[W20(base + col[x & 7])];
+                        o[0] = (uint8_t)v; o[1] = (uint8_t)(v >> 8); o[2] = (uint8_t)(v >> 16); o[3] = (uint8_t)(v >> 24);
+                    }
+                else
+                    for (; x < xe; x++, o += 3) {
+                        uint32_t v = gs_mem[W20(base + col[x & 7])];
+                        o[0] = (uint8_t)v; o[1] = (uint8_t)(v >> 8); o[2] = (uint8_t)(v >> 16);
+                    }
+            }
+        }
+    } else if (bits == 4) {
         size_t k = 0;
         for (int y = 0; y < h; y++)
             for (int x = 0; x < w; x++, k++) {
@@ -3068,5 +3149,6 @@ size_t gs_store_image(uint64_t bb, uint64_t pos, uint64_t rg, uint8_t *dst, size
     }
     gs_store_stats[1] += n;
     gs_store_stats[2] += (uint64_t)w * (uint64_t)h;
+    sp->pack = ff12_split_now() - t2;
     return n;
 }
