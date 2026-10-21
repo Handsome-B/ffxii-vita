@@ -766,7 +766,11 @@ HLE_FN(ff12_snd_cmd)
    (00380710) and their projection (f66ab@0x6e8) skipped, for an A/B of their cost; default 1, host FF12_SHADOWS=0),
    --b2 N (path B, B2: render mode 1's calls (1), and render mode 2's passes (2), batched on the VIF1 side into
    self-contained records the GS side draws without its per-call intake (ff12_b2.h); needs --nativevs 1 (and --native2
-   4 for 2); default 0, host FF12_B2=N), --storeimg 0 (sceGsExecStoreImage leaves its destination as it is, the old
+   4 for 2); default 0, host FF12_B2=N), --b2tex N (1: host -> local transfers kept as they came until the GS model
+   reads or writes their pages; T8 / T4 textures whose texels are all theirs drawn from GPU textures named by their
+   identity, decoded once from their data; CLUT loads from their data; exact; default 0, host FF12_B2TEX=N; host debug
+   FF12_B2TEX_CHECK=1 compares each such texture with GS memory's), --b2texmb N (those textures' budget, MB, default 12,
+   host FF12_B2TEXMB=N), --storeimg 0 (sceGsExecStoreImage leaves its destination as it is, the old
    stub; default 1: the GS memory read back into it, ff12_gs_storeimage) */
 int ff12_vu1prof_opt, ff12_gsprof_opt, ff12_gsnull_opt;   /* (--gsnull: vita/ff12_gfxq.c) */
 int hle_pack_host_arg(int argc, char **argv, int *i)
@@ -811,6 +815,8 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     if (!strcmp(argv[*i], "--gxmcache") && *i + 1 < argc) { extern int ff12_gpu_gxmcache; ff12_gpu_gxmcache = atoi(argv[++*i]); return 1; }
 #endif
     if (!strcmp(argv[*i], "--b2") && *i + 1 < argc) { ff12_b2_opt = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--b2tex") && *i + 1 < argc) { extern int ff12_b2tex; ff12_b2tex = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--b2texmb") && *i + 1 < argc) { extern int ff12_b2tex_mb; ff12_b2tex_mb = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--flushwhy") && *i + 1 < argc) { extern int ff12_gpu_flushwhy; ff12_gpu_flushwhy = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--storeimg") && *i + 1 < argc) { extern int ff12_storeimg_opt; ff12_storeimg_opt = atoi(argv[++*i]); return 1; }
     return 0;

@@ -348,6 +348,15 @@ static uint32_t cap_ord;
 int ff12_img_hint_ok;                              /* (ff12_gpu.c) the hash of the data ff12_gpu_image gets */
 uint64_t ff12_img_hint;
 static void trx_data_mem(const uint8_t *p, uint32_t nbytes);
+/* --b2tex (below trx_dir0): deferred transfers; the hooks of the GS model's readers and writers of memory */
+int gs_b2t_ndef;                                   /* deferred transfers (0: the hooks do nothing) */
+static int def_cap;                                /* the transfer being taken now is to be deferred */
+int gs_b2t_why;                                    /* who asks (gs_b2t_by: 0 memory reader, 1 transfer / copy, 2 texture
+                                                      lookup, 3 CLUT, 4 render target, 5 all (dump, display), 6 cap,
+                                                      7 memory read / name) */
+void gs_b2t_need(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, int h, int why);
+void gs_b2t_need_all(int why);
+#define B2T_LIVE() (gs_b2t_ndef | def_cap)
 
 /* ---- lazy uploads (GPU back-end): a host -> local transfer whose data the GPU's textures got directly is kept as it
    came, "pending", instead of being swizzled into GS memory; whatever reads GS memory on the CPU side asks for the
@@ -755,6 +764,7 @@ static void pend_apply(int n)
    overlaps them (so that each page receives its transfers in order); unrelated ones stay pending */
 void gs_mem_need(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, int h)
 {
+    if (B2T_LIVE()) gs_b2t_need(bp, bw, psm, x, y, w, h, 0);   /* --b2tex: deferred transfers there first */
     int why = gs_need_why < 10 ? gs_need_why : 0;
     gs_rq_calls[why]++;
     if (w > 0 && h > 0) gs_rq_bytes[why] += (uint64_t)w * (uint64_t)h * (uint64_t)psm_bits(psm) / 8;
@@ -788,7 +798,7 @@ void gs_mem_need(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, int h)
     for (int k = 0; k < npend; k++) if (sel[k]) idx[ni++] = k;
     for (int i = 0; i < ni; i++) pend_apply_one(idx[i] - i);   /* oldest first; each removal shifts the rest */
 }
-void gs_mem_need_all(void) { pend_apply(npend); }
+void gs_mem_need_all(void) { if (B2T_LIVE()) gs_b2t_need_all(5); pend_apply(npend); }
 
 /* --lazyrd (default 2; 0 or FF12_LAZYRD=0: off; 1: only CLUT-shaped small transfers): small transfers stay pending as well, and a reader that wants a
    rectangle at the origin of a buffer takes it from a pending transfer's linear data when that transfer alone holds it
@@ -809,6 +819,7 @@ uint64_t gs_lazyrd_stats[4];                       /* rectangles read from pendi
    pending transfer on its pages (every writer of memory asks for the pending transfers there first). */
 const uint8_t *gs_pending_rect(uint32_t bp, uint32_t bw, int psm, int w, int h, int *stride)
 {
+    if (B2T_LIVE()) gs_b2t_need(bp, bw, psm, 0, 0, w, h, 0);
     if (!npend || !lazyrd_on() || w <= 0 || h <= 0) return NULL;
     static uint8_t mine[512];
     uint16_t pg[1024];
@@ -955,8 +966,755 @@ static int lazyq(void)
     if (q < 0) { const char *e = getenv("FF12_LAZYQ"); q = e ? atoi(e) : 128; }
     return q;
 }
+/* a host -> local transfer begins (TRXDIR): the destination becomes memory's, and the capture of its data for the
+   GPU (pending or written at once); tpath / tord: its PATH and number there (--b2tex: also run late for a deferred
+   transfer, its registers set as they were) */
+static void trx_dir0(int tpath, uint32_t tord)
+{
+    uint64_t bb = gs_regs.bitbltbuf, rg = gs_regs.trxreg;
+    ff12_gpu_mem_written((uint32_t)((bb >> 32) & 0x3FFF), (uint32_t)((bb >> 48) & 63), (int)((bb >> 56) & 63), trx_x,
+                         trx_y, (int)(rg & 4095), (int)((rg >> 32) & 4095));
+    cap_len = 0;
+    if (ff12_gpu_on) {                         /* capture the data linearly for the GPU's textures */
+        size_t n = ((size_t)(rg & 4095) * (size_t)((rg >> 32) & 4095) * (size_t)psm_bits((int)((bb >> 56) & 63)) + 7) / 8;
+        if (n && n <= (8u << 20)) {
+            if (n > cap_max) { free(cap); cap = malloc(n); cap_max = cap ? n : 0; }
+            if (cap) {
+                cap_len = n; cap_n = 0; cap_bb = bb; cap_rg = rg; cap_pos = gs_regs.trxpos;
+                cap_path = tpath; cap_ord = tord; cap_pure = tord != 0;
+                ff12_in_trx[1] += n;
+            }
+        }
+    }
+    ff12_in_trx[0]++;
+    if (lazy_on < 0) lazy_on = getenv("FF12_NO_LAZY") == NULL;
+    /* GPU on: kept as it comes, swizzled when memory is read; small ones (CLUTs, which never cover whole pages and
+       are read at once) go in now */
+    int rw_ = (int)(rg & 4095), rh_ = (int)((rg >> 32) & 4095), rp_ = (int)((bb >> 56) & 63);
+    int clut_shape = (rp_ == CT32 || rp_ == CT16 || rp_ == CT16S) && ((rw_ == 16 && rh_ == 16) || (rw_ == 8 && rh_ == 2));
+    cap_defer = cap_len && lazy_on && (cap_len >= 4096 ||
+                (npend < lazyq() && lazyrd_on() && (clut_shape || gs_lazyrd == 2)));
+    /* (--lazyrd 1: CLUTs pending too; 2: every small transfer; while the queue is less than half full - a re-sent
+       one is usually replaced before anything reads it) */
+    BGeo wg;
+    int wtab = 0;
+    if (gsmem_on()) {                          /* --gsmem: only transfers with a precise block grid stay pending */
+        wtab = bgeo((uint32_t)((bb >> 32) & 0x3FFF), (uint32_t)((bb >> 48) & 63), rp_, trx_x, trx_y, rw_, rh_, &wg);
+        if ((!wtab || !wg.precise) && cap_defer) {
+            static int lim = -1;               /* debug: FF12_GSMEM_LOG: transfers kept from pending (40) */
+            if (lim < 0) lim = getenv("FF12_GSMEM_LOG") ? 40 : 0;
+            if (lim > 0) {
+                lim--;
+                LOG("GSMEM f%llu: not pending (no precise grid): dbp %04llx dbw %llu psm %d at %d,%d %dx%d\n",
+                    (unsigned long long)hle_frame, (unsigned long long)((bb >> 32) & 0x3FFF),
+                    (unsigned long long)((bb >> 48) & 63), rp_, trx_x, trx_y, rw_, rh_);
+            }
+            cap_defer = 0;
+        }
+    }
+    if (cap_defer && cap_len < 4096) gs_lazyrd_stats[2]++;
+    if (!cap_defer && gsmem_on()) {            /* written now: the blocks it writes in part get what is owed there
+                                                  first; those it writes whole are its own (older writes skip them) */
+        if (npend) {
+            int keeps = rp_ == CT24 || rp_ == Z24 || rp_ == T8H || rp_ == T4HL || rp_ == T4HH;
+            if (wtab && wg.precise) {
+                for (int by = wg.by0; by <= wg.by1; by++)
+                    for (int bx = wg.bx0; bx <= wg.bx1; bx++) {
+                        int whole = !keeps && (bx << wg.bxs) >= trx_x && ((bx + 1) << wg.bxs) <= trx_x + rw_ &&
+                                    (by << wg.bys) >= trx_y && ((by + 1) << wg.bys) <= trx_y + rh_;
+                        if (whole) gs_gsmem_stats[3]++;
+                        else gw_add(bg_at(&wg, bx, by));
+                    }
+            } else {
+                gs_gsmem_stats[7]++;
+                gw_rect((uint32_t)((bb >> 32) & 0x3FFF), (uint32_t)((bb >> 48) & 63), rp_, trx_x, trx_y, rw_, rh_);
+            }
+            gs_gsmem_stats[4] += (uint64_t)gw_n;
+            gs_need_why = 6;
+            gs_rq_calls[6]++;
+            gsm_flush();
+            gs_need_why = 0;
+            gw_clear();
+        }
+        if (wtab && wg.precise) {              /* its blocks: its number (after what the flush gave) */
+            uint32_t s = ++gseq;
+            for (int by = wg.by0; by <= wg.by1; by++)
+                for (int bx = wg.bx0; bx <= wg.bx1; bx++) {
+                    uint32_t a = bg_at(&wg, bx, by);
+                    blk_mseq[a] = s;
+                    blk_owed[a] = 0;           /* (what was owed in part went in above; whole: skipped for good) */
+                }
+        }
+        dw_on = 1;
+    } else if (!cap_defer) {                   /* written now: older pending transfers on those pages go in first */
+        gs_need_why = 6;
+        gs_mem_need((uint32_t)((bb >> 32) & 0x3FFF), (uint32_t)((bb >> 48) & 63), (int)((bb >> 56) & 63), trx_x, trx_y,
+                    (int)(rg & 4095), (int)((rg >> 32) & 4095));
+        gs_need_why = 0;
+    }
+}
+
+/* ---- --b2tex N (host FF12_B2TEX=N; default 0; work/b2tex/B2TEX.md): host -> local transfers kept as they came - not
+   written into memory, named, versioned or tracked by the GS model - until something of the GS model reads or writes
+   their pages ("deferred"). A batch that samples a T8 / T4 texture whose sampled blocks were all written whole by
+   deferred transfers takes a GPU texture named by those transfers' identity (their data's hash and layout: ff12_gpu.c
+   b2t_tex, decoded once from their bytes, by the sampling TEX0); a CLUT load whose entries one deferred transfer wrote
+   reads them from its bytes. Any other reader or writer of those pages - a texture lookup by the GS model, a CLUT load
+   from elsewhere, a copy, another transfer, a new render target, a memory dump, the display - first has them run
+   through the GS model's own transfer path (trx_dir0 + trx_data), oldest first, as if they came then ("materialised").
+   Exact: the GS model sees, page by page, the same writes in the same order; only their time moves past work that does
+   not touch those pages. The flush a transfer makes when it begins (ff12_gpu_mem_written: queued draws first) is made
+   when it comes, so batches and draws are unchanged. A deferred transfer that a newer one of the same buffer covers is
+   dropped (memory ends the same). Eligible: PATH2 / PATH3 IMAGE data, CT32 / CT16 / CT16S / T8 / T4 with a precise block
+   grid, pages that no render target owns or covers, no GPU copy pending, no write-through pending (ff12_gpu_b2t_ok). */
+int ff12_b2tex = -1;                               /* --b2tex N (pack_main.c); -1: host FF12_B2TEX */
+int gs_b2t_state = -1;                             /* 0 off, 1 on */
+int ff12_b2t_noflush;                              /* ff12_gpu.c: mem_written leaves the queued batch (its flush was made
+                                                      when the transfer came) */
+static int b2t_busy;                               /* materialising: the hooks do nothing */
+static int b2t_chk;                                /* FF12_B2TEX_CHECK=1[:<from frame>] */
+static long long b2t_chk_from;
+int gs_b2t_dbg;                                    /* host debug FF12_B2TEX_DBG bits: 1 no textures by identity, 2 no
+                                                      CLUT from deferred data, 4 nothing dropped */
+static int b2t_hforce, b2t_hok;                    /* materialising: the producer's hash as taken when it came */
+static uint64_t b2t_hH;
+typedef struct {
+    uint64_t bb, pos, rg;
+    uint8_t *data;                                 /* its bytes, linear, as they came */
+    TmBuf *ref;                                    /* --texmgr 2: data is this copy's (a reference held); else malloc'd */
+    size_t len;
+    int path;
+    uint32_t ord;
+    int hok;                                       /* H is the producer's hash of data (--intake) */
+    int hset;                                      /* H known (hok, or hashed here when first needed) */
+    uint64_t H;
+    uint64_t pm[8];                                /* its pages */
+    int slot;                                      /* its number in blk_def (1 .. MAX_DEF) */
+    int dirty;                                     /* a newer deferred transfer touched its pages */
+    int aligned;                                   /* its rectangle is whole blocks of its grid */
+    int left;                                      /* its blocks no newer one has written whole (while it was the
+                                                      newest there; 0: dropped) */
+    int lost;                                      /* its blocks a newer one has written (whole or in part) */
+    BGeo g;
+} Def;
+#define MAX_DEF 256
+static Def *defs[MAX_DEF];                         /* oldest first */
+static Def *def_slot[MAX_DEF + 1];
+static int def_free_n = -1;
+static uint16_t def_free_l[MAX_DEF];
+static uint16_t blk_def[16384];                    /* the newest deferred transfer that writes each block (slot; 0 none) */
+static uint64_t def_pm[8];                         /* their pages */
+static size_t def_own;                             /* bytes of their own copies (not references) */
+static uint32_t def_gen;                           /* bumped when the deferred transfers change (gs_b2t_query's memo) */
+static uint64_t defc_pm[8];                        /* the transfer being taken: its pages and grid */
+static BGeo defc_g;
+/* [0] deferred, [1] their bytes, [2] dropped (a newer one covered them), [3] materialised, [4] their bytes, [5] taken
+   whole after all (incomplete, other data), [6] not eligible: pages (render target, copy, write-through), [7] not
+   eligible: format / grid / size / path, [8] CLUT loads from deferred data, [9] GS-side hashes (bytes), [10] decodes
+   from deferred data (texels), [11] most deferred, [12] most own bytes */
+uint64_t gs_b2t_st[16];
+uint64_t gs_b2t_by[8];                             /* transfers materialised by asker (gs_b2t_why) */
+static void trx_data(const uint8_t *p, uint32_t nbytes);
+static void b2t_need_pm(const uint64_t *want, int why);
+
+static int b2t_on(void)
+{
+    if (gs_b2t_state >= 0) return gs_b2t_state;
+    if (ff12_b2tex < 0) { const char *e = getenv("FF12_B2TEX"); ff12_b2tex = e ? atoi(e) : 0; }
+    gs_b2t_state = ff12_b2tex > 0;
+    b2t_chk = getenv("FF12_B2TEX_CHECK") != NULL;
+    if (b2t_chk && strchr(getenv("FF12_B2TEX_CHECK"), ':')) b2t_chk_from = atoll(strchr(getenv("FF12_B2TEX_CHECK"), ':') + 1);
+    { const char *e = getenv("FF12_B2TEX_DBG"); gs_b2t_dbg = e ? atoi(e) : 0; }
+    if (gs_b2t_state)
+        LOG("GS: --b2tex %d: transfers kept as they came until the GS model needs their pages; T8 / T4 textures of their "
+            "data by their identity%s\n", ff12_b2tex, b2t_chk ? " (FF12_B2TEX_CHECK: each compared with GS memory's)" : "");
+    return gs_b2t_state;
+}
+int gs_b2t_check(void) { return b2t_chk && (long long)hle_frame >= b2t_chk_from; }
+static void pm_rect(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, int h, uint64_t pm[8])
+{
+    memset(pm, 0, 8 * sizeof pm[0]);
+    uint16_t pg[1024];
+    int n = rect_pages(bp, bw, psm, x, y, w, h, pg, NULL, 1024);
+    if (n >= 1024) { memset(pm, 0xFF, 8 * sizeof pm[0]); return; }   /* (conservative) */
+    for (int i = 0; i < n; i++) pm[pg[i] >> 6] |= 1ull << (pg[i] & 63);
+}
+static int pm_any(const uint64_t *a, const uint64_t *b)
+{
+    uint64_t r = 0;
+    for (int i = 0; i < 8; i++) r |= a[i] & b[i];
+    return r != 0;
+}
+static void def_pm_make(void)
+{
+    memset(def_pm, 0, sizeof def_pm);
+    for (int k = 0; k < gs_b2t_ndef; k++) for (int i = 0; i < 8; i++) def_pm[i] |= defs[k]->pm[i];
+}
+/* its blocks no longer its (it leaves) */
+static void def_unmark(const Def *d)
+{
+    const BGeo *g = &d->g;
+    for (int by = g->by0; by <= g->by1; by++)
+        for (int bx = g->bx0; bx <= g->bx1; bx++) {
+            uint32_t a = bg_at(g, bx, by);
+            if (blk_def[a] == d->slot) blk_def[a] = 0;
+        }
+    def_slot[d->slot] = NULL;
+    def_free_l[def_free_n++] = (uint16_t)d->slot;
+}
+static void def_release(Def *d)
+{
+    if (d->ref) ff12_tm_unref(d->ref);
+    else { free(d->data); def_own -= d->len; }
+    free(d);
+}
+/* the GS model takes one deferred transfer now (it has left the list): its TRXDIR as trx_start does it for a transfer
+   to memory, then its data; everything of the transfer in progress (if any) kept aside */
+static void def_apply(Def *d)
+{
+    uint64_t sr[4] = {gs_regs.bitbltbuf, gs_regs.trxpos, gs_regs.trxreg, gs_regs.trxdir};
+    int sx = trx_x, sy = trx_y, sa = trx_active, snb = trx_nbits, sdw = dw_on, sgp = gif_cur_path, sfeed = trx_feed;
+    uint64_t sbits = trx_bits;
+    uint8_t *scap = cap;
+    size_t slen = cap_len, sn = cap_n, smax = cap_max;
+    uint64_t sbb = cap_bb, spos = cap_pos, srg = cap_rg;
+    int sdefer = cap_defer, spath = cap_path, spure = cap_pure, sdcap = def_cap;
+    uint32_t sord = cap_ord;
+    TmBuf *sref = cap_ref, *sgref = gif_ref;
+    const uint8_t *srp = cap_rp;
+    static uint8_t *spare;                         /* (a capture buffer kept for the next one) */
+    static size_t spare_max;
+    cap = spare; cap_max = spare_max; spare = NULL; spare_max = 0;
+    cap_len = 0; cap_ref = NULL; def_cap = 0;
+    b2t_busy++;
+    ff12_b2t_noflush = 1;
+    gs_regs.bitbltbuf = d->bb; gs_regs.trxpos = d->pos; gs_regs.trxreg = d->rg; gs_regs.trxdir = 0;
+    trx_x = (int)((d->pos >> 32) & 2047); trx_y = (int)((d->pos >> 48) & 2047);
+    trx_active = 1; trx_nbits = 0; trx_bits = 0; cap_defer = 0; dw_on = 0;
+    gif_cur_path = d->path;
+    trx_dir0(d->path, d->ord);
+    b2t_hforce = 1; b2t_hok = d->hok; b2t_hH = d->H;
+    gif_ref = d->ref; trx_feed = d->path;
+    trx_data(d->data, (uint32_t)d->len);
+    b2t_hforce = 0;
+    spare = cap; spare_max = cap ? cap_max : 0;    /* (its capture buffer, unless a pending transfer took it) */
+    ff12_b2t_noflush = 0;
+    b2t_busy--;
+    gs_regs.bitbltbuf = sr[0]; gs_regs.trxpos = sr[1]; gs_regs.trxreg = sr[2]; gs_regs.trxdir = sr[3];
+    trx_x = sx; trx_y = sy; trx_active = sa; trx_nbits = snb; trx_bits = sbits; dw_on = sdw; gif_cur_path = sgp;
+    trx_feed = sfeed;
+    cap = scap; cap_len = slen; cap_n = sn; cap_max = smax; cap_bb = sbb; cap_pos = spos; cap_rg = srg;
+    cap_defer = sdefer; cap_path = spath; cap_pure = spure; cap_ord = sord; cap_ref = sref; gif_ref = sgref; cap_rp = srp;
+    def_cap = sdcap;
+    gs_b2t_st[3]++;
+    gs_b2t_st[4] += d->len;
+    gs_b2t_by[gs_b2t_why & 7]++;
+    def_release(d);
+}
+/* the deferred transfer being taken did not come whole as one (another TRXDIR, data of another PATH or HWREG, a reader
+   in between): the GS model takes it now as a transfer begun here, with the data so far (then the rest as it comes) */
+static void b2t_abort(void)
+{
+    def_cap = 0;
+    size_t n = cap_n < cap_len ? cap_n : cap_len;
+    uint8_t *tmp = n ? malloc(n) : NULL;
+    if (tmp) memcpy(tmp, cap, n);
+    else n = 0;
+    uint64_t sr[4] = {gs_regs.bitbltbuf, gs_regs.trxpos, gs_regs.trxreg, gs_regs.trxdir};
+    TmBuf *sgref = gif_ref;
+    int sfeed = trx_feed, sgp = gif_cur_path, path = cap_path;
+    b2t_need_pm(defc_pm, 1);                       /* older deferred transfers on its pages before it */
+    gs_regs.bitbltbuf = cap_bb; gs_regs.trxpos = cap_pos; gs_regs.trxreg = cap_rg; gs_regs.trxdir = 0;
+    trx_x = (int)((cap_pos >> 32) & 2047); trx_y = (int)((cap_pos >> 48) & 2047);
+    trx_active = 1; trx_nbits = 0; trx_bits = 0; cap_defer = 0;
+    cap_len = 0;
+    gif_cur_path = path;
+    b2t_busy++;
+    ff12_b2t_noflush = 1;
+    trx_dir0(path, cap_ord);
+    ff12_b2t_noflush = 0;
+    b2t_busy--;
+    gif_ref = NULL; trx_feed = path;
+    if (n) trx_data(tmp, (uint32_t)n);
+    free(tmp);
+    gs_regs.bitbltbuf = sr[0]; gs_regs.trxpos = sr[1]; gs_regs.trxreg = sr[2]; gs_regs.trxdir = sr[3];
+    gif_ref = sgref; trx_feed = sfeed; gif_cur_path = sgp;
+    gs_b2t_st[5]++;
+}
+/* the deferred transfers on these pages (and, oldest first, every older one that shares a page with them) into the GS
+   model */
+static void b2t_need_pm(const uint64_t *want, int why)
+{
+    if (def_cap) b2t_abort();
+    if (!gs_b2t_ndef || b2t_busy || !pm_any(want, def_pm)) return;
+    uint64_t w[8];
+    memcpy(w, want, sizeof w);
+    static uint8_t sel[MAX_DEF];
+    for (int k = gs_b2t_ndef - 1; k >= 0; k--) {
+        sel[k] = (uint8_t)pm_any(defs[k]->pm, w);
+        if (sel[k]) for (int i = 0; i < 8; i++) w[i] |= defs[k]->pm[i];
+    }
+    Def *todo[MAX_DEF];
+    int nt = 0, m = 0;
+    for (int k = 0; k < gs_b2t_ndef; k++) {
+        if (sel[k]) { todo[nt++] = defs[k]; def_unmark(defs[k]); }
+        else defs[m++] = defs[k];
+    }
+    gs_b2t_ndef = m;
+    def_pm_make();
+    def_gen++;
+    int sw = gs_b2t_why;
+    gs_b2t_why = why;
+    for (int i = 0; i < nt; i++) def_apply(todo[i]);
+    gs_b2t_why = sw;
+}
+void gs_b2t_need(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, int h, int why)
+{
+    if (b2t_busy) return;
+    if (def_cap) b2t_abort();
+    if (!gs_b2t_ndef || w <= 0 || h <= 0) return;
+    uint64_t pm[8];
+    pm_rect(bp, bw, psm, x, y, w, h, pm);
+    extern void ff12_gpu_b2t_rtpm(uint64_t *pm);
+    ff12_gpu_b2t_rtpm(pm);                         /* (a target there may be read back: synced from memory first) */
+    b2t_need_pm(pm, why);
+}
+void gs_b2t_need_pm(const uint64_t *pm, int why)
+{
+    if (b2t_busy) return;
+    b2t_need_pm(pm, why);
+}
+void gs_b2t_need_all(int why)
+{
+    if (b2t_busy) return;
+    uint64_t pm[8];
+    memset(pm, 0xFF, sizeof pm);
+    b2t_need_pm(pm, why);
+}
+/* TRXDIR of a host -> local transfer: deferred (1), or 0 (the caller runs trx_dir0) */
+static int b2t_defer(int tpath, uint32_t tord)
+{
+    if (!b2t_on() || !ff12_gpu_on || b2t_busy) return 0;
+    if (lazy_on < 0) lazy_on = getenv("FF12_NO_LAZY") == NULL;
+    uint64_t bb = gs_regs.bitbltbuf, rg = gs_regs.trxreg;
+    int psm = (int)((bb >> 56) & 63), w = (int)(rg & 4095), h = (int)((rg >> 32) & 4095);
+    uint32_t dbp = (uint32_t)((bb >> 32) & 0x3FFF), dbw = (uint32_t)((bb >> 48) & 63);
+    size_t n = ((size_t)w * (size_t)h * (size_t)psm_bits(psm) + 7) / 8;
+    BGeo g;
+    if (!lazy_on || (tpath != 2 && tpath != 3) || !tord || w <= 0 || h <= 0 || n > (8u << 20) ||
+        !(psm == CT32 || psm == CT16 || psm == CT16S || psm == T8 || psm == T4) ||
+        !bgeo(dbp, dbw, psm, trx_x, trx_y, w, h, &g) || !g.precise) { gs_b2t_st[7]++; return 0; }
+    uint64_t pm[8];
+    pm_rect(dbp, dbw, psm, trx_x, trx_y, w, h, pm);
+    extern int ff12_gpu_b2t_ok(const uint64_t *pm);
+    if (!ff12_gpu_b2t_ok(pm)) { gs_b2t_st[6]++; return 0; }
+    if (n > cap_max) { free(cap); cap = malloc(n); cap_max = cap ? n : 0; }
+    if (!cap) return 0;
+    extern void ff12_gpu_b2t_begin(void);
+    ff12_gpu_b2t_begin();                          /* as ff12_gpu_mem_written begins: the queued draws first */
+    if (!ff12_gpu_b2t_ok(pm)) {                    /* those draws took one of its pages: the GS model takes it now (as
+                                                      trx_start would, its flush made) */
+        gs_b2t_st[6]++;
+        gs_b2t_need(dbp, dbw, psm, trx_x, trx_y, w, h, 1);
+        ff12_b2t_noflush = 1;
+        trx_dir0(tpath, tord);
+        ff12_b2t_noflush = 0;
+        return 1;
+    }
+    cap_len = n; cap_n = 0; cap_bb = bb; cap_rg = rg; cap_pos = gs_regs.trxpos;
+    cap_path = tpath; cap_ord = tord; cap_pure = 1;
+    ff12_in_trx[1] += n;
+    ff12_in_trx[0]++;
+    cap_defer = 1;                                 /* (trx_data: captured, not written) */
+    def_cap = 1;
+    memcpy(defc_pm, pm, sizeof pm);
+    defc_g = g;
+    return 1;
+}
+/* the deferred transfer's data are all here: into the list */
+static void b2t_finish(void)
+{
+    if (def_free_n < 0) { for (int i = 0; i < MAX_DEF; i++) def_free_l[i] = (uint16_t)(MAX_DEF - i); def_free_n = MAX_DEF; }
+    Def *d = def_free_n ? calloc(1, sizeof *d) : NULL;
+    if (!d) { b2t_abort(); return; }               /* (no memory, no number: the GS model takes it now) */
+    uint64_t bb = cap_bb, rg = cap_rg, pos = cap_pos;
+    size_t len = cap_len;
+    def_cap = 0;
+    if (ff12_intake_on()) {                        /* the producer's hash, taken now (as trx_data would) */
+        d->hok = cap_pure && ff12_intake_take(cap_path, cap_ord, bb, pos, rg, len, &d->H);
+        ff12_in_trx[d->hok ? 3 : 4]++;
+    }
+    d->hset = d->hok;
+    if (cap_ref) { d->ref = cap_ref; d->data = (uint8_t *)cap_rp; cap_ref = NULL; }
+    else { d->data = cap; cap = NULL; cap_max = 0; def_own += len; }
+    d->bb = bb; d->pos = pos; d->rg = rg; d->len = len; d->path = cap_path; d->ord = cap_ord;
+    memcpy(d->pm, defc_pm, sizeof d->pm);
+    d->g = defc_g;
+    {
+        const BGeo *g = &d->g;
+        int bwid = 1 << g->bxs, bhgt = 1 << g->bys;
+        d->aligned = !(g->x & (bwid - 1)) && !(g->y & (bhgt - 1)) && !(g->w & (bwid - 1)) && !(g->h & (bhgt - 1));
+    }
+    cap_len = 0; cap_defer = 0; trx_active = 0;
+    /* the blocks it writes whole: an older one that was the newest there has one block less of its own (none left:
+       dropped below - memory ends the same without it) */
+    {
+        const BGeo *g = &d->g;
+        int bwid = 1 << g->bxs, bhgt = 1 << g->bys;
+        d->left = (g->bx1 - g->bx0 + 1) * (g->by1 - g->by0 + 1);
+        for (int by = g->by0; by <= g->by1; by++)
+            for (int bx = g->bx0; bx <= g->bx1; bx++) {
+                uint32_t a = bg_at(g, bx, by);
+                int X0 = bx * bwid, Y0 = by * bhgt;
+                Def *o = blk_def[a] ? def_slot[blk_def[a]] : NULL;
+                if (!o) continue;
+                o->lost++;
+                if (X0 >= g->x && Y0 >= g->y && X0 + bwid <= g->x + g->w && Y0 + bhgt <= g->y + g->h) o->left--;
+            }
+    }
+    /* older ones: one of the same buffer inside this one's rectangle, or with no block of its own left, is written
+       again entirely (dropped); one that shares a page is no longer known to own all its blocks (dirty) */
+    const uint64_t DST = 0x3FFFFFFFull << 32;
+    int nx = d->g.x, ny = d->g.y, nw = d->g.w, nh = d->g.h, m = 0;
+    for (int k = 0; k < gs_b2t_ndef; k++) {
+        Def *o = defs[k];
+        if (pm_any(o->pm, d->pm)) {
+            if (!(gs_b2t_dbg & 4) && (o->left <= 0 || (((o->bb ^ bb) & DST) == 0 && nx <= o->g.x && ny <= o->g.y &&
+                                                       nx + nw >= o->g.x + o->g.w && ny + nh >= o->g.y + o->g.h))) {
+                def_unmark(o);
+                def_release(o);
+                gs_b2t_st[2]++;
+                continue;
+            }
+            o->dirty = 1;
+        }
+        defs[m++] = o;
+    }
+    gs_b2t_ndef = m;
+    d->slot = def_free_l[--def_free_n];
+    def_slot[d->slot] = d;
+    for (int by = d->g.by0; by <= d->g.by1; by++)
+        for (int bx = d->g.bx0; bx <= d->g.bx1; bx++) blk_def[bg_at(&d->g, bx, by)] = (uint16_t)d->slot;
+    defs[gs_b2t_ndef++] = d;
+    def_pm_make();
+    def_gen++;
+    gs_b2t_st[0]++;
+    gs_b2t_st[1] += len;
+    while (gs_b2t_ndef >= MAX_DEF - 8 || def_own > (16u << 20)) {   /* the oldest into the GS model */
+        uint64_t pm[8];
+        memcpy(pm, defs[0]->pm, sizeof pm);
+        b2t_need_pm(pm, 6);
+    }
+    if ((uint64_t)gs_b2t_ndef > gs_b2t_st[11]) gs_b2t_st[11] = (uint64_t)gs_b2t_ndef;
+    if ((uint64_t)def_own > gs_b2t_st[12]) gs_b2t_st[12] = (uint64_t)def_own;
+}
+static uint64_t b2t_mix(uint64_t a, uint64_t b) { a ^= b + 0x9E3779B97F4A7C15ull + (a << 6) + (a >> 2); return a * 0xFF51AFD7ED558CCDull; }
+/* its identity: the data's hash and the transfer's layout (destination, rectangle) */
+static uint64_t def_ident(Def *d)
+{
+    if (!d->hset) { d->H = ff12_img_hash(d->data, d->len); d->hset = 1; gs_b2t_st[9] += d->len; }
+    return b2t_mix(b2t_mix(b2t_mix(d->H, d->bb & (0x3FFFFFFFull << 32)), d->pos & (0xFFFFFFFFull << 32)),
+                   d->rg ^ (uint64_t)d->len << 13);
+}
+/* block (bx, by) of its grid: its pixels from its data into a 256-byte block as memory would hold them (blk_swz's
+   places within the block) */
+static void def_blk(const Def *e, int bx, int by, uint8_t *dst)
+{
+    const BGeo *g = &e->g;
+    int X0 = bx << g->bxs, Y0 = by << g->bys, X1 = X0 + (1 << g->bxs), Y1 = Y0 + (1 << g->bys);
+    if (X0 < g->x) X0 = g->x;
+    if (Y0 < g->y) Y0 = g->y;
+    if (X1 > g->x + g->w) X1 = g->x + g->w;
+    if (Y1 > g->y + g->h) Y1 = g->y + g->h;
+    const uint8_t *d = e->data;
+    for (int y = Y0; y < Y1; y++) {
+        size_t i = (size_t)(y - g->y) * (size_t)g->w + (size_t)(X0 - g->x);
+        switch (g->psm) {
+        case CT32: { const uint8_t *row = ct32[y & 7]; for (int x = X0; x < X1; x++, i++) memcpy(dst + 4 * row[x & 7], d + i * 4, 4); break; }
+        case CT16: case CT16S: { const uint8_t *row = ct16[y & 7]; for (int x = X0; x < X1; x++, i++) memcpy(dst + 2 * row[x & 15], d + i * 2, 2); break; }
+        case T8: { const uint8_t *row = ct8[y & 15]; for (int x = X0; x < X1; x++, i++) dst[row[x & 15]] = d[i]; break; }
+        default: {                                 /* T4 */
+            const uint16_t *row = ct4h[y & 7];
+            uint32_t base = (y & 8) ? 256u : 0u;
+            for (int x = X0; x < X1; x++, i++) {
+                uint32_t a = base + row[x & 31], v = (d[i >> 1] >> ((i & 1) * 4)) & 15u;
+                dst[a >> 1] = (uint8_t)((dst[a >> 1] & (0xF0 >> ((a & 1) * 4))) | (v << ((a & 1) * 4)));
+            }
+            break;
+        }
+        }
+    }
+}
+/* block a of memory: the deferred transfer that writes it whole and is the newest there (NULL: none, or not whole) */
+static Def *blk_whole(uint32_t a)
+{
+    Def *d = blk_def[a] ? def_slot[blk_def[a]] : NULL;
+    if (!d) return NULL;
+    int bx, by;
+    if (!bg_inv(&d->g, a, &bx, &by)) return NULL;
+    const BGeo *g = &d->g;
+    int X0 = bx << g->bxs, Y0 = by << g->bys;
+    if (X0 < g->x || Y0 < g->y || X0 + (1 << g->bxs) > g->x + g->w || Y0 + (1 << g->bys) > g->y + g->h) return NULL;
+    return d;
+}
+/* block a's name as --texpool's texpool_image gives a block that transfer d writes whole (ff12_gpu.c tag_mix) */
+static uint64_t def_bname(Def *d, uint32_t a)
+{
+    (void)def_ident(d);                            /* (its data's hash known) */
+    uint64_t hb = b2t_mix(b2t_mix((uint64_t)((d->bb >> 48) & 63) | (uint64_t)((d->bb >> 56) & 63) << 8 |
+                                  (uint64_t)d->g.x << 16 | (uint64_t)d->g.y << 32, (uint64_t)d->g.w | (uint64_t)d->g.h << 16),
+                          d->H);
+    return b2t_mix(hb, (a - (uint32_t)((d->bb >> 32) & 0x3FFF)) & 16383u) & ~(1ull << 63);
+}
+/* the whole texture's --texpool content name (ff12_gpu.c tex_cid, kta 0) when every block of it is written whole by
+   deferred transfers (each the newest there), else 0 */
+static uint64_t b2t_cid(uint32_t tbp, uint32_t tbw, int psm, int tw, int th)
+{
+    BGeo g;
+    if (!bgeo(tbp, tbw, psm, 0, 0, tw, th, &g)) return 0;
+    uint64_t h = b2t_mix((uint64_t)psm | (uint64_t)tbw << 8 | (uint64_t)tw << 16 | (uint64_t)th << 32, 0);
+    for (int by = 0; by <= (th - 1) >> g.bys; by++)
+        for (int bx = 0; bx <= (tw - 1) >> g.bxs; bx++) {
+            uint32_t a = bg_at(&g, bx, by);
+            Def *d = blk_whole(a);
+            if (!d) return 0;
+            h = b2t_mix(h, def_bname(d, a));
+        }
+    return h ? h : 1;
+}
+static Def *q_fast;                                /* gs_b2t_query's answer for gs_b2t_decode: one transfer of the same
+                                                      layout (its data are the texels), else NULL (block by block) */
+/* the blocks of rectangle C of a texture (tbp, tbw, psm) all written whole by deferred transfers, each the newest there:
+   1 and *h their identity (each block's transfer and its place in it), 0 none of them deferred, -1 some only */
+static int b2t_owned(uint32_t tbp, uint32_t tbw, int psm, const int *C, uint64_t *h)
+{
+    BGeo g;
+    if (!bgeo(tbp, tbw, psm, C[0], C[1], C[2] - C[0], C[3] - C[1], &g) || !g.precise) return -1;
+    int none = 0, some = 0;
+    uint64_t x = *h;
+    for (int by = g.by0; by <= g.by1; by++)
+        for (int bx = g.bx0; bx <= g.bx1; bx++) {
+            uint32_t a = bg_at(&g, bx, by);
+            if (!blk_def[a]) { if (some) return -1; none++; continue; }
+            if (none) return -1;
+            some++;
+            Def *d = blk_whole(a);
+            if (!d) return -1;
+            x = b2t_mix(b2t_mix(x, def_ident(d)), (a - (uint32_t)((d->bb >> 32) & 0x3FFF)) & 16383u);
+        }
+    *h = x;
+    return some ? 1 : 0;
+}
+/* the texels [c0, c1) x [r0, r1) of a T8 / T4 texture (tbp, tbw, tw x th): 0 none of their blocks deferred (the GS
+   model has them), 1 all of them written whole by deferred transfers (the newest there): *key the identity of the
+   texels of rectangle C (x0 y0 x1 y1, containing the asked one) that a decode by that key holds, -1 some only (the
+   caller has the GS model take them). C is chosen to be the same for the batches that sample a texture: the one
+   transfer of the texture's layout under it whole (its rectangle), else the whole texture, else the pages sampled,
+   else the blocks sampled. */
+int gs_b2t_query(uint32_t tbp, uint32_t tbw, int psm, int tw, int th, int c0, int c1, int r0, int r1, uint64_t *key, int *C,
+                 uint64_t *cid)
+{
+    q_fast = NULL;
+    *cid = 0;
+    if (!gs_b2t_ndef || c1 <= c0 || r1 <= r0) return 0;
+    uint64_t pm[8];
+    pm_rect(tbp, tbw, psm, c0, r0, c1 - c0, r1 - r0, pm);
+    if (!pm_any(pm, def_pm)) return 0;
+    uint64_t tk = (uint64_t)tbp | (uint64_t)tbw << 14 | (uint64_t)psm << 20 | (uint64_t)tw << 26 | (uint64_t)th << 40;
+    static struct { uint64_t tk, key, cid; int S[4], C[4], q; Def *fast; uint32_t gen; } memo[64];
+    unsigned mi = (unsigned)((tk * 0x9E3779B97F4A7C15ull) >> 58);
+    if (memo[mi].gen == def_gen && memo[mi].tk == tk && def_gen && !(gs_b2t_dbg & 16)) {
+        int *M = memo[mi].C, *S = memo[mi].S;
+        if (memo[mi].q == 1 && c0 >= M[0] && r0 >= M[1] && c1 <= M[2] && r1 <= M[3]) {
+            memcpy(C, M, 4 * sizeof *C); *key = memo[mi].key; *cid = memo[mi].cid; q_fast = memo[mi].fast; gs_b2t_st[13]++;
+            return 1;
+        }
+        if (memo[mi].q != 1 && S[0] == c0 && S[1] == r0 && S[2] == c1 && S[3] == r1) { gs_b2t_st[13]++; return memo[mi].q; }
+    }
+    gs_b2t_st[14]++;
+    int q = -1;
+    BGeo g;
+    if (bgeo(tbp, tbw, psm, c0, r0, c1 - c0, r1 - r0, &g) && g.precise) {
+        uint32_t a0 = bg_at(&g, g.bx0, g.by0);
+        Def *d0 = blk_def[a0] ? def_slot[blk_def[a0]] : NULL;
+        if (d0 && !(gs_b2t_dbg & 64) && !d0->lost && d0->aligned && (uint32_t)((d0->bb >> 32) & 0x3FFF) == tbp &&
+            (uint32_t)((d0->bb >> 48) & 63) == tbw && (int)((d0->bb >> 56) & 63) == psm && d0->g.x <= c0 &&
+            d0->g.y <= r0 && d0->g.x + d0->g.w >= c1 && d0->g.y + d0->g.h >= r1) {
+            /* one transfer of this layout under all of it, no block of it written since: its rectangle */
+            C[0] = d0->g.x; C[1] = d0->g.y;
+            C[2] = d0->g.x + d0->g.w < tw ? d0->g.x + d0->g.w : tw;
+            C[3] = d0->g.y + d0->g.h < th ? d0->g.y + d0->g.h : th;
+            *key = b2t_mix(b2t_mix(def_ident(d0), tk), (uint64_t)C[0] | (uint64_t)C[1] << 16 | (uint64_t)C[2] << 32 |
+                                                       (uint64_t)C[3] << 48);
+            q_fast = d0;
+            q = 1;
+        } else {
+            int pw, ph;
+            gpage_dims(psm, &pw, &ph);
+            int cand[3][4] = {{0, 0, tw, th},
+                              {c0 / pw * pw, r0 / ph * ph, (c1 + pw - 1) / pw * pw, (r1 + ph - 1) / ph * ph},
+                              {c0 >> g.bxs << g.bxs, r0 >> g.bys << g.bys, ((c1 - 1) >> g.bxs << g.bxs) + (1 << g.bxs),
+                               ((r1 - 1) >> g.bys << g.bys) + (1 << g.bys)}};
+            for (int k = 0; k < 3 && q != 1 && !(gs_b2t_dbg & 128); k++) {
+                int *K = cand[k];
+                if (K[2] > tw) K[2] = tw;
+                if (K[3] > th) K[3] = th;
+                if (k == 0 && (size_t)tw * (size_t)th > (512u * 512u)) continue;   /* (a large declared size: not whole) */
+                uint64_t h = b2t_mix(tk, (uint64_t)K[0] | (uint64_t)K[1] << 16 | (uint64_t)K[2] << 32 | (uint64_t)K[3] << 48);
+                int r = b2t_owned(tbp, tbw, psm, K, &h);
+                if (r == 1) { memcpy(C, K, 4 * sizeof *C); *key = b2t_mix(h, 0xB2B2ull); q = 1; }
+                else if (k == 2) q = r;            /* the blocks sampled: none deferred (0) or some (-1) */
+            }
+        }
+    }
+    if (q == 1 && C[0] == 0 && C[1] == 0 && C[2] == tw && C[3] == th) *cid = b2t_cid(tbp, tbw, psm, tw, th);
+    memo[mi].tk = tk; memo[mi].gen = def_gen; memo[mi].q = q; memo[mi].fast = q_fast; memo[mi].cid = *cid;
+    memo[mi].S[0] = c0; memo[mi].S[1] = r0; memo[mi].S[2] = c1; memo[mi].S[3] = r1;
+    if (q == 1) { memcpy(memo[mi].C, C, 4 * sizeof *C); memo[mi].key = *key; }
+    return q;
+}
+/* the indices of C (as gs_b2t_query answered just before) into out (stride bytes a row): T8 a byte, T4 0..15 */
+void gs_b2t_decode(int psm, uint32_t tbp, uint32_t tbw, const int *C, uint8_t *out, int stride)
+{
+    int w = C[2] - C[0], h = C[3] - C[1];
+    gs_b2t_st[10] += (uint64_t)w * (uint64_t)h;
+    if (q_fast) {                                  /* the transfer's data are the texels */
+        const Def *d = q_fast;
+        for (int y = 0; y < h; y++) {
+            uint8_t *o = out + (size_t)y * stride;
+            size_t i = (size_t)(C[1] + y - d->g.y) * (size_t)d->g.w + (size_t)(C[0] - d->g.x);
+            if (psm == T8) memcpy(o, d->data + i, (size_t)w);
+            else for (int x = 0; x < w; x++, i++) o[x] = (uint8_t)((d->data[i >> 1] >> ((i & 1) * 4)) & 15);
+        }
+        return;
+    }
+    /* block by block: each block from its transfer's data as memory would hold it, then read as the texture */
+    BGeo g;
+    bgeo(tbp, tbw, psm, C[0], C[1], w, h, &g);
+    int nb = (g.bx1 - g.bx0 + 1) * (g.by1 - g.by0 + 1);
+    static uint8_t *ar;
+    static int arn;
+    static uint16_t amap[16384];
+    if (nb > arn) { free(ar); ar = malloc((size_t)nb * 256); arn = ar ? nb : 0; }
+    if (!ar) { memset(out, 0, (size_t)h * (size_t)stride); return; }
+    int k = 0;
+    for (int by = g.by0; by <= g.by1; by++)
+        for (int bx = g.bx0; bx <= g.bx1; bx++) {
+            uint32_t a = bg_at(&g, bx, by);
+            Def *d = blk_whole(a);
+            int dbx, dby;
+            if (!d || amap[a] || !bg_inv(&d->g, a, &dbx, &dby)) continue;
+            def_blk(d, dbx, dby, ar + (size_t)k * 256);
+            amap[a] = (uint16_t)++k;
+        }
+    uint32_t pw = tbw >> 1 ? tbw >> 1 : 1;
+    for (int yy = 0; yy < h; yy++) {
+        int y = C[1] + yy;
+        uint8_t *o = out + (size_t)yy * stride;
+        for (int x = C[0]; x < C[2]; x++) {
+            if (psm == T8) {
+                uint32_t addr = ((tbp + ((uint32_t)(y >> 6) * pw + (uint32_t)(x >> 7)) * 32 + bt32[(y >> 4) & 3][(x >> 4) & 7]) * 256 +
+                                 ct8[y & 15][x & 15]) & 0x3FFFFFu;
+                uint16_t s = amap[(addr >> 8) & 16383u];
+                o[x - C[0]] = s ? ar[(size_t)(s - 1) * 256 + (addr & 255)] : 0;
+            } else {
+                uint32_t a = ((tbp + ((uint32_t)(y >> 7) * pw + (uint32_t)(x >> 7)) * 32 + bt16[(y >> 4) & 7][(x >> 5) & 3]) * 512 +
+                              ct4h[y & 7][x & 31] + ((y & 8) ? 256u : 0u)) & 0x7FFFFFu;
+                uint16_t s = amap[(a >> 9) & 16383u];
+                o[x - C[0]] = s ? (uint8_t)((ar[(size_t)(s - 1) * 256 + ((a & 511) >> 1)] >> ((a & 1) * 4)) & 15) : 0;
+            }
+        }
+    }
+    for (int by = g.by0; by <= g.by1; by++)
+        for (int bx = g.bx0; bx <= g.bx1; bx++) amap[bg_at(&g, bx, by)] = 0;
+}
+int gs_b2t_fastq(void) { return q_fast != NULL; }
+/* debug: the deferred transfers that own C's blocks */
+void gs_b2t_describe(uint32_t tbp, uint32_t tbw, int psm, const int *C)
+{
+    BGeo g;
+    if (!bgeo(tbp, tbw, psm, C[0], C[1], C[2] - C[0], C[3] - C[1], &g)) return;
+    Def *seen[16];
+    int ns = 0, nb = 0, none = 0;
+    for (int by = g.by0; by <= g.by1; by++)
+        for (int bx = g.bx0; bx <= g.bx1; bx++) {
+            uint32_t a = bg_at(&g, bx, by);
+            Def *d = blk_def[a] ? def_slot[blk_def[a]] : NULL;
+            nb++;
+            if (!d) { none++; continue; }
+            int k = 0;
+            while (k < ns && seen[k] != d) k++;
+            if (k == ns && ns < 16) {
+                seen[ns++] = d;
+                LOG("  B2TEXLOG owner: dbp %04llx dbw %llu psm %llu at %d,%d %dx%d len %lu H %016llx hok %d lost %d left %d aligned %d path %d ord %u\n",
+                    (unsigned long long)((d->bb >> 32) & 0x3FFF), (unsigned long long)((d->bb >> 48) & 63),
+                    (unsigned long long)((d->bb >> 56) & 63), d->g.x, d->g.y, d->g.w, d->g.h, (unsigned long)d->len,
+                    (unsigned long long)d->H, d->hok, d->lost, d->left, d->aligned, d->path, d->ord);
+            }
+        }
+    LOG("  B2TEXLOG %d blocks, %d without a deferred transfer, %d deferred transfers in all\n", nb, none, gs_b2t_ndef);
+}
+/* debug (FF12_B2TEX_CHECK=2): C's indices from a scratch memory holding only the deferred transfers (oldest first,
+   whole blocks as blk_swz writes them), read by gs_decode_index; how many differ from out */
+uint64_t gs_b2t_selfcheck(int psm, uint32_t tbp, uint32_t tbw, const int *C, const uint8_t *out, int stride)
+{
+    static uint32_t *scr;
+    if (!scr && !(scr = malloc(4u << 20))) return 0;
+    memset(scr, 0, 4u << 20);
+    for (int k = 0; k < gs_b2t_ndef; k++) {
+        Def *d = defs[k];
+        for (int by = d->g.by0; by <= d->g.by1; by++)
+            for (int bx = d->g.bx0; bx <= d->g.bx1; bx++) def_blk(d, bx, by, (uint8_t *)scr + (size_t)bg_at(&d->g, bx, by) * 256);
+    }
+    int w = C[2] - C[0], h = C[3] - C[1];
+    uint8_t *m = malloc((size_t)w * h);
+    if (!m) return 0;
+    uint32_t *keep = gs_mem;
+    gs_mem = scr;
+    gs_decode_index(psm, tbp, tbw, C[0], C[1], w, h, m, w);
+    gs_mem = keep;
+    uint64_t bad = 0;
+    for (int y = 0; y < h; y++)
+        for (int x = 0; x < w; x++) bad += m[(size_t)y * w + x] != out[(size_t)y * stride + x];
+    free(m);
+    return bad;
+}
+/* a CLUT load (not CSM2) of w x h at cbp, format rpsm: its entries from a deferred transfer's data when that one wrote
+   them all and is the newest on their blocks (*lin, *lst its row length; 1), else the deferred transfers on those pages
+   into the GS model (0) */
+static int b2t_clut(uint32_t cbp, int rpsm, int w, int h, const uint8_t **lin, int *lst)
+{
+    if (def_cap) b2t_abort();
+    if (!gs_b2t_ndef || b2t_busy) return 0;
+    uint64_t pm[8];
+    pm_rect(cbp, 1, rpsm, 0, 0, w, h, pm);
+    if (!pm_any(pm, def_pm)) return 0;
+    BGeo g;
+    Def *d = NULL;
+    int ok = bgeo(cbp, 1, rpsm, 0, 0, w, h, &g);
+    for (int by = g.by0; ok && by <= g.by1; by++)
+        for (int bx = g.bx0; ok && bx <= g.bx1; bx++) {
+            uint32_t a = bg_at(&g, bx, by);
+            Def *e = blk_def[a] ? def_slot[blk_def[a]] : NULL;
+            if (!e || (d && e != d)) ok = 0;
+            d = e;
+        }
+    int pw, ph;
+    gpage_dims(rpsm, &pw, &ph);
+    if (ok && d && !(gs_b2t_dbg & 2) && (uint32_t)((d->bb >> 32) & 0x3FFF) == cbp && (int)((d->bb >> 56) & 63) == rpsm && d->g.x == 0 &&
+        d->g.y == 0 && d->g.w >= w && d->g.h >= h && ((uint32_t)((d->bb >> 48) & 63) == 1 || (w <= pw && h <= ph))) {
+        *lin = d->data;
+        *lst = d->g.w;
+        gs_b2t_st[8]++;
+        return 1;
+    }
+    b2t_need_pm(pm, 3);
+    return 0;
+}
+
 static void trx_start(void)
 {
+    if (def_cap) b2t_abort();                      /* (--b2tex: the transfer before never completed) */
     uint64_t pos = gs_regs.trxpos;
     int tpath = gif_cur_path;
     uint32_t tord = tpath == 2 || tpath == 3 ? ++trx_ord[tpath] : 0;
@@ -989,89 +1747,19 @@ static void trx_start(void)
                 (unsigned)(rg & 4095), (unsigned)((rg >> 32) & 4095));
         }
     }
-    if (dir == 0) {                                /* host -> local: memory owns the destination */
+    if (dir == 0 && b2t_defer(tpath, tord)) return;   /* --b2tex: kept as it came (B2TEX.md) */
+    if (gs_b2t_ndef && !b2t_busy) {                /* --b2tex: deferred transfers where this one reads or writes first */
         uint64_t bb = gs_regs.bitbltbuf, rg = gs_regs.trxreg;
-        ff12_gpu_mem_written((uint32_t)((bb >> 32) & 0x3FFF), (uint32_t)((bb >> 48) & 63), (int)((bb >> 56) & 63), trx_x,
-                             trx_y, (int)(rg & 4095), (int)((rg >> 32) & 4095));
-        cap_len = 0;
-        if (ff12_gpu_on) {                         /* capture the data linearly for the GPU's textures */
-            size_t n = ((size_t)(rg & 4095) * (size_t)((rg >> 32) & 4095) * (size_t)psm_bits((int)((bb >> 56) & 63)) + 7) / 8;
-            if (n && n <= (8u << 20)) {
-                if (n > cap_max) { free(cap); cap = malloc(n); cap_max = cap ? n : 0; }
-                if (cap) {
-                    cap_len = n; cap_n = 0; cap_bb = bb; cap_rg = rg; cap_pos = gs_regs.trxpos;
-                    cap_path = tpath; cap_ord = tord; cap_pure = tord != 0;
-                    ff12_in_trx[1] += n;
-                }
-            }
-        }
-        ff12_in_trx[0]++;
-        if (lazy_on < 0) lazy_on = getenv("FF12_NO_LAZY") == NULL;
-        /* GPU on: kept as it comes, swizzled when memory is read; small ones (CLUTs, which never cover whole pages and
-           are read at once) go in now */
-        int rw_ = (int)(rg & 4095), rh_ = (int)((rg >> 32) & 4095), rp_ = (int)((bb >> 56) & 63);
-        int clut_shape = (rp_ == CT32 || rp_ == CT16 || rp_ == CT16S) && ((rw_ == 16 && rh_ == 16) || (rw_ == 8 && rh_ == 2));
-        cap_defer = cap_len && lazy_on && (cap_len >= 4096 ||
-                    (npend < lazyq() && lazyrd_on() && (clut_shape || gs_lazyrd == 2)));
-        /* (--lazyrd 1: CLUTs pending too; 2: every small transfer; while the queue is less than half full - a re-sent
-           one is usually replaced before anything reads it) */
-        BGeo wg;
-        int wtab = 0;
-        if (gsmem_on()) {                          /* --gsmem: only transfers with a precise block grid stay pending */
-            wtab = bgeo((uint32_t)((bb >> 32) & 0x3FFF), (uint32_t)((bb >> 48) & 63), rp_, trx_x, trx_y, rw_, rh_, &wg);
-            if ((!wtab || !wg.precise) && cap_defer) {
-                static int lim = -1;               /* debug: FF12_GSMEM_LOG: transfers kept from pending (40) */
-                if (lim < 0) lim = getenv("FF12_GSMEM_LOG") ? 40 : 0;
-                if (lim > 0) {
-                    lim--;
-                    LOG("GSMEM f%llu: not pending (no precise grid): dbp %04llx dbw %llu psm %d at %d,%d %dx%d\n",
-                        (unsigned long long)hle_frame, (unsigned long long)((bb >> 32) & 0x3FFF),
-                        (unsigned long long)((bb >> 48) & 63), rp_, trx_x, trx_y, rw_, rh_);
-                }
-                cap_defer = 0;
-            }
-        }
-        if (cap_defer && cap_len < 4096) gs_lazyrd_stats[2]++;
-        if (!cap_defer && gsmem_on()) {            /* written now: the blocks it writes in part get what is owed there
-                                                      first; those it writes whole are its own (older writes skip them) */
-            if (npend) {
-                int keeps = rp_ == CT24 || rp_ == Z24 || rp_ == T8H || rp_ == T4HL || rp_ == T4HH;
-                if (wtab && wg.precise) {
-                    for (int by = wg.by0; by <= wg.by1; by++)
-                        for (int bx = wg.bx0; bx <= wg.bx1; bx++) {
-                            int whole = !keeps && (bx << wg.bxs) >= trx_x && ((bx + 1) << wg.bxs) <= trx_x + rw_ &&
-                                        (by << wg.bys) >= trx_y && ((by + 1) << wg.bys) <= trx_y + rh_;
-                            if (whole) gs_gsmem_stats[3]++;
-                            else gw_add(bg_at(&wg, bx, by));
-                        }
-                } else {
-                    gs_gsmem_stats[7]++;
-                    gw_rect((uint32_t)((bb >> 32) & 0x3FFF), (uint32_t)((bb >> 48) & 63), rp_, trx_x, trx_y, rw_, rh_);
-                }
-                gs_gsmem_stats[4] += (uint64_t)gw_n;
-                gs_need_why = 6;
-                gs_rq_calls[6]++;
-                gsm_flush();
-                gs_need_why = 0;
-                gw_clear();
-            }
-            if (wtab && wg.precise) {              /* its blocks: its number (after what the flush gave) */
-                uint32_t s = ++gseq;
-                for (int by = wg.by0; by <= wg.by1; by++)
-                    for (int bx = wg.bx0; bx <= wg.bx1; bx++) {
-                        uint32_t a = bg_at(&wg, bx, by);
-                        blk_mseq[a] = s;
-                        blk_owed[a] = 0;           /* (what was owed in part went in above; whole: skipped for good) */
-                    }
-            }
-            dw_on = 1;
-        } else if (!cap_defer) {                   /* written now: older pending transfers on those pages go in first */
-            gs_need_why = 6;
-            gs_mem_need((uint32_t)((bb >> 32) & 0x3FFF), (uint32_t)((bb >> 48) & 63), (int)((bb >> 56) & 63), trx_x, trx_y,
-                        (int)(rg & 4095), (int)((rg >> 32) & 4095));
-            gs_need_why = 0;
-        }
+        int w = (int)(rg & 4095), h = (int)((rg >> 32) & 4095);
+        if (dir == 0 || dir == 2)
+            gs_b2t_need((uint32_t)((bb >> 32) & 0x3FFF), (uint32_t)((bb >> 48) & 63), (int)((bb >> 56) & 63), trx_x, trx_y,
+                        w, h, 1);
+        if (dir == 2)
+            gs_b2t_need((uint32_t)(bb & 0x3FFF), (uint32_t)((bb >> 16) & 63), (int)((bb >> 24) & 63), (int)(pos & 2047),
+                        (int)((pos >> 16) & 2047), w, h, 1);
+        if (dir == 1 || dir == 3) gs_b2t_need_all(1);
     }
+    if (dir == 0) trx_dir0(tpath, tord);
     if (dir == 1) {                                /* local -> host through the GIF: the data would leave by BUSDIR and a
                                                       VIF1 read, which only sceGsExecStoreImage does (hooked: it never
                                                       gets here). Logged in case another caller turns up */
@@ -1128,6 +1816,7 @@ static void trx_start(void)
 static void trx_data_mem(const uint8_t *p, uint32_t nbytes);
 static void trx_data(const uint8_t *p, uint32_t nbytes)
 {
+    if (def_cap && trx_feed != cap_path) b2t_abort();   /* (--b2tex: data from elsewhere: the GS model takes it now) */
     if (cap_len && cap_n < cap_len) {
         size_t k = nbytes < cap_len - cap_n ? nbytes : cap_len - cap_n;
         if (trx_feed != cap_path) cap_pure = 0;
@@ -1150,10 +1839,12 @@ static void trx_data(const uint8_t *p, uint32_t nbytes)
         if (dw_on && trx_y >= (int)((gs_regs.trxpos >> 48) & 2047) + (int)((gs_regs.trxreg >> 32) & 4095)) dw_on = 0;
     }
     if (cap_len && cap_n >= cap_len) {
+        if (def_cap) { b2t_finish(); return; }     /* --b2tex: deferred, whole */
         uint64_t bb = cap_bb, rg = cap_rg, pos = cap_pos;
         size_t len = cap_len;
         cap_len = 0;
-        if (ff12_intake_on()) {                    /* the hash the producer made of these bytes, if it did */
+        if (b2t_hforce) { ff12_img_hint_ok = b2t_hok; ff12_img_hint = b2t_hH; }   /* (--b2tex: taken when it came) */
+        else if (ff12_intake_on()) {               /* the hash the producer made of these bytes, if it did */
             ff12_img_hint_ok = cap_pure && ff12_intake_take(cap_path, cap_ord, bb, pos, rg, len, &ff12_img_hint);
             ff12_in_trx[ff12_img_hint_ok ? 3 : 4]++;
         }
@@ -1304,7 +1995,11 @@ static void clut_load(uint64_t tex0)
     /* --texpool: GS memory's blocks there have content names; a load from the same contents with the same layout gives
        the same entries (remembered): no read, so no swizzle of the pending transfers below */
     extern uint64_t ff12_gpu_mem_name(uint32_t bp, uint32_t bw, int psm, int w, int h);
-    uint64_t nm = csm ? 0 : ff12_gpu_mem_name(cbp, 1, rpsm, n == 256 ? 16 : 8, n == 256 ? 16 : 2);
+    /* --b2tex: entries a deferred transfer wrote, from its data (no name, no memory read); else it goes in first */
+    const uint8_t *dlin = NULL;
+    int dlst = 0;
+    if (B2T_LIVE() && !csm) b2t_clut(cbp, rpsm, n == 256 ? 16 : 8, n == 256 ? 16 : 2, &dlin, &dlst);
+    uint64_t nm = csm || dlin ? 0 : ff12_gpu_mem_name(cbp, 1, rpsm, n == 256 ? 16 : 8, n == 256 ? 16 : 2);
     ClutMemo *cm = NULL;
     if (nm) {
         uint64_t key = nm ^ ((uint64_t)cpsm << 1 | (uint64_t)n << 8 | (uint64_t)base << 20) * 0x9E3779B97F4A7C15ull;
@@ -1327,8 +2022,9 @@ static void clut_load(uint64_t tex0)
     extern int ff12_gpu_clut_probe(uint32_t cbp, int cpsm, int csm, int n, int base, int cx, int cy);
     gpu = reint ? ff12_gpu_clut_probe(cbp, cpsm, csm, n, base, (int)(gs_regs.texclut & 63) * 16,
                                                 (int)((gs_regs.texclut >> 12) & 1023)) : 0;
-    if (!gpu) ff12_gpu_mem_read(cbp, 1, cpsm == CT32 || cpsm == CT24 ? CT32 : cpsm, 0, 0, 16, 16);
-    const uint8_t *lin = csm ? NULL : gs_pending_rect(cbp, 1, rpsm, n == 256 ? 16 : 8, n == 256 ? 16 : 2, &lst);
+    if (!gpu && !dlin) ff12_gpu_mem_read(cbp, 1, cpsm == CT32 || cpsm == CT24 ? CT32 : cpsm, 0, 0, 16, 16);
+    const uint8_t *lin = dlin ? dlin : csm ? NULL : gs_pending_rect(cbp, 1, rpsm, n == 256 ? 16 : 8, n == 256 ? 16 : 2, &lst);
+    if (dlin) lst = dlst;
     gs_need_why = 3;
     if (lin) ;                                       /* the transfer that wrote it, still pending (--lazyrd) */
     else if (csm && gsmem_on())                      /* (--gsmem) CSM2: the pixels the loop below reads */

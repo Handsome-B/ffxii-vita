@@ -186,6 +186,17 @@ static int flushwhy_on(void)
 }
 enum { FR_OTHER, FR_KEY, FR_FULL, FR_G2N, FR_N2G, FR_NKIND, FR_NUNI, FR_SBSPLIT, FR_CLUT_PRE, FR_CLUT_CHG, FR_MEMW,
        FR_RB, FR_CPY, FR_COPY, FR_SHUF, FR_DISPLAY, FR_B2, FR_B2PRE, FR_N };
+/* --b2tex: ff12_gs.c's deferred transfers (below: b2t_tex) */
+extern int gs_b2t_ndef, gs_b2t_state, ff12_b2t_noflush;
+extern uint64_t gs_b2t_st[16], gs_b2t_by[8];
+void gs_b2t_need(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, int h, int why);
+void gs_b2t_need_all(int why);
+void gs_b2t_need_pm(const uint64_t *pm, int why);
+int gs_b2t_query(uint32_t tbp, uint32_t tbw, int psm, int tw, int th, int c0, int c1, int r0, int r1, uint64_t *key, int *C,
+                 uint64_t *cid);
+void gs_b2t_decode(int psm, uint32_t tbp, uint32_t tbw, const int *C, uint8_t *out, int stride);
+int gs_b2t_check(void);
+int gs_b2t_fastq(void);
 static int fr_cur;                                 /* the next flush's reason (set just before the call) */
 int ff12_gpu_zalways_opt;                          /* --zalways 1: ZTST ALWAYS + ZMSK draws without a depth buffer */
 
@@ -543,6 +554,7 @@ static uint64_t tex_cid(uint32_t tbp, uint32_t tbw, int psm, int tw, int th, uin
 uint64_t ff12_gpu_mem_name(uint32_t bp, uint32_t bw, int psm, int w, int h)
 {
     if (!texpool_on()) return 0;
+    if (gs_b2t_ndef) gs_b2t_need(bp, bw, psm, 0, 0, w, h, 7);   /* (--b2tex: deferred transfers there first) */
     return tex_cid(bp, bw, psm, w, h, 0xC1D7ull);
 }
 /* the transfer in progress (named in ff12_gpu_image when its data comes, if no page changed epoch meanwhile) */
@@ -562,6 +574,8 @@ typedef struct {
     int lprev, lnext;                              /* the idle (refs 0) list, oldest first */
     size_t bytes;
     int nm_line;                                   /* debug (FF12_TEXCHECK): where and when it was named */
+    int b2t;                                       /* --b2tex: decoded from deferred transfers (1 by the pool's name, 2 by
+                                                      its own) */
     unsigned long long nm_frame;
 } PoolE;
 static PoolE pool[MAX_POOL];
@@ -616,6 +630,7 @@ static void idle_unlink(int i)
 static void pool_kill(int i, int keep_tex)         /* out of the pool (its GPU texture freed unless kept) */
 {
     PoolE *q = &pool[i];
+    if (gs_b2t_state > 0) ff12_gs_ev++;            /* (--b2tex: an idle one B2's fast flush may hold) */
     pool_unhash(i);
     if (!keep_tex) be_tex_free(q->tex);
     q->tex = NULL;
@@ -922,6 +937,51 @@ static void lz_pre(const BeDraw *d)                /* before a draw: what it sam
 }
 
 static void rt_pages(const Rt *r, void (*fn)(int)) { for_pages(r->fbp * 32, r->fbw, r->psm, 0, 0, r->w, r->h, fn); }
+/* --b2tex: deferred transfers in a target's area into the GS model before its pages' versions are read (it syncs, is
+   drawn, sampled, shown or copied) */
+static uint64_t rt_pm[MAX_RT][8];
+static uint8_t rt_pm_ok[MAX_RT];
+/* inside ff12_gpu_mem_written / ff12_gpu_mem_read (their page lists and read-back wishes are static): nothing is
+   materialised there - their callers' hooks took what those targets hold first (ff12_gpu_b2t_rtpm) */
+static int b2t_nest;
+static void rt_pm_make(int k)
+{
+    const Rt *r = &rts[k];
+    if (!rt_pm_ok[k]) {
+        memset(rt_pm[k], 0, sizeof rt_pm[k]);
+        int pw, ph;
+        psm_page(r->psm, &pw, &ph);
+        uint32_t fw = r->fbw ? r->fbw : 1;
+        for (int py = 0; py < (r->h + ph - 1) / ph; py++)
+            for (uint32_t px = 0; px < fw; px++) {
+                uint32_t p = (r->fbp + (uint32_t)py * fw + px) & 511;
+                rt_pm[k][p >> 6] |= 1ull << (p & 63);
+            }
+        rt_pm_ok[k] = 1;
+    }
+}
+static void rt_b2t(const Rt *r)
+{
+    if (!gs_b2t_ndef || b2t_nest) return;
+    int k = (int)(r - rts);
+    rt_pm_make(k);
+    gs_b2t_need_pm(rt_pm[k], 4);
+}
+/* the pages of a hook's rectangle, with the areas of the targets that own any of them (a read-back of a target syncs it
+   from memory first: rt_upload) */
+void ff12_gpu_b2t_rtpm(uint64_t *pm)
+{
+    uint64_t add[8] = {0};
+    for (int i = 0; i < 8; i++)
+        for (uint64_t m = pm[i]; m; m &= m - 1) {
+            int p = i * 64 + __builtin_ctzll(m);
+            if (!page_rt[p]) continue;
+            int k = page_rt[p] - 1;
+            rt_pm_make(k);
+            for (int j = 0; j < 8; j++) add[j] |= rt_pm[k][j];
+        }
+    for (int j = 0; j < 8; j++) pm[j] |= add[j];
+}
 
 static uint32_t max_ver_acc;
 static void acc_max_ver(int p) { if (page_ver[p] > max_ver_acc) max_ver_acc = page_ver[p]; }
@@ -985,6 +1045,8 @@ static Rt *rt_find(uint32_t fbp, uint32_t fbw, int psm, int create)
     memset(r, 0, sizeof *r);
     r->fbp = fbp; r->fbw = fbw; r->psm = psm; r->w = (int)(fbw ? fbw : 1) * 64; r->h = RT_H;
     r->be = be_rt_new(r->w, r->h);
+    rt_pm_ok[r - rts] = 0;                         /* (--b2tex: its area, and deferred transfers there first) */
+    if (gs_b2t_ndef) gs_b2t_need(fbp * 32, r->fbw, psm, 0, 0, r->w, r->h, 4);
     rtup_by = 0; rt_upload(r, 1);                               /* starts as what GS memory holds there */
     r->used = ++use_clock;
     LOG("GPU: render target %d: page %03x, %dx%d, psm %d\n", (int)(r - rts), fbp, r->w, r->h, psm);
@@ -1010,6 +1072,7 @@ static void rt_readback(Rt *r)
     PZ_SCOPE(gpurb);
     fr_cur = FR_RB;
     ff12_gpu_flush();
+    rt_b2t(r);                                     /* (none inside ff12_gpu_mem_written / _read: done before) */
     rtup_by = 1; rt_upload(r, 0);
     int pw, ph, me = (int)(r - rts) + 1;
     rt_page_dims(r, &pw, &ph);
@@ -1354,7 +1417,7 @@ static int gpu_shuffle(uint32_t bp)
         if (nbv || nnv) { fr_cur = FR_SHUF; ff12_gpu_flush(); }   /* a batch before it (the collected blocks before that) */
         if (!shuf_n) {
             max_ver_acc = 0;                       /* memory newer than the target: the target first */
-            rt_pages(rs, acc_max_ver);
+            rt_b2t(rs), rt_pages(rs, acc_max_ver);
             if (max_ver_acc > rs->synced) { rtup_by = 2; rt_upload(rs, 0); }
         }
         int bi = (y >> 3) * (rs->w >> 3) + (x >> 3);
@@ -1373,7 +1436,7 @@ static int gpu_shuffle(uint32_t bp)
     fr_cur = FR_SHUF;
     ff12_gpu_flush();
     max_ver_acc = 0;                               /* memory newer than the target: the target first */
-    rt_pages(rs, acc_max_ver);
+    rt_b2t(rs), rt_pages(rs, acc_max_ver);
     if (max_ver_acc > rs->synced) { rtup_by = 2; rt_upload(rs, 0); }
     if (!shuf_snapshot(rs, 0)) return 0;
     quad_copy(rs->be, rs->w, rs->h, x, y, snap, rs->w, rs->h, x, y, 8, 8, 4 | 8, -500.0f);
@@ -1406,7 +1469,7 @@ int ff12_gpu_copy(uint32_t sbp, uint32_t sbw, int spsm, int sx, int sy, uint32_t
     cpy_written_ct32(dbp, dbw, dx, dy, w, h);      /* an older copy to the same place: overwritten */
     if (rt_of_page((int)((sbp >> 5) & 511)) != rs) return 0;
     max_ver_acc = 0;                               /* the source as memory has it newer */
-    rt_pages(rs, acc_max_ver);
+    rt_b2t(rs), rt_pages(rs, acc_max_ver);
     if (max_ver_acc > rs->synced) { rtup_by = 3; rt_upload(rs, 0); }
     /* the destination's pages: whole blocks only, none of them a render target's */
     ct32_blocks(dbp, dbw, dx, dy, w, h);
@@ -1665,8 +1728,11 @@ void ff12_gpu_mem_written(uint32_t bp, uint32_t bw, int psm, int x, int y, int w
     if (!ff12_gpu_on) return;
     /* pages the GPU drew that the write covers only in part (a CLUT, a small texture next to a frame buffer) come
        back to memory first, since memory then owns the whole page; pages it overwrites entirely need nothing */
-    fr_cur = FR_MEMW;
-    ff12_gpu_flush();
+    if (!ff12_b2t_noflush) {                       /* (--b2tex materialising: made when the transfer came) */
+        fr_cur = FR_MEMW;
+        ff12_gpu_flush();
+    }
+    b2t_nest++;
     if (wt_n) wt_apply(NULL, 0, 0, 0, 0, 0, 0);
     if (ncpy_live && w > 0 && h > 0) {
         if (psm == CT32) cpy_written_ct32(bp, bw, x, y, w, h);
@@ -1775,6 +1841,7 @@ void ff12_gpu_mem_written(uint32_t bp, uint32_t bw, int psm, int x, int y, int w
             page_mblk[wt_page[k]] |= wt_mask[k];
         }
     } else for_pages(bp, bw, psm, x, y, w, h, mark_mem);
+    b2t_nest--;
 }
 
 /* the blocks the transfer writes through into their targets: from its linear data (CT32, w x h at x, y of a buffer
@@ -2075,10 +2142,18 @@ void ff12_gpu_image(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, int 
     }
 }
 
+static void mem_read_(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, int h);
 void ff12_gpu_mem_read(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, int h)
 {
     ff12_gs_ev++;                                  /* (B2: GS-side work) */
     if (!ff12_gpu_on) return;
+    if (gs_b2t_ndef) gs_b2t_need(bp, bw, psm, x, y, w, h, 7);   /* (--b2tex: deferred transfers there first) */
+    b2t_nest++;
+    mem_read_(bp, bw, psm, x, y, w, h);
+    b2t_nest--;
+}
+static void mem_read_(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, int h)
+{
     cpy_need(bp, bw, psm, x, y, w, h);
     if (w > 0 && h > 0 && any_blocks(bp, bw, psm, x, y, w, h)) {   /* block-exact: blocks memory has need nothing */
         memset(want, 0, sizeof want);
@@ -2143,6 +2218,206 @@ static uint32_t *dec_buf(size_t bytes)
     }
     return dec_px;
 }
+/* ------------------------------------------------------------------ --b2tex (ff12_gs.c's deferred transfers) */
+/* may a transfer to these pages be deferred: no target owns them (drawn, not in memory), no copy or write-through is
+   pending */
+int ff12_gpu_b2t_ok(const uint64_t *pm)
+{
+    if (ncpy_live || wt_n) return 0;
+    for (int i = 0; i < 8; i++) {
+        for (uint64_t m = pm[i]; m; m &= m - 1)
+            if (page_rt[i * 64 + __builtin_ctzll(m)]) return 0;
+    }
+    return 1;
+}
+/* a deferred transfer begins: what ff12_gpu_mem_written does first (the queued draws drawn, a write-through applied) */
+void ff12_gpu_b2t_begin(void)
+{
+    ff12_gs_ev++;
+    if (!ff12_gpu_on) return;
+    fr_cur = FR_MEMW;
+    ff12_gpu_flush();
+    if (wt_n) wt_apply(NULL, 0, 0, 0, 0, 0, 0);
+}
+/* GPU textures of deferred transfers' data, by their identity, in the --texpool pool (its budget, least recently used
+   out): a texture whose blocks all come from deferred transfers carries the pool's own content name (tex_cid's, the
+   same as the GS model would give it - so either side finds the other's), else a name of its own (the identity of the
+   rectangle decoded: only this path finds it). L8 indices, decoded once from the transfers' data. */
+int ff12_b2tex_mb = -1;                            /* (unused: the pool's budget) */
+/* [0] batches looked up, [1] none deferred there, [2] some only (the GS model's path), [3] hits, [4] decodes, [5] their
+   texels, [6] hits by the pool's name, [7] no texture (the GS model's path), [8] check: compared, [9] check: texels
+   differing, [10] check: batches differing */
+static uint64_t cnt_b2t[12];
+static int b2t_hit;
+/* *tw_out / *th_out the declared size; *bw x *bh the texture's own size and (*ox, *oy) the offset of a declared texel in it
+   (a part of a texture - rectangle C - is a texture of C's size) */
+static BeTex *b2t_tex(uint64_t t0, int *tw_out, int *th_out, int *ox, int *oy, int *bwo, int *bho)
+{
+    int psm = (int)((t0 >> 20) & 63), tw = 1 << ((t0 >> 26) & 15), th = 1 << ((t0 >> 30) & 15);
+    uint32_t tbp = (uint32_t)(t0 & 0x3FFF), tbw = (uint32_t)((t0 >> 14) & 63);
+    if (tw > 1024) tw = 1024;
+    if (th > 1024) th = 1024;
+    int c0 = tfr_c0, c1 = tfr_cols > 0 && tfr_cols < tw ? tfr_cols : tw, r0 = tfr_r0, r1 = tfr_rows > 0 && tfr_rows < th ? tfr_rows : th;
+    if (c0 >= c1) { c0 = 0; c1 = tw; }
+    if (r0 >= r1) { r0 = 0; r1 = th; }
+    cnt_b2t[0]++;
+    uint64_t key, cid;
+    int C[4];
+    int q = gs_b2t_query(tbp, tbw, psm, tw, th, c0, c1, r0, r1, &key, C, &cid);
+    extern int gs_b2t_dbg;
+    if (q > 0 && (gs_b2t_dbg & 1)) q = -1;
+    if (q <= 0) { cnt_b2t[q ? 2 : 1]++; return NULL; }
+    if (!texpool_on()) { cnt_b2t[7]++; return NULL; }
+    if (gs_b2t_dbg & 8) cid = 0;
+    uint64_t nm = cid ? cid : (key | 1);
+    if (cid) {                                     /* the GS model's own entries of this TEX0 that hold other contents
+                                                      let their pooled textures go (as a direct update would have
+                                                      replaced them): no stale copy keeps pool memory */
+        static int cand[MAX_TEX];
+        int nc = tix_find(t0 & 0x3FFFFFFFFull, 0, 0, cand);
+        for (int j = 0; j < nc; j++) {
+            Tex *e = &texs[cand[j]];
+            if (e->pi && pool[e->pi - 1].cid == nm) continue;
+            tex_drop(e);
+            free(e->pst);
+            e->pst = NULL;
+            e->tex0 = ~0ull;                       /* (TEX_NONE: found by nothing) */
+            tix_set(e);
+            ff12_gs_ev++;                          /* (B2's fast flush may hold its texture) */
+            cnt_b2t[11]++;
+        }
+    }
+    int xw = cid ? tw : C[2] - C[0], xh = cid ? th : C[3] - C[1];   /* its texture's size */
+    int i = (gs_b2t_dbg & 32) ? -1 : pool_find(nm, 1, xw, xh);
+    b2t_hit = i >= 0;
+    if (i >= 0) {                                  /* the pool has it: the most recently used now */
+        PoolE *pe = &pool[i];
+        if (pe->refs == 0) {
+            idle_unlink(i);
+            pe->lprev = idle_tail; pe->lnext = -1;
+            if (idle_tail >= 0) pool[idle_tail].lnext = i; else idle_head = i;
+            idle_tail = i;
+        }
+        cnt_b2t[3]++;
+        if (cid) cnt_b2t[6]++;
+    } else {                                       /* decoded from the transfers' data */
+        i = pool_new(1, xw, xh);
+        if (i < 0) { cnt_b2t[7]++; return NULL; }
+        int cw = C[2] - C[0], ch = C[3] - C[1];
+        uint8_t *px = (uint8_t *)dec_buf((size_t)cw * ch);
+        if (!px) { pool_kill(i, 0); cnt_b2t[7]++; return NULL; }
+        gs_b2t_decode(psm, tbp, tbw, C, px, cw);
+        if (getenv("FF12_B2TEX_CHECK") && atoi(getenv("FF12_B2TEX_CHECK")) == 2) {
+            extern uint64_t gs_b2t_selfcheck(int psm, uint32_t tbp, uint32_t tbw, const int *C, const uint8_t *out, int stride);
+            uint64_t bad = gs_b2t_selfcheck(psm, tbp, tbw, C, px, cw);
+            cnt_b2t[8]++;
+            cnt_b2t[9] += bad;
+            if (bad && cnt_b2t[10]++ < 30)
+                LOG("B2TEX SELFCHECK f%llu: TEX0 %09llx C %d,%d-%d,%d (asked %d,%d-%d,%d) fast %d: %llu differ\n",
+                    (unsigned long long)hle_frame, (unsigned long long)(t0 & 0x3FFFFFFFFull), C[0], C[1], C[2], C[3], c0, r0,
+                    c1, r1, gs_b2t_fastq(), (unsigned long long)bad);
+        }
+        be_tex_write(pool[i].tex, cid ? C[0] : 0, cid ? C[1] : 0, cw, ch, px);
+        pool_name(i, nm);
+        pool[i].b2t = cid ? 1 : 2;
+        pool_unref(i);                             /* (idle, findable by its name) */
+        cnt_b2t[4]++;
+        cnt_b2t[5] += (uint64_t)cw * ch;
+    }
+    BeTex *t = pool[i].tex;
+    {
+        static long long lf = -2;
+        if (lf == -2) { const char *ev = getenv("FF12_B2TEXLOG"); lf = ev ? atoll(ev) : -1; }
+        if (lf >= 0 && (long long)hle_frame == lf) {
+            extern void gs_b2t_describe(uint32_t tbp, uint32_t tbw, int psm, const int *C);
+            LOG("B2TEXLOG f%llu: TEX0 %09llx asked %d,%d-%d,%d C %d,%d-%d,%d fast %d cid %d hit %d key %016llx\n",
+                (unsigned long long)hle_frame, (unsigned long long)(t0 & 0x3FFFFFFFFull), c0, r0, c1, r1, C[0], C[1], C[2],
+                C[3], gs_b2t_fastq(), cid != 0, b2t_hit, (unsigned long long)nm);
+            gs_b2t_describe(tbp, tbw, psm, C);
+        }
+    }
+    if (gs_b2t_check() && atoi(getenv("FF12_B2TEX_CHECK")) == 1) {   /* debug: its texels from the transfers' data against GS memory's,
+                                                      everything taken into the GS model first */
+        int w = c1 - c0, h = r1 - r0;
+        uint8_t *a = malloc((size_t)(C[2] - C[0]) * (C[3] - C[1])), *m = malloc((size_t)w * h);
+        if (a && m) {
+            int cw = C[2] - C[0], fq = gs_b2t_fastq();
+            gs_b2t_decode(psm, tbp, tbw, C, a, cw);
+            gs_b2t_need_all(5);
+            gs_need_why = 1;
+            gs_mem_need(tbp, tbw, psm, c0, r0, w, h);
+            gs_need_why = 0;
+            gs_decode_index(psm, tbp, tbw, c0, r0, w, h, m, w);
+            uint64_t bad = 0;
+            for (int y = 0; y < h; y++)
+                for (int x = 0; x < w; x++)
+                    bad += m[(size_t)y * w + x] != a[(size_t)(r0 + y - C[1]) * cw + (size_t)(c0 + x - C[0])];
+#ifndef HLE_VITA
+            if (tc_on()) {                         /* the GPU texture itself (the host's shadow of it) */
+                TcSh *sh = tc_find(t, 0);
+                if (sh && sh->px && sh->bpp == 1)
+                    for (int y = 0; y < h; y++)
+                        for (int x = 0; x < w; x++)
+                            bad += m[(size_t)y * w + x] != sh->px[(size_t)(r0 + y - (cid ? 0 : C[1])) * sh->w + (size_t)(c0 + x - (cid ? 0 : C[0]))];
+            }
+#endif
+            cnt_b2t[8]++;
+            cnt_b2t[9] += bad;
+            if (bad && cnt_b2t[10]++ < 20)
+                LOG("B2TEX CHECK f%llu: TEX0 %09llx texels %d,%d-%d,%d (C %d,%d-%d,%d fast %d cid %d hit %d): %llu differ from GS memory's\n",
+                    (unsigned long long)hle_frame, (unsigned long long)(t0 & 0x3FFFFFFFFull), c0, r0, c1, r1,
+                    C[0], C[1], C[2], C[3], fq, cid != 0, b2t_hit, (unsigned long long)bad);
+        }
+        free(a);
+        free(m);
+    }
+    *tw_out = tw;
+    *th_out = th;
+    *ox = cid ? 0 : -C[0];
+    *oy = cid ? 0 : -C[1];
+    *bwo = xw;
+    *bho = xh;
+    return t;
+}
+static void b2t_stats(void)
+{
+    if (!cnt_b2t[0] && !gs_b2t_st[0]) return;
+    LOG("GS b2tex: transfers deferred %llu (%llu KB), dropped (written again) %llu, materialised %llu (%llu KB; by: memory "
+        "reader %llu, transfer / copy %llu, texture lookup %llu, CLUT %llu, render target %llu, all %llu, cap %llu, "
+        "read / name %llu), taken whole after all %llu; not deferred: pages %llu, format %llu; CLUT loads from their data "
+        "%llu; most %llu, own copies %llu KB; hashed here %llu KB\n",
+        (unsigned long long)gs_b2t_st[0], (unsigned long long)(gs_b2t_st[1] >> 10), (unsigned long long)gs_b2t_st[2],
+        (unsigned long long)gs_b2t_st[3], (unsigned long long)(gs_b2t_st[4] >> 10), (unsigned long long)gs_b2t_by[0],
+        (unsigned long long)gs_b2t_by[1], (unsigned long long)gs_b2t_by[2], (unsigned long long)gs_b2t_by[3],
+        (unsigned long long)gs_b2t_by[4], (unsigned long long)gs_b2t_by[5], (unsigned long long)gs_b2t_by[6],
+        (unsigned long long)gs_b2t_by[7], (unsigned long long)gs_b2t_st[5], (unsigned long long)gs_b2t_st[6],
+        (unsigned long long)gs_b2t_st[7], (unsigned long long)gs_b2t_st[8], (unsigned long long)gs_b2t_st[11],
+        (unsigned long long)(gs_b2t_st[12] >> 10), (unsigned long long)(gs_b2t_st[9] >> 10));
+    LOG("GPU b2tex textures: batches %llu: none deferred %llu, some only %llu (GS model), by identity %llu (pool hits "
+        "%llu, of them by the GS model's name %llu; decoded %llu, %llu Ktexels), no texture %llu; query memo %llu / %llu; "
+        "GS-model entries of other contents let go %llu\n",
+        (unsigned long long)cnt_b2t[0], (unsigned long long)cnt_b2t[1], (unsigned long long)cnt_b2t[2],
+        (unsigned long long)(cnt_b2t[3] + cnt_b2t[4]), (unsigned long long)cnt_b2t[3], (unsigned long long)cnt_b2t[6],
+        (unsigned long long)cnt_b2t[4], (unsigned long long)(cnt_b2t[5] >> 10), (unsigned long long)cnt_b2t[7],
+        (unsigned long long)gs_b2t_st[13], (unsigned long long)(gs_b2t_st[13] + gs_b2t_st[14]), (unsigned long long)cnt_b2t[11]);
+    {   /* the pool's memory: entries in use / idle, and of them decoded from deferred transfers */
+        size_t by[3][2] = {{0}};
+        int nb[3][2] = {{0}};
+        for (int q = 0; q < pool_n; q++) {
+            if (!pool[q].live) continue;
+            int c = pool[q].b2t > 2 ? 0 : pool[q].b2t, u = pool[q].refs > 0;
+            by[c][u] += pool[q].bytes; nb[c][u]++;
+        }
+        LOG("GPU b2tex pool: GS model's %d / %d entries (%u / %u KB used / idle), by name %d / %d (%u / %u KB), own %d / %d "
+            "(%u / %u KB)\n", nb[0][1], nb[0][0], (unsigned)(by[0][1] >> 10), (unsigned)(by[0][0] >> 10), nb[1][1], nb[1][0],
+            (unsigned)(by[1][1] >> 10), (unsigned)(by[1][0] >> 10), nb[2][1], nb[2][0], (unsigned)(by[2][1] >> 10),
+            (unsigned)(by[2][0] >> 10));
+    }
+    if (gs_b2t_check())
+        LOG("B2TEX CHECK: %llu batches compared with GS memory, %llu texels differ, %llu batches differ or not comparable\n",
+            (unsigned long long)cnt_b2t[8], (unsigned long long)cnt_b2t[9], (unsigned long long)cnt_b2t[10]);
+}
+
 #define TEX_NONE (~0ull)                           /* an entry's key when it has no texture: found by nothing */
 static const char *tl_how = "-";                   /* debug (FF12_TEXLOG): how tex_get found the texture */
 static int tl_npg;
@@ -2155,6 +2430,19 @@ static BeTex *tex_get(uint64_t t0, uint64_t texa, int *tw_out, int *th_out)
     if (tw > 1024) tw = 1024;
     if (th > 1024) th = 1024;
     *tw_out = tw; *th_out = th;
+    if (gs_b2t_ndef) {                             /* --b2tex: deferred transfers on the pages it samples first (those of a
+                                                      page-aligned texture's sampled part: the rest is not read - its
+                                                      versions, tags and names there only make a copy look older, and a
+                                                      whole decode asks for all of it through gs_mem_need) */
+        int qpw, qph;
+        psm_page(psm, &qpw, &qph);
+        int qgx = (tw + qpw - 1) / qpw, qgy = (th + qph - 1) / qph;
+        if ((tbp & 31) == 0 && qgx * qgy <= 512 && (tfr_cols > 0 || tfr_rows > 0)) {
+            int x0 = tfr_cols > 0 ? tfr_c0 / qpw * qpw : 0, y0 = tfr_rows > 0 ? tfr_r0 / qph * qph : 0;
+            int x1 = tfr_cols > 0 && tfr_cols < tw ? tfr_cols : tw, y1 = tfr_rows > 0 && tfr_rows < th ? tfr_rows : th;
+            gs_b2t_need(tbp, tbw, psm, x0, y0, x1 - x0, y1 - y0, 2);
+        } else gs_b2t_need(tbp, tbw, psm, 0, 0, tw, th, 2);
+    }
     int clutted = psm == T8 || psm == T8H || psm == T4 || psm == T4HL || psm == T4HH;
     uint64_t key = t0 & 0x3FFFFFFFFull;          /* TBP TBW PSM TW TH; a CLUT format's palette is a texture of its own */
     uint64_t kta = (psm == CT24 || psm == CT16 || psm == CT16S) ? texa : 0;
@@ -2486,7 +2774,7 @@ static Rt *tex_from_rt_(uint64_t t0, int *offx, int *offy, const char **why)
     for_pages(tbp, tbw, psm, 0, 0, tw, th, find_other);
     if (dirty_rt_acc) { *why = "another target's pages inside"; return NULL; }
     max_ver_acc = 0;
-    rt_pages(r, acc_max_ver);
+    rt_b2t(r), rt_pages(r, acc_max_ver);
     if (max_ver_acc > r->synced) { rtup_by = 4; rt_upload(r, 0); }
     return r;
 }
@@ -2882,6 +3170,7 @@ void ff12_gpu_flush(void)
     uint32_t fbp = (uint32_t)(k->frame & 511), fbw = (uint32_t)((k->frame >> 16) & 63);
     int fpsm = (int)((k->frame >> 24) & 63);
     Rt *r = rt_find(fbp, fbw, fpsm, 1);
+    rt_b2t(r);                                     /* (--b2tex: deferred transfers in its area first) */
     if (ncpy_live) {                               /* pending copies into what this draws on or samples */
         cpy_need_rt(r);
         if (k->prim_bits & 16) {
@@ -2892,7 +3181,7 @@ void ff12_gpu_flush(void)
     }
     if (r->chk_gen != pv_gen + 1 || r->chk_synced != r->synced) {   /* no page version changed since: still none newer */
         max_ver_acc = 0;
-        rt_pages(r, acc_max_ver);
+        rt_b2t(r), rt_pages(r, acc_max_ver);
         if (max_ver_acc > r->synced) rt_upload(r, 0); /* memory got newer data there (an upload) */
         else { r->chk_gen = pv_gen + 1; r->chk_synced = r->synced; }
     }
@@ -3047,7 +3336,13 @@ void ff12_gpu_flush(void)
                     from = -1;
                 }
             }
-            d.tex = tex_get(k->tex0, k->texa, &tw, &th);
+            d.tex = NULL;
+            int b2ox = 0, b2oy = 0, b2bw = 0, b2bh = 0;
+            if (gs_b2t_ndef) {                     /* --b2tex: a T8 / T4 texture of deferred transfers' data */
+                int tps = (int)((k->tex0 >> 20) & 63);
+                if (tps == T8 || tps == T4) d.tex = b2t_tex(k->tex0, &tw, &th, &b2ox, &b2oy, &b2bw, &b2bh);
+            }
+            if (!d.tex) d.tex = tex_get(k->tex0, k->texa, &tw, &th);
             {   /* debug: FF12_TEXLOG=<frame>[:<n frames>]: every CLUT-texture batch and how its texture was found */
                 static long long tlf = -2, tln = 1;
                 if (tlf == -2) { const char *ev = getenv("FF12_TEXLOG"); tlf = -1; if (ev) { tlf = atoll(ev); const char *c = strchr(ev, ':'); if (c) tln = atoll(c + 1); } }
@@ -3095,6 +3390,7 @@ void ff12_gpu_flush(void)
             }
 #endif
             bw = (float)tw; bh = (float)th; ascale = 255.0f; ox = oy = 0;
+            if (b2bw) { bw = (float)b2bw; bh = (float)b2bh; ox = b2ox; oy = b2oy; }   /* (--b2tex: a part's texture) */
         }
         b2_tfr[0] = tfr_c0; b2_tfr[1] = tfr_cols; b2_tfr[2] = tfr_r0; b2_tfr[3] = tfr_rows;   /* (B2's fast flush) */
         tfr_cols = tfr_rows = 0;
@@ -4290,7 +4586,7 @@ static Rt *display_rt(uint64_t dispfb)
     cpy_need_rt(r);
     lz_flush(r->be);
     max_ver_acc = 0;
-    rt_pages(r, acc_max_ver);
+    rt_b2t(r), rt_pages(r, acc_max_ver);
     if (max_ver_acc > r->synced) { rtup_by = 6; rt_upload(r, 0); }
     lz_flush(r->be);
     return r;
@@ -4305,6 +4601,7 @@ void ff12_gpu_stats(void)
     static uint64_t last;
     if (hle_frame - last < 300) return;
     last = hle_frame;
+    b2t_stats();
     if (cnt_b2_rec)
         LOG("GPU B2: %llu records (%llu native calls) taken, %llu of them after drawing the queued batch; %llu batches "
             "drawn with the last B2 batch's state (fast flush)\n", (unsigned long long)cnt_b2_rec,
