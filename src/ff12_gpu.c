@@ -170,6 +170,65 @@ static int keynorm_on(void)
     return ff12_gpu_keynorm;
 }
 int ff12_gpu_keynorm_on(void) { return keynorm_on(); }   /* (B2's VIF1 side: the same key) */
+/* --glyphbatch 1 (host FF12_GLYPHBATCH=1, default 0; with --keynorm 1, where the back-end has be_rv_ok): a draw with
+   UVs whose CLAMP is REGION_CLAMP on an axis (the other REGION_CLAMP or CLAMP) carries its clamp rectangle per vertex
+   (Vtx.q / Vtx.w as 4 x uint16: MINU MAXU MINV MAXV; a CLAMP axis 0 .. size - 1, as the shader clamps it) and its key
+   the mark CLAMP_RV instead of the rectangle; the fragment shader clamps floor(u), floor(v) to the vertex's rectangle
+   (the same maths as the uniform's). So a string's glyphs (each its own REGION_CLAMP) are one batch, not a flush each.
+   A draw whose key is CLAMP / CLAMP (or a REGION_CLAMP clamp_inside made one) joins a queued per-vertex batch of the
+   same state with its own rectangle. The batch's texels (tex_get's rectangle): the union of its draws' (rvb). */
+int ff12_gpu_glyphbatch = -1;
+static int gb_state = -1;
+int ff12_gpu_gb_asked(void)                        /* (the back-ends: make the per-vertex clamp shaders) */
+{
+    if (ff12_gpu_glyphbatch < 0) { const char *e = getenv("FF12_GLYPHBATCH"); ff12_gpu_glyphbatch = e ? atoi(e) : 0; }
+    return ff12_gpu_glyphbatch > 0;
+}
+static int gb_on(void)
+{
+    if (gb_state >= 0) return gb_state;
+    ff12_gpu_gb_asked();
+    gb_state = ff12_gpu_glyphbatch > 0 && keynorm_on() && be_rv_ok();
+    if (ff12_gpu_glyphbatch > 0)
+        LOG("GPU: --glyphbatch %d: %s\n", ff12_gpu_glyphbatch,
+            gb_state ? "on (REGION_CLAMP per vertex)" : "OFF (needs --keynorm 1 and the back-end's per-vertex clamp shaders)");
+    return gb_state;
+}
+#define CLAMP_RV (1ull << 63)                      /* (a key's CLAMP: the rectangle per vertex; WMS = WMT = 2) */
+static int rv_cur;                                 /* the draw being put has its rectangle per vertex (rv_pk) */
+static uint16_t rv_pk[4];                          /* MINU MAXU MINV MAXV (Vtx.q, Vtx.w) */
+static int rv_ur[4];                               /* the texels the draw samples at most: columns, rows (first, last) */
+static int rvb[4] = {1 << 30, -1, 1 << 30, -1};    /* the queued batch's: the union of its draws' rv_ur */
+/* the texture pages its draws sample (bit py * pgx + qx of the texture's page grid; rvb_pm_ok 0: not kept - a grid of
+   more than 512 pages, or a draw whose pages were not marked): tex_get takes only those (tfr_pm), not every page of
+   the union's rectangle (a string's glyphs lie apart in the atlas) */
+static uint64_t rvb_pm[8];
+static int rvb_pm_ok = 1, rv_pg[4];                /* rv_pg: the draw's pages (first column, last, first row, last) */
+static int rv_pgx;                                 /* (-1: the draw's grid is too large to mark) */
+static uint64_t cnt_rv_draws, cnt_rv_join, cnt_rv_batches;
+static void rv_note(void)
+{
+    if (rv_ur[0] < rvb[0]) rvb[0] = rv_ur[0];
+    if (rv_ur[1] > rvb[1]) rvb[1] = rv_ur[1];
+    if (rv_ur[2] < rvb[2]) rvb[2] = rv_ur[2];
+    if (rv_ur[3] > rvb[3]) rvb[3] = rv_ur[3];
+    if (rv_pgx < 0) { rvb_pm_ok = 0; return; }
+    for (int py = rv_pg[2]; py <= rv_pg[3]; py++)
+        for (int qx = rv_pg[0]; qx <= rv_pg[1]; qx++) {
+            int i = py * rv_pgx + qx;
+            rvb_pm[i >> 6] |= 1ull << (i & 63);
+        }
+}
+static void rvb_reset(void)
+{
+    rvb[0] = rvb[2] = 1 << 30; rvb[1] = rvb[3] = -1;
+    memset(rvb_pm, 0, sizeof rvb_pm);
+    rvb_pm_ok = 1;
+}
+/* tex_get's sampled pages beyond the rectangle (--glyphbatch: a per-vertex clamp batch's, while its texture is found) */
+static uint64_t tfr_pm[8];
+static int tfr_pm_on;
+static inline int tfr_pg(int i) { return !tfr_pm_on || (i < 512 && ((tfr_pm[i >> 6] >> (i & 63)) & 1)); }
 /* --clutrun 1 (host FF12_CLUTRUN=1, default 0): a queued native batch with a two-pass alpha test stays queued over a CLUT
    load that changes nothing, the primitives after it in a new run (both passes of each run in order: the draws the
    flush there made, without the flush) */
@@ -384,6 +443,24 @@ static uint8_t *fc_snap[512];
 static uint32_t fc_ser[512], fc_serctr;
 static int fc_npg;
 static uint64_t cnt_fc_same, px_fc_same, cnt_fc_snap, cnt_fc_nosnap;
+/* --fontcache 2: a snapshot's bytes as a function of pending transfers (gs_page_sig). fc_sig[p] (n > 0): snapshot p is
+   the page those transfers make (it was taken, or found equal, from memory with them put in, all of p made by them). A
+   page whose version moved, whose texture page holds snapshot p's decode, and whose pending transfers are fc_sig[p]
+   again is that snapshot's page without being put into memory: not swizzled, compared or decoded */
+static GsSig fc_sig[512];
+static uint64_t cnt_fc_sig, px_fc_sig, cnt_fc_signo, cnt_fc_sigset;
+static int fc2_on(void) { return fc_on() && ff12_gpu_fontcache >= 2; }
+static void fc_sig_clear(int p) { fc_sig[p].n = 0; }
+static void fc_sig_set(int p, const GsSig *s) { fc_sig[p] = *s; cnt_fc_sigset++; }
+static int fc_sig_eq(const GsSig *a, const GsSig *b)
+{
+    if (a->n != b->n || !a->n) return 0;
+    for (int i = 0; i < a->n; i++) {
+        const GsSigEnt *x = &a->e[i], *y = &b->e[i];
+        if (x->bb != y->bb || x->pos != y->pos || x->rg != y->rg || x->len != y->len || x->ver != y->ver) return 0;
+    }
+    return 1;
+}
 /* page p was just decoded from memory: its snapshot serial (0: no snapshot) */
 static uint32_t fc_take(int p)
 {
@@ -394,6 +471,7 @@ static uint32_t fc_take(int p)
     } else if (fc_ser[p] && !memcmp(fc_snap[p], m, 8192)) return fc_ser[p];
     memcpy(fc_snap[p], m, 8192);
     cnt_fc_snap++;
+    if (fc_sig[p].n) fc_sig_clear(p);              /* (--fontcache 2: another snapshot) */
     if (!++fc_serctr) ++fc_serctr;
     return fc_ser[p] = fc_serctr;
 }
@@ -2502,6 +2580,10 @@ static BeTex *tex_get(uint64_t t0, uint64_t texa, int *tw_out, int *th_out)
     if (aligned && tfr_cols > 0) { sx0 = tfr_c0 / ppw; sx1 = (tfr_cols - 1) / ppw; if (sx1 >= pgx) sx1 = pgx - 1; }
     if (aligned && tfr_rows > 0) { sy0 = tfr_r0 / pph; sy1 = (tfr_rows - 1) / pph; if (sy1 >= pgy) sy1 = pgy - 1; }
     int part = aligned && (sx0 > 0 || sy0 > 0 || sx1 < pgx - 1 || sy1 < pgy - 1);
+    if (!aligned) tfr_pm_on = 0;
+    if (tfr_pm_on && !part)                        /* (--glyphbatch: a page of the rectangle not sampled: a part too) */
+        for (int py = sy0; py <= sy1 && !part; py++)
+            for (int qx = sx0; qx <= sx1; qx++) if (!tfr_pg(py * pgx + qx)) { part = 1; break; }
     Tex *e = NULL;
     int ndup = 0;
     static int cand[MAX_TEX];
@@ -2513,7 +2595,8 @@ static BeTex *tex_get(uint64_t t0, uint64_t texa, int *tw_out, int *th_out)
             good = 1;
             for (int py = sy0; py <= sy1 && good; py++)
                 for (int qx = sx0; qx <= sx1; qx++)
-                    if (page_ver[((tbp >> 5) + (uint32_t)py * pbwp + (uint32_t)qx) & 511] > c->pst[py * pgx + qx]) { good = 0; break; }
+                    if (tfr_pg(py * pgx + qx) &&
+                        page_ver[((tbp >> 5) + (uint32_t)py * pbwp + (uint32_t)qx) & 511] > c->pst[py * pgx + qx]) { good = 0; break; }
         }
         if (good) {
             c->used = ++use_clock; cnt_texhit++; tl_how = c->stamp >= max_ver_acc ? "hit" : "hit-pages";
@@ -2626,7 +2709,33 @@ static BeTex *tex_get(uint64_t t0, uint64_t texa, int *tw_out, int *th_out)
     }
     gs_need_why = 1;
     const int need_part = e && part;               /* (only the page-wise decode below may stop at the sampled part) */
-    if (need_part)                                 /* pending transfers there go into memory now (the sampled part) */
+    /* --fontcache 2: the sampled pages whose version moved, before anything is put into memory: their pending
+       transfers' signature (fc2_ok, fc2_sig), and whether that is the signature of the snapshot the texture page holds
+       (fc2_skip: nothing to put into memory, compare or decode there); the other pages go into memory one by one.
+       By the texture's page (i), not GS page: a texture wider than its buffer has a GS page at two places */
+    static GsSig fc2_sig[512];
+    static uint8_t fc2_ok[512], fc2_skip[512];
+    const int fc2 = need_part && fc2_on() && aligned && e->tex && tex_owned(e) && e->pst && e->npst == pgx * pgy &&
+                    pgx * pgy <= 512;
+    if (fc2) {
+        const uint32_t *ser = e->pst + pgx * pgy;
+        for (int py = sy0; py <= sy1; py++)
+            for (int qx = sx0; qx <= sx1; qx++) {
+                int p = (int)(((tbp >> 5) + (uint32_t)py * pbwp + (uint32_t)qx) & 511), i = py * pgx + qx;
+                fc2_ok[i] = fc2_skip[i] = 0;
+                if (!tfr_pg(i)) continue;              /* (--glyphbatch: a page no draw samples) */
+                if (page_ver[p] > e->pst[i]) {
+                    fc2_ok[i] = (uint8_t)gs_page_sig(tbp, tbw, psm, p, &fc2_sig[i]);
+                    fc2_skip[i] = fc2_ok[i] && ser[i] && ser[i] == fc_ser[p] && fc_sig_eq(&fc2_sig[i], &fc_sig[p]);
+                }
+                if (!fc2_skip[i])                  /* (all of the GS page: fc_sig_set needs all of it current) */
+                    gs_mem_need(tbp, tbw, psm, qx * ppw, py * pph, ppw, pph);
+            }
+    } else if (need_part && tfr_pm_on) {           /* (--glyphbatch: the sampled pages, one by one) */
+        for (int py = sy0; py <= sy1; py++)
+            for (int qx = sx0; qx <= sx1; qx++)
+                if (tfr_pg(py * pgx + qx)) gs_mem_need(tbp, tbw, psm, qx * ppw, py * pph, ppw, pph);
+    } else if (need_part)                          /* pending transfers there go into memory now (the sampled part) */
         gs_mem_need(tbp, tbw, psm, sx0 * ppw, sy0 * pph, (sx1 + 1 - sx0) * ppw, (sy1 + 1 - sy0) * pph);
     else gs_mem_need(tbp, tbw, psm, 0, 0, tw, th);
     gs_need_why = 0;
@@ -2645,6 +2754,7 @@ static BeTex *tex_get(uint64_t t0, uint64_t texa, int *tw_out, int *th_out)
             for (int py = sy0; py <= sy1; py++)
                 for (int qx = sx0; qx <= sx1; qx++) {
                     int p = (int)(((tbp >> 5) + (uint32_t)py * bwp + (uint32_t)qx) & 511);
+                    if (!tfr_pg(py * pgx + qx)) continue;   /* (--glyphbatch: a page no draw samples) */
                     if (page_ver[p] <= e->pst[py * pgx + qx]) continue;
                     e->pst[py * pgx + qx] = stamp;
                     fc_watch[p] = 1;
@@ -2655,6 +2765,14 @@ static BeTex *tex_get(uint64_t t0, uint64_t texa, int *tw_out, int *th_out)
                             fc_ser[p], fc_snap[p] ? (memcmp(fc_snap[p], gs_mem + (size_t)p * 2048, 8192) ? "differs" : "same")
                                                   : "no snapshot");
                     }
+                    /* --fontcache 2: the pending transfers make the snapshot's page again (not put into memory) */
+                    if (fc2 && fc2_skip[py * pgx + qx]) {
+                        cnt_fc_sig++;
+                        px_fc_sig += (uint64_t)(pw < tw - qx * pw ? pw : tw - qx * pw) * (ph < th - py * ph ? ph : th - py * ph);
+                        e->ndw = 0;
+                        continue;
+                    }
+                    if (fc2) cnt_fc_signo++;
                     /* --fontcache: memory's page byte for byte as when this page of the texture was last decoded (its
                        snapshot unchanged since): the same texels, nothing to decode or write */
                     if (ser && ser[py * pgx + qx] && ser[py * pgx + qx] == fc_ser[p] &&
@@ -2662,6 +2780,7 @@ static BeTex *tex_get(uint64_t t0, uint64_t texa, int *tw_out, int *th_out)
                         cnt_fc_same++;
                         px_fc_same += (uint64_t)(pw < tw - qx * pw ? pw : tw - qx * pw) * (ph < th - py * ph ? ph : th - py * ph);
                         e->ndw = 0;
+                        if (fc2 && fc2_ok[py * pgx + qx]) fc_sig_set(p, &fc2_sig[py * pgx + qx]);   /* (memory = the snapshot = their page) */
                         continue;
                     }
                     int rw = pw < tw - qx * pw ? pw : tw - qx * pw, rh = ph < th - py * ph ? ph : th - py * ph;
@@ -2675,6 +2794,7 @@ static BeTex *tex_get(uint64_t t0, uint64_t texa, int *tw_out, int *th_out)
                     cnt_texdec++; px_texdec += (uint64_t)rw * rh; tl_npg++;
                     hist_add(hdec, (t0 & 0x3FFFFFFFFull) | (1ull << 63), (uint64_t)rw * rh);
                     if (ser) ser[py * pgx + qx] = fc_take(p);
+                    if (fc2 && fc2_ok[py * pgx + qx] && ser && ser[py * pgx + qx]) fc_sig_set(p, &fc2_sig[py * pgx + qx]);   /* (the snapshot: their page) */
                 }
             tl_how = part ? "pages-part" : "pages";
             if (!part) e->stamp = stamp;           /* all of it is current (else the pages' stamps tell) */
@@ -3180,6 +3300,11 @@ void ff12_gpu_flush(void)
     cnt_bv += (uint64_t)n; cnt_bi += (uint64_t)ni;
     float ex_keep[4] = {ex_s0, ex_s1, ex_t0, ex_t1};
     ex_s0 = ex_t0 = INFINITY; ex_s1 = ex_t1 = -INFINITY;
+    int rv_keep[4] = {rvb[0], rvb[1], rvb[2], rvb[3]};   /* (--glyphbatch: the batch's texels, its pages) */
+    uint64_t rv_pm[8];
+    int rv_pm_ok = rvb_pm_ok;
+    memcpy(rv_pm, rvb_pm, sizeof rv_pm);
+    rvb_reset();
     int native = nnv > 0, nn_v = nnv, nn_i = nni;  /* a native batch instead (never both) */
     float es0 = ns0, es1 = ns1, et0 = nt0, et1 = nt1;
     nnv = nni = 0;
@@ -3310,6 +3435,11 @@ void ff12_gpu_flush(void)
             /* the first column / row sampled: REGION_CLAMP's MINU / MINV, else the coordinates' (clamped at 0) */
             tfr_c0 = wms == 2 ? (int)((k->clamp >> 4) & 1023) : smin > 0.0f ? (int)floorf(smin) : 0;
             tfr_r0 = wmt == 2 ? (int)((k->clamp >> 24) & 1023) : tmin > 0.0f ? (int)floorf(tmin) : 0;
+            if ((k->clamp & CLAMP_RV) && rv_keep[1] >= 0 && rv_keep[3] >= 0) {   /* --glyphbatch: its draws' union */
+                tfr_c0 = rv_keep[0]; tfr_cols = rv_keep[1] + 1;
+                tfr_r0 = rv_keep[2]; tfr_rows = rv_keep[3] + 1;
+                if (rv_pm_ok) { memcpy(tfr_pm, rv_pm, sizeof tfr_pm); tfr_pm_on = 1; }   /* and its pages only */
+            } else if (k->clamp & CLAMP_RV) tfr_cols = tfr_rows = tfr_c0 = tfr_r0 = 0;   /* (none: all of it) */
             if (tfr_cols <= 0 || tfr_c0 >= tfr_cols) tfr_c0 = 0;
             if (tfr_rows <= 0 || tfr_r0 >= tfr_rows) tfr_r0 = 0;
             if (tfr_cols < 1) tfr_cols = 0;
@@ -3415,6 +3545,7 @@ void ff12_gpu_flush(void)
         b2_tfr[0] = tfr_c0; b2_tfr[1] = tfr_cols; b2_tfr[2] = tfr_r0; b2_tfr[3] = tfr_rows;   /* (B2's fast flush) */
         tfr_cols = tfr_rows = 0;
         tfr_c0 = tfr_r0 = 0;
+        tfr_pm_on = 0;
         int tpsm = (int)((k->tex0 >> 20) & 63);
         int palon = !tr && (tpsm == T8 || tpsm == T8H || tpsm == T4 || tpsm == T4HL || tpsm == T4HH);
         if (palon) {                               /* the palette as the GS looks it up now (the batch's CLUT) */
@@ -3464,6 +3595,7 @@ void ff12_gpu_flush(void)
         d.mode[2] = (k->prim_bits & 256) ? 1.0f : 0.0f; d.mode[3] = (float)(wms + 4 * wmt);
         d.clampr[0] = (float)((k->clamp >> 4) & 1023); d.clampr[1] = (float)((k->clamp >> 14) & 1023);
         d.clampr[2] = (float)((k->clamp >> 24) & 1023); d.clampr[3] = (float)((k->clamp >> 34) & 1023);
+        if (k->clamp & CLAMP_RV) { d.rv = 1; cnt_rv_batches++; }   /* --glyphbatch: the rectangles in the vertices */
     } else {
         d.toff[2] = 255.0f;
     }
@@ -3695,6 +3827,60 @@ static int clamp_inside(Key *k, const GsVertex *v, int nv, int sprite)
     return ch;
 }
 
+/* --glyphbatch 1: the draw's key k (normalised; rawc: its CLAMP before clamp_inside) as a per-vertex rectangle key
+   (CLAMP_RV). Either axis REGION_CLAMP still (outside its region), or both CLAMP now and a per-vertex batch of the same
+   state queued (it joins). The rectangle: a REGION_CLAMP axis (also one clamp_inside made CLAMP: its texels are inside
+   it, so the clamp changes nothing either way) its MIN .. MAX; a CLAMP axis 0 .. size - 1 (the shader's CLAMP), its
+   texels for tex_get as the flush measures a CLAMP batch's (the coordinates' extent). Sets rv_cur, rv_pk, rv_ur. */
+static int rv_key(Key *k, uint64_t rawc, const GsVertex *v, int nv, int sprite)
+{
+    rv_cur = 0;
+    if ((k->prim_bits & (16 | 256)) != (16 | 256)) return 0;
+    int ws = (int)(k->clamp & 3), wt = (int)((k->clamp >> 2) & 3);
+    if (ws == 0 || ws == 3 || wt == 0 || wt == 3) return 0;
+    int lw = (int)((k->tex0 >> 26) & 15), lh = (int)((k->tex0 >> 30) & 15);
+    if (lw > 10 || lh > 10) return 0;
+    if (ws != 2 && wt != 2) {                      /* CLAMP / CLAMP: only into a queued per-vertex batch */
+        if (!bkey_ok || !(bkey.clamp & CLAMP_RV) || !nbv || nnv) return 0;
+        Key a = *k;
+        a.clamp = bkey.clamp;
+        if (memcmp(&a, &bkey, sizeof a)) return 0;
+        cnt_rv_join++;
+    }
+    int n = sprite ? 2 : nv;
+    for (int ax = 0; ax < 2; ax++) {
+        int r = (int)((rawc >> (2 * ax)) & 3);
+        if (r == 2) {
+            int lo = (int)((rawc >> (4 + 20 * ax)) & 1023), hi = (int)((rawc >> (14 + 20 * ax)) & 1023);
+            rv_pk[2 * ax] = (uint16_t)lo; rv_pk[2 * ax + 1] = (uint16_t)hi;
+            rv_ur[2 * ax] = lo; rv_ur[2 * ax + 1] = hi;
+        } else {                                   /* CLAMP: 0 .. size - 1; texels: the flush's CLAMP extent */
+            int sz = 1 << (ax ? lh : lw);
+            rv_pk[2 * ax] = 0; rv_pk[2 * ax + 1] = (uint16_t)(sz - 1);
+            float e0 = INFINITY, e1 = -INFINITY;
+            for (int i = 0; i < n; i++) { float c = (ax ? v[i].v : v[i].u) / 16.0f; if (c < e0) e0 = c; if (c > e1) e1 = c; }
+            int cols = (int)ceilf(e1), c0 = e0 > 0.0f ? (int)floorf(e0) : 0;
+            if (cols < 1 || c0 >= cols) { c0 = 0; cols = sz; }
+            rv_ur[2 * ax] = c0; rv_ur[2 * ax + 1] = cols - 1;
+        }
+    }
+    {   /* its texture pages (as tex_get counts them: T4 / T8 / ... page sizes, the grid of the 1024-capped size) */
+        int pw, ph;
+        psm_page((int)((k->tex0 >> 20) & 63), &pw, &ph);
+        int tw = 1 << lw, th = 1 << lh, gx = (tw + pw - 1) / pw, gy = (th + ph - 1) / ph;
+        rv_pgx = gx * gy <= 512 ? gx : -1;
+        rv_pg[0] = rv_ur[0] / pw; rv_pg[1] = rv_ur[1] / pw; rv_pg[2] = rv_ur[2] / ph; rv_pg[3] = rv_ur[3] / ph;
+        if (rv_pg[0] < 0) rv_pg[0] = 0;
+        if (rv_pg[2] < 0) rv_pg[2] = 0;
+        if (rv_pg[1] >= gx) rv_pg[1] = gx - 1;
+        if (rv_pg[3] >= gy) rv_pg[3] = gy - 1;
+    }
+    k->clamp = CLAMP_RV | 2u | 2u << 2;
+    rv_cur = 1;
+    cnt_rv_draws++;
+    return 1;
+}
+
 /* the key of the GS state now, rebuilt only when a register in it was written (gs_key_ver), the CLUT changed or the
    PRIM bits / context differ; kc_eq: it equals the batch's key (bkey) (debug: FF12_KEYCACHE=0 builds it every time) */
 extern uint32_t gs_key_ver;
@@ -3762,9 +3948,12 @@ static void put(const GsVertex *g, float x, float y, float z, const GsVertex *co
     if (y < pb_y0) pb_y0 = y;
     if (y > pb_y1) pb_y1 = y;
     o->c[0] = col->r; o->c[1] = col->g; o->c[2] = col->b; o->c[3] = col->a;
-    if (fst) { o->s = s; o->t = t; o->q = 1.0f; }
-    else { o->s = s; o->t = t; o->q = q; }
-    o->w = 1.0f;
+    if (rv_cur) { o->s = s; o->t = t; memcpy(&o->q, rv_pk, 8); }   /* (--glyphbatch: FST, the rectangle) */
+    else {
+        if (fst) { o->s = s; o->t = t; o->q = 1.0f; }
+        else { o->s = s; o->t = t; o->q = q; }
+        o->w = 1.0f;
+    }
     if (pb_tme) {                                  /* as ext_add */
         if (!fst) { float qq = q != 0.0f ? q : 1.0f; s = s / qq; t = t / qq; }
         if (s < ex_s0) ex_s0 = s;
@@ -3820,9 +4009,12 @@ static void gpu_draw_(uint32_t prim, int ctxt, const GsVertex *v, int nv)
     Key k;
     key_cur(&k, prim, ctxt);
     int eq = kc_eq;
+    uint64_t rawc = k.clamp;
     if ((prim & (16 | 256)) == (16 | 256) && ((k.clamp & 3) == 2 || ((k.clamp >> 2) & 3) == 2) && keynorm_on() &&
         (prim & 7) >= 3 && clamp_inside(&k, v, nv, (prim & 7) == 6))
         eq = bkey_ok && !memcmp(&k, &bkey, sizeof k);
+    rv_cur = 0;
+    if ((prim & 7) >= 3 && gb_on() && rv_key(&k, rawc, v, nv, (prim & 7) == 6)) eq = bkey_ok && !memcmp(&k, &bkey, sizeof k);
     if (eq && bkey_ok && nbv && !nnv && keynorm_on()) key_soft();
     if (!bkey_ok || nnv || !eq || nbi - sg_nbi + 6 > BATCH_V) {
         rc_log("draw", &k, prim, v, nv);
@@ -3833,6 +4025,7 @@ static void gpu_draw_(uint32_t prim, int ctxt, const GsVertex *v, int nv)
         kc_eq = !memcmp(&kc, &bkey, sizeof kc);
         bkey_ok = 1;
     }
+    if (rv_cur) rv_note();
     stat_draws++;
     int type = (int)(prim & 7), fst = (prim & 256) != 0, iip = (prim & 8) != 0;
     {   /* debug: FF12_GPUDBG_Y=<y>: primitives that reach that row */
@@ -4018,7 +4211,14 @@ static void sb_split(void)
     bb_x0 = sb_x0; bb_y0 = sb_y0; bb_x1 = sb_x1; bb_y1 = sb_y1;
     ex_s0 = sb_ex[0]; ex_s1 = sb_ex[1]; ex_t0 = sb_ex[2]; ex_t1 = sb_ex[3];
     fr_cur = FR_SBSPLIT;
+    int rvk[4], rvko = rvb_pm_ok;                  /* (--glyphbatch: the rest keeps the union, a superset) */
+    uint64_t rvkm[8];
+    memcpy(rvk, rvb, sizeof rvk);
+    memcpy(rvkm, rvb_pm, sizeof rvkm);
     ff12_gpu_flush();
+    memcpy(rvb, rvk, sizeof rvb);
+    memcpy(rvb_pm, rvkm, sizeof rvb_pm);
+    rvb_pm_ok = rvko;
     memcpy(bv, sb_tmp, (size_t)k * sizeof *sb_tmp);
     nbv = k;
     memcpy(bi, sb_itmp, (size_t)ki * sizeof *bi);
@@ -4042,9 +4242,12 @@ void ff12_gpu_tris(uint32_t prim, int ctxt, const GsVertex *v, int nv, const uin
     key_cur(&k, prim, ctxt);
     int type = (int)(prim & 7), fst = (prim & 256) != 0, iip = (prim & 8) != 0;
     int keq = kc_eq;                               /* k equals the batch's key */
+    uint64_t rawc = k.clamp;
     if ((prim & (16 | 256)) == (16 | 256) && ((k.clamp & 3) == 2 || ((k.clamp >> 2) & 3) == 2) && keynorm_on() &&
         type >= 3 && clamp_inside(&k, v, nv, 0))
         keq = bkey_ok && !memcmp(&k, &bkey, sizeof k);
+    rv_cur = 0;
+    if (type >= 3 && gb_on() && rv_key(&k, rawc, v, nv, 0)) keq = bkey_ok && !memcmp(&k, &bkey, sizeof k);
     if (keq && bkey_ok && nbv && !nnv && keynorm_on()) key_soft();
     if (!keq) rc_log("tris", &k, prim, v, nv);
     int zpsm = (int)((k.zbuf >> 24) & 15) | 0x30;
@@ -4064,6 +4267,7 @@ void ff12_gpu_tris(uint32_t prim, int ctxt, const GsVertex *v, int nv, const uin
             if (fst) { o->s = x->u / 16.0f; o->t = x->v / 16.0f; o->q = 1.0f; }
             else { o->s = x->s; o->t = x->t; o->q = x->q; }
             o->w = 1.0f;
+            if (rv_cur) memcpy(&o->q, rv_pk, 8);   /* (--glyphbatch: the rectangle) */
         }
         float x0 = bb_x0, y0 = bb_y0, x1 = bb_x1, y1 = bb_y1;
         {   /* debug: FF12_TRISHIST=<from frame>: why runs take the per-triangle loop (every 300 frames) */
@@ -4109,6 +4313,7 @@ void ff12_gpu_tris(uint32_t prim, int ctxt, const GsVertex *v, int nv, const uin
             kc_eq = !memcmp(&kc, &bkey, sizeof kc); keq = 1;
             bkey_ok = 1;
         }
+        if (rv_cur) rv_note();
         if (!sb_on && nbi - sg_nbi + 3 * ndraw <= BATCH_V) {
             /* no flush inside the run: the triangles copied in blocks, the box from the vertices they use (all of a
                strip's or fan's, a list's but its leftover; with ADC those of the triangles drawn) */
@@ -4207,6 +4412,7 @@ void ff12_gpu_tris(uint32_t prim, int ctxt, const GsVertex *v, int nv, const uin
         kc_eq = !memcmp(&kc, &bkey, sizeof kc); keq = 1;
                 bkey_ok = 1;
             }
+            if (rv_cur) rv_note();
             keyed = 1;
             if (sb_on) {                           /* across a soft boundary: apart from the primitives before it */
                 float tx0 = cv[ia].x, tx1 = tx0, ty0 = cv[ia].y, ty1 = ty0;
@@ -4750,11 +4956,26 @@ void ff12_gpu_stats(void)
     }
     LOG("GPU texture lookups (FF12_TEXIDX %d): %llu, candidates %llu (%d entries), index mismatches %llu\n", tix_mode,
         (unsigned long long)cnt_tix_q, (unsigned long long)cnt_tix_cand, ntex, (unsigned long long)cnt_tix_bad);
+    if (gb_state > 0)
+        LOG("GPU glyph batches (--glyphbatch) @frame %llu: draws with the clamp per vertex %llu (CLAMP ones joining %llu), "
+            "batches %llu\n", (unsigned long long)hle_frame, (unsigned long long)cnt_rv_draws,
+            (unsigned long long)cnt_rv_join, (unsigned long long)cnt_rv_batches);
     if (fc_on())
         LOG("GPU font cache (--fontcache) @frame %llu: texture pages unchanged in memory (not decoded) %llu (%llu px), "
             "snapshots taken %llu, pages kept %d, no room %llu\n", (unsigned long long)hle_frame,
             (unsigned long long)cnt_fc_same, (unsigned long long)px_fc_same, (unsigned long long)cnt_fc_snap, fc_npg,
             (unsigned long long)cnt_fc_nosnap);
+    if (fc2_on())
+        LOG("GPU font cache 2 (--fontcache 2) @frame %llu: pages made by the same pending transfers (not put into memory) "
+            "%llu (%llu px), others %llu, signatures set %llu; page signatures: yes %llu, no: off / none pending %llu, "
+            "format %llu, newer other write %llu, too many %llu, placement %llu, none own %llu, block written %llu, "
+            "not covered %llu, no memory %llu; own transfers by reference %llu / not %llu; bytes compared %llu\n",
+            (unsigned long long)hle_frame, (unsigned long long)cnt_fc_sig, (unsigned long long)px_fc_sig,
+            (unsigned long long)cnt_fc_signo, (unsigned long long)cnt_fc_sigset, (unsigned long long)gs_sig_why[0],
+            (unsigned long long)gs_sig_why[1], (unsigned long long)gs_sig_why[2], (unsigned long long)gs_sig_why[3],
+            (unsigned long long)gs_sig_why[4], (unsigned long long)gs_sig_why[5], (unsigned long long)gs_sig_why[6],
+            (unsigned long long)gs_sig_why[7], (unsigned long long)gs_sig_why[8], (unsigned long long)gs_sig_why[9],
+            (unsigned long long)gs_sig_why[10], (unsigned long long)gs_sig_why[11], (unsigned long long)gs_sig_cmp_bytes);
     if (lz_on())
         LOG("GPU lazy target writes: %llu kept, %llu drawn in, %llu dropped, %d pending\n", (unsigned long long)cnt_lz_q,
             (unsigned long long)cnt_lz_flush, (unsigned long long)cnt_lz_drop, lz_n);

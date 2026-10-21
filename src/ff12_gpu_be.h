@@ -12,7 +12,9 @@
 #include <stdint.h>
 
 typedef struct { float x, y, z; uint8_t c[4]; float s, t, q, w; } Vtx;   /* the shader's vertex (32 bytes): x y z s t q
-                                                                           pre-multiplied by w (1: window coordinates) */
+                                                                           pre-multiplied by w (1: window coordinates).
+                                                                           BeDraw.rv: q and w hold 4 x uint16 instead
+                                                                           (MINU MAXU MINV MAXV), q = w = 1 */
 
 /* a native render mode's vertex (32 bytes): the VU program's inputs - position, colour (0..255), S T Q (Q: the
    loop's third ST lane) - transformed by the native vertex shader (BeNative) */
@@ -75,6 +77,10 @@ typedef struct {
     int shuf;                                      /* 1: the channel shuffle in place, no texture: B = the target's R,
                                                       A = its G (as a CT32 alpha: G / 128, clamped), R G kept
                                                       (be_shuffle_ok) */
+    int rv;                                        /* --glyphbatch: GS vertices with texel coordinates (FST) whose
+                                                      clamp rectangle is per vertex (Vtx.q / .w: MINU MAXU MINV MAXV as
+                                                      uint16; Q = W = 1); mode[3]'s wrap 2 (REGION_CLAMP) on both axes
+                                                      clamps to the vertex's rectangle, not clampr (be_rv_ok) */
 } BeDraw;
 
 int be_init(void);                                 /* 0: no back-end (the software rasteriser stays) */
@@ -115,7 +121,8 @@ int be_onepass_ok(int pass2, int zwrite, int cmask);
 /* triangles of render mode 2's vertices (indices into v), lit and transformed by its vertex shader */
 void be_draw_native2(const BeDraw *d, const BeNative2 *u, const VtxN2 *v, int nv, const uint16_t *idx, int ni);
 int be_native2_ok(void);                           /* the mode-2 vertex shader is there */
-int be_shuffle_ok(void);                           /* BeDraw.shuf works (sceGxm: a fragment program reading the target) */
+int be_shuffle_ok(void);
+int be_rv_ok(void);                                /* BeDraw.rv works (the per-vertex clamp shaders compiled) */                           /* BeDraw.shuf works (sceGxm: a fragment program reading the target) */
 void be_stats(void);                               /* the back-end's own counters, to the log */
 
 #endif

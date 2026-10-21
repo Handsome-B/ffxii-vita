@@ -31,12 +31,12 @@ static GLuint prog;
 static GLint u_scale, u_tsize, u_toff, u_mode, u_clamp, u_atest, u_afix, u_tex, u_pal, u_palon, u_pidx, u_prt, u_prtsz,
     u_date, u_dtex;
 /* the native render modes' program (the same fragment shader): its uniform locations, swapped in by use_prog */
-static GLuint prog_g, prog_n, prog_n2;
-static GLint loc[3][15], un_m[4], un_cs, un_par, un_xf, u2_m[4], u2_l[6], u2_k[7], u2_par, u2_xf;
+static GLuint prog_g, prog_n, prog_n2, prog_r;   /* (prog_r: --glyphbatch, the clamp rectangle per vertex) */
+static GLint loc[4][15], un_m[4], un_cs, un_par, un_xf, u2_m[4], u2_l[6], u2_k[7], u2_par, u2_xf;
 static void use_prog(int native)
 {
     GLint *l = loc[native];
-    prog = native == 2 ? prog_n2 : native ? prog_n : prog_g;
+    prog = native == 3 ? prog_r : native == 2 ? prog_n2 : native ? prog_n : prog_g;
     u_scale = l[0]; u_tsize = l[1]; u_toff = l[2]; u_mode = l[3]; u_clamp = l[4]; u_atest = l[5]; u_afix = l[6];
     u_tex = l[7]; u_pal = l[8]; u_palon = l[9]; u_pidx = l[10]; u_prt = l[11]; u_prtsz = l[12];
     u_date = l[13]; u_dtex = l[14];
@@ -177,6 +177,29 @@ int be_init(void)
             }
         }
         LOG("GPU: render mode 2 vertex shader %s\n", prog_n2 ? "ready" : "NOT available");
+    }
+    {   /* --glyphbatch: the GS shaders with the clamp rectangle per vertex (optional; only when asked for) */
+        extern int ff12_gpu_gb_asked(void);
+        static char fr[8192], t[8192];
+        if (ff12_gpu_gb_asked() && rv_sub(t, sizeof t, fsrc, "uniform vec4 u_clamp;\n", "varying vec4 v_rc;\n") &&
+            rv_sub(fr, sizeof fr, t, "void main() {\n", "void main() {\n" RV_LOCAL_GL)) {
+            GLuint vr = compile(VS_TYPE, vs_rv_src), fsr = compile(FS_TYPE, fr);
+            if (vr && fsr) {
+                prog_r = glCreateProgram();
+                glAttachShader(prog_r, vr);
+                glAttachShader(prog_r, fsr);
+                glBindAttribLocation(prog_r, 0, "a_pos");
+                glBindAttribLocation(prog_r, 1, "a_col");
+                glBindAttribLocation(prog_r, 2, "a_st");
+                glBindAttribLocation(prog_r, 3, "a_rc");
+                glLinkProgram(prog_r);
+                GLint okr = 0;
+                glGetProgramiv(prog_r, GL_LINK_STATUS, &okr);
+                if (!okr) prog_r = 0;
+                else get_locs(prog_r, loc[3]);
+            }
+            LOG("GPU: per-vertex clamp shaders (--glyphbatch) %s\n", prog_r ? "ready" : "NOT available");
+        }
     }
     u_scale = glGetUniformLocation(prog, "u_scale");
     u_tsize = glGetUniformLocation(prog, "u_tsize");
@@ -399,6 +422,7 @@ void be_draw_batch(const BeDraw *d, const void *v, int nv, const uint16_t *idx, 
 int be_onepass_ok(int pass2, int zwrite, int cmask) { (void)pass2; (void)zwrite; (void)cmask; return 0; }   /* no fetch */
 int be_native2_ok(void) { return prog_n2 != 0; }
 int be_shuffle_ok(void) { return 0; }             /* (OpenGL ES 2 reads no target in a fragment shader) */
+int be_rv_ok(void) { return prog_r != 0; }
 void be_draw_native2(const BeDraw *d, const BeNative2 *u, const VtxN2 *v, int nv, const uint16_t *idx, int ni)
 {
     if (!prog_n2 || nv <= 0 || ni <= 0) return;
@@ -412,7 +436,7 @@ static void draw_any(const BeDraw *d, const Vtx *v, int n, const VtxN *vn, const
 {
     extern int ff12_gpu_null;                      /* --gpunull 1: no GL work per batch (profiling the CPU side) */
     if (ff12_gpu_null) return;
-    use_prog(du2 ? 2 : u != NULL);
+    use_prog(du2 ? 2 : u ? 1 : d->rv ? 3 : 0);
     BeRt *r = d->rt;
     glBindFramebuffer(GL_FRAMEBUFFER, r->fbo);
     glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, d->zb ? d->zb->rb : 0);
@@ -517,6 +541,12 @@ static void draw_any(const BeDraw *d, const Vtx *v, int n, const VtxN *vn, const
         for (int i = 0; i < 7; i++) glUniform4fv(u2_k[i], 1, du2->k + 4 * i);
         glUniform4fv(u2_par, 1, du2->par);
         glUniform4fv(u2_xf, 1, du2->xf);
+    } else if (d->rv) {                            /* --glyphbatch: S T, the rectangle (Vtx.q / .w: 4 x uint16) */
+        for (int i = 0; i < 4; i++) glEnableVertexAttribArray((GLuint)i);
+        glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(Vtx), &v[0].x);
+        glVertexAttribPointer(1, 4, GL_UNSIGNED_BYTE, GL_TRUE, sizeof(Vtx), &v[0].c[0]);
+        glVertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, sizeof(Vtx), &v[0].s);
+        glVertexAttribPointer(3, 4, GL_UNSIGNED_SHORT, GL_FALSE, sizeof(Vtx), &v[0].q);
     } else set_attribs(v);
     PZ_SCOPE(gpudraw);
     int cnt = idx ? ni : n, nrun = d->pass2 && d->nrun > 1 ? d->nrun : 1;

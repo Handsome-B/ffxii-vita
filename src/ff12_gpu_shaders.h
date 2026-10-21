@@ -273,4 +273,48 @@ static const char *const fs_gxm_gpal __attribute__((unused)) =
     FS_GXM_HEAD ",\n            uniform sampler2D u_pidx, uniform sampler2D u_prt, uniform float4 u_prtsz) : COLOR {\n"
     FS_GXM_PRE "    if (u_palon > 1.5)\n" GPAL_CG "    else\n" FS_GXM_PAL FS_GXM_POST;
 
+/* --glyphbatch (BeDraw.rv): the GS vertex shader with the clamp rectangle per vertex - a_rc: Vtx.q / .w as 4 x uint16
+   (MINU MAXU MINV MAXV), Q = W = 1 (texel coordinates) - otherwise the GS vertex shader's maths with w = 1; and the GS
+   fragment shaders made over by rv_sub: the rectangle a varying, rounded (interpolating a constant may be off by a
+   rounding error), u_clamp a local of it (so the clamp is the uniform's maths) */
+static const char *const vs_rv_src __attribute__((unused)) =
+    "attribute vec3 a_pos;\n"
+    "attribute vec4 a_col;\n"
+    "attribute vec2 a_st;\n"
+    "attribute vec4 a_rc;\n"
+    "uniform vec2 u_scale;\n"
+    "varying vec4 v_col;\n"
+    "varying vec3 v_stq;\n"
+    "varying vec4 v_rc;\n"
+    "void main() {\n"
+    "  v_col = a_col * 255.0;\n"
+    "  v_stq = vec3(a_st, 1.0);\n"
+    "  v_rc = a_rc;\n"
+    "  gl_Position = vec4(a_pos.x * u_scale.x - 1.0, a_pos.y * u_scale.y - 1.0, a_pos.z * 2.0 - 1.0, 1.0);\n"
+    "}\n";
+static const char *const vs_rv_gxm __attribute__((unused)) =
+    "void main(float3 a_pos, float4 a_col, float2 a_st, float4 a_rc, uniform float2 u_scale,\n"
+    "          float4 out v_position : POSITION, float4 out v_col : TEXCOORD0, float3 out v_stq : TEXCOORD1,\n"
+    "          float3 out v_pix : TEXCOORD2, float4 out v_rc : TEXCOORD3) {\n"
+    "  v_col = a_col * 255.0;\n"
+    "  v_stq = float3(a_st, 1.0);\n"
+    "  v_pix = float3(a_pos.xy, 1.0);\n"
+    "  v_rc = a_rc;\n"
+    "  v_position = float4(a_pos.x * u_scale.x - 1.0, a_pos.y * u_scale.y - 1.0, a_pos.z * 2.0 - 1.0, 1.0);\n"
+    "}\n";
+#define RV_LOCAL_GL "  vec4 u_clamp = floor(v_rc + 0.5);\n"
+#define RV_LOCAL_CG "  float4 u_clamp = floor(v_rc + 0.5);\n"
+/* o = s with its first `from` replaced by `to` (0: not there, or no room) */
+static int __attribute__((unused)) rv_sub(char *o, size_t cap, const char *s, const char *from, const char *to)
+{
+    const char *p = strstr(s, from);
+    if (!p) return 0;
+    size_t a = (size_t)(p - s), b = strlen(to), nf = strlen(from), c = strlen(p + nf);
+    if (a + b + c + 1 > cap) return 0;
+    memmove(o, s, a);
+    memcpy(o + a + b, p + nf, c + 1);              /* (o != s) */
+    memcpy(o + a, to, b);
+    return 1;
+}
+
 #endif

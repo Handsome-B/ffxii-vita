@@ -825,6 +825,125 @@ void gs_mem_need(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, int h)
 }
 void gs_mem_need_all(void) { if (B2T_LIVE()) gs_b2t_need_all(5); pend_apply(npend); }
 
+/* --fontcache 2 (ff12_gs.h): page p's bytes from the pending transfers alone? With --gsmem: the pending transfers on p,
+   oldest first, are others and then only "own" ones - host -> local, the buffer's format (one that writes whole bytes)
+   and width, page-aligned, no wrap - whose parts of p together cover all of it, and none of p's 32 blocks holds a write
+   as new as the oldest own one (blk_mseq: no write since, at once or by a reader's swizzle, and none of theirs put in
+   yet). Each block then ends as the own transfers write it, in order, over whatever was there: the page is a function
+   of their registers and bytes. Their bytes are named by a version (sig_ver): a kept copy per registers, compared byte
+   for byte once per pending transfer (its number); the version changes when the bytes do. */
+uint64_t gs_sig_why[12], gs_sig_cmp_bytes;         /* [0] yes; no: 1 off / no pending, 2 format, 3 a newer other
+                                                      write, 4 too many, 5 placement, 6 none own, 7 a block's write
+                                                      newer, 8 not covered, 9 no copy memory; [10] own transfers
+                                                      with data by reference, [11] without */
+#define SIGC_N 32
+static struct { uint64_t bb, pos, rg; uint32_t len, ver, vseq, used; uint8_t *copy; } sigc[SIGC_N];
+static uint32_t sigc_ver, sigc_clock;
+static uint32_t sig_ver(const Pend *e)
+{
+    int f = -1, v = 0;
+    for (int i = 0; i < SIGC_N; i++) {
+        if (sigc[i].copy && sigc[i].bb == e->bb && sigc[i].pos == e->pos && sigc[i].rg == e->rg && sigc[i].len == e->len) { f = i; break; }
+        if (sigc[i].used < sigc[v].used) v = i;    /* (the least recently used, for a new one) */
+    }
+    if (f >= 0) {
+        sigc[f].used = ++sigc_clock;
+        if (sigc[f].vseq == e->seq) return sigc[f].ver;
+        sigc[f].vseq = e->seq;
+        gs_sig_cmp_bytes += e->len;
+        if (memcmp(sigc[f].copy, e->data, e->len)) {
+            memcpy(sigc[f].copy, e->data, e->len);
+            if (!++sigc_ver) ++sigc_ver;
+            sigc[f].ver = sigc_ver;
+        }
+        return sigc[f].ver;
+    }
+    if (e->len > (1u << 20)) return 0;
+    uint8_t *c = realloc(sigc[v].copy, e->len);
+    if (!c) { free(sigc[v].copy); memset(&sigc[v], 0, sizeof sigc[v]); return 0; }
+    memcpy(c, e->data, e->len);
+    sigc[v].copy = c; sigc[v].bb = e->bb; sigc[v].pos = e->pos; sigc[v].rg = e->rg; sigc[v].len = (uint32_t)e->len;
+    sigc[v].vseq = e->seq; sigc[v].used = ++sigc_clock;
+    if (!++sigc_ver) ++sigc_ver;
+    return sigc[v].ver = sigc_ver;
+}
+#define SIG_NO(r) do { gs_sig_why[r]++; s->n = 0; if (lg) LOG("SIGLOG   no (%d)\n", r); return 0; } while (0)
+int gs_page_sig(uint32_t bp, uint32_t bw, int psm, int p, GsSig *s)
+{
+    s->n = 0;
+    static long long lf = -2;                      /* debug: FF12_SIGLOG=<frame>: that frame's pages (200 lines) */
+    static int llim = 200;
+    if (lf == -2) { const char *ev = getenv("FF12_SIGLOG"); lf = ev ? atoll(ev) : -1; }
+    int lg = lf >= 0 && (long long)hle_frame == lf && llim > 0;
+    if (lg) { llim--; LOG("SIGLOG f%llu page %03x of %04x bw %u psm %d: %d pending there\n", (unsigned long long)hle_frame, p, bp, bw, psm, p >= 0 && p < 512 ? page_pend[p] : -1); }
+    if (!gsmem_on() || B2T_LIVE() || !npend || (bp & 31) || p < 0 || p > 511 || !page_pend[p]) SIG_NO(1);
+    if (psm != T4 && psm != T8 && psm != CT32 && psm != CT16 && psm != CT16S) SIG_NO(2);
+    int pw, ph;
+    gpage_dims(psm, &pw, &ph);
+    uint32_t bwp = (psm == T8 || psm == T4) ? (bw >> 1 ? bw >> 1 : 1) : (bw ? bw : 1);
+    int rx0[GS_SIG_MAX], ry0[GS_SIG_MAX], rx1[GS_SIG_MAX], ry1[GS_SIG_MAX];
+    const Pend *own_e[GS_SIG_MAX];
+    uint32_t s0 = 0;
+    int left = page_pend[p];
+    for (int k = 0; k < npend && left; k++) {
+        const Pend *e = pend[k];
+        if (!(e->pgm[p >> 6] & (1ull << (p & 63)))) continue;
+        left--;
+        uint32_t dbp = (uint32_t)((e->bb >> 32) & 0x3FFF), dbw = (uint32_t)((e->bb >> 48) & 63);
+        int dpsm = (int)((e->bb >> 56) & 63);
+        int dx = (int)((e->pos >> 32) & 2047), dy = (int)((e->pos >> 48) & 2047), w = (int)(e->rg & 4095),
+            h = (int)((e->rg >> 32) & 4095);
+        int own = e->data && dpsm == psm && dbw == bw && !(dbp & 31) && w > 0 && h > 0 && dx + w <= (int)bwp * pw &&
+                  dy + h <= 2048;
+        if (lg) LOG("SIGLOG   seq %u dbp %04x dbw %u psm %d at %d,%d %dx%d len %zu%s: %s\n", e->seq, dbp, dbw, dpsm, dx, dy,
+                    w, h, e->len, e->ref ? " (by reference)" : "", own ? "own" : "other");
+        if (!own) {
+            if (s->n) SIG_NO(3);                   /* a newer write of another kind */
+            continue;
+        }
+        if (s->n == GS_SIG_MAX) SIG_NO(4);
+        uint32_t rel = ((uint32_t)p - (dbp >> 5)) & 511;   /* p in the transfer's buffer: page row, column */
+        int prow = (int)(rel / bwp), pcol = (int)(rel % bwp);
+        int x0 = dx - pcol * pw, y0 = dy - prow * ph, x1 = x0 + w, y1 = y0 + h;
+        if (x0 < 0) x0 = 0;
+        if (y0 < 0) y0 = 0;
+        if (x1 > pw) x1 = pw;
+        if (y1 > ph) y1 = ph;
+        if (x1 <= x0 || y1 <= y0) SIG_NO(5);       /* (on p by its page list, not by this: not trusted) */
+        rx0[s->n] = x0; ry0[s->n] = y0; rx1[s->n] = x1; ry1[s->n] = y1;
+        if (!s->n) s0 = e->seq;
+        own_e[s->n++] = e;
+    }
+    if (left || !s->n) SIG_NO(6);
+    for (uint32_t a = (uint32_t)p * 32; a < (uint32_t)p * 32 + 32; a++)
+        if (blk_mseq[a] >= s0) { if (lg) LOG("SIGLOG   block %u holds write %u\n", a, blk_mseq[a]); SIG_NO(7); }
+    /* all of p covered: each band between two rectangle edges (y) covered from 0 to pw (x) */
+    int ys[2 * GS_SIG_MAX + 2], ny = 0;
+    ys[ny++] = 0; ys[ny++] = ph;
+    for (int i = 0; i < s->n; i++) { ys[ny++] = ry0[i]; ys[ny++] = ry1[i]; }
+    for (int b = 0; b < ny; b++) {
+        int y = ys[b];                             /* the band starting at y up to the next edge */
+        if (y >= ph) continue;
+        int x = 0, moved = 1;
+        while (x < pw && moved) {                  /* extend 0 .. x by any rectangle over row y that starts within it */
+            moved = 0;
+            for (int i = 0; i < s->n; i++)
+                if (ry0[i] <= y && y < ry1[i] && rx0[i] <= x && rx1[i] > x) { x = rx1[i]; moved = 1; }
+        }
+        if (x < pw) SIG_NO(8);
+    }
+    for (int i = 0; i < s->n; i++) {               /* the transfers' registers and the versions of their bytes */
+        const Pend *e = own_e[i];
+        GsSigEnt *g = &s->e[i];
+        g->bb = e->bb; g->pos = e->pos; g->rg = e->rg; g->len = (uint32_t)e->len;
+        gs_sig_why[e->ref ? 10 : 11]++;
+        if (!(g->ver = sig_ver(e))) SIG_NO(9);
+    }
+    gs_sig_why[0]++;
+    if (lg) LOG("SIGLOG   yes: %d transfers\n", s->n);
+    return 1;
+}
+
 /* --lazyrd (default 2; 0 or FF12_LAZYRD=0: off; 1: only CLUT-shaped small transfers): small transfers stay pending as well, and a reader that wants a
    rectangle at the origin of a buffer takes it from a pending transfer's linear data when that transfer alone holds it
    (gs_pending_rect), instead of swizzling it and every older transfer under it into memory. FF12 puts CLUTs and small

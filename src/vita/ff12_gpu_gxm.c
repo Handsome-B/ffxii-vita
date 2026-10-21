@@ -282,6 +282,15 @@ typedef struct {
     int16_t o_tsize, o_toff, o_mode, o_clamp, o_atest, o_afix, o_palon, o_sc;   /* their offsets (floats; -1: unused) */
 } Fs;
 static Fs fs_uber, fs_uber_gpal;                  /* (fs_uber_gpal: --gpureint 1, id 0 when not compiled) */
+/* --glyphbatch (BeDraw.rv): the GS vertex shader with the clamp rectangle per vertex and the uber shaders made over for
+   it (rv_sub); compiled at init only when asked for; be_rv_ok: all of them compiled */
+static SceGxmProgram *vsr_prog;
+static SceGxmVertexProgram *vprog_r;
+static const SceGxmProgramParameter *pr_scale;
+static Fs fs_uber_rv, fs_uber_rv_gpal;
+static int16_t vo_r = -1;
+static int dr_rv;                                  /* draw_any's batch is a per-vertex clamp one */
+static int is_uber(const Fs *f) { return f == &fs_uber || f == &fs_uber_gpal || f == &fs_uber_rv || f == &fs_uber_rv_gpal; }
 static SceGxmVertexProgram *vprog;
 static SceGxmProgram *vsn_prog;                    /* the native render modes' vertex shader (NULL: none) */
 static SceGxmVertexProgram *vprog_n;
@@ -338,6 +347,8 @@ extern int ff12_gpu_fsvar;                         /* --fsvar 0: the uber shader
    fragment program reads the target's pixel and writes it back where the test passes (or outside the scissor), the
    blended colour where it fails; like the one-pass variants it blends and masks in the shader (V_BL..V_CM) */
 #define V_P2 (1ull << 36)
+/* --glyphbatch: the clamp rectangle per vertex (v_rc from the per-vertex clamp vertex shader; u_clamp a local of it) */
+#define V_RV (1ull << 37)
 
 /* op: 0 none, 1 the back-end's one pass (--onepass), 3 the channel shuffle, 4 a second pass reading the target */
 static uint64_t variant_of(const BeDraw *d, const float *atest, int op, int cmask)
@@ -356,6 +367,7 @@ static uint64_t variant_of(const BeDraw *d, const float *atest, int op, int cmas
         int tfx = (int)d->mode[0];
         v |= V_TFX((uint32_t)(tfx & 3));
         if (d->mode[1] > 0.5f) v |= V_TCC;
+        if (d->rv) v |= V_RV;
     }
     if (atest[0] > 0.5f) {
         v |= V_ATE | V_ATST((uint32_t)((int)atest[1] & 7));
@@ -391,9 +403,11 @@ static void variant_src(char *buf, uint64_t v)
     cat(&o, "float wrapc(float x, float n) { return x - n * floor(x / n); }\n");
     cat(&o, rd ? "__nativecolor __regformat unsigned char4 main(" : "float4 main(");
     cat(&o, "float4 v_col : TEXCOORD0, float3 v_stq : TEXCOORD1, float3 v_pix : TEXCOORD2,\n");
+    if (v & V_RV) cat(&o, "            float4 v_rc : TEXCOORD3,\n");
     if (rd) cat(&o, "            __regformat unsigned char4 dst : FRAGCOLOR,\n");
-    cat(&o, "            uniform sampler2D u_tex, uniform float4 u_tsize, uniform float4 u_toff, uniform float4 u_clamp,\n"
-            "            uniform float4 u_atest, uniform float u_afix, uniform sampler2D u_pal, uniform float4 u_sc");
+    cat(&o, (v & V_RV) ? "            uniform sampler2D u_tex, uniform float4 u_tsize, uniform float4 u_toff,\n"
+                       : "            uniform sampler2D u_tex, uniform float4 u_tsize, uniform float4 u_toff, uniform float4 u_clamp,\n");
+    cat(&o, "            uniform float4 u_atest, uniform float u_afix, uniform sampler2D u_pal, uniform float4 u_sc");
     cat(&o, (v & V_GPAL) ? ",\n            uniform sampler2D u_pidx, uniform sampler2D u_prt, uniform float4 u_prtsz) : COLOR {\n"
                          : ") : COLOR {\n");
     if (p2) cat(&o, "  float keep = 0.0;\n");   /* (--twopass 1: outside the scissor the pixel is kept, not discarded) */
@@ -404,6 +418,7 @@ static void variant_src(char *buf, uint64_t v)
     if (date) cat(&o, date == 1 ? "  if (float4(dst).a > 254.5) discard;\n" : "  if (float4(dst).a < 254.5) discard;\n");
     cat(&o, "  float4 c = floor(v_col);\n");
     if (v & V_TEX) {
+        if (v & V_RV) cat(&o, RV_LOCAL_CG);
         cat(&o, (v & V_FST) ? "  float2 uv = floor(v_stq.xy);\n" : "  float2 uv = floor(v_stq.xy / v_stq.z * u_tsize.xy);\n");
         static const char *const ws[4] = {"  uv.x = wrapc(uv.x, u_tsize.x);\n", "  uv.x = clamp(uv.x, 0.0, u_tsize.x - 1.0);\n",
                                           "  uv.x = clamp(uv.x, u_clamp.x, u_clamp.y);\n",
@@ -530,7 +545,7 @@ static int uf_off(const SceGxmProgram *p, const SceGxmProgramParameter *q, int c
     return memcmp(a, b, sz) ? -1 : (int)ix;
 }
 static int16_t vo_scale = -1, vo_n[8] = {-1, -1, -1, -1, -1, -1, -1, -1}, vo_2[21];   /* the vertex programs' offsets */
-static int vfast[3];                               /* GS, mode 1, mode 2: all its offsets good */
+static int vfast[4];                               /* GS, mode 1, mode 2: all its offsets good */
 static uint64_t uf_fast, uf_slow;
 static const SceGxmProgramParameter *param_opt(const SceGxmProgram *p, const char *n)
 {
@@ -559,7 +574,11 @@ static void fs_params(Fs *f, const SceGxmProgram *p)
     if (f->prtsz) f->fast = 0;                     /* (--gpureint's u_prtsz: set_uniforms_fast does not write it) */
 }
 
-static const Fs *uber_for(uint64_t v) { return (v & V_GPAL) && fs_uber_gpal.id ? &fs_uber_gpal : &fs_uber; }
+static const Fs *uber_for(uint64_t v)
+{
+    if (v & V_RV) return (v & V_GPAL) && fs_uber_rv_gpal.id ? &fs_uber_rv_gpal : &fs_uber_rv;
+    return (v & V_GPAL) && fs_uber_gpal.id ? &fs_uber_gpal : &fs_uber;
+}
 typedef struct { uint64_t v; int state; Fs fs; } Var;   /* state 1 compiled, -1 failed */
 static Var vars[512];
 static int nvars, nvar_fail;
@@ -626,7 +645,7 @@ static SceGxmFragmentProgram *fprog(const BeDraw *d, int cmask, const Fs *f, int
     SceGxmFragmentProgram *fp = NULL;
     int e = sceGxmShaderPatcherCreateFragmentProgram(hle_gxm_patcher, f->id, SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4,
                                                      SCE_GXM_MULTISAMPLE_NONE, op ? NULL : &bl,
-                                                     native == 2 ? vsn2_prog : native ? vsn_prog : vs_prog, &fp);
+                                                     native == 3 ? vsr_prog : native == 2 ? vsn2_prog : native ? vsn_prog : vs_prog, &fp);
     if (e < 0) { LOG("GPU: fragment program %03llx: %08x\n", (unsigned long long)(key & 0xFFFF), (unsigned)e); return NULL; }
     if (nfps < 900 && !fps[slot].fp) { fps[slot].key = key; fps[slot].fp = fp; nfps++; }
     return fp;
@@ -745,6 +764,56 @@ int be_init(void)
             if (gid) { fs_uber_gpal.id = gid; fs_params(&fs_uber_gpal, pg); }
             else ff12_gpu_reint = 0;
             LOG("GPU: GPU CLUT shader %s\n", gid ? "ready (--gpureint 1)" : "did NOT compile: --gpureint off");
+        }
+    }
+    {   /* --glyphbatch: the per-vertex clamp vertex shader and uber shaders (else BeDraw.rv is never asked for) */
+        extern int ff12_gpu_gb_asked(void);
+        extern int ff12_gpu_reint_on(void);
+        static char fr[8192], t1[8192], t2[8192];
+        int ok = 0;
+        if (ff12_gpu_gb_asked()) {
+            vsr_prog = hle_gxm_compile(vs_rv_gxm, 0, "GS per-vertex clamp");
+            SceGxmShaderPatcherId vr_id = vsr_prog ? hle_gxm_register(vsr_prog) : 0;
+            if (vr_id) {
+                SceGxmVertexAttribute ar[4];
+                memset(ar, 0, sizeof ar);
+                const char *rn[4] = {"a_pos", "a_col", "a_st", "a_rc"};
+                uint16_t roff[4] = {0, 12, 16, 24};
+                uint8_t rfmt[4] = {SCE_GXM_ATTRIBUTE_FORMAT_F32, SCE_GXM_ATTRIBUTE_FORMAT_U8N, SCE_GXM_ATTRIBUTE_FORMAT_F32,
+                                   SCE_GXM_ATTRIBUTE_FORMAT_U16};
+                uint8_t rcnt[4] = {3, 4, 2, 4};
+                int okr = 1;
+                for (int i = 0; i < 4; i++) {
+                    const SceGxmProgramParameter *q = sceGxmProgramFindParameterByName(vsr_prog, rn[i]);
+                    if (!q) { okr = 0; break; }
+                    ar[i].offset = roff[i]; ar[i].format = rfmt[i]; ar[i].componentCount = rcnt[i];
+                    ar[i].regIndex = (uint16_t)sceGxmProgramParameterGetResourceIndex(q);
+                }
+                SceGxmVertexStream rst = {sizeof(Vtx), SCE_GXM_INDEX_SOURCE_INDEX_16BIT};
+                if (okr && sceGxmShaderPatcherCreateVertexProgram(hle_gxm_patcher, vr_id, ar, 4, &rst, 1, &vprog_r) < 0) vprog_r = NULL;
+                pr_scale = vprog_r ? sceGxmProgramFindParameterByName(vsr_prog, "u_scale") : NULL;
+                if (!pr_scale) vprog_r = NULL;
+            }
+            /* the uber shaders: v_rc after v_pix, no u_clamp uniform, u_clamp a local of v_rc */
+            for (int g = 0; g < 2 && vprog_r; g++) {
+                if (g && !(ff12_gpu_reint_on() && fs_uber_gpal.id)) break;
+                Fs *fu = g ? &fs_uber_rv_gpal : &fs_uber_rv;
+                const char *src = g ? fs_gxm_gpal : fs_gxm;
+                SceGxmProgram *pg = NULL;
+                if (rv_sub(t1, sizeof t1, src, "float3 v_pix : TEXCOORD2,", "float3 v_pix : TEXCOORD2, float4 v_rc : TEXCOORD3,") &&
+                    rv_sub(t2, sizeof t2, t1, "uniform float4 u_clamp, ", "") &&
+                    rv_sub(fr, sizeof fr, t2, ") : COLOR {\n", ") : COLOR {\n" RV_LOCAL_CG))
+                    pg = hle_gxm_compile(fr, 1, g ? "GS per-vertex clamp GPU CLUT" : "GS per-vertex clamp");
+                SceGxmShaderPatcherId id = pg ? hle_gxm_register(pg) : 0;
+                if (id) { fu->id = id; fs_params(fu, pg); }
+            }
+            /* (with --gpureint: a GPU CLUT batch whose variant fails needs the GPU CLUT uber shader too) */
+            ok = vprog_r && fs_uber_rv.id && (!(ff12_gpu_reint_on() && fs_uber_gpal.id) || fs_uber_rv_gpal.id);
+            if (!ok) vprog_r = NULL;
+            vo_r = vprog_r ? (int16_t)uf_off(vsr_prog, pr_scale, 2) : -1;
+            vfast[3] = vo_r >= 0;
+            LOG("GPU: per-vertex clamp shaders (--glyphbatch) %s%s\n", ok ? "ready" : "NOT available",
+                ok && ff12_gpu_reint_on() ? (fs_uber_rv_gpal.id ? " (GPU CLUT uber too)" : " (no GPU CLUT uber)") : "");
         }
     }
     vo_scale = (int16_t)uf_off(vs_prog, p_scale, 2);
@@ -1146,7 +1215,7 @@ static void set_uniforms_fast(const BeDraw *d, const float *atest, const Fs *f, 
         UW(vb, vo_n[5], u->cs, 4);
         UW(vb, vo_n[6], u->par, 4);
         UW(vb, vo_n[7], u->xf, 4);
-    } else UW(vb, vo_scale, sc, 2);
+    } else UW(vb, dr_rv ? vo_r : vo_scale, sc, 2);
     sceGxmReserveFragmentDefaultUniformBuffer(CTX, &fb);
     if (f->o_tsize >= 0) UW(fb, f->o_tsize, d->tsize, 4);
     if (f->o_toff >= 0) UW(fb, f->o_toff, d->toff, 4);
@@ -1163,7 +1232,7 @@ static void set_uniforms_fast(const BeDraw *d, const float *atest, const Fs *f, 
 }
 static void set_uniforms(const BeDraw *d, const float *atest, const Fs *f, const BeNative *u)
 {
-    if (ff12_gpu_gxmcache && f->fast && vfast[du2 ? 2 : u ? 1 : 0]) { uf_fast++; set_uniforms_fast(d, atest, f, u); return; }
+    if (ff12_gpu_gxmcache && f->fast && vfast[du2 ? 2 : u ? 1 : dr_rv ? 3 : 0]) { uf_fast++; set_uniforms_fast(d, atest, f, u); return; }
     uf_slow++;
     void *vb, *fb;
     sceGxmReserveVertexDefaultUniformBuffer(CTX, &vb);
@@ -1181,7 +1250,7 @@ static void set_uniforms(const BeDraw *d, const float *atest, const Fs *f, const
         sceGxmSetUniformDataF(vb, pn_cs, 0, 4, u->cs);
         sceGxmSetUniformDataF(vb, pn_par, 0, 4, u->par);
         sceGxmSetUniformDataF(vb, pn_xf, 0, 4, u->xf);
-    } else sceGxmSetUniformDataF(vb, p_scale, 0, 2, sc);
+    } else sceGxmSetUniformDataF(vb, dr_rv ? pr_scale : p_scale, 0, 2, sc);
     sceGxmReserveFragmentDefaultUniformBuffer(CTX, &fb);
     if (f->tsize) sceGxmSetUniformDataF(fb, f->tsize, 0, 4, d->tsize);
     if (f->toff) sceGxmSetUniformDataF(fb, f->toff, 0, 4, d->toff);
@@ -1398,8 +1467,12 @@ static void draw_any(const BeDraw *d, const void *v, size_t vbytes, const uint16
     /* in use by this scene's epoch (scene_begin may have begun a new one) */
     arena_use(vd);
     if (id) arena_use(id);
-    int native = du2 ? 2 : u != NULL;
-    if (vp_cur != native) { sceGxmSetVertexProgram(CTX, native == 2 ? vprog_n2 : native ? vprog_n : vprog); vp_cur = native; gc.fp = NULL; }
+    dr_rv = !du2 && !u && d->rv && vprog_r;        /* (--glyphbatch: only when be_rv_ok said so) */
+    int native = du2 ? 2 : u ? 1 : dr_rv ? 3 : 0;
+    if (vp_cur != native) {
+        sceGxmSetVertexProgram(CTX, native == 3 ? vprog_r : native == 2 ? vprog_n2 : native ? vprog_n : vprog);
+        vp_cur = native; gc.fp = NULL;
+    }
     if (cp) { tx = &cp->tex; cp->use = ep_cur; }
     else if (d->tex_rt) { if (d->tex_rt != r) { tx = &d->tex_rt->tex; d->tex_rt->use = ep_cur; } }
     else if (d->tex) { tx = &d->tex->tex; d->tex->use = ep_cur; arena_use(d->tex->mem); }
@@ -1409,20 +1482,20 @@ static void draw_any(const BeDraw *d, const void *v, size_t vbytes, const uint16
     gc_depth(zon ? dfunc[d->depth] : SCE_GXM_DEPTH_FUNC_ALWAYS, zw);
     int op = d->shuf ? 3 : d->pass2 && d->onepass;   /* the second pass in this one (a reading fragment program) */
     const Fs *f = fs_for(variant_of(d, d->atest, op, d->cmask));
-    if (op == 3 && (f == &fs_uber || f == &fs_uber_gpal)) return;   /* (be_shuffle_ok said no: not asked for) */
-    if (op && (f == &fs_uber || f == &fs_uber_gpal)) {   /* that variant did not compile: two passes after all */
+    if (op == 3 && is_uber(f)) return;   /* (be_shuffle_ok said no: not asked for) */
+    if (op && is_uber(f)) {   /* that variant did not compile: two passes after all */
         op = 0;
         cnt_op_fail++;
         f = fs_for(variant_of(d, d->atest, 0, d->cmask));
     }
     cnt_op += (uint64_t)op;
-    int rd = (op || d->date) && f != &fs_uber && f != &fs_uber_gpal;   /* (DATE: the uber shader draws without it) */
+    int rd = (op || d->date) && !is_uber(f);   /* (DATE: the uber shader draws without it) */
     if (d->date && !rd) cnt_date_lost++;
     int tp = d->pass2 && !op ? ff12_gpu_twopass : 0;
     if (tp == 7) {                                 /* (diagnostic) the first pass without its alpha test */
         float no[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         const Fs *fn = fs_for(variant_of(d, no, 0, d->cmask));
-        rd = d->date && fn != &fs_uber && fn != &fs_uber_gpal;
+        rd = d->date && !is_uber(fn);
         f = fn;
     }
     SceGxmFragmentProgram *fp = fprog(d, d->cmask, f, native, rd);
@@ -1435,10 +1508,10 @@ static void draw_any(const BeDraw *d, const void *v, size_t vbytes, const uint16
         int p2rd = (tp == 1 || tp == 3) && d->pass2 != 1 && ff12_gpu_fsvar;   /* --twopass 1: no discard */
         if (p2rd) {
             f2 = fs_for(variant_of(d, d->atest, 4, cm2));
-            if (f2 == &fs_uber || f2 == &fs_uber_gpal) { p2rd = 0; cnt_tp[2]++; }
+            if (is_uber(f2)) { p2rd = 0; cnt_tp[2]++; }
         }
         if (!p2rd) f2 = fs_for(variant_of(d, at, 0, cm2));
-        fp2 = fprog(d, cm2, f2, native, p2rd || (d->date && f2 != &fs_uber && f2 != &fs_uber_gpal));
+        fp2 = fprog(d, cm2, f2, native, p2rd || (d->date && !is_uber(f2)));
         cnt_tp[p2rd ? 0 : 1]++;
     } else if (d->pass2 && !op) cnt_tp[3]++;
     if (nrun > 1) cnt_runs += (uint64_t)(nrun - 1);
@@ -1621,6 +1694,7 @@ static void tp_probe(void)
 
 int be_native2_ok(void) { return vprog_n2 != NULL; }
 /* the channel shuffle in place (BeDraw.shuf): its reading fragment program compiles (checked once) */
+int be_rv_ok(void) { return vprog_r != NULL; }   /* --glyphbatch: the per-vertex clamp shaders compiled at init */
 int be_shuffle_ok(void)
 {
     static int ok = -1;

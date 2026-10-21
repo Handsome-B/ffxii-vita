@@ -762,7 +762,11 @@ HLE_FN(ff12_snd_cmd)
    --zalways 1 (draws with ZTST ALWAYS and no Z writes take no depth buffer: no scene break for the light masks' shared
    depth buffer; default 0, host FF12_ZALWAYS=1), --fontcache 1 (a texture page whose version moved is decoded again
    only if GS memory's page differs byte for byte from its last decode: FF12's font atlas, rewritten with the same
-   glyphs every frame; default 0, host FF12_FONTCACHE=1), --shadows 0 (the character shadows off: the light masks
+   glyphs every frame; 2: also, with --gsmem 1, such a page whose pending transfers alone make all of it, the same
+   ones with the same bytes as when its snapshot was taken, is not put into memory, compared or decoded; default 0,
+   host FF12_FONTCACHE=N), --glyphbatch 1 (with --keynorm 1: a REGION_CLAMP draw's clamp
+   rectangle per vertex and clamped in the fragment shader, so a string's glyphs are one batch, not a flush each;
+   default 0, host FF12_GLYPHBATCH=1), --shadows 0 (the character shadows off: the light masks
    (00380710) and their projection (f66ab@0x6e8) skipped, for an A/B of their cost; default 1, host FF12_SHADOWS=0),
    --b2 N (path B, B2: render mode 1's calls (1), and render mode 2's passes (2), batched on the VIF1 side into
    self-contained records the GS side draws without its per-call intake (ff12_b2.h); needs --nativevs 1 (and --native2
@@ -792,6 +796,7 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     if (!strcmp(argv[*i], "--lazywt") && *i + 1 < argc) { extern int ff12_gpu_lazywt; ff12_gpu_lazywt = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--texpool") && *i + 1 < argc) { extern int ff12_texpool; ff12_texpool = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--fontcache") && *i + 1 < argc) { extern int ff12_gpu_fontcache; ff12_gpu_fontcache = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--glyphbatch") && *i + 1 < argc) { extern int ff12_gpu_glyphbatch; ff12_gpu_glyphbatch = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--intake") && *i + 1 < argc) { ff12_intake = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--intakemb") && *i + 1 < argc) { ff12_intake_mb = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--intakemin") && *i + 1 < argc) { ff12_intake_min = atoi(argv[++*i]); return 1; }

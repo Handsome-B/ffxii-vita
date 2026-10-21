@@ -77,6 +77,18 @@ uint32_t gs_addr4(uint32_t bp, uint32_t bw, int x, int y);      /* nibble index 
 
 /* lazy uploads (GPU back-end): the CPU side is about to read GS memory there / everywhere */
 void gs_mem_need(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, int h);
+/* --fontcache 2 (ff12_gpu.c): GS page p of a page-aligned buffer (bp, bw, psm: T4 / T8 / CT32 / CT16 / CT16S) as the
+   pending transfers will leave it, when they alone make all of it: gs_page_sig 1 and *s the list of those transfers
+   (oldest first: their registers, length and the version of their data - a number that changes whenever the bytes a
+   transfer of those registers carries differ from the last ones, compared byte for byte). Two equal lists make equal
+   page bytes. 0: not so (gs_sig_why: why, by reason). */
+#ifndef GS_SIG_MAX                                 /* (outside FF12_GS_H's guard, as gs_mem_need) */
+#define GS_SIG_MAX 6
+typedef struct { uint64_t bb, pos, rg; uint32_t len, ver; } GsSigEnt;
+typedef struct { int n; GsSigEnt e[GS_SIG_MAX]; } GsSig;
+int gs_page_sig(uint32_t bp, uint32_t bw, int psm, int p, GsSig *s);
+extern uint64_t gs_sig_why[12], gs_sig_cmp_bytes;
+#endif
 void gs_mem_need_all(void);
 extern uint64_t gs_lazy_stats[3], gs_need_by[9];
 extern int gs_need_why;
