@@ -20,6 +20,7 @@
 #include "ff12_gpu.h"
 #include "ff12_b2.h"
 #include "ff12_icount.h"
+#include "ff12_v1p.h"
 
 int ff12_b2_opt = -1;
 int ff12_b2_live;
@@ -170,6 +171,7 @@ static void ext_reset(float *e) { e[0] = e[2] = 1e30f; e[1] = e[3] = -1e30f; }
 static void send(void)
 {
     if (!pb.n) return;
+    V1P_SCOPE(V1P_B2);                             /* (--vif1prof: the record made here, its hand-over NATSUB) */
     uint32_t nb = b2_rec_bytes((uint32_t)pb.kind, pb.nsoft, pb.nv, pb.ni);
     if (nb > rec_cap) {
         free(rec_buf);
@@ -201,6 +203,7 @@ static void send(void)
     c_batches++;
     c_verts += pb.nv;
     pb.n = 0;
+    V1P_SCOPE(V1P_NATSUB);
     if (ff12_gs_fwd && ff12_gsq_b2) ff12_gsq_b2(rec_buf, nb);
     else ICW(ff12_ic_gs, ff12_ic_n_gs, gs_b2_native(rec_buf));
 }

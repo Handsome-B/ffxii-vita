@@ -39,6 +39,7 @@
 #include "r5900_rt.h"
 #include "ff12_gs.h"
 #include "ff12_gpu.h"
+#include "ff12_v1p.h"
 
 typedef uint32_t u32;
 
@@ -380,6 +381,56 @@ static void m2_skin(uint8_t *d, int bones)
     } while ((int16_t)i > 0);
 }
 
+/* debug: FF12_N2PROF=<from frame>:<frames>: per image the calls, passes, skinned / strip vertices, thread CPU time
+   in setup, skinning, the strip loop and the GPU submission, logged at the window's end (castskin diag) */
+#include <time.h>
+#ifndef CLOCK_THREAD_CPUTIME_ID                     /* (Vita: no thread clock; the debug profiles time by the wall) */
+#define CLOCK_THREAD_CPUTIME_ID CLOCK_MONOTONIC
+#endif
+static int np_state = -1;
+static long long np_from, np_n;
+static uint64_t np_img;
+typedef struct { uint64_t img; uint64_t calls, passes, sv, lv, ns[6], bones[4]; } Np;
+static Np np[32];
+static int nnp;
+static Np *np_cur;
+static inline uint64_t np_ns(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t);
+    return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec;
+}
+static Np *np_get(void)
+{
+    if (np_state < 0) {
+        extern const char *ff12_n2prof_arg;       /* (--n2prof: the Vita has no environment) */
+        const char *e = getenv("FF12_N2PROF");
+        if (!e) e = ff12_n2prof_arg;
+        np_state = e != NULL;
+        if (e) { np_from = atoll(e); const char *c = strchr(e, ':'); np_n = c ? atoll(c + 1) : 100; }
+    }
+    if (np_state != 1 || (long long)hle_frame < np_from) return NULL;
+    if ((long long)hle_frame >= np_from + np_n) {
+        np_state = 2;
+        for (int i = 0; i < nnp; i++) {
+            Np *k = &np[i];
+            double c = k->calls ? (double)k->calls : 1;
+            LOG("N2PROF %016llx: calls %llu passes/call %.2f skinned verts/pass %.1f strip verts/pass %.1f bones %llu/%llu/%llu "
+                "us/call setup %.1f skin %.1f lit %.1f submit %.1f kick22 %.1f tex0 %.1f\n", (unsigned long long)k->img,
+                (unsigned long long)k->calls, k->passes / c, k->passes ? (double)k->sv / k->passes : 0,
+                k->passes ? (double)k->lv / k->passes : 0, (unsigned long long)k->bones[1], (unsigned long long)k->bones[2],
+                (unsigned long long)k->bones[3], k->ns[0] / c / 1e3, k->ns[1] / c / 1e3, (k->ns[2] - k->ns[3] - k->ns[4] - k->ns[5]) / c / 1e3,
+                k->ns[3] / c / 1e3, k->ns[4] / c / 1e3, k->ns[5] / c / 1e3);
+        }
+        return NULL;
+    }
+    for (int i = 0; i < nnp; i++) if (np[i].img == np_img) return &np[i];
+    if (nnp == 32) return NULL;
+    memset(&np[nnp], 0, sizeof np[nnp]);
+    np[nnp].img = np_img;
+    return &np[nnp++];
+}
+
 /* ------------------------------------------------------------------ the strip loop (0x280-0x386) */
 #define DV_MAX 1024
 typedef struct {                                   /* the direct form: the strip as GS vertices */
@@ -608,7 +659,11 @@ static void m2_lit_vs(uint8_t *d, int cull)
     memcpy(ad, qa(d, 30), 16);
     u32 adq[4] = {qa(d, 71)[0], qa(d, 71)[1], 6, ONE};
     memcpy(ad + 16, adq, 16);
-    ff12_to_gif(1, ad, 2);
+    {
+        uint64_t g0 = np_cur ? np_ns() : 0;
+        ff12_to_gif(1, ad, 2);
+        if (np_cur) np_cur->ns[5] += np_ns() - g0;
+    }
     if (n < 3 || n > DV_MAX) return;
     BeNative u;
     for (int i = 0; i < 4; i++)
@@ -686,7 +741,11 @@ static void m2_lit_vs2(uint8_t *d, int cull)
     memcpy(ad, qa(d, 30), 16);
     u32 adq[4] = {qa(d, 71)[0], qa(d, 71)[1], 6, ONE};
     memcpy(ad + 16, adq, 16);
-    ff12_to_gif(1, ad, 2);
+    {
+        uint64_t g0 = np_cur ? np_ns() : 0;
+        ff12_to_gif(1, ad, 2);
+        if (np_cur) np_cur->ns[5] += np_ns() - g0;
+    }
     if (n < 3 || n > DV_MAX) return;
     BeNative2 u;
     for (int i = 0; i < 4; i++)
@@ -754,7 +813,11 @@ static void m2_lit_vs2(uint8_t *d, int cull)
             n2_entries += n;
         }
     }
-    if (ni) { ff12_to_native_vs2((prim & ~7ull) | 3, &u, vv, (int)n, ix, ni); vs_runs++; }
+    if (ni) {
+        uint64_t s0 = np_cur ? np_ns() : 0;
+        ff12_to_native_vs2((prim & ~7ull) | 3, &u, vv, (int)n, ix, ni); vs_runs++;
+        if (np_cur) np_cur->ns[3] += np_ns() - s0;
+    }
 }
 
 /* ------------------------------------------------------------------ a call */
@@ -786,13 +849,27 @@ static void direct_kick(uint8_t *d, u32 at, Direct *dv)
 static void m2_exec(uint8_t *d, int kind, const R5900VU0 *r, KickFn kick, Direct *dv, int vs)
 {
     int bones = kind & 15, cull = kind >> 4;
+    Np *P = np_state ? np_get() : NULL;
+    np_cur = P;
+    uint64_t t0 = P ? np_ns() : 0, t1;
+    if (P) { P->calls++; P->bones[bones & 3]++; }
+    V1P_SCOPE(V1P_N2SETUP);                        /* (--vif1prof: the phases switch this zone) */
     if (cull) {                                    /* VF18 / VF19 as the caller leaves them */
         for (int l = 0; l < 2; l++) { cull_a[l] = cf(r->vf[18].w[l]); cull_b[l] = cf(r->vf[19].w[l]); }
     }
     m2_setup(d);
+    if (P) { t1 = np_ns(); P->ns[0] += t1 - t0; t0 = t1; }
     for (int pass = 0;; pass++) {
+        if (P) { P->passes++; P->sv += ilw(d, 76, 0); P->lv += ilw(d, 76, 3); }
+        if (ff12_v1p_act) ff12_v1p_switch(V1P_N2SKIN);
         m2_skin(d, bones);
-        if (pass) kick(d, 0x22);
+        if (P) { t1 = np_ns(); P->ns[1] += t1 - t0; t0 = t1; }
+        if (ff12_v1p_act) ff12_v1p_switch(V1P_N2STRIP);
+        if (pass) {
+            uint64_t k0 = P ? np_ns() : 0;
+            kick(d, 0x22);
+            if (P) P->ns[4] += np_ns() - k0;
+        }
         u32 v1x;
         if (vs) {                                  /* the GPU forms: no packet */
             if (vs == 2) m2_lit_vs2(d, cull);
@@ -803,6 +880,7 @@ static void m2_exec(uint8_t *d, int kind, const R5900VU0 *r, KickFn kick, Direct
             if (dv) direct_kick(d, (ilw(d, 77, 1) - 2) & 0xFFFF, dv);
             else kick(d, (ilw(d, 77, 1) - 2) & 0xFFFF);
         }
+        if (P) { t1 = np_ns(); P->ns[2] += t1 - t0; t0 = t1; }
         if ((int16_t)ilw(d, 0, 0) <= 0 || pass > 8) break;
         /* the second pass: mem[0].x = 0, depth offset mem[0].z, lighting flag mem[1].w, x negated, the next matrices */
         u32 *m0 = qa(d, 0), *m1 = qa(d, 1);
@@ -1000,6 +1078,7 @@ int ff12_native2_run(R5900VU0 *r, const uint8_t *micro, uint8_t *data, uint64_t 
     }
     run_data = data;
     run_kick = kick;
+    np_img = img;
     int vs = mode == 4 && ff12_gpu_on && ff12_gpu_native2_ok() ? 2 : (mode == 3 || mode == 4) && ff12_gpu_on && ff12_gpu_native_ok();
     m2_exec(data, bones, r, kick_packet, mode == 2 && !ff12_gs_fwd ? &run_dv : NULL, vs);   /* (--gsthread 2: packets) */
     {   /* debug: FF12_N2POISON=1: the registers the microcode would leave (VF01-31, ACC, VI01-15, MAC, Q, P) set to

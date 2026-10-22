@@ -313,6 +313,7 @@ static void gs_frame_dump(uint64_t frame)
 #include "hle_prof.h"
 #include "ff12_gz.h"
 #include "ff12_intake.h"
+#include "ff12_v1p.h"
 #include <stddef.h>
 uint64_t ff12_disp_snap[5];                        /* PMODE, DISPFB1, DISPLAY1, DISPFB2, DISPLAY2 as the present was */
 int ff12_disp_snap_on;                             /* queued (the graphics thread, --gsthread 1) */
@@ -403,6 +404,7 @@ static void to_gif_copy(int path, const uint8_t *d, uint32_t nq)
 }
 void ff12_to_gif(int path, const uint8_t *d, uint32_t nq)
 {
+    V1P_SCOPE_N(gif, path == 2 ? V1P_DIRECT : path == 3 ? V1P_GIF3 : V1P_PATH1);   /* (--vif1prof) */
     B1(ff12_b1_gif(path, d, nq, path == 2 ? ff12_direct_src : path == 3 ? ff12_gif3_src : NULL));
     if (ff12_b2_live) ff12_b2_gif(path, d, nq);    /* --b2: the shadow; its queued batch first at a barrier */
     int nseg = 0;
@@ -412,6 +414,7 @@ void ff12_to_gif(int path, const uint8_t *d, uint32_t nq)
 #ifndef HLE_VITA                                   /* (the zone stack is the GS thread's: not on the VIF1 thread) */
         GZ_SCOPE(inscan);
 #endif
+        V1P_SCOPE(V1P_INTAKE);
         ff12_intake_scan(path, d, nq, path == 2 ? ff12_direct_src : ff12_gif3_src);
         static int tm2 = -1;
         if (tm2 < 0) tm2 = ff12_texmgr_on() >= 2;
@@ -444,6 +447,7 @@ void ff12_to_path1(const uint8_t *vu1mem, uint32_t qw)
 }
 void ff12_to_native_vs(uint64_t prim, const void *u, const void *v, int nv)
 {
+    V1P_SCOPE(V1P_NATSUB);
     if (ff12_b2_live) ff12_b2_native_other(prim);
     B1(ff12_b1_native(0, prim, u, v, nv, NULL, 0));
     if (ff12_gs_fwd) ff12_gsq_native_vs(prim, u, v, nv);
@@ -452,8 +456,11 @@ void ff12_to_native_vs(uint64_t prim, const void *u, const void *v, int nv)
 }
 void ff12_to_native_vs2(uint64_t prim, const void *u, const void *v, int nv, const uint16_t *idx, int ni)
 {
+    V1P_SCOPE(V1P_NATSUB);
     if (ff12_b2_live) {                            /* --b2 2: render mode 2's passes batched on this side */
-        if (ff12_b2_m2(prim, (const BeNative2 *)u, (const VtxN2 *)v, nv, idx, ni)) return;
+        int took;
+        { V1P_SCOPE(V1P_B2); took = ff12_b2_m2(prim, (const BeNative2 *)u, (const VtxN2 *)v, nv, idx, ni); }
+        if (took) return;
         ff12_b2_native_other(prim);
     }
     B1(ff12_b1_native(1, prim, u, v, nv, idx, ni));
@@ -465,7 +472,11 @@ void ff12_to_frame(uint64_t prev, uint64_t frame) { ff12_gsq_frame(prev, frame);
 /* render mode 1's strips (ff12_native.c): --b2 batches them on this side (B2), else as any native call */
 void ff12_to_native_m1(uint64_t prim, const void *u, const void *v, int nv)
 {
-    if (ff12_b2_live && ff12_b2_m1(prim, (const BeNative *)u, (const VtxN *)v, nv)) return;
+    if (ff12_b2_live) {
+        int took;
+        { V1P_SCOPE(V1P_B2); took = ff12_b2_m1(prim, (const BeNative *)u, (const VtxN *)v, nv); }
+        if (took) return;
+    }
     ff12_to_native_vs(prim, u, v, nv);
 }
 
@@ -597,8 +608,14 @@ void ff12_gfx_do(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n, ui
 {
     static uint64_t last_frame;
     int vif0_aside = ch == 0 && ff12_gfxq_on;      /* VIF0 on the game's thread: none of the graphics thread's state */
+    if (ff12_v1p_nwin && ch != 0) {                /* --vif1prof: the frame seen (Vita: vif_main ticks between records) */
+        ff12_v1p_frame = frame;
+        if (!ff12_v1p_depth()) ff12_v1p_tick(frame);
+    }
+    int v1p_rec __attribute__((cleanup(ff12_v1p_end))) = ff12_v1p_act && ch != 0 && !ff12_v1p_depth() ? ff12_v1p_enter(V1P_REC) : -1;   /* (host; Vita: vif_main has it open) */
     if (!gs_mem && !vif0_aside) gs_init();
     if (frame != last_frame && !vif0_aside) {
+        V1P_SCOPE(V1P_FRAME);
         uint64_t prev = last_frame;
         last_frame = frame;
         if (ff12_b2_live) ff12_b2_sync();          /* --b2: the queued batch before the vblank block */
@@ -788,8 +805,15 @@ HLE_FN(ff12_snd_cmd)
    host FF12_B2TEXMB=N), --storeimg 0 (sceGsExecStoreImage leaves its destination as it is, the old
    stub; default 1: the GS memory read back into it, ff12_gs_storeimage), --csm2ovl 1 (a CSM2 CLUT load draws the queued
    batch first only when it may draw on the pages the load reads, as a CSM1 load; the light masks' casters load one
-   with each TEX0; default 0: always, host FF12_CSM2OVL=1) */
+   with each TEX0; default 0: always, host FF12_CSM2OVL=1),
+   debug profiles (off by default): --vif1prof <from>:<frames>[,<from>:<frames>...] (up to 16 windows of vblanks: the
+   VIF1 thread's wall time over each by zone - idle, VIF code parsing, UNPACK, MPG, MSCAL setup, the hand-offs to the GS
+   side (DIRECT, PATH3, PATH1, native batches, B2 records), waits for room in the GS ring, render mode 2's phases - and by
+   VU1 program (image@entry: calls, native calls, time with and without what it calls), logged as VIF1PROF at each
+   window's end; ff12_v1p.h), --kickprof <from>:<frames> (as FF12_KICKPROF: per program kicks, quadwords, vertices),
+   --n2prof <from>:<frames> (as FF12_N2PROF: render mode 2 per image) */
 int ff12_vu1prof_opt, ff12_gsprof_opt, ff12_gsnull_opt;   /* (--gsnull: vita/ff12_gfxq.c) */
+const char *ff12_kickprof_arg, *ff12_n2prof_arg;   /* --kickprof / --n2prof: FF12_KICKPROF / FF12_N2PROF's values */
 int hle_pack_host_arg(int argc, char **argv, int *i)
 {
     if (!strcmp(argv[*i], "--vu1prof") && *i + 1 < argc) { ff12_vu1prof_opt = atoi(argv[++*i]); return 1; }
@@ -821,6 +845,12 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     if (!strcmp(argv[*i], "--intakecmp") && *i + 1 < argc) { extern int ff12_intake_cmp; ff12_intake_cmp = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--gsmem") && *i + 1 < argc) { extern int ff12_gsmem; ff12_gsmem = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--gpureint") && *i + 1 < argc) { extern int ff12_gpu_reint; ff12_gpu_reint = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--vif1prof") && *i + 1 < argc) {
+        if (!ff12_v1p_parse(argv[++*i])) LOG("--vif1prof %s: not understood (<from>:<frames>[,<from>:<frames>...])\n", argv[*i]);
+        return 1;
+    }
+    if (!strcmp(argv[*i], "--kickprof") && *i + 1 < argc) { ff12_kickprof_arg = argv[++*i]; return 1; }
+    if (!strcmp(argv[*i], "--n2prof") && *i + 1 < argc) { ff12_n2prof_arg = argv[++*i]; return 1; }
     if (!strcmp(argv[*i], "--gsprof") && *i + 1 < argc) { ff12_gsprof_opt = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--gsnull") && *i + 1 < argc) { ff12_gsnull_opt = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--gsthread") && *i + 1 < argc) { ff12_gfxq_on = atoi(argv[++*i]); return 1; }

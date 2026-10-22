@@ -9,11 +9,15 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#ifndef CLOCK_THREAD_CPUTIME_ID                     /* (Vita: no thread clock; the debug profiles time by the wall) */
+#define CLOCK_THREAD_CPUTIME_ID CLOCK_MONOTONIC
+#endif
 #include <stddef.h>
 #include "hle.h"
 #include "hle_prof.h"
 #include "ff12_gs.h"
 #include "ff12_intake.h"
+#include "ff12_v1p.h"
 
 extern int ff12_split_on, ff12_split_src;          /* debug: FF12_VIF1SPLIT (pack_main.c) */
 extern uint64_t ff12_split_mscal[2], ff12_split_unpack_qw[2];
@@ -47,14 +51,16 @@ static int cap_kick3c;                             /* debug (FF12_VU1CAP): this 
 /* debug: FF12_KICKPROF=<first frame>:<frames>: per VU1 program (image hash, MSCAL address) the calls, XGKICKs, GIF
    quadwords, primitives' vertices (NLOOP of PRE packed tags) and the PRIM types, logged once at the window's end */
 static uint32_t kp_addr;                           /* the MSCAL address of the call in progress */
-typedef struct { uint64_t img; uint32_t addr; uint64_t calls, kicks, qw, verts, prims[8]; } Kp;
+typedef struct { uint64_t img; uint32_t addr; uint64_t calls, kicks, qw, verts, prims[8], ns, nat; } Kp;   /* ns, nat: b4diag */
 static Kp kp[64];
 static int nkp, kp_state = -1;
 static long long kp_from, kp_n;
 static Kp *kp_cur(void)
 {
     if (kp_state < 0) {
+        extern const char *ff12_kickprof_arg;     /* (--kickprof: the Vita has no environment) */
         const char *e = getenv("FF12_KICKPROF");
+        if (!e) e = ff12_kickprof_arg;
         kp_state = e != NULL;
         if (e) { kp_from = atoll(e); const char *c = strchr(e, ':'); kp_n = c ? atoll(c + 1) : 600; }
     }
@@ -64,9 +70,10 @@ static Kp *kp_cur(void)
         for (int i = 0; i < nkp; i++)
             for (int j = i + 1; j < nkp; j++) if (kp[j].qw > kp[i].qw) { Kp t = kp[i]; kp[i] = kp[j]; kp[j] = t; }
         for (int i = 0; i < nkp; i++)
-            LOG("KICKPROF %016llx@%x: calls %llu kicks %llu qw %llu verts %llu; prim types pt/ln/ls/tri/strip/fan/spr: "
+            LOG("KICKPROF %016llx@%x: calls %llu native %llu us %llu kicks %llu qw %llu verts %llu; prim types pt/ln/ls/tri/strip/fan/spr: "
                 "%llu %llu %llu %llu %llu %llu %llu\n", (unsigned long long)kp[i].img, kp[i].addr,
-                (unsigned long long)kp[i].calls, (unsigned long long)kp[i].kicks, (unsigned long long)kp[i].qw,
+                (unsigned long long)kp[i].calls, (unsigned long long)kp[i].nat, (unsigned long long)(kp[i].ns / 1000),
+                (unsigned long long)kp[i].kicks, (unsigned long long)kp[i].qw,
                 (unsigned long long)kp[i].verts, (unsigned long long)kp[i].prims[0], (unsigned long long)kp[i].prims[1],
                 (unsigned long long)kp[i].prims[2], (unsigned long long)kp[i].prims[3], (unsigned long long)kp[i].prims[4],
                 (unsigned long long)kp[i].prims[5], (unsigned long long)kp[i].prims[6]);
@@ -132,6 +139,7 @@ void rt_vu1_xgkick(R5900Ctx *c, uint32_t qw)
     ff12_native2_kick(data, qw);                   /* FF12_NATIVE2=check */
     ff12_native6e8_kick(data, qw);                 /* FF12_NATIVE6E8=check */
     PZ_SCOPE(path1);                               /* the GS's intake of the packet (apart from the VU1 code) */
+    V1P_SCOPE(V1P_PATH1);
     ff12_to_path1(data, qw);
 }
 
@@ -330,9 +338,23 @@ static int vu1_ran(int r, uint32_t addr)
     return 1;
 }
 
-static void mscal(uint32_t addr)
+static int kp_last_nat;                           /* b4diag: the call just made was a native render mode */
+static void mscal_body(uint32_t addr);
+static void mscal(uint32_t addr)                  /* b4diag: FF12_KICKPROF also times each call (native or not) */
+{
+    if (kp_state != 1) { mscal_body(addr); return; }
+    struct timespec a, b;
+    kp_last_nat = 0;
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &a);
+    mscal_body(addr);
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &b);
+    Kp *k = kp_cur();
+    if (k) { k->ns += (uint64_t)(b.tv_sec - a.tv_sec) * 1000000000ull + (uint64_t)(b.tv_nsec - a.tv_nsec); k->nat += kp_last_nat; }
+}
+static void mscal_body(uint32_t addr)
 {
     PZ_SCOPE(vu1);
+    V1P_SCOPE(V1P_MSCAL);                          /* (--vif1prof) */
     top = tops;
     itop = itops;
     dbf ^= 1;
@@ -382,6 +404,7 @@ static void mscal(uint32_t addr)
     int n6chk = ff12_native6e8_pre(&vu1, micro, data, img_hash, addr, top, lp ? lp->run : NULL);   /* FF12_NATIVE6E8=check */
     extern int ff12_native_run(R5900VU0 *r, const uint8_t *micro, uint8_t *data, uint64_t img, uint32_t addr,
                                uint32_t top, void (*kick)(uint32_t qw));
+    V1P_PROG(img_hash, addr);                      /* (--vif1prof: the program's slot from here) */
     int nat;
     {
         PZ_SCOPE(native);
@@ -391,6 +414,8 @@ static void mscal(uint32_t addr)
     }
     if (nat) {                                     /* a native render mode (FF12_NATIVE) */
         ff12_vu1_stats[1]++;
+        kp_last_nat = 1;                           /* b4diag */
+        if (ff12_v1p_act) ff12_v1p_prog_native();
         return;
     }
     static int vprof = -1;                         /* debug: FF12_VU1PROF: time by program (every 600 frames) */
@@ -818,6 +843,7 @@ static void vif1_cmd(uint32_t w, const uint32_t *d, const uint8_t *dsrc)
         case 0x31: memcpy(col, d, 16); break;
         case 0x4A: {
             PZ_SCOPE(vifmpg);
+            V1P_SCOPE(V1P_MPG);
             uint32_t a = (imm * 8u) & 0x3FFF, nb = 8u * (num ? num : 256);
             if (a + nb <= 0x4000) {                              /* the same program again: nothing to hash */
                 if (memcmp(micro + a, d, nb)) { memcpy(micro + a, d, nb); mpg_note(a, d, nb, 1); }
@@ -838,7 +864,7 @@ static void vif1_cmd(uint32_t w, const uint32_t *d, const uint8_t *dsrc)
             ff12_direct_buf = ff12_direct_src = NULL;
             break;
         default:
-            if (cmd >= 0x60) { PZ_SCOPE(vifunpk); unpack(cmd, num, imm, d); }
+            if (cmd >= 0x60) { PZ_SCOPE(vifunpk); V1P_SCOPE(V1P_UNPACK); unpack(cmd, num, imm, d); }
             break;
         }
     }
@@ -877,6 +903,7 @@ int ff12_vif1_fifo_copy;                           /* --vif1fifo 1: the old way 
 void ff12_vif1_data(const uint8_t *p, uint32_t nwords)
 {
     PZ_SCOPE(vif1);
+    V1P_SCOPE(V1P_VIF);
     if (!micro) vu1_init();
     if (fifo_n && nwords && !((uintptr_t)p & 3) && !ff12_vif1_fifo_copy) {
         /* the FIFO holds the start of one command (vif1_run leaves no more): when only its code is there (a DMA tag's

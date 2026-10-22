@@ -26,6 +26,7 @@
 #include "ff12_gz.h"
 #include "ff12_b2.h"
 #include "ff12_intake.h"
+#include "ff12_v1p.h"
 
 #define Q_BYTES (16u << 20)
 #define Q_CHUNK (256u << 10)                       /* data bytes per record at most */
@@ -70,6 +71,7 @@ static int q_room(const Q *q, uint32_t need) { return Q_BYTES - (q->head - q->ta
 static void q_wait_room(Q *q, uint32_t need)
 {
     if (q_room(q, need)) return;
+    int vp = ff12_v1p_act && q == &q2 ? ff12_v1p_enter(V1P_RINGWAIT) : -1;   /* (--vif1prof: the VIF1 thread's waits) */
     SceUInt64 t0 = sceKernelGetProcessTimeWide();
     q->waits++;
     for (;;) {
@@ -80,6 +82,7 @@ static void q_wait_room(Q *q, uint32_t need)
         if (q_room(q, need)) break;
     }
     q->wait_us += sceKernelGetProcessTimeWide() - t0;
+    if (vp >= 0) ff12_v1p_leave(vp);
 }
 static void q_wake(Q *q) { mb(); if (q->cons_sleep) sceKernelSignalSema(q->sem_data, 1); }
 /* room for a record of `bytes` (header included, a multiple of 64) at the head, contiguous */
@@ -287,8 +290,13 @@ static int vif_main(SceSize args, void *argp)
     const Rec *r;
     uint64_t t0 = now_us();
     for (;;) {
-        if (q1.head == q1.tail) bat_flush(&q2, &b2);   /* out of work: what is batched goes to the GS thread */
+        if (q1.head == q1.tail) {                  /* out of work: what is batched goes to the GS thread */
+            V1P_SCOPE(V1P_REC);
+            bat_flush(&q2, &b2);
+        }
         if ((r = q_next(&q1)) == NULL) break;
+        if (ff12_v1p_nwin) ff12_v1p_tick(ff12_v1p_frame);   /* --vif1prof: windows open / close between records */
+        int vp = ff12_v1p_act ? ff12_v1p_enter(V1P_REC) : -1;
         uint64_t t1 = now_us();
         if (store_idle_from) {                     /* the first record after a store: how long this thread (the
                                                       bottleneck) had nothing to do - the store's real cost here */
@@ -308,10 +316,12 @@ static int vif_main(SceSize args, void *argp)
         }
         case R_TAG: ff12_gfx_do((int)r->a, (const uint8_t *)(r + 1), NULL, 0, r->frame); break;
         case R_PRESENT:
+            if (ff12_v1p_act) ff12_v1p_switch(V1P_FRAME);
             if (ff12_b2_live) ff12_b2_sync();      /* --b2: the queued batch before the present */
             if (ff12_gs_fwd) fwd(r); else do_present(r);
             break;
         case R_STORE:
+            if (ff12_v1p_act) ff12_v1p_switch(V1P_FRAME);
             gs_store_split.t_vif = ff12_split_now();   /* (the STOREIMG line: the VIF1 thread's part of the wait) */
             if (ff12_b2_live) ff12_b2_sync();      /* --b2: the queued batch before the read */
             if (ff12_gs_fwd) fwd(r); else store_do(r);
@@ -337,6 +347,7 @@ static int vif_main(SceSize args, void *argp)
         t0 = now_us();
         st_vif.busy[slot(r)] += t0 - t1;
         q_done(&q1, r);
+        if (vp >= 0) ff12_v1p_leave(vp);
     }
     bat_flush(&q2, &b2);
     LOG("GS threads: the VIF1 thread stopped\n");
