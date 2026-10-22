@@ -4279,6 +4279,42 @@ int ff12_gpu_pending_overlaps(uint32_t page, int npages)
         }
     return 0;
 }
+/* --csm2ovl 1 (ff12_gs.c): as ff12_gpu_pending_overlaps, but a CLUT on the batch target's pages (its 512 lines) counts
+   only when it is on the pages the batch can draw: its scissor (and its box, vertices in pixels) - the GPU draws
+   nothing outside the scissor. why: 0 none, 1 two-pass without a box, 2 samples its target, 3 under the scissor / box */
+int ff12_gpu_pending_overlaps_box(uint32_t page, int npages, int *why)
+{
+    *why = 0;
+    if (!nbv && !nnv) return 0;
+    if (!bkey_ok) { *why = 1; return 1; }
+    uint32_t fbp = (uint32_t)(bkey.frame & 511), fbw = (uint32_t)((bkey.frame >> 16) & 63);
+    uint32_t span = (fbw ? fbw : 1) * (RT_H / 32);
+    if (two_pass(&bkey) && (nnv || bb_x0 < -1e8f) && !(nnv && clutrun_on() && sg_n < MAX_RUN - 1)) { *why = 1; return 1; }
+    if ((bkey.prim_bits & 16) && ((((uint32_t)(bkey.tex0 & 0x3FFF) >> 5) - fbp) & 511) < span) { *why = 2; return 1; }
+    int in = 0;
+    for (int k = 0; k < npages && !in; k++) in = (((page + (uint32_t)k) - fbp) & 511) < span;
+    if (!in) return 0;
+    int sx0 = (int)(bkey.scissor & 2047), sx1 = (int)((bkey.scissor >> 16) & 2047);
+    int sy0 = (int)((bkey.scissor >> 32) & 2047), sy1 = (int)((bkey.scissor >> 48) & 2047);
+    int x0 = sx0, y0 = sy0, x1 = sx1, y1 = sy1;
+    if (!nnv && bb_x0 > -1e8f) {
+        int bx0 = (int)ceilf(bb_x0 - 0.5f), by0 = (int)ceilf(bb_y0 - 0.5f);
+        int bx1 = (int)ceilf(bb_x1 - 0.5f) - 1, by1 = (int)ceilf(bb_y1 - 0.5f) - 1;
+        if (bx0 > x0) x0 = bx0;
+        if (by0 > y0) y0 = by0;
+        if (bx1 < x1) x1 = bx1;
+        if (by1 < y1) y1 = by1;
+    }
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > (int)(fbw ? fbw : 1) * 64 - 1) x1 = (int)(fbw ? fbw : 1) * 64 - 1;
+    if (y1 > RT_H - 1) y1 = RT_H - 1;
+    po_page = page; po_np = npages; po_hit = 0;
+    if (x1 >= x0 && y1 >= y0)
+        for_pages(fbp * 32, fbw, (int)((bkey.frame >> 24) & 63), x0, y0, x1 - x0 + 1, y1 - y0 + 1, po_acc);
+    if (po_hit) *why = 3;
+    return po_hit;
+}
 /* the queued batch stays queued over a CLUT load that changed nothing (after ff12_gpu_pending_overlaps said 0) */
 void ff12_gpu_soft_boundary(void)
 {

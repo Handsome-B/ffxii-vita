@@ -786,7 +786,9 @@ HLE_FN(ff12_snd_cmd)
    identity, decoded once from their data; CLUT loads from their data; exact; default 0, host FF12_B2TEX=N; host debug
    FF12_B2TEX_CHECK=1 compares each such texture with GS memory's), --b2texmb N (those textures' budget, MB, default 12,
    host FF12_B2TEXMB=N), --storeimg 0 (sceGsExecStoreImage leaves its destination as it is, the old
-   stub; default 1: the GS memory read back into it, ff12_gs_storeimage) */
+   stub; default 1: the GS memory read back into it, ff12_gs_storeimage), --csm2ovl 1 (a CSM2 CLUT load draws the queued
+   batch first only when it may draw on the pages the load reads, as a CSM1 load; the light masks' casters load one
+   with each TEX0; default 0: always, host FF12_CSM2OVL=1) */
 int ff12_vu1prof_opt, ff12_gsprof_opt, ff12_gsnull_opt;   /* (--gsnull: vita/ff12_gfxq.c) */
 int hle_pack_host_arg(int argc, char **argv, int *i)
 {
@@ -799,6 +801,7 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     if (!strcmp(argv[*i], "--gpubusy") && *i + 1 < argc) { extern int ff12_gpu_busy_opt; ff12_gpu_busy_opt = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--nativevs") && *i + 1 < argc) { extern int ff12_native_vs_opt; ff12_native_vs_opt = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--native2") && *i + 1 < argc) { extern int ff12_native2_opt; ff12_native2_opt = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--csm2ovl") && *i + 1 < argc) { extern int ff12_csm2ovl; ff12_csm2ovl = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--native6e8") && *i + 1 < argc) { extern int ff12_native6e8_opt; ff12_native6e8_opt = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--shuffle") && *i + 1 < argc) { extern int ff12_gpu_shuffle_opt; ff12_gpu_shuffle_opt = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--shadows") && *i + 1 < argc) { extern int ff12_shadows; ff12_shadows = atoi(argv[++*i]); return 1; }

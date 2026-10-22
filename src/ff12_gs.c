@@ -2171,6 +2171,11 @@ uint64_t gs_clut_noflush;                          /* CLUT loads that left the q
 typedef struct { uint64_t key, nkey; uint32_t v[256]; } ClutMemo;
 static ClutMemo clut_memo[CLUT_MEMO];
 uint64_t gs_clut_memo[2];                          /* --texpool: CLUT loads remembered, not */
+/* --csm2ovl 1 (host FF12_CSM2OVL=1, default 0): a CSM2 CLUT load draws the queued batch first only when that batch may
+   draw on the pages the load reads (the CSM1 loads' rule; the light masks' casters load a CSM2 CLUT with each TEX0),
+   else the batch stays and is drawn first only if the CLUT then changes; default 0: every CSM2 load draws it first */
+int ff12_csm2ovl = -1;
+uint64_t ff12_csm2ovl_kept, ff12_csm2ovl_why[5];
 static void clut_load(uint64_t tex0)
 {
     PZ_SCOPE(gsclut);
@@ -2189,7 +2194,35 @@ static void clut_load(uint64_t tex0)
         if (always < 0) { const char *e = getenv("FF12_CLUTFLUSH"); always = e && !strcmp(e, "1"); }
         extern int ff12_gpu_pending_overlaps(uint32_t page, int npages);
         extern void ff12_gpu_flush_r(int why);
-        if (always || csm) ff12_gpu_flush_r(3);
+        if (ff12_csm2ovl < 0) { const char *e = getenv("FF12_CSM2OVL"); ff12_csm2ovl = e ? atoi(e) : 0; }
+        if (always || (csm && ff12_csm2ovl <= 0)) ff12_gpu_flush_r(3);
+        else if (csm) {                            /* --csm2ovl 1: the pages the loop below reads, as a CSM1 load's */
+            uint64_t tc = gs_regs.texclut;     /* x y bw as rd_pix gets them below: CT32 / CT24 bw 1, 64 x 32 pages; */
+            int c32 = cpsm == CT32 || cpsm == CT24;   /* CT16 / CT16S bw TEXCLUT.CBW, 64 x 64 pages */
+            int x0 = (int)(tc & 63) * 16, x1 = x0 + n - 1, y = (int)((tc >> 12) & 1023);
+            uint32_t bw = c32 ? 1 : (uint32_t)(tc & 63), row = (uint32_t)(y >> (c32 ? 5 : 6)) * bw;
+            uint32_t p0 = row + (uint32_t)(x0 >> 6), p1 = row + (uint32_t)(x1 >> 6);
+            int np = (int)(p1 - p0) + 1 + ((cbp & 31) != 0);   /* (a base inside a page: the next one too) */
+            extern int ff12_gpu_pending_overlaps_box(uint32_t page, int npages, int *why);
+            int why = 4;
+            /* the pages read: the 16 x 16 at CBP ff12_gpu_mem_read takes below (as a CSM1 load's two pages), and the
+               line rd_pix reads for a CPSM it reads (another CPSM, e.g. 15: rd_pix reads no memory, the entries are 0) */
+            int rdfmt = c32 || cpsm == CT16 || cpsm == CT16S;
+            if (np > 16 || ff12_gpu_pending_overlaps_box((cbp >> 5) & 511, 2, &why) ||
+                (rdfmt && ff12_gpu_pending_overlaps_box(((cbp >> 5) + p0) & 511, np, &why)))
+                ff12_gpu_flush_r(3);
+            else { pend = 1; ff12_csm2ovl_kept++; }
+            ff12_csm2ovl_why[why]++;
+            static uint64_t said;
+            if (hle_frame / 600 != said) {
+                said = hle_frame / 600;
+                LOG("CSM2OVL f%llu: CSM2 CLUT loads drawn first: two-pass without a box %llu, the batch samples its target "
+                    "%llu, under its scissor / box %llu, other %llu; not drawn first %llu (no overlap %llu)\n", (unsigned long long)hle_frame,
+                    (unsigned long long)ff12_csm2ovl_why[1], (unsigned long long)ff12_csm2ovl_why[2],
+                    (unsigned long long)ff12_csm2ovl_why[3], (unsigned long long)ff12_csm2ovl_why[4],
+                    (unsigned long long)ff12_csm2ovl_kept, (unsigned long long)ff12_csm2ovl_why[0]);
+            }
+        }
         else if (ff12_gpu_pending_overlaps(cbp >> 5, 2)) ff12_gpu_flush_r(1);
         else pend = 1;
     }
