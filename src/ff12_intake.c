@@ -36,6 +36,7 @@
 #include <time.h>
 #include "hle.h"
 #include "ff12_intake.h"
+#include "ff12_v1f.h"
 
 int ff12_intake = -1;
 int ff12_intake_mb = -1;
@@ -97,7 +98,7 @@ int ff12_intake_on(void)
 uint64_t ff12_in_gif[4], ff12_in_img[4], ff12_in_trx[6];
 /* producer counters by PATH (2, 3); written by the producer only, read by the stats (a torn read on a 32-bit core is
    possible and harmless: display only) */
-enum { C_SEEN, C_SKIP, C_HIT, C_CHG, C_NEW, C_NOCACHE, C_BACKOFF, C_EVB, C_EVP, C_HINT, C_CMP, C_HASH, C_COPY, C_N };
+enum { C_SEEN, C_SKIP, C_HIT, C_CHG, C_NEW, C_NOCACHE, C_BACKOFF, C_EVB, C_EVP, C_HINT, C_CMP, C_HASH, C_COPY, C_KNOWN, C_N };
 static uint64_t pc[4][C_N];
 static uint64_t pr_bytes_max, pr_us, pr_calls, pr_malloc;
 #define PC(path, c) pc[path][c]
@@ -157,6 +158,8 @@ typedef struct {
     uint8_t valid;                                 /* data is one upload's (0 while being rewritten) */
     uint8_t hok;                                   /* H is data's hash */
     uint8_t fails, skip;                           /* changed uploads in a row; uploads left before the next compare */
+    uint32_t cser, coff;                           /* --vif1fast (V1F_CHK): data are bytes [coff, coff + len) of the
+                                                      game's chunk content cser (0: not known) */
 } Ent;
 #define EN 4096                                    /* entries (open addressing, 8 probes) */
 #define IDLE_F 2u                                  /* an entry used in the last IDLE_F vblanks is not evicted */
@@ -331,6 +334,138 @@ static int same_old(const uint8_t *a, const uint8_t *b, size_t n)
     return memcmp(a + i, b + i, n - i) == 0;
 }
 
+/* ------------------------------------------------------------------ --vif1fast (V1F_CHK): the game's chunks
+   Where the game's thread hands a DMA transfer's data on (Vita: copied into the VIF1 thread's ring, ff12_gfxq_put;
+   host: before ff12_gfx_do), a chunk of CK_MIN bytes or more is compared with the last data sent from the same EE
+   address and size, kept here: its content serial stays when every byte is equal, else the copy is rewritten and the
+   chunk gets a new serial. The VIF1 side gets the serial with the data (ff12_chunk_cur); an --intake 2/3 entry whose
+   data were bytes [off, off + len) of content serial S, re-sent as the same bytes of a chunk with serial S, is equal
+   without a compare: the VIF1 thread's two-stream compare of the upload becomes a compare of the ring copy (just
+   written, in the cache) with this copy on the game's thread. Exact: a serial names one content, and the compare is
+   made on the bytes the VIF1 side reads (the ring copy). Chunks no upload was found in (UNPACK data) are left alone
+   after CK_TRY sends, tried again every 256 (the VIF1 side marks the serials it used: ck_used, a hint). */
+#define CK_N 4096
+#define CK_MIN 1024u
+#define CK_TRY 8                                   /* (the VIF1 side may be a few frames behind) */
+#define CK_U 16384
+typedef struct {
+    const uint8_t *key;                            /* EE address (NULL: a free slot) */
+    uint32_t n, ser, lastf, sends;
+    uint8_t *copy;                                 /* NULL: left alone */
+    uint8_t useful;
+    int16_t prev, next;
+} Chk;
+static Chk cks[CK_N];
+static int ck_head = -1, ck_tail = -1;
+static size_t ck_bytes, ck_budget;
+static uint32_t ck_serial;
+int ff12_v1f_chunk_mb = -1;                        /* --vif1chunkmb N (host FF12_VIF1CHUNK_MB), default 8 */
+static volatile uint32_t ck_used[CK_U];            /* (written by the VIF1 side, read by the game's thread: hints) */
+static uint32_t ck_ser;                            /* the VIF1 side's current chunk (ff12_chunk_cur) */
+static const uint8_t *ck_base, *ck_end;
+static uint64_t ck_st[8];                          /* notes, equal, changed, new, left alone, evicted, bytes compared,
+                                                      no room */
+static void ck_unlink(Chk *e)
+{
+    int i = (int)(e - cks);
+    if (e->prev >= 0) cks[e->prev].next = e->next; else if (ck_head == i) ck_head = e->next;
+    if (e->next >= 0) cks[e->next].prev = e->prev; else if (ck_tail == i) ck_tail = e->prev;
+    e->prev = e->next = -1;
+}
+static void ck_front(Chk *e)
+{
+    int i = (int)(e - cks);
+    if (ck_head == i) return;
+    ck_unlink(e);
+    e->next = (int16_t)ck_head;
+    if (ck_head >= 0) cks[ck_head].prev = (int16_t)i;
+    ck_head = i;
+    if (ck_tail < 0) ck_tail = i;
+}
+static void ck_drop(Chk *e)                        /* its copy freed (the slot kept) */
+{
+    if (!e->copy) return;
+    free(e->copy);
+    e->copy = NULL;
+    ck_bytes -= e->n;
+    ck_unlink(e);
+}
+static uint32_t ck_new_ser(void) { if (++ck_serial == 0) ck_serial = 1; return ck_serial; }
+static int same(const uint8_t *a, const uint8_t *b, size_t n);
+uint32_t ff12_chunk_note(const uint8_t *key, const uint8_t *bytes, uint32_t n)
+{
+    if (n < CK_MIN || !ff12_v1f(V1F_CHK) || ff12_intake_on() < 2) return 0;
+    if (!ck_budget) {
+        if (ff12_v1f_chunk_mb <= 0) ff12_v1f_chunk_mb = envi("FF12_VIF1CHUNK_MB", 8);
+        ck_budget = (size_t)(ff12_v1f_chunk_mb > 0 ? ff12_v1f_chunk_mb : 8) << 20;
+        for (int i = 0; i < CK_N; i++) cks[i].prev = cks[i].next = -1;
+        LOG("VIF1: --vif1fast chunks: %d MB\n", (int)(ck_budget >> 20));
+    }
+    if (n > ck_budget / 8) return 0;
+    ck_st[0]++;
+    uint32_t h = (uint32_t)(uintptr_t)key * 0x9E3779B1u ^ n * 0x85EBCA77u, now = frame_now();
+    h = (h ^ (h >> 15)) * 0x2C1B3C6Du;
+    uint32_t s0 = (h >> 12) % CK_N;
+    Chk *e = NULL, *empty = NULL, *victim = NULL;
+    for (int k = 0; k < 8; k++) {
+        Chk *c = &cks[(s0 + (uint32_t)k) % CK_N];
+        if (!c->key) { if (!empty) empty = c; continue; }
+        if (c->key == key && c->n == n) { e = c; break; }
+        if (!victim || (int32_t)(c->lastf - victim->lastf) < 0) victim = c;
+    }
+    if (e) {
+        e->lastf = now;
+        e->sends++;
+        if (!e->useful && e->copy && ck_used[e->ser & (CK_U - 1)] == e->ser) e->useful = 1;
+        if (!e->useful && e->sends >= CK_TRY) {    /* no upload found in it: left alone (tried again later) */
+            if (e->copy) { ck_drop(e); ck_st[4]++; }
+            if (e->sends < CK_TRY + 256) return 0;
+            e->sends = 1;
+        }
+        if (e->copy) {
+            ck_front(e);
+            ck_st[6] += n;
+            if (same(e->copy, bytes, n)) { ck_st[1]++; return e->ser; }
+            memcpy(e->copy, bytes, n);
+            ck_st[2]++;
+            return e->ser = ck_new_ser();
+        }
+    } else {
+        e = empty;
+        if (!e) {                                  /* the probes are full: the least recently sent, if idle */
+            if (!victim || now - victim->lastf < IDLE_F) { ck_st[7]++; return 0; }
+            ck_drop(victim);
+            ck_st[5]++;
+            e = victim;
+        }
+        memset(e, 0, sizeof *e);
+        e->prev = e->next = -1;
+        e->key = key;
+        e->n = n;
+        e->lastf = now;
+        e->sends = 1;
+    }
+    while (ck_bytes + n > ck_budget) {             /* over the budget: the least recently sent anywhere, if idle */
+        Chk *o = ck_tail >= 0 ? &cks[ck_tail] : NULL;
+        if (!o || o == e || now - o->lastf < IDLE_F) { ck_st[7]++; return 0; }
+        ck_drop(o);
+        ck_st[5]++;
+    }
+    e->copy = malloc(n);
+    if (!e->copy) { ck_st[7]++; return 0; }
+    memcpy(e->copy, bytes, n);
+    ck_bytes += n;
+    ck_front(e);
+    ck_st[3]++;
+    return e->ser = ck_new_ser();
+}
+void ff12_chunk_cur(uint32_t ser, const uint8_t *base, uint32_t n)
+{
+    ck_ser = ser;
+    ck_base = base;
+    ck_end = base + n;
+}
+
 /* ------------------------------------------------------------------ the producer's walk of the GIF stream */
 typedef struct { int active; uint32_t nloop, nreg, flg, regi, skipq, admask; uint64_t regs; } SG;   /* skipq: quadwords that
                                                    cannot write a transfer register; admask: the A+D descriptors */
@@ -343,6 +478,8 @@ typedef struct {
     int cmp;                                       /* still equal to e's data so far */
     int hash;                                      /* this upload's hash made here */
     int found;                                     /* e held an earlier upload's data (a compare was made) */
+    uint32_t cser, coff;                           /* this upload's bytes: those of chunk content cser at coff (0: no) */
+    int known;                                     /* e's data are that chunk content's: equal, nothing to compare */
 } ST;
 static SG sg[4];
 static ST st[4];
@@ -362,7 +499,7 @@ static int bits_of(int psm)
 static void trx_begin(int path, uint64_t dir)
 {
     ST *t = &st[path];
-    if (t->on && t->e && !t->cmp) t->e->valid = 0; /* (an unfinished rewrite) */
+    if (t->on && t->e && !t->cmp) { t->e->valid = 0; t->e->cser = 0; }   /* (an unfinished rewrite) */
     t->on = 0;
     pin[path] = t->e = NULL;
     t->ord++;
@@ -383,6 +520,13 @@ static void trx_bytes(int path, const uint8_t *p, size_t k, const uint8_t *src, 
     if (!t->on) return;
     if (t->done == 0) {                            /* the first data: its source is the key */
         t->hash = in_state != 3;
+        t->cser = 0;
+        t->known = 0;
+        if (ck_ser && k >= t->len && p >= ck_base && t->len <= (size_t)(ck_end - p)) {   /* all of it in a known chunk */
+            t->cser = ck_ser;
+            t->coff = (uint32_t)(p - ck_base);
+            ck_used[ck_ser & (CK_U - 1)] = ck_ser; /* (the game's thread's hint: this chunk holds an upload) */
+        }
         if (in_state >= 2) {
             int found;
             Ent *e = ent_get(path, src, t->bb, t->pos, t->rg, t->len, &found);
@@ -394,19 +538,22 @@ static void trx_bytes(int path, const uint8_t *p, size_t k, const uint8_t *src, 
             t->e = e;
             pin[path] = e;
             t->cmp = t->found = e && found;
-            if (e && !found) e->valid = 0;
+            if (e && !found) { e->valid = 0; e->cser = 0; }
+            t->known = t->cmp && t->cser && e->cser == t->cser && e->coff == t->coff;
         }
         if (!t->hash && !t->e) { t->on = 0; return; }   /* (--intake 3: left to the GS side) */
     }
     size_t r = t->len - t->done, m = k < r ? k : r;
     if (t->cmp) {
-        PC(path, C_CMP) += m;
-        if (same(t->e->data + t->done, p, m)) {
+        if (t->known) PC(path, C_KNOWN) += m;     /* (the game's thread compared this chunk with its last content) */
+        else PC(path, C_CMP) += m;
+        if (t->known || same(t->e->data + t->done, p, m)) {
             if (rb && m == k) { *rb = t->e->buf; *roff = t->done; }
             goto adv;
         }
         t->cmp = 0;                                /* differs: the equal prefix from the copy, the rest below */
         t->e->valid = 0;
+        t->e->cser = 0;
         if (t->hash) {
             t->H = hash_pf(FF12_IMG_H0, t->e->data, t->done / 8);
             PC(path, C_HASH) += t->done;
@@ -414,6 +561,7 @@ static void trx_bytes(int path, const uint8_t *p, size_t k, const uint8_t *src, 
     }
     if (t->e && !ent_own(t->e, t->done)) {      /* (no memory for a copy of its own: not cached this time) */
         t->e->valid = 0;
+        t->e->cser = 0;
         t->e = NULL;
         pin[path] = NULL;
     }
@@ -435,9 +583,13 @@ adv:
         t->H = e->H;
         e->fails = 0;
         give = 1;
+        e->cser = t->cser;                         /* (its data are this upload's bytes) */
+        e->coff = t->coff;
         PC(path, C_HIT)++;
     } else if (e) {
         e->valid = 1;
+        e->cser = t->cser;
+        e->coff = t->coff;
         e->hok = (uint8_t)t->hash;
         if (t->hash) e->H = t->H;
         if (t->found) {                            /* changed: back off */
@@ -596,7 +748,8 @@ void ff12_intake_stats(void)
 {
     if (!in_state) return;
     static const char *const cn[C_N] = {"seen", "small/off", "hits", "changed", "new", "not cached", "backed off",
-                                        "evicted (budget)", "evicted (probe)", "hints", "cmp KB", "hashed KB", "copied KB"};
+                                        "evicted (budget)", "evicted (probe)", "hints", "cmp KB", "hashed KB", "copied KB",
+                                        "known equal KB"};
     for (int p = 2; p <= 3; p++) {
         char l[512];
         int o = snprintf(l, sizeof l, "GS intake PATH%d (producer):", p);
@@ -611,6 +764,12 @@ void ff12_intake_stats(void)
         (unsigned long long)(ent_budget >> 10), (unsigned long long)pr_malloc, (unsigned long long)pr_calls,
         (unsigned long long)(pr_us / 1000), (unsigned long long)ff12_in_trx[0], (unsigned long long)(ff12_in_trx[1] >> 10),
         (unsigned long long)(ff12_in_trx[2] >> 10), (unsigned long long)ff12_in_trx[3], (unsigned long long)ff12_in_trx[4]);
+    if (ck_st[0])
+        LOG("GS intake: --vif1fast chunks (the game's thread): notes %llu, equal %llu, changed %llu, new %llu, left alone %llu, "
+            "evicted %llu, no room %llu, compared %llu KB, cache %llu KB\n", (unsigned long long)ck_st[0],
+            (unsigned long long)ck_st[1], (unsigned long long)ck_st[2], (unsigned long long)ck_st[3],
+            (unsigned long long)ck_st[4], (unsigned long long)ck_st[5], (unsigned long long)ck_st[7],
+            (unsigned long long)(ck_st[6] >> 10), (unsigned long long)(ck_bytes >> 10));
     if (tm_state > 0)
         LOG("GS texmgr (--texmgr %d): producer references %llu (%llu KB not copied on), copies on write %llu, copies made "
             "%llu, check mismatches %llu; GS side: captures by reference %llu (%llu KB not copied), copied %llu; copies "

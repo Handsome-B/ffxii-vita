@@ -10,6 +10,7 @@
 #include "hle.h"
 #include "ff12_b2.h"
 #include "ff12_icount.h"
+#include "ff12_v1f.h"
 
 /* boot, after the IOP: the pack's modules (renderer boundary, tunables), its code-overlay table:
  *     rc_overlay_lookup[id] = ov<id>_rc_lookup; rc_overlay_lo / rc_overlay_hi = the overlay window */
@@ -488,8 +489,11 @@ void ff12_gfx_do(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n, ui
 void hle_pack_gfx(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n)
 {
     if (ch != 0 && ff12_gfxq_on && ff12_gfxq_put && ff12_gfxq_put(ch, tag, data, n)) return;
+    uint32_t ser = ch != 0 && !tag ? ff12_chunk_note(data, data, 16 * n) : 0;   /* --vif1fast: the chunk's content */
+    if (ser) ff12_chunk_cur(ser, data, 16 * n);
     if (ch != 0) ICW(ff12_ic_all, ff12_ic_n_all, ff12_gfx_do(ch, tag, data, n, hle_frame));   /* (host FF12_ICOUNT) */
     else ff12_gfx_do(ch, tag, data, n, hle_frame);
+    if (ser) ff12_chunk_cur(0, NULL, 0);
 }
 
 /* once per vblank with graphics, before its first transfer (prev: the vblank before): stats and debug views. On the
@@ -805,7 +809,12 @@ HLE_FN(ff12_snd_cmd)
    host FF12_B2TEXMB=N), --storeimg 0 (sceGsExecStoreImage leaves its destination as it is, the old
    stub; default 1: the GS memory read back into it, ff12_gs_storeimage), --csm2ovl 1 (a CSM2 CLUT load draws the queued
    batch first only when it may draw on the pages the load reads, as a CSM1 load; the light masks' casters load one
-   with each TEX0; default 0: always, host FF12_CSM2OVL=1),
+   with each TEX0; default 0: always, host FF12_CSM2OVL=1), --vif1fast 1 (the VIF1 thread's data paths cheaper, exact:
+   its input prefetched, the B2 shadow walked by GIF tags, B2 records written in the GS ring, a render mode 1 call's
+   key reused from the call before when no register it reads changed, the game's thread naming each DMA chunk's
+   content so that an upload re-sent unchanged is not compared on the VIF1 thread (--vif1chunkmb N: its copies, MB,
+   default 8); default 0, host FF12_VIF1FAST=1; --vif1fastmask M picks parts, ff12_v1f.h; --vif1pf N: how
+   far ahead the input is read, bytes, default 512),
    debug profiles (off by default): --vif1prof <from>:<frames>[,<from>:<frames>...] (up to 16 windows of vblanks: the
    VIF1 thread's wall time over each by zone - idle, VIF code parsing, UNPACK, MPG, MSCAL setup, the hand-offs to the GS
    side (DIRECT, PATH3, PATH1, native batches, B2 records), waits for room in the GS ring, render mode 2's phases - and by
@@ -813,6 +822,21 @@ HLE_FN(ff12_snd_cmd)
    window's end; ff12_v1p.h), --kickprof <from>:<frames> (as FF12_KICKPROF: per program kicks, quadwords, vertices),
    --n2prof <from>:<frames> (as FF12_N2PROF: render mode 2 per image) */
 int ff12_vu1prof_opt, ff12_gsprof_opt, ff12_gsnull_opt;   /* (--gsnull: vita/ff12_gfxq.c) */
+/* --vif1fast N / --vif1fastmask M (ff12_v1f.h) */
+int ff12_vif1fast = -1, ff12_vif1fast_mask = -1, ff12_v1f_m = -1;
+int ff12_v1f_init(void)
+{
+    if (ff12_v1f_m >= 0) return ff12_v1f_m;
+    if (ff12_vif1fast < 0) { const char *e = getenv("FF12_VIF1FAST"); ff12_vif1fast = e ? atoi(e) : 0; }
+    if (ff12_vif1fast_mask < 0) { const char *e = getenv("FF12_VIF1FAST_MASK"); ff12_vif1fast_mask = e ? (int)strtol(e, NULL, 0) : V1F_ALL; }
+    ff12_v1f_m = ff12_vif1fast > 0 ? ff12_vif1fast_mask & V1F_ALL : 0;
+    if (ff12_v1f_m)
+        LOG("VIF1: --vif1fast %d (parts %d:%s%s%s%s%s%s)\n", ff12_vif1fast, ff12_v1f_m,
+            ff12_v1f_m & V1F_PF ? " prefetch" : "", ff12_v1f_m & V1F_B2W ? " b2-walk-by-tags" : "",
+            ff12_v1f_m & V1F_B2R ? " b2-records-in-ring" : "", ff12_v1f_m & V1F_B2K ? " b2-key-reuse" : "",
+            ff12_v1f_m & V1F_CHK ? " chunk-serials" : "", ff12_v1f_m & V1F_UNPK ? " unpack-masks" : "");
+    return ff12_v1f_m;
+}
 const char *ff12_kickprof_arg, *ff12_n2prof_arg;   /* --kickprof / --n2prof: FF12_KICKPROF / FF12_N2PROF's values */
 int hle_pack_host_arg(int argc, char **argv, int *i)
 {
@@ -857,6 +881,10 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     if (!strcmp(argv[*i], "--onepass") && *i + 1 < argc) { extern int ff12_gpu_onepass; ff12_gpu_onepass = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--twopass") && *i + 1 < argc) { extern int ff12_gpu_twopass; ff12_gpu_twopass = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--gfxbatch") && *i + 1 < argc) { ff12_gfxq_batch = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--vif1fast") && *i + 1 < argc) { ff12_vif1fast = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--vif1chunkmb") && *i + 1 < argc) { ff12_v1f_chunk_mb = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--vif1pf") && *i + 1 < argc) { extern int ff12_v1f_pfdist; ff12_v1f_pfdist = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--vif1fastmask") && *i + 1 < argc) { ff12_vif1fast_mask = (int)strtol(argv[++*i], NULL, 0); return 1; }
     if (!strcmp(argv[*i], "--vif1unpk") && *i + 1 < argc) { extern int ff12_vif1_unpk_slow; ff12_vif1_unpk_slow = !atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--vif1fifo") && *i + 1 < argc) { extern int ff12_vif1_fifo_copy; ff12_vif1_fifo_copy = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--fsvar") && *i + 1 < argc) { extern int ff12_gpu_fsvar; ff12_gpu_fsvar = atoi(argv[++*i]); return 1; }

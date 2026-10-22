@@ -60,5 +60,9 @@ extern uint32_t ff12_gs_ev;                        /* ff12_gpu.c: bumped by ever
 void gs_b2_native(const void *rec);                /* ff12_gs.c: PRIM / vertex queue as the calls leave them, then: */
 void ff12_gpu_b2_native(const B2Hdr *h, const B2Soft *s, const void *v, const uint16_t *idx);   /* ff12_gpu.c */
 void ff12_gsq_b2(const void *rec, uint32_t nb) __attribute__((weak));   /* vita/ff12_gfxq.c (--gsthread 2) */
+/* --vif1fast: room for a record of nb bytes in the GS ring, written there by the caller, then ff12_gsq_b2_end (nothing
+   else goes into the ring in between) */
+void *ff12_gsq_b2_begin(uint32_t nb) __attribute__((weak));
+void ff12_gsq_b2_end(void) __attribute__((weak));
 
 #endif

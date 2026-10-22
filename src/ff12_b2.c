@@ -15,12 +15,14 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stddef.h>
 #include "hle.h"
 #include "ff12_gs.h"
 #include "ff12_gpu.h"
 #include "ff12_b2.h"
 #include "ff12_icount.h"
 #include "ff12_v1p.h"
+#include "ff12_v1f.h"
 
 int ff12_b2_opt = -1;
 int ff12_b2_live;
@@ -47,15 +49,23 @@ typedef struct {
              pabe, fba[2], frame[2], zbuf[2];
 } B2Regs;
 static B2Regs br;
-typedef struct { int active; uint32_t nloop, nreg, flg, regi, eop; uint64_t regs; } BGif;
+typedef struct { int active; uint32_t nloop, nreg, flg, regi, eop; uint64_t regs; uint32_t skp, kck; } BGif;   /* skp, kck:
+                                                   --vif1fast's walk by tags (tag_skip) */
 static BGif bg[4];
 static unsigned bar;                               /* barrier events in the packet being read (1 << BR_*) */
+static uint32_t br_ver;                            /* bumped by every write of a register a call's key or uniforms read
+                                                      (all of br but PRIM): --vif1fast key reuse (m1_same) */
 
 static void reg(int r, uint64_t v)
 {
     switch (r) {
-    case 0x00: br.prim = v; bar |= 1u << BR_PRIM; break;
-    case 0x04: case 0x05: case 0x0c: case 0x0d: bar |= 1u << BR_KICK; break;
+    case 0x00: br.prim = v; bar |= 1u << BR_PRIM; return;
+    case 0x04: case 0x05: case 0x0c: case 0x0d: bar |= 1u << BR_KICK; return;
+    case 0x53: case 0x54: bar |= 1u << BR_TRX; return;   /* TRXDIR, HWREG */
+    default: break;
+    }
+    br_ver++;
+    switch (r) {
     case 0x06: case 0x07: br.tex0[r - 6] = v; if ((v >> 61) & 7) bar |= 1u << BR_CLUT; break;
     case 0x08: case 0x09: br.clamp[r - 8] = v; break;
     case 0x16: case 0x17: {                        /* TEX2: TEX0's PSM, CBP, CPSM, CSM, CSA, CLD */
@@ -76,8 +86,7 @@ static void reg(int r, uint64_t v)
     case 0x4a: case 0x4b: br.fba[r - 0x4a] = v; break;
     case 0x4c: case 0x4d: br.frame[r - 0x4c] = v; break;
     case 0x4e: case 0x4f: br.zbuf[r - 0x4e] = v; break;
-    case 0x53: case 0x54: bar |= 1u << BR_TRX; break;   /* TRXDIR, HWREG */
-    default: break;                                /* (the GS model's other registers: plain stores, or none) */
+    default: br_ver--; break;                      /* (the GS model's other registers: plain stores, or none) */
     }
 }
 
@@ -122,6 +131,59 @@ static void qword(int path, const uint8_t *q)
     }
 }
 
+/* --vif1fast (V1F_B2W): a loop qword() would read one quadword at a time, passed over whole when none of its registers
+   is one the shadow keeps or a barrier but a vertex kick. PACKED: RGBAQ, ST, UV, FOG, NOP and register 0xb store
+   nothing; XYZF2 / XYZ2 / XYZF3 / XYZ3 (4, 5, 0xc, 0xd) are kicks (with or without ADC); REGLIST: the same, and A+D /
+   NOP are skipped by qword() itself. A loop whose registers are all of these leaves the shadow as it was and sets the
+   kick event when it holds a kick register - per whole loop iteration, so the walk passes over whole iterations only. */
+#define SKIP_PACKED ((1u << 1) | (1u << 2) | (1u << 3) | (1u << 4) | (1u << 5) | (1u << 0xa) | (1u << 0xb) | (1u << 0xc) | \
+                     (1u << 0xd) | (1u << 0xf))
+#define SKIP_REGLIST (SKIP_PACKED | (1u << 0xe))
+#define KICK_REGS ((1u << 4) | (1u << 5) | (1u << 0xc) | (1u << 0xd))
+static void tag_skip(BGif *g)                      /* after a tag was read: may its loop be passed over? */
+{
+    g->skp = 0;
+    g->kck = 0;
+    if (!g->active || g->flg >= 2) return;
+    uint32_t ok = g->flg == 0 ? SKIP_PACKED : SKIP_REGLIST, any = 0;
+    for (uint32_t k = 0; k < g->nreg; k++) {
+        uint32_t r = 1u << ((g->regs >> (4 * k)) & 15);
+        if (!(r & ok)) return;
+        any |= r;
+    }
+    g->skp = 1;
+    g->kck = any & KICK_REGS ? 1u << BR_KICK : 0;
+}
+/* whole loop iterations of g passed over within `room` quadwords (IMAGE: its quadwords); the quadwords passed, 0: none
+   (the caller reads the next quadword itself) */
+static inline uint32_t loop_pass(BGif *g, uint32_t room)
+{
+    if (!g->active) return 0;
+    if (g->flg >= 2) {                             /* IMAGE: a transfer */
+        uint32_t m = room < g->nloop ? room : g->nloop;
+        bar |= 1u << BR_TRX;
+        g->nloop -= m;
+        if (!g->nloop) g->active = 0;
+        return m;
+    }
+    if (!g->skp || g->regi) return 0;
+    if (g->flg == 0) {
+        uint32_t k = room / g->nreg;
+        if (k > g->nloop) k = g->nloop;
+        if (!k) return 0;
+        bar |= g->kck;
+        g->nloop -= k;
+        if (!g->nloop) g->active = 0;
+        return k * g->nreg;
+    }
+    uint32_t q = (g->nloop * g->nreg + 1) / 2;     /* REGLIST: the rest of the loop, when all of it is here */
+    if (q > room) return 0;
+    bar |= g->kck;
+    g->nloop = 0;
+    g->active = 0;
+    return q;
+}
+
 /* ------------------------------------------------------------------ the batch key (ff12_gpu.c's key_of / key_norm) */
 typedef struct { uint64_t frame, zbuf, test, alpha, scissor, fba, pabe, colclamp, tex0, clamp, texa; uint32_t bits, pad; } BKey;
 static void key_of(BKey *k, uint32_t attr, int c)
@@ -159,6 +221,7 @@ static struct {
     uint32_t nv, ni, ntri, nsoft;
     float ext[4];                                  /* the current segment's extents */
     int keynorm;
+    uint32_t kver;                                 /* br_ver when the last render mode 1 call made kr / kn */
 } pb;
 static uint8_t pv[BATCH_V * sizeof(VtxN2)];         /* VtxN or VtxN2 */
 static uint16_t pidx[3 * BATCH_V];
@@ -173,13 +236,16 @@ static void send(void)
     if (!pb.n) return;
     V1P_SCOPE(V1P_B2);                             /* (--vif1prof: the record made here, its hand-over NATSUB) */
     uint32_t nb = b2_rec_bytes((uint32_t)pb.kind, pb.nsoft, pb.nv, pb.ni);
-    if (nb > rec_cap) {
+    uint8_t *rb = NULL;                            /* --vif1fast (V1F_B2R): the record made in the GS ring itself */
+    if (ff12_gs_fwd && ff12_gsq_b2_begin && ff12_v1f(V1F_B2R)) rb = ff12_gsq_b2_begin(nb);
+    if (!rb && nb > rec_cap) {
         free(rec_buf);
         rec_cap = nb + 4096;
         rec_buf = malloc(rec_cap);
         if (!rec_buf) { LOG("B2: no memory for a record (%u bytes)\n", nb); abort(); }
     }
-    B2Hdr *h = (B2Hdr *)rec_buf;
+    if (!rb) rb = rec_buf;
+    B2Hdr *h = (B2Hdr *)rb;
     memset(h, 0, sizeof *h);
     h->frame = pb.kr.frame; h->zbuf = pb.kr.zbuf; h->test = pb.kr.test; h->alpha = pb.kr.alpha;
     h->scissor = pb.kr.scissor; h->fba = pb.kr.fba; h->pabe = pb.kr.pabe; h->colclamp = pb.kr.colclamp;
@@ -196,7 +262,7 @@ static void send(void)
     h->kind = (uint32_t)pb.kind;
     if (pb.kind == 2) h->u2 = pb.u2;
     else h->u = pb.u;
-    uint8_t *p = rec_buf + sizeof *h;
+    uint8_t *p = rb + sizeof *h;
     memcpy(p, psoft, pb.nsoft * sizeof(B2Soft)); p += pb.nsoft * sizeof(B2Soft);
     memcpy(p, pv, pb.nv * b2_vtx_bytes((uint32_t)pb.kind)); p += pb.nv * b2_vtx_bytes((uint32_t)pb.kind);
     memcpy(p, pidx, pb.ni * 2u);
@@ -204,7 +270,8 @@ static void send(void)
     c_verts += pb.nv;
     pb.n = 0;
     V1P_SCOPE(V1P_NATSUB);
-    if (ff12_gs_fwd && ff12_gsq_b2) ff12_gsq_b2(rec_buf, nb);
+    if (rb != rec_buf) ff12_gsq_b2_end();         /* (made in the ring: published) */
+    else if (ff12_gs_fwd && ff12_gsq_b2) ff12_gsq_b2(rec_buf, nb);
     else ICW(ff12_ic_gs, ff12_ic_n_gs, gs_b2_native(rec_buf));
 }
 
@@ -249,6 +316,17 @@ void ff12_b2_gif(int path, const uint8_t *d, uint32_t nq)
     path &= 3;
     BGif *g = &bg[path];
     bar = 0;
+    if (ff12_v1f(V1F_B2W)) {                       /* --vif1fast: by tags */
+        for (uint32_t i = 0; i < nq;) {
+            uint32_t m = loop_pass(g, nq - i);
+            if (m) { i += m; continue; }
+            int tag = !g->active;
+            qword(path, d + 16 * (size_t)i);
+            i++;
+            if (tag) tag_skip(g);
+        }
+        goto done;
+    }
     for (uint32_t i = 0; i < nq;) {
         if (g->active && g->flg >= 2) {            /* IMAGE data: skipped (a transfer: a barrier) */
             uint32_t m = nq - i < g->nloop ? nq - i : g->nloop;
@@ -261,6 +339,7 @@ void ff12_b2_gif(int path, const uint8_t *d, uint32_t nq)
         qword(path, d + 16 * (size_t)i);
         i++;
     }
+done:
     c_pk[0][bar == 0]++; c_pk_qw[0][bar == 0] += nq;   /* (GIF packets: register-only or not, with a batch queued) */
     if (bar) barrier(bar);
 }
@@ -270,6 +349,26 @@ void ff12_b2_path1(const uint8_t *vu1mem, uint32_t qw)
     BGif *g = &bg[1];
     g->active = 0;
     bar = 0;
+    if (ff12_v1f(V1F_B2W)) {                       /* --vif1fast: by tags (the same 1024-quadword guard) */
+        for (uint32_t n = 0; n < 1024;) {
+            uint32_t m = loop_pass(g, 1024 - n);
+            if (m) {
+                n += m;
+                qw += m;
+                if (!g->active && g->eop) break;
+                continue;
+            }
+            int tag = !g->active;
+            qword(1, vu1mem + 16 * (qw & 0x3FF));
+            qw++;
+            n++;
+            if (tag) tag_skip(g);
+            if (!g->active && g->eop) break;
+        }
+        c_pk[1][bar == 0]++;
+        if (bar) barrier(bar);
+        return;
+    }
     for (int guard = 0; guard < 1024; guard++) {
         const uint8_t *q = vu1mem + 16 * (qw & 0x3FF);
         int was_tag = !g->active;
@@ -386,6 +485,8 @@ int ff12_b2_m2(uint64_t prim, const BeNative2 *u0, const VtxN2 *v, int nv, const
     return 1;
 }
 
+static void m1_add(const VtxN *v, int nv, int type, int ntri, uint32_t attr, const BeNative *up);
+static int m1_same(uint64_t prim, const BeNative *u0, const VtxN *v, int nv, int type, int ntri, uint32_t attr, int ctxt);
 int ff12_b2_m1(uint64_t prim, const BeNative *u0, const VtxN *v, int nv)
 {
     br.prim = prim;                                /* (gs_native_vs writes PRIM first) */
@@ -397,6 +498,11 @@ int ff12_b2_m1(uint64_t prim, const BeNative *u0, const VtxN *v, int nv)
     }
     int ctxt = (br.prmodecont & 1) ? (int)((prim >> 9) & 1) : (int)((br.prmode >> 9) & 1);
     uint32_t attr = (br.prmodecont & 1) ? (uint32_t)prim : (((uint32_t)br.prmode & ~7u) | (uint32_t)type);
+    /* --vif1fast (V1F_B2K): the last call of this batch had the same PRIM and no register its key or uniforms read
+       was written since: its raw / normalised keys and XYOFFSET / Z scale are this call's (key_of / key_norm / the
+       compares skipped), and only the program's own uniforms are compared */
+    if (pb.n > 0 && pb.kind == 1 && pb.kver == br_ver && pb.last_prim == prim && ff12_v1f(V1F_B2K))
+        return m1_same(prim, u0, v, nv, type, ntri, attr, ctxt);
     BKey kr, kn;
     key_of(&kr, attr, ctxt);
     kn = kr;
@@ -435,6 +541,15 @@ int ff12_b2_m1(uint64_t prim, const BeNative *u0, const VtxN *v, int nv)
     }
     pb.kr = kr;
     pb.last_prim = prim;
+    pb.kver = br_ver;
+    m1_add(v, nv, type, ntri, attr, &u);
+    return 1;
+}
+
+/* a render mode 1 call's vertices, indices and extents into the batch */
+static void m1_add(const VtxN *v, int nv, int type, int ntri, uint32_t attr, const BeNative *up)
+{
+    const float par1 = up->par[1], par2 = up->par[2];
     uint16_t base = (uint16_t)pb.nv;
     memcpy((VtxN *)pv + pb.nv, v, (size_t)nv * sizeof *v);
     pb.nv += (uint32_t)nv;
@@ -447,7 +562,7 @@ int ff12_b2_m1(uint64_t prim, const BeNative *u0, const VtxN *v, int nv)
     pb.ni += 3u * (uint32_t)ntri;
     if (attr & 16)                                 /* the texels sampled (S/Q, T/Q), as ff12_gpu_native_tris */
         for (int i = 0; i < nv; i++) {
-            float q = v[i].q != 0.0f ? v[i].q : 1.0f, s = (v[i].s + u.par[1]) / q, t = (v[i].t + u.par[2]) / q;
+            float q = v[i].q != 0.0f ? v[i].q : 1.0f, s = (v[i].s + par1) / q, t = (v[i].t + par2) / q;
             if (s < pb.ext[0]) pb.ext[0] = s;
             if (s > pb.ext[1]) pb.ext[1] = s;
             if (t < pb.ext[2]) pb.ext[2] = t;
@@ -457,6 +572,27 @@ int ff12_b2_m1(uint64_t prim, const BeNative *u0, const VtxN *v, int nv)
     pb.n++;
     c_calls++;
     c_tris += (uint64_t)ntri;
+}
+
+/* ff12_b2_m1 when the last call's keys hold (see there): the same decisions, counters and batch */
+static int m1_same(uint64_t prim, const BeNative *u0, const VtxN *v, int nv, int type, int ntri, uint32_t attr, int ctxt)
+{
+    if (b2_check && !ff12_gs_fwd) check_key(&pb.kr, attr, ctxt);
+    int go_on = 1;
+    if (pb.nv + (uint32_t)nv > BATCH_V || pb.ni + 3u * (uint32_t)ntri > 3u * BATCH_V) { go_on = 0; c_end_room++; }
+    else if (memcmp(u0, &pb.u, offsetof(BeNative, xf))) { go_on = 0; c_end_uni++; }   /* (xf: pb.u's, the same registers) */
+    if (!go_on) {
+        BeNative u = *u0;
+        memcpy(u.xf, pb.u.xf, sizeof u.xf);
+        send();
+        pb.kind = 1;                               /* (kn: as it is) */
+        pb.kr0 = pb.kr;
+        pb.u = u;
+        pb.nv = pb.ni = pb.ntri = pb.nsoft = 0;
+        ext_reset(pb.ext);
+    }
+    (void)prim;
+    m1_add(v, nv, type, ntri, attr, &pb.u);
     return 1;
 }
 

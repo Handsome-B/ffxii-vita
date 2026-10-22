@@ -68,6 +68,13 @@ extern volatile int ff12_tm_live;                  /* copies alive */
 /* the GS side: a GIF stream whose data are a cached copy's (gs_gif, the capture by reference); drops the reference */
 void gs_gif_ref(int path, TmBuf *b, uint32_t off, uint32_t nq);
 
+/* --vif1fast (V1F_CHK, ff12_v1f.h): the game's thread, handing on a DMA transfer's data (bytes: what the VIF1 side will
+   read; key: their EE address), gets the chunk's content serial (0: none; ff12_intake.c); the VIF1 side names the
+   chunk whose data it is reading (ser 0: none) */
+uint32_t ff12_chunk_note(const uint8_t *key, const uint8_t *bytes, uint32_t n);
+void ff12_chunk_cur(uint32_t ser, const uint8_t *base, uint32_t n);
+extern int ff12_v1f_chunk_mb;                      /* --vif1chunkmb N: the chunks' copies, MB (default 8) */
+
 /* stats (the log line: ff12_intake_log, every 50 vblanks with FF12_INTAKE_LOG) */
 extern uint64_t ff12_in_gif[4], ff12_in_img[4];    /* GS side: GIF bytes by PATH, of which IMAGE data */
 extern uint64_t ff12_in_trx[6];                    /* GS side: host->local transfers, captured bytes, hashed on the GS

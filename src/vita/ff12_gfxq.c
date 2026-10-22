@@ -310,7 +310,9 @@ static int vif_main(SceSize args, void *argp)
         case R_DATA: {                             /* (the data's EE address: a key for --intake 2) */
             extern ptrdiff_t ff12_gfx_src_delta;
             ff12_gfx_src_delta = (ptrdiff_t)((intptr_t)r->b - (intptr_t)(r + 1));
+            if (r->pad) ff12_chunk_cur(r->pad, (const uint8_t *)(r + 1), r->nb);   /* (--vif1fast: its content) */
             ff12_gfx_do((int)r->a, NULL, (const uint8_t *)(r + 1), r->nb / 16, r->frame);
+            if (r->pad) ff12_chunk_cur(0, NULL, 0);
             ff12_gfx_src_delta = 0;
             break;
         }
@@ -336,7 +338,9 @@ static int vif_main(SceSize args, void *argp)
                 else {                             /* (the data's EE address, as R_DATA's: the --intake 2 key) */
                     extern ptrdiff_t ff12_gfx_src_delta;
                     ff12_gfx_src_delta = (ptrdiff_t)((intptr_t)it->b - (intptr_t)d);
+                    if (it->pad) ff12_chunk_cur(it->pad, d, it->nb);
                     ff12_gfx_do((int)it->a, NULL, d, it->nb / 16, it->frame);
+                    if (it->pad) ff12_chunk_cur(0, NULL, 0);
                     ff12_gfx_src_delta = 0;
                 }
                 o += item_bytes(it->nb);
@@ -467,10 +471,17 @@ int ff12_gfxq_put(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n)
     while (n) {
         uint32_t k = n < Q_CHUNK / 16 ? n : Q_CHUNK / 16;
         uint8_t *bd = bat_item(&q1, &b1, R_DATA, (uint32_t)ch, 16 * k, (uint64_t)(uintptr_t)data, hle_frame);
-        if (bd) { memcpy(bd, data, 16 * (size_t)k); data += 16 * (size_t)k; n -= k; continue; }
+        if (bd) {                                  /* (--vif1fast: the copy's content named, in the item's pad) */
+            memcpy(bd, data, 16 * (size_t)k);
+            if (k == n) ((Item *)bd - 1)->pad = ff12_chunk_note(data, bd, 16 * k);
+            data += 16 * (size_t)k;
+            n -= k;
+            continue;
+        }
         Rec *r = q_reserve(&q1, rec_bytes(16 * k));
         r->kind = R_DATA; r->a = (uint32_t)ch; r->nb = 16 * k; r->frame = hle_frame; r->b = (uint64_t)(uintptr_t)data;
         memcpy(r + 1, data, 16 * (size_t)k);
+        r->pad = k == n ? ff12_chunk_note(data, (const uint8_t *)(r + 1), 16 * k) : 0;
         q_publish(&q1, rec_bytes(16 * k));
         data += 16 * (size_t)k;
         n -= k;
@@ -654,6 +665,25 @@ void ff12_gsq_frame(uint64_t prev, uint64_t frame)
     Rec *r = q_reserve(&q2, rec_bytes(0));
     r->kind = R_FRAME; r->a = 0; r->nb = 0; r->b = prev; r->frame = frame;
     q_publish(&q2, rec_bytes(0));
+}
+
+/* --vif1fast: a B2 record written in place - in the open batch when small (published with the batch), else alone */
+static Rec *b2_lone;
+void *ff12_gsq_b2_begin(uint32_t nb)
+{
+    uint8_t *bd = bat_item(&q2, &b2, R_B2, 0, nb, 0, 0);
+    b2_lone = NULL;
+    if (bd) return bd;
+    Rec *r = q_reserve(&q2, rec_bytes(nb));
+    r->kind = R_B2; r->a = 0; r->nb = nb; r->b = 0;
+    b2_lone = r;
+    return r + 1;
+}
+void ff12_gsq_b2_end(void)
+{
+    if (!b2_lone) return;
+    q_publish(&q2, rec_bytes(b2_lone->nb));
+    b2_lone = NULL;
 }
 
 /* --b2: a batch record of render mode 1's calls (ff12_b2.c): in the open batch when small, else alone */

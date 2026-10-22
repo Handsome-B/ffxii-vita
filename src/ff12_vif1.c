@@ -18,6 +18,7 @@
 #include "ff12_gs.h"
 #include "ff12_intake.h"
 #include "ff12_v1p.h"
+#include "ff12_v1f.h"
 
 extern int ff12_split_on, ff12_split_src;          /* debug: FF12_VIF1SPLIT (pack_main.c) */
 extern uint64_t ff12_split_mscal[2], ff12_split_unpack_qw[2];
@@ -582,6 +583,37 @@ UP_AI void up_general(uint32_t f, uint32_t usn, uint32_t addr, uint32_t n, uint3
     }
 }
 #define UP_FORMATS(X) X(0) X(1) X(2) X(4) X(5) X(6) X(8) X(9) X(10) X(12) X(13) X(14) X(15)
+/* --vif1fast (V1F_UNPK): up_general without MODE (the masked and the skipping write forms): per write cycle row the
+   fields as three 16-byte masks made once per UNPACK - data, ROW / COL (their values), protected - so a vector is a
+   decode, two ANDs and ORs and one 16-byte store (a load of the old quadword only when a field is protected); the same
+   values as up_general's per-field selection with MODE 0 */
+typedef uint32_t up_v4 __attribute__((vector_size(16)));
+UP_AI void up_blend(uint32_t f, uint32_t usn, uint32_t addr, uint32_t n, uint32_t m, const uint8_t *src)
+{
+    uint32_t c_cl = cl ? cl : 1, c_wl = wl ? wl : 1;
+    up_v4 dm[4], km[4], cv[4];
+    uint32_t keep = 0;
+    for (int r = 0; r < 4; r++)
+        for (int k = 0; k < 4; k++) {
+            uint32_t sk = m ? (mask >> (2 * (4 * r + k))) & 3 : 0;
+            dm[r][k] = sk == 0 ? ~0u : 0;
+            km[r][k] = sk == 3 ? ~0u : 0;
+            cv[r][k] = sk == 1 ? row[k] : sk == 2 ? col[r] : 0;
+            keep |= sk == 3;
+        }
+    for (uint32_t i = 0, cyc = 0, qa = addr; i < n; i++) {
+        uint32_t c[4];
+        up_decode(f, usn, src + up_vb(f) * i, c);
+        up_v4 x, o;
+        memcpy(&x, c, 16);
+        uint32_t ri = cyc < 3 ? cyc : 3;
+        uint8_t *q = data + 16 * (qa & 0x3FF);
+        o = (x & dm[ri]) | cv[ri];
+        if (keep) { up_v4 old; memcpy(&old, q, 16); o = (o & ~km[ri]) | (old & km[ri]); }
+        memcpy(q, &o, 16);
+        if (++cyc == c_wl) { cyc = 0; qa += c_cl - c_wl + 1; } else qa++;
+    }
+}
 
 /* UNPACK without filling writes (WL <= CL): each vector's bytes at a fixed stride, a loop per format (and sign
    extension); the mask, ROW / COL and the modes as the old form applies them */
@@ -591,6 +623,14 @@ static void unpack_fast(uint32_t f, uint32_t usn, uint32_t addr, uint32_t n, uin
         if (f == 12 && (addr & 0x3FF) + n <= 1024) { memcpy(data + 16 * (addr & 0x3FF), src, 16 * (size_t)n); return; }
         switch (f) {
 #define X(k) case k: if (usn) up_plain(k, 1, addr, n, src); else up_plain(k, 0, addr, n, src); break;
+        UP_FORMATS(X)
+#undef X
+        }
+        return;
+    }
+    if (!mode && ff12_v1f(V1F_UNPK)) {             /* --vif1fast: masked / skipping writes without MODE */
+        switch (f) {
+#define X(k) case k: if (usn) up_blend(k, 1, addr, n, m, src); else up_blend(k, 0, addr, n, m, src); break;
         UP_FORMATS(X)
 #undef X
         }
@@ -870,12 +910,31 @@ static void vif1_cmd(uint32_t w, const uint32_t *d, const uint8_t *dsrc)
     }
 }
 
+/* --vif1fast (V1F_PF): the VIF1 thread's input read ahead. Its records were written by the game's core up to frames
+   before (MBs: out of the caches), and the commands, UNPACK and DIRECT data are read once, in order: each command asks
+   for the lines from where the last one stopped to ff12_v1f_pfdist bytes past its own data (at most PF_MAX past the
+   command: a large DIRECT's IMAGE data is left to --intake's compare, which reads ahead itself). A hint only: no fault
+   past the end of a buffer, nothing changes but the time. */
+int ff12_v1f_pfdist = 512;                         /* --vif1pf N (bytes) */
+#define PF_MAX 4096u
+static const uint8_t *pf_at;                       /* the next line not asked for yet */
+static inline void pf_cmd(const uint32_t *cmd, size_t need)
+{
+    const uint8_t *pos = (const uint8_t *)cmd, *lim = pos + 4 * need + ff12_v1f_pfdist, *a = pf_at;
+    if (lim > pos + PF_MAX) lim = pos + PF_MAX;
+    if (a < pos || a > pos + PF_MAX) a = (const uint8_t *)((uintptr_t)pos & ~(uintptr_t)31);   /* (another buffer) */
+    for (; a < lim; a += 32) __builtin_prefetch(a);
+    pf_at = a;
+}
+
 static size_t vif1_exec(const uint32_t *buf, size_t n, const uint8_t *src)
 {
     size_t i = 0;
+    int pf = src && ff12_v1f(V1F_PF);              /* (not the FIFO: src NULL) */
     while (i < n) {
         size_t need = cmd_need(buf[i]);
         if (i + need > n) break;
+        if (pf) pf_cmd(buf + i, need);
         vif1_cmd(buf[i], buf + i + 1, src ? src + 4 * (i + 1) : fifo_src(i + 1));
         i += need;
     }
@@ -914,6 +973,7 @@ void ff12_vif1_data(const uint8_t *p, uint32_t nwords)
         if (tmk < 0) tmk = ff12_texmgr_on();
         const uint8_t *psrc = tmk ? p + ff12_gfx_src_delta : p;
         if (fifo_n == 1 && need - 1 <= nwords) {
+            if (ff12_v1f(V1F_PF)) pf_cmd((const uint32_t *)p, need - 1);   /* (its data where they are) */
             vif1_cmd(fifo[0], (const uint32_t *)p, psrc);
             p += 4 * (need - 1);
             nwords -= (uint32_t)(need - 1);
