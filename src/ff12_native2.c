@@ -725,12 +725,573 @@ static void m2_lit_vs(uint8_t *d, int cull)
 typedef struct { uint32_t stamp; uint8_t have, beh, out[2]; float p[3], n[3], sxy[2][2]; } Xc;
 static Xc xc[1024];
 static uint32_t xc_cur;
+/* the strip's vertices and drawn triangles (indices) for render mode 2's own vertex shader, the scalar form: returns
+   the indices made; cnt[0] the triangles, cnt[1] those dropped with a vertex at w <= 0 */
+static int m2_vs2_build(uint8_t *d, const Lit *lc, int cull, u32 sense, VtxN2 *vv, uint16_t *ix, uint64_t cnt[2])
+{
+    static uint8_t outv[DV_MAX], beh[DV_MAX];
+    static float sxy[DV_MAX][2];
+    u32 n = lc->n;
+    int ni = 0;
+    if (++xc_cur == 0) { memset(xc, 0, sizeof xc); xc_cur = 1; }
+    for (u32 v = 0; v < n; v++) {
+        const u32 *e = qa(d, lc->ib + v);
+        u32 pa = (lc->pb + (e[0] & 0xFFFF)) & 0xFFFF;
+        const u32 *P = qa(d, pa), *Nr = qa(d, pa + 1), *Cr = qa(d, lc->cb + (e[1] & 0xFFFF)), *U = qa(d, lc->ub + (e[2] & 0xFFFF));
+        int k = (int)((v - n) & 3), efu = k == 0 && !cull;
+        Xc *x = &xc[pa & 0x3FF];                   /* the vertex's own results, once a pass (the same memory) */
+        if (x->stamp != xc_cur) {
+            x->stamp = xc_cur;
+            x->have = 0;
+            x->p[0] = cf(P[0]); x->p[1] = cf(P[1]); x->p[2] = cf(P[2]);
+            x->n[0] = cf(Nr[0]); x->n[1] = cf(Nr[1]); x->n[2] = cf(Nr[2]);
+            float w = ((lc->M[0][3] * x->p[0] + lc->M[1][3] * x->p[1]) + lc->M[2][3] * x->p[2]) + lc->M[3][3];
+            x->beh = !(w > 0.0f);
+        }
+        if (!(x->have & (1 << efu))) {             /* the screen position: by ERCPR (a group's first) or DIV */
+            float sv[3], r;
+            x->out[efu] = (uint8_t)lit_xyz(lc, P, efu, sv, &r);
+            x->sxy[efu][0] = sv[0];
+            x->sxy[efu][1] = sv[1];
+            x->have |= (uint8_t)(1 << efu);
+        }
+        outv[v] = x->out[efu];
+        sxy[v][0] = x->sxy[efu][0];
+        sxy[v][1] = x->sxy[efu][1];
+        int cl = cull && v >= 2 && cull_test(sxy[v - 2], sxy[v - 1], sxy[v], sense);
+        beh[v] = x->beh;
+        VtxN2 *o = &vv[v];
+        o->x = x->p[0]; o->y = x->p[1]; o->z = x->p[2];
+        o->nx = x->n[0]; o->ny = x->n[1]; o->nz = x->n[2];
+        for (int l = 0; l < 4; l++) o->c[l] = cf(Cr[l]);
+        o->s = cf(U[0]); o->t = cf(U[1]);
+        int cross = v >= 2 && ((k == 0 && (outv[v - 1] || outv[v - 2] || cl)) || (k == 1 && (outv[v - 2] || cl)));
+        int within = outv[v] || (k >= 1 && v >= 1 && outv[v - 1]) || (k >= 2 && v >= 2 && (outv[v - 2] || cl));
+        u32 aw = cross ? 0x8000u : within ? lc->adcw : e[3];
+        if (v >= 2) {
+            cnt[0]++;
+            if ((aw >> 15) & 1) continue;
+            if (beh[v] || beh[v - 1] || beh[v - 2]) { cnt[1]++; continue; }
+            ix[ni] = (uint16_t)(v - 2); ix[ni + 1] = (uint16_t)(v - 1); ix[ni + 2] = (uint16_t)v;
+            ni += 3;
+        }
+    }
+    return ni;
+}
+
+/* ------------------------------------------------------------------ --n2neon: the skinning and the strip loop
+   restructured (the GPU form with render mode 2's own vertex shader, --native2 4, only)
+ *   --n2neon 1 (FF12_N2NEON=1)  exact: the scalar loops' arithmetic in their order (the same bits): the matrix palette
+ *                               clamped once a pass (NEON), no per-vertex cache, the strip loop in phases - the
+ *                               vertices (the shader's vertex by NEON loads, clamps and shuffles; the transform, 1/w
+ *                               and the screen position in VFP), the box / w tests on NEON 4 vertices at a time, then
+ *                               the ADC words and the triangles on the integer side (no float compare there);
+ *   --n2neon 2 (FF12_N2NEON=2)  fast: as 1, the float arithmetic on NEON (round to nearest, not fused): the skinning a
+ *                               vertex at a time, the strip's transform 4 vertices at a time (structure of arrays), 1/w
+ *                               by VRECPE + 2 VRECPS steps: the low bits of the skinned positions / normals and of the
+ *                               screen positions differ from 1's, so the box, w and back-face tests may differ at their
+ *                               edges; the host runs the model of this arithmetic (scalar, round to nearest, VRECPE's
+ *                               table) - the device runs NEON;
+ *   --n2neonchk N (FF12_N2NEONCHK=N)  debug: 1 the scalar loops run too (the skinning on a copy of VU1 memory) and are
+ *                               compared: skinned words that differ (the largest distance in ulps), other words that
+ *                               differ, strips whose triangles or vertices differ; 2 (with --n2neon 2) the NEON results
+ *                               against the host's model of them run on the device (VFP set to round to nearest) - 0
+ *                               differences: the host's qc frames are the device's; logged every 600 frames.
+ * The skinning falls back to the scalar loop when its inputs, outputs and palette overlap or a matrix offset is outside
+ * the palette (counted); a strip vertex at w = 0 or |w| >= 2^126 takes the scalar box test (counted).
+ * --n2neon 1 or 2 also takes render mode 1's vertices for the native vertex shader (ff12_native.c run_vs, image entry
+ * 0x118) by NEON: copies, the colour saturated, S T Q converted - exact (compared by --n2neonchk too). */
+int ff12_n2neon_opt = -1, ff12_n2neonchk_opt = -1; /* --n2neon / --n2neonchk (pack_main.c); -1: the environment */
+static int nn_mode = -1, nn_chk, nn_cur;           /* nn_cur: this call's mode (0: the scalar loops) */
+static void nn_init(void)
+{
+    if (nn_mode >= 0) return;
+    const char *e = getenv("FF12_N2NEON");
+    nn_mode = e ? atoi(e) : ff12_n2neon_opt > 0 ? ff12_n2neon_opt : 0;
+    if (nn_mode < 0 || nn_mode > 2) nn_mode = 0;
+    e = getenv("FF12_N2NEONCHK");
+    nn_chk = e ? atoi(e) : ff12_n2neonchk_opt > 0 ? ff12_n2neonchk_opt : 0;
+    if (nn_chk == 2 && nn_mode != 2) nn_chk = 1;
+    if (nn_mode)
+        LOG("N2NEON: render mode 2's skinning and strip loop restructured, %s%s\n",
+            nn_mode == 1 ? "exact (VFP arithmetic)" : "NEON arithmetic (round to nearest)",
+            nn_chk == 1 ? "; checked against the scalar loops" : nn_chk == 2 ? "; NEON checked against its model" : "");
+}
+
+int ff12_n2neon_mode(int *chk) { nn_init(); *chk = nn_chk; return nn_mode; }   /* (ff12_native.c: render mode 1) */
+
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+#include <arm_neon.h>
+#define NN_NEON 1
+/* vu0_clamp on 4 lanes: exponent 255 -> +-0x7F7FFFFF, exponent 0 -> +-0 */
+static inline float32x4_t nn_clamp(uint32x4_t x)
+{
+    int32x4_t m = vreinterpretq_s32_u32(vandq_u32(x, vdupq_n_u32(0x7FFFFFFFu)));
+    m = vminq_s32(m, vdupq_n_s32(0x7F7FFFFF));
+    uint32x4_t keep = vcgtq_s32(m, vdupq_n_s32(0x007FFFFF));
+    return vreinterpretq_f32_u32(vorrq_u32(vandq_u32(vreinterpretq_u32_s32(m), keep), vandq_u32(x, vdupq_n_u32(0x80000000u))));
+}
+static inline float32x4_t nn_ldc(const uint8_t *d, u32 qw) { return nn_clamp(vld1q_u32(qa((uint8_t *)d, qw))); }
+/* the vertex for the shader: P xyz, N xyz, C, U xy */
+static inline void nn_vtx4(VtxN2 *o, float32x4_t P, float32x4_t N, float32x4_t C, float32x4_t U)
+{
+    float *f = &o->x;
+    vst1_f32(f, vget_low_f32(P));
+    vst1_f32(f + 2, vzip_f32(vget_high_f32(P), vget_low_f32(N)).val[0]);
+    vst1_f32(f + 4, vext_f32(vget_low_f32(N), vget_high_f32(N), 1));
+    vst1q_f32(f + 6, C);
+    vst1_f32(f + 10, vget_low_f32(U));
+}
+static inline void nn_vtx(uint8_t *d, VtxN2 *o, u32 pa, u32 ca, u32 ua)
+{
+    nn_vtx4(o, nn_ldc(d, pa), nn_ldc(d, pa + 1), nn_ldc(d, ca), nn_ldc(d, ua));
+}
+static inline void nn_palq(uint8_t *d, u32 qw, float *o) { vst1q_f32(o, nn_ldc(d, qw)); }
+#else
+#define NN_NEON 0
+static inline void nn_vtx(uint8_t *d, VtxN2 *o, u32 pa, u32 ca, u32 ua)
+{
+    const u32 *P = qa(d, pa), *N = qa(d, pa + 1), *C = qa(d, ca), *U = qa(d, ua);
+    o->x = cf(P[0]); o->y = cf(P[1]); o->z = cf(P[2]);
+    o->nx = cf(N[0]); o->ny = cf(N[1]); o->nz = cf(N[2]);
+    for (int l = 0; l < 4; l++) o->c[l] = cf(C[l]);
+    o->s = cf(U[0]); o->t = cf(U[1]);
+}
+static inline void nn_palq(uint8_t *d, u32 qw, float *o) { for (int l = 0; l < 4; l++) o[l] = cf(qa(d, qw)[l]); }
+#endif
+/* round to nearest + flush-to-zero (NEON's) for the model: VFP's RMode 0 (FZ kept) / the host's MXCSR; restored after */
+#if defined(__arm__)
+static unsigned nn_rn_on(void)
+{
+    unsigned c, n;
+    __asm__ volatile("vmrs %0, fpscr" : "=r"(c));
+    n = c & ~(3u << 22);
+    __asm__ volatile("vmsr fpscr, %0" : : "r"(n) : "memory");
+    return c;
+}
+static void nn_rn_off(unsigned c) { __asm__ volatile("vmsr fpscr, %0" : : "r"(c) : "memory"); }
+#elif defined(__x86_64__) || defined(__i386__)
+#include <xmmintrin.h>
+static unsigned nn_rn_on(void) { unsigned c = _mm_getcsr(); _mm_setcsr((c & ~0x6000u) | 0x8040u); return c; }
+static void nn_rn_off(unsigned c) { _mm_setcsr(c); }
+#else
+static unsigned nn_rn_on(void) { return 0; }
+static void nn_rn_off(unsigned c) { (void)c; }
+#endif
+
+/* NEON's reciprocal: VRECPE.F32 (ARMv7 FPRecipEstimate, flush-to-zero: 8 bits from the table rule) and two VRECPS
+   steps (2 - w x, rounded; then x times it), as the fast strip loop makes it */
+static inline float nn_recpe(float w)
+{
+    u32 b = fb(w), e = (b >> 23) & 0xFF, s = b & 0x80000000u;
+    if (e == 0) return uf(s | 0x7F800000u);
+    if (e == 255) return uf((b & 0x7FFFFFu) ? 0x7FC00000u : s);
+    if (e >= 253) return uf(s);
+    u32 D = 2 * (256 + ((b >> 15) & 0xFF)) + 1;
+    u32 est = (2 * 262144 + D) / (2 * D);         /* 256..511: round(2^18 / D) */
+    return uf(s | ((253 - e) << 23) | ((est - 256) << 15));
+}
+static inline float nn_recip(float w)
+{
+    float x = nn_recpe(w);
+    x = x * (2.0f - w * x);
+    x = x * (2.0f - w * x);
+    return x;
+}
+
+static float nn_palf[256][4] __attribute__((aligned(16)));   /* the palette's quadwords, clamped (64 matrices) */
+static uint64_t nn_passes, nn_skin_fb, nn_slow, nn_used;
+static uint32_t nn_xoff[3][3];                    /* the extra vertices' matrix offsets (vertex j - jmin, matrix) */
+static uint8_t nn_xdir[3][3];                      /* 1: outside the palette, loaded where it points (nn_xm) */
+static float nn_xm[3][3][16] __attribute__((aligned(16)));
+static const float *nn_xmp[3][3];                  /* the extra vertices' matrices */
+static uint64_t nn_fbr[6];                         /* fallbacks: count, range, in/out overlap, palette/out overlap,
+                                                      offset (a vertex), offset (an extra vertex before the input) */   /* nn_used: the pass's matrices (bit k: palette matrix k) */
+/* the skinning can run in any order: the inputs (the extra vertices before them included), the outputs and the
+   palette apart, every matrix offset inside the palette (nn_used: those used); *jmin: the first vertex (negative: the
+   extra ones) */
+static int nn_skin_ok(uint8_t *d, int bones, int *jmin_)
+{
+    u32 n = ilw(d, 76, 0), in = ilw(d, 75, 0), mb = ilw(d, 77, 2), out = ilw(d, 77, 0), cnt = ilw(d, 77, 3);
+    int per = bones == 1 ? 3 : 2, sn = (int16_t)n;
+    if (sn <= 0 || sn > 1024 || cnt == 0 || cnt > 64) { nn_fbr[0]++; return 0; }
+    int jmin = sn - per * ((sn + per - 1) / per);
+    int ilo = (int)in + 4 * jmin, ihi = (int)in + 4 * sn, olo = (int)out + 2 * jmin, ohi = (int)out + 2 * sn;
+    int plo = (int)mb, phi = plo + 4 * (int)cnt;
+    if (ilo < 0 || ihi > 1024 || olo < 0 || ohi > 1024 || phi > 1024) { nn_fbr[1]++; return 0; }
+    if (!(ohi <= ilo || olo >= ihi)) { nn_fbr[2]++; return 0; }
+    if (!(ohi <= plo || olo >= phi)) { nn_fbr[3]++; return 0; }
+    uint64_t used = 0;
+    for (int j = jmin; j < sn; j++) {
+        const u32 *x = qa(d, (u32)((int)in + 4 * j + 2));
+        for (int b = 0; b < bones; b++) {
+            u32 o = x[b] & 0xFFFF;
+            int pal = !(o & 3) && (o >> 2) < cnt;
+            if (j < 0) {                           /* an extra vertex: its matrix where the offset points */
+                nn_xoff[j - jmin][b] = o;
+                nn_xdir[j - jmin][b] = (uint8_t)!pal;
+                if (!pal)
+                    for (u32 c = 0; c < 4; c++) {  /* (not among the outputs: any order reads it as the loop) */
+                        int q = (int)((mb + o + c) & 0x3FF);
+                        if (q >= olo && q < ohi) { nn_fbr[5]++; return 0; }
+                    }
+            } else if (!pal) { nn_fbr[4]++; return 0; }
+            if (pal) used |= 1ull << (o >> 2);
+        }
+    }
+    nn_used = used;
+    *jmin_ = jmin;
+    return 1;
+}
+/* the skinning, scalar (mode 1: exact; the model of mode 2 under round to nearest): vertex j's input at in + 4j, its
+   output at out + 2j, the scalar loop's arithmetic */
+static __attribute__((noinline)) void nn_skin_scalar(uint8_t *d, int bones, int jmin)
+{
+    u32 n = ilw(d, 76, 0), in = ilw(d, 75, 0), out = ilw(d, 77, 0);
+    int sn = (int16_t)n;
+    float s = cf(qa(d, 1)[0]);
+    for (int j = jmin; j < sn; j++) {
+        const u32 *I = qa(d, (u32)((int)in + 4 * j));
+        float p0 = cf(I[0]) * s, p1 = cf(I[1]), p2 = cf(I[2]);
+        float n0 = itof(I[4], 15) * s, n1 = itof(I[5], 15), n2 = itof(I[6], 15);
+        float a[3], b[3];
+        for (int k = 0; k < bones; k++) {
+            const float *m = j < 0 ? nn_xmp[j - jmin][k] : nn_palf[I[8 + k] & 0xFFFF];
+            float w = bones > 1 ? cf(I[12 + k]) : 1.0f;
+            for (int l = 0; l < 3; l++) {
+                float x = ((m[l] * p0 + m[4 + l] * p1) + m[8 + l] * p2) + m[12 + l];
+                float y = (m[l] * n0 + m[4 + l] * n1) + m[8 + l] * n2;
+                if (bones > 1) { x = x * w; y = y * w; }
+                if (k) { x = a[l] + x; y = b[l] + y; }
+                a[l] = x;
+                b[l] = y;
+            }
+        }
+        float *o = (float *)qa(d, (u32)((int)out + 2 * j));
+        o[0] = a[0]; o[1] = a[1]; o[2] = a[2];
+        o[4] = b[0]; o[5] = b[1]; o[6] = b[2];
+    }
+}
+#if NN_NEON
+/* the skinning on NEON (mode 2), a vertex at a time: columns times the position's / normal's lanes */
+static __attribute__((noinline)) void nn_skin_neon(uint8_t *d, int bones, int jmin)
+{
+    u32 n = ilw(d, 76, 0), in = ilw(d, 75, 0), out = ilw(d, 77, 0);
+    int sn = (int16_t)n;
+    float s = cf(qa(d, 1)[0]);
+    const float sv4[4] = {s, 1.0f, 1.0f, 1.0f};
+    const float32x4_t sv = vld1q_f32(sv4);
+    for (int j = jmin; j < sn; j++) {
+        const u32 *I = qa(d, (u32)((int)in + 4 * j));
+        float32x4_t P = vmulq_f32(nn_clamp(vld1q_u32(I)), sv);
+        float32x4_t N = vmulq_f32(vcvtq_n_f32_s32(vld1q_s32((const int32_t *)I + 4), 15), sv);
+        float32x2_t Pl = vget_low_f32(P), Ph = vget_high_f32(P), Nl = vget_low_f32(N), Nh = vget_high_f32(N);
+        float32x4_t po = vdupq_n_f32(0.0f), no = po;
+        float32x4_t W = bones > 1 ? nn_clamp(vld1q_u32(I + 12)) : po;
+        for (int k = 0; k < bones; k++) {
+            const float *m = j < 0 ? nn_xmp[j - jmin][k] : nn_palf[I[8 + k] & 0xFFFF];
+            float32x4_t m0 = vld1q_f32(m), m1 = vld1q_f32(m + 4), m2 = vld1q_f32(m + 8), m3 = vld1q_f32(m + 12);
+            float32x4_t x = vaddq_f32(vmlaq_lane_f32(vmlaq_lane_f32(vmulq_lane_f32(m0, Pl, 0), m1, Pl, 1), m2, Ph, 0), m3);
+            float32x4_t y = vmlaq_lane_f32(vmlaq_lane_f32(vmulq_lane_f32(m0, Nl, 0), m1, Nl, 1), m2, Nh, 0);
+            if (bones > 1) {
+                if (k == 0) { x = vmulq_lane_f32(x, vget_low_f32(W), 0); y = vmulq_lane_f32(y, vget_low_f32(W), 0); }
+                else if (k == 1) { x = vmulq_lane_f32(x, vget_low_f32(W), 1); y = vmulq_lane_f32(y, vget_low_f32(W), 1); }
+                else { x = vmulq_lane_f32(x, vget_high_f32(W), 0); y = vmulq_lane_f32(y, vget_high_f32(W), 0); }
+            }
+            if (k) { x = vaddq_f32(po, x); y = vaddq_f32(no, y); }
+            po = x;
+            no = y;
+        }
+        float *o = (float *)qa(d, (u32)((int)out + 2 * j));
+        vst1_f32(o, vget_low_f32(po));
+        vst1q_lane_f32(o + 2, po, 2);
+        vst1_f32(o + 4, vget_low_f32(no));
+        vst1q_lane_f32(o + 6, no, 2);
+    }
+}
+#endif
+
+/* the strip loop, phase 1: per strip vertex the shader's vertex, the screen position (x y z by 1/w) and w (nn_q), the
+   box test (bit 31: inside), w > 0, the scalar test wanted (w = 0, |w| >= 2^126) */
+#define NN_N (DV_MAX + 4)
+static float nn_q[NN_N][4] __attribute__((aligned(16)));
+static float nn_sxy[NN_N][2] __attribute__((aligned(16)));
+static uint32_t nn_inm[NN_N], nn_wgt[NN_N], nn_wsl[NN_N];
+static uint8_t nn_out[NN_N];
+/* the vertices, scalar (mode 1: exact - lit_xyz's arithmetic; the model of mode 2 under round to nearest, 1/w by
+   nn_recip); the tests to follow (nn_tests) */
+static __attribute__((noinline)) void nn_vs2_scalar(uint8_t *d, const Lit *lc, VtxN2 *vv, int fast)
+{
+    float m[16];
+    for (int i = 0; i < 4; i++) for (int l = 0; l < 4; l++) m[4 * i + l] = lc->M[i][l];
+    const float zoff = lc->zoff;
+    u32 n = lc->n, ib = lc->ib, pb = lc->pb, cb = lc->cb, ub = lc->ub;
+    for (u32 v = 0; v < n; v++) {
+        const u32 *e = qa(d, ib + v);
+        u32 pa = (pb + (e[0] & 0xFFFF)) & 0xFFFF;
+        nn_vtx(d, &vv[v], pa, cb + (e[1] & 0xFFFF), ub + (e[2] & 0xFFFF));
+        const u32 *P = qa(d, pa);
+        float px = cf(P[0]), py = cf(P[1]), pz = cf(P[2]), p[4];
+        for (int l = 0; l < 4; l++) p[l] = ((m[l] * px + m[4 + l] * py) + m[8 + l] * pz) + m[12 + l];
+        float r = fast ? nn_recip(p[3]) : 1.0f / p[3];   /* (w = 0: phase 2 redoes the vertex) */
+        float *q = nn_q[v];
+        q[0] = p[0] * r;
+        q[1] = p[1] * r;
+        q[2] = p[2] * r + zoff;
+        q[3] = p[3];
+    }
+}
+/* the tests of nn_q's vertices [0, n): inside the box (0, mx) in x y z, w > 0, w for the scalar test */
+static void nn_tests(const Lit *lc)
+{
+    u32 n = lc->n;
+#if NN_NEON
+    const float32x4_t z = vdupq_n_f32(0.0f), m0 = vdupq_n_f32(lc->mx[0]), m1 = vdupq_n_f32(lc->mx[1]), m2 = vdupq_n_f32(lc->mx[2]);
+    for (u32 v = 0; v < n; v += 4) {
+        float32x4x4_t q = vld4q_f32(nn_q[v]);
+        uint32x4_t in = vandq_u32(vreinterpretq_u32_f32(vsubq_f32(z, q.val[0])), vreinterpretq_u32_f32(vsubq_f32(q.val[0], m0)));
+        in = vandq_u32(in, vandq_u32(vreinterpretq_u32_f32(vsubq_f32(z, q.val[1])), vreinterpretq_u32_f32(vsubq_f32(q.val[1], m1))));
+        in = vandq_u32(in, vandq_u32(vreinterpretq_u32_f32(vsubq_f32(z, q.val[2])), vreinterpretq_u32_f32(vsubq_f32(q.val[2], m2))));
+        vst1q_u32(&nn_inm[v], in);
+        uint32x4_t w = vreinterpretq_u32_f32(q.val[3]);
+        vst1q_u32(&nn_wgt[v], vcgtq_s32(vreinterpretq_s32_u32(w), vdupq_n_s32(0)));
+        vst1q_u32(&nn_wsl[v], vcgeq_u32(vsubq_u32(vandq_u32(w, vdupq_n_u32(0x7FFFFFFFu)), vdupq_n_u32(1)), vdupq_n_u32((253u << 23) - 1)));
+        float32x4x2_t s = {{q.val[0], q.val[1]}};
+        vst2q_f32(nn_sxy[v], s);
+    }
+#else
+    for (u32 v = 0; v < n; v++) {
+        const float *q = nn_q[v];
+        u32 in = 0x80000000u;
+        for (int l = 0; l < 3; l++) in &= fb(0.0f - q[l]) & fb(q[l] - lc->mx[l]);
+        nn_inm[v] = in;
+        u32 w = fb(q[3]);
+        nn_wgt[v] = (int32_t)w > 0 ? ~0u : 0;
+        nn_wsl[v] = (w & 0x7FFFFFFFu) - 1 >= (253u << 23) - 1 ? ~0u : 0;
+        nn_sxy[v][0] = q[0];
+        nn_sxy[v][1] = q[1];
+    }
+#endif
+}
+#if NN_NEON
+/* the vertices on NEON (mode 2), 4 at a time: the 4 positions transposed (x y z of 4), the transform's rows, 1/w by
+   VRECPE + 2 VRECPS steps, the tests (as nn_tests) */
+static __attribute__((noinline)) void nn_vs2_neon(uint8_t *d, const Lit *lc, VtxN2 *vv)
+{
+    const float32x4_t M0 = vld1q_f32(lc->M[0]), M1 = vld1q_f32(lc->M[1]), M2 = vld1q_f32(lc->M[2]);
+    const float32x4_t D0 = vdupq_n_f32(lc->M[3][0]), D1 = vdupq_n_f32(lc->M[3][1]), D2 = vdupq_n_f32(lc->M[3][2]),
+                      D3 = vdupq_n_f32(lc->M[3][3]);
+    const float32x4_t zo = vdupq_n_f32(lc->zoff), z = vdupq_n_f32(0.0f);
+    const float32x4_t m0 = vdupq_n_f32(lc->mx[0]), m1 = vdupq_n_f32(lc->mx[1]), m2 = vdupq_n_f32(lc->mx[2]);
+    u32 n = lc->n, ib = lc->ib, pb = lc->pb, cb = lc->cb, ub = lc->ub;
+    for (u32 v = 0; v < n; v += 4) {
+        float32x4_t P[4];
+        for (int k = 0; k < 4; k++) {
+            const u32 *e = qa(d, ib + v + (u32)k);
+            u32 pa = (pb + (e[0] & 0xFFFF)) & 0xFFFF;
+            P[k] = nn_ldc(d, pa);
+            nn_vtx4(&vv[v + (u32)k], P[k], nn_ldc(d, pa + 1), nn_ldc(d, cb + (e[1] & 0xFFFF)), nn_ldc(d, ub + (e[2] & 0xFFFF)));
+        }
+        float32x4x2_t a = vtrnq_f32(P[0], P[1]), b = vtrnq_f32(P[2], P[3]);
+        float32x4_t X = vcombine_f32(vget_low_f32(a.val[0]), vget_low_f32(b.val[0]));
+        float32x4_t Y = vcombine_f32(vget_low_f32(a.val[1]), vget_low_f32(b.val[1]));
+        float32x4_t Z = vcombine_f32(vget_high_f32(a.val[0]), vget_high_f32(b.val[0]));
+#define NN_ROW(h, i, D) vaddq_f32(vmlaq_lane_f32(vmlaq_lane_f32(vmulq_lane_f32(X, h(M0), i), Y, h(M1), i), Z, h(M2), i), D)
+        float32x4_t Q0 = NN_ROW(vget_low_f32, 0, D0), Q1 = NN_ROW(vget_low_f32, 1, D1);
+        float32x4_t Q2 = NN_ROW(vget_high_f32, 0, D2), W = NN_ROW(vget_high_f32, 1, D3);
+#undef NN_ROW
+        float32x4_t R = vrecpeq_f32(W);
+        R = vmulq_f32(R, vrecpsq_f32(W, R));
+        R = vmulq_f32(R, vrecpsq_f32(W, R));
+        float32x4_t SX = vmulq_f32(Q0, R), SY = vmulq_f32(Q1, R), SZ = vaddq_f32(vmulq_f32(Q2, R), zo);
+        uint32x4_t in = vandq_u32(vreinterpretq_u32_f32(vsubq_f32(z, SX)), vreinterpretq_u32_f32(vsubq_f32(SX, m0)));
+        in = vandq_u32(in, vandq_u32(vreinterpretq_u32_f32(vsubq_f32(z, SY)), vreinterpretq_u32_f32(vsubq_f32(SY, m1))));
+        in = vandq_u32(in, vandq_u32(vreinterpretq_u32_f32(vsubq_f32(z, SZ)), vreinterpretq_u32_f32(vsubq_f32(SZ, m2))));
+        vst1q_u32(&nn_inm[v], in);
+        uint32x4_t w = vreinterpretq_u32_f32(W);
+        vst1q_u32(&nn_wgt[v], vcgtq_s32(vreinterpretq_s32_u32(w), vdupq_n_s32(0)));
+        vst1q_u32(&nn_wsl[v], vcgeq_u32(vsubq_u32(vandq_u32(w, vdupq_n_u32(0x7FFFFFFFu)), vdupq_n_u32(1)), vdupq_n_u32((253u << 23) - 1)));
+        float32x4x2_t s = {{SX, SY}};
+        vst2q_f32(nn_sxy[v], s);
+    }
+}
+#endif
+/* the vertices and the tests by this call's mode; the model of mode 2 when model (the check) */
+static void nn_vs2_vertices(uint8_t *d, const Lit *lc, VtxN2 *vv, int model)
+{
+    if (nn_cur == 2) {
+#if NN_NEON
+        if (!model) { nn_vs2_neon(d, lc, vv); return; }
+#endif
+        unsigned c = nn_rn_on();
+        nn_vs2_scalar(d, lc, vv, 1);
+        nn_rn_off(c);
+    } else nn_vs2_scalar(d, lc, vv, 0);
+    nn_tests(lc);
+}
+/* phase 2: the ADC words and the drawn triangles (as m2_vs2_build); integer only but for a vertex the scalar test takes */
+static int nn_vs2_tris(uint8_t *d, const Lit *lc, int cull, u32 sense, uint16_t *ix, uint64_t cnt[2])
+{
+    u32 n = lc->n;
+    int ni = 0;
+    const uint8_t *o = nn_out;
+    for (u32 v = 0; v < n; v++) {
+        int k = (int)((v - n) & 3);
+        const u32 *e = qa(d, lc->ib + v);
+        if (nn_wsl[v]) {                           /* w = 0 (or huge): the reciprocal by the slot's ERCPR or DIV */
+            float sv[3], r;
+            u32 pa = (lc->pb + (e[0] & 0xFFFF)) & 0xFFFF;
+            nn_out[v] = (uint8_t)lit_xyz(lc, qa(d, pa), k == 0 && !cull, sv, &r);
+            nn_sxy[v][0] = sv[0];
+            nn_sxy[v][1] = sv[1];
+            nn_slow++;
+        } else nn_out[v] = (uint8_t)(~nn_inm[v] >> 31);
+        if (v < 2) continue;
+        int cl = cull && cull_test(nn_sxy[v - 2], nn_sxy[v - 1], nn_sxy[v], sense);
+        int cross = (k == 0 && (o[v - 1] || o[v - 2] || cl)) || (k == 1 && (o[v - 2] || cl));
+        int within = o[v] || (k >= 1 && o[v - 1]) || (k >= 2 && (o[v - 2] || cl));
+        u32 aw = cross ? 0x8000u : within ? lc->adcw : e[3];
+        cnt[0]++;
+        if ((aw >> 15) & 1) continue;
+        if (!(nn_wgt[v] & nn_wgt[v - 1] & nn_wgt[v - 2])) { cnt[1]++; continue; }
+        ix[ni] = (uint16_t)(v - 2); ix[ni + 1] = (uint16_t)(v - 1); ix[ni + 2] = (uint16_t)v;
+        ni += 3;
+    }
+    return ni;
+}
+
+/* --n2neonchk: the counts */
+static uint8_t nn_ck[16384] __attribute__((aligned(16)));
+static uint64_t nn_ck_skin, nn_ck_skin_bad, nn_ck_words, nn_ck_other, nn_ck_strip, nn_ck_strip_bad, nn_ck_tris, nn_ck_vwords;
+static uint64_t nn_ck_tests;                       /* (2) phase-1 results (tests, screen x y) differing */
+static uint32_t nn_ck_ulp;
+static void nn_log(void)
+{
+    static uint64_t bucket = ~0ull;
+    if (hle_frame / 600 == bucket) return;
+    bucket = hle_frame / 600;
+    LOG("N2NEON f%llu: %llu passes, skinning by the scalar loop %llu, strip vertices by the scalar test %llu\n",
+        (unsigned long long)hle_frame, (unsigned long long)nn_passes, (unsigned long long)nn_skin_fb,
+        (unsigned long long)nn_slow);
+    if (nn_skin_fb)
+        LOG("N2NEON fallbacks: count %llu range %llu in/out %llu palette/out %llu offset %llu extra-vertex offset %llu\n",
+            (unsigned long long)nn_fbr[0], (unsigned long long)nn_fbr[1], (unsigned long long)nn_fbr[2],
+            (unsigned long long)nn_fbr[3], (unsigned long long)nn_fbr[4], (unsigned long long)nn_fbr[5]);
+    if (nn_chk)
+        LOG("N2NEON check (%s) f%llu: skinning %llu passes, %llu differ (%llu skinned words, max %u ulp; %llu other words); "
+            "strips %llu, %llu differ (triangle lists; %llu triangles apart), vertex words differ %llu, phase-1 words "
+            "differ %llu\n", nn_chk == 2 ? "NEON vs its model" : "vs the scalar loops", (unsigned long long)hle_frame,
+            (unsigned long long)nn_ck_skin, (unsigned long long)nn_ck_skin_bad, (unsigned long long)nn_ck_words, nn_ck_ulp,
+            (unsigned long long)nn_ck_other, (unsigned long long)nn_ck_strip, (unsigned long long)nn_ck_strip_bad,
+            (unsigned long long)nn_ck_tris, (unsigned long long)nn_ck_vwords, (unsigned long long)nn_ck_tests);
+}
+static inline uint32_t nn_ulp(uint32_t a, uint32_t b)
+{
+    if ((a ^ b) >> 31) return (a & 0x7FFFFFFFu) + (b & 0x7FFFFFFFu);
+    return a > b ? a - b : b - a;
+}
+/* this call's skinning on d (mode 1: scalar exact; mode 2: NEON - or its model) */
+static void nn_skin_run(uint8_t *d, int bones, int jmin, int model)
+{
+    u32 mb = ilw(d, 77, 2);
+    for (uint64_t u = nn_used; u; u &= u - 1) {    /* the matrices the pass uses, clamped */
+        u32 k = 4 * (u32)__builtin_ctzll(u);
+        for (u32 c = 0; c < 4; c++) nn_palq(d, mb + k + c, nn_palf[k + c]);
+    }
+    for (int jj = 0; jj < -jmin; jj++)             /* the extra vertices' matrices */
+        for (int b = 0; b < bones; b++) {
+            u32 o = nn_xoff[jj][b];
+            if (nn_xdir[jj][b]) {
+                for (u32 c = 0; c < 4; c++) nn_palq(d, mb + o + c, nn_xm[jj][b] + 4 * c);
+                nn_xmp[jj][b] = nn_xm[jj][b];
+            } else nn_xmp[jj][b] = nn_palf[o];
+        }
+    if (nn_cur == 2) {
+#if NN_NEON
+        if (!model) { nn_skin_neon(d, bones, jmin); return; }
+#endif
+        unsigned c = nn_rn_on();
+        nn_skin_scalar(d, bones, jmin);
+        nn_rn_off(c);
+    } else nn_skin_scalar(d, bones, jmin);
+    (void)model;
+}
+/* the skinning pass: 1 = done here (else the scalar loop must run) */
+static int nn_skin(uint8_t *d, int bones)
+{
+    int jmin;
+    nn_passes++;
+    nn_log();
+    if (!nn_skin_ok(d, bones, &jmin)) { nn_skin_fb++; return 0; }
+    if (nn_chk) {
+        memcpy(nn_ck, d, sizeof nn_ck);
+        if (nn_chk == 2) nn_skin_run(nn_ck, bones, jmin, 1);
+        else m2_skin(nn_ck, bones);
+    }
+    nn_skin_run(d, bones, jmin, 0);
+    if (nn_chk) {
+        u32 out = ilw(d, 77, 0);
+        int lo = (int)out + 2 * jmin, hi = (int)out + 2 * (int16_t)ilw(d, 76, 0), bad = 0;
+        const u32 *a = (const u32 *)d, *b = (const u32 *)nn_ck;
+        for (int i = 0; i < 4096; i++)
+            if (a[i] != b[i]) {
+                bad = 1;
+                if (i / 4 >= lo && i / 4 < hi) {
+                    nn_ck_words++;
+                    uint32_t u = nn_ulp(a[i], b[i]);
+                    if (u > nn_ck_ulp) nn_ck_ulp = u;
+                } else nn_ck_other++;
+            }
+        nn_ck_skin++;
+        nn_ck_skin_bad += (uint64_t)bad;
+    }
+    return 1;
+}
+/* the strip by this call's mode: returns the indices made */
+static int nn_vs2_build(uint8_t *d, const Lit *lc, int cull, u32 sense, VtxN2 *vv, uint16_t *ix, uint64_t cnt[2])
+{
+    static VtxN2 cv[NN_N] __attribute__((aligned(16)));
+    static uint16_t cx[3 * DV_MAX];
+    static uint32_t ci[NN_N], cg[NN_N], cs[NN_N];
+    static float cq[NN_N][2];
+    u32 n = lc->n;
+    if (nn_chk == 2) {                             /* the model first, kept, then NEON's */
+        nn_vs2_vertices(d, lc, cv, 1);
+        memcpy(ci, nn_inm, 4 * n); memcpy(cg, nn_wgt, 4 * n); memcpy(cs, nn_wsl, 4 * n); memcpy(cq, nn_sxy, 8 * n);
+    }
+    nn_vs2_vertices(d, lc, vv, 0);
+    int ni = nn_vs2_tris(d, lc, cull, sense, ix, cnt);
+    if (nn_chk) {
+        int cn;
+        if (nn_chk == 2) {
+            for (u32 v = 0; v < n; v++)
+                nn_ck_tests += (uint64_t)(((ci[v] ^ nn_inm[v]) >> 31) + (cg[v] != nn_wgt[v]) + (cs[v] != nn_wsl[v]) +
+                                          (fb(cq[v][0]) != fb(nn_sxy[v][0]) && !cs[v]) + (fb(cq[v][1]) != fb(nn_sxy[v][1]) && !cs[v]));
+            memcpy(nn_inm, ci, 4 * n); memcpy(nn_wgt, cg, 4 * n); memcpy(nn_wsl, cs, 4 * n); memcpy(nn_sxy, cq, 8 * n);
+            uint64_t c2[2] = {0, 0};
+            cn = nn_vs2_tris(d, lc, cull, sense, cx, c2);
+        } else {
+            uint64_t c2[2] = {0, 0};
+            cn = m2_vs2_build(d, lc, cull, sense, cv, cx, c2);
+        }
+        nn_ck_strip++;
+        if (cn != ni || memcmp(cx, ix, 2 * (size_t)ni)) {
+            nn_ck_strip_bad++;
+            int a = cn / 3, b = ni / 3;
+            nn_ck_tris += (uint64_t)(a > b ? a - b : b - a);
+            if (a == b)
+                for (int t = 0; t < a; t++) nn_ck_tris += (uint64_t)(memcmp(cx + 3 * t, ix + 3 * t, 6) != 0);
+        }
+        const u32 *p = (const u32 *)vv, *q = (const u32 *)cv;
+        for (u32 i = 0; i < 12 * n; i++) nn_ck_vwords += (uint64_t)(p[i] != q[i]);
+    }
+    return ni;
+}
+
 static void m2_lit_vs2(uint8_t *d, int cull)
 {
-    static VtxN2 vv[DV_MAX];
-    static uint8_t outv[DV_MAX], beh[DV_MAX];
+    static VtxN2 vv[NN_N] __attribute__((aligned(16)));   /* (NN_N: --n2neon 2 writes 4 at a time) */
     static uint16_t ix[3 * DV_MAX];
-    static float sxy[DV_MAX][2];
     Lit lc;
     lit_init(d, &lc);
     u32 sense = ilw(d, 0, 1);
@@ -755,50 +1316,12 @@ static void m2_lit_vs2(uint8_t *d, int cull)
     for (int i = 0; i < 7; i++) for (int q = 0; q < 4; q++) u.k[4 * i + q] = lc.K[i][q];
     u.par[0] = lc.keep ? 1.0f : 0.0f; u.par[1] = u.par[2] = u.par[3] = 0.0f;
     memset(u.xf, 0, sizeof u.xf);
-    int ni = 0;
-    if (++xc_cur == 0) { memset(xc, 0, sizeof xc); xc_cur = 1; }
-    for (u32 v = 0; v < n; v++) {
-        const u32 *e = qa(d, lc.ib + v);
-        u32 pa = (lc.pb + (e[0] & 0xFFFF)) & 0xFFFF;
-        const u32 *P = qa(d, pa), *Nr = qa(d, pa + 1), *Cr = qa(d, lc.cb + (e[1] & 0xFFFF)), *U = qa(d, lc.ub + (e[2] & 0xFFFF));
-        int k = (int)((v - n) & 3), efu = k == 0 && !cull;
-        Xc *x = &xc[pa & 0x3FF];                   /* the vertex's own results, once a pass (the same memory) */
-        if (x->stamp != xc_cur) {
-            x->stamp = xc_cur;
-            x->have = 0;
-            x->p[0] = cf(P[0]); x->p[1] = cf(P[1]); x->p[2] = cf(P[2]);
-            x->n[0] = cf(Nr[0]); x->n[1] = cf(Nr[1]); x->n[2] = cf(Nr[2]);
-            float w = ((lc.M[0][3] * x->p[0] + lc.M[1][3] * x->p[1]) + lc.M[2][3] * x->p[2]) + lc.M[3][3];
-            x->beh = !(w > 0.0f);
-        }
-        if (!(x->have & (1 << efu))) {             /* the screen position: by ERCPR (a group's first) or DIV */
-            float sv[3], r;
-            x->out[efu] = (uint8_t)lit_xyz(&lc, P, efu, sv, &r);
-            x->sxy[efu][0] = sv[0];
-            x->sxy[efu][1] = sv[1];
-            x->have |= (uint8_t)(1 << efu);
-        }
-        outv[v] = x->out[efu];
-        sxy[v][0] = x->sxy[efu][0];
-        sxy[v][1] = x->sxy[efu][1];
-        int cl = cull && v >= 2 && cull_test(sxy[v - 2], sxy[v - 1], sxy[v], sense);
-        beh[v] = x->beh;
-        VtxN2 *o = &vv[v];
-        o->x = x->p[0]; o->y = x->p[1]; o->z = x->p[2];
-        o->nx = x->n[0]; o->ny = x->n[1]; o->nz = x->n[2];
-        for (int l = 0; l < 4; l++) o->c[l] = cf(Cr[l]);
-        o->s = cf(U[0]); o->t = cf(U[1]);
-        int cross = v >= 2 && ((k == 0 && (outv[v - 1] || outv[v - 2] || cl)) || (k == 1 && (outv[v - 2] || cl)));
-        int within = outv[v] || (k >= 1 && v >= 1 && outv[v - 1]) || (k >= 2 && v >= 2 && (outv[v - 2] || cl));
-        u32 aw = cross ? 0x8000u : within ? lc.adcw : e[3];
-        if (v >= 2) {
-            vs_tris++;
-            if ((aw >> 15) & 1) continue;
-            if (beh[v] || beh[v - 1] || beh[v - 2]) { vs_behind++; continue; }
-            ix[ni] = (uint16_t)(v - 2); ix[ni + 1] = (uint16_t)(v - 1); ix[ni + 2] = (uint16_t)v;
-            ni += 3;
-        }
-    }
+    uint64_t cnt[2] = {0, 0};
+    int ni;
+    if (nn_cur) ni = nn_vs2_build(d, &lc, cull, sense, vv, ix, cnt);
+    else ni = m2_vs2_build(d, &lc, cull, sense, vv, ix, cnt);
+    vs_tris += cnt[0];
+    vs_behind += cnt[1];
     vs_drawn += (uint64_t)(ni / 3);
     {   /* debug: FF12_N2STAT=1: strip entries against the distinct vertices they use (logged with the call count) */
         static int on = -1;
@@ -857,12 +1380,14 @@ static void m2_exec(uint8_t *d, int kind, const R5900VU0 *r, KickFn kick, Direct
     if (cull) {                                    /* VF18 / VF19 as the caller leaves them */
         for (int l = 0; l < 2; l++) { cull_a[l] = cf(r->vf[18].w[l]); cull_b[l] = cf(r->vf[19].w[l]); }
     }
+    nn_init();
+    nn_cur = vs == 2 ? nn_mode : 0;                /* (--n2neon: the GPU form with its own shader only) */
     m2_setup(d);
     if (P) { t1 = np_ns(); P->ns[0] += t1 - t0; t0 = t1; }
     for (int pass = 0;; pass++) {
         if (P) { P->passes++; P->sv += ilw(d, 76, 0); P->lv += ilw(d, 76, 3); }
         if (ff12_v1p_act) ff12_v1p_switch(V1P_N2SKIN);
-        m2_skin(d, bones);
+        if (!nn_cur || !nn_skin(d, bones)) m2_skin(d, bones);
         if (P) { t1 = np_ns(); P->ns[1] += t1 - t0; t0 = t1; }
         if (ff12_v1p_act) ff12_v1p_switch(V1P_N2STRIP);
         if (pass) {

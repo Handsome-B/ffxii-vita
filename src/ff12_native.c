@@ -20,6 +20,9 @@
 #include "r5900_rt.h"
 #include "ff12_gs.h"
 #include "ff12_gpu.h"
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+#include <arm_neon.h>
+#endif
 
 static uint64_t fnv(const uint8_t *p, size_t n)
 {
@@ -181,7 +184,11 @@ static int run_vs(R5900VU0 *r, const uint8_t *data, uint32_t top)
     u.par[2] = flt(r->vf[24].w[1]);
     u.par[3] = 0.0f;
     memset(u.xf, 0, sizeof u.xf);
-    static VtxN vv[1024];
+    static VtxN vv[1024] __attribute__((aligned(16)));
+    extern int ff12_n2neon_mode(int *chk);         /* --n2neon (ff12_native2.c): the vertices by NEON (exact) */
+    static int nn = -1, nnchk;
+    static uint64_t nn_v, nn_bad;
+    if (nn < 0) nn = ff12_n2neon_mode(&nnchk) > 0;
     while (j < n) {
         const uint32_t *tag = vq(data, T + k);
         uint32_t nloop = tag[0] & 0x7FFF;
@@ -189,6 +196,33 @@ static int run_vs(R5900VU0 *r, const uint8_t *data, uint32_t top)
         for (uint32_t v = 0; v < nloop && j < n; v++, j++) {
             const uint32_t *pc = vq(data, T + 8 + j), *pp = vq(data, T + 40 + j), *ps = vq(data, T + 104 + j);
             VtxN *o = &vv[v];
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+            /* the position as it is; the colour saturated to 0..255 (s32 -> u16 -> u8); S T Q as 20.12 fixed point
+               (exact for |x| <= 2^24, as the scalar conversion; else the scalar form) */
+            if (nn && (uint32_t)(ps[0] + 0x1000000u) <= 0x2000000u && (uint32_t)(ps[1] + 0x1000000u) <= 0x2000000u &&
+                (uint32_t)(ps[2] + 0x1000000u) <= 0x2000000u) {
+                uint8x8_t c8 = vqmovn_u16(vcombine_u16(vqmovun_s32(vld1q_s32((const int32_t *)pc)), vdup_n_u16(0)));
+                float32x4_t st = vcvtq_n_f32_s32(vld1q_s32((const int32_t *)ps), 12);
+                vst1q_f32(&o->x, vld1q_f32((const float *)pp));
+                vst1q_f32((float *)(void *)o->c, vextq_f32(vreinterpretq_f32_u32(vdupq_lane_u32(vreinterpret_u32_u8(c8), 0)), st, 3));
+                if (!nnchk) continue;
+                VtxN e;                            /* (--n2neonchk: the scalar form compared) */
+                e.x = flt(pp[0]); e.y = flt(pp[1]); e.z = flt(pp[2]); e.w = flt(pp[3]);
+                for (int q = 0; q < 4; q++) {
+                    int32_t cc = (int32_t)pc[q];
+                    e.c[q] = (uint8_t)(cc < 0 ? 0 : cc > 255 ? 255 : cc);
+                }
+                e.s = (float)(int32_t)ps[0] / 4096.0f;
+                e.t = (float)(int32_t)ps[1] / 4096.0f;
+                e.q = (float)(int32_t)ps[2] / 4096.0f;
+                nn_v++;
+                nn_bad += (uint64_t)(memcmp(&e, o, sizeof e) != 0);
+                if ((nn_v & 0xFFFFF) == 0)
+                    LOG("N2NEON check: render mode 1 vertices %llu, differ %llu\n", (unsigned long long)nn_v,
+                        (unsigned long long)nn_bad);
+                continue;
+            }
+#endif
             o->x = flt(pp[0]); o->y = flt(pp[1]); o->z = flt(pp[2]); o->w = flt(pp[3]);
             for (int q = 0; q < 4; q++) {
                 int32_t cc = (int32_t)pc[q];

@@ -815,6 +815,9 @@ HLE_FN(ff12_snd_cmd)
    content so that an upload re-sent unchanged is not compared on the VIF1 thread (--vif1chunkmb N: its copies, MB,
    default 8); default 0, host FF12_VIF1FAST=1; --vif1fastmask M picks parts, ff12_v1f.h; --vif1pf N: how
    far ahead the input is read, bytes, default 512),
+   --n2neon N (render mode 2's skinning and strip loop with
+   --native2 4, 4 lanes: 1 exact, 2 NEON arithmetic; default 0; host FF12_N2NEON; ff12_native2.c), --n2neonchk 1 (debug:
+   compared with the scalar loops, host FF12_N2NEONCHK=1),
    debug profiles (off by default): --vif1prof <from>:<frames>[,<from>:<frames>...] (up to 16 windows of vblanks: the
    VIF1 thread's wall time over each by zone - idle, VIF code parsing, UNPACK, MPG, MSCAL setup, the hand-offs to the GS
    side (DIRECT, PATH3, PATH1, native batches, B2 records), waits for room in the GS ring, render mode 2's phases - and by
@@ -850,6 +853,8 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     if (!strcmp(argv[*i], "--nativevs") && *i + 1 < argc) { extern int ff12_native_vs_opt; ff12_native_vs_opt = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--native2") && *i + 1 < argc) { extern int ff12_native2_opt; ff12_native2_opt = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--csm2ovl") && *i + 1 < argc) { extern int ff12_csm2ovl; ff12_csm2ovl = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--n2neon") && *i + 1 < argc) { extern int ff12_n2neon_opt; ff12_n2neon_opt = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--n2neonchk") && *i + 1 < argc) { extern int ff12_n2neonchk_opt; ff12_n2neonchk_opt = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--native6e8") && *i + 1 < argc) { extern int ff12_native6e8_opt; ff12_native6e8_opt = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--shuffle") && *i + 1 < argc) { extern int ff12_gpu_shuffle_opt; ff12_gpu_shuffle_opt = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--shadows") && *i + 1 < argc) { extern int ff12_shadows; ff12_shadows = atoi(argv[++*i]); return 1; }
