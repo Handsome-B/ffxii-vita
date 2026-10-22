@@ -809,6 +809,7 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     if (!strcmp(argv[*i], "--fontcache") && *i + 1 < argc) { extern int ff12_gpu_fontcache; ff12_gpu_fontcache = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--glyphbatch") && *i + 1 < argc) { extern int ff12_gpu_glyphbatch; ff12_gpu_glyphbatch = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--uppart") && *i + 1 < argc) { extern int ff12_gpu_uppart; ff12_gpu_uppart = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--selfcopy") && *i + 1 < argc) { extern int ff12_gpu_selfcopy; ff12_gpu_selfcopy = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--intake") && *i + 1 < argc) { ff12_intake = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--intakemb") && *i + 1 < argc) { ff12_intake_mb = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--intakemin") && *i + 1 < argc) { ff12_intake_min = atoi(argv[++*i]); return 1; }

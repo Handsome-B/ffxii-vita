@@ -288,6 +288,10 @@ static uint32_t page_mblk[512];
    page's 64 x 32, allocated on first use). A CT32 read of only such pixels (the CLUT load) needs no read-back; a
    read-back of the page keeps memory's there. clut_load reads a 16-entry CLUT's 8 x 2 (not 16 x 16) then. */
 int ff12_gpu_uppart = -1;
+/* --selfcopy 1 (sceGxm): a draw sampling its own target gets the target's copy drawn by the GPU into a scratch target
+   in the command stream (no wait for the GPU); 0: the GPU finished, then a transfer copy (as before) */
+int ff12_gpu_selfcopy;
+static uint64_t sc_cnt;                            /* draws sampling their own target (all back-ends) */
 static uint32_t page_pblk[512];
 static uint8_t *page_pxm[512];
 static uint64_t cnt_upp_wr, cnt_upp_px, cnt_upp_rd, cnt_upp_keep;
@@ -5189,6 +5193,7 @@ void ff12_gpu_stats(void)
                 (unsigned long long)nu_cnt[1][3], (unsigned long long)nu_cnt[1][4]);
         }
     }
+    LOG("GPU self copies (draws sampling their own target): %llu\n", (unsigned long long)sc_cnt);
     be_stats();
 }
 
@@ -5350,6 +5355,7 @@ static void sct_key(const void *k) { sct_kp = (const Key *)k; }
 static void sct_draw(const BeDraw *d, int native, int nv)
 {
     sct_init();
+    if (d->rt && d->tex_rt == d->rt) sc_cnt++;
     if (!sct_on || !d->rt || sct_skip) { sct_kp = NULL; sct_box_ok = 0; sct_skip = 0; return; }
     if (d->tex_rt == d->rt) sct_finish(SR_SELF);   /* self_copy: a wait, then the copy */
     sct_open(d->rt, d->zb);

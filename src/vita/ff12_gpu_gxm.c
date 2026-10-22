@@ -1142,12 +1142,32 @@ static void scene_begin(BeRt *r, BeZb *z)
 int be_native_ok(void) { return vprog_n != NULL; }
 
 /* a copy of the target, for drawing into it while sampling it */
+extern int ff12_gpu_selfcopy;                      /* ff12_gpu.c */
+static uint64_t cnt_selfgpu;                       /* --selfcopy 1: copies drawn by the GPU */
 static BeRt *self_copy(BeRt *r)
 {
     static BeRt *scratch;
     if (scratch && (scratch->w != r->w || scratch->h != r->h)) { be_rt_free(scratch); scratch = NULL; }
     if (!scratch) scratch = be_rt_new(r->w, r->h);
     if (!scratch) return NULL;
+    if (ff12_gpu_selfcopy) {                       /* --selfcopy 1: drawn by the GPU in order, no wait */
+        BeDraw d;
+        memset(&d, 0, sizeof d);
+        d.rt = scratch; d.tex_rt = r; d.cmask = 15; d.sw = r->w; d.sh = r->h;
+        d.tsize[0] = d.tsize[2] = (float)r->w; d.tsize[1] = d.tsize[3] = (float)r->h;
+        d.toff[2] = 128.0f; d.toff[3] = 1.0f;      /* the target's alpha: / 128 in, * 128 out (the stored value kept) */
+        d.mode[0] = 1.0f; d.mode[1] = 1.0f; d.mode[2] = 1.0f; d.mode[3] = 5.0f;   /* DECAL + alpha, texel coords, clamp */
+        d.afix = -1.0f;
+        float W = (float)r->w, H = (float)r->h;
+        Vtx q[6] = {{0, 0, 0, {255, 255, 255, 128}, 0, 0, 1, 1.0f}, {W, 0, 0, {255, 255, 255, 128}, W, 0, 1, 1.0f},
+                    {0, H, 0, {255, 255, 255, 128}, 0, H, 1, 1.0f}, {W, 0, 0, {255, 255, 255, 128}, W, 0, 1, 1.0f},
+                    {W, H, 0, {255, 255, 255, 128}, W, H, 1, 1.0f}, {0, H, 0, {255, 255, 255, 128}, 0, H, 1, 1.0f}};
+        const BeNative2 *u2 = du2;                 /* (the caller's render-mode-2 draw: not this one) */
+        du2 = NULL;
+        be_draw(&d, q, 6);                         /* (r's scene ends: a switch) */
+        du2 = u2;
+        if (srt == scratch) { cnt_selfgpu++; return scratch; }
+    }
     finish(FW_SELF);
     int e = sceGxmTransferCopy((uint32_t)r->w, (uint32_t)r->h, 0, 0, SCE_GXM_TRANSFER_COLORKEY_NONE,
                                SCE_GXM_TRANSFER_FORMAT_U8U8U8U8_ABGR, SCE_GXM_TRANSFER_LINEAR, r->mem, 0, 0, r->w * 4,
@@ -1732,6 +1752,7 @@ void be_stats(void)
         (unsigned long long)tw_kb, (unsigned long long)(tw_us / 1000), (unsigned long long)orph_kb,
         (unsigned long long)(orph_us / 1000), (unsigned long long)sh_hit, (unsigned long long)sh_new,
         (unsigned)(sh_bytes >> 10));
+    if (ff12_gpu_selfcopy) LOG("GPU --selfcopy 1: %llu self copies drawn by the GPU (no wait)\n", (unsigned long long)cnt_selfgpu);
     {   /* the time the CPU waited for the GPU since the last stats line, by reason */
         char line[400] = "";                       /* (empty when nothing waited) */
         int o = 0;
