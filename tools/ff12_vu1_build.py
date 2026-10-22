@@ -43,7 +43,7 @@ import sys
 
 from ps2rc.vu import micro_gen as G
 
-MODE = os.environ.get("FF12_VU1_MODE", "memory")   # "locals": the VU registers in C locals (fewer memory operations)
+MODE = os.environ.get("FF12_VU1_MODE", "locals")   # "locals" (default): the VU registers in C locals; "memory": in memory
 PART_BYTES = int(os.environ.get("FF12_VU1_PART_BYTES", str(2 << 20)))
 # the translator's runaway guard: backward jumps per program call (PS2RC default when unset; 0 = no guard)
 LIMIT = os.environ.get("FF12_VU1_BACKEDGE_LIMIT")
