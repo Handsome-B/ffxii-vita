@@ -36,6 +36,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "hle.h"
+#include "ff12_defaults.h"
 #include "r5900_rt.h"
 #include "ff12_gs.h"
 #include "ff12_gpu.h"
@@ -801,7 +802,7 @@ static int m2_vs2_build(uint8_t *d, const Lit *lc, int cull, u32 sense, VtxN2 *v
  * the palette (counted); a strip vertex at w = 0 or |w| >= 2^126 takes the scalar box test (counted).
  * --n2neon 1 or 2 also takes render mode 1's vertices for the native vertex shader (ff12_native.c run_vs, image entry
  * 0x118) by NEON: copies, the colour saturated, S T Q converted - exact (compared by --n2neonchk too). */
-int ff12_n2neon_opt = -1, ff12_n2neonchk_opt = -1; /* --n2neon / --n2neonchk (pack_main.c); -1: the environment */
+int ff12_n2neon_opt = FF12_DEF_N2NEON, ff12_n2neonchk_opt = -1; /* --n2neon / --n2neonchk (pack_main.c); FF12_N2NEON(CHK) first */
 static int nn_mode = -1, nn_chk, nn_cur;           /* nn_cur: this call's mode (0: the scalar loops) */
 static void nn_init(void)
 {
@@ -1422,7 +1423,7 @@ static void m2_exec(uint8_t *d, int kind, const R5900VU0 *r, KickFn kick, Direct
 }
 
 /* ------------------------------------------------------------------ options, the check */
-int ff12_native2_opt = -1;                         /* --native2 (pack_main.c); -1: FF12_NATIVE2 */
+int ff12_native2_opt = FF12_DEF_NATIVE2;           /* --native2 (pack_main.c); FF12_NATIVE2 first */
 static int mode = -1;                              /* 0 off, 1 packet, 2 direct, 9 check */
 static void mode_init(void)
 {

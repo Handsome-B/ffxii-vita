@@ -35,6 +35,7 @@
 #include <string.h>
 #include <time.h>
 #include "hle.h"
+#include "ff12_defaults.h"
 #include "ff12_intake.h"
 #include "ff12_v1f.h"
 
@@ -51,7 +52,7 @@ static int tm_state = -1;
 int ff12_texmgr_on(void)
 {
     if (tm_state >= 0) return tm_state;
-    if (ff12_texmgr < 0) ff12_texmgr = envi("FF12_TEXMGR", 0);
+    if (ff12_texmgr < 0) ff12_texmgr = envi("FF12_TEXMGR", FF12_DEF_TEXMGR);
     tm_state = ff12_texmgr > 0 ? (ff12_texmgr > 2 ? 2 : ff12_texmgr) : 0;
     if (tm_state) LOG("GS: --texmgr %d (uploads keyed by their EE source%s)\n", tm_state,
                       tm_state >= 2 ? "; unchanged ones read by reference from the --intake 2 cache" : "");
@@ -82,7 +83,7 @@ static int tm_shared(TmBuf *b) { return __atomic_load_n(&b->refs, __ATOMIC_ACQUI
 int ff12_intake_on(void)
 {
     if (in_state >= 0) return in_state;
-    if (ff12_intake < 0) ff12_intake = envi("FF12_INTAKE", 0);
+    if (ff12_intake < 0) ff12_intake = envi("FF12_INTAKE", FF12_DEF_INTAKE);
     if (ff12_intake_min < 0) ff12_intake_min = envi("FF12_INTAKE_MIN", 0);
     if (ff12_intake_paths < 0) ff12_intake_paths = envi("FF12_INTAKE_PATHS", 12);
     in_min = (size_t)ff12_intake_min;
@@ -207,8 +208,8 @@ static Ent *ent_get(int path, const uint8_t *src, uint64_t bb, uint64_t pos, uin
 {
     *found = 0;
     if (!ent_budget) {                             /* --intakemb N (host FF12_INTAKE_MB=N), default 16 */
-        if (ff12_intake_mb <= 0) ff12_intake_mb = envi("FF12_INTAKE_MB", 16);
-        ent_budget = (size_t)(ff12_intake_mb > 0 ? ff12_intake_mb : 16) << 20;
+        if (ff12_intake_mb <= 0) ff12_intake_mb = envi("FF12_INTAKE_MB", FF12_DEF_INTAKEMB);
+        ent_budget = (size_t)(ff12_intake_mb > 0 ? ff12_intake_mb : FF12_DEF_INTAKEMB) << 20;
         for (int i = 0; i < EN; i++) ents[i].prev = ents[i].next = -1;
         LOG("GS: --intake %d cache budget %d MB\n", in_state, (int)(ent_budget >> 20));
     }

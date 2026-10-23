@@ -6,6 +6,7 @@
 #include <string.h>
 #include "ff12_gs.h"
 #include "hle.h"
+#include "ff12_defaults.h"
 #include "hle_prof.h"
 #include "ff12_gz.h"
 #include "ff12_gpu.h"
@@ -433,7 +434,7 @@ static int gsm_state = -1;
 static int gsmem_on(void)
 {
     if (gsm_state >= 0) return gsm_state;
-    if (ff12_gsmem < 0) { const char *e = getenv("FF12_GSMEM"); ff12_gsmem = e ? atoi(e) : 0; }
+    if (ff12_gsmem < 0) { const char *e = getenv("FF12_GSMEM"); ff12_gsmem = e ? atoi(e) : FF12_DEF_GSMEM; }
     gsm_state = ff12_gsmem > 0;
     if (gsm_state) LOG("GS: --gsmem %d (GS memory written block by block when read)\n", ff12_gsmem);
     return gsm_state;
@@ -2193,7 +2194,7 @@ static void clut_load(uint64_t tex0)
     /* --lmask 1: a CSM2 load whose CPSM is no colour format (rd_pix reads no memory for it: every entry 0x80000000;
        the light-mask passes' TEX0 has CBP 0 - the frame buffer - CPSM 15, CSM 1) reads no GS memory: no read-back of
        the frame buffer's page (a wait for the GPU) and no flush for the pages it would have read */
-    if (ff12_lmask < 0) { const char *e = getenv("FF12_LMASK"); ff12_lmask = e ? atoi(e) : 0; }
+    if (ff12_lmask < 0) { const char *e = getenv("FF12_LMASK"); ff12_lmask = e ? atoi(e) : FF12_DEF_LMASK; }
     const int noread = ff12_lmask >= 1 && csm && !(cpsm == CT32 || cpsm == CT24 || cpsm == CT16 || cpsm == CT16S);
     if (noread) {
         ff12_lmask_noread++;
@@ -2212,7 +2213,7 @@ static void clut_load(uint64_t tex0)
         if (always < 0) { const char *e = getenv("FF12_CLUTFLUSH"); always = e && !strcmp(e, "1"); }
         extern int ff12_gpu_pending_overlaps(uint32_t page, int npages);
         extern void ff12_gpu_flush_r(int why);
-        if (ff12_csm2ovl < 0) { const char *e = getenv("FF12_CSM2OVL"); ff12_csm2ovl = e ? atoi(e) : 0; }
+        if (ff12_csm2ovl < 0) { const char *e = getenv("FF12_CSM2OVL"); ff12_csm2ovl = e ? atoi(e) : FF12_DEF_CSM2OVL; }
         if (noread && !always) pend = 1;
         else if (always || (csm && ff12_csm2ovl <= 0)) ff12_gpu_flush_r(3);
         else if (csm) {                            /* --csm2ovl 1: the pages the loop below reads, as a CSM1 load's */

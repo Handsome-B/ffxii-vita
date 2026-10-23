@@ -19,6 +19,7 @@
 #include <psp2/kernel/threadmgr.h>
 #include <vitashark.h>
 #include "hle.h"
+#include "ff12_defaults.h"
 #include "hle_prof.h"
 #include "ff12_gz.h"
 #include "hle_vita_gxm.h"
@@ -502,7 +503,7 @@ static void variant_src(char *buf, uint64_t v)
    written straight into the reserved default uniform buffers at the parameters' offsets (each offset checked once
    against sceGxmSetUniformDataF's own write into a scratch buffer; a parameter that differs keeps the call), no
    per-draw timing (the stats' uniform / sceGxmDraw ms are then 0), and the shader-variant lookup hashed */
-int ff12_gpu_gxmcache;
+int ff12_gpu_gxmcache = FF12_DEF_GXMCACHE;
 static uint64_t gc_skip[4], gc_set[4];             /* state sets skipped / made: depth, fragment program, textures, - */
 static struct { int valid, dfunc, dwrite; const SceGxmFragmentProgram *fp; SceGxmTexture tx[2]; int txv[2]; } gc;
 static void gc_reset(void) { memset(&gc, 0, sizeof gc); }

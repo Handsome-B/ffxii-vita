@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "hle.h"
+#include "ff12_defaults.h"
 #include "ff12_b2.h"
 #include "ff12_icount.h"
 #include "ff12_v1f.h"
@@ -16,8 +17,10 @@
 
 /* boot, after the IOP: the pack's modules (renderer boundary, tunables), its code-overlay table:
  *     rc_overlay_lookup[id] = ov<id>_rc_lookup; rc_overlay_lo / rc_overlay_hi = the overlay window */
+static void ff12_config(void);
 void hle_pack_boot_init(void)
 {
+    ff12_config();                                 /* the CONFIG line: the tuned switches' effective values */
     ff12_b2_init();                                /* --b2 N (host FF12_B2=N) */
 }
 
@@ -520,8 +523,8 @@ void ff12_to_native_m1(uint64_t prim, const void *u, const void *v, int nv)
 }
 
 /* --gsthread 1 (Vita): VIF1 / GIF transfers go to the graphics thread (vita/ff12_gfxq.c), which calls ff12_gfx_do */
-int ff12_gfxq_on;
-int ff12_gfxq_batch;                                /* --gfxbatch (vita/ff12_gfxq.c) */
+int ff12_gfxq_on = FF12_DEF_GSTHREAD;              /* --gsthread */
+int ff12_gfxq_batch = FF12_DEF_GFXBATCH;                            /* --gfxbatch (vita/ff12_gfxq.c) */
 int ff12_gfxq_put(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n) __attribute__((weak));
 void ff12_gfx_do(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n, uint64_t frame);
 /* --cenv (ff12_cenv.h): a record of the game's thread to the VIF1 side, in DMA order (the Vita's ring 1, else here) */
@@ -832,7 +835,9 @@ HLE_FN(ff12_snd_cmd)
 }
 
 
-/* the pack's options (host command line, Vita args.txt): --rtsync N (see ff12_gpu.h), --gpu 0, --rtmem 1,
+/* Defaults reset 2026-10-23: the tuned switches' defaults are in ff12_defaults.h (a "default" below is the value
+   before the reset where the switch is listed there); the effective values are logged at boot (CONFIG, ff12_config).
+   the pack's options (host command line, Vita args.txt): --rtsync N (see ff12_gpu.h), --gpu 0, --rtmem 1,
    --gpunull 1, --fsvar 0, --vu1prof 1 (VU1 time by program every 600 frames, as FF12_VU1PROF), --nativevs 1 (render
    mode 1 on the GPU's vertex shader, as FF12_NATIVE_VS=1), --native2 N (render mode 2 without its microcode: 1 the
    same GS packets, 2 straight to the GS's primitive intake, 3 transformed by the GPU (render mode 1's vertex
@@ -926,8 +931,8 @@ int ff12_vif1fast = -1, ff12_vif1fast_mask = -1, ff12_v1f_m = -1;
 int ff12_v1f_init(void)
 {
     if (ff12_v1f_m >= 0) return ff12_v1f_m;
-    if (ff12_vif1fast < 0) { const char *e = getenv("FF12_VIF1FAST"); ff12_vif1fast = e ? atoi(e) : 0; }
-    if (ff12_vif1fast_mask < 0) { const char *e = getenv("FF12_VIF1FAST_MASK"); ff12_vif1fast_mask = e ? (int)strtol(e, NULL, 0) : V1F_ALL; }
+    if (ff12_vif1fast < 0) { const char *e = getenv("FF12_VIF1FAST"); ff12_vif1fast = e ? atoi(e) : FF12_DEF_VIF1FAST; }
+    if (ff12_vif1fast_mask < 0) { const char *e = getenv("FF12_VIF1FAST_MASK"); ff12_vif1fast_mask = e ? (int)strtol(e, NULL, 0) : FF12_DEF_VIF1FASTMASK; }
     ff12_v1f_m = ff12_vif1fast > 0 ? ff12_vif1fast_mask & V1F_ALL : 0;
     if (ff12_v1f_m)
         LOG("VIF1: --vif1fast %d (parts %d:%s%s%s%s%s%s)\n", ff12_vif1fast, ff12_v1f_m,
@@ -936,6 +941,57 @@ int ff12_v1f_init(void)
             ff12_v1f_m & V1F_CHK ? " chunk-serials" : "", ff12_v1f_m & V1F_UNPK ? " unpack-masks" : "");
     return ff12_v1f_m;
 }
+/* the CONFIG line (boot): the effective value of each switch of ff12_defaults.h, resolved as its own code resolves it
+   (no side effects: nothing is set here). Forms: an option first, else FF12_X, else the default (cfg_o; FF12_X 1/0 as
+   '1' or not: cfg_b); FF12_X first, else the option (cfg_e: options initialised to their default) */
+static int cfg_o(int v, const char *n, int def) { const char *e = getenv(n); return v >= 0 ? v : e ? atoi(e) : def; }
+static int cfg_b(int v, const char *n, int def) { const char *e = getenv(n); return v >= 0 ? v : e ? *e == '1' : def; }
+static int cfg_e(int v, const char *n) { const char *e = getenv(n); return e ? atoi(e) : v > 0 ? v : 0; }
+static void ff12_config(void)
+{
+    extern int ff12_gpu_rtsync, ff12_native_vs_opt, ff12_native2_opt, ff12_gpu_busy_opt, ff12_gpu_lazywt, ff12_texpool,
+        ff12_gsmem, ff12_gpu_clutrun, ff12_gpu_keynorm, ff12_gpu_reint, ff12_intake, ff12_intake_mb,
+        ff12_gpu_shuffle_opt, ff12_gpu_zalways_opt, ff12_native6e8_opt, ff12_gpu_onepass, ff12_texmgr, ff12_gpu_twopass,
+        ff12_b2_opt, ff12_gpu_fontcache, ff12_gpu_glyphbatch, ff12_gpu_uppart, ff12_gpu_selfcopy, ff12_csm2ovl,
+        ff12_n2neon_opt, ff12_lmask, ff12_gpu_shufsweep, ff12_cenv_opt;
+    const char *e = getenv("FF12_NATIVE_VS");
+    int nvs = ff12_native_vs_opt >= 0 ? ff12_native_vs_opt != 0 : e ? strcmp(e, "1") == 0 : FF12_DEF_NATIVEVS;
+    e = getenv("FF12_INTAKE_MB");
+    int imb = ff12_intake_mb > 0 ? ff12_intake_mb : e ? atoi(e) : FF12_DEF_INTAKEMB;
+    if (imb <= 0) imb = FF12_DEF_INTAKEMB;
+    e = getenv("FF12_VIF1FAST_MASK");
+    int vfm = ff12_vif1fast_mask >= 0 ? ff12_vif1fast_mask : e ? (int)strtol(e, NULL, 0) : FF12_DEF_VIF1FASTMASK;
+#ifdef HLE_VITA
+    extern int ff12_gpu_gxmcache;
+    char gxm[24];
+    snprintf(gxm, sizeof gxm, " gxmcache=%d", ff12_gpu_gxmcache);
+#else
+    const char *gxm = "";
+#endif
+    LOG("CONFIG: rtsync=%d nativevs=%d native2=%d gpubusy=%d gsthread=%d lazywt=%d texpool=%d gsmem=%d clutrun=%d "
+        "keynorm=%d%s gpureint=%d intake=%d intakemb=%d shuffle=%d zalways=%d native6e8=%d gfxbatch=%d onepass=%d "
+        "texmgr=%d twopass=%d b2=%d fontcache=%d glyphbatch=%d uppart=%d selfcopy=%d csm2ovl=%d vif1fast=%d "
+        "vif1fastmask=%d n2neon=%d lmask=%d shufsweep=%d cenv=%d\n",
+        ff12_gpu_rtsync, nvs, cfg_e(ff12_native2_opt, "FF12_NATIVE2"), ff12_gpu_busy_opt, ff12_gfxq_on,
+        cfg_b(ff12_gpu_lazywt, "FF12_LAZYWT", FF12_DEF_LAZYWT), cfg_o(ff12_texpool, "FF12_TEXPOOL", FF12_DEF_TEXPOOL),
+        cfg_o(ff12_gsmem, "FF12_GSMEM", FF12_DEF_GSMEM), cfg_b(ff12_gpu_clutrun, "FF12_CLUTRUN", FF12_DEF_CLUTRUN),
+        cfg_b(ff12_gpu_keynorm, "FF12_KEYNORM", FF12_DEF_KEYNORM), gxm,
+        cfg_o(ff12_gpu_reint, "FF12_GPUREINT", FF12_DEF_GPUREINT), cfg_o(ff12_intake, "FF12_INTAKE", FF12_DEF_INTAKE),
+        imb, cfg_e(ff12_gpu_shuffle_opt, "FF12_SHUFFLE"), cfg_e(ff12_gpu_zalways_opt, "FF12_ZALWAYS"),
+        cfg_e(ff12_native6e8_opt, "FF12_NATIVE6E8"), ff12_gfxq_batch, ff12_gpu_onepass,
+        cfg_o(ff12_texmgr, "FF12_TEXMGR", FF12_DEF_TEXMGR), ff12_gpu_twopass, cfg_o(ff12_b2_opt, "FF12_B2", FF12_DEF_B2),
+        cfg_o(ff12_gpu_fontcache, "FF12_FONTCACHE", FF12_DEF_FONTCACHE),
+        cfg_o(ff12_gpu_glyphbatch, "FF12_GLYPHBATCH", FF12_DEF_GLYPHBATCH),
+        cfg_b(ff12_gpu_uppart, "FF12_UPPART", FF12_DEF_UPPART), ff12_gpu_selfcopy,
+        cfg_o(ff12_csm2ovl, "FF12_CSM2OVL", FF12_DEF_CSM2OVL), cfg_o(ff12_vif1fast, "FF12_VIF1FAST", FF12_DEF_VIF1FAST),
+        vfm, cfg_e(ff12_n2neon_opt, "FF12_N2NEON"), cfg_o(ff12_lmask, "FF12_LMASK", FF12_DEF_LMASK),
+        cfg_o(ff12_gpu_shufsweep, "FF12_SHUFSWEEP", FF12_DEF_SHUFSWEEP), cfg_o(ff12_cenv_opt, "FF12_CENV", FF12_DEF_CENV));
+}
+#ifdef HLE_VITA
+/* the core's Vita options this game defaults (defaults reset 2026-10-23; args.txt overrides them: --paced 0,
+   --aspect 4:3); the core logs them as CONFIG core */
+const char *hle_pack_default_args(void) { return "--paced 1 --aspect 16:9"; }
+#endif
 const char *ff12_kickprof_arg, *ff12_n2prof_arg;   /* --kickprof / --n2prof: FF12_KICKPROF / FF12_N2PROF's values */
 int hle_pack_host_arg(int argc, char **argv, int *i)
 {

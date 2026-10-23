@@ -17,6 +17,7 @@
 #include <string.h>
 #include <math.h>
 #include "hle.h"
+#include "ff12_defaults.h"
 #include "r5900_rt.h"
 #include "ff12_gs.h"
 #include "ff12_gpu.h"
@@ -285,7 +286,7 @@ int ff12_native_run(R5900VU0 *r, const uint8_t *micro, uint8_t *data, uint64_t i
        mode has a degenerate transform - FF12's environment, see the sine-constants bug) */
     if (vs_on < 0) {
         const char *e = getenv("FF12_NATIVE_VS");
-        vs_on = ff12_native_vs_opt >= 0 ? ff12_native_vs_opt != 0 : e && strcmp(e, "1") == 0;
+        vs_on = ff12_native_vs_opt >= 0 ? ff12_native_vs_opt != 0 : e ? strcmp(e, "1") == 0 : FF12_DEF_NATIVEVS;
     }
     if (vs_on && direct && ff12_gpu_on && ff12_gpu_native_ok() && run_vs(r, data, top)) return 1;
     {   /* every vertex on one screen point: nothing is drawn (the GS draws no pixel of such triangles) */
@@ -424,7 +425,7 @@ int ff12_native_m1_vs_ok(const R5900VU0 *r, const uint8_t *micro, uint64_t img, 
     }
     if (vs_on < 0) {
         const char *e = getenv("FF12_NATIVE_VS");
-        vs_on = ff12_native_vs_opt >= 0 ? ff12_native_vs_opt != 0 : e && strcmp(e, "1") == 0;
+        vs_on = ff12_native_vs_opt >= 0 ? ff12_native_vs_opt != 0 : e ? strcmp(e, "1") == 0 : FF12_DEF_NATIVEVS;
     }
     return run_on && addr == 0x118 && (r->vi[1] & 0xFFFF) == M1_LOOP_A && mode1_image(micro, img) && vs_on && direct &&
            ff12_gpu_on && ff12_gpu_native_ok();

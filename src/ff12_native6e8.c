@@ -40,6 +40,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "hle.h"
+#include "ff12_defaults.h"
 #include "r5900_rt.h"
 #include "ff12_gs.h"
 #include "ff12_gpu.h"
@@ -477,7 +478,7 @@ static void clip_none(R5900VU0 *r, uint8_t *d, u32 top, const St *s, const Scan 
 }
 
 /* ------------------------------------------------------------------ options, counters */
-int ff12_native6e8_opt = -1;                       /* --native6e8 (pack_main.c); -1: FF12_NATIVE6E8 */
+int ff12_native6e8_opt = FF12_DEF_NATIVE6E8;       /* --native6e8 (pack_main.c); FF12_NATIVE6E8 first */
 static int mode = -1;                              /* 0 off, 1 packet, 2 GPU, 3 GPU incl. clipping, 9 check */
 static void mode_init(void)
 {

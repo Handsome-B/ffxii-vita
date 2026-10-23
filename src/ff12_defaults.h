@@ -1,0 +1,50 @@
+/* ff12_defaults.h - the code defaults of the tuned switches.
+ *
+ * Defaults reset 2026-10-23 (tranche 1): every feature switch of the device's args (vita/args_golden2.txt plus
+ * --cenv 1) became the default on both platforms (--n2neon: the Vita only), so a run with no feature args is the tuned
+ * setup. Each switch still takes an explicit value (0: off) and its host environment form (FF12_X) still overrides;
+ * FF12_X unset = the value here. The effective values are logged at boot as one CONFIG line (pack_main.c). New
+ * switches start default-off, as overrides of this set.
+ */
+#ifndef FF12_DEFAULTS_H
+#define FF12_DEFAULTS_H
+
+#define FF12_DEF_RTSYNC       1    /* --rtsync (was 1 already) */
+#define FF12_DEF_NATIVEVS     1    /* --nativevs     FF12_NATIVE_VS */
+#define FF12_DEF_NATIVE2      4    /* --native2      FF12_NATIVE2 */
+#define FF12_DEF_GPUBUSY      1    /* --gpubusy (sceGxm) */
+#define FF12_DEF_GSTHREAD     2    /* --gsthread */
+#define FF12_DEF_LAZYWT       1    /* --lazywt       FF12_LAZYWT */
+#define FF12_DEF_TEXPOOL      1    /* --texpool      FF12_TEXPOOL */
+#define FF12_DEF_GSMEM        1    /* --gsmem        FF12_GSMEM */
+#define FF12_DEF_CLUTRUN      1    /* --clutrun      FF12_CLUTRUN */
+#define FF12_DEF_KEYNORM      1    /* --keynorm      FF12_KEYNORM */
+#define FF12_DEF_GXMCACHE     1    /* --gxmcache (sceGxm only) */
+#define FF12_DEF_GPUREINT     1    /* --gpureint     FF12_GPUREINT */
+#define FF12_DEF_INTAKE       2    /* --intake       FF12_INTAKE */
+#define FF12_DEF_INTAKEMB     8    /* --intakemb     FF12_INTAKE_MB (was 16) */
+#define FF12_DEF_SHUFFLE      2    /* --shuffle      FF12_SHUFFLE */
+#define FF12_DEF_ZALWAYS      1    /* --zalways      FF12_ZALWAYS */
+#define FF12_DEF_NATIVE6E8    1    /* --native6e8    FF12_NATIVE6E8 */
+#define FF12_DEF_GFXBATCH     1    /* --gfxbatch */
+#define FF12_DEF_ONEPASS      1    /* --onepass */
+#define FF12_DEF_TEXMGR       2    /* --texmgr       FF12_TEXMGR */
+#define FF12_DEF_TWOPASS      3    /* --twopass */
+#define FF12_DEF_B2           2    /* --b2           FF12_B2 */
+#define FF12_DEF_FONTCACHE    2    /* --fontcache    FF12_FONTCACHE */
+#define FF12_DEF_GLYPHBATCH   1    /* --glyphbatch   FF12_GLYPHBATCH */
+#define FF12_DEF_UPPART       1    /* --uppart       FF12_UPPART */
+#define FF12_DEF_SELFCOPY     1    /* --selfcopy (sceGxm) */
+#define FF12_DEF_CSM2OVL      1    /* --csm2ovl      FF12_CSM2OVL */
+#define FF12_DEF_VIF1FAST     1    /* --vif1fast     FF12_VIF1FAST */
+#define FF12_DEF_VIF1FASTMASK 47   /* --vif1fastmask FF12_VIF1FAST_MASK (was V1F_ALL, 63) */
+#ifdef HLE_VITA                    /* --n2neon       FF12_N2NEON: the Vita only (the host has no NEON: its model of */
+#define FF12_DEF_N2NEON       2    /* mode 2 is not exact against the scalar loops, and the host is the exact reference) */
+#else
+#define FF12_DEF_N2NEON       0
+#endif
+#define FF12_DEF_LMASK        1    /* --lmask        FF12_LMASK */
+#define FF12_DEF_SHUFSWEEP    1    /* --shufsweep    FF12_SHUFSWEEP */
+#define FF12_DEF_CENV         1    /* --cenv         FF12_CENV */
+
+#endif

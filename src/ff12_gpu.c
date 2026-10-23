@@ -16,6 +16,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "hle.h"
+#include "ff12_defaults.h"
 #include "hle_prof.h"
 #include "ff12_gz.h"
 #include "ff12_gpu.h"
@@ -160,9 +161,10 @@ static void sct_frame(void);
 #endif
 
 int ff12_gpu_on;
-int ff12_gpu_rtsync = 1, ff12_gpu_disable, ff12_gpu_rtmem, ff12_gpu_null, ff12_gpu_fsvar = 1, ff12_gpu_busy_opt, ff12_gpu_fbprobe;
-int ff12_gpu_onepass;                              /* --onepass 1: two-pass alpha tests in one pass where they can be */
-int ff12_gpu_twopass;                              /* --twopass N: how second passes are drawn (key_p2_none, back-ends) */
+int ff12_gpu_rtsync = FF12_DEF_RTSYNC, ff12_gpu_disable, ff12_gpu_rtmem, ff12_gpu_null, ff12_gpu_fsvar = 1, ff12_gpu_fbprobe;
+int ff12_gpu_busy_opt = FF12_DEF_GPUBUSY;          /* --gpubusy (sceGxm) */
+int ff12_gpu_onepass = FF12_DEF_ONEPASS;           /* --onepass 1: two-pass alpha tests in one pass where they can be */
+int ff12_gpu_twopass = FF12_DEF_TWOPASS;           /* --twopass N: how second passes are drawn (key_p2_none, back-ends) */
 /* --keynorm 1 (host FF12_KEYNORM=1, default 0): the batch key holds only the GS state the draw uses (see key_norm), and
    a REGION_CLAMP whose primitive samples inside its region is a plain CLAMP (glyphs: one batch, not one per glyph) */
 int ff12_gpu_keynorm = -1;
@@ -171,7 +173,7 @@ int ff12_gpu_keynorm = -1;
 int ff12_gpu_flushwhy = -1;
 static int keynorm_on(void)
 {
-    if (ff12_gpu_keynorm < 0) { const char *e = getenv("FF12_KEYNORM"); ff12_gpu_keynorm = e && *e == '1'; }
+    if (ff12_gpu_keynorm < 0) { const char *e = getenv("FF12_KEYNORM"); ff12_gpu_keynorm = e ? *e == '1' : FF12_DEF_KEYNORM; }
     return ff12_gpu_keynorm;
 }
 int ff12_gpu_keynorm_on(void) { return keynorm_on(); }   /* (B2's VIF1 side: the same key) */
@@ -186,7 +188,7 @@ int ff12_gpu_glyphbatch = -1;
 static int gb_state = -1;
 int ff12_gpu_gb_asked(void)                        /* (the back-ends: make the per-vertex clamp shaders) */
 {
-    if (ff12_gpu_glyphbatch < 0) { const char *e = getenv("FF12_GLYPHBATCH"); ff12_gpu_glyphbatch = e ? atoi(e) : 0; }
+    if (ff12_gpu_glyphbatch < 0) { const char *e = getenv("FF12_GLYPHBATCH"); ff12_gpu_glyphbatch = e ? atoi(e) : FF12_DEF_GLYPHBATCH; }
     return ff12_gpu_glyphbatch > 0;
 }
 static int gb_on(void)
@@ -240,7 +242,7 @@ static inline int tfr_pg(int i) { return !tfr_pm_on || (i < 512 && ((tfr_pm[i >>
 int ff12_gpu_clutrun = -1;
 static int clutrun_on(void)
 {
-    if (ff12_gpu_clutrun < 0) { const char *e = getenv("FF12_CLUTRUN"); ff12_gpu_clutrun = e && *e == '1'; }
+    if (ff12_gpu_clutrun < 0) { const char *e = getenv("FF12_CLUTRUN"); ff12_gpu_clutrun = e ? *e == '1' : FF12_DEF_CLUTRUN; }
     return ff12_gpu_clutrun;
 }
 static int flushwhy_on(void)
@@ -262,7 +264,7 @@ void gs_b2t_decode(int psm, uint32_t tbp, uint32_t tbw, const int *C, uint8_t *o
 int gs_b2t_check(void);
 int gs_b2t_fastq(void);
 static int fr_cur;                                 /* the next flush's reason (set just before the call) */
-int ff12_gpu_zalways_opt;                          /* --zalways 1: ZTST ALWAYS + ZMSK draws without a depth buffer */
+int ff12_gpu_zalways_opt = FF12_DEF_ZALWAYS;       /* --zalways 1: ZTST ALWAYS + ZMSK draws without a depth buffer */
 
 uint32_t gs_rd_pix(int psm, uint32_t bp, uint32_t bw, int x, int y);
 void gs_decode_rgba(int psm, uint32_t bp, uint32_t bw, int x0, int y0, int w, int h, uint64_t ta, uint32_t *out,
@@ -295,14 +297,14 @@ static uint32_t page_mblk[512];
 int ff12_gpu_uppart = -1;
 /* --selfcopy 1 (sceGxm): a draw sampling its own target gets the target's copy drawn by the GPU into a scratch target
    in the command stream (no wait for the GPU); 0: the GPU finished, then a transfer copy (as before) */
-int ff12_gpu_selfcopy;
+int ff12_gpu_selfcopy = FF12_DEF_SELFCOPY;
 static uint64_t sc_cnt;                            /* draws sampling their own target (all back-ends) */
 static uint32_t page_pblk[512];
 static uint8_t *page_pxm[512];
 static uint64_t cnt_upp_wr, cnt_upp_px, cnt_upp_rd, cnt_upp_keep;
 static int upp_on(void)
 {
-    if (ff12_gpu_uppart < 0) { const char *e = getenv("FF12_UPPART"); ff12_gpu_uppart = e && *e == '1'; }
+    if (ff12_gpu_uppart < 0) { const char *e = getenv("FF12_UPPART"); ff12_gpu_uppart = e ? *e == '1' : FF12_DEF_UPPART; }
     return ff12_gpu_uppart > 0;
 }
 int ff12_gpu_uppart_on(void) { return ff12_gpu_on && upp_on(); }
@@ -459,7 +461,7 @@ static int fc_state = -1;
 static int fc_on(void)
 {
     if (fc_state >= 0) return fc_state;
-    if (ff12_gpu_fontcache < 0) { const char *e = getenv("FF12_FONTCACHE"); ff12_gpu_fontcache = e ? atoi(e) : 0; }
+    if (ff12_gpu_fontcache < 0) { const char *e = getenv("FF12_FONTCACHE"); ff12_gpu_fontcache = e ? atoi(e) : FF12_DEF_FONTCACHE; }
     fc_state = ff12_gpu_fontcache > 0;
     return fc_state;
 }
@@ -546,7 +548,7 @@ static int tp_state = -1;
 static int texpool_on(void)
 {
     if (tp_state >= 0) return tp_state;
-    if (ff12_texpool < 0) { const char *e = getenv("FF12_TEXPOOL"); ff12_texpool = e ? atoi(e) : 0; }
+    if (ff12_texpool < 0) { const char *e = getenv("FF12_TEXPOOL"); ff12_texpool = e ? atoi(e) : FF12_DEF_TEXPOOL; }
     tp_state = ff12_texpool > 0;
     if (tp_state) pool_init();
     return tp_state;
@@ -951,7 +953,7 @@ static void gcl_guard(BeRt *r, int x0, int y0, int x1, int y1);   /* --gpureint:
 static int gbox[4], gbox_on;                       /* the next draw's pixels (lz_pre's guard; else its scissor) */
 static int lz_on(void)
 {
-    if (ff12_gpu_lazywt < 0) { const char *e = getenv("FF12_LAZYWT"); ff12_gpu_lazywt = e && *e == '1'; }
+    if (ff12_gpu_lazywt < 0) { const char *e = getenv("FF12_LAZYWT"); ff12_gpu_lazywt = e ? *e == '1' : FF12_DEF_LAZYWT; }
     return ff12_gpu_lazywt;
 }
 /* the pending writes' count by target: a flush of a target that has none returns at once instead of walking the list
@@ -1096,7 +1098,7 @@ static void lz_flush(BeRt *r)                      /* r's pending writes into it
 {
     if (!lz_head) return;
     if (r && !lzc_ovf && lzc_find(r) < 0) return;  /* none of r's (exact: see lzc) */
-    if (ff12_lmask < 0) { const char *e = getenv("FF12_LMASK"); ff12_lmask = e ? atoi(e) : 0; }
+    if (ff12_lmask < 0) { const char *e = getenv("FF12_LMASK"); ff12_lmask = e ? atoi(e) : FF12_DEF_LMASK; }
     if (r && ff12_lmask >= 2 && lz_merge(r)) return;
     LzW **pp = &lz_head, *prev = NULL;
     int begun = 0;
@@ -1662,7 +1664,7 @@ static int shuf_snapshot(Rt *rs, int model_skip)   /* the snapshot of rs, taken 
    bookkeeping at once, as before) and drawn as one draw when anything else touches the GPU - from the snapshot; 2 as 1,
    in place where the back-end has a fragment program reading the target (sceGxm; no snapshot, so no scene of its own),
    else as 1 (the host's scene model then counts it as sceGxm would) */
-int ff12_gpu_shuffle_opt = -1;
+int ff12_gpu_shuffle_opt = FF12_DEF_SHUFFLE;
 static int shuf_mode = -1;
 static Rt *shuf_rt;
 #define SHUF_MAX 1024
@@ -1680,7 +1682,7 @@ int ff12_gpu_shufsweep_on(void)
 {
     if (ff12_gpu_shufsweep < 0) {
         const char *e = getenv("FF12_SHUFSWEEP");
-        ff12_gpu_shufsweep = e ? atoi(e) : 0;
+        ff12_gpu_shufsweep = e ? atoi(e) : FF12_DEF_SHUFSWEEP;
     }
     return ff12_gpu_shufsweep;
 }
@@ -1903,7 +1905,7 @@ static int reint_on(void)
 {
     if (ff12_gpu_reint < 0) {
         const char *e = getenv("FF12_GPUREINT");
-        ff12_gpu_reint = e ? atoi(e) : 0;
+        ff12_gpu_reint = e ? atoi(e) : FF12_DEF_GPUREINT;
     }
     return ff12_gpu_reint > 0;
 }

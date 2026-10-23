@@ -17,6 +17,7 @@
 #include <string.h>
 #include <stddef.h>
 #include "hle.h"
+#include "ff12_defaults.h"
 #include "ff12_gs.h"
 #include "ff12_gpu.h"
 #include "ff12_b2.h"
@@ -321,7 +322,7 @@ int ff12_b2_init(void)
 {
     if (b2_state >= 0) return b2_state;
     const char *e = getenv("FF12_B2");
-    int m = ff12_b2_opt >= 0 ? ff12_b2_opt : e ? atoi(e) : 0;
+    int m = ff12_b2_opt >= 0 ? ff12_b2_opt : e ? atoi(e) : FF12_DEF_B2;
     b2_state = m <= 0 ? 0 : m >= 2 ? 2 : 1;
     b2_check = getenv("FF12_B2CHECK") != NULL;
     b2_stat = getenv("FF12_B2STAT") != NULL;

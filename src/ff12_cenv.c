@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "hle.h"
+#include "ff12_defaults.h"
 #include "ff12_gpu.h"
 #include "ff12_cenv.h"
 #include "ff12_intake.h"
@@ -17,7 +18,7 @@ int ff12_cenv_mode(void)
 {
     if (c_state >= 0) return c_state;
     const char *e = getenv("FF12_CENV");
-    int m = ff12_cenv_opt >= 0 ? ff12_cenv_opt : e ? atoi(e) : 0;
+    int m = ff12_cenv_opt >= 0 ? ff12_cenv_opt : e ? atoi(e) : FF12_DEF_CENV;
     const char *mb = getenv("FF12_CENVMB");
     if (mb) ff12_cenv_mb = atoi(mb);
     if (ff12_cenv_mb < 1) ff12_cenv_mb = 1;
