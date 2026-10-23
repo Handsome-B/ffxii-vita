@@ -421,6 +421,15 @@ void ff12_gsp_tick(uint64_t frame)
     LOG("GSPROG f%lld: window open (to f%lld) at frame %llu\n", from, end, (unsigned long long)frame);
 }
 
+/* the window now or next, for the Vita's status line: the windows given (0: none), *idx the current one (== the
+   count: all done), *from / *n its frames */
+int ff12_gsp_where(int *idx, long long *from, long long *n)
+{
+    *idx = wcur;
+    if (wcur < nwin) *from = win[wcur].from, *n = win[wcur].n;
+    return nwin;
+}
+
 /* ------------------------------------------------------------------ debug: FF12_GSPKICK=<from frame> (host) */
 /* the GIF tags of each program's first two PATH1 packets from that frame on (what a call hands the GS: PRIM, the
    loops, registers per loop) - the VIF1 side, before the packet goes on */

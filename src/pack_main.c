@@ -1068,3 +1068,27 @@ const char *hle_pack_renderer(void)
     if (ff12_gpu_state >= 0) return "GPU STARTING (COMPILING SHADERS)";
     return "SOFTWARE DRAWING - GPU FAILED (SEE RUN.LOG)";
 }
+
+/* the profilers' windows, for the Vita's status line: "PROF GS 4/15 15100+150" while one is open (*active), the next
+   one while waiting, DONE after the last; NULL with no windowed profiler */
+const char *hle_pack_status(int *active)
+{
+    static char buf[96];
+    struct { const char *name; int on; int (*where)(int *, long long *, long long *); } p[2] = {
+        {"GS", ff12_gsp_act, ff12_gsp_where}, {"VIF1", ff12_v1p_act, ff12_v1p_where}};
+    int len = 0;
+    *active = 0;
+    for (int k = 0; k < 2 && len < (int)sizeof buf - 1; k++) {
+        int idx = 0;
+        long long from = 0, n = 0;
+        int nw = p[k].where(&idx, &from, &n);
+        if (!nw) continue;
+        if (p[k].on) *active = 1;
+        const char *sep = len ? "  " : "";
+        if (idx >= nw) len += snprintf(buf + len, sizeof buf - len, "%sPROF %s DONE (%d)", sep, p[k].name, nw);
+        else if (p[k].on) len += snprintf(buf + len, sizeof buf - len, "%sPROF %s %d/%d %lld+%lld", sep, p[k].name, idx + 1, nw,
+                                          from, n);
+        else len += snprintf(buf + len, sizeof buf - len, "%sPROF %s %d/%d NEXT %lld", sep, p[k].name, idx + 1, nw, from);
+    }
+    return len ? buf : NULL;
+}

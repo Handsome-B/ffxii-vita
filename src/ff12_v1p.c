@@ -214,3 +214,11 @@ void ff12_v1p_tick(uint64_t frame)
     ff12_v1p_act = 1;
     LOG("VIF1PROF f%lld: window open (to f%lld) at frame %llu\n", from, end, (unsigned long long)frame);
 }
+
+/* the window now or next, for the Vita's status line (as ff12_gsp_where) */
+int ff12_v1p_where(int *idx, long long *from, long long *n)
+{
+    *idx = wcur;
+    if (wcur < ff12_v1p_nwin) *from = win[wcur].from, *n = win[wcur].n;
+    return ff12_v1p_nwin;
+}

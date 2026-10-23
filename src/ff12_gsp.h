@@ -46,6 +46,7 @@ void ff12_gsp_prog_native(uint16_t slot);          /* the VIF1 side: the call ra
 /* the VIF1 side: the tag of a DIRECT / PATH3 transfer (its GIF tags read: does it draw?) */
 uint16_t ff12_gsp_gif_tag(int path, const uint8_t *d, uint32_t nq);
 void ff12_gsp_tick(uint64_t frame);                /* the GS side, at the vblank block: windows open / close */
+int ff12_gsp_where(int *idx, long long *from, long long *n);   /* the window now / next (the status line) */
 void ff12_gsp_switch_(uint16_t tag);
 static inline void ff12_gsp_switch(uint16_t tag) { if (tag != ff12_gsp_tag) ff12_gsp_switch_(tag); }
 /* the VIF1 side's program, from an MSCAL (in mscal_body) */

@@ -42,6 +42,7 @@ static inline void ff12_v1p_end(const int *prev) { if (*prev >= 0) ff12_v1p_leav
 void ff12_v1p_switch(int zone);                    /* the zone open now replaced by `zone` (phases: one clock read) */
 /* the frame boundary: a window opens / closes (call at the bottom of the stack: outside every zone) */
 void ff12_v1p_tick(uint64_t frame);
+int ff12_v1p_where(int *idx, long long *from, long long *n);   /* the window now / next (the status line) */
 int ff12_v1p_depth(void);                          /* zones open (0: at the bottom) */
 /* a VU1 program's call: open its slot (native: set before the leave when the call ran natively) */
 int ff12_v1p_prog_enter(uint64_t img, uint32_t addr);
