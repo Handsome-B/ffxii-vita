@@ -2598,6 +2598,47 @@ static void gif_qword(int path, const uint8_t *q)
     }
 }
 
+/* --shufsweep (ff12_gpu.c): FF12's block-shuffle copy packet - one DIRECT, an A+D tag (NLOOP 6, EOP) with TEXFLUSH,
+   BITBLTBUF (CT16, the source its destination), TRXPOS (0,0) -> (8,0), TRXREG 8 x 8, TRXDIR 2, TEXFLUSH; ~1024 of them a
+   frame for the ground shadow - taken without the general GIF walk: the tag's state, the four register writes and
+   trx_start as gif_qword leaves and calls them (TEXFLUSH writes nothing here). Off while a GIF / transfer trace is on */
+uint64_t gs_shs_st[2];                             /* copy packets taken; look-alikes (a TRXDIR in the 6th quadword)
+                                                      left to the general walk */
+static int shs_fast(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        extern int ff12_gpu_shufsweep_on(void);
+        on = ff12_gpu_shufsweep_on() > 0 && !getenv("FF12_TAGHIST") && !getenv("FF12_TRXLOG");
+        if (on) { ff12_seq(); on = seq_off; }
+    }
+    return on;
+}
+static int shs_packet(const uint8_t *d)
+{
+    uint64_t lo[7], hi[7];
+    for (int i = 0; i < 7; i++) { memcpy(&lo[i], d + 16 * i, 8); memcpy(&hi[i], d + 16 * i + 8, 8); }
+    if ((hi[5] & 0xFF) != 0x53) return 0;
+    if (lo[0] != 0x1000000000008006ull || hi[0] != 0xE || (hi[1] & 0xFF) != 0x3F || (hi[2] & 0xFF) != 0x50 ||
+        lo[3] != 0x0000000800000000ull || (hi[3] & 0xFF) != 0x51 || lo[4] != 0x0000000800000008ull ||
+        (hi[4] & 0xFF) != 0x52 || lo[5] != 2 || (hi[6] & 0xFF) != 0x3F || (uint32_t)lo[2] != (uint32_t)(lo[2] >> 32) ||
+        (int)((lo[2] >> 24) & 63) != CT16) {
+        gs_shs_st[1]++;
+        return 0;
+    }
+    GifPath *g = &gp[2];
+    gs_stats[1]++;                                 /* the tag, as gif_qword counts it and leaves it */
+    g->nloop = 0; g->eop = 1; g->flg = 0; g->nreg = 1; g->regs = hi[0]; g->regi = 0; g->active = 0;
+    gif_cur_path = 2;
+    gs_regs.bitbltbuf = lo[2];
+    gs_regs.trxpos = lo[3];
+    gs_regs.trxreg = lo[4];
+    gs_regs.trxdir = lo[5];
+    trx_start();
+    gs_shs_st[0]++;
+    return 1;
+}
+
 void gs_gif(int path, const uint8_t *data, uint32_t n)
 {
     PZ_SCOPE(gs);
@@ -2605,6 +2646,11 @@ void gs_gif(int path, const uint8_t *data, uint32_t n)
     ff12_cur_prog = (uint64_t)(path & 3);
     GifPath *g = &gp[path & 3];
     ff12_in_gif[path & 3] += 16 * (uint64_t)n;
+    if (path == 2 && n == 7 && !g->active && shs_fast() && shs_packet(data)) {
+        gif_cur_path = 0;
+        ff12_cur_prog = prog;
+        return;
+    }
     for (uint32_t i = 0; i < n;) {
         if (g->active && g->flg >= 2) {              /* IMAGE data: the whole run in one transfer call */
             uint32_t m = n - i < g->nloop ? n - i : g->nloop;

@@ -1663,17 +1663,65 @@ int ff12_gpu_shuffle_opt = -1;
 static int shuf_mode = -1;
 static Rt *shuf_rt;
 #define SHUF_MAX 1024
-static uint16_t shuf_xy[SHUF_MAX][2];
-static uint64_t shuf_bits[SHUF_MAX / 64 * 4];      /* blocks collected (index y / 8 * w / 8 + x / 8) */
+/* --shufsweep N (host FF12_SHUFSWEEP=N; default 0): 1 a target of up to SHUF_CAP blocks is collected too (the ground
+   shadow's 256 x 256 mask lives in a 256 x 512 target, 2048 blocks: before, each of its ~1024 copies a sweep was a draw
+   of its own, sampling a snapshot), its memory-newer check redone at a block only when a page version or the target's
+   sync changed since (as the per-block path would see it), and a sweep drawn as row runs of blocks (the same pixels:
+   one quad a run instead of one a block) */
+#define SHUF_CAP 4096
+int ff12_gpu_shufsweep = -1;
+static int shs_by0, shs_by1;                       /* the rows of blocks collected */
+static uint32_t shs_gen, shs_synced;               /* pv_gen, the target's synced at the last memory-newer check */
+static uint64_t cnt_shs_blk, cnt_shs_sweeps, cnt_shs_quads, cnt_shs_resync, cnt_shs_chk;
+int ff12_gpu_shufsweep_on(void)
+{
+    if (ff12_gpu_shufsweep < 0) {
+        const char *e = getenv("FF12_SHUFSWEEP");
+        ff12_gpu_shufsweep = e ? atoi(e) : 0;
+    }
+    return ff12_gpu_shufsweep;
+}
+static uint16_t shuf_xy[SHUF_CAP][2];
+static uint64_t shuf_bits[SHUF_CAP / 64];          /* blocks collected (index y / 8 * w / 8 + x / 8) */
+static void shuf_draw(Rt *rs, int ip, const Vtx *q, int nv);
 static void shuf_flush(void)
 {
     int n = shuf_n;
     Rt *rs = shuf_rt;
     shuf_n = 0;
-    if (!n || !rs || !rs->be) return;
     static Vtx q[6 * SHUF_MAX];
-    int ip = shuf_mode == 2 && be_shuffle_ok();
-    if (!ip && !shuf_snapshot(rs, shuf_mode == 2)) return;
+    int ip = n && rs && rs->be && shuf_mode == 2 && be_shuffle_ok();
+    if (!n || !rs || !rs->be || (!ip && !shuf_snapshot(rs, shuf_mode == 2))) {
+        if (ff12_gpu_shufsweep > 0 && rs)          /* (the row runs below read the bits: none left behind) */
+            for (int i = 0; i < n; i++) {
+                int bi = (shuf_xy[i][1] >> 3) * (rs->w >> 3) + (shuf_xy[i][0] >> 3);
+                shuf_bits[bi >> 6] &= ~(1ull << (bi & 63));
+            }
+        return;
+    }
+    if (ff12_gpu_shufsweep > 0) {                 /* --shufsweep: row runs of the collected blocks, SHUF_MAX quads a draw */
+        int bw = rs->w >> 3, nq = 0;
+        for (int by = shs_by0; by <= shs_by1; by++)
+            for (int bx = 0, b0 = by * bw; bx < bw;) {
+                int bi = b0 + bx;
+                if (!(shuf_bits[bi >> 6] >> (bi & 63) & 1)) { bx++; continue; }
+                int e = bx;
+                for (; e < bw && (shuf_bits[(b0 + e) >> 6] >> ((b0 + e) & 63) & 1); e++)
+                    shuf_bits[(b0 + e) >> 6] &= ~(1ull << ((b0 + e) & 63));
+                float X0 = (float)(bx * 8), Y0 = (float)(by * 8), X1 = (float)(e * 8), Y1 = (float)(by * 8 + 8);
+                const float c[6][2] = {{X0, Y0}, {X1, Y0}, {X0, Y1}, {X1, Y0}, {X1, Y1}, {X0, Y1}};
+                for (int k = 0; k < 6; k++) {
+                    Vtx v = {c[k][0], c[k][1], 0, {255, 255, 255, 128}, c[k][0], c[k][1], 1, 1.0f};
+                    q[6 * nq + k] = v;
+                }
+                cnt_shs_quads++;
+                if (++nq == SHUF_MAX) { shuf_draw(rs, ip, q, 6 * nq); nq = 0; }
+                bx = e;
+            }
+        if (nq) shuf_draw(rs, ip, q, 6 * nq);
+        cnt_shs_sweeps++;
+        return;
+    }
     for (int i = 0; i < n; i++) {
         int x = shuf_xy[i][0], y = shuf_xy[i][1], bi = (y >> 3) * (rs->w >> 3) + (x >> 3);
         shuf_bits[bi >> 6] &= ~(1ull << (bi & 63));
@@ -1685,6 +1733,10 @@ static void shuf_flush(void)
             o[k] = v;
         }
     }
+    shuf_draw(rs, ip, q, 6 * n);
+}
+static void shuf_draw(Rt *rs, int ip, const Vtx *q, int nv)
+{
     BeDraw d;
     memset(&d, 0, sizeof d);
     d.rt = rs->be; d.cmask = 4 | 8; d.sx = 0; d.sy = 0; d.sw = rs->w; d.sh = rs->h;
@@ -1700,7 +1752,7 @@ static void shuf_flush(void)
     sct_kind = "shuf";
 #endif
     lz_pre(&d);
-    be_draw(&d, q, 6 * n);
+    be_draw(&d, q, nv);
     cnt_shuf_draws++;
     cnt_shuf_ip += (uint64_t)ip;
 }
@@ -1718,6 +1770,8 @@ static int gpu_shuffle(uint32_t bp)
         shuf_mode = e ? atoi(e) : ff12_gpu_shuffle_opt > 0 ? ff12_gpu_shuffle_opt : 0;
         if (shuf_mode) LOG("GPU: --shuffle %d: a channel-shuffle sweep as one draw%s\n", shuf_mode,
                            shuf_mode == 2 ? " (in place where the back-end can)" : "");
+        if (ff12_gpu_shufsweep_on() > 0)
+            LOG("GPU: --shufsweep %d: large targets' sweeps collected too, drawn as row runs\n", ff12_gpu_shufsweep);
     }
     Rt *rs = rt_of_page((int)((bp >> 5) & 511));
     if (!rs || rs->psm != CT32 || !rs->fbw) return 0;
@@ -1725,14 +1779,29 @@ static int gpu_shuffle(uint32_t bp)
     if (pg < 0) return 0;
     int x = (pg % (int)rs->fbw) * 64 + bt32i[bp & 31][0] * 8, y = (pg / (int)rs->fbw) * 32 + bt32i[bp & 31][1] * 8;
     if (x + 8 > rs->w || y + 8 > rs->h) return 0;
-    if (shuf_mode > 0 && (rs->w >> 3) * ((rs->h + 7) >> 3) <= SHUF_MAX) {
-        if (shuf_n && (shuf_rt != rs || shuf_n == SHUF_MAX)) shuf_flush();
+    int nblk = (rs->w >> 3) * ((rs->h + 7) >> 3), big = nblk > SHUF_MAX, cap = big ? SHUF_CAP : SHUF_MAX;
+    if (shuf_mode > 0 && (!big || ff12_gpu_shufsweep_on() > 0) && nblk <= SHUF_CAP) {
+        if (shuf_n && (shuf_rt != rs || shuf_n == cap)) shuf_flush();
         if (nbv || nnv) { fr_cur = FR_SHUF; ff12_gpu_flush(); }   /* a batch before it (the collected blocks before that) */
         if (!shuf_n) {
             max_ver_acc = 0;                       /* memory newer than the target: the target first */
             rt_b2t(rs), rt_pages(rs, acc_max_ver);
             if (max_ver_acc > rs->synced) { rtup_by = 2; rt_upload(rs, 0); }
+            shs_gen = pv_gen; shs_synced = rs->synced;
+            shs_by0 = shs_by1 = y >> 3;
+        } else if (big) {                          /* (--shufsweep) as a draw a block checks it at each block */
+            rt_b2t(rs);
+            if (pv_gen != shs_gen || rs->synced != shs_synced) {
+                max_ver_acc = 0;
+                rt_pages(rs, acc_max_ver);
+                cnt_shs_chk++;
+                if (max_ver_acc > rs->synced) { shuf_flush(); rtup_by = 2; rt_upload(rs, 0); cnt_shs_resync++; }
+                shs_gen = pv_gen; shs_synced = rs->synced;
+            }
         }
+        if (y >> 3 < shs_by0) shs_by0 = y >> 3;
+        if (y >> 3 > shs_by1) shs_by1 = y >> 3;
+        if (big) cnt_shs_blk++;
         int bi = (y >> 3) * (rs->w >> 3) + (x >> 3);
         if (!((shuf_bits[bi >> 6] >> (bi & 63)) & 1)) {   /* (twice the same block: the same result - B, A from R, G) */
             shuf_bits[bi >> 6] |= 1ull << (bi & 63);
@@ -5388,6 +5457,14 @@ void ff12_gpu_stats(void)
         (unsigned long long)cnt_cpy_mat, (unsigned long long)cnt_cpy_drop, (unsigned long long)cnt_shuf,
         (unsigned long long)cnt_shuf_snap, (unsigned long long)cnt_shuf_draws, (unsigned long long)cnt_shuf_ip,
         (unsigned long long)cnt_dskip, (unsigned long long)px_dskip);
+    if (ff12_gpu_shufsweep > 0) {
+        extern uint64_t gs_shs_st[2];
+        LOG("GPU --shufsweep %d: copy packets taken whole %llu (look-alikes left to the GIF walk %llu); blocks of large "
+            "targets collected %llu, sweeps drawn as row runs %llu (%llu quads), memory-newer rechecks %llu (uploads "
+            "between blocks %llu)\n", ff12_gpu_shufsweep, (unsigned long long)gs_shs_st[0], (unsigned long long)gs_shs_st[1],
+            (unsigned long long)cnt_shs_blk, (unsigned long long)cnt_shs_sweeps, (unsigned long long)cnt_shs_quads,
+            (unsigned long long)cnt_shs_chk, (unsigned long long)cnt_shs_resync);
+    }
     if (upp_on())
         LOG("GPU --uppart: target pages written in part through %llu (%llu px kept as memory's), reads from those pixels "
             "without a read-back %llu, pixels kept by read-backs %llu\n", (unsigned long long)cnt_upp_wr,
