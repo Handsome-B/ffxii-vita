@@ -799,6 +799,16 @@ HLE_FN(ff12_c_envdraw)
     FF12_COBS_GUEST(ff12_c_envdraw, COBS_ENVDRAW);
     if (cenv_live) ff12_cenv_leave();
 }
+/* 0026a920: the map object's one-time set-up after a map load (fn_00266818 calls it when G+0x420 is set, then clears
+   it); --cenv: every cached mesh is dropped (a new area's meshes can sit at the old ones' addresses and lengths) */
+void GUEST_FN(ff12_c_mapsetup)(R5900Ctx *c);
+HLE_FN(ff12_c_mapsetup)
+{
+    uint32_t obj = ARG(0);
+    GUEST_FN(ff12_c_mapsetup)(c);
+    if (cenv_live < 0) cenv_live = ff12_cenv_mode() > 0;
+    if (cenv_live) ff12_cenv_mapload(obj);
+}
 FF12_COBS_HOOK(ff12_c_envcull, COBS_ENVCULL)       /* 00267ad8 map object +0xfc: env cull (obj) */
 FF12_COBS_HOOK(ff12_c_charpass, COBS_CHARPASS)     /* 001a3d50 character pass (ctx) */
 FF12_COBS_HOOK(ff12_c_charobj, COBS_CHAROBJ)       /* 001a01d0 one render object (obj, a1, pass) */

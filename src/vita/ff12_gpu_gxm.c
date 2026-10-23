@@ -302,12 +302,15 @@ static int is_uber(const Fs *f) { return f == &fs_uber || f == &fs_uber_gpal || 
 static SceGxmVertexProgram *vprog;
 static SceGxmProgram *vsn_prog;                    /* the native render modes' vertex shader (NULL: none) */
 static SceGxmVertexProgram *vprog_n;
+static SceGxmVertexProgram *vprog_n32;             /* the same, its stream indexed by 32 bits (--cenv's static arena:
+                                                      with INDEX_16BIT the GPU keeps only an index's low 16 bits) */
 static const SceGxmProgramParameter *pn_scale, *pn_m[4], *pn_cs, *pn_par, *pn_xf;
 static SceGxmProgram *vsn2_prog;                   /* render mode 2's vertex shader (NULL: none) */
 static SceGxmVertexProgram *vprog_n2;
 static const SceGxmProgramParameter *p2_scale, *p2_m[4], *p2_l[6], *p2_k[7], *p2_par, *p2_xf;
 static const BeNative2 *du2;                       /* draw_any's render-mode-2 uniforms (its batch) */
-static int vp_cur;                                 /* the vertex program set in the open scene: 0 GS, 1 native, 2 mode 2 */
+static int vp_cur;                                 /* the vertex program set in the open scene: 0 GS, 1 native, 2 mode 2,
+                                                      3 glyphs, 4 native with u32 indices (--cenv) */
 static const SceGxmProgramParameter *p_scale, *p_tsize, *p_toff, *p_mode, *p_clamp, *p_atest, *p_afix, *p_palon, *p_sc;
 static unsigned s_tex, s_pal;
 typedef struct { uint64_t key; SceGxmFragmentProgram *fp; } Fp;
@@ -713,6 +716,9 @@ int be_init(void)
         }
         SceGxmVertexStream nst = {sizeof(VtxN), SCE_GXM_INDEX_SOURCE_INDEX_16BIT};
         if (okn && sceGxmShaderPatcherCreateVertexProgram(hle_gxm_patcher, vsn_id, an_, 3, &nst, 1, &vprog_n) < 0) vprog_n = NULL;
+        SceGxmVertexStream nst32 = {sizeof(VtxN), SCE_GXM_INDEX_SOURCE_INDEX_32BIT};
+        if (okn && sceGxmShaderPatcherCreateVertexProgram(hle_gxm_patcher, vsn_id, an_, 3, &nst32, 1, &vprog_n32) < 0)
+            vprog_n32 = NULL;
         if (vprog_n) {
             pn_scale = sceGxmProgramFindParameterByName(vsn_prog, "u_scale");
             const char *mn[4] = {"u_m0", "u_m1", "u_m2", "u_m3"};
@@ -724,6 +730,7 @@ int be_init(void)
         }
     }
     LOG("GPU: native vertex shader %s\n", vprog_n ? "ready" : "NOT available (the native modes draw as GS)");
+    if (vprog_n && !vprog_n32) LOG("GPU: the native vertex shader indexed by 32 bits NOT available (no --cenv arena)\n");
     vsn2_prog = hle_gxm_compile(vs_native2_gxm, 0, "render mode 2");   /* optional, as the native one */
     SceGxmShaderPatcherId vsn2_id = vsn2_prog ? hle_gxm_register(vsn2_prog) : 0;
     if (vsn2_id) {
@@ -1509,9 +1516,10 @@ static void draw_any(const BeDraw *d, const void *v, size_t vbytes, const uint16
     if (id) arena_use(id);
     dr_rv = !du2 && !u && d->rv && vprog_r;        /* (--glyphbatch: only when be_rv_ok said so) */
     int native = du2 ? 2 : u ? 1 : dr_rv ? 3 : 0;
-    if (vp_cur != native) {
-        sceGxmSetVertexProgram(CTX, native == 3 ? vprog_r : native == 2 ? vprog_n2 : native ? vprog_n : vprog);
-        vp_cur = native; gc.fp = NULL;
+    int vpc = native == 1 && dr_i32 ? 4 : native;  /* (4: u32 indices, the native program indexed by 32 bits) */
+    if (vp_cur != vpc) {
+        sceGxmSetVertexProgram(CTX, vpc == 4 ? vprog_n32 : native == 3 ? vprog_r : native == 2 ? vprog_n2 : native ? vprog_n : vprog);
+        vp_cur = vpc; gc.fp = NULL;
     }
     if (cp) { tx = &cp->tex; cp->use = ep_cur; }
     else if (d->tex_rt) { if (d->tex_rt != r) { tx = &d->tex_rt->tex; d->tex_rt->use = ep_cur; } }
@@ -1622,6 +1630,7 @@ static size_t cs_size;
 static uint64_t cnt_cs_draws, cnt_cs_waits;
 void *be_static_mem(size_t bytes)
 {
+    if (!vprog_n32) return NULL;                   /* (its draws need the native program indexed by 32 bits) */
     if (cs_mem) return bytes <= cs_size ? cs_mem : NULL;
     SceUID uid;
     size_t sz = ALIGN(bytes, 1u << 20);
@@ -1635,7 +1644,7 @@ void be_static_reset(void)
 }
 void be_draw_native_s(const BeDraw *d, const BeNative *u, const VtxN *v, int nv, const uint32_t *idx, int ni)
 {
-    if (!vprog_n || nv <= 0 || ni <= 0 || !v) return;
+    if (!vprog_n32 || nv <= 0 || ni <= 0 || !v) return;
     dr_i32 = 1;
     draw_any(d, v, 0, (const uint16_t *)(const void *)idx, ni, u, 2);
     dr_i32 = 0;

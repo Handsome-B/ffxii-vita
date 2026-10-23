@@ -21,7 +21,10 @@
  * --cenv 2 (host, check; the L1 gate): the records are made and predicted on the VIF1 side, but the REF goes on as
  * before; each predicted strip (PRIM, uniforms, vertices) is compared with the call run_vs makes, and the VIF / VU
  * state after the mesh with the prediction (counted, the first differences logged).
- * --cenvmb N: the arena (default 4 MB; the same room for the VIF1 side's copies). Full: every id is dropped (RESET). */
+ * --cenvmb N: the arena (default 4 MB; the same room for the VIF1 side's copies). Full: every id is dropped (RESET).
+ * A map load (fn_0026a920, or the map object's tables changing) and any mesh found changed by the rotating whole-data
+ * check also drop every id: a new area is loaded over the old one's addresses. The Vita draws the arena with u32
+ * indices through a vertex program whose stream is indexed by 32 bits (INDEX_16BIT keeps the low 16 bits only). */
 #ifndef FF12_CENV_H
 #define FF12_CENV_H
 
@@ -63,6 +66,7 @@ static inline uint32_t cenv_def_bytes(uint32_t nb, uint32_t ns, uint32_t nv, uin
 /* the game's thread (pack_main.c) */
 void ff12_cenv_enter(uint32_t obj, uint32_t pass); /* the env draw begins (its pass list read) */
 void ff12_cenv_leave(void);
+void ff12_cenv_mapload(uint32_t obj);              /* fn_0026a920 ran (a map loaded): every id dropped */
 int ff12_cenv_gfx(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n);   /* hle_pack_gfx: 1 = taken */
 void ff12_cenv_emit(const void *rec, uint32_t nb);   /* pack_main.c: to the VIF1 side, in order */
 int ff12_gfxq_cenv(const void *rec, uint32_t nb) __attribute__((weak));   /* vita/ff12_gfxq.c: ring 1 */

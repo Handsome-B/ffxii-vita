@@ -179,8 +179,11 @@ typedef struct { uint32_t addr, qwc, id, nv; uint64_t sh, fh; uint8_t st; } GEnt
 #define GN 16384
 static GEnt gt[GN];
 static uint32_t g_next_id, g_next_v, g_cap_v, g_rot;
-static uint64_t g_cnt[12];
-enum { G_DEF, G_RESET, G_HIT, G_SAMPLE_CHG, G_FULL_CHG, G_BAD, G_DRAW, G_ITEMS, G_PLAIN, G_CALLS, G_LOST, G_SKIPBAD };
+static uint64_t g_cnt[16];
+enum { G_DEF, G_RESET, G_HIT, G_SAMPLE_CHG, G_FULL_CHG, G_BAD, G_DRAW, G_ITEMS, G_PLAIN, G_CALLS, G_LOST, G_SKIPBAD,
+       G_MAPLOAD, G_AREA, G_STALE };
+static int g_verify = -1;                          /* host FF12_CENV_VERIFY=1: every hit hashed whole (debug) */
+static int g_any;                                  /* an entry made since the last RESET */
 static uint64_t g_frame_items, g_frame_plain, g_frame_taken, g_frame_bad;
 static uint32_t gslot(uint32_t addr, uint32_t qwc) { uint32_t k = addr * 0x9E3779B1u ^ qwc * 0x85EBCA77u; return (k ^ (k >> 15)) & (GN - 1); }
 static uint64_t sample_hash(const uint8_t *p, uint32_t qwc)
@@ -196,6 +199,7 @@ static void g_reset(void)
 {
     memset(gt, 0, sizeof gt);
     g_next_id = g_next_v = 0;
+    g_any = 0;
     CenvRec r;
     memset(&r, 0, sizeof r);
     r.kind = CR_RESET;
@@ -229,14 +233,21 @@ static GEnt *g_mesh(uint32_t addr, uint32_t qwc)
     GEnt *e = g_find(addr, qwc);
     if (e && e->sh == sh) {
         if (e->st == 2) { g_cnt[G_SKIPBAD]++; return NULL; }
-        g_cnt[G_HIT]++;
-        return e;
-    }
-    if (e) { g_cnt[G_SAMPLE_CHG]++; e->st = 3; }   /* its data changed: defined again */
+        if (g_verify < 0) { const char *v = getenv("FF12_CENV_VERIFY"); g_verify = v ? atoi(v) : 0; }
+        if (!g_verify || ff12_img_hash(p, 16 * (size_t)qwc) == e->fh) {
+            g_cnt[G_HIT]++;
+            return e;
+        }
+        static unsigned n;                         /* (FF12_CENV_VERIFY: a hit that would have drawn stale geometry) */
+        if (n++ < 40) LOG("CENV f%llu: VERIFY: mesh %08x (%u quadwords, id %u) changed under an equal sample: defined again\n",
+                          (unsigned long long)hle_frame, addr, qwc, e->id);
+        g_cnt[G_STALE]++;
+        e->st = 3;
+    } else if (e) { g_cnt[G_SAMPLE_CHG]++; e->st = 3; }   /* its data changed: defined again */
     if (!dec_mesh(p, qwc)) {
         g_cnt[G_BAD]++;
         GEnt *b = g_new(addr, qwc);
-        if (b) { b->addr = addr; b->qwc = qwc; b->sh = sh; b->st = 2; b->id = ~0u; }
+        if (b) { b->addr = addr; b->qwc = qwc; b->sh = sh; b->st = 2; b->id = ~0u; g_any = 1; }
         return NULL;
     }
     if (!g_cap_v) g_cap_v = (uint32_t)((size_t)ff12_cenv_mb * (1u << 20) / sizeof(VtxN));
@@ -246,6 +257,7 @@ static GEnt *g_mesh(uint32_t addr, uint32_t qwc)
     if (!e) { g_reset(); e = g_new(addr, qwc); if (!e) return NULL; }
     e->addr = addr; e->qwc = qwc; e->sh = sh; e->fh = ff12_img_hash(p, 16 * (size_t)qwc); e->st = 1;
     e->id = g_next_id++; e->nv = d_nv;
+    g_any = 1;
     uint32_t nb = cenv_def_bytes(d_nb, d_ns, d_nv, d_ni);
     if (nb > def_cap) { free(def_buf); def_cap = nb + 65536; def_buf = malloc(def_cap); if (!def_buf) abort(); }
     CenvRec *r = (CenvRec *)def_buf;
@@ -263,16 +275,67 @@ static GEnt *g_mesh(uint32_t addr, uint32_t qwc)
     g_cnt[G_DEF]++;
     return e;
 }
-/* one defined mesh a call, in turn, hashed whole: a write the samples missed drops its id (TEXMGR's guard (c)) */
+/* the defined meshes in turn, hashed whole, about 32 KB a call (TEXMGR's guard (c); ~1.5 MB of an area in ~50 calls):
+   a write the samples missed. It drops every id, not only that one: what changes a mesh under its sample is a load
+   over the area's meshes (the map set-up / table check below catches those first), and the rest of the area must not
+   be drawn stale while the turn comes round to it. (One mesh a call took ~1000 calls, seconds on the device.) */
+#define ROT_BYTES 32768u
 static void g_rotate(void)
 {
-    for (uint32_t k = 0; k < 64; k++) {
+    uint32_t done = 0;
+    for (uint32_t k = 0; k < 2048 && done < ROT_BYTES; k++) {
         GEnt *e = &gt[g_rot++ & (GN - 1)];
         if (e->st != 1) continue;
         const uint8_t *p = hle_ram + (e->addr & (HLE_RAM_SIZE - 1));
-        if (ff12_img_hash(p, 16 * (size_t)e->qwc) != e->fh) { e->st = 3; g_cnt[G_FULL_CHG]++; }
-        return;
+        done += 16u * e->qwc;
+        if (ff12_img_hash(p, 16 * (size_t)e->qwc) != e->fh) {
+            static unsigned n;
+            g_cnt[G_FULL_CHG]++;
+            if (n++ < 40) LOG("CENV f%llu: mesh %08x (%u quadwords, id %u) changed under its sample: every id dropped\n",
+                              (unsigned long long)hle_frame, e->addr, e->qwc, e->id);
+            g_reset();
+            return;
+        }
     }
+}
+
+/* --- the area: a map load drops every id (RESET) ---------------------------------------------------------------------
+   A new area's meshes are loaded over the old one's: the same addresses, often the same lengths, so neither the key
+   (address, quadwords) nor the 16-quadword sample tells them apart, and the rotating whole-data check (one mesh a call)
+   catches each only after it was drawn stale for seconds (device 1023-1717: no room after a zone change). Two signals,
+   either one drops everything before the next env draw takes a REF:
+   - fn_0026a920 ran (pack_main.c's hook; fn_00266818 calls it once after a map load, G+0x420);
+   - the map object's tables changed (the object [G+0x398] itself, its texture table +0x110, item count / records / mesh
+     offset table +0x128 / +0x12c / +0x130, instances +0x150): a load the hook would not see. */
+static uint32_t m_sig[6];
+static int m_load;
+void ff12_cenv_mapload(uint32_t obj)
+{
+    if (!ff12_cenv_mode()) return;
+    m_load = 1;
+    g_cnt[G_MAPLOAD]++;
+    static unsigned n;
+    if (n++ < 40) LOG("CENV f%llu: map set-up (fn_0026a920, object %08x)%s\n", (unsigned long long)hle_frame, obj,
+                      g_any ? ": the cached meshes are dropped before the next env draw" : "");
+}
+static void m_check(uint32_t obj)
+{
+    static int on = -1;                            /* (host FF12_CENV_AREA=0: off, the old behaviour, for A/B) */
+    if (on < 0) { const char *e = getenv("FF12_CENV_AREA"); on = e ? atoi(e) : 1; }
+    if (!on) return;
+    uint32_t sig[6] = {obj, gw(obj + 0x110), gw(obj + 0x128), gw(obj + 0x12c), gw(obj + 0x130), gw(obj + 0x150)};
+    int chg = memcmp(sig, m_sig, sizeof sig) != 0;
+    if (!m_load && !chg) return;
+    if (chg) {
+        static unsigned n;
+        g_cnt[G_AREA]++;
+        if (n++ < 40)
+            LOG("CENV f%llu: the map object's tables changed (object %08x, %u items at %08x, meshes at %08x)%s\n",
+                (unsigned long long)hle_frame, obj, sig[2], sig[3], sig[4], g_any ? ": the cached meshes are dropped" : "");
+    }
+    m_load = 0;
+    memcpy(m_sig, sig, sizeof sig);
+    if (g_any) g_reset();
 }
 
 /* --- the env draw's items: the REFs a plain item ends with ------------------------------------------------------- */
@@ -308,13 +371,16 @@ static void g_log(void)
     last = hle_frame;
     LOG("CENV f%llu: game side: env draws %llu, items drawn %llu, plain %llu, taken %llu (cached hits %llu), meshes "
         "defined %llu, not taken %llu (format %llu, tags %llu, data %llu, Q %llu, room %llu, strip %llu; again %llu), "
-        "data changed %llu (samples) %llu (whole), resets %llu, REFs not found %llu\n", (unsigned long long)hle_frame,
+        "data changed %llu (samples) %llu (whole), resets %llu (map set-ups %llu, table changes %llu), REFs not found "
+        "%llu, stale hits caught by FF12_CENV_VERIFY %llu, arena vertices %u of %u (ids %u)\n", (unsigned long long)hle_frame,
         (unsigned long long)g_cnt[G_CALLS], (unsigned long long)g_cnt[G_ITEMS], (unsigned long long)g_cnt[G_PLAIN],
         (unsigned long long)g_cnt[G_DRAW], (unsigned long long)g_cnt[G_HIT], (unsigned long long)g_cnt[G_DEF],
         (unsigned long long)g_cnt[G_BAD], (unsigned long long)g_why[W_FORMAT], (unsigned long long)g_why[W_TAGS],
         (unsigned long long)g_why[W_DATA], (unsigned long long)g_why[W_Q], (unsigned long long)g_why[W_ROOM],
         (unsigned long long)g_why[W_STRIP], (unsigned long long)g_cnt[G_SKIPBAD], (unsigned long long)g_cnt[G_SAMPLE_CHG],
-        (unsigned long long)g_cnt[G_FULL_CHG], (unsigned long long)g_cnt[G_RESET], (unsigned long long)g_cnt[G_LOST]);
+        (unsigned long long)g_cnt[G_FULL_CHG], (unsigned long long)g_cnt[G_RESET], (unsigned long long)g_cnt[G_MAPLOAD],
+        (unsigned long long)g_cnt[G_AREA], (unsigned long long)g_cnt[G_LOST], (unsigned long long)g_cnt[G_STALE],
+        g_next_v, g_cap_v, g_next_id);
 }
 
 /* fn_002694f8(obj, pass) begins: its pass list's drawn items (visibility code 0 / 1), the plain ones' REFs noted
@@ -325,6 +391,7 @@ void ff12_cenv_enter(uint32_t obj, uint32_t pass)
     if (!ff12_cenv_mode() || pass > 1 || !obj) return;
     g_log();
     g_cnt[G_CALLS]++;
+    m_check(obj);
     memset(x_on, 0, sizeof x_on);
     g_call_plain = g_call_taken = g_call_bad = 0;
     uint32_t list = obj + 0x160 + 16 * pass, items = gw(list), codes = gw(list + 4), count = gw(list + 8);

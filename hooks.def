@@ -146,6 +146,8 @@ HOOK(00380710, ff12_shadow_masks)
    them, src/host/ff12_cobs.c). Builder ids and arguments: ff12_cobs.h. 00380710 above is observed as well. */
 HOOK(002694f8, ff12_c_envdraw)                      /* map object +0xf8: env draw (obj, pass), also via rc_dispatch */
 HOOK(00267ad8, ff12_c_envcull)                      /* map object +0xfc: env cull (obj), in the game update */
+HOOK(0026a920, ff12_c_mapsetup)                     /* the map object's one-time set-up after a map load (obj, a1):
+                                                       --cenv drops its cached meshes (ff12_cenv_mapload) */
 HOOK(001a3d50, ff12_c_charpass)                     /* character pass (ctx 0x475b90): GS context, render pool walk */
 HOOK(001a01d0, ff12_c_charobj)                      /* one render object (obj, a1, pass) */
 HOOK(0019e198, ff12_c_charbuild)                    /* character builder (obj, obj, root, rec, bones, t1, pass) */
