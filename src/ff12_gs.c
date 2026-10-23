@@ -2176,6 +2176,8 @@ uint64_t gs_clut_memo[2];                          /* --texpool: CLUT loads reme
    draw on the pages the load reads (the CSM1 loads' rule; the light masks' casters load a CSM2 CLUT with each TEX0),
    else the batch stays and is drawn first only if the CLUT then changes; default 0: every CSM2 load draws it first */
 int ff12_csm2ovl = -1;
+int ff12_lmask = -1;                               /* --lmask N (host FF12_LMASK=N), default 0 */
+uint64_t ff12_lmask_noread;                        /* --lmask 1: CLUT loads that read no memory */
 uint64_t ff12_csm2ovl_kept, ff12_csm2ovl_why[5];
 static void clut_load(uint64_t tex0)
 {
@@ -2188,6 +2190,20 @@ static void clut_load(uint64_t tex0)
     clut_tex0_cbp = cbp;
     GSP_ADD(clut_loads, 1);                        /* (--gsprog) */
     int n = (psm == T8 || psm == T8H) ? 256 : 16;
+    /* --lmask 1: a CSM2 load whose CPSM is no colour format (rd_pix reads no memory for it: every entry 0x80000000;
+       the light-mask passes' TEX0 has CBP 0 - the frame buffer - CPSM 15, CSM 1) reads no GS memory: no read-back of
+       the frame buffer's page (a wait for the GPU) and no flush for the pages it would have read */
+    if (ff12_lmask < 0) { const char *e = getenv("FF12_LMASK"); ff12_lmask = e ? atoi(e) : 0; }
+    const int noread = ff12_lmask >= 1 && csm && !(cpsm == CT32 || cpsm == CT24 || cpsm == CT16 || cpsm == CT16S);
+    if (noread) {
+        ff12_lmask_noread++;
+        static uint64_t said;
+        if (hle_frame / 600 != said) {
+            said = hle_frame / 600;
+            LOG("LMASK f%llu: CLUT loads that read no memory (CSM2, no colour CPSM) %llu\n", (unsigned long long)hle_frame,
+                (unsigned long long)ff12_lmask_noread);
+        }
+    }
     /* queued draws decode their textures with the CLUT they had: they are drawn first when the CLUT changes, or when
        they may draw where the CLUT is read (FF12_CLUTFLUSH=1: always, as before) */
     int pend = 0;
@@ -2197,7 +2213,8 @@ static void clut_load(uint64_t tex0)
         extern int ff12_gpu_pending_overlaps(uint32_t page, int npages);
         extern void ff12_gpu_flush_r(int why);
         if (ff12_csm2ovl < 0) { const char *e = getenv("FF12_CSM2OVL"); ff12_csm2ovl = e ? atoi(e) : 0; }
-        if (always || (csm && ff12_csm2ovl <= 0)) ff12_gpu_flush_r(3);
+        if (noread && !always) pend = 1;
+        else if (always || (csm && ff12_csm2ovl <= 0)) ff12_gpu_flush_r(3);
         else if (csm) {                            /* --csm2ovl 1: the pages the loop below reads, as a CSM1 load's */
             uint64_t tc = gs_regs.texclut;     /* x y bw as rd_pix gets them below: CT32 / CT24 bw 1, 64 x 32 pages; */
             int c32 = cpsm == CT32 || cpsm == CT24;   /* CT16 / CT16S bw TEXCLUT.CBW, 64 x 64 pages */
@@ -2267,15 +2284,16 @@ static void clut_load(uint64_t tex0)
     /* --gpureint 1: entries only a render target holds are looked up on the GPU (no read-back; their values here are
        placeholders, the load always counts as a change) */
     extern int ff12_gpu_clut_probe(uint32_t cbp, int cpsm, int csm, int n, int base, int cx, int cy);
-    gpu = reint ? ff12_gpu_clut_probe(cbp, cpsm, csm, n, base, (int)(gs_regs.texclut & 63) * 16,
+    gpu = reint && !noread ? ff12_gpu_clut_probe(cbp, cpsm, csm, n, base, (int)(gs_regs.texclut & 63) * 16,
                                                 (int)((gs_regs.texclut >> 12) & 1023)) : 0;
     extern int ff12_gpu_uppart_on(void);           /* --uppart: a 16-entry load reads its 8 x 2 only */
     const int r8x2 = !csm && n == 16 && ff12_gpu_uppart_on();
-    if (!gpu && !dlin) ff12_gpu_mem_read(cbp, 1, cpsm == CT32 || cpsm == CT24 ? CT32 : cpsm, 0, 0, r8x2 ? 8 : 16, r8x2 ? 2 : 16);
+    if (!gpu && !dlin && !noread) ff12_gpu_mem_read(cbp, 1, cpsm == CT32 || cpsm == CT24 ? CT32 : cpsm, 0, 0, r8x2 ? 8 : 16, r8x2 ? 2 : 16);
     const uint8_t *lin = dlin ? dlin : csm ? NULL : gs_pending_rect(cbp, 1, rpsm, n == 256 ? 16 : 8, n == 256 ? 16 : 2, &lst);
     if (dlin) lst = dlst;
     gs_need_why = 3;
     if (lin) ;                                       /* the transfer that wrote it, still pending (--lazyrd) */
+    else if (noread) ;                                /* (--lmask 1: no memory read below) */
     else if (csm && gsmem_on())                      /* (--gsmem) CSM2: the pixels the loop below reads */
         gs_mem_need(cbp, (uint32_t)(gs_regs.texclut & 63), cpsm, (int)(gs_regs.texclut & 63) * 16,
                     (int)((gs_regs.texclut >> 12) & 1023), n, 1);

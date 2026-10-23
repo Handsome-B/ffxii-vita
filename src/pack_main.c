@@ -846,7 +846,10 @@ HLE_FN(ff12_snd_cmd)
    host FF12_B2TEXMB=N), --storeimg 0 (sceGsExecStoreImage leaves its destination as it is, the old
    stub; default 1: the GS memory read back into it, ff12_gs_storeimage), --csm2ovl 1 (a CSM2 CLUT load draws the queued
    batch first only when it may draw on the pages the load reads, as a CSM1 load; the light masks' casters load one
-   with each TEX0; default 0: always, host FF12_CSM2OVL=1), --vif1fast 1 (the VIF1 thread's data paths cheaper, exact:
+   with each TEX0; default 0: always, host FF12_CSM2OVL=1), --lmask N (the light masks' passes cheaper, exact: 1 a CSM2 CLUT load with no colour CPSM
+   - the passes' TEX0, CBP 0 / CPSM 15 - reads no GS memory, so no read-back of the frame buffer's page (a GPU wait);
+   2 also a target's pending writes - the game's uploads into the mask / caster targets, ~250 8 x 8 blocks a frame -
+   drawn in as few rectangles, ff12_gpu.c lz_merge; default 0, host FF12_LMASK=N), --vif1fast 1 (the VIF1 thread's data paths cheaper, exact:
    its input prefetched, the B2 shadow walked by GIF tags, B2 records written in the GS ring, a render mode 1 call's
    key reused from the call before when no register it reads changed, the game's thread naming each DMA chunk's
    content so that an upload re-sent unchanged is not compared on the VIF1 thread (--vif1chunkmb N: its copies, MB,
@@ -893,6 +896,7 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     if (!strcmp(argv[*i], "--nativevs") && *i + 1 < argc) { extern int ff12_native_vs_opt; ff12_native_vs_opt = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--native2") && *i + 1 < argc) { extern int ff12_native2_opt; ff12_native2_opt = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--csm2ovl") && *i + 1 < argc) { extern int ff12_csm2ovl; ff12_csm2ovl = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--lmask") && *i + 1 < argc) { extern int ff12_lmask; ff12_lmask = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--n2neon") && *i + 1 < argc) { extern int ff12_n2neon_opt; ff12_n2neon_opt = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--n2neonchk") && *i + 1 < argc) { extern int ff12_n2neonchk_opt; ff12_n2neonchk_opt = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--native6e8") && *i + 1 < argc) { extern int ff12_native6e8_opt; ff12_native6e8_opt = atoi(argv[++*i]); return 1; }

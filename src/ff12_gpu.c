@@ -977,10 +977,124 @@ static void lzc_none(BeRt *r)                      /* r has no pending write now
     int i = lzc_find(r);
     if (i >= 0) lzc[i] = lzc[--lzc_n];
 }
+/* --lmask 2 (ff12_gs.c ff12_lmask): a target's pending writes drawn in as few rectangles: composed in order into a
+   canvas over their box (each pixel the last write's), then the box at once if they cover all of it, else each 64 x 32
+   cell (a CT32 page) they cover whole - runs of them along a row, and rows of the same runs, as one rectangle - and the
+   writes outside those cells from the canvas. Exact: the writes overwrite (no blending) and all of them land before
+   anything draws into or samples the target, so only the final pixels count. The light masks' targets (1fc / 1fe) and
+   the shadow casters' (1c0, 1e0) take ~250 such writes a frame (8 x 8 blocks of the game's uploads) */
+extern int ff12_lmask;
+static uint64_t cnt_lzm_in, cnt_lzm_out, cnt_lzm_calls;
+static uint32_t *lzm_cv, *lzm_tmp;
+static uint8_t *lzm_cov;
+static size_t lzm_cap;
+static void lzm_put(BeRt *r, int bx0, int by0, int bw, int x, int y, int w, int h)
+{
+    for (int k = 0; k < h; k++) memcpy(lzm_tmp + (size_t)k * w, lzm_cv + (size_t)(y - by0 + k) * bw + (x - bx0), (size_t)w * 4);
+    be_rt_write(r, x, y, w, h, lzm_tmp);
+    cnt_lzm_out++;
+}
+static int lz_merge(BeRt *r)                       /* 1: r's pending writes drawn in (and taken off the list) */
+{
+    int bx0 = 1 << 30, by0 = 1 << 30, bx1 = -1, by1 = -1, n = 0;
+    for (LzW *e = lz_head; e; e = e->next) {
+        if (e->r != r) continue;
+        n++;
+        if (e->x < bx0) bx0 = e->x;
+        if (e->y < by0) by0 = e->y;
+        if (e->x + e->w > bx1) bx1 = e->x + e->w;
+        if (e->y + e->h > by1) by1 = e->y + e->h;
+    }
+    if (n < 3 || bx1 <= bx0 || by1 <= by0) return 0;
+    int bw = bx1 - bx0, bh = by1 - by0;
+    size_t np = (size_t)bw * bh;
+    if (np > ((size_t)1 << 20)) return 0;
+    if (np > lzm_cap) {
+        uint32_t *a = realloc(lzm_cv, np * 4);
+        if (a) lzm_cv = a;
+        uint32_t *t = a ? realloc(lzm_tmp, np * 4) : NULL;
+        if (t) lzm_tmp = t;
+        uint8_t *c = t ? realloc(lzm_cov, np) : NULL;
+        if (c) lzm_cov = c;
+        if (!a || !t || !c) return 0;
+        lzm_cap = np;
+    }
+    memset(lzm_cov, 0, np);
+    for (LzW *e = lz_head; e; e = e->next) {       /* in order: the last write of a pixel wins */
+        if (e->r != r) continue;
+        for (int k = 0; k < e->h; k++) {
+            memcpy(lzm_cv + (size_t)(e->y - by0 + k) * bw + (e->x - bx0), e->px + (size_t)k * e->w, (size_t)e->w * 4);
+            memset(lzm_cov + (size_t)(e->y - by0 + k) * bw + (e->x - bx0), 1, (size_t)e->w);
+        }
+    }
+    cnt_lzm_calls++;
+    cnt_lzm_in += (uint64_t)n;
+    be_rt_write_begin(r);
+    if (np <= 65536 && !memchr(lzm_cov, 0, np)) lzm_put(r, bx0, by0, bw, bx0, by0, bw, bh);   /* all of the box */
+    else {
+        /* 64 x 32 cells wholly inside the box and covered (done), drawn as rectangles of them (32 cells,
+           256 KB, at most: the Vita's vertex memory takes one write in a chunk) */
+        int cx0 = (bx0 + 63) / 64, cx1 = bx1 / 64, cy0 = (by0 + 31) / 32, cy1 = by1 / 32;   /* [c0, c1) */
+        int ncx = cx1 - cx0, ncy = cy1 - cy0;
+        static uint8_t done[32 * 16], used[32 * 16];
+        if (ncx > 0 && ncy > 0 && ncx <= 32 && ncy <= 16) {
+            memset(done, 0, sizeof done);
+            memset(used, 0, sizeof used);
+            for (int cy = 0; cy < ncy; cy++)
+                for (int cx = 0; cx < ncx; cx++) {
+                    int full = 1, x = (cx0 + cx) * 64 - bx0, y = (cy0 + cy) * 32 - by0;
+                    for (int k = 0; k < 32 && full; k++) full = !memchr(lzm_cov + (size_t)(y + k) * bw + x, 0, 64);
+                    done[cy * 32 + cx] = (uint8_t)full;
+                }
+            for (int cy = 0; cy < ncy; cy++)
+                for (int cx = 0; cx < ncx; cx++) {
+                    if (!done[cy * 32 + cx] || used[cy * 32 + cx]) continue;
+                    int ex = cx;                   /* the run along the row */
+                    while (ex + 1 < ncx && ex + 1 - cx < 32 && done[cy * 32 + ex + 1] && !used[cy * 32 + ex + 1]) ex++;
+                    int ey = cy;                   /* the rows below with the same cells */
+                    for (;;) {
+                        int ok = ey + 1 < ncy && (ey + 2 - cy) * (ex - cx + 1) <= 32;
+                        for (int q = cx; q <= ex && ok; q++) ok = done[(ey + 1) * 32 + q] && !used[(ey + 1) * 32 + q];
+                        if (!ok) break;
+                        ey++;
+                    }
+                    for (int yy = cy; yy <= ey; yy++) for (int q = cx; q <= ex; q++) used[yy * 32 + q] = 1;
+                    lzm_put(r, bx0, by0, bw, (cx0 + cx) * 64, (cy0 + cy) * 32, (ex - cx + 1) * 64, (ey - cy + 1) * 32);
+                }
+        } else ncx = ncy = 0;
+        for (LzW *e = lz_head; e; e = e->next) {   /* the writes not inside those cells, from the canvas */
+            if (e->r != r) continue;
+            int in = ncx > 0 && e->x >= cx0 * 64 && e->y >= cy0 * 32;
+            if (in) {
+                int qx0 = e->x / 64 - cx0, qx1 = (e->x + e->w - 1) / 64 - cx0;
+                int qy0 = e->y / 32 - cy0, qy1 = (e->y + e->h - 1) / 32 - cy0;
+                in = qx1 < ncx && qy1 < ncy;
+                for (int qy = qy0; qy <= qy1 && in; qy++) for (int qx = qx0; qx <= qx1 && in; qx++) in = done[qy * 32 + qx];
+            }
+            if (!in) lzm_put(r, bx0, by0, bw, e->x, e->y, e->w, e->h);
+        }
+    }
+    be_rt_write_end(r);
+    LzW **pp = &lz_head, *prev = NULL;             /* off the list */
+    while (*pp) {
+        LzW *e = *pp;
+        if (e->r != r) { prev = e; pp = &e->next; continue; }
+        *pp = e->next;
+        if (lz_tail == e) lz_tail = prev;
+        free(e->px);
+        free(e);
+        lz_n--;
+        cnt_lz_flush++;
+    }
+    lzc_none(r);
+    return 1;
+}
 static void lz_flush(BeRt *r)                      /* r's pending writes into it, in order (r NULL: all) */
 {
     if (!lz_head) return;
     if (r && !lzc_ovf && lzc_find(r) < 0) return;  /* none of r's (exact: see lzc) */
+    if (ff12_lmask < 0) { const char *e = getenv("FF12_LMASK"); ff12_lmask = e ? atoi(e) : 0; }
+    if (r && ff12_lmask >= 2 && lz_merge(r)) return;
     LzW **pp = &lz_head, *prev = NULL;
     int begun = 0;
     BeRt *cur = NULL;
@@ -1113,6 +1227,18 @@ static void rt_upload(Rt *r, int all)
     be_rt_write_begin(r->be);
     RT_FOR_PAGES(r, p, x0, y0, pw, ph) {
         if (!all && (page_rt[p] || page_ver[p] <= r->synced)) continue;
+        {   /* debug: FF12_RTUPLOG=<first>:<last frame>: each page a target takes from memory (target, page, why) */
+            static int on = -1;
+            static uint64_t f0, f1;
+            if (on < 0) {
+                const char *e = getenv("FF12_RTUPLOG");
+                on = e != NULL;
+                if (e) { char *q; f0 = strtoull(e, &q, 0); f1 = *q == ':' ? strtoull(q + 1, NULL, 0) : ~0ull; }
+            }
+            if (on && hle_frame >= f0 && hle_frame <= f1)
+                LOG("RTUP f%llu rt %03x.%u page %03x by %d all %d ver %u synced %u stamp %u\n", (unsigned long long)hle_frame,
+                    r->fbp, r->fbw, p, rtup_by, all, (unsigned)page_ver[p], (unsigned)r->synced, (unsigned)stamp);
+        }
         gs_need_why = 2;
         gs_mem_need(r->fbp * 32, r->fbw, psm, x0, y0, pw, ph);
         gs_need_why = 0;
@@ -5314,6 +5440,9 @@ void ff12_gpu_stats(void)
             (unsigned long long)gs_sig_why[7], (unsigned long long)gs_sig_why[8], (unsigned long long)gs_sig_why[9],
             (unsigned long long)gs_sig_why[10], (unsigned long long)gs_sig_why[11], (unsigned long long)gs_sig_cmp_bytes);
     if (lz_on())
+        if (cnt_lzm_calls)
+            LOG("GPU --lmask 2: pending target writes merged %llu times: %llu writes drawn as %llu\n",
+                (unsigned long long)cnt_lzm_calls, (unsigned long long)cnt_lzm_in, (unsigned long long)cnt_lzm_out);
         LOG("GPU lazy target writes: %llu kept, %llu drawn in, %llu dropped, %d pending\n", (unsigned long long)cnt_lz_q,
             (unsigned long long)cnt_lz_flush, (unsigned long long)cnt_lz_drop, lz_n);
     {
