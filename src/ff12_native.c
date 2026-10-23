@@ -413,6 +413,55 @@ int ff12_native_run(R5900VU0 *r, const uint8_t *micro, uint8_t *data, uint64_t i
     return 1;
 }
 
+/* --cenv (ff12_cenv.h, ff12_vif1.c): would a batch's MSCNT at addr now be drawn by run_vs (the vertex shader path)?
+   The same tests as ff12_native_run's before it calls run_vs (the strip tags were checked when the mesh was decoded) */
+int ff12_native_m1_vs_ok(const R5900VU0 *r, const uint8_t *micro, uint64_t img, uint32_t addr)
+{
+    if (run_on < 0) {
+        const char *e = getenv("FF12_NATIVE");
+        run_on = !e || !strcmp(e, "on") || !strcmp(e, "packet");
+        direct = !e || strcmp(e, "packet") != 0;
+    }
+    if (vs_on < 0) {
+        const char *e = getenv("FF12_NATIVE_VS");
+        vs_on = ff12_native_vs_opt >= 0 ? ff12_native_vs_opt != 0 : e && strcmp(e, "1") == 0;
+    }
+    return run_on && addr == 0x118 && (r->vi[1] & 0xFFFF) == M1_LOOP_A && mode1_image(micro, img) && vs_on && direct &&
+           ff12_gpu_on && ff12_gpu_native_ok();
+}
+/* run_vs's degenerate test on a batch of n vertices given its positions 0, n / 2, n - 1 (the same arithmetic) */
+int ff12_native_m1_degenerate(const R5900VU0 *r, const float pick[3][4], uint32_t n)
+{
+    if (n < 2) return 0;
+    float sx[3], sy[3];
+    for (int i = 0; i < 3; i++) {
+        uint32_t pp[4];
+        memcpy(pp, pick[i], 16);
+        float p[4];
+        for (int q = 0; q < 4; q++)
+            p[q] = flt(r->vf[1].w[q]) * flt(pp[0]) + flt(r->vf[2].w[q]) * flt(pp[1]) + flt(r->vf[3].w[q]) * flt(pp[2]) +
+                   flt(r->vf[4].w[q]) * flt(pp[3]);
+        if (!(fabsf(p[3]) > 1e-20f)) return 0;
+        sx[i] = p[0] / p[3];
+        sy[i] = p[1] / p[3];
+    }
+    for (int i = 1; i < 3; i++)
+        if (!(fabsf(sx[i] - sx[0]) < 0.1f && fabsf(sy[i] - sy[0]) < 0.1f)) return 0;
+    return 1;
+}
+/* run_vs's uniforms (xf left 0: B2 / the GS side fill it) */
+void ff12_native_m1_uniforms(const R5900VU0 *r, BeNative *u)
+{
+    for (int i = 0; i < 4; i++)
+        for (int q = 0; q < 4; q++) u->m[4 * i + q] = flt(r->vf[i + 1].w[q]);
+    for (int q = 0; q < 4; q++) u->cs[q] = flt(r->vf[11].w[q]);
+    u->par[0] = flt(r->vi[21]);
+    u->par[1] = flt(r->vf[24].w[0]);
+    u->par[2] = flt(r->vf[24].w[1]);
+    u->par[3] = 0.0f;
+    memset(u->xf, 0, sizeof u->xf);
+}
+
 /* before the call: the native result (when the call is render mode 1); 1 = checking this call */
 int ff12_native_pre(const R5900VU0 *r, const uint8_t *micro, const uint8_t *data, uint64_t img, uint32_t addr,
                     uint32_t top)

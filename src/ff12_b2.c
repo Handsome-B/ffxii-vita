@@ -24,6 +24,7 @@
 #include "ff12_v1p.h"
 #include "ff12_gsp.h"
 #include "ff12_v1f.h"
+#include "ff12_cenv.h"
 
 int ff12_b2_opt = -1;
 int ff12_b2_live;
@@ -230,6 +231,11 @@ static uint16_t pidx[3 * BATCH_V];
 static B2Soft psoft[MAX_SOFT];
 static uint8_t *rec_buf;
 static uint32_t rec_cap;
+/* --cenv (kind 3, ff12_cenv.h): the batch names cached meshes' batches instead of carrying vertices */
+#define MAX_REF 1024
+static CenvRef pref[MAX_REF];
+static uint32_t pnref;
+static uint64_t c_calls3, c_tris3, c_rec3;
 
 static void ext_reset(float *e) { e[0] = e[2] = 1e30f; e[1] = e[3] = -1e30f; }
 
@@ -239,7 +245,8 @@ static void send(void)
     V1P_SCOPE(V1P_B2);                             /* (--vif1prof: the record made here, its hand-over NATSUB) */
     uint16_t gsp_was = ff12_gsp_src;               /* (--gsprog: the record is its batch's source's) */
     ff12_gsp_src = pb_gsp;
-    uint32_t nb = b2_rec_bytes((uint32_t)pb.kind, pb.nsoft, pb.nv, pb.ni);
+    uint32_t nb = pb.kind == 3 ? (uint32_t)((sizeof(B2Hdr) + pnref * sizeof(CenvRef) + 15u) & ~15u)
+                               : b2_rec_bytes((uint32_t)pb.kind, pb.nsoft, pb.nv, pb.ni);
     uint8_t *rb = NULL;                            /* --vif1fast (V1F_B2R): the record made in the GS ring itself */
     if (ff12_gs_fwd && ff12_gsq_b2_begin && ff12_v1f(V1F_B2R)) rb = ff12_gsq_b2_begin(nb);
     if (!rb && nb > rec_cap) {
@@ -267,11 +274,18 @@ static void send(void)
     if (pb.kind == 2) h->u2 = pb.u2;
     else h->u = pb.u;
     uint8_t *p = rb + sizeof *h;
-    memcpy(p, psoft, pb.nsoft * sizeof(B2Soft)); p += pb.nsoft * sizeof(B2Soft);
-    memcpy(p, pv, pb.nv * b2_vtx_bytes((uint32_t)pb.kind)); p += pb.nv * b2_vtx_bytes((uint32_t)pb.kind);
-    memcpy(p, pidx, pb.ni * 2u);
-    c_batches++;
-    c_verts += pb.nv;
+    if (pb.kind == 3) {                            /* (kind 3: the refs; nsoft 0) */
+        h->pad[0] = pnref;
+        memcpy(p, pref, pnref * sizeof(CenvRef));
+        pnref = 0;
+        c_rec3++;
+    } else {
+        memcpy(p, psoft, pb.nsoft * sizeof(B2Soft)); p += pb.nsoft * sizeof(B2Soft);
+        memcpy(p, pv, pb.nv * b2_vtx_bytes((uint32_t)pb.kind)); p += pb.nv * b2_vtx_bytes((uint32_t)pb.kind);
+        memcpy(p, pidx, pb.ni * 2u);
+        c_batches++;
+        c_verts += pb.nv;
+    }
     pb.n = 0;
     V1P_SCOPE(V1P_NATSUB);
     if (rb != rec_buf) ff12_gsq_b2_end();         /* (made in the ring: published) */
@@ -495,6 +509,75 @@ int ff12_b2_m2(uint64_t prim, const BeNative2 *u0, const VtxN2 *v, int nv, const
     return 1;
 }
 
+/* --cenv (ff12_cenv.h): a plain env mesh's batches drawn from the cache, as one call of kind 3 - the key and XYOFFSET /
+   Z scale as ff12_b2_m1 makes them for its first strip (prim: its PRIM; the strips' CTXT / TME / ABE / FST are the same
+   when the shadow's PRMODECONT is 1, the caller's test), joined to the queued kind-3 batch when the raw key, the
+   uniforms and room allow (no soft boundary inside one: a raw key change starts a record, the GS side makes the
+   boundary between records as it does at a soft one); the S/T extents ext (raw, Q = 1) plus the ST offset. 0 = not
+   taken (the caller hands the strips on one by one) */
+int ff12_b2_prmodecont(void) { return (int)(br.prmodecont & 1); }
+int ff12_b2_cenv(const BeNative *u0, const CenvRef *ref, int nref, uint32_t nv, uint32_t ni, uint64_t prim,
+                 uint64_t last_prim, const float ext[4])
+{
+    if (b2_state < 1 || !ff12_gpu_on || !ff12_gpu_native_ok() || nv > BATCH_V || ni > 3u * BATCH_V || nref > MAX_REF ||
+        nref <= 0)
+        return 0;
+    br.prim = prim;
+    int type = (int)(prim & 7);
+    int ctxt = (br.prmodecont & 1) ? (int)((prim >> 9) & 1) : (int)((br.prmode >> 9) & 1);
+    uint32_t attr = (br.prmodecont & 1) ? (uint32_t)prim : (((uint32_t)br.prmode & ~7u) | (uint32_t)type);
+    BKey kr, kn;
+    key_of(&kr, attr, ctxt);
+    kn = kr;
+    int norm = ff12_gpu_keynorm_on();
+    if (norm) key_norm(&kn);
+    if (b2_check && !ff12_gs_fwd) check_key(&kr, attr, ctxt);
+    BeNative u = *u0;
+    int zpsm = (int)((kn.zbuf >> 24) & 15) | 0x30;
+    u.xf[0] = (float)(br.xyoffset[ctxt] & 0xFFFF) / 16.0f;
+    u.xf[1] = (float)((br.xyoffset[ctxt] >> 32) & 0xFFFF) / 16.0f;
+    u.xf[2] = 0.5f - 1.0f / 64.0f;
+    u.xf[3] = zpsm == Z24 ? 1.0f / 16777216.0f : (zpsm == Z16 || zpsm == Z16S) ? 1.0f / 65536.0f : 1.0f / 4294967296.0f;
+    int go_on = pb.n > 0;
+    if (go_on && pb.kind != 3) { go_on = 0; c_end_kind++; }
+    else if (go_on && memcmp(&kn, &pb.kn, sizeof kn)) { go_on = 0; c_end_key++; }
+    else if (go_on && (pb.nv + nv > BATCH_V || pb.ni + ni > 3u * BATCH_V || pnref + (uint32_t)nref > MAX_REF)) { go_on = 0; c_end_room++; }
+    else if (go_on && memcmp(&u, &pb.u, sizeof u)) { go_on = 0; c_end_uni++; }
+    else if (go_on && memcmp(&kr, &pb.kr, sizeof kr)) go_on = 0;
+    if (!go_on) {
+        send();
+        pb.kind = 3;
+        pb.kn = kn;
+        pb.kr0 = kr;
+        pb.u = u;
+        pb.nv = pb.ni = pb.ntri = pb.nsoft = 0;
+        pnref = 0;
+        pb.keynorm = norm;
+        ext_reset(pb.ext);
+    }
+    pb.kr = kr;
+    pb.last_prim = last_prim;
+    pb.kver = br_ver;
+    br.prim = last_prim;
+    memcpy(pref + pnref, ref, (size_t)nref * sizeof *ref);
+    pnref += (uint32_t)nref;
+    pb.nv += nv;
+    pb.ni += ni;
+    pb.ntri += ni / 3;
+    if (attr & 16) {                               /* (S + offset) / Q with Q = 1, as m1_add */
+        float s0 = ext[0] + u.par[1], s1 = ext[1] + u.par[1], t0 = ext[2] + u.par[2], t1 = ext[3] + u.par[2];
+        if (s0 < pb.ext[0]) pb.ext[0] = s0;
+        if (s1 > pb.ext[1]) pb.ext[1] = s1;
+        if (t0 < pb.ext[2]) pb.ext[2] = t0;
+        if (t1 > pb.ext[3]) pb.ext[3] = t1;
+    }
+    if (!pb.n) pb_gsp = ff12_gsp_src;
+    pb.n++;
+    c_calls3++;
+    c_tris3 += ni / 3;
+    return 1;
+}
+
 static void m1_add(const VtxN *v, int nv, int type, int ntri, uint32_t attr, const BeNative *up);
 static int m1_same(uint64_t prim, const BeNative *u0, const VtxN *v, int nv, int type, int ntri, uint32_t attr, int ctxt);
 int ff12_b2_m1(uint64_t prim, const BeNative *u0, const VtxN *v, int nv)
@@ -623,6 +706,9 @@ void ff12_b2_report(void)
     LOG("B2 f%llu: render mode 2: %llu passes, %llu triangles, not taken %llu; batches ended by kind %llu\n",
         (unsigned long long)hle_frame, (unsigned long long)c_calls2, (unsigned long long)c_tris2,
         (unsigned long long)c_fallback2, (unsigned long long)c_end_kind);
+    if (c_calls3)
+        LOG("B2 f%llu: --cenv (kind 3): %llu items, %llu triangles in %llu records\n", (unsigned long long)hle_frame,
+            (unsigned long long)c_calls3, (unsigned long long)c_tris3, (unsigned long long)c_rec3);
     LOG("B2 f%llu: GIF packets register-only %llu (%llu qw), others %llu (%llu qw); PATH1 kicks register-only %llu, "
         "others %llu\n", (unsigned long long)hle_frame, (unsigned long long)c_pk[0][1], (unsigned long long)c_pk_qw[0][1],
         (unsigned long long)c_pk[0][0], (unsigned long long)c_pk_qw[0][0], (unsigned long long)c_pk[1][1],

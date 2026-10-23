@@ -1455,6 +1455,8 @@ static void gpal_bind(const BeDraw *d, const Fs *f)
     if (f->s_pidx >= 0 && f->s_pidx < 2) gc.txv[f->s_pidx] = 0;   /* (--gxmcache: that slot is not what it remembers) */
     if (f->s_prt >= 0 && f->s_prt < 2) gc.txv[f->s_prt] = 0;
 }
+static int dr_i32;                                 /* draw_any's indices are u32 (be_draw_native_s) */
+static uint32_t cs_ep;                             /* --cenv: the last epoch that drew from the static arena */
 static void draw_any(const BeDraw *d, const void *v, size_t vbytes, const uint16_t *idx, int n, const BeNative *u,
                      int placed)
 {
@@ -1473,32 +1475,34 @@ static void draw_any(const BeDraw *d, const void *v, size_t vbytes, const uint16
     int nrun = d->pass2 && d->nrun > 1 ? d->nrun : 1;
     void *vd = placed ? (void *)v : arena_get(vbytes);
     void *id = NULL;
-    uint16_t *rid[64];                             /* each run's indices */
+    size_t esz = dr_i32 ? 4 : 2;                   /* (--cenv: u32 indices into the static arena) */
+    void *rid[64];                                 /* each run's indices */
     if (nrun > 64) nrun = 1;
     if (nrun > 1) {
         size_t tot = 0;
         for (int k = 0; k < nrun; k++) {
             int i0 = k ? d->run[k - 1] : 0, i1 = k < nrun - 1 ? d->run[k] : n;
-            tot += ALIGN((size_t)(i1 > i0 ? i1 - i0 : 0) * 2, 16);
+            tot += ALIGN((size_t)(i1 > i0 ? i1 - i0 : 0) * esz, 16);
         }
         uint8_t *m = arena_get(tot);
         if (!m) return;
         for (int k = 0; k < nrun; k++) {
             int i0 = k ? d->run[k - 1] : 0, i1 = k < nrun - 1 ? d->run[k] : n;
-            rid[k] = (uint16_t *)m;
+            rid[k] = m;
             if (i1 <= i0) continue;
-            if (idx) memcpy(m, idx + i0, (size_t)(i1 - i0) * 2);
+            if (idx) memcpy(m, (const uint8_t *)idx + (size_t)i0 * esz, (size_t)(i1 - i0) * esz);
             else for (int i = i0; i < i1; i++) ((uint16_t *)m)[i - i0] = (uint16_t)i;
-            m += ALIGN((size_t)(i1 - i0) * 2, 16);
+            m += ALIGN((size_t)(i1 - i0) * esz, 16);
         }
         id = rid[0];
     }
-    if (idx && nrun == 1) id = arena_get((size_t)n * 2);
+    if (idx && nrun == 1) id = arena_get((size_t)n * esz);
     if (!vd || (idx && !id)) return;
     if (!placed) memcpy(vd, v, vbytes);
-    if (idx && nrun == 1) memcpy(id, idx, (size_t)n * 2);
+    if (idx && nrun == 1) memcpy(id, idx, (size_t)n * esz);
     scene_begin(r, d->zb);
     if (srt != r) return;
+    if (placed == 2) cs_ep = ep_cur;               /* (the static arena: in use by this scene's epoch) */
     /* in use by this scene's epoch (scene_begin may have begun a new one) */
     arena_use(vd);
     if (id) arena_use(id);
@@ -1551,6 +1555,7 @@ static void draw_any(const BeDraw *d, const void *v, size_t vbytes, const uint16
     } else if (d->pass2 && !op) cnt_tp[3]++;
     if (nrun > 1) cnt_runs += (uint64_t)(nrun - 1);
     sceGxmSetVertexStream(CTX, 0, vd);
+    SceGxmIndexFormat ixf = dr_i32 ? SCE_GXM_INDEX_FORMAT_U32 : SCE_GXM_INDEX_FORMAT_U16;
     if (d->pal) d->pal->use = ep_cur;
     if (d->pidx) d->pidx->use = ep_cur;
     if (d->pal_rt) d->pal_rt->use = ep_cur;
@@ -1567,12 +1572,12 @@ static void draw_any(const BeDraw *d, const void *v, size_t vbytes, const uint16
         gpal_bind(d, f);
         if (ff12_gpu_gxmcache) {                   /* (no timing) */
             set_uniforms(d, d->atest, f, u);
-            if (!ff12_gpu_null) sceGxmDraw(CTX, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U16, ix, (unsigned)(i1 - i0));
+            if (!ff12_gpu_null) sceGxmDraw(CTX, SCE_GXM_PRIMITIVE_TRIANGLES, ixf, ix, (unsigned)(i1 - i0));
         } else {
             SceInt64 t0 = sceKernelGetProcessTimeWide();
             set_uniforms(d, d->atest, f, u);
             SceInt64 t1 = sceKernelGetProcessTimeWide();
-            if (!ff12_gpu_null) sceGxmDraw(CTX, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U16, ix, (unsigned)(i1 - i0));
+            if (!ff12_gpu_null) sceGxmDraw(CTX, SCE_GXM_PRIMITIVE_TRIANGLES, ixf, ix, (unsigned)(i1 - i0));
             dr_us[0] += (uint64_t)(t1 - t0);
             dr_us[1] += (uint64_t)(sceKernelGetProcessTimeWide() - t1);
         }
@@ -1586,7 +1591,7 @@ static void draw_any(const BeDraw *d, const void *v, size_t vbytes, const uint16
             if (f2->s_pal >= 0) gc_tex((unsigned)f2->s_pal, d->pal ? &d->pal->tex : &dummy_tex);
             gpal_bind(d, f2);
             set_uniforms(d, at, f2, u);
-            if (!ff12_gpu_null) sceGxmDraw(CTX, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U16, ix, (unsigned)(i1 - i0));
+            if (!ff12_gpu_null) sceGxmDraw(CTX, SCE_GXM_PRIMITIVE_TRIANGLES, ixf, ix, (unsigned)(i1 - i0));
         }
     }
 }
@@ -1608,6 +1613,32 @@ void be_draw_native(const BeDraw *d, const BeNative *u, const VtxN *v, int nv, c
 {
     if (!vprog_n || nv <= 0 || ni <= 0) return;
     draw_any(d, v, (size_t)nv * sizeof(VtxN), idx, ni, u, 0);
+}
+
+/* --cenv: the static geometry arena (one memory block, kept; its own epoch of last use) */
+static uint8_t *cs_mem;
+static size_t cs_size;
+static uint64_t cnt_cs_draws, cnt_cs_waits;
+void *be_static_mem(size_t bytes)
+{
+    if (cs_mem) return bytes <= cs_size ? cs_mem : NULL;
+    SceUID uid;
+    size_t sz = ALIGN(bytes, 1u << 20);
+    cs_mem = hle_gxm_mem_alloc(SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_NC_RW, sz, &uid);
+    cs_size = cs_mem ? sz : 0;
+    return cs_mem;
+}
+void be_static_reset(void)
+{
+    if (cs_ep && busy(cs_ep)) { cnt_cs_waits++; finish(FW_ARENA); }
+}
+void be_draw_native_s(const BeDraw *d, const BeNative *u, const VtxN *v, int nv, const uint32_t *idx, int ni)
+{
+    if (!vprog_n || nv <= 0 || ni <= 0 || !v) return;
+    dr_i32 = 1;
+    draw_any(d, v, 0, (const uint16_t *)(const void *)idx, ni, u, 2);
+    dr_i32 = 0;
+    cnt_cs_draws++;
 }
 
 /* the batch be_batch_mem's room holds: its used part kept in ring_v (no copy); anything else is copied as before */

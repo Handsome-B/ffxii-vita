@@ -142,5 +142,16 @@ HOOK(00454f10, ff12_mpeg_getpicture)
 HOOK(003b2480, ff12_movie_start)
 /* ---- --shadows 0: the character shadows' light masks (a 64 x 64 mask per light: silhouettes, 1fe, channel shuffle) */
 HOOK(00380710, ff12_shadow_masks)
+/* ---- option C, stage C0: the render builders, pure pass-throughs (pack_main.c FF12_COBS_HOOK; host FF12_COBS observes
+   them, src/host/ff12_cobs.c). Builder ids and arguments: ff12_cobs.h. 00380710 above is observed as well. */
+HOOK(002694f8, ff12_c_envdraw)                      /* map object +0xf8: env draw (obj, pass), also via rc_dispatch */
+HOOK(00267ad8, ff12_c_envcull)                      /* map object +0xfc: env cull (obj), in the game update */
+HOOK(001a3d50, ff12_c_charpass)                     /* character pass (ctx 0x475b90): GS context, render pool walk */
+HOOK(001a01d0, ff12_c_charobj)                      /* one render object (obj, a1, pass) */
+HOOK(0019e198, ff12_c_charbuild)                    /* character builder (obj, obj, root, rec, bones, t1, pass) */
+HOOK(0026c7b0, ff12_c_texbind)                      /* env texture bind (desc, variant, ctx, out, cache) */
+HOOK(0025d518, ff12_c_kick)                         /* the packet kick: every builder's scratchpad chunk */
+HOOK(0037f5f8, ff12_c_caster)                       /* one shadow caster's silhouette */
+HOOK(0026c510, ff12_c_proj)                         /* shadow projection onto the static receivers */
 /* ---- debug: the sound driver's command RPC (cmd, arg, length, data) -> reply word */
 HOOK(00443328, ff12_snd_cmd)

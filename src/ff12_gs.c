@@ -2995,6 +2995,7 @@ void gs_b2_native(const void *rec)
     if (!ff12_gpu_on || !(h->kind == 2 ? ff12_gpu_native2_ok() : ff12_gpu_native_ok())) return;
     GZ_SCOPE(b2draw);
     const uint8_t *p = (const uint8_t *)rec + sizeof *h;
+    if (h->kind == 3) { ff12_gpu_b2_native(h, NULL, p, NULL); gs_stats[0] += h->ntri; return; }   /* (--cenv: refs) */
     const B2Soft *s = (const B2Soft *)p;
     const uint8_t *v = p + h->nsoft * sizeof(B2Soft);
     const uint16_t *idx = (const uint16_t *)(v + h->nv * b2_vtx_bytes(h->kind));

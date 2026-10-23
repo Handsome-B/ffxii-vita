@@ -28,11 +28,15 @@
 #include "ff12_intake.h"
 #include "ff12_v1p.h"
 #include "ff12_gsp.h"
+#include "ff12_cenv.h"
 
 #define Q_BYTES (16u << 20)
 #define Q_CHUNK (256u << 10)                       /* data bytes per record at most */
 #define GQ_AHEAD 2                                 /* presents the game may queue before it waits */
-enum { R_WRAP, R_DATA, R_TAG, R_PRESENT, R_GIF, R_PATH1, R_NVS, R_FRAME, R_NVS2, R_BATCH, R_GIFREF, R_B2, R_STORE };
+enum { R_WRAP, R_DATA, R_TAG, R_PRESENT, R_GIF, R_PATH1, R_NVS, R_FRAME, R_NVS2, R_BATCH, R_GIFREF, R_B2, R_STORE, R_CENV,
+       R_CENV2 };
+/* R_CENV (ring 1, --cenv): a CenvRec from the game's thread (ff12_cenv.h), for the VIF1 side in DMA order;
+   R_CENV2 (ring 2): a CenvGsDef (a cached mesh defined, or all dropped) for the GS side */
 /* R_STORE: sceGsExecStoreImage (StoreReq): GS memory -> EE memory on the thread that does the GS work, after all the
    records before it; the game waits for it (ff12_gfxq_store) */
 /* R_GIFREF (--texmgr 2): GIF data of PATH a by reference - a TmBuf *, the offset and quadwords (GifRef), the
@@ -319,6 +323,7 @@ static int vif_main(SceSize args, void *argp)
             break;
         }
         case R_TAG: ff12_gfx_do((int)r->a, (const uint8_t *)(r + 1), NULL, 0, r->frame); break;
+        case R_CENV: ff12_cenv_do(r + 1, r->nb, r->frame); break;
         case R_PRESENT:
             if (ff12_v1p_act) ff12_v1p_switch(V1P_FRAME);
             if (ff12_b2_live) ff12_b2_sync();      /* --b2: the queued batch before the present */
@@ -337,6 +342,7 @@ static int vif_main(SceSize args, void *argp)
                 const Item *it = (const Item *)((const uint8_t *)(r + 1) + o);
                 const uint8_t *d = (const uint8_t *)(it + 1);
                 if (it->kind == R_TAG) ff12_gfx_do((int)it->a, d, NULL, 0, it->frame);
+                else if (it->kind == R_CENV) ff12_cenv_do(d, it->nb, it->frame);
                 else {                             /* (the data's EE address, as R_DATA's: the --intake 2 key) */
                     extern ptrdiff_t ff12_gfx_src_delta;
                     ff12_gfx_src_delta = (ptrdiff_t)((intptr_t)it->b - (intptr_t)d);
@@ -391,6 +397,7 @@ static void gs_do(uint32_t kind, uint32_t a, uint32_t nb, uint64_t b, uint64_t f
     case R_FRAME: { GZ_SCOPE(rec_vblank); ff12_frame_block(b, frame); break; }
     case R_B2: { GZ_SCOPE(rec_b2); gs_b2_native(d); break; }
     }
+    if (kind == R_CENV2) ff12_gpu_cenv_rec(d);     /* (--cenv: also under --gsnull - the arena is memory) */
 }
 
 static int gs_main(SceSize args, void *argp)
@@ -493,6 +500,19 @@ int ff12_gfxq_put(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n)
         data += 16 * (size_t)k;
         n -= k;
     }
+    return 1;
+}
+
+/* --cenv: a record of the game's thread for the VIF1 side, behind the transfers before it; 1 = queued */
+int ff12_gfxq_cenv(const void *rec, uint32_t nb)
+{
+    if (!ff12_gfxq_on || !started) return 0;
+    uint8_t *bd = bat_item(&q1, &b1, R_CENV, 0, nb, 0, hle_frame);
+    if (bd) { memcpy(bd, rec, nb); return 1; }
+    Rec *r = q_reserve(&q1, rec_bytes(nb));
+    r->kind = R_CENV; r->a = 0; r->nb = nb; r->frame = hle_frame; r->b = 0;
+    memcpy(r + 1, rec, nb);
+    q_publish(&q1, rec_bytes(nb));
     return 1;
 }
 
@@ -691,6 +711,17 @@ void ff12_gsq_b2_end(void)
     if (!b2_lone) return;
     q_publish(&q2, rec_bytes(b2_lone->nb));
     b2_lone = NULL;
+}
+
+/* --cenv: a cached mesh's definition (or the reset) for the GS side */
+void ff12_gsq_cenv(const void *rec, uint32_t nb)
+{
+    uint8_t *bd = bat_item(&q2, &b2, R_CENV2, 0, nb, 0, 0);
+    if (bd) { memcpy(bd, rec, nb); return; }
+    Rec *r = q_reserve(&q2, rec_bytes(nb));
+    r->kind = R_CENV2; r->a = 0; r->nb = nb; r->b = 0; r->pad = ff12_gsp_src;
+    memcpy(r + 1, rec, nb);
+    q_publish(&q2, rec_bytes(nb));
 }
 
 /* --b2: a batch record of render mode 1's calls (ff12_b2.c): in the open batch when small, else alone */

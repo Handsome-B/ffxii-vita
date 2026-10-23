@@ -48,6 +48,7 @@
 #include "ff12_gpu_be.h"
 #include "ff12_intake.h"
 #include "ff12_b1.h"
+#include "ff12_cobs.h"
 
 uint32_t gs_addr16s(uint32_t bp, uint32_t bw, int x, int y);
 extern uint64_t ff12_cur_prog;
@@ -123,7 +124,8 @@ static int b1_init(void)
         rc_vtx = v && *v == 'v';
         rc_f = f ? fopen(f, "wb") : NULL;
         if (rc_f) {
-            static const char hdr[16] = {'F', 'F', '1', '2', 'B', '1', 0, 0, 1, 0, 0, 0, 0, 0, 0, 0};
+            /* version 2: a D record's two spare words are the FF12_COBS builder serials (0 without it) */
+            static const char hdr[16] = {'F', 'F', '1', '2', 'B', '1', 0, 0, 2, 0, 0, 0, 0, 0, 0, 0};
             fwrite(hdr, 1, 16, rc_f);
             ff12_b1_on = 1;
         } else LOG("B1: cannot write %s\n", f ? f : "?");
@@ -1040,7 +1042,7 @@ void ff12_b1_native(int vs2, uint64_t prim, const void *u, const void *v, int nv
         struct {
             uint64_t seq, frame, img, prim;
             uint32_t entry, kind, ctxt, nv, ni, tris;
-            uint32_t tex_rect[4], nblk, st[5], ntex, tex_up[8], nclut, clut_up[2], pad[2];   /* (152 bytes to regs: no implicit padding) */
+            uint32_t tex_rect[4], nblk, st[5], ntex, tex_up[8], nclut, clut_up[2], bser, oser;   /* (152 bytes to regs: no implicit padding) */
             uint64_t regs[16];                     /* FRAME ZBUF TEST ALPHA SCISSOR FBA PABE COLCLAMP TEX0 CLAMP TEXA TEXCLUT
                                                       XYOFFSET PRMODECONT PRMODE (the call's context) */
             uint64_t h_u, h_v, h_i;
@@ -1057,6 +1059,7 @@ void ff12_b1_native(int vs2, uint64_t prim, const void *u, const void *v, int nv
         d.ntex = (uint32_t)nups;
         memcpy(d.tex_up, ups, sizeof(uint32_t) * (size_t)nups);
         d.nclut = (uint32_t)ncu; d.clut_up[0] = cups[0]; d.clut_up[1] = cups[1];
+        d.bser = ff12_cobs_bser(); d.oser = ff12_cobs_oser();   /* (FF12_COBS: the builders open now, else 0) */
         const uint64_t rg[16] = {br.frame[ctxt], br.zbuf[ctxt], br.test[ctxt], br.alpha[ctxt], br.scissor[ctxt], br.fba[ctxt],
                                  br.pabe, br.colclamp, br.tex0[ctxt], br.clamp[ctxt], br.texa, br.texclut,
                                  br.xyoffset[ctxt], br.prmodecont, br.prmode, 0};

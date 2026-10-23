@@ -419,6 +419,35 @@ void be_draw_batch(const BeDraw *d, const void *v, int nv, const uint16_t *idx, 
     else if (idx) be_draw_i(d, v, nv, idx, ni);
     else be_draw(d, v, nv);
 }
+/* --cenv: the static arena (host memory); a draw from it: the vertices it names copied out with u16 indices (OpenGL ES 2) */
+static size_t cs_nv;
+void *be_static_mem(size_t bytes)
+{
+    static void *m;
+    if (!m) { m = calloc(1, bytes); cs_nv = m ? bytes / sizeof(VtxN) : 0; }
+    return m;
+}
+void be_static_reset(void) {}
+void be_draw_native_s(const BeDraw *d, const BeNative *u, const VtxN *v, int nv, const uint32_t *idx, int ni)
+{
+    static uint32_t *gen;                          /* per arena vertex: the draw that copied it, and where to */
+    static uint16_t *at;
+    static uint32_t g;
+    static VtxN cv[65536];
+    static uint16_t ci[65536];
+    (void)nv;
+    if (!v || ni <= 0 || ni > 65536 || !cs_nv) return;
+    if (!gen) { gen = calloc(cs_nv, 4); at = calloc(cs_nv, 2); if (!gen || !at) return; }
+    if (++g == 0) { memset(gen, 0, cs_nv * 4); g = 1; }
+    int n = 0;
+    for (int i = 0; i < ni; i++) {
+        uint32_t k = idx[i];
+        if (k >= cs_nv) return;
+        if (gen[k] != g) { if (n == 65536) return; gen[k] = g; at[k] = (uint16_t)n; cv[n++] = v[k]; }
+        ci[i] = at[k];
+    }
+    be_draw_native(d, u, cv, n, ci, ni);
+}
 int be_onepass_ok(int pass2, int zwrite, int cmask) { (void)pass2; (void)zwrite; (void)cmask; return 0; }   /* no fetch */
 int be_native2_ok(void) { return prog_n2 != 0; }
 int be_shuffle_ok(void) { return 0; }             /* (OpenGL ES 2 reads no target in a fragment shader) */

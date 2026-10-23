@@ -22,6 +22,7 @@
 #include "ff12_gpu_be.h"
 #include "ff12_intake.h"
 #include "ff12_b2.h"
+#include "ff12_cenv.h"
 #include "ff12_gsp.h"
 #ifndef HLE_VITA
 #include "ff12_b1.h"                               /* host debug: path B's checker (FF12_B1CHECK) */
@@ -129,6 +130,7 @@ static void sct_key(const void *k);               /* the batch's Key (flush) */
 /* (indexed GS batches are the model's draws too: 8f77514's model did not count them - the shadow projection's) */
 #define be_draw_batch(d, v, nv, idx, ni, u)                                                                               (SHUF_SYNC(), sct_draw((d), (u) != NULL, (u) || (idx) ? (ni) : (nv)), icb_begin(), be_draw_batch((d), (v), (nv), (idx), (ni), (u)), icb_end())
 #define be_draw_native2(d, u, v, nv, idx, ni) (SHUF_SYNC(), sct_draw((d), 1, (ni)), icb_begin(), be_draw_native2((d), (u), (v), (nv), (idx), (ni)), icb_end())
+#define be_draw_native_s(d, u, v, nv, idx, ni) (SHUF_SYNC(), sct_draw((d), 1, (ni)), icb_begin(), be_draw_native_s((d), (u), (v), (nv), (idx), (ni)), icb_end())
 #define be_rt_write_begin(r) (SHUF_SYNC(), be_rt_write_begin(r))
 #define be_rt_write(r, x, y, w, h, px) (SHUF_SYNC(), sct_rt_write((r), (x), (y), (w), (h)), icb_begin(), be_rt_write((r), (x), (y), (w), (h), (px)), icb_end())
 #define be_rt_read(r, x, y, w, h, px) (SHUF_SYNC(), sct_rt_read((r), (x), (y), (w), (h)), icb_begin(), be_rt_read((r), (x), (y), (w), (h), (px)), icb_end())
@@ -149,6 +151,7 @@ static void sct_frame(void);
 #define be_draw_native(d, u, v, nv, idx, ni) (SHUF_SYNC(), be_draw_native((d), (u), (v), (nv), (idx), (ni)))
 #define be_draw_batch(d, v, nv, idx, ni, u) (SHUF_SYNC(), be_draw_batch((d), (v), (nv), (idx), (ni), (u)))
 #define be_draw_native2(d, u, v, nv, idx, ni) (SHUF_SYNC(), be_draw_native2((d), (u), (v), (nv), (idx), (ni)))
+#define be_draw_native_s(d, u, v, nv, idx, ni) (SHUF_SYNC(), be_draw_native_s((d), (u), (v), (nv), (idx), (ni)))
 #define be_rt_write_begin(r) (SHUF_SYNC(), be_rt_write_begin(r))
 #define be_rt_write(r, x, y, w, h, px) (SHUF_SYNC(), be_rt_write((r), (x), (y), (w), (h), (px)))
 #define be_rt_read(r, x, y, w, h, px) (SHUF_SYNC(), be_rt_read((r), (x), (y), (w), (h), (px)))
@@ -3299,7 +3302,16 @@ static uint16_t nib[3 * BATCH_V];
 static int nnv, nni;
 static BeNative nun;
 static float ns0 = 1e30f, ns1 = -1e30f, nt0 = 1e30f, nt1 = -1e30f;
-static int nkind = 1;                              /* the native batch's shader: 1 render mode 1's, 2 render mode 2's */
+static int nkind = 1;                              /* the native batch's shader: 1 render mode 1's, 2 render mode 2's,
+                                                      3 render mode 1's from --cenv's cached meshes (nib32) */
+/* --cenv (ff12_cenv.h): the environment's cached meshes - their vertices in the back-end's static arena (be_static_mem),
+   their triangles' indices here (absolute arena vertex numbers, per batch); a kind-3 batch's indices go to nib32 */
+static uint32_t nib32[3 * BATCH_V];
+typedef struct { uint32_t nb; uint32_t (*rng)[2]; uint32_t *idx; } CsMesh;
+static CsMesh cs_mesh[CENV_MAX_ID];
+static uint8_t *cs_base;
+static size_t cs_bytes;
+static uint64_t cnt_cs_def, cnt_cs_reset, cnt_cs_rec, cnt_cs_miss, cnt_cs_full;
 static VtxN2 nvb2[BATCH_V];                        /* (2: its vertices and uniforms) */
 static BeNative2 nun2;
 static Key bkey;
@@ -4012,6 +4024,7 @@ void ff12_gpu_flush(void)
     lz_pre(&d);
     if (native) {                                  /* clip space: drawn within the scissor */
         if (nkind == 2) be_draw_native2(&d, &nun2, nvb2, nn_v, nib, nn_i);
+        else if (nkind == 3) be_draw_native_s(&d, &nun, (const VtxN *)cs_base, nn_v, nib32, nn_i);
         else if (bv_placed) be_draw_batch(&d, nvb, nn_v, nib, nn_i, &nun);
         else be_draw_native(&d, &nun, nvb, nn_v, nib, nn_i);
         bb_x0 = bb_y0 = -1e9f;
@@ -5185,6 +5198,7 @@ static int b2_fast(int why)
 #endif
     lz_pre(&d);
     if (nkind == 2) be_draw_native2(&d, &nun2, nvb2, nn_v, nib, nn_i);
+    else if (nkind == 3) be_draw_native_s(&d, &nun, (const VtxN *)cs_base, nn_v, nib32, nn_i);
     else if (bv_placed) be_draw_batch(&d, nvb, nn_v, nib, nn_i, &nun);
     else be_draw_native(&d, &nun, nvb, nn_v, nib, nn_i);
     if (bv_placed) batch_mem();
@@ -5230,7 +5244,7 @@ static void gpu_b2_native_(const B2Hdr *h, const B2Soft *s, const void *vv, cons
     Key k = kr;
     int norm = keynorm_on();
     if (norm) key_norm(&k);
-    int k2 = h->kind == 2, kind = k2 ? 2 : 1;
+    int k2 = h->kind == 2, kind = k2 ? 2 : h->kind == 3 ? 3 : 1;
     const void *u = k2 ? (const void *)&h->u2 : (const void *)&h->u;
     size_t usz = k2 ? sizeof h->u2 : sizeof h->u;
     /* as ff12_gpu_native_tris / native2_tris for its first call (the rest of the record joined it on the VIF1 side) */
@@ -5251,6 +5265,31 @@ static void gpu_b2_native_(const B2Hdr *h, const B2Soft *s, const void *vv, cons
         nkind = kind;
     }
     kc_ctxt = -1;                                  /* the key cache: rebuilt (and compared with bkey) at the next draw */
+    if (kind == 3) {                               /* --cenv: the named batches' indices (their vertices are the arena's) */
+        const CenvRef *ref = (const CenvRef *)vv;
+        for (uint32_t j = 0; j < h->pad[0]; j++) {
+            const CsMesh *m = ref[j].id < CENV_MAX_ID ? &cs_mesh[ref[j].id] : NULL;
+            if (!m || !m->idx || (uint32_t)ref[j].b0 + ref[j].nb > m->nb) { cnt_cs_miss++; continue; }
+            uint32_t i0 = m->rng[ref[j].b0][0], i1 = m->rng[ref[j].b0 + ref[j].nb - 1][0] + m->rng[ref[j].b0 + ref[j].nb - 1][1];
+            if (nni + (int)(i1 - i0) > 3 * BATCH_V) { cnt_cs_miss++; continue; }
+            memcpy(nib32 + nni, m->idx + i0, (size_t)(i1 - i0) * 4);
+            nni += (int)(i1 - i0);
+        }
+        nnv += (int)h->nv;
+        if (h->prim_bits & 16) {
+            if (h->ext[0] < ns0) ns0 = h->ext[0];
+            if (h->ext[1] > ns1) ns1 = h->ext[1];
+            if (h->ext[2] < nt0) nt0 = h->ext[2];
+            if (h->ext[3] > nt1) nt1 = h->ext[3];
+        }
+        bkr = kr;
+        b2_q = 1;
+        stat_draws += h->ntri;
+        cnt_b2_rec++;
+        cnt_b2_calls += h->ncalls;
+        cnt_cs_rec++;
+        return;
+    }
     const VtxN *v = (const VtxN *)vv;
     const VtxN2 *v2 = (const VtxN2 *)vv;
     uint32_t v0 = 0, i0 = 0;
@@ -5276,6 +5315,46 @@ static void gpu_b2_native_(const B2Hdr *h, const B2Soft *s, const void *vv, cons
     stat_draws += h->ntri;
     cnt_b2_rec++;
     cnt_b2_calls += h->ncalls;
+}
+
+/* --cenv: a cached mesh defined (its vertices into the arena at voff, its indices kept absolute) or every one dropped
+   (the queued kind-3 batch drawn first; the arena's memory waited for) */
+void ff12_gpu_cenv_rec(const void *rec)
+{
+    const CenvGsDef *g = (const CenvGsDef *)rec;
+    if (g->kind == CR_RESET) {
+        if (nnv && nkind == 3) { fr_cur = FR_OTHER; ff12_gpu_flush(); }
+        if (cs_base) be_static_reset();
+        for (uint32_t k = 0; k < CENV_MAX_ID; k++) {
+            free(cs_mesh[k].idx);
+            free(cs_mesh[k].rng);
+            memset(&cs_mesh[k], 0, sizeof cs_mesh[k]);
+        }
+        cnt_cs_reset++;
+        return;
+    }
+    if (g->kind != CR_DEFINE || g->id >= CENV_MAX_ID || !ff12_gpu_on) return;
+    if (!cs_base) {
+        cs_bytes = (size_t)ff12_cenv_mb << 20;
+        cs_base = be_static_mem(cs_bytes);
+        LOG("GPU: --cenv: the static geometry arena %s (%zu MB)\n", cs_base ? "allocated" : "NOT allocated", cs_bytes >> 20);
+        if (!cs_base) cs_bytes = 0;
+    }
+    if (!cs_base || ((size_t)g->voff + g->nv) * sizeof(VtxN) > cs_bytes) { cnt_cs_full++; return; }
+    const uint32_t *rg = (const uint32_t *)(g + 1);
+    const VtxN *v = (const VtxN *)(rg + 2 * g->nb);
+    const uint16_t *ix = (const uint16_t *)(v + g->nv);
+    CsMesh *m = &cs_mesh[g->id];
+    free(m->idx);
+    free(m->rng);
+    m->idx = malloc((size_t)g->ni * 4 + 4);
+    m->rng = malloc((size_t)g->nb * 8 + 8);
+    if (!m->idx || !m->rng) { free(m->idx); free(m->rng); memset(m, 0, sizeof *m); cnt_cs_full++; return; }
+    memcpy(cs_base + (size_t)g->voff * sizeof(VtxN), v, (size_t)g->nv * sizeof(VtxN));
+    for (uint32_t k = 0; k < g->ni; k++) m->idx[k] = g->voff + ix[k];
+    memcpy(m->rng, rg, (size_t)g->nb * 8);
+    m->nb = g->nb;
+    cnt_cs_def++;
 }
 
 /* render mode 2's triangles (ni indices into its nv vertices) for its vertex shader: batched with the neighbours of
@@ -5360,6 +5439,10 @@ void ff12_gpu_stats(void)
         LOG("GPU B2: %llu records (%llu native calls) taken, %llu of them after drawing the queued batch; %llu batches "
             "drawn with the last B2 batch's state (fast flush)\n", (unsigned long long)cnt_b2_rec,
             (unsigned long long)cnt_b2_calls, (unsigned long long)cnt_b2_pre, (unsigned long long)cnt_b2_fast);
+    if (cnt_cs_def || cnt_cs_rec)
+        LOG("GPU --cenv: meshes defined %llu, resets %llu, kind-3 records %llu, refs missing %llu, arena full %llu\n",
+            (unsigned long long)cnt_cs_def, (unsigned long long)cnt_cs_reset, (unsigned long long)cnt_cs_rec,
+            (unsigned long long)cnt_cs_miss, (unsigned long long)cnt_cs_full);
     if (nrbh) {                                    /* FF12_RBHIST: the largest, then cleared */
         for (int i = 0; i < nrbh; i++)
             for (int j = i + 1; j < nrbh; j++)

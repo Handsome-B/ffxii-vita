@@ -20,6 +20,8 @@
 #include "ff12_v1p.h"
 #include "ff12_gsp.h"
 #include "ff12_v1f.h"
+#include "ff12_cobs.h"
+#include "ff12_cenv.h"
 
 extern int ff12_split_on, ff12_split_src;          /* debug: FF12_VIF1SPLIT (pack_main.c) */
 extern uint64_t ff12_split_mscal[2], ff12_split_unpack_qw[2];
@@ -111,6 +113,7 @@ void rt_vu1_xgkick(R5900Ctx *c, uint32_t qw)
     (void)c;
     if (ff12_vu1_kick_hook) { ff12_vu1_kick_hook(qw); return; }
     ff12_vu1_stats[3]++;
+    COBS(ff12_cobs_xgkick(data, qw));              /* (host FF12_COBS: the packet, with its builder) */
     if (kp_state) kp_kick(qw);
     {
         const uint32_t *t = (const uint32_t *)(data + 16 * (qw & 0x3FF));
@@ -304,7 +307,12 @@ static int vu1_prof_run(const Ff12Vu1Unit *p, uint32_t addr, const struct timesp
     return r;
 }
 
-static void native_kick(uint32_t qw) { rt_vu1_xgkick(&vu1, qw); }
+static void native_kick(uint32_t qw)
+{
+    COBS(ff12_cobs_natk = 1);                      /* (host FF12_COBS: the P event's "native" mark) */
+    rt_vu1_xgkick(&vu1, qw);
+    COBS(ff12_cobs_natk = 0);
+}
 
 /* a translated program's result: 0 ended, 2 ended by the translator's runaway guard (more backward jumps in one call
    than its limit: the program would have looped forever, e.g. on VU memory a skipped program left unprepared) -
@@ -370,6 +378,7 @@ static void mscal_body(uint32_t addr)
     if (kp_state) { Kp *k = kp_cur(); if (k) k->calls++; }
     extern uint64_t ff12_cur_prog;                   /* debug: the GS counts pixels by program */
     ff12_cur_prog = img_hash;
+    COBS(ff12_cobs_mscal(img_hash, addr));         /* (host FF12_COBS: the call, with its builder) */
     ff12_gsp_mscal(img_hash, addr);                /* (--gsprog: the GS work handed on from here is this program's) */
 #ifndef HLE_VITA
     { extern uint32_t ff12_cur_entry; ff12_cur_entry = addr; }   /* (host debug, FF12_B1*) */
@@ -497,6 +506,137 @@ static void mscal_body(uint32_t addr)
         LOG("VU1 image %016llx entry 0x%x not translated -> %s: %s\n", (unsigned long long)img_hash, addr, name,
             saved ? "saved" : "NOT saved");
     }
+}
+
+/* ------------------------------------------------------------------ --cenv (ff12_cenv.h): a plain env mesh's DRAW */
+int ff12_native_m1_vs_ok(const R5900VU0 *r, const uint8_t *micro, uint64_t img, uint32_t addr);
+int ff12_native_m1_degenerate(const R5900VU0 *r, const float pick[3][4], uint32_t n);
+void ff12_native_m1_uniforms(const R5900VU0 *r, BeNative *u);
+void ff12_to_native_m1(uint64_t prim, const void *u, const void *v, int nv);
+void ff12_cenv_chk_begin(uint32_t qwc);
+void ff12_cenv_chk_push(uint64_t prim, const BeNative *u, const VtxN *v, int nv);
+extern int ff12_b2_live;
+void ff12_vif1_data(const uint8_t *p, uint32_t nwords);
+/* the state the mesh's VIF codes leave (STCYCL; per MSCNT the TOP / TOPS / DBF bookkeeping; run_vs's VI01) */
+typedef struct { uint32_t cl, wl, top, tops, itop, dbf, vi1, tpc; } CenvSt;
+static CenvSt cenv_pred;
+static void cenv_after(const CenvMesh *m, CenvSt *s)
+{
+    s->cl = m->cl; s->wl = m->wl;
+    for (uint32_t k = 0; k < m->nb; k++) {
+        s->top = s->tops;
+        s->itop = itops;
+        s->dbf ^= 1;
+        s->tops = base + (s->dbf ? ofst : 0);
+    }
+    s->vi1 = 0x114;                                /* (ff12_native.c M1_LOOP_A: run_vs sets it for every batch) */
+}
+static void cenv_replay(const CenvRec *r)          /* the mesh's VIF codes run as before (from EE memory) */
+{
+    extern ptrdiff_t ff12_gfx_src_delta;
+    ptrdiff_t was = ff12_gfx_src_delta;
+    ff12_gfx_src_delta = 0;
+    ff12_vif1_data(hle_ram + (r->addr & 0x1FFFFFF0u), 4 * r->qwc);
+    ff12_gfx_src_delta = was;
+}
+void ff12_vif1_cenv(const CenvRec *r)
+{
+    if (r->kind != CR_DRAW) { ff12_cenv_vif(r); return; }
+    if (!micro) vu1_init();
+    int chk = ff12_cenv_mode() == 2;
+    const CenvMesh *m = ff12_cenv_mesh(r->id);
+    ff12_cenv_cnt[CC_DRAW]++;
+    if (!m || m->addr != r->addr || m->qwc != r->qwc) { ff12_cenv_cnt[CC_NOMESH]++; if (!chk) cenv_replay(r); return; }
+    img_rehash();
+    uint32_t addr = vu1.vu0.vi[26] * 8u;           /* where each MSCNT starts the program (TPC) */
+    if (fifo_n) { ff12_cenv_cnt[CC_FB_MODE]++; if (!chk) cenv_replay(r); return; }   /* (an unfinished command: never) */
+    if (mode) { ff12_cenv_cnt[CC_FB_MODE]++; if (!chk) cenv_replay(r); return; }
+    if (!ff12_native_m1_vs_ok(&vu1.vu0, micro, img_hash, addr)) { ff12_cenv_cnt[CC_FB_NATIVE]++; if (!chk) cenv_replay(r); return; }
+    BeNative u;
+    ff12_native_m1_uniforms(&vu1.vu0, &u);
+    /* the batches drawn (runs of them) and what they add up to */
+    CenvRef ref[CENV_MAX_BATCH];
+    int nref = 0;
+    uint32_t nv = 0, ni = 0, ndeg = 0;
+    uint64_t prim0 = 0, primN = 0;
+    float ext[4] = {1e30f, -1e30f, 1e30f, -1e30f};
+    static uint8_t drawn[CENV_MAX_BATCH];
+    for (uint32_t k = 0; k < m->nb; k++) {
+        const CenvBatch *b = &m->b[k];
+        drawn[k] = !ff12_native_m1_degenerate(&vu1.vu0, b->pick, b->nv);
+        if (!drawn[k]) { ndeg++; continue; }
+        if (nref && ref[nref - 1].b0 + ref[nref - 1].nb == k) ref[nref - 1].nb++;
+        else { ref[nref].id = (uint16_t)r->id; ref[nref].b0 = (uint16_t)k; ref[nref].nb = 1; ref[nref].pad = 0; nref++; }
+        nv += b->nv;
+        ni += b->ni;
+        if (!prim0) prim0 = m->s[b->s0].prim | (1ull << 32);
+        primN = m->s[b->s0 + b->ns - 1].prim;
+        if (b->ext[0] < ext[0]) ext[0] = b->ext[0];
+        if (b->ext[1] > ext[1]) ext[1] = b->ext[1];
+        if (b->ext[2] < ext[2]) ext[2] = b->ext[2];
+        if (b->ext[3] > ext[3]) ext[3] = b->ext[3];
+    }
+    prim0 &= 0x7FF;
+    ff12_cenv_cnt[CC_BATCH] += m->nb;
+    ff12_cenv_cnt[CC_DEGEN] += ndeg;
+    if (chk) {                                     /* --cenv 2: predicted; the REF's own codes follow */
+        ff12_cenv_chk_begin(r->qwc);
+        for (uint32_t k = 0; k < m->nb; k++) {
+            if (!drawn[k]) continue;
+            const CenvBatch *b = &m->b[k];
+            uint32_t v0 = b->v0;
+            for (uint32_t s = b->s0; s < (uint32_t)b->s0 + b->ns; s++) {
+                ff12_cenv_chk_push(m->s[s].prim, &u, m->v + v0, m->s[s].nloop);
+                v0 += m->s[s].nloop;
+            }
+        }
+        cenv_pred.cl = cl; cenv_pred.wl = wl; cenv_pred.top = top; cenv_pred.tops = tops; cenv_pred.itop = itop;
+        cenv_pred.dbf = dbf; cenv_pred.vi1 = vu1.vu0.vi[1]; cenv_pred.tpc = vu1.vu0.vi[26];
+        cenv_after(m, &cenv_pred);
+        return;
+    }
+    {   /* the VIF / VU1 state the MSCNTs leave */
+        CenvSt s = {cl, wl, top, tops, itop, dbf, vu1.vu0.vi[1], vu1.vu0.vi[26]};
+        cenv_after(m, &s);
+        cl = s.cl; wl = s.wl; top = s.top; tops = s.tops; itop = s.itop; dbf = s.dbf; vu1.vu0.vi[1] = s.vi1;
+        rt_vu1_top = top;
+        rt_vu1_itop = itop;
+        ff12_vu1_stats[0] += m->nb;
+        ff12_vu1_stats[1] += m->nb;
+        extern uint64_t ff12_cur_prog;
+        ff12_cur_prog = img_hash;
+        ff12_gsp_mscal(img_hash, addr);            /* (--gsprog: the draws are f66ab@118's, as the batches' would be) */
+        if (ff12_gsp_on) ff12_gsp_prog_native(ff12_gsp_last);
+    }
+    if (!nref) return;
+    if (ff12_b2_live) {
+        if ((ff12_b2_prmodecont() & 1) && !(m->flags & CF_ATTR_SAME)) ff12_cenv_cnt[CC_FB_ATTR]++;
+        else if (ff12_b2_cenv(&u, ref, nref, nv, ni, prim0, primN, ext)) { ff12_cenv_cnt[CC_ITEMS_B2]++; return; }
+        else ff12_cenv_cnt[CC_FB_B2]++;
+    }
+    ff12_cenv_cnt[CC_ITEMS_STRIP]++;               /* strip by strip, as run_vs hands them on */
+    for (uint32_t k = 0; k < m->nb; k++) {
+        if (!drawn[k]) continue;
+        const CenvBatch *b = &m->b[k];
+        uint32_t v0 = b->v0;
+        for (uint32_t s = b->s0; s < (uint32_t)b->s0 + b->ns; s++) {
+            ff12_to_native_m1(m->s[s].prim, &u, m->v + v0, m->s[s].nloop);
+            v0 += m->s[s].nloop;
+        }
+    }
+}
+/* --cenv 2: the mesh's own codes have run - the state they left against the prediction */
+void ff12_vif1_cenv_chk_end(void)
+{
+    CenvSt a = {cl, wl, top, tops, itop, dbf, vu1.vu0.vi[1], vu1.vu0.vi[26]};
+    if (!memcmp(&a, &cenv_pred, sizeof a)) return;
+    static unsigned n;
+    ff12_cenv_cnt[CC_CHK_STATE_BAD]++;
+    if (n++ < 10)
+        LOG("CENV check f%llu: VIF / VU state after the mesh: cl %u/%u wl %u/%u top %x/%x tops %x/%x itop %x/%x dbf %u/%u "
+            "vi01 %x/%x tpc %x/%x (actual/predicted)\n", (unsigned long long)hle_frame, a.cl, cenv_pred.cl, a.wl,
+            cenv_pred.wl, a.top, cenv_pred.top, a.tops, cenv_pred.tops, a.itop, cenv_pred.itop, a.dbf, cenv_pred.dbf,
+            a.vi1, cenv_pred.vi1, a.tpc, cenv_pred.tpc);
 }
 
 /* UNPACK: the number of 32-bit words of data for `num` vectors of this format (with the write cycle) */
@@ -907,7 +1047,12 @@ static void vif1_cmd(uint32_t w, const uint32_t *d, const uint8_t *dsrc)
             ff12_direct_buf = ff12_direct_src = NULL;
             break;
         default:
-            if (cmd >= 0x60) { PZ_SCOPE(vifunpk); V1P_SCOPE(V1P_UNPACK); unpack(cmd, num, imm, d); }
+            if (cmd >= 0x60) {
+                /* (host FF12_COBS: the UNPACK - VU address, format, EE source, data - with its builder) */
+                COBS(ff12_cobs_unpack(cmd, num, (imm & 0x3FF) + ((imm >> 15) & 1 ? tops : 0), d,
+                                      4 * unpack_words(cmd, num), dsrc));
+                PZ_SCOPE(vifunpk); V1P_SCOPE(V1P_UNPACK); unpack(cmd, num, imm, d);
+            }
             break;
         }
     }

@@ -11,6 +11,8 @@
 #include "ff12_b2.h"
 #include "ff12_icount.h"
 #include "ff12_v1f.h"
+#include "ff12_cobs.h"
+#include "ff12_cenv.h"
 
 /* boot, after the IOP: the pack's modules (renderer boundary, tunables), its code-overlay table:
  *     rc_overlay_lookup[id] = ov<id>_rc_lookup; rc_overlay_lo / rc_overlay_hi = the overlay window */
@@ -482,6 +484,7 @@ void ff12_to_path1(const uint8_t *vu1mem, uint32_t qw)
 void ff12_to_native_vs(uint64_t prim, const void *u, const void *v, int nv)
 {
     V1P_SCOPE(V1P_NATSUB);
+    COBS(ff12_cobs_draw(1, prim, nv, 0));         /* (host FF12_COBS: the native draw, with its builder) */
     if (ff12_b2_live) ff12_b2_native_other(prim);
     B1(ff12_b1_native(0, prim, u, v, nv, NULL, 0));
     if (ff12_gs_fwd) ff12_gsq_native_vs(prim, u, v, nv);
@@ -491,6 +494,7 @@ void ff12_to_native_vs(uint64_t prim, const void *u, const void *v, int nv)
 void ff12_to_native_vs2(uint64_t prim, const void *u, const void *v, int nv, const uint16_t *idx, int ni)
 {
     V1P_SCOPE(V1P_NATSUB);
+    COBS(ff12_cobs_draw(2, prim, nv, ni));
     if (ff12_b2_live) {                            /* --b2 2: render mode 2's passes batched on this side */
         int took;
         { V1P_SCOPE(V1P_B2); took = ff12_b2_m2(prim, (const BeNative2 *)u, (const VtxN2 *)v, nv, idx, ni); }
@@ -506,10 +510,11 @@ void ff12_to_frame(uint64_t prev, uint64_t frame) { ff12_gsq_frame(prev, frame);
 /* render mode 1's strips (ff12_native.c): --b2 batches them on this side (B2), else as any native call */
 void ff12_to_native_m1(uint64_t prim, const void *u, const void *v, int nv)
 {
+    if (ff12_cenv_chk_n) ff12_cenv_chk_m1(prim, (const BeNative *)u, (const VtxN *)v, nv);   /* (--cenv 2) */
     if (ff12_b2_live) {
         int took;
         { V1P_SCOPE(V1P_B2); took = ff12_b2_m1(prim, (const BeNative *)u, (const VtxN *)v, nv); }
-        if (took) return;
+        if (took) { COBS(ff12_cobs_draw(3, prim, nv, 0)); return; }
     }
     ff12_to_native_vs(prim, u, v, nv);
 }
@@ -519,8 +524,16 @@ int ff12_gfxq_on;
 int ff12_gfxq_batch;                                /* --gfxbatch (vita/ff12_gfxq.c) */
 int ff12_gfxq_put(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n) __attribute__((weak));
 void ff12_gfx_do(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n, uint64_t frame);
+/* --cenv (ff12_cenv.h): a record of the game's thread to the VIF1 side, in DMA order (the Vita's ring 1, else here) */
+void ff12_cenv_emit(const void *rec, uint32_t nb)
+{
+    if (ff12_gfxq_on && ff12_gfxq_cenv && ff12_gfxq_cenv(rec, nb)) return;
+    ff12_cenv_do(rec, nb, hle_frame);
+}
+static int cenv_live = -1;
 void hle_pack_gfx(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n)
 {
+    if (ch == 1 && cenv_live > 0 && ff12_cenv_gfx(ch, tag, data, n)) return;   /* (--cenv: a plain env mesh's REF) */
     if (ch != 0 && ff12_gfxq_on && ff12_gfxq_put && ff12_gfxq_put(ch, tag, data, n)) return;
     uint32_t ser = ch != 0 && !tag ? ff12_chunk_note(data, data, 16 * n) : 0;   /* --vif1fast: the chunk's content */
     if (ser) ff12_chunk_cur(ser, data, 16 * n);
@@ -640,10 +653,33 @@ static int split_check(void)
 #define SPLIT_T1(k) if (sp_on) { split_ns[k] += ff12_split_now() - sp_t - (ff12_split_gs_ns - sp_gs); \
     split_calls[k]++; }
 
+/* the VIF1 side's vblank: the first transfer (or --cenv record) of a vblank first runs its block */
+static uint64_t last_frame;
+static void vif_vblank(uint64_t frame)
+{
+    V1P_SCOPE(V1P_FRAME);
+    uint64_t prev = last_frame;
+    last_frame = frame;
+    if (ff12_b2_live) ff12_b2_sync();              /* --b2: the queued batch before the vblank block */
+    if (ff12_cenv_mode()) ff12_cenv_stats();
+    if (ff12_gs_fwd) ff12_to_frame(prev, frame);
+    else if (ff12_gsp_on) {                        /* (--gsprog on the host: the vblank block's own row) */
+        ff12_gsp_switch(GSP_FRAME);
+        ICW(ff12_ic_gs, ff12_ic_n_gs, ff12_frame_block(prev, frame));
+        ff12_gsp_switch(GSP_OUT);
+    } else ICW(ff12_ic_gs, ff12_ic_n_gs, ff12_frame_block(prev, frame));
+}
+void ff12_cenv_do(const void *rec, uint32_t nb, uint64_t frame)
+{
+    (void)nb;
+    if (!gs_mem) gs_init();
+    if (frame != last_frame) vif_vblank(frame);
+    ff12_vif1_cenv((const CenvRec *)rec);
+}
+
 /* one transfer's data (frame: the vblank it was sent in) */
 void ff12_gfx_do(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n, uint64_t frame)
 {
-    static uint64_t last_frame;
     int vif0_aside = ch == 0 && ff12_gfxq_on;      /* VIF0 on the game's thread: none of the graphics thread's state */
     if (ff12_v1p_nwin && ch != 0) {                /* --vif1prof: the frame seen (Vita: vif_main ticks between records) */
         ff12_v1p_frame = frame;
@@ -651,20 +687,9 @@ void ff12_gfx_do(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n, ui
     }
     int v1p_rec __attribute__((cleanup(ff12_v1p_end))) = ff12_v1p_act && ch != 0 && !ff12_v1p_depth() ? ff12_v1p_enter(V1P_REC) : -1;   /* (host; Vita: vif_main has it open) */
     if (!gs_mem && !vif0_aside) gs_init();
-    if (frame != last_frame && !vif0_aside) {
-        V1P_SCOPE(V1P_FRAME);
-        uint64_t prev = last_frame;
-        last_frame = frame;
-        if (ff12_b2_live) ff12_b2_sync();          /* --b2: the queued batch before the vblank block */
-        if (ff12_gs_fwd) ff12_to_frame(prev, frame);
-        else if (ff12_gsp_on) {                    /* (--gsprog on the host: the vblank block's own row) */
-            ff12_gsp_switch(GSP_FRAME);
-            ICW(ff12_ic_gs, ff12_ic_n_gs, ff12_frame_block(prev, frame));
-            ff12_gsp_switch(GSP_OUT);
-        } else ICW(ff12_ic_gs, ff12_ic_n_gs, ff12_frame_block(prev, frame));
-    }
+    if (frame != last_frame && !vif0_aside) vif_vblank(frame);
     if (ch == 1) {                                   /* VIF1: the TTE tag's upper half is two VIF codes */
-        if (tag) { SPLIT_T0(0); ff12_vif1_data(tag + 8, 2); SPLIT_T1(0); }
+        if (tag) { SPLIT_T0(0); ff12_vif1_data(tag + 8, 2); SPLIT_T1(0); ff12_cenv_chk_gfx(tag, 0); }
         else {
             if (ff12_seq())                          /* debug: where the camera-matrix UNPACK (V4-32 x4 -> 0x3c) comes from */
                 for (uint32_t k = 0; k + 1 < 4 * n; k++)
@@ -690,6 +715,7 @@ void ff12_gfx_do(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n, ui
             SPLIT_T0(1);
             ff12_vif1_data(data, 4 * n);
             SPLIT_T1(1);
+            ff12_cenv_chk_gfx(NULL, n);              /* (--cenv 2: the checked mesh's end) */
         }
     } else if (ch == 0) {                            /* VIF0: VU0 micro-program overlays and data (FF12_VIF0=0: dropped) */
         static int on = -1;
@@ -749,12 +775,35 @@ int ff12_shadows_off(void) { return !shadows_on(); }
 void fn_00380710__guest(R5900Ctx *c);
 HLE_FN(ff12_shadow_masks)
 {
-    if (shadows_on()) { GUEST_FN(ff12_shadow_masks)(c); return; }
+    if (shadows_on()) { FF12_COBS_GUEST(ff12_shadow_masks, COBS_SHADOW); return; }   /* (host FF12_COBS: observed) */
     static uint64_t n;
     if (n++ % 600 == 0)
         LOG("SHADOWS off (--shadows 0): light-mask passes skipped %llu, projection calls skipped %llu (frame %llu)\n",
             (unsigned long long)n, (unsigned long long)ff12_shadow_skip_proj, (unsigned long long)hle_frame);
 }
+
+/* option C, stage C0 (ENGINE_MAP §9, RENDERER_C.md): the render builders option C will take over, hooked as pure
+   pass-throughs (HLE_FN -> GUEST_FN: no back-edge, no state, no virtual time added). On the host FF12_COBS
+   (ff12_cobs.h, src/host/ff12_cobs.c) observes them: builder frames with serials, their inputs, the VIF1 side's
+   UNPACK / MSCAL / PATH1 / native draw events attributed to them; on the Vita they only call the original. A
+   replacement (C2 on) will test its switch here and fall back to the original for whatever it does not take. */
+/* 002694f8 map object +0xf8: env draw (obj, pass); --cenv (ff12_cenv.h): its plain meshes' REFs taken while it runs */
+void GUEST_FN(ff12_c_envdraw)(R5900Ctx *c);
+HLE_FN(ff12_c_envdraw)
+{
+    if (cenv_live < 0) cenv_live = ff12_cenv_mode() > 0;
+    if (cenv_live) ff12_cenv_enter(ARG(0), ARG(1));
+    FF12_COBS_GUEST(ff12_c_envdraw, COBS_ENVDRAW);
+    if (cenv_live) ff12_cenv_leave();
+}
+FF12_COBS_HOOK(ff12_c_envcull, COBS_ENVCULL)       /* 00267ad8 map object +0xfc: env cull (obj) */
+FF12_COBS_HOOK(ff12_c_charpass, COBS_CHARPASS)     /* 001a3d50 character pass (ctx) */
+FF12_COBS_HOOK(ff12_c_charobj, COBS_CHAROBJ)       /* 001a01d0 one render object (obj, a1, pass) */
+FF12_COBS_HOOK(ff12_c_charbuild, COBS_CHARBUILD)   /* 0019e198 character builder */
+FF12_COBS_HOOK(ff12_c_texbind, COBS_TEXBIND)       /* 0026c7b0 env texture bind */
+FF12_COBS_HOOK(ff12_c_kick, COBS_KICK)             /* 0025d518 packet kick (every builder's chunk) */
+FF12_COBS_HOOK(ff12_c_caster, COBS_CASTER)         /* 0037f5f8 one shadow caster's silhouette */
+FF12_COBS_HOOK(ff12_c_proj, COBS_PROJ)             /* 0026c510 shadow projection onto the receivers */
 
 /* 00443328 the sound driver's command RPC (a0 = command, a1 = argument, *a2 = data length, a3 = data; the reply's length
    goes back to *a2 and its data to a3): debug log of each (command, argument) whenever its reply changes */
@@ -855,6 +904,10 @@ HLE_FN(ff12_snd_cmd)
    content so that an upload re-sent unchanged is not compared on the VIF1 thread (--vif1chunkmb N: its copies, MB,
    default 8); default 0, host FF12_VIF1FAST=1; --vif1fastmask M picks parts, ff12_v1f.h; --vif1pf N: how
    far ahead the input is read, bytes, default 512),
+   --cenv N (option C, C2-lite: 1 the environment's plain meshes drawn from geometry decoded once per area - kept in a
+   GPU arena, named by B2 records of kind 3 - instead of their VIF streams through VU1 (needs --nativevs 1; best with
+   --b2); 2 (check) predicted and compared with the VU1 path's draws, nothing changes; default 0, host FF12_CENV=N;
+   ff12_cenv.h), --cenvmb N (its arena, MB, default 4),
    --n2neon N (render mode 2's skinning and strip loop with
    --native2 4, 4 lanes: 1 exact, 2 NEON arithmetic; default 0; host FF12_N2NEON; ff12_native2.c), --n2neonchk 1 (debug:
    compared with the scalar loops, host FF12_N2NEONCHK=1),
@@ -952,6 +1005,8 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     if (!strcmp(argv[*i], "--gxmcache") && *i + 1 < argc) { extern int ff12_gpu_gxmcache; ff12_gpu_gxmcache = atoi(argv[++*i]); return 1; }
 #endif
     if (!strcmp(argv[*i], "--b2") && *i + 1 < argc) { ff12_b2_opt = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--cenv") && *i + 1 < argc) { ff12_cenv_opt = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--cenvmb") && *i + 1 < argc) { ff12_cenv_mb = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--b2tex") && *i + 1 < argc) { extern int ff12_b2tex; ff12_b2tex = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--b2texmb") && *i + 1 < argc) { extern int ff12_b2tex_mb; ff12_b2tex_mb = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--flushwhy") && *i + 1 < argc) { extern int ff12_gpu_flushwhy; ff12_gpu_flushwhy = atoi(argv[++*i]); return 1; }

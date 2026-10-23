@@ -121,6 +121,13 @@ int be_onepass_ok(int pass2, int zwrite, int cmask);
 /* triangles of render mode 2's vertices (indices into v), lit and transformed by its vertex shader */
 void be_draw_native2(const BeDraw *d, const BeNative2 *u, const VtxN2 *v, int nv, const uint16_t *idx, int ni);
 int be_native2_ok(void);                           /* the mode-2 vertex shader is there */
+/* --cenv (ff12_cenv.h): a static geometry arena - be_static_mem gives `bytes` of memory the GPU reads (kept; the caller
+   places native vertices in it), be_static_reset waits until no draw the GPU has not finished reads it (before the caller
+   writes over vertices drawn before), be_draw_native_s draws native triangles from it: v the arena, idx ni absolute
+   vertex numbers (u32) */
+void *be_static_mem(size_t bytes);
+void be_static_reset(void);
+void be_draw_native_s(const BeDraw *d, const BeNative *u, const VtxN *v, int nv, const uint32_t *idx, int ni);
 int be_shuffle_ok(void);
 int be_rv_ok(void);                                /* BeDraw.rv works (the per-vertex clamp shaders compiled) */                           /* BeDraw.shuf works (sceGxm: a fragment program reading the target) */
 void be_stats(void);                               /* the back-end's own counters, to the log */

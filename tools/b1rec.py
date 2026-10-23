@@ -10,6 +10,8 @@ The stream: a 16-byte header "FF12B1\\0\\0" + version (u32), then events of <typ
      BeNative2 304 bytes), the vertices (VtxN 32 bytes / VtxN2 48 bytes), the indices (u16, render mode 2's vertex
      shader only)
 U / K events are written once, before the first D record that names them.
+Version 2: the D record's two words after clut_up (spare in version 1) are the serials of the innermost and the
+outermost render builder open when the record was made (host FF12_COBS, tools/cobs.py; 0 without it).
 """
 import struct
 import sys
@@ -28,12 +30,14 @@ def main():
     nlist = int(sys.argv[sys.argv.index('--list') + 1]) if '--list' in sys.argv else 0
     data = open(path, 'rb').read()
     assert data[:6] == b'FF12B1', 'not a B1 record stream'
+    version = struct.unpack_from('<I', data, 8)[0]
     o, frame = 16, 0
     ups, n = {}, Counter()
     by_kind = Counter()
     tris = Counter()
     states = Counter()
     tex_by_src = defaultdict(set)
+    with_bser = 0
     frames = set()
     listed = 0
     while o + 8 <= len(data):
@@ -53,6 +57,8 @@ def main():
             seq, fr, img, prim = f[0:4]
             entry, kind, ctxt, nv, ni, ntri = f[4:10]
             ntex = f[20]
+            bser, oser = (f[32], f[33]) if version >= 2 else (0, 0)
+            with_bser += bser != 0
             tex_up = f[21:21 + ntex]
             regs = f[34:50]
             by_kind[kind] += 1
@@ -64,9 +70,11 @@ def main():
             if listed < nlist:
                 listed += 1
                 print(f'f{fr} #{seq} {KIND.get(kind, kind)} {img:016x}@{entry:x} prim {prim:x} nv {nv} ni {ni} tris {ntri} '
-                      f'TEX0 {regs[8]:x} FRAME {regs[0]:x} uploads ' +
+                      f'TEX0 {regs[8]:x} FRAME {regs[0]:x} builder {bser}/{oser} uploads ' +
                       ', '.join(f'{ups[u][1]:08x}+{ups[u][2]}#{ups[u][7]:016x}' for u in tex_up if u in ups))
-    print(f'{len(frames)} frames, events: ' + ', '.join(f'{k} {v}' for k, v in sorted(n.items())))
+    print(f'version {version}, {len(frames)} frames, events: ' + ', '.join(f'{k} {v}' for k, v in sorted(n.items())))
+    if version >= 2:
+        print(f'  D records with a builder serial (FF12_COBS): {with_bser} of {n["D"]}')
     for k in sorted(by_kind):
         print(f'  {KIND.get(k, k)}: {by_kind[k]} records, {tris[k]} triangles, '
               f'{len({s[1:] for s in states if s[0] == k})} distinct target/depth/test/alpha states, '
