@@ -239,6 +239,25 @@ static void gs_frame_dump(uint64_t frame)
         gs_raster = (st == 1 && frame + 60 >= first && frame < first + count) || ff12_live_display;
         in_win = st == 1 && frame >= first && frame < first + count;
     }
+    /* FF12_GS_PPM_AT=<f1>,<f2>,...: those frames (with FF12_GS_PPM=<dir>:0:0); FF12_GS_PPM_LITE=1: the frame alone (no
+       page, owner or GS memory dumps) */
+    static long long at[32];
+    static int nat = -1, lite;
+    if (nat < 0) {
+        nat = 0;
+        const char *a = getenv("FF12_GS_PPM_AT");
+        while (a && *a && nat < 32) { at[nat++] = atoll(a); a = strchr(a, ','); if (a) a++; }
+        lite = getenv("FF12_GS_PPM_LITE") != NULL;
+    }
+    if (nat && st == 1) {
+        int live = 0, hit = 0;
+        for (int k = 0; k < nat; k++) {
+            if ((long long)frame + 60 >= at[k] && (long long)frame <= at[k]) live = 1;
+            if ((long long)frame == at[k]) hit = 1;
+        }
+        gs_raster = live;
+        in_win = hit;
+    }
     if (!in_win) {
         extern uint64_t gs_fbp_pixels[512];
         memset(gs_fbp_pixels, 0, sizeof gs_fbp_pixels);         /* per frame */
@@ -263,6 +282,7 @@ static void gs_frame_dump(uint64_t frame)
     fwrite(rgb, 3, (size_t)w * h, f);
     fclose(f);
     }
+    if (lite) return;
     {                                                /* debug: the two draw buffers as they are */
         extern void gs_page_rgb(uint8_t *rgb, uint32_t page, uint32_t fbw, int h);
         static const uint32_t pages[2] = {0x000, 0x070};
@@ -315,6 +335,7 @@ static void gs_frame_dump(uint64_t frame)
 #include "ff12_gz.h"
 #include "ff12_intake.h"
 #include "ff12_v1p.h"
+#include "ff12_gsp.h"
 #include <stddef.h>
 uint64_t ff12_disp_snap[5];                        /* PMODE, DISPFB1, DISPLAY1, DISPFB2, DISPLAY2 as the present was */
 int ff12_disp_snap_on;                             /* queued (the graphics thread, --gsthread 1) */
@@ -394,8 +415,11 @@ extern const uint8_t *ff12_direct_src;
 #else
 #define B1(x) do { } while (0)
 #endif
-#define GSW(x) do { if (ff12_split_on == 1) { uint64_t t_ = ff12_split_now(); x; ff12_split_gs_ns += ff12_split_now() - t_; } \
+#define GSW_(x) do { if (ff12_split_on == 1) { uint64_t t_ = ff12_split_now(); x; ff12_split_gs_ns += ff12_split_now() - t_; } \
                     else ICW(ff12_ic_gs, ff12_ic_n_gs, x); } while (0)
+/* (--gsprog on the host: the GS work done inline is its source's; the rest is not GS work) */
+#define GSW(x) do { if (ff12_gsp_on) { ff12_gsp_switch(ff12_gsp_src); GSW_(x); ff12_gsp_switch(GSP_OUT); } else GSW_(x); } \
+               while (0)
 void ff12_gsq_gifref(int path, TmBuf *b, uint32_t off, uint32_t nq) __attribute__((weak));
 static void to_gif_copy(int path, const uint8_t *d, uint32_t nq)
 {
@@ -403,9 +427,17 @@ static void to_gif_copy(int path, const uint8_t *d, uint32_t nq)
     if (ff12_gs_fwd) ff12_gsq_gif(path, d, nq);
     else GSW(gs_gif(path, d, nq));
 }
+static void to_gif_(int path, const uint8_t *d, uint32_t nq);
 void ff12_to_gif(int path, const uint8_t *d, uint32_t nq)
 {
     V1P_SCOPE_N(gif, path == 2 ? V1P_DIRECT : path == 3 ? V1P_GIF3 : V1P_PATH1);   /* (--vif1prof) */
+    uint16_t gsp_was = ff12_gsp_src;               /* (--gsprog: DIRECT / PATH3 named after the last program) */
+    if (path >= 2 && ff12_gsp_on) ff12_gsp_src = ff12_gsp_gif_tag(path, d, nq);
+    to_gif_(path, d, nq);
+    ff12_gsp_src = gsp_was;
+}
+static void to_gif_(int path, const uint8_t *d, uint32_t nq)
+{
     B1(ff12_b1_gif(path, d, nq, path == 2 ? ff12_direct_src : path == 3 ? ff12_gif3_src : NULL));
     if (ff12_b2_live) ff12_b2_gif(path, d, nq);    /* --b2: the shadow; its queued batch first at a barrier */
     int nseg = 0;
@@ -441,6 +473,7 @@ void ff12_to_gif(int path, const uint8_t *d, uint32_t nq)
 }
 void ff12_to_path1(const uint8_t *vu1mem, uint32_t qw)
 {
+    if (ff12_gsp_on) ff12_gsp_kicklog(vu1mem, qw);   /* (debug, host FF12_GSPKICK) */
     B1(ff12_b1_path1(vu1mem, qw));
     if (ff12_b2_live) ff12_b2_path1(vu1mem, qw);
     if (ff12_gs_fwd) ff12_gsq_path1(vu1mem, qw);
@@ -500,8 +533,8 @@ void hle_pack_gfx(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n)
    GS side of the graphics threads (--gsthread 2), else where the transfers are done */
 void ff12_frame_block(uint64_t prev, uint64_t frame)
 {
-    (void)frame;
     ff12_gs_ev++;                                  /* (B2: GS-side work) */
+    if (ff12_gsp_on) ff12_gsp_tick(frame);         /* (--gsprog: windows of the GS side's vblanks) */
     if (hle_frame % 50 == 0) ff12_intake_log();
 #ifndef HLE_VITA
     {   /* host: FF12_GSPROF_AT=<f1>,<f2>,...: the GS-side zones' self times (the whole program) reported at those vblanks */
@@ -624,7 +657,11 @@ void ff12_gfx_do(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n, ui
         last_frame = frame;
         if (ff12_b2_live) ff12_b2_sync();          /* --b2: the queued batch before the vblank block */
         if (ff12_gs_fwd) ff12_to_frame(prev, frame);
-        else ICW(ff12_ic_gs, ff12_ic_n_gs, ff12_frame_block(prev, frame));
+        else if (ff12_gsp_on) {                    /* (--gsprog on the host: the vblank block's own row) */
+            ff12_gsp_switch(GSP_FRAME);
+            ICW(ff12_ic_gs, ff12_ic_n_gs, ff12_frame_block(prev, frame));
+            ff12_gsp_switch(GSP_OUT);
+        } else ICW(ff12_ic_gs, ff12_ic_n_gs, ff12_frame_block(prev, frame));
     }
     if (ch == 1) {                                   /* VIF1: the TTE tag's upper half is two VIF codes */
         if (tag) { SPLIT_T0(0); ff12_vif1_data(tag + 8, 2); SPLIT_T1(0); }
@@ -823,7 +860,10 @@ HLE_FN(ff12_snd_cmd)
    side (DIRECT, PATH3, PATH1, native batches, B2 records), waits for room in the GS ring, render mode 2's phases - and by
    VU1 program (image@entry: calls, native calls, time with and without what it calls), logged as VIF1PROF at each
    window's end; ff12_v1p.h), --kickprof <from>:<frames> (as FF12_KICKPROF: per program kicks, quadwords, vertices),
-   --n2prof <from>:<frames> (as FF12_N2PROF: render mode 2 per image) */
+   --n2prof <from>:<frames> (as FF12_N2PROF: render mode 2 per image), --gsprog <from>:<frames>[,...] (host FF12_GSPROG:
+   the GS side's work over each window - its time, primitives, pixels, flushes, uploads, read-backs, GPU waits, scenes -
+   by the VU1 program whose output it is, logged as GSPROG at each window's end; ff12_gsp.h), --gspskip
+   <img>@<entry>[,...] (host FF12_GSPSKIP: those programs' draws dropped, a visual check) */
 int ff12_vu1prof_opt, ff12_gsprof_opt, ff12_gsnull_opt;   /* (--gsnull: vita/ff12_gfxq.c) */
 /* --vif1fast N / --vif1fastmask M (ff12_v1f.h) */
 int ff12_vif1fast = -1, ff12_vif1fast_mask = -1, ff12_v1f_m = -1;
@@ -879,6 +919,14 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
         return 1;
     }
     if (!strcmp(argv[*i], "--kickprof") && *i + 1 < argc) { ff12_kickprof_arg = argv[++*i]; return 1; }
+    if (!strcmp(argv[*i], "--gsprog") && *i + 1 < argc) {
+        if (!ff12_gsp_parse(argv[++*i])) LOG("--gsprog %s: not understood (<from>:<frames>[,<from>:<frames>...])\n", argv[*i]);
+        return 1;
+    }
+    if (!strcmp(argv[*i], "--gspskip") && *i + 1 < argc) {
+        if (!ff12_gsp_parse_skip(argv[++*i])) LOG("--gspskip %s: not understood (<img hex>@<entry hex>[,...])\n", argv[*i]);
+        return 1;
+    }
     if (!strcmp(argv[*i], "--n2prof") && *i + 1 < argc) { ff12_n2prof_arg = argv[++*i]; return 1; }
     if (!strcmp(argv[*i], "--gsprof") && *i + 1 < argc) { ff12_gsprof_opt = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--gsnull") && *i + 1 < argc) { ff12_gsnull_opt = atoi(argv[++*i]); return 1; }

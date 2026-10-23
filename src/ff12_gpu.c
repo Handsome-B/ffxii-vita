@@ -22,6 +22,7 @@
 #include "ff12_gpu_be.h"
 #include "ff12_intake.h"
 #include "ff12_b2.h"
+#include "ff12_gsp.h"
 #ifndef HLE_VITA
 #include "ff12_b1.h"                               /* host debug: path B's checker (FF12_B1CHECK) */
 #endif
@@ -109,6 +110,7 @@ static void tc_tex_free(BeTex *t)
 static int shuf_n;
 static int nbv, nnv;                               /* (the batch: its GS / native vertices, below) */
 static void shuf_flush(void);
+static void gsp_flushed(int why, uint64_t draws, uint64_t verts);   /* (--gsprog, below) */
 #define SHUF_SYNC() (shuf_n ? shuf_flush() : (void)0)
 #ifndef HLE_VITA
 /* debug (host): FF12_SCENETRACE=<file>:<first frame>:<frames>: a model of the sceGxm back-end's scenes (one open scene;
@@ -1120,6 +1122,7 @@ static void rt_upload(Rt *r, int all)
         lz_rt_write(r->be, x0, y0, pw, ph, px);
         rt_serial++;
         cnt_rtup++; px_rtup += (uint64_t)pw * ph;
+        GSP_ADD(rtup, 1); GSP_ADD(rtup_px, (uint64_t)pw * ph);
         rtup_n[rtup_by & 7]++; rtup_px[rtup_by & 7] += (uint64_t)pw * ph;
     }
     free(px);
@@ -1209,6 +1212,7 @@ static void rt_readback(Rt *r)
         ff12_rb_ns[rbi_pages == 1 ? 2 : 3] += tq1 - tq0;
         ff12_rb_pages++;
         cnt_readback++; px_readback += (uint64_t)pw * ph;
+        GSP_ADD(rb, 1); GSP_ADD(rb_px, (uint64_t)pw * ph); GSP_ADD(rb_clut, rb_why[0] == 'c');
         rb_by[rb_why[0] == 'u' ? 0 : rb_why[0] == 't' ? 1 : rb_why[0] == 'c' ? 2 : 3]++;
         rbh_note(r->fbp);
         {
@@ -2267,6 +2271,7 @@ static void texpool_image(uint32_t bp, uint32_t bw, int psm, int x, int y, int w
         e->ctag = 0;
         cnt_direct++;
         px_direct += (uint64_t)cw * ch;
+        GSP_ADD(direct, 1); GSP_ADD(direct_px, (uint64_t)cw * ch);
     }
 }
 
@@ -2367,6 +2372,7 @@ void ff12_gpu_image(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, int 
         e->ctag = 0;                               /* named on its next use */
         cnt_direct++;
         px_direct += (uint64_t)cw * ch;
+        GSP_ADD(direct, 1); GSP_ADD(direct_px, (uint64_t)cw * ch);
     }
 }
 
@@ -2812,6 +2818,7 @@ static BeTex *tex_get(uint64_t t0, uint64_t texa, int *tw_out, int *th_out)
     const uint8_t *lin = (psm == T8 || psm == T4 || psm == CT32) ? gs_pending_rect(tbp, tbw, psm, tw, th, &lst) : NULL;
     if (lin) {                                     /* --lazyrd: decoded from the transfer, nothing swizzled */
         cnt_texdec++; px_texdec += (uint64_t)tw * th; cnt_texlin++; tl_how = "lazyrd";
+        GSP_ADD(texdec, 1); GSP_ADD(texdec_px, (uint64_t)tw * th);
         hist_add(hdec, t0 & 0x3FFFFFFFFull, (uint64_t)tw * th);
         if (!e) {
             if (ntex < MAX_TEX) e = &texs[ntex++];
@@ -2934,6 +2941,7 @@ static BeTex *tex_get(uint64_t t0, uint64_t texa, int *tw_out, int *th_out)
                     be_tex_write(e->tex, qx * pw, py * ph, rw, rh, px);
                     e->ndw = 0;
                     cnt_texdec++; px_texdec += (uint64_t)rw * rh; tl_npg++;
+                    GSP_ADD(texdec, 1); GSP_ADD(texdec_px, (uint64_t)rw * rh);
                     hist_add(hdec, (t0 & 0x3FFFFFFFFull) | (1ull << 63), (uint64_t)rw * rh);
                     if (ser) ser[py * pgx + qx] = fc_take(p);
                     if (fc2 && fc2_ok[py * pgx + qx] && ser && ser[py * pgx + qx]) fc_sig_set(p, &fc2_sig[py * pgx + qx]);   /* (the snapshot: their page) */
@@ -2953,6 +2961,7 @@ static BeTex *tex_get(uint64_t t0, uint64_t texa, int *tw_out, int *th_out)
         gs_need_why = 0;
     }
     cnt_texdec++; px_texdec += (uint64_t)tw * th; tl_how = "whole";
+    GSP_ADD(texdec, 1); GSP_ADD(texdec_px, (uint64_t)tw * th);
     hist_add(hdec, t0 & 0x3FFFFFFFFull, (uint64_t)tw * th);
     if (!e) {
         if (ntex < MAX_TEX) e = &texs[ntex++];
@@ -3820,6 +3829,7 @@ void ff12_gpu_flush(void)
         int nr = 1;
         if (d.pass2 && nrun) { nr = 0; for (int q = 0; q <= nrun; q++) nr += run_end[q] > (q ? run_end[q - 1] : 0); }
         fr_draws += (uint64_t)(nr * (d.pass2 && !d.onepass ? 2 : 1));
+        if (ff12_gsp_on) gsp_flushed(why, (uint64_t)(nr * (d.pass2 && !d.onepass ? 2 : 1)), (uint64_t)(native ? nn_v : n));
     }
     rt_serial++;
     {   /* debug: FF12_PROBE=<frame>:<x>:<y>: in that frame, the pixel of target 070 after each batch drawn there */
@@ -4139,12 +4149,121 @@ static void rc_log(const char *where, const Key *k, uint32_t prim, const GsVerte
         (unsigned long long)k->clamp, (unsigned long long)bkey.clamp, (unsigned long long)k->tex0, t);
 }
 static void gpu_draw_(uint32_t prim, int ctxt, const GsVertex *v, int nv);
+/* --gsprog (ff12_gsp.h): a draw's numbers for its source's row; the batch's first source (the batches it began) */
+static uint16_t gsp_btag;
+static int gsp_bopen;
+static void gsp_bnote(void) { if (!gsp_bopen && (nbv || nnv)) { gsp_btag = ff12_gsp_tag; gsp_bopen = 1; } }
+static void gsp_flushed(int why, uint64_t draws, uint64_t verts)
+{
+    if (ff12_gsp_act) {
+        GspRow *g = ff12_gsp_row();
+        g->fl[why < 24 ? why : 23]++;
+        g->fl_all++;
+        g->bdraws += draws;
+        g = ff12_gsp_row_(gsp_bopen ? gsp_btag : ff12_gsp_tag);
+        g->batches++;
+        g->bverts += verts;
+    }
+    gsp_bopen = 0;
+}
+/* the pixels a GS primitive covers within the scissor: sprites exactly, triangles by their area times the part of
+   their box inside, lines by their length, points one each (screen coordinates: x, y with XYOFFSET applied) */
+static double gsp_clip_part(float x0, float y0, float x1, float y1, const float *sc, float *box)
+{
+    float a = (x1 - x0) * (y1 - y0);
+    float cx0 = x0 > sc[0] ? x0 : sc[0], cy0 = y0 > sc[1] ? y0 : sc[1], cx1 = x1 < sc[2] ? x1 : sc[2], cy1 = y1 < sc[3] ? y1 : sc[3];
+    if (cx1 <= cx0 || cy1 <= cy0) return 0.0;
+    if (cx0 < box[0]) box[0] = cx0;
+    if (cy0 < box[1]) box[1] = cy0;
+    if (cx1 > box[2]) box[2] = cx1;
+    if (cy1 > box[3]) box[3] = cy1;
+    return a > 0.0f ? (double)((cx1 - cx0) * (cy1 - cy0)) / a : 1.0;
+}
+static void gsp_scissor(int ctxt, float *sc)
+{
+    uint64_t s = gs_regs.scissor[ctxt];
+    sc[0] = (float)(s & 2047); sc[2] = (float)((s >> 16) & 2047) + 1.0f;
+    sc[1] = (float)((s >> 32) & 2047); sc[3] = (float)((s >> 48) & 2047) + 1.0f;
+}
+static void gsp_note(uint32_t prim, int ctxt, uint64_t np, uint64_t nv, double px, const float *box)
+{
+    ff12_gsp_draw(prim, np, nv, px, gs_regs.frame[ctxt], gs_regs.tex0[ctxt], gs_regs.alpha[ctxt], gs_regs.test[ctxt], box);
+    gsp_bnote();
+}
+static void gsp_gs(uint32_t prim, int ctxt, const GsVertex *v, int nv, const uint8_t *adc)
+{
+    float sc[4], box[4] = {1e9f, 1e9f, -1e9f, -1e9f};
+    gsp_scissor(ctxt, sc);
+    int type = (int)(prim & 7);
+    double px = 0.0;
+    uint64_t np = 0;
+#define GX(i) ((float)v[i].x / 16.0f)
+#define GY(i) ((float)v[i].y / 16.0f)
+    if (type == 6) {
+        for (int i = 0; i + 1 < nv; i += 2, np++) {
+            float x0 = GX(i), x1 = GX(i + 1), y0 = GY(i), y1 = GY(i + 1), t;
+            if (x1 < x0) { t = x0; x0 = x1; x1 = t; }
+            if (y1 < y0) { t = y0; y0 = y1; y1 = t; }
+            px += (double)((x1 - x0) * (y1 - y0)) * gsp_clip_part(x0, y0, x1, y1, sc, box);
+        }
+    } else if (type >= 3 && type <= 5) {
+        int ntri = type == 3 ? nv / 3 : nv - 2;
+        for (int t = 0; t < ntri; t++) {
+            int ia = type == 3 ? 3 * t : type == 5 ? 0 : t, ib = type == 3 ? 3 * t + 1 : t + 1, ic = ib + 1;
+            if (adc && adc[ic]) continue;
+            np++;
+            float ax = GX(ia), ay = GY(ia), bx = GX(ib), by = GY(ib), cx = GX(ic), cy = GY(ic);
+            float x0 = fminf(ax, fminf(bx, cx)), x1 = fmaxf(ax, fmaxf(bx, cx)), y0 = fminf(ay, fminf(by, cy)), y1 = fmaxf(ay, fmaxf(by, cy));
+            double a = 0.5 * fabs((double)(bx - ax) * (cy - ay) - (double)(cx - ax) * (by - ay));
+            px += a * gsp_clip_part(x0, y0, x1, y1, sc, box);
+        }
+    } else if (type == 0) {
+        for (int i = 0; i < nv; i++, np++) px += gsp_clip_part(GX(i), GY(i), GX(i) + 1.0f, GY(i) + 1.0f, sc, box);
+    } else {
+        int step = type == 1 ? 2 : 1;
+        for (int i = 0; i + 1 < nv; i += step, np++) {
+            float x0 = fminf(GX(i), GX(i + 1)), x1 = fmaxf(GX(i), GX(i + 1)) + 1.0f, y0 = fminf(GY(i), GY(i + 1)), y1 = fmaxf(GY(i), GY(i + 1)) + 1.0f;
+            px += (double)fmaxf(x1 - x0, y1 - y0) * gsp_clip_part(x0, y0, x1, y1, sc, box);
+        }
+    }
+#undef GX
+#undef GY
+    gsp_note(prim, ctxt, np, (uint64_t)nv, px, box);
+}
+static void gsp_h(uint32_t prim, int ctxt, const GsHVertex *v, int nv)   /* clip space: x / w, y / w less XYOFFSET */
+{
+    float sc[4], box[4] = {1e9f, 1e9f, -1e9f, -1e9f};
+    gsp_scissor(ctxt, sc);
+    float ox = (float)(gs_regs.xyoffset[ctxt] & 0xFFFF) / 16.0f, oy = (float)((gs_regs.xyoffset[ctxt] >> 32) & 0xFFFF) / 16.0f;
+    int type = (int)(prim & 7), ntri = type == 3 ? nv / 3 : nv - 2;
+    double px = 0.0;
+    uint64_t np = 0;
+    for (int t = 0; t < ntri; t++) {
+        int ia = type == 3 ? 3 * t : type == 5 ? 0 : t, ib = type == 3 ? 3 * t + 1 : t + 1, ic = ib + 1;
+        if (!(v[ia].w > 0.0f && v[ib].w > 0.0f && v[ic].w > 0.0f)) continue;
+        np++;
+        float ax = v[ia].x / v[ia].w - ox, ay = v[ia].y / v[ia].w - oy, bx = v[ib].x / v[ib].w - ox, by = v[ib].y / v[ib].w - oy;
+        float cx = v[ic].x / v[ic].w - ox, cy = v[ic].y / v[ic].w - oy;
+        float x0 = fminf(ax, fminf(bx, cx)), x1 = fmaxf(ax, fmaxf(bx, cx)), y0 = fminf(ay, fminf(by, cy)), y1 = fmaxf(ay, fmaxf(by, cy));
+        double a = 0.5 * fabs((double)(bx - ax) * (cy - ay) - (double)(cx - ax) * (by - ay));
+        px += a * gsp_clip_part(x0, y0, x1, y1, sc, box);
+    }
+    gsp_note(prim, ctxt, np, (uint64_t)nv, px, box);
+}
+static void gsp_nat(uint32_t prim, int ctxt, uint64_t ntri)
+{
+    ff12_gsp_nat(prim, ntri, gs_regs.frame[ctxt], gs_regs.tex0[ctxt], gs_regs.alpha[ctxt], gs_regs.test[ctxt]);
+    gsp_bnote();
+}
+
 void ff12_gpu_draw(uint32_t prim, int ctxt, const GsVertex *v, int nv)
 {
+    if (ff12_gsp_skipped(prim, gs_regs.tex0[ctxt])) return;   /* (--gspskip) */
     ff12_gs_ev++;                                  /* (B2: GS-side work) */
     put_begin((prim & 16) != 0);
     gpu_draw_(prim, ctxt, v, nv);
     put_end();
+    if (ff12_gsp_act) gsp_gs(prim, ctxt, v, nv, NULL);
 }
 static void gpu_draw_(uint32_t prim, int ctxt, const GsVertex *v, int nv)
 {
@@ -4413,7 +4532,14 @@ static void sb_split(void)
 
 /* a primitive run of one PRIM (triangle list 3, strip 4, fan 5) with the state key built once (the native render
    modes; the same triangles as ff12_gpu_draw one by one) */
+static void gpu_tris_(uint32_t prim, int ctxt, const GsVertex *v, int nv, const uint8_t *adc);
 void ff12_gpu_tris(uint32_t prim, int ctxt, const GsVertex *v, int nv, const uint8_t *adc)
+{
+    if (ff12_gsp_skipped(prim, gs_regs.tex0[ctxt])) return;   /* (--gspskip) */
+    gpu_tris_(prim, ctxt, v, nv, adc);
+    if (ff12_gsp_act) gsp_gs(prim, ctxt, v, nv, adc);
+}
+static void gpu_tris_(uint32_t prim, int ctxt, const GsVertex *v, int nv, const uint8_t *adc)
 {
     ff12_gs_ev++;                                  /* (B2: GS-side work) */
     Key k;
@@ -4656,7 +4782,14 @@ void ff12_gpu_tris(uint32_t prim, int ctxt, const GsVertex *v, int nv, const uin
    clipped them with VU1 code). Per vertex: x, y, z, w as the VU's transform made them (GS screen coordinates times
    w), colour, and S T Q times w (the GS's screen-linear S / Q comes out of the GPU's perspective interpolation). The
    triangles' pixels are counted as drawn within the scissor. */
+static void gpu_tris_h_(uint32_t prim, int ctxt, const GsHVertex *v, int nv);
 void ff12_gpu_tris_h(uint32_t prim, int ctxt, const GsHVertex *v, int nv)
+{
+    if (ff12_gsp_skipped(prim, gs_regs.tex0[ctxt])) return;   /* (--gspskip) */
+    gpu_tris_h_(prim, ctxt, v, nv);
+    if (ff12_gsp_act) gsp_h(prim, ctxt, v, nv);
+}
+static void gpu_tris_h_(uint32_t prim, int ctxt, const GsHVertex *v, int nv)
 {
     ff12_gs_ev++;                                  /* (B2: GS-side work) */
     Key k;
@@ -4719,7 +4852,14 @@ void ff12_gpu_tris_h(uint32_t prim, int ctxt, const GsHVertex *v, int nv)
 /* a native render mode's triangles (PRIM 3 list, 4 strip, 5 fan) for the native vertex shader: batched with the
    neighbours of the same GS state and uniforms */
 int ff12_gpu_native_ok(void) { return be_native_ok(); }
+static void gpu_native_tris_(uint32_t prim, int ctxt, const BeNative *u0, const VtxN *v, int nv);
 void ff12_gpu_native_tris(uint32_t prim, int ctxt, const BeNative *u0, const VtxN *v, int nv)
+{
+    if (ff12_gsp_skipped(prim, gs_regs.tex0[ctxt])) return;   /* (--gspskip) */
+    gpu_native_tris_(prim, ctxt, u0, v, nv);
+    if (ff12_gsp_act) gsp_nat(prim, ctxt, (prim & 7) == 3 ? (uint64_t)(nv / 3) : nv > 2 ? (uint64_t)(nv - 2) : 0);
+}
+static void gpu_native_tris_(uint32_t prim, int ctxt, const BeNative *u0, const VtxN *v, int nv)
 {
     ff12_gs_ev++;                                  /* (B2: GS-side work) */
     int type = (int)(prim & 7), ntri = type == 3 ? nv / 3 : nv - 2;
@@ -4857,6 +4997,7 @@ static int b2_fast(int why)
         int nr = 1;
         if (d.pass2 && nrun) { nr = 0; for (int q = 0; q <= nrun; q++) nr += run_end[q] > (q ? run_end[q - 1] : 0); }
         fr_draws += (uint64_t)(nr * (d.pass2 && !d.onepass ? 2 : 1));
+        if (ff12_gsp_on) gsp_flushed(FR_B2, (uint64_t)(nr * (d.pass2 && !d.onepass ? 2 : 1)), 0);
     }
     rt_serial++;
     cur_rt_for_pages = r;                          /* the pages under the batch (each run's box: the scissor's) */
@@ -4872,7 +5013,14 @@ static int b2_fast(int why)
     cnt_runs_drawn += (uint64_t)nrun;
     return 1;
 }
+static void gpu_b2_native_(const B2Hdr *h, const B2Soft *s, const void *vv, const uint16_t *idx);
 void ff12_gpu_b2_native(const B2Hdr *h, const B2Soft *s, const void *vv, const uint16_t *idx)
+{
+    if (ff12_gsp_skipped(h->prim_bits, h->tex0)) return;   /* (--gspskip) */
+    gpu_b2_native_(h, s, vv, idx);
+    if (ff12_gsp_act) { ff12_gsp_nat(h->prim_bits | 3, h->ntri, h->frame, h->tex0, h->alpha, h->test); gsp_bnote(); }
+}
+static void gpu_b2_native_(const B2Hdr *h, const B2Soft *s, const void *vv, const uint16_t *idx)
 {
     Key kr, k0;                                    /* the last and the first call's raw keys */
     memset(&kr, 0, sizeof kr);
@@ -4938,7 +5086,14 @@ void ff12_gpu_b2_native(const B2Hdr *h, const B2Soft *s, const void *vv, const u
 /* render mode 2's triangles (ni indices into its nv vertices) for its vertex shader: batched with the neighbours of
    the same GS state and uniforms */
 int ff12_gpu_native2_ok(void) { return be_native2_ok(); }
+static void gpu_native2_tris_(uint32_t prim, int ctxt, const BeNative2 *u0, const VtxN2 *v, int nv, const uint16_t *idx, int ni);
 void ff12_gpu_native2_tris(uint32_t prim, int ctxt, const BeNative2 *u0, const VtxN2 *v, int nv, const uint16_t *idx, int ni)
+{
+    if (ff12_gsp_skipped(prim, gs_regs.tex0[ctxt])) return;   /* (--gspskip) */
+    gpu_native2_tris_(prim, ctxt, u0, v, nv, idx, ni);
+    if (ff12_gsp_act) gsp_nat(prim, ctxt, (uint64_t)(ni / 3));
+}
+static void gpu_native2_tris_(uint32_t prim, int ctxt, const BeNative2 *u0, const VtxN2 *v, int nv, const uint16_t *idx, int ni)
 {
     ff12_gs_ev++;                                  /* (B2: GS-side work) */
     if (nv <= 0 || ni < 3 || nv > BATCH_V || ni > 3 * BATCH_V) return;
@@ -5383,6 +5538,8 @@ static void sct_finish(int why)
 static void sct_open(BeRt *r, BeZb *z)
 {
     if (sct_srt == r && (!z || z == sct_szb)) return;
+    if (sct_srt == r) GSP_ADD(scene_depth, 1);     /* (--gsprog: the scenes its draws opened) */
+    else GSP_ADD(scenes, 1);
     sct_close(sct_srt == r ? SR_DEPTH : SR_SWITCH);
     sct_srt = r; sct_szb = z;
     sct_scene++;

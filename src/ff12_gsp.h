@@ -1,0 +1,85 @@
+/* ff12_gsp.h - debug: --gsprog <from>:<frames>[,<from>:<frames>...] (host FF12_GSPROG): the GS side's work over frame
+ * windows (vblanks) split by the source of that work - the VU1 program (image hash @ MSCAL entry) whose output it is,
+ * the DIRECT (PATH2) / PATH3 traffic sent after a program (packets that draw apart from uploads and register writes),
+ * the present, the vblank block - logged as GSPROG lines at each window's end (ff12_gsp.c).
+ * The VIF1 side names the source of what it hands on (ff12_gsp_src: a tag); with --gsthread 2 the tag rides in each
+ * GS ring record / batch item (its pad word) and the GS thread takes it (ff12_gsp_switch) before the work; on the host
+ * (GS work inline) the tag is switched around each GS-side call. Per tag: the GS side's time (every clock read closes
+ * one interval and opens the next: the parts add up to the window's wall time; a read only where the tag changes),
+ * primitives by type, vertices, covered pixels (the primitives' area within the scissor; blended / alpha-tested /
+ * textured / CLUT / depth-tested), native (vertex-shader) triangles, flushes it caused by reason and the back-end draws
+ * they issued, the batches it began, texture decodes, direct texture updates, IMAGE bytes, read-backs (CLUT ones),
+ * target uploads, CLUT loads, GPU waits (Vita), scene switches (Vita; host with FF12_SCENETRACE), the GPU time of the
+ * scenes it opened (Vita --gpubusy 1), its screen box and its top states (target, texture, ALPHA, TEST) by pixels; then
+ * the window's top states over all sources (GSPROG ... STATE lines).
+ * --gspskip <spec>[,...] (host FF12_GSPSKIP; a visual check): draws not drawn (the GS state they set is kept). A spec:
+ * <img>@<entry> (that program's draws), D / P3 (DIRECT / PATH3 packets that draw), tbp:<lo>-<hi> (hex, blocks:
+ * textured draws whose TEX0.TBP is in [lo, hi)).
+ * Off (no --gsprog / --gspskip): one load and a branch per record / call. */
+#ifndef FF12_GSP_H
+#define FF12_GSP_H
+
+#include <stdint.h>
+
+/* tags: a program slot (1..2047; 0: no program yet), or a kind with the last program's slot */
+#define GSP_SLOTS 2048u
+#define GSP_DRAWS 0x0800u                          /* (DIRECT / PATH3) the packet draws */
+#define GSP_DIRECT 0x1000u                         /* DIRECT (PATH2) after that program */
+#define GSP_PATH3 0x2000u                          /* PATH3 after that program */
+#define GSP_OUT 0x3000u                            /* not GS work (Vita: the GS thread idle; host: the rest) */
+#define GSP_PRESENT 0x3001u
+#define GSP_FRAME 0x3002u                          /* the vblank block, stores */
+#define GSP_NTAG 0x4000u
+
+extern int ff12_gsp_on;                            /* --gsprog / --gspskip given: tags are kept */
+extern int ff12_gsp_act;                           /* the GS side: a window open (the counters run) */
+extern uint16_t ff12_gsp_src;                      /* the VIF1 side: whose GS work is being handed on */
+extern uint16_t ff12_gsp_last;                     /* the VIF1 side: the last program's slot */
+extern uint16_t ff12_gsp_tag;                      /* the GS side: whose GS work is being done */
+extern int ff12_gsp_skipany;
+
+int ff12_gsp_parse(const char *s);                 /* --gsprog's value; 0: not understood */
+int ff12_gsp_parse_skip(const char *s);            /* --gspskip's value */
+void ff12_gsp_init(void);                          /* reads the host's environment once */
+uint16_t ff12_gsp_prog(uint64_t img, uint32_t addr);   /* the VIF1 side: a program's slot (made on its first call) */
+void ff12_gsp_prog_native(uint16_t slot);          /* the VIF1 side: the call ran as a native render mode */
+/* the VIF1 side: the tag of a DIRECT / PATH3 transfer (its GIF tags read: does it draw?) */
+uint16_t ff12_gsp_gif_tag(int path, const uint8_t *d, uint32_t nq);
+void ff12_gsp_tick(uint64_t frame);                /* the GS side, at the vblank block: windows open / close */
+void ff12_gsp_switch_(uint16_t tag);
+static inline void ff12_gsp_switch(uint16_t tag) { if (tag != ff12_gsp_tag) ff12_gsp_switch_(tag); }
+/* the VIF1 side's program, from an MSCAL (in mscal_body) */
+static inline void ff12_gsp_mscal(uint64_t img, uint32_t addr)
+{
+    if (ff12_gsp_on) ff12_gsp_src = ff12_gsp_last = ff12_gsp_prog(img, addr);
+}
+/* a draw dropped (--gspskip): by its source, or by its texture (TME draws: TEX0) */
+int ff12_gsp_skip_draw(uint32_t prim, uint64_t tex0);
+static inline int ff12_gsp_skipped(uint32_t prim, uint64_t tex0)
+{
+    return ff12_gsp_skipany && ff12_gsp_skip_draw(prim, tex0);
+}
+
+typedef struct {
+    uint64_t ns, items;                            /* GS-side time; entries (records, items, calls) */
+    uint64_t prims, pt[8], verts, px, px_blend, px_atst, px_tex, px_clut, px_ztest;   /* GS primitives: pt by PRIM type */
+    uint64_t nat_calls, nat_tris;                  /* native (vertex shader) triangles: no screen area known */
+    uint64_t fl[24], fl_all, bdraws;               /* flushes it caused (by reason), back-end draws issued there */
+    uint64_t batches, bverts;                      /* batches it began (when drawn) */
+    uint64_t texdec, texdec_px, direct, direct_px, img_bytes, rb, rb_px, rb_clut, rtup, rtup_px, clut_loads;
+    uint64_t waits, wait_us, scenes, scene_depth;
+    int32_t bx0, by0, bx1, by1;                    /* its primitives' screen box */
+#define GSP_NKEY 6
+    struct { uint64_t frame, tex0, alpha, test; uint32_t prim; uint64_t prims, px; } key[GSP_NKEY + 1];   /* [N]: the rest */
+} GspRow;
+GspRow *ff12_gsp_row_(uint16_t tag);
+static inline GspRow *ff12_gsp_row(void) { return ff12_gsp_row_(ff12_gsp_tag); }
+#define GSP_ADD(field, n) do { if (ff12_gsp_act) ff12_gsp_row()->field += (uint64_t)(n); } while (0)
+/* a GS draw's numbers (ff12_gpu.c): prims, vertices, pixels and its state */
+void ff12_gsp_draw(uint32_t prim, uint64_t nprim, uint64_t nv, double px, uint64_t frame, uint64_t tex0, uint64_t alpha,
+                   uint64_t test, const float box[4]);
+void ff12_gsp_nat(uint32_t prim, uint64_t ntri, uint64_t frame, uint64_t tex0, uint64_t alpha, uint64_t test);
+void ff12_gsp_gpu_us(uint16_t tag, uint64_t us);   /* (Vita, the GPU busy monitor's thread) a scene's GPU time */
+void ff12_gsp_kicklog(const uint8_t *vu1mem, uint32_t qw);   /* debug (host FF12_GSPKICK=<frame>): PATH1 GIF tags */
+
+#endif

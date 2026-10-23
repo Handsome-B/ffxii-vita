@@ -22,6 +22,7 @@
 #include "ff12_b2.h"
 #include "ff12_icount.h"
 #include "ff12_v1p.h"
+#include "ff12_gsp.h"
 #include "ff12_v1f.h"
 
 int ff12_b2_opt = -1;
@@ -223,6 +224,7 @@ static struct {
     int keynorm;
     uint32_t kver;                                 /* br_ver when the last render mode 1 call made kr / kn */
 } pb;
+static uint16_t pb_gsp;                            /* (--gsprog: its source tag) */
 static uint8_t pv[BATCH_V * sizeof(VtxN2)];         /* VtxN or VtxN2 */
 static uint16_t pidx[3 * BATCH_V];
 static B2Soft psoft[MAX_SOFT];
@@ -235,6 +237,8 @@ static void send(void)
 {
     if (!pb.n) return;
     V1P_SCOPE(V1P_B2);                             /* (--vif1prof: the record made here, its hand-over NATSUB) */
+    uint16_t gsp_was = ff12_gsp_src;               /* (--gsprog: the record is its batch's source's) */
+    ff12_gsp_src = pb_gsp;
     uint32_t nb = b2_rec_bytes((uint32_t)pb.kind, pb.nsoft, pb.nv, pb.ni);
     uint8_t *rb = NULL;                            /* --vif1fast (V1F_B2R): the record made in the GS ring itself */
     if (ff12_gs_fwd && ff12_gsq_b2_begin && ff12_v1f(V1F_B2R)) rb = ff12_gsq_b2_begin(nb);
@@ -272,7 +276,12 @@ static void send(void)
     V1P_SCOPE(V1P_NATSUB);
     if (rb != rec_buf) ff12_gsq_b2_end();         /* (made in the ring: published) */
     else if (ff12_gs_fwd && ff12_gsq_b2) ff12_gsq_b2(rec_buf, nb);
-    else ICW(ff12_ic_gs, ff12_ic_n_gs, gs_b2_native(rec_buf));
+    else if (ff12_gsp_on) {                        /* (--gsprog on the host: GS work inline) */
+        ff12_gsp_switch(pb_gsp);
+        ICW(ff12_ic_gs, ff12_ic_n_gs, gs_b2_native(rec_buf));
+        ff12_gsp_switch(GSP_OUT);
+    } else ICW(ff12_ic_gs, ff12_ic_n_gs, gs_b2_native(rec_buf));
+    ff12_gsp_src = gsp_was;
 }
 
 /* a barrier: the queued batch goes to the GS side first (bits: the events) */
@@ -479,6 +488,7 @@ int ff12_b2_m2(uint64_t prim, const BeNative2 *u0, const VtxN2 *v, int nv, const
         if (v[i].t > pb.ext[3]) pb.ext[3] = v[i].t;
     }
     pb.ntri += (uint32_t)(ni / 3);
+    if (!pb.n) pb_gsp = ff12_gsp_src;              /* (--gsprog: the batch is its first call's program's) */
     pb.n++;
     c_calls2++;
     c_tris2 += (uint64_t)(ni / 3);
@@ -569,6 +579,7 @@ static void m1_add(const VtxN *v, int nv, int type, int ntri, uint32_t attr, con
             if (t > pb.ext[3]) pb.ext[3] = t;
         }
     pb.ntri += (uint32_t)ntri;
+    if (!pb.n) pb_gsp = ff12_gsp_src;
     pb.n++;
     c_calls++;
     c_tris += (uint64_t)ntri;

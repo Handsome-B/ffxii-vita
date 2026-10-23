@@ -18,6 +18,7 @@
 #include "ff12_gs.h"
 #include "ff12_intake.h"
 #include "ff12_v1p.h"
+#include "ff12_gsp.h"
 #include "ff12_v1f.h"
 
 extern int ff12_split_on, ff12_split_src;          /* debug: FF12_VIF1SPLIT (pack_main.c) */
@@ -369,6 +370,7 @@ static void mscal_body(uint32_t addr)
     if (kp_state) { Kp *k = kp_cur(); if (k) k->calls++; }
     extern uint64_t ff12_cur_prog;                   /* debug: the GS counts pixels by program */
     ff12_cur_prog = img_hash;
+    ff12_gsp_mscal(img_hash, addr);                /* (--gsprog: the GS work handed on from here is this program's) */
 #ifndef HLE_VITA
     { extern uint32_t ff12_cur_entry; ff12_cur_entry = addr; }   /* (host debug, FF12_B1*) */
 #endif
@@ -416,6 +418,7 @@ static void mscal_body(uint32_t addr)
     if (nat) {                                     /* a native render mode (FF12_NATIVE) */
         ff12_vu1_stats[1]++;
         kp_last_nat = 1;                           /* b4diag */
+        if (ff12_gsp_on) ff12_gsp_prog_native(ff12_gsp_last);
         if (ff12_v1p_act) ff12_v1p_prog_native();
         return;
     }

@@ -24,6 +24,7 @@
 #include "hle_vita_gxm.h"
 #include "ff12_gpu.h"
 #include "ff12_gpu_be.h"
+#include "ff12_gsp.h"
 #include "ff12_gpu_shaders.h"
 
 #define ALIGN(x, a) (((x) + ((a) - 1)) & ~((size_t)(a) - 1))
@@ -177,6 +178,8 @@ static int se_key(int w, int h, int why)
 }
 #define GB_RING 4096u
 static uint8_t gb_key[GB_RING];                    /* each epoch's se_tab entry */
+static uint16_t gb_tag[GB_RING];                   /* (--gsprog) each epoch's scene: the source whose draw opened it */
+static uint16_t se_open_tag = GSP_OUT;
 
 /* waits for the GPU, counted by reason */
 enum { FW_RTWRITE, FW_RTREAD, FW_TEXPART, FW_TEXMEM, FW_ARENA, FW_SELF, FW_N };
@@ -191,8 +194,12 @@ static void finish(int why)
     se_why = SE_WAIT + why;
     hle_gxm_finish();                              /* the open scene ends (a new epoch) and the GPU is idle */
     se_why = SE_PRESENT;
-    fw_us[why] += (uint64_t)(sceKernelGetProcessTimeWide() - t0);
+    uint64_t dt = (uint64_t)(sceKernelGetProcessTimeWide() - t0);
+    fw_us[why] += dt;
+    GSP_ADD(waits, 1);                             /* (--gsprog: the source whose work waited) */
+    GSP_ADD(wait_us, dt);
     gb_key[ep_cur % GB_RING] = 0;                  /* an epoch with no scene */
+    gb_tag[ep_cur % GB_RING] = GSP_OUT;
     ep_done = ep_cur++;
     reclaim();
 }
@@ -969,7 +976,10 @@ static int gb_main(SceSize args, void *argp)
             if (t > start) {
                 gb_busy_us += t - start;
                 uint64_t per = (t - start) / (v - last);  /* shared evenly by the epochs done in this span */
-                for (uint32_t e = last + 1; e != v + 1; e++) se_tab[gb_key[e % GB_RING]].us += per;
+                for (uint32_t e = last + 1; e != v + 1; e++) {
+                    se_tab[gb_key[e % GB_RING]].us += per;
+                    if (ff12_gsp_act) ff12_gsp_gpu_us(gb_tag[e % GB_RING], per);   /* (--gsprog) */
+                }
             }
             gb_spans++;
             last = v;
@@ -998,6 +1008,7 @@ static void scene_end(void)
         se_tab[k].draws += se_draws;
         if (se_draws <= 2) se_tab[k].small++;
         gb_key[ep_cur % GB_RING] = (uint8_t)k;
+        gb_tag[ep_cur % GB_RING] = se_open_tag;
         se_draws = 0;
         se_why = SE_PRESENT;
     }
@@ -1120,6 +1131,7 @@ static void scene_begin(BeRt *r, BeZb *z)
 {
     if (srt == r && (!z || z == szb)) return;
     se_why = srt == r ? SE_DEPTH : SE_SWITCH;
+    int same_rt = srt == r;                        /* (--gsprog) */
     hle_gxm_close_scene();
     se_why = SE_PRESENT;
     int e = sceGxmBeginScene(CTX, 0, r->grt, NULL, NULL, NULL, &r->surf, z ? &z->ds : NULL);
@@ -1129,6 +1141,9 @@ static void scene_begin(BeRt *r, BeZb *z)
         return;
     }
     hle_gxm_scene_owner(scene_end);
+    if (same_rt) GSP_ADD(scene_depth, 1);          /* (--gsprog: the scenes its draws opened) */
+    else GSP_ADD(scenes, 1);
+    se_open_tag = ff12_gsp_tag;
     srt = r; szb = z;
     cnt_scenes++;
     sceGxmSetDefaultRegionClipAndViewport(CTX, (unsigned)r->w, (unsigned)r->h);

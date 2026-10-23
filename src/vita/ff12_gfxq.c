@@ -27,6 +27,7 @@
 #include "ff12_b2.h"
 #include "ff12_intake.h"
 #include "ff12_v1p.h"
+#include "ff12_gsp.h"
 
 #define Q_BYTES (16u << 20)
 #define Q_CHUNK (256u << 10)                       /* data bytes per record at most */
@@ -140,7 +141,8 @@ static uint8_t *bat_item(Q *q, Bat *bt, uint32_t kind, uint32_t a, uint32_t nb, 
     if (bt->r && bt->used + ib > B_CAP) bat_flush(q, bt);
     if (!bt->r) { bt->r = q_reserve(q, rec_bytes(B_CAP)); bt->used = 0; }
     Item *it = (Item *)((uint8_t *)(bt->r + 1) + bt->used);
-    it->kind = kind; it->a = a; it->nb = nb; it->pad = 0; it->b = b; it->frame = frame;
+    it->kind = kind; it->a = a; it->nb = nb; it->b = b; it->frame = frame;
+    it->pad = q == &q2 ? ff12_gsp_src : 0;         /* (ring 2: --gsprog's source tag; ring 1: --vif1fast's note) */
     bt->used += ib;
     bat_items++;
     return (uint8_t *)(it + 1);
@@ -404,6 +406,9 @@ static int gs_main(SceSize args, void *argp)
         uint64_t t1 = now_us();
         st_gs.idle += t1 - t0;
         const uint8_t *d = (const uint8_t *)(r + 1);
+        if (ff12_gsp_on)                           /* --gsprog: the record's source (batch items: each its own) */
+            ff12_gsp_switch(r->kind == R_PRESENT ? GSP_PRESENT : r->kind == R_STORE || r->kind == R_FRAME ? GSP_FRAME
+                            : r->kind == R_BATCH ? ff12_gsp_tag : (uint16_t)r->pad);
         switch (r->kind) {
         case R_PRESENT: {
             { GZ_SCOPE(rec_present); do_present(r); }
@@ -414,6 +419,7 @@ static int gs_main(SceSize args, void *argp)
         case R_BATCH:
             for (uint32_t o = 0; o < r->nb;) {
                 const Item *it = (const Item *)(d + o);
+                if (ff12_gsp_on) ff12_gsp_switch(it->kind == R_FRAME ? GSP_FRAME : (uint16_t)it->pad);
                 gs_do(it->kind, it->a, it->nb, it->b, it->frame, (const uint8_t *)(it + 1));
                 o += item_bytes(it->nb);
             }
@@ -423,6 +429,7 @@ static int gs_main(SceSize args, void *argp)
         t0 = now_us();
         st_gs.busy[slot(r)] += t0 - t1;
         q_done(&q2, r);
+        if (ff12_gsp_on && q2.head == q2.tail) ff12_gsp_switch(GSP_OUT);   /* (--gsprog: about to wait) */
     }
     LOG("GS threads: the GS thread stopped\n");
     return 0;
@@ -580,7 +587,7 @@ void ff12_gsq_gif(int path, const uint8_t *d, uint32_t nq)
         uint8_t *bd = bat_item(&q2, &b2, R_GIF, (uint32_t)path, 16 * k, 0, 0);
         if (bd) { memcpy(bd, d, 16 * (size_t)k); d += 16 * (size_t)k; nq -= k; continue; }
         Rec *r = q_reserve(&q2, rec_bytes(16 * k));
-        r->kind = R_GIF; r->a = (uint32_t)path; r->nb = 16 * k;
+        r->kind = R_GIF; r->a = (uint32_t)path; r->nb = 16 * k; r->pad = ff12_gsp_src;
         memcpy(r + 1, d, 16 * (size_t)k);
         q_publish(&q2, rec_bytes(16 * k));
         d += 16 * (size_t)k;
@@ -595,7 +602,7 @@ void ff12_gsq_gifref(int path, TmBuf *b, uint32_t off, uint32_t nq)
     uint8_t *bd = bat_item(&q2, &b2, R_GIFREF, (uint32_t)path, sizeof x, 0, 0);
     if (bd) { memcpy(bd, &x, sizeof x); return; }
     Rec *r = q_reserve(&q2, rec_bytes(sizeof x));
-    r->kind = R_GIFREF; r->a = (uint32_t)path; r->nb = sizeof x;
+    r->kind = R_GIFREF; r->a = (uint32_t)path; r->nb = sizeof x; r->pad = ff12_gsp_src;
     memcpy(r + 1, &x, sizeof x);
     q_publish(&q2, rec_bytes(sizeof x));
 }
@@ -624,7 +631,7 @@ void ff12_gsq_path1(const uint8_t *vu1mem, uint32_t qw)
         return;
     }
     Rec *r = q_reserve(&q2, rec_bytes(16 * 1024));
-    r->kind = R_PATH1; r->a = 0; r->nb = 16 * n;
+    r->kind = R_PATH1; r->a = 0; r->nb = 16 * n; r->pad = ff12_gsp_src;
     o = (uint8_t *)(r + 1);
     memcpy(o, vu1mem + 16 * s, 16 * (size_t)first);
     if (first < n) memcpy(o + 16 * first, vu1mem, 16 * (size_t)(n - first));
@@ -637,7 +644,7 @@ void ff12_gsq_native_vs(uint64_t prim, const void *u, const void *v, int nv)
     uint8_t *bd = bat_item(&q2, &b2, R_NVS, (uint32_t)nv, nb, prim, 0);
     if (bd) { memcpy(bd, u, sizeof(BeNative)); memcpy(bd + sizeof(BeNative), v, (size_t)nv * sizeof(VtxN)); return; }
     Rec *r = q_reserve(&q2, rec_bytes(nb));
-    r->kind = R_NVS; r->a = (uint32_t)nv; r->nb = nb; r->b = prim;
+    r->kind = R_NVS; r->a = (uint32_t)nv; r->nb = nb; r->b = prim; r->pad = ff12_gsp_src;
     memcpy(r + 1, u, sizeof(BeNative));
     memcpy((uint8_t *)(r + 1) + sizeof(BeNative), v, (size_t)nv * sizeof(VtxN));
     q_publish(&q2, rec_bytes(nb));
@@ -650,7 +657,7 @@ void ff12_gsq_native_vs2(uint64_t prim, const void *u, const void *v, int nv, co
     Rec *r = NULL;
     if (!p) {
         r = q_reserve(&q2, rec_bytes(nb));
-        r->kind = R_NVS2; r->a = (uint32_t)nv; r->nb = nb; r->b = prim;
+        r->kind = R_NVS2; r->a = (uint32_t)nv; r->nb = nb; r->b = prim; r->pad = ff12_gsp_src;
         p = (uint8_t *)(r + 1);
     }
     memcpy(p, u, sizeof(BeNative2));
@@ -675,7 +682,7 @@ void *ff12_gsq_b2_begin(uint32_t nb)
     b2_lone = NULL;
     if (bd) return bd;
     Rec *r = q_reserve(&q2, rec_bytes(nb));
-    r->kind = R_B2; r->a = 0; r->nb = nb; r->b = 0;
+    r->kind = R_B2; r->a = 0; r->nb = nb; r->b = 0; r->pad = ff12_gsp_src;
     b2_lone = r;
     return r + 1;
 }
@@ -692,7 +699,7 @@ void ff12_gsq_b2(const void *rec, uint32_t nb)
     uint8_t *bd = bat_item(&q2, &b2, R_B2, 0, nb, 0, 0);
     if (bd) { memcpy(bd, rec, nb); return; }
     Rec *r = q_reserve(&q2, rec_bytes(nb));
-    r->kind = R_B2; r->a = 0; r->nb = nb; r->b = 0;
+    r->kind = R_B2; r->a = 0; r->nb = nb; r->b = 0; r->pad = ff12_gsp_src;
     memcpy(r + 1, rec, nb);
     q_publish(&q2, rec_bytes(nb));
 }

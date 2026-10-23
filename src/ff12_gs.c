@@ -11,6 +11,7 @@
 #include "ff12_gpu.h"
 #include "ff12_intake.h"
 #include "ff12_b2.h"
+#include "ff12_gsp.h"
 
 uint32_t *gs_mem;
 GsRegs gs_regs;
@@ -2185,6 +2186,7 @@ static void clut_load(uint64_t tex0)
     if (cld == 0) return;
     if ((cld == 4 || cld == 5) && clut_tex0_cbp == cbp) return;
     clut_tex0_cbp = cbp;
+    GSP_ADD(clut_loads, 1);                        /* (--gsprog) */
     int n = (psm == T8 || psm == T8H) ? 256 : 16;
     /* queued draws decode their textures with the CLUT they had: they are drawn first when the CLUT changes, or when
        they may draw where the CLUT is read (FF12_CLUTFLUSH=1: always, as before) */
@@ -2572,6 +2574,7 @@ static void gif_qword(int path, const uint8_t *q)
         if (src_pending) { src_path = path; src_log(q); }
         trx_feed = path;
         ff12_in_img[path & 3] += 16;
+        GSP_ADD(img_bytes, 16);
         trx_data(q, 16);
         if (--g->nloop == 0) g->active = 0;
     }
@@ -2590,6 +2593,7 @@ void gs_gif(int path, const uint8_t *data, uint32_t n)
             if (src_pending) { src_path = path & 3; src_log(data + 16 * i); }
             gif_cur_path = trx_feed = path & 3;
             ff12_in_img[path & 3] += 16 * (uint64_t)m;
+            GSP_ADD(img_bytes, 16 * (uint64_t)m);
             trx_data(data + 16 * i, 16 * m);
             g->nloop -= m;
             if (!g->nloop) g->active = 0;
@@ -3170,6 +3174,7 @@ void gs_draw(uint32_t prim, const GsVertex *v, int nv)
 
 void gs_init(void)
 {
+    ff12_gsp_init();                               /* (--gsprog / --gspskip: the host's environment) */
     if (!gs_mem) {
         gs_mem = calloc(GS_MEM_WORDS, 4);
 #ifdef HLE_VITA
