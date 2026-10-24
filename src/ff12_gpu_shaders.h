@@ -80,7 +80,11 @@ static const char *const fs_src __attribute__((unused)) =
     "}\n";
 
 /* a native render mode's vertex shader (BeNative): the VU transform loop's maths on the GPU, clip space out (the GPU
-   clips; S T Q times w as the GS's screen-linear S / Q needs) */
+   clips; S T Q times w as the GS's screen-linear S / Q needs). The colour goes out 1/32 above its integer value: the
+   GPU interpolates it with perspective (w differs per vertex), and a constant 128 can arrive as 127.99998, which the
+   fragment shader's floor() made 127. The castle interior's floor (alpha test GEQUAL 0x40, texel alpha 0x40, vertex
+   alpha 0x80: exactly on the threshold) then failed its alpha test: missing (black) on the host, in streaks on the Vita.
+   The GS-path shader has w = 1 (screen-linear, as the GS's Gouraud) and does not need it */
 static const char *const vs_native_src __attribute__((unused)) =
     "attribute vec4 a_pos;\n"
     "attribute vec4 a_col;\n"
@@ -91,7 +95,7 @@ static const char *const vs_native_src __attribute__((unused)) =
     "varying vec3 v_stq;\n"
     "void main() {\n"
     "  vec4 p = u_m0 * a_pos.x + u_m1 * a_pos.y + u_m2 * a_pos.z + u_m3 * a_pos.w;\n"
-    "  v_col = floor(clamp(u_cs * a_col, 0.0, u_par.x));\n"
+    "  v_col = floor(clamp(u_cs * a_col, 0.0, u_par.x)) + 1.0 / 32.0;\n"   /* (see below) */
     "  v_stq = vec3(a_st.x + u_par.y, a_st.y + u_par.z, a_st.z);\n"
     "  float xh = p.x + (u_xf.z - u_xf.x) * p.w, yh = p.y + (u_xf.z - u_xf.y) * p.w;\n"
     "  gl_Position = vec4(xh * u_scale.x - p.w, yh * u_scale.y - p.w, p.z * u_xf.w * 2.0 - p.w, p.w);\n"
@@ -102,7 +106,7 @@ static const char *const vs_native_gxm __attribute__((unused)) =
     "          float4 out v_position : POSITION, float4 out v_col : TEXCOORD0, float3 out v_stq : TEXCOORD1,\n"
     "          float3 out v_pix : TEXCOORD2) {\n"
     "  float4 p = u_m0 * a_pos.x + u_m1 * a_pos.y + u_m2 * a_pos.z + u_m3 * a_pos.w;\n"
-    "  v_col = floor(clamp(u_cs * a_col, 0.0, u_par.x));\n"
+    "  v_col = floor(clamp(u_cs * a_col, 0.0, u_par.x)) + 1.0 / 32.0;\n"
     "  v_stq = float3(a_st.x + u_par.y, a_st.y + u_par.z, a_st.z);\n"
     "  float xh = p.x + (u_xf.z - u_xf.x) * p.w;\n"
     "  float yh = p.y + (u_xf.z - u_xf.y) * p.w;\n"
