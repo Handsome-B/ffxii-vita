@@ -117,10 +117,9 @@ uint16_t ff12_gsp_prog(uint64_t img, uint32_t addr)
 void ff12_gsp_prog_native(uint16_t slot) { if (slot < GSP_SLOTS) prog[slot].nat = 1; }
 
 /* a DIRECT / PATH3 transfer draws when one of its GIF tags is PACKED with PRE or packs a vertex / PRIM register, or an
-   A+D one (its first loop) writes PRIM or a vertex register; IMAGE / register-only transfers do not */
-uint16_t ff12_gsp_gif_tag(int path, const uint8_t *d, uint32_t nq)
+   A+D one (its first loop) writes PRIM or a vertex register (its tags read from the transfer's start) */
+static int gif_draws(const uint8_t *d, uint32_t nq)
 {
-    uint16_t t = (uint16_t)((path == 2 ? GSP_DIRECT : GSP_PATH3) | ff12_gsp_last);
     for (uint32_t n = 0, guard = 0; n < nq && guard < 64; guard++) {
         uint64_t g, regs;
         memcpy(&g, d + 16 * (size_t)n, 8);
@@ -128,26 +127,98 @@ uint16_t ff12_gsp_gif_tag(int path, const uint8_t *d, uint32_t nq)
         uint32_t nloop = (uint32_t)(g & 0x7FFF), pre = (uint32_t)(g >> 46) & 1, flg = (uint32_t)(g >> 58) & 3;
         uint32_t nreg = (uint32_t)(g >> 60) & 15, nr = nreg ? nreg : 16;
         if (flg == 0 && nloop) {
-            if (pre) return (uint16_t)(t | GSP_DRAWS);
+            if (pre) return 1;
             for (uint32_t r = 0; r < nr; r++) {
                 uint32_t id = (uint32_t)(regs >> (4 * r)) & 15;
-                if (id == 0 || id == 4 || id == 5) return (uint16_t)(t | GSP_DRAWS);   /* PRIM, XYZF2, XYZ2 */
+                if (id == 0 || id == 4 || id == 5) return 1;   /* PRIM, XYZF2, XYZ2 */
                 if (id == 14 && n + 1 + r < nq) {  /* A+D: its address */
                     uint32_t a = d[16 * (size_t)(n + 1 + r) + 8];
-                    if (a == 0x00 || a == 0x04 || a == 0x05) return (uint16_t)(t | GSP_DRAWS);
+                    if (a == 0x00 || a == 0x04 || a == 0x05) return 1;
                 }
             }
         }
         n += 1 + (flg == 0 ? nloop * nr : flg == 1 ? (nloop * nr + 1) / 2 : nloop);
     }
-    return t;
+    return 0;
+}
+
+/* the class of a transfer that does not draw: the GIF stream walked with each path's tag state kept across transfers
+   (a transfer may begin inside the previous one's data), as the B2 shadow reads it (ff12_b2.c reg / qword) */
+static struct { uint32_t rem, flg, nr, ri; uint64_t regs; } gwt[4];
+enum { GC_REGS, GC_IMAGE, GC_OTHER, GC_DRAWS, GC_N };
+static const uint16_t gc_bits[GC_N] = {0, GSP_IMAGE, GSP_OTHER, GSP_DRAWS};
+enum { GF_UP = 1, GF_CLUT = 2, GF_REGL = 4, GF_COPY = 8, GF_VTX = 16, GF_ODD = 30 };   /* (other: the causes) */
+/* the VIF1 side's counts while a window is open (reset when one opens: a debug count, not synchronised) */
+static uint64_t gc_pk[GC_N], gc_qw[GC_N], gc_up, gc_cont, gc_why[4], gc_moved, gc_moved_qw;   /* gc_why: other packets by cause (CLUT, REGLIST, copy, vertex) */
+static unsigned gw_reg(uint32_t a, uint64_t v)    /* a register write: the B2 shadow's barriers */
+{
+    switch (a) {
+    case 0x00: case 0x04: case 0x05: case 0x0c: case 0x0d: return GF_VTX;    /* PRIM / vertex past a first loop */
+    case 0x53: return (v & 3) == 0 ? GF_UP : GF_COPY;   /* TRXDIR: host->local, or a GS copy / read-back */
+    case 0x54: return GF_UP;                       /* HWREG */
+    case 0x06: case 0x07: case 0x16: case 0x17: return (v >> 61) & 7 ? GF_CLUT : 0;   /* TEX0 / TEX2 loading a CLUT */
+    default: return 0;
+    }
+}
+static unsigned gif_walk(int path, const uint8_t *d, uint32_t nq, uint32_t *nup)
+{
+    unsigned f = 0;
+    for (uint32_t i = 0; i < nq;) {
+        uint32_t *rem = &gwt[path].rem;
+        if (!*rem) {                               /* a GIF tag */
+            uint64_t g;
+            memcpy(&g, d + 16 * (size_t)i, 8);
+            memcpy(&gwt[path].regs, d + 16 * (size_t)i + 8, 8);
+            uint32_t nloop = (uint32_t)(g & 0x7FFF), flg = (uint32_t)(g >> 58) & 3, nreg = (uint32_t)(g >> 60) & 15;
+            uint32_t nr = nreg ? nreg : 16;
+            gwt[path].flg = flg; gwt[path].nr = nr; gwt[path].ri = 0;
+            *rem = flg == 0 ? nloop * nr : flg == 1 ? (nloop * nr + 1) / 2 : nloop;
+            if (nloop && flg >= 2) { f |= GF_UP; ++*nup; }
+            if (nloop && flg == 1) f |= GF_REGL;   /* REGLIST */
+            i++;
+            continue;
+        }
+        if (gwt[path].flg) {                        /* IMAGE / REGLIST data */
+            uint32_t m = nq - i < *rem ? nq - i : *rem;
+            f |= gwt[path].flg >= 2 ? GF_UP : GF_REGL;
+            *rem -= m;
+            i += m;
+            continue;
+        }
+        uint32_t id = (uint32_t)(gwt[path].regs >> (4 * gwt[path].ri)) & 15;   /* PACKED: one register */
+        const uint8_t *q = d + 16 * (size_t)i;
+        uint64_t lo;
+        memcpy(&lo, q, 8);
+        if (id == 14) f |= gw_reg(q[8], lo);
+        else if (id == 12 || id == 13) f |= GF_VTX;
+        else if (id == 6 || id == 7) f |= gw_reg(id, lo);
+        if (++gwt[path].ri == gwt[path].nr) gwt[path].ri = 0;
+        --*rem;
+        i++;
+    }
+    return f;
+}
+
+/* the VIF1 side: a DIRECT / PATH3 transfer's tag (the last program's slot, its path, its class) */
+uint16_t ff12_gsp_gif_tag(int path, const uint8_t *d, uint32_t nq)
+{
+    uint16_t t = (uint16_t)((path == 2 ? GSP_DIRECT : GSP_PATH3) | ff12_gsp_last);
+    uint32_t nup = 0;
+    uint32_t skip = gwt[path & 3].rem < nq ? gwt[path & 3].rem : nq;   /* (begun inside a tag's data: its tags after it) */
+    unsigned f = gif_walk(path & 3, d, nq, &nup);
+    int dr = gif_draws(d + 16 * (size_t)skip, nq - skip);
+    int c = dr ? GC_DRAWS : f & GF_UP ? GC_IMAGE : f & GF_ODD ? GC_OTHER : GC_REGS;
+    if (ff12_gsp_act) { gc_pk[c]++; gc_qw[c] += nq; gc_up += nup; gc_cont += skip != 0;
+                        if (skip && dr != gif_draws(d, nq)) { gc_moved++; gc_moved_qw += nq; }   /* (the old rule) */
+                        if (c == GC_OTHER) for (int k = 0; k < 4; k++) gc_why[k] += (f >> (k + 1)) & 1; }
+    return (uint16_t)(t | gc_bits[c]);
 }
 
 int ff12_gsp_skip_draw(uint32_t prim, uint64_t tex0)
 {
     uint16_t tag = ff12_gsp_tag;
     if (tag < GSP_SLOTS && skip_slot[tag]) return 1;
-    if ((tag & GSP_DRAWS) && (((tag & 0x3000u) == GSP_DIRECT && sk_direct) || ((tag & 0x3000u) == GSP_PATH3 && sk_path3)))
+    if (GSP_CLS(tag) == GSP_DRAWS && (((tag & 0x3000u) == GSP_DIRECT && sk_direct) || ((tag & 0x3000u) == GSP_PATH3 && sk_path3)))
         return 1;
     if (sk_ntbp && (prim & 16)) {
         uint32_t tbp = (uint32_t)(tex0 & 0x3FFF);
@@ -288,10 +359,12 @@ static const char *tag_name(uint16_t tag, char *b, size_t n)
     if (tag == GSP_OUT) return "(not GS work: idle / the rest)";
     if (tag == GSP_PRESENT) return "(present)";
     if (tag == GSP_FRAME) return "(vblank block / store)";
-    const char *pre = kind == GSP_DIRECT ? (tag & GSP_DRAWS ? "DIRECT draws after " : "DIRECT after ")
-                    : kind == GSP_PATH3 ? (tag & GSP_DRAWS ? "PATH3 draws after " : "PATH3 after ") : "";
-    if (!s) snprintf(b, n, "%s(no program yet)", pre);
-    else snprintf(b, n, "%s%016llx@%x%s", pre, (unsigned long long)prog[s].img, prog[s].addr,
+    unsigned c = GSP_CLS(tag);
+    const char *cl = c == GSP_DRAWS ? " draws" : c == GSP_IMAGE ? " IMAGE" : c == GSP_OTHER ? " other" : " regs";
+    const char *pre = kind == GSP_DIRECT ? "DIRECT" : kind == GSP_PATH3 ? "PATH3" : "";
+    if (!kind) cl = "";
+    if (!s) snprintf(b, n, "%s%s%s(no program yet)", pre, cl, kind ? " after " : "");
+    else snprintf(b, n, "%s%s%s%016llx@%x%s", pre, cl, kind ? " after " : "", (unsigned long long)prog[s].img, prog[s].addr,
                   !kind ? (prog[s].nat ? " N" : " T") : "");
     return b;
 }
@@ -375,6 +448,30 @@ static void report(long long from, long long n, uint64_t frame)
                        g->key[q].prims, g->key[q].px, "");
         }
     }
+    /* the DIRECT / PATH3 packets by class: GS-side time (their rows summed), the VIF1 side's packets and quadwords, IMAGE
+       tags begun, IMAGE bytes at the GS (the first three: the old "DIRECT / PATH3 after" rows, uploads / regs) */
+    uint64_t cns[GC_N] = {0}, cimg[GC_N] = {0};
+    for (int i = 0; i < nrow; i++) {
+        unsigned kind = rtag[i] & 0x3000u, c = GSP_CLS(rtag[i]);
+        if (kind != GSP_DIRECT && kind != GSP_PATH3) continue;
+        int k = c == GSP_DRAWS ? GC_DRAWS : c == GSP_IMAGE ? GC_IMAGE : c == GSP_OTHER ? GC_OTHER : GC_REGS;
+        cns[k] += rows[i].ns;
+        cimg[k] += rows[i].img_bytes;
+    }
+    LOG("GSPROG f%lld split DIRECT+PATH3: uploads/regs %.2f ms = register-only %.2f ms, %llu packets (%llu qw), IMAGE %llu KB "
+        "| IMAGE %.2f ms, %llu packets (%llu qw), %llu uploads, IMAGE %llu KB | other %.2f ms, %llu packets (%llu qw), "
+        "IMAGE %llu KB; draws %.2f ms, %llu packets (%llu qw); packets begun inside a GIF tag's data %llu (draws by the "
+        "old rule changed %llu, %llu qw); other by cause: CLUT load %llu, REGLIST %llu, GS copy / read-back %llu, vertex %llu%s\n",
+        from,
+        (cns[GC_REGS] + cns[GC_IMAGE] + cns[GC_OTHER]) / 1e6, cns[GC_REGS] / 1e6, (unsigned long long)gc_pk[GC_REGS],
+        (unsigned long long)gc_qw[GC_REGS], (unsigned long long)(cimg[GC_REGS] >> 10), cns[GC_IMAGE] / 1e6,
+        (unsigned long long)gc_pk[GC_IMAGE], (unsigned long long)gc_qw[GC_IMAGE], (unsigned long long)gc_up,
+        (unsigned long long)(cimg[GC_IMAGE] >> 10), cns[GC_OTHER] / 1e6, (unsigned long long)gc_pk[GC_OTHER],
+        (unsigned long long)gc_qw[GC_OTHER], (unsigned long long)(cimg[GC_OTHER] >> 10), cns[GC_DRAWS] / 1e6,
+        (unsigned long long)gc_pk[GC_DRAWS], (unsigned long long)gc_qw[GC_DRAWS], (unsigned long long)gc_cont,
+        (unsigned long long)gc_moved, (unsigned long long)gc_moved_qw, (unsigned long long)gc_why[0],
+        (unsigned long long)gc_why[1], (unsigned long long)gc_why[2], (unsigned long long)gc_why[3],
+        nrow >= RMAX ? " (table full: rows left out)" : "");
     /* the states over all sources, the most pixels first (40) */
     static uint8_t sd[SMAX + 1];
     memset(sd, 0, sizeof sd);
@@ -415,6 +512,7 @@ void ff12_gsp_tick(uint64_t frame)
     memset(&gst[SMAX], 0, sizeof gst[SMAX]);
     memset(gpu_us, 0, sizeof gpu_us);
     reads = 0;
+    memset(gc_pk, 0, sizeof gc_pk); memset(gc_qw, 0, sizeof gc_qw); gc_up = gc_cont = gc_moved = gc_moved_qw = 0; memset(gc_why, 0, sizeof gc_why);
     t_open = t_last = now_ns();
     ff12_gsp_act = 1;
     ff12_gsp_row()->items++;
