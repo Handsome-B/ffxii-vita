@@ -802,10 +802,16 @@ HLE_FN(ff12_c_envdraw)
 /* 0026a920: the map object's one-time set-up after a map load (fn_00266818 calls it when G+0x420 is set, then clears
    it); --cenv: every cached mesh is dropped (a new area's meshes can sit at the old ones' addresses and lengths) */
 void GUEST_FN(ff12_c_mapsetup)(R5900Ctx *c);
+extern void hle_vita_mem_log(const char *why) __attribute__((weak));   /* (the Vita core's; absent on the host) */
 HLE_FN(ff12_c_mapsetup)
 {
     uint32_t obj = ARG(0);
     GUEST_FN(ff12_c_mapsetup)(c);
+    if (hle_vita_mem_log) {                        /* Vita: the system's free memory at every map load (VITA mem:) */
+        char why[64];
+        snprintf(why, sizeof why, "map load f%llu (object %08x)", (unsigned long long)hle_frame, (unsigned)obj);
+        hle_vita_mem_log(why);
+    }
     if (cenv_live < 0) cenv_live = ff12_cenv_mode() > 0;
     if (cenv_live) ff12_cenv_mapload(obj);
 }

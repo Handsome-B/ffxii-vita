@@ -261,8 +261,16 @@ static SceGxmRenderTarget *target_for(int w, int h)
     rp.multisampleMode = SCE_GXM_MULTISAMPLE_NONE;
     rp.driverMemBlock = -1;
     SceGxmRenderTarget *t = NULL;
-    int e = sceGxmCreateRenderTarget(&rp, &t);
-    if (e < 0) { LOG("GPU: sceGxmCreateRenderTarget %dx%d: %08x\n", w, h, (unsigned)e); return NULL; }
+    int e = sceGxmCreateRenderTarget(&rp, &t);     /* (its driver memory: a block of main memory, made here) */
+    if (e < 0) {                                   /* no target: the caller's BeRt would be drawn into as NULL */
+        LOG("GPU: sceGxmCreateRenderTarget %dx%d: %08x\n", w, h, (unsigned)e);
+        static char what[48];
+        snprintf(what, sizeof what, "sceGxmCreateRenderTarget %dx%d", w, h);
+        hle_vita_mem_fatal(what, 0, e);
+    }
+    char why[48];
+    snprintf(why, sizeof why, "render target %dx%d made (%d sizes)", w, h, nts + 1);
+    hle_vita_mem_log(why);
     ts[nts].w = w; ts[nts].h = h; ts[nts].t = t;
     nts++;
     return t;
@@ -853,7 +861,7 @@ int be_init(void)
 
     /* memory: the vertex arena, the heaps (smaller when the system has less) */
     SceUID uid;
-    arena = hle_gxm_mem_alloc(SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_NC_RW, ARENA_SIZE, &uid);
+    arena = hle_gxm_mem_alloc_named(SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_NC_RW, ARENA_SIZE, &uid, "ff12_vertices");
     if (!arena) { LOG("GPU: no memory for vertex data\n"); return 0; }
     seq_idx = (uint16_t *)arena;
     for (int i = 0; i < SEQ_N; i++) seq_idx[i] = (uint16_t)i;
@@ -869,13 +877,14 @@ int be_init(void)
         unsigned type = (i == 1 && ff12_gpu_rtmem) ? SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_NC_RW
                                                     : SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW;
         for (size_t sz = want[i]; sz >= (4u << 20) && !hs[i]->base; sz /= 2) {
-            hs[i]->base = hle_gxm_mem_alloc(type, sz, &uid);
+            hs[i]->base = hle_gxm_mem_alloc_named(type, sz, &uid, i ? "ff12_rtheap" : "ff12_texheap");
             hs[i]->size = sz;
         }
         if (!hs[i]->base) { LOG("GPU: no memory for the %s heap\n", hs[i]->name); return 0; }
         LOG("GPU: %s heap: %u KB of %s\n", hs[i]->name, (unsigned)(hs[i]->size >> 10),
             type == SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW ? "CDRAM" : "main memory");
     }
+    hle_vita_mem_log("GPU back-end ready (vertex arena, heaps)");
     return 1;
 }
 
@@ -893,18 +902,31 @@ BeTex *be_tex_new(int w, int h, int fmt, const void *px)
 }
 
 /* textures written in part while the GPU may read them get a copy in main memory (cached): their next such write copies
-   the old contents into the new memory from it, not from CDRAM (~64 MB/s for the CPU to read; a 1 MB atlas: ~16 ms) */
-#define SHADOW_HEAP (24u << 20)                    /* their own block of cached main memory (a buddy heap) */
+   the old contents into the new memory from it, not from CDRAM (~64 MB/s for the CPU to read; a 1 MB atlas: ~16 ms).
+   The block comes from the physically contiguous pool first (cached like main memory, otherwise unused): taken from
+   main memory it left 7 MB of that after the first map load, and the system's own allocations then failed */
+#define SHADOW_HEAP (24u << 20)                    /* their own block of cached memory (a buddy heap) */
 static size_t sh_bytes;
 static int sh_state;                               /* 0 not yet, 1 there, -1 no memory for it */
 static void *sh_take(size_t sz, int *cls)
 {
     if (!sh_state) {
-        SceUID id = sceKernelAllocMemBlock("ff12_texcopies", SCE_KERNEL_MEMBLOCK_TYPE_USER_RW, SHADOW_HEAP, NULL);
-        void *b = NULL;
-        if (id >= 0 && sceKernelGetMemBlockBase(id, &b) >= 0 && b) { shheap.base = b; shheap.size = SHADOW_HEAP; sh_state = 1; }
-        else sh_state = -1;
-        LOG("GPU: texture copies in main memory: %s\n", sh_state > 0 ? "24 MB" : "no memory");
+        static const unsigned types[2] = {SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_PHYCONT_RW, SCE_KERNEL_MEMBLOCK_TYPE_USER_RW};
+        static const char *const tname[2] = {"phycont", "main"};
+        SceUID id = -1;
+        int k = 0;
+        for (; k < 2; k++) {
+            void *b = NULL;
+            id = sceKernelAllocMemBlock("ff12_texcopies", types[k], SHADOW_HEAP, NULL);
+            if (id >= 0 && sceKernelGetMemBlockBase(id, &b) >= 0 && b) { shheap.base = b; shheap.size = SHADOW_HEAP; break; }
+            LOG("GPU: texture copies: no 24 MB of %s memory (%08x)\n", tname[k], (unsigned)id);
+            if (id >= 0) sceKernelFreeMemBlock(id);
+        }
+        sh_state = shheap.base ? 1 : -1;
+        if (sh_state > 0) LOG("GPU: texture copies: 24 MB of %s memory (%08x)\n", tname[k], (unsigned)id);
+        else LOG("GPU: texture copies: no memory (copied from CDRAM)\n");
+        hle_vita_mem_log(sh_state < 0 ? "texture copies NOT made" : k == 0 ? "texture copies (24 MB, phycont) made"
+                                                                          : "texture copies (24 MB, main) made");
     }
     if (sh_state < 0) return NULL;
     void *q = heap_take(&shheap, sz, cls);
@@ -1634,8 +1656,11 @@ void *be_static_mem(size_t bytes)
     if (cs_mem) return bytes <= cs_size ? cs_mem : NULL;
     SceUID uid;
     size_t sz = ALIGN(bytes, 1u << 20);
-    cs_mem = hle_gxm_mem_alloc(SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_NC_RW, sz, &uid);
+    /* CDRAM first (the CPU only writes it, the GPU reads it faster there); main memory is the scarce pool */
+    int in_cdram = (cs_mem = hle_gxm_mem_alloc_named(SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW, sz, &uid, "ff12_cenv")) != NULL;
+    if (!cs_mem) cs_mem = hle_gxm_mem_alloc_named(SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_NC_RW, sz, &uid, "ff12_cenv");
     cs_size = cs_mem ? sz : 0;
+    hle_vita_mem_log(!cs_mem ? "cenv arena NOT made (cenv off)" : in_cdram ? "cenv arena made (CDRAM)" : "cenv arena made (main)");
     return cs_mem;
 }
 void be_static_reset(void)
