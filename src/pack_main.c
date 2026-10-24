@@ -927,7 +927,9 @@ HLE_FN(ff12_snd_cmd)
    far ahead the input is read, bytes, default 512),
    --c3 1 (option C, C3: the light masks' ground projection approximate and cheaper - each caster's mask kept in a
    snapshot, its receiver triangles outside the mask's footprint dropped, all casters' projections drawn together before
-   the next draw into the frame instead of one return to the frame per caster; default 0, host FF12_C3=1; ff12_gpu.c),
+   the next draw into the frame instead of one return to the frame per caster; 2 as 1, and the 64 x 64 masks drawn in
+   one atlas - every caster's silhouette into its slot, the blur / shuffle / tint of all waiting slots replayed as a few
+   draws before the projections; default 0, host FF12_C3=N; ff12_gpu.c),
    --cenv N (option C, C2-lite: 1 the environment's plain meshes drawn from geometry decoded once per area - kept in a
    GPU arena, named by B2 records of kind 3 - instead of their VIF streams through VU1 (needs --nativevs 1; best with
    --b2); 2 (check) predicted and compared with the VU1 path's draws, nothing changes; default 0, host FF12_CENV=N;
@@ -1005,7 +1007,7 @@ static void ff12_config(void)
         cfg_o(ff12_csm2ovl, "FF12_CSM2OVL", FF12_DEF_CSM2OVL), cfg_o(ff12_vif1fast, "FF12_VIF1FAST", FF12_DEF_VIF1FAST),
         vfm, cfg_e(ff12_n2neon_opt, "FF12_N2NEON"), cfg_o(ff12_lmask, "FF12_LMASK", FF12_DEF_LMASK),
         cfg_o(ff12_gpu_shufsweep, "FF12_SHUFSWEEP", FF12_DEF_SHUFSWEEP), cfg_o(ff12_cenv_opt, "FF12_CENV", FF12_DEF_CENV),
-        ff12_gpu_c3_on());
+        (ff12_gpu_c3_on(), ff12_c3));
 }
 #ifdef HLE_VITA
 /* the core's Vita options this game defaults (defaults reset 2026-10-23; args.txt overrides them: --paced 0,

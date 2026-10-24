@@ -47,7 +47,7 @@ int ff12_gpu_display_tex(uint64_t dispfb, int w, int h, uintptr_t *tex, float uv
 /* the display buffer read back as RGB (host dumps); 0 = not a GPU buffer */
 int ff12_gpu_display_rgb(uint64_t dispfb, uint8_t *rgb, int w, int h);
 
-/* --c3 1 (host FF12_C3=1, default 0): the light masks' ground projection deferred and drawn approximately (ff12_gpu.c) */
+/* --c3 1 (host FF12_C3=1, default 0): the light masks' ground projection deferred and drawn approximately; 2: the masks in one atlas too (ff12_gpu.c) */
 extern int ff12_c3;
 int ff12_gpu_c3_on(void);
 
