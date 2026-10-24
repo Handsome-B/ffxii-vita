@@ -771,6 +771,16 @@ void ff12_intake_stats(void)
             (unsigned long long)ck_st[1], (unsigned long long)ck_st[2], (unsigned long long)ck_st[3],
             (unsigned long long)ck_st[4], (unsigned long long)ck_st[5], (unsigned long long)ck_st[7],
             (unsigned long long)(ck_st[6] >> 10), (unsigned long long)(ck_bytes >> 10));
+    {
+        extern int ff12_upskip;
+        extern uint64_t ff12_usk_st[6], ff12_usk_gst[4];
+        if (ff12_upskip > 0)
+            LOG("GS upskip (--upskip %d): skipped %llu (%llu KB), taken late %llu (other data at the end) + %llu (incomplete); "
+                "checks: no / another record %llu, written since %llu, busy %llu; tried %llu, no hint at TRXDIR %llu\n", ff12_upskip,
+                (unsigned long long)ff12_usk_st[0], (unsigned long long)(ff12_usk_st[1] >> 10), (unsigned long long)ff12_usk_st[2],
+                (unsigned long long)ff12_usk_st[3], (unsigned long long)ff12_usk_gst[1], (unsigned long long)ff12_usk_gst[2],
+                (unsigned long long)ff12_usk_gst[3], (unsigned long long)ff12_usk_st[4], (unsigned long long)ff12_usk_st[5]);
+    }
     if (tm_state > 0)
         LOG("GS texmgr (--texmgr %d): producer references %llu (%llu KB not copied on), copies on write %llu, copies made "
             "%llu, check mismatches %llu; GS side: captures by reference %llu (%llu KB not copied), copied %llu; copies "

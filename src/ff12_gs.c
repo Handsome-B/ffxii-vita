@@ -1115,11 +1115,20 @@ static int lazyq(void)
 /* a host -> local transfer begins (TRXDIR): the destination becomes memory's, and the capture of its data for the
    GPU (pending or written at once); tpath / tord: its PATH and number there (--b2tex: also run late for a deferred
    transfer, its registers set as they were) */
+static int usk_try(int tpath, uint32_t tord);
+static int usk_live;                               /* --upskip: the transfer in progress is skipped (data captured only) */
+static uint32_t cap_G;                             /* --upskip: the write generation of the capture's TRXDIR (0: none) */
 static void trx_dir0(int tpath, uint32_t tord)
 {
     uint64_t bb = gs_regs.bitbltbuf, rg = gs_regs.trxreg;
+    cap_G = 0;
+    if (usk_try(tpath, tord)) return;
     ff12_gpu_mem_written((uint32_t)((bb >> 32) & 0x3FFF), (uint32_t)((bb >> 48) & 63), (int)((bb >> 56) & 63), trx_x,
                          trx_y, (int)(rg & 4095), (int)((rg >> 32) & 4095));
+    {
+        extern uint32_t ff12_gpu_upskip_gen(void);
+        cap_G = ff12_gpu_upskip_gen();
+    }
     cap_len = 0;
     if (ff12_gpu_on) {                         /* capture the data linearly for the GPU's textures */
         size_t n = ((size_t)(rg & 4095) * (size_t)((rg >> 32) & 4095) * (size_t)psm_bits((int)((bb >> 56) & 63)) + 7) / 8;
@@ -1474,6 +1483,87 @@ void gs_b2t_need_all(int why)
     uint64_t pm[8];
     memset(pm, 0xFF, sizeof pm);
     b2t_need_pm(pm, why);
+}
+/* ---- --upskip 1 (host FF12_UPSKIP=1; default 0): a host -> local transfer whose bytes its destination holds already
+   (the same destination and size, the same --intake hash as the transfer that last wrote it there, and nothing has
+   written those blocks or pages since: ff12_gpu_upskip_ok) is skipped whole - no flush of the queued draws, no page
+   versions (no texture invalidation, no render-target page re-uploads), no swizzle, no pending transfer. Its data are
+   captured only; at the end the hint is taken (all of the data from that PATH) and everything checked again with the
+   hash (at the TRXDIR the hint is often not there yet: the producer has not seen the data), else (and when
+   another TRXDIR comes first) the GS model takes it as b2t_abort does: as a transfer begun then, with its data. */
+int ff12_upskip = -1;
+uint64_t ff12_usk_st[6];                           /* [0] skipped, [1] their bytes, [2] taken late (end: other data),
+                                                      [3] taken late (incomplete) */
+int ff12_gpu_upskip_ok(uint64_t bb, uint64_t pos, uint64_t rg, uint64_t H, int hk);
+static int usk_on(void)
+{
+    if (ff12_upskip < 0) { const char *e = getenv("FF12_UPSKIP"); ff12_upskip = e ? atoi(e) : 0; }
+    return ff12_upskip > 0;
+}
+static int usk_try(int tpath, uint32_t tord)
+{
+    if (!ff12_gpu_on || !usk_on() || !tord || (tpath != 2 && tpath != 3) || b2t_on() || !ff12_intake_on()) return 0;
+    uint64_t bb = gs_regs.bitbltbuf, rg = gs_regs.trxreg, pos = gs_regs.trxpos;
+    size_t n = ((size_t)(rg & 4095) * (size_t)((rg >> 32) & 4095) * (size_t)psm_bits((int)((bb >> 56) & 63)) + 7) / 8;
+    uint64_t H = 0;
+    if (!n || n > (8u << 20)) return 0;
+    ff12_usk_st[4]++;
+    /* the hint is there when the producer has the whole transfer already; else the data's hash is checked at the end */
+    int hk = ff12_intake_take(tpath, tord, bb, pos, rg, n, &H);
+    if (!hk) ff12_usk_st[5]++;
+    if (n > cap_max) { free(cap); cap = malloc(n); cap_max = cap ? n : 0; }
+    if (!cap) return 0;
+    if (!ff12_gpu_upskip_ok(bb, pos, rg, H, hk)) return 0;
+    cap_len = n; cap_n = 0; cap_bb = bb; cap_rg = rg; cap_pos = pos;
+    cap_path = tpath; cap_ord = tord; cap_pure = 1;
+    cap_defer = 0;
+    usk_live = 1;
+    return 1;
+}
+/* a skipped transfer is not (another TRXDIR before its end; or at its end, the hint does not hold): the GS model takes
+   it now as a transfer begun here, with the data so far (then the rest as it comes) */
+static void usk_abort(void)
+{
+    usk_live = 0;
+    size_t n = cap_n < cap_len ? cap_n : cap_len;
+    uint8_t *tmp = n ? malloc(n) : NULL;
+    if (tmp) memcpy(tmp, cap_ref ? cap_rp : cap, n);
+    else n = 0;
+    if (cap_ref) { ff12_tm_unref(cap_ref); cap_ref = NULL; }
+    uint64_t sr[4] = {gs_regs.bitbltbuf, gs_regs.trxpos, gs_regs.trxreg, gs_regs.trxdir};
+    TmBuf *sgref = gif_ref;
+    int sfeed = trx_feed, sgp = gif_cur_path, path = cap_path, pure = cap_pure;
+    gs_regs.bitbltbuf = cap_bb; gs_regs.trxpos = cap_pos; gs_regs.trxreg = cap_rg; gs_regs.trxdir = 0;
+    trx_x = (int)((cap_pos >> 32) & 2047); trx_y = (int)((cap_pos >> 48) & 2047);
+    trx_active = 1; trx_nbits = 0; trx_bits = 0; cap_defer = 0;
+    cap_len = 0;
+    gif_cur_path = path;
+    int son = ff12_upskip;
+    ff12_upskip = 0;                               /* (not skipped again) */
+    trx_dir0(path, cap_ord);
+    ff12_upskip = son;
+    gif_ref = NULL; trx_feed = pure ? path : -1;
+    if (n) trx_data(tmp, (uint32_t)n);
+    free(tmp);
+    gs_regs.bitbltbuf = sr[0]; gs_regs.trxpos = sr[1]; gs_regs.trxreg = sr[2]; gs_regs.trxdir = sr[3];
+    gif_ref = sgref; trx_feed = sfeed; gif_cur_path = sgp;
+}
+/* a skipped transfer's data are all here */
+static void usk_finish(void)
+{
+    uint64_t H2;
+    if (cap_pure && ff12_intake_take(cap_path, cap_ord, cap_bb, cap_pos, cap_rg, cap_len, &H2) &&
+        ff12_gpu_upskip_ok(cap_bb, cap_pos, cap_rg, H2, 1)) {   /* (checked again: anything in between counts) */
+        usk_live = 0;
+        ff12_usk_st[0]++;
+        ff12_usk_st[1] += cap_len;
+        cap_len = 0;
+        if (cap_ref) { ff12_tm_unref(cap_ref); cap_ref = NULL; }
+        trx_active = 0;
+        return;
+    }
+    ff12_usk_st[2]++;
+    usk_abort();
 }
 /* TRXDIR of a host -> local transfer: deferred (1), or 0 (the caller runs trx_dir0) */
 static int b2t_defer(int tpath, uint32_t tord)
@@ -1928,6 +2018,8 @@ static int b2t_clut(uint32_t cbp, int rpsm, int w, int h, const uint8_t **lin, i
 static void trx_start(void)
 {
     if (def_cap) b2t_abort();                      /* (--b2tex: the transfer before never completed) */
+    if (usk_live) { ff12_usk_st[3]++; usk_abort(); }   /* (--upskip: the skipped one before never completed) */
+    cap_G = 0;
     uint64_t pos = gs_regs.trxpos;
     int tpath = gif_cur_path;
     uint32_t tord = tpath == 2 || tpath == 3 ? ++trx_ord[tpath] : 0;
@@ -2046,13 +2138,14 @@ static void trx_data(const uint8_t *p, uint32_t nbytes)
         }
         cap_n += k;
     }
-    if (!cap_defer) {
+    if (!cap_defer && !usk_live) {
         trx_data_mem(p, nbytes);
         gs_need_bytes[9] += nbytes;
         if (dw_on && trx_y >= (int)((gs_regs.trxpos >> 48) & 2047) + (int)((gs_regs.trxreg >> 32) & 4095)) dw_on = 0;
     }
     if (cap_len && cap_n >= cap_len) {
         if (def_cap) { b2t_finish(); return; }     /* --b2tex: deferred, whole */
+        if (usk_live) { usk_finish(); return; }    /* --upskip: skipped (or taken late) */
         uint64_t bb = cap_bb, rg = cap_rg, pos = cap_pos;
         size_t len = cap_len;
         cap_len = 0;
@@ -2060,6 +2153,10 @@ static void trx_data(const uint8_t *p, uint32_t nbytes)
         else if (ff12_intake_on()) {               /* the hash the producer made of these bytes, if it did */
             ff12_img_hint_ok = cap_pure && ff12_intake_take(cap_path, cap_ord, bb, pos, rg, len, &ff12_img_hint);
             ff12_in_trx[ff12_img_hint_ok ? 3 : 4]++;
+            if (ff12_img_hint_ok && cap_G && ff12_upskip > 0 && !b2t_on()) {   /* --upskip: what the destination holds */
+                extern void ff12_gpu_upskip_note(uint64_t bb, uint64_t pos, uint64_t rg, uint64_t H, uint32_t G);
+                ff12_gpu_upskip_note(bb, pos, rg, ff12_img_hint, cap_G);
+            }
         }
         TmBuf *ref = cap_ref;
         const uint8_t *cd = ref ? cap_rp : cap;
