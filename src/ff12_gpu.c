@@ -114,6 +114,14 @@ static int nbv, nnv;                               /* (the batch: its GS / nativ
 static void shuf_flush(void);
 static void gsp_flushed(int why, uint64_t draws, uint64_t verts);   /* (--gsprog, below) */
 #define SHUF_SYNC() (shuf_n ? shuf_flush() : (void)0)
+static int c3_nseg, c3_in, c3_other = 1;           /* --c3 (ff12_gpu_c3_on, below); c3_other: drawn since */
+static inline void c3_before(uint64_t frame, uint64_t tex0);
+static inline void c3_before_page(uint32_t bp);
+static inline void c3_before_all(void);
+static struct BeRt *c3_ov;                         /* the flush's texture instead of TEX0's (a light mask's snapshot) */
+static int c3_ovw, c3_ovh;
+static float c3_bb[4];                             /* its triangles' box (window pixels): the pages marked drawn */
+static int c3_bbv;
 #ifndef HLE_VITA
 /* debug (host): FF12_SCENETRACE=<file>:<first frame>:<frames>: a model of the sceGxm back-end's scenes (one open scene;
    a draw into another target, a depth buffer change, a draw sampling its own target, a CPU read of a busy target, the
@@ -1838,6 +1846,7 @@ int ff12_gpu_copy(uint32_t sbp, uint32_t sbw, int spsm, int sx, int sy, uint32_t
                   int dy, int w, int h)
 {
     ff12_gs_ev++;                                  /* (B2: GS-side work) */
+    c3_before_page(sbp); c3_before_page(dbp);     /* (--c3) */
     static int off = -1;
     if (off < 0) off = getenv("FF12_NO_GPUCOPY") != NULL;
     if (ff12_gpu_on && !off && spsm == CT16 && dpsm == CT16 && sbp == dbp && !sx && !sy && dx == 8 && !dy && w == 8 &&
@@ -2116,6 +2125,7 @@ static void up_note(int p)
 
 void ff12_gpu_mem_written(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, int h)
 {
+    c3_before_page(bp);                            /* (--c3) */
     ff12_gs_ev++;                                  /* (B2: GS-side work) */
     if (!ff12_gpu_on) return;
     /* pages the GPU drew that the write covers only in part (a CLUT, a small texture next to a frame buffer) come
@@ -2477,6 +2487,7 @@ static void texpool_image(uint32_t bp, uint32_t bw, int psm, int x, int y, int w
 
 void ff12_gpu_image(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, int h, const uint8_t *data, size_t len)
 {
+    c3_before_page(bp);                            /* (--c3) */
     ff12_gs_ev++;                                  /* (B2: GS-side work) */
     PZ_SCOPE(gpuimg);
     if (!ff12_gpu_on) return;
@@ -2579,6 +2590,7 @@ void ff12_gpu_image(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, int 
 static void mem_read_(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, int h);
 void ff12_gpu_mem_read(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, int h)
 {
+    c3_before_page(bp);                            /* (--c3) */
     ff12_gs_ev++;                                  /* (B2: GS-side work) */
     if (!ff12_gpu_on) return;
     if (gs_b2t_ndef) gs_b2t_need(bp, bw, psm, x, y, w, h, 7);   /* (--b2tex: deferred transfers there first) */
@@ -3622,6 +3634,7 @@ void ff12_gpu_flush(void)
     fr_cur = FR_OTHER;
     SHUF_SYNC();
     if (!nbv && !nnv) return;
+    if (!c3_in) c3_other = 1;                      /* (--c3: a light mask may have changed) */
     int b2q = b2_q;
     b2_q = 0;
     if (b2q && !nbv && b2_fast(why)) return;     /* B2: the last B2 flush's state still holds */
@@ -3810,9 +3823,13 @@ void ff12_gpu_flush(void)
             if (all < 0) all = getenv("FF12_TFR_ALL") != NULL;
             if (all) tfr_cols = tfr_rows = 0;
         }
-        Rt *tr = tex_from_rt(k->tex0, &ox, &oy);
+        Rt *tr = c3_ov ? NULL : tex_from_rt(k->tex0, &ox, &oy);
         float bw, bh, ascale;
-        if (tr) {                                  /* a render target (the one drawn: the back-end copies it) */
+        if (c3_ov) {                               /* --c3: a light mask's snapshot */
+            d.tex_rt = c3_ov; bw = (float)c3_ovw; bh = (float)c3_ovh; ascale = 128.0f;
+            tw = 1 << ((k->tex0 >> 26) & 15); th = 1 << ((k->tex0 >> 30) & 15);
+            ox = oy = 0;
+        } else if (tr) {                                  /* a render target (the one drawn: the back-end copies it) */
             d.tex_rt = tr->be; bw = (float)tr->w; bh = (float)tr->h; ascale = 128.0f;
             if (((k->tex0 >> 20) & 63) == CT24) ascale = -(float)(k->texa & 255) - 1.0f;   /* alpha: TEXA.TA0 */
             tw = 1 << ((k->tex0 >> 26) & 15); th = 1 << ((k->tex0 >> 30) & 15);
@@ -4031,6 +4048,7 @@ void ff12_gpu_flush(void)
         else be_draw_native(&d, &nun, nvb, nn_v, nib, nn_i);
         bb_x0 = bb_y0 = -1e9f;
         bb_x1 = bb_y1 = 1e9f;
+        if (c3_ov && c3_bbv) { bb_x0 = c3_bb[0]; bb_y0 = c3_bb[1]; bb_x1 = c3_bb[2]; bb_y1 = c3_bb[3]; }   /* (--c3) */
     } else if (bv_placed) be_draw_batch(&d, bv, n, seq ? NULL : bi, seq ? n : ni, NULL);
     else if (seq) be_draw(&d, bv, n);
     else be_draw_i(&d, bv, n, bi, ni);
@@ -4266,6 +4284,7 @@ static void key_soft(void)
 }
 static void key_cur(Key *k, uint32_t prim, int ctxt)
 {
+    if (c3_nseg && !c3_in) c3_before(gs_regs.frame[ctxt], (prim & 16) ? gs_regs.tex0[ctxt] : 0);
     static int off = -1;
     if (off < 0) { const char *e = getenv("FF12_KEYCACHE"); off = e && !strcmp(e, "0"); }
     uint32_t bits = prim & (16 | 64 | 256);
@@ -5059,6 +5078,217 @@ static void gpu_tris_h_(uint32_t prim, int ctxt, const GsHVertex *v, int nv)
     }
 }
 
+/* ------------------------------------------------------------------ --c3 1: the light masks' projection, approximate
+   Option C stage C3 (RENDERER_C.md, ENGINE_MAP §7). The game draws each shadow caster's light mask (64 x 64: silhouette
+   into 1fc, 9-sprite blur into 1fe, channel shuffle, tint) and then projects it onto the ground by redrawing all the
+   visible receivers (f66ab@6e8, ff12_native6e8.c) into the frame: per caster a return to the frame target and a full
+   receiver redraw. With --c3 1 the VIF1 side marks the projection's native triangles (BeNative.par[3] = 3) and they are
+   not drawn as they come:
+   - per caster (a new one: anything else was drawn since the last marked call) its mask texture - the render target
+     TEX0 names - is copied into a snapshot of its own, once, when its first triangle is kept;
+   - a triangle whose three vertices' S/Q (or T/Q) all lie on one side of the mask ([0, 1]) is dropped: it samples only
+     the mask's border (no shadow) - the footprint cull;
+   - the kept triangles wait with their GS state (Key) and are drawn, each caster's from its snapshot, right before
+     the next draw into (or sampling) the frame target, a B2 / cenv record, a copy / read / upload touching it, or the
+     display: one return to the frame for all casters, the light masks' targets in between.
+   Approximate (the user's rule for effect passes, 2026-10-23): the casters' projections blend in the same order, but
+   a triangle sampling only the mask's clamped border is not drawn (no change where that border is 0, as the blur
+   leaves it), and the projection goes through the GPU form (as --native6e8 3: float-level differences). The GS model
+   sees the frame's pages drawn later (before anything reads or draws them). Default 0, host FF12_C3=1. */
+int ff12_c3 = -1;
+int ff12_gpu_c3_on(void)
+{
+    if (ff12_c3 < 0) { const char *e = getenv("FF12_C3"); ff12_c3 = e ? atoi(e) : 0; }
+    return ff12_c3 > 0;
+}
+#define C3_CAST 8                                  /* casters waiting at most (more: the first ones drawn) */
+#define C3_SEG 64                                  /* runs of triangles with one key */
+#define C3_V (3 * 8192)
+typedef struct { Key k, kr; BeNative u; uint32_t prim; int cast, v0, nv, bbv; float bb[4]; } C3Seg;
+static C3Seg c3s[C3_SEG];
+static int c3_nseg, c3_nv, c3_ncast, c3_in, c3_snapped[C3_CAST];
+static uint32_t c3_fbp, c3_fbw;
+static VtxN c3_v[C3_V];
+static BeRt *c3_snap[C3_CAST];
+static int c3_sw[C3_CAST], c3_sh[C3_CAST];
+static uint64_t c3_st[8];                          /* calls, triangles, kept, casters, snapshots, draws, batches, falls */
+static int c3_page_in(uint32_t page)               /* a page of the waiting projections' frame (RT_H rows) */
+{
+    uint32_t w = c3_fbw ? c3_fbw : 1;
+    return ((page - c3_fbp) & 511) < w * (RT_H / 32);
+}
+/* the waiting projections drawn; keep >= 0: that caster goes on (as caster 0, its snapshot kept) */
+static void c3_draw_k(int keep)
+{
+    if (c3_nseg) {
+        c3_in = 1;
+        fr_cur = FR_OTHER;
+        ff12_gpu_flush();                          /* (the queued batch: another target's) */
+        c3_st[5]++;
+        for (int s = 0; s < c3_nseg; s++) {
+            const C3Seg *g = &c3s[s];
+            if (!g->nv || !c3_snapped[g->cast]) continue;
+            c3_ov = c3_snap[g->cast]; c3_ovw = c3_sw[g->cast]; c3_ovh = c3_sh[g->cast];
+            c3_bbv = g->bbv; memcpy(c3_bb, g->bb, sizeof c3_bb);
+            for (int o = 0; o < g->nv;) {
+                int n = g->nv - o;
+                if (n > BATCH_V - BATCH_V % 3) n = BATCH_V - BATCH_V % 3;
+                fr_newkey();
+                bkey = g->k; bkr = g->kr; bkr_gen = kc_gen;
+                bkey_ok = 1; kc_eq = 0;
+                nun = g->u; nkind = 1;
+                memcpy(nvb, c3_v + g->v0 + o, (size_t)n * sizeof *c3_v);
+                for (int i = 0; i < n; i++) {
+                    nib[i] = (uint16_t)i;
+                    const VtxN *v = &c3_v[g->v0 + o + i];
+                    float q = v->q != 0.0f ? v->q : 1.0f, ss = (v->s + g->u.par[1]) / q, tt = (v->t + g->u.par[2]) / q;
+                    if (ss < ns0) ns0 = ss;
+                    if (ss > ns1) ns1 = ss;
+                    if (tt < nt0) nt0 = tt;
+                    if (tt > nt1) nt1 = tt;
+                }
+                nnv = n; nni = n;
+                stat_draws += (uint64_t)(n / 3);
+                ff12_gpu_flush();
+                c3_st[6]++;
+                o += n;
+            }
+            c3_ov = NULL;
+        }
+        bkey_ok = 0; kc_eq = 0; kc_ctxt = -1;     /* (the next draw: a key of its own) */
+        c3_in = 0;
+    }
+    c3_nseg = 0; c3_nv = 0; c3_ncast = 0; c3_other = 1;
+    if (keep >= 0) {
+        BeRt *t = c3_snap[0]; c3_snap[0] = c3_snap[keep]; c3_snap[keep] = t;
+        int a = c3_sw[0]; c3_sw[0] = c3_sw[keep]; c3_sw[keep] = a;
+        a = c3_sh[0]; c3_sh[0] = c3_sh[keep]; c3_sh[keep] = a;
+        c3_snapped[0] = c3_snapped[keep];
+        c3_ncast = 1; c3_other = 0;
+    }
+    static uint64_t last;
+    if (hle_frame >= last + 600) {
+        last = hle_frame;
+        LOG("C3 f%llu: projection calls %llu, casters %llu (snapshots %llu), triangles %llu kept %llu, draws %llu (%llu "
+            "batches), fallbacks %llu\n", (unsigned long long)hle_frame, (unsigned long long)c3_st[0],
+            (unsigned long long)c3_st[3], (unsigned long long)c3_st[4], (unsigned long long)c3_st[1],
+            (unsigned long long)c3_st[2], (unsigned long long)c3_st[5], (unsigned long long)c3_st[6],
+            (unsigned long long)c3_st[7]);
+    }
+}
+static void c3_draw(void) { c3_draw_k(-1); }
+/* the waiting projections drawn first if a draw into the frame `frame` (FRAME register) or sampling texture tex0 (0:
+   none) would see them */
+static inline void c3_before(uint64_t frame, uint64_t tex0)
+{
+    if (!c3_nseg || c3_in) return;
+    if ((uint32_t)(frame & 511) == c3_fbp || (tex0 && c3_page_in((uint32_t)(tex0 & 0x3FFF) >> 5))) c3_draw();
+}
+static inline void c3_before_page(uint32_t bp) { if (c3_nseg && !c3_in && c3_page_in(bp >> 5)) c3_draw(); }
+static inline void c3_before_all(void) { if (c3_nseg && !c3_in) c3_draw(); }
+/* a marked projection call's triangles: 1 taken (waiting or dropped), 0 drawn as any native call */
+static int c3_add(uint32_t prim, int ctxt, const BeNative *u0, const VtxN *v, int nv)
+{
+    int type = (int)(prim & 7), ntri = type == 3 ? nv / 3 : nv - 2;
+    if (ntri <= 0 || !(prim & 16)) return 0;
+    c3_in = 1;
+    if (nbv || nnv) { c3_other = 1; fr_cur = FR_OTHER; ff12_gpu_flush(); }   /* (the mask's last draw) */
+    Key k;
+    key_cur(&k, prim, ctxt);
+    Key kr = kcr;
+    c3_in = 0;
+    uint32_t fbp = (uint32_t)(k.frame & 511), fbw = (uint32_t)((k.frame >> 16) & 63);
+    if (c3_nseg && (fbp != c3_fbp || fbw != c3_fbw)) c3_draw();
+    c3_fbp = fbp; c3_fbw = fbw;
+    c3_st[0]++;
+    if (c3_other) {                                /* a new caster (its mask was drawn since) */
+        if (c3_ncast == C3_CAST) c3_draw();
+        c3_snapped[c3_ncast] = 0;
+        c3_ncast++;
+        c3_other = 0;
+        c3_st[3]++;
+    }
+    int tw = 1 << ((k.tex0 >> 26) & 15), th = 1 << ((k.tex0 >> 30) & 15);
+    float ls = (k.prim_bits & 256) ? (float)tw : 1.0f, lt = (k.prim_bits & 256) ? (float)th : 1.0f;
+    BeNative u = *u0;
+    u.par[3] = 0.0f;
+    int zpsm = (int)((k.zbuf >> 24) & 15) | 0x30;
+    u.xf[0] = (float)(gs_regs.xyoffset[ctxt] & 0xFFFF) / 16.0f;
+    u.xf[1] = (float)((gs_regs.xyoffset[ctxt] >> 32) & 0xFFFF) / 16.0f;
+    u.xf[2] = 0.5f - 1.0f / 64.0f;                 /* as gpu_native_tris_ */
+    u.xf[3] = zpsm == Z24 ? 1.0f / 16777216.0f : (zpsm == Z16 || zpsm == Z16S) ? 1.0f / 65536.0f : 1.0f / 4294967296.0f;
+    c3_st[1] += (uint64_t)ntri;
+    for (int t = 0; t < ntri; t++) {
+        int ci = c3_ncast - 1;
+        const VtxN *tv[3];
+        if (type == 3) { tv[0] = &v[3 * t]; tv[1] = &v[3 * t + 1]; tv[2] = &v[3 * t + 2]; }
+        else if (type == 5) { tv[0] = &v[0]; tv[1] = &v[t + 1]; tv[2] = &v[t + 2]; }
+        else { tv[0] = &v[t]; tv[1] = &v[t + 1]; tv[2] = &v[t + 2]; }
+        int lo_s = 0, hi_s = 0, lo_t = 0, hi_t = 0, bad = 0;
+        for (int i = 0; i < 3; i++) {
+            float q = tv[i]->q;
+            if (!(q > 0.0f)) { bad = 1; break; }
+            float s = (tv[i]->s + u.par[1]) / q, tt = (tv[i]->t + u.par[2]) / q;
+            lo_s += s < 0.0f; hi_s += s > ls; lo_t += tt < 0.0f; hi_t += tt > lt;
+        }
+        if (!bad && (lo_s == 3 || hi_s == 3 || lo_t == 3 || hi_t == 3)) continue;   /* outside the mask */
+        if (!c3_snapped[ci]) {                     /* the mask into this caster's snapshot (nothing of it waits yet) */
+            SHUF_SYNC();
+            uint32_t tbp = (uint32_t)(k.tex0 & 0x3FFF), tbw = (uint32_t)((k.tex0 >> 14) & 63);
+            int tpsm = (int)((k.tex0 >> 20) & 63);
+            if (ncpy_live) cpy_need(tbp, tbw, tpsm, 0, 0, tw, th);
+            int ox = 0, oy = 0;
+            Rt *tr = tw <= 1024 && th <= 1024 ? tex_from_rt(k.tex0, &ox, &oy) : NULL;
+            if (tr && (!c3_snap[ci] || c3_sw[ci] != tw || c3_sh[ci] != th)) {
+                if (c3_snap[ci]) be_rt_free(c3_snap[ci]);
+                c3_snap[ci] = be_rt_new(tw, th);
+                c3_sw[ci] = tw; c3_sh[ci] = th;
+            }
+            if (!tr || !c3_snap[ci]) {             /* (not a target's: this call drawn as it comes) */
+                c3_st[7]++;
+                if (c3_snap[ci] && !tr) { be_rt_free(c3_snap[ci]); c3_snap[ci] = NULL; c3_sw[ci] = c3_sh[ci] = 0; }
+                c3_draw();
+                return 0;                          /* (its triangles before this one were all outside: none waits) */
+            }
+            int cw = ox + tw > tr->w ? tr->w - ox : tw, ch = oy + th > tr->h ? tr->h - oy : th;
+            quad_copy(c3_snap[ci], tw, th, 0, 0, tr->be, tr->w, tr->h, ox, oy, cw, ch, 15, -1.0f);
+            c3_snapped[ci] = 1;
+            c3_st[4]++;
+        }
+        C3Seg *g = c3_nseg ? &c3s[c3_nseg - 1] : NULL;
+        int same = g && g->cast == ci && g->prim == (prim & ~7u) && !memcmp(&g->k, &k, sizeof k) &&
+                   !memcmp(&g->u, &u, sizeof u);
+        if ((!same && c3_nseg == C3_SEG) || c3_nv + 3 > C3_V) {   /* full: the waiting ones drawn, this caster on */
+            c3_st[7]++;
+            c3_draw_k(ci);
+            ci = 0;
+            same = 0;
+        }
+        if (!same) {
+            g = &c3s[c3_nseg++];
+            g->k = k; g->kr = kr; g->u = u; g->prim = prim & ~7u; g->cast = ci; g->v0 = c3_nv; g->nv = 0;
+            g->bbv = 1; g->bb[0] = g->bb[1] = 1e9f; g->bb[2] = g->bb[3] = -1e9f;
+        }
+        for (int i = 0; i < 3 && g->bbv; i++) {    /* the box: the vertex shader's window position (pixels) */
+            const VtxN *p = tv[i];
+            const float *m = u.m;
+            float X = m[0] * p->x + m[4] * p->y + m[8] * p->z + m[12] * p->w;
+            float Y = m[1] * p->x + m[5] * p->y + m[9] * p->z + m[13] * p->w;
+            float Wp = m[3] * p->x + m[7] * p->y + m[11] * p->z + m[15] * p->w;
+            if (!(Wp > 1e-6f)) { g->bbv = 0; break; }   /* (behind the eye: clipped by the GPU, box unknown) */
+            float wx = X / Wp - u.xf[0], wy = Y / Wp - u.xf[1];
+            if (wx - 1.0f < g->bb[0]) g->bb[0] = wx - 1.0f;
+            if (wy - 1.0f < g->bb[1]) g->bb[1] = wy - 1.0f;
+            if (wx + 1.0f > g->bb[2]) g->bb[2] = wx + 1.0f;
+            if (wy + 1.0f > g->bb[3]) g->bb[3] = wy + 1.0f;
+        }
+        for (int i = 0; i < 3; i++) c3_v[c3_nv++] = *tv[i];
+        g->nv += 3;
+        c3_st[2]++;
+    }
+    return 1;
+}
+
 /* a native render mode's triangles (PRIM 3 list, 4 strip, 5 fan) for the native vertex shader: batched with the
    neighbours of the same GS state and uniforms */
 int ff12_gpu_native_ok(void) { return be_native_ok(); }
@@ -5066,6 +5296,7 @@ static void gpu_native_tris_(uint32_t prim, int ctxt, const BeNative *u0, const 
 void ff12_gpu_native_tris(uint32_t prim, int ctxt, const BeNative *u0, const VtxN *v, int nv)
 {
     if (ff12_gsp_skipped(prim, gs_regs.tex0[ctxt])) return;   /* (--gspskip) */
+    if (u0->par[3] == 3.0f && ff12_gpu_c3_on() && c3_add(prim, ctxt, u0, v, nv)) return;   /* (--c3: waits) */
     gpu_native_tris_(prim, ctxt, u0, v, nv);
     if (ff12_gsp_act) gsp_nat(prim, ctxt, (prim & 7) == 3 ? (uint64_t)(nv / 3) : nv > 2 ? (uint64_t)(nv - 2) : 0);
 }
@@ -5233,6 +5464,11 @@ void ff12_gpu_b2_native(const B2Hdr *h, const B2Soft *s, const void *vv, const u
 }
 static void gpu_b2_native_(const B2Hdr *h, const B2Soft *s, const void *vv, const uint16_t *idx)
 {
+    c3_other = 1;
+    if (c3_nseg) {                                 /* (--c3: the waiting projections first if it draws on them) */
+        c3_before(h->frame, (h->prim_bits & 16) ? h->tex0 : 0);
+        c3_before(h->r0[0], (h->prim_bits & 16) ? h->r0[8] : 0);
+    }
     Key kr, k0;                                    /* the last and the first call's raw keys */
     memset(&kr, 0, sizeof kr);
     kr.frame = h->frame; kr.zbuf = h->zbuf; kr.test = h->test; kr.alpha = h->alpha; kr.scissor = h->scissor;
@@ -5324,6 +5560,7 @@ static void gpu_b2_native_(const B2Hdr *h, const B2Soft *s, const void *vv, cons
 void ff12_gpu_cenv_rec(const void *rec)
 {
     const CenvGsDef *g = (const CenvGsDef *)rec;
+    c3_before_all();                               /* (--c3) */
     if (g->kind == CR_RESET) {
         if (nnv && nkind == 3) { fr_cur = FR_OTHER; ff12_gpu_flush(); }
         if (cs_base) be_static_reset();
@@ -5687,6 +5924,7 @@ int ff12_gpu_display_has_rt(uint64_t dispfb)
 
 int ff12_gpu_display_tex(uint64_t dispfb, int w, int h, uintptr_t *tex, float uv[4])
 {
+    c3_before_all();                               /* (--c3) */
     ff12_gs_ev++;                                  /* (B2: GS-side work) */
     if (!ff12_gpu_on) return 0;
     fr_cur = FR_DISPLAY;
@@ -5706,6 +5944,7 @@ int ff12_gpu_display_tex(uint64_t dispfb, int w, int h, uintptr_t *tex, float uv
 
 int ff12_gpu_display_rgb(uint64_t dispfb, uint8_t *rgb, int w, int h)
 {
+    c3_before_all();                               /* (--c3) */
     ff12_gs_ev++;                                  /* (B2: GS-side work) */
     if (!ff12_gpu_on) return 0;
     fr_cur = FR_DISPLAY;

@@ -919,6 +919,9 @@ HLE_FN(ff12_snd_cmd)
    content so that an upload re-sent unchanged is not compared on the VIF1 thread (--vif1chunkmb N: its copies, MB,
    default 8); default 0, host FF12_VIF1FAST=1; --vif1fastmask M picks parts, ff12_v1f.h; --vif1pf N: how
    far ahead the input is read, bytes, default 512),
+   --c3 1 (option C, C3: the light masks' ground projection approximate and cheaper - each caster's mask kept in a
+   snapshot, its receiver triangles outside the mask's footprint dropped, all casters' projections drawn together before
+   the next draw into the frame instead of one return to the frame per caster; default 0, host FF12_C3=1; ff12_gpu.c),
    --cenv N (option C, C2-lite: 1 the environment's plain meshes drawn from geometry decoded once per area - kept in a
    GPU arena, named by B2 records of kind 3 - instead of their VIF streams through VU1 (needs --nativevs 1; best with
    --b2); 2 (check) predicted and compared with the VU1 path's draws, nothing changes; default 0, host FF12_CENV=N;
@@ -981,7 +984,7 @@ static void ff12_config(void)
     LOG("CONFIG: rtsync=%d nativevs=%d native2=%d gpubusy=%d gsthread=%d lazywt=%d texpool=%d gsmem=%d clutrun=%d "
         "keynorm=%d%s gpureint=%d intake=%d intakemb=%d shuffle=%d zalways=%d native6e8=%d gfxbatch=%d onepass=%d "
         "texmgr=%d twopass=%d b2=%d fontcache=%d glyphbatch=%d uppart=%d selfcopy=%d csm2ovl=%d vif1fast=%d "
-        "vif1fastmask=%d n2neon=%d lmask=%d shufsweep=%d cenv=%d\n",
+        "vif1fastmask=%d n2neon=%d lmask=%d shufsweep=%d cenv=%d c3=%d\n",
         ff12_gpu_rtsync, nvs, cfg_e(ff12_native2_opt, "FF12_NATIVE2"), ff12_gpu_busy_opt, ff12_gfxq_on,
         cfg_b(ff12_gpu_lazywt, "FF12_LAZYWT", FF12_DEF_LAZYWT), cfg_o(ff12_texpool, "FF12_TEXPOOL", FF12_DEF_TEXPOOL),
         cfg_o(ff12_gsmem, "FF12_GSMEM", FF12_DEF_GSMEM), cfg_b(ff12_gpu_clutrun, "FF12_CLUTRUN", FF12_DEF_CLUTRUN),
@@ -995,7 +998,8 @@ static void ff12_config(void)
         cfg_b(ff12_gpu_uppart, "FF12_UPPART", FF12_DEF_UPPART), ff12_gpu_selfcopy,
         cfg_o(ff12_csm2ovl, "FF12_CSM2OVL", FF12_DEF_CSM2OVL), cfg_o(ff12_vif1fast, "FF12_VIF1FAST", FF12_DEF_VIF1FAST),
         vfm, cfg_e(ff12_n2neon_opt, "FF12_N2NEON"), cfg_o(ff12_lmask, "FF12_LMASK", FF12_DEF_LMASK),
-        cfg_o(ff12_gpu_shufsweep, "FF12_SHUFSWEEP", FF12_DEF_SHUFSWEEP), cfg_o(ff12_cenv_opt, "FF12_CENV", FF12_DEF_CENV));
+        cfg_o(ff12_gpu_shufsweep, "FF12_SHUFSWEEP", FF12_DEF_SHUFSWEEP), cfg_o(ff12_cenv_opt, "FF12_CENV", FF12_DEF_CENV),
+        ff12_gpu_c3_on());
 }
 #ifdef HLE_VITA
 /* the core's Vita options this game defaults (defaults reset 2026-10-23; args.txt overrides them: --paced 0,
@@ -1016,6 +1020,7 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     if (!strcmp(argv[*i], "--native2") && *i + 1 < argc) { extern int ff12_native2_opt; ff12_native2_opt = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--csm2ovl") && *i + 1 < argc) { extern int ff12_csm2ovl; ff12_csm2ovl = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--lmask") && *i + 1 < argc) { extern int ff12_lmask; ff12_lmask = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--c3") && *i + 1 < argc) { ff12_c3 = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--n2neon") && *i + 1 < argc) { extern int ff12_n2neon_opt; ff12_n2neon_opt = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--n2neonchk") && *i + 1 < argc) { extern int ff12_n2neonchk_opt; ff12_n2neonchk_opt = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--native6e8") && *i + 1 < argc) { extern int ff12_native6e8_opt; ff12_native6e8_opt = atoi(argv[++*i]); return 1; }

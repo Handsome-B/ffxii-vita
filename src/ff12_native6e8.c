@@ -563,7 +563,7 @@ static int x6_gpu(R5900Ctx *c, uint8_t *d, u32 top, void (*kick)(uint32_t qw), i
                                                       then form 1's, without running the loop again) */
     Scan sc;
     int ok = g.ns == ntag && g.n == (int)n, need = ok ? clip_scan(d, top, r->vi[13] & 0xFFFF, &sc) : 1;
-    if (need && mode == 3 && ok) {                 /* --native6e8 3: the GPU clips them too */
+    if (need && (mode == 3 || ff12_gpu_c3_on()) && ok) {   /* --native6e8 3 (or --c3 1): the GPU clips them too */
         memset(&sc, 0, sizeof sc);                 /* (the scan's VI registers: not as the microcode leaves them) */
         n_gpu_clip++;
         need = 0;
@@ -578,7 +578,8 @@ static int x6_gpu(R5900Ctx *c, uint8_t *d, u32 top, void (*kick)(uint32_t qw), i
     for (int i = 0; i < 4; i++)
         for (int q = 0; q < 4; q++) u.m[4 * i + q] = cf(r->vf[i + 1].w[q]);
     for (int q = 0; q < 4; q++) u.cs[q] = 1.0f;
-    u.par[0] = 255.0f; u.par[1] = 0.0f; u.par[2] = 0.0f; u.par[3] = 0.0f;
+    u.par[0] = 255.0f; u.par[1] = 0.0f; u.par[2] = 0.0f;
+    u.par[3] = ff12_gpu_c3_on() ? 3.0f : 0.0f;     /* --c3 1: a light-mask projection, deferred by the GS side (ff12_gpu.c) */
     memset(u.xf, 0, sizeof u.xf);
     static VtxN tl[3 * XV_MAX];
     int nt = 0;
@@ -773,7 +774,7 @@ int ff12_native6e8_run(R5900Ctx *c, const uint8_t *micro, uint8_t *data, uint64_
         if (skip < 0) skip = getenv("FF12_X6SKIP") != NULL;
         if (skip) { c->vu0.vi[1] = 0x112; return 1; }
     }
-    int done = mode >= 2 && ff12_gpu_on && ff12_gpu_native_ok() ? x6_gpu(c, data, top, kick, prog)
+    int done = (mode >= 2 || ff12_gpu_c3_on()) && ff12_gpu_on && ff12_gpu_native_ok() ? x6_gpu(c, data, top, kick, prog)
                                                                  : x6_call(c, data, top, kick, prog);
     if (!done) return 0;
     {   /* debug: FF12_X6DBG=<from frame>: the GS state after the first calls (host: the GS on this thread) */
