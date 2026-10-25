@@ -5,6 +5,7 @@
 #include <time.h>
 #include "hle.h"
 #include "ff12_gsp.h"
+#include "ff12_eep.h"
 #ifdef HLE_VITA
 #include <psp2/kernel/processmgr.h>
 #endif
@@ -12,6 +13,8 @@
 int ff12_gsp_on, ff12_gsp_act, ff12_gsp_skipany, ff12_gsp_gpuprof, ff12_gsp_split;
 uint16_t ff12_gsp_src, ff12_gsp_last, ff12_gsp_tag = GSP_OUT, ff12_gsp_dtag = 0xFFFFu;
 uint64_t ff12_gsp_nsplit;
+int ff12_eep_hz;                                   /* --eeprof N (ff12_eep.h) */
+volatile uint8_t ff12_eep_wait;
 #ifdef HLE_VITA
 int ff12_gfxq_split(uint64_t v[8]);                /* ff12_gfxq.c: the threads' cumulative times (us) */
 void be_gpu_split(uint64_t v[2]);                  /* ff12_gpu_gxm.c: GPU busy, the GS thread's GPU waits (us) */
@@ -576,6 +579,9 @@ void ff12_gsp_tick(uint64_t frame)
         if (f < end) return;
         ff12_gsp_switch_(ff12_gsp_tag);            /* (the open interval closed) */
         report(from, win[wcur].n, frame);
+#ifdef HLE_VITA
+        ff12_eep_close(fr_cnt[0] + fr_cnt[1] + fr_cnt[2]);   /* (--eeprof: the sampler thread logs it) */
+#endif
         ff12_gsp_act = 0;
         ff12_gsp_split = 0;
         wcur++;
@@ -603,6 +609,9 @@ void ff12_gsp_tick(uint64_t frame)
     ff12_gsp_act = 1;
     ff12_gsp_row()->items++;
     LOG("GSPROG f%lld: window open (to f%lld) at frame %llu\n", from, end, (unsigned long long)frame);
+#ifdef HLE_VITA
+    ff12_eep_open(from);                           /* (--eeprof) */
+#endif
 }
 
 /* the window now or next, for the Vita's status line: the windows given (0: none), *idx the current one (== the

@@ -1,0 +1,309 @@
+/* ff12_eep.c - debug (Vita): --eeprof N, the game thread's time by guest function (ff12_eep.h) */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "hle.h"
+#include "hle_prof.h"
+#include "ff12_eep.h"
+#include <psp2/kernel/threadmgr.h>
+#include <psp2/kernel/processmgr.h>
+
+/* the engine's roots (work/c_research/ENGINE_MAP.md): a sample's innermost one is its root */
+static const uint32_t ROOTS[] = {
+    0x002694f8u,                                   /* environment draw (map object +0xf8) */
+    0x00267ad8u,                                   /* environment cull (+0xfc) */
+    0x0019e198u, 0x001a01d0u, 0x001a3d50u,         /* characters: builder and its callers */
+    0x0025d518u,                                   /* packet kick (fromSPR ring) */
+    0x00380710u,                                   /* shadow / light-mask system */
+};
+#define NROOT (int)(sizeof ROOTS / sizeof ROOTS[0])
+
+#define EEP_CH 12                                  /* [0] the loop now (0: none), [1] r31 (0: not a return address),
+                                                      [2..] the guest stack's return addresses */
+typedef struct { uint32_t a[EEP_CH]; uint8_t zone, wait, tid, intr; } Smp;
+#define EEP_MAX 16384
+#define POLL_US 5u
+#define STACK_SCAN 1024u                           /* words */
+
+static Smp *smp;
+static int nsmp, ndrop;
+static volatile int st;                            /* 0 idle, 1 window open (sampling), 2 closed (to report) */
+static long long w_from;
+static uint64_t w_presents;
+static SceUID th = -1;
+/* the window's sampler numbers */
+static uint64_t w_t0, w_t1, w_busy_us, w_ticks;
+static uint32_t w_maxgap, w_last;
+
+/* ------------------------------------------------------------------ one sample (the sampler thread) */
+static int is_ra(uint32_t v)
+{
+    if ((v & 3u) || v < 0x00100008u || v >= hle_ram_end) return 0;
+    uint32_t w = gw(v - 8);
+    return (w >> 26) == 3u || ((w >> 26) == 0u && (w & 0x3Fu) == 9u);   /* jal / jalr */
+}
+
+static int zone_ix(unsigned z)
+{
+    return z == PZ_syscall ? 1 : z == PZ_intr ? 2 : z == PZ_pace ? 3 : z == PZ_rpc ? 4 : z == PZ_disc ? 5 : z == PZ_dma ? 6 : 0;
+}
+
+static void take(void)
+{
+    if (nsmp >= EEP_MAX) { ndrop++; return; }
+    Smp *s = &smp[nsmp];
+    memset(s, 0, sizeof *s);
+    s->wait = ff12_eep_wait;
+    s->zone = (uint8_t)zone_ix(hle_pz_game);
+    volatile uint32_t *bc = (volatile uint32_t *)&hle_backedge_count;
+    volatile uint64_t *bs = (volatile uint64_t *)&hle_stat_backedges;
+    uint32_t c0 = *bc, s0 = (uint32_t)*bs;
+    SceUInt32 t0 = sceKernelGetProcessTimeLow();
+    for (;;) {                                     /* a loop now: a back-edge within POLL_US */
+        if (*bc != c0 || (uint32_t)*bs != s0) { s->a[0] = hle_where; break; }
+        if (sceKernelGetProcessTimeLow() - t0 >= POLL_US) break;
+    }
+    HleThread *t = hle_cur;
+    int in_intr = hle_in_intr;
+    R5900Ctx *c = in_intr ? hle_intr_ctx : t ? &t->c : NULL;
+    s->intr = (uint8_t)(in_intr != 0);
+    s->tid = t ? (uint8_t)(t->id < 255 ? t->id : 255) : 255;
+    if (!c) { nsmp++; return; }
+    uint32_t ra = (uint32_t)c->r[31].d[0], sp = (uint32_t)c->r[29].d[0];
+    if (is_ra(ra)) s->a[1] = ra;
+    int n = 2;
+    for (uint32_t k = 0; k < STACK_SCAN && n < EEP_CH; k++) {
+        uint32_t a = sp + 4u * k;
+        if (a < 0x00100000u || a + 4u > hle_ram_end) break;
+        uint32_t v = gw(a);
+        if (is_ra(v)) s->a[n++] = v;
+    }
+    nsmp++;
+}
+
+/* ------------------------------------------------------------------ addresses -> function starts (at the window's end) */
+#define HC 16384u
+static uint32_t hc_key[HC], hc_val[HC];           /* address + 1 -> function start (0: unknown) */
+static rc_fn lookup(uint32_t a)
+{
+    if (a - rc_overlay_lo < rc_overlay_hi - rc_overlay_lo) {
+        rc_lookup_fn l = rc_overlay_lookup[rc_overlay_current & (RC_MAX_OVERLAYS - 1)];
+        return l ? l(a) : 0;
+    }
+    return rc_main_lookup(a);
+}
+static uint32_t fn_of(uint32_t a)
+{
+    uint32_t h = (a * 2654435761u) >> 18, k = a + 1u;
+    for (uint32_t i = 0; i < HC; i++, h = (h + 1) & (HC - 1)) {
+        if (hc_key[h] == k) return hc_val[h];
+        if (!hc_key[h]) break;
+    }
+    uint32_t f = 0;
+    for (uint32_t b = a & ~3u, n = 0; n < 0x4000u && b >= 0x00100000u; b -= 4, n++)   /* back to its start (64 KB) */
+        if (lookup(b)) { f = b; break; }
+    if (hc_key[h] && hc_key[h] != k) memset(hc_key, 0, sizeof hc_key);   /* (full: start again) */
+    hc_key[h] = k;
+    hc_val[h] = f;
+    return f;
+}
+
+/* ------------------------------------------------------------------ the report */
+/* keys: a function start, or a name below 16 */
+enum { K_UNKNOWN = 1, K_W_PRESENT, K_W_RING1, K_W_STORE, K_SYSCALL, K_PACE, K_RPC, K_DISC, K_DMA, K_NAMES };
+static const char *const kname[K_NAMES] = {"", "(no guest address)", "(wait: a present slot)", "(wait: ring 1 room)",
+    "(wait: a store)", "(hle: syscall)", "(hle: idle pace)", "(hle: SIF RPC)", "(hle: disc)", "(hle: DMA model)"};
+typedef struct { uint32_t key, n, nra, incl, cal[4], caln[4]; } Agg;
+#define AC 8192u
+static Agg agg[AC];
+static Agg *agg_of(uint32_t key)
+{
+    uint32_t h = (key * 2654435761u) >> 19;
+    for (uint32_t i = 0; i < AC; i++, h = (h + 1) & (AC - 1)) {
+        if (agg[h].key == key) return &agg[h];
+        if (!agg[h].key) { agg[h].key = key; return &agg[h]; }
+    }
+    return NULL;
+}
+static void name_of(uint32_t key, char *b, size_t n)
+{
+    if (key < K_NAMES) snprintf(b, n, "%s", kname[key]);
+    else snprintf(b, n, "fn_%08x", (unsigned)key);
+}
+
+static void report(void)
+{
+    memset(agg, 0, sizeof agg);
+    int nz[8] = {0}, nw[4] = {0}, nintr = 0, nloop = 0, nbyra = 0, nunk = 0, ndepth = 0;
+    int rootn[NROOT], rooti[NROOT], tidn[17] = {0};
+    memset(rootn, 0, sizeof rootn); memset(rooti, 0, sizeof rooti);
+    for (int i = 0; i < nsmp; i++) {
+        Smp *s = &smp[i];
+        uint32_t ch[EEP_CH];
+        int nc = 0;
+        for (int k = 1; k < EEP_CH; k++) {         /* the callers' functions, innermost first, distinct */
+            if (!s->a[k]) continue;
+            uint32_t f = fn_of(s->a[k] - 8u);
+            if (!f) continue;
+            int dup = 0;
+            for (int j = 0; j < nc; j++) dup |= ch[j] == f;
+            if (!dup) ch[nc++] = f;
+        }
+        ndepth += nc;
+        uint32_t key, own = 0;
+        nz[s->zone]++;
+        if (s->wait) nw[s->wait & 3]++;
+        nintr += s->intr;
+        tidn[s->tid < 16 ? s->tid : 16]++;
+        if (s->a[0]) own = fn_of(s->a[0]);
+        if (s->wait) key = s->wait == EEP_W_PRESENT ? K_W_PRESENT : s->wait == EEP_W_RING1 ? K_W_RING1 : K_W_STORE;
+        else if (s->zone && s->zone != 2)
+            key = s->zone == 1 ? K_SYSCALL : s->zone == 3 ? K_PACE : s->zone == 4 ? K_RPC : s->zone == 5 ? K_DISC : K_DMA;
+        else if (own) { key = own; nloop++; }
+        else if (nc) { key = ch[0]; nbyra++; }
+        else { key = K_UNKNOWN; nunk++; }
+        Agg *g = agg_of(key);
+        if (!g) continue;
+        g->n++;
+        if (key >= K_NAMES && !own) g->nra++;
+        uint32_t c1 = 0;                           /* its caller: the chain's first other function */
+        for (int j = 0; j < nc && !c1; j++) if (ch[j] != key) c1 = ch[j];
+        if (c1) {
+            int j = 0;
+            while (j < 4 && g->cal[j] && g->cal[j] != c1) j++;
+            if (j < 4) { g->cal[j] = c1; g->caln[j]++; }
+        }
+        /* inclusive: the sample's function and its chain (guest functions only: a wait / HLE sample's chain is its
+           guest callers, counted too) */
+        g->incl++;
+        int rdone = key < K_NAMES;                 /* (innermost roots: guest-code samples only; waits / HLE apart) */
+        for (int r = 0; r < NROOT; r++) if (key == ROOTS[r]) { rootn[r]++; rooti[r]++; rdone = 1; }
+        for (int j = 0; j < nc; j++) {
+            if (ch[j] == key) continue;
+            Agg *h = agg_of(ch[j]);
+            if (h) h->incl++;
+            for (int r = 0; r < NROOT; r++)
+                if (ch[j] == ROOTS[r]) { rooti[r]++; if (!rdone) { rootn[r]++; rdone = 1; } }
+        }
+    }
+    double wall = (w_t1 - w_t0) / 1000.0, pres = w_presents ? (double)w_presents : 1.0;
+    double per = nsmp ? wall / pres / nsmp : 0.0;  /* ms per presented frame per sample */
+    int nwait = nw[1] + nw[2] + nw[3];
+    LOG("GSPROG f%lld EEPROF: %d samples at %d Hz over %.1f ms, presents %llu; waits %d (a present slot %d, ring 1 room %d, "
+        "a store %d), hle %d (syscall %d, idle pace %d, SIF RPC %d, disc %d, DMA model %d), interrupt handlers %d; guest "
+        "code by the loop now %d, by r31 (no back-edge within %u us) %d, no address %d; chain depth %.1f; sampler %.1f us per "
+        "tick (%.2f ms, %.2f%% of CPU 1), ticks %llu, gap max %u us, dropped %d\n", w_from, nsmp, ff12_eep_hz, wall,
+        (unsigned long long)w_presents, nwait, nw[1], nw[2], nw[3], nz[1] + nz[3] + nz[4] + nz[5] + nz[6], nz[1], nz[3],
+        nz[4], nz[5], nz[6], nintr, nloop, POLL_US, nbyra, nunk, nsmp ? (double)ndepth / nsmp : 0.0,
+        w_ticks ? (double)w_busy_us / w_ticks : 0.0, w_busy_us / 1000.0, wall > 0 ? w_busy_us / 10.0 / wall : 0.0,
+        (unsigned long long)w_ticks, (unsigned)w_maxgap, ndrop);
+    static uint8_t done[AC];
+    for (int pass = 0; pass < 2; pass++) {         /* 0: own samples, 1: inclusive */
+        memset(done, 0, sizeof done);
+        uint32_t shown = 0;
+        for (int k = 0; k < 40; k++) {
+            int b = -1;
+            for (uint32_t i = 0; i < AC; i++) {
+                uint32_t v = pass ? agg[i].incl : agg[i].n;
+                if (agg[i].key && !done[i] && v && (b < 0 || v > (pass ? agg[b].incl : agg[b].n))) b = (int)i;
+            }
+            if (b < 0) break;
+            done[b] = 1;
+            Agg *g = &agg[b];
+            char nm[40], cl[160];
+            name_of(g->key, nm, sizeof nm);
+            if (pass) {
+                LOG("GSPROG f%lld EEPROF incl %s: %u (%.1f%%) %.2f ms/frame\n", w_from, nm, (unsigned)g->incl,
+                    100.0 * g->incl / (nsmp ? nsmp : 1), g->incl * per);
+                continue;
+            }
+            shown += g->n;
+            int m = 0;
+            cl[0] = 0;
+            for (int j = 0; j < 2; j++) {          /* the top 2 callers */
+                int bj = -1;
+                for (int q = 0; q < 4; q++) if (g->cal[q] && (bj < 0 || g->caln[q] > g->caln[bj])) bj = q;
+                if (bj < 0) break;
+                m += snprintf(cl + m, sizeof cl - m, "%sfn_%08x %u%%", j ? ", " : "; callers ", (unsigned)g->cal[bj],
+                              100u * g->caln[bj] / g->n);
+                g->caln[bj] = 0;
+                g->cal[bj] = 0;
+                if (m >= (int)sizeof cl) break;
+            }
+            LOG("GSPROG f%lld EEPROF excl %s: %u (%.1f%%) %.2f ms/frame, by r31 %u%%%s\n", w_from, nm, (unsigned)g->n,
+                100.0 * g->n / (nsmp ? nsmp : 1), g->n * per, g->n ? 100u * g->nra / g->n : 0u, cl);
+        }
+        if (!pass && (int)shown < nsmp)
+            LOG("GSPROG f%lld EEPROF excl (rest): %u (%.1f%%) %.2f ms/frame\n", w_from, (unsigned)(nsmp - shown),
+                100.0 * (nsmp - shown) / nsmp, (nsmp - shown) * per);
+    }
+    for (int r = 0; r < NROOT; r++)
+        LOG("GSPROG f%lld EEPROF root fn_%08x: innermost %d (%.2f ms/frame), inclusive %d (%.2f ms/frame)\n", w_from,
+            (unsigned)ROOTS[r], rootn[r], rootn[r] * per, rooti[r], rooti[r] * per);
+    char tb[256];
+    int m = 0;
+    for (int k = 0; k < 17 && m < (int)sizeof tb - 24; k++)
+        if (tidn[k]) m += snprintf(tb + m, sizeof tb - m, " %s%d %d", k < 16 ? "t" : "t>=", k < 16 ? k : 16, tidn[k]);
+    LOG("GSPROG f%lld EEPROF threads:%s\n", w_from, m ? tb : " none");
+}
+
+/* ------------------------------------------------------------------ the thread */
+static int eep_main(SceSize args, void *argp)
+{
+    (void)args; (void)argp;
+    uint32_t period = (uint32_t)(1000000 / (ff12_eep_hz > 0 ? ff12_eep_hz : 1000));
+    if (period < 200) period = 200;
+    for (;;) {
+        int s = st;
+        if (s == 0) { sceKernelDelayThread(2000); continue; }
+        if (s == 2) {
+            w_t1 = sceKernelGetProcessTimeWide();
+            report();
+            __sync_synchronize();
+            st = 0;
+            continue;
+        }
+        SceUInt64 a = sceKernelGetProcessTimeWide();
+        if (!w_t0) w_t0 = a;
+        else if ((uint32_t)(a - w_last) > w_maxgap) w_maxgap = (uint32_t)(a - w_last);
+        w_last = (uint32_t)a;
+        take();
+        SceUInt64 b = sceKernelGetProcessTimeWide();
+        w_busy_us += b - a;
+        w_ticks++;
+        uint32_t used = (uint32_t)(b - a);
+        sceKernelDelayThread(used < period - 50 ? period - used : 50);
+    }
+    return 0;
+}
+
+void ff12_eep_open(long long from)
+{
+    if (ff12_eep_hz <= 0) return;
+    if (!smp) {
+        smp = (Smp *)malloc(sizeof(Smp) * EEP_MAX);
+        if (!smp) { LOG("--eeprof: no memory for %u samples\n", (unsigned)EEP_MAX); ff12_eep_hz = 0; return; }
+        th = sceKernelCreateThread("ff12_eeprof", eep_main, 0x40, 0x10000, 0, SCE_KERNEL_CPU_MASK_USER_1, NULL);
+        if (th < 0 || sceKernelStartThread(th, 0, NULL) < 0) {
+            LOG("--eeprof: no sampler thread (%08x)\n", (unsigned)th);
+            ff12_eep_hz = 0;
+            return;
+        }
+        LOG("--eeprof %d: sampler thread on CPU 1, %u samples per window at most\n", ff12_eep_hz, (unsigned)EEP_MAX);
+    }
+    if (st != 0) { LOG("GSPROG f%lld EEPROF: the last window's report not done: not sampled\n", from); return; }
+    w_from = from;
+    nsmp = ndrop = 0;
+    w_t0 = w_t1 = w_busy_us = w_ticks = 0;
+    w_maxgap = w_last = 0;
+    __sync_synchronize();
+    st = 1;
+}
+
+void ff12_eep_close(uint64_t presents)
+{
+    if (ff12_eep_hz <= 0 || st != 1) return;
+    w_presents = presents;
+    __sync_synchronize();
+    st = 2;
+}

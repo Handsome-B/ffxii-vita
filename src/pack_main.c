@@ -341,6 +341,7 @@ static void gs_frame_dump(uint64_t frame)
 #include "ff12_intake.h"
 #include "ff12_v1p.h"
 #include "ff12_gsp.h"
+#include "ff12_eep.h"
 #include <stddef.h>
 uint64_t ff12_disp_snap[5];                        /* PMODE, DISPFB1, DISPLAY1, DISPFB2, DISPLAY2 as the present was */
 int ff12_disp_snap_on;                             /* queued (the graphics thread, --gsthread 1) */
@@ -959,7 +960,8 @@ HLE_FN(ff12_snd_cmd)
    the GS side's work over each window - its time, primitives, pixels, flushes, uploads, read-backs, GPU waits, scenes -
    by the VU1 program whose output it is, logged as GSPROG at each window's end; ff12_gsp.h), --gspskip
    <img>@<entry>[,...] (host FF12_GSPSKIP: those programs' draws dropped, a visual check), --gpuprof N (Vita, with
-   --gsprog: every Nth frame's scenes split by source, for the GPU time by source; each window's frame-time split) */
+   --gsprog: every Nth frame's scenes split by source, for the GPU time by source; each window's frame-time split),
+   --eeprof N (Vita, with --gsprog: the game thread sampled N times a second by guest function, ff12_eep.h) */
 int ff12_vu1prof_opt, ff12_gsprof_opt, ff12_gsnull_opt;   /* (--gsnull: vita/ff12_gfxq.c) */
 /* --vif1fast N / --vif1fastmask M (ff12_v1f.h) */
 int ff12_vif1fast = -1, ff12_vif1fast_mask = -1, ff12_v1f_m = -1;
@@ -1080,6 +1082,7 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
         return 1;
     }
     if (!strcmp(argv[*i], "--gpuprof") && *i + 1 < argc) { ff12_gsp_gpuprof = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--eeprof") && *i + 1 < argc) { ff12_eep_hz = atoi(argv[++*i]); return 1; }   /* (Vita, ff12_eep.h) */
     if (!strcmp(argv[*i], "--gspskip") && *i + 1 < argc) {
         if (!ff12_gsp_parse_skip(argv[++*i])) LOG("--gspskip %s: not understood (<img hex>@<entry hex>[,...])\n", argv[*i]);
         return 1;

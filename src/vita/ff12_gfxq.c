@@ -28,6 +28,7 @@
 #include "ff12_intake.h"
 #include "ff12_v1p.h"
 #include "ff12_gsp.h"
+#include "ff12_eep.h"
 #include "ff12_cenv.h"
 
 #define Q_BYTES (16u << 20)
@@ -80,6 +81,7 @@ static void q_wait_room(Q *q, uint32_t need)
     int vp = ff12_v1p_act && q == &q2 ? ff12_v1p_enter(V1P_RINGWAIT) : -1;   /* (--vif1prof: the VIF1 thread's waits) */
     SceUInt64 t0 = sceKernelGetProcessTimeWide();
     q->waits++;
+    if (q == &q1) ff12_eep_wait = EEP_W_RING1;    /* (--eeprof) */
     for (;;) {
         q->prod_sleep = 1;
         mb();
@@ -90,6 +92,7 @@ static void q_wait_room(Q *q, uint32_t need)
     uint64_t dt = (uint64_t)(sceKernelGetProcessTimeWide() - t0);
     q->wait_us += dt;
     q->wait_all += dt;
+    if (q == &q1) ff12_eep_wait = 0;
     if (vp >= 0) ff12_v1p_leave(vp);
 }
 static void q_wake(Q *q) { mb(); if (q->cons_sleep) sceKernelSignalSema(q->sem_data, 1); }
@@ -541,6 +544,7 @@ int hle_pack_present_async(void (*fn)(void))
     static uint64_t waits, wait_us;
     if (gq_presents >= GQ_AHEAD) {                 /* the game waits for the drawing */
         SceUInt64 t0 = sceKernelGetProcessTimeWide();
+        ff12_eep_wait = EEP_W_PRESENT;             /* (--eeprof) */
         for (;;) {
             present_wait = 1;
             mb();
@@ -552,6 +556,7 @@ int hle_pack_present_async(void (*fn)(void))
         uint64_t dt = (uint64_t)(sceKernelGetProcessTimeWide() - t0);
         wait_us += dt;
         game_wait_present += dt;
+        ff12_eep_wait = 0;
     }
     static unsigned np;
     if (++np % 600 == 0) {                         /* every 600 presents: who waited for whom */
@@ -594,7 +599,9 @@ long ff12_gfxq_store(uint64_t bb, uint64_t pos, uint64_t rg, uint8_t *dst, size_
     memcpy(r + 1, &q, sizeof q);
     q_publish(&q1, rec_bytes(sizeof q));
     SceUInt64 t0 = sceKernelGetProcessTimeWide();
+    ff12_eep_wait = EEP_W_STORE;                   /* (--eeprof) */
     sceKernelWaitSema(sem_store, 1, NULL);
+    ff12_eep_wait = 0;
     game_wait_store += (uint64_t)(sceKernelGetProcessTimeWide() - t0);
     mb();
     return store_res;
