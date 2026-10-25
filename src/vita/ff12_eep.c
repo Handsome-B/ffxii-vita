@@ -22,7 +22,7 @@ static const uint32_t ROOTS[] = {
                                                       [2..] the guest stack's return addresses */
 typedef struct { uint32_t a[EEP_CH]; uint8_t zone, wait, tid, intr; } Smp;
 #define EEP_MAX 16384
-#define POLL_US 5u
+#define POLL_US 10u                                /* a back-edge within this: a loop runs now */
 #define STACK_SCAN 1024u                           /* words */
 
 static Smp *smp;
@@ -36,10 +36,14 @@ static uint64_t w_t0, w_t1, w_busy_us, w_ticks;
 static uint32_t w_maxgap, w_last;
 
 /* ------------------------------------------------------------------ one sample (the sampler thread) */
+/* a return address: the word 8 before it a jal / jalr - or, in the main program's code region, which the Vita does
+   not load (hle_vita.c psp_layout: filled with 0xA5), any word there (checked at the report: inside a function, not
+   a function's start) */
 static int is_ra(uint32_t v)
 {
     if ((v & 3u) || v < 0x00100008u || v >= hle_ram_end) return 0;
     uint32_t w = gw(v - 8);
+    if (w == 0xA5A5A5A5u) return v - 8u >= HLE_CODE_LO && v - 8u < HLE_CODE_HI;
     return (w >> 26) == 3u || ((w >> 26) == 0u && (w & 0x3Fu) == 9u);   /* jal / jalr */
 }
 
@@ -113,7 +117,14 @@ static uint32_t fn_of(uint32_t a)
 enum { K_UNKNOWN = 1, K_W_PRESENT, K_W_RING1, K_W_STORE, K_SYSCALL, K_PACE, K_RPC, K_DISC, K_DMA, K_NAMES };
 static const char *const kname[K_NAMES] = {"", "(no guest address)", "(wait: a present slot)", "(wait: ring 1 room)",
     "(wait: a store)", "(hle: syscall)", "(hle: idle pace)", "(hle: SIF RPC)", "(hle: disc)", "(hle: DMA model)"};
-typedef struct { uint32_t key, n, nra, incl, cal[4], caln[4]; } Agg;
+/* inside: what the game thread was in at the sample, apart from its guest position - 0 nothing, 1..6 an HLE zone
+   (zone_ix: syscall, interrupt handler, idle pace, SIF RPC, disc, DMA model), 7..9 a pack wait (present slot, ring 1
+   room, store) */
+#define NIN 10
+static const char *const in_name[NIN] = {"none", "syscall", "interrupt handler", "idle pace", "SIF RPC", "disc",
+                                         "DMA model", "wait: a present slot", "wait: ring 1 room", "wait: a store"};
+static int inside_of(const Smp *s) { return s->wait ? 6 + (s->wait & 3) : s->zone; }
+typedef struct { uint32_t key, n, nra, incl, cal[4], caln[4]; uint16_t in[NIN]; } Agg;
 #define AC 8192u
 static Agg agg[AC];
 static Agg *agg_of(uint32_t key)
@@ -134,7 +145,7 @@ static void name_of(uint32_t key, char *b, size_t n)
 static void report(void)
 {
     memset(agg, 0, sizeof agg);
-    int nz[8] = {0}, nw[4] = {0}, nintr = 0, nloop = 0, nbyra = 0, nunk = 0, ndepth = 0;
+    int nz[8] = {0}, nw[4] = {0}, nintr = 0, nloop = 0, nbyra = 0, nunk = 0, ndepth = 0, nin[NIN] = {0}, nin_g[NIN] = {0};
     int rootn[NROOT], rooti[NROOT], tidn[17] = {0};
     memset(rootn, 0, sizeof rootn); memset(rooti, 0, sizeof rooti);
     for (int i = 0; i < nsmp; i++) {
@@ -144,7 +155,7 @@ static void report(void)
         for (int k = 1; k < EEP_CH; k++) {         /* the callers' functions, innermost first, distinct */
             if (!s->a[k]) continue;
             uint32_t f = fn_of(s->a[k] - 8u);
-            if (!f) continue;
+            if (!f || lookup(s->a[k])) continue;       /* (a function's start: a code pointer, not a return address) */
             int dup = 0;
             for (int j = 0; j < nc; j++) dup |= ch[j] == f;
             if (!dup) ch[nc++] = f;
@@ -156,15 +167,21 @@ static void report(void)
         nintr += s->intr;
         tidn[s->tid < 16 ? s->tid : 16]++;
         if (s->a[0]) own = fn_of(s->a[0]);
-        if (s->wait) key = s->wait == EEP_W_PRESENT ? K_W_PRESENT : s->wait == EEP_W_RING1 ? K_W_RING1 : K_W_STORE;
+        /* the guest position first (a game thread switch inside an HLE zone runs game code "inside" it): the loop now,
+           else r31's / the stack's innermost function; a wait / zone by its name only with no guest position at all */
+        int in = inside_of(s);
+        nin[in]++;
+        if (own) { key = own; nloop++; }
+        else if (nc) { key = ch[0]; nbyra++; }
+        else if (s->wait) key = s->wait == EEP_W_PRESENT ? K_W_PRESENT : s->wait == EEP_W_RING1 ? K_W_RING1 : K_W_STORE;
         else if (s->zone && s->zone != 2)
             key = s->zone == 1 ? K_SYSCALL : s->zone == 3 ? K_PACE : s->zone == 4 ? K_RPC : s->zone == 5 ? K_DISC : K_DMA;
-        else if (own) { key = own; nloop++; }
-        else if (nc) { key = ch[0]; nbyra++; }
         else { key = K_UNKNOWN; nunk++; }
+        if (key >= K_NAMES) nin_g[in]++;
         Agg *g = agg_of(key);
         if (!g) continue;
         g->n++;
+        g->in[in]++;
         if (key >= K_NAMES && !own) g->nra++;
         uint32_t c1 = 0;                           /* its caller: the chain's first other function */
         for (int j = 0; j < nc && !c1; j++) if (ch[j] != key) c1 = ch[j];
@@ -176,7 +193,7 @@ static void report(void)
         /* inclusive: the sample's function and its chain (guest functions only: a wait / HLE sample's chain is its
            guest callers, counted too) */
         g->incl++;
-        int rdone = key < K_NAMES;                 /* (innermost roots: guest-code samples only; waits / HLE apart) */
+        int rdone = key < K_NAMES;                 /* (innermost roots: samples with a guest position) */
         for (int r = 0; r < NROOT; r++) if (key == ROOTS[r]) { rootn[r]++; rooti[r]++; rdone = 1; }
         for (int j = 0; j < nc; j++) {
             if (ch[j] == key) continue;
@@ -197,6 +214,14 @@ static void report(void)
         nz[4], nz[5], nz[6], nintr, nloop, POLL_US, nbyra, nunk, nsmp ? (double)ndepth / nsmp : 0.0,
         w_ticks ? (double)w_busy_us / w_ticks : 0.0, w_busy_us / 1000.0, wall > 0 ? w_busy_us / 10.0 / wall : 0.0,
         (unsigned long long)w_ticks, (unsigned)w_maxgap, ndrop);
+    {   /* the "inside" column: all samples, and those with a guest position (counted to a guest function above) */
+        char ib[640];
+        int m = 0;
+        for (int k = 0; k < NIN && m < (int)sizeof ib - 64; k++)
+            m += snprintf(ib + m, sizeof ib - m, "%s%s %d (%.2f ms/frame, by guest function %d)", k ? ", " : "", in_name[k],
+                          nin[k], nin[k] * per, nin_g[k]);
+        LOG("GSPROG f%lld EEPROF inside: %s\n", w_from, ib);
+    }
     static uint8_t done[AC];
     for (int pass = 0; pass < 2; pass++) {         /* 0: own samples, 1: inclusive */
         memset(done, 0, sizeof done);
@@ -210,7 +235,7 @@ static void report(void)
             if (b < 0) break;
             done[b] = 1;
             Agg *g = &agg[b];
-            char nm[40], cl[160];
+            char nm[40], cl[256];
             name_of(g->key, nm, sizeof nm);
             if (pass) {
                 LOG("GSPROG f%lld EEPROF incl %s: %u (%.1f%%) %.2f ms/frame\n", w_from, nm, (unsigned)g->incl,
@@ -229,6 +254,14 @@ static void report(void)
                 g->caln[bj] = 0;
                 g->cal[bj] = 0;
                 if (m >= (int)sizeof cl) break;
+            }
+            for (int j = 0; j < 3 && m < (int)sizeof cl - 48; j++) {   /* the top 3 "inside" (not none) */
+                int bj = 0;
+                for (int q = 1; q < NIN; q++) if (g->in[q] && g->in[q] > (bj ? g->in[bj] : 0u)) bj = q;
+                if (!bj) break;
+                m += snprintf(cl + m, sizeof cl - m, "%s%s %u%%", j ? ", " : "; inside ", in_name[bj],
+                              100u * g->in[bj] / g->n);
+                g->in[bj] = 0;
             }
             LOG("GSPROG f%lld EEPROF excl %s: %u (%.1f%%) %.2f ms/frame, by r31 %u%%%s\n", w_from, nm, (unsigned)g->n,
                 100.0 * g->n / (nsmp ? nsmp : 1), g->n * per, g->n ? 100u * g->nra / g->n : 0u, cl);

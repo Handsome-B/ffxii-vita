@@ -532,17 +532,27 @@ void ff12_gfx_do(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n, ui
 void ff12_cenv_emit(const void *rec, uint32_t nb)
 {
     if (ff12_gfxq_on && ff12_gfxq_cenv && ff12_gfxq_cenv(rec, nb)) return;
-    ff12_cenv_do(rec, nb, hle_frame);
+    ICW(ff12_ic_cenvdo, ff12_ic_n_cenvdo, ff12_cenv_do(rec, nb, hle_frame));   /* (host FF12_ICOUNT: VIF1-side work) */
 }
 static int cenv_live = -1;
+static void pack_gfx(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n);
 void hle_pack_gfx(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n)
 {
-    if (ch == 1 && cenv_live > 0 && ff12_cenv_gfx(ch, tag, data, n)) return;   /* (--cenv: a plain env mesh's REF) */
+    ICW(ff12_ic_pg, ff12_ic_n_pg, pack_gfx(ch, tag, data, n));   /* (host FF12_ICOUNT: the DMA model's calls here) */
+}
+static void pack_gfx(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n)
+{
+    if (ch == 1 && cenv_live > 0) {                /* (--cenv: a plain env mesh's REF) */
+        int took;
+        ICW(ff12_ic_cenv, ff12_ic_n_cenv, took = ff12_cenv_gfx(ch, tag, data, n));   /* (host FF12_ICOUNT) */
+        if (took) return;
+    }
     if (ch != 0 && ff12_gfxq_on && ff12_gfxq_put && ff12_gfxq_put(ch, tag, data, n)) return;
-    uint32_t ser = ch != 0 && !tag ? ff12_chunk_note(data, data, 16 * n) : 0;   /* --vif1fast: the chunk's content */
+    uint32_t ser = 0;                              /* --vif1fast: the chunk's content */
+    if (ch != 0 && !tag) ICW(ff12_ic_note, ff12_ic_n_note, ser = ff12_chunk_note(data, data, 16 * n));
     if (ser) ff12_chunk_cur(ser, data, 16 * n);
     if (ch != 0) ICW(ff12_ic_all, ff12_ic_n_all, ff12_gfx_do(ch, tag, data, n, hle_frame));   /* (host FF12_ICOUNT) */
-    else ff12_gfx_do(ch, tag, data, n, hle_frame);
+    else ICW(ff12_ic_vif0, ff12_ic_n_vif0, ff12_gfx_do(ch, tag, data, n, hle_frame));   /* (VIF0: the game's thread) */
     if (ser) ff12_chunk_cur(0, NULL, 0);
 }
 
@@ -963,7 +973,8 @@ HLE_FN(ff12_snd_cmd)
    by the VU1 program whose output it is, logged as GSPROG at each window's end; ff12_gsp.h), --gspskip
    <img>@<entry>[,...] (host FF12_GSPSKIP: those programs' draws dropped, a visual check), --gpuprof N (Vita, with
    --gsprog: every Nth frame's scenes split by source, for the GPU time by source; each window's frame-time split),
-   --eeprof N (Vita, with --gsprog: the game thread sampled N times a second by guest function, ff12_eep.h) */
+   --eeprof N (Vita, with --gsprog: the game thread sampled N times a second by guest function, ff12_eep.h);
+   --dmaoff N (default 0; 1: the game thread's DMA-kick work cheaper - --cenv's per-REF sample hash, ff12_cenv.c) */
 int ff12_vu1prof_opt, ff12_gsprof_opt, ff12_gsnull_opt;   /* (--gsnull: vita/ff12_gfxq.c) */
 /* --vif1fast N / --vif1fastmask M (ff12_v1f.h) */
 int ff12_vif1fast = -1, ff12_vif1fast_mask = -1, ff12_v1f_m = -1;
@@ -1011,7 +1022,11 @@ static void ff12_config(void)
     LOG("CONFIG: rtsync=%d nativevs=%d native2=%d gpubusy=%d gsthread=%d lazywt=%d texpool=%d gsmem=%d clutrun=%d "
         "keynorm=%d%s gpureint=%d intake=%d intakemb=%d shuffle=%d zalways=%d native6e8=%d gfxbatch=%d onepass=%d "
         "texmgr=%d twopass=%d b2=%d fontcache=%d glyphbatch=%d uppart=%d selfcopy=%d csm2ovl=%d vif1fast=%d "
+<<<<<<< HEAD
         "vif1fastmask=%d n2neon=%d lmask=%d shufsweep=%d cenv=%d cenvn=%d c3=%d postn=%d clutatlas=%d\n",
+=======
+        "vif1fastmask=%d n2neon=%d lmask=%d shufsweep=%d cenv=%d cenvn=%d c3=%d postn=%d dmaoff=%d\n",
+>>>>>>> dmaoff
         ff12_gpu_rtsync, nvs, cfg_e(ff12_native2_opt, "FF12_NATIVE2"), ff12_gpu_busy_opt, ff12_gfxq_on,
         cfg_b(ff12_gpu_lazywt, "FF12_LAZYWT", FF12_DEF_LAZYWT), cfg_o(ff12_texpool, "FF12_TEXPOOL", FF12_DEF_TEXPOOL),
         cfg_o(ff12_gsmem, "FF12_GSMEM", FF12_DEF_GSMEM), cfg_b(ff12_gpu_clutrun, "FF12_CLUTRUN", FF12_DEF_CLUTRUN),
@@ -1027,7 +1042,11 @@ static void ff12_config(void)
         vfm, cfg_e(ff12_n2neon_opt, "FF12_N2NEON"), cfg_o(ff12_lmask, "FF12_LMASK", FF12_DEF_LMASK),
         cfg_o(ff12_gpu_shufsweep, "FF12_SHUFSWEEP", FF12_DEF_SHUFSWEEP), cfg_o(ff12_cenv_opt, "FF12_CENV", FF12_DEF_CENV),
         cfg_o(ff12_cenvn_opt, "FF12_CENVN", FF12_DEF_CENVN),
+<<<<<<< HEAD
         (ff12_gpu_c3_on(), ff12_c3), ff12_gpu_postn_on(), cfg_o(ff12_gpu_clutatlas, "FF12_CLUTATLAS", FF12_DEF_CLUTATLAS));
+=======
+        (ff12_gpu_c3_on(), ff12_c3), ff12_gpu_postn_on(), ff12_dmaoff);
+>>>>>>> dmaoff
 }
 #ifdef HLE_VITA
 /* the core's Vita options this game defaults (defaults reset 2026-10-23; args.txt overrides them: --paced 0,
@@ -1086,6 +1105,7 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     }
     if (!strcmp(argv[*i], "--gpuprof") && *i + 1 < argc) { ff12_gsp_gpuprof = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--eeprof") && *i + 1 < argc) { ff12_eep_hz = atoi(argv[++*i]); return 1; }   /* (Vita, ff12_eep.h) */
+    if (!strcmp(argv[*i], "--dmaoff") && *i + 1 < argc) { ff12_dmaoff = atoi(argv[++*i]); return 1; }   /* (ff12_cenv.h) */
     if (!strcmp(argv[*i], "--gspskip") && *i + 1 < argc) {
         if (!ff12_gsp_parse_skip(argv[++*i])) LOG("--gspskip %s: not understood (<img hex>@<entry hex>[,...])\n", argv[*i]);
         return 1;

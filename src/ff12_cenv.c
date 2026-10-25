@@ -205,8 +205,25 @@ static int g_verify = -1;                          /* host FF12_CENV_VERIFY=1: e
 static int g_any;                                  /* an entry made since the last RESET */
 static uint64_t g_frame_items, g_frame_plain, g_frame_taken, g_frame_bad;
 static uint32_t gslot(uint32_t addr, uint32_t qwc) { uint32_t k = addr * 0x9E3779B1u ^ qwc * 0x85EBCA77u; return (k ^ (k >> 15)) & (GN - 1); }
+/* --dmaoff 1: the sample hash (a REF'd mesh / a texture unchanged?) cheap on the game thread - the same 16 quadwords,
+   8 bytes a step instead of 1 (each step bijective: any one changed word changes the hash) and the sample positions in
+   32-bit arithmetic (no 64-bit division: a library call on the Vita). Only ever compared with itself. */
+int ff12_dmaoff;
+static uint64_t sample_hash_fast(const uint8_t *p, uint32_t qwc)
+{
+    uint64_t h = 0xCBF29CE484222325ull ^ qwc;
+    uint32_t m = qwc > 1 ? qwc - 1 : 0;
+    for (uint32_t k = 0; k < 16; k++) {
+        uint64_t w[2];
+        memcpy(w, p + 16 * (size_t)(k * m / 15u), 16);
+        h = (h ^ w[0]) * 0x100000001B3ull;
+        h = (h ^ w[1]) * 0x100000001B3ull;
+    }
+    return h ^ (h >> 31);
+}
 static uint64_t sample_hash(const uint8_t *p, uint32_t qwc)
 {
+    if (ff12_dmaoff) return sample_hash_fast(p, qwc);
     uint64_t h = 0xCBF29CE484222325ull ^ qwc;
     for (uint32_t k = 0; k < 16; k++) {
         uint32_t q = qwc > 1 ? (uint32_t)((uint64_t)k * (qwc - 1) / 15) : 0;

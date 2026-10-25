@@ -3,13 +3,17 @@
  * A sampler thread (vita/ff12_eep.c; CPU 1, high priority) wakes N times a second while a window is open and reads, with
  * no work on the game thread:
  *   - the loop now: hle_where (the guest address of the last loop back-edge; the back-end writes it at every back-edge -
- *     no "be" lever) if a back-edge happens within 5 us of the tick (the back-edge counter is polled) - else none;
- *   - the running guest thread's r31 when it is a return address (the word 8 before it a jal / jalr) and the return
- *     addresses on its guest stack (from r29 up, 4 KB, each jal-verified: the callers, approximate);
+ *     no "be" lever) if a back-edge happens within 10 us of the tick (the back-edge counter is polled) - else none;
+ *   - the running guest thread's r31 when it is a return address (the word 8 before it a jal / jalr; in the main
+ *     program's code region, which the Vita does not load, any word inside a function but not at its start) and the
+ *     return addresses on its guest stack (from r29 up, 4 KB, checked the same way: the callers, approximate);
  *   - the innermost HLE zone the game thread is in (core hle_pz_game: syscall, interrupt handlers, idle pace, SIF RPC,
  *     disc, DMA model) and the pack's own waits (ff12_eep_wait: a present slot, ring 1 room, a store).
- * A sample's function: a wait / HLE zone (except interrupt handlers) by its name; else the function holding the loop now;
- * else the function holding r31's call (a function with no loop running now, or a leaf: its caller). Its chain: that
+ * A sample's function: its guest position first - the function holding the loop now, else the function holding r31's
+ * call (a function with no loop running now, or a leaf: its caller); a wait / HLE zone by its name only when there is no
+ * guest position at all. The wait / zone is reported apart, as "inside" (per window and per function): a guest thread
+ * switch inside a syscall runs the other thread's game code inside that zone (core hle_pz_game is kept per guest
+ * thread since core dmaoff, so a zone now means that thread's own HLE call - but the guest position stays first). Its chain: that
  * function and the functions of r31 and the stack's return addresses (innermost first, distinct). At the window's end
  * the sampler thread maps the addresses to function starts (the dispatch tables, walking back) and logs: the totals and
  * its own cost, the top 40 functions by own samples (with their top callers), the top 40 by inclusive samples (in the

@@ -12,13 +12,15 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 #include "hle.h"
+#include "ff12_icount.h"
 
 int ff12_ic_on = -1;                               /* -1 not read, 0 off / done, 1 in the window, 2 before it */
 uint64_t ff12_ic_gs, ff12_ic_all, ff12_ic_disp, ff12_ic_pair;
 uint64_t ff12_ic_n_gs, ff12_ic_n_all, ff12_ic_n_disp, ff12_ic_be, ff12_ic_n_be;
+uint64_t ff12_ic_cenv, ff12_ic_n_cenv, ff12_ic_note, ff12_ic_n_note, ff12_ic_pg, ff12_ic_n_pg, ff12_ic_vif0, ff12_ic_n_vif0, ff12_ic_cenvdo, ff12_ic_n_cenvdo;
 static int fd = -1;
 static long long from, n;
-static uint64_t f_start;
+static uint64_t f_start, t_start;
 
 uint64_t ff12_ic_read(void)
 {
@@ -64,10 +66,37 @@ int ff12_ic_state(void)
                 gs / nf / 1e6, ff12_ic_gs / nf / 1e6,
                 (unsigned long long)ff12_ic_n_gs, ff12_ic_disp / nf / 1e6, (unsigned long long)ff12_ic_n_disp,
                 vif / nf / 1e6, (unsigned long long)ff12_ic_n_all, (gs + vif) / nf / 1e6);
+            /* the game thread's own part (pack dmaoff): everything counted since the window opened less the graphics
+               threads' pieces; the DMA model = the kicks (core hle_dma_icread) less the VIF1 / GS work inside them */
+            hle_dma_icread = NULL;
+            uint64_t total = ff12_ic_read() - t_start, pr = ff12_ic_pair,
+                     cdo = ff12_ic_cenvdo + ff12_ic_n_cenvdo * pr,   /* (--cenv records done here: VIF1-side work) */
+                     dma = hle_dma_ic - hle_dma_ic_n * pr - ff12_ic_all - ff12_ic_n_all * pr - cdo,
+                     game = total - ff12_ic_all - ff12_ic_disp - ff12_ic_cenvdo
+                            - (ff12_ic_n_all + ff12_ic_n_disp + ff12_ic_n_cenvdo + hle_dma_ic_n) * pr;
+            LOG("ICOUNT vblanks %llu-%llu: game thread %.2f M instructions a vblank, of it the DMA model %.2f M (%.1f%%) in "
+                "%.0f kicks a vblank\n", (unsigned long long)f_start, (unsigned long long)hle_frame, game / nf / 1e6,
+                dma / nf / 1e6, game ? 100.0 * dma / game : 0.0, hle_dma_ic_n / nf);
+            /* the DMA model's calls into the pack (hle_pack_gfx) less the VIF1 work and the pieces inside them */
+            uint64_t pgi = ff12_ic_pg - ff12_ic_n_pg * pr - ff12_ic_all - ff12_ic_n_all * pr - cdo,
+                     cenv = ff12_ic_cenv > cdo ? ff12_ic_cenv - cdo : 0,
+                     pg = pgi - cenv - ff12_ic_n_cenv * pr - ff12_ic_note - ff12_ic_n_note * pr - ff12_ic_vif0 - ff12_ic_n_vif0 * pr;
+            LOG("ICOUNT vblanks %llu-%llu: the DMA model: core (chain walks, scratchpad copies) %.2f M a vblank; pack calls "
+                "%.0f a vblank: --cenv %.2f M (its records' VIF1-side work %.2f M left out), --vif1fast chunk notes %.2f M "
+                "(%.0f), VIF0 (VU0 programs) %.2f M (%.0f), the rest %.2f M\n",
+                (unsigned long long)f_start, (unsigned long long)hle_frame, (double)(dma - pgi) / nf / 1e6, ff12_ic_n_pg / nf,
+                cenv / nf / 1e6, cdo / nf / 1e6, ff12_ic_note / nf / 1e6, ff12_ic_n_note / nf, ff12_ic_vif0 / nf / 1e6,
+                ff12_ic_n_vif0 / nf, pg / nf / 1e6);
         }
         ff12_ic_on = 0;
         return 0;
     }
-    if (ff12_ic_on == 2) { ff12_ic_on = 1; f_start = hle_frame; }
+    if (ff12_ic_on == 2) {
+        ff12_ic_on = 1;
+        f_start = hle_frame;
+        hle_dma_ic = hle_dma_ic_n = 0;
+        hle_dma_icread = ff12_ic_read;
+        t_start = ff12_ic_read();
+    }
     return 1;
 }

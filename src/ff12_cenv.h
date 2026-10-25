@@ -33,6 +33,7 @@
 
 extern int ff12_cenv_opt;                          /* --cenv N (pack_main.c); -1: host FF12_CENV */
 extern int ff12_cenv_mb;                           /* --cenvmb N */
+extern int ff12_dmaoff;                            /* --dmaoff N (pack_main.c; 1: the game thread's DMA-kick work cheaper) */
 int ff12_cenv_mode(void);                          /* 0 off, 1 on, 2 check */
 
 #define CENV_MAX_ID 8192                           /* ids between two RESETs */
