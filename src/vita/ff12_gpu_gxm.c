@@ -160,8 +160,9 @@ static void reclaim(void)
 
 /* why scenes end, by the ended target's size: scenes, draws and (--gpubusy 1) GPU time. se_why is set just before a
    scene may be closed; the scene's end takes it and resets it to SE_PRESENT (the only other closer: the screen's scene). */
-enum { SE_NONE, SE_SWITCH, SE_DEPTH, SE_DISPLAY, SE_FREE, SE_PRESENT, SE_PROBE, SE_WAIT /* + FW_* */ };
-static const char *const se_name[] = {"-", "switch", "depth", "display", "free", "present", "probe", "wait RT write",
+enum { SE_NONE, SE_SWITCH, SE_DEPTH, SE_DISPLAY, SE_FREE, SE_PRESENT, SE_PROBE, SE_GPUPROF, SE_WAIT /* + FW_* */ };
+static const char *const se_name[] = {"-", "switch", "depth", "display", "free", "present", "probe", "gpuprof split",
+                                      "wait RT write",
                                       "wait RT read", "wait texture part", "wait texture memory", "wait vertex memory",
                                       "wait self copy"};
 static int se_why = SE_PRESENT;
@@ -180,12 +181,14 @@ static int se_key(int w, int h, int why)
 #define GB_RING 4096u
 static uint8_t gb_key[GB_RING];                    /* each epoch's se_tab entry */
 static uint16_t gb_tag[GB_RING];                   /* (--gsprog) each epoch's scene: the source whose draw opened it */
+static uint8_t gb_cls[GB_RING];                    /* (--gsprog) ff12_gsp_split when it ended (--gpuprof) */
 static uint16_t se_open_tag = GSP_OUT;
 
 /* waits for the GPU, counted by reason */
 enum { FW_RTWRITE, FW_RTREAD, FW_TEXPART, FW_TEXMEM, FW_ARENA, FW_SELF, FW_N };
 static const char *const fw_name[FW_N] = {"RT write", "RT read", "texture part", "texture memory", "vertex memory",
                                           "self copy"};
+static uint64_t fw_all_us;                         /* all waits' time (us; --gsprog's FRAMESPLIT) */
 static uint64_t fw_cnt[FW_N], fw_us[FW_N], fw_n[FW_N], cnt_orphan, cnt_scenes, orph_kb, orph_us, tw_kb, tw_us, sh_new, sh_hit;   /* fw_us / fw_n: since the last stats */
 static void finish(int why)
 {
@@ -197,10 +200,12 @@ static void finish(int why)
     se_why = SE_PRESENT;
     uint64_t dt = (uint64_t)(sceKernelGetProcessTimeWide() - t0);
     fw_us[why] += dt;
+    fw_all_us += dt;
     GSP_ADD(waits, 1);                             /* (--gsprog: the source whose work waited) */
     GSP_ADD(wait_us, dt);
     gb_key[ep_cur % GB_RING] = 0;                  /* an epoch with no scene */
     gb_tag[ep_cur % GB_RING] = GSP_OUT;
+    gb_cls[ep_cur % GB_RING] = 0;
     ep_done = ep_cur++;
     reclaim();
 }
@@ -1008,7 +1013,7 @@ static int gb_main(SceSize args, void *argp)
                 uint64_t per = (t - start) / (v - last);  /* shared evenly by the epochs done in this span */
                 for (uint32_t e = last + 1; e != v + 1; e++) {
                     se_tab[gb_key[e % GB_RING]].us += per;
-                    if (ff12_gsp_act) ff12_gsp_gpu_us(gb_tag[e % GB_RING], per);   /* (--gsprog) */
+                    if (ff12_gsp_act) ff12_gsp_gpu_us(gb_tag[e % GB_RING], per, gb_cls[e % GB_RING], v - last > 1);   /* (--gsprog) */
                 }
             }
             gb_spans++;
@@ -1022,6 +1027,9 @@ static int gb_main(SceSize args, void *argp)
     }
     return 0;
 }
+
+/* (--gsprog's FRAMESPLIT, the GS thread) the GPU's busy time (--gpubusy 1; else 0) and the waits for it so far (us) */
+void be_gpu_split(uint64_t v[2]) { v[0] = gb_busy_us; v[1] = fw_all_us; }
 
 /* ------------------------------------------------------------------ render targets, depth */
 static BeRt *srt;                                  /* the open scene's target and depth buffer */
@@ -1039,6 +1047,7 @@ static void scene_end(void)
         if (se_draws <= 2) se_tab[k].small++;
         gb_key[ep_cur % GB_RING] = (uint8_t)k;
         gb_tag[ep_cur % GB_RING] = se_open_tag;
+        gb_cls[ep_cur % GB_RING] = (uint8_t)ff12_gsp_split;
         se_draws = 0;
         se_why = SE_PRESENT;
     }
@@ -1159,8 +1168,14 @@ BeZb *be_zb_new(int w, int h)
 /* ------------------------------------------------------------------ drawing */
 static void scene_begin(BeRt *r, BeZb *z)
 {
-    if (srt == r && (!z || z == szb)) return;
-    se_why = srt == r ? SE_DEPTH : SE_SWITCH;
+    int split = 0;
+    if (srt == r && (!z || z == szb)) {
+        /* --gpuprof, a split frame: a new scene on this target (and depth buffer) for the next source's draws */
+        if (ff12_gsp_split != 2 || !se_draws || ff12_gsp_draw_tag() == se_open_tag) return;
+        z = szb;
+        split = 1;
+        se_why = SE_GPUPROF;
+    } else se_why = srt == r ? SE_DEPTH : SE_SWITCH;
     int same_rt = srt == r;                        /* (--gsprog) */
     hle_gxm_close_scene();
     se_why = SE_PRESENT;
@@ -1171,9 +1186,10 @@ static void scene_begin(BeRt *r, BeZb *z)
         return;
     }
     hle_gxm_scene_owner(scene_end);
-    if (same_rt) GSP_ADD(scene_depth, 1);          /* (--gsprog: the scenes its draws opened) */
+    if (split) { if (ff12_gsp_act) ff12_gsp_nsplit++; }
+    else if (same_rt) GSP_ADD(scene_depth, 1);     /* (--gsprog: the scenes its draws opened) */
     else GSP_ADD(scenes, 1);
-    se_open_tag = ff12_gsp_tag;
+    se_open_tag = ff12_gsp_draw_tag();
     srt = r; szb = z;
     cnt_scenes++;
     sceGxmSetDefaultRegionClipAndViewport(CTX, (unsigned)r->w, (unsigned)r->h);

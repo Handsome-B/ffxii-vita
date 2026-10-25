@@ -16,6 +16,13 @@
  * --gspskip <spec>[,...] (host FF12_GSPSKIP; a visual check): draws not drawn (the GS state they set is kept). A spec:
  * <img>@<entry> (that program's draws), D / P3 (DIRECT / PATH3 packets that draw), tbp:<lo>-<hi> (hex, blocks:
  * textured draws whose TEX0.TBP is in [lo, hi)).
+ * --gpuprof N (Vita, with --gsprog and --gpubusy 1; debug): GPU time by source. The GPU (tile-based) does a scene's
+ * fragment work per tile after the scene ends, so a fence within a scene cannot split it; instead, in every Nth presented
+ * frame of a window (a split frame) the back-end ends the open scene and begins another on the same target whenever
+ * the draw's source (its batch's first tag) changes, and each scene's GPU time (the busy monitor) is its source's.
+ * Unsplit frames keep the true total; split minus unsplit is the splitting's own cost (N = 2: both in one window).
+ * Logged as GSPROG ... GPUPROF lines; each window also logs a FRAMESPLIT line (game / VIF1 / GS thread / GPU busy and
+ * the waits between them).
  * Off (no --gsprog / --gspskip): one load and a branch per record / call. */
 #ifndef FF12_GSP_H
 #define FF12_GSP_H
@@ -45,6 +52,13 @@ extern uint16_t ff12_gsp_src;                      /* the VIF1 side: whose GS wo
 extern uint16_t ff12_gsp_last;                     /* the VIF1 side: the last program's slot */
 extern uint16_t ff12_gsp_tag;                      /* the GS side: whose GS work is being done */
 extern int ff12_gsp_skipany;
+extern int ff12_gsp_gpuprof;                       /* --gpuprof N (0: off) */
+extern int ff12_gsp_split;                         /* the GS side: 0 not a counted frame (no window, or the window's
+                                                      first, partial frame), 1 counted, 2 counted and its scenes split
+                                                      by source (--gpuprof) */
+extern uint16_t ff12_gsp_dtag;                     /* the GS side: the source of the batch being drawn (0xFFFF: none) */
+static inline uint16_t ff12_gsp_draw_tag(void) { return ff12_gsp_dtag != 0xFFFFu ? ff12_gsp_dtag : ff12_gsp_tag; }
+void ff12_gsp_present(void);                       /* the GS side, after a present: the next frame split or not */
 
 int ff12_gsp_parse(const char *s);                 /* --gsprog's value; 0: not understood */
 int ff12_gsp_parse_skip(const char *s);            /* --gspskip's value */
@@ -88,7 +102,11 @@ static inline GspRow *ff12_gsp_row(void) { return ff12_gsp_row_(ff12_gsp_tag); }
 void ff12_gsp_draw(uint32_t prim, uint64_t nprim, uint64_t nv, double px, uint64_t frame, uint64_t tex0, uint64_t alpha,
                    uint64_t test, const float box[4]);
 void ff12_gsp_nat(uint32_t prim, uint64_t ntri, uint64_t frame, uint64_t tex0, uint64_t alpha, uint64_t test);
-void ff12_gsp_gpu_us(uint16_t tag, uint64_t us);   /* (Vita, the GPU busy monitor's thread) a scene's GPU time */
+/* (Vita, the GPU busy monitor's thread) a scene's GPU time; cls: ff12_gsp_split when the scene ended (0 not in a
+   counted frame, 1 an unsplit frame, 2 a split one); shared: the span it was timed in held more than one scene (its
+   time shared evenly) */
+void ff12_gsp_gpu_us(uint16_t tag, uint64_t us, int cls, int shared);
+extern uint64_t ff12_gsp_nsplit;                   /* (Vita) scenes ended by --gpuprof while a window is open */
 void ff12_gsp_kicklog(const uint8_t *vu1mem, uint32_t qw);   /* debug (host FF12_GSPKICK=<frame>): PATH1 GIF tags */
 
 #endif

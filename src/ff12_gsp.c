@@ -9,8 +9,13 @@
 #include <psp2/kernel/processmgr.h>
 #endif
 
-int ff12_gsp_on, ff12_gsp_act, ff12_gsp_skipany;
-uint16_t ff12_gsp_src, ff12_gsp_last, ff12_gsp_tag = GSP_OUT;
+int ff12_gsp_on, ff12_gsp_act, ff12_gsp_skipany, ff12_gsp_gpuprof, ff12_gsp_split;
+uint16_t ff12_gsp_src, ff12_gsp_last, ff12_gsp_tag = GSP_OUT, ff12_gsp_dtag = 0xFFFFu;
+uint64_t ff12_gsp_nsplit;
+#ifdef HLE_VITA
+int ff12_gfxq_split(uint64_t v[8]);                /* ff12_gfxq.c: the threads' cumulative times (us) */
+void be_gpu_split(uint64_t v[2]);                  /* ff12_gpu_gxm.c: GPU busy, the GS thread's GPU waits (us) */
+#endif
 
 static inline uint64_t now_ns(void)
 {
@@ -234,6 +239,10 @@ static uint16_t rtag[RMAX + 1];
 static uint16_t rmap[GSP_NTAG];                    /* tag -> row + 1 */
 static int nrow;
 static uint64_t gpu_us[GSP_NTAG];                  /* (Vita: written by the GPU monitor's thread) */
+static uint64_t gpu_us_s[GSP_NTAG];                /* (--gpuprof) the split frames' scenes only */
+static uint64_t gpu_cls[3], gpu_alone, gpu_shared; /* (--gpuprof) GPU us by frame class; split scenes timed alone / shared */
+static uint64_t fr_cnt[3];                         /* (--gpuprof) frames presented in the window by class */
+static uint64_t fs_open[10];                       /* (Vita) the threads' times at the window's open (FRAMESPLIT) */
 static uint64_t t_last, t_open, reads;
 /* the window's states over all sources (target, texture, ALPHA, TEST, PRIM bits) */
 #define SMAX 512
@@ -348,7 +357,39 @@ static void key_add(GspRow *g, uint32_t pk, uint64_t frame, uint64_t tex0, uint6
     gst[s].px += p;
 }
 
-void ff12_gsp_gpu_us(uint16_t tag, uint64_t us) { if (ff12_gsp_act) gpu_us[tag & (GSP_NTAG - 1)] += us; }
+void ff12_gsp_gpu_us(uint16_t tag, uint64_t us, int cls, int shared)
+{
+    if (!ff12_gsp_act) return;
+    gpu_us[tag & (GSP_NTAG - 1)] += us;
+    gpu_cls[cls < 0 || cls > 2 ? 0 : cls] += us;
+    if (cls == 2) {
+        gpu_us_s[tag & (GSP_NTAG - 1)] += us;
+        if (shared) gpu_shared++; else gpu_alone++;
+    }
+}
+
+/* after a present (the GS side): the frame that ended counted by its class; the next one split every --gpuprof'th */
+void ff12_gsp_present(void)
+{
+    if (!ff12_gsp_act) { ff12_gsp_split = 0; return; }
+    fr_cnt[ff12_gsp_split]++;
+    uint64_t n = fr_cnt[1] + fr_cnt[2];
+    ff12_gsp_split = ff12_gsp_gpuprof > 0 && n % (uint64_t)ff12_gsp_gpuprof == 0 ? 2 : 1;
+}
+
+/* the threads' cumulative times (us): [0] VIF1 busy, [1] VIF1 idle, [2] VIF1 waits for ring 2 room, [3] GS busy, [4] GS
+   idle, [5] the game's waits for a present slot, [6] for ring 1 room, [7] for a store; [8] GPU busy, [9] GS GPU waits */
+static int fs_read(uint64_t v[10])
+{
+    memset(v, 0, 10 * sizeof *v);
+#ifdef HLE_VITA
+    int on = ff12_gfxq_split(v);
+    be_gpu_split(v + 8);
+    return on ? 1 : 2;
+#else
+    return 0;
+#endif
+}
 
 /* ------------------------------------------------------------------ the report */
 static const char *const fr_short[18] = {"other", "key", "full", "GS->nat", "nat->GS", "nat kind", "nat unif", "sb split",
@@ -472,6 +513,44 @@ static void report(long long from, long long n, uint64_t frame)
         (unsigned long long)gc_moved, (unsigned long long)gc_moved_qw, (unsigned long long)gc_why[0],
         (unsigned long long)gc_why[1], (unsigned long long)gc_why[2], (unsigned long long)gc_why[3],
         nrow >= RMAX ? " (table full: rows left out)" : "");
+    /* (Vita) the frame-time split: each thread's busy time and the waits between them over the window */
+    uint64_t fs[10];
+    int fsk = fs_read(fs);
+    if (fsk) {
+        for (int k = 0; k < 10; k++) fs[k] -= fs_open[k];
+        uint64_t gw = fs[5] + fs[6] + fs[7], wus = wall / 1000u, pres = 0;
+        uint16_t pr = rmap[GSP_PRESENT];
+        if (pr) pres = rows[pr - 1].ns / 1000u;
+        LOG("GSPROG f%lld FRAMESPLIT: wall %.1f ms, presents %llu (%llu counted); game thread: busy %.1f ms, waits %.1f ms "
+            "(for a present slot %.1f, ring 1 room %.1f, a store %.1f); VIF1 thread: busy %.1f ms (of which waiting for ring 2 "
+            "room %.1f), idle %.1f ms; GS thread: busy %.1f ms (of which GPU waits %.1f, present %.1f), idle %.1f ms; GPU busy "
+            "%.1f ms%s\n", from, wall / 1e6, (unsigned long long)(fr_cnt[0] + fr_cnt[1] + fr_cnt[2]),
+            (unsigned long long)(fr_cnt[1] + fr_cnt[2]), (wus > gw ? wus - gw : 0) / 1e3, gw / 1e3, fs[5] / 1e3, fs[6] / 1e3,
+            fs[7] / 1e3, fs[0] / 1e3, fs[2] / 1e3, fs[1] / 1e3, fs[3] / 1e3, fs[9] / 1e3, pres / 1e3, fs[4] / 1e3, fs[8] / 1e3,
+            fsk == 2 ? " (no GS threads: all on the game thread)" : "");
+    }
+    /* (--gpuprof) the split frames' GPU time by source, the most first */
+    if (ff12_gsp_gpuprof) {
+        LOG("GSPROG f%lld GPUPROF: frames split %llu (GPU %.2f ms, scenes split off %llu), unsplit %llu (GPU %.2f ms); GPU "
+            "outside counted frames %.2f ms; split frames' scenes timed alone %llu, shared %llu\n", from,
+            (unsigned long long)fr_cnt[2], gpu_cls[2] / 1e3, (unsigned long long)ff12_gsp_nsplit,
+            (unsigned long long)fr_cnt[1], gpu_cls[1] / 1e3, gpu_cls[0] / 1e3, (unsigned long long)gpu_alone,
+            (unsigned long long)gpu_shared);
+        static uint8_t gd[RMAX];
+        memset(gd, 0, sizeof gd);
+        for (int k = 0; k < nrow; k++) {
+            int b = -1;
+            for (int i = 0; i < nrow; i++)
+                if (!gd[i] && gpu_us_s[rtag[i]] && (b < 0 || gpu_us_s[rtag[i]] > gpu_us_s[rtag[b]])) b = i;
+            if (b < 0) break;
+            gd[b] = 1;
+            char nm[96];
+            LOG("GSPROG f%lld GPUPROF %s: %.3f ms\n", from, tag_name(rtag[b], nm, sizeof nm), gpu_us_s[rtag[b]] / 1e3);
+        }
+        uint64_t rest = 0;                         /* (tags with no row: scenes opened by a source with no GS work) */
+        for (unsigned t = 0; t < GSP_NTAG; t++) if (gpu_us_s[t] && !rmap[t]) rest += gpu_us_s[t];
+        if (rest) LOG("GSPROG f%lld GPUPROF (sources with no row): %.3f ms\n", from, rest / 1e3);
+    }
     /* the states over all sources, the most pixels first (40) */
     static uint8_t sd[SMAX + 1];
     memset(sd, 0, sizeof sd);
@@ -498,6 +577,7 @@ void ff12_gsp_tick(uint64_t frame)
         ff12_gsp_switch_(ff12_gsp_tag);            /* (the open interval closed) */
         report(from, win[wcur].n, frame);
         ff12_gsp_act = 0;
+        ff12_gsp_split = 0;
         wcur++;
         while (wcur < nwin && win[wcur].from + win[wcur].n <= f) wcur++;   /* (windows passed: skipped) */
         if (wcur >= nwin) return;
@@ -511,6 +591,12 @@ void ff12_gsp_tick(uint64_t frame)
     ngst = 0;
     memset(&gst[SMAX], 0, sizeof gst[SMAX]);
     memset(gpu_us, 0, sizeof gpu_us);
+    memset(gpu_us_s, 0, sizeof gpu_us_s);
+    memset(gpu_cls, 0, sizeof gpu_cls);
+    memset(fr_cnt, 0, sizeof fr_cnt);
+    gpu_alone = gpu_shared = ff12_gsp_nsplit = 0;
+    ff12_gsp_split = 0;                            /* (the first, partial frame: not counted) */
+    fs_read(fs_open);
     reads = 0;
     memset(gc_pk, 0, sizeof gc_pk); memset(gc_qw, 0, sizeof gc_qw); gc_up = gc_cont = gc_moved = gc_moved_qw = 0; memset(gc_why, 0, sizeof gc_why);
     t_open = t_last = now_ns();

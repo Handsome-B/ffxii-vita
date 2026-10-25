@@ -958,7 +958,8 @@ HLE_FN(ff12_snd_cmd)
    --n2prof <from>:<frames> (as FF12_N2PROF: render mode 2 per image), --gsprog <from>:<frames>[,...] (host FF12_GSPROG:
    the GS side's work over each window - its time, primitives, pixels, flushes, uploads, read-backs, GPU waits, scenes -
    by the VU1 program whose output it is, logged as GSPROG at each window's end; ff12_gsp.h), --gspskip
-   <img>@<entry>[,...] (host FF12_GSPSKIP: those programs' draws dropped, a visual check) */
+   <img>@<entry>[,...] (host FF12_GSPSKIP: those programs' draws dropped, a visual check), --gpuprof N (Vita, with
+   --gsprog: every Nth frame's scenes split by source, for the GPU time by source; each window's frame-time split) */
 int ff12_vu1prof_opt, ff12_gsprof_opt, ff12_gsnull_opt;   /* (--gsnull: vita/ff12_gfxq.c) */
 /* --vif1fast N / --vif1fastmask M (ff12_v1f.h) */
 int ff12_vif1fast = -1, ff12_vif1fast_mask = -1, ff12_v1f_m = -1;
@@ -1077,6 +1078,7 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
         if (!ff12_gsp_parse(argv[++*i])) LOG("--gsprog %s: not understood (<from>:<frames>[,<from>:<frames>...])\n", argv[*i]);
         return 1;
     }
+    if (!strcmp(argv[*i], "--gpuprof") && *i + 1 < argc) { ff12_gsp_gpuprof = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--gspskip") && *i + 1 < argc) {
         if (!ff12_gsp_parse_skip(argv[++*i])) LOG("--gspskip %s: not understood (<img hex>@<entry hex>[,...])\n", argv[*i]);
         return 1;

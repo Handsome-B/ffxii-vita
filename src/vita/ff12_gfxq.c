@@ -61,6 +61,7 @@ typedef struct {
     volatile int cons_sleep, prod_sleep;
     SceUID sem_data, sem_space;
     uint64_t waits, wait_us, bytes, recs;          /* the producer's waits for room; what went through */
+    volatile uint64_t wait_all;                    /* the producer's waits for room, never reset (us; --gsprog) */
 } Q;
 static Q q1, q2;                                   /* the game -> the VIF1 thread; the VIF1 thread -> the GS thread */
 static volatile int q_stop;
@@ -86,7 +87,9 @@ static void q_wait_room(Q *q, uint32_t need)
         sceKernelWaitSema(q->sem_space, 1, NULL);
         if (q_room(q, need)) break;
     }
-    q->wait_us += sceKernelGetProcessTimeWide() - t0;
+    uint64_t dt = (uint64_t)(sceKernelGetProcessTimeWide() - t0);
+    q->wait_us += dt;
+    q->wait_all += dt;
     if (vp >= 0) ff12_v1p_leave(vp);
 }
 static void q_wake(Q *q) { mb(); if (q->cons_sleep) sceKernelSignalSema(q->sem_data, 1); }
@@ -194,6 +197,7 @@ static volatile int gq_presents;                   /* presents queued, not yet d
 static volatile int present_wait;
 static SceUID sem_present = -1;
 static void (*present_fn)(void);
+static volatile uint64_t game_wait_present, game_wait_store;   /* the game's waits, never reset (us; --gsprog) */
 
 static void do_present(const Rec *r)
 {
@@ -237,6 +241,17 @@ int ff12_gfxq_hb(uint64_t *vif_busy, uint64_t *gs_busy, int *presents)
     uint64_t v = 0, g = 0;
     for (int k = 0; k < S_N; k++) { v += st_vif.busy[k]; g += st_gs.busy[k]; }
     *vif_busy = v, *gs_busy = g, *presents = gq_presents;
+    return 1;
+}
+/* --gsprog's FRAMESPLIT (the GS thread; other threads' counters read as they are): cumulative us - [0] VIF1 busy, [1]
+   VIF1 idle, [2] VIF1 waits for ring 2 room, [3] GS busy, [4] GS idle, [5] the game's waits for a present slot, [6] for
+   ring 1 room, [7] for a store; 0: the threads are not running */
+int ff12_gfxq_split(uint64_t v[8])
+{
+    if (!started) return 0;
+    for (int k = 0; k < S_N; k++) { v[0] += st_vif.busy[k]; v[3] += st_gs.busy[k]; }
+    v[1] = st_vif.idle; v[2] = q2.wait_all; v[4] = st_gs.idle;
+    v[5] = game_wait_present; v[6] = q1.wait_all; v[7] = game_wait_store;
     return 1;
 }
 /* one log line: a thread's time since the last one, the costliest kinds first */
@@ -419,6 +434,7 @@ static int gs_main(SceSize args, void *argp)
         switch (r->kind) {
         case R_PRESENT: {
             { GZ_SCOPE(rec_present); do_present(r); }
+            if (ff12_gsp_on) ff12_gsp_present();   /* (--gsprog / --gpuprof: frames counted, the next one split?) */
             if (++npresent % 600 == 0) ff12_gz_report();
             break;
         }
@@ -533,7 +549,9 @@ int hle_pack_present_async(void (*fn)(void))
             if (gq_presents < GQ_AHEAD) break;
         }
         waits++;
-        wait_us += sceKernelGetProcessTimeWide() - t0;
+        uint64_t dt = (uint64_t)(sceKernelGetProcessTimeWide() - t0);
+        wait_us += dt;
+        game_wait_present += dt;
     }
     static unsigned np;
     if (++np % 600 == 0) {                         /* every 600 presents: who waited for whom */
@@ -575,7 +593,9 @@ long ff12_gfxq_store(uint64_t bb, uint64_t pos, uint64_t rg, uint8_t *dst, size_
     r->kind = R_STORE; r->a = 0; r->nb = sizeof q; r->frame = hle_frame; r->b = 0;
     memcpy(r + 1, &q, sizeof q);
     q_publish(&q1, rec_bytes(sizeof q));
+    SceUInt64 t0 = sceKernelGetProcessTimeWide();
     sceKernelWaitSema(sem_store, 1, NULL);
+    game_wait_store += (uint64_t)(sceKernelGetProcessTimeWide() - t0);
     mb();
     return store_res;
 }

@@ -113,6 +113,7 @@ static int shuf_n;
 static int nbv, nnv;                               /* (the batch: its GS / native vertices, below) */
 static void shuf_flush(void);
 static void gsp_flushed(int why, uint64_t draws, uint64_t verts);   /* (--gsprog, below) */
+static uint16_t gsp_btag_now(void);
 #define SHUF_SYNC() (shuf_n ? shuf_flush() : (void)0)
 static int c3_nseg, c3_in, c3_other = 1;           /* --c3 (ff12_gpu_c3_on, below); c3_other: drawn since */
 static inline void c3_before(uint64_t frame, uint64_t tex0);
@@ -4471,6 +4472,7 @@ void ff12_gpu_flush(void)
             un2x.xf[0] -= (float)c3x_dx; un2x.xf[1] -= (float)c3x_dy; pun2 = &un2x;
         } else for (int i = 0; i < n; i++) { bv[i].x += (float)c3x_dx * bv[i].w; bv[i].y += (float)c3x_dy * bv[i].w; }
     }
+    if (ff12_gsp_act) ff12_gsp_dtag = gsp_btag_now();   /* (--gpuprof: the scenes split by the batch's source) */
     if (native) {                                  /* clip space: drawn within the scissor */
         if (nkind == 2) be_draw_native2(&d, pun2, nvb2, nn_v, nib, nn_i);
         else if (nkind == 3) be_draw_native_s(&d, pun, (const VtxN *)cs_base, nn_v, nib32, nn_i);
@@ -4482,6 +4484,7 @@ void ff12_gpu_flush(void)
     } else if (bv_placed) be_draw_batch(&d, bv, n, seq ? NULL : bi, seq ? n : ni, NULL);
     else if (seq) be_draw(&d, bv, n);
     else be_draw_i(&d, bv, n, bi, ni);
+    ff12_gsp_dtag = 0xFFFFu;
     if (bv_placed) batch_mem();                    /* the back-end has that room now: the next batch's */
     {
         int nr = 1;
@@ -4820,6 +4823,7 @@ static void gpu_draw_(uint32_t prim, int ctxt, const GsVertex *v, int nv);
 static uint16_t gsp_btag;
 static int gsp_bopen;
 static void gsp_bnote(void) { if (!gsp_bopen && (nbv || nnv)) { gsp_btag = ff12_gsp_tag; gsp_bopen = 1; } }
+static uint16_t gsp_btag_now(void) { return gsp_bopen ? gsp_btag : ff12_gsp_tag; }   /* the batch's first source */
 static void gsp_flushed(int why, uint64_t draws, uint64_t verts)
 {
     if (ff12_gsp_act) {
