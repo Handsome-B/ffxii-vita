@@ -1252,7 +1252,7 @@ int ff12_gpu_rtcover = -1;
 static uint64_t cnt_rtc_skip, cnt_rtc_grow, cnt_rtc_growpg, cnt_rtc_late, cnt_rtc_first;
 static int rtc_on(void)
 {
-    if (ff12_gpu_rtcover < 0) { const char *e = getenv("FF12_RTCOVER"); ff12_gpu_rtcover = e ? atoi(e) : 0; }
+    if (ff12_gpu_rtcover < 0) { const char *e = getenv("FF12_RTCOVER"); ff12_gpu_rtcover = e ? atoi(e) : FF12_DEF_RTCOVER; }
     return ff12_gpu_rtcover > 0;
 }
 static uint8_t rtup_a128[256];                     /* alpha -> the alpha / 128 domain */
