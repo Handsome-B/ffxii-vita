@@ -38,6 +38,7 @@ void ff12_gpu_native_tris(uint32_t prim, int ctxt, const BeNative *u, const VtxN
 int ff12_gpu_native_ok(void);
 void ff12_gpu_native2_tris(uint32_t prim, int ctxt, const BeNative2 *u, const VtxN2 *v, int nv, const uint16_t *idx, int ni);
 int ff12_gpu_native2_ok(void);
+int ff12_gpu_char_ok(void);                        /* --cchar: the character vertex shader (ff12_cchar.h) */
 void ff12_gpu_image(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, int h, const uint8_t *data, size_t len);
 void ff12_gpu_flush(void);                         /* pending primitives to the GPU */
 void ff12_gpu_stats(void);                         /* the cost counters to the log, every 600 frames */

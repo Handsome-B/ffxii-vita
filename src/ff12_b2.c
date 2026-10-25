@@ -26,6 +26,7 @@
 #include "ff12_gsp.h"
 #include "ff12_v1f.h"
 #include "ff12_cenv.h"
+#include "ff12_cchar.h"
 
 int ff12_b2_opt = -1;
 int ff12_b2_live;
@@ -238,6 +239,13 @@ static uint32_t rec_cap;
 static CenvRef pref[MAX_REF];
 static uint32_t pnref;
 static uint64_t c_calls3, c_tris3, c_rec3;
+/* --cchar (kind 4, ff12_cchar.h): the batch's sub-draws (a chunk's pass each) and their palettes */
+#define MAX_CSUB 64
+#define MAX_CPAL (MAX_CSUB * BE_CHAR_MAXMAT * 16)
+static CcSub psub[MAX_CSUB];
+static float ppal[MAX_CPAL];
+static uint32_t pnsub, pnpal;
+static uint64_t c_calls4, c_tris4, c_rec4;
 
 static void ext_reset(float *e) { e[0] = e[2] = 1e30f; e[1] = e[3] = -1e30f; }
 
@@ -248,6 +256,7 @@ static void send(void)
     uint16_t gsp_was = ff12_gsp_src;               /* (--gsprog: the record is its batch's source's) */
     ff12_gsp_src = pb_gsp;
     uint32_t nb = pb.kind == 3 ? (uint32_t)((sizeof(B2Hdr) + pnref * sizeof(CenvRef) + 15u) & ~15u)
+                : pb.kind == 4 ? (uint32_t)((sizeof(B2Hdr) + pnsub * sizeof(CcSub) + pnpal * 4u + 15u) & ~15u)
                                : b2_rec_bytes((uint32_t)pb.kind, pb.nsoft, pb.nv, pb.ni);
     uint8_t *rb = NULL;                            /* --vif1fast (V1F_B2R): the record made in the GS ring itself */
     if (ff12_gs_fwd && ff12_gsq_b2_begin && ff12_v1f(V1F_B2R)) rb = ff12_gsq_b2_begin(nb);
@@ -273,7 +282,7 @@ static void send(void)
     h->nv = pb.nv; h->ni = pb.ni; h->ntri = pb.ntri; h->nsoft = pb.nsoft; h->ncalls = (uint32_t)pb.n;
     memcpy(h->ext, pb.ext, sizeof h->ext);
     h->kind = (uint32_t)pb.kind;
-    if (pb.kind == 2) h->u2 = pb.u2;
+    if (pb.kind == 2 || pb.kind == 4) h->u2 = pb.u2;
     else h->u = pb.u;
     uint8_t *p = rb + sizeof *h;
     if (pb.kind == 3) {                            /* (kind 3: the refs; nsoft 0) */
@@ -282,6 +291,14 @@ static void send(void)
         memcpy(p, pref, pnref * sizeof(CenvRef));
         pnref = 0;
         c_rec3++;
+    } else if (pb.kind == 4) {                     /* (kind 4: the sub-draws, their palettes; nsoft 0) */
+        h->pad[0] = pnsub;
+        h->pad[1] = pnpal;
+        memcpy(p, psub, pnsub * sizeof(CcSub)); p += pnsub * sizeof(CcSub);
+        memcpy(p, ppal, pnpal * 4u); p += pnpal * 4u;
+        memset(p, 0, (size_t)(rb + nb - p));
+        pnsub = pnpal = 0;
+        c_rec4++;
     } else {
         memcpy(p, psoft, pb.nsoft * sizeof(B2Soft)); p += pb.nsoft * sizeof(B2Soft);
         memcpy(p, pv, pb.nv * b2_vtx_bytes((uint32_t)pb.kind)); p += pb.nv * b2_vtx_bytes((uint32_t)pb.kind);
@@ -584,6 +601,69 @@ int ff12_b2_cenv(const BeNative *u0, const CenvRef *ref, int nref, uint32_t nv, 
     return 1;
 }
 
+/* --cchar (ff12_cchar.h): a chunk's pass drawn from the character arena, as one call of kind 4 - the key and XYOFFSET /
+   Z scale as ff12_b2_m2 makes them; joined to the queued kind-4 batch when the raw key (no soft boundary inside one),
+   the uniforms and room allow; the sub-draw carries the chunk id, its palette and skin parameters; ext: the chunk's S/T
+   extents (Q = 1, as ff12_b2_m2 takes its vertices') */
+int ff12_b2_char_ok(void) { return b2_state >= 2 && ff12_gpu_on && ff12_gpu_char_ok(); }
+void ff12_b2_char(uint64_t prim, const BeNative2 *u0, uint32_t id, const float *pal, int nmat, const float skin[4],
+                  uint32_t nv, uint32_t ni, const float ext[4])
+{
+    br.prim = prim;                                /* (as ff12_b2_m2: the call writes PRIM first) */
+    int type = (int)(prim & 7);
+    int ctxt = (br.prmodecont & 1) ? (int)((prim >> 9) & 1) : (int)((br.prmode >> 9) & 1);
+    uint32_t attr = (br.prmodecont & 1) ? (uint32_t)prim : (((uint32_t)br.prmode & ~7u) | (uint32_t)type);
+    BKey kr, kn;
+    key_of(&kr, attr, ctxt);
+    kn = kr;
+    int norm = ff12_gpu_keynorm_on();
+    if (norm) key_norm(&kn);
+    if (b2_check && !ff12_gs_fwd) check_key(&kr, attr, ctxt);
+    BeNative2 u = *u0;
+    int zpsm = (int)((kn.zbuf >> 24) & 15) | 0x30;
+    u.xf[0] = (float)(br.xyoffset[ctxt] & 0xFFFF) / 16.0f;
+    u.xf[1] = (float)((br.xyoffset[ctxt] >> 32) & 0xFFFF) / 16.0f;
+    u.xf[2] = 0.5f - 1.0f / 64.0f;
+    u.xf[3] = zpsm == Z24 ? 1.0f / 16777216.0f : (zpsm == Z16 || zpsm == Z16S) ? 1.0f / 65536.0f : 1.0f / 4294967296.0f;
+    if (nmat < 1) nmat = 1;
+    if (nmat > BE_CHAR_MAXMAT) nmat = BE_CHAR_MAXMAT;
+    int go_on = pb.n > 0;
+    if (go_on && pb.kind != 4) { go_on = 0; c_end_kind++; }
+    else if (go_on && memcmp(&kn, &pb.kn, sizeof kn)) { go_on = 0; c_end_key++; }
+    else if (go_on && memcmp(&kr, &pb.kr, sizeof kr)) { go_on = 0; c_end_key++; }
+    else if (go_on && (pnsub >= MAX_CSUB || pnpal + 16u * (uint32_t)nmat > MAX_CPAL || pb.ni + ni > 3u * BATCH_V)) { go_on = 0; c_end_room++; }
+    else if (go_on && memcmp(&u, &pb.u2, sizeof u)) { go_on = 0; c_end_uni++; }
+    if (!go_on) {
+        send();
+        pb.kind = 4;
+        pb.kn = kn;
+        pb.kr0 = kr;
+        pb.u2 = u;
+        pb.nv = pb.ni = pb.ntri = pb.nsoft = 0;
+        pnsub = pnpal = 0;
+        pb.keynorm = norm;
+        ext_reset(pb.ext);
+    }
+    pb.kr = kr;
+    pb.last_prim = prim;
+    CcSub *sb = &psub[pnsub++];
+    sb->id = id; sb->nmat = (uint32_t)nmat; sb->pal = pnpal; sb->ni = ni;
+    memcpy(sb->skin, skin, sizeof sb->skin);
+    memcpy(ppal + pnpal, pal, 64u * (uint32_t)nmat);
+    pnpal += 16u * (uint32_t)nmat;
+    pb.nv += nv;
+    pb.ni += ni;
+    pb.ntri += ni / 3;
+    if (ext[0] < pb.ext[0]) pb.ext[0] = ext[0];
+    if (ext[1] > pb.ext[1]) pb.ext[1] = ext[1];
+    if (ext[2] < pb.ext[2]) pb.ext[2] = ext[2];
+    if (ext[3] > pb.ext[3]) pb.ext[3] = ext[3];
+    if (!pb.n) pb_gsp = ff12_gsp_src;
+    pb.n++;
+    c_calls4++;
+    c_tris4 += ni / 3;
+}
+
 static void m1_add(const VtxN *v, int nv, int type, int ntri, uint32_t attr, const BeNative *up);
 static int m1_same(uint64_t prim, const BeNative *u0, const VtxN *v, int nv, int type, int ntri, uint32_t attr, int ctxt);
 int ff12_b2_m1(uint64_t prim, const BeNative *u0, const VtxN *v, int nv)
@@ -715,6 +795,9 @@ void ff12_b2_report(void)
     if (c_calls3)
         LOG("B2 f%llu: --cenv (kind 3): %llu items, %llu triangles in %llu records\n", (unsigned long long)hle_frame,
             (unsigned long long)c_calls3, (unsigned long long)c_tris3, (unsigned long long)c_rec3);
+    if (c_calls4)
+        LOG("B2 f%llu: --cchar (kind 4): %llu chunk passes, %llu triangles in %llu records\n", (unsigned long long)hle_frame,
+            (unsigned long long)c_calls4, (unsigned long long)c_tris4, (unsigned long long)c_rec4);
     LOG("B2 f%llu: GIF packets register-only %llu (%llu qw), others %llu (%llu qw); PATH1 kicks register-only %llu, "
         "others %llu\n", (unsigned long long)hle_frame, (unsigned long long)c_pk[0][1], (unsigned long long)c_pk_qw[0][1],
         (unsigned long long)c_pk[0][0], (unsigned long long)c_pk_qw[0][0], (unsigned long long)c_pk[1][1],

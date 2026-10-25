@@ -1167,6 +1167,9 @@ void ff12_vif1_data(const uint8_t *p, uint32_t nwords)
     vif1_run();
 }
 
+/* --cchar (ff12_cchar.h): MASK and MODE, which the next UNPACKs apply */
+uint32_t ff12_vif1_mask(int *m) { *m = (int)mode; return mask; }
+
 void ff12_vif1_report(void)
 {
     if (vu1_bk_calls)

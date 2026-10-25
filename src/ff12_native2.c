@@ -41,6 +41,7 @@
 #include "ff12_gs.h"
 #include "ff12_gpu.h"
 #include "ff12_v1p.h"
+#include "ff12_cchar.h"
 
 typedef uint32_t u32;
 
@@ -101,10 +102,42 @@ static inline float rcp_efu(float w) { return w != 0.0f ? 1.0f / w : 0.0f; }   /
 #define ONE 0x3F800000u
 
 /* ------------------------------------------------------------------ setup (0x000-0x089) */
+static void m2_setup_hd(uint8_t *d);
 static void m2_setup(uint8_t *d)
 {
+    m2_setup_hd(d);
+    u32 *m0 = qa(d, 0), *m1 = qa(d, 1);
+    const float i255 = uf(0x3b808083u);            /* 1/255 */
+    u32 cb = ilw(d, 75, 1), cn = ilw(d, 76, 1);    /* the colour table: integers -> floats / 255 */
+    do {
+        u32 v[4][4];
+        for (int k = 0; k < 4; k++) memcpy(v[k], qa(d, cb + (u32)k), 16);
+        m1[0] = ONE;
+        m0[0] = ilw(d, 65, 0);
+        for (int k = 0; k < 4; k++) {
+            u32 *o = qa(d, cb + (u32)k);
+            for (int i = 0; i < 4; i++) o[i] = fb(itof(v[k][i], 0) * i255);
+        }
+        cb = (cb + 4) & 0xFFFF;
+        cn = (cn - 4) & 0xFFFF;
+    } while ((int16_t)cn > 0);
+    u32 ub = ilw(d, 75, 2), un = ilw(d, 76, 2);    /* the UV table: 12-bit fixed point -> floats, z = 1 */
+    do {
+        u32 *q = qa(d, ub);
+        u32 x = q[0], y = q[1], w = q[3];
+        q[0] = vu0_itof(x, 12);
+        q[1] = vu0_itof(y, 12);
+        q[2] = ONE;
+        q[3] = vu0_itof(w, 12);
+        ub = (ub + 1) & 0xFFFF;
+        un = (un - 1) & 0xFFFF;
+    } while ((int16_t)un > 0);
+}
+/* setup before its table loops: mem 0-2 (the depth offsets, the lighting flags) */
+static void m2_setup_hd(uint8_t *d)
+{
     u32 *m0 = qa(d, 0), *m1 = qa(d, 1), *m2 = qa(d, 2);
-    const float i100 = uf(0x3c23d70au), i255 = uf(0x3b808083u);   /* 0.01, 1/255 */
+    const float i100 = uf(0x3c23d70au);            /* 0.01 */
     m0[1] = 0x80;
     {
         u32 *s = qa(d, 66);
@@ -148,30 +181,13 @@ static void m2_setup(uint8_t *d)
         m1[2] = z;
         m1[3] = w;
     }
-    u32 cb = ilw(d, 75, 1), cn = ilw(d, 76, 1);    /* the colour table: integers -> floats / 255 */
-    do {
-        u32 v[4][4];
-        for (int k = 0; k < 4; k++) memcpy(v[k], qa(d, cb + (u32)k), 16);
-        m1[0] = ONE;
-        m0[0] = ilw(d, 65, 0);
-        for (int k = 0; k < 4; k++) {
-            u32 *o = qa(d, cb + (u32)k);
-            for (int i = 0; i < 4; i++) o[i] = fb(itof(v[k][i], 0) * i255);
-        }
-        cb = (cb + 4) & 0xFFFF;
-        cn = (cn - 4) & 0xFFFF;
-    } while ((int16_t)cn > 0);
-    u32 ub = ilw(d, 75, 2), un = ilw(d, 76, 2);    /* the UV table: 12-bit fixed point -> floats, z = 1 */
-    do {
-        u32 *q = qa(d, ub);
-        u32 x = q[0], y = q[1], w = q[3];
-        q[0] = vu0_itof(x, 12);
-        q[1] = vu0_itof(y, 12);
-        q[2] = ONE;
-        q[3] = vu0_itof(w, 12);
-        ub = (ub + 1) & 0xFFFF;
-        un = (un - 1) & 0xFFFF;
-    } while ((int16_t)un > 0);
+}
+/* --cchar (ff12_cchar.h): setup without the tables, as its loops leave mem 0 / 1 (x: the pass flag, 1.0) */
+void ff12_native2_setup_head(uint8_t *d)
+{
+    m2_setup_hd(d);
+    qa(d, 1)[0] = ONE;
+    qa(d, 0)[0] = ilw(d, 65, 0);
 }
 
 /* ------------------------------------------------------------------ skinning (0x100) */
@@ -1289,6 +1305,35 @@ static int nn_vs2_build(uint8_t *d, const Lit *lc, int cull, u32 sense, VtxN2 *v
     return ni;
 }
 
+/* the pass's packet head (A+D TEX0_1 = mem[71].xy) to the GIF, as the strip loop kicks it first */
+void ff12_native2_pass_head(uint8_t *d)
+{
+    uint8_t ad[32];
+    memcpy(ad, qa(d, 30), 16);
+    u32 adq[4] = {qa(d, 71)[0], qa(d, 71)[1], 6, ONE};
+    memcpy(ad + 16, adq, 16);
+    uint64_t g0 = np_cur ? np_ns() : 0;
+    ff12_to_gif(1, ad, 2);
+    if (np_cur) np_cur->ns[5] += np_ns() - g0;
+}
+/* the mode-2 vertex shader's uniforms of the pass (the transform with the depth offset in z, the lights, the flag) */
+static void lit_uniforms(const Lit *lc, BeNative2 *u)
+{
+    for (int i = 0; i < 4; i++)
+        for (int q = 0; q < 4; q++) u->m[4 * i + q] = lc->M[i][q];
+    for (int i = 0; i < 4; i++) u->m[4 * i + 2] += lc->zoff * lc->M[i][3];
+    for (int i = 0; i < 6; i++) for (int q = 0; q < 4; q++) u->l[4 * i + q] = lc->L[i][q];
+    for (int i = 0; i < 7; i++) for (int q = 0; q < 4; q++) u->k[4 * i + q] = lc->K[i][q];
+    u->par[0] = lc->keep ? 1.0f : 0.0f; u->par[1] = u->par[2] = u->par[3] = 0.0f;
+    memset(u->xf, 0, sizeof u->xf);
+}
+void ff12_native2_uniforms(uint8_t *d, BeNative2 *u)
+{
+    Lit lc;
+    lit_init(d, &lc);
+    lit_uniforms(&lc, u);
+}
+static int cc_chk;                                 /* --cchar 2: this call's passes are compared */
 static void m2_lit_vs2(uint8_t *d, int cull)
 {
     static VtxN2 vv[NN_N] __attribute__((aligned(16)));   /* (NN_N: --n2neon 2 writes 4 at a time) */
@@ -1299,24 +1344,10 @@ static void m2_lit_vs2(uint8_t *d, int cull)
     u32 n = lc.n;
     const u32 *tag = qa(d, 31);
     uint64_t prim = (tag[1] >> 15) & 0x7FF;
-    uint8_t ad[32];
-    memcpy(ad, qa(d, 30), 16);
-    u32 adq[4] = {qa(d, 71)[0], qa(d, 71)[1], 6, ONE};
-    memcpy(ad + 16, adq, 16);
-    {
-        uint64_t g0 = np_cur ? np_ns() : 0;
-        ff12_to_gif(1, ad, 2);
-        if (np_cur) np_cur->ns[5] += np_ns() - g0;
-    }
+    ff12_native2_pass_head(d);
     if (n < 3 || n > DV_MAX) return;
     BeNative2 u;
-    for (int i = 0; i < 4; i++)
-        for (int q = 0; q < 4; q++) u.m[4 * i + q] = lc.M[i][q];
-    for (int i = 0; i < 4; i++) u.m[4 * i + 2] += lc.zoff * lc.M[i][3];
-    for (int i = 0; i < 6; i++) for (int q = 0; q < 4; q++) u.l[4 * i + q] = lc.L[i][q];
-    for (int i = 0; i < 7; i++) for (int q = 0; q < 4; q++) u.k[4 * i + q] = lc.K[i][q];
-    u.par[0] = lc.keep ? 1.0f : 0.0f; u.par[1] = u.par[2] = u.par[3] = 0.0f;
-    memset(u.xf, 0, sizeof u.xf);
+    lit_uniforms(&lc, &u);
     uint64_t cnt[2] = {0, 0};
     int ni;
     if (nn_cur) ni = nn_vs2_build(d, &lc, cull, sense, vv, ix, cnt);
@@ -1324,6 +1355,7 @@ static void m2_lit_vs2(uint8_t *d, int cull)
     vs_tris += cnt[0];
     vs_behind += cnt[1];
     vs_drawn += (uint64_t)(ni / 3);
+    if (cc_chk) ff12_cchar_chk_pass(d, vv, (int)n, ix, ni);   /* (--cchar 2: against its prediction) */
     {   /* debug: FF12_N2STAT=1: strip entries against the distinct vertices they use (logged with the call count) */
         static int on = -1;
         static uint32_t stamp[1024], cur;
@@ -1606,7 +1638,14 @@ int ff12_native2_run(R5900VU0 *r, const uint8_t *micro, uint8_t *data, uint64_t 
     run_kick = kick;
     np_img = img;
     int vs = mode == 4 && ff12_gpu_on && ff12_gpu_native2_ok() ? 2 : (mode == 3 || mode == 4) && ff12_gpu_on && ff12_gpu_native_ok();
+    if (vs == 2 && ff12_cchar_run(data, bones & 15, bones >> 4, kick)) {   /* --cchar: drawn from the character arena */
+        run_calls++;
+        run_by_bones[bones & 15]++;
+        return 1;
+    }
+    cc_chk = vs == 2 && ff12_cchar_mode() == 2;
     m2_exec(data, bones, r, kick_packet, mode == 2 && !ff12_gs_fwd ? &run_dv : NULL, vs);   /* (--gsthread 2: packets) */
+    cc_chk = 0;
     {   /* debug: FF12_N2POISON=1: the registers the microcode would leave (VF01-31, ACC, VI01-15, MAC, Q, P) set to
            junk - a run whose frames stay the same shows that no later program reads them */
         static int poison = -1;

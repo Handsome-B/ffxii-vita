@@ -24,6 +24,7 @@
 #include "ff12_intake.h"
 #include "ff12_b2.h"
 #include "ff12_cenv.h"
+#include "ff12_cchar.h"
 #include "ff12_gsp.h"
 #ifndef HLE_VITA
 #include "ff12_b1.h"                               /* host debug: path B's checker (FF12_B1CHECK) */
@@ -150,6 +151,7 @@ static void sct_key(const void *k);               /* the batch's Key (flush) */
 #define be_draw_batch(d, v, nv, idx, ni, u)                                                                               (SHUF_SYNC(), sct_draw((d), (u) != NULL, (u) || (idx) ? (ni) : (nv)), icb_begin(), be_draw_batch((d), (v), (nv), (idx), (ni), (u)), icb_end())
 #define be_draw_native2(d, u, v, nv, idx, ni) (SHUF_SYNC(), sct_draw((d), 1, (ni)), icb_begin(), be_draw_native2((d), (u), (v), (nv), (idx), (ni)), icb_end())
 #define be_draw_native_s(d, u, v, nv, idx, ni) (SHUF_SYNC(), sct_draw((d), 1, (ni)), icb_begin(), be_draw_native_s((d), (u), (v), (nv), (idx), (ni)), icb_end())
+#define be_draw_char(d, u, v, idx, ni, sb, ns) (SHUF_SYNC(), sct_draw((d), 1, (ni)), icb_begin(), be_draw_char((d), (u), (v), (idx), (ni), (sb), (ns)), icb_end())
 #define be_rt_write_begin(r) (SHUF_SYNC(), be_rt_write_begin(r))
 #define be_rt_write(r, x, y, w, h, px) (SHUF_SYNC(), sct_rt_write((r), (x), (y), (w), (h)), icb_begin(), be_rt_write((r), (x), (y), (w), (h), (px)), icb_end())
 #define be_rt_read(r, x, y, w, h, px) (SHUF_SYNC(), sct_rt_read((r), (x), (y), (w), (h)), icb_begin(), be_rt_read((r), (x), (y), (w), (h), (px)), icb_end())
@@ -171,6 +173,7 @@ static void sct_frame(void);
 #define be_draw_batch(d, v, nv, idx, ni, u) (SHUF_SYNC(), be_draw_batch((d), (v), (nv), (idx), (ni), (u)))
 #define be_draw_native2(d, u, v, nv, idx, ni) (SHUF_SYNC(), be_draw_native2((d), (u), (v), (nv), (idx), (ni)))
 #define be_draw_native_s(d, u, v, nv, idx, ni) (SHUF_SYNC(), be_draw_native_s((d), (u), (v), (nv), (idx), (ni)))
+#define be_draw_char(d, u, v, idx, ni, sb, ns) (SHUF_SYNC(), be_draw_char((d), (u), (v), (idx), (ni), (sb), (ns)))
 #define be_rt_write_begin(r) (SHUF_SYNC(), be_rt_write_begin(r))
 #define be_rt_write(r, x, y, w, h, px) (SHUF_SYNC(), be_rt_write((r), (x), (y), (w), (h), (px)))
 #define be_rt_read(r, x, y, w, h, px) (SHUF_SYNC(), be_rt_read((r), (x), (y), (w), (h), (px)))
@@ -3484,7 +3487,19 @@ static int nnv, nni;
 static BeNative nun;
 static float ns0 = 1e30f, ns1 = -1e30f, nt0 = 1e30f, nt1 = -1e30f;
 static int nkind = 1;                              /* the native batch's shader: 1 render mode 1's, 2 render mode 2's,
-                                                      3 render mode 1's from --cenv's cached meshes (nib32) */
+                                                      3 render mode 1's from --cenv's cached meshes (nib32), 4 the
+                                                      characters from --cchar's arena (nib32, sub-draws ccs) */
+/* --cchar (ff12_cchar.h): the character arena (be_char_mem), each chunk's triangles as absolute arena vertex numbers;
+   a kind-4 batch: its indices in nib32, its sub-draws (a chunk's pass each: index range, palette, skin) */
+typedef struct { uint32_t ni; uint32_t *idx; } CcMeshG;
+static CcMeshG cc_mesh[CCHAR_MAX_ID];
+static uint8_t *cc_base;
+static size_t cc_bytes;
+#define CC_SUB 256
+static BeCharSub ccs[CC_SUB];
+static float ccs_pal[CC_SUB * BE_CHAR_MAXMAT * 16];
+static int nccs, nccs_pal;
+static uint64_t cnt_cc_def, cnt_cc_reset, cnt_cc_rec, cnt_cc_sub, cnt_cc_miss, cnt_cc_full, cnt_cc_flush;
 /* --cenv (ff12_cenv.h): the environment's cached meshes - their vertices in the back-end's static arena (be_static_mem),
    their triangles' indices here (absolute arena vertex numbers, per batch); a kind-3 batch's indices go to nib32 */
 static uint32_t nib32[3 * BATCH_V];
@@ -4298,7 +4313,9 @@ void ff12_gpu_flush(void)
     rvb_reset();
     int native = nnv > 0, nn_v = nnv, nn_i = nni;  /* a native batch instead (never both) */
     float es0 = ns0, es1 = ns1, et0 = nt0, et1 = nt1;
+    int n_ccs = nccs;                              /* (--cchar: a kind-4 batch's sub-draws) */
     nnv = nni = 0;
+    nccs = nccs_pal = 0;
     ns0 = nt0 = 1e30f; ns1 = nt1 = -1e30f;
     const Key *k = &bkey;
     BeDraw d;
@@ -4703,6 +4720,7 @@ void ff12_gpu_flush(void)
     if (native) {                                  /* clip space: drawn within the scissor */
         if (nkind == 2) be_draw_native2(&d, pun2, nvb2, nn_v, nib, nn_i);
         else if (nkind == 3) be_draw_native_s(&d, pun, (const VtxN *)cs_base, nn_v, nib32, nn_i);
+        else if (nkind == 4) { be_draw_char(&d, pun2, (const VtxC *)cc_base, nib32, nn_i, ccs, n_ccs); cnt_cc_flush++; }
         else if (bv_placed) be_draw_batch(&d, nvb, nn_v, nib, nn_i, pun);
         else be_draw_native(&d, pun, nvb, nn_v, nib, nn_i);
         bb_x0 = bb_y0 = -1e9f;
@@ -5860,6 +5878,7 @@ static void c3b_reset_batch(void)                  /* the batch dropped (as a fl
     ex_s0 = ex_t0 = INFINITY; ex_s1 = ex_t1 = -INFINITY;
     rvb_reset();
     nnv = nni = 0;
+    nccs = nccs_pal = 0;
     ns0 = nt0 = 1e30f; ns1 = nt1 = -1e30f;
     bb_x0 = bb_y0 = 1e9f; bb_x1 = bb_y1 = -1e9f;
     sb_on = 0;
@@ -6329,8 +6348,9 @@ static int b2_fast(int why)
     int nrun = sg_n, run_end[MAX_RUN];
     if (nrun) { memcpy(run_end, sg_end, (size_t)nrun * sizeof *run_end); run_end[nrun] = nni; }
     sg_n = 0; sg_nbi = 0;
-    int nn_v = nnv, nn_i = nni;
+    int nn_v = nnv, nn_i = nni, n_ccs = nccs;
     nnv = nni = 0;
+    nccs = nccs_pal = 0;
     ns0 = nt0 = 1e30f; ns1 = nt1 = -1e30f;
     Rt *r = b2c.r;
     BeDraw d = b2c.d;
@@ -6350,6 +6370,7 @@ static int b2_fast(int why)
     lz_pre(&d);
     if (nkind == 2) be_draw_native2(&d, &nun2, nvb2, nn_v, nib, nn_i);
     else if (nkind == 3) be_draw_native_s(&d, &nun, (const VtxN *)cs_base, nn_v, nib32, nn_i);
+    else if (nkind == 4) { be_draw_char(&d, &nun2, (const VtxC *)cc_base, nib32, nn_i, ccs, n_ccs); cnt_cc_flush++; }
     else if (bv_placed) be_draw_batch(&d, nvb, nn_v, nib, nn_i, &nun);
     else be_draw_native(&d, &nun, nvb, nn_v, nib, nn_i);
     if (bv_placed) batch_mem();
@@ -6374,6 +6395,54 @@ static int b2_fast(int why)
     return 1;
 }
 static void gpu_b2_native_(const B2Hdr *h, const B2Soft *s, const void *vv, const uint16_t *idx);
+/* --cchar: a B2 record of kind 4 (ff12_cchar.h): its sub-draws joined to the queued kind-4 batch when the key (raw and
+   normalised: no soft boundary inside a character batch), the uniforms and room allow, else that batch drawn first;
+   each sub-draw's chunk indices (absolute arena numbers) appended to nib32, its palette kept */
+static void gpu_b2_char(const B2Hdr *h, const uint8_t *p, const Key *k, const Key *kr, const Key *k0)
+{
+    const CcSub *sb = (const CcSub *)p;
+    const float *pal = (const float *)(p + h->pad[0] * sizeof(CcSub));
+    uint32_t ni = 0;
+    for (uint32_t j = 0; j < h->pad[0]; j++) ni += sb[j].ni;
+    int go_on = !(nbv || !bkey_ok || nkind != 4 || nni + (int)ni > 3 * BATCH_V || nccs + (int)h->pad[0] > CC_SUB ||
+                  nccs_pal + (int)h->pad[1] > CC_SUB * BE_CHAR_MAXMAT * 16 || memcmp(k, &bkey, sizeof *k) ||
+                  memcmp(k0, &bkr, sizeof *k0) || memcmp(&h->u2, &nun2, sizeof nun2));
+    if (!go_on) {
+        if (nbv || nnv) { fr_cur = FR_B2; cnt_b2_pre++; ff12_gpu_flush(); }
+        fr_newkey();
+        bkey = *k; bkr = *k0; bkr_gen = kc_gen;
+        bkey_ok = 1;
+        nun2 = h->u2;
+        nkind = 4;
+    }
+    kc_ctxt = -1;                                  /* the key cache: rebuilt (and compared with bkey) at the next draw */
+    for (uint32_t j = 0; j < h->pad[0]; j++) {
+        const CcMeshG *m = sb[j].id < CCHAR_MAX_ID ? &cc_mesh[sb[j].id] : NULL;
+        if (!m || !m->idx || m->ni != sb[j].ni || sb[j].nmat < 1 || sb[j].nmat > BE_CHAR_MAXMAT) { cnt_cc_miss++; continue; }
+        BeCharSub *c = &ccs[nccs++];
+        c->i0 = (uint32_t)nni; c->ni = m->ni; c->nmat = (int)sb[j].nmat;
+        memcpy(c->skin, sb[j].skin, sizeof c->skin);
+        memcpy(ccs_pal + nccs_pal, pal + sb[j].pal, 64u * sb[j].nmat);
+        c->pal = ccs_pal + nccs_pal;
+        nccs_pal += 16 * (int)sb[j].nmat;
+        memcpy(nib32 + nni, m->idx, (size_t)m->ni * 4);
+        nni += (int)m->ni;
+        cnt_cc_sub++;
+    }
+    nnv++;                                         /* (a native batch: nnv > 0; the vertices are the arena's) */
+    if (h->prim_bits & 16) {
+        if (h->ext[0] < ns0) ns0 = h->ext[0];
+        if (h->ext[1] > ns1) ns1 = h->ext[1];
+        if (h->ext[2] < nt0) nt0 = h->ext[2];
+        if (h->ext[3] > nt1) nt1 = h->ext[3];
+    }
+    bkr = *kr;
+    b2_q = 1;
+    stat_draws += h->ntri;
+    cnt_b2_rec++;
+    cnt_b2_calls += h->ncalls;
+    cnt_cc_rec++;
+}
 void ff12_gpu_b2_native(const B2Hdr *h, const B2Soft *s, const void *vv, const uint16_t *idx)
 {
     if (ff12_gsp_skipped(h->prim_bits, h->tex0)) return;   /* (--gspskip) */
@@ -6401,6 +6470,7 @@ static void gpu_b2_native_(const B2Hdr *h, const B2Soft *s, const void *vv, cons
     Key k = kr;
     int norm = keynorm_on();
     if (norm) key_norm(&k);
+    if (h->kind == 4) { gpu_b2_char(h, (const uint8_t *)vv, &k, &kr, &k0); return; }   /* (--cchar) */
     int k2 = h->kind == 2, kind = k2 ? 2 : h->kind == 3 ? 3 : 1;
     const void *u = k2 ? (const void *)&h->u2 : (const void *)&h->u;
     size_t usz = k2 ? sizeof h->u2 : sizeof h->u;
@@ -6476,9 +6546,45 @@ static void gpu_b2_native_(const B2Hdr *h, const B2Soft *s, const void *vv, cons
 
 /* --cenv: a cached mesh defined (its vertices into the arena at voff, its indices kept absolute) or every one dropped
    (the queued kind-3 batch drawn first; the arena's memory waited for) */
+static volatile int cc_dead;                       /* the arena could not be made: the VIF1 side stops naming chunks */
+int ff12_gpu_char_ok(void) { return ff12_gpu_on && be_char_ok() && !cc_dead; }
+/* --cchar: a chunk defined (its vertices into the character arena at voff, its triangles kept absolute) or every one
+   dropped (the queued kind-4 batch drawn first; the arena's memory waited for) */
+void ff12_gpu_cchar_rec(const void *rec)
+{
+    const CcGsDef *g = (const CcGsDef *)rec;
+    if (g->kind == CR_CRESET) {
+        if (nnv && nkind == 4) { fr_cur = FR_OTHER; ff12_gpu_flush(); }
+        ff12_gs_ev++;
+        if (cc_base) be_char_reset();
+        for (uint32_t k = 0; k < CCHAR_MAX_ID; k++) { free(cc_mesh[k].idx); cc_mesh[k].idx = NULL; cc_mesh[k].ni = 0; }
+        cnt_cc_reset++;
+        return;
+    }
+    if (g->kind != CR_CDEF || g->id >= CCHAR_MAX_ID || !ff12_gpu_on) return;
+    if (!cc_base) {
+        cc_bytes = (size_t)ff12_cchar_mb << 20;
+        cc_base = be_char_mem(cc_bytes);
+        LOG("GPU: --cchar: the character arena %s (%zu MB)\n", cc_base ? "allocated" : "NOT allocated", cc_bytes >> 20);
+        if (!cc_base) { cc_bytes = 0; cc_dead = 1; }
+    }
+    if (!cc_base || ((size_t)g->voff + g->nv) * sizeof(VtxC) > cc_bytes) { cnt_cc_full++; return; }
+    const VtxC *v = (const VtxC *)(g + 1);
+    const uint16_t *ix = (const uint16_t *)(v + g->nv);
+    CcMeshG *m = &cc_mesh[g->id];
+    free(m->idx);
+    m->idx = malloc((size_t)g->ni * 4 + 4);
+    m->ni = m->idx ? g->ni : 0;
+    if (!m->idx) { cnt_cc_full++; return; }
+    memcpy(cc_base + (size_t)g->voff * sizeof(VtxC), v, (size_t)g->nv * sizeof(VtxC));
+    for (uint32_t k = 0; k < g->ni; k++) m->idx[k] = g->voff + ix[k];
+    cnt_cc_def++;
+}
+
 void ff12_gpu_cenv_rec(const void *rec)
 {
     const CenvGsDef *g = (const CenvGsDef *)rec;
+    if (g->kind >= CR_CDEF) { ff12_gpu_cchar_rec(rec); return; }   /* (--cchar's records, by the same road) */
     c3_before_all();                               /* (--c3) */
     if (g->kind == CR_TEXDEF) {                    /* --cenvn: a texture (or its CLUT) defined */
         if (nnv && nkind == 3 && bkey.ntex == ((const CenvTexDef *)rec)->id + 1) { fr_cur = FR_OTHER; ff12_gpu_flush(); }
@@ -6606,6 +6712,11 @@ void ff12_gpu_stats(void)
         LOG("GPU B2: %llu records (%llu native calls) taken, %llu of them after drawing the queued batch; %llu batches "
             "drawn with the last B2 batch's state (fast flush)\n", (unsigned long long)cnt_b2_rec,
             (unsigned long long)cnt_b2_calls, (unsigned long long)cnt_b2_pre, (unsigned long long)cnt_b2_fast);
+    if (cnt_cc_def || cnt_cc_rec)
+        LOG("GPU --cchar: chunks defined %llu, resets %llu, kind-4 records %llu, sub-draws %llu (missing %llu), batches drawn "
+            "%llu, arena full %llu\n", (unsigned long long)cnt_cc_def, (unsigned long long)cnt_cc_reset,
+            (unsigned long long)cnt_cc_rec, (unsigned long long)cnt_cc_sub, (unsigned long long)cnt_cc_miss,
+            (unsigned long long)cnt_cc_flush, (unsigned long long)cnt_cc_full);
     if (cnt_cs_def || cnt_cs_rec)
         LOG("GPU --cenv: meshes defined %llu, resets %llu, kind-3 records %llu, refs missing %llu, arena full %llu\n",
             (unsigned long long)cnt_cs_def, (unsigned long long)cnt_cs_reset, (unsigned long long)cnt_cs_rec,

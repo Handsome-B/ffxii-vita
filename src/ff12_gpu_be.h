@@ -37,6 +37,19 @@ typedef struct {                                   /* the mode-2 vertex shader's
     float xf[4];                                   /* XYOFFSET x, y (pixels), the pixel-centre bias, Z scale */
 } BeNative2;
 
+/* --cchar (ff12_cchar.h): a character mesh chunk's vertex (48 bytes), decoded once into a static arena and skinned by
+   the character vertex shader: the model-space position, the normal (1.15 fixed: n / 32768), the vertex colour (0..255),
+   S T, the bone slots (matrices of the draw's palette) and their weights (render mode 2's skinning modules' inputs) */
+typedef struct { float x, y, z; int16_t nx, ny, nz, pad; uint8_t c[4]; float s, t; uint8_t bi[4]; float w[3]; } VtxC;
+#define BE_CHAR_MAXMAT 8                           /* palette matrices a sub-draw (the shader's u_pal: 4 columns each) */
+typedef struct {                                   /* one chunk's pass inside a character batch */
+    uint32_t i0, ni;                               /* its indices in the batch's index list */
+    int nmat;                                      /* palette matrices (4 columns of 4 floats each, column-major) */
+    float skin[4];                                 /* x: the model's x scale (1, -1: the mirrored pass), y: matrices a
+                                                      vertex (1 rigid, 2, 3), z / w: 0 */
+    const float *pal;
+} BeCharSub;
+
 typedef struct BeTex BeTex;                        /* a sampled texture */
 typedef struct BeRt BeRt;                          /* a render target: RGBA8 colour, sampled as a texture too */
 typedef struct BeZb BeZb;                          /* a depth buffer */
@@ -139,6 +152,14 @@ int be_native2_ok(void);                           /* the mode-2 vertex shader i
 void *be_static_mem(size_t bytes);
 void be_static_reset(void);
 void be_draw_native_s(const BeDraw *d, const BeNative *u, const VtxN *v, int nv, const uint32_t *idx, int ni);
+/* --cchar (ff12_cchar.h): the character arena (as the static one: be_char_mem once, be_char_reset before writing over
+   vertices drawn before) and its draws: the batch's BeDraw and render mode 2 uniforms for all sub-draws, each with its
+   palette and skin parameters; idx: ni absolute arena vertex numbers (u32), the sub-draws' ranges in it */
+void *be_char_mem(size_t bytes);
+void be_char_reset(void);
+void be_draw_char(const BeDraw *d, const BeNative2 *u, const VtxC *arena, const uint32_t *idx, int ni, const BeCharSub *sub,
+                  int nsub);
+int be_char_ok(void);                              /* the character vertex shader is there */
 int be_shuffle_ok(void);
 int be_atl_ok(void);                               /* BeDraw.atl works (the palette atlas shaders compiled) */
 int be_rv_ok(void);                                /* BeDraw.rv works (the per-vertex clamp shaders compiled) */                           /* BeDraw.shuf works (sceGxm: a fragment program reading the target) */

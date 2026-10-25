@@ -161,6 +161,82 @@ static const char *const vs_native2_gxm __attribute__((unused)) =
     "  v_position = float4(xh * u_scale.x - p.w, yh * u_scale.y - p.w, p.z * u_xf.w * 2.0 - p.w, p.w);\n"
     "}\n";
 
+/* --cchar (ff12_cchar.h): render mode 2's vertex shader with the skinning in front (the skinning modules' maths: the
+   model's x scaled by u_skin.x, position' = sum over the vertex's matrices of (C0 x + C1 y + C2 z + C3) * weight, the
+   normal the same without C3; rigid (u_skin.y 1): one matrix, no weight); then the transform and lighting of
+   vs_native2. VtxC: a_nrm 1.15 fixed, a_col 0..1, a_bi the palette slots (matrix k = u_bpal[4k .. 4k + 3]) */
+#define VS_CHAR_SKIN_GL \
+    "  vec3 q = vec3(a_pos.x * u_skin.x, a_pos.y, a_pos.z);\n" \
+    "  vec3 nq = vec3(a_nrm.x * u_skin.x, a_nrm.y, a_nrm.z) * (1.0 / 32768.0);\n" \
+    "  int b0 = int(a_bi.x) * 4, b1 = int(a_bi.y) * 4, b2 = int(a_bi.z) * 4;\n" \
+    "  vec3 w = u_skin.y < 1.5 ? vec3(1.0, 0.0, 0.0) : (u_skin.y < 2.5 ? vec3(a_w.x, a_w.y, 0.0) : a_w);\n" \
+    "  vec3 sp = (u_bpal[b0].xyz * q.x + u_bpal[b0 + 1].xyz * q.y + u_bpal[b0 + 2].xyz * q.z + u_bpal[b0 + 3].xyz) * w.x\n" \
+    "          + (u_bpal[b1].xyz * q.x + u_bpal[b1 + 1].xyz * q.y + u_bpal[b1 + 2].xyz * q.z + u_bpal[b1 + 3].xyz) * w.y\n" \
+    "          + (u_bpal[b2].xyz * q.x + u_bpal[b2 + 1].xyz * q.y + u_bpal[b2 + 2].xyz * q.z + u_bpal[b2 + 3].xyz) * w.z;\n" \
+    "  vec3 sn = (u_bpal[b0].xyz * nq.x + u_bpal[b0 + 1].xyz * nq.y + u_bpal[b0 + 2].xyz * nq.z) * w.x\n" \
+    "          + (u_bpal[b1].xyz * nq.x + u_bpal[b1 + 1].xyz * nq.y + u_bpal[b1 + 2].xyz * nq.z) * w.y\n" \
+    "          + (u_bpal[b2].xyz * nq.x + u_bpal[b2 + 1].xyz * nq.y + u_bpal[b2 + 2].xyz * nq.z) * w.z;\n"
+static const char *const vs_char_src __attribute__((unused)) =
+    "attribute vec3 a_pos;\n"
+    "attribute vec3 a_nrm;\n"
+    "attribute vec4 a_col;\n"
+    "attribute vec2 a_st;\n"
+    "attribute vec4 a_bi;\n"
+    "attribute vec3 a_w;\n"
+    "uniform vec2 u_scale;\n"
+    "uniform vec4 u_m0, u_m1, u_m2, u_m3, u_l0, u_l1, u_l2, u_l3, u_l4, u_l5, u_k0, u_k1, u_k2, u_k3, u_k4, u_k5, u_k6;\n"
+    "uniform vec4 u_par, u_xf, u_skin;\n"
+    "uniform vec4 u_bpal[32];\n"
+    "varying vec4 v_col;\n"
+    "varying vec3 v_stq;\n"
+    "void main() {\n"
+    VS_CHAR_SKIN_GL
+    "  vec4 p = u_m0 * sp.x + u_m1 * sp.y + u_m2 * sp.z + u_m3;\n"
+    "  vec4 la = max(u_l0 * sn.x + u_l1 * sn.y + u_l2 * sn.z, 0.0);\n"
+    "  vec4 lb = max(u_l3 * sn.x + u_l4 * sn.y + u_l5 * sn.z, 0.0);\n"
+    "  vec3 lit = u_k0.xyz * la.x + u_k1.xyz * la.y + u_k2.xyz * la.z + u_k3.xyz * lb.x + u_k4.xyz * lb.y + u_k5.xyz * lb.z + u_k6.xyz;\n"
+    "  vec4 c = clamp(a_col * vec4(lit, u_k6.w), 0.0, 1.0);\n"
+    "  if (u_par.x < 0.5) c.rgb = max(c.rgb, a_col.rgb);\n"
+    "  v_col = floor(c * 255.0);\n"
+    "  v_stq = vec3(a_st, 1.0);\n"
+    "  float xh = p.x + (u_xf.z - u_xf.x) * p.w, yh = p.y + (u_xf.z - u_xf.y) * p.w;\n"
+    "  gl_Position = vec4(xh * u_scale.x - p.w, yh * u_scale.y - p.w, p.z * u_xf.w * 2.0 - p.w, p.w);\n"
+    "}\n";
+static const char *const vs_char_gxm __attribute__((unused)) =
+    "void main(float3 a_pos, float3 a_nrm, float4 a_col, float2 a_st, float4 a_bi, float3 a_w, uniform float2 u_scale,\n"
+    "          uniform float4 u_m0, uniform float4 u_m1, uniform float4 u_m2, uniform float4 u_m3, uniform float4 u_l0,\n"
+    "          uniform float4 u_l1, uniform float4 u_l2, uniform float4 u_l3, uniform float4 u_l4, uniform float4 u_l5,\n"
+    "          uniform float4 u_k0, uniform float4 u_k1, uniform float4 u_k2, uniform float4 u_k3, uniform float4 u_k4,\n"
+    "          uniform float4 u_k5, uniform float4 u_k6, uniform float4 u_par, uniform float4 u_xf, uniform float4 u_skin,\n"
+    "          uniform float4 u_bpal[32],\n"
+    "          float4 out v_position : POSITION, float4 out v_col : TEXCOORD0, float3 out v_stq : TEXCOORD1,\n"
+    "          float3 out v_pix : TEXCOORD2) {\n"
+    "  float3 q = float3(a_pos.x * u_skin.x, a_pos.y, a_pos.z);\n"
+    "  float3 nq = float3(a_nrm.x * u_skin.x, a_nrm.y, a_nrm.z) * (1.0 / 32768.0);\n"
+    "  int b0 = (int)a_bi.x * 4;\n"
+    "  int b1 = (int)a_bi.y * 4;\n"
+    "  int b2 = (int)a_bi.z * 4;\n"
+    "  float3 w = u_skin.y < 1.5 ? float3(1.0, 0.0, 0.0) : (u_skin.y < 2.5 ? float3(a_w.x, a_w.y, 0.0) : a_w);\n"
+    "  float3 sp = (u_bpal[b0].xyz * q.x + u_bpal[b0 + 1].xyz * q.y + u_bpal[b0 + 2].xyz * q.z + u_bpal[b0 + 3].xyz) * w.x\n"
+    "            + (u_bpal[b1].xyz * q.x + u_bpal[b1 + 1].xyz * q.y + u_bpal[b1 + 2].xyz * q.z + u_bpal[b1 + 3].xyz) * w.y\n"
+    "            + (u_bpal[b2].xyz * q.x + u_bpal[b2 + 1].xyz * q.y + u_bpal[b2 + 2].xyz * q.z + u_bpal[b2 + 3].xyz) * w.z;\n"
+    "  float3 sn = (u_bpal[b0].xyz * nq.x + u_bpal[b0 + 1].xyz * nq.y + u_bpal[b0 + 2].xyz * nq.z) * w.x\n"
+    "            + (u_bpal[b1].xyz * nq.x + u_bpal[b1 + 1].xyz * nq.y + u_bpal[b1 + 2].xyz * nq.z) * w.y\n"
+    "            + (u_bpal[b2].xyz * nq.x + u_bpal[b2 + 1].xyz * nq.y + u_bpal[b2 + 2].xyz * nq.z) * w.z;\n"
+    "  float4 p = u_m0 * sp.x + u_m1 * sp.y + u_m2 * sp.z + u_m3;\n"
+    "  float4 la = max(u_l0 * sn.x + u_l1 * sn.y + u_l2 * sn.z, 0.0);\n"
+    "  float4 lb = max(u_l3 * sn.x + u_l4 * sn.y + u_l5 * sn.z, 0.0);\n"
+    "  float3 lit = u_k0.xyz * la.x + u_k1.xyz * la.y + u_k2.xyz * la.z + u_k3.xyz * lb.x + u_k4.xyz * lb.y + u_k5.xyz * lb.z + u_k6.xyz;\n"
+    "  float4 c = clamp(a_col * float4(lit, u_k6.w), 0.0, 1.0);\n"
+    "  if (u_par.x < 0.5) c.xyz = max(c.xyz, a_col.xyz);\n"
+    "  v_col = floor(c * 255.0);\n"
+    "  v_stq = float3(a_st, 1.0);\n"
+    "  float xh = p.x + (u_xf.z - u_xf.x) * p.w;\n"
+    "  float yh = p.y + (u_xf.z - u_xf.y) * p.w;\n"
+    "  v_pix = float3(xh, yh, p.w);\n"
+    "  v_position = float4(xh * u_scale.x - p.w, yh * u_scale.y - p.w, p.z * u_xf.w * 2.0 - p.w, p.w);\n"
+    "}\n";
+
 /* the Vita: the same shaders in Cg, for the system's shader compiler (vitaGL's GLSL translator is not used) */
 static const char *const vs_cg __attribute__((unused)) =
     "void main(float3 a_pos, float4 a_col, float3 a_stq, uniform float2 u_scale,\n"

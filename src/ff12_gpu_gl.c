@@ -33,11 +33,13 @@ static GLint u_scale, u_tsize, u_toff, u_mode, u_clamp, u_atest, u_afix, u_tex, 
 /* the native render modes' program (the same fragment shader): its uniform locations, swapped in by use_prog */
 static GLuint prog_g, prog_n, prog_n2, prog_r;   /* (prog_r: --glyphbatch, the clamp rectangle per vertex) */
 static GLuint prog_a;                              /* --clutatlas: the palette atlas row per vertex */
-static GLint loc[5][15], un_m[4], un_cs, un_par, un_xf, u2_m[4], u2_l[6], u2_k[7], u2_par, u2_xf;
+static GLuint prog_c;                              /* --cchar: render mode 2's shader with the skinning in front */
+static GLint loc[6][15], un_m[4], un_cs, un_par, un_xf, u2_m[4], u2_l[6], u2_k[7], u2_par, u2_xf;
+static GLint uc_m[4], uc_l[6], uc_k[7], uc_par, uc_xf, uc_skin, uc_pal;
 static void use_prog(int native)
 {
     GLint *l = loc[native];
-    prog = native == 4 ? prog_a : native == 3 ? prog_r : native == 2 ? prog_n2 : native ? prog_n : prog_g;
+    prog = native == 5 ? prog_c : native == 4 ? prog_a : native == 3 ? prog_r : native == 2 ? prog_n2 : native ? prog_n : prog_g;
     u_scale = l[0]; u_tsize = l[1]; u_toff = l[2]; u_mode = l[3]; u_clamp = l[4]; u_atest = l[5]; u_afix = l[6];
     u_tex = l[7]; u_pal = l[8]; u_palon = l[9]; u_pidx = l[10]; u_prt = l[11]; u_prtsz = l[12];
     u_date = l[13]; u_dtex = l[14];
@@ -178,6 +180,37 @@ int be_init(void)
             }
         }
         LOG("GPU: render mode 2 vertex shader %s\n", prog_n2 ? "ready" : "NOT available");
+    }
+    {   /* --cchar: the character vertex shader (render mode 2's with the skinning) with the same fragment shader */
+        GLuint vc = compile(VS_TYPE, vs_char_src);
+        if (vc) {
+            prog_c = glCreateProgram();
+            glAttachShader(prog_c, vc);
+            glAttachShader(prog_c, fs);
+            static const char *const an[6] = {"a_pos", "a_col", "a_st", "a_nrm", "a_bi", "a_w"};
+            for (int i = 0; i < 6; i++) glBindAttribLocation(prog_c, (GLuint)i, an[i]);
+            glLinkProgram(prog_c);
+            GLint okc = 0;
+            glGetProgramiv(prog_c, GL_LINK_STATUS, &okc);
+            if (!okc) {
+                char log[1024] = "";
+                glGetProgramInfoLog(prog_c, sizeof log, NULL, log);
+                LOG("GPU: character shader link failed: %s\n", log);
+                prog_c = 0;
+            } else {
+                char nm[8];
+                get_locs(prog_c, loc[5]);
+                for (int i = 0; i < 4; i++) { snprintf(nm, sizeof nm, "u_m%d", i); uc_m[i] = glGetUniformLocation(prog_c, nm); }
+                for (int i = 0; i < 6; i++) { snprintf(nm, sizeof nm, "u_l%d", i); uc_l[i] = glGetUniformLocation(prog_c, nm); }
+                for (int i = 0; i < 7; i++) { snprintf(nm, sizeof nm, "u_k%d", i); uc_k[i] = glGetUniformLocation(prog_c, nm); }
+                uc_par = glGetUniformLocation(prog_c, "u_par");
+                uc_xf = glGetUniformLocation(prog_c, "u_xf");
+                uc_skin = glGetUniformLocation(prog_c, "u_skin");
+                uc_pal = glGetUniformLocation(prog_c, "u_bpal");
+                if (uc_skin < 0 || uc_pal < 0) prog_c = 0;
+            }
+        }
+        LOG("GPU: character vertex shader (--cchar) %s\n", prog_c ? "ready" : "NOT available");
     }
     {   /* --glyphbatch: the GS shaders with the clamp rectangle per vertex (optional; only when asked for) */
         extern int ff12_gpu_gb_asked(void);
@@ -418,6 +451,9 @@ void be_stats(void) {}
 static void draw_any(const BeDraw *d, const Vtx *v, int n, const VtxN *vn, const uint16_t *idx, int ni, const BeNative *u);
 static const VtxN2 *dv2;                           /* draw_any's render-mode-2 batch (with du2) */
 static const BeNative2 *du2;
+static const VtxC *dvc;                            /* --cchar: draw_any's character batch (with du2): the arena, */
+static const BeCharSub *dsub;                      /* its sub-draws */
+static int dnsub;
 void be_draw(const BeDraw *d, const Vtx *v, int n) { draw_any(d, v, n, NULL, NULL, 0, NULL); }
 void be_draw_i(const BeDraw *d, const Vtx *v, int nv, const uint16_t *idx, int ni) { (void)nv; draw_any(d, v, 0, NULL, idx, ni, NULL); }
 int be_native_ok(void) { return prog_n != 0; }
@@ -475,6 +511,24 @@ void be_draw_native_s(const BeDraw *d, const BeNative *u, const VtxN *v, int nv,
 }
 int be_onepass_ok(int pass2, int zwrite, int cmask) { (void)pass2; (void)zwrite; (void)cmask; return 0; }   /* no fetch */
 int be_native2_ok(void) { return prog_n2 != 0; }
+/* --cchar: the character arena (host memory) and its draws (client arrays, u32 indices: OES_element_index_uint) */
+int be_char_ok(void) { return prog_c != 0; }
+void *be_char_mem(size_t bytes)
+{
+    static void *m;
+    static size_t have;
+    if (!m) { m = calloc(1, bytes); have = m ? bytes : 0; }
+    return bytes <= have ? m : NULL;
+}
+void be_char_reset(void) {}
+void be_draw_char(const BeDraw *d, const BeNative2 *u, const VtxC *arena, const uint32_t *idx, int ni, const BeCharSub *sub,
+                  int nsub)
+{
+    if (!prog_c || !arena || ni <= 0 || nsub <= 0) return;
+    du2 = u; dvc = arena; dsub = sub; dnsub = nsub;
+    draw_any(d, NULL, 0, NULL, (const uint16_t *)(const void *)idx, ni, NULL);
+    du2 = NULL; dvc = NULL; dsub = NULL; dnsub = 0;
+}
 int be_shuffle_ok(void) { return 0; }             /* (OpenGL ES 2 reads no target in a fragment shader) */
 int be_rv_ok(void) { return prog_r != 0; }
 int be_atl_ok(void) { return prog_a != 0; }
@@ -491,7 +545,7 @@ static void draw_any(const BeDraw *d, const Vtx *v, int n, const VtxN *vn, const
 {
     extern int ff12_gpu_null;                      /* --gpunull 1: no GL work per batch (profiling the CPU side) */
     if (ff12_gpu_null) return;
-    use_prog(du2 ? 2 : u ? 1 : d->rv ? 3 : d->atl && prog_a ? 4 : 0);
+    use_prog(dvc ? 5 : du2 ? 2 : u ? 1 : d->rv ? 3 : d->atl && prog_a ? 4 : 0);
     BeRt *r = d->rt;
     glBindFramebuffer(GL_FRAMEBUFFER, r->fbo);
     glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, d->zb ? d->zb->rb : 0);
@@ -585,6 +639,19 @@ static void draw_any(const BeDraw *d, const Vtx *v, int n, const VtxN *vn, const
         glUniform4fv(un_cs, 1, u->cs);
         glUniform4fv(un_par, 1, u->par);
         glUniform4fv(un_xf, 1, u->xf);
+    } else if (dvc) {                              /* --cchar: the character shader's inputs and batch uniforms */
+        for (int i = 0; i < 6; i++) glEnableVertexAttribArray((GLuint)i);
+        glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(VtxC), &dvc[0].x);
+        glVertexAttribPointer(1, 4, GL_UNSIGNED_BYTE, GL_TRUE, sizeof(VtxC), &dvc[0].c[0]);
+        glVertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, sizeof(VtxC), &dvc[0].s);
+        glVertexAttribPointer(3, 3, GL_SHORT, GL_FALSE, sizeof(VtxC), &dvc[0].nx);
+        glVertexAttribPointer(4, 4, GL_UNSIGNED_BYTE, GL_FALSE, sizeof(VtxC), &dvc[0].bi[0]);
+        glVertexAttribPointer(5, 3, GL_FLOAT, GL_FALSE, sizeof(VtxC), &dvc[0].w[0]);
+        for (int i = 0; i < 4; i++) glUniform4fv(uc_m[i], 1, du2->m + 4 * i);
+        for (int i = 0; i < 6; i++) glUniform4fv(uc_l[i], 1, du2->l + 4 * i);
+        for (int i = 0; i < 7; i++) glUniform4fv(uc_k[i], 1, du2->k + 4 * i);
+        glUniform4fv(uc_par, 1, du2->par);
+        glUniform4fv(uc_xf, 1, du2->xf);
     } else if (du2) {                              /* render mode 2: its vertex shader's inputs and uniforms */
         for (int i = 0; i < 4; i++) glEnableVertexAttribArray((GLuint)i);
         glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(VtxN2), &dv2[0].x);
@@ -604,6 +671,26 @@ static void draw_any(const BeDraw *d, const Vtx *v, int n, const VtxN *vn, const
         glVertexAttribPointer(3, 4, GL_UNSIGNED_SHORT, GL_FALSE, sizeof(Vtx), &v[0].q);
     } else set_attribs(v);
     PZ_SCOPE(gpudraw);
+    if (dvc) {                                     /* --cchar: per sub-draw its palette (pass 1 of all, then pass 2) */
+        const uint32_t *ix32 = (const uint32_t *)(const void *)idx;
+        for (int pass = 0; pass < (d->pass2 ? 2 : 1); pass++) {
+            if (pass) {                            /* the pixels that failed the alpha test */
+                if (d->pass2 == 1) glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+                else glDepthMask(GL_FALSE);
+                if (d->pass2 == 3) glColorMask((d->cmask & 1) != 0, (d->cmask & 2) != 0, (d->cmask & 4) != 0, GL_FALSE);
+                glUniform4f(u_atest, d->atest[0], d->atest[1], d->atest[2], 1.0f);
+            } else glUniform4fv(u_atest, 1, d->atest);
+            for (int k = 0; k < dnsub; k++) {
+                const BeCharSub *s = &dsub[k];
+                if (!s->ni || s->nmat <= 0 || s->nmat > BE_CHAR_MAXMAT) continue;
+                glUniform4fv(uc_skin, 1, s->skin);
+                glUniform4fv(uc_pal, 4 * s->nmat, s->pal);
+                glDrawElements(GL_TRIANGLES, (GLsizei)s->ni, GL_UNSIGNED_INT, ix32 + s->i0);
+            }
+        }
+        for (int i = 4; i < 6; i++) glDisableVertexAttribArray((GLuint)i);
+        return;
+    }
     int cnt = idx ? ni : n, nrun = d->pass2 && d->nrun > 1 ? d->nrun : 1;
     for (int k = 0; k < nrun; k++) {               /* runs: each with both passes before the next */
         int i0 = k ? d->run[k - 1] : 0, i1 = k < nrun - 1 ? d->run[k] : cnt;
