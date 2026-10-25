@@ -949,6 +949,7 @@ typedef struct {
     uint32_t synced;                               /* stamp of the memory contents last uploaded into it */
     uint32_t used;
     uint32_t chk_gen, chk_synced;                  /* a flush found no page newer than synced at pv_gen chk_gen + 1 */
+    int cov, cov_n;                                /* --rtcover: rows [0, cov) synced (whole page rows), grows */
 } Rt;
 static Rt rts[MAX_RT];
 static int nrt;
@@ -1240,20 +1241,25 @@ static int rt_is16(const Rt *r) { return r->psm == CT16 || r->psm == CT16S; }
 /* GS memory -> render target texture: the pages memory wrote after the last sync (all of them when `all`) */
 static uint64_t rt_serial;                         /* render-target content changes (gpu_shuffle's snapshot) */
 static uint64_t cnt_date, cnt_fba, cnt_fba_skip;   /* draws with DATE, with FBA (its MSB not set: skip) */
-static void rt_upload(Rt *r, int all)
+/* --rtcover 1 (host FF12_RTCOVER=1; default 0): a target syncs only the page rows [0, cov) that something has drawn
+   into or taken from it so far (draws: their scissor; textures from it: the rows sampled; copies, shuffles, the
+   display: their rectangles). FF12's targets are RT_H = 512 rows but its frames 448: the rows below hold textures
+   whose every upload made the target take the page again at its next sync. An access below cov first grows cov
+   (rt_cover: the new rows taken from memory then, as a sync would have; counted). Exact: nothing reads a target's
+   rows below cov (every reader covers its rows first); a page the target drew is never below cov (the draw covered
+   it; cnt_rtc_late counts the contrary) */
+int ff12_gpu_rtcover = -1;
+static uint64_t cnt_rtc_skip, cnt_rtc_grow, cnt_rtc_growpg, cnt_rtc_late, cnt_rtc_first;
+static int rtc_on(void)
 {
-    PZ_SCOPE(gpurtup);
-    int pw, ph;
-    rt_page_dims(r, &pw, &ph);
-    uint32_t *px = malloc((size_t)pw * ph * 4);
-    if (!px) return;
-    static uint8_t a128[256];                      /* alpha -> the alpha / 128 domain */
-    if (!a128[1]) for (int a = 0; a < 256; a++) a128[a] = (uint8_t)(a >= 0x80 ? 255 : a * 255 / 128);
+    if (ff12_gpu_rtcover < 0) { const char *e = getenv("FF12_RTCOVER"); ff12_gpu_rtcover = e ? atoi(e) : 0; }
+    return ff12_gpu_rtcover > 0;
+}
+static uint8_t rtup_a128[256];                     /* alpha -> the alpha / 128 domain */
+static void rt_up_page(Rt *r, int p, int x0, int y0, int pw, int ph, int all, uint32_t *px)
+{
     int psm = rt_is16(r) ? r->psm : CT32;
-    be_rt_write_begin(r->be);
-    RT_FOR_PAGES(r, p, x0, y0, pw, ph) {
-        if (!all && (page_rt[p] || page_ver[p] <= r->synced)) continue;
-        {   /* debug: FF12_RTUPLOG=<first>:<last frame>: each page a target takes from memory (target, page, why) */
+    {   /* debug: FF12_RTUPLOG=<first>:<last frame>: each page a target takes from memory (target, page, why) */
             static int on = -1;
             static uint64_t f0, f1;
             if (on < 0) {
@@ -1270,17 +1276,70 @@ static void rt_upload(Rt *r, int all)
         gs_need_why = 0;
         /* block-wise; a 16-bit target's alpha bit reads as 0x80 / 0 (TEXA 0x80 / 0) */
         gs_decode_rgba(psm, r->fbp * 32, r->fbw, x0, y0, pw, ph, 0x8000000000ull, px, pw);
-        for (int i = 0; i < pw * ph; i++) px[i] = (px[i] & 0xFFFFFFu) | (uint32_t)a128[px[i] >> 24] << 24;
+        for (int i = 0; i < pw * ph; i++) px[i] = (px[i] & 0xFFFFFFu) | (uint32_t)rtup_a128[px[i] >> 24] << 24;
         lz_rt_write(r->be, x0, y0, pw, ph, px);
         rt_serial++;
         cnt_rtup++; px_rtup += (uint64_t)pw * ph;
         GSP_ADD(rtup, 1); GSP_ADD(rtup_px, (uint64_t)pw * ph);
         rtup_n[rtup_by & 7]++; rtup_px[rtup_by & 7] += (uint64_t)pw * ph;
+}
+static void rt_upload(Rt *r, int all)
+{
+    PZ_SCOPE(gpurtup);
+    int pw, ph;
+    rt_page_dims(r, &pw, &ph);
+    uint32_t *px = malloc((size_t)pw * ph * 4);
+    if (!px) return;
+    if (!rtup_a128[1]) for (int a = 0; a < 256; a++) rtup_a128[a] = (uint8_t)(a >= 0x80 ? 255 : a * 255 / 128);
+    int rtc = rtc_on();
+    be_rt_write_begin(r->be);
+    RT_FOR_PAGES(r, p, x0, y0, pw, ph) {
+        if (!all && (page_rt[p] || page_ver[p] <= r->synced)) continue;
+        if (rtc && y0 >= r->cov) { cnt_rtc_skip += !page_rt[p]; continue; }   /* --rtcover: not synced (yet) */
+        rt_up_page(r, p, x0, y0, pw, ph, all, px);
     }
     free(px);
     be_rt_write_end(r->be);
     r->synced = stamp;
     rtup_by = 5;                                   /* (the draw's, unless a caller says otherwise) */
+}
+/* --rtcover: rows [0, y1) of r about to be drawn into or read: the rows below cov taken from memory first (all their
+   pages, as at the target's creation; but a page r drew keeps its pixels - none should be there: cnt_rtc_late) */
+static void rt_b2t(const Rt *r);
+static void rt_cover(Rt *r, int y1)
+{
+    if (!r || !rtc_on()) return;
+    if (y1 > r->h) y1 = r->h;
+    if (y1 <= r->cov) return;
+    int pw, ph, me = (int)(r - rts) + 1, by = rtup_by;
+    rt_page_dims(r, &pw, &ph);
+    int rows = (y1 + ph - 1) / ph * ph;
+    if (rows > r->h) rows = r->h;
+    if (r->cov_n++) cnt_rtc_grow++; else cnt_rtc_first++;
+    {
+        static int lim = 64;
+        if (lim > 0) {
+            lim--;
+            LOG("GPU RT cover f%llu: rt %03x.%u psm %d rows %d -> %d (asked %d, by %d)\n", (unsigned long long)hle_frame,
+                r->fbp, r->fbw, r->psm, r->cov, rows, y1, by);
+        }
+    }
+    uint32_t *px = malloc((size_t)pw * ph * 4);
+    if (!px) return;
+    if (!rtup_a128[1]) for (int a = 0; a < 256; a++) rtup_a128[a] = (uint8_t)(a >= 0x80 ? 255 : a * 255 / 128);
+    rt_b2t(r);
+    be_rt_write_begin(r->be);
+    RT_FOR_PAGES(r, p, x0, y0, pw, ph) {
+        if (y0 < r->cov || y0 >= rows) continue;
+        if (page_rt[p] == me) { cnt_rtc_late++; continue; }
+        if (r->cov_n > 1) cnt_rtc_growpg++;
+        rtup_by = by;
+        rt_up_page(r, p, x0, y0, pw, ph, 1, px);
+    }
+    free(px);
+    be_rt_write_end(r->be);
+    r->cov = rows;
+    rtup_by = by;
 }
 
 static Rt *rt_find(uint32_t fbp, uint32_t fbw, int psm, int create)
@@ -1807,6 +1866,7 @@ static int gpu_shuffle(uint32_t bp)
     if (pg < 0) return 0;
     int x = (pg % (int)rs->fbw) * 64 + bt32i[bp & 31][0] * 8, y = (pg / (int)rs->fbw) * 32 + bt32i[bp & 31][1] * 8;
     if (x + 8 > rs->w || y + 8 > rs->h) return 0;
+    rtup_by = 2; rt_cover(rs, y + 8); rtup_by = 5; /* (--rtcover: the block's rows) */
     int nblk = (rs->w >> 3) * ((rs->h + 7) >> 3), big = nblk > SHUF_MAX, cap = big ? SHUF_CAP : SHUF_MAX;
     if (shuf_mode > 0 && (!big || ff12_gpu_shufsweep_on() > 0) && nblk <= SHUF_CAP) {
         if (shuf_n && (shuf_rt != rs || shuf_n == cap)) shuf_flush();
@@ -1880,6 +1940,7 @@ int ff12_gpu_copy(uint32_t sbp, uint32_t sbw, int spsm, int sx, int sy, uint32_t
     cpy_need(sbp, sbw, spsm, sx, sy, w, h);        /* its source: pending copies there first */
     cpy_written_ct32(dbp, dbw, dx, dy, w, h);      /* an older copy to the same place: overwritten */
     if (rt_of_page((int)((sbp >> 5) & 511)) != rs) return 0;
+    rtup_by = 3; rt_cover(rs, sy + h); rtup_by = 5;   /* (--rtcover: the source rectangle's rows) */
     max_ver_acc = 0;                               /* the source as memory has it newer */
     rt_b2t(rs), rt_pages(rs, acc_max_ver);
     if (max_ver_acc > rs->synced) { rtup_by = 3; rt_upload(rs, 0); }
@@ -3315,6 +3376,11 @@ static Rt *tex_from_rt_(uint64_t t0, int *offx, int *offy, const char **why)
     *offx = (int)(rel % r->fbw) * 64;
     *offy = (int)(rel / r->fbw) * 32;
     if (*offy >= r->h) { *why = "below the target's height"; return NULL; }
+    if (rtc_on()) {                                /* --rtcover: the rows sampled (as below: tfr_rows, else declared) */
+        int th0 = 1 << ((t0 >> 30) & 15);
+        if (tfr_rows > 0 && th0 > tfr_rows) th0 = tfr_rows;
+        rtup_by = 4; rt_cover(r, *offy + th0); rtup_by = 5;
+    }
     if (!found) return r;                          /* the target drew the first page: as before, no further checks */
     /* the texture's part inside the target (FF12 declares 1024 x 1024 over its frame buffers): every page this
        target's, or memory's (the target takes memory's newer pages first) */
@@ -3703,6 +3769,75 @@ int ff12_gpu_upskip_ok(uint64_t bb, uint64_t pos, uint64_t rg, uint64_t H, int h
     return 1;
 }
 
+/* --rtcover: before a batch draws into r - (1) r covers the rows the batch can reach (its box within the scissor, as
+   the pages marked drawn after it; a native batch: the scissor); (2) the CT32 pages wholly inside an opaque
+   axis-aligned rectangle of two triangles (no blend, alpha test - but FB_ONLY -, destination alpha test, depth test, colour mask;
+   its texture not there) are r's before the sync: every pixel of them is written, so memory's newer pages there need not
+   be taken first (counted). Exact: the draw follows (no early exit in ff12_gpu_flush) and writes them all. */
+static uint64_t cnt_rtc_claim, cnt_rtc_claimb;
+static void rtc_draw(Rt *r, const Key *k, int native, int n, int ni, int seq, int nrun, float (*run_box)[4])
+{
+    uint64_t sc = k->scissor;
+    int sx0 = (int)(sc & 2047), sx1 = (int)((sc >> 16) & 2047), sy0 = (int)((sc >> 32) & 2047), sy1 = (int)((sc >> 48) & 2047);
+    if (native || bb_x0 > 1e8f || bb_x0 < -1e8f) { rt_cover(r, sy1 + 1); return; }
+    int my1 = -1;
+    for (int ru = 0; ru <= nrun; ru++) {
+        const float *b = ru < nrun ? run_box[ru] : NULL;
+        int y1 = (int)ceilf((b ? b[3] : bb_y1) - 0.5f) - 1;
+        if (y1 > my1) my1 = y1;
+    }
+    if (my1 > sy1) my1 = sy1;
+    if (my1 < 0) return;                           /* (nothing drawn: no page marked) */
+    rt_cover(r, my1 + 1);
+    /* (2) the opaque rectangle */
+    uint32_t fbmsk = (uint32_t)(k->frame >> 32);
+    int nt = seq ? n / 3 : ni / 3;
+    if (nrun || nt != 2 || (seq ? n : ni) != 6 || r->psm != CT32 || fbmsk || (k->prim_bits & 64) ||
+        ((k->test & 1) && ((k->test >> 1) & 7) != 1 && ((k->test >> 12) & 3) != 1) || ((k->test >> 14) & 1) ||
+        (((k->test >> 16) & 1) && ((k->test >> 17) & 3) != 1) || (gcl_n && gcl_rt == r))
+        return;
+    float X0 = bb_x0, X1 = bb_x1, Y0 = bb_y0, Y1 = bb_y1;
+    if (!(X1 > X0) || !(Y1 > Y0)) return;
+    int miss[2];
+    for (int t = 0; t < 2; t++) {
+        int seen = 0;
+        for (int j = 0; j < 3; j++) {
+            const Vtx *v = &bv[seq ? 3 * t + j : bi[3 * t + j]];
+            if (v->w != 1.0f || (v->x != X0 && v->x != X1) || (v->y != Y0 && v->y != Y1)) return;
+            seen |= 1 << ((v->x == X1) + 2 * (v->y == Y1));
+        }
+        if (__builtin_popcount(seen) != 3) return;
+        miss[t] = __builtin_ctz(~seen & 15);
+    }
+    if ((miss[0] ^ miss[1]) != 3) return;          /* the two halves of one diagonal */
+    int mx0 = (int)ceilf(X0 - 0.5f), my0 = (int)ceilf(Y0 - 0.5f);
+    int mx1 = (int)ceilf(X1 - 0.5f) - 1, my1b = (int)ceilf(Y1 - 0.5f) - 1;
+    if (mx0 < sx0) mx0 = sx0;
+    if (my0 < sy0) my0 = sy0;
+    if (mx1 > sx1) mx1 = sx1;
+    if (my1b > sy1) my1b = sy1;
+    if (mx1 > r->w - 1) mx1 = r->w - 1;
+    if (my1b > r->h - 1) my1b = r->h - 1;
+    int cx0 = (mx0 + 63) / 64, cx1 = (mx1 + 1) / 64, cy0 = (my0 + 31) / 32, cy1 = (my1b + 1) / 32;   /* [c0, c1) */
+    if (mx0 < 0 || my0 < 0 || cx1 <= cx0 || cy1 <= cy0) return;
+    uint32_t fw = r->fbw ? r->fbw : 1;
+    if (k->prim_bits & 16) {                       /* its texture's pages (conservative: 32-row pages) not among them */
+        uint32_t tp = (uint32_t)(k->tex0 & 0x3FFF) >> 5, tbw = (uint32_t)((k->tex0 >> 14) & 63), th = 1u << ((k->tex0 >> 30) & 15);
+        if (th > 1024) th = 1024;
+        uint32_t tn = (tbw ? tbw : 1) * ((th + 31) / 32 + 1), c0 = (r->fbp + (uint32_t)cy0 * fw) & 511;
+        uint32_t cn = (uint32_t)(cy1 - cy0) * fw;
+        if (((c0 - tp) & 511) < tn || ((tp - c0) & 511) < cn) return;
+    }
+    Rt *keep = cur_rt_for_pages;
+    cur_rt_for_pages = r;
+    for (int cy = cy0; cy < cy1; cy++)
+        for (int cx = cx0; cx < cx1; cx++) {
+            int p = (int)((r->fbp + (uint32_t)cy * fw + (uint32_t)cx) & 511);
+            if (page_rt[p] != (int16_t)(r - rts + 1)) { mark_gpu(p); cnt_rtc_claim++; }
+        }
+    cur_rt_for_pages = keep;
+    cnt_rtc_claimb++;
+}
 void ff12_gpu_flush_r(int why)                     /* ff12_gs.c's: 1 CLUT load (overlap), 2 CLUT changed, 3 CSM2 */
 {
     ff12_gs_ev++;                                  /* (B2: GS-side work) */
@@ -3791,6 +3926,7 @@ void ff12_gpu_flush(void)
                      tth > 1024 ? 1024 : tth);
         }
     }
+    if (r && rtc_on()) rtc_draw(r, k, native, n, ni, seq, nrun, run_box);   /* (--rtcover) */
     if (r && (r->chk_gen != pv_gen + 1 || r->chk_synced != r->synced)) {   /* no page version changed since: still none newer */
         max_ver_acc = 0;
         rt_b2t(r), rt_pages(r, acc_max_ver);
@@ -5609,6 +5745,7 @@ static int c3_add(uint32_t prim, int ctxt, const BeNative *u0, const VtxN *v, in
                 return 0;                          /* (its triangles before this one were all outside: none waits) */
             }
             int cw = ox + tw > tr->w ? tr->w - ox : tw, ch = oy + th > tr->h ? tr->h - oy : th;
+            rtup_by = 4; rt_cover(tr, oy + ch); rtup_by = 5;   /* (--rtcover: all of the rows copied) */
             quad_copy(c3_snap[ci], tw, th, 0, 0, tr->be, tr->w, tr->h, ox, oy, cw, ch, 15, -1.0f);
             c3_snapped[ci] = 1;
             c3_st[4]++;
@@ -6007,7 +6144,7 @@ static void gpu_native2_tris_(uint32_t prim, int ctxt, const BeNative2 *u0, cons
 }
 
 /* ------------------------------------------------------------------ display */
-static Rt *display_rt(uint64_t dispfb)
+static Rt *display_rt(uint64_t dispfb, int y1)   /* y1: the rows shown, from the top of the target */
 {
     /* the render target of that base and width, brought up to date with what memory has newer; none: memory has
        the picture (the caller decodes GS memory, after ff12_gpu_mem_read) */
@@ -6015,6 +6152,7 @@ static Rt *display_rt(uint64_t dispfb)
     Rt *r = rt_find(fbp, fbw, 0, 0);
     if (!r) return NULL;
     cpy_need_rt(r);
+    rtup_by = 6; rt_cover(r, y1); rtup_by = 5;    /* (--rtcover) */
     lz_flush(r->be);
     max_ver_acc = 0;
     rt_b2t(r), rt_pages(r, acc_max_ver);
@@ -6111,6 +6249,13 @@ void ff12_gpu_stats(void)
             memset(h, 0, sizeof hdec);
         }
     }
+    if (rtc_on())
+        LOG("GPU RT cover (--rtcover %d): page re-uploads skipped (rows not covered) %llu; covers %llu, grown (fallback) "
+            "%llu (%llu pages taken then), drawn page below cover %llu; pages claimed by opaque rectangles %llu (%llu "
+            "batches)\n", ff12_gpu_rtcover,
+            (unsigned long long)cnt_rtc_skip, (unsigned long long)cnt_rtc_first, (unsigned long long)cnt_rtc_grow,
+            (unsigned long long)cnt_rtc_growpg, (unsigned long long)cnt_rtc_late, (unsigned long long)cnt_rtc_claim,
+            (unsigned long long)cnt_rtc_claimb);
     LOG("GPU RT syncs by caller (calls/Kpx): create %llu/%llu, read-back %llu/%llu, shuffle %llu/%llu, copy %llu/%llu, "
         "texture from target %llu/%llu, draw %llu/%llu, display %llu/%llu, CLUT %llu/%llu\n",
         (unsigned long long)rtup_n[0], (unsigned long long)(rtup_px[0] >> 10), (unsigned long long)rtup_n[1],
@@ -6288,7 +6433,7 @@ int ff12_gpu_display_tex(uint64_t dispfb, int w, int h, uintptr_t *tex, float uv
     if (!ff12_gpu_on) return 0;
     fr_cur = FR_DISPLAY;
     ff12_gpu_flush();
-    Rt *r = display_rt(dispfb);
+    Rt *r = display_rt(dispfb, (int)((dispfb >> 43) & 2047) + h);
     if (!r) return 0;
     int dbx = (int)((dispfb >> 32) & 2047), dby = (int)((dispfb >> 43) & 2047);
     *tex = be_rt_handle(r->be);
@@ -6308,7 +6453,7 @@ int ff12_gpu_display_rgb(uint64_t dispfb, uint8_t *rgb, int w, int h)
     if (!ff12_gpu_on) return 0;
     fr_cur = FR_DISPLAY;
     ff12_gpu_flush();
-    Rt *r = display_rt(dispfb);
+    Rt *r = display_rt(dispfb, (int)((dispfb >> 43) & 2047) + h);
     if (!r) return 0;
     int dbx = (int)((dispfb >> 32) & 2047), dby = (int)((dispfb >> 43) & 2047);
     uint8_t *px = malloc((size_t)r->w * r->h * 4);
@@ -6509,7 +6654,7 @@ static void sct_frame(void)
         uint64_t pm = hle_mem_read(NULL, 0x12000000u, 8);
         uint64_t df = hle_mem_read(NULL, (pm & 2) ? 0x12000090u : 0x12000070u, 8);
         ff12_gpu_flush();
-        Rt *r = display_rt(df);
+        Rt *r = display_rt(df, RT_H);
         if (r) {
             if (sct_srt == r->be) sct_close(SR_PRESENT);
             sct_rt[sct_ix(r->be)].use = sct_ep;
