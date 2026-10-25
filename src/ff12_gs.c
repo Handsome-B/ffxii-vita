@@ -1497,7 +1497,7 @@ uint64_t ff12_usk_st[6];                           /* [0] skipped, [1] their byt
 int ff12_gpu_upskip_ok(uint64_t bb, uint64_t pos, uint64_t rg, uint64_t H, int hk);
 static int usk_on(void)
 {
-    if (ff12_upskip < 0) { const char *e = getenv("FF12_UPSKIP"); ff12_upskip = e ? atoi(e) : 0; }
+    if (ff12_upskip < 0) { const char *e = getenv("FF12_UPSKIP"); ff12_upskip = e ? atoi(e) : FF12_DEF_UPSKIP; }
     return ff12_upskip > 0;
 }
 static int usk_try(int tpath, uint32_t tord)

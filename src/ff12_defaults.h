@@ -46,5 +46,11 @@
 #define FF12_DEF_LMASK        1    /* --lmask        FF12_LMASK */
 #define FF12_DEF_SHUFSWEEP    1    /* --shufsweep    FF12_SHUFSWEEP */
 #define FF12_DEF_CENV         1    /* --cenv         FF12_CENV */
+#define FF12_DEF_UPSKIP       1    /* --upskip       FF12_UPSKIP (2026-10-24) */
+#ifdef HLE_VITA                    /* --c3           FF12_C3: the Vita only (approximate shadows; the host stays */
+#define FF12_DEF_C3           2    /* the exact reference for qc) (2026-10-24) */
+#else
+#define FF12_DEF_C3           0
+#endif
 
 #endif

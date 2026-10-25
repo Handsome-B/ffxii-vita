@@ -5213,7 +5213,7 @@ static void gpu_tris_h_(uint32_t prim, int ctxt, const GsHVertex *v, int nv)
 int ff12_c3 = -1;
 int ff12_gpu_c3_on(void)
 {
-    if (ff12_c3 < 0) { const char *e = getenv("FF12_C3"); ff12_c3 = e ? atoi(e) : 0; }
+    if (ff12_c3 < 0) { const char *e = getenv("FF12_C3"); ff12_c3 = e ? atoi(e) : FF12_DEF_C3; }
     return ff12_c3 > 0;
 }
 #define C3_CAST 8                                  /* casters waiting at most (more: the first ones drawn) */
