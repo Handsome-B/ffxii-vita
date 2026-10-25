@@ -83,7 +83,12 @@ typedef struct {
                                                       clamp rectangle is per vertex (Vtx.q / .w: MINU MAXU MINV MAXV as
                                                       uint16; Q = W = 1); mode[3]'s wrap 2 (REGION_CLAMP) on both axes
                                                       clamps to the vertex's rectangle, not clampr (be_rv_ok) */
+    int atl;                                       /* --clutatlas: GS vertices with W = 1 whose Vtx.w holds the row of
+                                                      the palette atlas (pal: CA_ROWS rows of 256 entries) the vertex's
+                                                      CLUT is in; palon 1 looks the index up in that row (be_atl_ok) */
 } BeDraw;
+#define CA_ROWS 512                                /* --clutatlas: the palette atlas's rows (256 x CA_ROWS RGBA8) */
+#define CA_ROWS_S "512.0"                          /* (the same, in the shaders) */
 
 int be_init(void);                                 /* 0: no back-end (the software rasteriser stays) */
 const char *be_name(void);                         /* for the log */
@@ -135,6 +140,7 @@ void *be_static_mem(size_t bytes);
 void be_static_reset(void);
 void be_draw_native_s(const BeDraw *d, const BeNative *u, const VtxN *v, int nv, const uint32_t *idx, int ni);
 int be_shuffle_ok(void);
+int be_atl_ok(void);                               /* BeDraw.atl works (the palette atlas shaders compiled) */
 int be_rv_ok(void);                                /* BeDraw.rv works (the per-vertex clamp shaders compiled) */                           /* BeDraw.shuf works (sceGxm: a fragment program reading the target) */
 void be_stats(void);                               /* the back-end's own counters, to the log */
 

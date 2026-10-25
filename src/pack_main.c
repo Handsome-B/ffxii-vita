@@ -914,7 +914,9 @@ HLE_FN(ff12_snd_cmd)
    ones with the same bytes as when its snapshot was taken, is not put into memory, compared or decoded; default 0,
    host FF12_FONTCACHE=N), --glyphbatch 1 (with --keynorm 1: a REGION_CLAMP draw's clamp
    rectangle per vertex and clamped in the fragment shader, so a string's glyphs are one batch, not a flush each;
-   default 0, host FF12_GLYPHBATCH=1), --uppart 1 (a CT32 transfer that writes blocks of a CT32 render target's page in
+   default 0, host FF12_GLYPHBATCH=1), --clutatlas 1 (with --keynorm 1: a GS draw's T8 / T4 palette taken when it is
+   drawn, into a row of a palette atlas found by its contents, the row per vertex: a CLUT change does not end the
+   batch - menu tiles and particles with a CLUT each; default 0, host FF12_CLUTATLAS=1), --uppart 1 (a CT32 transfer that writes blocks of a CT32 render target's page in
    part - FF12's 8 x 2 CLUTs into its effect targets - written through to the target on the GPU, those pixels kept as
    memory's, the page left the target's: no read-back (a GPU wait) for it; default 0, host FF12_UPPART=1), --shadows 0 (the character shadows off: the light masks
    (00380710) and their projection (f66ab@0x6e8) skipped, for an A/B of their cost; default 1, host FF12_SHADOWS=0),
@@ -991,7 +993,7 @@ static void ff12_config(void)
         ff12_gpu_shuffle_opt, ff12_gpu_zalways_opt, ff12_native6e8_opt, ff12_gpu_onepass, ff12_texmgr, ff12_gpu_twopass,
         ff12_b2_opt, ff12_gpu_fontcache, ff12_gpu_glyphbatch, ff12_gpu_uppart, ff12_gpu_selfcopy, ff12_csm2ovl,
         ff12_n2neon_opt, ff12_lmask, ff12_gpu_shufsweep, ff12_cenv_opt,
-        ff12_cenvn_opt;
+        ff12_cenvn_opt, ff12_gpu_clutatlas;
     const char *e = getenv("FF12_NATIVE_VS");
     int nvs = ff12_native_vs_opt >= 0 ? ff12_native_vs_opt != 0 : e ? strcmp(e, "1") == 0 : FF12_DEF_NATIVEVS;
     e = getenv("FF12_INTAKE_MB");
@@ -1009,7 +1011,7 @@ static void ff12_config(void)
     LOG("CONFIG: rtsync=%d nativevs=%d native2=%d gpubusy=%d gsthread=%d lazywt=%d texpool=%d gsmem=%d clutrun=%d "
         "keynorm=%d%s gpureint=%d intake=%d intakemb=%d shuffle=%d zalways=%d native6e8=%d gfxbatch=%d onepass=%d "
         "texmgr=%d twopass=%d b2=%d fontcache=%d glyphbatch=%d uppart=%d selfcopy=%d csm2ovl=%d vif1fast=%d "
-        "vif1fastmask=%d n2neon=%d lmask=%d shufsweep=%d cenv=%d cenvn=%d c3=%d postn=%d\n",
+        "vif1fastmask=%d n2neon=%d lmask=%d shufsweep=%d cenv=%d cenvn=%d c3=%d postn=%d clutatlas=%d\n",
         ff12_gpu_rtsync, nvs, cfg_e(ff12_native2_opt, "FF12_NATIVE2"), ff12_gpu_busy_opt, ff12_gfxq_on,
         cfg_b(ff12_gpu_lazywt, "FF12_LAZYWT", FF12_DEF_LAZYWT), cfg_o(ff12_texpool, "FF12_TEXPOOL", FF12_DEF_TEXPOOL),
         cfg_o(ff12_gsmem, "FF12_GSMEM", FF12_DEF_GSMEM), cfg_b(ff12_gpu_clutrun, "FF12_CLUTRUN", FF12_DEF_CLUTRUN),
@@ -1025,7 +1027,7 @@ static void ff12_config(void)
         vfm, cfg_e(ff12_n2neon_opt, "FF12_N2NEON"), cfg_o(ff12_lmask, "FF12_LMASK", FF12_DEF_LMASK),
         cfg_o(ff12_gpu_shufsweep, "FF12_SHUFSWEEP", FF12_DEF_SHUFSWEEP), cfg_o(ff12_cenv_opt, "FF12_CENV", FF12_DEF_CENV),
         cfg_o(ff12_cenvn_opt, "FF12_CENVN", FF12_DEF_CENVN),
-        (ff12_gpu_c3_on(), ff12_c3), ff12_gpu_postn_on());
+        (ff12_gpu_c3_on(), ff12_c3), ff12_gpu_postn_on(), cfg_o(ff12_gpu_clutatlas, "FF12_CLUTATLAS", FF12_DEF_CLUTATLAS));
 }
 #ifdef HLE_VITA
 /* the core's Vita options this game defaults (defaults reset 2026-10-23; args.txt overrides them: --paced 0,
@@ -1060,6 +1062,7 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     if (!strcmp(argv[*i], "--texpool") && *i + 1 < argc) { extern int ff12_texpool; ff12_texpool = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--fontcache") && *i + 1 < argc) { extern int ff12_gpu_fontcache; ff12_gpu_fontcache = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--glyphbatch") && *i + 1 < argc) { extern int ff12_gpu_glyphbatch; ff12_gpu_glyphbatch = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--clutatlas") && *i + 1 < argc) { extern int ff12_gpu_clutatlas; ff12_gpu_clutatlas = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--upskip") && *i + 1 < argc) { extern int ff12_upskip; ff12_upskip = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--rtcover") && *i + 1 < argc) { extern int ff12_gpu_rtcover; ff12_gpu_rtcover = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--uppart") && *i + 1 < argc) { extern int ff12_gpu_uppart; ff12_gpu_uppart = atoi(argv[++*i]); return 1; }

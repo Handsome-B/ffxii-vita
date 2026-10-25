@@ -50,6 +50,7 @@
 #define FF12_DEF_UPSKIP       1    /* --upskip       FF12_UPSKIP (2026-10-24) */
 #define FF12_DEF_RTCOVER      1    /* --rtcover      FF12_RTCOVER (2026-10-25: golden 2 693 -> 628 s) */
 #define FF12_DEF_POSTN        0    /* --postn        FF12_POSTN (target writes flushed by target, merged; exact) */
+#define FF12_DEF_CLUTATLAS    0    /* --clutatlas    FF12_CLUTATLAS (palettes per vertex in an atlas; exact) */
 #ifdef HLE_VITA                    /* --c3           FF12_C3: the Vita only (approximate shadows; the host stays */
 #define FF12_DEF_C3           2    /* the exact reference for qc) (2026-10-24) */
 #else

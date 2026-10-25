@@ -32,11 +32,12 @@ static GLint u_scale, u_tsize, u_toff, u_mode, u_clamp, u_atest, u_afix, u_tex, 
     u_date, u_dtex;
 /* the native render modes' program (the same fragment shader): its uniform locations, swapped in by use_prog */
 static GLuint prog_g, prog_n, prog_n2, prog_r;   /* (prog_r: --glyphbatch, the clamp rectangle per vertex) */
-static GLint loc[4][15], un_m[4], un_cs, un_par, un_xf, u2_m[4], u2_l[6], u2_k[7], u2_par, u2_xf;
+static GLuint prog_a;                              /* --clutatlas: the palette atlas row per vertex */
+static GLint loc[5][15], un_m[4], un_cs, un_par, un_xf, u2_m[4], u2_l[6], u2_k[7], u2_par, u2_xf;
 static void use_prog(int native)
 {
     GLint *l = loc[native];
-    prog = native == 3 ? prog_r : native == 2 ? prog_n2 : native ? prog_n : prog_g;
+    prog = native == 4 ? prog_a : native == 3 ? prog_r : native == 2 ? prog_n2 : native ? prog_n : prog_g;
     u_scale = l[0]; u_tsize = l[1]; u_toff = l[2]; u_mode = l[3]; u_clamp = l[4]; u_atest = l[5]; u_afix = l[6];
     u_tex = l[7]; u_pal = l[8]; u_palon = l[9]; u_pidx = l[10]; u_prt = l[11]; u_prtsz = l[12];
     u_date = l[13]; u_dtex = l[14];
@@ -199,6 +200,30 @@ int be_init(void)
                 else get_locs(prog_r, loc[3]);
             }
             LOG("GPU: per-vertex clamp shaders (--glyphbatch) %s\n", prog_r ? "ready" : "NOT available");
+        }
+    }
+    {   /* --clutatlas: the GS shaders with the palette atlas row per vertex (optional; only when asked for) */
+        extern int ff12_gpu_ca_asked(void);
+        static char fa[8192], t[8192];
+        if (ff12_gpu_ca_asked()) {
+            if (rv_sub(t, sizeof t, fsrc, CA_VAR_GL_FROM, CA_VAR_GL) && rv_sub(fa, sizeof fa, t, CA_PAL_FROM, CA_PAL_GL)) {
+                GLuint va = compile(VS_TYPE, vs_atl_src), fsa = compile(FS_TYPE, fa);
+                if (va && fsa) {
+                    prog_a = glCreateProgram();
+                    glAttachShader(prog_a, va);
+                    glAttachShader(prog_a, fsa);
+                    glBindAttribLocation(prog_a, a_pos, "a_pos");
+                    glBindAttribLocation(prog_a, a_col, "a_col");
+                    glBindAttribLocation(prog_a, a_stq, "a_stq");
+                    glBindAttribLocation(prog_a, a_w, "a_w");
+                    glLinkProgram(prog_a);
+                    GLint oka = 0;
+                    glGetProgramiv(prog_a, GL_LINK_STATUS, &oka);
+                    if (!oka) prog_a = 0;
+                    else get_locs(prog_a, loc[4]);
+                }
+            }
+            LOG("GPU: palette atlas shaders (--clutatlas) %s\n", prog_a ? "ready" : "NOT available");
         }
     }
     u_scale = glGetUniformLocation(prog, "u_scale");
@@ -452,6 +477,7 @@ int be_onepass_ok(int pass2, int zwrite, int cmask) { (void)pass2; (void)zwrite;
 int be_native2_ok(void) { return prog_n2 != 0; }
 int be_shuffle_ok(void) { return 0; }             /* (OpenGL ES 2 reads no target in a fragment shader) */
 int be_rv_ok(void) { return prog_r != 0; }
+int be_atl_ok(void) { return prog_a != 0; }
 void be_draw_native2(const BeDraw *d, const BeNative2 *u, const VtxN2 *v, int nv, const uint16_t *idx, int ni)
 {
     if (!prog_n2 || nv <= 0 || ni <= 0) return;
@@ -465,7 +491,7 @@ static void draw_any(const BeDraw *d, const Vtx *v, int n, const VtxN *vn, const
 {
     extern int ff12_gpu_null;                      /* --gpunull 1: no GL work per batch (profiling the CPU side) */
     if (ff12_gpu_null) return;
-    use_prog(du2 ? 2 : u ? 1 : d->rv ? 3 : 0);
+    use_prog(du2 ? 2 : u ? 1 : d->rv ? 3 : d->atl && prog_a ? 4 : 0);
     BeRt *r = d->rt;
     glBindFramebuffer(GL_FRAMEBUFFER, r->fbo);
     glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, d->zb ? d->zb->rb : 0);

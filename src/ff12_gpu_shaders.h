@@ -308,6 +308,42 @@ static const char *const vs_rv_gxm __attribute__((unused)) =
     "}\n";
 #define RV_LOCAL_GL "  vec4 u_clamp = floor(v_rc + 0.5);\n"
 #define RV_LOCAL_CG "  float4 u_clamp = floor(v_rc + 0.5);\n"
+/* --clutatlas (BeDraw.atl): the GS vertex shader with W = 1 and Vtx.w as the palette atlas row, a varying (v_pr; in the
+   Cg one a float4 like --glyphbatch's v_rc, its x); the GS fragment shaders made over by rv_sub: v_pr declared and the
+   palette lookup's 0.5 (the one row of the 256 x 1 palette) its row of the atlas (rounded: interpolating a constant may
+   be off by a rounding error) */
+static const char *const vs_atl_src __attribute__((unused)) =
+    "attribute vec3 a_pos;\n"
+    "attribute vec4 a_col;\n"
+    "attribute vec3 a_stq;\n"
+    "attribute float a_w;\n"
+    "uniform vec2 u_scale;\n"
+    "varying vec4 v_col;\n"
+    "varying vec3 v_stq;\n"
+    "varying float v_pr;\n"
+    "void main() {\n"
+    "  v_col = a_col * 255.0;\n"
+    "  v_stq = a_stq;\n"
+    "  v_pr = a_w;\n"
+    "  gl_Position = vec4(a_pos.x * u_scale.x - 1.0, a_pos.y * u_scale.y - 1.0, a_pos.z * 2.0 - 1.0, 1.0);\n"
+    "}\n";
+static const char *const vs_atl_gxm __attribute__((unused)) =
+    "void main(float3 a_pos, float4 a_col, float3 a_stq, float a_w, uniform float2 u_scale,\n"
+    "          float4 out v_position : POSITION, float4 out v_col : TEXCOORD0, float3 out v_stq : TEXCOORD1,\n"
+    "          float3 out v_pix : TEXCOORD2, float4 out v_pr : TEXCOORD3) {\n"
+    "  v_col = a_col * 255.0;\n"
+    "  v_stq = a_stq;\n"
+    "  v_pix = float3(a_pos.xy, 1.0);\n"
+    "  v_pr = float4(a_w, 0.0, 0.0, 0.0);\n"
+    "  v_position = float4(a_pos.x * u_scale.x - 1.0, a_pos.y * u_scale.y - 1.0, a_pos.z * 2.0 - 1.0, 1.0);\n"
+    "}\n";
+#define CA_PAL_FROM "/ 256.0, 0.5)"                /* (once in fs_src and in fs_gxm: the palette's row) */
+#define CA_PAL_GL "/ 256.0, (floor(v_pr + 0.5) + 0.5) / " CA_ROWS_S ")"
+#define CA_PAL_CG "/ 256.0, (floor(v_pr.x + 0.5) + 0.5) / " CA_ROWS_S ")"
+#define CA_VAR_GL_FROM "uniform float u_palon;\n"
+#define CA_VAR_GL "uniform float u_palon;\nvarying float v_pr;\n"
+#define CA_VAR_CG_FROM "float3 v_pix : TEXCOORD2,"
+#define CA_VAR_CG "float3 v_pix : TEXCOORD2, float4 v_pr : TEXCOORD3,"
 /* o = s with its first `from` replaced by `to` (0: not there, or no room) */
 static int __attribute__((unused)) rv_sub(char *o, size_t cap, const char *s, const char *from, const char *to)
 {

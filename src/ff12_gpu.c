@@ -3705,7 +3705,8 @@ static void ext_add(const Vtx *v, int n, int fst)
 static int sb_on, sb_nbv, sb_nbi;                  /* sb_nbv / sb_nbi: the vertices / indices before the boundary */
 static float sb_x0, sb_y0, sb_x1, sb_y1, sb_ex[4];   /* sb_ex: the extents before the boundary */
 static BeTex *pal_tex;
-static BeTex *pidx_tex;                            /* --gpureint: the GPU CLUT entries' texels (palon 2) */
+static void ca_init(void);                         /* (--clutatlas, below) */
+static BeTex *pidx_tex;                           /* --gpureint: the GPU CLUT entries' texels (palon 2) */
 static uint32_t pidx_gen;
 static int pidx_off, pidx_n;
 static uint64_t cnt_gcl_draws;
@@ -3733,6 +3734,7 @@ int ff12_gpu_init(void)
     LOG("GPU: render-target sync method %d (--rtsync)\n", ff12_gpu_rtsync);
     if (!be_init()) { ff12_gpu_state = -1; return 0; }
     pal_tex = be_tex_new(256, 1, BE_RGBA8, NULL);
+    ca_init();                                     /* (--clutatlas) */
     if (reint_on()) {
         pidx_tex = be_tex_new(256, 1, BE_RGBA8, NULL);
         LOG("GPU: --gpureint %d (CLUTs in render targets looked up on the GPU, not read back)\n", ff12_gpu_reint);
@@ -3962,6 +3964,9 @@ static int b2_tfr[4];
 static uint64_t cnt_b2_fast;
 static int b2_q;                                   /* the queued native batch holds B2 records */
 static int b2_fast(int why);
+/* --upskip's refusals by cause (stats): busy - a lazy copy alive, write-through pending, shuffle queued, no block grid;
+   written since - a target owns the page, the block written since, a page-wide event since, the queued batch draws there */
+static uint64_t us_why[8];
 /* --upskip: may this transfer be skipped (its destination holds these bytes: see us_mark) */
 int ff12_gpu_upskip_ok(uint64_t bb, uint64_t pos, uint64_t rg, uint64_t H, int hk)   /* hk: H is known */
 {
@@ -3974,6 +3979,7 @@ int ff12_gpu_upskip_ok(uint64_t bb, uint64_t pos, uint64_t rg, uint64_t H, int h
     uint32_t bpw;
     if (ncpy_live || wt_n || shuf_n || w <= 0 || h <= 0 || !blk_geom(psm, bw, &bxs, &bys, &wide, &bpw, &s16)) {
         ff12_usk_gst[3]++;
+        us_why[ncpy_live ? 0 : wt_n ? 1 : shuf_n ? 2 : 3]++;
         return 0;
     }
     UsRec *r = us_slot(bb, pos, rg);
@@ -3995,6 +4001,7 @@ int ff12_gpu_upskip_ok(uint64_t bb, uint64_t pos, uint64_t rg, uint64_t H, int h
             uint32_t a = blk_at(bp, bx, by, wide, bpw, s16) & 16383, p = a >> 5;
             if (page_rt[p] || us_bgen[a] != r->G || us_pgen[p] > r->G || (q && (us_qm[p >> 6] >> (p & 63) & 1))) {
                 ff12_usk_gst[2]++;
+                us_why[page_rt[p] ? 4 : us_bgen[a] != r->G ? 5 : us_pgen[p] > r->G ? 6 : 7]++;
                 return 0;
             }
         }
@@ -4073,6 +4080,150 @@ static void rtc_draw(Rt *r, const Key *k, int native, int n, int ni, int seq, in
     cur_rt_for_pages = keep;
     cnt_rtc_claimb++;
 }
+/* ------------------------------------------------------------------ --clutatlas 1 (host FF12_CLUTATLAS=1, default 0)
+   A GS draw (ff12_gpu_draw / ff12_gpu_tris, --keynorm 1) that samples a T8 / T4 texture with the CLUT buffer's palette
+   takes its palette when it is drawn, not at the batch's flush: the 256 entries as the flush would convert them
+   (gs_clut_rgba with the draw's TEXA and, for T4, CSA's slice; T4: the 16 entries, the rest 0) go into a row of a
+   256 x CA_ROWS palette atlas found by its contents (a hash, then the entries compared), and the draw's vertices carry
+   that row in Vtx.w (their W is 1: the atlas shaders draw with W = 1). The key then holds the mark CA_MARK instead of
+   the CLUT version (and no CSA): a CLUT change does not end the batch (ff12_gpu_pending_clut), nor does a key that
+   differs from the batch's only there; the batch ends on a real state change (texture, blend, test, target, ...).
+   Exact: each vertex looks up its own draw's palette, the same entries the flush at the CLUT change would have
+   written into the 256 x 1 palette texture. Not for: --gpureint entries looked up in a target (palon 2), --glyphbatch's
+   per-vertex clamp (Vtx.w holds the rectangle), a two-pass alpha test (its soft boundaries), --c3 2's light masks
+   (their 1fe draws are kept for later), ff12_gpu_tris_h (homogeneous W). Rows: the CPU copy (ca_pal) is the truth;
+   rows written since the last atlas batch go to the atlas texture just before the next one draws (one write a flush
+   at most); a row is replaced in clock order (a row found again is skipped once), never one the queued batch uses
+   (that batch is drawn first). The GPU's reads of a row replaced later: OpenGL orders the write after them, sceGxm
+   gives the atlas new memory when the GPU may still read it (be_tex_write). */
+int ff12_gpu_clutatlas = -1;
+int ff12_gpu_ca_asked(void)                        /* (the back-ends: make the atlas shaders) */
+{
+    if (ff12_gpu_clutatlas < 0) { const char *e = getenv("FF12_CLUTATLAS"); ff12_gpu_clutatlas = e ? atoi(e) : FF12_DEF_CLUTATLAS; }
+    return ff12_gpu_clutatlas > 0;
+}
+#define CA_MARK 0xCA7A5000u                        /* a key's clut_ver: the palette per vertex (never a CLUT version
+                                                      that matters: an atlas key and a CLUT-version key never meet) */
+static BeTex *ca_tex;
+static int ca_state = -1;
+static uint32_t (*ca_pal)[256];                    /* [CA_ROWS]: each row's entries (the atlas's contents) */
+static uint64_t ca_h[CA_ROWS];                     /* its contents' hash (0: empty) */
+static uint16_t ca_ne[CA_ROWS];                    /* its entries: 16 (T4) or 256 (T8) */
+static int16_t ca_next[CA_ROWS], ca_head[1024];    /* hash chains (-1: end) */
+static uint32_t ca_stamp[CA_ROWS];                 /* the batch (ca_bser) whose draw used it last */
+static uint8_t ca_used[CA_ROWS];                   /* found again since the clock passed it */
+static int ca_clock, ca_dlo = CA_ROWS, ca_dhi = -1;   /* the clock; rows not yet written to ca_tex */
+static uint32_t ca_bser = 1;                       /* the queued batch's serial (bumped by each flush) */
+/* the draw being put (ca_key): uses the atlas, its row (as Vtx.w); the row of the last lookup and its CLUT state */
+static int ca_cur;
+static float ca_w;
+static uint32_t ca_lver = ~0u;
+static uint64_t ca_ltexa;
+static int ca_lpsm = -1, ca_loff = -1, ca_lrow = -1, ca_lok;
+static uint64_t cnt_ca_draws, cnt_ca_look, cnt_ca_hit, cnt_ca_new, cnt_ca_full, cnt_ca_kept, cnt_ca_wr, cnt_ca_wrrows,
+    cnt_ca_batches, cnt_ca_gcl;
+static int ca_on(void)
+{
+    if (ca_state >= 0) return ca_state;
+    ca_state = ff12_gpu_ca_asked() && keynorm_on() && be_atl_ok() && ca_tex && ca_pal;
+    if (ff12_gpu_clutatlas > 0)
+        LOG("GPU: --clutatlas %d: %s (atlas 256 x %d)\n", ff12_gpu_clutatlas, ca_state ? "on (palettes per vertex)"
+            : "OFF (needs --keynorm 1, the back-end's atlas shaders and the atlas's memory)", CA_ROWS);
+    return ca_state;
+}
+static void ca_init(void)                          /* (ff12_gpu_init) */
+{
+    if (!ff12_gpu_ca_asked()) return;
+    ca_pal = calloc(CA_ROWS, sizeof *ca_pal);
+    ca_tex = ca_pal ? be_tex_new(256, CA_ROWS, BE_RGBA8, NULL) : NULL;
+    if (ca_tex && !be_tex_ok(ca_tex)) { be_tex_free(ca_tex); ca_tex = NULL; }
+    memset(ca_head, 0xFF, sizeof ca_head);
+    memset(ca_next, 0xFF, sizeof ca_next);
+}
+static void ca_upload(void)                        /* the rows written since: into the atlas texture */
+{
+    if (ca_dhi < ca_dlo) return;
+    be_tex_write(ca_tex, 0, ca_dlo, 256, ca_dhi - ca_dlo + 1, ca_pal[ca_dlo]);
+    cnt_ca_wr++;
+    cnt_ca_wrrows += (uint64_t)(ca_dhi - ca_dlo + 1);
+    ca_dlo = CA_ROWS; ca_dhi = -1;
+}
+/* the row holding the palette a draw looks up now (ppsm T8 / T4, TEXA, the T4 slice's first entry) */
+static int ca_row(int ppsm, uint64_t texa, int off)
+{
+    uint32_t pal[256];
+    int ne = ppsm == T4 ? 16 : 256;
+    gs_clut_off = off;
+    gs_clut_rgba(ppsm, texa, pal);
+    gs_clut_off = 0;
+    if (ne < 256) memset(pal + ne, 0, (size_t)(256 - ne) * sizeof pal[0]);
+    uint64_t h = 0x9E3779B97F4A7C15ull ^ (uint64_t)ne;
+    for (int i = 0; i < ne; i++) { h ^= pal[i]; h *= 0x100000001B3ull; h ^= h >> 29; }
+    if (!h) h = 1;
+    cnt_ca_look++;
+    int b = (int)((h ^ (h >> 32)) & 1023);
+    for (int r = ca_head[b]; r >= 0; r = ca_next[r])
+        if (ca_h[r] == h && ca_ne[r] == ne && !memcmp(ca_pal[r], pal, (size_t)ne * sizeof pal[0])) {
+            ca_used[r] = 1;
+            cnt_ca_hit++;
+            return r;
+        }
+    int v = ca_clock;                              /* the clock: a row found again since it passed is skipped once */
+    for (int n = 0; n < CA_ROWS && ca_used[v]; n++) { ca_used[v] = 0; v = (v + 1) % CA_ROWS; }
+    ca_clock = (v + 1) % CA_ROWS;
+    if (ca_stamp[v] == ca_bser && (nbv || nnv)) {  /* the queued batch uses it: that batch is drawn first */
+        cnt_ca_full++;
+        fr_cur = FR_CLUT_CHG;
+        ff12_gpu_flush();
+    }
+    if (ca_h[v]) {                                 /* out of its chain */
+        int ob = (int)((ca_h[v] ^ (ca_h[v] >> 32)) & 1023);
+        int16_t *pp = &ca_head[ob];
+        while (*pp >= 0 && *pp != v) pp = &ca_next[*pp];
+        if (*pp == v) *pp = ca_next[v];
+    }
+    memcpy(ca_pal[v], pal, sizeof pal);
+    ca_h[v] = h; ca_ne[v] = (uint16_t)ne; ca_used[v] = 0;
+    ca_next[v] = ca_head[b]; ca_head[b] = (int16_t)v;
+    if (v < ca_dlo) ca_dlo = v;
+    if (v > ca_dhi) ca_dhi = v;
+    cnt_ca_new++;
+    return v;
+}
+/* a GS draw's normalised key k (after --glyphbatch's rv_key): made an atlas key if the draw can take its palette now
+   (sets ca_cur, ca_w); 1: k changed */
+static int ca_key(Key *k)
+{
+    ca_cur = 0;
+    if (!(k->prim_bits & 16) || !ca_on() || rv_cur || k->ntex || c3_in) return 0;
+    int psm = (int)((k->tex0 >> 20) & 63);
+    if (!(psm == T8 || psm == T8H || psm == T4 || psm == T4HL || psm == T4HH)) return 0;
+    if (ff12_c3 == 2 && ((k->frame >> 16) & 63) == 1) return 0;   /* (--c3 2: c3b_take keeps those batches' vertices) */
+    if (two_pass(k)) return 0;
+    int ppsm = (psm == T4 || psm == T4HL || psm == T4HH) ? T4 : T8;
+    int off = ppsm == T4 ? (int)((k->tex0 >> 56) & 31) * 16 : 0;
+    if (ca_lver != gs_clut_ver || ca_ltexa != k->texa || ca_lpsm != ppsm || ca_loff != off) {
+        int ne = ppsm == T4 ? 16 : 256, gpu = 0;
+        if (gcl_n) for (int i = 0; i < ne && !gpu; i++) gpu = gcl_on[(off + i) & 255];
+        ca_lok = !gpu;                             /* (--gpureint entries from a target: palon 2, flushed as before) */
+        if (gpu) cnt_ca_gcl++;
+        else ca_lrow = ca_row(ppsm, k->texa, off);
+        ca_lver = gs_clut_ver; ca_ltexa = k->texa; ca_lpsm = ppsm; ca_loff = off;
+    }
+    if (!ca_lok) return 0;
+    k->clut_ver = CA_MARK;
+    if (ppsm == T4) k->tex0 &= ~(31ull << 56);
+    ca_cur = 1;
+    ca_w = (float)ca_lrow;
+    return 1;
+}
+static inline void ca_done(void)                   /* after a draw's vertices: its row is the queued batch's */
+{
+    if (!ca_cur) return;
+    ca_stamp[ca_lrow] = ca_bser;
+    cnt_ca_draws++;
+    ca_cur = 0;
+}
 void ff12_gpu_flush_r(int why)                     /* ff12_gs.c's: 1 CLUT load (overlap), 2 CLUT changed, 3 CSM2 */
 {
     ff12_gs_ev++;                                  /* (B2: GS-side work) */
@@ -4081,12 +4232,14 @@ void ff12_gpu_flush_r(int why)                     /* ff12_gs.c's: 1 CLUT load (
     ff12_gpu_flush();
 }
 /* a CLUT whose contents change: does the queued batch use it (its palette is made at its flush)? --keynorm 1: only a
-   batch that samples a CLUT texture (the key of one without holds no CLUT version), else any */
+   batch that samples a CLUT texture (the key of one without holds no CLUT version), else any; --clutatlas: not one
+   whose draws took their palettes */
 int ff12_gpu_pending_clut(void)
 {
     if (!nbv && !nnv) return 0;
     if (!keynorm_on() || !bkey_ok || two_pass(&bkey)) return 1;   /* (a two-pass batch: flushed as before) */
     if (!(bkey.prim_bits & 16)) return 0;
+    if (bkey.clut_ver == CA_MARK) { cnt_ca_kept++; return 0; }
     int psm = (int)((bkey.tex0 >> 20) & 63);
     return psm == T8 || psm == T8H || psm == T4 || psm == T4HL || psm == T4HH;
 }
@@ -4097,6 +4250,7 @@ void ff12_gpu_flush(void)
     fr_cur = FR_OTHER;
     SHUF_SYNC();
     if (!nbv && !nnv) return;
+    ca_bser++;                                     /* (--clutatlas: rows the queued batch used are free after this) */
     if (!c3_in) c3_other = 1;                      /* (--c3: a light mask may have changed) */
     int b2q = b2_q;
     b2_q = 0;
@@ -4149,6 +4303,9 @@ void ff12_gpu_flush(void)
     const Key *k = &bkey;
     BeDraw d;
     memset(&d, 0, sizeof d);
+    const int atl = !native && k->clut_ver == CA_MARK;   /* --clutatlas: Vtx.w is the palette's row (W = 1) */
+    d.atl = atl;
+    cnt_ca_batches += (uint64_t)atl;
     uint32_t fbp = (uint32_t)(k->frame & 511), fbw = (uint32_t)((k->frame >> 16) & 63);
     int fpsm = (int)((k->frame >> 24) & 63);
     Rt *r = c3x_rt ? NULL : rt_find(fbp, fbw, fpsm, 1);   /* (--c3 2: a mask atlas instead, no GS memory of its own) */
@@ -4410,7 +4567,10 @@ void ff12_gpu_flush(void)
         int tpsm = (int)((k->tex0 >> 20) & 63);
         int palon = !tr && !nt && (tpsm == T8 || tpsm == T8H || tpsm == T4 || tpsm == T4HL || tpsm == T4HH);
         if (nt && nt->pal) { d.pal = nt->pal; palon = 1; }   /* (--cenvn: its own palette) */
-        else if (palon) {                          /* the palette as the GS looks it up now (the batch's CLUT) */
+        else if (palon && atl) {                   /* --clutatlas: each vertex's row of the atlas */
+            ca_upload();
+            d.pal = ca_tex;
+        } else if (palon) {                        /* the palette as the GS looks it up now (the batch's CLUT) */
             int ppsm = (tpsm == T4 || tpsm == T4HL || tpsm == T4HH) ? T4 : T8;
             int off = ppsm == T4 ? (int)((k->tex0 >> 56) & 31) * 16 : 0;   /* CSA: a 4-bit texture's slice */
             if (pal_ver != gs_clut_ver || pal_texa != k->texa || pal_psm != ppsm || pal_off != off) {
@@ -4426,7 +4586,7 @@ void ff12_gpu_flush(void)
         d.palon = palon ? 1.0f : 0.0f;
         if (k->ntex & CENV_NTEX_CHECK) ct_check(k->tex0, k->texa, (k->ntex & ~CENV_NTEX_CHECK) - 1);   /* (--cenvn 2) */
         if (nt) palon = 0;                         /* (no --gpureint entries from targets: its palette is its own) */
-        if (palon && gcl_n && pidx_tex) {          /* --gpureint: entries from a target (or the snapshot) */
+        if (palon && gcl_n && pidx_tex && !atl) {  /* --gpureint: entries from a target (or the snapshot) */
             int ppsm = (tpsm == T4 || tpsm == T4HL || tpsm == T4HH) ? T4 : T8;
             int off = ppsm == T4 ? (int)((k->tex0 >> 56) & 31) * 16 : 0;
             int ne = ppsm == T4 ? 16 : 256, any = 0;
@@ -4534,7 +4694,10 @@ void ff12_gpu_flush(void)
         if (native) {                              /* (the window position: clip / w - XYOFFSET) */
             unx.xf[0] -= (float)c3x_dx; unx.xf[1] -= (float)c3x_dy; pun = &unx;
             un2x.xf[0] -= (float)c3x_dx; un2x.xf[1] -= (float)c3x_dy; pun2 = &un2x;
-        } else for (int i = 0; i < n; i++) { bv[i].x += (float)c3x_dx * bv[i].w; bv[i].y += (float)c3x_dy * bv[i].w; }
+        } else for (int i = 0; i < n; i++) {
+            float w = atl ? 1.0f : bv[i].w;        /* (--clutatlas: w is the row, W 1) */
+            bv[i].x += (float)c3x_dx * w; bv[i].y += (float)c3x_dy * w;
+        }
     }
     if (ff12_gsp_act) ff12_gsp_dtag = gsp_btag_now();   /* (--gpuprof: the scenes split by the batch's source) */
     if (native) {                                  /* clip space: drawn within the scissor */
@@ -4838,7 +5001,7 @@ static void put(const GsVertex *g, float x, float y, float z, const GsVertex *co
     else {
         if (fst) { o->s = s; o->t = t; o->q = 1.0f; }
         else { o->s = s; o->t = t; o->q = q; }
-        o->w = 1.0f;
+        o->w = ca_cur ? ca_w : 1.0f;              /* (--clutatlas: the palette's row) */
     }
     if (pb_tme) {                                  /* as ext_add */
         if (!fst) { float qq = q != 0.0f ? q : 1.0f; s = s / qq; t = t / qq; }
@@ -4998,6 +5161,7 @@ void ff12_gpu_draw(uint32_t prim, int ctxt, const GsVertex *v, int nv)
     put_begin((prim & 16) != 0);
     gpu_draw_(prim, ctxt, v, nv);
     put_end();
+    ca_done();                                     /* (--clutatlas) */
     if (ff12_gsp_act) gsp_gs(prim, ctxt, v, nv, NULL);
 }
 static void gpu_draw_(uint32_t prim, int ctxt, const GsVertex *v, int nv)
@@ -5011,6 +5175,7 @@ static void gpu_draw_(uint32_t prim, int ctxt, const GsVertex *v, int nv)
         eq = bkey_ok && !memcmp(&k, &bkey, sizeof k);
     rv_cur = 0;
     if ((prim & 7) >= 3 && gb_on() && rv_key(&k, rawc, v, nv, (prim & 7) == 6)) eq = bkey_ok && !memcmp(&k, &bkey, sizeof k);
+    if (ca_key(&k)) eq = bkey_ok && !memcmp(&k, &bkey, sizeof k);   /* (--clutatlas) */
     if (eq && bkey_ok && nbv && !nnv && keynorm_on()) key_soft();
     if (!bkey_ok || nnv || !eq || nbi - sg_nbi + 6 > BATCH_V) {
         rc_log("draw", &k, prim, v, nv);
@@ -5272,6 +5437,7 @@ void ff12_gpu_tris(uint32_t prim, int ctxt, const GsVertex *v, int nv, const uin
 {
     if (ff12_gsp_skipped(prim, gs_regs.tex0[ctxt])) return;   /* (--gspskip) */
     gpu_tris_(prim, ctxt, v, nv, adc);
+    ca_done();                                     /* (--clutatlas) */
     if (ff12_gsp_act) gsp_gs(prim, ctxt, v, nv, adc);
 }
 static void gpu_tris_(uint32_t prim, int ctxt, const GsVertex *v, int nv, const uint8_t *adc)
@@ -5287,6 +5453,7 @@ static void gpu_tris_(uint32_t prim, int ctxt, const GsVertex *v, int nv, const 
         keq = bkey_ok && !memcmp(&k, &bkey, sizeof k);
     rv_cur = 0;
     if (type >= 3 && gb_on() && rv_key(&k, rawc, v, nv, 0)) keq = bkey_ok && !memcmp(&k, &bkey, sizeof k);
+    if (ca_key(&k)) keq = bkey_ok && !memcmp(&k, &bkey, sizeof k);   /* (--clutatlas) */
     if (keq && bkey_ok && nbv && !nnv && keynorm_on()) key_soft();
     if (!keq) rc_log("tris", &k, prim, v, nv);
     int zpsm = (int)((k.zbuf >> 24) & 15) | 0x30;
@@ -5305,7 +5472,7 @@ static void gpu_tris_(uint32_t prim, int ctxt, const GsVertex *v, int nv, const 
             o->c[0] = x->r; o->c[1] = x->g; o->c[2] = x->b; o->c[3] = x->a;
             if (fst) { o->s = x->u / 16.0f; o->t = x->v / 16.0f; o->q = 1.0f; }
             else { o->s = x->s; o->t = x->t; o->q = x->q; }
-            o->w = 1.0f;
+            o->w = ca_cur ? ca_w : 1.0f;          /* (--clutatlas: the palette's row) */
             if (rv_cur) memcpy(&o->q, rv_pk, 8);   /* (--glyphbatch: the rectangle) */
         }
         float x0 = bb_x0, y0 = bb_y0, x1 = bb_x1, y1 = bb_y1;
@@ -6596,6 +6763,21 @@ void ff12_gpu_stats(void)
         LOG("GPU glyph batches (--glyphbatch) @frame %llu: draws with the clamp per vertex %llu (CLAMP ones joining %llu), "
             "batches %llu\n", (unsigned long long)hle_frame, (unsigned long long)cnt_rv_draws,
             (unsigned long long)cnt_rv_join, (unsigned long long)cnt_rv_batches);
+    if (ca_state > 0)
+        LOG("GPU CLUT atlas (--clutatlas) @frame %llu: draws with the palette per vertex %llu, batches %llu; CLUT changes "
+            "that kept the batch %llu; palette lookups %llu (found %llu, new rows %llu; batches drawn first for a row %llu); "
+            "--gpureint palettes (not per vertex) %llu; atlas writes %llu (%llu rows)\n", (unsigned long long)hle_frame,
+            (unsigned long long)cnt_ca_draws, (unsigned long long)cnt_ca_batches, (unsigned long long)cnt_ca_kept,
+            (unsigned long long)cnt_ca_look, (unsigned long long)cnt_ca_hit, (unsigned long long)cnt_ca_new,
+            (unsigned long long)cnt_ca_full, (unsigned long long)cnt_ca_gcl, (unsigned long long)cnt_ca_wr,
+            (unsigned long long)cnt_ca_wrrows);
+    if (us_why[0] | us_why[1] | us_why[2] | us_why[3] | us_why[4] | us_why[5] | us_why[6] | us_why[7])
+        LOG("GPU upskip refusals @frame %llu: busy: lazy copy alive %llu, write-through pending %llu, shuffle queued %llu, "
+            "no block grid %llu; written since: target owns the page %llu, block written %llu, page event %llu, queued "
+            "batch draws there %llu\n", (unsigned long long)hle_frame, (unsigned long long)us_why[0],
+            (unsigned long long)us_why[1], (unsigned long long)us_why[2], (unsigned long long)us_why[3],
+            (unsigned long long)us_why[4], (unsigned long long)us_why[5], (unsigned long long)us_why[6],
+            (unsigned long long)us_why[7]);
     if (fc_on())
         LOG("GPU font cache (--fontcache) @frame %llu: texture pages unchanged in memory (not decoded) %llu (%llu px), "
             "snapshots taken %llu, pages kept %d, no room %llu\n", (unsigned long long)hle_frame,
