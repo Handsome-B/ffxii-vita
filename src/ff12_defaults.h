@@ -46,7 +46,7 @@
 #define FF12_DEF_LMASK        1    /* --lmask        FF12_LMASK */
 #define FF12_DEF_SHUFSWEEP    1    /* --shufsweep    FF12_SHUFSWEEP */
 #define FF12_DEF_CENV         1    /* --cenv         FF12_CENV */
-#define FF12_DEF_CENVN        0    /* --cenvn        FF12_CENVN (2026-10-25: native env textures) */
+#define FF12_DEF_CENVN        1    /* --cenvn        FF12_CENVN (2026-10-25: native env textures; golden 2 628 -> 608 s) */
 #define FF12_DEF_UPSKIP       1    /* --upskip       FF12_UPSKIP (2026-10-24) */
 #define FF12_DEF_RTCOVER      1    /* --rtcover      FF12_RTCOVER (2026-10-25: golden 2 693 -> 628 s) */
 #ifdef HLE_VITA                    /* --c3           FF12_C3: the Vita only (approximate shadows; the host stays */
