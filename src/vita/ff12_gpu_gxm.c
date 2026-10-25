@@ -984,7 +984,7 @@ void be_tex_write(BeTex *t, int x, int y, int w, int h, const void *px)
 }
 
 int be_tex_ok(const BeTex *t) { return t && t->mem; }
-int ff12_hwpal_opt;                                /* --hwpal (pack_main.c) */
+int ff12_hwpal_opt = 1;                            /* --hwpal (pack_main.c; default 1 since 2026-10-25: GPU -3 ms/frame) */
 int be_hwpal_on(void) { return ff12_hwpal_opt > 0; }
 static uint64_t cnt_pal_set, cnt_pal_orphan;
 /* the palette in its own block: new memory when a draw the GPU has not finished may read the old one (freed later) */
