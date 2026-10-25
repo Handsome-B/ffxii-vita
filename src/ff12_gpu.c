@@ -1090,6 +1090,37 @@ static int lz_merge(BeRt *r)                       /* 1: r's pending writes draw
                     lzm_put(r, bx0, by0, bw, (cx0 + cx) * 64, (cy0 + cy) * 32, (ex - cx + 1) * 64, (ey - cy + 1) * 32);
                 }
         } else ncx = ncy = 0;
+        if (ff12_gpu_postn_on() > 0) {             /* --postn 1: the pixels left, each once, as rectangles of rows
+                                                      with the same covered runs (a write per 8 x 8 block - and per
+                                                      write of the same block again - before) */
+            for (int cy = 0; cy < ncy; cy++)
+                for (int cx = 0; cx < ncx; cx++)
+                    if (done[cy * 32 + cx])
+                        for (int k = 0; k < 32; k++)
+                            memset(lzm_cov + (size_t)((cy0 + cy) * 32 - by0 + k) * bw + ((cx0 + cx) * 64 - bx0), 0, 64);
+            typedef struct { int x0, x1, y0; } PnRun;
+            static PnRun op[64], nr[64];
+            int nop = 0;
+            for (int y = 0; y <= bh; y++) {
+                int nn = 0;
+                for (int x = 0; y < bh && x < bw;) {
+                    const uint8_t *cr = lzm_cov + (size_t)y * bw;
+                    if (!cr[x]) { x++; continue; }
+                    int x1 = x;
+                    while (x1 < bw && cr[x1]) x1++;
+                    int k = 0;
+                    while (k < nop && !(op[k].x0 == x && op[k].x1 == x1)) k++;
+                    if (k < nop && (y + 1 - op[k].y0) * (x1 - x) <= 65536 && nn < 64) { nr[nn++] = op[k]; op[k].x1 = -1; }
+                    else if (nn < 64) { nr[nn].x0 = x; nr[nn].x1 = x1; nr[nn].y0 = y; nn++; }
+                    else lzm_put(r, bx0, by0, bw, bx0 + x, by0 + y, x1 - x, 1);
+                    x = x1;
+                }
+                for (int k = 0; k < nop; k++)      /* the runs that end above this row */
+                    if (op[k].x1 >= 0) lzm_put(r, bx0, by0, bw, bx0 + op[k].x0, by0 + op[k].y0, op[k].x1 - op[k].x0, y - op[k].y0);
+                memcpy(op, nr, (size_t)nn * sizeof *op);
+                nop = nn;
+            }
+        } else
         for (LzW *e = lz_head; e; e = e->next) {   /* the writes not inside those cells, from the canvas */
             if (e->r != r) continue;
             int in = ncx > 0 && e->x >= cx0 * 64 && e->y >= cy0 * 32;
@@ -1117,12 +1148,24 @@ static int lz_merge(BeRt *r)                       /* 1: r's pending writes draw
     lzc_none(r);
     return 1;
 }
+/* --postn 1 (host FF12_POSTN=1): the pending target writes drawn in per target, each merged (lz_merge), also at the
+   memory bound - which drew them all in global order before: the menus / license board upload textures (8 x 8 blocks,
+   ~512 a frame) into the pages of the post-copy targets 1b8 and 1e0 (256 x 512 each, overlapping), so the bound's
+   flush alternated between the two (~70 target switches and 4096 draws every ~8 frames; device f30250: 5485 scenes /
+   142864 draws a stats window). Exact: writes into different targets commute, the merge keeps each pixel's last */
+int ff12_postn = -1;
+static uint64_t cnt_pn_bound, cnt_pn_tgts;
+int ff12_gpu_postn_on(void)
+{
+    if (ff12_postn < 0) { const char *e = getenv("FF12_POSTN"); ff12_postn = e ? atoi(e) : FF12_DEF_POSTN; }
+    return ff12_postn;
+}
 static void lz_flush(BeRt *r)                      /* r's pending writes into it, in order (r NULL: all) */
 {
     if (!lz_head) return;
     if (r && !lzc_ovf && lzc_find(r) < 0) return;  /* none of r's (exact: see lzc) */
     if (ff12_lmask < 0) { const char *e = getenv("FF12_LMASK"); ff12_lmask = e ? atoi(e) : FF12_DEF_LMASK; }
-    if (r && ff12_lmask >= 2 && lz_merge(r)) return;
+    if (r && (ff12_lmask >= 2 || ff12_gpu_postn_on() > 0) && lz_merge(r)) return;
     LzW **pp = &lz_head, *prev = NULL;
     int begun = 0;
     BeRt *cur = NULL;
@@ -1168,7 +1211,12 @@ static void lz_rt_write(BeRt *r, int x, int y, int w, int h, const uint32_t *px)
     lz_n++;
     lzc_add(r);
     cnt_lz_q++;
-    if (lz_n > 4096) lz_flush(NULL);               /* a bound on the memory held */
+    if (lz_n > 4096) {                             /* a bound on the memory held */
+        if (ff12_gpu_postn_on() > 0) {             /* --postn 1: target by target (above) */
+            cnt_pn_bound++;
+            while (lz_head) { lz_flush(lz_head->r); cnt_pn_tgts++; }
+        } else lz_flush(NULL);
+    }
 }
 static void lz_pre(const BeDraw *d)                /* before a draw: what it samples, then what it draws into */
 {
@@ -6570,6 +6618,9 @@ void ff12_gpu_stats(void)
                 (unsigned long long)cnt_lzm_calls, (unsigned long long)cnt_lzm_in, (unsigned long long)cnt_lzm_out);
         LOG("GPU lazy target writes: %llu kept, %llu drawn in, %llu dropped, %d pending\n", (unsigned long long)cnt_lz_q,
             (unsigned long long)cnt_lz_flush, (unsigned long long)cnt_lz_drop, lz_n);
+    if (ff12_gpu_postn_on() > 0)
+        LOG("GPU --postn 1: pending target writes at the bound flushed by target %llu times (%llu targets)\n",
+            (unsigned long long)cnt_pn_bound, (unsigned long long)cnt_pn_tgts);
     {
         extern uint64_t gs_clut_noflush;
         LOG("GPU batching @frame %llu: CLUT loads without a flush %llu; GS vertices %llu for %llu triangle corners\n",

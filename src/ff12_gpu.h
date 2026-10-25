@@ -50,6 +50,8 @@ int ff12_gpu_display_rgb(uint64_t dispfb, uint8_t *rgb, int w, int h);
 /* --c3 1 (host FF12_C3=1, default 0): the light masks' ground projection deferred and drawn approximately; 2: the masks in one atlas too (ff12_gpu.c) */
 extern int ff12_c3;
 int ff12_gpu_c3_on(void);
+/* --postn 1 (host FF12_POSTN=1, default 0): pending target writes flushed target by target, merged (exact; ff12_gpu.c) */
+int ff12_gpu_postn_on(void);
 
 /* the GL back-end's context (the host: src/host/ff12_gpu_egl.c) */
 int ff12_gpu_context(void);
