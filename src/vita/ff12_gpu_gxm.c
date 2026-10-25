@@ -246,7 +246,8 @@ static Ring ring_g = {0, NCHUNK / 2, 0, 0}, ring_v = {NCHUNK / 2, NCHUNK / 2, NC
 static uint16_t *seq_idx;                          /* 0, 1, 2, ... (SEQ_N of them) */
 
 /* ------------------------------------------------------------------ objects */
-struct BeTex { SceGxmTexture tex; void *mem; int cls; int w, h, fmt, stride; uint32_t use; uint8_t *sh; int shcls; };
+struct BeTex { SceGxmTexture tex; void *mem; int cls; int w, h, fmt, stride; uint32_t use; uint8_t *sh; int shcls;
+               void *pal; int pcls; uint32_t puse; };   /* (BE_P8: its palette, 1 KB of texheap; puse: its last draw) */
 struct BeRt { SceGxmTexture tex; SceGxmColorSurface surf; SceGxmRenderTarget *grt; void *mem; int cls, w, h; uint32_t use; };
 struct BeZb { SceGxmDepthStencilSurface ds; void *mem; int cls, w, h; };
 
@@ -281,9 +282,12 @@ static SceGxmRenderTarget *target_for(int w, int h)
     return t;
 }
 
+/* BE_P8 (--hwpal 1): P8_ABGR's palette entries are read as U8U8U8U8_ABGR texels are (R lowest byte), so a palette in
+   the RGBA8 palette texture's byte order samples as the shader's lookup in it did */
 static void tex_setup(SceGxmTexture *t, void *mem, int fmt, int w, int h)
 {
-    sceGxmTextureInitLinear(t, mem, fmt == BE_L8 ? SCE_GXM_TEXTURE_FORMAT_L8 : SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR,
+    sceGxmTextureInitLinear(t, mem, fmt == BE_L8 ? SCE_GXM_TEXTURE_FORMAT_L8 : fmt == BE_P8 ? SCE_GXM_TEXTURE_FORMAT_P8_ABGR
+                                                                                     : SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR,
                             (unsigned)w, (unsigned)h, 0);
     sceGxmTextureSetMinFilter(t, SCE_GXM_TEXTURE_FILTER_POINT);
     sceGxmTextureSetMagFilter(t, SCE_GXM_TEXTURE_FILTER_POINT);
@@ -899,7 +903,7 @@ BeTex *be_tex_new(int w, int h, int fmt, const void *px)
     BeTex *t = calloc(1, sizeof *t);
     if (!t) return NULL;
     t->w = w; t->h = h; t->fmt = fmt; t->stride = (int)ALIGN(w, 8);
-    t->mem = alloc_or_wait(&texheap, (size_t)t->stride * h * (fmt == BE_L8 ? 1 : 4), &t->cls);
+    t->mem = alloc_or_wait(&texheap, (size_t)t->stride * h * (fmt == BE_RGBA8 ? 4 : 1), &t->cls);
     if (t->mem) tex_setup(&t->tex, t->mem, fmt, w, h);
     else t->tex = dummy_tex;
     if (px) be_tex_write(t, 0, 0, w, h, px);
@@ -941,7 +945,7 @@ static void *sh_take(size_t sz, int *cls)
 void be_tex_write(BeTex *t, int x, int y, int w, int h, const void *px)
 {
     if (!t || !t->mem) return;
-    int bpp = t->fmt == BE_L8 ? 1 : 4;
+    int bpp = t->fmt == BE_RGBA8 ? 4 : 1;
     if (busy(t->use)) {                           /* the GPU may still read it: new memory, the old one freed later */
         int all = x == 0 && y == 0 && w == t->w && h == t->h, c;
         size_t sz = (size_t)t->stride * t->h * bpp;
@@ -962,6 +966,7 @@ void be_tex_write(BeTex *t, int x, int y, int w, int h, const void *px)
             heap_free(&texheap, t->mem, t->cls, t->use);
             t->mem = n; t->cls = c;
             tex_setup(&t->tex, n, t->fmt, t->w, t->h);
+            if (t->pal) sceGxmTextureSetPalette(&t->tex, t->pal);
             t->use = 0;                            /* the new memory: no draw has it yet (later writes go straight in) */
             cnt_orphan++;
         } else finish(all ? FW_TEXMEM : FW_TEXPART);
@@ -979,9 +984,32 @@ void be_tex_write(BeTex *t, int x, int y, int w, int h, const void *px)
 }
 
 int be_tex_ok(const BeTex *t) { return t && t->mem; }
+int ff12_hwpal_opt;                                /* --hwpal (pack_main.c) */
+int be_hwpal_on(void) { return ff12_hwpal_opt > 0; }
+static uint64_t cnt_pal_set, cnt_pal_orphan;
+/* the palette in its own block: new memory when a draw the GPU has not finished may read the old one (freed later) */
+int be_tex_pal(BeTex *t, const uint32_t *pal)
+{
+    if (!t || !t->mem || t->fmt != BE_P8) return 0;
+    if (!t->pal || busy(t->puse)) {
+        int c;
+        void *n = heap_take(&texheap, 256 * 4, &c);   /* (buddy blocks: 1 KB aligned, >= SCE_GXM_PALETTE_ALIGNMENT) */
+        if (!n && !t->pal) n = alloc_or_wait(&texheap, 256 * 4, &c);
+        if (n) {
+            if (t->pal) { heap_free(&texheap, t->pal, t->pcls, t->puse); cnt_pal_orphan++; }
+            t->pal = n; t->pcls = c; t->puse = 0;
+        } else if (t->pal) finish(FW_TEXMEM);      /* (no memory: the GPU done with the old one first) */
+        else return 0;
+    }
+    memcpy(t->pal, pal, 256 * 4);
+    sceGxmTextureSetPalette(&t->tex, t->pal);
+    cnt_pal_set++;
+    return 1;
+}
 void be_tex_free(BeTex *t)
 {
     if (!t) return;
+    heap_free(&texheap, t->pal, t->pcls, t->puse);
     heap_free(&texheap, t->mem, t->cls, t->use);
     if (t->sh) { heap_put(&shheap, t->sh, t->shcls); sh_bytes -= (size_t)1 << t->shcls; }
     free(t);
@@ -1561,7 +1589,7 @@ static void draw_any(const BeDraw *d, const void *v, size_t vbytes, const uint16
     }
     if (cp) { tx = &cp->tex; cp->use = ep_cur; }
     else if (d->tex_rt) { if (d->tex_rt != r) { tx = &d->tex_rt->tex; d->tex_rt->use = ep_cur; } }
-    else if (d->tex) { tx = &d->tex->tex; d->tex->use = ep_cur; arena_use(d->tex->mem); }
+    else if (d->tex) { tx = &d->tex->tex; d->tex->use = d->tex->puse = ep_cur; arena_use(d->tex->mem); }
     r->use = ep_cur;
     int zon = szb && d->zb && d->depth != DT_OFF;
     SceGxmDepthWriteMode zw = szb && d->zb && d->zwrite ? SCE_GXM_DEPTH_WRITE_ENABLED : SCE_GXM_DEPTH_WRITE_DISABLED;
@@ -1835,6 +1863,8 @@ void be_draw_native2(const BeDraw *d, const BeNative2 *u, const VtxN2 *v, int nv
 
 void be_stats(void)
 {
+    if (cnt_pal_set) LOG("GPU sceGxm --hwpal: palettes written %llu (given new memory %llu)\n",
+                         (unsigned long long)cnt_pal_set, (unsigned long long)cnt_pal_orphan);
     LOG("GPU sceGxm: %llu scenes, %llu render-target pages drawn in; waits for the GPU: RT write %llu, RT read %llu, texture part %llu, texture memory %llu, "
         "vertex memory %llu, self copy %llu; textures given new memory %llu; heaps: textures %u / %u KB, render targets "
         "%u / %u KB (%d frees pending); epochs %u, the GPU done with %u; %d fragment programs, %d shader variants\n",

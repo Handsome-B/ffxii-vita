@@ -41,7 +41,9 @@ typedef struct BeTex BeTex;                        /* a sampled texture */
 typedef struct BeRt BeRt;                          /* a render target: RGBA8 colour, sampled as a texture too */
 typedef struct BeZb BeZb;                          /* a depth buffer */
 
-enum { BE_RGBA8, BE_L8 };                          /* texture formats (L8: CLUT indices, the palette is a texture) */
+enum { BE_RGBA8, BE_L8, BE_P8 };                   /* texture formats (L8: CLUT indices, the palette is a texture; P8:
+                                                      CLUT indices with the GPU's own palette, be_tex_pal - sceGxm
+                                                      --hwpal 1 only) */
 enum { BF_ZERO, BF_ONE, BF_SRC_ALPHA, BF_INV_SRC_ALPHA, BF_DST_ALPHA, BF_INV_DST_ALPHA, BF_DST_COLOR };
 enum { BE_ADD, BE_REVSUB };                        /* blend equations: src * S + dst * D, dst * D - src * S */
 enum { DT_OFF, DT_NEVER, DT_ALWAYS, DT_GEQUAL, DT_GREATER };
@@ -90,6 +92,10 @@ BeTex *be_tex_new(int w, int h, int fmt, const void *px);   /* px NULL: undefine
 void be_tex_write(BeTex *t, int x, int y, int w, int h, const void *px);
 void be_tex_free(BeTex *t);
 int be_tex_ok(const BeTex *t);                     /* it has its memory (sceGxm: not when the heap was full) */
+/* --hwpal 1 (sceGxm): a BE_P8 texture's palette, 256 entries R G B A in memory order as a BE_RGBA8 palette texture holds
+   them; sampled, the texture gives the entry (no lookup in the shader: palon 0). 0: not done (no memory) */
+int be_tex_pal(BeTex *t, const uint32_t *pal);
+int be_hwpal_on(void);                             /* --hwpal 1 and the back-end has hardware palettes */
 
 BeRt *be_rt_new(int w, int h);
 void be_rt_free(BeRt *r);

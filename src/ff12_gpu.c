@@ -3449,9 +3449,11 @@ static uint64_t cnt_cs_def, cnt_cs_reset, cnt_cs_rec, cnt_cs_miss, cnt_cs_full;
    TEX0's size and the texture's own palette (the CLUT de-swizzled as the GS's CSM1 load reads it: a T8 entry i is the
    upload's entry i with bits 3 and 4 swapped; T4 8 x 2 in order), converted as gs_clut_rgba does (CT16 entries with
    TEXA's alphas); CT32 / CT24 / CT16: RGBA8 as texel_conv makes it (TEXA for CT24 / CT16). The texels outside the
-   uploaded w x h are 0. */
+   uploaded w x h are 0. --hwpal 1 (sceGxm): T8 / T4 as a BE_P8 texture with the palette the GPU's own (be_tex_pal;
+   T4's 16 entries in a 256-entry palette), drawn without the shader's lookup (palon 0); pal stays NULL. */
 typedef struct {
     BeTex *tex, *pal;
+    int hw;                                        /* --hwpal: tex is BE_P8 */
     uint8_t *px;                                   /* T8 / T4: the indices (tw x th); else the raw texels (w x h) */
     uint32_t clut[256];                            /* raw entries (CT32, or CT16 in the low half) */
     int psm, cpsm, w, h, tw, th, ncl;
@@ -3505,6 +3507,15 @@ static CsTex *ct_use(uint32_t id, uint64_t ta)
     if (clutted) {
         uint32_t pal[256];
         ct_pal_rgba(t, ta, pal);
+#ifdef HLE_VITA
+        if (t->hw && !be_tex_pal(t->tex, pal)) {   /* (no palette memory: back to L8 and the shader's lookup) */
+            be_tex_free(t->tex);
+            t->hw = 0;
+            t->tex = be_tex_new(t->tw, t->th, BE_L8, t->px);
+        }
+        if (t->hw) {
+        } else
+#endif
         if (!t->pal) t->pal = be_tex_new(256, 1, BE_RGBA8, pal);
         else be_tex_write(t->pal, 0, 0, 256, 1, pal);
     } else {
@@ -3595,7 +3606,12 @@ static void ct_def(const CenvTexDef *g)
                     size_t i = (size_t)y * t->w + x;
                     t->px[(size_t)y * t->tw + x] = g->psm == T8 ? p[i] : (uint8_t)((p[i >> 1] >> ((i & 1) * 4)) & 15);
                 }
+#ifdef HLE_VITA
+            t->hw = be_hwpal_on();
+            t->tex = be_tex_new(t->tw, t->th, t->hw ? BE_P8 : BE_L8, t->px);
+#else
             t->tex = be_tex_new(t->tw, t->th, BE_L8, t->px);
+#endif
         } else {
             t->px = malloc(g->pbytes ? g->pbytes : 1);
             if (!t->px) { free(t); cs_tex[g->id] = NULL; return; }

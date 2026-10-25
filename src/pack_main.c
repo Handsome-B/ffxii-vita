@@ -998,9 +998,9 @@ static void ff12_config(void)
     e = getenv("FF12_VIF1FAST_MASK");
     int vfm = ff12_vif1fast_mask >= 0 ? ff12_vif1fast_mask : e ? (int)strtol(e, NULL, 0) : FF12_DEF_VIF1FASTMASK;
 #ifdef HLE_VITA
-    extern int ff12_gpu_gxmcache;
-    char gxm[24];
-    snprintf(gxm, sizeof gxm, " gxmcache=%d", ff12_gpu_gxmcache);
+    extern int ff12_gpu_gxmcache, ff12_hwpal_opt;
+    char gxm[40];
+    snprintf(gxm, sizeof gxm, " gxmcache=%d hwpal=%d", ff12_gpu_gxmcache, ff12_hwpal_opt);
 #else
     const char *gxm = "";
 #endif
@@ -1101,6 +1101,7 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     if (!strcmp(argv[*i], "--clutrun") && *i + 1 < argc) { extern int ff12_gpu_clutrun; ff12_gpu_clutrun = atoi(argv[++*i]); return 1; }
 #ifdef HLE_VITA
     if (!strcmp(argv[*i], "--gxmcache") && *i + 1 < argc) { extern int ff12_gpu_gxmcache; ff12_gpu_gxmcache = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--hwpal") && *i + 1 < argc) { extern int ff12_hwpal_opt; ff12_hwpal_opt = atoi(argv[++*i]); return 1; }
 #endif
     if (!strcmp(argv[*i], "--b2") && *i + 1 < argc) { ff12_b2_opt = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--cenv") && *i + 1 < argc) { ff12_cenv_opt = atoi(argv[++*i]); return 1; }
