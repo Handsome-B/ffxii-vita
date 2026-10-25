@@ -38,16 +38,44 @@ int ff12_cenv_mode(void);                          /* 0 off, 1 on, 2 check */
 #define CENV_MAX_ID 8192                           /* ids between two RESETs */
 #define CENV_MAX_BATCH 256                         /* VU1 batches (MSCNTs) of one mesh */
 
+/* --cenvn N (default 0; host FF12_CENVN; needs --cenv 1): the environment's textures native. Each drawn item's texture
+ * (the descriptor the builder picks: texture table [obj + 0x110] + 96 * (item +0x04, or its animation frame), the
+ * variant item +0x1d selecting the CLUT) is decoded once per area from its EE descriptor (PSM / size / pixels / CLUT,
+ * fn_0026c7b0's reading of it) into a GPU texture (a CR_TEXDEF record; a CLUT that changes - the animated ones - is
+ * sent again alone). The item's DRAW record names it (pad = id + 1); B2's kind 3 carries it in its key and the GS side
+ * binds it instead of looking the GS model's texture up. With 1 the bind fn_0026c7b0 still runs and its packets stay in
+ * the chain (its GS slot allocator, its TEX0 / TEX1 block, every side effect, the packet use, the kicks and the DMA
+ * lengths as they were: a replay stays in step), but hle_pack_gfx drops them on the way to the VIF1 side - the pixel and
+ * CLUT IMAGE uploads (the builder writes its chunk in the scratchpad and the kick copies it to a RAM buffer, so they are
+ * known by their content, in order) - for every (descriptor, variant) whose items in this env draw are all native.
+ * Anything else keeps its upload and the GS model's texture (counted): special meshes, other VU1 entries, meshes this
+ * path cannot decode, PSMs other than CT32 / CT24 / CT16 / T8 / T4, a texture whose uploaded size is not TEX0's (a T4
+ * 256 x 257 of 256 x 512 samples past its rows with REPEAT: GS memory's other data). 2 (host, check): the textures are
+ * defined and named, nothing is cut, and the GS side compares each one (once per area and CLUT) with what the GS model
+ * decodes for the same draw (texels and palette). */
+extern int ff12_cenvn_opt;                         /* --cenvn N (pack_main.c); -1: host FF12_CENVN */
+int ff12_cenvn_mode(void);                         /* 0 off, 1 on, 2 check */
+#define CENV_MAX_TEX 4096                          /* texture ids between two RESETs */
+#define CENV_NTEX_CHECK 0x80000000u                /* DRAW pad / B2 ntex: --cenvn 2 (compare, draw the GS model's) */
+int ff12_cenv_bind_begin(uint32_t desc, uint32_t var, uint32_t ctx, uint32_t *wp);   /* the bind hook: 1 = cut */
+void ff12_cenv_bind_end(uint32_t ctx, uint32_t wp);
+
 /* records: the game's thread -> the VIF1 side (in the DMA order: a ring-1 record on the Vita's threads) */
-enum { CR_DEFINE = 1, CR_DRAW, CR_RESET };
+enum { CR_DEFINE = 1, CR_DRAW, CR_RESET, CR_TEXDEF };
+typedef struct {                                   /* CR_TEXDEF (both sides): then pixels[pbytes], clut[cbytes], pad 16 */
+    uint32_t kind, id, psm, cpsm, w, h, tw, th, pbytes, cbytes, flags, pad;
+} CenvTexDef;                                      /* 48 bytes; w x h the data (linear, the IMAGE transfer's), tw x th
+                                                      = 1 << TEX0.TW / TH; T8 CLUT 16 x 16, T4 8 x 2 (CT32 or CT16) */
+enum { CTF_CLUT = 1 };                             /* only the CLUT (pbytes 0): the texture keeps its texels */
+static inline uint32_t cenv_tex_bytes(uint32_t pb, uint32_t cb) { return (uint32_t)((sizeof(CenvTexDef) + pb + cb + 15u) & ~15u); }
 typedef struct {
     uint32_t kind, id;
     uint32_t addr, qwc;                            /* the mesh's VIF stream (the REF's address and quadwords) */
     uint32_t voff, nv, ni, nb, ns;                 /* DEFINE: arena vertex offset, vertices, indices, batches, strips */
     uint32_t flags;                                /* CF_* */
     uint16_t cl, wl;                               /* the STCYCL the stream leaves */
-    uint32_t pad;
-} CenvRec;                                         /* 48 bytes; DEFINE: then CenvBatch[nb], CenvStrip[ns], VtxN[nv],
+    uint32_t pad;                                  /* DRAW: --cenvn's texture id + 1 (0: the GS model's texture) */
+} CenvRec;                                        /* 48 bytes; DEFINE: then CenvBatch[nb], CenvStrip[ns], VtxN[nv],
                                                       uint16_t idx[ni] (mesh-local vertex numbers), padded to 16 */
 enum { CF_ATTR_SAME = 1 };                         /* every strip has the same CTXT / FST / ABE / TME */
 typedef struct {
@@ -86,7 +114,7 @@ const CenvMesh *ff12_cenv_mesh(uint32_t id);
 /* the item's batches as runs of batches drawn (degenerate ones left out) */
 typedef struct { uint16_t id, b0, nb, pad; } CenvRef;
 int ff12_b2_cenv(const BeNative *u, const CenvRef *ref, int nref, uint32_t nv, uint32_t ni, uint64_t prim,
-                 uint64_t last_prim, const float ext[4]);   /* ff12_b2.c: 1 = batched (kind 3) */
+                 uint64_t last_prim, const float ext[4], uint32_t ntex);   /* ff12_b2.c: 1 = batched (kind 3) */
 int ff12_b2_prmodecont(void);                      /* ff12_b2.c: the shadow's PRMODECONT */
 /* --cenv 2: the predicted strips, compared in ff12_to_native_m1 (pack_main.c) */
 extern int ff12_cenv_chk_n;
@@ -94,9 +122,12 @@ void ff12_cenv_chk_m1(uint64_t prim, const BeNative *u, const VtxN *v, int nv);
 void ff12_cenv_chk_gfx(const uint8_t *tag, uint32_t n);   /* ff12_gfx_do after a VIF1 tag / data: the mesh's end */
 void ff12_vif1_cenv_chk_end(void);                 /* ff12_vif1.c: the VIF / VU state now against the prediction */
 void ff12_cenv_stats(void);                        /* a line every 600 vblanks (the VIF1 side's counters) */
-extern uint64_t ff12_cenv_cnt[16];                 /* the VIF1 side's counters (CC_*) */
 enum { CC_DRAW, CC_ITEMS_B2, CC_ITEMS_STRIP, CC_BATCH, CC_DEGEN, CC_FB_NATIVE, CC_FB_MODE, CC_FB_ATTR, CC_FB_B2,
-       CC_NOMESH, CC_DEFINE, CC_RESET, CC_CHK_OK, CC_CHK_BAD, CC_CHK_MISS, CC_CHK_STATE_BAD };
+       CC_NOMESH, CC_DEFINE, CC_RESET, CC_CHK_OK, CC_CHK_BAD, CC_CHK_MISS, CC_CHK_STATE_BAD,
+       CC_NTEX_B2, CC_NTEX_LOST, CC_TEXDEF, CC_N };   /* --cenvn: items drawn with their native texture, items whose
+                                                      native texture was lost (drawn strip by strip: the GS model's
+                                                      texture, its upload cut), texture records */
+extern uint64_t ff12_cenv_cnt[CC_N];               /* the VIF1 side's counters (CC_*) */
 
 /* the GS side (ff12_gpu.c): a DEFINE / RESET record made by the VIF1 side (CenvGsDef below) */
 typedef struct {

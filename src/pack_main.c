@@ -819,7 +819,17 @@ FF12_COBS_HOOK(ff12_c_envcull, COBS_ENVCULL)       /* 00267ad8 map object +0xfc:
 FF12_COBS_HOOK(ff12_c_charpass, COBS_CHARPASS)     /* 001a3d50 character pass (ctx) */
 FF12_COBS_HOOK(ff12_c_charobj, COBS_CHAROBJ)       /* 001a01d0 one render object (obj, a1, pass) */
 FF12_COBS_HOOK(ff12_c_charbuild, COBS_CHARBUILD)   /* 0019e198 character builder */
-FF12_COBS_HOOK(ff12_c_texbind, COBS_TEXBIND)       /* 0026c7b0 env texture bind */
+/* 0026c7b0 env texture bind (desc, variant, ctx, out, cache); --cenvn 1: inside the env draw, a (descriptor, variant)
+   drawn natively has the packets the original appended to ctx's chain (its IMAGE uploads) noted from [ctx + 4]: they
+   are dropped on their way to the VIF1 side (ff12_cenv_gfx), the chain itself unchanged */
+void GUEST_FN(ff12_c_texbind)(R5900Ctx *c);
+HLE_FN(ff12_c_texbind)
+{
+    uint32_t ctx = ARG(2), wp = 0;
+    int cut = cenv_live > 0 && ff12_cenv_bind_begin(ARG(0), ARG(1), ctx, &wp);
+    FF12_COBS_GUEST(ff12_c_texbind, COBS_TEXBIND);
+    if (cut) ff12_cenv_bind_end(ctx, wp);
+}
 FF12_COBS_HOOK(ff12_c_kick, COBS_KICK)             /* 0025d518 packet kick (every builder's chunk) */
 FF12_COBS_HOOK(ff12_c_caster, COBS_CASTER)         /* 0037f5f8 one shadow caster's silhouette */
 FF12_COBS_HOOK(ff12_c_proj, COBS_PROJ)             /* 0026c510 shadow projection onto the receivers */
@@ -934,6 +944,9 @@ HLE_FN(ff12_snd_cmd)
    GPU arena, named by B2 records of kind 3 - instead of their VIF streams through VU1 (needs --nativevs 1; best with
    --b2); 2 (check) predicted and compared with the VU1 path's draws, nothing changes; default 0, host FF12_CENV=N;
    ff12_cenv.h), --cenvmb N (its arena, MB, default 4),
+   --cenvn N (option C: 1 the environment's textures native - decoded once per area from their EE descriptors, named
+   by --cenv's records, their IMAGE uploads cut from the env draw's chain; 2 (check) defined and compared with the GS
+   model's decode, nothing changes; needs --cenv 1; default 0, host FF12_CENVN=N; ff12_cenv.h),
    --n2neon N (render mode 2's skinning and strip loop with
    --native2 4, 4 lanes: 1 exact, 2 NEON arithmetic; default 0; host FF12_N2NEON; ff12_native2.c), --n2neonchk 1 (debug:
    compared with the scalar loops, host FF12_N2NEONCHK=1),
@@ -974,7 +987,8 @@ static void ff12_config(void)
         ff12_gsmem, ff12_gpu_clutrun, ff12_gpu_keynorm, ff12_gpu_reint, ff12_intake, ff12_intake_mb,
         ff12_gpu_shuffle_opt, ff12_gpu_zalways_opt, ff12_native6e8_opt, ff12_gpu_onepass, ff12_texmgr, ff12_gpu_twopass,
         ff12_b2_opt, ff12_gpu_fontcache, ff12_gpu_glyphbatch, ff12_gpu_uppart, ff12_gpu_selfcopy, ff12_csm2ovl,
-        ff12_n2neon_opt, ff12_lmask, ff12_gpu_shufsweep, ff12_cenv_opt;
+        ff12_n2neon_opt, ff12_lmask, ff12_gpu_shufsweep, ff12_cenv_opt,
+        ff12_cenvn_opt;
     const char *e = getenv("FF12_NATIVE_VS");
     int nvs = ff12_native_vs_opt >= 0 ? ff12_native_vs_opt != 0 : e ? strcmp(e, "1") == 0 : FF12_DEF_NATIVEVS;
     e = getenv("FF12_INTAKE_MB");
@@ -992,7 +1006,7 @@ static void ff12_config(void)
     LOG("CONFIG: rtsync=%d nativevs=%d native2=%d gpubusy=%d gsthread=%d lazywt=%d texpool=%d gsmem=%d clutrun=%d "
         "keynorm=%d%s gpureint=%d intake=%d intakemb=%d shuffle=%d zalways=%d native6e8=%d gfxbatch=%d onepass=%d "
         "texmgr=%d twopass=%d b2=%d fontcache=%d glyphbatch=%d uppart=%d selfcopy=%d csm2ovl=%d vif1fast=%d "
-        "vif1fastmask=%d n2neon=%d lmask=%d shufsweep=%d cenv=%d c3=%d\n",
+        "vif1fastmask=%d n2neon=%d lmask=%d shufsweep=%d cenv=%d cenvn=%d c3=%d\n",
         ff12_gpu_rtsync, nvs, cfg_e(ff12_native2_opt, "FF12_NATIVE2"), ff12_gpu_busy_opt, ff12_gfxq_on,
         cfg_b(ff12_gpu_lazywt, "FF12_LAZYWT", FF12_DEF_LAZYWT), cfg_o(ff12_texpool, "FF12_TEXPOOL", FF12_DEF_TEXPOOL),
         cfg_o(ff12_gsmem, "FF12_GSMEM", FF12_DEF_GSMEM), cfg_b(ff12_gpu_clutrun, "FF12_CLUTRUN", FF12_DEF_CLUTRUN),
@@ -1007,6 +1021,7 @@ static void ff12_config(void)
         cfg_o(ff12_csm2ovl, "FF12_CSM2OVL", FF12_DEF_CSM2OVL), cfg_o(ff12_vif1fast, "FF12_VIF1FAST", FF12_DEF_VIF1FAST),
         vfm, cfg_e(ff12_n2neon_opt, "FF12_N2NEON"), cfg_o(ff12_lmask, "FF12_LMASK", FF12_DEF_LMASK),
         cfg_o(ff12_gpu_shufsweep, "FF12_SHUFSWEEP", FF12_DEF_SHUFSWEEP), cfg_o(ff12_cenv_opt, "FF12_CENV", FF12_DEF_CENV),
+        cfg_o(ff12_cenvn_opt, "FF12_CENVN", FF12_DEF_CENVN),
         (ff12_gpu_c3_on(), ff12_c3));
 }
 #ifdef HLE_VITA
@@ -1088,6 +1103,7 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     if (!strcmp(argv[*i], "--b2") && *i + 1 < argc) { ff12_b2_opt = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--cenv") && *i + 1 < argc) { ff12_cenv_opt = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--cenvmb") && *i + 1 < argc) { ff12_cenv_mb = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--cenvn") && *i + 1 < argc) { ff12_cenvn_opt = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--b2tex") && *i + 1 < argc) { extern int ff12_b2tex; ff12_b2tex = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--b2texmb") && *i + 1 < argc) { extern int ff12_b2tex_mb; ff12_b2tex_mb = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--flushwhy") && *i + 1 < argc) { extern int ff12_gpu_flushwhy; ff12_gpu_flushwhy = atoi(argv[++*i]); return 1; }

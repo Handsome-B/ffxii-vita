@@ -3403,6 +3403,7 @@ static Rt *tex_from_rt_(uint64_t t0, int *offx, int *offy, const char **why)
 typedef struct {                                   /* everything a draw's look depends on */
     uint64_t frame, zbuf, test, alpha, tex0, clamp, scissor, texa, fba, pabe, colclamp;
     uint32_t prim_bits, clut_ver;                  /* TME FST ABE (+ IIP handled per vertex) */
+    uint32_t ntex, kpad;                           /* --cenvn (kind 3): the native texture (id + 1; | CENV_NTEX_CHECK) */
 } Key;
 #define BATCH_V 6144
 /* the batch's vertices: in the back-end's memory (be_batch_mem: written in place, drawn without a copy), or here
@@ -3443,6 +3444,175 @@ static CsMesh cs_mesh[CENV_MAX_ID];
 static uint8_t *cs_base;
 static size_t cs_bytes;
 static uint64_t cnt_cs_def, cnt_cs_reset, cnt_cs_rec, cnt_cs_miss, cnt_cs_full;
+/* --cenvn (ff12_cenv.h): the environment's textures from their descriptors. T8 / T4: the indices as an L8 texture of
+   TEX0's size and the texture's own palette (the CLUT de-swizzled as the GS's CSM1 load reads it: a T8 entry i is the
+   upload's entry i with bits 3 and 4 swapped; T4 8 x 2 in order), converted as gs_clut_rgba does (CT16 entries with
+   TEXA's alphas); CT32 / CT24 / CT16: RGBA8 as texel_conv makes it (TEXA for CT24 / CT16). The texels outside the
+   uploaded w x h are 0. */
+typedef struct {
+    BeTex *tex, *pal;
+    uint8_t *px;                                   /* T8 / T4: the indices (tw x th); else the raw texels (w x h) */
+    uint32_t clut[256];                            /* raw entries (CT32, or CT16 in the low half) */
+    int psm, cpsm, w, h, tw, th, ncl;
+    uint64_t texa;                                 /* the TEXA its RGBA / palette was converted with */
+    int conv;                                      /* converted (0: again at the next use) */
+    uint32_t ver, chk_ver;                         /* bumped by a CLUT record; --cenvn 2: the version compared */
+} CsTex;
+static CsTex *cs_tex[CENV_MAX_TEX];
+static uint64_t cnt_ct_def, cnt_ct_clut, cnt_ct_draw, cnt_ct_miss, cnt_ct_chk, cnt_ct_chk_bad, cnt_ct_chk_texels,
+    cnt_ct_chk_pal, cnt_ct_chk_psm;
+static void ct_free_all(void)
+{
+    for (uint32_t k = 0; k < CENV_MAX_TEX; k++) {
+        CsTex *t = cs_tex[k];
+        if (!t) continue;
+        if (t->tex) be_tex_free(t->tex);
+        if (t->pal) be_tex_free(t->pal);
+        free(t->px);
+        free(t);
+        cs_tex[k] = NULL;
+    }
+}
+static uint32_t ct_raw(const CsTex *t, int i)       /* direct texture: texel i's raw value */
+{
+    const uint8_t *p = t->px;
+    if (t->psm == CT32) { uint32_t v; memcpy(&v, p + 4 * (size_t)i, 4); return v; }
+    if (t->psm == CT24) return p[3 * (size_t)i] | (uint32_t)p[3 * (size_t)i + 1] << 8 | (uint32_t)p[3 * (size_t)i + 2] << 16;
+    uint16_t v;
+    memcpy(&v, p + 2 * (size_t)i, 2);
+    return v;
+}
+static uint32_t ct_conv(int psm, uint32_t c, uint64_t ta)   /* as texel_conv (ff12_gs.c) for the direct formats */
+{
+    if (psm == CT16) return gs_c16_rgba(c, ta);
+    if (psm == CT24) return (c & 0xFFFFFFu) | ((uint32_t)(ta & 255) << 24);
+    return c;
+}
+static void ct_pal_rgba(const CsTex *t, uint64_t ta, uint32_t *pal)
+{
+    memset(pal, 0, 256 * 4);
+    for (int i = 0; i < t->ncl; i++) pal[i] = t->cpsm == CT16 ? gs_c16_rgba(t->clut[i], ta) : t->clut[i];
+}
+/* the texture ready for a draw with this TEXA (its RGBA / palette converted again when TEXA matters and changed) */
+static CsTex *ct_use(uint32_t id, uint64_t ta)
+{
+    CsTex *t = id < CENV_MAX_TEX ? cs_tex[id] : NULL;
+    if (!t) return NULL;
+    int clutted = t->psm == T8 || t->psm == T4;
+    int dep = clutted ? t->cpsm == CT16 : t->psm != CT32;   /* (TEXA read) */
+    if (t->conv && (!dep || t->texa == ta)) return t;
+    if (clutted) {
+        uint32_t pal[256];
+        ct_pal_rgba(t, ta, pal);
+        if (!t->pal) t->pal = be_tex_new(256, 1, BE_RGBA8, pal);
+        else be_tex_write(t->pal, 0, 0, 256, 1, pal);
+    } else {
+        uint32_t *rgba = calloc((size_t)t->tw * t->th, 4);
+        if (!rgba) return NULL;
+        for (int y = 0; y < t->h; y++)
+            for (int x = 0; x < t->w; x++) rgba[(size_t)y * t->tw + x] = ct_conv(t->psm, ct_raw(t, y * t->w + x), ta);
+        if (!t->tex) t->tex = be_tex_new(t->tw, t->th, BE_RGBA8, rgba);
+        else be_tex_write(t->tex, 0, 0, t->tw, t->th, rgba);
+        free(rgba);
+    }
+    t->texa = ta;
+    t->conv = 1;
+    return t;
+}
+/* --cenvn 2: the native texture against what the GS model decodes for this draw (TEX0 / TEXA; once per version) */
+static void ct_check(uint64_t tex0, uint64_t ta, uint32_t id)
+{
+    CsTex *t = id < CENV_MAX_TEX ? cs_tex[id] : NULL;
+    if (!t || t->chk_ver == t->ver + 1) return;
+    t->chk_ver = t->ver + 1;
+    cnt_ct_chk++;
+    uint32_t tb = (uint32_t)(tex0 & 0x3FFF), tbw = (uint32_t)((tex0 >> 14) & 63);
+    int psm = (int)((tex0 >> 20) & 63), w = t->w, h = t->h, bad = 0, fx = -1, fy = -1, pbad = 0, pi = -1;
+    static unsigned nlog;
+    if (psm != t->psm || (1 << ((tex0 >> 26) & 15)) != t->tw || (1 << ((tex0 >> 30) & 15)) != t->th) {
+        cnt_ct_chk_psm++;
+        cnt_ct_chk_bad++;
+        if (nlog++ < 40) LOG("CENVN check f%llu: texture %u: TEX0 %016llx (PSM %02x, %dx%d) but the descriptor says PSM %02x %dx%d\n",
+                             (unsigned long long)hle_frame, id, (unsigned long long)tex0, psm, 1 << ((tex0 >> 26) & 15),
+                             1 << ((tex0 >> 30) & 15), t->psm, t->tw, t->th);
+        return;
+    }
+    gs_mem_need(tb, tbw, psm, 0, 0, w, h);
+    if (psm == T8 || psm == T4) {
+        uint8_t *ix = malloc((size_t)w * h);
+        if (!ix) return;
+        gs_decode_index(psm, tb, tbw, 0, 0, w, h, ix, w);
+        for (int y = 0; y < h; y++)
+            for (int x = 0; x < w; x++)
+                if (ix[(size_t)y * w + x] != t->px[(size_t)y * t->tw + x] && !bad++) { fx = x; fy = y; }
+        free(ix);
+        uint32_t a[256], b[256];
+        int off = psm == T4 ? (int)((tex0 >> 56) & 31) * 16 : 0;
+        gs_clut_off = off;
+        gs_clut_rgba(psm == T4 ? T4 : T8, ta, a);
+        gs_clut_off = 0;
+        ct_pal_rgba(t, ta, b);
+        for (int i = 0; i < t->ncl; i++) if (a[i] != b[i] && !pbad++) pi = i;
+    } else {
+        uint32_t *px = malloc((size_t)w * h * 4);
+        if (!px) return;
+        gs_decode_rgba(psm, tb, tbw, 0, 0, w, h, ta, px, w);
+        for (int y = 0; y < h; y++)
+            for (int x = 0; x < w; x++)
+                if (px[(size_t)y * w + x] != ct_conv(psm, ct_raw(t, y * w + x), ta) && !bad++) { fx = x; fy = y; }
+        free(px);
+    }
+    if (bad) cnt_ct_chk_texels++;
+    if (pbad) cnt_ct_chk_pal++;
+    if (bad || pbad) {
+        cnt_ct_chk_bad++;
+        if (nlog++ < 40)
+            LOG("CENVN check f%llu: texture %u (PSM %02x CPSM %02x %dx%d of %dx%d, TEX0 %016llx): %d texels differ (first %d,%d), "
+                "%d palette entries differ (first %d)\n", (unsigned long long)hle_frame, id, t->psm, t->cpsm, w, h, t->tw,
+                t->th, (unsigned long long)tex0, bad, fx, fy, pbad, pi);
+    }
+}
+static void ct_def(const CenvTexDef *g)
+{
+    if (g->id >= CENV_MAX_TEX) return;
+    const uint8_t *p = (const uint8_t *)(g + 1), *cl = p + g->pbytes;
+    CsTex *t = cs_tex[g->id];
+    int clutted = g->psm == T8 || g->psm == T4;
+    if (g->flags & CTF_CLUT) {                     /* only the CLUT: the same texels */
+        if (!t) return;
+        cnt_ct_clut++;
+    } else {
+        if (t) { if (t->tex) be_tex_free(t->tex); if (t->pal) be_tex_free(t->pal); free(t->px); free(t); }
+        t = cs_tex[g->id] = calloc(1, sizeof *t);
+        if (!t) return;
+        t->psm = (int)g->psm; t->cpsm = (int)g->cpsm; t->w = (int)g->w; t->h = (int)g->h; t->tw = (int)g->tw; t->th = (int)g->th;
+        if (clutted) {
+            t->px = calloc((size_t)t->tw * t->th, 1);
+            if (!t->px) { free(t); cs_tex[g->id] = NULL; return; }
+            for (int y = 0; y < t->h; y++)
+                for (int x = 0; x < t->w; x++) {
+                    size_t i = (size_t)y * t->w + x;
+                    t->px[(size_t)y * t->tw + x] = g->psm == T8 ? p[i] : (uint8_t)((p[i >> 1] >> ((i & 1) * 4)) & 15);
+                }
+            t->tex = be_tex_new(t->tw, t->th, BE_L8, t->px);
+        } else {
+            t->px = malloc(g->pbytes ? g->pbytes : 1);
+            if (!t->px) { free(t); cs_tex[g->id] = NULL; return; }
+            memcpy(t->px, p, g->pbytes);
+        }
+        cnt_ct_def++;
+    }
+    if (clutted) {
+        t->ncl = g->psm == T8 ? 256 : 16;
+        for (int i = 0; i < t->ncl; i++) {
+            int j = g->psm == T8 ? ((i & ~0x18) | ((i & 8) << 1) | ((i & 16) >> 1)) : i;
+            if (g->cpsm == CT16) { uint16_t v; memcpy(&v, cl + 2 * j, 2); t->clut[i] = v; }
+            else memcpy(&t->clut[i], cl + 4 * j, 4);
+        }
+    }
+    t->conv = 0;
+    t->ver++;
+}
 static VtxN2 nvb2[BATCH_V];                        /* (2: its vertices and uniforms) */
 static BeNative2 nun2;
 static Key bkey;
@@ -4062,14 +4232,22 @@ void ff12_gpu_flush(void)
             if (all < 0) all = getenv("FF12_TFR_ALL") != NULL;
             if (all) tfr_cols = tfr_rows = 0;
         }
-        Rt *tr = c3_ov ? NULL : tex_from_rt(k->tex0, &ox, &oy);
+        CsTex *nt = NULL;                          /* --cenvn: the env texture from its descriptor */
+        if (k->ntex && !(k->ntex & CENV_NTEX_CHECK) && !c3_ov) {
+            nt = ct_use(k->ntex - 1, k->texa);
+            if (nt && !nt->tex) nt = NULL;
+            if (nt) cnt_ct_draw++; else cnt_ct_miss++;
+        }
+        Rt *tr = (c3_ov || nt) ? NULL : tex_from_rt(k->tex0, &ox, &oy);
         float bw, bh, ascale;
         if (c3_ov) {                               /* --c3: a light mask's snapshot (--c3 2: an atlas) */
             d.tex_rt = c3_ov; bw = (float)c3_ovw; bh = (float)c3_ovh; ascale = 128.0f;
             tw = 1 << ((k->tex0 >> 26) & 15); th = 1 << ((k->tex0 >> 30) & 15);
             if (c3_ovfull) { tw = c3_ovw; th = c3_ovh; }
             ox = c3_ox; oy = c3_oy;
-        } else if (tr) {                                  /* a render target (the one drawn: the back-end copies it) */
+        } else if (nt) {
+            d.tex = nt->tex; tw = nt->tw; th = nt->th; bw = (float)tw; bh = (float)th; ascale = 255.0f; ox = oy = 0;
+        } else if (tr) {                                 /* a render target (the one drawn: the back-end copies it) */
             if (ff12_c3 == 2) c3b_miss(k);
             d.tex_rt = tr->be; bw = (float)tr->w; bh = (float)tr->h; ascale = 128.0f;
             if (((k->tex0 >> 20) & 63) == CT24) ascale = -(float)(k->texa & 255) - 1.0f;   /* alpha: TEXA.TA0 */
@@ -4165,8 +4343,9 @@ void ff12_gpu_flush(void)
         tfr_c0 = tfr_r0 = 0;
         tfr_pm_on = 0;
         int tpsm = (int)((k->tex0 >> 20) & 63);
-        int palon = !tr && (tpsm == T8 || tpsm == T8H || tpsm == T4 || tpsm == T4HL || tpsm == T4HH);
-        if (palon) {                               /* the palette as the GS looks it up now (the batch's CLUT) */
+        int palon = !tr && !nt && (tpsm == T8 || tpsm == T8H || tpsm == T4 || tpsm == T4HL || tpsm == T4HH);
+        if (nt && nt->pal) { d.pal = nt->pal; palon = 1; }   /* (--cenvn: its own palette) */
+        else if (palon) {                          /* the palette as the GS looks it up now (the batch's CLUT) */
             int ppsm = (tpsm == T4 || tpsm == T4HL || tpsm == T4HH) ? T4 : T8;
             int off = ppsm == T4 ? (int)((k->tex0 >> 56) & 31) * 16 : 0;   /* CSA: a 4-bit texture's slice */
             if (pal_ver != gs_clut_ver || pal_texa != k->texa || pal_psm != ppsm || pal_off != off) {
@@ -4180,6 +4359,8 @@ void ff12_gpu_flush(void)
             d.pal = pal_tex;
         }
         d.palon = palon ? 1.0f : 0.0f;
+        if (k->ntex & CENV_NTEX_CHECK) ct_check(k->tex0, k->texa, (k->ntex & ~CENV_NTEX_CHECK) - 1);   /* (--cenvn 2) */
+        if (nt) palon = 0;                         /* (no --gpureint entries from targets: its palette is its own) */
         if (palon && gcl_n && pidx_tex) {          /* --gpureint: entries from a target (or the snapshot) */
             int ppsm = (tpsm == T4 || tpsm == T4HL || tpsm == T4HH) ? T4 : T8;
             int off = ppsm == T4 ? (int)((k->tex0 >> 56) & 31) * 16 : 0;
@@ -4410,6 +4591,12 @@ static void key_norm(Key *k)
     if (!(k->prim_bits & 64)) k->alpha = 0;
     else if (((k->alpha >> 4) & 3) != 2) k->alpha &= 0xFFull;
     if (!(k->prim_bits & 16)) { k->prim_bits &= ~256u; return; }
+    static int keep = -1;                          /* (debug: host FF12_CENVN_KEYTBP=1 keeps TBP / the CLUT version) */
+    if (keep < 0) { const char *e = getenv("FF12_CENVN_KEYTBP"); keep = e && atoi(e); }
+    if (k->ntex && !(k->ntex & CENV_NTEX_CHECK) && !keep) {   /* --cenvn: its own texture and palette, not GS memory's */
+        k->tex0 &= ~0x3FFFull;
+        k->clut_ver = 0;
+    }
     int psm = (int)((k->tex0 >> 20) & 63);
     int pal = psm == T8 || psm == T8H || psm == T4 || psm == T4HL || psm == T4HH, p4 = pal && psm != T8 && psm != T8H;
     k->tex0 &= 0x1FFFFFFFFFull | (p4 ? 31ull << 56 : 0);
@@ -5975,6 +6162,7 @@ static void gpu_b2_native_(const B2Hdr *h, const B2Soft *s, const void *vv, cons
     k0.frame = h->r0[0]; k0.zbuf = h->r0[1]; k0.test = h->r0[2]; k0.alpha = h->r0[3]; k0.scissor = h->r0[4];
     k0.fba = h->r0[5]; k0.pabe = h->r0[6]; k0.colclamp = h->r0[7];
     if (h->prim_bits & 16) { k0.tex0 = h->r0[8]; k0.clamp = h->r0[9]; k0.texa = h->r0[10]; }
+    if (h->kind == 3 && (h->prim_bits & 16)) kr.ntex = k0.ntex = h->pad[1];   /* (--cenvn) */
     Key k = kr;
     int norm = keynorm_on();
     if (norm) key_norm(&k);
@@ -6057,8 +6245,16 @@ void ff12_gpu_cenv_rec(const void *rec)
 {
     const CenvGsDef *g = (const CenvGsDef *)rec;
     c3_before_all();                               /* (--c3) */
+    if (g->kind == CR_TEXDEF) {                    /* --cenvn: a texture (or its CLUT) defined */
+        if (nnv && nkind == 3 && bkey.ntex == ((const CenvTexDef *)rec)->id + 1) { fr_cur = FR_OTHER; ff12_gpu_flush(); }
+        ff12_gs_ev++;                              /* (B2's fast flush: its BeDraw may name the old one) */
+        if (ff12_gpu_on) ct_def((const CenvTexDef *)rec);
+        return;
+    }
     if (g->kind == CR_RESET) {
         if (nnv && nkind == 3) { fr_cur = FR_OTHER; ff12_gpu_flush(); }
+        ff12_gs_ev++;
+        ct_free_all();
         if (cs_base) be_static_reset();
         for (uint32_t k = 0; k < CENV_MAX_ID; k++) {
             free(cs_mesh[k].idx);
@@ -6179,7 +6375,13 @@ void ff12_gpu_stats(void)
         LOG("GPU --cenv: meshes defined %llu, resets %llu, kind-3 records %llu, refs missing %llu, arena full %llu\n",
             (unsigned long long)cnt_cs_def, (unsigned long long)cnt_cs_reset, (unsigned long long)cnt_cs_rec,
             (unsigned long long)cnt_cs_miss, (unsigned long long)cnt_cs_full);
-    if (nrbh) {                                    /* FF12_RBHIST: the largest, then cleared */
+    if (cnt_ct_def || cnt_ct_chk)
+        LOG("GPU --cenvn: textures defined %llu, CLUTs again %llu, batches drawn with one %llu, missing %llu; check: "
+            "compared %llu, differ %llu (texels %llu, palette %llu, PSM / size %llu)\n", (unsigned long long)cnt_ct_def,
+            (unsigned long long)cnt_ct_clut, (unsigned long long)cnt_ct_draw, (unsigned long long)cnt_ct_miss,
+            (unsigned long long)cnt_ct_chk, (unsigned long long)cnt_ct_chk_bad, (unsigned long long)cnt_ct_chk_texels,
+            (unsigned long long)cnt_ct_chk_pal, (unsigned long long)cnt_ct_chk_psm);
+    if (nrbh) {                                   /* FF12_RBHIST: the largest, then cleared */
         for (int i = 0; i < nrbh; i++)
             for (int j = i + 1; j < nrbh; j++)
                 if (rbh[j].n > rbh[i].n) { __typeof__(rbh[0]) t = rbh[i]; rbh[i] = rbh[j]; rbh[j] = t; }

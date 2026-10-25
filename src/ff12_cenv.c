@@ -36,6 +36,25 @@ int ff12_cenv_mode(void)
     return c_state;
 }
 
+int ff12_cenvn_opt = -1;
+static int n_state = -1;
+int ff12_cenvn_mode(void)
+{
+    if (n_state >= 0) return n_state;
+    const char *e = getenv("FF12_CENVN");
+    int m = ff12_cenvn_opt >= 0 ? ff12_cenvn_opt : e ? atoi(e) : FF12_DEF_CENVN;
+    if (m > 0 && ff12_cenv_mode() != 1) {
+        LOG("CENVN: --cenvn %d needs --cenv 1 (the kind-3 DRAW path): off\n", m);
+        m = 0;
+    }
+    n_state = m <= 0 ? 0 : m >= 2 ? 2 : 1;
+    if (n_state)
+        LOG("CENVN: --cenvn %d: the environment's textures %s\n", n_state,
+            n_state == 2 ? "decoded from their descriptors and compared with the GS model's (check, nothing changes)"
+                         : "native (decoded once per area from their descriptors; their uploads cut)");
+    return n_state;
+}
+
 static uint64_t fnv64(const void *p, size_t n, uint64_t h)
 {
     const uint8_t *b = p;
@@ -195,9 +214,11 @@ static uint64_t sample_hash(const uint8_t *p, uint32_t qwc)
     }
     return h;
 }
+static void t_reset(void);
 static void g_reset(void)
 {
     memset(gt, 0, sizeof gt);
+    t_reset();
     g_next_id = g_next_v = 0;
     g_any = 0;
     CenvRec r;
@@ -338,6 +359,166 @@ static void m_check(uint32_t obj)
     if (g_any) g_reset();
 }
 
+/* --- --cenvn: the env items' textures, from their descriptors ------------------------------------------------------
+   The descriptor as fn_002694f8 picks it (0x00269b20-0x00269bc8): index item +0x04 (s16; >= 16384: none); with an
+   animation controller (instance +0x50) whose +0x90 float pointer gives frame f, the candidate index + f - 1 (clamped
+   to the table) is taken when that descriptor's +0x0c (u16) equals f - 1. fn_0026c7b0's reading of it (work/cenvn):
+   +0 PSM, +1 CPSM, +3 / +4 TEX0.TW / TH, +6 / +8 the uploaded width / height (u16), level 0's pixels at
+   hdr + h(hdr + 12) when the header +0x1c is set (and hdr[17] levels > 0), else at +0x14; the CLUT at [+0x20 + 4 *
+   variant], else [+0x18]: T8 16 x 16 entries, T4 8 x 2, of CPSM CT32 or CT16. */
+enum { PSM_CT32 = 0, PSM_CT24 = 1, PSM_CT16 = 2, PSM_T8 = 0x13, PSM_T4 = 0x14 };
+typedef struct { uint32_t desc, var, pix, clut, pbytes, cbytes, id, call; uint16_t psm, cpsm, w, h, tw, th;
+                 uint64_t ph, ch, fh; uint8_t st; } TEnt;   /* st: 0 empty, 1 defined, 2 not native */
+#define TN 8192
+static TEnt tt[TN];
+static uint32_t t_next_id, t_rot;
+static uint64_t t_cnt[16];
+enum { T_DEF, T_CLUT, T_HIT, T_NOTNAT, T_FULLCHG, T_CUT, T_KEPT, T_ITEMS_N, T_ITEMS_K, T_NODESC, T_BIG, T_QMISS,
+       T_CUTFULL, T_TAGS, T_QW, T_CUTMISS };
+static uint64_t t_why[6];                          /* why a texture is not native */
+enum { TW_PSM, TW_SIZE, TW_PTR, TW_CPSM, TW_ROOM };
+static uint32_t t_slot(uint32_t d, uint32_t v) { uint32_t k = d * 0x9E3779B1u ^ v * 0x85EBCA77u; return (k ^ (k >> 15)) & (TN - 1); }
+static void t_reset(void) { memset(tt, 0, sizeof tt); t_next_id = 0; }
+static uint8_t *tdef_buf;
+static size_t tdef_cap;
+static int ram_ok(uint32_t a, uint32_t n) { return a && (a & (HLE_RAM_SIZE - 1)) + (uint64_t)n <= HLE_RAM_SIZE; }
+static void t_emit(const TEnt *e, int clut_only)
+{
+    uint32_t pb = clut_only ? 0 : e->pbytes, nb = cenv_tex_bytes(pb, e->cbytes);
+    if (nb > tdef_cap) { free(tdef_buf); tdef_cap = nb + 65536; tdef_buf = malloc(tdef_cap); if (!tdef_buf) abort(); }
+    CenvTexDef *r = (CenvTexDef *)tdef_buf;
+    memset(r, 0, sizeof *r);
+    r->kind = CR_TEXDEF; r->id = e->id; r->psm = e->psm; r->cpsm = e->cpsm; r->w = e->w; r->h = e->h;
+    r->tw = e->tw; r->th = e->th; r->pbytes = pb; r->cbytes = e->cbytes; r->flags = clut_only ? CTF_CLUT : 0;
+    uint8_t *o = (uint8_t *)(r + 1);
+    if (pb) { memcpy(o, hle_ram + (e->pix & (HLE_RAM_SIZE - 1)), pb); o += pb; }
+    if (e->cbytes) { memcpy(o, hle_ram + (e->clut & (HLE_RAM_SIZE - 1)), e->cbytes); o += e->cbytes; }
+    memset(o, 0, (size_t)(tdef_buf + nb - o));
+    ff12_cenv_emit(r, nb);
+}
+/* the item's descriptor (0: none) */
+static uint32_t t_desc(uint32_t obj, uint32_t item, uint32_t inst)
+{
+    int32_t a3 = (int16_t)gh(item + 4);
+    if ((uint32_t)a3 >= 16384u) return 0;
+    uint32_t tab = gw(obj + 0x110), ctrl = gw(inst + 0x50);
+    if (!tab) return 0;
+    int32_t cnt = (int32_t)gw(tab);
+    uint32_t base = gw(tab + 4);
+    if (ctrl) {
+        uint32_t fp = gw(ctrl + 0x90);
+        int32_t f = 0;
+        if (fp) { uint32_t u = gw(fp); float x; memcpy(&x, &u, 4); f = x != x ? 0 : x >= 2147483520.0f ? 0x7FFFFFFF : x <= -2147483648.0f ? (int32_t)0x80000000 : (int32_t)x; }
+        int32_t t0 = f - 1, a1 = a3 + t0;
+        if (a1 < 0) a1 = 0;
+        else if (a1 >= cnt) a1 = cnt - 1;
+        if ((uint32_t)gh(base + 96u * (uint32_t)a1 + 0x0c) == (uint32_t)t0) a3 = a1;
+    }
+    return base + 96u * (uint32_t)a3;
+}
+/* the texture of (descriptor, variant) as an id, defined (or its CLUT sent again) when new or changed; NULL: not native */
+static TEnt *t_get(uint32_t desc, uint32_t var)
+{
+    uint32_t s = t_slot(desc, var);
+    TEnt *e = NULL, *fr = NULL;
+    for (uint32_t k = 0; k < TN; k++, s = (s + 1) & (TN - 1)) {
+        if (!tt[s].st) { fr = &tt[s]; break; }
+        if (tt[s].desc == desc && tt[s].var == var) { e = &tt[s]; break; }
+    }
+    uint32_t call = (uint32_t)g_cnt[G_CALLS];
+    if (e && e->call == call) return e->st == 1 ? e : NULL;   /* (checked in this env draw already) */
+    TEnt n;
+    memset(&n, 0, sizeof n);
+    n.desc = desc; n.var = var; n.call = call;
+    n.psm = gb(desc); n.cpsm = gb(desc + 1); n.tw = (uint16_t)(1u << (gb(desc + 3) & 15)); n.th = (uint16_t)(1u << (gb(desc + 4) & 15));
+    n.w = gh(desc + 6); n.h = gh(desc + 8);
+    uint32_t hdr = gw(desc + 0x1c);
+    n.pix = hdr ? (gb(hdr + 17) ? hdr + gh(hdr + 12) : 0) : gw(desc + 0x14);
+    int clutted = n.psm == PSM_T8 || n.psm == PSM_T4;
+    uint32_t why = ~0u;
+    if (n.psm != PSM_CT32 && n.psm != PSM_CT24 && n.psm != PSM_CT16 && !clutted) why = TW_PSM;
+    else if (n.w != n.tw || n.h != n.th || n.tw > 1024 || n.th > 1024) why = TW_SIZE;   /* (smaller than TEX0 says:
+        the GS samples what lies past it in GS memory - a T4 256 x 257 of 256 x 512 does, with REPEAT - so it stays) */
+    else if (clutted && n.cpsm != PSM_CT32 && n.cpsm != PSM_CT16) why = TW_CPSM;
+    if (why == ~0u) {
+        uint32_t px = (uint32_t)n.w * n.h;
+        n.pbytes = n.psm == PSM_CT32 ? 4 * px : n.psm == PSM_CT24 ? 3 * px : n.psm == PSM_CT16 ? 2 * px :
+                   n.psm == PSM_T8 ? px : (px + 1) / 2;
+        if (clutted) {
+            uint32_t c = gw(desc + 0x20 + 4 * var);
+            n.clut = c ? c : gw(desc + 0x18);
+            n.cbytes = (n.psm == PSM_T8 ? 256u : 16u) * (n.cpsm == PSM_CT32 ? 4u : 2u);
+        }
+        if (!ram_ok(n.pix, n.pbytes) || (clutted && !ram_ok(n.clut, n.cbytes))) why = TW_PTR;
+        else if (n.pbytes > (1u << 20)) why = TW_ROOM;
+    }
+    if (why != ~0u) {
+        t_why[why]++;
+        t_cnt[T_NOTNAT]++;
+        n.st = 2;
+        if (e) *e = n; else if (fr) *fr = n;
+        return NULL;
+    }
+    n.ph = sample_hash(hle_ram + (n.pix & (HLE_RAM_SIZE - 1)), (n.pbytes + 15) / 16);
+    n.ch = n.cbytes ? fnv64(hle_ram + (n.clut & (HLE_RAM_SIZE - 1)), n.cbytes, 0xCBF29CE484222325ull) : 0;
+    if (e && e->st == 1 && e->pix == n.pix && e->psm == n.psm && e->cpsm == n.cpsm && e->w == n.w && e->h == n.h &&
+        e->tw == n.tw && e->th == n.th && e->ph == n.ph && e->clut == n.clut) {
+        e->call = call;
+        if (e->ch != n.ch) { e->ch = n.ch; t_emit(e, 1); t_cnt[T_CLUT]++; }
+        else t_cnt[T_HIT]++;
+        return e;
+    }
+    if (!e && !fr) return NULL;
+    if (t_next_id >= CENV_MAX_TEX) { t_cnt[T_BIG]++; return NULL; }   /* (the next env draw's table check / reset) */
+    n.id = t_next_id++;
+    n.fh = ff12_img_hash(hle_ram + (n.pix & (HLE_RAM_SIZE - 1)), n.pbytes);
+    n.st = 1;
+    if (!e) e = fr;
+    *e = n;
+    g_any = 1;
+    t_emit(e, 0);
+    t_cnt[T_DEF]++;
+    return e;
+}
+/* one defined texture's pixels hashed whole per env draw (in turn): a write its sample missed defines it again */
+static void t_rotate(void)
+{
+    for (uint32_t k = 0; k < 64; k++) {
+        TEnt *e = &tt[t_rot++ & (TN - 1)];
+        if (e->st != 1) continue;
+        if (ff12_img_hash(hle_ram + (e->pix & (HLE_RAM_SIZE - 1)), e->pbytes) != e->fh) {
+            t_cnt[T_FULLCHG]++;
+            e->call = 0;
+            e->ph ^= 1;                            /* (the next t_get defines it again under a new id) */
+        }
+        return;
+    }
+}
+/* the (descriptor, variant) pairs an env draw must keep uploading: some item using it is not native */
+#define KN 1024
+static uint32_t k_desc[KN], k_var[KN];
+static uint8_t k_on[KN];
+static void k_add(uint32_t d, uint32_t v)
+{
+    for (uint32_t k = 0, s = t_slot(d, v) & (KN - 1); k < KN; k++, s = (s + 1) & (KN - 1)) {
+        if (k_on[s] && k_desc[s] == d && k_var[s] == v) return;
+        if (!k_on[s]) { k_on[s] = 1; k_desc[s] = d; k_var[s] = v; return; }
+    }
+}
+static int k_has(uint32_t d, uint32_t v)
+{
+    for (uint32_t k = 0, s = t_slot(d, v) & (KN - 1); k < KN; k++, s = (s + 1) & (KN - 1)) {
+        if (!k_on[s]) return 0;
+        if (k_desc[s] == d && k_var[s] == v) return 1;
+    }
+    return 1;
+}
+/* the plain items in the builder's order: their REFs and textures (DRAW records take them in turn) */
+#define QN 8192
+static uint32_t q_addr[QN], q_qwc[QN], q_tex[QN];
+static uint32_t q_n, q_cur;
+static int t_open;                                 /* --cenvn: inside an env draw whose items were resolved */
+
 /* --- the env draw's items: the REFs a plain item ends with ------------------------------------------------------- */
 #define XN 4096
 static uint32_t x_addr[XN], x_qwc[XN];
@@ -381,6 +562,20 @@ static void g_log(void)
         (unsigned long long)g_cnt[G_FULL_CHG], (unsigned long long)g_cnt[G_RESET], (unsigned long long)g_cnt[G_MAPLOAD],
         (unsigned long long)g_cnt[G_AREA], (unsigned long long)g_cnt[G_LOST], (unsigned long long)g_cnt[G_STALE],
         g_next_v, g_cap_v, g_next_id);
+    if (ff12_cenvn_mode())
+        LOG("CENVN f%llu: items native %llu, kept on the GS model's texture %llu (no descriptor %llu); textures defined "
+            "%llu, CLUTs sent again %llu, hits %llu, changed (whole hash) %llu, not native %llu (PSM %llu, size %llu, "
+            "CPSM %llu, pointer %llu, room %llu), ids full %llu; binds cut %llu, kept %llu (cut list full %llu), tags "
+            "dropped %llu (%llu quadwords), binds not found in the chain %llu; REFs not matched %llu; ids %u\n",
+            (unsigned long long)hle_frame, (unsigned long long)t_cnt[T_ITEMS_N], (unsigned long long)t_cnt[T_ITEMS_K],
+            (unsigned long long)t_cnt[T_NODESC], (unsigned long long)t_cnt[T_DEF], (unsigned long long)t_cnt[T_CLUT],
+            (unsigned long long)t_cnt[T_HIT], (unsigned long long)t_cnt[T_FULLCHG], (unsigned long long)t_cnt[T_NOTNAT],
+            (unsigned long long)t_why[TW_PSM], (unsigned long long)t_why[TW_SIZE], (unsigned long long)t_why[TW_CPSM],
+            (unsigned long long)t_why[TW_PTR], (unsigned long long)t_why[TW_ROOM], (unsigned long long)t_cnt[T_BIG],
+            (unsigned long long)t_cnt[T_CUT], (unsigned long long)t_cnt[T_KEPT], (unsigned long long)t_cnt[T_CUTFULL],
+            (unsigned long long)t_cnt[T_TAGS], (unsigned long long)t_cnt[T_QW], (unsigned long long)t_cnt[T_CUTMISS],
+            (unsigned long long)t_cnt[T_QMISS],
+            t_next_id);
 }
 
 /* fn_002694f8(obj, pass) begins: its pass list's drawn items (visibility code 0 / 1), the plain ones' REFs noted
@@ -392,31 +587,97 @@ void ff12_cenv_enter(uint32_t obj, uint32_t pass)
     g_log();
     g_cnt[G_CALLS]++;
     m_check(obj);
-    memset(x_on, 0, sizeof x_on);
-    g_call_plain = g_call_taken = g_call_bad = 0;
+    int nat = ff12_cenvn_mode();
+    if (nat && t_next_id >= CENV_MAX_TEX) g_reset();
     uint32_t list = obj + 0x160 + 16 * pass, items = gw(list), codes = gw(list + 4), count = gw(list + 8);
-    uint32_t itab = gw(obj + 0x12c), mtab = gw(obj + 0x130);
+    uint32_t itab = gw(obj + 0x12c), mtab = gw(obj + 0x130), inst = gw(obj + 0x150);
     if (count > 8192) count = 0;
-    for (uint32_t i = 0; i < count; i++) {
-        uint32_t code = (gh(codes + 2 * (i >> 3)) >> (2 * (i & 7))) & 3;
-        if (code >= 2) continue;
-        uint32_t idx = gh(items + 2 * i), item = itab + 48 * idx, flags = gw(item + 0x0c);
-        int32_t mi = (int16_t)gh(item);
-        uint32_t t0 = gw(mtab + 4 * (uint32_t)(mi + 1)) & 0xFFFFFF, t1 = gw(mtab + 4 * (uint32_t)(mi + 2)) & 0xFFFFFF;
-        uint32_t mesh = mtab + 16 * t0;
-        g_cnt[G_ITEMS]++;
-        if (gw(mesh + 0x30) != 0 || (flags & ((1u << 7) | (1u << 8) | (1u << 15)))) continue;   /* (entry 0xf0 only) */
-        g_cnt[G_PLAIN]++;
-        g_call_plain++;
-        x_add(mesh + 0x40, t1 - t0 - 4);
+    for (int again = 0; again < 2; again++) {      /* (--cenvn: once more when an arena / id reset dropped ids on the way) */
+        uint64_t resets = g_cnt[G_RESET];
+        memset(x_on, 0, sizeof x_on);
+        if (nat) memset(k_on, 0, sizeof k_on);
+        q_n = q_cur = 0;
+        uint64_t items0 = g_cnt[G_ITEMS], plain0 = g_cnt[G_PLAIN];
+        g_call_plain = g_call_taken = g_call_bad = 0;
+        for (uint32_t i = 0; i < count; i++) {
+            uint32_t code = (gh(codes + 2 * (i >> 3)) >> (2 * (i & 7))) & 3;
+            if (code >= 2) continue;
+            uint32_t idx = gh(items + 2 * i), item = itab + 48 * idx, flags = gw(item + 0x0c);
+            int32_t mi = (int16_t)gh(item);
+            uint32_t t0 = gw(mtab + 4 * (uint32_t)(mi + 1)) & 0xFFFFFF, t1 = gw(mtab + 4 * (uint32_t)(mi + 2)) & 0xFFFFFF;
+            uint32_t mesh = mtab + 16 * t0;
+            g_cnt[G_ITEMS]++;
+            int plain = gw(mesh + 0x30) == 0 && !(flags & ((1u << 7) | (1u << 8) | (1u << 15)));   /* (entry 0xf0 only) */
+            uint32_t ntex = 0;
+            if (nat) {                             /* the item's texture native when its mesh is drawn from the cache */
+                uint32_t desc = t_desc(obj, item, inst + 96 * idx), var = gb(item + 0x1d);
+                TEnt *te = desc ? t_get(desc, var) : NULL;
+                if (!desc) t_cnt[T_NODESC]++;
+                int ok = plain && te && g_mesh(mesh + 0x40, t1 - t0 - 4) != NULL;
+                if (ok) { ntex = te->id + 1; t_cnt[T_ITEMS_N]++; }
+                else { t_cnt[T_ITEMS_K]++; if (desc) k_add(desc, var); }
+            }
+            if (!plain) continue;
+            g_cnt[G_PLAIN]++;
+            g_call_plain++;
+            x_add(mesh + 0x40, t1 - t0 - 4);
+            if (q_n < QN) { q_addr[q_n] = mesh + 0x40; q_qwc[q_n] = t1 - t0 - 4; q_tex[q_n] = ntex; q_n++; }
+        }
+        if (!nat || g_cnt[G_RESET] == resets) break;
+        g_cnt[G_ITEMS] = items0; g_cnt[G_PLAIN] = plain0;
     }
+    if (nat) t_rotate();
     g_rotate();
     g_open = 1;
+    t_open = nat;
 }
+
+/* --cenvn: the bind fn_0026c7b0(desc, variant, ctx, out, cache) inside the env draw: 1 = its packets are dropped (*wp:
+   ctx's write pointer [ctx + 4] before the original ran; ff12_cenv_bind_end notes what it appended) */
+int ff12_cenv_bind_begin(uint32_t desc, uint32_t var, uint32_t ctx, uint32_t *wp)
+{
+    if (!t_open || ff12_cenvn_mode() != 1 || !ctx) return 0;
+    if (k_has(desc, var)) { t_cnt[T_KEPT]++; return 0; }
+    uint32_t s = t_slot(desc, var);                /* (resolved in this draw: a pair no item named stays as it was) */
+    for (uint32_t k = 0; k < TN; k++, s = (s + 1) & (TN - 1)) {
+        if (!tt[s].st) break;
+        if (tt[s].desc == desc && tt[s].var == var) {
+            if (tt[s].st != 1 || tt[s].call != (uint32_t)g_cnt[G_CALLS]) break;
+            *wp = gw(ctx + 4);
+            t_cnt[T_CUT]++;
+            return 1;
+        }
+    }
+    t_cnt[T_KEPT]++;
+    return 0;
+}
+/* the packets stay in the chain (the EE's packet use, kicks and DMA lengths as before: a replay stays in step) and
+   ff12_cenv_gfx drops them on the way to the VIF1 side. The builder writes its chunk in the scratchpad and the kick
+   copies it to a RAM packet buffer before the DMA, so the range is known by its content: a copy is kept here, and the
+   chain's next tag whose quadwords equal the next range's (in order) starts it */
+#define CUTN 512
+#define CUT_POOL 65536u
+static uint32_t cut_off[CUTN], cut_len[CUTN];
+static uint8_t cut_pool[CUT_POOL];
+static uint32_t cut_n, cut_i, cut_used, cut_left;
+static const uint8_t *cut_p, *cut_beg, *cut_end;   /* the matched range in the chain's memory */
+void ff12_cenv_bind_end(uint32_t ctx, uint32_t wp)
+{
+    uint32_t e = gw(ctx + 4), len = e - wp, a = wp & (HLE_RAM_SIZE - 1);
+    if (e <= wp || len > 16384 || (len & 15) || a + len > HLE_RAM_SIZE) return;
+    if (cut_n >= CUTN || cut_used + len > CUT_POOL) { t_cnt[T_CUTFULL]++; return; }
+    memcpy(cut_pool + cut_used, hle_ram + a, len);
+    cut_off[cut_n] = cut_used; cut_len[cut_n] = len; cut_n++;
+    cut_used += len;
+}
+
 void ff12_cenv_leave(void)
 {
     if (!g_open) return;
     g_open = 0;
+    t_open = 0;
+    if (cut_i < cut_n) t_cnt[T_CUTMISS] += cut_n - cut_i;   /* (the draw's last chunk was kicked inside it) */
+    cut_n = cut_i = cut_used = 0;
     if (g_call_taken + g_call_bad != g_call_plain) {   /* (L3: every plain item's REF seen inside the call) */
         static unsigned n;
         g_cnt[G_LOST] += g_call_plain - g_call_taken - g_call_bad;
@@ -432,6 +693,37 @@ void ff12_cenv_leave(void)
 int ff12_cenv_gfx(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n)
 {
     if (ch != 1) return 0;
+    if (cut_left) {                                /* --cenvn: a cut tag's data */
+        if (!tag && data == cut_p && n <= cut_left) {
+            cut_left -= n;
+            cut_p += 16 * (size_t)n;
+            t_cnt[T_QW] += n;
+            return 1;
+        }
+        static unsigned bad;
+        if (bad++ < 10) LOG("CENVN: a cut tag's data did not follow it (%u quadwords left)\n", cut_left);
+        cut_left = 0;
+    }
+    if (tag && cut_i < cut_n && tag >= hle_ram && tag < hle_ram + HLE_RAM_SIZE && (!cut_end || tag >= cut_end) &&
+        (size_t)(tag - hle_ram) + cut_len[cut_i] <= HLE_RAM_SIZE && !memcmp(tag, cut_pool + cut_off[cut_i], cut_len[cut_i])) {
+        cut_beg = tag;                             /* --cenvn: the next bind's packets start here */
+        cut_end = tag + cut_len[cut_i];
+        cut_i++;
+    }
+    if (tag && cut_end && tag >= cut_beg && tag < cut_end) {   /* a tag of the bind's: dropped with its data */
+        uint64_t t;
+        memcpy(&t, tag, 8);
+        uint32_t id = (uint32_t)(t >> 28) & 7, qwc = (uint32_t)(t & 0xFFFF);
+        if (id == 1 || id == 3 || id == 4) {       /* CNT (data after the tag), REF / REFS (data at ADDR) */
+            cut_left = qwc;
+            cut_p = id == 1 ? tag + 16 : hle_ram + ((uint32_t)(t >> 32) & (HLE_RAM_SIZE - 1) & ~15u);
+            t_cnt[T_TAGS]++;
+            prev_entry = 0;
+            if (id == 1 && tag + 16 + 16 * (size_t)qwc >= cut_end) cut_beg = cut_end = NULL;
+            return 1;
+        }
+        cut_beg = cut_end = NULL;                  /* (another tag: not the bind's form, left alone) */
+    } else if (tag && cut_end && (tag < cut_beg || tag > cut_end)) cut_beg = cut_end = NULL;
     if (skip_left) {
         if (!tag && data == skip_p && n <= skip_left) {
             skip_left -= n;
@@ -464,6 +756,15 @@ int ff12_cenv_gfx(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n)
     CenvRec r;
     memset(&r, 0, sizeof r);
     r.kind = CR_DRAW; r.id = e->id; r.addr = addr; r.qwc = qwc;
+    if (t_open) {                                  /* --cenvn: the plain item this REF is (the builder's order) */
+        uint32_t j = q_cur;
+        while (j < q_n && j < q_cur + 64 && (q_addr[j] != addr || q_qwc[j] != qwc)) j++;
+        if (j < q_n && j < q_cur + 64) {
+            r.pad = q_tex[j];
+            if (r.pad && ff12_cenvn_mode() == 2) r.pad |= CENV_NTEX_CHECK;
+            q_cur = j + 1;
+        } else t_cnt[T_QMISS]++;
+    }
     ff12_cenv_emit(&r, sizeof r);
     g_cnt[G_DRAW]++;
     g_call_taken++;
@@ -474,7 +775,7 @@ int ff12_cenv_gfx(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n)
 }
 
 /* ================================================================== the VIF1 side */
-uint64_t ff12_cenv_cnt[16];
+uint64_t ff12_cenv_cnt[CC_N];
 static CenvMesh vmesh[CENV_MAX_ID];
 static void *vmem[CENV_MAX_ID];
 const CenvMesh *ff12_cenv_mesh(uint32_t id) { return id < CENV_MAX_ID && vmem[id] ? &vmesh[id] : NULL; }
@@ -497,6 +798,14 @@ void ff12_cenv_vif(const CenvRec *r)
         memset(&g, 0, sizeof g);
         g.kind = CR_RESET;
         to_gs(&g, sizeof g);
+        return;
+    }
+    if (r->kind == CR_TEXDEF) {                    /* --cenvn: handed on as it is (B2's kind 3 names it) */
+        const CenvTexDef *t = (const CenvTexDef *)r;
+        ff12_cenv_cnt[CC_TEXDEF]++;
+        if (!ff12_b2_live) return;
+        if (t->flags & CTF_CLUT) ff12_b2_sync();   /* (a queued batch drew with the CLUT before this one) */
+        to_gs(t, cenv_tex_bytes(t->pbytes, t->cbytes));
         return;
     }
     if (r->kind != CR_DEFINE || r->id >= CENV_MAX_ID) return;
@@ -609,6 +918,10 @@ void ff12_cenv_stats(void)
         (unsigned long long)c[CC_DEGEN], (unsigned long long)c[CC_FB_NATIVE], (unsigned long long)c[CC_FB_MODE],
         (unsigned long long)c[CC_FB_ATTR], (unsigned long long)c[CC_FB_B2], (unsigned long long)c[CC_NOMESH],
         (unsigned long long)c[CC_DEFINE], (unsigned long long)c[CC_RESET], ff12_cenv_mode() == 2 ? "" : "\n");
+    if (ff12_cenvn_mode())
+        LOG("CENVN f%llu: VIF1 side: items with a native texture batched %llu, lost (drawn strip by strip) %llu, texture "
+            "records %llu\n", (unsigned long long)hle_frame, (unsigned long long)c[CC_NTEX_B2],
+            (unsigned long long)c[CC_NTEX_LOST], (unsigned long long)c[CC_TEXDEF]);
     if (ff12_cenv_mode() == 2)
         LOG("; check: strips equal %llu, differ %llu, predicted not drawn %llu, VIF / VU state after the mesh differs "
             "%llu\n", (unsigned long long)c[CC_CHK_OK], (unsigned long long)c[CC_CHK_BAD],

@@ -225,6 +225,7 @@ static struct {
     float ext[4];                                  /* the current segment's extents */
     int keynorm;
     uint32_t kver;                                 /* br_ver when the last render mode 1 call made kr / kn */
+    uint32_t ntex;                                 /* kind 3: --cenvn's texture (id + 1; 0 the GS model's) */
 } pb;
 static uint16_t pb_gsp;                            /* (--gsprog: its source tag) */
 static uint8_t pv[BATCH_V * sizeof(VtxN2)];         /* VtxN or VtxN2 */
@@ -277,6 +278,7 @@ static void send(void)
     uint8_t *p = rb + sizeof *h;
     if (pb.kind == 3) {                            /* (kind 3: the refs; nsoft 0) */
         h->pad[0] = pnref;
+        h->pad[1] = pb.ntex;
         memcpy(p, pref, pnref * sizeof(CenvRef));
         pnref = 0;
         c_rec3++;
@@ -518,7 +520,7 @@ int ff12_b2_m2(uint64_t prim, const BeNative2 *u0, const VtxN2 *v, int nv, const
    taken (the caller hands the strips on one by one) */
 int ff12_b2_prmodecont(void) { return (int)(br.prmodecont & 1); }
 int ff12_b2_cenv(const BeNative *u0, const CenvRef *ref, int nref, uint32_t nv, uint32_t ni, uint64_t prim,
-                 uint64_t last_prim, const float ext[4])
+                 uint64_t last_prim, const float ext[4], uint32_t ntex)
 {
     if (b2_state < 1 || !ff12_gpu_on || !ff12_gpu_native_ok() || nv > BATCH_V || ni > 3u * BATCH_V || nref > MAX_REF ||
         nref <= 0)
@@ -527,6 +529,7 @@ int ff12_b2_cenv(const BeNative *u0, const CenvRef *ref, int nref, uint32_t nv, 
     int type = (int)(prim & 7);
     int ctxt = (br.prmodecont & 1) ? (int)((prim >> 9) & 1) : (int)((br.prmode >> 9) & 1);
     uint32_t attr = (br.prmodecont & 1) ? (uint32_t)prim : (((uint32_t)br.prmode & ~7u) | (uint32_t)type);
+    if (!(attr & 16)) ntex = 0;                    /* (--cenvn: untextured, no texture to name) */
     BKey kr, kn;
     key_of(&kr, attr, ctxt);
     kn = kr;
@@ -541,6 +544,7 @@ int ff12_b2_cenv(const BeNative *u0, const CenvRef *ref, int nref, uint32_t nv, 
     u.xf[3] = zpsm == Z24 ? 1.0f / 16777216.0f : (zpsm == Z16 || zpsm == Z16S) ? 1.0f / 65536.0f : 1.0f / 4294967296.0f;
     int go_on = pb.n > 0;
     if (go_on && pb.kind != 3) { go_on = 0; c_end_kind++; }
+    else if (go_on && pb.ntex != ntex) { go_on = 0; c_end_key++; }
     else if (go_on && memcmp(&kn, &pb.kn, sizeof kn)) { go_on = 0; c_end_key++; }
     else if (go_on && (pb.nv + nv > BATCH_V || pb.ni + ni > 3u * BATCH_V || pnref + (uint32_t)nref > MAX_REF)) { go_on = 0; c_end_room++; }
     else if (go_on && memcmp(&u, &pb.u, sizeof u)) { go_on = 0; c_end_uni++; }
@@ -548,6 +552,7 @@ int ff12_b2_cenv(const BeNative *u0, const CenvRef *ref, int nref, uint32_t nv, 
     if (!go_on) {
         send();
         pb.kind = 3;
+        pb.ntex = ntex;
         pb.kn = kn;
         pb.kr0 = kr;
         pb.u = u;

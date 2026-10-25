@@ -533,6 +533,7 @@ static void cenv_after(const CenvMesh *m, CenvSt *s)
 }
 static void cenv_replay(const CenvRec *r)          /* the mesh's VIF codes run as before (from EE memory) */
 {
+    if (r->pad && !(r->pad & CENV_NTEX_CHECK)) ff12_cenv_cnt[CC_NTEX_LOST]++;   /* (--cenvn: its upload was cut) */
     extern ptrdiff_t ff12_gfx_src_delta;
     ptrdiff_t was = ff12_gfx_src_delta;
     ff12_gfx_src_delta = 0;
@@ -611,10 +612,15 @@ void ff12_vif1_cenv(const CenvRec *r)
     if (!nref) return;
     if (ff12_b2_live) {
         if ((ff12_b2_prmodecont() & 1) && !(m->flags & CF_ATTR_SAME)) ff12_cenv_cnt[CC_FB_ATTR]++;
-        else if (ff12_b2_cenv(&u, ref, nref, nv, ni, prim0, primN, ext)) { ff12_cenv_cnt[CC_ITEMS_B2]++; return; }
+        else if (ff12_b2_cenv(&u, ref, nref, nv, ni, prim0, primN, ext, r->pad)) {
+            ff12_cenv_cnt[CC_ITEMS_B2]++;
+            if (r->pad) ff12_cenv_cnt[CC_NTEX_B2]++;
+            return;
+        }
         else ff12_cenv_cnt[CC_FB_B2]++;
     }
     ff12_cenv_cnt[CC_ITEMS_STRIP]++;               /* strip by strip, as run_vs hands them on */
+    if (r->pad && !(r->pad & CENV_NTEX_CHECK)) ff12_cenv_cnt[CC_NTEX_LOST]++;   /* (--cenvn: its upload was cut) */
     for (uint32_t k = 0; k < m->nb; k++) {
         if (!drawn[k]) continue;
         const CenvBatch *b = &m->b[k];
