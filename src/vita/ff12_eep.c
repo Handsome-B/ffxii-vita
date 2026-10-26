@@ -20,7 +20,7 @@ static const uint32_t ROOTS[] = {
 
 #define EEP_CH 12                                  /* [0] the loop now (0: none), [1] r31 (0: not a return address),
                                                       [2..] the guest stack's return addresses */
-typedef struct { uint32_t a[EEP_CH]; uint8_t zone, wait, tid, intr; } Smp;
+typedef struct { uint32_t a[EEP_CH]; uint8_t zone, wait, tid, intr, sub; int16_t sysno; uint16_t zraw; } Smp;
 #define EEP_MAX 16384
 #define POLL_US 10u                                /* a back-edge within this: a loop runs now */
 #define STACK_SCAN 1024u                           /* words */
@@ -49,6 +49,8 @@ static int is_ra(uint32_t v)
 
 static int zone_ix(unsigned z)
 {
+    if (z == PZ_iopvb || z == PZ_iopspu || z == PZ_frameev || z == PZ_platfr) return 1;   /* (the vblank event's work: counted as the syscall
+                                                                     it ran in; split in the "vblank work" line) */
     return z == PZ_syscall ? 1 : z == PZ_intr ? 2 : z == PZ_pace ? 3 : z == PZ_rpc ? 4 : z == PZ_disc ? 5 : z == PZ_dma ? 6 : 0;
 }
 
@@ -58,7 +60,9 @@ static void take(void)
     Smp *s = &smp[nsmp];
     memset(s, 0, sizeof *s);
     s->wait = ff12_eep_wait;
-    s->zone = (uint8_t)zone_ix(hle_pz_game);
+    s->zraw = hle_pz_game;
+    s->zone = (uint8_t)zone_ix(s->zraw);
+    s->sub = ff12_eep_sub < EEP_NSUB ? ff12_eep_sub : 0;
     volatile uint32_t *bc = (volatile uint32_t *)&hle_backedge_count;
     volatile uint64_t *bs = (volatile uint64_t *)&hle_stat_backedges;
     uint32_t c0 = *bc, s0 = (uint32_t)*bs;
@@ -73,6 +77,7 @@ static void take(void)
     s->intr = (uint8_t)(in_intr != 0);
     s->tid = t ? (uint8_t)(t->id < 255 ? t->id : 255) : 255;
     if (!c) { nsmp++; return; }
+    s->sysno = s->zone == 1 ? (int16_t)c->r[3].d[0] : -1;   /* (in a syscall: its number, v1) */
     uint32_t ra = (uint32_t)c->r[31].d[0], sp = (uint32_t)c->r[29].d[0];
     if (is_ra(ra)) s->a[1] = ra;
     int n = 2;
@@ -221,6 +226,49 @@ static void report(void)
             m += snprintf(ib + m, sizeof ib - m, "%s%s %d (%.2f ms/frame, by guest function %d)", k ? ", " : "", in_name[k],
                           nin[k], nin[k] * per, nin_g[k]);
         LOG("GSPROG f%lld EEPROF inside: %s\n", w_from, ib);
+    }
+    {   /* the vblank event's work (the core's zones around it) */
+        int ni = 0, ns = 0, nf = 0, np = 0;
+        for (int i = 0; i < nsmp; i++) {
+            ni += smp[i].zraw == PZ_iopvb; ns += smp[i].zraw == PZ_iopspu; nf += smp[i].zraw == PZ_frameev; np += smp[i].zraw == PZ_platfr;
+        }
+        LOG("GSPROG f%lld EEPROF vblank work: IOP runtime %d (%.2f ms/frame), its SPU2 output %d (%.2f ms/frame), frame event %d (%.2f ms/frame), "
+            "platform frame %d (%.2f ms/frame)\n", w_from, ni, ni * per, ns, ns * per, nf, nf * per, np, np * per);
+    }
+    {   /* the syscall zone's samples by syscall number (v1 at the sample; the top 6) */
+        int num[6] = {0}, cnt[6] = {0};
+        for (int i = 0; i < nsmp; i++) {
+            if (smp[i].zone != 1) continue;
+            int v = smp[i].sysno, k = 0;
+            while (k < 6 && cnt[k] && num[k] != v) k++;
+            if (k < 6) { num[k] = v; cnt[k]++; }
+        }
+        char yb[300];
+        int m = 0;
+        for (int k = 0; k < 6 && cnt[k]; k++)
+            m += snprintf(yb + m, sizeof yb - m, "%s%d: %d (%.2f ms/frame)", k ? ", " : "", num[k], cnt[k], cnt[k] * per);
+        if (m) LOG("GSPROG f%lld EEPROF syscalls: %s\n", w_from, yb);
+    }
+    {   /* the DMA model's samples by the pack's stage (ff12_eep_sub) */
+        static const char *sn[EEP_NSUB] = {"core", "VIF0", "VU0 micro", "VU0 image check", "ring put", "cenv",
+                                            "chunk note", "transfer here", "REF cache", "ring copy", "ring wait / wake",
+                                            "set-up", "items", "transforms", "LOD", "billboards", "animated", "packets",
+                                            "box codes", "sends", "last group"};
+        int ns[EEP_NSUB] = {0}, nn[EEP_NSUB] = {0};
+        for (int i = 0; i < nsmp; i++) {
+            if (smp[i].zone == 6 && smp[i].sub < EEP_S_NC_SETUP) ns[smp[i].sub]++;
+            if (smp[i].sub >= EEP_S_NC_SETUP) nn[smp[i].sub]++;   /* (--ncull's parts: in any zone) */
+        }
+        char sb[600];
+        int m = 0;
+        for (int k = 0; k < EEP_S_NC_SETUP; k++)
+            m += snprintf(sb + m, sizeof sb - m, "%s%s %d (%.2f ms/frame)", k ? ", " : "", sn[k], ns[k], ns[k] * per);
+        LOG("GSPROG f%lld EEPROF dma: %s\n", w_from, sb);
+        m = 0;
+        for (int k = EEP_S_NC_SETUP; k < EEP_NSUB; k++)
+            m += snprintf(sb + m, sizeof sb - m, "%s%s %d (%.2f ms/frame)", k > EEP_S_NC_SETUP ? ", " : "", sn[k], nn[k],
+                          nn[k] * per);
+        LOG("GSPROG f%lld EEPROF ncull: %s\n", w_from, sb);
     }
     static uint8_t done[AC];
     for (int pass = 0; pass < 2; pass++) {         /* 0: own samples, 1: inclusive */

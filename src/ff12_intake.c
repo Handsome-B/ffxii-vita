@@ -780,6 +780,12 @@ void ff12_intake_stats(void)
                 (unsigned long long)ff12_usk_st[0], (unsigned long long)(ff12_usk_st[1] >> 10), (unsigned long long)ff12_usk_st[2],
                 (unsigned long long)ff12_usk_st[3], (unsigned long long)ff12_usk_gst[1], (unsigned long long)ff12_usk_gst[2],
                 (unsigned long long)ff12_usk_gst[3], (unsigned long long)ff12_usk_st[4], (unsigned long long)ff12_usk_st[5]);
+        extern uint64_t ff12_usk_tgt, ff12_usk_cst[4];
+        if (ff12_upskip >= 2)
+            LOG("GS upskip %d: checks passed on a page a target owns %llu; check (3): compared %llu, MISMATCHES %llu, not "
+                "compared %llu (other data at the end) + %llu (incomplete, too large)\n", ff12_upskip,
+                (unsigned long long)ff12_usk_tgt, (unsigned long long)ff12_usk_cst[0], (unsigned long long)ff12_usk_cst[1],
+                (unsigned long long)ff12_usk_cst[2], (unsigned long long)ff12_usk_cst[3]);
     }
     if (tm_state > 0)
         LOG("GS texmgr (--texmgr %d): producer references %llu (%llu KB not copied on), copies on write %llu, copies made "

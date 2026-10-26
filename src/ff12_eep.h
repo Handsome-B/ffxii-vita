@@ -29,6 +29,33 @@ extern volatile uint8_t ff12_eep_wait;             /* the game thread waits: 1 a
 #define EEP_W_PRESENT 1
 #define EEP_W_RING1 2
 #define EEP_W_STORE 3
+/* the pack's stage inside the DMA model (reported per window as "EEPROF dma"): one store at each door, kept with or
+   without --eeprof */
+extern volatile uint8_t ff12_eep_sub;
+#define EEP_S_VIF0 1                               /* VIF0 commands (unpack, MPG) */
+#define EEP_S_VU0 2                                /* a VU0 micro program (MSCAL) */
+#define EEP_S_VU0ID 3                              /* VCALLMS: which image is loaded (memcmp) */
+#define EEP_S_GFXQ 4                               /* VIF1 / GIF transfer to the graphics thread's ring */
+#define EEP_S_CENV 5                               /* --cenv: a plain env mesh's REF */
+#define EEP_S_NOTE 6                               /* --vif1fast: the chunk's content */
+#define EEP_S_GFXDO 7                              /* a transfer done on this thread */
+#define EEP_S_CACHE 8                              /* --cchar3 / --uicache: the REF data cache's lookup */
+#define EEP_S_COPY 9                               /* the ring put's copy of the data */
+#define EEP_S_QWAIT 10                             /* the ring put's waits for room and wake-ups (semaphores) */
+/* --ncull (ff12_ncull.c): the native environment cull's parts (in any HLE zone: reported as "EEPROF ncull") */
+#define EEP_S_NC_SETUP 11                          /* set-up: camera copies, views, fade groups, materials, matrices */
+#define EEP_S_NC_ITEM 12                           /* the item loop: tests, pass lists, last seen */
+#define EEP_S_NC_XF 13                             /* its depth / node transforms (w lane; the full one when needed) */
+#define EEP_S_NC_LOD 14                            /* its LOD picks */
+#define EEP_S_NC_BB 15                             /* its billboard kinds 1-4 (matrix products) */
+#define EEP_S_NC_ANIM 16                           /* its animated instances (VU0 micro call) */
+#define EEP_S_NC_PACK 17                           /* the box tests' packets */
+#define EEP_S_NC_BOX 18                            /* --ncull 5: the box codes in C */
+#define EEP_S_NC_SEND 19                           /* the guest's swap / sync / send calls of a group not run on VU0 */
+#define EEP_S_NC_LAST 20                           /* the same for a group run on VU0 (the last; all with --ncull 1) */
+#define EEP_NSUB 21
+#define EEP_SUB(x) uint8_t eep_sub_prev_ = ff12_eep_sub; ff12_eep_sub = (x)
+#define EEP_SUB_END() (ff12_eep_sub = eep_sub_prev_)
 void ff12_eep_open(long long from);                /* (Vita) a --gsprog window opens / closes (ff12_gsp_tick) */
 void ff12_eep_close(uint64_t presents);
 

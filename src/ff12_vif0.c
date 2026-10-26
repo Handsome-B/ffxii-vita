@@ -7,9 +7,13 @@
 #include <string.h>
 #include "hle.h"
 #include "r5900_rt.h"
+#include "ff12_eep.h"
 
 extern uint8_t *rt_vu0_mem;                        /* VU0 data memory; the micro memory is the 4 KB below it */
 uint64_t ff12_vif0_stats[4];                       /* MPG, UNPACK vectors, MSCAL, other commands */
+uint64_t ff12_vif0_mscal_us, ff12_vif0_data_us;   /* (debug) wall time in MSCALs / in ff12_vif0_data */
+uint64_t hle_plat_pace_now_us(void);
+uint32_t ff12_vu0_mpg_gen;                         /* MPGs done (pack_main.c: the loaded micro image is re-checked) */
 
 static uint32_t cl = 1, wl = 1, mode, mask, row[4], col[4], itops;
 static uint32_t *fifo;
@@ -30,6 +34,15 @@ static void unpack(uint32_t cmd, uint32_t num, uint32_t imm, const uint32_t *w)
     uint32_t usn = (imm >> 14) & 1, addr = imm & 0x3FF;
     const uint8_t *src = (const uint8_t *)w;
     uint32_t bitpos = 0, c_cl = cl ? cl : 1, c_wl = wl ? wl : 1;
+    if (vn == 3 && vl == 0 && !m && !mode && c_cl == c_wl) {   /* V4-32, no mask / mode, CL = WL: plain qwords */
+        for (uint32_t i = 0; i < n;) {
+            uint32_t qa = (addr + i) & 0xFF, k = n - i < 256 - qa ? n - i : 256 - qa;
+            memcpy(data + 16 * qa, src + 16 * i, 16 * k);
+            i += k;
+        }
+        ff12_vif0_stats[1] += n;
+        return;
+    }
     for (uint32_t i = 0; i < n; i++) {
         uint32_t cyc = i % c_wl, blk = i / c_wl;
         uint32_t qa = (addr + blk * (c_cl >= c_wl ? c_cl : c_wl) + cyc) & 0xFF;
@@ -96,7 +109,11 @@ static size_t vif0_exec(const uint32_t *buf, size_t n)
             R5900Ctx *c = &hle_cur->c;                                  /* the thread that started the DMA */
             uint32_t a = cmd == 0x17 ? c->vu0.vi[26] * 8u : imm * 8u;
             rt_vu0_itop = itops;
+            EEP_SUB(EEP_S_VU0);
+            uint64_t t0 = hle_plat_pace_now_us();
             hle_pack_vcallms(c, 0, a);
+            ff12_vif0_mscal_us += hle_plat_pace_now_us() - t0;
+            EEP_SUB_END();
             ff12_vif0_stats[2]++;
             break;
         }
@@ -110,6 +127,7 @@ static size_t vif0_exec(const uint32_t *buf, size_t n)
             if (a + nb <= 0x1000) memcpy(micro + a, d, nb);
             else for (uint32_t k = 0; k < nb; k++) micro[(a + k) & 0xFFF] = ((const uint8_t *)d)[k];
             ff12_vif0_stats[0]++;
+            ff12_vu0_mpg_gen++;
             break;
         }
         default:
@@ -126,14 +144,51 @@ static size_t vif0_exec(const uint32_t *buf, size_t n)
     return i;
 }
 
+/* --ncull 5 (ff12_ncull.c): a box-test group of the environment cull whose VI01 is computed natively. Its kick's VIF0
+   data (STCYCL 4,4; UNPACK V4-32 10 n qw to VU 8; NOP; ITOP n; MSCAL 0; FLUSHE ...) is not parsed: at the kick's first
+   data its effect is applied - CL / WL, the UNPACK (the boxes as sent), ITOP, the MSCAL counted as the VCALLMS HLE
+   counts it (not run: the cull stores the computed VI01) - and the rest of the kick's data is dropped. Set only with
+   the FIFO empty (ff12_vif0_idle). */
+const uint8_t *ff12_vif0_skip_boxes;               /* the group's boxes (host pointer to the packet), NULL: off */
+uint32_t ff12_vif0_skip_n;
+int ff12_vif0_skip_done;
+int ff12_vif0_idle(void) { return fifo_n == 0; }
+static void skip_apply(void)
+{
+    void ff12_vu0_note(int img, uint32_t addr, int vif);
+    uint32_t n = ff12_vif0_skip_n;
+    cl = 4; wl = 4;
+    memcpy(rt_vu0_mem + 16 * 8, ff12_vif0_skip_boxes, 160 * n);
+    ff12_vif0_stats[1] += 10 * n;
+    itops = n;
+    rt_vu0_itop = itops;
+    ff12_vu0_note(1, 0, 1);                        /* (image b entry 0 from VIF0, as hle_pack_vcallms notes it) */
+    hle_stat_vcallms_hle++;
+    ff12_vif0_stats[2]++;
+}
+
+/* --ncull 5's reproduced send (no DMA kick): the same effect, now */
+void ff12_vif0_skip_now(const uint8_t *boxes, uint32_t n)
+{
+    ff12_vif0_skip_boxes = boxes; ff12_vif0_skip_n = n;
+    skip_apply();
+    ff12_vif0_skip_boxes = NULL;
+}
+
 void ff12_vif0_data(const uint8_t *p, uint32_t nwords)
 {
     if (!rt_vu0_mem) return;
+    if (ff12_vif0_skip_boxes) {
+        if (!ff12_vif0_skip_done) { ff12_vif0_skip_done = 1; skip_apply(); }
+        return;
+    }
+    EEP_SUB(EEP_S_VIF0);
+    uint64_t t0 = hle_plat_pace_now_us();
     if (!fifo_n && !((uintptr_t)p & 3)) {
         size_t used = vif0_exec((const uint32_t *)p, nwords);
         p += 4 * used;
         nwords -= (uint32_t)used;
-        if (!nwords) return;
+        if (!nwords) { ff12_vif0_data_us += hle_plat_pace_now_us() - t0; EEP_SUB_END(); return; }
     }
     if (fifo_n + nwords > fifo_cap) {
         fifo_cap = (fifo_n + nwords) * 2 + 1024;
@@ -144,4 +199,6 @@ void ff12_vif0_data(const uint8_t *p, uint32_t nwords)
     size_t i = vif0_exec(fifo, fifo_n);
     memmove(fifo, fifo + i, (fifo_n - i) * 4);
     fifo_n -= i;
+    ff12_vif0_data_us += hle_plat_pace_now_us() - t0;
+    EEP_SUB_END();
 }

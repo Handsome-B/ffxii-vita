@@ -1405,6 +1405,7 @@ static Rt *rt_find(uint32_t fbp, uint32_t fbw, int psm, int create)
         r = &rts[0];
         for (int k = 1; k < MAX_RT; k++) if (rts[k].used < r->used) r = &rts[k];
         if (r->be) gcl_guard(r->be, 0, 0, r->w, r->h);   /* --gpureint: GPU CLUT entries there into the snapshot */
+        for (int p = 0; p < 512; p++) if (page_rt[p] == (int16_t)(r - rts + 1)) us_pgen[p] = ++us_ctr;   /* (--upskip 2) */
         lz_drop(r->be);
         be_rt_free(r->be);
     }
@@ -2255,13 +2256,30 @@ static void up_note(int p)
 /* ---- --upskip 1 (ff12_gs.c): a host -> local transfer whose bytes the destination holds already is skipped whole.
    A record per destination (BITBLTBUF's destination half, TRXPOS's, TRXREG -> the data's hash and the us_G of the
    ff12_gpu_mem_written that wrote it); it holds while every block it wrote still has that generation, no page-wide
-   event came after it, no target owns the pages and the queued batch does not draw (or write depth) there */
+   event came after it, no target owns the pages and the queued batch does not draw (or write depth) there.
+   --upskip 2 (and 3, its check): as 1, and
+   - a page a target owns holds too, where the transfer writes whole blocks of a CT32 target's page (not all of the
+     page: that one becomes memory's), which it writes through into the target and memory, and no page-wide event
+     came after the record (a draw there - mark_gpu -, a read-back, a lazy copy landing, the target dropped: us_pgen).
+     Then the record's transfer wrote those blocks through as well (a page becomes a target's by a draw only), the
+     target's pixels there are the ones the write-through made of these bytes (every write of a target's pixels is one
+     of those events, or a transfer - us_bgen -, or a sync from memory, which has these bytes there) and memory's are
+     these bytes: the transfer again leaves both as they are. The skip does its bookkeeping (ff12_gpu_upskip_apply:
+     the blocks memory's too, page_mblk; none held in part, page_pblk); no page version bump (textures decoded there
+     stay valid - they hold these bytes), no fresh block names;
+   - the records are 4-way set-associative (512 sets; the oldest replaced): destinations that share a slot in 1's
+     direct-mapped table evict each other's record every frame (golden 2 f7200-7600: 1861 transfers, 7%). */
 typedef struct { uint64_t bb, pos, rg, H; uint32_t G; } UsRec;
 #define US_N 2048
 static UsRec us_rec[US_N];
+extern int ff12_upskip;
 uint64_t ff12_usk_gst[4];                          /* checks: [0] the same, [1] no / another record, [2] written since,
                                                       [3] busy (a lazy copy, write-through, shuffle, no block grid) */
 static uint64_t us_qm[8];
+#define US_TP 16
+static int us_tpn;                                 /* --upskip 2: the last check's target pages and its blocks there */
+static int16_t us_tpp[US_TP];
+static uint32_t us_tpb[US_TP];
 static void us_page(int p) { us_pgen[p] = ++us_ctr; }
 static void us_qpage(int p) { us_qm[(p >> 6) & 7] |= 1ull << (p & 63); }
 static void us_mark(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, int h)
@@ -2278,7 +2296,15 @@ uint32_t ff12_gpu_upskip_gen(void) { return us_G; }
 static UsRec *us_slot(uint64_t bb, uint64_t pos, uint64_t rg)
 {
     uint64_t k = tag_mix(tag_mix(bb >> 32, pos >> 32), rg);
-    return &us_rec[(k ^ (k >> 29)) & (US_N - 1)];
+    UsRec *r = &us_rec[(k ^ (k >> 29)) & (US_N - 1)];
+    if (ff12_upskip < 2) return r;
+    UsRec *s = us_rec + ((r - us_rec) & ~3), *old = s;   /* --upskip 2: the set's entry of this destination, else the
+                                                            oldest (for a note; a check then finds another record) */
+    for (int i = 0; i < 4; i++) {
+        if (s[i].G && s[i].bb == bb >> 32 && s[i].pos == pos >> 32 && s[i].rg == rg) return &s[i];
+        if (s[i].G < old->G) old = &s[i];
+    }
+    return old;
 }
 void ff12_gpu_upskip_note(uint64_t bb, uint64_t pos, uint64_t rg, uint64_t H, uint32_t G)
 {
@@ -3982,6 +4008,13 @@ static int b2_fast(int why);
 /* --upskip's refusals by cause (stats): busy - a lazy copy writing a page of it, write-through pending, shuffle queued, no block grid;
    written since - a target owns the page, the block written since, a page-wide event since, the queued batch draws there */
 static uint64_t us_why[8];
+int ff12_usk_why;                                  /* (debug FF12_USKLOG) the last check's verdict: 0 the same, 1 busy,
+                                                      2 no record, 3 another record, 4 another hash, 5 a target owns the
+                                                      page, 6 the block written since, 7 a page event since, 8 the queued
+                                                      batch draws there; ff12_usk_wG: the block's generation (6) */
+uint32_t ff12_usk_wG, ff12_usk_rG;
+uint64_t ff12_usk_rH;                              /* the record's hash (--upskip 3) */
+uint64_t ff12_usk_tgt;                             /* --upskip 2: checks passed with a page a target owns */
 /* --upskip: may this transfer be skipped (its destination holds these bytes: see us_mark) */
 int ff12_gpu_upskip_ok(uint64_t bb, uint64_t pos, uint64_t rg, uint64_t H, int hk)   /* hk: H is known */
 {
@@ -3998,13 +4031,21 @@ int ff12_gpu_upskip_ok(uint64_t bb, uint64_t pos, uint64_t rg, uint64_t H, int h
     if (wt_n || shuf_n || w <= 0 || h <= 0 || !blk_geom(psm, bw, &bxs, &bys, &wide, &bpw, &s16)) {
         ff12_usk_gst[3]++;
         us_why[wt_n ? 1 : shuf_n ? 2 : 3]++;
+        ff12_usk_why = 1;
         return 0;
     }
     UsRec *r = us_slot(bb, pos, rg);
-    if (!r->G || r->bb != bb >> 32 || r->pos != pos >> 32 || r->rg != rg || (hk && r->H != H)) { ff12_usk_gst[1]++; return 0; }
+    ff12_usk_rG = r->G;
+    ff12_usk_rH = r->H;
+    int anyt = 0;
+    if (!r->G || r->bb != bb >> 32 || r->pos != pos >> 32 || r->rg != rg || (hk && r->H != H)) {
+        ff12_usk_gst[1]++;
+        ff12_usk_why = !r->G ? 2 : r->bb != bb >> 32 || r->pos != pos >> 32 || r->rg != rg ? 3 : 4;
+        return 0;
+    }
     int q = nbv || nnv;
     if (q) {                                       /* the queued batch's pages: its frame and depth under the scissor */
-        if (!bkey_ok) { ff12_usk_gst[3]++; return 0; }
+        if (!bkey_ok) { ff12_usk_gst[3]++; ff12_usk_why = 1; return 0; }
         const Key *k = &bkey;
         memset(us_qm, 0, sizeof us_qm);
         uint64_t sc = k->scissor;
@@ -4014,24 +4055,114 @@ int ff12_gpu_upskip_ok(uint64_t bb, uint64_t pos, uint64_t rg, uint64_t H, int h
         for_pages((uint32_t)(k->zbuf & 511) * 32, fbw, (int)((k->zbuf >> 24) & 15) | 0x30, sx0, sy0, sx1 - sx0 + 1,
                   sy1 - sy0 + 1, us_qpage);
     }
+    int keeps = psm == CT24 || psm == Z24 || psm == T8H || psm == T4HL || psm == T4HH;
+    us_tpn = 0;
     for (int by = y >> bys; by <= (y + h - 1) >> bys; by++)
         for (int bx = x >> bxs; bx <= (x + w - 1) >> bxs; bx++) {
             uint32_t a = blk_at(bp, bx, by, wide, bpw, s16) & 16383, p = a >> 5;
             if (ncpy_live && page_cpy[p]) {        /* a pending copy writes this page */
                 ff12_usk_gst[3]++;
                 us_why[0]++;
+                ff12_usk_why = 1;
                 return 0;
             }
-            if (page_rt[p] || us_bgen[a] != r->G || us_pgen[p] > r->G || (q && (us_qm[p >> 6] >> (p & 63) & 1))) {
+            int tgt = page_rt[p] != 0;
+            if (tgt && ff12_upskip >= 2) {         /* 2: a block the transfer writes whole, written through into a
+                                                      CT32 target as it would be (us_tpb: its blocks there) */
+                int whole = !keeps && x <= bx << bxs && x + w >= (bx + 1) << bxs && y <= by << bys && y + h >= (by + 1) << bys;
+                int k = 0;
+                while (k < us_tpn && us_tpp[k] != (int16_t)p) k++;
+                if (k == us_tpn && k < US_TP) { us_tpp[k] = (int16_t)p; us_tpb[k] = 0; us_tpn++; }
+                tgt = !whole || k == US_TP || rts[page_rt[p] - 1].psm != CT32;
+                if (!tgt) us_tpb[k] |= 1u << (a & 31);
+            }
+            anyt |= page_rt[p] != 0;
+            if (tgt || us_bgen[a] != r->G || us_pgen[p] > r->G || (q && (us_qm[p >> 6] >> (p & 63) & 1))) {
                 ff12_usk_gst[2]++;
-                us_why[page_rt[p] ? 4 : us_bgen[a] != r->G ? 5 : us_pgen[p] > r->G ? 6 : 7]++;
+                us_why[tgt ? 4 : us_bgen[a] != r->G ? 5 : us_pgen[p] > r->G ? 6 : 7]++;
+                ff12_usk_why = tgt ? 5 : us_bgen[a] != r->G ? 6 : us_pgen[p] > r->G ? 7 : 8;
+                ff12_usk_wG = tgt ? (uint32_t)rts[page_rt[p] - 1].fbp << 20 | rts[page_rt[p] - 1].fbw << 14 | p << 2 |
+                                    (us_pgen[p] > r->G) << 1 | (us_bgen[a] != r->G) : us_bgen[a];   /* (5: the target, the page) */
                 return 0;
             }
         }
+    for (int k = 0; k < us_tpn; k++)
+        if (us_tpb[k] == 0xFFFFFFFFu) {            /* (a target's page written whole: the transfer makes it memory's) */
+            ff12_usk_gst[2]++;
+            us_why[4]++;
+            ff12_usk_why = 5;
+            ff12_usk_wG = 0;
+            return 0;
+        }
+    ff12_usk_why = 0;
     if (!hk) return 1;                             /* (at the TRXDIR without the hash: checked again at the end) */
     ff12_gs_ev++;                                  /* (B2: GS-side work, as before) */
     ff12_usk_gst[0]++;
+    ff12_usk_tgt += anyt;
     return 1;
+}
+/* --upskip 2: a skip's bookkeeping, as the transfer's write-through leaves it - the blocks it writes on a target's pages
+   are memory's too (page_mblk), not held in part (page_pblk); from the check that let it be skipped */
+void ff12_gpu_upskip_apply(void)
+{
+    for (int k = 0; k < us_tpn; k++) {
+        page_mblk[us_tpp[k]] |= us_tpb[k];
+        page_pblk[us_tpp[k]] &= ~us_tpb[k];
+    }
+}
+/* --upskip 3 (the check of 2): what a transfer's result is compared by, before and after it is taken - memory's blocks
+   it writes (its pending data swizzled first: gs_mem_need), and each page it writes that a target owns, whole, as the
+   target holds it (the queued batch and the lazy target writes first); into px, up to max words; the count (-1: more) */
+int ff12_gpu_usk_snap(uint64_t bb, uint64_t pos, uint64_t rg, uint32_t *px, int max, int pre)
+{
+    uint32_t bp = (uint32_t)((bb >> 32) & 0x3FFF), bw = (uint32_t)((bb >> 48) & 63);
+    int psm = (int)((bb >> 56) & 63), x = (int)((pos >> 32) & 2047), y = (int)((pos >> 48) & 2047);
+    int w = (int)(rg & 4095), h = (int)((rg >> 32) & 4095);
+    int bxs, bys, wide, s16, n = 0;
+    uint32_t bpw;
+    extern uint32_t *gs_mem;
+    if (!ff12_gpu_on || w <= 0 || h <= 0 || !blk_geom(psm, bw, &bxs, &bys, &wide, &bpw, &s16)) return -1;
+    gs_mem_need(bp, bw, psm, x, y, w, h);
+    memset(us_qm, 0, sizeof us_qm);
+    for (int by = y >> bys; by <= (y + h - 1) >> bys; by++)
+        for (int bx = x >> bxs; bx <= (x + w - 1) >> bxs; bx++) {
+            uint32_t a = blk_at(bp, bx, by, wide, bpw, s16) & 16383;
+            if (n + 64 > max) return -1;
+            memcpy(px + n, gs_mem + (size_t)a * 64, 256);
+            n += 64;
+            us_qpage((int)(a >> 5));
+        }
+    fr_cur = FR_MEMW;
+    ff12_gpu_flush();
+    int nrtp = 0;
+    for (int k = 0; k < nrt; k++) {
+        Rt *r = &rts[k];
+        int pw, ph;
+        rt_page_dims(r, &pw, &ph);
+        RT_FOR_PAGES(r, p, x0, y0, pw, ph) {
+            if (page_rt[p] != k + 1 || !(us_qm[p >> 6] >> (p & 63) & 1)) continue;
+            if (n + pw * ph + 1 > max) return -1;
+            nrtp++;
+            px[n++] = 0xA0000000u | (uint32_t)(k << 9) | (uint32_t)p;   /* (which target, which page) */
+            lz_flush(r->be);
+            be_rt_read(r->be, x0, y0, pw, ph, px + n);
+            n += pw * ph;
+        }
+    }
+    for (int p = 0; p < 512; p++) {                /* each page's owner and memory's blocks: before, as the skip leaves
+                                                      them (ff12_gpu_upskip_apply); after, as the transfer did */
+        if (!(us_qm[p >> 6] >> (p & 63) & 1)) continue;
+        if (n + 4 > max) return -1;
+        uint32_t mb = page_mblk[p], pb = page_pblk[p];
+        for (int k = 0; k < us_tpn && pre; k++)
+            if (us_tpp[k] == p) { mb |= us_tpb[k]; pb &= ~us_tpb[k]; }
+        px[n++] = 0xB0000000u | (uint32_t)p;
+        px[n++] = (uint32_t)(uint16_t)page_rt[p];
+        px[n++] = mb;
+        px[n++] = pb;
+    }
+    if (pre && nrtp) ff12_usk_tgt++;               /* (3: the checks on a page a target owns) */
+    return n;
 }
 
 /* --rtcover: before a batch draws into r - (1) r covers the rows the batch can reach (its box within the scissor, as

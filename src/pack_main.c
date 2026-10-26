@@ -9,12 +9,14 @@
 #include <string.h>
 #include "hle.h"
 #include "ff12_defaults.h"
+#include "ff12_eep.h"
 #include "ff12_b2.h"
 #include "ff12_icount.h"
 #include "ff12_v1f.h"
 #include "ff12_cobs.h"
 #include "ff12_cenv.h"
 #include "ff12_cchar.h"
+#include "ff12_cchar3.h"
 
 /* boot, after the IOP: the pack's modules (renderer boundary, tunables), its code-overlay table:
  *     rc_overlay_lookup[id] = ov<id>_rc_lookup; rc_overlay_lo / rc_overlay_hi = the overlay window */
@@ -31,6 +33,9 @@ void hle_pack_report(void)
 {
     ff12_vif1_report();
     ff12_b2_report();
+    { void ff12_vu0cull_report(void); ff12_vu0cull_report(); }
+    { void ff12_ncull_report(void); ff12_ncull_report(); }
+    ff12_cchar3_report();
 }
 
 /* the game's IOP-side services (SIF RPC servers): hle_rpc_register(server_id, handler) */
@@ -66,10 +71,16 @@ void hle_pack_vcallms(R5900Ctx *c, uint32_t pc, uint32_t addr)
 {
     const uint8_t *micro = rt_vu0_mem - 0x4000;          /* VU0 micro memory (the core's VU memory at 0x11000000) */
     int (*run)(R5900Ctx *, uint32_t) = NULL;
+    EEP_SUB(EEP_S_VU0ID);
     /* the images seen, by content (memcmp instead of hashing 4 KB per call: the images alternate within a frame) */
     static struct { uint8_t code[4096]; int (*run)(R5900Ctx *, uint32_t); } known[4];
     static int nknown, last;
-    if (nknown && !memcmp(micro, known[last].code, 4096)) run = known[last].run;
+    /* no MPG and no EE / DMA access to the micro memory since known[last] matched: still loaded */
+    extern uint32_t ff12_vu0_mpg_gen;
+    static uint32_t ok_gen = ~0u;
+    uint32_t gen = ff12_vu0_mpg_gen + hle_vu0_micro_touch;
+    if (nknown && gen == ok_gen) run = known[last].run;
+    else if (nknown && !memcmp(micro, known[last].code, 4096)) run = known[last].run;
     else {
         for (int k = 0; k < nknown && !run; k++)
             if (k != last && !memcmp(micro, known[k].code, 4096)) { run = known[k].run; last = k; }
@@ -86,8 +97,15 @@ void hle_pack_vcallms(R5900Ctx *c, uint32_t pc, uint32_t addr)
             }
         }
     }
+    ok_gen = run ? gen : ~0u;
+    EEP_SUB_END();
     if (run) {
-        int r = run(c, addr);
+        extern int ff12_vu0cull_on;
+        int ff12_vu0cull(R5900Ctx *c, int *r);
+        int r;
+        { void ff12_vu0_note(int img, uint32_t addr, int vif);
+          ff12_vu0_note(run == ff12_vu0 ? 0 : run == ff12_vu0b ? 1 : run == ff12_vu0c ? 2 : 3, addr, pc == 0); }
+        if (!(ff12_vu0cull_on && run == ff12_vu0b && addr == 0 && ff12_vu0cull(c, &r))) r = run(c, addr);
         if (r == 2) {                                    /* ended by the translator's runaway guard: logged, goes on */
             static uint64_t n_run;
             n_run++;
@@ -526,6 +544,8 @@ void ff12_to_native_m1(uint64_t prim, const void *u, const void *v, int nv)
 
 /* --gsthread 1 (Vita): VIF1 / GIF transfers go to the graphics thread (vita/ff12_gfxq.c), which calls ff12_gfx_do */
 int ff12_gfxq_on = FF12_DEF_GSTHREAD;              /* --gsthread */
+int ff12_gfxq_spin = 2000;                         /* --gfxspin N (vita/ff12_gfxq.c): the VIF1 thread's spins before it sleeps */
+int ff12_gfxq_kb = 16384;                          /* --gfxqkb N (vita/ff12_gfxq.c): the game -> VIF1 ring */
 int ff12_gfxq_batch = FF12_DEF_GFXBATCH;                            /* --gfxbatch (vita/ff12_gfxq.c) */
 int ff12_gfxq_put(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n) __attribute__((weak));
 void ff12_gfx_do(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n, uint64_t frame);
@@ -545,16 +565,44 @@ static void pack_gfx(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n
 {
     if (ch == 1 && cenv_live > 0) {                /* (--cenv: a plain env mesh's REF) */
         int took;
+        EEP_SUB(EEP_S_CENV);
         ICW(ff12_ic_cenv, ff12_ic_n_cenv, took = ff12_cenv_gfx(ch, tag, data, n));   /* (host FF12_ICOUNT) */
+        EEP_SUB_END();
         if (took) return;
     }
-    if (ch != 0 && ff12_gfxq_on && ff12_gfxq_put && ff12_gfxq_put(ch, tag, data, n)) return;
+    if (ch == 1 && ff12_cchar3_depth > 0) {        /* (--cchar3: the character builder's static REF data) */
+        int took;
+        EEP_SUB(EEP_S_CACHE);
+        took = ff12_cchar3_gfx(tag, data, n);
+        EEP_SUB_END();
+        if (took) return;
+    }
+    if (ch == 1 && ff12_uicache_depth > 0) {       /* (--uicache: the UI stage's / effects' / env draw's IMAGE data) */
+        int took;
+        EEP_SUB(EEP_S_CACHE);
+        took = ff12_uicache_gfx(tag, data, n);
+        EEP_SUB_END();
+        if (took) return;
+    }
+#ifndef HLE_VITA
+    if (ch == 1) { void ff12_texsrc_gfx(const uint8_t *, const uint8_t *, uint32_t); ff12_texsrc_gfx(tag, data, n); }   /* (host FF12_TEXSRC) */
+#endif
+    if (ch != 0 && ff12_gfxq_on && ff12_gfxq_put) {
+        int put;
+        EEP_SUB(EEP_S_GFXQ);
+        put = ff12_gfxq_put(ch, tag, data, n);
+        EEP_SUB_END();
+        if (put) return;
+    }
+    EEP_SUB(EEP_S_NOTE);
     uint32_t ser = 0;                              /* --vif1fast: the chunk's content */
     if (ch != 0 && !tag) ICW(ff12_ic_note, ff12_ic_n_note, ser = ff12_chunk_note(data, data, 16 * n));
     if (ser) ff12_chunk_cur(ser, data, 16 * n);
+    ff12_eep_sub = EEP_S_GFXDO;
     if (ch != 0) ICW(ff12_ic_all, ff12_ic_n_all, ff12_gfx_do(ch, tag, data, n, hle_frame));   /* (host FF12_ICOUNT) */
     else ICW(ff12_ic_vif0, ff12_ic_n_vif0, ff12_gfx_do(ch, tag, data, n, hle_frame));   /* (VIF0: the game's thread) */
     if (ser) ff12_chunk_cur(0, NULL, 0);
+    EEP_SUB_END();
 }
 
 /* once per vblank with graphics, before its first transfer (prev: the vblank before): stats and debug views. On the
@@ -678,6 +726,7 @@ static void vif_vblank(uint64_t frame)
     if (ff12_b2_live) ff12_b2_sync();              /* --b2: the queued batch before the vblank block */
     if (ff12_cenv_mode()) ff12_cenv_stats();
     if (ff12_cchar_mode()) ff12_cchar_stats();
+    ff12_cchar3_stats();
     if (ff12_gs_fwd) ff12_to_frame(prev, frame);
     else if (ff12_gsp_on) {                        /* (--gsprog on the host: the vblank block's own row) */
         ff12_gsp_switch(GSP_FRAME);
@@ -687,7 +736,7 @@ static void vif_vblank(uint64_t frame)
 }
 void ff12_cenv_do(const void *rec, uint32_t nb, uint64_t frame)
 {
-    (void)nb;
+    if (ff12_cchar3_rec(rec, nb, frame)) return;   /* (--cchar3: the builder's stored REF data) */
     if (!gs_mem) gs_init();
     if (frame != last_frame) vif_vblank(frame);
     ff12_vif1_cenv((const CenvRec *)rec);
@@ -811,9 +860,17 @@ HLE_FN(ff12_c_envdraw)
 {
     if (cenv_live < 0) cenv_live = ff12_cenv_mode() > 0;
     if (cenv_live) ff12_cenv_enter(ARG(0), ARG(1));
+    ff12_uicache_enter();                          /* (--uicache: its uploads --cenvn leaves) */
     FF12_COBS_GUEST(ff12_c_envdraw, COBS_ENVDRAW);
+    ff12_uicache_leave();
     if (cenv_live) ff12_cenv_leave();
 }
+/* 00325040 the UI stage (from fn_001808f0) and 002c9a80 an effect's draw: --uicache (ff12_cchar3.h) takes their REF'd IMAGE
+   data while they run; pure pass-throughs otherwise */
+void GUEST_FN(ff12_ui_stage)(R5900Ctx *c);
+HLE_FN(ff12_ui_stage) { ff12_uicache_enter(); GUEST_FN(ff12_ui_stage)(c); ff12_uicache_leave(); }
+void GUEST_FN(ff12_fx_draw)(R5900Ctx *c);
+HLE_FN(ff12_fx_draw) { ff12_uicache_enter(); GUEST_FN(ff12_fx_draw)(c); ff12_uicache_leave(); }
 /* 0026a920: the map object's one-time set-up after a map load (fn_00266818 calls it when G+0x420 is set, then clears
    it); --cenv: every cached mesh is dropped (a new area's meshes can sit at the old ones' addresses and lengths) */
 void GUEST_FN(ff12_c_mapsetup)(R5900Ctx *c);
@@ -829,11 +886,29 @@ HLE_FN(ff12_c_mapsetup)
     }
     if (cenv_live < 0) cenv_live = ff12_cenv_mode() > 0;
     if (cenv_live) ff12_cenv_mapload(obj);
+    ff12_cchar3_mapload();
 }
-FF12_COBS_HOOK(ff12_c_envcull, COBS_ENVCULL)       /* 00267ad8 map object +0xfc: env cull (obj) */
+/* 00267ad8 map object +0xfc: env cull (obj); --ncull (ff12_ncull.c): native, or checked against the original */
+void GUEST_FN(ff12_c_envcull)(R5900Ctx *c);
+HLE_FN(ff12_c_envcull)
+{
+    extern int ff12_ncull_on;
+    int ff12_ncull(R5900Ctx *c, void (*guest)(R5900Ctx *));
+    if (ff12_ncull_on && ff12_ncull(c, GUEST_FN(ff12_c_envcull))) return;
+    FF12_COBS_GUEST(ff12_c_envcull, COBS_ENVCULL);
+}
 FF12_COBS_HOOK(ff12_c_charpass, COBS_CHARPASS)     /* 001a3d50 character pass (ctx) */
 FF12_COBS_HOOK(ff12_c_charobj, COBS_CHAROBJ)       /* 001a01d0 one render object (obj, a1, pass) */
-FF12_COBS_HOOK(ff12_c_charbuild, COBS_CHARBUILD)   /* 0019e198 character builder */
+/* 0019e198 the character builder (obj, obj2, root, rec, bones, t1, pass); --cchar3 (ff12_cchar3.h): its static REF data
+   (mesh chunks, texture images inside the objects' model containers) kept by the VIF1 side while it runs */
+void GUEST_FN(ff12_c_charbuild)(R5900Ctx *c);
+HLE_FN(ff12_c_charbuild)
+{
+    int on = ff12_cchar3_mode() > 0;
+    if (on) ff12_cchar3_enter(ARG(0), ARG(1));
+    FF12_COBS_GUEST(ff12_c_charbuild, COBS_CHARBUILD);
+    if (on) ff12_cchar3_leave();
+}
 /* 0026c7b0 env texture bind (desc, variant, ctx, out, cache); --cenvn 1: inside the env draw, a (descriptor, variant)
    drawn natively has the packets the original appended to ctx's chain (its IMAGE uploads) noted from [ctx + 4]: they
    are dropped on their way to the VIF1 side (ff12_cenv_gfx), the chain itself unchanged */
@@ -842,7 +917,13 @@ HLE_FN(ff12_c_texbind)
 {
     uint32_t ctx = ARG(2), wp = 0;
     int cut = cenv_live > 0 && ff12_cenv_bind_begin(ARG(0), ARG(1), ctx, &wp);
+#ifndef HLE_VITA
+    uint32_t ts_w0 = ctx ? gw(ctx + 4) : 0, ts_ra = (uint32_t)c->r[31].d[0], ts_desc = ARG(0);
+#endif
     FF12_COBS_GUEST(ff12_c_texbind, COBS_TEXBIND);
+#ifndef HLE_VITA
+    if (ctx) { void ff12_texsrc_bind(uint32_t, uint32_t, uint32_t, uint32_t); ff12_texsrc_bind(ts_w0, gw(ctx + 4), ts_ra, ts_desc); }   /* (host FF12_TEXSRC) */
+#endif
     if (cut) ff12_cenv_bind_end(ctx, wp);
 }
 FF12_COBS_HOOK(ff12_c_kick, COBS_KICK)             /* 0025d518 packet kick (every builder's chunk) */
@@ -965,6 +1046,12 @@ HLE_FN(ff12_snd_cmd)
    and skinned on the GPU by a per-draw bone palette, drawn by B2 records of kind 4 (needs --b2 2); 2 (check) predicted
    and compared with native2's CPU path, nothing changes; default 0, host FF12_CCHAR=N; ff12_cchar.h), --ccharmb N (its
    arena, MB, default 2),
+   --cchar3 N (option C, C4 M3a: 1 the character builder's static REF data - mesh chunks and texture images inside the
+   model containers - kept by the VIF1 side and named by a record instead of copied every frame; 2 (check) each hit's
+   stored copy compared with the guest's bytes, nothing changes; default 0, host FF12_CCHAR3=N; ff12_cchar3.h),
+   --cchar3mb N (its store, MB, default 2),
+   --uicache N (default 0, host FF12_UICACHE: 1 the same for the REF'd IMAGE data of the UI stage fn_00325040, the effects'
+   fn_002c9a80 and the env draw; 2 check; ff12_cchar3.h), --uicachemb N (its store, MB, default 6),
    --cenvn N (option C: 1 the environment's textures native - decoded once per area from their EE descriptors, named
    by --cenv's records, their IMAGE uploads cut from the env draw's chain; 2 (check) defined and compared with the GS
    model's decode, nothing changes; needs --cenv 1; default 0, host FF12_CENVN=N; ff12_cenv.h),
@@ -982,6 +1069,13 @@ HLE_FN(ff12_snd_cmd)
    <img>@<entry>[,...] (host FF12_GSPSKIP: those programs' draws dropped, a visual check), --gpuprof N (Vita, with
    --gsprog: every Nth frame's scenes split by source, for the GPU time by source; each window's frame-time split),
    --eeprof N (Vita, with --gsprog: the game thread sampled N times a second by guest function, ff12_eep.h);
+   --vu0cull N (default 0; 1: the environment cull's VU0 box tests in C but the last box of a call, exact; 2: check,
+   the C codes against the translated program, ff12_vu0cull.c)
+   --ncull N (default 0; 1: the environment cull fn_00267ad8 in native C, exact - the same guest writes, calls and
+   back-edges; host: 2 check, each call run native and original from one state and compared; 4: as 2, every 4th call
+   also on perturbed inputs; 3: the original, its instructions counted over FF12_ICOUNT's window as 1's are; 5: as 1,
+   and the box tests' VU0 runs and VIF0 parsing skipped for all but the call's last group (VI01 computed in C, the
+   DMA kicks still made); 6 / 7: 2 / 4 for 5; ff12_ncull.c)
    --dmaoff N (default 0; 1: the game thread's DMA-kick work cheaper - --cenv's per-REF sample hash, ff12_cenv.c) */
 int ff12_vu1prof_opt, ff12_gsprof_opt, ff12_gsnull_opt;   /* (--gsnull: vita/ff12_gfxq.c) */
 /* --vif1fast N / --vif1fastmask M (ff12_v1f.h) */
@@ -1030,7 +1124,7 @@ static void ff12_config(void)
     LOG("CONFIG: rtsync=%d nativevs=%d native2=%d gpubusy=%d gsthread=%d lazywt=%d texpool=%d gsmem=%d clutrun=%d "
         "keynorm=%d%s gpureint=%d intake=%d intakemb=%d shuffle=%d zalways=%d native6e8=%d gfxbatch=%d onepass=%d "
         "texmgr=%d twopass=%d b2=%d fontcache=%d glyphbatch=%d uppart=%d selfcopy=%d csm2ovl=%d vif1fast=%d "
-        "vif1fastmask=%d n2neon=%d lmask=%d shufsweep=%d cenv=%d cenvn=%d c3=%d postn=%d clutatlas=%d dmaoff=%d cchar=%d\n",
+        "vif1fastmask=%d n2neon=%d lmask=%d shufsweep=%d cenv=%d cenvn=%d c3=%d postn=%d clutatlas=%d dmaoff=%d cchar=%d cchar3=%d\n",
         ff12_gpu_rtsync, nvs, cfg_e(ff12_native2_opt, "FF12_NATIVE2"), ff12_gpu_busy_opt, ff12_gfxq_on,
         cfg_b(ff12_gpu_lazywt, "FF12_LAZYWT", FF12_DEF_LAZYWT), cfg_o(ff12_texpool, "FF12_TEXPOOL", FF12_DEF_TEXPOOL),
         cfg_o(ff12_gsmem, "FF12_GSMEM", FF12_DEF_GSMEM), cfg_b(ff12_gpu_clutrun, "FF12_CLUTRUN", FF12_DEF_CLUTRUN),
@@ -1047,7 +1141,7 @@ static void ff12_config(void)
         cfg_o(ff12_gpu_shufsweep, "FF12_SHUFSWEEP", FF12_DEF_SHUFSWEEP), cfg_o(ff12_cenv_opt, "FF12_CENV", FF12_DEF_CENV),
         cfg_o(ff12_cenvn_opt, "FF12_CENVN", FF12_DEF_CENVN),
         (ff12_gpu_c3_on(), ff12_c3), ff12_gpu_postn_on(), cfg_o(ff12_gpu_clutatlas, "FF12_CLUTATLAS", FF12_DEF_CLUTATLAS), ff12_dmaoff,
-        cfg_o(ff12_cchar_opt, "FF12_CCHAR", FF12_DEF_CCHAR));
+        cfg_o(ff12_cchar_opt, "FF12_CCHAR", FF12_DEF_CCHAR), cfg_o(ff12_cchar3_opt, "FF12_CCHAR3", FF12_DEF_CCHAR3));
 }
 #ifdef HLE_VITA
 /* the core's Vita options this game defaults (defaults reset 2026-10-23; args.txt overrides them: --paced 0,
@@ -1106,6 +1200,11 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     }
     if (!strcmp(argv[*i], "--gpuprof") && *i + 1 < argc) { ff12_gsp_gpuprof = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--eeprof") && *i + 1 < argc) { ff12_eep_hz = atoi(argv[++*i]); return 1; }   /* (Vita, ff12_eep.h) */
+    if (!strcmp(argv[*i], "--spufast") && *i + 1 < argc) { extern int hle_x_set(const char *, int); hle_x_set("spufast", atoi(argv[++*i])); return 1; }   /* (core hle_spu2.c: x_spufast) */
+    if (!strcmp(argv[*i], "--gfxspin") && *i + 1 < argc) { ff12_gfxq_spin = atoi(argv[++*i]); return 1; }   /* (vita/ff12_gfxq.c) */
+    if (!strcmp(argv[*i], "--gfxqkb") && *i + 1 < argc) { ff12_gfxq_kb = atoi(argv[++*i]); return 1; }   /* (vita/ff12_gfxq.c) */
+    if (!strcmp(argv[*i], "--vu0cull") && *i + 1 < argc) { extern int ff12_vu0cull_on; ff12_vu0cull_on = atoi(argv[++*i]); return 1; }   /* (ff12_vu0cull.c) */
+    if (!strcmp(argv[*i], "--ncull") && *i + 1 < argc) { extern int ff12_ncull_on; ff12_ncull_on = atoi(argv[++*i]); return 1; }   /* (ff12_ncull.c) */
     if (!strcmp(argv[*i], "--dmaoff") && *i + 1 < argc) { ff12_dmaoff = atoi(argv[++*i]); return 1; }   /* (ff12_cenv.h) */
     if (!strcmp(argv[*i], "--gspskip") && *i + 1 < argc) {
         if (!ff12_gsp_parse_skip(argv[++*i])) LOG("--gspskip %s: not understood (<img hex>@<entry hex>[,...])\n", argv[*i]);
@@ -1137,6 +1236,10 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     if (!strcmp(argv[*i], "--cenvn") && *i + 1 < argc) { ff12_cenvn_opt = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--cchar") && *i + 1 < argc) { ff12_cchar_opt = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--ccharmb") && *i + 1 < argc) { ff12_cchar_mb = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--cchar3") && *i + 1 < argc) { ff12_cchar3_opt = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--cchar3mb") && *i + 1 < argc) { ff12_cchar3_mb = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--uicache") && *i + 1 < argc) { ff12_uicache_opt = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--uicachemb") && *i + 1 < argc) { ff12_uicache_mb = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--b2tex") && *i + 1 < argc) { extern int ff12_b2tex; ff12_b2tex = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--b2texmb") && *i + 1 < argc) { extern int ff12_b2tex_mb; ff12_b2tex_mb = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--flushwhy") && *i + 1 < argc) { extern int ff12_gpu_flushwhy; ff12_gpu_flushwhy = atoi(argv[++*i]); return 1; }

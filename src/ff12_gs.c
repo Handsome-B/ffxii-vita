@@ -1116,12 +1116,73 @@ static int lazyq(void)
    GPU (pending or written at once); tpath / tord: its PATH and number there (--b2tex: also run late for a deferred
    transfer, its registers set as they were) */
 static int usk_try(int tpath, uint32_t tord);
+/* debug: FF12_USKLOG=<first frame>:<frames>[,...] (up to 4 windows): each host -> local transfer's end with its
+   --upskip verdict (USKLOG lines: the source tag, PATH, destination, hash, the check's verdict ff12_usk_why (-1: not
+   checked), the record's and the block's generations, the generation it wrote) */
+static int usk_lw = -1;
+static uint32_t usk_lrG, usk_lwG;
+static int usk_logon(void)
+{
+    static int nw = -1;
+    static long long from[4], upto[4];
+    if (nw < 0) {
+        const char *e = getenv("FF12_USKLOG");
+        for (nw = 0; e && *e && nw < 4; nw++) {
+            const char *c = strchr(e, ':'), *n = strchr(e, ',');
+            from[nw] = atoll(e);
+            upto[nw] = from[nw] + (c && (!n || c < n) ? atoll(c + 1) : 2);
+            e = n ? n + 1 : NULL;
+        }
+    }
+    for (int i = 0; i < nw; i++)
+        if ((long long)hle_frame >= from[i] && (long long)hle_frame < upto[i]) return 1;
+    return 0;
+}
+static void usk_log(const char *what, uint64_t bb, uint64_t pos, uint64_t rg, int path, int hk, uint64_t H, uint32_t G)
+{
+    if (!usk_logon()) return;
+    extern const char *ff12_gsp_tag_name(uint16_t tag, char *b, size_t n);
+    char nm[96];
+    LOG("USKLOG f%llu %s %s p%d dst %04x bw %u psm %u (%u,%u) %ux%u H %016llx%s why %d rG %u wG %u G %u\n",
+        (unsigned long long)hle_frame, what, ff12_gsp_on ? ff12_gsp_tag_name(ff12_gsp_tag, nm, sizeof nm) : "-", path,
+        (unsigned)((bb >> 32) & 0x3FFF), (unsigned)((bb >> 48) & 63), (unsigned)((bb >> 56) & 63),
+        (unsigned)((pos >> 32) & 2047), (unsigned)((pos >> 48) & 2047), (unsigned)(rg & 4095), (unsigned)((rg >> 32) & 4095),
+        (unsigned long long)H, hk ? "" : "?", usk_lw, usk_lrG, usk_lwG, G);
+}
 static int usk_live;                               /* --upskip: the transfer in progress is skipped (data captured only) */
+/* --upskip 3: the transfer in progress would be skipped (as 2): it is taken, and its result compared with what was
+   there before (the skip's prediction: nothing changes); usk_cH: the record's hash (a skip needs it at the end) */
+static int usk_chk, usk_cn;
+static uint64_t usk_cH;
+static uint32_t *usk_cpre, *usk_cpost;
+#define USK_CMAX (1 << 20)
+uint64_t ff12_usk_cst[4];                          /* [0] compared, [1] mismatches, [2] not compared (other data at the
+                                                      end: no skip), [3] not compared (incomplete, too large) */
+int ff12_gpu_usk_snap(uint64_t bb, uint64_t pos, uint64_t rg, uint32_t *px, int max, int pre);
+static void usk_check_end(uint64_t bb, uint64_t pos, uint64_t rg, int hok, uint64_t H)
+{
+    usk_chk = 0;
+    if (!hok || H != usk_cH) { ff12_usk_cst[2]++; return; }
+    int n = ff12_gpu_usk_snap(bb, pos, rg, usk_cpost, USK_CMAX, 0);
+    if (n < 0) { ff12_usk_cst[3]++; return; }
+    ff12_usk_cst[0]++;
+    if (n == usk_cn && !memcmp(usk_cpre, usk_cpost, (size_t)n * 4)) return;
+    int at = 0;
+    while (at < n && at < usk_cn && usk_cpre[at] == usk_cpost[at]) at++;
+    if (ff12_usk_cst[1]++ < 20)
+        LOG("GS upskip check f%llu: MISMATCH dst %04x bw %u psm %u (%u,%u) %ux%u: %d / %d words, first at %d (%08x -> %08x)\n",
+            (unsigned long long)hle_frame, (unsigned)((bb >> 32) & 0x3FFF), (unsigned)((bb >> 48) & 63),
+            (unsigned)((bb >> 56) & 63), (unsigned)((pos >> 32) & 2047), (unsigned)((pos >> 48) & 2047),
+            (unsigned)(rg & 4095), (unsigned)((rg >> 32) & 4095), usk_cn, n, at, at < usk_cn ? usk_cpre[at] : 0u,
+            at < n ? usk_cpost[at] : 0u);
+}
 static uint32_t cap_G;                             /* --upskip: the write generation of the capture's TRXDIR (0: none) */
 static void trx_dir0(int tpath, uint32_t tord)
 {
     uint64_t bb = gs_regs.bitbltbuf, rg = gs_regs.trxreg;
     cap_G = 0;
+    usk_lw = -1;
+    if (usk_chk) { usk_chk = 0; ff12_usk_cst[3]++; }   /* (--upskip 3: the one before never completed) */
     if (usk_try(tpath, tord)) return;
     ff12_gpu_mem_written((uint32_t)((bb >> 32) & 0x3FFF), (uint32_t)((bb >> 48) & 63), (int)((bb >> 56) & 63), trx_x,
                          trx_y, (int)(rg & 4095), (int)((rg >> 32) & 4095));
@@ -1490,7 +1551,14 @@ void gs_b2t_need_all(int why)
    versions (no texture invalidation, no render-target page re-uploads), no swizzle, no pending transfer. Its data are
    captured only; at the end the hint is taken (all of the data from that PATH) and everything checked again with the
    hash (at the TRXDIR the hint is often not there yet: the producer has not seen the data), else (and when
-   another TRXDIR comes first) the GS model takes it as b2t_abort does: as a transfer begun then, with its data. */
+   another TRXDIR comes first) the GS model takes it as b2t_abort does: as a transfer begun then, with its data.
+   --upskip 2: as 1, and the destination's record may hold on a render target's page (whole blocks written through)
+   and the records are set-associative (ff12_gpu.c). --upskip 3 (host check of 2; it reads targets back, slow): every
+   transfer 2 would skip is taken, and
+   memory's blocks it writes, the target pages it writes and those pages' bookkeeping (owner, page_mblk / page_pblk)
+   are compared before and after with what the skip would leave (GS upskip 3 line: MISMATCHES, first 20 logged). The
+   content hint is --intake's hash of the bytes (made on the producer side; for a --cchar3 / --uicache REF hit the
+   producer hashes - or, --intake 2, compares with its copy - the bytes the VIF1 side replays from its store). */
 int ff12_upskip = -1;
 uint64_t ff12_usk_st[6];                           /* [0] skipped, [1] their bytes, [2] taken late (end: other data),
                                                       [3] taken late (incomplete) */
@@ -1513,7 +1581,22 @@ static int usk_try(int tpath, uint32_t tord)
     if (!hk) ff12_usk_st[5]++;
     if (n > cap_max) { free(cap); cap = malloc(n); cap_max = cap ? n : 0; }
     if (!cap) return 0;
-    if (!ff12_gpu_upskip_ok(bb, pos, rg, H, hk)) return 0;
+    if (!ff12_gpu_upskip_ok(bb, pos, rg, H, hk)) {
+        extern int ff12_usk_why;
+        extern uint32_t ff12_usk_wG, ff12_usk_rG;
+        usk_lw = ff12_usk_why; usk_lrG = ff12_usk_rG; usk_lwG = ff12_usk_wG;
+        return 0;
+    }
+    if (ff12_upskip == 3) {                        /* the check: taken, the result compared at its end */
+        extern uint64_t ff12_usk_rH;
+        usk_cH = ff12_usk_rH;
+        if (!usk_cpre) { usk_cpre = malloc((size_t)USK_CMAX * 4); usk_cpost = malloc((size_t)USK_CMAX * 4); }
+        usk_cn = usk_cpre && usk_cpost ?ff12_gpu_usk_snap(bb, pos, rg, usk_cpre, USK_CMAX, 1) : -1;
+        if (usk_cn < 0) ff12_usk_cst[3]++;
+        else usk_chk = 1;
+        usk_lw = 0;
+        return 0;
+    }
     cap_len = n; cap_n = 0; cap_bb = bb; cap_rg = rg; cap_pos = pos;
     cap_path = tpath; cap_ord = tord; cap_pure = 1;
     cap_defer = 0;
@@ -1554,9 +1637,13 @@ static void usk_finish(void)
     uint64_t H2;
     if (cap_pure && ff12_intake_take(cap_path, cap_ord, cap_bb, cap_pos, cap_rg, cap_len, &H2) &&
         ff12_gpu_upskip_ok(cap_bb, cap_pos, cap_rg, H2, 1)) {   /* (checked again: anything in between counts) */
+        extern void ff12_gpu_upskip_apply(void);
+        if (ff12_upskip >= 2) ff12_gpu_upskip_apply();
         usk_live = 0;
         ff12_usk_st[0]++;
         ff12_usk_st[1] += cap_len;
+        usk_lw = 0;
+        usk_log("skip", cap_bb, cap_pos, cap_rg, cap_path, 1, H2, 0);
         cap_len = 0;
         if (cap_ref) { ff12_tm_unref(cap_ref); cap_ref = NULL; }
         trx_active = 0;
@@ -2153,6 +2240,7 @@ static void trx_data(const uint8_t *p, uint32_t nbytes)
         else if (ff12_intake_on()) {               /* the hash the producer made of these bytes, if it did */
             ff12_img_hint_ok = cap_pure && ff12_intake_take(cap_path, cap_ord, bb, pos, rg, len, &ff12_img_hint);
             ff12_in_trx[ff12_img_hint_ok ? 3 : 4]++;
+            usk_log(usk_chk ? "chk" : "take", bb, pos, rg, cap_path, ff12_img_hint_ok, ff12_img_hint, cap_G);
             if (ff12_img_hint_ok && cap_G && ff12_upskip > 0 && !b2t_on()) {   /* --upskip: what the destination holds */
                 extern void ff12_gpu_upskip_note(uint64_t bb, uint64_t pos, uint64_t rg, uint64_t H, uint32_t G);
                 ff12_gpu_upskip_note(bb, pos, rg, ff12_img_hint, cap_G);
@@ -2164,8 +2252,9 @@ static void trx_data(const uint8_t *p, uint32_t nbytes)
         ff12_gpu_image((uint32_t)((bb >> 32) & 0x3FFF), (uint32_t)((bb >> 48) & 63), (int)((bb >> 56) & 63),
                        (int)((pos >> 32) & 2047), (int)((pos >> 48) & 2047), (int)(rg & 4095), (int)((rg >> 32) & 4095), cd,
                        len);
+        int chk_hok = cap_pure && ff12_img_hint_ok;    /* (--upskip 3) */
         ff12_img_hint_ok = 0;
-        if (cap_defer) {                           /* the data becomes a pending transfer (a new capture buffer; by
+        if (cap_defer) {                          /* the data becomes a pending transfer (a new capture buffer; by
                                                       reference: the copy's reference goes with it) */
             cap_defer = 0;
             trx_active = 0;
@@ -2177,6 +2266,7 @@ static void trx_data(const uint8_t *p, uint32_t nbytes)
             }
         } else if (ref) ff12_tm_unref(ref);
         ff12_gpu_trx_done();
+        if (usk_chk) usk_check_end(bb, pos, rg, chk_hok, ff12_img_hint);   /* (--upskip 3) */
     }
 }
 static void trx_data_mem(const uint8_t *p, uint32_t nbytes)

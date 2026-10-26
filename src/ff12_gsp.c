@@ -15,6 +15,7 @@ uint16_t ff12_gsp_src, ff12_gsp_last, ff12_gsp_tag = GSP_OUT, ff12_gsp_dtag = 0x
 uint64_t ff12_gsp_nsplit;
 int ff12_eep_hz;                                   /* --eeprof N (ff12_eep.h) */
 volatile uint8_t ff12_eep_wait;
+volatile uint8_t ff12_eep_sub;
 #ifdef HLE_VITA
 int ff12_gfxq_split(uint64_t v[8]);                /* ff12_gfxq.c: the threads' cumulative times (us) */
 void be_gpu_split(uint64_t v[2]);                  /* ff12_gpu_gxm.c: GPU busy, the GS thread's GPU waits (us) */
@@ -412,6 +413,7 @@ static const char *tag_name(uint16_t tag, char *b, size_t n)
                   !kind ? (prog[s].nat ? " N" : " T") : "");
     return b;
 }
+const char *ff12_gsp_tag_name(uint16_t tag, char *b, size_t n) { return tag_name(tag, b, n); }   /* (debug logs) */
 static const char *const pt_name[8] = {"pt", "ln", "ls", "tri", "strip", "fan", "spr", "?"};
 static void state_line(long long from, const char *what, uint32_t pk, uint64_t frame, uint64_t t0, uint64_t alpha,
                        uint64_t test, uint64_t prims, uint64_t px, const char *tail)

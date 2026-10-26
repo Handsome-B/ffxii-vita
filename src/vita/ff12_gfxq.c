@@ -31,7 +31,7 @@
 #include "ff12_eep.h"
 #include "ff12_cenv.h"
 
-#define Q_BYTES (16u << 20)
+#define Q_BYTES (16u << 20)                        /* a ring's bytes (the game's ring: --gfxqkb) */
 #define Q_CHUNK (256u << 10)                       /* data bytes per record at most */
 #define GQ_AHEAD 2                                 /* presents the game may queue before it waits */
 enum { R_WRAP, R_DATA, R_TAG, R_PRESENT, R_GIF, R_PATH1, R_NVS, R_FRAME, R_NVS2, R_BATCH, R_GIFREF, R_B2, R_STORE, R_CENV,
@@ -58,7 +58,8 @@ static inline void mb(void) { __sync_synchronize(); }
 /* ------------------------------------------------------------------ a ring: one producer, one consumer */
 typedef struct {
     uint8_t *buf;
-    volatile uint32_t head, tail;                  /* bytes written / taken, modulo 2^32 (Q_BYTES divides it) */
+    uint32_t size;                                 /* a power of two */
+    volatile uint32_t head, tail;                  /* bytes written / taken, modulo 2^32 (size divides it) */
     volatile int cons_sleep, prod_sleep;
     SceUID sem_data, sem_space;
     uint64_t waits, wait_us, bytes, recs;          /* the producer's waits for room; what went through */
@@ -67,14 +68,15 @@ typedef struct {
 static Q q1, q2;                                   /* the game -> the VIF1 thread; the VIF1 thread -> the GS thread */
 static volatile int q_stop;
 
-static int q_init(Q *q, const char *name)
+static int q_init(Q *q, const char *name, uint32_t size)
 {
-    q->buf = memalign(64, Q_BYTES);
+    q->size = size;
+    q->buf = memalign(64, size);
     q->sem_data = sceKernelCreateSema(name, 0, 0, 1, NULL);
     q->sem_space = sceKernelCreateSema(name, 0, 0, 1, NULL);
     return q->buf && q->sem_data >= 0 && q->sem_space >= 0;
 }
-static int q_room(const Q *q, uint32_t need) { return Q_BYTES - (q->head - q->tail) >= need; }
+static int q_room(const Q *q, uint32_t need) { return q->size - (q->head - q->tail) >= need; }
 static void q_wait_room(Q *q, uint32_t need)
 {
     if (q_room(q, need)) return;
@@ -95,20 +97,30 @@ static void q_wait_room(Q *q, uint32_t need)
     if (q == &q1) ff12_eep_wait = 0;
     if (vp >= 0) ff12_v1p_leave(vp);
 }
-static void q_wake(Q *q) { mb(); if (q->cons_sleep) sceKernelSignalSema(q->sem_data, 1); }
+static void q_wake(Q *q)
+{
+    mb();
+    if (q->cons_sleep) {
+        if (q != &q1) { sceKernelSignalSema(q->sem_data, 1); return; }   /* (ring 2: the VIF1 thread's) */
+        uint8_t s = ff12_eep_sub;                  /* (--eeprof: the game's wake-up system call) */
+        ff12_eep_sub = EEP_S_QWAIT;
+        sceKernelSignalSema(q->sem_data, 1);
+        ff12_eep_sub = s;
+    }
+}
 /* room for a record of `bytes` (header included, a multiple of 64) at the head, contiguous */
 static Rec *q_reserve(Q *q, uint32_t bytes)
 {
-    uint32_t to_end = Q_BYTES - q->head % Q_BYTES;
+    uint32_t to_end = q->size - q->head % q->size;
     if (to_end < bytes) {                          /* the rest of the ring is skipped */
         q_wait_room(q, to_end);
-        ((Rec *)(q->buf + q->head % Q_BYTES))->kind = R_WRAP;
+        ((Rec *)(q->buf + q->head % q->size))->kind = R_WRAP;
         mb();
         q->head += to_end;
         q_wake(q);
     }
     q_wait_room(q, bytes);
-    return (Rec *)(q->buf + q->head % Q_BYTES);
+    return (Rec *)(q->buf + q->head % q->size);
 }
 static void q_publish(Q *q, uint32_t bytes)
 {
@@ -163,7 +175,9 @@ static const Rec *q_next(Q *q)
     for (;;) {
         uint32_t t = q->tail;
         if (q->head == t) {
-            for (int spin = 0; spin < 2000 && q->head == t; spin++) cpu_yield();
+            extern int ff12_gfxq_spin;             /* --gfxspin: the VIF1 thread spins longer before it sleeps */
+            int nspin = q == &q1 ? ff12_gfxq_spin : 2000;
+            for (int spin = 0; spin < nspin && q->head == t; spin++) cpu_yield();
             if (q->head == t) {
                 if (q_stop) return NULL;
                 q->cons_sleep = 1;
@@ -174,10 +188,10 @@ static const Rec *q_next(Q *q)
             }
         }
         mb();                                      /* the record's bytes after its head */
-        const Rec *r = (const Rec *)(q->buf + t % Q_BYTES);
+        const Rec *r = (const Rec *)(q->buf + t % q->size);
         if (r->kind == R_WRAP) {
             mb();
-            q->tail = t + (Q_BYTES - t % Q_BYTES);
+            q->tail = t + (q->size - t % q->size);
             mb();
             if (q->prod_sleep) { q->prod_sleep = 0; sceKernelSignalSema(q->sem_space, 1); }
             continue;
@@ -466,7 +480,10 @@ static int gq_start(void)
     if (started) return 1;
     if (failed) return 0;
     int split = ff12_gfxq_on == 2;
-    int ok = q_init(&q1, "ff12_q1") && (!split || q_init(&q2, "ff12_q2"));
+    extern int ff12_gfxq_kb;                       /* --gfxqkb: the game's ring (a power of two, 1 MB at least) */
+    uint32_t q1b = 1u << 20;
+    while (q1b < (uint32_t)ff12_gfxq_kb << 10 && q1b < Q_BYTES) q1b <<= 1;
+    int ok = q_init(&q1, "ff12_q1", q1b) && (!split || q_init(&q2, "ff12_q2", Q_BYTES));
     sem_present = sceKernelCreateSema("ff12_present", 0, 0, 1, NULL);
     if (ok && split) {
         th_gs = sceKernelCreateThread("ff12_gs", gs_main, 0x10000100, 4 << 20, 0, SCE_KERNEL_CPU_MASK_USER_2, NULL);
@@ -489,10 +506,19 @@ static int gq_start(void)
 
 /* ------------------------------------------------------------------ the game's thread */
 /* hle_pack_gfx's channels 1 and 2 when the threads are on: 1 = queued */
+static uint64_t put_by_id[8];                      /* (stats) data bytes queued by the DMA tag id before them */
+static unsigned put_id;
+static uint64_t put_ref_kind[3];
+static uint32_t put_tagcmd;
+static uint64_t put_ref_cmd[128][3];               /* (stats) by the first VIF code, then UNPACK / DIRECT / other next */
 int ff12_gfxq_put(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n)
 {
     if (!ff12_gfxq_on || !gq_start()) return 0;
     if (tag) {
+        put_id = (tag[3] >> 4) & 7u;
+        uint32_t w2, w3;                           /* (stats) the tag's VIF codes: the second, else the first */
+        memcpy(&w2, tag + 8, 4); memcpy(&w3, tag + 12, 4);
+        put_tagcmd = ((w3 >> 24) & 0x7Fu) ? (w3 >> 24) & 0x7Fu : (w2 >> 24) & 0x7Fu;
         uint8_t *bd = bat_item(&q1, &b1, R_TAG, (uint32_t)ch, 16, 0, hle_frame);
         if (bd) { memcpy(bd, tag, 16); return 1; }
         Rec *r = q_reserve(&q1, rec_bytes(16));
@@ -501,20 +527,32 @@ int ff12_gfxq_put(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n)
         q_publish(&q1, rec_bytes(16));
         return 1;
     }
+    put_by_id[put_id] += 16ull * n;
+    if (put_id == 3) {                             /* (stats) a REF's data by its first VIF code: DIRECT, UNPACK, other */
+        uint32_t cmd = put_tagcmd;
+        put_ref_kind[cmd == 0x50 || cmd == 0x51 ? 0 : cmd >= 0x60 ? 1 : 2] += 16ull * n;
+        put_ref_cmd[cmd][0] += 16ull * n;
+    }
     while (n) {
         uint32_t k = n < Q_CHUNK / 16 ? n : Q_CHUNK / 16;
         uint8_t *bd = bat_item(&q1, &b1, R_DATA, (uint32_t)ch, 16 * k, (uint64_t)(uintptr_t)data, hle_frame);
         if (bd) {                                  /* (--vif1fast: the copy's content named, in the item's pad) */
+            uint8_t es = ff12_eep_sub;
+            ff12_eep_sub = EEP_S_COPY;
             memcpy(bd, data, 16 * (size_t)k);
-            if (k == n) ((Item *)bd - 1)->pad = ff12_chunk_note(data, bd, 16 * k);
+            ff12_eep_sub = es;
+            if (k == n) { EEP_SUB(EEP_S_NOTE); ((Item *)bd - 1)->pad = ff12_chunk_note(data, bd, 16 * k); EEP_SUB_END(); }
             data += 16 * (size_t)k;
             n -= k;
             continue;
         }
         Rec *r = q_reserve(&q1, rec_bytes(16 * k));
         r->kind = R_DATA; r->a = (uint32_t)ch; r->nb = 16 * k; r->frame = hle_frame; r->b = (uint64_t)(uintptr_t)data;
+        uint8_t es = ff12_eep_sub;
+        ff12_eep_sub = EEP_S_COPY;
         memcpy(r + 1, data, 16 * (size_t)k);
-        r->pad = k == n ? ff12_chunk_note(data, (const uint8_t *)(r + 1), 16 * k) : 0;
+        ff12_eep_sub = es;
+        { EEP_SUB(EEP_S_NOTE); r->pad = k == n ? ff12_chunk_note(data, (const uint8_t *)(r + 1), 16 * k) : 0; EEP_SUB_END(); }
         q_publish(&q1, rec_bytes(16 * k));
         data += 16 * (size_t)k;
         n -= k;
@@ -568,6 +606,19 @@ int hle_pack_present_async(void (*fn)(void))
         if (ff12_gfxq_batch)
             LOG("GS threads: --gfxbatch: %llu batch records, %llu items\n", (unsigned long long)bat_recs,
                 (unsigned long long)bat_items);
+        LOG("GS threads: queued data by the tag before it (MB): refe %llu cnt %llu next %llu ref %llu refs %llu call %llu ret %llu end %llu\n",
+            (unsigned long long)(put_by_id[0] >> 20), (unsigned long long)(put_by_id[1] >> 20), (unsigned long long)(put_by_id[2] >> 20),
+            (unsigned long long)(put_by_id[3] >> 20), (unsigned long long)(put_by_id[4] >> 20), (unsigned long long)(put_by_id[5] >> 20),
+            (unsigned long long)(put_by_id[6] >> 20), (unsigned long long)(put_by_id[7] >> 20));
+        LOG("GS threads: REF data by the tag's VIF code (MB): DIRECT %llu, UNPACK %llu, other %llu\n",
+            (unsigned long long)(put_ref_kind[0] >> 20), (unsigned long long)(put_ref_kind[1] >> 20),
+            (unsigned long long)(put_ref_kind[2] >> 20));
+        memset(put_by_id, 0, sizeof put_by_id);
+        memset(put_ref_kind, 0, sizeof put_ref_kind);
+        for (int k = 0; k < 128; k++)
+            if ((put_ref_cmd[k][0] | put_ref_cmd[k][1] | put_ref_cmd[k][2]) >> 20)
+                LOG("GS threads: REF data, tag VIF code %02x: %llu MB\n", k, (unsigned long long)(put_ref_cmd[k][0] >> 20));
+        memset(put_ref_cmd, 0, sizeof put_ref_cmd);
         tst_log("VIF1", &st_vif);
         if (ff12_gs_fwd) tst_log("GS", &st_gs);
         waits = wait_us = 0;

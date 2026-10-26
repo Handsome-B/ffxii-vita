@@ -151,6 +151,8 @@ HOOK(0026a920, ff12_c_mapsetup)                     /* the map object's one-time
 HOOK(001a3d50, ff12_c_charpass)                     /* character pass (ctx 0x475b90): GS context, render pool walk */
 HOOK(001a01d0, ff12_c_charobj)                      /* one render object (obj, a1, pass) */
 HOOK(0019e198, ff12_c_charbuild)                    /* character builder (obj, obj, root, rec, bones, t1, pass) */
+HOOK(00325040, ff12_ui_stage)                       /* the UI stage (from fn_001808f0): --uicache */
+HOOK(002c9a80, ff12_fx_draw)                        /* an effect's draw: --uicache */
 HOOK(0026c7b0, ff12_c_texbind)                      /* env texture bind (desc, variant, ctx, out, cache) */
 HOOK(0025d518, ff12_c_kick)                         /* the packet kick: every builder's scratchpad chunk */
 HOOK(0037f5f8, ff12_c_caster)                       /* one shadow caster's silhouette */
