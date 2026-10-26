@@ -2360,6 +2360,27 @@ uint64_t gs_clut_noflush;                          /* CLUT loads that left the q
 typedef struct { uint64_t key, nkey; uint32_t v[256]; } ClutMemo;
 static ClutMemo clut_memo[CLUT_MEMO];
 uint64_t gs_clut_memo[2];                          /* --texpool: CLUT loads remembered, not */
+/* --clutfast 1 (host FF12_CLUTFAST=1, default 0), two parts, both exact:
+   - a remembered load (memo key: content name, CPSM, size, CSA) that the CLUT buffer took, or held already, while no
+     load changed the buffer since (gs_clut_ver as then) holds the buffer as that load leaves it: the same load again
+     changes nothing - no copy, no compare of its entries (the last CLF_N such loads are kept);
+   - a CSM1 load (CT32 / CT24 / CT16 / CT16S) read from GS memory is kept by its place (CBP, CPSM, size: clut_loc) with
+     the write generation after it (ff12_gpu_gen_now); a load from that place whose blocks are still memory's, with no
+     pending copy and nothing written since (ff12_gpu_clut_loc_ok) reads the same entries: taken from the record, no
+     probe, no memory read (the CLUTs on a target's pages: their blocks get no content name, every frame's draws there
+     make the memo miss). The memo is filled as the read would fill it.
+   2: both done as before as well and checked against it (CLUTFAST line: mismatches must stay 0) */
+int ff12_clutfast = -1;
+#define CLF_N 8
+static uint64_t clf_key[CLF_N];
+static uint32_t clf_ver[CLF_N];
+static unsigned clf_next;
+#define CLOC_N 1024
+typedef struct { uint32_t G, cbp; int cpsm, n; uint32_t v[256]; } ClutLoc;
+static ClutLoc clut_loc[CLOC_N];
+uint64_t gs_clf[8];                                /* --clutfast: loads known the same, compared, checked, mismatches;
+                                                      taken by place, checked, mismatches */
+static const uint8_t clut16_is[2][256] = {{0}, {[0 ... 255] = 1}};   /* (a load's 16-bit flags: 0 or 1 for all) */
 /* --csm2ovl 1 (host FF12_CSM2OVL=1, default 0): a CSM2 CLUT load draws the queued batch first only when that batch may
    draw on the pages the load reads (the CSM1 loads' rule; the light masks' casters load a CSM2 CLUT with each TEX0),
    else the batch stays and is drawn first only if the CLUT then changes; default 0: every CSM2 load draws it first */
@@ -2370,6 +2391,7 @@ uint64_t ff12_csm2ovl_kept, ff12_csm2ovl_why[5];
 static void clut_load(uint64_t tex0)
 {
     PZ_SCOPE(gsclut);
+    if (ff12_clutfast < 0) { const char *e = getenv("FF12_CLUTFAST"); ff12_clutfast = e ? atoi(e) : 0; }
     uint32_t cld = (uint32_t)(tex0 >> 61) & 7, cbp = (uint32_t)(tex0 >> 37) & 0x3FFF;
     int psm = (int)((tex0 >> 20) & 63), cpsm = (int)((tex0 >> 51) & 15), csm = (int)((tex0 >> 55) & 1);
     int csa = (int)((tex0 >> 56) & 31);
@@ -2443,6 +2465,8 @@ static void clut_load(uint64_t tex0)
     const int b0 = base & 255;
     const uint8_t f16 = !(cpsm == CT32 || cpsm == CT24);
     uint32_t ne[256];
+    const uint32_t *src = ne;                        /* the new values (ne, or the memo's own) */
+    uint64_t ckey = 0;                               /* --clutfast: the memo key of the values (0: none) */
     /* --texpool: GS memory's blocks there have content names; a load from the same contents with the same layout gives
        the same entries (remembered): no read, so no swizzle of the pending transfers below */
     extern uint64_t ff12_gpu_mem_name(uint32_t bp, uint32_t bw, int psm, int w, int h);
@@ -2457,13 +2481,32 @@ static void clut_load(uint64_t tex0)
         uint64_t key = nm ^ ((uint64_t)cpsm << 1 | (uint64_t)n << 8 | (uint64_t)base << 20) * 0x9E3779B97F4A7C15ull;
         cm = &clut_memo[(key >> 40) & (CLUT_MEMO - 1)];
         if (cm->key == key) {
-            memcpy(ne, cm->v, (size_t)n * sizeof ne[0]);
+            src = cm->v;
+            ckey = key;
             gs_clut_memo[0]++;
             goto have;
         }
         cm->key = 0;
         cm->nkey = key;
         gs_clut_memo[1]++;
+    }
+    ClutLoc *L = NULL;                               /* --clutfast: the load's place (its record) */
+    int lhit = 0;
+    if (ff12_clutfast > 0 && ff12_gpu_on && !csm && !dlin && (n == 256 || n == 16) &&
+        (cpsm == CT32 || cpsm == CT24 || cpsm == CT16 || cpsm == CT16S)) {
+        uint32_t la[4];                              /* its blocks: CT32 16 x 16 cbp + 0 .. 3, CT16 16 x 16 cbp + 0 .. 1,
+                                                        8 x 2 cbp (bt32 / bt16 / bt16s at the origin) */
+        int lnb = n == 16 ? 1 : f16 ? 2 : 4;
+        for (int k = 0; k < lnb; k++) la[k] = (cbp + (uint32_t)k) & 0x3FFFu;
+        extern int ff12_gpu_clut_loc_ok(const uint32_t *a, int nb, uint32_t G);
+        L = &clut_loc[(((cbp ^ (uint32_t)cpsm << 14 ^ (uint32_t)n << 18) * 0x9E3779B1u) >> 22) % CLOC_N];
+        lhit = L->G && L->cbp == cbp && L->cpsm == cpsm && L->n == n && ff12_gpu_clut_loc_ok(la, lnb, L->G);
+        if (lhit && ff12_clutfast == 1) {
+            src = L->v;
+            gs_clf[4]++;
+            if (cm) { memcpy(cm->v, L->v, (size_t)n * sizeof L->v[0]); cm->key = cm->nkey; ckey = cm->key; }
+            goto have;
+        }
     }
     extern void ff12_gpu_why(const char *);
     ff12_gpu_why("clut");
@@ -2512,26 +2555,47 @@ static void clut_load(uint64_t tex0)
                                                 : 0x80000000u | rd_pix(cpsm, cbp, csm ? (uint32_t)((gs_regs.texclut >> 0) & 63) : 1, x, y);
         ne[i] = v;
     }
-    if (cm && !gpu) { memcpy(cm->v, ne, (size_t)n * sizeof ne[0]); cm->key = cm->nkey; }
+    if (cm && !gpu) { memcpy(cm->v, ne, (size_t)n * sizeof ne[0]); cm->key = cm->nkey; ckey = cm->key; }
+    if (lhit) { gs_clf[5]++; gs_clf[6] += gpu || memcmp(ne, L->v, (size_t)n * sizeof ne[0]) != 0; }   /* (2: the check) */
+    if (L && !gpu) {                                 /* (--clutfast: the place's record, at the generation after it) */
+        extern uint32_t ff12_gpu_gen_now(void);
+        L->cbp = cbp; L->cpsm = cpsm; L->n = n;
+        memcpy(L->v, ne, (size_t)n * sizeof ne[0]);
+        L->G = ff12_gpu_gen_now();
+    } else if (L) L->G = 0;
 have:;
     int gold = 0;                                    /* --gpureint: entries of this load the GPU held (placeholders) */
     extern int ff12_gpu_clut_gpu(int e);
     extern int ff12_gpu_clut_gpu_n(void);
     if (reint && ff12_gpu_clut_gpu_n()) for (int i = 0; i < n && !gold; i++) gold = ff12_gpu_clut_gpu(base + i);
-    int same = !gpu && !gold && !memcmp(ne, gs_clut + b0, (size_t)n * sizeof ne[0]);
-    for (int i = 0; same && i < n; i++) same = gs_clut16[b0 + i] == f16;
+    const int clf = ff12_clutfast > 0 && ckey && !gpu && !gold;   /* (--clutfast: a load it may know) */
+    int known = 0, same;
+    if (clf)
+        for (int i = 0; i < CLF_N && !known; i++) known = clf_key[i] == ckey && clf_ver[i] == gs_clut_ver;
+    if (known && ff12_clutfast == 1) { same = 1; gs_clf[0]++; }
+    else {
+        same = !gpu && !gold && !memcmp(src, gs_clut + b0, (size_t)n * sizeof src[0]) &&
+               !memcmp(gs_clut16 + b0, clut16_is[f16], (size_t)n);
+        if (clf) gs_clf[1]++;
+        if (known) { gs_clf[2]++; gs_clf[3] += !same; }   /* (--clutfast 2: the check) */
+    }
     if (!same) {
-        uint32_t nc[256];                            /* the buffer as it is now with this load's entries */
-        uint8_t nc16[256];
-        memcpy(nc, gs_clut, sizeof nc);
-        memcpy(nc16, gs_clut16, sizeof nc16);
-        memcpy(nc + b0, ne, (size_t)n * sizeof nc[0]);
-        memset(nc16 + b0, f16, (size_t)n);
         extern void ff12_gpu_flush_r(int why);
         extern int ff12_gpu_pending_clut(void);
-        if (pend && ff12_gpu_pending_clut()) ff12_gpu_flush_r(2);   /* (--keynorm 1: a batch without a CLUT stays) */
-        memcpy(gs_clut, nc, sizeof nc);
-        memcpy(gs_clut16, nc16, sizeof nc16);
+        if (pend && ff12_gpu_pending_clut()) {       /* (--keynorm 1: a batch without a CLUT stays) */
+            uint32_t nc[256];                        /* the buffer as it is now with this load's entries (the flush */
+            uint8_t nc16[256];                       /* draws with the old one) */
+            memcpy(nc, gs_clut, sizeof nc);
+            memcpy(nc16, gs_clut16, sizeof nc16);
+            memcpy(nc + b0, src, (size_t)n * sizeof nc[0]);
+            memset(nc16 + b0, f16, (size_t)n);
+            ff12_gpu_flush_r(2);
+            memcpy(gs_clut, nc, sizeof nc);
+            memcpy(gs_clut16, nc16, sizeof nc16);
+        } else {                                     /* (no flush between: the entries in place) */
+            memcpy(gs_clut + b0, src, (size_t)n * sizeof src[0]);
+            memset(gs_clut16 + b0, f16, (size_t)n);
+        }
         extern void ff12_gpu_clut_commit(int n, int base, int gpu);
         if (reint) ff12_gpu_clut_commit(n, base, gpu);
         gs_clut_ver++;
@@ -2539,6 +2603,13 @@ have:;
         extern void ff12_gpu_soft_boundary(void);
         ff12_gpu_soft_boundary();
         gs_clut_noflush++;
+    }
+    if (clf) {                                       /* the buffer holds this load's entries now (at this version) */
+        int k = 0;
+        while (k < CLF_N && clf_key[k] != ckey) k++;
+        if (k == CLF_N) k = (int)(clf_next++ % CLF_N);
+        clf_key[k] = ckey;
+        clf_ver[k] = gs_clut_ver;
     }
 }
 

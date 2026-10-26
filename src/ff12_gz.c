@@ -11,8 +11,53 @@ static uint64_t gz_us[GZ_MAX], gz_n[GZ_MAX], gz_base[GZ_MAX];
 static int gz_nslots = 1, gz_cur;
 static uint64_t gz_t;
 
+#ifndef HLE_VITA
+/* host debug FF12_GZ_IC=1 (with FF12_GSPROF_AT): user-mode instructions instead of microseconds (a perf counter read
+   at each zone change, its own cost taken off); the GL back-end's calls (icb_begin / icb_end in ff12_gpu.c) are a zone
+   of their own, "(back-end)" */
+#include <linux/perf_event.h>
+#include <stdlib.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+int ff12_gz_ic;
+static int gz_fd = -1;
+static uint64_t gz_pair;
+static uint64_t ic_read(void)
+{
+    uint64_t v = 0;
+    if (read(gz_fd, &v, 8) != 8) v = 0;
+    return v;
+}
+void ff12_gz_ic_init(void)
+{
+    const char *e = getenv("FF12_GZ_IC");
+    if (!e || atoi(e) <= 0) return;
+    struct perf_event_attr a;
+    memset(&a, 0, sizeof a);
+    a.type = PERF_TYPE_HARDWARE; a.size = sizeof a; a.config = PERF_COUNT_HW_INSTRUCTIONS;
+    a.exclude_kernel = 1; a.exclude_hv = 1;
+    gz_fd = (int)syscall(SYS_perf_event_open, &a, 0, -1, -1, 0);
+    if (gz_fd < 0) { LOG("GSPROF: FF12_GZ_IC: no perf counter\n"); return; }
+    uint64_t t0 = ic_read();
+    for (int i = 0; i < 1000; i++) (void)ic_read();
+    gz_pair = (ic_read() - t0) / 1001;
+    ff12_gz_ic = 1;
+    LOG("GSPROF: FF12_GZ_IC: instructions by zone (a read counts %llu)\n", (unsigned long long)gz_pair);
+}
+static int be_slot = -1, be_prev = -1;
+void ff12_gz_be(int on)
+{
+    if (!ff12_gz_on || !ff12_gz_ic) return;
+    if (on) { if (be_slot < 0) be_slot = ff12_gz_slot("(back-end)"); be_prev = ff12_gz_begin(be_slot); }
+    else if (be_prev >= 0) { ff12_gz_end(&be_prev); be_prev = -1; }
+}
+#endif
+
 static uint64_t now_us(void)
 {
+#ifndef HLE_VITA
+    if (ff12_gz_ic) { static uint64_t n; n++; return ic_read() - n * gz_pair; }   /* (the reads' own cost off) */
+#endif
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 1000000u + (uint64_t)ts.tv_nsec / 1000u;
@@ -55,13 +100,18 @@ void ff12_gz_report(void)
     uint64_t d[GZ_MAX], all = 0;
     for (int i = 0; i < gz_nslots; i++) { d[i] = gz_us[i] - gz_base[i]; gz_base[i] = gz_us[i]; all += d[i]; }
     char line[1200];
-    int o = snprintf(line, sizeof line, "GSPROF %llu ms (self time by zone):", (unsigned long long)(all / 1000));
+#ifndef HLE_VITA
+    const char *unit = ff12_gz_ic ? "K instructions" : "ms";
+#else
+    const char *unit = "ms";
+#endif
+    int o = snprintf(line, sizeof line, "GSPROF %llu %s (self time by zone):", (unsigned long long)(all / 1000), unit);
     for (int n = 0; n < gz_nslots && o < (int)sizeof line - 80; n++) {
         int best = -1;
         for (int i = 0; i < gz_nslots; i++) if (d[i] && (best < 0 || d[i] > d[best])) best = i;
         if (best < 0 || d[best] < 1000) break;
-        o += snprintf(line + o, sizeof line - (size_t)o, " %s %llu ms (%.1f%%, %llu calls);", gz_name[best],
-                      (unsigned long long)(d[best] / 1000), all ? 100.0 * d[best] / all : 0.0,
+        o += snprintf(line + o, sizeof line - (size_t)o, " %s %llu %s (%.1f%%, %llu calls);", gz_name[best],
+                      (unsigned long long)(d[best] / 1000), unit, all ? 100.0 * d[best] / all : 0.0,
                       (unsigned long long)gz_n[best]);
         d[best] = 0;
     }

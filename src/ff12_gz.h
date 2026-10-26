@@ -12,6 +12,11 @@ int ff12_gz_slot(const char *name);                /* a zone's slot (by name; ma
 int ff12_gz_begin(int slot);                       /* the zone open before (for gz_end) */
 void ff12_gz_end(const int *prev);
 void ff12_gz_report(void);                         /* the self times since the last report, to the log */
+#ifndef HLE_VITA
+extern int ff12_gz_ic;                             /* host FF12_GZ_IC=1: instructions, not microseconds (ff12_gz.c) */
+void ff12_gz_ic_init(void);
+void ff12_gz_be(int on);                           /* (the back-end's calls: a zone of their own) */
+#endif
 
 static inline int ff12_gz_enter(int *slot, const char *name)
 {

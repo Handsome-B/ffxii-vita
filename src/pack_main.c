@@ -620,7 +620,7 @@ void ff12_frame_block(uint64_t prev, uint64_t frame)
             n = 0;
             const char *e = getenv("FF12_GSPROF_AT");
             while (e && *e && n < 16) { at[n++] = atoll(e); e = strchr(e, ','); if (e) e++; }
-            if (n) ff12_gz_on = 1;
+            if (n) { ff12_gz_on = 1; ff12_gz_ic_init(); }
         }
         while (k < n && (long long)hle_frame >= at[k]) {
             LOG("GSPROF at f%llu (since the last)\n", (unsigned long long)hle_frame);
@@ -1106,7 +1106,7 @@ static void ff12_config(void)
         ff12_gpu_shuffle_opt, ff12_gpu_zalways_opt, ff12_native6e8_opt, ff12_gpu_onepass, ff12_texmgr, ff12_gpu_twopass,
         ff12_b2_opt, ff12_gpu_fontcache, ff12_gpu_glyphbatch, ff12_gpu_uppart, ff12_gpu_selfcopy, ff12_csm2ovl,
         ff12_n2neon_opt, ff12_lmask, ff12_gpu_shufsweep, ff12_cenv_opt,
-        ff12_cenvn_opt, ff12_gpu_clutatlas;
+        ff12_cenvn_opt, ff12_gpu_clutatlas, ff12_clutfast;
     const char *e = getenv("FF12_NATIVE_VS");
     int nvs = ff12_native_vs_opt >= 0 ? ff12_native_vs_opt != 0 : e ? strcmp(e, "1") == 0 : FF12_DEF_NATIVEVS;
     e = getenv("FF12_INTAKE_MB");
@@ -1124,7 +1124,7 @@ static void ff12_config(void)
     LOG("CONFIG: rtsync=%d nativevs=%d native2=%d gpubusy=%d gsthread=%d lazywt=%d texpool=%d gsmem=%d clutrun=%d "
         "keynorm=%d%s gpureint=%d intake=%d intakemb=%d shuffle=%d zalways=%d native6e8=%d gfxbatch=%d onepass=%d "
         "texmgr=%d twopass=%d b2=%d fontcache=%d glyphbatch=%d uppart=%d selfcopy=%d csm2ovl=%d vif1fast=%d "
-        "vif1fastmask=%d n2neon=%d lmask=%d shufsweep=%d cenv=%d cenvn=%d c3=%d postn=%d clutatlas=%d dmaoff=%d cchar=%d cchar3=%d\n",
+        "vif1fastmask=%d n2neon=%d lmask=%d shufsweep=%d cenv=%d cenvn=%d c3=%d postn=%d clutatlas=%d dmaoff=%d cchar=%d cchar3=%d clutfast=%d\n",
         ff12_gpu_rtsync, nvs, cfg_e(ff12_native2_opt, "FF12_NATIVE2"), ff12_gpu_busy_opt, ff12_gfxq_on,
         cfg_b(ff12_gpu_lazywt, "FF12_LAZYWT", FF12_DEF_LAZYWT), cfg_o(ff12_texpool, "FF12_TEXPOOL", FF12_DEF_TEXPOOL),
         cfg_o(ff12_gsmem, "FF12_GSMEM", FF12_DEF_GSMEM), cfg_b(ff12_gpu_clutrun, "FF12_CLUTRUN", FF12_DEF_CLUTRUN),
@@ -1141,7 +1141,8 @@ static void ff12_config(void)
         cfg_o(ff12_gpu_shufsweep, "FF12_SHUFSWEEP", FF12_DEF_SHUFSWEEP), cfg_o(ff12_cenv_opt, "FF12_CENV", FF12_DEF_CENV),
         cfg_o(ff12_cenvn_opt, "FF12_CENVN", FF12_DEF_CENVN),
         (ff12_gpu_c3_on(), ff12_c3), ff12_gpu_postn_on(), cfg_o(ff12_gpu_clutatlas, "FF12_CLUTATLAS", FF12_DEF_CLUTATLAS), ff12_dmaoff,
-        cfg_o(ff12_cchar_opt, "FF12_CCHAR", FF12_DEF_CCHAR), cfg_o(ff12_cchar3_opt, "FF12_CCHAR3", FF12_DEF_CCHAR3));
+        cfg_o(ff12_cchar_opt, "FF12_CCHAR", FF12_DEF_CCHAR), cfg_o(ff12_cchar3_opt, "FF12_CCHAR3", FF12_DEF_CCHAR3),
+        cfg_o(ff12_clutfast, "FF12_CLUTFAST", 0));
 }
 #ifdef HLE_VITA
 /* the core's Vita options this game defaults (defaults reset 2026-10-23; args.txt overrides them: --paced 0,
@@ -1178,6 +1179,9 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     if (!strcmp(argv[*i], "--glyphbatch") && *i + 1 < argc) { extern int ff12_gpu_glyphbatch; ff12_gpu_glyphbatch = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--clutatlas") && *i + 1 < argc) { extern int ff12_gpu_clutatlas; ff12_gpu_clutatlas = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--upskip") && *i + 1 < argc) { extern int ff12_upskip; ff12_upskip = atoi(argv[++*i]); return 1; }
+    /* --clutfast N (ff12_gs.c clut_load; default 0, host FF12_CLUTFAST=N): 1 CLUT loads that change nothing and CLUT
+       loads from a place nothing wrote since taken without the compare / the read; 2 checks them (CLUTFAST lines) */
+    if (!strcmp(argv[*i], "--clutfast") && *i + 1 < argc) { extern int ff12_clutfast; ff12_clutfast = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--rtcover") && *i + 1 < argc) { extern int ff12_gpu_rtcover; ff12_gpu_rtcover = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--uppart") && *i + 1 < argc) { extern int ff12_gpu_uppart; ff12_gpu_uppart = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--selfcopy") && *i + 1 < argc) { extern int ff12_gpu_selfcopy; ff12_gpu_selfcopy = atoi(argv[++*i]); return 1; }
