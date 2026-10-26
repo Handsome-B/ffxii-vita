@@ -3979,7 +3979,7 @@ static int b2_tfr[4];
 static uint64_t cnt_b2_fast;
 static int b2_q;                                   /* the queued native batch holds B2 records */
 static int b2_fast(int why);
-/* --upskip's refusals by cause (stats): busy - a lazy copy alive, write-through pending, shuffle queued, no block grid;
+/* --upskip's refusals by cause (stats): busy - a lazy copy writing a page of it, write-through pending, shuffle queued, no block grid;
    written since - a target owns the page, the block written since, a page-wide event since, the queued batch draws there */
 static uint64_t us_why[8];
 /* --upskip: may this transfer be skipped (its destination holds these bytes: see us_mark) */
@@ -3992,9 +3992,12 @@ int ff12_gpu_upskip_ok(uint64_t bb, uint64_t pos, uint64_t rg, uint64_t H, int h
     c3_before_page(bp);                            /* (--c3: as ff12_gpu_mem_written) */
     int bxs, bys, wide, s16;
     uint32_t bpw;
-    if (ncpy_live || wt_n || shuf_n || w <= 0 || h <= 0 || !blk_geom(psm, bw, &bxs, &bys, &wide, &bpw, &s16)) {
+    /* a lazy copy alive refuses only where it writes a page this transfer writes (page_cpy, below): the transfer's
+       path changes a copy only there (cpy_written_ct32 / cpy_need: the copies writing its pages; a copy's source is
+       its GPU snapshot, not memory), so a skip elsewhere leaves every copy as the transfer would have */
+    if (wt_n || shuf_n || w <= 0 || h <= 0 || !blk_geom(psm, bw, &bxs, &bys, &wide, &bpw, &s16)) {
         ff12_usk_gst[3]++;
-        us_why[ncpy_live ? 0 : wt_n ? 1 : shuf_n ? 2 : 3]++;
+        us_why[wt_n ? 1 : shuf_n ? 2 : 3]++;
         return 0;
     }
     UsRec *r = us_slot(bb, pos, rg);
@@ -4014,6 +4017,11 @@ int ff12_gpu_upskip_ok(uint64_t bb, uint64_t pos, uint64_t rg, uint64_t H, int h
     for (int by = y >> bys; by <= (y + h - 1) >> bys; by++)
         for (int bx = x >> bxs; bx <= (x + w - 1) >> bxs; bx++) {
             uint32_t a = blk_at(bp, bx, by, wide, bpw, s16) & 16383, p = a >> 5;
+            if (ncpy_live && page_cpy[p]) {        /* a pending copy writes this page */
+                ff12_usk_gst[3]++;
+                us_why[0]++;
+                return 0;
+            }
             if (page_rt[p] || us_bgen[a] != r->G || us_pgen[p] > r->G || (q && (us_qm[p >> 6] >> (p & 63) & 1))) {
                 ff12_usk_gst[2]++;
                 us_why[page_rt[p] ? 4 : us_bgen[a] != r->G ? 5 : us_pgen[p] > r->G ? 6 : 7]++;
@@ -6883,7 +6891,7 @@ void ff12_gpu_stats(void)
             (unsigned long long)cnt_ca_full, (unsigned long long)cnt_ca_gcl, (unsigned long long)cnt_ca_wr,
             (unsigned long long)cnt_ca_wrrows);
     if (us_why[0] | us_why[1] | us_why[2] | us_why[3] | us_why[4] | us_why[5] | us_why[6] | us_why[7])
-        LOG("GPU upskip refusals @frame %llu: busy: lazy copy alive %llu, write-through pending %llu, shuffle queued %llu, "
+        LOG("GPU upskip refusals @frame %llu: busy: lazy copy on its pages %llu, write-through pending %llu, shuffle queued %llu, "
             "no block grid %llu; written since: target owns the page %llu, block written %llu, page event %llu, queued "
             "batch draws there %llu\n", (unsigned long long)hle_frame, (unsigned long long)us_why[0],
             (unsigned long long)us_why[1], (unsigned long long)us_why[2], (unsigned long long)us_why[3],
