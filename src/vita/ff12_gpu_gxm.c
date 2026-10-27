@@ -428,7 +428,7 @@ static int hrep_ok(const BeDraw *d)
    region clip is pixel-exact at that alignment (--rclip 1 on the device answers whether it is per pixel: compare the
    picture). The shader's scissor uses the same pixels (v_pix = the window position: the viewport maps clip space onto
    the target 1:1) */
-int ff12_rclip;
+int ff12_rclip = FF12_DEF_RCLIP;
 static int rclip_ok(const BeDraw *d)
 {
     int n = ff12_rclip;

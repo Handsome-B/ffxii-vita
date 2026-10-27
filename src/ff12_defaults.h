@@ -47,19 +47,37 @@
 #define FF12_DEF_SHUFSWEEP    1    /* --shufsweep    FF12_SHUFSWEEP */
 #define FF12_DEF_CENV         1    /* --cenv         FF12_CENV */
 #define FF12_DEF_CENVN        1    /* --cenvn        FF12_CENVN (2026-10-25: native env textures; golden 2 628 -> 608 s) */
-#define FF12_DEF_UPSKIP       1    /* --upskip       FF12_UPSKIP (2026-10-24) */
+#ifndef HLE_VITA
+#define FF12_DEF_UPSKIP       1    /* --upskip       FF12_UPSKIP (2026-10-24; the Vita: 2, below) */
+#endif
 #define FF12_DEF_RTCOVER      1    /* --rtcover      FF12_RTCOVER (2026-10-25: golden 2 693 -> 628 s) */
 #define FF12_DEF_POSTN        0    /* --postn        FF12_POSTN (target writes flushed by target, merged; exact) */
-#define FF12_DEF_CLUTATLAS    0    /* --clutatlas    FF12_CLUTATLAS (palettes per vertex in an atlas; exact) */
+#ifndef HLE_VITA
+#define FF12_DEF_CLUTATLAS    0    /* --clutatlas    FF12_CLUTATLAS (palettes per vertex in an atlas; exact; the Vita: 2) */
+#endif
 #define FF12_DEF_CCHAR       0    /* --cchar        FF12_CCHAR (C4 M1: characters skinned on the GPU) */
 #define FF12_DEF_CCHAR3      0    /* --cchar3       FF12_CCHAR3 (C4 M3a: the builder's static REF data stored) */
-#define FF12_DEF_FXMEMO      0    /* --fxmemo       FF12_FXMEMO (menufx: dst-independent effect batches drawn once, kept; exact) */
+#ifndef HLE_VITA
+#define FF12_DEF_FXMEMO      0    /* --fxmemo       FF12_FXMEMO (menufx: dst-independent effect batches drawn once, kept; exact;
+                                     the Vita: 1) */
+#endif
 #define FF12_DEF_UICACHE     0    /* --uicache      FF12_UICACHE (the UI / effects / env IMAGE data stored, ff12_cchar3.h) */
 #ifdef HLE_VITA                    /* --c3           FF12_C3: the Vita only (approximate shadows; the host stays */
 #define FF12_DEF_C3           2    /* the exact reference for qc) (2026-10-24) */
 #define FF12_DEF_NCULL        5    /* --ncull        (2026-10-26: native env cull, exact; golden 2 windows -6 %; the */
 #define FF12_DEF_CLUTFAST     1    /* --clutfast     FF12_CLUTFAST  user's play check; the host keeps the original) */
+/* 2026-10-27, the user's OK after device A/Bs (exact: device picture checks / host compares; the host keeps the
+   original paths as the exact reference): */
+#define FF12_DEF_RCLIP       32    /* --rclip   (scissors on 32-pixel edges by the region clip; golden 3 f7000 -28 %) */
+#define FF12_DEF_ENVATE       1    /* --envate  (env alpha tests that cannot fail left out; f7000 -10 %) */
+#define FF12_DEF_HREP         1    /* --hrep    (REPEAT by the sampler for env batches; f7000 -9 %) */
+#define FF12_DEF_CLUTATLAS    2    /* --clutatlas FF12_CLUTATLAS (license board 14.8 -> 41.9 %, with --upskip 2) */
+#define FF12_DEF_UPSKIP       2    /* --upskip    FF12_UPSKIP */
+#define FF12_DEF_FXMEMO       1    /* --fxmemo    FF12_FXMEMO (menu blur drawn once; menu 17 -> 58 %) */
 #else
+#define FF12_DEF_RCLIP        0
+#define FF12_DEF_ENVATE       0
+#define FF12_DEF_HREP         0
 #define FF12_DEF_C3           0
 #define FF12_DEF_NCULL        0
 #define FF12_DEF_CLUTFAST     0

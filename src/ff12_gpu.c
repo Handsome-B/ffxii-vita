@@ -213,7 +213,7 @@ int ff12_envmip;
    inside the scissor with 1/16 pixel to spare) is drawn without the shader's scissor test (BeDraw.scin; exact).
    --hrep N (default 0, sceGxm): REPEAT-wrapped axes wrapped by the sampler, not the shader (BeDraw.hrep; exact for a
    power-of-two texture of its own size): 1 the env batches, 2 every draw the back-end finds eligible */
-int ff12_envate, ff12_envsc, ff12_hrep;
+int ff12_envate = FF12_DEF_ENVATE, ff12_envsc, ff12_hrep = FF12_DEF_HREP;
 static uint64_t cnt_eate_free, cnt_eate_kept, cnt_esc_in, cnt_esc_out;
 /* --keynorm 1 (host FF12_KEYNORM=1, default 0): the batch key holds only the GS state the draw uses (see key_norm), and
    a REGION_CLAMP whose primitive samples inside its region is a plain CLAMP (glyphs: one batch, not one per glyph) */
