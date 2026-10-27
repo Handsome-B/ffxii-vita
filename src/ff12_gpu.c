@@ -7476,46 +7476,56 @@ static void c3_draw(void);
    at the top of GS memory (1fc / 1fe, FBW 1); the 256 x 256 one (1c0 / 1e0) as before. Default off.
    --c3l 1 (host FF12_C3L; with --c3 2): the 128 x 128 pair as well (EFFECTS_CENSUS E1b: the cutscenes' larger casters,
    scratch 1f0 / mask 1f8, FBW 2, the same chain at twice the size; its shuffle copies over 1f8..1fb). The atlas's cells
-   are then 128 + C3B_GAP square and a slot holds either size (C3bSlot.sz); the same approximation as the 64 x 64 path. */
-#define C3B_NS 8                                   /* slots (a ring: a slot whose projections wait is drawn first) */
+   are then 128 + C3B_GAP square and a slot holds either size (C3bSlot.sz); the same approximation as the 64 x 64 path.
+   --c3l 2: the 256 x 256 pair as well (golden 2's bridge: one big caster; scratch 1c0 / mask 1e0, FBW 4, ~1000 shuffle
+   copies over 1e0..1ff; ENGINE_MAP 7.4's "constant ground shadow"), in a slot of its own (C3B_BIG, below the eight
+   cells). 1e0 FBW 4 is also the post copies' target (EFFECTS_CENSUS E3): a draw there is taken as the mask's only while
+   its chain goes on (C3bSlot.live: no other flush since the slot opened), else drawn as before. */
+#define C3B_NS 9                                   /* slots: a ring of 8, and C3B_BIG for the 256 x 256 mask (--c3l 2) */
+#define C3B_RING 8
+#define C3B_BIG 8
 #define C3B_GAP 32
 static int c3b_cell = 64 + C3B_GAP, C3B_W = 4 * (64 + C3B_GAP), C3B_H = 2 * (64 + C3B_GAP);   /* (--c3l 1: 128 + gap) */
 int ff12_c3l = -1;
-int ff12_gpu_c3l_on(void)
+int ff12_gpu_c3l_on(void)                          /* the --c3l level in effect (0 off) */
 {
     if (ff12_c3l < 0) { const char *e = getenv("FF12_C3L"); ff12_c3l = e ? atoi(e) : FF12_DEF_C3L; }
-    return ff12_c3l > 0 && ff12_c3 == 2;
+    return ff12_c3l > 0 && ff12_c3 == 2 ? ff12_c3l : 0;
 }
-/* a light-mask chain's target by FRAME: its size (64 or 128) for the scratch (1fc / 1f0), minus that for the mask (1fe /
-   1f8); 0 none. The 128 x 128 pair only with --c3l 1 */
+/* a light-mask chain's target by FRAME: its size (64, 128 or 256) for the scratch (1fc / 1f0 / 1c0), minus that for the
+   mask (1fe / 1f8 / 1e0); 0 none. The 128 x 128 pair only with --c3l 1, the 256 x 256 one with --c3l 2 */
 static int c3l_c = -1;
 static inline int c3b_kind(uint64_t frame)
 {
     uint32_t fbp = (uint32_t)(frame & 511), fbw = (uint32_t)((frame >> 16) & 63);
     if (fbw == 1) return fbp == 0x1fc ? 64 : fbp == 0x1fe ? -64 : 0;
-    if (fbw != 2) return 0;
+    if (fbw != 2 && fbw != 4) return 0;
     if (c3l_c < 0) c3l_c = ff12_gpu_c3l_on();
     if (!c3l_c) return 0;
+    if (fbw == 4) return c3l_c < 2 ? 0 : fbp == 0x1c0 ? 256 : fbp == 0x1e0 ? -256 : 0;
     return fbp == 0x1f0 ? 128 : fbp == 0x1f8 ? -128 : 0;
 }
-/* the mask's TEX0 (TBP TBW PSM TW TH) as the projection samples it: 1fe / 1f8, CT32, sz x sz */
+/* the mask's TEX0 (TBP TBW PSM TW TH) as the projection samples it: 1fe / 1f8 / 1e0, CT32, sz x sz */
 static inline uint64_t c3b_mtex(int sz)
 {
-    uint64_t l = sz == 128 ? 7 : 6, fbp = sz == 128 ? 0x1f8 : 0x1fe, fbw = sz == 128 ? 2 : 1;
+    uint64_t l = sz == 256 ? 8 : sz == 128 ? 7 : 6, fbp = sz == 256 ? 0x1e0 : sz == 128 ? 0x1f8 : 0x1fe,
+             fbw = (uint64_t)sz / 64;
     return fbp * 32 | fbw << 14 | l << 26 | l << 30;
 }
 #define C3B_REC 8                                  /* 1fe draws a slot */
 #define C3B_V 384                                  /* their vertices */
 typedef struct { Key k, kr; int post, v0, nv; } C3bRec;
-typedef struct { int nrec, nv, shuf, pend, built, ok, sz, hok; uint64_t h; C3bRec r[C3B_REC]; Vtx v[C3B_V]; } C3bSlot;
+typedef struct { int nrec, nv, shuf, pend, built, ok, sz, hok, live; uint64_t h; C3bRec r[C3B_REC]; Vtx v[C3B_V]; } C3bSlot;
 static C3bSlot c3b_s[C3B_NS];
 static BeRt *c3b_a, *c3b_b, *c3b_snap;
 static int c3b_cur = -1, c3b_open, c3b_rep, c3b_fail;
-static uint64_t c3b_st[12];                        /* slots, 1fe draws kept, dropped, shuffle copies, replay flushes,
+static uint64_t c3b_st[16];                        /* slots, 1fe draws kept, dropped, shuffle copies, replay flushes,
                                                       resolves, slots built, shuffles, misses, 1fc flushes,
-                                                      projection calls of another texture, slots of 128 */
+                                                      projection calls of another texture, slots of 128, of 256,
+                                                      1e0 draws left alone (not the chain's) */
 static void c3b_slot_xy(int s, int *x, int *y)
 {
+    if (s == C3B_BIG) { *x = C3B_GAP / 2; *y = 2 * c3b_cell + C3B_GAP / 2; return; }   /* (--c3l 2: below the ring) */
     *x = (s & 3) * c3b_cell + C3B_GAP / 2;
     *y = (s >> 2) * c3b_cell + C3B_GAP / 2;
 }
@@ -7538,20 +7548,24 @@ static inline void c3b_note(uint64_t frame)       /* a draw's FRAME (key_cur) */
     c3b_cur = -1;
     if (!c3b_a && !c3b_fail) {
         if (ff12_gpu_c3l_on()) { c3b_cell = 128 + C3B_GAP; C3B_W = 4 * c3b_cell; C3B_H = 2 * c3b_cell; }
+        if (ff12_gpu_c3l_on() >= 2) C3B_H += 256 + C3B_GAP;   /* (the big slot) */
         c3b_a = c3b_new(); c3b_b = c3b_new();
         if (!c3b_a || !c3b_b) { c3b_fail = 1; LOG("C3: --c3 2: no mask atlas (%d x %d): the masks drawn as before\n", C3B_W, C3B_H); }
     }
     if (c3b_fail) return;
     static int next;
     int s = next;
-    next = (next + 1) % C3B_NS;
+    if (kind == 256) s = C3B_BIG;
+    else next = (next + 1) % C3B_RING;
     if (c3b_s[s].pend && c3_nseg) c3_draw();       /* (its projections first) */
     c3b_s[s].nrec = c3b_s[s].nv = c3b_s[s].shuf = c3b_s[s].pend = c3b_s[s].built = 0;
     c3b_s[s].ok = 1;
     c3b_s[s].sz = kind;
+    c3b_s[s].live = 1;
     c3b_s[s].h = 1469598103934665603ull; c3b_s[s].hok = 1;   /* (debug FF12_C3MEMO_COUNT, c3m_add) */
     c3b_cur = s;
     if (kind == 128) c3b_st[11]++;
+    if (kind == 256) c3b_st[12]++;
     c3b_st[0]++;
 }
 static void c3b_reset_batch(void)                  /* the batch dropped (as a flush leaves it) */
@@ -7616,7 +7630,8 @@ static int c3b_take(void)
 {
     if (c3b_rep || c3b_cur < 0) return 0;
     int kind = c3b_kind(bkey.frame), sz = c3b_s[c3b_cur].sz;
-    if (!kind) return 0;
+    if (!kind) { c3b_s[c3b_cur].live = 0; return 0; }   /* (another target: the chain is over) */
+    if (kind == -256 && (sz != 256 || !c3b_s[c3b_cur].live)) { c3b_st[13]++; return 0; }   /* (a post copy: drawn) */
     if (kind > 0) {                                /* into the slot */
         if (kind != sz) return 0;                  /* (c3b_note opened a slot of this size: not reached) */
         int x, y;
@@ -7646,7 +7661,8 @@ static int c3b_shuf_copy(uint32_t bp)
 {
     if (ff12_c3 != 2 || c3b_cur < 0) return 0;
     uint32_t pg = (bp >> 5) & 511;
-    if (c3b_s[c3b_cur].sz == 128 ? pg - 0x1f8u >= 4u : pg - 0x1feu >= 2u) return 0;
+    int sz = c3b_s[c3b_cur].sz;
+    if (sz == 256 ? pg - 0x1e0u >= 32u || !c3b_s[c3b_cur].live : sz == 128 ? pg - 0x1f8u >= 4u : pg - 0x1feu >= 2u) return 0;
     if (nbv || nnv) { fr_cur = FR_SHUF; ff12_gpu_flush(); }   /* (the border strip before it) */
     c3b_s[c3b_cur].shuf = 1;
     c3b_st[3]++;
@@ -7675,8 +7691,9 @@ static void c3b_replay(int post, const int *todo)
             c3b_slot_xy(s, &x, &y);
             Key k = e->k;
             int tex = (k.prim_bits & 16) != 0, fst = (k.prim_bits & 256) != 0;
-            int ov = tex && (c3b_s[s].sz == 128 ? (k.tex0 & 0x3FFF) == 0x3e00 && ((k.tex0 >> 14) & 63) == 2
-                                                : (k.tex0 & 0x3FFF) == 0x3f80 && ((k.tex0 >> 14) & 63) == 1);   /* (samples 1fc / 1f0: atlas A) */
+            int ov = tex && (c3b_s[s].sz == 256 ? (k.tex0 & 0x3FFF) == 0x3800 && ((k.tex0 >> 14) & 63) == 4
+                             : c3b_s[s].sz == 128 ? (k.tex0 & 0x3FFF) == 0x3e00 && ((k.tex0 >> 14) & 63) == 2
+                                                  : (k.tex0 & 0x3FFF) == 0x3f80 && ((k.tex0 >> 14) & 63) == 1);   /* (samples the scratch: atlas A) */
             int tw = 1 << ((k.tex0 >> 26) & 15), th = 1 << ((k.tex0 >> 30) & 15);
             if (ov) {                              /* REGION_CLAMP's rectangle into the slot */
                 if ((k.clamp & 3) == 2) k.clamp += ((uint64_t)x << 4) + ((uint64_t)x << 14);
@@ -7839,12 +7856,12 @@ static void c3_draw_k(int keep)
         if (ff12_c3 == 2)
             LOG("C3 f%llu: atlas: slots %llu, 1fc flushes %llu, 1fe draws kept %llu dropped %llu, shuffle copies %llu; "
                 "resolves %llu (slots %llu, replay flushes %llu, shuffles %llu), misses %llu; --c3l %d: slots of 128 %llu, "
-                "projection calls of another texture %llu\n",
+                "projection calls of another texture %llu; slots of 256 %llu, 1e0 draws not the chain's %llu\n",
                 (unsigned long long)hle_frame, (unsigned long long)c3b_st[0], (unsigned long long)c3b_st[9],
                 (unsigned long long)c3b_st[1], (unsigned long long)c3b_st[2], (unsigned long long)c3b_st[3],
                 (unsigned long long)c3b_st[5], (unsigned long long)c3b_st[6], (unsigned long long)c3b_st[4],
                 (unsigned long long)c3b_st[7], (unsigned long long)c3b_st[8], c3l_c, (unsigned long long)c3b_st[11],
-                (unsigned long long)c3b_st[10]);
+                (unsigned long long)c3b_st[10], (unsigned long long)c3b_st[12], (unsigned long long)c3b_st[13]);
     }
 }
 static void c3_draw(void) { c3_draw_k(-1); }
@@ -7863,7 +7880,8 @@ static int c3_add(uint32_t prim, int ctxt, const BeNative *u0, const VtxN *v, in
     int type = (int)(prim & 7), ntri = type == 3 ? nv / 3 : nv - 2;
     if (ntri <= 0 || !(prim & 16)) return 0;
     if (ff12_c3 == 2 && (gs_regs.tex0[ctxt] & 0x3FFFFFFFFull) != 0x198007fc0ull &&
-        (c3l_c <= 0 || (gs_regs.tex0[ctxt] & 0x3FFFFFFFFull) != c3b_mtex(128))) {
+        (c3l_c <= 0 || (gs_regs.tex0[ctxt] & 0x3FFFFFFFFull) != c3b_mtex(128)) &&
+        (c3l_c < 2 || (gs_regs.tex0[ctxt] & 0x3FFFFFFFFull) != c3b_mtex(256))) {
         c3b_st[10]++;                              /* (--c3 2, below; counted: another texture) */
         return 0;
     }

@@ -2552,6 +2552,12 @@ static const uint8_t clut16_is[2][256] = {{0}, {[0 ... 255] = 1}};   /* (a load'
    draw on the pages the load reads (the CSM1 loads' rule; the light masks' casters load a CSM2 CLUT with each TEX0),
    else the batch stays and is drawn first only if the CLUT then changes; default 0: every CSM2 load draws it first */
 int ff12_csm2ovl = -1;
+/* --clutbox 1 (host FF12_CLUTBOX; default 0): a CSM1 CLUT load draws the queued batch first only when the CLUT's pages
+   are ones the batch can draw (its scissor and box, ff12_gpu_pending_overlaps_box, as --csm2ovl does for CSM2), not
+   anywhere in its target's 512 lines. The light masks' silhouettes (1fc / 1f0 / 1c0, 64..256 lines) sit in the lines
+   above the CLUTs uploaded at the top of GS memory (pages 1fe / 1ff): every caster's mesh broke at each material's CLUT
+   load though the silhouettes are untextured. Exact (the GPU draws nothing outside the scissor) */
+int ff12_clutbox = -1;
 int ff12_lmask = -1;                               /* --lmask N (host FF12_LMASK=N), default 0 */
 uint64_t ff12_lmask_noread;                        /* --lmask 1: CLUT loads that read no memory */
 uint64_t ff12_csm2ovl_kept, ff12_csm2ovl_why[5];
@@ -2644,8 +2650,14 @@ static void clut_load(uint64_t tex0)
                     (unsigned long long)ff12_csm2ovl_kept, (unsigned long long)ff12_csm2ovl_why[0]);
             }
         }
-        else if (ff12_gpu_pending_overlaps(cbp >> 5, 2)) ff12_gpu_flush_r(1);
-        else pend = 1;
+        else {
+            if (ff12_clutbox < 0) { const char *e = getenv("FF12_CLUTBOX"); ff12_clutbox = e ? atoi(e) : FF12_DEF_CLUTBOX; }
+            extern int ff12_gpu_pending_overlaps_box(uint32_t page, int npages, int *why);
+            int why = 0;
+            if (ff12_clutbox > 0 ? ff12_gpu_pending_overlaps_box((cbp >> 5) & 511, 2, &why)
+                                 : ff12_gpu_pending_overlaps(cbp >> 5, 2)) ff12_gpu_flush_r(1);
+            else pend = 1;
+        }
     }
     int rpsm = cpsm == CT32 || cpsm == CT24 ? CT32 : cpsm, lst = 0, gpu = 0;
     extern int ff12_gpu_reint_on(void);
