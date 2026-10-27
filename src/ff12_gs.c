@@ -339,6 +339,10 @@ void gs_put_rect32(uint32_t bp, uint32_t bw, int x0, int y0, int w, int h, const
 uint32_t gs_rd_pix(int psm, uint32_t bp, uint32_t bw, int x, int y) { return rd_pix(psm, bp, bw, x, y); }
 void gs_wr_pix(int psm, uint32_t bp, uint32_t bw, int x, int y, uint32_t v) { wr_pix(psm, bp, bw, x, y, v); }
 uint32_t gs_clut_ver;                              /* bumped when the CLUT buffer changes */
+/* --clutatlas 2 (lboard): each 16-entry slice of the CLUT buffer named by the load that wrote it (the --clutfast memo
+   key of its values - content name, CPSM, size, CSA - mixed with the slice), 0: unnamed (a load without a key, GPU
+   entries). Equal names: equal entries and 16-bit flags (the memo already takes its values by that key) */
+uint64_t gs_clut_sname[16];
 
 static int psm_bits(int psm)
 {
@@ -2578,6 +2582,13 @@ have:;
                !memcmp(gs_clut16 + b0, clut16_is[f16], (size_t)n);
         if (clf) gs_clf[1]++;
         if (known) { gs_clf[2]++; gs_clf[3] += !same; }   /* (--clutfast 2: the check) */
+    }
+    {   /* (--clutatlas 2: the slices this load writes, named by its key or unnamed; a load that changes nothing keeps
+           the names, or names them when it has a key) */
+        const int nmok = ckey && !gpu && !gold;
+        if (!same || nmok)
+            for (int s = b0 >> 4; s <= (b0 + n - 1) >> 4; s++)
+                gs_clut_sname[s] = nmok ? (ckey ^ (uint64_t)(s + 1) * 0xD6E8FEB86659FD93ull) | 1 : 0;
     }
     if (!same) {
         extern void ff12_gpu_flush_r(int why);

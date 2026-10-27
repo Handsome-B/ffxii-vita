@@ -325,6 +325,7 @@ void gs_wr_pix(int psm, uint32_t bp, uint32_t bw, int x, int y, uint32_t v);
 void gs_put_rect32(uint32_t bp, uint32_t bw, int x0, int y0, int w, int h, const uint32_t *px, int stride, uint32_t skip,
                    const uint8_t *amap);
 extern uint32_t gs_clut_ver;
+extern uint64_t gs_clut_sname[16];                 /* (--clutatlas 2: the CLUT buffer's slices' names) */
 extern uint32_t gs_clut[256];
 extern uint8_t gs_clut16[256];
 
@@ -2252,6 +2253,7 @@ static void gcl_to_cpu(void)
         gs_clut[e] = (c & 0xFFFFFFu) | a << 24;
         gs_clut16[e] = 0;
         gcl_on[e] = 0;
+        gs_clut_sname[e >> 4] = 0;                 /* (--clutatlas 2: unnamed) */
     }
     gcl_n = 0; gcl_src = NULL; gcl_rt = NULL; gcl_gen++;
     gs_clut_ver++;
@@ -4534,6 +4536,15 @@ static float ca_w;
 static uint32_t ca_lver = ~0u;
 static uint64_t ca_ltexa;
 static int ca_lpsm = -1, ca_loff = -1, ca_lrow = -1, ca_lok;
+/* --clutatlas 2 (lboard): a palette's row found by the names of the CLUT slices it reads (gs_clut_sname: the loads'
+   memo keys) with TEXA and the format, before ca_row converts and hashes the entries: the board draws each tile after
+   its own T8 CLUT load, ~500 lookups a frame of 256 entries each. A name hit is a row that holds those entries as
+   converted then (ca_rgen: the row not replaced since); exact as ca_row's own find. --clutatlas 3: every name hit
+   also converted and compared with the row (CLUT atlas line: name mismatches must stay 0) */
+#define CA_NM 1024
+static struct { uint64_t k; int16_t row; uint32_t gen; } ca_nm[CA_NM];
+static uint32_t ca_rgen[CA_ROWS];
+static uint64_t cnt_ca_nhit, cnt_ca_nmiss, cnt_ca_nchk, cnt_ca_nbad;
 static uint64_t cnt_ca_draws, cnt_ca_look, cnt_ca_hit, cnt_ca_new, cnt_ca_full, cnt_ca_kept, cnt_ca_wr, cnt_ca_wrrows,
     cnt_ca_batches, cnt_ca_gcl;
 static int ca_on(void)
@@ -4597,6 +4608,7 @@ static int ca_row(int ppsm, uint64_t texa, int off)
         if (*pp == v) *pp = ca_next[v];
     }
     memcpy(ca_pal[v], pal, sizeof pal);
+    ca_rgen[v]++;                                  /* (--clutatlas 2: names of its old contents no longer find it) */
     ca_h[v] = h; ca_ne[v] = (uint16_t)ne; ca_used[v] = 0;
     ca_next[v] = ca_head[b]; ca_head[b] = (int16_t)v;
     if (v < ca_dlo) ca_dlo = v;
@@ -4621,7 +4633,29 @@ static int ca_key(Key *k)
         if (gcl_n) for (int i = 0; i < ne && !gpu; i++) gpu = gcl_on[(off + i) & 255];
         ca_lok = !gpu;                             /* (--gpureint entries from a target: palon 2, flushed as before) */
         if (gpu) cnt_ca_gcl++;
-        else ca_lrow = ca_row(ppsm, k->texa, off);
+        else if (ff12_gpu_clutatlas >= 2) {        /* --clutatlas 2: by the slices' names first */
+            uint64_t nk = tag_mix((uint64_t)ppsm << 8 | (uint64_t)off, k->texa);
+            for (int s = off >> 4, e = (off + ne - 1) >> 4; s <= e && nk; s++) nk = gs_clut_sname[s] ? tag_mix(nk, gs_clut_sname[s]) : 0;
+            int slot = nk ? (int)((nk ^ (nk >> 29) ^ (nk >> 47)) & (CA_NM - 1)) : -1;
+            if (slot >= 0 && ca_nm[slot].k == nk && ca_h[ca_nm[slot].row] && ca_rgen[ca_nm[slot].row] == ca_nm[slot].gen) {
+                ca_lrow = ca_nm[slot].row;
+                ca_used[ca_lrow] = 1;
+                cnt_ca_nhit++;
+                if (ff12_gpu_clutatlas == 3) {     /* (the check: converted as ca_row would) */
+                    uint32_t pal[256];
+                    gs_clut_off = off;
+                    gs_clut_rgba(ppsm, k->texa, pal);
+                    gs_clut_off = 0;
+                    if (ne < 256) memset(pal + ne, 0, (size_t)(256 - ne) * sizeof pal[0]);
+                    cnt_ca_nchk++;
+                    if (ca_ne[ca_lrow] != ne || memcmp(pal, ca_pal[ca_lrow], sizeof pal)) cnt_ca_nbad++;
+                }
+            } else {
+                ca_lrow = ca_row(ppsm, k->texa, off);
+                cnt_ca_nmiss++;
+                if (slot >= 0) { ca_nm[slot].k = nk; ca_nm[slot].row = (int16_t)ca_lrow; ca_nm[slot].gen = ca_rgen[ca_lrow]; }
+            }
+        } else ca_lrow = ca_row(ppsm, k->texa, off);
         ca_lver = gs_clut_ver; ca_ltexa = k->texa; ca_lpsm = ppsm; ca_loff = off;
     }
     if (!ca_lok) return 0;
@@ -4684,6 +4718,7 @@ static FxEnt fxm_ent[FXM_N];
 static uint64_t fxm_seen[FXM_SEEN];
 static int fxm_seen_i, fxm_cur = -1, fxm_x, fxm_y, fxm_w, fxm_h;
 static uint64_t cnt_fxm_try, cnt_fxm_ok, cnt_fxm_hit, cnt_fxm_snap, cnt_fxm_px, cnt_fxm_chk, cnt_fxm_bad;
+static uint64_t cnt_fxm_why[24];                  /* (fxm_try's refusals by reason: FXR) */
 static uint64_t fxm_hash(uint64_t h, const void *p, size_t n)
 {
     const uint8_t *b = p;
@@ -4712,48 +4747,54 @@ static int fxm_try(const BeDraw *d, const Key *k, const Rt *r, const Vtx *v, int
         for (int e = 0; e < FXM_N; e++)
             if (fxm_ent[e].res && hle_frame > fxm_ent[e].last + 1800) { be_rt_free(fxm_ent[e].res); memset(&fxm_ent[e], 0, sizeof fxm_ent[e]); }
     }
-    if (!r || !d->rt || d->rt != r->be || d->tex_rt || d->palon == 2.0f || d->zwrite || d->date || d->pass2 ||
-        d->nrun || d->shuf || d->atl || d->rv || d->atest[0] != 0.0f || (d->zb && d->depth != DT_ALWAYS) || !(d->cmask & 7) ||
-        (d->cmask & 8) ||                          /* (alpha: a target keeps it / 128, a copy of it is not exact) */
-        gs_b2t_ndef || k->ntex || n < 4)
-        return 0;
+    /* (the refusals by reason, for the stats line: FXR) */
+#define FXR(i) do { cnt_fxm_why[i]++; return 0; } while (0)
+    if (!r || !d->rt || d->rt != r->be) FXR(0);
+    if (d->tex_rt) FXR(1);
+    if (d->palon == 2.0f) FXR(2);
+    if (d->zwrite || d->date || d->pass2) FXR(3);
+    if (d->nrun || d->shuf || d->rv) FXR(4);
+    if (d->atest[0] != 0.0f) FXR(5);
+    if (d->zb && d->depth != DT_ALWAYS) FXR(6);
+    if (!(d->cmask & 7) || (d->cmask & 8)) FXR(7);   /* (alpha: a target keeps it / 128, a copy of it is not exact) */
+    if (gs_b2t_ndef || k->ntex || n < 4) FXR(8);
     cnt_fxm_try++;
     const Vtx *t0[3], *t1[3];
-    if (!fxm_tri(v, n, idx, ni, 0, t0) || !fxm_tri(v, n, idx, ni, 1, t1)) return 0;
+    if (!fxm_tri(v, n, idx, ni, 0, t0) || !fxm_tri(v, n, idx, ni, 1, t1)) FXR(9);
     float X0 = t0[0]->x, X1 = X0, Y0 = t0[0]->y, Y1 = Y0;
     for (int c = 0; c < 3; c++) {
         const Vtx *a[2] = {t0[c], t1[c]};
         for (int j = 0; j < 2; j++) {
-            if (a[j]->w != 1.0f) return 0;
+            if (!d->atl && a[j]->w != 1.0f) FXR(10);   /* (--clutatlas: w is the palette's row, W is 1) */
             if (a[j]->x < X0) X0 = a[j]->x;
             if (a[j]->x > X1) X1 = a[j]->x;
             if (a[j]->y < Y0) Y0 = a[j]->y;
             if (a[j]->y > Y1) Y1 = a[j]->y;
         }
     }
-    if (X1 <= X0 || Y1 <= Y0) return 0;
+    if (X1 <= X0 || Y1 <= Y0) FXR(11);
     int miss0 = 15, miss1 = 15;                    /* corners each triangle leaves out: bit (x1 ? 1 : 0) | (y1 ? 2 : 0) */
     for (int c = 0; c < 3; c++) {
         const Vtx *a[2] = {t0[c], t1[c]};
         for (int j = 0; j < 2; j++) {
-            if ((a[j]->x != X0 && a[j]->x != X1) || (a[j]->y != Y0 && a[j]->y != Y1)) return 0;
+            if ((a[j]->x != X0 && a[j]->x != X1) || (a[j]->y != Y0 && a[j]->y != Y1)) FXR(12);
             int cn = (a[j]->x == X1) | (a[j]->y == Y1) << 1;
-            if (d->blend && a[j]->c[3] != 128) return 0;   /* (As = 1.0: the destination's weight 0) */
+            if (d->blend && a[j]->c[3] != 128) FXR(13);   /* (As = 1.0: the destination's weight 0) */
             if (j == 0) miss0 &= ~(1 << cn); else miss1 &= ~(1 << cn);
         }
     }
-    if (__builtin_popcount(miss0) != 1 || __builtin_popcount(miss1) != 1) return 0;
-    if ((__builtin_ctz(miss0) ^ __builtin_ctz(miss1)) != 3) return 0;   /* opposite corners: the rectangle's halves */
+    if (__builtin_popcount(miss0) != 1 || __builtin_popcount(miss1) != 1) FXR(14);
+    if ((__builtin_ctz(miss0) ^ __builtin_ctz(miss1)) != 3) FXR(15);   /* opposite corners: the rectangle's halves */
     if (d->blend) {                                /* (Cs - Cd) * As + Cd, As the vertex alpha (TCC 0) */
-        if ((k->alpha & 0xFF) != 0x44 || ((k->prim_bits & 16) && ((k->tex0 >> 34) & 1)) || d->afix >= 0.0f) return 0;
-        if (k->pabe & 1) return 0;
+        if ((k->alpha & 0xFF) != 0x44 || ((k->prim_bits & 16) && ((k->tex0 >> 34) & 1)) || d->afix >= 0.0f) FXR(16);
+        if (k->pabe & 1) FXR(17);
     }
     /* the pixels the rectangle covers (centres inside, as the batch's marking counts them); nothing of the batch
        outside them; within the scissor and the target */
     int x0 = (int)ceilf(X0 - 0.5f), y0 = (int)ceilf(Y0 - 0.5f), x1 = (int)ceilf(X1 - 0.5f) - 1, y1 = (int)ceilf(Y1 - 0.5f) - 1;
     if ((int)ceilf(bb_x0 - 0.5f) < x0 || (int)ceilf(bb_y0 - 0.5f) < y0 || (int)ceilf(bb_x1 - 0.5f) - 1 > x1 ||
         (int)ceilf(bb_y1 - 0.5f) - 1 > y1)
-        return 0;
+        FXR(18);
     if (x0 < sx0) x0 = sx0;
     if (y0 < sy0) y0 = sy0;
     if (x1 > sx1) x1 = sx1;
@@ -4762,7 +4803,7 @@ static int fxm_try(const BeDraw *d, const Key *k, const Rt *r, const Vtx *v, int
     if (y0 < 0) y0 = 0;
     if (x1 > r->w - 1) x1 = r->w - 1;
     if (y1 > r->h - 1) y1 = r->h - 1;
-    if (x1 < x0 || y1 < y0) return 0;
+    if (x1 < x0 || y1 < y0) FXR(19);
     /* worth it: layers over the rectangle (the triangles' area at least ~4 times its own; a copy costs one layer) */
     {
         float area = 0.0f;
@@ -4781,7 +4822,7 @@ static int fxm_try(const BeDraw *d, const Key *k, const Rt *r, const Vtx *v, int
                     (unsigned long long)hle_frame, nt, (double)area, x1 - x0 + 1, y1 - y0 + 1, x0, y0,
                     (unsigned long long)k->tex0, (unsigned long long)k->alpha), nl++;
         }
-        if (area < 4.0f * (float)(x1 - x0 + 1) * (float)(y1 - y0 + 1)) return 0;
+        if (area < 4.0f * (float)(x1 - x0 + 1) * (float)(y1 - y0 + 1)) FXR(20);
     }
     cnt_fxm_ok++;
     BeDraw c = *d;                                 /* the name */
@@ -4801,7 +4842,20 @@ static int fxm_try(const BeDraw *d, const Key *k, const Rt *r, const Vtx *v, int
                   th > 1024 ? 1024 : th, acc_tag);
         h = tag_mix(h, ctag_acc);
     }
-    if (d->palon == 1.0f) {                        /* the palette's entries as the GS looks them up now */
+    if (d->atl) {                                  /* --clutatlas: the entries of each row its vertices use (ca_pal, the
+                                                      atlas's truth; the row numbers are in the vertices' names) */
+        int rows[8], nr = 0;
+        for (int i = 0; i < n; i++) {
+            int row = (int)v[i].w, s = 0;
+            if (row < 0 || row >= CA_ROWS || (float)row != v[i].w) FXR(21);
+            while (s < nr && rows[s] != row) s++;
+            if (s < nr) continue;
+            if (nr == 8) FXR(22);                 /* (many palettes: not the menu's layers) */
+            rows[nr++] = row;
+            h = tag_mix(h, (uint64_t)row << 16 | ca_ne[row]);
+            h = fxm_hash(h, ca_pal[row], (size_t)ca_ne[row] * sizeof ca_pal[row][0]);
+        }
+    } else if (d->palon == 1.0f) {                 /* the palette's entries as the GS looks them up now */
         int tps = (int)((k->tex0 >> 20) & 63);
         int ppsm = (tps == T4 || tps == T4HL || tps == T4HH) ? T4 : T8;
         int off = ppsm == T4 ? (int)((k->tex0 >> 56) & 31) * 16 : 0;
@@ -4839,6 +4893,7 @@ static int fxm_try(const BeDraw *d, const Key *k, const Rt *r, const Vtx *v, int
     fxm_cur = e;
     return 2;
 }
+#undef FXR
 /* after the batch was drawn: keep its rectangle (2), or compare the target with the kept copy (3) */
 static void fxm_after(int how, const Rt *r)
 {
@@ -4892,6 +4947,12 @@ static void fxm_stats(void)
         (unsigned long long)cnt_fxm_try, (unsigned long long)cnt_fxm_ok, (unsigned long long)cnt_fxm_hit,
         (unsigned long long)(cnt_fxm_px >> 10), (unsigned long long)cnt_fxm_snap, (unsigned long long)cnt_fxm_chk,
         (unsigned long long)cnt_fxm_bad);
+    char wb[256];                                  /* the refusals: reason:count (FXR numbers in fxm_try) */
+    int o = 0;
+    for (int w = 0; w < 24 && o < 220; w++)
+        if (cnt_fxm_why[w]) o += snprintf(wb + o, sizeof wb - o, " %d:%llu", w, (unsigned long long)cnt_fxm_why[w]);
+    wb[o] = 0;
+    LOG("GPU --fxmemo refusals by reason:%s\n", o ? wb : " none");
 }
 
 /* --envate: the alpha the shader tests (ff12_gpu_gxm.c variant_src: c.a after the texture function, clamped 0..255)
@@ -7700,6 +7761,11 @@ void ff12_gpu_stats(void)
             (unsigned long long)cnt_ca_look, (unsigned long long)cnt_ca_hit, (unsigned long long)cnt_ca_new,
             (unsigned long long)cnt_ca_full, (unsigned long long)cnt_ca_gcl, (unsigned long long)cnt_ca_wr,
             (unsigned long long)cnt_ca_wrrows);
+    if (ca_state > 0 && ff12_gpu_clutatlas >= 2)
+        LOG("GPU CLUT atlas names (--clutatlas %d) @frame %llu: rows found by the CLUT slices' names %llu, not %llu; "
+            "checked %llu, name mismatches %llu\n", ff12_gpu_clutatlas, (unsigned long long)hle_frame,
+            (unsigned long long)cnt_ca_nhit, (unsigned long long)cnt_ca_nmiss, (unsigned long long)cnt_ca_nchk,
+            (unsigned long long)cnt_ca_nbad);
     if (us_why[0] | us_why[1] | us_why[2] | us_why[3] | us_why[4] | us_why[5] | us_why[6] | us_why[7])
         LOG("GPU upskip refusals @frame %llu: busy: lazy copy on its pages %llu, write-through pending %llu, shuffle queued %llu, "
             "no block grid %llu; written since: target owns the page %llu, block written %llu, page event %llu, queued "
