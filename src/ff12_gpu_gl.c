@@ -416,6 +416,8 @@ void be_rt_write_end(BeRt *r)
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, r->tex, 0);
 }
 
+int be_rt_busy(BeRt *r) { (void)r; return 0; }
+
 void be_rt_read(BeRt *r, int x, int y, int w, int h, uint32_t *px)
 {
     glBindFramebuffer(GL_FRAMEBUFFER, r->fbo);

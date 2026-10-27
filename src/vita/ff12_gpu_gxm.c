@@ -1377,6 +1377,7 @@ void be_rt_write_end(BeRt *r) { (void)r; }
 
 static uint64_t rd_us, rd_px, rd_n;
 static uint64_t dr_us[2], dr_n;                    /* draws since the last stats: uniforms set up, sceGxmDraw (us) */                 /* the CPU's reads of target memory since the last stats */
+int be_rt_busy(BeRt *r) { return r && busy(r->use); }
 void be_rt_read(BeRt *r, int x, int y, int w, int h, uint32_t *px)
 {
     if (busy(r->use)) finish(FW_RTREAD);

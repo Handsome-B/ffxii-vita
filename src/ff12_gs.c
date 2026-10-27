@@ -797,6 +797,11 @@ void gs_mem_need(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, int h)
 {
     if (B2T_LIVE()) gs_b2t_need(bp, bw, psm, x, y, w, h, 0);   /* --b2tex: deferred transfers there first */
     int why = gs_need_why < 10 ? gs_need_why : 0;
+    extern int ff12_rbd_live;
+    if (ff12_rbd_live) {                           /* (--rbdefer: readers of owed elements) */
+        extern void ff12_gpu_rbd_need(uint32_t, uint32_t, int, int, int, int, int, int);
+        ff12_gpu_rbd_need(bp, bw, psm, x, y, w, h, why);
+    }
     gs_rq_calls[why]++;
     if (w > 0 && h > 0) gs_rq_bytes[why] += (uint64_t)w * (uint64_t)h * (uint64_t)psm_bits(psm) / 8;
     if (!npend) return;
@@ -829,7 +834,13 @@ void gs_mem_need(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, int h)
     for (int k = 0; k < npend; k++) if (sel[k]) idx[ni++] = k;
     for (int i = 0; i < ni; i++) pend_apply_one(idx[i] - i);   /* oldest first; each removal shifts the rest */
 }
-void gs_mem_need_all(void) { if (B2T_LIVE()) gs_b2t_need_all(5); pend_apply(npend); }
+void gs_mem_need_all(void)
+{
+    if (B2T_LIVE()) gs_b2t_need_all(5);
+    pend_apply(npend);
+    extern void ff12_gpu_debt_all(void);
+    ff12_gpu_debt_all();                           /* (--rbdefer: the debts into memory) */
+}
 
 /* --fontcache 2 (ff12_gs.h): page p's bytes from the pending transfers alone? With --gsmem: the pending transfers on p,
    oldest first, are others and then only "own" ones - host -> local, the buffer's format (one that writes whole bytes)
@@ -2175,9 +2186,10 @@ static void trx_start(void)
         uint32_t dbp = (uint32_t)((bb >> 32) & 0x3FFF), dbw = (uint32_t)((bb >> 48) & 63);
         int sx = (int)(pos & 2047), sy = (int)((pos >> 16) & 2047), w = (int)(rg & 4095), h = (int)((rg >> 32) & 4095);
         if (ff12_gpu_on) {                         /* older pending transfers there land before the copy */
-            gs_need_why = 4;
+            extern int gs_need_dst;
+            gs_need_why = 4; gs_need_dst = 1;
             gs_mem_need(dbp, dbw, dpsm, trx_x, trx_y, w, h);
-            gs_need_why = 0;
+            gs_need_why = 0; gs_need_dst = 0;
         }
         if (ff12_gpu_on && ff12_gpu_copy(sbp, sbw, spsm, sx, sy, dbp, dbw, dpsm, trx_x, trx_y, w, h)) {
             trx_active = 0;                        /* taken on the GPU (memory gets it when something needs it) */
@@ -2186,7 +2198,10 @@ static void trx_start(void)
         }
         gs_need_why = 4;
         gs_mem_need(sbp, sbw, spsm, sx, sy, w, h);
+        extern int gs_need_dst;
+        gs_need_dst = 1;
         gs_mem_need(dbp, dbw, dpsm, trx_x, trx_y, w, h);
+        gs_need_dst = 0;
         gs_need_why = 0;
         {
             extern void ff12_gpu_why(const char *);

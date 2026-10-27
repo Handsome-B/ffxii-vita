@@ -62,6 +62,7 @@
                                      the Vita: 1) */
 #endif
 #define FF12_DEF_UICACHE     0    /* --uicache      FF12_UICACHE (the UI / effects / env IMAGE data stored, ff12_cchar3.h) */
+#define FF12_DEF_RBDEFER     0    /* --rbdefer      FF12_RBDEFER (read-backs for transfers deferred as debts until read; exact) */
 #ifdef HLE_VITA                    /* --c3           FF12_C3: the Vita only (approximate shadows; the host stays */
 #define FF12_DEF_C3           2    /* the exact reference for qc) (2026-10-24) */
 #define FF12_DEF_NCULL        5    /* --ncull        (2026-10-26: native env cull, exact; golden 2 windows -6 %; the */
