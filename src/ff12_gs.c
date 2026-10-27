@@ -2391,7 +2391,7 @@ uint64_t ff12_csm2ovl_kept, ff12_csm2ovl_why[5];
 static void clut_load(uint64_t tex0)
 {
     PZ_SCOPE(gsclut);
-    if (ff12_clutfast < 0) { const char *e = getenv("FF12_CLUTFAST"); ff12_clutfast = e ? atoi(e) : 0; }
+    if (ff12_clutfast < 0) { const char *e = getenv("FF12_CLUTFAST"); ff12_clutfast = e ? atoi(e) : FF12_DEF_CLUTFAST; }
     uint32_t cld = (uint32_t)(tex0 >> 61) & 7, cbp = (uint32_t)(tex0 >> 37) & 0x3FFF;
     int psm = (int)((tex0 >> 20) & 63), cpsm = (int)((tex0 >> 51) & 15), csm = (int)((tex0 >> 55) & 1);
     int csa = (int)((tex0 >> 56) & 31);

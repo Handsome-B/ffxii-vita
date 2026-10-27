@@ -52,12 +52,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "ff12_defaults.h"
 #include "hle.h"
 #include "r5900_rt.h"
 #include "ff12_icount.h"
 #include "ff12_eep.h"
 
-int ff12_ncull_on;                                 /* --ncull: 0 off, 1 native, 5 + box tests not on VU0; host: 2 / 6 check
+int ff12_ncull_on = FF12_DEF_NCULL;                                 /* --ncull: 0 off, 1 native, 5 + box tests not on VU0; host: 2 / 6 check
                                                       1 / 5, 4 / 7 check + perturbed, 3 original counted */
 static uint64_t ic_sum, ic_n;                      /* host FF12_ICOUNT window: instructions of the calls (1, 3) */
 static uint64_t ic_dma, ic_dman;                   /* ... of which the box tests' send / sync calls (1) */

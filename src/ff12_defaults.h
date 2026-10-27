@@ -56,8 +56,12 @@
 #define FF12_DEF_UICACHE     0    /* --uicache      FF12_UICACHE (the UI / effects / env IMAGE data stored, ff12_cchar3.h) */
 #ifdef HLE_VITA                    /* --c3           FF12_C3: the Vita only (approximate shadows; the host stays */
 #define FF12_DEF_C3           2    /* the exact reference for qc) (2026-10-24) */
+#define FF12_DEF_NCULL        5    /* --ncull        (2026-10-26: native env cull, exact; golden 2 windows -6 %; the */
+#define FF12_DEF_CLUTFAST     1    /* --clutfast     FF12_CLUTFAST  user's play check; the host keeps the original) */
 #else
 #define FF12_DEF_C3           0
+#define FF12_DEF_NCULL        0
+#define FF12_DEF_CLUTFAST     0
 #endif
 
 #endif
