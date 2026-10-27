@@ -1340,9 +1340,19 @@ static int rtc_on(void)
     return ff12_gpu_rtcover > 0;
 }
 static uint8_t rtup_a128[256];                     /* alpha -> the alpha / 128 domain */
+extern int ff12_rbd_live;
+static int debt_sync(Rt *r, int p, int x0, int y0, uint32_t *px);
+static void debt_unpage(int p);
 static void rt_up_page(Rt *r, int p, int x0, int y0, int pw, int ph, int all, uint32_t *px)
 {
     int psm = rt_is16(r) ? r->psm : CT32;
+    if (ff12_rbd_live && psm == CT32 && debt_sync(r, p, x0, y0, px)) {   /* (--rbdefer 3: done there) */
+        rt_serial++;
+        cnt_rtup++; px_rtup += (uint64_t)pw * ph;
+        GSP_ADD(rtup, 1); GSP_ADD(rtup_px, (uint64_t)pw * ph);
+        rtup_n[rtup_by & 7]++; rtup_px[rtup_by & 7] += (uint64_t)pw * ph;
+        return;
+    }
     {   /* debug: FF12_RTUPLOG=<first>:<last frame>: each page a target takes from memory (target, page, why) */
             static int on = -1;
             static uint64_t f0, f1;
@@ -1580,7 +1590,7 @@ static void rt_readback(Rt *r)
 }
 
 static Rt *cur_rt_for_pages;
-static void mark_gpu(int p) { page_rt[p] = (int16_t)(cur_rt_for_pages - rts + 1); page_mblk[p] = 0; page_pblk[p] = 0; page_tag[p] = ++tag_fresh; page_fresh(p); us_pgen[p] = ++us_ctr; }
+static void mark_gpu(int p) { if (ff12_rbd_live) debt_unpage(p); page_rt[p] = (int16_t)(cur_rt_for_pages - rts + 1); page_mblk[p] = 0; page_pblk[p] = 0; page_tag[p] = ++tag_fresh; page_fresh(p); us_pgen[p] = ++us_ctr; }
 /* mark_gpu over several boxes (a two-pass batch's runs, which overlap): the marks noted in order (mk_note), then each
    page set once as its last mark left it - the same page state and counters as the marks one by one (each mark takes
    the next value of tag_fresh, ep_ctr, chg_ctr and us_ctr, one each). mk_end(reps): the noted marks made reps times
@@ -1602,6 +1612,7 @@ static void mark_gpu_rect(uint32_t bp, uint32_t bw, int psm, int x, int y, int w
     for (int py = y / ph; py <= (y + h - 1) / ph; py++)
         for (int px = x / pw; px <= (x + w - 1) / pw + (int)extra; px++) {
             int p = (int)((p0 + (uint32_t)py * bwp + (uint32_t)px) & 511);
+            if (ff12_rbd_live) debt_unpage(p);    /* (--rbdefer: the page the target's again) */
             page_rt[p] = id; page_mblk[p] = 0; page_pblk[p] = 0; page_tag[p] = ++tf;
             pg_ep[p] = ++ec; pg_chg[p] = ++cc; us_pgen[p] = ++uc;
         }
@@ -1657,6 +1668,7 @@ static void mk_end(uint32_t reps)
     for (int i = 0; i < mk_n; i++) {
         int p = mk_list[i];
         uint32_t k = r0 + mk_last[p];
+        if (ff12_rbd_live) debt_unpage(p);        /* (--rbdefer: the page the target's again) */
         page_rt[p] = id; page_mblk[p] = 0; page_pblk[p] = 0; page_tag[p] = t0 + k;
         pg_ep[p] = e0 + k; pg_chg[p] = c0 + k; us_pgen[p] = u0 + k;
     }
@@ -1828,6 +1840,7 @@ static void cpy_written_ct32(uint32_t bp, uint32_t bw, int x, int y, int w, int 
 static Rt *rt_of_page(int p) { return page_rt[p] ? &rts[page_rt[p] - 1] : NULL; }
 extern int ff12_rbd_live;
 static void rbd_written(int psm, uint32_t bp, uint32_t bw, int x, int y, int w, int h);
+static const char *rbd_wsrc = "transfer";
 /* the textured quad of a block copy on the GPU: target pixels (x0, y0) + w x h from source texels (s0, t0) */
 static void quad_copy(BeRt *dst, int dw, int dh, int x0, int y0, BeRt *src, int tw, int th, int s0, int t0, int w, int h,
                       int cmask, float afix)
@@ -2159,7 +2172,7 @@ int ff12_gpu_copy(uint32_t sbp, uint32_t sbw, int spsm, int sx, int sy, uint32_t
 #endif
     lz_pre(&d);
     be_draw(&d, q, 6);
-    if (ff12_rbd_live) rbd_written(CT32, dbp, dbw, dx, dy, w, h);   /* (--rbdefer: written, in this order) */
+    if (ff12_rbd_live) { rbd_wsrc = "gpu copy"; rbd_written(CT32, dbp, dbw, dx, dy, w, h); rbd_wsrc = "transfer"; }   /* (--rbdefer: written, in this order) */
     c->live = 1; c->dbp = dbp; c->dbw = dbw; c->dx = dx; c->dy = dy; c->w = w; c->h = h;
     memset(c->dead, 0, sizeof c->dead);
     ncpy_live++;
@@ -2540,6 +2553,7 @@ typedef struct {
     uint32_t owed;                                 /* words with bits still owed */
     int blk0;                                      /* blocks owed when made (stats) */
     uint32_t made_ev;                              /* (stats: ff12_gs_ev when made, hle_frame) */
+    BeRt *be;                                      /* the target's (--rbdefer 3: its own syncs keep its pixels) */
     uint64_t made_f;
 } Debt;
 static Debt debts[MAX_DEBT];
@@ -2552,6 +2566,10 @@ static uint8_t owe_bc[16384];                      /* per block: words with bits
    refused (by reason: 16-bit target, memory's pixels in part, pending copy, no free debt, no snapshot) */
 static uint64_t cnt_dfr, cnt_dfr_pg, cnt_dfr_blk, cnt_dmat, cnt_dmat_blk, cnt_dmat_busy, cnt_ddrop, cnt_ddrop_blk,
     cnt_dref[5], cnt_dmat_why[10], cnt_dmat_samef, cnt_dmat_safety;
+/* 3: the target's own syncs of a page it owes (pages, pixels kept), refused (owed in part, not 8-pixel aligned); pages
+   given back to a target by a draw (their owed bits no longer owed); host: kept pixels not as the snapshot (must be 0) */
+static uint64_t cnt_keep_pg, cnt_keep_px, cnt_keep_ref, cnt_unpage, cnt_keep_bad;
+static int rbd_skip_pg = -1;                       /* (a read of this page is the sync's own: no debt into memory) */
 /* the map, by target (fbp | fbw << 16): deferrals, blocks owed, debts read, blocks read, debts dropped */
 #define DMAP_N 16
 static struct { uint32_t key; uint64_t n, blk, mat, mat_blk, drop; } dmap[DMAP_N];
@@ -2584,6 +2602,10 @@ static void debt_free(int d)
     ndebt--;
 }
 static void rbd_live_set(void);
+static uint32_t dl_bp, dl_bw;
+static int dl_psm, dl_x, dl_y, dl_w, dl_h;             /* (the reader last asked: debug log) */
+static int dlog = -1;                              /* debug FF12_RBDEFER_LOG=<n>: the first n debts made, read, dropped */
+static int dlog_on(void) { if (dlog < 0) { const char *e = getenv("FF12_RBDEFER_LOG"); dlog = e ? atoi(e) : 0; } return dlog > 0; }
 /* the debt into memory: the snapshot's pixels, converted as rt_readback converts them, into the bits still owed */
 static void debt_mat(int d, int why)
 {
@@ -2591,39 +2613,155 @@ static void debt_mat(int d, int why)
     if (!t->live) return;
     PZ_SCOPE(gpurb);
     int blk = debt_blocks(d);
+    if (dlog_on()) {
+        dlog--;
+        LOG("RBDEFER f%llu: debt %d (rt %03x, made f%llu) read by why %d rtup_by %d, %d blocks owed; reader %04x bw %u psm %d %d,%d %dx%d (%s)\n",
+            (unsigned long long)hle_frame, d, t->fbp, (unsigned long long)t->made_f, why, rtup_by, blk, dl_bp, dl_bw, dl_psm,
+            dl_x, dl_y, dl_w, dl_h, rb_why);
+    }
     cnt_dmat++; cnt_dmat_blk += (uint64_t)blk;
     cnt_dmat_why[why % 10]++;
     cnt_dmat_samef += t->made_f == hle_frame;
     cnt_dmat_busy += be_rt_busy(t->snap) != 0;
     int m = dmap_at(t->fbp | t->fbw << 16);
     dmap[m].mat++; dmap[m].mat_blk += (uint64_t)blk;
-    uint32_t *px = malloc((size_t)t->sw * t->sh * 4);
-    if (px) {
+    {   /* the snapshot's rows of the owed blocks only (per block row of a page: its owed block columns' span) */
         static uint8_t a80[256];
+        static uint32_t px[64 * 8];
         if (!a80[255]) for (int a = 0; a < 256; a++) a80[a] = (uint8_t)((a * 128 + 127) / 255);
-        be_rt_read(t->snap, 0, 0, t->sw, t->sh, px);
-        cnt_readback++; px_readback += (uint64_t)t->sw * t->sh;
-        GSP_ADD(rb, 1); GSP_ADD(rb_px, (uint64_t)t->sw * t->sh);
         uint32_t bw1 = t->fbw ? t->fbw : 1;
+        uint64_t npx = 0;
         for (int p = 0; p < 512; p++) {
             if (owe_debt[p] != d) continue;
             uint32_t rel = ((uint32_t)p - t->fbp) & 511;
             int qx = (int)(rel % bw1) * 64 - t->x0, qy = (int)(rel / bw1) * 32 - t->y0;
             const uint32_t *ow = owe_pg[p];
-            for (int ly = 0; ly < 32; ly++)
-                for (int lx = 0; lx < 64; lx++) {
-                    uint32_t wd = gs_addr32(t->fbp * 32, t->fbw, t->x0 + qx + lx, t->y0 + qy + ly);
-                    uint32_t o = ow[wd & 2047];
-                    if (!o) continue;
-                    uint32_t v = px[(size_t)(qy + ly) * t->sw + qx + lx];
-                    v = (v & 0xFFFFFFu) | (uint32_t)a80[v >> 24] << 24;
-                    gs_mem[wd] = (gs_mem[wd] & ~o) | (v & o);
-                }
+            for (int br = 0; br < 4; br++) {
+                int c0 = 8, c1 = -1;
+                for (int c = 0; c < 8; c++)
+                    if (owe_bc[p * 32 + blk32[br][c]]) { if (c < c0) c0 = c; c1 = c; }
+                if (c1 < 0) continue;
+                int w = (c1 - c0 + 1) * 8;
+                be_rt_read(t->snap, qx + c0 * 8, qy + br * 8, w, 8, px);
+                npx += (uint64_t)w * 8;
+                for (int ly = 0; ly < 8; ly++)
+                    for (int lx = 0; lx < w; lx++) {
+                        uint32_t wd = gs_addr32(t->fbp * 32, t->fbw, t->x0 + qx + c0 * 8 + lx, t->y0 + qy + br * 8 + ly);
+                        uint32_t o = ow[wd & 2047];
+                        if (!o) continue;
+                        uint32_t v = px[ly * w + lx];
+                        v = (v & 0xFFFFFFu) | (uint32_t)a80[v >> 24] << 24;
+                        gs_mem[wd] = (gs_mem[wd] & ~o) | (v & o);
+                    }
+            }
         }
-        free(px);
+        cnt_readback++; px_readback += npx;
+        GSP_ADD(rb, 1); GSP_ADD(rb_px, npx);
     }
     debt_free(d);
     rbd_live_set();
+}
+/* page p is a target's again (a draw there): memory lacks all of it now, its owed bits are owed no more (whatever
+   gives the page back to memory - a read-back, a debt, a transfer over it - writes them) */
+static void debt_unpage(int p)
+{
+    int d = owe_debt[p];
+    if (d < 0) return;
+    Debt *t = &debts[d];
+    const uint32_t *ow = owe_pg[p];
+    uint32_t n = 0;
+    for (int i = 0; i < 2048; i++) n += ow[i] != 0;
+    for (int b = 0; b < 32; b++) owe_bc[p * 32 + b] = 0;
+    free(owe_pg[p]);
+    owe_pg[p] = NULL;
+    owe_debt[p] = -1;
+    cnt_unpage++;
+    t->owed -= n;
+    if (!t->owed) {
+        int k = dmap_at(t->fbp | t->fbw << 16);
+        dmap[k].drop++;
+        cnt_ddrop++;
+        cnt_ddrop_blk += (uint64_t)t->blk0;
+        debt_free(d);
+        rbd_live_set();
+    }
+}
+/* --rbdefer 3: target r takes page p from memory (rt_up_page) and owes pixels there - its own, from its snapshot: the
+   pixels memory has are written into r, the owed ones kept as r holds them. Exact where the sync would write back what
+   the target holds: memory's value there would be the read-back's (rb: alpha a -> (a * 128 + 127) / 255) and the sync
+   writes it through the shader (sceGxm: alpha k / 128 to unorm8); every alpha the GPU writes is such a k / 128, and
+   for those the round trip is the identity (checked for k = 0..128), RGB is copied. The host's sync writes memory's
+   value directly instead (glTexSubImage, alpha k * 255 / 128 rounded down): the host writes the snapshot's pixels
+   converted as the sync would (exact for the host) and checks that the target still holds the snapshot's pixels there
+   (cnt_keep_bad). Only pixels owed whole (a word owed in part: memory's bits needed) and in 8-pixel groups all kept or
+   all written; else 0 (the sync as before: the debt into memory). 1: done. */
+static int debt_sync(Rt *r, int p, int x0, int y0, uint32_t *px)
+{
+    if (rbd_mode() != 3) return 0;
+    int d = owe_debt[p];
+    if (d < 0) return 0;
+    Debt *t = &debts[d];
+    if (t->be != r->be || t->fbp != r->fbp || t->fbw != r->fbw) return 0;
+    const uint32_t *ow = owe_pg[p];
+    static uint8_t keep[32][8];                    /* per row, per 8-pixel group: 1 kept, 0 written */
+    int nk = 0;
+    for (int ly = 0; ly < 32; ly++)
+        for (int g = 0; g < 8; g++) {
+            int k = 0, n = 0;
+            for (int i = 0; i < 8; i++) {
+                uint32_t o = ow[gs_addr32(r->fbp * 32, r->fbw, x0 + g * 8 + i, y0 + ly) & 2047];
+                if (o && o != ~0u) { cnt_keep_ref++; return 0; }
+                k += o != 0; n++;
+            }
+            if (k && k != n) { cnt_keep_ref++; return 0; }
+            keep[ly][g] = k != 0;
+            nk += k;
+        }
+    rbd_skip_pg = p;                               /* (memory's pixels: the owed ones are not read) */
+    gs_need_why = 2;
+    gs_mem_need(r->fbp * 32, r->fbw, CT32, x0, y0, 64, 32);
+    gs_need_why = 0;
+    rbd_skip_pg = -1;
+    gs_decode_rgba(CT32, r->fbp * 32, r->fbw, x0, y0, 64, 32, 0x8000000000ull, px, 64);
+    for (int i = 0; i < 64 * 32; i++) px[i] = (px[i] & 0xFFFFFFu) | (uint32_t)rtup_a128[px[i] >> 24] << 24;
+    uint32_t bw1 = t->fbw ? t->fbw : 1;
+    uint32_t rel = ((uint32_t)p - t->fbp) & 511;
+    int sx = (int)(rel % bw1) * 64 - t->x0, sy = (int)(rel / bw1) * 32 - t->y0;   /* the page in the snapshot */
+    (void)sx; (void)sy;
+#ifndef HLE_VITA
+    {   /* host: the kept pixels as the sync would write them (memory's value: the read-back's), and the check */
+        static uint32_t sp[64 * 32], tp[64 * 32];
+        static uint8_t a80[256];
+        if (!a80[255]) for (int a = 0; a < 256; a++) a80[a] = (uint8_t)((a * 128 + 127) / 255);
+        be_rt_read(t->snap, sx, sy, 64, 32, sp);
+        be_rt_read(r->be, x0, y0, 64, 32, tp);
+        for (int ly = 0; ly < 32; ly++)
+            for (int lx = 0; lx < 64; lx++) {
+                if (!keep[ly][lx >> 3]) continue;
+                uint32_t v = sp[ly * 64 + lx];
+                cnt_keep_bad += tp[ly * 64 + lx] != v;
+                px[ly * 64 + lx] = (v & 0xFFFFFFu) | (uint32_t)rtup_a128[a80[v >> 24]] << 24;
+            }
+        lz_rt_write(r->be, x0, y0, 64, 32, px);
+    }
+#else
+    if (!nk) lz_rt_write(r->be, x0, y0, 64, 32, px);
+    else {                                         /* the written groups: per group column, runs of rows */
+        static uint32_t run[8 * 32];
+        for (int g = 0; g < 8; g++)
+            for (int ly = 0; ly < 32;) {
+                if (keep[ly][g]) { ly++; continue; }
+                int l1 = ly;
+                while (l1 < 32 && !keep[l1][g]) l1++;
+                for (int yy = ly; yy < l1; yy++) memcpy(run + (yy - ly) * 8, px + yy * 64 + g * 8, 32);
+                lz_rt_write(r->be, x0 + g * 8, y0 + ly, 8, l1 - ly, run);
+                ly = l1;
+            }
+    }
+#endif
+    cnt_keep_pg++;
+    cnt_keep_px += (uint64_t)nk * 8;
+    return 1;
 }
 /* a write of these elements (op 0: their owed bits cleared) or a read of them (op 1: a debt owed there into memory) */
 static void debt_rect(int op, int psm, uint32_t bp, uint32_t bw, int x, int y, int w, int h, int why)
@@ -2647,6 +2785,7 @@ static void debt_rect(int op, int psm, uint32_t bp, uint32_t bw, int x, int y, i
             uint32_t b = blk_at(bp, bx, by, wide, pw, s16) & 16383;
             if (!owe_bc[b]) continue;
             int p = (int)(b >> 5), d = owe_debt[p];
+            if (op && p == rbd_skip_pg) continue;
             if (d < 0 || !owe_pg[p]) continue;
             int x0 = bx << bxs, x1 = (bx + 1) << bxs, y0 = by << bys, y1 = (by + 1) << bys;
             if (x0 < x) x0 = x;
@@ -2715,7 +2854,7 @@ static int debt_make(Rt *r)
         if (page_rt[p] == me && want[p]) debt_page(p, 8);
     t->live = 1; ndebt++;
     t->x0 = bx0; t->y0 = by0; t->fbp = r->fbp; t->fbw = r->fbw; t->owed = 0;
-    t->made_ev = ff12_gs_ev; t->made_f = hle_frame;
+    t->made_ev = ff12_gs_ev; t->made_f = hle_frame; t->be = r->be;
     lz_flush(r->be);                               /* (the target's pending writes in first) */
     quad_copy(t->snap, t->sw, t->sh, 0, 0, r->be, r->w, r->h, bx0, by0, t->sw, t->sh, 15, -0.5f);   /* (-0.5: exact, see the shader) */
 #ifndef HLE_VITA
@@ -2772,6 +2911,11 @@ static int debt_make(Rt *r)
     stamp++;
     t->blk0 = blk;
     cnt_dfr++; cnt_dfr_pg += (uint64_t)n; cnt_dfr_blk += (uint64_t)blk;
+    if (dlog_on()) {
+        dlog--;
+        LOG("RBDEFER f%llu: debt %d made: rt %03x, (%d,%d) %dx%d, %d pages, %d blocks owed\n", (unsigned long long)hle_frame,
+            d, r->fbp, bx0, by0, t->sw, t->sh, n, blk);
+    }
     int k = dmap_at(t->fbp | t->fbw << 16);
     dmap[k].n++; dmap[k].blk += (uint64_t)blk;
     if (!t->owed) debt_free(d);
@@ -2878,7 +3022,7 @@ static void rbd_live_set(void)
 void ff12_gpu_rbd_need(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, int h, int why)
 {
     if (gs_need_dst || why == 6) return;
-    if (ndebt) debt_rect(1, psm, bp, bw, x, y, w, h, why);
+    if (ndebt) { dl_bp = bp; dl_bw = bw; dl_psm = psm; dl_x = x; dl_y = y; dl_w = w; dl_h = h; debt_rect(1, psm, bp, bw, x, y, w, h, why); }
 #ifndef HLE_VITA
     if (!rbd_ndiff) return;
     uint64_t n = rbd_rect(why == 2 && psm == CT32 ? 2 : 1, psm, bp, bw, x, y, w, h);
@@ -2897,7 +3041,15 @@ void ff12_gpu_rbd_need(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, i
 /* a transfer writes these elements (after its read-backs / debts) */
 static void rbd_written(int psm, uint32_t bp, uint32_t bw, int x, int y, int w, int h)
 {
-    if (ndebt) debt_rect(0, psm, bp, bw, x, y, w, h, 0);
+    if (ndebt && dlog_on()) {
+        int was = ndebt;
+        debt_rect(0, psm, bp, bw, x, y, w, h, 0);
+        if (ndebt < was && dlog > 0) {
+            dlog--;
+            LOG("RBDEFER f%llu: debt dropped by a write (%s) bp %04x bw %u psm %d %d,%d %dx%d\n", (unsigned long long)hle_frame, rbd_wsrc,
+                bp, bw, psm, x, y, w, h);
+        }
+    } else if (ndebt) debt_rect(0, psm, bp, bw, x, y, w, h, 0);
 #ifndef HLE_VITA
     if (rbd_ndiff) rbd_rect(0, psm, bp, bw, x, y, w, h);
     rbd_live_set();
@@ -2972,7 +3124,7 @@ void ff12_gpu_mem_written(uint32_t bp, uint32_t bw, int psm, int x, int y, int w
                 }
             }
             const int rbd = rbd_mode();
-            if (rbd == 1)                          /* --rbdefer 1: each target's pages as a debt instead */
+            if (rbd == 1 || rbd == 3)              /* --rbdefer 1: each target's pages as a debt instead */
                 for (int k = 0; k < nrt; k++) {
                     int has = 0;
                     for (int p = 0; p < 512 && !has; p++) has = want[p] && page_rt[p] == k + 1;
@@ -8162,6 +8314,11 @@ void ff12_gpu_stats(void)
             (unsigned long long)cnt_dmat, (unsigned long long)cnt_dmat_blk, (unsigned long long)cnt_dmat_samef,
             (unsigned long long)cnt_dmat_busy);
         for (int k = 0; k < 10; k++) LOG(" %llu", (unsigned long long)cnt_dmat_why[k]);
+        if (ff12_gpu_rbdefer == 3)
+            LOG("; own syncs kept (3): pages %llu, pixels %llu, refused %llu, kept not as the snapshot (host) %llu",
+                (unsigned long long)cnt_keep_pg, (unsigned long long)cnt_keep_px, (unsigned long long)cnt_keep_ref,
+                (unsigned long long)cnt_keep_bad);
+        LOG("; pages given back to their target %llu", (unsigned long long)cnt_unpage);
         LOG("; before a read-back or debt on its page %llu), dropped unread (all written) %llu (blocks %llu), live %d; "
             "by target (page.fbw: debts / blocks owed / read / blocks read / dropped):", (unsigned long long)cnt_dmat_safety,
             (unsigned long long)cnt_ddrop, (unsigned long long)cnt_ddrop_blk, ndebt);
