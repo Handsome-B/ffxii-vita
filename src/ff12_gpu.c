@@ -186,6 +186,35 @@ int ff12_gpu_rtsync = FF12_DEF_RTSYNC, ff12_gpu_disable, ff12_gpu_rtmem, ff12_gp
 int ff12_gpu_busy_opt = FF12_DEF_GPUBUSY;          /* --gpubusy (sceGxm) */
 int ff12_gpu_onepass = FF12_DEF_ONEPASS;           /* --onepass 1: two-pass alpha tests in one pass where they can be */
 int ff12_gpu_twopass = FF12_DEF_TWOPASS;           /* --twopass N: how second passes are drawn (key_p2_none, back-ends) */
+/* --envdiag N (DIAGNOSTIC, default 0; every value changes the picture): one GPU cost removed from the environment's
+   native draws (--cenv arena, kind 3; BeDraw.env) only, to measure it on the device with --gpuprof: 1 the env textures
+   replaced by a 1x1 texture (texture bandwidth / cache), 2 no alpha test and no second pass (discard / two-pass cost),
+   3 a minimal fragment shader (vertex colour only: no texture, no discard, no scissor test), 4 the env drawn into a 1x1
+   pixel viewport (vertex + setup only, no fill), 5 the env textures sampled from a half-size copy (texture footprint),
+   6 no scissor test in the env's fragment shader (its discard; the env may then draw outside the scissor). 1-4 and 6
+   are the sceGxm back-end's (ff12_gpu_gxm.c), 5 is here (ct_half) */
+int ff12_envdiag;
+/* --envmip N (default 0): the env's native textures (--cenvn) with mip chains, made when they are defined (ct_mips), and
+   the env draws sample them at the nearest level (point; the sceGxm back-end's V_MIP): minified env textures read
+   texels close together instead of thrashing the texture cache. Level 0 (magnified and 1:1 surfaces) is the texture as
+   before; smaller levels differ from the GS's point sampling of the full texture only in which texel a minified pixel
+   picks (image quality: less shimmer). 1: each level's texel the level above's (2x, 2y) - CLUT indices and alphas stay
+   the texture's own (alpha tests unchanged in kind); 2: as 1, but direct-colour (RGBA8) levels the 2x2 average. Not
+   for REGION_REPEAT (wrap 3) draws (level 0 there) */
+int ff12_envmip;
+/* --envate 1 (default 0): an env batch's alpha test left out where it cannot fail (exact): the alpha the shader tests
+   (env_ate_free: the texture function of the texel alpha and the vertex alpha) has a range from the texture's alphas
+   (CsTex.amin / amax: the palette entries its texels use, or its RGBA8 texels, as converted with this TEXA) and the
+   batch's vertex alphas (CsMesh.arng per mesh batch, through the colour scale and clamp of the native vertex shader),
+   and every value in it passes ATST / AREF: then the first pass draws without the test (no discard) and the second
+   pass (AFAIL) draws nothing, so it is left out too.
+   --envsc 1 (default 0): an env batch whose pixels all lie inside the scissor (env_sc_inside: the box of its vertices'
+   positions, CsMesh.box per mesh batch, projected by the batch's transform: every corner in front, the projected box
+   inside the scissor with 1/16 pixel to spare) is drawn without the shader's scissor test (BeDraw.scin; exact).
+   --hrep N (default 0, sceGxm): REPEAT-wrapped axes wrapped by the sampler, not the shader (BeDraw.hrep; exact for a
+   power-of-two texture of its own size): 1 the env batches, 2 every draw the back-end finds eligible */
+int ff12_envate, ff12_envsc, ff12_hrep;
+static uint64_t cnt_eate_free, cnt_eate_kept, cnt_esc_in, cnt_esc_out;
 /* --keynorm 1 (host FF12_KEYNORM=1, default 0): the batch key holds only the GS state the draw uses (see key_norm), and
    a REGION_CLAMP whose primitive samples inside its region is a plain CLAMP (glyphs: one batch, not one per glyph) */
 int ff12_gpu_keynorm = -1;
@@ -3660,11 +3689,21 @@ static uint64_t cnt_cc_def, cnt_cc_reset, cnt_cc_rec, cnt_cc_sub, cnt_cc_miss, c
 /* --cenv (ff12_cenv.h): the environment's cached meshes - their vertices in the back-end's static arena (be_static_mem),
    their triangles' indices here (absolute arena vertex numbers, per batch); a kind-3 batch's indices go to nib32 */
 static uint32_t nib32[3 * BATCH_V];
-typedef struct { uint32_t nb; uint32_t (*rng)[2]; uint32_t *idx; } CsMesh;
+typedef struct { uint32_t nb; uint32_t (*rng)[2]; uint32_t *idx; uint8_t (*arng)[2]; float (*box)[8]; } CsMesh;
+/* (arng: per mesh batch its vertices' alpha min, max; box: their x y z w minima, then maxima - --envate / --envsc) */
 static CsMesh cs_mesh[CENV_MAX_ID];
 static uint8_t *cs_base;
 static size_t cs_bytes;
 static uint64_t cnt_cs_def, cnt_cs_reset, cnt_cs_rec, cnt_cs_miss, cnt_cs_full;
+/* --envate / --envsc: the queued kind-3 batch's vertex alpha range and position box (x y z w minima, maxima; an
+   unknown mesh batch: alpha 0..255, the box infinite) */
+static int na0 = 256, na1 = -1;
+static float nbox[8] = {INFINITY, INFINITY, INFINITY, INFINITY, -INFINITY, -INFINITY, -INFINITY, -INFINITY};
+static void nrange_reset(void)
+{
+    na0 = 256; na1 = -1;
+    for (int i = 0; i < 4; i++) { nbox[i] = INFINITY; nbox[4 + i] = -INFINITY; }
+}
 /* --cenvn (ff12_cenv.h): the environment's textures from their descriptors. T8 / T4: the indices as an L8 texture of
    TEX0's size and the texture's own palette (the CLUT de-swizzled as the GS's CSM1 load reads it: a T8 entry i is the
    upload's entry i with bits 3 and 4 swapped; T4 8 x 2 in order), converted as gs_clut_rgba does (CT16 entries with
@@ -3680,6 +3719,10 @@ typedef struct {
     uint64_t texa;                                 /* the TEXA its RGBA / palette was converted with */
     int conv;                                      /* converted (0: again at the next use) */
     uint32_t ver, chk_ver;                         /* bumped by a CLUT record; --cenvn 2: the version compared */
+    BeTex *half;                                   /* --envdiag 5: a half-size copy (every other texel; 0: made again) */
+    int half_ok;
+    uint8_t used[32];                              /* T8 / T4: the indices its texels use (padding: 0 included) */
+    int amin, amax;                                /* --envate: its texels' alphas as converted (0..255) */
 } CsTex;
 static CsTex *cs_tex[CENV_MAX_TEX];
 static uint64_t cnt_ct_def, cnt_ct_clut, cnt_ct_draw, cnt_ct_miss, cnt_ct_chk, cnt_ct_chk_bad, cnt_ct_chk_texels,
@@ -3691,6 +3734,7 @@ static void ct_free_all(void)
         if (!t) continue;
         if (t->tex) be_tex_free(t->tex);
         if (t->pal) be_tex_free(t->pal);
+        if (t->half) be_tex_free(t->half);
         free(t->px);
         free(t);
         cs_tex[k] = NULL;
@@ -3717,6 +3761,7 @@ static void ct_pal_rgba(const CsTex *t, uint64_t ta, uint32_t *pal)
     for (int i = 0; i < t->ncl; i++) pal[i] = t->cpsm == CT16 ? gs_c16_rgba(t->clut[i], ta) : t->clut[i];
 }
 /* the texture ready for a draw with this TEXA (its RGBA / palette converted again when TEXA matters and changed) */
+static BeTex *ct_tex_mip(int w, int h, int fmt, const void *px);   /* (--envmip, below) */
 static CsTex *ct_use(uint32_t id, uint64_t ta)
 {
     CsTex *t = id < CENV_MAX_TEX ? cs_tex[id] : NULL;
@@ -3727,11 +3772,19 @@ static CsTex *ct_use(uint32_t id, uint64_t ta)
     if (clutted) {
         uint32_t pal[256];
         ct_pal_rgba(t, ta, pal);
+        t->amin = 255; t->amax = 0;                /* (--envate: the entries used) */
+        for (int i = 0; i < 256; i++)
+            if (t->used[i >> 3] & (1u << (i & 7))) {
+                int a = (int)(pal[i] >> 24);
+                if (a < t->amin) t->amin = a;
+                if (a > t->amax) t->amax = a;
+            }
+        if (t->amin > t->amax) { t->amin = 0; t->amax = 255; }
 #ifdef HLE_VITA
         if (t->hw && !be_tex_pal(t->tex, pal)) {   /* (no palette memory: back to L8 and the shader's lookup) */
             be_tex_free(t->tex);
             t->hw = 0;
-            t->tex = be_tex_new(t->tw, t->th, BE_L8, t->px);
+            t->tex = ff12_envmip > 0 ? ct_tex_mip(t->tw, t->th, BE_L8, t->px) : be_tex_new(t->tw, t->th, BE_L8, t->px);
         }
         if (t->hw) {
         } else
@@ -3743,13 +3796,87 @@ static CsTex *ct_use(uint32_t id, uint64_t ta)
         if (!rgba) return NULL;
         for (int y = 0; y < t->h; y++)
             for (int x = 0; x < t->w; x++) rgba[(size_t)y * t->tw + x] = ct_conv(t->psm, ct_raw(t, y * t->w + x), ta);
-        if (!t->tex) t->tex = be_tex_new(t->tw, t->th, BE_RGBA8, rgba);
+        t->amin = 255; t->amax = 0;                /* (--envate: every texel, the padding's 0 too) */
+        for (size_t i = 0; i < (size_t)t->tw * t->th; i++) {
+            int a = (int)(rgba[i] >> 24);
+            if (a < t->amin) t->amin = a;
+            if (a > t->amax) t->amax = a;
+        }
+        if (ff12_envmip > 0) {                     /* (--envmip: made anew with its levels) */
+            if (t->tex) be_tex_free(t->tex);
+            t->tex = ct_tex_mip(t->tw, t->th, BE_RGBA8, rgba);
+        } else if (!t->tex) t->tex = be_tex_new(t->tw, t->th, BE_RGBA8, rgba);
         else be_tex_write(t->tex, 0, 0, t->tw, t->th, rgba);
         free(rgba);
     }
     t->texa = ta;
     t->conv = 1;
+    t->half_ok = 0;
     return t;
+}
+/* --envmip: level 0's mip chain (lv[0] = px; lv[1..] malloc'd, the caller frees them): each level's texel x, y the
+   level above's 2x, 2y, or (box, 4 bytes a texel) the 2x2 average of each byte; levels down to 1 x 1, maxl at most */
+static int ct_mips(const void *px, int w, int h, int bpp, int box, const void **lv, int maxl)
+{
+    int n = 1, lw = w, lh = h;
+    lv[0] = px;
+    while ((lw > 1 || lh > 1) && n < maxl) {
+        int nw = lw > 1 ? lw / 2 : 1, nh = lh > 1 ? lh / 2 : 1;
+        uint8_t *d = malloc((size_t)nw * nh * bpp);
+        if (!d) break;
+        const uint8_t *s = lv[n - 1];
+        for (int y = 0; y < nh; y++)
+            for (int x = 0; x < nw; x++) {
+                int x0 = 2 * x < lw ? 2 * x : lw - 1, y0 = 2 * y < lh ? 2 * y : lh - 1;
+                uint8_t *o = d + ((size_t)y * nw + x) * bpp;
+                if (!box || bpp != 4) { memcpy(o, s + ((size_t)y0 * lw + x0) * bpp, (size_t)bpp); continue; }
+                int x1 = x0 + 1 < lw ? x0 + 1 : x0, y1 = y0 + 1 < lh ? y0 + 1 : y0;
+                const uint8_t *a = s + ((size_t)y0 * lw + x0) * 4, *b = s + ((size_t)y0 * lw + x1) * 4,
+                              *c = s + ((size_t)y1 * lw + x0) * 4, *e = s + ((size_t)y1 * lw + x1) * 4;
+                for (int k = 0; k < 4; k++) o[k] = (uint8_t)((a[k] + b[k] + c[k] + e[k] + 2) >> 2);
+            }
+        lv[n++] = d;
+        lw = nw; lh = nh;
+    }
+    return n;
+}
+static BeTex *ct_tex_mip(int w, int h, int fmt, const void *px)
+{
+    const void *lv[16];
+    int n = ct_mips(px, w, h, fmt == BE_RGBA8 ? 4 : 1, ff12_envmip == 2, lv, 16);
+    BeTex *t = be_tex_new_mip(w, h, fmt, n, lv);
+    for (int i = 1; i < n; i++) free((void *)lv[i]);
+    return t;
+}
+/* --envdiag 5 (diagnostic): the texture as a half-size copy (texel x, y = the full one's 2x, 2y; the same format and
+   palette), sampled with the same normalized coordinates (BeDraw.tsize's zw stay the full size) */
+static BeTex *ct_half(CsTex *t)
+{
+    if (t->half && t->half_ok) return t->half;
+    int hw = t->tw > 1 ? t->tw / 2 : 1, hh = t->th > 1 ? t->th / 2 : 1;
+    int clutted = t->psm == T8 || t->psm == T4;
+    void *px = malloc((size_t)hw * hh * (clutted ? 1 : 4));
+    if (!px) return NULL;
+    for (int y = 0; y < hh; y++)
+        for (int x = 0; x < hw; x++) {
+            int sx = 2 * x < t->tw ? 2 * x : t->tw - 1, sy = 2 * y < t->th ? 2 * y : t->th - 1;
+            if (clutted) ((uint8_t *)px)[(size_t)y * hw + x] = t->px[(size_t)sy * t->tw + sx];
+            else ((uint32_t *)px)[(size_t)y * hw + x] = sx < t->w && sy < t->h ? ct_conv(t->psm, ct_raw(t, sy * t->w + sx), t->texa) : 0;
+        }
+    if (t->half) be_tex_free(t->half);
+#ifdef HLE_VITA
+    t->half = be_tex_new(hw, hh, clutted ? (t->hw ? BE_P8 : BE_L8) : BE_RGBA8, px);
+    if (t->half && clutted && t->hw) {
+        uint32_t pal[256];
+        ct_pal_rgba(t, t->texa, pal);
+        if (!be_tex_pal(t->half, pal)) { be_tex_free(t->half); t->half = NULL; }
+    }
+#else
+    t->half = be_tex_new(hw, hh, clutted ? BE_L8 : BE_RGBA8, px);
+#endif
+    free(px);
+    t->half_ok = t->half != NULL;
+    return t->half;
 }
 /* --cenvn 2: the native texture against what the GS model decodes for this draw (TEX0 / TEXA; once per version) */
 static void ct_check(uint64_t tex0, uint64_t ta, uint32_t id)
@@ -3814,7 +3941,7 @@ static void ct_def(const CenvTexDef *g)
         if (!t) return;
         cnt_ct_clut++;
     } else {
-        if (t) { if (t->tex) be_tex_free(t->tex); if (t->pal) be_tex_free(t->pal); free(t->px); free(t); }
+        if (t) { if (t->tex) be_tex_free(t->tex); if (t->pal) be_tex_free(t->pal); if (t->half) be_tex_free(t->half); free(t->px); free(t); }
         t = cs_tex[g->id] = calloc(1, sizeof *t);
         if (!t) return;
         t->psm = (int)g->psm; t->cpsm = (int)g->cpsm; t->w = (int)g->w; t->h = (int)g->h; t->tw = (int)g->tw; t->th = (int)g->th;
@@ -3826,9 +3953,11 @@ static void ct_def(const CenvTexDef *g)
                     size_t i = (size_t)y * t->w + x;
                     t->px[(size_t)y * t->tw + x] = g->psm == T8 ? p[i] : (uint8_t)((p[i >> 1] >> ((i & 1) * 4)) & 15);
                 }
+            for (size_t i = 0; i < (size_t)t->tw * t->th; i++) t->used[t->px[i] >> 3] |= (uint8_t)(1u << (t->px[i] & 7));
 #ifdef HLE_VITA
             t->hw = be_hwpal_on();
-            t->tex = be_tex_new(t->tw, t->th, t->hw ? BE_P8 : BE_L8, t->px);
+            t->tex = ff12_envmip > 0 ? ct_tex_mip(t->tw, t->th, t->hw ? BE_P8 : BE_L8, t->px)
+                                     : be_tex_new(t->tw, t->th, t->hw ? BE_P8 : BE_L8, t->px);
 #else
             t->tex = be_tex_new(t->tw, t->th, BE_L8, t->px);
 #endif
@@ -4131,7 +4260,7 @@ extern uint64_t po_why[6];
    drawn with that flush's BeDraw: the same target, depth buffer, blend, texture and palette (its sampled texels
    inside the last flush's), without their lookups; the page marking and the lazy writes as the flush does them */
 uint32_t ff12_gs_ev;
-static struct { int ok; uint32_t ev; Key key; BeDraw d; Rt *r; int tfr[4]; } b2c;
+static struct { int ok; uint32_t ev; Key key; BeDraw d; Rt *r; int tfr[4]; int eta[2]; } b2c;
 static int b2_tfr[4];
 static uint64_t cnt_b2_fast;
 static int b2_q;                                   /* the queued native batch holds B2 records */
@@ -4765,6 +4894,88 @@ static void fxm_stats(void)
         (unsigned long long)cnt_fxm_bad);
 }
 
+/* --envate: the alpha the shader tests (ff12_gpu_gxm.c variant_src: c.a after the texture function, clamped 0..255)
+   passes ATST / AREF for every texel alpha in ta0..ta1 (-1: untextured) and vertex alpha va0..va1 (the native vertex
+   shader's input; its output floor(clamp(cs.w * a, 0, par.x)), taken a little wider for the GPU's rounding). 1: it
+   cannot fail */
+static int env_ate_free(const Key *k, const BeNative *u, int ta0, int ta1, int va0, int va1)
+{
+    if (!(k->test & 1)) return 0;
+    if (va0 > va1 || va0 < 0 || va1 > 255) return 0;
+    int atst = (int)((k->test >> 1) & 7), aref = (int)((k->test >> 4) & 255);
+    if (atst == 0) return 0;
+    if (atst == 1) return 1;
+    float s = u->cs[3], mx = u->par[0], lo = s * (float)va0, hi = s * (float)va1;
+    if (lo > hi) { float x = lo; lo = hi; hi = x; }
+    if (lo < 0.0f) lo = 0.0f;
+    if (hi < 0.0f) hi = 0.0f;
+    if (lo > mx) lo = mx;
+    if (hi > mx) hi = mx;
+    int vlo = (int)floorf(lo - 1.0f / 256.0f), vhi = (int)floorf(hi + 1.0f / 256.0f);
+    if (vlo < 0) vlo = 0;
+    if (vhi > 255) vhi = 255;
+    int clo = vlo, chi = vhi;
+    if (k->prim_bits & 16) {
+        if (ta0 < 0 || ta1 < ta0) return 0;
+        int tfx = (int)((k->tex0 >> 35) & 3), tcc = (int)((k->tex0 >> 34) & 1);
+        if (tcc) {
+            if (tfx == 0) { clo = ta0 * vlo / 128; chi = ta1 * vhi / 128; }
+            else if (tfx == 2) { clo = ta0 + vlo; chi = ta1 + vhi; }
+            else { clo = ta0; chi = ta1; }
+        }
+    }
+    if (clo > 255) clo = 255;
+    if (chi > 255) chi = 255;
+    switch (atst) {
+    case 2: return chi < aref;
+    case 3: return chi <= aref;
+    case 4: return clo == chi && clo == aref;
+    case 5: return clo >= aref;
+    case 6: return clo > aref;
+    case 7: return chi < aref || clo > aref;
+    }
+    return 0;
+}
+/* --envsc: every pixel of a batch whose vertices lie in box (x y z w minima, maxima) is inside the scissor: its 16
+   corners transformed as the native vertex shader does (all with w > 0: the window position of any point of the box,
+   and so of any fragment, is a positive-weighted mean of theirs), the window box inside the scissor's pixels with
+   1/16 pixel to spare (the shader's own test reads the interpolated position) */
+static int env_sc_inside(const Key *k, const BeNative *u, const float *box)
+{
+    if (!(box[0] <= box[4] && box[1] <= box[5] && box[2] <= box[6] && box[3] <= box[7])) return 0;
+    if (!isfinite(box[0]) || !isfinite(box[4]) || !isfinite(box[1]) || !isfinite(box[5]) || !isfinite(box[2]) ||
+        !isfinite(box[6]) || !isfinite(box[3]) || !isfinite(box[7])) return 0;
+    uint64_t sc = k->scissor;
+    float sx0 = (float)(sc & 2047), sx1 = (float)((sc >> 16) & 2047) + 1.0f;
+    float sy0 = (float)((sc >> 32) & 2047), sy1 = (float)((sc >> 48) & 2047) + 1.0f;
+    const float *m = u->m, mg = 1.0f / 16.0f;
+    float ox = u->xf[2] - u->xf[0], oy = u->xf[2] - u->xf[1];
+    for (int c = 0; c < 16; c++) {
+        float x = box[(c & 1) ? 4 : 0], y = box[(c & 2) ? 5 : 1], z = box[(c & 4) ? 6 : 2], w = box[(c & 8) ? 7 : 3];
+        float px = m[0] * x + m[4] * y + m[8] * z + m[12] * w;
+        float py = m[1] * x + m[5] * y + m[9] * z + m[13] * w;
+        float pw = m[3] * x + m[7] * y + m[11] * z + m[15] * w;
+        if (!(pw > 1e-6f)) return 0;
+        float X = px / pw + ox, Y = py / pw + oy;
+        if (!(X >= sx0 + mg && X <= sx1 - mg && Y >= sy0 + mg && Y <= sy1 - mg)) return 0;
+    }
+    return 1;
+}
+/* an env batch's BeDraw with --envate / --envsc applied (its alpha test, second pass, scissor test as made from the
+   key: d->atest[0], pass2, onepass as the flush set them) */
+static void env_proofs(BeDraw *d, const Key *k, const BeNative *u, int ta0, int ta1, int va0, int va1, const float *box)
+{
+    if (ff12_envate > 0 && d->atest[0] > 0.5f) {
+        if (env_ate_free(k, u, ta0, ta1, va0, va1)) { d->atest[0] = 0.0f; d->pass2 = 0; d->onepass = 0; cnt_eate_free++; }
+        else cnt_eate_kept++;
+    }
+    d->scin = 0;
+    if (ff12_envsc > 0 && !c3x_rt) {
+        d->scin = env_sc_inside(k, u, box);
+        if (d->scin) cnt_esc_in++; else cnt_esc_out++;
+    }
+}
+
 void ff12_gpu_flush(void)
 {
     int why = fr_cur;
@@ -4819,6 +5030,10 @@ void ff12_gpu_flush(void)
     rvb_reset();
     int native = nnv > 0, nn_v = nnv, nn_i = nni;  /* a native batch instead (never both) */
     float es0 = ns0, es1 = ns1, et0 = nt0, et1 = nt1;
+    int ea0 = na0, ea1 = na1, eta0 = -1, eta1 = -1;   /* (--envate: the vertex and texture alpha ranges, --envsc: the box) */
+    float ebox[8];
+    memcpy(ebox, nbox, sizeof ebox);
+    nrange_reset();
     int n_ccs = nccs;                              /* (--cchar: a kind-4 batch's sub-draws) */
     nnv = nni = 0;
     nccs = nccs_pal = 0;
@@ -4826,6 +5041,8 @@ void ff12_gpu_flush(void)
     const Key *k = &bkey;
     BeDraw d;
     memset(&d, 0, sizeof d);
+    d.env = native && nkind == 3;                  /* (--cenv's env batch: the back-end's census, --envdiag) */
+    d.hrep = ff12_hrep == 2 || (ff12_hrep == 1 && d.env);
     const int atl = !native && k->clut_ver == CA_MARK;   /* --clutatlas: Vtx.w is the palette's row (W = 1) */
     d.atl = atl;
     cnt_ca_batches += (uint64_t)atl;
@@ -4992,6 +5209,8 @@ void ff12_gpu_flush(void)
             ox = c3_ox; oy = c3_oy;
         } else if (nt) {
             d.tex = nt->tex; tw = nt->tw; th = nt->th; bw = (float)tw; bh = (float)th; ascale = 255.0f; ox = oy = 0;
+            if (ff12_envdiag == 5) { BeTex *hx = ct_half(nt); if (hx) d.tex = hx; }   /* (diagnostic: a half-size copy) */
+            eta0 = nt->amin; eta1 = nt->amax;
         } else if (tr) {                                 /* a render target (the one drawn: the back-end copies it) */
             if (ff12_c3 == 2) c3b_miss(k);
             d.tex_rt = tr->be; bw = (float)tr->w; bh = (float)tr->h; ascale = 128.0f;
@@ -5140,6 +5359,7 @@ void ff12_gpu_flush(void)
         int wms = (int)(k->clamp & 3), wmt = (int)((k->clamp >> 2) & 3);
         d.mode[0] = (float)((k->tex0 >> 35) & 3); d.mode[1] = (float)((k->tex0 >> 34) & 1);
         d.mode[2] = (k->prim_bits & 256) ? 1.0f : 0.0f; d.mode[3] = (float)(wms + 4 * wmt);
+        d.mip = nt && ff12_envmip > 0 && wms != 3 && wmt != 3 && d.tex == nt->tex;   /* (--envmip; not --envdiag 5's) */
         d.clampr[0] = (float)((k->clamp >> 4) & 1023); d.clampr[1] = (float)((k->clamp >> 14) & 1023);
         d.clampr[2] = (float)((k->clamp >> 24) & 1023); d.clampr[3] = (float)((k->clamp >> 34) & 1023);
         if (k->clamp & CLAMP_RV) { d.rv = 1; cnt_rv_batches++; }   /* --glyphbatch: the rectangles in the vertices */
@@ -5167,6 +5387,9 @@ void ff12_gpu_flush(void)
         if (!op) p2hist(&d, native ? nkind : 0, nrun, native ? nn_i : seq ? n : ni);
         if (ff12_gpu_twopass & 2) { int none = key_p2_none(k, key_pass2(k)); cnt_tp_none[none && op == none ? none : 0]++; }
     }
+    float e_at0 = d.atest[0];                      /* (B2's fast flush: the BeDraw before env_proofs) */
+    int e_p2 = d.pass2, e_op = d.onepass;
+    if (d.env) env_proofs(&d, k, &nun, eta0, eta1, ea0, ea1, ebox);
     /* the destination alpha test: the back-end reads the target's alpha MSB (the light masks: a silhouette drawn
        only where no other was (DATM 0), then a sprite only over the silhouettes (DATM 1)) */
     if (((k->test >> 14) & 1) && fpsm != CT24) d.date = 1 + (int)((k->test >> 15) & 1);
@@ -5204,6 +5427,8 @@ void ff12_gpu_flush(void)
     if (b2q && native) {                           /* B2's fast flush: this BeDraw for the next B2 batch with this key */
         b2c.ok = r && !gcl_hit && !d.tex_rt && d.palon != 2.0f && !ncpy_live;
         b2c.ev = ff12_gs_ev; b2c.key = *k; b2c.d = d; b2c.r = r;
+        b2c.d.atest[0] = e_at0; b2c.d.pass2 = e_p2; b2c.d.onepass = e_op; b2c.d.scin = 0;   /* (env_proofs again there) */
+        b2c.eta[0] = eta0; b2c.eta[1] = eta1;
         memcpy(b2c.tfr, b2_tfr, sizeof b2c.tfr);
     } else b2c.ok = 0;
     if (nrun) { d.nrun = nrun + 1; d.run = run_end; }
@@ -6886,9 +7111,15 @@ static int b2_fast(int why)
     nnv = nni = 0;
     nccs = nccs_pal = 0;
     ns0 = nt0 = 1e30f; ns1 = nt1 = -1e30f;
+    int ea0 = na0, ea1 = na1;
+    float ebox[8];
+    memcpy(ebox, nbox, sizeof ebox);
+    nrange_reset();
     Rt *r = b2c.r;
     BeDraw d = b2c.d;
     d.nrun = 0; d.run = NULL;
+    d.env = nkind == 3;
+    if (d.env) env_proofs(&d, k, &nun, b2c.eta[0], b2c.eta[1], ea0, ea1, ebox);   /* (this batch's ranges) */
     cnt_date += d.date != 0;
     uint64_t sc = k->scissor;
     int sx0 = (int)(sc & 2047), sx1 = (int)((sc >> 16) & 2047), sy0 = (int)((sc >> 32) & 2047), sy1 = (int)((sc >> 48) & 2047);
@@ -7038,6 +7269,16 @@ static void gpu_b2_native_(const B2Hdr *h, const B2Soft *s, const void *vv, cons
             if (nni + (int)(i1 - i0) > 3 * BATCH_V) { cnt_cs_miss++; continue; }
             memcpy(nib32 + nni, m->idx + i0, (size_t)(i1 - i0) * 4);
             nni += (int)(i1 - i0);
+            if (m->arng && m->box)                 /* (--envate / --envsc: the batch's ranges) */
+                for (uint32_t b = ref[j].b0; b < (uint32_t)ref[j].b0 + ref[j].nb; b++) {
+                    if (m->arng[b][0] < na0) na0 = m->arng[b][0];
+                    if (m->arng[b][1] > na1) na1 = m->arng[b][1];
+                    for (int q = 0; q < 4; q++) {
+                        if (m->box[b][q] < nbox[q]) nbox[q] = m->box[b][q];
+                        if (m->box[b][4 + q] > nbox[4 + q]) nbox[4 + q] = m->box[b][4 + q];
+                    }
+                }
+            else { na0 = 0; na1 = 255; nbox[0] = -INFINITY; nbox[4] = INFINITY; }
         }
         nnv += (int)h->nv;
         if (h->prim_bits & 16) {
@@ -7137,6 +7378,8 @@ void ff12_gpu_cenv_rec(const void *rec)
         for (uint32_t k = 0; k < CENV_MAX_ID; k++) {
             free(cs_mesh[k].idx);
             free(cs_mesh[k].rng);
+            free(cs_mesh[k].arng);
+            free(cs_mesh[k].box);
             memset(&cs_mesh[k], 0, sizeof cs_mesh[k]);
         }
         cnt_cs_reset++;
@@ -7156,6 +7399,9 @@ void ff12_gpu_cenv_rec(const void *rec)
     CsMesh *m = &cs_mesh[g->id];
     free(m->idx);
     free(m->rng);
+    free(m->arng);
+    free(m->box);
+    m->arng = NULL; m->box = NULL;
     m->idx = malloc((size_t)g->ni * 4 + 4);
     m->rng = malloc((size_t)g->nb * 8 + 8);
     if (!m->idx || !m->rng) { free(m->idx); free(m->rng); memset(m, 0, sizeof *m); cnt_cs_full++; return; }
@@ -7163,6 +7409,30 @@ void ff12_gpu_cenv_rec(const void *rec)
     for (uint32_t k = 0; k < g->ni; k++) m->idx[k] = g->voff + ix[k];
     memcpy(m->rng, rg, (size_t)g->nb * 8);
     m->nb = g->nb;
+    if (ff12_envate > 0 || ff12_envsc > 0) {      /* per mesh batch: its vertices' alpha range and position box */
+        m->arng = malloc((size_t)g->nb * 2 + 2);
+        m->box = malloc((size_t)g->nb * 32 + 32);
+        if (m->arng && m->box)
+            for (uint32_t b = 0; b < g->nb; b++) {
+                int a0 = 255, a1 = 0;
+                float bx[8] = {INFINITY, INFINITY, INFINITY, INFINITY, -INFINITY, -INFINITY, -INFINITY, -INFINITY};
+                for (uint32_t q = rg[2 * b]; q < rg[2 * b] + rg[2 * b + 1] && q < g->ni; q++) {
+                    if (ix[q] >= g->nv) { a0 = 0; a1 = 255; bx[0] = -INFINITY; bx[4] = INFINITY; break; }
+                    const VtxN *p = &v[ix[q]];
+                    if (p->c[3] < a0) a0 = p->c[3];
+                    if (p->c[3] > a1) a1 = p->c[3];
+                    const float c4[4] = {p->x, p->y, p->z, p->w};
+                    for (int e = 0; e < 4; e++) {
+                        if (c4[e] < bx[e]) bx[e] = c4[e];
+                        if (c4[e] > bx[4 + e]) bx[4 + e] = c4[e];
+                    }
+                }
+                if (a0 > a1) { a0 = 0; a1 = 255; }
+                m->arng[b][0] = (uint8_t)a0; m->arng[b][1] = (uint8_t)a1;
+                memcpy(m->box[b], bx, sizeof bx);
+            }
+        else { free(m->arng); free(m->box); m->arng = NULL; m->box = NULL; }
+    }
     cnt_cs_def++;
 }
 
@@ -7258,6 +7528,10 @@ void ff12_gpu_stats(void)
         LOG("GPU --cenv: meshes defined %llu, resets %llu, kind-3 records %llu, refs missing %llu, arena full %llu\n",
             (unsigned long long)cnt_cs_def, (unsigned long long)cnt_cs_reset, (unsigned long long)cnt_cs_rec,
             (unsigned long long)cnt_cs_miss, (unsigned long long)cnt_cs_full);
+    if (ff12_envate > 0 || ff12_envsc > 0)
+        LOG("GPU --envate %d: env alpha tests left out %llu, kept %llu; --envsc %d: env batches inside the scissor %llu, "
+            "not proven %llu; --hrep %d\n", ff12_envate, (unsigned long long)cnt_eate_free, (unsigned long long)cnt_eate_kept,
+            ff12_envsc, (unsigned long long)cnt_esc_in, (unsigned long long)cnt_esc_out, ff12_hrep);
     if (cnt_ct_def || cnt_ct_chk)
         LOG("GPU --cenvn: textures defined %llu, CLUTs again %llu, batches drawn with one %llu, missing %llu; check: "
             "compared %llu, differ %llu (texels %llu, palette %llu, PSM / size %llu)\n", (unsigned long long)cnt_ct_def,

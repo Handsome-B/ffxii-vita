@@ -432,6 +432,7 @@ static void gs_do(uint32_t kind, uint32_t a, uint32_t nb, uint64_t b, uint64_t f
     if (kind == R_CENV2) ff12_gpu_cenv_rec(d);     /* (--cenv: also under --gsnull - the arena is memory) */
 }
 
+uint64_t ff12_present_frame;                       /* the game frame of the present being drawn (--shot, pack_main.c) */
 static int gs_main(SceSize args, void *argp)
 {
     (void)args; (void)argp;
@@ -450,6 +451,7 @@ static int gs_main(SceSize args, void *argp)
                             : r->kind == R_BATCH ? ff12_gsp_tag : (uint16_t)r->pad);
         switch (r->kind) {
         case R_PRESENT: {
+            ff12_present_frame = r->frame;
             { GZ_SCOPE(rec_present); do_present(r); }
             if (ff12_gsp_on) ff12_gsp_present();   /* (--gsprog / --gpuprof: frames counted, the next one split?) */
             if (++npresent % 600 == 0) ff12_gz_report();

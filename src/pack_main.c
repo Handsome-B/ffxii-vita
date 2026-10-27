@@ -378,6 +378,38 @@ int hle_pack_display_tex(uintptr_t *tex, float uv[4])
     ICW(ff12_ic_disp, ff12_ic_n_disp, r = display_tex(tex, uv));
     return r;
 }
+#ifdef HLE_VITA
+/* --shot f1,f2,... (Vita): the picture of those frames written as ux0:data/ps2rc/<pack>/shot_<frame>.ppm (the display
+   target read back: one GPU wait each), for picture checks of switches on the device (e.g. --rclip) */
+static long long shot_at[16];
+static int shot_n;
+int ff12_gpu_display_rgb(uint64_t dispfb, uint8_t *rgb, int w, int h);
+static void shot_take(uint64_t dispfb, int W, int H)
+{
+    extern uint64_t ff12_present_frame;            /* (the GS thread's present: its game frame; else the game's) */
+    long long fr = ff12_present_frame ? (long long)ff12_present_frame : (long long)hle_frame;
+    for (int k = 0; k < shot_n; k++) {
+        if (shot_at[k] < 0 || fr < shot_at[k] || W <= 0 || H <= 0) continue;   /* (the first present at or after) */
+        long long asked = shot_at[k];
+        shot_at[k] = -1;
+        uint8_t *rgb = malloc((size_t)W * H * 3);
+        if (!rgb) return;
+        if (ff12_gpu_display_rgb(dispfb, rgb, W, H)) {
+            char p[160];
+            snprintf(p, sizeof p, "ux0:data/ps2rc/" HLE_PACK_NAME "/shot_%06lld.ppm", asked);
+            FILE *f = fopen(p, "wb");
+            if (f) {
+                fprintf(f, "P6\n%d %d\n255\n", W, H);
+                fwrite(rgb, 3, (size_t)W * H, f);
+                fclose(f);
+                LOG("SHOT f%lld (asked f%lld): %s (%dx%d)\n", fr, asked, p, W, H);
+            }
+        }
+        free(rgb);
+        return;
+    }
+}
+#endif
 static int display_tex(uintptr_t *tex, float uv[4])
 {
     ff12_gs_ev++;                                  /* (B2: GS-side work) */
@@ -394,6 +426,9 @@ static int display_tex(uintptr_t *tex, float uv[4])
         W = dw / magh;
         H = dh > 600 ? dh / 2 : dh;
     }
+#ifdef HLE_VITA
+    if (shot_n) shot_take(dispfb, W, H);           /* (--shot) */
+#endif
     return W > 0 && ff12_gpu_display_tex(dispfb, W, H, tex, uv);
 }
 
@@ -1115,9 +1150,11 @@ static void ff12_config(void)
     e = getenv("FF12_VIF1FAST_MASK");
     int vfm = ff12_vif1fast_mask >= 0 ? ff12_vif1fast_mask : e ? (int)strtol(e, NULL, 0) : FF12_DEF_VIF1FASTMASK;
 #ifdef HLE_VITA
-    extern int ff12_gpu_gxmcache, ff12_hwpal_opt;
-    char gxm[40];
-    snprintf(gxm, sizeof gxm, " gxmcache=%d hwpal=%d", ff12_gpu_gxmcache, ff12_hwpal_opt);
+    extern int ff12_gpu_gxmcache, ff12_hwpal_opt, ff12_envdiag, ff12_envmip, ff12_rclip, ff12_envate, ff12_envsc, ff12_hrep;
+    char gxm[160];
+    snprintf(gxm, sizeof gxm, " gxmcache=%d hwpal=%d envdiag=%d%s envmip=%d rclip=%d envate=%d envsc=%d hrep=%d",
+             ff12_gpu_gxmcache, ff12_hwpal_opt, ff12_envdiag, ff12_envdiag ? "(DIAGNOSTIC)" : "", ff12_envmip, ff12_rclip,
+             ff12_envate, ff12_envsc, ff12_hrep);
 #else
     const char *gxm = "";
 #endif
@@ -1234,11 +1271,28 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
 #ifdef HLE_VITA
     if (!strcmp(argv[*i], "--gxmcache") && *i + 1 < argc) { extern int ff12_gpu_gxmcache; ff12_gpu_gxmcache = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--hwpal") && *i + 1 < argc) { extern int ff12_hwpal_opt; ff12_hwpal_opt = atoi(argv[++*i]); return 1; }
+    /* --rclip N (default 0): scissors aligned to N pixels by the region clip, not the shader's discard (ff12_gpu_gxm.c) */
+    /* --shot f1,f2,... (Vita): those frames' pictures as shot_<frame>.ppm in the data folder */
+    if (!strcmp(argv[*i], "--shot") && *i + 1 < argc) {
+        const char *a = argv[++*i];
+        while (a && *a && shot_n < 16) { shot_at[shot_n++] = atoll(a); a = strchr(a, ','); if (a) a++; }
+        return 1;
+    }
+    if (!strcmp(argv[*i], "--rclip") && *i + 1 < argc) { extern int ff12_rclip; ff12_rclip = atoi(argv[++*i]); return 1; }
 #endif
     if (!strcmp(argv[*i], "--b2") && *i + 1 < argc) { ff12_b2_opt = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--cenv") && *i + 1 < argc) { ff12_cenv_opt = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--cenvmb") && *i + 1 < argc) { ff12_cenv_mb = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--cenvn") && *i + 1 < argc) { ff12_cenvn_opt = atoi(argv[++*i]); return 1; }
+    /* --envdiag N (DIAGNOSTIC, default 0, changes the picture): one GPU cost removed from the env draws (ff12_gpu.c) */
+    if (!strcmp(argv[*i], "--envdiag") && *i + 1 < argc) { extern int ff12_envdiag; ff12_envdiag = atoi(argv[++*i]); return 1; }
+    /* --envmip N (default 0): the env's native textures with mip chains (1 point levels, 2 RGBA8 averaged; ff12_gpu.c) */
+    if (!strcmp(argv[*i], "--envmip") && *i + 1 < argc) { extern int ff12_envmip; ff12_envmip = atoi(argv[++*i]); return 1; }
+    /* --envate 1 / --envsc 1 / --hrep N (default 0, exact): env alpha tests that cannot fail and scissor tests of env
+       batches inside the scissor left out; REPEAT by the sampler (ff12_gpu.c) */
+    if (!strcmp(argv[*i], "--envate") && *i + 1 < argc) { extern int ff12_envate; ff12_envate = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--envsc") && *i + 1 < argc) { extern int ff12_envsc; ff12_envsc = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--hrep") && *i + 1 < argc) { extern int ff12_hrep; ff12_hrep = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--cchar") && *i + 1 < argc) { ff12_cchar_opt = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--ccharmb") && *i + 1 < argc) { ff12_cchar_mb = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--cchar3") && *i + 1 < argc) { ff12_cchar3_opt = atoi(argv[++*i]); return 1; }

@@ -292,6 +292,12 @@ BeTex *be_tex_new(int w, int h, int fmt, const void *px)
     return t;
 }
 
+BeTex *be_tex_new_mip(int w, int h, int fmt, int levels, const void *const *lv)
+{
+    (void)levels;
+    return be_tex_new(w, h, fmt, lv[0]);           /* (the host draws level 0: --envmip is the sceGxm back-end's) */
+}
+
 void be_tex_write(BeTex *t, int x, int y, int w, int h, const void *px)
 {
     glBindTexture(GL_TEXTURE_2D, t->tex);

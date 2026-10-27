@@ -247,7 +247,8 @@ static uint16_t *seq_idx;                          /* 0, 1, 2, ... (SEQ_N of the
 
 /* ------------------------------------------------------------------ objects */
 struct BeTex { SceGxmTexture tex; void *mem; int cls; int w, h, fmt, stride; uint32_t use; uint8_t *sh; int shcls;
-               void *pal; int pcls; uint32_t puse; };   /* (BE_P8: its palette, 1 KB of texheap; puse: its last draw) */
+               void *pal; int pcls; uint32_t puse;      /* (BE_P8: its palette, 1 KB of texheap; puse: its last draw) */
+               SceGxmTexture texm; int mips; };         /* (--envmip: be_tex_new_mip's, all its levels; mips > 1) */
 struct BeRt { SceGxmTexture tex; SceGxmColorSurface surf; SceGxmRenderTarget *grt; void *mem; int cls, w, h; uint32_t use; };
 struct BeZb { SceGxmDepthStencilSurface ds; void *mem; int cls, w, h; };
 
@@ -284,11 +285,14 @@ static SceGxmRenderTarget *target_for(int w, int h)
 
 /* BE_P8 (--hwpal 1): P8_ABGR's palette entries are read as U8U8U8U8_ABGR texels are (R lowest byte), so a palette in
    the RGBA8 palette texture's byte order samples as the shader's lookup in it did */
+static SceGxmTextureFormat tex_fmt(int fmt)
+{
+    return fmt == BE_L8 ? SCE_GXM_TEXTURE_FORMAT_L8 : fmt == BE_P8 ? SCE_GXM_TEXTURE_FORMAT_P8_ABGR
+                                                                   : SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR;
+}
 static void tex_setup(SceGxmTexture *t, void *mem, int fmt, int w, int h)
 {
-    sceGxmTextureInitLinear(t, mem, fmt == BE_L8 ? SCE_GXM_TEXTURE_FORMAT_L8 : fmt == BE_P8 ? SCE_GXM_TEXTURE_FORMAT_P8_ABGR
-                                                                                     : SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR,
-                            (unsigned)w, (unsigned)h, 0);
+    sceGxmTextureInitLinear(t, mem, tex_fmt(fmt), (unsigned)w, (unsigned)h, 0);
     sceGxmTextureSetMinFilter(t, SCE_GXM_TEXTURE_FILTER_POINT);
     sceGxmTextureSetMagFilter(t, SCE_GXM_TEXTURE_FILTER_POINT);
     sceGxmTextureSetUAddrMode(t, SCE_GXM_TEXTURE_ADDR_CLAMP);
@@ -397,13 +401,53 @@ extern int ff12_gpu_fsvar;                         /* --fsvar 0: the uber shader
 #define V_RV (1ull << 37)
 /* --clutatlas: the palette atlas row per vertex (v_pr from the atlas vertex shader; the palette lookup in its row) */
 #define V_ATL (1ull << 38)
+/* --envdiag 3 (diagnostic, env draws only): a minimal shader - the vertex colour, no texture, no discard, no scissor */
+#define V_MIN (1ull << 39)
+/* --envmip: the texture's mip chain sampled (BeTex.texm: REPEAT addressing): a REPEAT axis (wrap 0) is not wrapped in
+   the shader but by the sampler, so the coordinates stay continuous and the GPU's level of detail is right (the
+   shader's wrap makes a jump at every repeat: the smallest level there). Texel for texel the same at level 0 (the
+   texture's size is a power of two, TEX0's) */
+#define V_MIP (1ull << 40)
+/* --hrep (BeDraw.hrep): the same without mips - REPEAT axes wrapped by the sampler (a copy of the texture's control
+   words with REPEAT addressing; hrep_ok: a power of two, sampled at its own size, no offset). Exact: uv is an integer
+   texel number, (uv + 0.5) / n wraps to texel uv mod n */
+static int hrep_ok(const BeDraw *d)
+{
+    const BeTex *t = d->tex;
+    if (!d->hrep || !t || d->tex_rt || d->rv || d->atl || d->palon > 1.5f || t->mips > 1) return 0;
+    int m = (int)d->mode[3];
+    if ((m & 3) != 0 && ((m >> 2) & 3) != 0) return 0;   /* (no REPEAT axis) */
+    if ((t->w & (t->w - 1)) || (t->h & (t->h - 1))) return 0;
+    return d->tsize[0] == (float)t->w && d->tsize[1] == (float)t->h && d->tsize[2] == (float)t->w &&
+           d->tsize[3] == (float)t->h && d->toff[0] == 0.0f && d->toff[1] == 0.0f;
+}
 
+/* --rclip N (default 0): a scissor whose edges are on multiples of N pixels (N > 0; 32: GXM's tiles, the region clip's
+   granularity as this back-end's notes have it) is drawn with the region clip (sceGxmSetRegionClip, outside clipped)
+   instead of the shader's test - no discard, so opaque draws keep the GPU's hidden-surface removal. Exact where the
+   region clip is pixel-exact at that alignment (--rclip 1 on the device answers whether it is per pixel: compare the
+   picture). The shader's scissor uses the same pixels (v_pix = the window position: the viewport maps clip space onto
+   the target 1:1) */
+int ff12_rclip;
+static int rclip_ok(const BeDraw *d)
+{
+    int n = ff12_rclip;
+    if (n <= 0 || d->shuf || d->sw <= 0 || d->sh <= 0) return 0;
+    int x0 = d->sx < 0 ? 0 : d->sx, y0 = d->sy < 0 ? 0 : d->sy;
+    int x1 = d->sx + d->sw > d->rt->w ? d->rt->w : d->sx + d->sw, y1 = d->sy + d->sh > d->rt->h ? d->rt->h : d->sy + d->sh;
+    if (x1 <= x0 || y1 <= y0) return 0;
+    /* (an edge at the target's own edge needs no alignment) */
+    return x0 % n == 0 && y0 % n == 0 && (x1 % n == 0 || x1 == d->rt->w) && (y1 % n == 0 || y1 == d->rt->h);
+}
 /* op: 0 none, 1 the back-end's one pass (--onepass), 3 the channel shuffle, 4 a second pass reading the target */
 static uint64_t variant_of(const BeDraw *d, const float *atest, int op, int cmask)
 {
     uint64_t v = 0;
     if (d->shuf) return V_OP(3);                   /* the channel shuffle in place (nothing else of the state) */
-    if (!(d->sx <= 0 && d->sy <= 0 && d->sx + d->sw >= d->rt->w && d->sy + d->sh >= d->rt->h)) v |= V_SC;
+    if (d->env && ff12_envdiag == 3) return V_MIN; /* (diagnostic) */
+    if (!(d->sx <= 0 && d->sy <= 0 && d->sx + d->sw >= d->rt->w && d->sy + d->sh >= d->rt->h) &&
+        !(d->env && ff12_envdiag == 6) && !rclip_ok(d) && !d->scin) v |= V_SC;   /* (--envsc: proven inside) */   /* (--envdiag 6, diagnostic: the env without its
+                                                      scissor test; --rclip: the region clip does it) */
     if (d->toff[3] > 0.5f) {
         v |= V_TEX;
         if (d->mode[2] > 0.5f) v |= V_FST;
@@ -416,6 +460,7 @@ static uint64_t variant_of(const BeDraw *d, const float *atest, int op, int cmas
         v |= V_TFX((uint32_t)(tfx & 3));
         if (d->mode[1] > 0.5f) v |= V_TCC;
         if (d->rv) v |= V_RV;
+        if ((d->mip && d->tex && d->tex->mips > 1 && !d->rv) || hrep_ok(d)) v |= V_MIP;   /* (V_MIP: --envmip, --hrep) */
     }
     if (d->atl && vprog_a && !d->rv) v |= V_ATL;
     if (atest[0] > 0.5f) {
@@ -440,6 +485,11 @@ static void variant_src(char *buf, uint64_t v)
 {
     char *o = buf;
     int op = (int)((v >> 19) & 3);
+    if (v & V_MIN) {                               /* --envdiag 3 (diagnostic): the vertex colour only */
+        cat(&o, "float4 main(float4 v_col : TEXCOORD0, float3 v_stq : TEXCOORD1, float3 v_pix : TEXCOORD2) : COLOR {\n"
+                "  return float4(floor(v_col.rgb) / 255.0, 0.5);\n}\n");
+        return;
+    }
     if (op == 3) {                                 /* BeDraw.shuf: B = R, A = G (as a target's alpha: / 128, clamped) */
         cat(&o, "__nativecolor __regformat unsigned char4 main(float4 v_col : TEXCOORD0, float3 v_stq : TEXCOORD1,\n"
                 "            float3 v_pix : TEXCOORD2, __regformat unsigned char4 dst : FRAGCOLOR) : COLOR {\n"
@@ -476,8 +526,8 @@ static void variant_src(char *buf, uint64_t v)
         static const char *const wt[4] = {"  uv.y = wrapc(uv.y, u_tsize.y);\n", "  uv.y = clamp(uv.y, 0.0, u_tsize.y - 1.0);\n",
                                           "  uv.y = clamp(uv.y, u_clamp.z, u_clamp.w);\n",
                                           "  uv.y = wrapc(uv.y, u_clamp.z + 1.0) + u_clamp.w;\n"};
-        cat(&o, ws[(v >> 3) & 3]);
-        cat(&o, wt[(v >> 5) & 3]);
+        if (!((v & V_MIP) && ((v >> 3) & 3) == 0)) cat(&o, ws[(v >> 3) & 3]);   /* (V_MIP: REPEAT by the sampler) */
+        if (!((v & V_MIP) && ((v >> 5) & 3) == 0)) cat(&o, wt[(v >> 5) & 3]);
         cat(&o, "  float4 t = tex2D(u_tex, (uv + u_toff.xy + 0.5) / u_tsize.zw);\n");
         if (v & V_GPAL) cat(&o, GPAL_CG);
         else if ((v & V_PAL) && (v & V_ATL))
@@ -1036,6 +1086,42 @@ BeTex *be_tex_new(int w, int h, int fmt, const void *px)
     return t;
 }
 
+/* --envmip: a texture with its mip chain (levels > 1; lv[l]: level l, max(w >> l, 1) x max(h >> l, 1) texels in tight
+   rows). GXM's linear mip layout: the levels one after the other in one block, each row ALIGN(level width, 8) texels.
+   BeTex.tex samples level 0 alone (as be_tex_new's: point, CLAMP), texm all the levels (point, the nearest level - no
+   mip filter -, REPEAT: see V_MIP). Never written again (be_tex_write ignores it): made anew instead */
+static uint64_t cnt_mip_tex, cnt_mip_kb;
+BeTex *be_tex_new_mip(int w, int h, int fmt, int levels, const void *const *lv)
+{
+    if (levels <= 1) return be_tex_new(w, h, fmt, lv[0]);
+    int bpp = fmt == BE_RGBA8 ? 4 : 1;
+    size_t sz = 0;
+    for (int l = 0, lw = w, lh = h; l < levels; l++, lw = lw > 1 ? lw / 2 : 1, lh = lh > 1 ? lh / 2 : 1)
+        sz += (size_t)ALIGN(lw, 8) * lh * bpp;
+    BeTex *t = calloc(1, sizeof *t);
+    if (!t) return NULL;
+    t->w = w; t->h = h; t->fmt = fmt; t->stride = (int)ALIGN(w, 8);
+    t->mem = alloc_or_wait(&texheap, sz, &t->cls);
+    if (!t->mem) { t->tex = t->texm = dummy_tex; return t; }
+    uint8_t *m = t->mem;
+    for (int l = 0, lw = w, lh = h; l < levels; l++, lw = lw > 1 ? lw / 2 : 1, lh = lh > 1 ? lh / 2 : 1) {
+        size_t st = (size_t)ALIGN(lw, 8) * bpp;
+        for (int y = 0; y < lh; y++) memcpy(m + y * st, (const uint8_t *)lv[l] + (size_t)y * lw * bpp, (size_t)lw * bpp);
+        m += st * lh;
+    }
+    tex_setup(&t->tex, t->mem, fmt, w, h);
+    sceGxmTextureInitLinear(&t->texm, t->mem, tex_fmt(fmt), (unsigned)w, (unsigned)h, (unsigned)levels);
+    sceGxmTextureSetMinFilter(&t->texm, SCE_GXM_TEXTURE_FILTER_POINT);
+    sceGxmTextureSetMagFilter(&t->texm, SCE_GXM_TEXTURE_FILTER_POINT);
+    sceGxmTextureSetMipFilter(&t->texm, SCE_GXM_TEXTURE_MIP_FILTER_DISABLED);
+    sceGxmTextureSetUAddrMode(&t->texm, SCE_GXM_TEXTURE_ADDR_REPEAT);
+    sceGxmTextureSetVAddrMode(&t->texm, SCE_GXM_TEXTURE_ADDR_REPEAT);
+    t->mips = levels;
+    cnt_mip_tex++;
+    cnt_mip_kb += sz >> 10;
+    return t;
+}
+
 /* textures written in part while the GPU may read them get a copy in main memory (cached): their next such write copies
    the old contents into the new memory from it, not from CDRAM (~64 MB/s for the CPU to read; a 1 MB atlas: ~16 ms).
    The block comes from the physically contiguous pool first (cached like main memory, otherwise unused): taken from
@@ -1071,6 +1157,11 @@ static void *sh_take(size_t sz, int *cls)
 void be_tex_write(BeTex *t, int x, int y, int w, int h, const void *px)
 {
     if (!t || !t->mem) return;
+    if (t->mips > 1) {                             /* (be_tex_new_mip's: not written; a caller's mistake) */
+        static int warned;
+        if (warned++ < 4) LOG("GPU: be_tex_write on a mip-mapped texture ignored\n");
+        return;
+    }
     int bpp = t->fmt == BE_RGBA8 ? 4 : 1;
     if (busy(t->use)) {                           /* the GPU may still read it: new memory, the old one freed later */
         int all = x == 0 && y == 0 && w == t->w && h == t->h, c;
@@ -1129,6 +1220,7 @@ int be_tex_pal(BeTex *t, const uint32_t *pal)
     }
     memcpy(t->pal, pal, 256 * 4);
     sceGxmTextureSetPalette(&t->tex, t->pal);
+    if (t->mips > 1) sceGxmTextureSetPalette(&t->texm, t->pal);
     cnt_pal_set++;
     return 1;
 }
@@ -1187,6 +1279,8 @@ void be_gpu_split(uint64_t v[2]) { v[0] = gb_busy_us; v[1] = fw_all_us; }
 
 /* ------------------------------------------------------------------ render targets, depth */
 static BeRt *srt;                                  /* the open scene's target and depth buffer */
+static int rc_cur[4];                              /* --rclip: the open scene's region clip (x0 y0 x1 y1, x1 y1 past) */
+static uint64_t cnt_rclip_set, cnt_rclip_draws, cnt_hrep;
 static BeZb *szb;
 static void scene_end(void)
 {
@@ -1348,6 +1442,7 @@ static void scene_begin(BeRt *r, BeZb *z)
     cnt_scenes++;
     sceGxmSetDefaultRegionClipAndViewport(CTX, (unsigned)r->w, (unsigned)r->h);
     sceGxmSetViewport(CTX, r->w / 2.0f, r->w / 2.0f, r->h / 2.0f, r->h / 2.0f, 0.5f, 0.5f);   /* y down, z 0..1 */
+    rc_cur[0] = rc_cur[1] = 0; rc_cur[2] = r->w; rc_cur[3] = r->h;   /* (--rclip: the whole target) */
     sceGxmSetCullMode(CTX, SCE_GXM_CULL_NONE);
     sceGxmSetVertexProgram(CTX, vprog);
     vp_cur = 0;
@@ -1674,6 +1769,69 @@ static void gpal_bind(const BeDraw *d, const Fs *f)
     if (f->s_prt >= 0 && f->s_prt < 2) gc.txv[f->s_prt] = 0;
 }
 static int dr_i32;                                 /* draw_any's indices are u32 (be_draw_native_s) */
+static int dr_vp1, dr_vp_set;                      /* --envdiag 4: draw_any's batch into a 1x1 pixel viewport; set */
+/* the env census (BeDraw.env: --cenv's batches as drawn), since the last stats: draws, indices; the scissor test in the
+   shader (a discard), the alpha test (a discard), two passes, one pass (reading the target), blending, depth writes,
+   DATE; the texture: none / P8 (hardware palette) / L8 with the shader's palette lookup / RGBA8 / other, its larger
+   side <= 64 / 128 / 256 / more; wrapped (REPEAT on either axis); --envdiag's value */
+static uint64_t ec_draws, ec_idx, ec_sc, ec_ate, ec_two, ec_one, ec_blend, ec_zw, ec_date, ec_fmt[5], ec_sz[4], ec_rep,
+    ec_idx_two, ec_idx_sc, ec_mip, ec_al32;
+static int ec_lsc[6];                              /* the last env draw's scissor (x0 y0 x1 y1 past) and target size */
+static void env_census(const BeDraw *d, int op, int two, int n, int nrun)
+{
+    uint64_t v = variant_of(d, d->atest, op, d->cmask);
+    (void)nrun;
+    ec_draws++;
+    ec_idx += (uint64_t)n;
+    if (v & V_SC) { ec_sc++; ec_idx_sc += (uint64_t)n; }
+    ec_mip += (v & V_MIP) != 0;
+    if (!(d->sx <= 0 && d->sy <= 0 && d->sx + d->sw >= d->rt->w && d->sy + d->sh >= d->rt->h)) {
+        int keep = ff12_rclip;
+        ff12_rclip = 32;
+        ec_al32 += rclip_ok(d);
+        ff12_rclip = keep;
+        ec_lsc[0] = d->sx; ec_lsc[1] = d->sy; ec_lsc[2] = d->sx + d->sw; ec_lsc[3] = d->sy + d->sh;
+        ec_lsc[4] = d->rt->w; ec_lsc[5] = d->rt->h;
+    }
+    ec_ate += (v & V_ATE) != 0;
+    if (two) { ec_two++; ec_idx_two += (uint64_t)n; }
+    ec_one += op != 0;
+    ec_blend += d->blend != 0;
+    ec_zw += d->zwrite != 0;
+    ec_date += d->date != 0;
+    const BeTex *t = d->toff[3] > 0.5f ? d->tex : NULL;
+    int fk = !t ? 0 : t->fmt == BE_P8 ? 1 : t->fmt == BE_L8 ? 2 : t->fmt == BE_RGBA8 ? 3 : 4;
+    ec_fmt[fk]++;
+    if (t) {
+        int m = t->w > t->h ? t->w : t->h;
+        ec_sz[m <= 64 ? 0 : m <= 128 ? 1 : m <= 256 ? 2 : 3]++;
+        int wm = (int)d->mode[3];
+        ec_rep += (wm & 3) == 0 || ((wm >> 2) & 3) == 0;
+    }
+}
+static void env_census_log(void)
+{
+    if (!ec_draws) return;
+    LOG("GPU env census since the last stats (--envdiag %d): %llu draws, %llu indices; scissor test (discard) %llu draws "
+        "(%llu indices); alpha test %llu, two passes %llu (%llu indices), one pass %llu; blend %llu; depth writes %llu; "
+        "DATE %llu; textures none %llu, P8 %llu, L8+shader palette %llu, RGBA8 %llu, other %llu; larger side <=64 %llu, "
+        "<=128 %llu, <=256 %llu, more %llu; repeat-wrapped %llu; mip-mapped %llu; scissor not the whole target and "
+        "aligned to 32 %llu, the last %d,%d-%d,%d on %dx%d; --rclip %d: region clips set %llu, draws clipped so %llu "
+        "(all draws); --envmip textures %llu (%llu KB); --hrep draws %llu (all)\n", ff12_envdiag, (unsigned long long)ec_draws,
+        (unsigned long long)ec_idx, (unsigned long long)ec_sc, (unsigned long long)ec_idx_sc, (unsigned long long)ec_ate,
+        (unsigned long long)ec_two, (unsigned long long)ec_idx_two, (unsigned long long)ec_one,
+        (unsigned long long)ec_blend, (unsigned long long)ec_zw, (unsigned long long)ec_date, (unsigned long long)ec_fmt[0],
+        (unsigned long long)ec_fmt[1], (unsigned long long)ec_fmt[2], (unsigned long long)ec_fmt[3],
+        (unsigned long long)ec_fmt[4], (unsigned long long)ec_sz[0], (unsigned long long)ec_sz[1],
+        (unsigned long long)ec_sz[2], (unsigned long long)ec_sz[3], (unsigned long long)ec_rep,
+        (unsigned long long)ec_mip, (unsigned long long)ec_al32, ec_lsc[0], ec_lsc[1], ec_lsc[2], ec_lsc[3], ec_lsc[4],
+        ec_lsc[5], ff12_rclip, (unsigned long long)cnt_rclip_set, (unsigned long long)cnt_rclip_draws,
+        (unsigned long long)cnt_mip_tex, (unsigned long long)cnt_mip_kb, (unsigned long long)cnt_hrep);
+    ec_draws = ec_idx = ec_sc = ec_ate = ec_two = ec_one = ec_blend = ec_zw = ec_date = ec_rep = ec_idx_two = ec_idx_sc = 0;
+    ec_mip = ec_al32 = cnt_rclip_set = cnt_rclip_draws = cnt_hrep = 0;
+    memset(ec_fmt, 0, sizeof ec_fmt);
+    memset(ec_sz, 0, sizeof ec_sz);
+}
 static uint32_t cs_ep;                             /* --cenv: the last epoch that drew from the static arena */
 static uint32_t cc_ep;                             /* --cchar: the same for the character arena */
 static void draw_any(const BeDraw *d, const void *v, size_t vbytes, const uint16_t *idx, int n, const BeNative *u,
@@ -1690,6 +1848,7 @@ static void draw_any(const BeDraw *d, const void *v, size_t vbytes, const uint16
     if (!r || n <= 0) return;
     if (!u && !du2 && n > SEQ_N) n = SEQ_N;
     const SceGxmTexture *tx = &dummy_tex;
+    SceGxmTexture txr;                             /* (--hrep's copy) */
     BeRt *cp = d->tex_rt == r ? self_copy(r) : NULL; /* the waits first (they end the scene) */
     int nrun = d->pass2 && d->nrun > 1 ? d->nrun : 1;
     void *vd = placed ? (void *)v : arena_get(vbytes);
@@ -1721,6 +1880,24 @@ static void draw_any(const BeDraw *d, const void *v, size_t vbytes, const uint16
     if (idx && nrun == 1) memcpy(id, idx, (size_t)n * esz);
     scene_begin(r, d->zb);
     if (srt != r) return;
+    if (ff12_rclip > 0) {                          /* --rclip: the scissor as the region clip, or the whole target */
+        int c[4] = {0, 0, r->w, r->h};
+        if (rclip_ok(d)) {
+            c[0] = d->sx < 0 ? 0 : d->sx; c[1] = d->sy < 0 ? 0 : d->sy;
+            c[2] = d->sx + d->sw > r->w ? r->w : d->sx + d->sw; c[3] = d->sy + d->sh > r->h ? r->h : d->sy + d->sh;
+            cnt_rclip_draws++;
+        }
+        if (memcmp(c, rc_cur, sizeof c)) {
+            sceGxmSetRegionClip(CTX, SCE_GXM_REGION_CLIP_OUTSIDE, (unsigned)c[0], (unsigned)c[1], (unsigned)(c[2] - 1),
+                                (unsigned)(c[3] - 1));
+            memcpy(rc_cur, c, sizeof c);
+            cnt_rclip_set++;
+        }
+    }
+    if (dr_vp1) {                                  /* --envdiag 4 (diagnostic): everything into pixel 0, 0 */
+        sceGxmSetViewport(CTX, 0.5f, 0.25f, 0.5f, 0.25f, 0.5f, 0.5f);
+        dr_vp_set = 1;
+    }
     if (placed == 2) cs_ep = ep_cur;               /* (the static arena: in use by this scene's epoch) */
     if (placed == 3) cc_ep = ep_cur;               /* (--cchar: the character arena) */
     /* in use by this scene's epoch (scene_begin may have begun a new one) */
@@ -1738,7 +1915,17 @@ static void draw_any(const BeDraw *d, const void *v, size_t vbytes, const uint16
     }
     if (cp) { tx = &cp->tex; cp->use = ep_cur; }
     else if (d->tex_rt) { if (d->tex_rt != r) { tx = &d->tex_rt->tex; d->tex_rt->use = ep_cur; } }
-    else if (d->tex) { tx = &d->tex->tex; d->tex->use = d->tex->puse = ep_cur; arena_use(d->tex->mem); }
+    else if (d->tex) {
+        tx = d->mip && d->tex->mips > 1 && !d->rv ? &d->tex->texm : &d->tex->tex;   /* (--envmip: V_MIP's) */
+        if (tx == &d->tex->tex && hrep_ok(d)) {    /* (--hrep: its control words with REPEAT addressing) */
+            txr = d->tex->tex;
+            sceGxmTextureSetUAddrMode(&txr, SCE_GXM_TEXTURE_ADDR_REPEAT);
+            sceGxmTextureSetVAddrMode(&txr, SCE_GXM_TEXTURE_ADDR_REPEAT);
+            tx = &txr;
+            cnt_hrep++;
+        }
+        d->tex->use = d->tex->puse = ep_cur; arena_use(d->tex->mem);
+    }
     r->use = ep_cur;
     int zon = szb && d->zb && d->depth != DT_OFF;
     SceGxmDepthWriteMode zw = szb && d->zb && d->zwrite ? SCE_GXM_DEPTH_WRITE_ENABLED : SCE_GXM_DEPTH_WRITE_DISABLED;
@@ -1778,6 +1965,7 @@ static void draw_any(const BeDraw *d, const void *v, size_t vbytes, const uint16
         cnt_tp[p2rd ? 0 : 1]++;
     } else if (d->pass2 && !op) cnt_tp[3]++;
     if (nrun > 1) cnt_runs += (uint64_t)(nrun - 1);
+    if (d->env) env_census(d, op, fp2 != NULL, n, nrun);
     sceGxmSetVertexStream(CTX, 0, vd);
     SceGxmIndexFormat ixf = dr_i32 ? SCE_GXM_INDEX_FORMAT_U32 : SCE_GXM_INDEX_FORMAT_U16;
     if (d->pal) d->pal->use = ep_cur;
@@ -1890,8 +2078,24 @@ void be_static_reset(void)
 void be_draw_native_s(const BeDraw *d, const BeNative *u, const VtxN *v, int nv, const uint32_t *idx, int ni)
 {
     if (!vprog_n32 || nv <= 0 || ni <= 0 || !v) return;
+    BeDraw dg;                                     /* --envdiag (diagnostic): the env batch with one cost removed */
+    int dgn = d->env ? ff12_envdiag : 0;
+    if (dgn == 1 || dgn == 2 || dgn == 3) {
+        dg = *d;
+        if (dgn == 1 && dg.toff[3] > 0.5f && dg.tex) {   /* a 1x1 texture (RGBA 0x80 each), no palette */
+            static BeTex *one;
+            if (!one) { static const uint32_t px = 0x80808080u; one = be_tex_new(1, 1, BE_RGBA8, &px); }
+            if (one && one->mem) { dg.tex = one; dg.pal = NULL; dg.palon = 0.0f; }
+        }
+        if (dgn >= 2) { dg.pass2 = 0; dg.onepass = 0; dg.atest[0] = 0.0f; dg.nrun = 0; dg.run = NULL; }   /* no alpha test */
+        if (dgn == 3) dg.date = 0;
+        d = &dg;
+    }
     dr_i32 = 1;
+    dr_vp1 = dgn == 4;
     draw_any(d, v, 0, (const uint16_t *)(const void *)idx, ni, u, 2);
+    if (dr_vp_set && srt) sceGxmSetViewport(CTX, srt->w / 2.0f, srt->w / 2.0f, srt->h / 2.0f, srt->h / 2.0f, 0.5f, 0.5f);
+    dr_vp1 = dr_vp_set = 0;
     dr_i32 = 0;
     cnt_cs_draws++;
 }
@@ -2074,6 +2278,7 @@ void be_draw_native2(const BeDraw *d, const BeNative2 *u, const VtxN2 *v, int nv
 
 void be_stats(void)
 {
+    env_census_log();
     if (cnt_pal_set) LOG("GPU sceGxm --hwpal: palettes written %llu (given new memory %llu)\n",
                          (unsigned long long)cnt_pal_set, (unsigned long long)cnt_pal_orphan);
     if (cnt_cc_draws) LOG("GPU sceGxm --cchar: %llu character batches, %llu sub-draws, %llu arena waits\n",

@@ -99,7 +99,18 @@ typedef struct {
     int atl;                                       /* --clutatlas: GS vertices with W = 1 whose Vtx.w holds the row of
                                                       the palette atlas (pal: CA_ROWS rows of 256 entries) the vertex's
                                                       CLUT is in; palon 1 looks the index up in that row (be_atl_ok) */
+    int env;                                       /* an environment batch from --cenv's arena (kind 3): the sceGxm
+                                                      back-end's env census and --envdiag (diagnostics) apply */
+    int mip;                                       /* --envmip: sample tex's mip chain (be_tex_new_mip; the sceGxm
+                                                      back-end; never with wrap 3, REGION_REPEAT) */
+    int scin;                                      /* --envsc: every pixel the batch can cover is inside the scissor
+                                                      (proven from its vertices' box): no scissor test needed */
+    int hrep;                                      /* --hrep: a REPEAT axis (wrap 0) may be wrapped by the sampler
+                                                      instead of the shader (the sceGxm back-end checks the texture:
+                                                      a power of two, its own size, no offset) */
 } BeDraw;
+extern int ff12_envdiag;                           /* --envdiag N (DIAGNOSTIC, default 0; changes the picture): one cost
+                                                      removed from the env draws only (ff12_gpu.c) */
 #define CA_ROWS 512                                /* --clutatlas: the palette atlas's rows (256 x CA_ROWS RGBA8) */
 #define CA_ROWS_S "512.0"                          /* (the same, in the shaders) */
 
@@ -109,6 +120,9 @@ const char *be_name(void);                         /* for the log */
 BeTex *be_tex_new(int w, int h, int fmt, const void *px);   /* px NULL: undefined contents */
 void be_tex_write(BeTex *t, int x, int y, int w, int h, const void *px);
 void be_tex_free(BeTex *t);
+/* --envmip: a texture with its mip chain (lv[l]: level l, max(w >> l, 1) x max(h >> l, 1) texels, tight rows); sampled
+   at level 0 alone unless a draw's BeDraw.mip; not written again (be_tex_write ignores it). GL: level 0 only */
+BeTex *be_tex_new_mip(int w, int h, int fmt, int levels, const void *const *lv);
 int be_tex_ok(const BeTex *t);                     /* it has its memory (sceGxm: not when the heap was full) */
 /* --hwpal 1 (sceGxm): a BE_P8 texture's palette, 256 entries R G B A in memory order as a BE_RGBA8 palette texture holds
    them; sampled, the texture gives the entry (no lookup in the shader: palon 0). 0: not done (no memory) */
