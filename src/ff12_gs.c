@@ -1347,6 +1347,7 @@ const uint8_t *gs_pending_rect(uint32_t bp, uint32_t bw, int psm, int w, int h, 
 }
 static void pend_add(uint64_t bb, uint64_t pos, uint64_t rg, uint8_t *data, size_t len, TmBuf *ref)
 {
+    GZ_SCOPE(pendadd);
     Pend e;
     memset(&e, 0, sizeof e);
     e.bb = bb; e.pos = pos; e.rg = rg; e.data = data; e.len = len; e.ref = ref;
@@ -1524,6 +1525,7 @@ static void usk_check_end(uint64_t bb, uint64_t pos, uint64_t rg, int hok, uint6
 static uint32_t cap_G;                             /* --upskip: the write generation of the capture's TRXDIR (0: none) */
 static void trx_dir0(int tpath, uint32_t tord)
 {
+    GZ_SCOPE(updir0);
     uint64_t bb = gs_regs.bitbltbuf, rg = gs_regs.trxreg;
     cap_G = 0;
     usk_lw = -1;
@@ -1915,6 +1917,7 @@ static int usk_on(void)
 }
 static int usk_try(int tpath, uint32_t tord)
 {
+    GZ_SCOPE(usk);
     if (!ff12_gpu_on || !usk_on() || !tord || (tpath != 2 && tpath != 3) || b2t_on() || !ff12_intake_on()) return 0;
     uint64_t bb = gs_regs.bitbltbuf, rg = gs_regs.trxreg, pos = gs_regs.trxpos;
     size_t n = ((size_t)(rg & 4095) * (size_t)((rg >> 32) & 4095) * (size_t)psm_bits((int)((bb >> 56) & 63)) + 7) / 8;

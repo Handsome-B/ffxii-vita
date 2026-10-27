@@ -62,6 +62,8 @@ int ff12_gpu_dofrt_on(void);
 extern int ff12_c3l, ff12_dstencil;              /* --c3l, --dstencil (ff12_gpu.c) */
 int ff12_gpu_c3l_on(void);
 int ff12_gpu_dstencil_on(void);
+extern int ff12_lazyup;                            /* --lazyup (ff12_gpu.c) */
+int ff12_gpu_lazyup_on(void);
 
 /* the GL back-end's context (the host: src/host/ff12_gpu_egl.c) */
 int ff12_gpu_context(void);

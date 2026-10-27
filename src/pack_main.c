@@ -1162,7 +1162,7 @@ static void ff12_config(void)
     LOG("CONFIG: rtsync=%d nativevs=%d native2=%d gpubusy=%d gsthread=%d lazywt=%d texpool=%d gsmem=%d clutrun=%d "
         "keynorm=%d%s gpureint=%d intake=%d intakemb=%d shuffle=%d zalways=%d native6e8=%d gfxbatch=%d onepass=%d "
         "texmgr=%d twopass=%d b2=%d fontcache=%d glyphbatch=%d uppart=%d selfcopy=%d csm2ovl=%d vif1fast=%d "
-        "vif1fastmask=%d n2neon=%d lmask=%d shufsweep=%d cenv=%d cenvn=%d c3=%d postn=%d clutatlas=%d dmaoff=%d cchar=%d cchar3=%d clutfast=%d fxmemo=%d rbdefer=%d dofrt=%d c3l=%d dstencil=%d clutbox=%d\n",
+        "vif1fastmask=%d n2neon=%d lmask=%d shufsweep=%d cenv=%d cenvn=%d c3=%d postn=%d clutatlas=%d dmaoff=%d cchar=%d cchar3=%d clutfast=%d fxmemo=%d rbdefer=%d dofrt=%d c3l=%d dstencil=%d clutbox=%d lazyup=%d\n",
         ff12_gpu_rtsync, nvs, cfg_e(ff12_native2_opt, "FF12_NATIVE2"), ff12_gpu_busy_opt, ff12_gfxq_on,
         cfg_b(ff12_gpu_lazywt, "FF12_LAZYWT", FF12_DEF_LAZYWT), cfg_o(ff12_texpool, "FF12_TEXPOOL", FF12_DEF_TEXPOOL),
         cfg_o(ff12_gsmem, "FF12_GSMEM", FF12_DEF_GSMEM), cfg_b(ff12_gpu_clutrun, "FF12_CLUTRUN", FF12_DEF_CLUTRUN),
@@ -1182,7 +1182,8 @@ static void ff12_config(void)
         cfg_o(ff12_cchar_opt, "FF12_CCHAR", FF12_DEF_CCHAR), cfg_o(ff12_cchar3_opt, "FF12_CCHAR3", FF12_DEF_CCHAR3),
         cfg_o(ff12_clutfast, "FF12_CLUTFAST", FF12_DEF_CLUTFAST), ff12_gpu_fxmemo_on(), ff12_gpu_rbdefer_on(), (ff12_gpu_dofrt_on(), ff12_dofrt),
         (ff12_gpu_c3l_on(), ff12_c3l), (ff12_gpu_dstencil_on(), ff12_dstencil),
-        cfg_o(ff12_clutbox, "FF12_CLUTBOX", FF12_DEF_CLUTBOX));
+        cfg_o(ff12_clutbox, "FF12_CLUTBOX", FF12_DEF_CLUTBOX),
+        (ff12_gpu_lazyup_on(), ff12_lazyup));
 }
 #ifdef HLE_VITA
 /* the core's Vita options this game defaults (defaults reset 2026-10-23; args.txt overrides them: --paced 0,
@@ -1209,6 +1210,7 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     if (!strcmp(argv[*i], "--c3l") && *i + 1 < argc) { ff12_c3l = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--dstencil") && *i + 1 < argc) { ff12_dstencil = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--dofrt") && *i + 1 < argc) { extern int ff12_dofrt; ff12_dofrt = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--lazyup") && *i + 1 < argc) { extern int ff12_lazyup; ff12_lazyup = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--rbdefer") && *i + 1 < argc) { extern int ff12_gpu_rbdefer; ff12_gpu_rbdefer = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--lmask") && *i + 1 < argc) { extern int ff12_lmask; ff12_lmask = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--c3") && *i + 1 < argc) { ff12_c3 = atoi(argv[++*i]); return 1; }

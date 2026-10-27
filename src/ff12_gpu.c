@@ -116,6 +116,7 @@ static void shuf_flush(void);
 static void gsp_flushed(int why, uint64_t draws, uint64_t verts);   /* (--gsprog, below) */
 static uint16_t gsp_btag_now(void);
 #define SHUF_SYNC() (shuf_n ? shuf_flush() : (void)0)
+static int dst_run;                                /* (--dstencil, below) */
 static int c3_nseg, c3_in, c3_other = 1;           /* --c3 (ff12_gpu_c3_on, below); c3_other: drawn since */
 static inline void c3_before(uint64_t frame, uint64_t tex0);
 static inline void c3_before_page(uint32_t bp);
@@ -933,6 +934,9 @@ static void hist_add(Hist *h, uint64_t key, uint64_t px)
 }
 static Tex texs[MAX_TEX];
 static int ntex;
+/* --lazyup 2: the entries a transfer may update directly (Tex.direct set), in array order; every entry with direct set
+   is in it (direct is set only in ff12_gpu_mem_written) */
+static int dir_l[MAX_TEX], dir_n;
 /* tex_get's candidates by key (TEX0's TBP TBW PSM TW TH, TEXA where used, CLUT version): a hash index over texs[]
    instead of a scan of all of it per textured batch. The candidates come back in array order, as the scan met them, so
    every choice is the same. FF12_TEXIDX=0: the scan; FF12_TEXIDX=check: both, compared (mismatches counted). */
@@ -946,10 +950,40 @@ static unsigned tix_hash(uint64_t key, uint64_t kta, uint32_t cv)
     uint64_t h = (key ^ (kta * 0x9E3779B97F4A7C15ull) ^ ((uint64_t)cv << 40)) * 0xD6E8FEB86659FD93ull;
     return (unsigned)(h >> 55) & (TIX_B - 1);
 }
+/* --lazyup 2: the entries by layout (TEX0's TBP TBW PSM: what a transfer's direct updates match), another chain */
+static int16_t lix_head[TIX_B], lix_next[MAX_TEX], lix_in[MAX_TEX];
+static unsigned lix_hash(uint64_t t0) { return (unsigned)(((t0 & 0x3FFFFFFull) * 0x9E3779B97F4A7C15ull) >> 55) & (TIX_B - 1); }
+static void lix_set(int i)
+{
+    if (lix_in[i]) {
+        int16_t *pp = &lix_head[lix_in[i] - 1];
+        while (*pp && *pp != i + 1) pp = &lix_next[*pp - 1];
+        if (*pp) *pp = lix_next[i];
+        lix_in[i] = 0;
+    }
+    unsigned b = lix_hash(texs[i].tex0);
+    lix_next[i] = lix_head[b];
+    lix_head[b] = (int16_t)(i + 1);
+    lix_in[i] = (int16_t)(b + 1);
+}
+/* the entries of layout bp / bw / psm, in array order */
+static int lix_find(uint32_t bp, uint32_t bw, int psm, int *out)
+{
+    uint64_t lay = (uint64_t)bp | (uint64_t)bw << 14 | (uint64_t)psm << 20;
+    int m = 0;
+    for (int j = lix_head[lix_hash(lay)]; j; j = lix_next[j - 1]) {
+        if ((texs[j - 1].tex0 & 0x3FFFFFFull) != lay || texs[j - 1].tex0 == ~0ull) continue;
+        int k = j - 1, q = m++;
+        while (q > 0 && out[q - 1] > k) { out[q] = out[q - 1]; q--; }
+        out[q] = k;
+    }
+    return m;
+}
 /* e's key was set: its place in the index */
 static void tix_set(Tex *e)
 {
     int i = (int)(e - texs);
+    lix_set(i);
     if (tix_in[i]) {
         int16_t *pp = &tix_head[tix_in[i] - 1];
         while (*pp && *pp != i + 1) pp = &tix_next[*pp - 1];
@@ -3073,14 +3107,23 @@ static void rbd_written(int psm, uint32_t bp, uint32_t bw, int x, int y, int w, 
 #endif
 }
 
+static void lzd_pre(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, int h);
+static void lzd_post(void);
+static int lzu_keep(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, int h);
 void ff12_gpu_mem_written(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, int h)
 {
+    GZ_SCOPE(gpumemw);
+    if (ff12_lazyup < 0) ff12_gpu_lazyup_on();     /* (--lazyup: resolved before its first use) */
     c3_before_page(bp);                            /* (--c3) */
     ff12_gs_ev++;                                  /* (B2: GS-side work) */
     if (!ff12_gpu_on) return;
     /* pages the GPU drew that the write covers only in part (a CLUT, a small texture next to a frame buffer) come
        back to memory first, since memory then owns the whole page; pages it overwrites entirely need nothing */
-    if (!ff12_b2t_noflush) {                       /* (--b2tex materialising: made when the transfer came) */
+    if (!ff12_b2t_noflush && !lzu_keep(bp, bw, psm, x, y, w, h)) {   /* (--b2tex materialising: made when the transfer
+                                                                           came; --lazyup 1: the batch reads none of it) */
+#ifndef HLE_VITA
+        lzd_pre(bp, bw, psm, x, y, w, h);          /* (debug FF12_LZDIAG) */
+#endif
         fr_cur = FR_MEMW;
         ff12_gpu_flush();
     }
@@ -3094,6 +3137,7 @@ void ff12_gpu_mem_written(uint32_t bp, uint32_t bw, int psm, int x, int y, int w
     int ct32 = w > 0 && h > 0 && any_blocks(bp, bw, psm, x, y, w, h);
     wt_viamem = psm != CT32;
     int upp_any = 0;
+    { GZ_SCOPE(mw_rb);
     wtr_bp = bp; wtr_bw = bw; wtr_x = x; wtr_y = y; wtr_w = w; wtr_h = h;
     if (w > 0 && h > 0) {
         int pw, ph;
@@ -3167,9 +3211,11 @@ void ff12_gpu_mem_written(uint32_t bp, uint32_t bw, int psm, int x, int y, int w
             }
         }
     }
+    }
 #ifndef HLE_VITA
     if (ff12_rbd_live) rbd_written(psm, bp, bw, x, y, w, h);   /* (--rbdefer: these elements written) */
 #endif
+    { GZ_SCOPE(mw_up);
     up_n = 0;                                      /* after the read-backs: memory as the transfer finds it */
     if (w > 0 && h > 0) {
         up_bp = bp; up_bw = bw; up_psm = psm; up_x = x; up_y = y; up_w = w; up_h = h;
@@ -3182,6 +3228,24 @@ void ff12_gpu_mem_written(uint32_t bp, uint32_t bw, int psm, int x, int y, int w
     }
     hist_add(hup, (uint64_t)bp | ((uint64_t)bw << 14) | ((uint64_t)psm << 20) | ((uint64_t)w << 32) | ((uint64_t)h << 44),
              (uint64_t)w * h);
+    }
+    { GZ_SCOPE(mw_tex);
+    if (ff12_lazyup > 0 && (ff12_lazyup & 2)) {    /* --lazyup 2: the same, by the layout index */
+        for (int i = 0; i < dir_n; i++) texs[dir_l[i]].direct = 0;
+        dir_n = 0;
+        static int cand[MAX_TEX];
+        int nc = psm == T8 || psm == T4 || psm == CT32 ? lix_find(bp, bw, psm, cand) : 0;
+        for (int c = 0; c < nc; c++) {
+            Tex *e = &texs[cand[c]];
+            int tw = 1 << ((e->tex0 >> 26) & 15), th = 1 << ((e->tex0 >> 30) & 15);
+            max_ver_acc = 0;
+            for_pages(bp, bw, psm, 0, 0, tw > 1024 ? 1024 : tw, th > 1024 ? 1024 : th, acc_max_ver);
+            e->direct = e->stamp >= max_ver_acc || (x == 0 && y == 0 && w >= (tw > 1024 ? 1024 : tw) && h >= (th > 1024 ? 1024 : th));
+            for (int i = 0; i < dir_n && e->direct; i++)   /* (the earlier ones of this pass: all that have direct set) */
+                if (texs[dir_l[i]].tex0 == e->tex0 && texs[dir_l[i]].texa == e->texa) e->direct = 0;
+            if (e->direct) dir_l[dir_n++] = cand[c];
+        }
+    } else
     for (int k = 0; k < ntex; k++) {           /* textures of exactly this layout, valid now: updated directly */
         Tex *e = &texs[k];
         e->direct = 0;
@@ -3196,8 +3260,10 @@ void ff12_gpu_mem_written(uint32_t bp, uint32_t bw, int psm, int x, int y, int w
         for (int j = 0; j < k && e->direct; j++)   /* one copy of a layout follows the data */
             if (texs[j].direct && texs[j].tex0 == e->tex0 && texs[j].texa == e->texa) e->direct = 0;
     }
+    }
     stamp++;
     tp_on = 0;
+    { GZ_SCOPE(mw_tp);
     if (texpool_on() && w > 0 && h > 0) {          /* the blocks it writes: unnamed until its data comes */
         uint64_t f = tag_mix(++tag_fresh, 0xB10Cull);
         if (ct32)
@@ -3215,6 +3281,8 @@ void ff12_gpu_mem_written(uint32_t bp, uint32_t bw, int psm, int x, int y, int w
             tp_on = 1; tp_bp = bp; tp_bw = bw; tp_psm = psm; tp_x = x; tp_y = y; tp_w = w; tp_h = h; tp_ep = ep_ctr;
         }
     }
+    }
+    { GZ_SCOPE(mw_mark);
     if (ct32) {
         for (int k = 0; k < blk_n; k++) mark_mem(blk_list[k]);
         for (int k = 0; k < wt_n; k++) {           /* still the target's; memory has these blocks too */
@@ -3229,6 +3297,7 @@ void ff12_gpu_mem_written(uint32_t bp, uint32_t bw, int psm, int x, int y, int w
         }
     } else for_pages(bp, bw, psm, x, y, w, h, mark_mem);
     us_mark(bp, bw, psm, x, y, w, h);
+    }
     b2t_nest--;
 }
 
@@ -3341,6 +3410,7 @@ static void wt_apply(const uint8_t *data, uint32_t bp, uint32_t bw, int x, int y
 /* a host -> local transfer is complete (in memory or pending there) */
 void ff12_gpu_trx_done(void)
 {
+    lzd_post();                                    /* (debug FF12_LZDIAG) */
     ff12_gs_ev++;                                  /* (B2: GS-side work) */
     if (ff12_gpu_on && wt_n) wt_apply(NULL, 0, 0, 0, 0, 0, 0);
 }
@@ -3349,6 +3419,7 @@ void ff12_gpu_trx_done(void)
    its layout updated directly - by pointing at a pooled texture that holds the result already, else written */
 static void texpool_image(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, int h, const uint8_t *data, size_t len)
 {
+    GZ_SCOPE(gputpimg);
     extern int ff12_img_hint_ok;                   /* --intake: the producer side hashed these bytes */
     extern uint64_t ff12_img_hint;
     uint64_t H;
@@ -3405,7 +3476,10 @@ static void texpool_image(uint32_t bp, uint32_t bw, int psm, int x, int y, int w
             }
     }
     tp_on = 0;
-    for (int k = 0; k < ntex; k++) {
+    const int dl = ff12_lazyup > 0 && (ff12_lazyup & 2), dn = dl ? dir_n : ntex;   /* (--lazyup 2: the direct list) */
+    dir_n = 0;
+    for (int q = 0; q < dn; q++) {
+        int k = dl ? dir_l[q] : q;
         Tex *e = &texs[k];
         if (!e->direct) continue;
         e->direct = 0;
@@ -3494,7 +3568,10 @@ void ff12_gpu_image(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, int 
     if (noskip < 0) noskip = getenv("FF12_NO_DSKIP") != NULL;
     uint64_t dh = 0;
     int have_dh = 0;
-    for (int k = 0; k < ntex; k++) {
+    const int dl = ff12_lazyup > 0 && (ff12_lazyup & 2), dn = dl ? dir_n : ntex;   /* (--lazyup 2: the direct list) */
+    dir_n = 0;
+    for (int q = 0; q < dn; q++) {
+        int k = dl ? dir_l[q] : q;
         Tex *e = &texs[k];
         if (!e->direct) continue;
         e->direct = 0;
@@ -4983,6 +5060,118 @@ int ff12_gpu_upskip_ok(uint64_t bb, uint64_t pos, uint64_t rg, uint64_t H, int h
 }
 /* --upskip 2: a skip's bookkeeping, as the transfer's write-through leaves it - the blocks it writes on a target's pages
    are memory's too (page_mblk), not held in part (page_pblk); from the check that let it be skipped */
+/* debug (host FF12_LZDIAG=1): the "mem written" flushes of a queued batch by what the transfer touches - [0] none of
+   the batch's pages, [1] its texture's pages (not its frame / depth), [2] its frame / depth pages; of [1]: [3] the
+   texture's content name the same after the transfer, [4] another, [5] not known (blocks without a name); [6..10] [1]
+   by batch kind 0..4; [11] [0] untextured */
+uint64_t ff12_lzd[16];
+static uint64_t lzd_wm[8], lzd_fm[8], lzd_tm[8];
+static void lzd_w(int p) { lzd_wm[(p >> 6) & 7] |= 1ull << (p & 63); }
+static void lzd_f(int p) { lzd_fm[(p >> 6) & 7] |= 1ull << (p & 63); }
+static void lzd_t(int p) { lzd_tm[(p >> 6) & 7] |= 1ull << (p & 63); }
+static int lzd_pend, lzd_tw, lzd_th;
+static uint64_t lzd_t0, lzd_cid;
+static int lzd_on(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("FF12_LZDIAG"); on = e && *e == '1'; }
+    return on;
+}
+static void lzd_pre(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, int h)
+{
+    if (!lzd_on() || !(nbv || nnv) || !bkey_ok || w <= 0 || h <= 0) return;
+    memset(lzd_wm, 0, sizeof lzd_wm); memset(lzd_fm, 0, sizeof lzd_fm); memset(lzd_tm, 0, sizeof lzd_tm);
+    for_pages(bp, bw, psm, x, y, w, h, lzd_w);
+    const Key *k = &bkey;
+    uint64_t sc = k->scissor;
+    int sx0 = (int)(sc & 2047), sx1 = (int)((sc >> 16) & 2047), sy0 = (int)((sc >> 32) & 2047), sy1 = (int)((sc >> 48) & 2047);
+    uint32_t fbw = (uint32_t)((k->frame >> 16) & 63);
+    for_pages((uint32_t)(k->frame & 511) * 32, fbw, (int)((k->frame >> 24) & 63), sx0, sy0, sx1 - sx0 + 1, sy1 - sy0 + 1, lzd_f);
+    for_pages((uint32_t)(k->zbuf & 511) * 32, fbw, (int)((k->zbuf >> 24) & 15) | 0x30, sx0, sy0, sx1 - sx0 + 1, sy1 - sy0 + 1, lzd_f);
+    int tme = (k->prim_bits & 16) != 0, tw = 0, th = 0;
+    if (tme) {
+        tw = 1 << ((k->tex0 >> 26) & 15); th = 1 << ((k->tex0 >> 30) & 15);
+        if (tw > 1024) tw = 1024;
+        if (th > 1024) th = 1024;
+        for_pages((uint32_t)(k->tex0 & 0x3FFF), (uint32_t)((k->tex0 >> 14) & 63), (int)((k->tex0 >> 20) & 63), 0, 0, tw, th, lzd_t);
+    }
+    int hf = 0, ht = 0;
+    for (int i = 0; i < 8; i++) { hf |= (lzd_wm[i] & lzd_fm[i]) != 0; ht |= (lzd_wm[i] & lzd_tm[i]) != 0; }
+    if (hf) { ff12_lzd[2]++; return; }
+    if (!ht) { ff12_lzd[0]++; ff12_lzd[11] += !tme; return; }
+    ff12_lzd[1]++;
+    ff12_lzd[6 + (nnv ? (nkind > 0 && nkind <= 4 ? nkind : 0) : 0)]++;
+    lzd_t0 = k->tex0; lzd_tw = tw; lzd_th = th;
+    lzd_cid = tex_cid((uint32_t)(lzd_t0 & 0x3FFF), (uint32_t)((lzd_t0 >> 14) & 63), (int)((lzd_t0 >> 20) & 63), tw, th, 0);
+    if (!lzd_cid || cid_unnamed) { ff12_lzd[5]++; return; }
+    lzd_pend = 1;
+}
+static void lzd_post(void)
+{
+    if (!lzd_pend) return;
+    lzd_pend = 0;
+    uint64_t c = tex_cid((uint32_t)(lzd_t0 & 0x3FFF), (uint32_t)((lzd_t0 >> 14) & 63), (int)((lzd_t0 >> 20) & 63), lzd_tw, lzd_th, 0);
+    ff12_lzd[!c || cid_unnamed ? 5 : c == lzd_cid ? 3 : 4]++;
+}
+/* ---- --lazyup N (host FF12_LAZYUP=N; default 0; bits, both exact): the GPU back-end's work per host -> local transfer.
+   Bit 2 (--lazyup 2): the texture entries a transfer may update directly (the same layout: TBP TBW PSM) are found by a
+   layout index (lix_*, kept with the key index tix_*) and kept in a list (dir_l), instead of two to three scans of all
+   384 entries per transfer (ff12_gpu_mem_written, ff12_gpu_image / texpool_image): the same entries, in the same
+   order, so every choice is the same.
+   Bit 1 (--lazyup 1): a host -> local transfer (or a copy) flushes the queued batch only
+   when the transfer writes a page the batch's flush reads or draws on. The flush exists because the batch is not drawn
+   yet: its texture is looked up from GS memory (pending transfers, page versions, content names) and its target synced
+   from memory only when it is flushed, so a write before that would be seen by draws made before it. A batch reads at
+   its flush (ff12_gpu_flush): its texture's pages (TEX0 base, width, format; the declared size up to 1024 x 1024: the
+   lookup never reads past it), its frame and depth buffers' pages (the target's whole area: rt_find / zb_get make or
+   sync RT_H rows), and the CLUT buffer (gs_clut, loaded at the CLUT load, not from memory now). A write that touches
+   none of these pages, owns no target page (no read-back, write-through or debt there), with no lazy copy, shuffle,
+   write-through or --b2tex deferral pending and no --c3 / --dstencil state in flight, leaves every input of that flush
+   as it was: the batch draws the same whether flushed before the write or later. The write's own bookkeeping (page
+   versions, names, the texture entries of its layout, upskip records) concerns only its pages. LZDIAG (host,
+   FF12_LZDIAG=1) measured the mem-written flushes of a queued batch: ~80 % touch none of its pages; of those that touch
+   its texture, the content name after the transfer was never the same (golden 2 to f13800: 0 of 10123), so a name-
+   aware rule for those buys nothing. */
+int ff12_lazyup = -1;
+static uint64_t cnt_lzu_keep, cnt_lzu_flush;       /* flushes left out, made (a queued batch there) */
+static uint64_t lzu_wm[8], lzu_bm[8];
+static void lzu_w(int p) { lzu_wm[(p >> 6) & 7] |= 1ull << (p & 63); }
+static void lzu_b(int p) { lzu_bm[(p >> 6) & 7] |= 1ull << (p & 63); }
+int ff12_gpu_lazyup_on(void)
+{
+    if (ff12_lazyup < 0) { const char *e = getenv("FF12_LAZYUP"); ff12_lazyup = e ? atoi(e) : FF12_DEF_LAZYUP; }
+    return ff12_lazyup > 0;
+}
+/* 1: the write leaves the queued batch's flush as it was (no flush now) */
+static int lzu_keep(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, int h)
+{
+    if (ff12_lazyup == 0 || !(nbv || nnv) || !ff12_gpu_lazyup_on() || !(ff12_lazyup & 1)) return 0;
+    if (w <= 0 || h <= 0 || !bkey_ok || wt_n || shuf_n || ncpy_live || gs_b2t_ndef || c3_nseg || c3_in || c3x_rt ||
+        c3_ov || dst_run || b2t_nest)
+        goto flush;
+    memset(lzu_wm, 0, sizeof lzu_wm);
+    memset(lzu_bm, 0, sizeof lzu_bm);
+    for_pages(bp, bw, psm, x, y, w, h, lzu_w);
+    for (int i = 0; i < 8; i++)
+        for (uint64_t m = lzu_wm[i]; m; m &= m - 1)
+            if (page_rt[i * 64 + __builtin_ctzll(m)]) goto flush;   /* a target's page: read-backs, write-through */
+    const Key *k = &bkey;
+    uint32_t fbw = (uint32_t)((k->frame >> 16) & 63);
+    int fw = (int)(fbw ? fbw : 1) * 64;
+    for_pages((uint32_t)(k->frame & 511) * 32, fbw, (int)((k->frame >> 24) & 63), 0, 0, fw, RT_H, lzu_b);
+    for_pages((uint32_t)(k->zbuf & 511) * 32, fbw, (int)((k->zbuf >> 24) & 15) | 0x30, 0, 0, fw, RT_H, lzu_b);
+    if (k->prim_bits & 16) {
+        int tw = 1 << ((k->tex0 >> 26) & 15), th = 1 << ((k->tex0 >> 30) & 15);
+        for_pages((uint32_t)(k->tex0 & 0x3FFF), (uint32_t)((k->tex0 >> 14) & 63), (int)((k->tex0 >> 20) & 63), 0, 0,
+                  tw > 1024 ? 1024 : tw, th > 1024 ? 1024 : th, lzu_b);
+    }
+    for (int i = 0; i < 8; i++) if (lzu_wm[i] & lzu_bm[i]) goto flush;
+    cnt_lzu_keep++;
+    return 1;
+flush:
+    cnt_lzu_flush++;
+    return 0;
+}
 void ff12_gpu_upskip_apply(void)
 {
     for (int k = 0; k < us_tpn; k++) {
@@ -8889,6 +9078,17 @@ void ff12_gpu_stats(void)
             "checked %llu, name mismatches %llu\n", ff12_gpu_clutatlas, (unsigned long long)hle_frame,
             (unsigned long long)cnt_ca_nhit, (unsigned long long)cnt_ca_nmiss, (unsigned long long)cnt_ca_nchk,
             (unsigned long long)cnt_ca_nbad);
+    if (ff12_lazyup > 0)
+        LOG("GPU --lazyup %d @frame %llu: mem-written flushes left out %llu, made %llu\n", ff12_lazyup,
+            (unsigned long long)hle_frame, (unsigned long long)cnt_lzu_keep, (unsigned long long)cnt_lzu_flush);
+    if (lzd_on())
+        LOG("GPU LZDIAG @frame %llu: mem-written flushes of a queued batch: no page of it %llu (untextured %llu), its texture's "
+            "pages %llu (name same %llu, other %llu, unknown %llu; kinds %llu %llu %llu %llu %llu), its frame / depth %llu\n",
+            (unsigned long long)hle_frame, (unsigned long long)ff12_lzd[0], (unsigned long long)ff12_lzd[11],
+            (unsigned long long)ff12_lzd[1], (unsigned long long)ff12_lzd[3], (unsigned long long)ff12_lzd[4],
+            (unsigned long long)ff12_lzd[5], (unsigned long long)ff12_lzd[6], (unsigned long long)ff12_lzd[7],
+            (unsigned long long)ff12_lzd[8], (unsigned long long)ff12_lzd[9], (unsigned long long)ff12_lzd[10],
+            (unsigned long long)ff12_lzd[2]);
     if (us_why[0] | us_why[1] | us_why[2] | us_why[3] | us_why[4] | us_why[5] | us_why[6] | us_why[7])
         LOG("GPU upskip refusals @frame %llu: busy: lazy copy on its pages %llu, write-through pending %llu, shuffle queued %llu, "
             "no block grid %llu; written since: target owns the page %llu, block written %llu, page event %llu, queued "
@@ -9268,6 +9468,8 @@ extern uint32_t *gs_mem;
 void *ff12_gpu_mem_eff_begin(void)
 {
     if (!ff12_gpu_on || !gs_mem) return NULL;
+    fr_cur = FR_OTHER;
+    ff12_gpu_flush();                              /* (the queued batch drawn: --lazyup may hold one past a transfer) */
     uint32_t *save = malloc((size_t)4 << 20);
     if (!save) return NULL;
     memcpy(save, gs_mem, (size_t)4 << 20);
