@@ -53,6 +53,9 @@ extern int ff12_c3;
 int ff12_gpu_c3_on(void);
 /* --postn 1 (host FF12_POSTN=1, default 0): pending target writes flushed target by target, merged (exact; ff12_gpu.c) */
 int ff12_gpu_postn_on(void);
+/* --fxmemo N (host FF12_FXMEMO=N, default 0): a batch whose result does not depend on its target's pixels drawn once,
+   kept and drawn back while its inputs stay the same (exact; 2: host check mode; ff12_gpu.c) */
+int ff12_gpu_fxmemo_on(void);
 
 /* the GL back-end's context (the host: src/host/ff12_gpu_egl.c) */
 int ff12_gpu_context(void);

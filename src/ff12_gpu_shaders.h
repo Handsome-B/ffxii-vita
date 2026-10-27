@@ -76,7 +76,10 @@ static const char *const fs_src __attribute__((unused)) =
     "  if (u_afix < -400.0 && u_afix > -600.0) { c.b = c.r; c.a = c.g; }\n"
     "  else if (u_afix < -1.5) { float k = u_afix < -999.0 ? -u_afix - 1000.0 : c.a; c.rgb = vec3(min(k * 255.0 / 128.0, 255.0)); }\n"
     "  if (u_afix >= 0.0) c.a = u_afix;\n"
-    "  gl_FragColor = vec4(c.rgb / 255.0, min(c.a / 128.0, 1.0));\n"
+    /* (afix -0.5: an exact copy between targets, --fxmemo: llvmpipe's float -> unorm8 conversion rounds k / 255 down
+       for some k, a copy then loses 1; the bias keeps k under either rounding) */
+    "  float eb = (u_afix > -0.75 && u_afix < -0.25) ? 0.25 : 0.0;\n"
+    "  gl_FragColor = vec4((c.rgb + eb) / 255.0, min(c.a / 128.0, 1.0));\n"
     "}\n";
 
 /* a native render mode's vertex shader (BeNative): the VU transform loop's maths on the GPU, clip space out (the GPU

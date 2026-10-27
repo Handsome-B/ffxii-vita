@@ -4529,6 +4529,242 @@ int ff12_gpu_pending_clut(void)
     return psm == T8 || psm == T8H || psm == T4 || psm == T4HL || psm == T4HH;
 }
 
+/* --fxmemo N (host FF12_FXMEMO=N; default 0; menufx 2026-10-26): a batch whose result does not depend on what its
+   target held is drawn once, kept, and drawn back as one copy while its inputs stay the same. The menu's background:
+   the blurred capture (a T8 texture sent every frame) drawn as ~13 full-screen layers plus a radial streak (VU1
+   801ea871 and the next program) in one batch, the same every frame the menu stays open: ~20 ms of the Vita GPU a
+   frame. A batch qualifies when its first two triangles are an axis-aligned rectangle (opposite corners left out)
+   that writes every pixel it covers whatever was there - no blend, or ALPHA 0x44 with As = 1.0 (TCC 0, vertex alpha
+   128) - and nothing of it leaves that rectangle; no depth writes or tests other than ALWAYS, no alpha test left, no
+   DATE, no texture from a target, no GPU CLUT (palon 2), no runs. Its name: the BeDraw as the back-end gets it
+   (pointers out), the vertices / indices, the texture's pages' names (page_tag: content names for uploads, fresh
+   numbers for anything the GPU drew) and the palette's entries. Seen twice: drawn, then the rectangle copied into a
+   kept target; from then on drawn back from it (the colour channels the batch writes). Exact by construction;
+   --fxmemo 2 (host) draws the batch and compares the target with the kept copy (FXMEMO CHECK lines). */
+int ff12_fxmemo = -1;
+static int fxm_on(void)
+{
+    if (ff12_fxmemo < 0) { const char *e = getenv("FF12_FXMEMO"); ff12_fxmemo = e ? atoi(e) : FF12_DEF_FXMEMO; }
+    return ff12_fxmemo;
+}
+int ff12_gpu_fxmemo_on(void) { return fxm_on(); }
+#define FXM_N 2                                    /* kept results */
+#define FXM_SEEN 8                                 /* names seen once (not kept yet) */
+typedef struct { uint64_t h, last; BeRt *res; int w, hh, cmask; } FxEnt;
+static FxEnt fxm_ent[FXM_N];
+static uint64_t fxm_seen[FXM_SEEN];
+static int fxm_seen_i, fxm_cur = -1, fxm_x, fxm_y, fxm_w, fxm_h;
+static uint64_t cnt_fxm_try, cnt_fxm_ok, cnt_fxm_hit, cnt_fxm_snap, cnt_fxm_px, cnt_fxm_chk, cnt_fxm_bad;
+static uint64_t fxm_hash(uint64_t h, const void *p, size_t n)
+{
+    const uint8_t *b = p;
+    while (n >= 8) { uint64_t w; memcpy(&w, b, 8); h = tag_mix(h, w); b += 8; n -= 8; }
+    if (n) { uint64_t w = 0; memcpy(&w, b, n); h = tag_mix(h, w ^ ((uint64_t)n << 56)); }
+    return h;
+}
+/* the corners of triangle t of the batch */
+static int fxm_tri(const Vtx *v, int n, const uint16_t *idx, int ni, int t, const Vtx **o)
+{
+    for (int c = 0; c < 3; c++) {
+        int i = idx ? (3 * t + c < ni ? (int)idx[3 * t + c] : -1) : 3 * t + c;
+        if (i < 0 || i >= n) return 0;
+        o[c] = &v[i];
+    }
+    return 1;
+}
+/* 0: draw as usual; 1: drawn back from the kept copy; 2: draw, then keep (fxm_cur); 3: draw, then compare */
+static int fxm_try(const BeDraw *d, const Key *k, const Rt *r, const Vtx *v, int n, const uint16_t *idx, int ni,
+                   int sx0, int sy0, int sx1, int sy1)
+{
+    fxm_cur = -1;
+    static uint64_t xchk;                          /* kept copies unused for ~30 s freed (the menu closed) */
+    if (hle_frame >= xchk + 600) {
+        xchk = hle_frame;
+        for (int e = 0; e < FXM_N; e++)
+            if (fxm_ent[e].res && hle_frame > fxm_ent[e].last + 1800) { be_rt_free(fxm_ent[e].res); memset(&fxm_ent[e], 0, sizeof fxm_ent[e]); }
+    }
+    if (!r || !d->rt || d->rt != r->be || d->tex_rt || d->palon == 2.0f || d->zwrite || d->date || d->pass2 ||
+        d->nrun || d->shuf || d->atl || d->rv || d->atest[0] != 0.0f || (d->zb && d->depth != DT_ALWAYS) || !(d->cmask & 7) ||
+        (d->cmask & 8) ||                          /* (alpha: a target keeps it / 128, a copy of it is not exact) */
+        gs_b2t_ndef || k->ntex || n < 4)
+        return 0;
+    cnt_fxm_try++;
+    const Vtx *t0[3], *t1[3];
+    if (!fxm_tri(v, n, idx, ni, 0, t0) || !fxm_tri(v, n, idx, ni, 1, t1)) return 0;
+    float X0 = t0[0]->x, X1 = X0, Y0 = t0[0]->y, Y1 = Y0;
+    for (int c = 0; c < 3; c++) {
+        const Vtx *a[2] = {t0[c], t1[c]};
+        for (int j = 0; j < 2; j++) {
+            if (a[j]->w != 1.0f) return 0;
+            if (a[j]->x < X0) X0 = a[j]->x;
+            if (a[j]->x > X1) X1 = a[j]->x;
+            if (a[j]->y < Y0) Y0 = a[j]->y;
+            if (a[j]->y > Y1) Y1 = a[j]->y;
+        }
+    }
+    if (X1 <= X0 || Y1 <= Y0) return 0;
+    int miss0 = 15, miss1 = 15;                    /* corners each triangle leaves out: bit (x1 ? 1 : 0) | (y1 ? 2 : 0) */
+    for (int c = 0; c < 3; c++) {
+        const Vtx *a[2] = {t0[c], t1[c]};
+        for (int j = 0; j < 2; j++) {
+            if ((a[j]->x != X0 && a[j]->x != X1) || (a[j]->y != Y0 && a[j]->y != Y1)) return 0;
+            int cn = (a[j]->x == X1) | (a[j]->y == Y1) << 1;
+            if (d->blend && a[j]->c[3] != 128) return 0;   /* (As = 1.0: the destination's weight 0) */
+            if (j == 0) miss0 &= ~(1 << cn); else miss1 &= ~(1 << cn);
+        }
+    }
+    if (__builtin_popcount(miss0) != 1 || __builtin_popcount(miss1) != 1) return 0;
+    if ((__builtin_ctz(miss0) ^ __builtin_ctz(miss1)) != 3) return 0;   /* opposite corners: the rectangle's halves */
+    if (d->blend) {                                /* (Cs - Cd) * As + Cd, As the vertex alpha (TCC 0) */
+        if ((k->alpha & 0xFF) != 0x44 || ((k->prim_bits & 16) && ((k->tex0 >> 34) & 1)) || d->afix >= 0.0f) return 0;
+        if (k->pabe & 1) return 0;
+    }
+    /* the pixels the rectangle covers (centres inside, as the batch's marking counts them); nothing of the batch
+       outside them; within the scissor and the target */
+    int x0 = (int)ceilf(X0 - 0.5f), y0 = (int)ceilf(Y0 - 0.5f), x1 = (int)ceilf(X1 - 0.5f) - 1, y1 = (int)ceilf(Y1 - 0.5f) - 1;
+    if ((int)ceilf(bb_x0 - 0.5f) < x0 || (int)ceilf(bb_y0 - 0.5f) < y0 || (int)ceilf(bb_x1 - 0.5f) - 1 > x1 ||
+        (int)ceilf(bb_y1 - 0.5f) - 1 > y1)
+        return 0;
+    if (x0 < sx0) x0 = sx0;
+    if (y0 < sy0) y0 = sy0;
+    if (x1 > sx1) x1 = sx1;
+    if (y1 > sy1) y1 = sy1;
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > r->w - 1) x1 = r->w - 1;
+    if (y1 > r->h - 1) y1 = r->h - 1;
+    if (x1 < x0 || y1 < y0) return 0;
+    /* worth it: layers over the rectangle (the triangles' area at least ~4 times its own; a copy costs one layer) */
+    {
+        float area = 0.0f;
+        int nt = (idx ? ni : n) / 3;
+        for (int t = 0; t < nt; t++) {
+            const Vtx *q[3];
+            if (!fxm_tri(v, n, idx, ni, t, q)) break;
+            float a2 = (q[1]->x - q[0]->x) * (q[2]->y - q[0]->y) - (q[2]->x - q[0]->x) * (q[1]->y - q[0]->y);
+            area += 0.5f * (a2 < 0.0f ? -a2 : a2);
+        }
+        {   /* debug (host): FF12_FXMEMO_LOG=1: the batches that qualify but are not worth it (first 30) */
+            static int lg = -1, nl;
+            if (lg < 0) lg = getenv("FF12_FXMEMO_LOG") != NULL;
+            if (lg && nl < 30 && area < 4.0f * (float)(x1 - x0 + 1) * (float)(y1 - y0 + 1))
+                LOG("FXMEMO f%llu: %d triangles, area %.0f over %dx%d at %d,%d (TEX0 %llx ALPHA %llx): not kept\n",
+                    (unsigned long long)hle_frame, nt, (double)area, x1 - x0 + 1, y1 - y0 + 1, x0, y0,
+                    (unsigned long long)k->tex0, (unsigned long long)k->alpha), nl++;
+        }
+        if (area < 4.0f * (float)(x1 - x0 + 1) * (float)(y1 - y0 + 1)) return 0;
+    }
+    cnt_fxm_ok++;
+    BeDraw c = *d;                                 /* the name */
+    c.rt = NULL; c.zb = NULL; c.tex = NULL; c.pal = NULL; c.pidx = NULL; c.pal_rt = NULL; c.run = NULL;
+    uint64_t h = fxm_hash(0xF0E1D2C3B4A59687ull, &c, sizeof c);
+    h = tag_mix(h, (uint64_t)r->w | (uint64_t)r->h << 16 | (uint64_t)(d->tex != NULL) << 32 | (uint64_t)(d->zb != NULL) << 33);
+    h = tag_mix(h, (uint64_t)x0 | (uint64_t)y0 << 16 | (uint64_t)x1 << 32 | (uint64_t)y1 << 48);
+    h = fxm_hash(h, v, (size_t)n * sizeof *v);
+    if (idx) h = fxm_hash(h, idx, (size_t)ni * sizeof *idx);
+    if (d->tex) {                                  /* the texture: TEX0, TEXA, CLAMP and its pages' names */
+        int tps = (int)((k->tex0 >> 20) & 63), tw = 1 << ((k->tex0 >> 26) & 15), th = 1 << ((k->tex0 >> 30) & 15);
+        h = tag_mix(h, k->tex0 & 0x3FFFFFFFFFull);
+        h = tag_mix(h, k->texa);
+        h = tag_mix(h, k->clamp);
+        ctag_acc = 0x7E57ull;
+        for_pages((uint32_t)(k->tex0 & 0x3FFF), (uint32_t)((k->tex0 >> 14) & 63), tps, 0, 0, tw > 1024 ? 1024 : tw,
+                  th > 1024 ? 1024 : th, acc_tag);
+        h = tag_mix(h, ctag_acc);
+    }
+    if (d->palon == 1.0f) {                        /* the palette's entries as the GS looks them up now */
+        int tps = (int)((k->tex0 >> 20) & 63);
+        int ppsm = (tps == T4 || tps == T4HL || tps == T4HH) ? T4 : T8;
+        int off = ppsm == T4 ? (int)((k->tex0 >> 56) & 31) * 16 : 0;
+        uint32_t pal[256];
+        gs_clut_off = off;
+        gs_clut_rgba(ppsm, k->texa, pal);
+        gs_clut_off = 0;
+        h = fxm_hash(h, pal, sizeof pal);
+    }
+    fxm_x = x0; fxm_y = y0; fxm_w = x1 - x0 + 1; fxm_h = y1 - y0 + 1;
+    for (int e = 0; e < FXM_N; e++)
+        if (fxm_ent[e].res && fxm_ent[e].h == h && fxm_ent[e].w == fxm_w && fxm_ent[e].hh == fxm_h) {
+            fxm_ent[e].last = hle_frame;
+            fxm_cur = e;
+            fxm_ent[e].cmask = d->cmask;
+            if (fxm_on() >= 2) return 3;
+            cnt_fxm_hit++;
+            cnt_fxm_px += (uint64_t)fxm_w * (uint64_t)fxm_h;
+#ifndef HLE_VITA
+            sct_kind = "fxmemo";
+#endif
+            quad_copy(r->be, r->w, r->h, x0, y0, fxm_ent[e].res, fxm_w, fxm_h, 0, 0, fxm_w, fxm_h, d->cmask, -0.5f);
+            fxm_cur = -1;
+            return 1;
+        }
+    int seen = 0;
+    for (int i = 0; i < FXM_SEEN; i++) if (fxm_seen[i] == h) seen = 1;
+    if (!seen) { fxm_seen[fxm_seen_i] = h; fxm_seen_i = (fxm_seen_i + 1) % FXM_SEEN; return 0; }
+    int e = 0;                                     /* seen before: kept, in the slot used least lately */
+    for (int i = 1; i < FXM_N && fxm_ent[e].res; i++) if (!fxm_ent[i].res || fxm_ent[i].last < fxm_ent[e].last) e = i;
+    if (fxm_ent[e].res && (fxm_ent[e].w != fxm_w || fxm_ent[e].hh != fxm_h)) { be_rt_free(fxm_ent[e].res); fxm_ent[e].res = NULL; }
+    if (!fxm_ent[e].res) fxm_ent[e].res = be_rt_new(fxm_w, fxm_h);
+    if (!fxm_ent[e].res) return 0;
+    fxm_ent[e].h = h; fxm_ent[e].w = fxm_w; fxm_ent[e].hh = fxm_h; fxm_ent[e].last = hle_frame; fxm_ent[e].cmask = d->cmask;
+    fxm_cur = e;
+    return 2;
+}
+/* after the batch was drawn: keep its rectangle (2), or compare the target with the kept copy (3) */
+static void fxm_after(int how, const Rt *r)
+{
+    if (fxm_cur < 0 || !r) return;
+    FxEnt *e = &fxm_ent[fxm_cur];
+    fxm_cur = -1;
+    if (how == 2) {
+        cnt_fxm_snap++;
+#ifndef HLE_VITA
+        sct_kind = "fxkeep";
+#endif
+        quad_copy(e->res, fxm_w, fxm_h, 0, 0, r->be, r->w, r->h, fxm_x, fxm_y, fxm_w, fxm_h, 15, -0.5f);
+        if (fxm_on() < 2) return;                  /* (check: the copy itself compared as well) */
+    }
+    size_t np = (size_t)fxm_w * (size_t)fxm_h;
+    uint32_t *a = malloc(np * 4), *b = malloc(np * 4);
+    if (a && b) {
+        be_rt_read(r->be, fxm_x, fxm_y, fxm_w, fxm_h, a);
+        be_rt_read(e->res, 0, 0, fxm_w, fxm_h, b);
+        uint32_t m = 0;                            /* the channels the batch writes */
+        for (int c = 0; c < 4; c++) if (e->cmask >> c & 1) m |= 0xFFu << (8 * c);
+        uint64_t bad = 0;
+        int fx = -1, fy = -1, md = 0;
+        uint32_t fa = 0, fb = 0;
+        for (size_t i = 0; i < np; i++)
+            if ((a[i] ^ b[i]) & m) {
+                if (!bad++) { fx = (int)(i % (size_t)fxm_w) + fxm_x; fy = (int)(i / (size_t)fxm_w) + fxm_y; fa = a[i]; fb = b[i]; }
+                for (int c = 0; c < 4; c++) {
+                    int dc = (int)((a[i] >> (8 * c)) & 255) - (int)((b[i] >> (8 * c)) & 255);
+                    if ((m >> (8 * c)) & 255 && (dc < 0 ? -dc : dc) > md) md = dc < 0 ? -dc : dc;
+                }
+            }
+        cnt_fxm_chk++;
+        cnt_fxm_bad += bad;
+        static int nl;
+        if ((bad && nl < 40) || nl < 4) {
+            nl++;
+            LOG("FXMEMO CHECK f%llu: %dx%d at %d,%d, channels %x: %llu pixels differ (first %d,%d: drawn %08x kept %08x; "
+                "most %d)\n", (unsigned long long)hle_frame, fxm_w, fxm_h, fxm_x, fxm_y, e->cmask, (unsigned long long)bad,
+                fx, fy, fa, fb, md);
+        }
+    }
+    free(a);
+    free(b);
+}
+static void fxm_stats(void)
+{
+    if (fxm_on() <= 0) return;
+    LOG("GPU --fxmemo %d @frame %llu: batches looked at %llu, qualified %llu, drawn from the kept copy %llu (%llu Kpx), "
+        "kept %llu; checks %llu, pixels differing %llu\n", fxm_on(), (unsigned long long)hle_frame,
+        (unsigned long long)cnt_fxm_try, (unsigned long long)cnt_fxm_ok, (unsigned long long)cnt_fxm_hit,
+        (unsigned long long)(cnt_fxm_px >> 10), (unsigned long long)cnt_fxm_snap, (unsigned long long)cnt_fxm_chk,
+        (unsigned long long)cnt_fxm_bad);
+}
+
 void ff12_gpu_flush(void)
 {
     int why = fr_cur;
@@ -4996,9 +5232,14 @@ void ff12_gpu_flush(void)
         bb_x0 = bb_y0 = -1e9f;
         bb_x1 = bb_y1 = 1e9f;
         if (c3_ov && c3_bbv) { bb_x0 = c3_bb[0]; bb_y0 = c3_bb[1]; bb_x1 = c3_bb[2]; bb_y1 = c3_bb[3]; }   /* (--c3) */
-    } else if (bv_placed) be_draw_batch(&d, bv, n, seq ? NULL : bi, seq ? n : ni, NULL);
-    else if (seq) be_draw(&d, bv, n);
-    else be_draw_i(&d, bv, n, bi, ni);
+    } else {
+        int fxm = fxm_on() > 0 ? fxm_try(&d, k, r, bv, n, seq ? NULL : bi, seq ? n : ni, sx0, sy0, sx1, sy1) : 0;
+        if (fxm == 1) ;                            /* --fxmemo: drawn back from the kept copy */
+        else if (bv_placed) be_draw_batch(&d, bv, n, seq ? NULL : bi, seq ? n : ni, NULL);
+        else if (seq) be_draw(&d, bv, n);
+        else be_draw_i(&d, bv, n, bi, ni);
+        if (fxm >= 2) fxm_after(fxm, r);
+    }
     ff12_gsp_dtag = 0xFFFFu;
     if (bv_placed) batch_mem();                    /* the back-end has that room now: the next batch's */
     {
@@ -5728,6 +5969,25 @@ static void gpu_tris_(uint32_t prim, int ctxt, const GsVertex *v, int nv, const 
 void ff12_gpu_tris(uint32_t prim, int ctxt, const GsVertex *v, int nv, const uint8_t *adc)
 {
     if (ff12_gsp_skipped(prim, gs_regs.tex0[ctxt])) return;   /* (--gspskip) */
+#ifndef HLE_VITA
+    {   /* debug (host): FF12_TRISDUMP=<frame>:<tbp hex>: the runs that sample that TBP in that frame, vertex by vertex */
+        static long long df = -2;
+        static unsigned dtbp, dn;
+        if (df == -2) { const char *e = getenv("FF12_TRISDUMP"); df = -1; if (e) sscanf(e, "%lld:%x", &df, &dtbp); }
+        if (df >= 0 && (long long)hle_frame == df && (prim & 16) && (unsigned)(gs_regs.tex0[ctxt] & 0x3FFF) == dtbp &&
+            dn++ < 64) {
+            extern uint64_t ff12_cur_prog;
+            LOG("TRISDUMP f%lld prim %03x nv %d TEX0 %llx CLAMP %llx TEST %llx ALPHA %llx FRAME %llx prog %llx\n", df, prim,
+                nv, (unsigned long long)gs_regs.tex0[ctxt], (unsigned long long)gs_regs.clamp[ctxt],
+                (unsigned long long)gs_regs.test[ctxt], (unsigned long long)gs_regs.alpha[ctxt],
+                (unsigned long long)gs_regs.frame[ctxt], (unsigned long long)ff12_cur_prog);
+            for (int i = 0; i < nv; i++)
+                LOG("TRISDUMP   v%d xy %.2f %.2f uv %.2f %.2f st %g %g q %g rgba %d %d %d %d adc %d\n", i, v[i].x / 16.0,
+                    v[i].y / 16.0, v[i].u / 16.0, v[i].v / 16.0, v[i].s, v[i].t, v[i].q, v[i].r, v[i].g, v[i].b, v[i].a,
+                    adc ? adc[i] : 0);
+        }
+    }
+#endif
     gpu_tris_(prim, ctxt, v, nv, adc);
     ca_done();                                     /* (--clutatlas) */
     if (ff12_gsp_act) gsp_gs(prim, ctxt, v, nv, adc);
@@ -7195,6 +7455,7 @@ void ff12_gpu_stats(void)
                 (unsigned long long)cnt_lzm_calls, (unsigned long long)cnt_lzm_in, (unsigned long long)cnt_lzm_out);
         LOG("GPU lazy target writes: %llu kept, %llu drawn in, %llu dropped, %d pending\n", (unsigned long long)cnt_lz_q,
             (unsigned long long)cnt_lz_flush, (unsigned long long)cnt_lz_drop, lz_n);
+    fxm_stats();
     if (ff12_gpu_postn_on() > 0)
         LOG("GPU --postn 1: pending target writes at the bound flushed by target %llu times (%llu targets)\n",
             (unsigned long long)cnt_pn_bound, (unsigned long long)cnt_pn_tgts);
