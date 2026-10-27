@@ -208,7 +208,7 @@ static uint32_t gslot(uint32_t addr, uint32_t qwc) { uint32_t k = addr * 0x9E377
 /* --dmaoff 1: the sample hash (a REF'd mesh / a texture unchanged?) cheap on the game thread - the same 16 quadwords,
    8 bytes a step instead of 1 (each step bijective: any one changed word changes the hash) and the sample positions in
    32-bit arithmetic (no 64-bit division: a library call on the Vita). Only ever compared with itself. */
-int ff12_dmaoff;
+int ff12_dmaoff = FF12_DEF_DMAOFF;
 static uint64_t sample_hash_fast(const uint8_t *p, uint32_t qwc)
 {
     uint64_t h = 0xCBF29CE484222325ull ^ qwc;

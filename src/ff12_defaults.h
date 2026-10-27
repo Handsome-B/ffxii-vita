@@ -56,7 +56,9 @@
 #define FF12_DEF_CLUTATLAS    0    /* --clutatlas    FF12_CLUTATLAS (palettes per vertex in an atlas; exact; the Vita: 2) */
 #endif
 #define FF12_DEF_CCHAR       0    /* --cchar        FF12_CCHAR (C4 M1: characters skinned on the GPU) */
-#define FF12_DEF_CCHAR3      0    /* --cchar3       FF12_CCHAR3 (C4 M3a: the builder's static REF data stored) */
+#ifndef HLE_VITA
+#define FF12_DEF_CCHAR3      0    /* --cchar3       FF12_CCHAR3 (C4 M3a: the builder's static REF data stored; the Vita: 1) */
+#endif
 #ifndef HLE_VITA
 #define FF12_DEF_FXMEMO      0    /* --fxmemo       FF12_FXMEMO (menufx: dst-independent effect batches drawn once, kept; exact;
                                      the Vita: 1) */
@@ -75,7 +77,12 @@
 #define FF12_DEF_CLUTATLAS    2    /* --clutatlas FF12_CLUTATLAS (license board 14.8 -> 41.9 %, with --upskip 2) */
 #define FF12_DEF_UPSKIP       2    /* --upskip    FF12_UPSKIP */
 #define FF12_DEF_FXMEMO       1    /* --fxmemo    FF12_FXMEMO (menu blur drawn once; menu 17 -> 58 %) */
+/* 2026-10-27, the user's OK (golden 2 windows -2.8 % / -1.5 %; device dialog shots clean - --uicache, not these, made
+   the dialog flicker): */
+#define FF12_DEF_DMAOFF       1    /* --dmaoff  (the cenv sample hash cheaper) */
+#define FF12_DEF_CCHAR3       1    /* --cchar3    FF12_CCHAR3 */
 #else
+#define FF12_DEF_DMAOFF       0
 #define FF12_DEF_RCLIP        0
 #define FF12_DEF_ENVATE       0
 #define FF12_DEF_HREP         0
