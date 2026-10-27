@@ -423,6 +423,41 @@ static const char *const vs_atl_gxm __attribute__((unused)) =
 #define CA_VAR_GL "uniform float u_palon;\nvarying float v_pr;\n"
 #define CA_VAR_CG_FROM "float3 v_pix : TEXCOORD2,"
 #define CA_VAR_CG "float3 v_pix : TEXCOORD2, float4 v_pr : TEXCOORD3,"
+/* --glyphbatch 2 (BeDraw.rv and BeDraw.atl together): the per-vertex clamp vertex shader whose a_rc also carries the
+   palette atlas row - MINU's bits 10..15 the row's low 6 bits, MAXU's bits 10..12 its high 3 (the rectangle's values
+   are 10-bit: MINU MAXU MINV MAXV <= 1023) - split here into v_rc (the rectangle, as --glyphbatch's) and v_pr (the row,
+   as --clutatlas's); the GS fragment shaders made over by both rv_sub sets (in the Cg ones v_pr is TEXCOORD4) */
+static const char *const vs_rvatl_src __attribute__((unused)) =
+    "attribute vec3 a_pos;\n"
+    "attribute vec4 a_col;\n"
+    "attribute vec2 a_st;\n"
+    "attribute vec4 a_rc;\n"
+    "uniform vec2 u_scale;\n"
+    "varying vec4 v_col;\n"
+    "varying vec3 v_stq;\n"
+    "varying vec4 v_rc;\n"
+    "varying float v_pr;\n"
+    "void main() {\n"
+    "  v_col = a_col * 255.0;\n"
+    "  v_stq = vec3(a_st, 1.0);\n"
+    "  vec2 hi = floor(a_rc.xy / 1024.0);\n"
+    "  v_rc = vec4(a_rc.xy - hi * 1024.0, a_rc.zw);\n"
+    "  v_pr = hi.x + 64.0 * hi.y;\n"
+    "  gl_Position = vec4(a_pos.x * u_scale.x - 1.0, a_pos.y * u_scale.y - 1.0, a_pos.z * 2.0 - 1.0, 1.0);\n"
+    "}\n";
+static const char *const vs_rvatl_gxm __attribute__((unused)) =
+    "void main(float3 a_pos, float4 a_col, float2 a_st, float4 a_rc, uniform float2 u_scale,\n"
+    "          float4 out v_position : POSITION, float4 out v_col : TEXCOORD0, float3 out v_stq : TEXCOORD1,\n"
+    "          float3 out v_pix : TEXCOORD2, float4 out v_rc : TEXCOORD3, float4 out v_pr : TEXCOORD4) {\n"
+    "  v_col = a_col * 255.0;\n"
+    "  v_stq = float3(a_st, 1.0);\n"
+    "  v_pix = float3(a_pos.xy, 1.0);\n"
+    "  float2 hi = floor(a_rc.xy / 1024.0);\n"
+    "  v_rc = float4(a_rc.xy - hi * 1024.0, a_rc.zw);\n"
+    "  v_pr = float4(hi.x + 64.0 * hi.y, 0.0, 0.0, 0.0);\n"
+    "  v_position = float4(a_pos.x * u_scale.x - 1.0, a_pos.y * u_scale.y - 1.0, a_pos.z * 2.0 - 1.0, 1.0);\n"
+    "}\n";
+#define RVATL_VAR_CG "float3 v_pix : TEXCOORD2, float4 v_rc : TEXCOORD3, float4 v_pr : TEXCOORD4,"
 /* o = s with its first `from` replaced by `to` (0: not there, or no room) */
 static int __attribute__((unused)) rv_sub(char *o, size_t cap, const char *s, const char *from, const char *to)
 {

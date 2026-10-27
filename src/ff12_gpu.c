@@ -234,7 +234,12 @@ int ff12_gpu_keynorm_on(void) { return keynorm_on(); }   /* (B2's VIF1 side: the
    the mark CLAMP_RV instead of the rectangle; the fragment shader clamps floor(u), floor(v) to the vertex's rectangle
    (the same maths as the uniform's). So a string's glyphs (each its own REGION_CLAMP) are one batch, not a flush each.
    A draw whose key is CLAMP / CLAMP (or a REGION_CLAMP clamp_inside made one) joins a queued per-vertex batch of the
-   same state with its own rectangle. The batch's texels (tex_get's rectangle): the union of its draws' (rvb). */
+   same state with its own rectangle. The batch's texels (tex_get's rectangle): the union of its draws' (rvb).
+   --glyphbatch 2 (exact; with --clutatlas N, where the back-end has be_rvatl_ok): such a draw takes its palette from
+   the atlas too (ca_key), the row in the rectangle's high bits (MINU bits 10..15 its low 6 bits, MAXU bits 10..12 its
+   high 3; the shader splits them, the rectangle's values being 10-bit) - so a CSA / CLUT change between per-vertex
+   clamp draws does not end the batch, nor does a change between a REGION_CLAMP draw and a CLAMP one that took the
+   atlas (the battle HUD, EFFECTS_CENSUS E9: each element its own palette slot and clip region) */
 int ff12_gpu_glyphbatch = -1;
 static int gb_state = -1;
 int ff12_gpu_gb_asked(void)                        /* (the back-ends: make the per-vertex clamp shaders) */
@@ -253,6 +258,17 @@ static int gb_on(void)
     return gb_state;
 }
 #define CLAMP_RV (1ull << 63)                      /* (a key's CLAMP: the rectangle per vertex; WMS = WMT = 2) */
+static int rva_state = -1;                         /* --glyphbatch 2 on (the back-end's shaders there) */
+static uint64_t cnt_rva_draws, cnt_rva_join;
+static int rva_on(void)
+{
+    if (rva_state >= 0) return rva_state;
+    rva_state = ff12_gpu_glyphbatch >= 2 && be_rvatl_ok();
+    if (ff12_gpu_glyphbatch >= 2)
+        LOG("GPU: --glyphbatch %d: %s\n", ff12_gpu_glyphbatch, rva_state ? "per-vertex clamp batches take atlas palettes"
+            : "OFF for the atlas palettes (needs --clutatlas and the back-end's shaders)");
+    return rva_state;
+}
 static int rv_cur;                                 /* the draw being put has its rectangle per vertex (rv_pk) */
 static uint16_t rv_pk[4];                          /* MINU MAXU MINV MAXV (Vtx.q, Vtx.w) */
 static int rv_ur[4];                               /* the texels the draw samples at most: columns, rows (first, last) */
@@ -5294,7 +5310,7 @@ static void dst_clear(const BeDraw *d0, int w, int h)
 static int ca_key(Key *k)
 {
     ca_cur = 0;
-    if (!(k->prim_bits & 16) || !ca_on() || rv_cur || k->ntex || c3_in) return 0;
+    if (!(k->prim_bits & 16) || !ca_on() || (rv_cur && !rva_on()) || k->ntex || c3_in) return 0;
     int psm = (int)((k->tex0 >> 20) & 63);
     if (!(psm == T8 || psm == T8H || psm == T4 || psm == T4HL || psm == T4HH)) return 0;
     if (ff12_c3 == 2 && (((k->frame >> 16) & 63) == 1 || c3b_kind(k->frame))) return 0;   /* (--c3 2: c3b_take keeps those batches' vertices) */
@@ -5336,6 +5352,11 @@ static int ca_key(Key *k)
     if (ppsm == T4) k->tex0 &= ~(31ull << 56);
     ca_cur = 1;
     ca_w = (float)ca_lrow;
+    if (rv_cur) {                                  /* --glyphbatch 2: the row in the rectangle's high bits */
+        rv_pk[0] = (uint16_t)((rv_pk[0] & 1023u) | (unsigned)(ca_lrow & 63) << 10);
+        rv_pk[1] = (uint16_t)((rv_pk[1] & 1023u) | (unsigned)(ca_lrow >> 6) << 10);
+        cnt_rva_draws++;
+    }
     return 1;
 }
 static inline void ca_done(void)                   /* after a draw's vertices: its row is the queued batch's */
@@ -5352,12 +5373,47 @@ void ff12_gpu_flush_r(int why)                     /* ff12_gs.c's: 1 CLUT load (
     if (why == 3 && (nbv || nnv)) po_why[5]++;
     ff12_gpu_flush();
 }
+/* --clutnat 1 (host FF12_CLUTNAT=1, default 0; exact): a queued --cenvn batch (kind 3 whose key names its native
+   texture: texels and palette from the env descriptor, ct_use - never GS memory's texture or the CLUT buffer) is not
+   drawn first at a GS CLUT load. Its key's TBP is 0 (key_norm drops it), so ff12_gpu_pending_overlaps took it as
+   "samples its target" on FBP 0 and drew it at every load, and ff12_gpu_pending_clut drew it at every CLUT change as
+   any T8 / T4 batch; the env draw method (fn_002694f8) loads each material's GS CLUT before its draw (EFFECTS_CENSUS
+   E8: ~40 loads a frame, about half of them a flush each way). A two-pass batch gets a soft boundary there instead (a
+   new run: the draws the flush made). Not for --cenvn 2 (the check draws the GS model's texture) nor a texture not
+   defined (the flush's fallback is the GS model's) */
+int ff12_gpu_clutnat = -1;
+void ff12_gpu_soft_boundary(void);
+static uint64_t cnt_cn_ovl, cnt_cn_chg, cnt_cn_soft;
+static int clutnat_on(void)
+{
+    if (ff12_gpu_clutnat < 0) {
+        const char *e = getenv("FF12_CLUTNAT");
+        ff12_gpu_clutnat = e ? atoi(e) : FF12_DEF_CLUTNAT;
+        if (ff12_gpu_clutnat > 0) LOG("GPU: --clutnat %d: native env batches stay queued over GS CLUT loads\n", ff12_gpu_clutnat);
+    }
+    return ff12_gpu_clutnat > 0;
+}
+static int bkey_nat_tex(void)                      /* the queued batch samples a --cenvn texture (its own palette) */
+{
+    if (!nnv || nkind != 3 || !bkey_ok || !bkey.ntex || (bkey.ntex & CENV_NTEX_CHECK) || !clutnat_on()) return 0;
+    uint32_t id = bkey.ntex - 1;
+    return id < CENV_MAX_TEX && cs_tex[id] && cs_tex[id]->tex;
+}
 /* a CLUT whose contents change: does the queued batch use it (its palette is made at its flush)? --keynorm 1: only a
    batch that samples a CLUT texture (the key of one without holds no CLUT version), else any; --clutatlas: not one
-   whose draws took their palettes */
+   whose draws took their palettes; --clutnat: not a native env batch */
 int ff12_gpu_pending_clut(void)
 {
     if (!nbv && !nnv) return 0;
+    if (bkey_nat_tex()) {                          /* --clutnat: its palette is its own */
+        if (two_pass(&bkey)) {
+            if (!(clutrun_on() || keynorm_on())) return 1;
+            cnt_cn_soft++;
+            ff12_gpu_soft_boundary();
+        }
+        cnt_cn_chg++;
+        return 0;
+    }
     if (!keynorm_on() || !bkey_ok || two_pass(&bkey)) return 1;   /* (a two-pass batch: flushed as before) */
     if (!(bkey.prim_bits & 16)) return 0;
     if (bkey.clut_ver == CA_MARK) { cnt_ca_kept++; return 0; }
@@ -6527,6 +6583,13 @@ static int rv_key(Key *k, uint64_t rawc, const GsVertex *v, int nv, int sprite)
         if (!bkey_ok || !(bkey.clamp & CLAMP_RV) || !nbv || nnv) return 0;
         Key a = *k;
         a.clamp = bkey.clamp;
+        if (bkey.clut_ver == 0xCA7A5000u && rva_on()) {   /* (--glyphbatch 2: ca_key makes it an atlas key next, or the
+                                                         key stays apart from the batch's and the batch is drawn) */
+            int tp = (int)((a.tex0 >> 20) & 63);
+            a.clut_ver = bkey.clut_ver;
+            if (tp == T4 || tp == T4HL || tp == T4HH) a.tex0 &= ~(31ull << 56);
+            if (!memcmp(&a, &bkey, sizeof a)) cnt_rva_join++;
+        }
         if (memcmp(&a, &bkey, sizeof a)) return 0;
         cnt_rv_join++;
     }
@@ -6815,6 +6878,51 @@ void ff12_gpu_draw(uint32_t prim, int ctxt, const GsVertex *v, int nv)
     ca_done();                                     /* (--clutatlas) */
     if (ff12_gsp_act) gsp_gs(prim, ctxt, v, nv, NULL);
 }
+/* --glyphbatch 2: the draw being put is a per-vertex clamp one with an atlas palette (key k) and the queued batch an
+   atlas batch of FST draws whose key differs only in CLAMP, there CLAMP / CLAMP (a REGION_CLAMP clamp_inside made one
+   too): the batch is made a per-vertex clamp one - each queued vertex gets the rectangle 0 .. size - 1 (what CLAMP
+   clamps to: the same texels) with its row (its Vtx.w) in the high bits, the batch's texels (rvb) its coordinates'
+   extent as rv_key takes a CLAMP axis' (the pages: all of the rectangle) - and the draw joins it. 1: done (bkey is
+   k's now) */
+static uint16_t rva_rows[512];
+static uint64_t cnt_rva_up, cnt_rva_upv;
+static int rva_upgrade(const Key *k)
+{
+    if (!rv_cur || !ca_cur || !bkey_ok || !nbv || nnv || sb_on || sg_n || nbv > 512 || !rva_on()) return 0;
+    if (bkey.clut_ver != CA_MARK || (bkey.clamp & CLAMP_RV) || bkey.clamp != (1u | 1u << 2)) return 0;
+    if ((bkey.prim_bits & (16 | 256)) != (16 | 256)) return 0;
+    Key a = *k;
+    a.clamp = bkey.clamp;
+    if (memcmp(&a, &bkey, sizeof a)) return 0;
+    int lw = (int)((bkey.tex0 >> 26) & 15), lh = (int)((bkey.tex0 >> 30) & 15);
+    if (lw > 10 || lh > 10) return 0;
+    for (int i = 0; i < nbv; i++) {                /* (read back: the batch's rows; short batches only) */
+        float w = bv[i].w;
+        int row = (int)w;
+        if (row < 0 || row >= CA_ROWS || (float)row != w || bv[i].q != 1.0f) return 0;
+        rva_rows[i] = (uint16_t)row;
+    }
+    uint16_t pk[4] = {0, (uint16_t)((1 << lw) - 1), 0, (uint16_t)((1 << lh) - 1)};
+    for (int i = 0; i < nbv; i++) {
+        uint16_t q[4] = {(uint16_t)(pk[0] | (rva_rows[i] & 63) << 10), (uint16_t)(pk[1] | (rva_rows[i] >> 6) << 10), pk[2], pk[3]};
+        memcpy(&bv[i].q, q, 8);
+    }
+    const float e[4] = {ex_s0, ex_s1, ex_t0, ex_t1};
+    for (int ax = 0; ax < 2; ax++) {               /* the batch's texels, as rv_key's CLAMP axis */
+        int sz = 1 << (ax ? lh : lw);
+        float e0 = e[2 * ax], e1 = e[2 * ax + 1];
+        int cols = e1 > -1e30f ? (int)ceilf(e1) : 0, c0 = e0 > 0.0f && e0 < 1e30f ? (int)floorf(e0) : 0;
+        if (cols < 1 || c0 >= cols) { c0 = 0; cols = sz; }
+        if (c0 < rvb[2 * ax]) rvb[2 * ax] = c0;
+        if (cols - 1 > rvb[2 * ax + 1]) rvb[2 * ax + 1] = cols - 1;
+    }
+    rvb_pm_ok = 0;                                 /* (its pages: every one of the rectangle) */
+    bkey.clamp = CLAMP_RV | 2u | 2u << 2;
+    kc_eq = !memcmp(&kc, &bkey, sizeof kc);
+    cnt_rva_up++;
+    cnt_rva_upv += (uint64_t)nbv;
+    return 1;
+}
 static void gpu_draw_(uint32_t prim, int ctxt, const GsVertex *v, int nv)
 {
     Key k;
@@ -6827,6 +6935,7 @@ static void gpu_draw_(uint32_t prim, int ctxt, const GsVertex *v, int nv)
     rv_cur = 0;
     if ((prim & 7) >= 3 && gb_on() && rv_key(&k, rawc, v, nv, (prim & 7) == 6)) eq = bkey_ok && !memcmp(&k, &bkey, sizeof k);
     if (ca_key(&k)) eq = bkey_ok && !memcmp(&k, &bkey, sizeof k);   /* (--clutatlas) */
+    if (!eq && rva_upgrade(&k)) eq = 1;            /* (--glyphbatch 2) */
     if (eq && bkey_ok && nbv && !nnv && keynorm_on()) key_soft();
     if (!bkey_ok || nnv || !eq || nbi - sg_nbi + 6 > BATCH_V) {
         rc_log("draw", &k, prim, v, nv);
@@ -6920,7 +7029,10 @@ int ff12_gpu_pending_overlaps(uint32_t page, int npages)
         po_why[0]++;                               /* no box to keep apart (native / clip-space vertices) */
         return 1;
     }
-    if ((bkey.prim_bits & 16) && ((((uint32_t)(bkey.tex0 & 0x3FFF) >> 5) - fbp) & 511) < span) { po_why[1]++; return 1; }   /* samples its target */
+    if ((bkey.prim_bits & 16) && ((((uint32_t)(bkey.tex0 & 0x3FFF) >> 5) - fbp) & 511) < span) {   /* samples its target */
+        if (bkey_nat_tex()) cnt_cn_ovl++;          /* (--clutnat: no, its texture is its own; TBP 0 is key_norm's) */
+        else { po_why[1]++; return 1; }
+    }
     for (int k = 0; k < npages; k++)
         if ((((page + (uint32_t)k) - fbp) & 511) < span) {
             po_why[2]++;
@@ -6960,7 +7072,10 @@ int ff12_gpu_pending_overlaps_box(uint32_t page, int npages, int *why)
     uint32_t fbp = (uint32_t)(bkey.frame & 511), fbw = (uint32_t)((bkey.frame >> 16) & 63);
     uint32_t span = (fbw ? fbw : 1) * (RT_H / 32);
     if (two_pass(&bkey) && (nnv || bb_x0 < -1e8f) && !(nnv && clutrun_on() && sg_n < MAX_RUN - 1)) { *why = 1; return 1; }
-    if ((bkey.prim_bits & 16) && ((((uint32_t)(bkey.tex0 & 0x3FFF) >> 5) - fbp) & 511) < span) { *why = 2; return 1; }
+    if ((bkey.prim_bits & 16) && ((((uint32_t)(bkey.tex0 & 0x3FFF) >> 5) - fbp) & 511) < span) {
+        if (bkey_nat_tex()) cnt_cn_ovl++;          /* (--clutnat) */
+        else { *why = 2; return 1; }
+    }
     int in = 0;
     for (int k = 0; k < npages && !in; k++) in = (((page + (uint32_t)k) - fbp) & 511) < span;
     if (!in) return 0;
@@ -7124,6 +7239,7 @@ static void gpu_tris_(uint32_t prim, int ctxt, const GsVertex *v, int nv, const 
     rv_cur = 0;
     if (type >= 3 && gb_on() && rv_key(&k, rawc, v, nv, 0)) keq = bkey_ok && !memcmp(&k, &bkey, sizeof k);
     if (ca_key(&k)) keq = bkey_ok && !memcmp(&k, &bkey, sizeof k);   /* (--clutatlas) */
+    if (!keq && rva_upgrade(&k)) keq = 1;          /* (--glyphbatch 2) */
     if (keq && bkey_ok && nbv && !nnv && keynorm_on()) key_soft();
     if (!keq) rc_log("tris", &k, prim, v, nv);
     int zpsm = (int)((k.zbuf >> 24) & 15) | 0x30;
@@ -8534,6 +8650,10 @@ void ff12_gpu_stats(void)
         LOG("GPU --envate %d: env alpha tests left out %llu, kept %llu; --envsc %d: env batches inside the scissor %llu, "
             "not proven %llu; --hrep %d\n", ff12_envate, (unsigned long long)cnt_eate_free, (unsigned long long)cnt_eate_kept,
             ff12_envsc, (unsigned long long)cnt_esc_in, (unsigned long long)cnt_esc_out, ff12_hrep);
+    if (ff12_gpu_clutnat > 0)
+        LOG("GPU --clutnat %d: native env batches kept over CLUT loads %llu (\"samples its target\" by key_norm's TBP 0), "
+            "over CLUT changes %llu (two-pass: a soft boundary %llu)\n", ff12_gpu_clutnat, (unsigned long long)cnt_cn_ovl,
+            (unsigned long long)cnt_cn_chg, (unsigned long long)cnt_cn_soft);
     if (cnt_ct_def || cnt_ct_chk)
         LOG("GPU --cenvn: textures defined %llu, CLUTs again %llu, batches drawn with one %llu, missing %llu; check: "
             "compared %llu, differ %llu (texels %llu, palette %llu, PSM / size %llu)\n", (unsigned long long)cnt_ct_def,
@@ -8747,6 +8867,11 @@ void ff12_gpu_stats(void)
     }
     LOG("GPU texture lookups (FF12_TEXIDX %d): %llu, candidates %llu (%d entries), index mismatches %llu\n", tix_mode,
         (unsigned long long)cnt_tix_q, (unsigned long long)cnt_tix_cand, ntex, (unsigned long long)cnt_tix_bad);
+    if (rva_state > 0)
+        LOG("GPU glyph batches (--glyphbatch 2) @frame %llu: per-vertex clamp draws with an atlas palette %llu (CLAMP ones "
+            "joining an atlas batch %llu); CLAMP atlas batches made per-vertex clamp ones %llu (%llu vertices)\n",
+            (unsigned long long)hle_frame, (unsigned long long)cnt_rva_draws, (unsigned long long)cnt_rva_join,
+            (unsigned long long)cnt_rva_up, (unsigned long long)cnt_rva_upv);
     if (gb_state > 0)
         LOG("GPU glyph batches (--glyphbatch) @frame %llu: draws with the clamp per vertex %llu (CLAMP ones joining %llu), "
             "batches %llu\n", (unsigned long long)hle_frame, (unsigned long long)cnt_rv_draws,

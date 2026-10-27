@@ -1197,6 +1197,7 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     if (!strcmp(argv[*i], "--gpu") && *i + 1 < argc) { ff12_gpu_disable = !atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--rtmem") && *i + 1 < argc) { ff12_gpu_rtmem = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--gpunull") && *i + 1 < argc) { ff12_gpu_null = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--clutnat") && *i + 1 < argc) { extern int ff12_gpu_clutnat; ff12_gpu_clutnat = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--fbprobe") && *i + 1 < argc) { extern int ff12_gpu_fbprobe; ff12_gpu_fbprobe = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--gpubusy") && *i + 1 < argc) { extern int ff12_gpu_busy_opt; ff12_gpu_busy_opt = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--nativevs") && *i + 1 < argc) { extern int ff12_native_vs_opt; ff12_native_vs_opt = atoi(argv[++*i]); return 1; }

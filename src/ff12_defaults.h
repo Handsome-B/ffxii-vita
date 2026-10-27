@@ -81,6 +81,7 @@
 #define FF12_DEF_C3L         0    /* --c3l          FF12_C3L (with --c3 2: 1 the 128 x 128 light masks in the atlas too, 2 and the 256 x 256 one; approximate) */
 #define FF12_DEF_CLUTBOX     0    /* --clutbox      FF12_CLUTBOX (a CSM1 CLUT load flushes only a batch that can draw on its pages; exact) */
 #define FF12_DEF_DSTENCIL    0    /* --dstencil     FF12_DSTENCIL (the dest-alpha soft shadows on the GPU's stencil buffer) */
+#define FF12_DEF_CLUTNAT     0    /* --clutnat      FF12_CLUTNAT (native env batches kept over GS CLUT loads; exact) */
 #ifdef HLE_VITA                    /* --c3           FF12_C3: the Vita only (approximate shadows; the host stays */
 #define FF12_DEF_C3           2    /* the exact reference for qc) (2026-10-24) */
 #define FF12_DEF_NCULL        5    /* --ncull        (2026-10-26: native env cull, exact; golden 2 windows -6 %; the */

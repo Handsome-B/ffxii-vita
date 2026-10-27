@@ -181,7 +181,9 @@ int be_char_ok(void);                              /* the character vertex shade
 int be_shuffle_ok(void);
 int be_stencil_ok(void);                           /* depth buffers have a stencil (--dstencil asked; BeDraw.sten) */
 int be_atl_ok(void);                               /* BeDraw.atl works (the palette atlas shaders compiled) */
-int be_rv_ok(void);                                /* BeDraw.rv works (the per-vertex clamp shaders compiled) */                           /* BeDraw.shuf works (sceGxm: a fragment program reading the target) */
+int be_rv_ok(void);                                /* BeDraw.rv works (the per-vertex clamp shaders compiled) */
+int be_rvatl_ok(void);                             /* BeDraw.rv and .atl together work (--glyphbatch 2: Vtx.q's MINU /
+                                                      MAXU carry the atlas row in their bits 10..15 / 10..12) */                           /* BeDraw.shuf works (sceGxm: a fragment program reading the target) */
 void be_stats(void);                               /* the back-end's own counters, to the log */
 
 #endif

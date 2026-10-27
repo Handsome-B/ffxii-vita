@@ -1,6 +1,9 @@
 /* ff12_gs.c - the GS model of the pack's renderer boundary (see ff12_gs.h) and its software rasteriser (host debug
  * view and reference: nearest texel, no fog, no dithering, no anti-aliasing). The swizzle tables are the GS local
  * memory layouts (64-word blocks, 2048-word pages). */
+#if !defined(HLE_VITA) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE                                /* (dladdr: the census draw log) */
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -25,6 +28,190 @@ uint64_t gs_fbp_pixels[512], gs_reject[8];        /* debug: pixels per FRAME pag
 /* debug: pixels by the VU1 program that drew them (ff12_vif1.c sets ff12_cur_prog; 0 = PATH2/3) */
 uint64_t ff12_cur_prog;
 uint32_t ff12_cur_entry;                           /* (host, FF12_B1*: its MSCAL address) */
+/* ------------------------------------------------------------------ draw log (host debug, census branch)
+   FF12_DRAWLOG=<file>:<first frame>:<frames>: every GS primitive (gs_draw / gs_native_tris runs) and transfer start in
+   that window, consecutive ones with the same state merged into one line, with the GS state, box, z / alpha ranges, the
+   first primitive's vertices and the guest call stack at the time (host backtrace of the translated code: the EE
+   function that built / kicked the packet). Lines: "K<n> <stack>" once per stack, "D ..." draws, "X ..." transfers. */
+#ifndef HLE_VITA
+#include <execinfo.h>
+#include <dlfcn.h>
+static FILE *dl_f;
+const char *ff12_gsp_tag_name(uint16_t tag, char *b, size_t n);
+static long long dl_a = -1, dl_b;
+static int dl_init, dl_spr;                        /* dl_spr (4th field 1): PATH2 sprites one line each */
+static int dl_on(void)
+{
+    if (!dl_init) {
+        dl_init = 1;
+        const char *e = getenv("FF12_DRAWLOG");
+        char fn[512];
+        long long a, b;
+        int sp = 0;
+        if (e && sscanf(e, "%511[^:]:%lld:%lld:%d", fn, &a, &b, &sp) >= 3) { dl_f = fopen(fn, "w"); dl_a = a; dl_b = a + b; dl_spr = sp; }
+    }
+    return dl_f && (long long)hle_frame >= dl_a && (long long)hle_frame < dl_b;
+}
+static struct { void *ra; const char *nm; } dl_nc[8192];
+static const char *dl_name(void *ra)
+{
+    uint32_t h = (uint32_t)(((uintptr_t)ra >> 2) * 2654435761u) & 8191;
+    for (int k = 0; k < 8192; k++) {
+        uint32_t s = (h + k) & 8191;
+        if (dl_nc[s].ra == ra) return dl_nc[s].nm;
+        if (!dl_nc[s].ra) {
+            Dl_info di;
+            const char *nm = "";
+            if (dladdr(ra, &di) && di.dli_sname) nm = strdup(di.dli_sname);
+            dl_nc[s].ra = ra; dl_nc[s].nm = nm;
+            return nm;
+        }
+    }
+    return "";
+}
+#define DL_NSIG 4096
+static uint64_t dl_sh[DL_NSIG];
+static int dl_nsig = 1;
+static int dl_sig(void)
+{
+    void *fr[64];
+    int n = backtrace(fr, 64);
+    char buf[640];
+    int o = 0, g = 0;
+    buf[0] = 0;
+    for (int i = 1; i < n && g < 10; i++) {
+        const char *nm = dl_name(fr[i]);
+        const char *f = strstr(nm, "fn_");
+        if (!f) continue;
+        o += snprintf(buf + o, sizeof buf - o, "%s%s", g ? "<" : "", f + 3);
+        g++;
+        if (o > 600) break;
+    }
+    uint64_t h = 0xCBF29CE484222325ull;
+    for (int i = 0; buf[i]; i++) h = (h ^ (uint8_t)buf[i]) * 0x100000001B3ull;
+    for (int i = 1; i < dl_nsig; i++) if (dl_sh[i] == h) return i;
+    if (dl_nsig == DL_NSIG) return 0;
+    dl_sh[dl_nsig] = h;
+    fprintf(dl_f, "K%d %s\n", dl_nsig, buf);
+    return dl_nsig++;
+}
+static struct {
+    int on, sig, ctxt;
+    uint16_t tag;
+    uint32_t prim;
+    uint64_t prog, frame, zbuf, test, alpha, tex0, fba, clamp, tex1, frm;
+    long long n, nv;
+    int x0, y0, x1, y1, a0, a1;
+    uint32_t z0, z1;
+    char first[400];
+} dl;
+static void dl_flush(void)
+{
+    if (!dl.on) return;
+    fprintf(dl_f, "D f%lld K%d n%lld v%lld prim %03x c%d prog %llx FRAME %llx ZBUF %llx TEST %llx ALPHA %llx FBA %llx TEX0 %llx "
+            "TEX1 %llx CLAMP %llx | box %d,%d-%d,%d z %x-%x a %d-%d | %s\n", dl.frm, dl.sig, dl.n, dl.nv, dl.prim, dl.ctxt,
+            (unsigned long long)dl.prog, (unsigned long long)dl.frame, (unsigned long long)dl.zbuf,
+            (unsigned long long)dl.test, (unsigned long long)dl.alpha, (unsigned long long)dl.fba,
+            (unsigned long long)dl.tex0, (unsigned long long)dl.tex1, (unsigned long long)dl.clamp, dl.x0 >> 4,
+            dl.y0 >> 4, (dl.x1 + 15) >> 4, (dl.y1 + 15) >> 4, dl.z0, dl.z1, dl.a0, dl.a1, dl.first);
+    if (ff12_gsp_on) { char nb[128]; fprintf(dl_f, "S %s\n", ff12_gsp_tag_name(dl.tag, nb, sizeof nb)); }
+    dl.on = 0;
+}
+/* FF12_DRAWLOG_MEM=<hex addr>:<bytes>,...: those guest RAM ranges printed once per frame in the window ("M" lines) */
+static void dl_mem(void)
+{
+    static long long last = -1;
+    if ((long long)hle_frame == last) return;
+    last = (long long)hle_frame;
+    const char *e = getenv("FF12_DRAWLOG_MEM");
+    while (e && *e) {
+        unsigned a = 0, n = 0;
+        if (sscanf(e, "%x:%u", &a, &n) != 2) break;
+        fprintf(dl_f, "M f%lld %08x:", last, a);
+        for (unsigned k = 0; k + 4 <= n && a + k + 4 <= HLE_RAM_SIZE; k += 4) {
+            uint32_t w; float f;
+            memcpy(&w, hle_ram + a + k, 4); memcpy(&f, &w, 4);
+            fprintf(dl_f, " %08x(%g)", w, (double)f);
+        }
+        fputc('\n', dl_f);
+        e = strchr(e, ',');
+        if (e) e++;
+    }
+}
+/* FF12_POKE=<hex addr>:<hex word>: that guest word forced at every GS draw (an A/B switch for an engine flag, e.g. the
+   DOF struct's disable word) */
+static void dl_poke(void)
+{
+    static int init;
+    static unsigned a, w;
+    if (!init) { init = 1; const char *e = getenv("FF12_POKE"); if (!e || sscanf(e, "%x:%x", &a, &w) != 2) a = 0; }
+    if (a && a + 4 <= HLE_RAM_SIZE) memcpy(hle_ram + a, &w, 4);
+}
+static void dl_draw(uint32_t prim, int ctxt, const GsVertex *v, int nv, int nprim)
+{
+    if (!dl_on()) { if (dl.on) dl_flush(); return; }
+    dl_mem();
+    int sig = dl_sig();
+    const GsRegs *r = &gs_regs;
+    uint64_t te = (prim & 0x10) ? r->tex0[ctxt] : 0;
+    if (dl.on && (dl.sig != sig || dl.prim != prim || dl.ctxt != ctxt || dl.prog != ff12_cur_prog ||
+                  dl.frame != r->frame[ctxt] || dl.zbuf != r->zbuf[ctxt] || dl.test != r->test[ctxt] ||
+                  dl.alpha != r->alpha[ctxt] || dl.tex0 != te || dl.fba != r->fba[ctxt] || dl.frm != (long long)hle_frame || dl.tag != ff12_gsp_tag ||
+                  (dl_spr && (prim & 7) == 6 && ff12_cur_prog == 2)))
+        dl_flush();
+    if (!dl.on) {
+        memset(&dl, 0, sizeof dl);
+        dl.on = 1; dl.sig = sig; dl.prim = prim; dl.ctxt = ctxt; dl.prog = ff12_cur_prog; dl.frame = r->frame[ctxt];
+        dl.zbuf = r->zbuf[ctxt]; dl.test = r->test[ctxt]; dl.alpha = r->alpha[ctxt]; dl.tex0 = te; dl.fba = r->fba[ctxt];
+        dl.clamp = r->clamp[ctxt]; dl.tex1 = r->tex1[ctxt]; dl.frm = (long long)hle_frame; dl.tag = ff12_gsp_tag;
+        dl.x0 = dl.y0 = 1 << 30; dl.x1 = dl.y1 = -(1 << 30); dl.z0 = 0xFFFFFFFFu; dl.a0 = 999; dl.a1 = -1;
+        int o = 0;
+        for (int i = 0; i < nv && i < 3; i++)
+            o += snprintf(dl.first + o, sizeof dl.first - o, "(%.1f,%.1f z%x rgba %d %d %d %d uv %.1f,%.1f st %g,%g q %g) ",
+                          v[i].x / 16.0, v[i].y / 16.0, v[i].z, v[i].r, v[i].g, v[i].b, v[i].a, v[i].u / 16.0,
+                          v[i].v / 16.0, (double)v[i].s, (double)v[i].t, (double)v[i].q);
+    }
+    dl.n += nprim; dl.nv += nv;
+    for (int i = 0; i < nv; i++) {
+        if (v[i].x < dl.x0) dl.x0 = v[i].x;
+        if (v[i].x > dl.x1) dl.x1 = v[i].x;
+        if (v[i].y < dl.y0) dl.y0 = v[i].y;
+        if (v[i].y > dl.y1) dl.y1 = v[i].y;
+        if (v[i].z < dl.z0) dl.z0 = v[i].z;
+        if (v[i].z > dl.z1) dl.z1 = v[i].z;
+        if (v[i].a < dl.a0) dl.a0 = v[i].a;
+        if (v[i].a > dl.a1) dl.a1 = v[i].a;
+    }
+}
+/* a TEX0 write with CLD != 0 (a CLUT load request): "C" line with TEX0 and the source */
+static void dl_clut(uint64_t v)
+{
+    if (!((v >> 61) & 7) || !dl_on()) return;
+    dl_flush();
+    int sig = dl_sig();
+    char nb[128];
+    fprintf(dl_f, "C f%lld K%d TEX0 %llx CBP %04llx CPSM %llx CSM %llu CSA %llu CLD %llu | %s\n", (long long)hle_frame, sig,
+            (unsigned long long)v, (unsigned long long)((v >> 37) & 0x3FFF), (unsigned long long)((v >> 51) & 15),
+            (unsigned long long)((v >> 55) & 1), (unsigned long long)((v >> 56) & 31), (unsigned long long)((v >> 61) & 7),
+            ff12_gsp_on ? ff12_gsp_tag_name(ff12_gsp_tag, nb, sizeof nb) : "-");
+}
+static void dl_trx(void)
+{
+    if (!dl_on()) return;
+    dl_flush();
+    int sig = dl_sig();
+    const GsRegs *r = &gs_regs;
+    fprintf(dl_f, "X f%lld K%d dir %llu BITBLTBUF %llx TRXPOS %llx TRXREG %llx prog %llx\n", (long long)hle_frame, sig,
+            (unsigned long long)(r->trxdir & 3), (unsigned long long)r->bitbltbuf, (unsigned long long)r->trxpos,
+            (unsigned long long)r->trxreg, (unsigned long long)ff12_cur_prog);
+    if (ff12_gsp_on) { char nb[128]; fprintf(dl_f, "S %s\n", ff12_gsp_tag_name(ff12_gsp_tag, nb, sizeof nb)); }
+}
+#else
+#define dl_draw(p, c, v, n, np) ((void)0)
+#define dl_trx() ((void)0)
+#define dl_clut(v) ((void)0)
+#define dl_poke() ((void)0)
+#endif
 static int seq_off;                                /* FF12_SEQTRACE not set (known after ff12_seq's first call) */
 int ff12_seq(void)
 {
@@ -2911,7 +3098,7 @@ static void reg_write(int reg, uint64_t v)
         }
         if (SEQ()) LOG("SEQ   TEX0_%d %016llx (prog %llx)\n", reg - 5, (unsigned long long)v,
                             (unsigned long long)ff12_cur_prog);
-        r->tex0[reg - 6] = v; clut_load(v); break;
+        r->tex0[reg - 6] = v; dl_clut(v); clut_load(v); break;
     case 0x08: case 0x09: r->clamp[reg - 8] = v; break;
     case 0x0a: r->fog = v >> 56; break;
     case 0x14: case 0x15: r->tex1[reg - 0x14] = v; break;
@@ -2949,7 +3136,7 @@ static void reg_write(int reg, uint64_t v)
                             (unsigned long long)((r->bitbltbuf >> 32) & 0x3FFF),
                             (unsigned long long)((r->bitbltbuf >> 56) & 63), (unsigned long long)(v & 3),
                             (unsigned long long)ff12_cur_prog);
-        trx_start(); break;
+        dl_trx(); trx_start(); break;
     case 0x54: trx_feed = -1; trx_data((const uint8_t *)&v, 8); break;      /* HWREG */
     default: break;
     }
@@ -3371,6 +3558,7 @@ void gs_native_tris(uint64_t prim, int set_prim, const GsVertex *v, int nv, cons
     if (nv <= 0) return;
     int ntri = type == 3 ? nv / 3 : nv - 2;
     if (ntri > 0) {
+        dl_draw(attr | type, ctxt, v, nv, ntri);
         if (ff12_gpu_on) {
             PZ_SCOPE(gsdraw);
             ff12_gpu_tris(attr | type, ctxt, v, nv, adc);
@@ -3606,6 +3794,8 @@ static int gif_fast_tris(const uint8_t *mem, uint32_t *qw)
 void gs_draw(uint32_t prim, const GsVertex *v, int nv)
 {
     PZ_SCOPE(gsdraw);
+    dl_draw(prim, (int)((prim >> 9) & 1), v, nv, 1);
+    dl_poke();
     if (ff12_gpu_on) { ff12_gpu_draw(prim, (int)((prim >> 9) & 1), v, nv); return; }
     if (!gs_raster) return;
     pst[pst_slot()].prims++;
