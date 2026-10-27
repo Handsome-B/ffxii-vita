@@ -1179,7 +1179,7 @@ static void ff12_config(void)
         cfg_o(ff12_cenvn_opt, "FF12_CENVN", FF12_DEF_CENVN),
         (ff12_gpu_c3_on(), ff12_c3), ff12_gpu_postn_on(), cfg_o(ff12_gpu_clutatlas, "FF12_CLUTATLAS", FF12_DEF_CLUTATLAS), ff12_dmaoff,
         cfg_o(ff12_cchar_opt, "FF12_CCHAR", FF12_DEF_CCHAR), cfg_o(ff12_cchar3_opt, "FF12_CCHAR3", FF12_DEF_CCHAR3),
-        cfg_o(ff12_clutfast, "FF12_CLUTFAST", 0), ff12_gpu_fxmemo_on());
+        cfg_o(ff12_clutfast, "FF12_CLUTFAST", FF12_DEF_CLUTFAST), ff12_gpu_fxmemo_on());
 }
 #ifdef HLE_VITA
 /* the core's Vita options this game defaults (defaults reset 2026-10-23; args.txt overrides them: --paced 0,
