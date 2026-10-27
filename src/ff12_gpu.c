@@ -5638,6 +5638,92 @@ static void env_proofs(BeDraw *d, const Key *k, const BeNative *u, int ta0, int 
     }
 }
 
+/* ------------------------------------------------------------------ --dofrt: the depth of field's target, private
+   --dofrt N (host FF12_DOFRT=N; default 0). The cutscene depth of field (EFFECTS_CENSUS.md E1; fn_0025dc00 at render
+   stage 15) draws, every frame it is on: depth bands into the frame's alpha (untextured, FBMSK 0x00ffffff, Z tested,
+   no Z write), a bilinear 2:1 downsample of the frame into FBP 150 FBW 4 CT32 (256 x 256 = TBP 2a00 .. 2e00), and 4
+   taps x 16 sprites sampling TEX0 2a00 TBW 4 CT32 back onto the frame. FBP 150 is texture memory the game restores
+   each frame (character textures before the DOF, the font atlas right after it): as a GS target its pages were read
+   back for the font upload and synced up again before the next downsample (golden 3 f7504-7804: 1574 read-backs,
+   7689 RT uploads, all of them this effect). --dofrt 1: the downsample is drawn into a private target that owns no GS
+   memory (as --c3 2's atlases), and the composite samples it (the same size, offsets and sampler as the GS target's:
+   the same pixels). GS memory there keeps what the CPU side last wrote, so the restoring uploads meet no GPU-owned
+   page: no read-backs, no RT syncs, and same-content re-sends --upskip can skip.
+   Recognised by GS state, in order: (1) the bands: an untextured batch into a 512-wide CT32 target with FBMSK
+   0x00ffffff, Z test on, ZMSK; then, right after (no other batch between), (2) the downsample: textured (CT32, TBW 8:
+   the frame), no blend, no FST, FBMSK 0, CT32 target at most 512 wide - redirected; then (3) a batch sampling CT32 at
+   that target's base with its width while it is valid - served from the private target. Valid until a transfer
+   (taken or skipped) or another draw writes its pages (counted; before a composite: a conflict - the PS2 would sample
+   the mix). Exact while nothing reads those pages' DOF pixels from GS memory before the game overwrites them: the
+   host check FF12_DOFRT_CHECK=1 (ff12_gs.c) proves it per run (DOFCHK line: reads meeting DOF pixels 0). */
+int ff12_dofrt = -1;
+int ff12_gpu_dofrt_on(void)
+{
+    if (ff12_dofrt < 0) { const char *e = getenv("FF12_DOFRT"); ff12_dofrt = e ? atoi(e) : FF12_DEF_DOFRT; }
+    return ff12_dofrt > 0;
+}
+static BeRt *dof_rt;
+static int dof_w, dof_ph, dof_valid, dof_used, dof_hit;   /* dof_ph: 1 the last batch was the bands, 2 a downsample */
+static uint32_t dof_fbp, dof_fbw;
+static uint64_t dof_st[8];                         /* downsample batches, composite batches, invalidated by a transfer,
+                                                      by a draw, conflicts (before a composite), no target, downsample
+                                                      looks without the bands */
+static void dof_acc(int p) { if ((((uint32_t)p - dof_fbp) & 511) < dof_fbw * (uint32_t)(RT_H / 32)) dof_hit = 1; }
+static void dof_invalidate(int by)
+{
+    dof_valid = 0;
+    dof_st[by]++;
+    if (!dof_used) dof_st[4]++;
+}
+/* a transfer's destination (ff12_gs.c trx_start: every TRXDIR 0 / 2, taken, deferred or skipped) */
+void ff12_gpu_dof_trx(uint64_t bb, uint64_t pos, uint64_t rg)
+{
+    if (!dof_valid) return;
+    dof_hit = 0;
+    for_pages((uint32_t)((bb >> 32) & 0x3FFF), (uint32_t)((bb >> 48) & 63), (int)((bb >> 56) & 63), (int)((pos >> 32) & 2047),
+              (int)((pos >> 48) & 2047), (int)(rg & 4095), (int)((rg >> 32) & 4095), dof_acc);
+    if (!dof_hit) return;
+    fr_cur = FR_OTHER;
+    ff12_gpu_flush();                              /* (the queued batch first: a composite before the write samples
+                                                      the DOF's pixels) */
+    if (dof_valid) dof_invalidate(2);
+}
+/* the batch: 1 the DOF's downsample (drawn into dof_rt), 2 its composite (sampling dof_rt), 0 neither */
+static int dof_class(const Key *k, int native, uint32_t fbp, uint32_t fbw, int fpsm)
+{
+    int ph = dof_ph;
+    dof_ph = 0;
+    if (native) return 0;
+    uint32_t fbmsk = (uint32_t)(k->frame >> 32);
+    int tme = (k->prim_bits & 16) != 0;
+    if (!tme && fbw == 8 && fpsm == CT32 && fbmsk == 0x00FFFFFFu && ((k->test >> 16) & 1) && ((k->zbuf >> 32) & 1)) {
+        dof_ph = 1;                                /* (1) the depth bands */
+        return 0;
+    }
+    if (!tme) return 0;
+    int tpsm = (int)((k->tex0 >> 20) & 63);
+    uint32_t tbp = (uint32_t)(k->tex0 & 0x3FFF), tbw = (uint32_t)((k->tex0 >> 14) & 63);
+    if (tpsm == CT32 && tbw == 8 && fpsm == CT32 && fbmsk == 0 && fbw && fbw <= 8 && !(k->prim_bits & (64 | 256)) &&
+        (fbp << 5) != tbp) {                       /* (2) the downsample */
+        if (!ph) { dof_st[6]++; return 0; }
+        int w = (int)fbw * 64;
+        if (dof_rt && dof_w != w) { lz_drop(dof_rt); be_rt_free(dof_rt); dof_rt = NULL; }
+        if (!dof_rt) { dof_rt = be_rt_new(w, RT_H); dof_w = w; }
+        if (!dof_rt) { dof_st[5]++; return 0; }
+        if (ph == 1) dof_used = 0;                 /* (a new downsample) */
+        dof_fbp = fbp; dof_fbw = fbw; dof_valid = 1;
+        dof_ph = 2;
+        dof_st[0]++;
+        return 1;
+    }
+    if (dof_valid && tpsm == CT32 && tbp == dof_fbp << 5 && tbw == dof_fbw && fbp != dof_fbp) {
+        dof_used = 1;                              /* (3) the composite */
+        dof_st[1]++;
+        return 2;
+    }
+    return 0;
+}
+
 void ff12_gpu_flush(void)
 {
     int why = fr_cur;
@@ -5710,6 +5796,16 @@ void ff12_gpu_flush(void)
     cnt_ca_batches += (uint64_t)atl;
     uint32_t fbp = (uint32_t)(k->frame & 511), fbw = (uint32_t)((k->frame >> 16) & 63);
     int fpsm = (int)((k->frame >> 24) & 63);
+    int dofx = 0;                                  /* --dofrt: 1 the DOF's downsample, 2 its composite */
+    if (ff12_dofrt != 0 && !c3x_rt && !c3_ov && (ff12_dofrt > 0 || ff12_gpu_dofrt_on())) {
+        dofx = dof_class(k, native, fbp, fbw, fpsm);
+        if (dofx == 1) {                           /* into the private target (as --c3 2's atlas: no GS memory) */
+            c3x_rt = dof_rt; c3x_dx = c3x_dy = 0; c3x_full = 0;
+            c3x_box[0] = 0; c3x_box[1] = 0; c3x_box[2] = dof_w - 1; c3x_box[3] = RT_H - 1;
+        } else if (dofx == 2) {                    /* sampling it: as the GS target at its base would be sampled */
+            c3_ov = dof_rt; c3_ovw = dof_w; c3_ovh = RT_H; c3_ovfull = 0; c3_ox = c3_oy = 0;
+        }
+    }
     Rt *r = c3x_rt ? NULL : rt_find(fbp, fbw, fpsm, 1);   /* (--c3 2: a mask atlas instead, no GS memory of its own) */
     if (r) rt_b2t(r);                              /* (--b2tex: deferred transfers in its area first) */
     if (ncpy_live) {                               /* pending copies into what this draws on or samples */
@@ -5964,6 +6060,16 @@ void ff12_gpu_flush(void)
             bw = (float)tw; bh = (float)th; ascale = 255.0f; ox = oy = 0;
             if (b2bw) { bw = (float)b2bw; bh = (float)b2bh; ox = b2ox; oy = b2oy; }   /* (--b2tex: a part's texture) */
         }
+        if (gs_dofchk > 0 && gs_dofchk_live && !c3_ov && !nt) {   /* (--dofrt check: the texels it samples) */
+            int cw = 1 << ((k->tex0 >> 26) & 15), ch = 1 << ((k->tex0 >> 30) & 15);
+            if (cw > 1024) cw = 1024;
+            if (ch > 1024) ch = 1024;
+            if (tfr_cols > 0 && tfr_cols < cw) cw = tfr_cols;
+            if (tfr_rows > 0 && tfr_rows < ch) ch = tfr_rows;
+            gs_dofchk_rect(2, native ? "texture (native batch)" : "texture", (uint32_t)(k->tex0 & 0x3FFF),
+                           (uint32_t)((k->tex0 >> 14) & 63), (int)((k->tex0 >> 20) & 63), tfr_c0, tfr_r0, cw - tfr_c0,
+                           ch - tfr_r0);
+        }
         b2_tfr[0] = tfr_c0; b2_tfr[1] = tfr_cols; b2_tfr[2] = tfr_r0; b2_tfr[3] = tfr_rows;   /* (B2's fast flush) */
         tfr_cols = tfr_rows = 0;
         tfr_c0 = tfr_r0 = 0;
@@ -6169,10 +6275,30 @@ void ff12_gpu_flush(void)
         if (mx1 > r->w - 1) mx1 = r->w - 1;
         if (my1 > r->h - 1) my1 = r->h - 1;
         if (mx1 < mx0 || my1 < my0) continue;
+        if (dof_valid) {                           /* (--dofrt: a draw into the private target's pages) */
+            dof_hit = 0;
+            for_pages(fbp * 32, fbw, fpsm, mx0, my0, mx1 - mx0 + 1, my1 - my0 + 1, dof_acc);
+            if (dof_hit) dof_invalidate(3);
+        }
+        if (gs_dofchk > 0 && gs_dofchk_live)       /* (--dofrt check) */
+            gs_dofchk_rect(3, "draw", fbp * 32, fbw, fpsm, mx0, my0, mx1 - mx0 + 1, my1 - my0 + 1);
         if (nrun) for_pages(fbp * 32, fbw, fpsm, mx0, my0, mx1 - mx0 + 1, my1 - my0 + 1, mk_note);
         else mark_gpu_rect(fbp * 32, fbw, fpsm, mx0, my0, mx1 - mx0 + 1, my1 - my0 + 1);
     }
     if (nrun) mk_end(1);
+    if (dofx == 1 && gs_dofchk > 0) {              /* (--dofrt check: the PS2 holds the downsample's pixels here) */
+        int x0 = (int)ceilf(bb_x0 - 0.5f), y0 = (int)ceilf(bb_y0 - 0.5f);
+        int x1 = (int)ceilf(bb_x1 - 0.5f) - 1, y1 = (int)ceilf(bb_y1 - 0.5f) - 1;
+        if (x0 < sx0) x0 = sx0;
+        if (y0 < sy0) y0 = sy0;
+        if (x0 < 0) x0 = 0;
+        if (y0 < 0) y0 = 0;
+        if (x1 > sx1) x1 = sx1;
+        if (y1 > sy1) y1 = sy1;
+        if (x1 > dof_w - 1) x1 = dof_w - 1;
+        if (y1 > RT_H - 1) y1 = RT_H - 1;
+        if (x1 >= x0 && y1 >= y0) gs_dofchk_rect(0, "DOF", fbp * 32, fbw, fpsm, x0, y0, x1 - x0 + 1, y1 - y0 + 1);
+    }
     {   /* debug: FF12_MARKLOG=<first frame>:<page hex>: the batches that mark that page drawn (30 lines) */
         static int lim = -1;
         static uint64_t from;
@@ -6200,6 +6326,7 @@ void ff12_gpu_flush(void)
     bb_x1 = bb_y1 = -1e9f;
     sb_on = 0;
     c3x_rt = NULL; c3x_dx = c3x_dy = 0; c3x_full = 0;
+    if (dofx == 2) { c3_ov = NULL; c3_ox = c3_oy = 0; }   /* (--dofrt: the composite's texture) */
     stat_batches++;
     stat_tris += (uint64_t)ni / 3;
     cnt_runs_drawn += (uint64_t)nrun;
@@ -6371,6 +6498,21 @@ static void key_soft(void)
 }
 static void key_cur(Key *k, uint32_t prim, int ctxt)
 {
+    if (gs_dofchk_ctany && (prim & 16)) {          /* (--dofrt check: a draw with CLUT entries loaded from DOF pixels) */
+        uint64_t t0 = gs_regs.tex0[ctxt];
+        int tp = (int)((t0 >> 20) & 63), b = (tp == T4 || tp == T4HL || tp == T4HH) ? (int)((t0 >> 56) & 31) * 16 : 0;
+        int ne = (tp == T8 || tp == T8H) ? 256 : (tp == T4 || tp == T4HL || tp == T4HH) ? 16 : 0, hit = 0;
+        for (int i = 0; i < ne && !hit; i++) hit = gs_dofchk_ctaint[(b + i) & 255];
+        if (hit) {
+            gs_dofchk_st[9]++;
+            static int lim = 20;
+            if (lim > 0) {
+                lim--;
+                LOG("DOFCHK f%llu: READ draw with CLUT entries from DOF pixels: prim %03x TEX0 %016llx FRAME %llx\n",
+                    (unsigned long long)hle_frame, prim, (unsigned long long)t0, (unsigned long long)gs_regs.frame[ctxt]);
+            }
+        }
+    }
     if (c3_nseg && !c3_in) c3_before(gs_regs.frame[ctxt], (prim & 16) ? gs_regs.tex0[ctxt] : 0);
     if (ff12_c3 == 2) c3b_note(gs_regs.frame[ctxt]);   /* (--c3 2: a light mask's caster into its atlas slot) */
     static int off = -1;
@@ -8304,6 +8446,21 @@ void ff12_gpu_stats(void)
         (unsigned long long)cnt_cpy_mat, (unsigned long long)cnt_cpy_drop, (unsigned long long)cnt_shuf,
         (unsigned long long)cnt_shuf_snap, (unsigned long long)cnt_shuf_draws, (unsigned long long)cnt_shuf_ip,
         (unsigned long long)cnt_dskip, (unsigned long long)px_dskip);
+    if (ff12_dofrt > 0 || gs_dofchk > 0)
+        LOG("GPU --dofrt %d: downsample batches %llu, composite batches %llu; invalidated by a transfer %llu, by a draw "
+            "%llu, before a composite (conflicts) %llu; no target %llu; downsample looks without the bands %llu\n",
+            ff12_dofrt, (unsigned long long)dof_st[0], (unsigned long long)dof_st[1], (unsigned long long)dof_st[2],
+            (unsigned long long)dof_st[3], (unsigned long long)dof_st[4], (unsigned long long)dof_st[5],
+            (unsigned long long)dof_st[6]);
+    if (gs_dofchk > 0)
+        LOG("DOFCHK @frame %llu: DOF nibbles marked %llu (now %llu); covering writes %llu (nibbles cleared %llu); reads "
+            "checked %llu, READS MEETING DOF PIXELS %llu (nibbles %llu); draws onto DOF pixels %llu; copies carrying "
+            "them on %llu; CLUT loads of DOF pixels %llu, DRAWS WITH THOSE ENTRIES %llu\n",
+            (unsigned long long)hle_frame, (unsigned long long)gs_dofchk_st[0], (unsigned long long)gs_dofchk_live,
+            (unsigned long long)gs_dofchk_st[3], (unsigned long long)gs_dofchk_st[4], (unsigned long long)gs_dofchk_st[6],
+            (unsigned long long)gs_dofchk_st[1], (unsigned long long)gs_dofchk_st[2], (unsigned long long)gs_dofchk_st[5],
+            (unsigned long long)gs_dofchk_st[7], (unsigned long long)gs_dofchk_st[8],
+            (unsigned long long)gs_dofchk_st[9]);
     if (ff12_gpu_rbdefer > 0) {
         LOG("GPU --rbdefer %d: deferred read-backs (debts) %llu (pages %llu, blocks owed %llu), refused: 16-bit target "
             "%llu, memory's pixels in part %llu, pending copy %llu, no free debt %llu, no snapshot %llu; debts read %llu "

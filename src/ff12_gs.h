@@ -131,3 +131,11 @@ void gs_put_rect32(uint32_t bp, uint32_t bw, int x0, int y0, int w, int h, const
    -1 = the threads are not running (the caller does it itself) */
 long ff12_gfxq_store(uint64_t bitbltbuf, uint64_t trxpos, uint64_t trxreg, uint8_t *dst, size_t cap)
     __attribute__((weak));
+/* --dofrt check (host FF12_DOFRT_CHECK=1, ff12_gs.c): op 0 marks a rectangle "the PS2 holds the DOF's pixels here",
+   1 clears it (a covering write), 2 counts a read meeting marked nibbles, 3 a draw onto them; returns those met */
+extern int gs_dofchk;
+extern uint64_t gs_dofchk_live, gs_dofchk_st[12];
+extern uint8_t gs_dofchk_ctaint[256];             /* CLUT entries loaded from marked pixels */
+extern int gs_dofchk_ctany;
+int gs_dofchk_on(void);
+uint64_t gs_dofchk_rect(int op, const char *what, uint32_t bp, uint32_t bw, int psm, int x0, int y0, int w, int h);

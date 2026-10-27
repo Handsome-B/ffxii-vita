@@ -69,6 +69,7 @@
 #else
 #define FF12_DEF_RBDEFER     0
 #endif
+#define FF12_DEF_DOFRT       0    /* --dofrt        FF12_DOFRT (the DOF downsample into a private target; exact by FF12_DOFRT_CHECK) */
 #ifdef HLE_VITA                    /* --c3           FF12_C3: the Vita only (approximate shadows; the host stays */
 #define FF12_DEF_C3           2    /* the exact reference for qc) (2026-10-24) */
 #define FF12_DEF_NCULL        5    /* --ncull        (2026-10-26: native env cull, exact; golden 2 windows -6 %; the */

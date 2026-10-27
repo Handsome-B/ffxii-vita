@@ -190,6 +190,149 @@ static void wr_pix(int psm, uint32_t bp, uint32_t bw, int x, int y, uint32_t v)
     }
 }
 
+/* ------------------------------------------------------------------ --dofrt check (host FF12_DOFRT_CHECK=1)
+   With --dofrt the depth of field's downsample is drawn into a private target: GS memory under it (FBP 150, 2a00 ..
+   2e00) keeps what it had, where the PS2 would hold the DOF's pixels. The proof that no one sees the difference: the
+   nibbles the DOF drew are marked here ("the PS2 holds DOF pixels"), a transfer's destination (taken or skipped by
+   --upskip) clears what it covers, and every read of GS memory - a texture a batch samples (its texel rectangle), a
+   CLUT load, a copy's or store image's source - that meets a marked nibble is counted, as is a draw onto marked
+   pixels (blend or partial cover: counted, never cleared) (DOFCHK lines, the first 30 logged). 0 = exact. One bit
+   per nibble of the 4 MB (1 MB, allocated on first use). */
+int gs_dofchk = -1;
+uint64_t gs_dofchk_live;                           /* marked nibbles now */
+uint8_t gs_dofchk_ctaint[256];
+int gs_dofchk_ctany;
+uint64_t gs_dofchk_st[12];                          /* [0] nibbles marked, [1] reads meeting marked nibbles, [2] those
+                                                      nibbles, [3] covering writes, [4] nibbles cleared, [5] draws onto
+                                                      marked pixels, [6] reads checked, [7] copies carrying marked
+                                                      pixels (their destination marked), [8] CLUT loads of marked
+                                                      entries, [9] draws with marked CLUT entries */
+static uint8_t *dck_map;
+static uint32_t dck_pg[512];                       /* marked nibbles a page (the quick test) */
+int gs_dofchk_on(void)
+{
+    if (gs_dofchk < 0) { const char *e = getenv("FF12_DOFRT_CHECK"); gs_dofchk = e ? atoi(e) : 0; }
+    return gs_dofchk > 0;
+}
+/* the nibbles of pixel (x, y): first nibble address, count (0: no memory) */
+static int dck_nib(int psm, uint32_t bp, uint32_t bw, int x, int y, uint32_t *a)
+{
+    switch (psm) {
+    case CT32: case Z32: *a = gs_addr32(bp, bw, x, y) * 8; return 8;
+    case CT24: case Z24: *a = gs_addr32(bp, bw, x, y) * 8; return 6;
+    case CT16: case Z16: *a = gs_addr16(bp, bw, x, y) * 4; return 4;
+    case CT16S: case Z16S: *a = addr16s(bp, bw, x, y) * 4; return 4;
+    case T8: *a = gs_addr8(bp, bw, x, y) * 2; return 2;
+    case T4: *a = gs_addr4(bp, bw, x, y); return 1;
+    case T8H: *a = gs_addr32(bp, bw, x, y) * 8 + 6; return 2;
+    case T4HL: *a = gs_addr32(bp, bw, x, y) * 8 + 6; return 1;
+    case T4HH: *a = gs_addr32(bp, bw, x, y) * 8 + 7; return 1;
+    default: return 0;
+    }
+}
+/* a rectangle meets a page with marked nibbles (pages are 64 x 32 pixels at least: one pixel every 32 x 32, and the
+   last row / column) */
+static int dck_any(int psm, uint32_t bp, uint32_t bw, int x0, int y0, int w, int h)
+{
+    if (w > 2048) w = 2048;
+    if (h > 2048) h = 2048;
+    for (int y = y0;; y += 32) {
+        int yy = y < y0 + h - 1 ? y : y0 + h - 1;
+        for (int x = x0;; x += 32) {
+            int xx = x < x0 + w - 1 ? x : x0 + w - 1;
+            uint32_t a;
+            if (dck_nib(psm, bp, bw, xx & 2047, yy & 2047, &a) && dck_pg[(a >> 14) & 511]) return 1;
+            if (xx == x0 + w - 1) break;
+        }
+        if (yy == y0 + h - 1) return 0;
+    }
+}
+/* op 0: mark (the PS2 holds DOF pixels there), 1: a covering write (cleared), 2: a read, 3: a draw onto them, 4: a
+   test only (not counted); returns the marked nibbles met (ops 1-4) */
+uint64_t gs_dofchk_rect(int op, const char *what, uint32_t bp, uint32_t bw, int psm, int x0, int y0, int w, int h)
+{
+    if (!gs_dofchk_on() || w <= 0 || h <= 0) return 0;
+    if (op == 2) gs_dofchk_st[6]++;
+    if (op && !gs_dofchk_live) return 0;
+    if (!dck_map) { dck_map = calloc(1, (8u << 20) / 8); if (!dck_map) { gs_dofchk = 0; return 0; } }
+    if (w > 2048) w = 2048;
+    if (h > 2048) h = 2048;
+    uint64_t met = 0;
+    if (op && !dck_any(psm, bp, bw, x0, y0, w, h)) { if (op == 1) gs_dofchk_st[3]++; return 0; }
+    for (int y = y0; y < y0 + h; y++)
+        for (int x = x0; x < x0 + w; x++) {
+            uint32_t a;
+            int n = dck_nib(psm, bp, bw, x & 2047, y & 2047, &a);
+            for (int k = 0; k < n; k++) {
+                uint32_t b = (a + (uint32_t)k) & ((8u << 20) - 1);
+                uint8_t m = (uint8_t)(1u << (b & 7)), *p = &dck_map[b >> 3];
+                if (op == 0) { if (!(*p & m)) { *p |= m; gs_dofchk_live++; gs_dofchk_st[0]++; dck_pg[b >> 14]++; } }
+                else if (*p & m) {
+                    met++;
+                    if (op == 1) { *p &= (uint8_t)~m; gs_dofchk_live--; dck_pg[b >> 14]--; }
+                }
+            }
+        }
+    if (op == 1) { gs_dofchk_st[3]++; gs_dofchk_st[4] += met; }
+    if (op == 4) return met;
+    if ((op == 2 || op == 3) && met) {
+        gs_dofchk_st[op == 2 ? 1 : 5]++;
+        if (op == 2) gs_dofchk_st[2] += met;
+        static int lim = 30;
+        if (lim > 0) {
+            lim--;
+            LOG("DOFCHK f%llu: %s %s bp %04x bw %u psm %d rect %d,%d %dx%d meets %llu DOF nibbles (%llu marked now)\n",
+                (unsigned long long)hle_frame, op == 2 ? "READ" : "DRAW onto", what, (unsigned)bp, (unsigned)bw, psm, x0,
+                y0, w, h, (unsigned long long)met, (unsigned long long)gs_dofchk_live);
+        }
+    }
+    return met;
+}
+/* a transfer's rectangles (TRXDIR): the source read (dir 1, 2), the destination written (dir 0, 2); the queued batch
+   is drawn first when the write meets marked nibbles (it samples memory as it is when drawn) */
+static void dck_trx(uint32_t dir, uint64_t bb, uint64_t pos, uint64_t rg)
+{
+    int w = (int)(rg & 4095), h = (int)((rg >> 32) & 4095);
+    uint32_t sbp = (uint32_t)(bb & 0x3FFF), sbw = (uint32_t)((bb >> 16) & 63);
+    int spsm = (int)((bb >> 24) & 63), sx = (int)(pos & 2047), sy = (int)((pos >> 16) & 2047);
+    uint32_t dbp = (uint32_t)((bb >> 32) & 0x3FFF), dbw = (uint32_t)((bb >> 48) & 63);
+    int dpsm = (int)((bb >> 56) & 63), dx = (int)((pos >> 32) & 2047), dy = (int)((pos >> 48) & 2047);
+    if (dir == 1) gs_dofchk_rect(2, "read-back", sbp, sbw, spsm, sx, sy, w, h);
+    if ((dir != 0 && dir != 2) || !gs_dofchk_live) return;
+    extern void ff12_gpu_flush(void);
+    if (ff12_gpu_on) ff12_gpu_flush();
+    if (dir == 0) { gs_dofchk_rect(1, "transfer", dbp, dbw, dpsm, dx, dy, w, h); return; }
+    /* a copy: the destination holds DOF-derived data where its source pixel did (pixel by pixel, in order), else
+       what the PS2 holds too; counted (a read later of the destination counts as a read) */
+    if (!dck_map || w <= 0 || h <= 0) return;
+    if (!dck_any(spsm, sbp, sbw, sx, sy, w, h) && !dck_any(dpsm, dbp, dbw, dx, dy, w, h)) return;
+    uint64_t met = 0;
+    for (int y = 0; y < h && y < 2048; y++)
+        for (int x = 0; x < w && x < 2048; x++) {
+            uint32_t a, b;
+            int ns = dck_nib(spsm, sbp, sbw, (sx + x) & 2047, (sy + y) & 2047, &a), any = 0;
+            for (int k = 0; k < ns; k++) { uint32_t q = (a + (uint32_t)k) & ((8u << 20) - 1); any |= (dck_map[q >> 3] >> (q & 7)) & 1; }
+            int nd = dck_nib(dpsm, dbp, dbw, (dx + x) & 2047, (dy + y) & 2047, &b);
+            for (int k = 0; k < nd; k++) {
+                uint32_t q = (b + (uint32_t)k) & ((8u << 20) - 1);
+                uint8_t m = (uint8_t)(1u << (q & 7)), *p = &dck_map[q >> 3];
+                if (any && !(*p & m)) { *p |= m; gs_dofchk_live++; dck_pg[q >> 14]++; }
+                else if (!any && (*p & m)) { *p &= (uint8_t)~m; gs_dofchk_live--; dck_pg[q >> 14]--; }
+            }
+            met += (uint64_t)any;
+        }
+    if (met) {
+        gs_dofchk_st[7]++;
+        static int lim = 10;
+        if (lim > 0) {
+            lim--;
+            LOG("DOFCHK f%llu: copy %04x bw %u psm %d (%d,%d) -> %04x bw %u psm %d (%d,%d) %dx%d carries %llu DOF pixels "
+                "(the destination marked)\n", (unsigned long long)hle_frame, (unsigned)sbp, (unsigned)sbw, spsm, sx, sy,
+                (unsigned)dbp, (unsigned)dbw, dpsm, dx, dy, w, h, (unsigned long long)met);
+        }
+    }
+}
+
 /* for the GPU back-end (ff12_gpu.c) */
 uint32_t gs_c16_rgba(uint32_t p, uint64_t ta)
 {
@@ -2154,6 +2297,11 @@ static void trx_start(void)
                 (unsigned)(rg & 4095), (unsigned)((rg >> 32) & 4095));
         }
     }
+    if (ff12_gpu_on && (dir == 0 || dir == 2)) {   /* --dofrt: a write into the DOF's private target's pages */
+        extern void ff12_gpu_dof_trx(uint64_t bb, uint64_t pos, uint64_t rg);
+        ff12_gpu_dof_trx(gs_regs.bitbltbuf, pos, gs_regs.trxreg);
+    }
+    if (gs_dofchk > 0 || (gs_dofchk < 0 && gs_dofchk_on())) dck_trx(dir, gs_regs.bitbltbuf, pos, gs_regs.trxreg);
     if (dir == 0 && b2t_defer(tpath, tord)) return;   /* --b2tex: kept as it came (B2TEX.md) */
     if (gs_b2t_ndef && !b2t_busy) {                /* --b2tex: deferred transfers where this one reads or writes first */
         uint64_t bb = gs_regs.bitbltbuf, rg = gs_regs.trxreg;
@@ -2419,6 +2567,31 @@ static void clut_load(uint64_t tex0)
     clut_tex0_cbp = cbp;
     GSP_ADD(clut_loads, 1);                        /* (--gsprog) */
     int n = (psm == T8 || psm == T8H) ? 256 : 16;
+    if (gs_dofchk > 0) {                           /* (--dofrt check: the entries it loads, marked or not) */
+        int base = n == 16 ? csa * 16 : 0, any = 0;
+        for (int i = 0; i < n; i++) {
+            int x, y;
+            if (csm) { x = (int)(gs_regs.texclut & 63) * 16 + i; y = (int)((gs_regs.texclut >> 12) & 1023); }
+            else if (n == 256) { int p = (i & 0xE7) | ((i & 0x08) << 1) | ((i & 0x10) >> 1); x = p & 15; y = p >> 4; }
+            else { x = i & 7; y = i >> 3; }
+            int t = gs_dofchk_rect(4, "CLUT", cbp, csm ? (uint32_t)(gs_regs.texclut & 63) : 1, cpsm, x, y, 1, 1) != 0;
+            gs_dofchk_ctaint[(base + i) & 255] = (uint8_t)t;
+            any |= t;
+        }
+        int k = 0;
+        for (int i = 0; i < 256; i++) k |= gs_dofchk_ctaint[i];
+        gs_dofchk_ctany = k;
+        if (any) {
+            gs_dofchk_st[8]++;
+            static int lim = 5;
+            if (lim > 0) {
+                lim--;
+                LOG("DOFCHK f%llu: CLUT load cbp %04x cpsm %d csm %d, %d entries at %d: some hold DOF pixels on the PS2 "
+                    "(a draw with them counts as a read)\n", (unsigned long long)hle_frame, (unsigned)cbp, cpsm, csm, n,
+                    base);
+            }
+        }
+    }
     /* --lmask 1: a CSM2 load whose CPSM is no colour format (rd_pix reads no memory for it: every entry 0x80000000;
        the light-mask passes' TEX0 has CBP 0 - the frame buffer - CPSM 15, CSM 1) reads no GS memory: no read-back of
        the frame buffer's page (a wait for the GPU) and no flush for the pages it would have read */
@@ -3672,6 +3845,7 @@ size_t gs_store_image(uint64_t bb, uint64_t pos, uint64_t rg, uint8_t *dst, size
         ff12_gpu_flush();                          /* the queued batch first: a draw there may make the target the
                                                       read needs (the menu's 2:1 copy of the frame into a new target
                                                       just before the capture: menufx, 2026-10-26) */
+        if (gs_dofchk > 0) gs_dofchk_rect(2, "store image", sbp, sbw, spsm, sx, sy, w, h);   /* (--dofrt check) */
         ff12_gpu_mem_read(sbp, sbw, spsm, sx, sy, w, h);
         ff12_gpu_why("?");
         sp->rb_flush = ff12_rb_ns[0] - rb0[0]; sp->rb_up = ff12_rb_ns[1] - rb0[1];

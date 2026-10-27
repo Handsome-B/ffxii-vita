@@ -57,6 +57,8 @@ int ff12_gpu_postn_on(void);
    kept and drawn back while its inputs stay the same (exact; 2: host check mode; ff12_gpu.c) */
 int ff12_gpu_fxmemo_on(void);
 int ff12_gpu_rbdefer_on(void);
+extern int ff12_dofrt;                             /* --dofrt (ff12_gpu.c) */
+int ff12_gpu_dofrt_on(void);
 
 /* the GL back-end's context (the host: src/host/ff12_gpu_egl.c) */
 int ff12_gpu_context(void);
