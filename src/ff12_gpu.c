@@ -133,6 +133,7 @@ static int c3b_take(void);                         /* 1: the batch taken (a 1fe 
 static inline void c3b_note(uint64_t frame);
 static void c3b_miss(const void *k);
 static int c3b_shuf_copy(uint32_t bp);             /* 1: a shuffle copy of 1fe, noted */
+static inline int c3b_kind(uint64_t frame);        /* (--c3 2: a light-mask chain target, below) */
 #ifndef HLE_VITA
 /* debug (host): FF12_SCENETRACE=<file>:<first frame>:<frames>: a model of the sceGxm back-end's scenes (one open scene;
    a draw into another target, a depth buffer change, a draw sampling its own target, a CPU read of a busy target, the
@@ -5217,6 +5218,77 @@ static int ca_row(int ppsm, uint64_t texa, int off)
     cnt_ca_new++;
     return v;
 }
+/* ------------------------------------------------------------------ --dstencil: E4's soft shadows on the stencil
+   The destination-alpha "stencil" soft shadows (EFFECTS_CENSUS E4: VU1 68da417e from fn_00383fa0; gameplay and
+   cutscenes). Per object, onto the frame, untextured, Z GEQUAL against the scene, the alpha test NEVER (no Z writes):
+   - mark: ALPHA 48 (Cs * As + Cd) with RGB 0 and alpha 255, TEST ATST NEVER / AFAIL FB_ONLY: RGB kept, dest alpha := 255
+     where the volume's mesh passes Z;
+   - then per nested scale (3): unmark, a second mesh, ALPHA 42 (Cd - Cs * As) with RGB 0, alpha 0: dest alpha := 0 where
+     it passes; darken, TEST DATE + DATM 1 (only where the dest alpha MSB is 1), AFAIL RGB_ONLY, ALPHA 44 toward black
+     with alpha 16 / 17 / 19: the soft shadow's three rings.
+   With --dstencil the mark sets the depth buffer's stencil to 1, the unmark to 0, and the darken tests stencil == 1
+   instead of reading the target's alpha (sceGxm: a fragment program reading the target; GL: a copy of it per draw).
+   Recognised by GS state and the batch's colours (RGB 0 and every alpha MSB alike: a draw that changes only the alpha
+   MSB), not by program. The stencil is cleared to 0 at a run's first mark (a run: these draws with no other flush
+   between); a darken outside a run keeps DATE. Where a darken covers a pixel the run's marks never reached, the stencil
+   says 0 and the frame's alpha (the scene's) might say 1: the nested meshes make that an edge case (host frames).
+   1: the mark / unmark draw no colour at all (the frame's alpha keeps the scene's values where they drew; the census
+   draw logs show no later reader of the frame's alpha but these darkens and the DOF, whose first band rewrites all of
+   it); 2: they write the alpha as before (exact frame alpha). Default 0, host FF12_DSTENCIL. */
+int ff12_dstencil = -1;
+int ff12_gpu_dstencil_on(void)
+{
+    if (ff12_dstencil < 0) { const char *e = getenv("FF12_DSTENCIL"); ff12_dstencil = e ? atoi(e) : FF12_DEF_DSTENCIL; }
+    return ff12_dstencil > 0;
+}
+static int dst_run;                                /* the last flush was one of these (a run goes on) */
+static uint64_t dst_st[6];                         /* marks, unmarks, darkens (on the stencil), runs (clears), darkens
+                                                      outside a run (DATE), look-alikes refused (colours) */
+/* a flush's class: 1 mark, 2 unmark, 3 darken, 0 none (vertices v[0..n): the batch's) */
+static int dst_class(const Key *k, int fpsm, const Vtx *v, int n)
+{
+    if ((k->prim_bits & (16 | 64)) != 64 || fpsm != CT32 || (uint32_t)(k->frame >> 32)) return 0;
+    uint32_t t = (uint32_t)k->test;
+    if ((t & 0xF) != 1) return 0;                  /* (ATE, ATST NEVER: FB_ONLY / RGB_ONLY write no Z) */
+    int afail = (int)((t >> 12) & 3), date = (int)((t >> 14) & 1), datm = (int)((t >> 15) & 1);
+    if (date) return datm && afail == 3 ? 3 : 0;
+    uint32_t a = (uint32_t)k->alpha & 0xFF;
+    if (afail != 1 || (k->fba & 1) || (a != 0x48 && a != 0x42) || n <= 0) return 0;
+    int hi = 0, lo = 0, rgb = 0;
+    for (int i = 0; i < n; i++) {
+        rgb |= v[i].c[0] | v[i].c[1] | v[i].c[2];
+        if (v[i].c[3] & 0x80) hi++; else lo++;
+    }
+    if (rgb || (hi && lo)) {
+        static int lim = 6;
+        if (lim > 0) {
+            lim--;
+            LOG("DSTENCIL f%llu: a look-alike drawn as before: TEST %llx ALPHA %llx, %d vertices, first rgba %u %u %u %u, alpha "
+                "MSB set %d / clear %d\n", (unsigned long long)hle_frame, (unsigned long long)k->test,
+                (unsigned long long)k->alpha, n, v[0].c[0], v[0].c[1], v[0].c[2], v[0].c[3], hi, lo);
+        }
+        dst_st[5]++;
+        return 0;
+    }
+    return hi ? 1 : 2;
+}
+/* the stencil of d's depth buffer := 0 over the whole target (no colour, no depth test) */
+static void dst_clear(const BeDraw *d0, int w, int h)
+{
+    BeDraw d = *d0;
+    d.depth = DT_OFF; d.zwrite = 0; d.cmask = 0; d.blend = 0; d.date = 0; d.sten = 2; d.pass2 = 0; d.onepass = 0;
+    d.nrun = 0; d.run = NULL; d.atest[0] = 0.0f;
+    d.sx = 0; d.sy = 0; d.sw = w; d.sh = h;
+    float W = (float)w, H = (float)h;
+    Vtx q[6] = {{0, 0, 0, {0, 0, 0, 0}, 0, 0, 1, 1.0f}, {W, 0, 0, {0, 0, 0, 0}, 0, 0, 1, 1.0f},
+                {0, H, 0, {0, 0, 0, 0}, 0, 0, 1, 1.0f}, {W, 0, 0, {0, 0, 0, 0}, 0, 0, 1, 1.0f},
+                {W, H, 0, {0, 0, 0, 0}, 0, 0, 1, 1.0f}, {0, H, 0, {0, 0, 0, 0}, 0, 0, 1, 1.0f}};
+#ifndef HLE_VITA
+    sct_kind = "sten";
+#endif
+    be_draw(&d, q, 6);
+}
+
 /* a GS draw's normalised key k (after --glyphbatch's rv_key): made an atlas key if the draw can take its palette now
    (sets ca_cur, ca_w); 1: k changed */
 static int ca_key(Key *k)
@@ -5225,7 +5297,7 @@ static int ca_key(Key *k)
     if (!(k->prim_bits & 16) || !ca_on() || rv_cur || k->ntex || c3_in) return 0;
     int psm = (int)((k->tex0 >> 20) & 63);
     if (!(psm == T8 || psm == T8H || psm == T4 || psm == T4HL || psm == T4HH)) return 0;
-    if (ff12_c3 == 2 && ((k->frame >> 16) & 63) == 1) return 0;   /* (--c3 2: c3b_take keeps those batches' vertices) */
+    if (ff12_c3 == 2 && (((k->frame >> 16) & 63) == 1 || c3b_kind(k->frame))) return 0;   /* (--c3 2: c3b_take keeps those batches' vertices) */
     if (two_pass(k)) return 0;
     int ppsm = (psm == T4 || psm == T4HL || psm == T4HH) ? T4 : T8;
     int off = ppsm == T4 ? (int)((k->tex0 >> 56) & 31) * 16 : 0;
@@ -5730,6 +5802,8 @@ void ff12_gpu_flush(void)
     fr_cur = FR_OTHER;
     SHUF_SYNC();
     if (!nbv && !nnv) return;
+    int dst_was = dst_run;                         /* (--dstencil: a run of its draws goes on only through this flush) */
+    dst_run = 0;
     ca_bser++;                                     /* (--clutatlas: rows the queued batch used are free after this) */
     if (!c3_in) c3_other = 1;                      /* (--c3: a light mask may have changed) */
     int b2q = b2_q;
@@ -6161,6 +6235,21 @@ void ff12_gpu_flush(void)
     /* the destination alpha test: the back-end reads the target's alpha MSB (the light masks: a silhouette drawn
        only where no other was (DATM 0), then a sprite only over the silhouettes (DATM 1)) */
     if (((k->test >> 14) & 1) && fpsm != CT24) d.date = 1 + (int)((k->test >> 15) & 1);
+    if (r && d.zb && !native && !c3x_rt && ff12_dstencil != 0 && ff12_gpu_dstencil_on() && be_stencil_ok()) {
+        int dc = dst_class(k, fpsm, bv, n);        /* --dstencil (above) */
+        if (dc == 3 && !dst_was) dst_st[4]++;      /* (a darken outside a run: DATE as before) */
+        else if (dc) {
+            if (dc == 1 && !dst_was) { dst_clear(&d, r->w, r->h); dst_st[3]++; }
+            dst_run = 1;
+            dst_st[dc - 1]++;
+            if (dc == 3) { d.date = 0; d.sten = 3; }
+            else {
+                d.sten = dc;
+                if (ff12_dstencil == 2) d.cmask &= 8;
+                else { d.cmask = 0; d.blend = 0; }
+            }
+        }
+    }
     /* FBA: the alpha written with its MSB set, i.e. 0x80 or more: the target's 1.0, as alpha FIX 0x80 writes it -
        unless the blend reads the source alpha below 0x80 (then the alpha is written as it was; counted) */
     if (k->fba & 1) {
@@ -7384,25 +7473,51 @@ static void c3_draw(void);
      tints; each projection samples its slot of atlas B (offset, CLAMP within the 64 x 64 as before).
    Approximate where a blur tap leaves the slot (the atlas's gap - zero - instead of 1fc's clamped edge) and in the
    page model (1fc / 1fe never drawn: their GS memory keeps what it had; nothing else reads it). Only the 64 x 64 masks
-   at the top of GS memory (1fc / 1fe, FBW 1); the 256 x 256 one (1c0 / 1e0) as before. Default off. */
+   at the top of GS memory (1fc / 1fe, FBW 1); the 256 x 256 one (1c0 / 1e0) as before. Default off.
+   --c3l 1 (host FF12_C3L; with --c3 2): the 128 x 128 pair as well (EFFECTS_CENSUS E1b: the cutscenes' larger casters,
+   scratch 1f0 / mask 1f8, FBW 2, the same chain at twice the size; its shuffle copies over 1f8..1fb). The atlas's cells
+   are then 128 + C3B_GAP square and a slot holds either size (C3bSlot.sz); the same approximation as the 64 x 64 path. */
 #define C3B_NS 8                                   /* slots (a ring: a slot whose projections wait is drawn first) */
 #define C3B_GAP 32
-#define C3B_CELL (64 + C3B_GAP)
-#define C3B_W (4 * C3B_CELL)
-#define C3B_H (2 * C3B_CELL)
+static int c3b_cell = 64 + C3B_GAP, C3B_W = 4 * (64 + C3B_GAP), C3B_H = 2 * (64 + C3B_GAP);   /* (--c3l 1: 128 + gap) */
+int ff12_c3l = -1;
+int ff12_gpu_c3l_on(void)
+{
+    if (ff12_c3l < 0) { const char *e = getenv("FF12_C3L"); ff12_c3l = e ? atoi(e) : FF12_DEF_C3L; }
+    return ff12_c3l > 0 && ff12_c3 == 2;
+}
+/* a light-mask chain's target by FRAME: its size (64 or 128) for the scratch (1fc / 1f0), minus that for the mask (1fe /
+   1f8); 0 none. The 128 x 128 pair only with --c3l 1 */
+static int c3l_c = -1;
+static inline int c3b_kind(uint64_t frame)
+{
+    uint32_t fbp = (uint32_t)(frame & 511), fbw = (uint32_t)((frame >> 16) & 63);
+    if (fbw == 1) return fbp == 0x1fc ? 64 : fbp == 0x1fe ? -64 : 0;
+    if (fbw != 2) return 0;
+    if (c3l_c < 0) c3l_c = ff12_gpu_c3l_on();
+    if (!c3l_c) return 0;
+    return fbp == 0x1f0 ? 128 : fbp == 0x1f8 ? -128 : 0;
+}
+/* the mask's TEX0 (TBP TBW PSM TW TH) as the projection samples it: 1fe / 1f8, CT32, sz x sz */
+static inline uint64_t c3b_mtex(int sz)
+{
+    uint64_t l = sz == 128 ? 7 : 6, fbp = sz == 128 ? 0x1f8 : 0x1fe, fbw = sz == 128 ? 2 : 1;
+    return fbp * 32 | fbw << 14 | l << 26 | l << 30;
+}
 #define C3B_REC 8                                  /* 1fe draws a slot */
 #define C3B_V 384                                  /* their vertices */
 typedef struct { Key k, kr; int post, v0, nv; } C3bRec;
-typedef struct { int nrec, nv, shuf, pend, built, ok; C3bRec r[C3B_REC]; Vtx v[C3B_V]; } C3bSlot;
+typedef struct { int nrec, nv, shuf, pend, built, ok, sz, hok; uint64_t h; C3bRec r[C3B_REC]; Vtx v[C3B_V]; } C3bSlot;
 static C3bSlot c3b_s[C3B_NS];
 static BeRt *c3b_a, *c3b_b, *c3b_snap;
 static int c3b_cur = -1, c3b_open, c3b_rep, c3b_fail;
-static uint64_t c3b_st[10];                        /* slots, 1fe draws kept, dropped, shuffle copies, replay flushes,
-                                                      resolves, slots built, shuffles, misses, 1fc flushes */
+static uint64_t c3b_st[12];                        /* slots, 1fe draws kept, dropped, shuffle copies, replay flushes,
+                                                      resolves, slots built, shuffles, misses, 1fc flushes,
+                                                      projection calls of another texture, slots of 128 */
 static void c3b_slot_xy(int s, int *x, int *y)
 {
-    *x = (s & 3) * C3B_CELL + C3B_GAP / 2;
-    *y = (s >> 2) * C3B_CELL + C3B_GAP / 2;
+    *x = (s & 3) * c3b_cell + C3B_GAP / 2;
+    *y = (s >> 2) * c3b_cell + C3B_GAP / 2;
 }
 static BeRt *c3b_new(void)                         /* a cleared atlas */
 {
@@ -7414,14 +7529,15 @@ static BeRt *c3b_new(void)                         /* a cleared atlas */
 }
 static inline void c3b_note(uint64_t frame)       /* a draw's FRAME (key_cur) */
 {
-    if (c3b_rep || ((frame >> 16) & 63) != 1) return;
-    uint32_t fbp = (uint32_t)(frame & 511);
-    if (fbp == 0x1fe) { c3b_open = 0; return; }
-    if (fbp != 0x1fc || c3b_open) return;
+    if (c3b_rep) return;
+    int kind = c3b_kind(frame);
+    if (kind < 0) { c3b_open = 0; return; }
+    if (!kind || (c3b_open && (c3b_cur < 0 || c3b_s[c3b_cur].sz == kind))) return;
     if (nbv || nnv) { fr_cur = FR_OTHER; ff12_gpu_flush(); }   /* (the batch before: the last slot's) */
     c3b_open = 1;
     c3b_cur = -1;
     if (!c3b_a && !c3b_fail) {
+        if (ff12_gpu_c3l_on()) { c3b_cell = 128 + C3B_GAP; C3B_W = 4 * c3b_cell; C3B_H = 2 * c3b_cell; }
         c3b_a = c3b_new(); c3b_b = c3b_new();
         if (!c3b_a || !c3b_b) { c3b_fail = 1; LOG("C3: --c3 2: no mask atlas (%d x %d): the masks drawn as before\n", C3B_W, C3B_H); }
     }
@@ -7432,7 +7548,10 @@ static inline void c3b_note(uint64_t frame)       /* a draw's FRAME (key_cur) */
     if (c3b_s[s].pend && c3_nseg) c3_draw();       /* (its projections first) */
     c3b_s[s].nrec = c3b_s[s].nv = c3b_s[s].shuf = c3b_s[s].pend = c3b_s[s].built = 0;
     c3b_s[s].ok = 1;
+    c3b_s[s].sz = kind;
+    c3b_s[s].h = 1469598103934665603ull; c3b_s[s].hok = 1;   /* (debug FF12_C3MEMO_COUNT, c3m_add) */
     c3b_cur = s;
+    if (kind == 128) c3b_st[11]++;
     c3b_st[0]++;
 }
 static void c3b_reset_batch(void)                  /* the batch dropped (as a flush leaves it) */
@@ -7446,22 +7565,73 @@ static void c3b_reset_batch(void)                  /* the batch dropped (as a fl
     bb_x0 = bb_y0 = 1e9f; bb_x1 = bb_y1 = -1e9f;
     sb_on = 0;
 }
+/* debug (host and Vita, FF12_C3MEMO_COUNT=1; changes nothing): how many light masks a frame repeats - a slot's inputs
+   (every batch drawn into its scratch and kept for its mask: keys, GS vertices as the game gives them, relative to the
+   mask's own origin) hashed; per frame the slots whose hash an earlier slot of the frame had, and those the previous
+   frame had. A batch of native vertices makes the slot unhashed (counted) */
+static int c3m_on = -1;
+static uint64_t c3m_st[8];                         /* slots hashed (64, 128), repeats in the frame (64, 128), as the
+                                                      previous frame (64, 128), unhashed, frames */
+static void c3m_add(C3bSlot *sl, const void *p, size_t n)
+{
+    const uint8_t *b = p;
+    uint64_t h = sl->h;
+    for (size_t i = 0; i < n; i++) { h ^= b[i]; h *= 1099511628211ull; }
+    sl->h = h;
+}
+static void c3m_batch(C3bSlot *sl)                 /* the queued batch (c3b_take) */
+{
+    if (!sl->hok) return;
+    if (nnv) { sl->hok = 0; return; }
+    c3m_add(sl, &bkey, sizeof bkey);
+    c3m_add(sl, bv, (size_t)nbv * sizeof *bv);
+    if (!bseq) c3m_add(sl, bi, (size_t)nbi * sizeof *bi);
+}
+static void c3m_built(const C3bSlot *sl)           /* a slot's mask built (c3b_resolve) */
+{
+    static uint64_t fr = ~0ull, cur[64], prev[64];
+    static int ncur, nprev;
+    if (hle_frame != fr) {
+        if (fr != ~0ull) c3m_st[7]++;
+        memcpy(prev, cur, sizeof cur); nprev = ncur; ncur = 0; fr = hle_frame;
+    }
+    if (!sl->hok) { c3m_st[6]++; return; }
+    int b = sl->sz == 128, rep = 0, was = 0;
+    c3m_st[b]++;
+    for (int i = 0; i < ncur; i++) rep |= cur[i] == sl->h;
+    for (int i = 0; i < nprev; i++) was |= prev[i] == sl->h;
+    c3m_st[2 + b] += rep; c3m_st[4 + b] += was;
+    if (ncur < 64) cur[ncur++] = sl->h;
+    static uint64_t last;
+    if (hle_frame >= last + 300) {
+        last = hle_frame;
+        LOG("C3MEMO f%llu: masks hashed 64x64 %llu / 128x128 %llu; repeats in the same frame %llu / %llu; as in the "
+            "previous frame %llu / %llu; unhashed %llu; frames %llu\n", (unsigned long long)hle_frame,
+            (unsigned long long)c3m_st[0], (unsigned long long)c3m_st[1], (unsigned long long)c3m_st[2],
+            (unsigned long long)c3m_st[3], (unsigned long long)c3m_st[4], (unsigned long long)c3m_st[5],
+            (unsigned long long)c3m_st[6], (unsigned long long)c3m_st[7]);
+    }
+}
 static int c3b_take(void)
 {
-    if (c3b_rep || c3b_cur < 0 || ((bkey.frame >> 16) & 63) != 1) return 0;
-    uint32_t fbp = (uint32_t)(bkey.frame & 511);
-    if (fbp == 0x1fc) {                            /* into the slot */
+    if (c3b_rep || c3b_cur < 0) return 0;
+    int kind = c3b_kind(bkey.frame), sz = c3b_s[c3b_cur].sz;
+    if (!kind) return 0;
+    if (kind > 0) {                                /* into the slot */
+        if (kind != sz) return 0;                  /* (c3b_note opened a slot of this size: not reached) */
         int x, y;
         c3b_slot_xy(c3b_cur, &x, &y);
         c3x_rt = c3b_a; c3x_dx = x; c3x_dy = y; c3x_full = 0;
-        c3x_box[0] = x; c3x_box[1] = y; c3x_box[2] = x + 63; c3x_box[3] = y + 63;
+        c3x_box[0] = x; c3x_box[1] = y; c3x_box[2] = x + sz - 1; c3x_box[3] = y + sz - 1;
         c3b_st[9]++;
+        if (c3m_on < 0) c3m_on = getenv("FF12_C3MEMO_COUNT") != NULL;
+        if (c3m_on) c3m_batch(&c3b_s[c3b_cur]);
         return 0;
     }
-    if (fbp != 0x1fe) return 0;
     C3bSlot *sl = &c3b_s[c3b_cur];
+    if (c3m_on > 0) c3m_batch(sl);
     int n = bseq ? nbv : nbi;
-    if (nnv || sl->nrec == C3B_REC || sl->nv + n > C3B_V) { sl->ok = 0; c3b_st[2]++; }   /* (not kept: no mask) */
+    if (nnv || -kind != sz || sl->nrec == C3B_REC || sl->nv + n > C3B_V) { sl->ok = 0; c3b_st[2]++; }   /* (not kept: no mask) */
     else {
         C3bRec *e = &sl->r[sl->nrec++];
         e->k = bkey; e->kr = bkr; e->post = sl->shuf; e->v0 = sl->nv; e->nv = n;
@@ -7474,7 +7644,9 @@ static int c3b_take(void)
 /* a CT16 8 x 8 self-copy of 1fe (the shuffle): noted (ff12_gpu_copy) */
 static int c3b_shuf_copy(uint32_t bp)
 {
-    if (ff12_c3 != 2 || c3b_cur < 0 || ((bp >> 5) & 511) - 0x1feu >= 2u) return 0;
+    if (ff12_c3 != 2 || c3b_cur < 0) return 0;
+    uint32_t pg = (bp >> 5) & 511;
+    if (c3b_s[c3b_cur].sz == 128 ? pg - 0x1f8u >= 4u : pg - 0x1feu >= 2u) return 0;
     if (nbv || nnv) { fr_cur = FR_SHUF; ff12_gpu_flush(); }   /* (the border strip before it) */
     c3b_s[c3b_cur].shuf = 1;
     c3b_st[3]++;
@@ -7483,7 +7655,8 @@ static int c3b_shuf_copy(uint32_t bp)
 static void c3b_miss(const void *kp)               /* a draw sampling 1fe as a target (it holds no mask now) */
 {
     const Key *k = kp;
-    if (c3b_cur >= 0 && ((uint32_t)((k->tex0 & 0x3FFF) >> 5)) - 0x1feu < 2u && ((k->tex0 >> 14) & 63) == 1) c3b_st[8]++;
+    uint32_t pg = (uint32_t)((k->tex0 & 0x3FFF) >> 5), tbw = (uint32_t)((k->tex0 >> 14) & 63);
+    if (c3b_cur >= 0 && ((pg - 0x1feu < 2u && tbw == 1) || (c3l_c > 0 && pg - 0x1f8u < 4u && tbw == 2))) c3b_st[8]++;
 }
 /* the waiting slots' phase (post: after the shuffle or not) replayed into atlas B, a draw per key */
 static void c3b_replay(int post, const int *todo)
@@ -7502,7 +7675,8 @@ static void c3b_replay(int post, const int *todo)
             c3b_slot_xy(s, &x, &y);
             Key k = e->k;
             int tex = (k.prim_bits & 16) != 0, fst = (k.prim_bits & 256) != 0;
-            int ov = tex && (k.tex0 & 0x3FFF) == 0x3f80 && ((k.tex0 >> 14) & 63) == 1;   /* (samples 1fc: atlas A) */
+            int ov = tex && (c3b_s[s].sz == 128 ? (k.tex0 & 0x3FFF) == 0x3e00 && ((k.tex0 >> 14) & 63) == 2
+                                                : (k.tex0 & 0x3FFF) == 0x3f80 && ((k.tex0 >> 14) & 63) == 1);   /* (samples 1fc / 1f0: atlas A) */
             int tw = 1 << ((k.tex0 >> 26) & 15), th = 1 << ((k.tex0 >> 30) & 15);
             if (ov) {                              /* REGION_CLAMP's rectangle into the slot */
                 if ((k.clamp & 3) == 2) k.clamp += ((uint64_t)x << 4) + ((uint64_t)x << 14);
@@ -7547,7 +7721,7 @@ static void c3b_shuffle(const int *todo)           /* atlas B's slots: B := R, A
         if (!todo[s] || !c3b_s[s].shuf) continue;
         int x, y;
         c3b_slot_xy(s, &x, &y);
-        float X0 = (float)x, Y0 = (float)y, X1 = (float)(x + 64), Y1 = (float)(y + 64);
+        float X0 = (float)x, Y0 = (float)y, X1 = (float)(x + c3b_s[s].sz), Y1 = (float)(y + c3b_s[s].sz);
         const float c[6][2] = {{X0, Y0}, {X1, Y0}, {X0, Y1}, {X1, Y0}, {X1, Y1}, {X0, Y1}};
         for (int k = 0; k < 6; k++) {
             Vtx v = {c[k][0], c[k][1], 0, {255, 255, 255, 128}, c[k][0], c[k][1], 1, 1.0f};
@@ -7597,7 +7771,7 @@ static void c3b_resolve(void)
     c3b_shuffle(todo);
     c3b_replay(1, todo);
     bkey_ok = 0; kc_eq = 0; kc_ctxt = -1;
-    for (int s = 0; s < C3B_NS; s++) if (todo[s]) { c3b_s[s].built = 1; c3b_st[6]++; }
+    for (int s = 0; s < C3B_NS; s++) if (todo[s]) { c3b_s[s].built = 1; c3b_st[6]++; if (c3m_on > 0) c3m_built(&c3b_s[s]); }
     c3b_st[5]++;
     c3b_rep = 0;
 }
@@ -7664,11 +7838,13 @@ static void c3_draw_k(int keep)
             (unsigned long long)c3_st[7]);
         if (ff12_c3 == 2)
             LOG("C3 f%llu: atlas: slots %llu, 1fc flushes %llu, 1fe draws kept %llu dropped %llu, shuffle copies %llu; "
-                "resolves %llu (slots %llu, replay flushes %llu, shuffles %llu), misses %llu\n",
+                "resolves %llu (slots %llu, replay flushes %llu, shuffles %llu), misses %llu; --c3l %d: slots of 128 %llu, "
+                "projection calls of another texture %llu\n",
                 (unsigned long long)hle_frame, (unsigned long long)c3b_st[0], (unsigned long long)c3b_st[9],
                 (unsigned long long)c3b_st[1], (unsigned long long)c3b_st[2], (unsigned long long)c3b_st[3],
                 (unsigned long long)c3b_st[5], (unsigned long long)c3b_st[6], (unsigned long long)c3b_st[4],
-                (unsigned long long)c3b_st[7], (unsigned long long)c3b_st[8]);
+                (unsigned long long)c3b_st[7], (unsigned long long)c3b_st[8], c3l_c, (unsigned long long)c3b_st[11],
+                (unsigned long long)c3b_st[10]);
     }
 }
 static void c3_draw(void) { c3_draw_k(-1); }
@@ -7686,7 +7862,11 @@ static int c3_add(uint32_t prim, int ctxt, const BeNative *u0, const VtxN *v, in
 {
     int type = (int)(prim & 7), ntri = type == 3 ? nv / 3 : nv - 2;
     if (ntri <= 0 || !(prim & 16)) return 0;
-    if (ff12_c3 == 2 && (gs_regs.tex0[ctxt] & 0x3FFFFFFFFull) != 0x198007fc0ull) return 0;   /* (--c3 2, below) */
+    if (ff12_c3 == 2 && (gs_regs.tex0[ctxt] & 0x3FFFFFFFFull) != 0x198007fc0ull &&
+        (c3l_c <= 0 || (gs_regs.tex0[ctxt] & 0x3FFFFFFFFull) != c3b_mtex(128))) {
+        c3b_st[10]++;                              /* (--c3 2, below; counted: another texture) */
+        return 0;
+    }
     c3_in = 1;
     if (nbv || nnv) { c3_other = 1; fr_cur = FR_OTHER; ff12_gpu_flush(); }   /* (the mask's last draw) */
     Key k;
@@ -7694,7 +7874,7 @@ static int c3_add(uint32_t prim, int ctxt, const BeNative *u0, const VtxN *v, in
     Key kr = kcr;
     c3_in = 0;
     uint32_t fbp = (uint32_t)(k.frame & 511), fbw = (uint32_t)((k.frame >> 16) & 63);
-    if (ff12_c3 == 2 && (c3b_cur < 0 || !c3b_s[c3b_cur].ok || (k.tex0 & 0x3FFFFFFFFull) != 0x198007fc0ull))
+    if (ff12_c3 == 2 && (c3b_cur < 0 || !c3b_s[c3b_cur].ok || (k.tex0 & 0x3FFFFFFFFull) != c3b_mtex(c3b_s[c3b_cur].sz)))
         return 0;                                  /* (--c3 2: not the 64 x 64 mask 1fe of a slot: drawn as it comes) */
     if (c3_nseg && (fbp != c3_fbp || fbw != c3_fbw)) c3_draw();
     c3_fbp = fbp; c3_fbw = fbw;
@@ -8510,6 +8690,11 @@ void ff12_gpu_stats(void)
         LOG("GPU --uppart: target pages written in part through %llu (%llu px kept as memory's), reads from those pixels "
             "without a read-back %llu, pixels kept by read-backs %llu\n", (unsigned long long)cnt_upp_wr,
             (unsigned long long)cnt_upp_px, (unsigned long long)cnt_upp_rd, (unsigned long long)cnt_upp_keep);
+    if (dst_st[0] || dst_st[4] || dst_st[5])
+        LOG("GPU --dstencil %d: marks %llu, unmarks %llu, darkens on the stencil %llu; runs (stencil clears) %llu; darkens "
+            "outside a run (DATE) %llu; look-alikes refused %llu\n", ff12_dstencil, (unsigned long long)dst_st[0],
+            (unsigned long long)dst_st[1], (unsigned long long)dst_st[2], (unsigned long long)dst_st[3],
+            (unsigned long long)dst_st[4], (unsigned long long)dst_st[5]);
     if (cnt_date || cnt_fba)
         LOG("GPU destination alpha: draws with DATE %llu, with FBA %llu (MSB not set %llu)\n", (unsigned long long)cnt_date,
             (unsigned long long)cnt_fba, (unsigned long long)cnt_fba_skip);

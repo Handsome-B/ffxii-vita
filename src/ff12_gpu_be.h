@@ -108,6 +108,9 @@ typedef struct {
     int hrep;                                      /* --hrep: a REPEAT axis (wrap 0) may be wrapped by the sampler
                                                       instead of the shader (the sceGxm back-end checks the texture:
                                                       a power of two, its own size, no offset) */
+    int sten;                                      /* --dstencil: the depth buffer's stencil (zb set, be_stencil_ok):
+                                                      0 untouched, no test; 1 := 1 where the depth test passes; 2 := 0
+                                                      there; 3 drawn only where it is 1 (not written) */
 } BeDraw;
 extern int ff12_envdiag;                           /* --envdiag N (DIAGNOSTIC, default 0; changes the picture): one cost
                                                       removed from the env draws only (ff12_gpu.c) */
@@ -176,6 +179,7 @@ void be_draw_char(const BeDraw *d, const BeNative2 *u, const VtxC *arena, const 
                   int nsub);
 int be_char_ok(void);                              /* the character vertex shader is there */
 int be_shuffle_ok(void);
+int be_stencil_ok(void);                           /* depth buffers have a stencil (--dstencil asked; BeDraw.sten) */
 int be_atl_ok(void);                               /* BeDraw.atl works (the palette atlas shaders compiled) */
 int be_rv_ok(void);                                /* BeDraw.rv works (the per-vertex clamp shaders compiled) */                           /* BeDraw.shuf works (sceGxm: a fragment program reading the target) */
 void be_stats(void);                               /* the back-end's own counters, to the log */

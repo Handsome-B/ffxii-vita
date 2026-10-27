@@ -250,7 +250,7 @@ struct BeTex { SceGxmTexture tex; void *mem; int cls; int w, h, fmt, stride; uin
                void *pal; int pcls; uint32_t puse;      /* (BE_P8: its palette, 1 KB of texheap; puse: its last draw) */
                SceGxmTexture texm; int mips; };         /* (--envmip: be_tex_new_mip's, all its levels; mips > 1) */
 struct BeRt { SceGxmTexture tex; SceGxmColorSurface surf; SceGxmRenderTarget *grt; void *mem; int cls, w, h; uint32_t use; };
-struct BeZb { SceGxmDepthStencilSurface ds; void *mem; int cls, w, h; };
+struct BeZb { SceGxmDepthStencilSurface ds; void *mem, *smem; int cls, scls, w, h; };
 
 static SceGxmTexture dummy_tex;                    /* bound to samplers a draw does not use, or when memory ran out */
 
@@ -600,7 +600,24 @@ static void variant_src(char *buf, uint64_t v)
 int ff12_gpu_gxmcache = FF12_DEF_GXMCACHE;
 static uint64_t gc_skip[4], gc_set[4];             /* state sets skipped / made: depth, fragment program, textures, - */
 static struct { int valid, dfunc, dwrite; const SceGxmFragmentProgram *fp; SceGxmTexture tx[2]; int txv[2]; } gc;
-static void gc_reset(void) { memset(&gc, 0, sizeof gc); }
+static int gc_st;                                  /* --dstencil: the stencil state set (BeDraw.sten), -1 unknown */
+static void gc_reset(void) { memset(&gc, 0, sizeof gc); if (gc_st) gc_st = -1; }
+static int st_on = -1;
+int be_stencil_ok(void)
+{
+    if (st_on < 0) { st_on = ff12_gpu_dstencil_on(); if (st_on) gc_st = -1; }
+    return st_on;
+}
+static uint64_t cnt_sten[4];                       /* --dstencil: draws by BeDraw.sten */
+static void gc_stencil(int s)                      /* (a draw on a depth buffer with a stencil, or none: off) */
+{
+    static const SceGxmStencilOp dp[4] = {SCE_GXM_STENCIL_OP_KEEP, SCE_GXM_STENCIL_OP_REPLACE, SCE_GXM_STENCIL_OP_ZERO,
+                                          SCE_GXM_STENCIL_OP_KEEP};
+    sceGxmSetFrontStencilFunc(CTX, s == 3 ? SCE_GXM_STENCIL_FUNC_EQUAL : SCE_GXM_STENCIL_FUNC_ALWAYS, SCE_GXM_STENCIL_OP_KEEP,
+                              SCE_GXM_STENCIL_OP_KEEP, dp[s & 3], 0xFF, s == 3 || !s ? 0x00 : 0xFF);
+    if (s) sceGxmSetFrontStencilRef(CTX, 1);
+    gc_st = s;
+}
 static void gc_depth(SceGxmDepthFunc f, SceGxmDepthWriteMode w)
 {
     if (ff12_gpu_gxmcache && gc.valid && gc.dfunc == (int)f && gc.dwrite == (int)w) { gc_skip[0]++; return; }
@@ -1407,8 +1424,13 @@ BeZb *be_zb_new(int w, int h)
     z->mem = alloc_or_wait(&rtheap, (size_t)aw * ah * 4, &z->cls);
     if (!z->mem) { free(z); return NULL; }
     memset(z->mem, 0, (size_t)aw * ah * 4);
-    sceGxmDepthStencilSurfaceInit(&z->ds, SCE_GXM_DEPTH_STENCIL_FORMAT_DF32, SCE_GXM_DEPTH_STENCIL_SURFACE_TILED,
-                                  (unsigned)aw, z->mem, NULL);
+    if (be_stencil_ok()) {                         /* --dstencil: an 8-bit stencil beside the 32-bit float depth */
+        z->smem = alloc_or_wait(&rtheap, (size_t)aw * ah, &z->scls);
+        if (z->smem) memset(z->smem, 0, (size_t)aw * ah);
+        else { static int warned; if (warned++ < 4) LOG("GPU --dstencil: no memory for a %dx%d stencil\n", w, h); }
+    }
+    sceGxmDepthStencilSurfaceInit(&z->ds, z->smem ? SCE_GXM_DEPTH_STENCIL_FORMAT_DF32_S8 : SCE_GXM_DEPTH_STENCIL_FORMAT_DF32,
+                                  SCE_GXM_DEPTH_STENCIL_SURFACE_TILED, (unsigned)aw, z->mem, z->smem);
     sceGxmDepthStencilSurfaceSetForceLoadMode(&z->ds, SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_ENABLED);   /* kept between */
     sceGxmDepthStencilSurfaceSetForceStoreMode(&z->ds, SCE_GXM_DEPTH_STENCIL_FORCE_STORE_ENABLED); /* scenes */
     return z;
@@ -1931,6 +1953,11 @@ static void draw_any(const BeDraw *d, const void *v, size_t vbytes, const uint16
     int zon = szb && d->zb && d->depth != DT_OFF;
     SceGxmDepthWriteMode zw = szb && d->zb && d->zwrite ? SCE_GXM_DEPTH_WRITE_ENABLED : SCE_GXM_DEPTH_WRITE_DISABLED;
     gc_depth(zon ? dfunc[d->depth] : SCE_GXM_DEPTH_FUNC_ALWAYS, zw);
+    if (st_on > 0) {                               /* --dstencil */
+        int s = szb && d->zb && szb->smem ? d->sten & 3 : 0;
+        if (s != gc_st) gc_stencil(s);
+        cnt_sten[s]++;
+    }
     int op = d->shuf ? 3 : d->pass2 && d->onepass;   /* the second pass in this one (a reading fragment program) */
     const Fs *f = fs_for(variant_of(d, d->atest, op, d->cmask));
     if (op == 3 && is_uber(f)) return;   /* (be_shuffle_ok said no: not asked for) */
@@ -2284,6 +2311,9 @@ void be_stats(void)
                          (unsigned long long)cnt_pal_set, (unsigned long long)cnt_pal_orphan);
     if (cnt_cc_draws) LOG("GPU sceGxm --cchar: %llu character batches, %llu sub-draws, %llu arena waits\n",
                           (unsigned long long)cnt_cc_draws, (unsigned long long)cnt_cc_subs, (unsigned long long)cnt_cc_waits);
+    if (st_on > 0) LOG("GPU sceGxm --dstencil: draws without the stencil %llu, set 1 %llu, set 0 %llu, tested %llu\n",
+                       (unsigned long long)cnt_sten[0], (unsigned long long)cnt_sten[1], (unsigned long long)cnt_sten[2],
+                       (unsigned long long)cnt_sten[3]);
     LOG("GPU sceGxm: %llu scenes, %llu render-target pages drawn in; waits for the GPU: RT write %llu, RT read %llu, texture part %llu, texture memory %llu, "
         "vertex memory %llu, self copy %llu; textures given new memory %llu; heaps: textures %u / %u KB, render targets "
         "%u / %u KB (%d frees pending); epochs %u, the GPU done with %u; %d fragment programs, %d shader variants\n",

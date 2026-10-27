@@ -78,6 +78,8 @@
 #else                             /* identical; the host keeps 0) */
 #define FF12_DEF_DOFRT       0
 #endif
+#define FF12_DEF_C3L         0    /* --c3l          FF12_C3L (with --c3 2: the 128 x 128 light masks in the atlas too; approximate) */
+#define FF12_DEF_DSTENCIL    0    /* --dstencil     FF12_DSTENCIL (the dest-alpha soft shadows on the GPU's stencil buffer) */
 #ifdef HLE_VITA                    /* --c3           FF12_C3: the Vita only (approximate shadows; the host stays */
 #define FF12_DEF_C3           2    /* the exact reference for qc) (2026-10-24) */
 #define FF12_DEF_NCULL        5    /* --ncull        (2026-10-26: native env cull, exact; golden 2 windows -6 %; the */

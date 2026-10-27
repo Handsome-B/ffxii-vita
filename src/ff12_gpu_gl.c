@@ -15,6 +15,7 @@
 #include "ff12_gpu.h"
 #include "ff12_gpu_be.h"
 #include "ff12_gpu_shaders.h"
+static int st_on = -1;                             /* --dstencil: depth buffers have a stencil (be_stencil_ok) */
 
 struct BeTex { GLuint tex; int w, h, fmt; };
 struct BeRt { GLuint tex, fbo; int w, h; };
@@ -370,6 +371,7 @@ static void rt_blit(BeRt *r, int x0, int y0, int w, int h, const uint32_t *px)
     } else glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, px);
     glBindFramebuffer(GL_FRAMEBUFFER, r->fbo);
     glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, 0);
+    if (st_on > 0) { glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_STENCIL_ATTACHMENT, GL_RENDERBUFFER, 0); glDisable(GL_STENCIL_TEST); }
     glViewport(0, 0, r->w, r->h);
     glDisable(GL_SCISSOR_TEST);
     glDisable(GL_DEPTH_TEST);
@@ -424,12 +426,27 @@ void be_rt_read(BeRt *r, int x, int y, int w, int h, uint32_t *px)
     glReadPixels(x, y, w, h, GL_RGBA, GL_UNSIGNED_BYTE, px);
 }
 
+/* --dstencil: depth buffers with a stencil (24-bit depth as before, 8-bit stencil), attached as both (st_on above) */
+int be_stencil_ok(void)
+{
+#if defined(GL_DEPTH24_STENCIL8_OES) || defined(GL_DEPTH24_STENCIL8)
+    if (st_on < 0) st_on = ff12_gpu_dstencil_on();
+    return st_on;
+#else
+    return 0;
+#endif
+}
 BeZb *be_zb_new(int w, int h)
 {
     BeZb *z = calloc(1, sizeof *z);
     if (!z) return NULL;
     glGenRenderbuffers(1, &z->rb);
     glBindRenderbuffer(GL_RENDERBUFFER, z->rb);
+#if defined(GL_DEPTH24_STENCIL8_OES)
+    if (be_stencil_ok()) { glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8_OES, w, h); return z; }
+#elif defined(GL_DEPTH24_STENCIL8)
+    if (be_stencil_ok()) { glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, w, h); return z; }
+#endif
 #if defined(GL_DEPTH_COMPONENT24_OES)
     glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24_OES, w, h);
 #elif defined(GL_DEPTH_COMPONENT24)
@@ -563,6 +580,15 @@ static void draw_any(const BeDraw *d, const Vtx *v, int n, const VtxN *vn, const
                     : GL_ALWAYS);
     } else glDisable(GL_DEPTH_TEST);
     glDepthMask(d->zb && d->zwrite ? GL_TRUE : GL_FALSE);
+    if (st_on > 0) {                               /* --dstencil */
+        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_STENCIL_ATTACHMENT, GL_RENDERBUFFER, d->zb ? d->zb->rb : 0);
+        if (d->sten && d->zb) {
+            glEnable(GL_STENCIL_TEST);
+            glStencilFunc(d->sten == 3 ? GL_EQUAL : GL_ALWAYS, 1, 0xFF);
+            glStencilOp(GL_KEEP, GL_KEEP, d->sten == 1 ? GL_REPLACE : d->sten == 2 ? GL_ZERO : GL_KEEP);
+            glStencilMask(d->sten == 3 ? 0x00 : 0xFF);
+        } else glDisable(GL_STENCIL_TEST);
+    }
     glViewport(0, 0, r->w, r->h);
     glEnable(GL_SCISSOR_TEST);
     glScissor(d->sx, d->sy, d->sw, d->sh);
