@@ -3619,6 +3619,15 @@ size_t gs_store_image(uint64_t bb, uint64_t pos, uint64_t rg, uint8_t *dst, size
     int bits = psm_bits(spsm);
     size_t n = ((size_t)w * (size_t)h * (size_t)bits + 7) / 8;
     gs_store_stats[0]++;
+#ifndef HLE_VITA
+    {
+        extern void ff12_gpu_sct_note(const char *);
+        char nb[96];
+        snprintf(nb, sizeof nb, "store image sbp %04x sbw %u spsm %d at %d,%d %dx%d", (unsigned)sbp, (unsigned)sbw, spsm,
+                 sx, sy, w, h);
+        ff12_gpu_sct_note(nb);
+    }
+#endif
     if (!w || !h || n > cap) { gs_store_stats[3]++; return 0; }
     {
         PZ_SCOPE(gstrx);
@@ -3634,6 +3643,9 @@ size_t gs_store_image(uint64_t bb, uint64_t pos, uint64_t rg, uint8_t *dst, size
         uint32_t pg0 = ff12_rb_pages, nc0 = ff12_rb_calls;
         memcpy(rb0, ff12_rb_ns, sizeof rb0);
         ff12_gpu_why("store image");
+        ff12_gpu_flush();                          /* the queued batch first: a draw there may make the target the
+                                                      read needs (the menu's 2:1 copy of the frame into a new target
+                                                      just before the capture: menufx, 2026-10-26) */
         ff12_gpu_mem_read(sbp, sbw, spsm, sx, sy, w, h);
         ff12_gpu_why("?");
         sp->rb_flush = ff12_rb_ns[0] - rb0[0]; sp->rb_up = ff12_rb_ns[1] - rb0[1];

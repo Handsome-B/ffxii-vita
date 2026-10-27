@@ -7526,6 +7526,12 @@ static void sct_frame(void)
         if (sct_f) fflush(sct_f);
     }
 }
+/* debug (host): a note line in the scene trace (FF12_SCENETRACE), in GS order: "N <text>" */
+void ff12_gpu_sct_note(const char *s)
+{
+    sct_init();
+    if (sct_on && sct_win()) fprintf(sct_f, "N %s\n", s);
+}
 #endif
 
 #ifndef HLE_VITA
