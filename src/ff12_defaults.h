@@ -55,7 +55,11 @@
 #ifndef HLE_VITA
 #define FF12_DEF_CLUTATLAS    0    /* --clutatlas    FF12_CLUTATLAS (palettes per vertex in an atlas; exact; the Vita: 2) */
 #endif
-#define FF12_DEF_CCHAR       0    /* --cchar        FF12_CCHAR (C4 M1: characters skinned on the GPU) */
+#ifdef HLE_VITA                    /* --cchar        FF12_CCHAR (C4 M1: characters skinned on the GPU; 2026-10-27 the */
+#define FF12_DEF_CCHAR       1    /* Vita: golden 2 f7200 (opening area) -2.5 %; a few hundred px/frame differ, user QA OK; */
+#else                             /* the host keeps 0, the exact reference) */
+#define FF12_DEF_CCHAR       0
+#endif
 #ifndef HLE_VITA
 #define FF12_DEF_CCHAR3      0    /* --cchar3       FF12_CCHAR3 (C4 M3a: the builder's static REF data stored; the Vita: 1) */
 #endif
