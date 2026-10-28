@@ -93,6 +93,10 @@
 #endif
 #define FF12_DEF_DSTENCIL    0    /* --dstencil     FF12_DSTENCIL (the dest-alpha soft shadows on the GPU's stencil buffer) */
 #define FF12_DEF_CLUTNAT     0    /* --clutnat      FF12_CLUTNAT (native env batches kept over GS CLUT loads; exact) */
+#define FF12_DEF_GAMESPEED   0    /* --gamespeed N[@F] FF12_GAMESPEED (logic steps per render in the field from vblank F;
+                                     a measurement switch: replays desync; work/frameskip/FRAMESKIP.md) */
+#define FF12_DEF_CATCHUP     0    /* --catchup K    FF12_CATCHUP (up to K logic steps per render by the VBlanks elapsed:
+                                     frameskip; with the core's --rtclock 1; work/frameskip/FRAMESKIP.md) */
 #define FF12_DEF_SILH        0    /* --silh         FF12_SILH (with --cchar 1: the light masks' caster silhouettes from the arena) */
 #ifndef HLE_VITA
 #define FF12_DEF_SHUFHLE     0    /* --shufhle      FF12_SHUFHLE (the light masks' shuffle-sweep kicks made natively; exact) */

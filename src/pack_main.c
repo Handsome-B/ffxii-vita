@@ -17,6 +17,10 @@
 #include "ff12_cenv.h"
 #include "ff12_cchar.h"
 #include "ff12_cchar3.h"
+#include <time.h>
+extern int ff12_speedb_live;                       /* --gamespeed / --catchup (below) */
+void ff12_speedb_update(int where);
+void ff12_speedb_report(void);
 
 /* boot, after the IOP: the pack's modules (renderer boundary, tunables), its code-overlay table:
  *     rc_overlay_lookup[id] = ov<id>_rc_lookup; rc_overlay_lo / rc_overlay_hi = the overlay window */
@@ -31,6 +35,7 @@ void hle_pack_boot_init(void)
 void ff12_vif1_report(void);
 void hle_pack_report(void)
 {
+    ff12_speedb_report();
     ff12_vif1_report();
     ff12_b2_report();
     { void ff12_vu0cull_report(void); ff12_vu0cull_report(); }
@@ -594,6 +599,7 @@ static int cenv_live = -1;
 static void pack_gfx(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n);
 void hle_pack_gfx(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n)
 {
+    if (ff12_speedb_live) ff12_speedb_update(1);   /* (--gamespeed / --catchup: the game thread, every DMA start) */
     ICW(ff12_ic_pg, ff12_ic_n_pg, pack_gfx(ch, tag, data, n));   /* (host FF12_ICOUNT: the DMA model's calls here) */
 }
 static void pack_gfx(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n)
@@ -644,6 +650,14 @@ static void pack_gfx(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n
    GS side of the graphics threads (--gsthread 2), else where the transfers are done */
 void ff12_frame_block(uint64_t prev, uint64_t frame)
 {
+#ifndef HLE_VITA
+    {   /* host: FF12_SIM_GS_MS=N - every vblank with graphics costs N ms more on the GS side (a slow device's
+           GS-bound frames; with --paced: the pacing simulation of --rtclock / --catchup) */
+        static int ms = -1;
+        if (ms < 0) { const char *e = getenv("FF12_SIM_GS_MS"); ms = e ? atoi(e) : 0; if (ms) LOG("SIM: FF12_SIM_GS_MS=%d\n", ms); }
+        if (ms > 0) { struct timespec ts = {ms / 1000, (long)(ms % 1000) * 1000000L}; nanosleep(&ts, NULL); }
+    }
+#endif
     GS_UI_SETTLE();                                /* (--uinative: owed CLUT loads done before the vblank's work) */
     ff12_gs_ev++;                                  /* (B2: GS-side work) */
     { void ff12_shufhle_tick(void); ff12_shufhle_tick(); }   /* (--shufhle: its counters, host RAM hashes) */
@@ -1020,6 +1034,136 @@ HLE_FN(ff12_snd_cmd)
     }
 }
 
+/* ------------------------------------------------------------------ the logic speed: --gamespeed N[@F], --catchup K
+   (work/frameskip/FRAMESKIP.md). The main-loop body (0x00180be8) adds speed A (float 0x547EC8) * speed B (0x547ECC)
+   to its step accumulator (0x547EC4) every rendered frame, before its pacer (fn_00219000), and runs one logic step per
+   whole 1.0 at the start of the next frame; extra steps run only in game state 2 (byte 0x547ED6: the field, its engine
+   cutscenes and battles; other states run one step and drop the rest). B is read nowhere else (A is: left alone).
+   The game writes B itself (1.0 at resets, scripted slow motion from an event value, fn_001d4568): that value is kept
+   as the BASE - any value found in B that is not the last one written here is the game's new base. Here B = base x k
+   in state 2, B = base otherwise (put back when the state leaves 2). Updated on the game thread only: at the core's
+   idle points (hle_pack_pace: every guest thread waits) and at every graphics DMA start (hle_pack_gfx) - both between
+   guest operations; the accumulator reads B fresh each frame.
+   --gamespeed N[@F] (host FF12_GAMESPEED=N[@F]; default 0): k = N from vblank F on (a measurement switch: N logic
+     steps per render; replays desync once it acts).
+   --catchup K (host FF12_CATCHUP=K; default 0): frameskip. k = the VBlanks the game's pacer measured for the last
+     frame (0x56BF40) / the VBlanks it asked for (0x56BF44), clamped to 1..K: a frame that took 3 VBlanks of a 2-VBlank
+     frame gives the next frame 1.5 steps, so the logic keeps VBlank speed while fewer frames are rendered. Meant with
+     the core's --rtclock 1 (VBlanks by the real clock); without it the game never sees a slow frame (virtual time)
+     and k stays 1. K bounds the work per render (slower than 1/K of full speed stays slow motion).
+     --catchup wins over --gamespeed. 0 / 0 = untouched: nothing is read or written. */
+int ff12_gamespeed = -1;                           /* -1: FF12_GAMESPEED / the default */
+long long ff12_gamespeed_from;                     /* @F: the first vblank it acts on */
+int ff12_catchup = -1;                             /* -1: FF12_CATCHUP / the default */
+int ff12_speedb_live = 1;                          /* 0 once both switches are known to be off */
+static void gamespeed_parse(const char *s)
+{
+    ff12_gamespeed = atoi(s);
+    const char *at = strchr(s, '@');
+    ff12_gamespeed_from = at ? atoll(at + 1) : 0;
+}
+#define SB_ADDR 0x547ECCu
+static struct {
+    int init, have;
+    float base, written;
+    uint32_t tot_prev, cnt_prev;                   /* the game's VBlank counters at the last sample (frame detection) */
+    uint64_t frames, n_k[8];                       /* rendered frames seen; frames by 2k */
+    double steps, t_win, steps_win, frames_win;    /* sum of A x B per rendered frame = logic steps */
+    unsigned n_log;
+} sb;
+double hle_host_seconds(void);
+static void speedb_init(void)
+{
+    sb.init = 1;
+    if (ff12_gamespeed < 0) {
+        const char *e = getenv("FF12_GAMESPEED");
+        if (e) gamespeed_parse(e); else ff12_gamespeed = FF12_DEF_GAMESPEED;
+    }
+    if (ff12_catchup < 0) { const char *e = getenv("FF12_CATCHUP"); ff12_catchup = e ? atoi(e) : FF12_DEF_CATCHUP; }
+    if (ff12_catchup > 0)
+        LOG("CATCHUP: --catchup %d: up to %d logic steps per rendered frame in the field (state 2), by the VBlanks "
+            "elapsed / asked (speed B 0x547ECC = the game's value x k)%s\n", ff12_catchup, ff12_catchup,
+            ff12_gamespeed > 0 ? "; --gamespeed ignored" : "");
+    else if (ff12_gamespeed > 0)
+        LOG("GAMESPEED: --gamespeed %d@%lld: %d logic steps per rendered frame in the field (state 2) from vblank %lld "
+            "(speed B 0x547ECC = the game's value x %d)\n", ff12_gamespeed, ff12_gamespeed_from, ff12_gamespeed,
+            ff12_gamespeed_from, ff12_gamespeed);
+    ff12_speedb_live = ff12_catchup > 0 || ff12_gamespeed > 0;
+}
+void ff12_speedb_update(int where)
+{
+    (void)where;
+    if (!sb.init) speedb_init();
+    if (!ff12_speedb_live) return;
+    if (ff12_catchup <= 0 && (long long)hle_frame < ff12_gamespeed_from) return;
+    float b, a;
+    memcpy(&b, hle_ram + SB_ADDR, 4);
+    memcpy(&a, hle_ram + 0x547EC8u, 4);
+    if (!sb.have || b != sb.written) sb.base = b, sb.have = 1;   /* the game's own value */
+    int st = (int8_t)hle_ram[0x547ED6u];
+    /* a rendered frame ended since the last sample: the pacer cleared its counter (0x56BF10), so the total VBlanks
+       (0x56BF00) advanced by more than the counter did */
+    uint32_t tot, cnt;
+    memcpy(&tot, hle_ram + 0x56BF00u, 4);
+    memcpy(&cnt, hle_ram + 0x56BF10u, 4);
+    int newf = sb.tot_prev != 0 && (tot - sb.tot_prev) != (cnt - sb.cnt_prev);
+    sb.tot_prev = tot, sb.cnt_prev = cnt;
+    float k = 1.0f;
+    if (st == 2) {
+        if (ff12_catchup > 0) {
+            uint32_t el, iv;
+            memcpy(&el, hle_ram + 0x56BF40u, 4);
+            memcpy(&iv, hle_ram + 0x56BF44u, 4);
+            if (iv >= 1 && iv <= 4 && el > iv) {
+                k = (float)el / (float)iv;
+                if (k > (float)ff12_catchup) k = (float)ff12_catchup;
+            }
+        } else k = (float)ff12_gamespeed;
+    }
+    float want = sb.base * k;
+    if (newf) {                                    /* (stats: this frame's A x B as the step loop will see it) */
+        sb.frames++;
+        sb.steps += (double)a * (double)want;
+        int kk = (int)(k * 2.0f + 0.5f);
+        sb.n_k[kk < 8 ? kk : 7]++;
+#ifndef HLE_VITA
+        static int sim = -1;                       /* host: FF12_SIM_EE_MS=N - every rendered frame costs N ms more on
+                                                      the game thread (a slow device's game-thread-bound frames) */
+        if (sim < 0) { const char *e = getenv("FF12_SIM_EE_MS"); sim = e ? atoi(e) : 0; if (sim) LOG("SIM: FF12_SIM_EE_MS=%d\n", sim); }
+        if (sim > 0) { struct timespec ts = {sim / 1000, (long)(sim % 1000) * 1000000L}; nanosleep(&ts, NULL); }
+#endif
+        double now = hle_host_seconds();
+        if (sb.t_win == 0) sb.t_win = now, sb.steps_win = sb.steps, sb.frames_win = (double)sb.frames;
+        else if (now - sb.t_win >= 10.0) {
+            double dt = now - sb.t_win;
+            LOG("SPEED: real %.1f s, vblank %llu (virtual %.2f s): last %.1f s %.1f rendered fps, %.1f logic steps/s "
+                "(%.0f %% of 30), k now %.2f, state %d\n", now, (unsigned long long)hle_frame, (double)hle_vtime / EE_HZ,
+                dt, ((double)sb.frames - sb.frames_win) / dt, (sb.steps - sb.steps_win) / dt,
+                100.0 * (sb.steps - sb.steps_win) / dt / 30.0, k, st);
+            sb.t_win = now, sb.steps_win = sb.steps, sb.frames_win = (double)sb.frames;
+        }
+    }
+    if (b != want) {
+        memcpy(hle_ram + SB_ADDR, &want, 4);
+        if (ff12_catchup <= 0 && sb.n_log++ < 8)
+            LOG("GAMESPEED: speed B %g -> %g at vblank %llu (state %d)\n", b, want, (unsigned long long)hle_frame, st);
+    }
+    sb.written = want;
+}
+void ff12_speedb_report(void)
+{
+    if (!sb.init || !ff12_speedb_live) return;
+    LOG("SPEED: %llu rendered frames, %.0f logic steps (A x B summed); frames by k: 1.0 %llu, 1.5 %llu, 2.0 %llu, "
+        "2.5 %llu, 3.0+ %llu\n", (unsigned long long)sb.frames, sb.steps, (unsigned long long)sb.n_k[2],
+        (unsigned long long)sb.n_k[3], (unsigned long long)sb.n_k[4], (unsigned long long)sb.n_k[5],
+        (unsigned long long)(sb.n_k[6] + sb.n_k[7]));
+}
+void hle_pack_pace(uint64_t vtime)                 /* (core idle points: every guest thread waits) */
+{
+    (void)vtime;
+    if (ff12_speedb_live) ff12_speedb_update(0);
+}
+
 
 /* Defaults reset 2026-10-23: the tuned switches' defaults are in ff12_defaults.h (a "default" below is the value
    before the reset where the switch is listed there); the effective values are logged at boot (CONFIG, ff12_config).
@@ -1167,6 +1311,14 @@ static void ff12_config(void)
 {
     extern int ff12_clutbox, ff12_uinative, ff12_shufhle;
     int ff12_shufhle_on(void);
+    int gs_eff = ff12_gamespeed;                     /* --gamespeed N[@F]: as hle_pack_pace resolves it */
+    long long gs_from = ff12_gamespeed_from;
+    int cu_eff = cfg_o(ff12_catchup, "FF12_CATCHUP", FF12_DEF_CATCHUP);   /* --catchup K */
+    if (gs_eff < 0) {
+        const char *g = getenv("FF12_GAMESPEED");
+        gs_eff = g ? atoi(g) : FF12_DEF_GAMESPEED;
+        gs_from = g && strchr(g, '@') ? atoll(strchr(g, '@') + 1) : 0;
+    }
     extern int ff12_gpu_rtsync, ff12_native_vs_opt, ff12_native2_opt, ff12_gpu_busy_opt, ff12_gpu_lazywt, ff12_texpool,
         ff12_gsmem, ff12_gpu_clutrun, ff12_gpu_keynorm, ff12_gpu_reint, ff12_intake, ff12_intake_mb,
         ff12_gpu_shuffle_opt, ff12_gpu_zalways_opt, ff12_native6e8_opt, ff12_gpu_onepass, ff12_texmgr, ff12_gpu_twopass,
@@ -1192,7 +1344,7 @@ static void ff12_config(void)
     LOG("CONFIG: rtsync=%d nativevs=%d native2=%d gpubusy=%d gsthread=%d lazywt=%d texpool=%d gsmem=%d clutrun=%d "
         "keynorm=%d%s gpureint=%d intake=%d intakemb=%d shuffle=%d zalways=%d native6e8=%d gfxbatch=%d onepass=%d "
         "texmgr=%d twopass=%d b2=%d fontcache=%d glyphbatch=%d uppart=%d selfcopy=%d csm2ovl=%d vif1fast=%d "
-        "vif1fastmask=%d n2neon=%d lmask=%d shufsweep=%d cenv=%d cenvn=%d c3=%d postn=%d clutatlas=%d dmaoff=%d cchar=%d cchar3=%d clutfast=%d fxmemo=%d rbdefer=%d dofrt=%d c3l=%d dstencil=%d clutbox=%d lazyup=%d silh=%d n2rn=%d uinative=%d twopass2=%d shufhle=%d\n",
+        "vif1fastmask=%d n2neon=%d lmask=%d shufsweep=%d cenv=%d cenvn=%d c3=%d postn=%d clutatlas=%d dmaoff=%d cchar=%d cchar3=%d clutfast=%d fxmemo=%d rbdefer=%d dofrt=%d c3l=%d dstencil=%d clutbox=%d lazyup=%d silh=%d n2rn=%d uinative=%d twopass2=%d shufhle=%d gamespeed=%d@%lld catchup=%d\n",
         ff12_gpu_rtsync, nvs, cfg_e(ff12_native2_opt, "FF12_NATIVE2"), ff12_gpu_busy_opt, ff12_gfxq_on,
         cfg_b(ff12_gpu_lazywt, "FF12_LAZYWT", FF12_DEF_LAZYWT), cfg_o(ff12_texpool, "FF12_TEXPOOL", FF12_DEF_TEXPOOL),
         cfg_o(ff12_gsmem, "FF12_GSMEM", FF12_DEF_GSMEM), cfg_b(ff12_gpu_clutrun, "FF12_CLUTRUN", FF12_DEF_CLUTRUN),
@@ -1214,7 +1366,7 @@ static void ff12_config(void)
         (ff12_gpu_c3l_on(), ff12_c3l), (ff12_gpu_dstencil_on(), ff12_dstencil),
         cfg_o(ff12_clutbox, "FF12_CLUTBOX", FF12_DEF_CLUTBOX),
         (ff12_gpu_lazyup_on(), ff12_lazyup), cfg_o(ff12_silh_opt, "FF12_SILH", FF12_DEF_SILH), cfg_o(ff12_n2rn_opt, "FF12_N2RN", FF12_DEF_N2RN),
-        cfg_o(ff12_uinative, "FF12_UINATIVE", FF12_DEF_UINATIVE), (ff12_gpu_twopass2_on(), ff12_twopass2), (ff12_shufhle_on(), ff12_shufhle));
+        cfg_o(ff12_uinative, "FF12_UINATIVE", FF12_DEF_UINATIVE), (ff12_gpu_twopass2_on(), ff12_twopass2), (ff12_shufhle_on(), ff12_shufhle), gs_eff, gs_from, cu_eff);
 }
 #ifdef HLE_VITA
 /* the core's Vita options this game defaults (defaults reset 2026-10-23; args.txt overrides them: --paced 0,
@@ -1240,6 +1392,8 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     if (!strcmp(argv[*i], "--n2rn") && *i + 1 < argc) { ff12_n2rn_opt = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--silh") && *i + 1 < argc) { ff12_silh_opt = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--clutbox") && *i + 1 < argc) { extern int ff12_clutbox; ff12_clutbox = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--gamespeed") && *i + 1 < argc) { gamespeed_parse(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--catchup") && *i + 1 < argc) { ff12_catchup = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--uinative") && *i + 1 < argc) { extern int ff12_uinative; ff12_uinative = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--twopass2") && *i + 1 < argc) { extern int ff12_twopass2; ff12_twopass2 = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--shufhle") && *i + 1 < argc) { extern int ff12_shufhle; ff12_shufhle = atoi(argv[++*i]); return 1; }
