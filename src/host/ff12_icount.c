@@ -30,6 +30,7 @@ uint64_t ff12_ic_read(void)
 }
 
 /* the window's state for this vblank (called before each counted piece) */
+static uint64_t ic_zero(void) { return 0; }
 int ff12_ic_state(void)
 {
     if (ff12_ic_on < 0) {
@@ -68,7 +69,7 @@ int ff12_ic_state(void)
                 vif / nf / 1e6, (unsigned long long)ff12_ic_n_all, (gs + vif) / nf / 1e6);
             /* the game thread's own part (pack dmaoff): everything counted since the window opened less the graphics
                threads' pieces; the DMA model = the kicks (core hle_dma_icread) less the VIF1 / GS work inside them */
-            hle_dma_icread = NULL;
+            hle_dma_icread = ic_zero;                 /* (not NULL: this may run inside a kick, which reads it again) */
             uint64_t total = ff12_ic_read() - t_start, pr = ff12_ic_pair,
                      cdo = ff12_ic_cenvdo + ff12_ic_n_cenvdo * pr,   /* (--cenv records done here: VIF1-side work) */
                      dma = hle_dma_ic - hle_dma_ic_n * pr - ff12_ic_all - ff12_ic_n_all * pr - cdo,

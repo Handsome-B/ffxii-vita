@@ -95,6 +95,9 @@
 #define FF12_DEF_CLUTNAT     0    /* --clutnat      FF12_CLUTNAT (native env batches kept over GS CLUT loads; exact) */
 #define FF12_DEF_SILH        0    /* --silh         FF12_SILH (with --cchar 1: the light masks' caster silhouettes from the arena) */
 #ifndef HLE_VITA
+#define FF12_DEF_SHUFHLE     0    /* --shufhle      FF12_SHUFHLE (the light masks' shuffle-sweep kicks made natively; exact) */
+#endif
+#ifndef HLE_VITA
 #define FF12_DEF_UINATIVE    0    /* --uinative     FF12_UINATIVE (the UI sprite expander family's packets: CLUT loads
                                      owed and named, tags decoded in one go; exact) */
 #endif
@@ -124,6 +127,7 @@
 #define FF12_DEF_N2RN         1    /* --n2rn    (renormalising skins on mode 2; golden 3 f7500 27.1 -> 29.6 %, f2700 +3 %; user QA OK) */
 #define FF12_DEF_UINATIVE     1    /* --uinative (UI expander packets in one go; menu 59.3 -> 64.2 %, license board 40.1 -> 43.4 %; 6 shots identical) */
 #define FF12_DEF_TWOPASS2     3    /* --twopass2 (2026-10-28 device: GPU busy -5..-9 %, hall -4 %, opening -2 %; 4 fight shots identical; user watched) */
+#define FF12_DEF_SHUFHLE      2    /* --shufhle (light-mask sweep native; needs core safept; device bridge CS 48.7 -> 50.6 %, exact) */
 #else
 #define FF12_DEF_DMAOFF       0
 #define FF12_DEF_RCLIP        0

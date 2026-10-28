@@ -646,6 +646,7 @@ void ff12_frame_block(uint64_t prev, uint64_t frame)
 {
     GS_UI_SETTLE();                                /* (--uinative: owed CLUT loads done before the vblank's work) */
     ff12_gs_ev++;                                  /* (B2: GS-side work) */
+    { void ff12_shufhle_tick(void); ff12_shufhle_tick(); }   /* (--shufhle: its counters, host RAM hashes) */
     if (ff12_gsp_on) ff12_gsp_tick(frame);         /* (--gsprog: windows of the GS side's vblanks) */
     if (hle_frame % 50 == 0) ff12_intake_log();
 #ifndef HLE_VITA
@@ -878,6 +879,13 @@ int ff12_shadows_off(void) { return !shadows_on(); }
 void fn_00380710__guest(R5900Ctx *c);
 HLE_FN(ff12_shadow_masks)
 {
+#ifndef HLE_VITA
+    if (shadows_on() && !getenv("FF12_COBS")) {    /* (host FF12_ICOUNT: the call's instructions, ff12_shufhle.c) */
+        void ff12_shufhle_masks(R5900Ctx *c, void (*guest)(R5900Ctx *));
+        ff12_shufhle_masks(c, GUEST_FN(ff12_shadow_masks));
+        return;
+    }
+#endif
     if (shadows_on()) { FF12_COBS_GUEST(ff12_shadow_masks, COBS_SHADOW); return; }   /* (host FF12_COBS: observed) */
     static uint64_t n;
     if (n++ % 600 == 0)
@@ -962,7 +970,27 @@ HLE_FN(ff12_c_texbind)
 #endif
     if (cut) ff12_cenv_bind_end(ctx, wp);
 }
-FF12_COBS_HOOK(ff12_c_kick, COBS_KICK)             /* 0025d518 packet kick (every builder's chunk) */
+/* 0025d518 packet kick (every builder's chunk); --shufhle (ff12_shufhle.c): a light mask's shuffle-sweep kick made
+   natively */
+int ff12_shufhle_on(void);
+int ff12_shufhle_kick(R5900Ctx *c, void (*guest)(R5900Ctx *));
+void ff12_shufhle_orig(R5900Ctx *c, void (*guest)(R5900Ctx *));
+void GUEST_FN(ff12_c_kick)(R5900Ctx *c);
+HLE_FN(ff12_c_kick)
+{
+    static int on = -1, obs;                       /* (host FF12_COBS observes the kicks: the original then) */
+    if (on < 0) {
+#ifndef HLE_VITA
+        obs = getenv("FF12_COBS") != NULL;
+#endif
+        on = ff12_shufhle_on() && !obs;
+    }
+    if (on && ff12_shufhle_kick(c, GUEST_FN(ff12_c_kick))) return;
+#ifndef HLE_VITA
+    if (!on && !obs) { ff12_shufhle_orig(c, GUEST_FN(ff12_c_kick)); return; }   /* (FF12_ICOUNT) */
+#endif
+    FF12_COBS_GUEST(ff12_c_kick, COBS_KICK);
+}
 FF12_COBS_HOOK(ff12_c_caster, COBS_CASTER)         /* 0037f5f8 one shadow caster's silhouette */
 FF12_COBS_HOOK(ff12_c_proj, COBS_PROJ)             /* 0026c510 shadow projection onto the receivers */
 
@@ -1137,7 +1165,8 @@ static int cfg_b(int v, const char *n, int def) { const char *e = getenv(n); ret
 static int cfg_e(int v, const char *n) { const char *e = getenv(n); return e ? atoi(e) : v > 0 ? v : 0; }
 static void ff12_config(void)
 {
-    extern int ff12_clutbox, ff12_uinative;
+    extern int ff12_clutbox, ff12_uinative, ff12_shufhle;
+    int ff12_shufhle_on(void);
     extern int ff12_gpu_rtsync, ff12_native_vs_opt, ff12_native2_opt, ff12_gpu_busy_opt, ff12_gpu_lazywt, ff12_texpool,
         ff12_gsmem, ff12_gpu_clutrun, ff12_gpu_keynorm, ff12_gpu_reint, ff12_intake, ff12_intake_mb,
         ff12_gpu_shuffle_opt, ff12_gpu_zalways_opt, ff12_native6e8_opt, ff12_gpu_onepass, ff12_texmgr, ff12_gpu_twopass,
@@ -1163,7 +1192,7 @@ static void ff12_config(void)
     LOG("CONFIG: rtsync=%d nativevs=%d native2=%d gpubusy=%d gsthread=%d lazywt=%d texpool=%d gsmem=%d clutrun=%d "
         "keynorm=%d%s gpureint=%d intake=%d intakemb=%d shuffle=%d zalways=%d native6e8=%d gfxbatch=%d onepass=%d "
         "texmgr=%d twopass=%d b2=%d fontcache=%d glyphbatch=%d uppart=%d selfcopy=%d csm2ovl=%d vif1fast=%d "
-        "vif1fastmask=%d n2neon=%d lmask=%d shufsweep=%d cenv=%d cenvn=%d c3=%d postn=%d clutatlas=%d dmaoff=%d cchar=%d cchar3=%d clutfast=%d fxmemo=%d rbdefer=%d dofrt=%d c3l=%d dstencil=%d clutbox=%d lazyup=%d silh=%d n2rn=%d uinative=%d twopass2=%d\n",
+        "vif1fastmask=%d n2neon=%d lmask=%d shufsweep=%d cenv=%d cenvn=%d c3=%d postn=%d clutatlas=%d dmaoff=%d cchar=%d cchar3=%d clutfast=%d fxmemo=%d rbdefer=%d dofrt=%d c3l=%d dstencil=%d clutbox=%d lazyup=%d silh=%d n2rn=%d uinative=%d twopass2=%d shufhle=%d\n",
         ff12_gpu_rtsync, nvs, cfg_e(ff12_native2_opt, "FF12_NATIVE2"), ff12_gpu_busy_opt, ff12_gfxq_on,
         cfg_b(ff12_gpu_lazywt, "FF12_LAZYWT", FF12_DEF_LAZYWT), cfg_o(ff12_texpool, "FF12_TEXPOOL", FF12_DEF_TEXPOOL),
         cfg_o(ff12_gsmem, "FF12_GSMEM", FF12_DEF_GSMEM), cfg_b(ff12_gpu_clutrun, "FF12_CLUTRUN", FF12_DEF_CLUTRUN),
@@ -1185,7 +1214,7 @@ static void ff12_config(void)
         (ff12_gpu_c3l_on(), ff12_c3l), (ff12_gpu_dstencil_on(), ff12_dstencil),
         cfg_o(ff12_clutbox, "FF12_CLUTBOX", FF12_DEF_CLUTBOX),
         (ff12_gpu_lazyup_on(), ff12_lazyup), cfg_o(ff12_silh_opt, "FF12_SILH", FF12_DEF_SILH), cfg_o(ff12_n2rn_opt, "FF12_N2RN", FF12_DEF_N2RN),
-        cfg_o(ff12_uinative, "FF12_UINATIVE", FF12_DEF_UINATIVE), (ff12_gpu_twopass2_on(), ff12_twopass2));
+        cfg_o(ff12_uinative, "FF12_UINATIVE", FF12_DEF_UINATIVE), (ff12_gpu_twopass2_on(), ff12_twopass2), (ff12_shufhle_on(), ff12_shufhle));
 }
 #ifdef HLE_VITA
 /* the core's Vita options this game defaults (defaults reset 2026-10-23; args.txt overrides them: --paced 0,
@@ -1213,6 +1242,7 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     if (!strcmp(argv[*i], "--clutbox") && *i + 1 < argc) { extern int ff12_clutbox; ff12_clutbox = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--uinative") && *i + 1 < argc) { extern int ff12_uinative; ff12_uinative = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--twopass2") && *i + 1 < argc) { extern int ff12_twopass2; ff12_twopass2 = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--shufhle") && *i + 1 < argc) { extern int ff12_shufhle; ff12_shufhle = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--c3l") && *i + 1 < argc) { ff12_c3l = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--dstencil") && *i + 1 < argc) { ff12_dstencil = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--dofrt") && *i + 1 < argc) { extern int ff12_dofrt; ff12_dofrt = atoi(argv[++*i]); return 1; }
