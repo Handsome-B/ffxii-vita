@@ -30,7 +30,9 @@
 #define FF12_DEF_ONEPASS      1    /* --onepass */
 #define FF12_DEF_TEXMGR       2    /* --texmgr       FF12_TEXMGR */
 #define FF12_DEF_TWOPASS      3    /* --twopass */
+#ifndef HLE_VITA
 #define FF12_DEF_TWOPASS2     0    /* --twopass2     FF12_TWOPASS2 (faster two-pass orderings, NOT exact: an experiment) */
+#endif
 #define FF12_DEF_B2           2    /* --b2           FF12_B2 */
 #define FF12_DEF_FONTCACHE    2    /* --fontcache    FF12_FONTCACHE */
 #ifndef HLE_VITA
@@ -121,6 +123,7 @@
 #define FF12_DEF_C3L          3    /* --c3l     (the 256 light mask in the atlas; fight 30.8 -> 33.6 %; shadow edges <= 6 levels) */
 #define FF12_DEF_N2RN         1    /* --n2rn    (renormalising skins on mode 2; golden 3 f7500 27.1 -> 29.6 %, f2700 +3 %; user QA OK) */
 #define FF12_DEF_UINATIVE     1    /* --uinative (UI expander packets in one go; menu 59.3 -> 64.2 %, license board 40.1 -> 43.4 %; 6 shots identical) */
+#define FF12_DEF_TWOPASS2     3    /* --twopass2 (2026-10-28 device: GPU busy -5..-9 %, hall -4 %, opening -2 %; 4 fight shots identical; user watched) */
 #else
 #define FF12_DEF_DMAOFF       0
 #define FF12_DEF_RCLIP        0
