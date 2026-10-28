@@ -6474,10 +6474,27 @@ void ff12_gpu_flush(void)
                         if (ix) {
                             gs_mem_need(tb, tbw_, tps, x0, y0, x1 - x0, y1 - y0);
                             gs_decode_index(tps, tb, tbw_, x0, y0, x1 - x0, y1 - y0, ix, x1 - x0);
-                            int bad = 0, fx = -1, fy = -1;
+                            /* --glyphbatch: the batch's draws sample only the pages of tfr_pm (each draw clamped to
+                               its own rectangle); the union's other pages are not decoded and not drawn from: their
+                               differences are counted apart (tc_unsampled), not as stale texels */
+                            int ppw_, pph_, bad = 0, fx = -1, fy = -1;
+                            psm_page(tps, &ppw_, &pph_);
+                            const int pgx_ = (tw + ppw_ - 1) / ppw_;
+                            static uint64_t tc_unsampled, tc_unsampled_b;
+                            int nun = 0;
                             for (int yy = y0; yy < y1; yy++)
                                 for (int xx = x0; xx < x1; xx++)
-                                    if (ix[(size_t)(yy - y0) * (x1 - x0) + (xx - x0)] != c->px[(size_t)yy * c->w + xx]) { if (!bad++) { fx = xx; fy = yy; } }
+                                    if (ix[(size_t)(yy - y0) * (x1 - x0) + (xx - x0)] != c->px[(size_t)yy * c->w + xx]) {
+                                        if (!tfr_pg(yy / pph_ * pgx_ + xx / ppw_)) { nun++; continue; }
+                                        if (!bad++) { fx = xx; fy = yy; }
+                                    }
+                            if (nun) {
+                                tc_unsampled += (uint64_t)nun; tc_unsampled_b++;
+                                if (tc_unsampled_b <= 3 || tc_unsampled_b % 50 == 0)
+                                    LOG("TEXCHECK-UNSAMPLED f%llu: TEX0 %09llx: %d texels differ in pages no draw of the batch samples (--glyphbatch: not decoded, not drawn; %llu in %llu batches so far)\n",
+                                        (unsigned long long)hle_frame, (unsigned long long)(k->tex0 & 0x3FFFFFFFFull), nun,
+                                        (unsigned long long)tc_unsampled, (unsigned long long)tc_unsampled_b);
+                            }
                             static int lim = 400;
                             if (bad && lim > 0) {
                                 lim--;
