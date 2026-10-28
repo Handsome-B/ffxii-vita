@@ -32,7 +32,9 @@
 #define FF12_DEF_TWOPASS      3    /* --twopass */
 #define FF12_DEF_B2           2    /* --b2           FF12_B2 */
 #define FF12_DEF_FONTCACHE    2    /* --fontcache    FF12_FONTCACHE */
-#define FF12_DEF_GLYPHBATCH   1    /* --glyphbatch   FF12_GLYPHBATCH */
+#ifndef HLE_VITA
+#define FF12_DEF_GLYPHBATCH   1    /* --glyphbatch   FF12_GLYPHBATCH (the Vita: 2) */
+#endif
 #define FF12_DEF_UPPART       1    /* --uppart       FF12_UPPART */
 #define FF12_DEF_SELFCOPY     1    /* --selfcopy (sceGxm) */
 #define FF12_DEF_CSM2OVL      1    /* --csm2ovl      FF12_CSM2OVL */
@@ -78,16 +80,22 @@
 #else                             /* identical; the host keeps 0) */
 #define FF12_DEF_DOFRT       0
 #endif
+#ifndef HLE_VITA
 #define FF12_DEF_C3L         0    /* --c3l          FF12_C3L (with --c3 2: 1 the 128 x 128 light masks in the atlas too, 2 and the 256 x 256 one; approximate) */
+#endif
 #define FF12_DEF_CLUTBOX     0    /* --clutbox      FF12_CLUTBOX (a CSM1 CLUT load flushes only a batch that can draw on its pages; exact) */
+#ifndef HLE_VITA
 #define FF12_DEF_LAZYUP      0    /* --lazyup       FF12_LAZYUP (bits: 1 a transfer flushes the queued batch only on its pages, 2 direct
                                      updates by a layout index; exact) */
+#endif
 #define FF12_DEF_DSTENCIL    0    /* --dstencil     FF12_DSTENCIL (the dest-alpha soft shadows on the GPU's stencil buffer) */
 #define FF12_DEF_CLUTNAT     0    /* --clutnat      FF12_CLUTNAT (native env batches kept over GS CLUT loads; exact) */
 #define FF12_DEF_SILH        0    /* --silh         FF12_SILH (with --cchar 1: the light masks' caster silhouettes from the arena) */
 #define FF12_DEF_UINATIVE    0    /* --uinative     FF12_UINATIVE (the UI sprite expander family's packets: CLUT loads
                                      owed and named, tags decoded in one go; exact) */
+#ifndef HLE_VITA
 #define FF12_DEF_N2RN        0    /* --n2rn        FF12_N2RN (render mode 2 also for the renormalising skin images; the shader normalises) */
+#endif
 #ifdef HLE_VITA                    /* --c3           FF12_C3: the Vita only (approximate shadows; the host stays */
 #define FF12_DEF_C3           2    /* the exact reference for qc) (2026-10-24) */
 #define FF12_DEF_NCULL        5    /* --ncull        (2026-10-26: native env cull, exact; golden 2 windows -6 %; the */
@@ -104,6 +112,11 @@
    the dialog flicker): */
 #define FF12_DEF_DMAOFF       1    /* --dmaoff  (the cenv sample hash cheaper) */
 #define FF12_DEF_CCHAR3       1    /* --cchar3    FF12_CCHAR3 */
+/* 2026-10-27 night, device A/Bs (bridge fight f12915-15515 2 rounds; cutscene / golden 3 windows neutral): */
+#define FF12_DEF_GLYPHBATCH   2    /* --glyphbatch (HUD glyph runs one batch; fight -0.8 %, 8 shots identical) */
+#define FF12_DEF_LAZYUP       2    /* --lazyup  (direct updates by layout index; fight -6.8 %, 3 rounds; exact) */
+#define FF12_DEF_C3L          3    /* --c3l     (the 256 light mask in the atlas; fight 30.8 -> 33.6 %; shadow edges <= 6 levels) */
+#define FF12_DEF_N2RN         1    /* --n2rn    (renormalising skins on mode 2; golden 3 f7500 27.1 -> 29.6 %, f2700 +3 %; user QA OK) */
 #else
 #define FF12_DEF_DMAOFF       0
 #define FF12_DEF_RCLIP        0
