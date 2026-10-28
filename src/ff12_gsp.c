@@ -26,6 +26,8 @@ static inline uint64_t now_ns(void)
 #ifdef HLE_VITA
     return (uint64_t)sceKernelGetProcessTimeWide() * 1000u;
 #else
+    extern int ff12_gz_ic;                         /* host FF12_GZ_IC=1: the GS thread's instructions, not time */
+    if (ff12_gz_ic) { uint64_t ff12_gz_ic_now(void); return ff12_gz_ic_now(); }
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
     return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec;

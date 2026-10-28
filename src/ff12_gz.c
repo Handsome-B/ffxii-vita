@@ -44,6 +44,7 @@ void ff12_gz_ic_init(void)
     ff12_gz_ic = 1;
     LOG("GSPROF: FF12_GZ_IC: instructions by zone (a read counts %llu)\n", (unsigned long long)gz_pair);
 }
+uint64_t ff12_gz_ic_now(void) { return gz_fd >= 0 ? ic_read() : 0; }   /* (--gsprog's clock under FF12_GZ_IC) */
 static int be_slot = -1, be_prev = -1;
 void ff12_gz_be(int on)
 {

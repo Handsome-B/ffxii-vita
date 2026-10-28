@@ -75,6 +75,9 @@ int ff12_gpu_char_ok(void);                        /* ff12_gpu.c: the GPU path a
 /* a B2 record of kind 4 (ff12_b2.c -> ff12_gpu.c): B2Hdr (u2: the uniforms; pad[0] sub-draws, pad[1] palette floats),
    then CcSub[pad[0]], float pal[pad[1]] */
 typedef struct { uint32_t id, nmat, pal, ni; float skin[4]; } CcSub;   /* pal: its first float in the record's */
+int ff12_b2_silh_target(uint64_t prim);           /* ff12_b2.c (--silh): the call draws a light mask's silhouette */
+void ff12_silh_stats(void);                        /* ff12_native2.c (--silh) */
+extern int ff12_silh_opt;                          /* --silh N (pack_main.c); -1: host FF12_SILH */
 int ff12_b2_char_ok(void);                         /* ff12_b2.c: kind 4 can be made (--b2 2, the GPU, the shader) */
 void ff12_b2_char(uint64_t prim, const BeNative2 *u, uint32_t id, const float *pal, int nmat, const float skin[4],
                   uint32_t nv, uint32_t ni, const float ext[4]);

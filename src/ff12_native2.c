@@ -86,6 +86,61 @@ static int mode2_image(const uint8_t *micro, uint64_t img)
     return v;
 }
 
+/* --silh N (host FF12_SILH; default 0; needs --cchar 1, --native2 4, --b2 2): the shadow system's caster silhouettes
+   (EFFECTS_CENSUS E1b; fn_00380710 -> fn_0037f5f8 -> the character builder fn_0019e198) drawn from the --cchar arena.
+   The 128 x 128 and 256 x 256 light masks re-run each caster's mesh chunks through render mode 2 images that differ
+   from the 14 above only in the skinning module: the normals renormalised after the skinning (rsqrt), rigid / two /
+   three matrices (fe30910e, 5f735e6e, 353017b2, 360412c8, 9c6b5cca at golden 3 f7600; translated, ~10 % of the GS
+   thread there). Positions are skinned as the plain modules do (the matrices' weighted sum, x times mem[31].x), so a
+   call whose target is a silhouette scratch (ff12_b2_silh_target: FRAME 1fc / 1f0 / 1c0, DATE with DATM 0, FBA 1,
+   untextured - its colour is overwritten by the mask's DATE sprite, only the coverage stays) is drawn as --cchar's
+   kind-4 record: the chunk (decoded once, usually the caster's own main-draw chunk) and the pass's palette, skinned on
+   the GPU; the VU1 run and the strips through the GS model are skipped. The colours differ (no renormalisation, the
+   plain lighting): invisible. Other calls of these images (visible models), a chunk --cchar does not take, the bound
+   (a vertex possibly outside the screen box: the microcode would drop its triangles) - the translated program, as
+   before (counted: SILH line every 600 vblanks). */
+int ff12_silh_opt = -1;
+static int silh_state = -1;
+static uint64_t silh_cnt[5];                       /* calls of the variant images, drawn, not a mask target, declined
+                                                      by --cchar, no GPU form */
+static int silh_on(void)
+{
+    if (silh_state >= 0) return silh_state;
+    const char *e = getenv("FF12_SILH");
+    int v = ff12_silh_opt >= 0 ? ff12_silh_opt : e ? atoi(e) : FF12_DEF_SILH;
+    silh_state = v > 0 ? 1 : 0;
+    if (silh_state)
+        LOG("SILH: --silh 1: the light masks' caster silhouettes drawn from the --cchar arena (%s)\n",
+            ff12_cchar_mode() == 1 ? "on" : "needs --cchar 1: off");
+    if (ff12_cchar_mode() != 1) silh_state = 0;
+    return silh_state;
+}
+static const struct { u32 end; uint64_t hash; } skinn_mod[3] = {   /* the renormalising skinning modules */
+    {0x16d, 0x585953646e0fefe5ull},                /* rigid */
+    {0x18c, 0xa5c59f0b789aa84dull},                /* two weighted matrices */
+    {0x1b6, 0x5db0bbdd49946e48ull}};               /* three */
+static int silh_image(const uint8_t *micro, uint64_t img)   /* 1..3: the variant's matrices a vertex; 0 not one */
+{
+    static struct { uint64_t img; int v; } tab[512];   /* (every image seen: one probe a call) */
+    static int ntab;
+    u32 h = (u32)(img ^ (img >> 31)) & 511;
+    for (int j = 0; j < 512 && tab[h].img; j++, h = (h + 1) & 511) if (tab[h].img == img) return tab[h].v;
+    int v = 0;
+    if (fnv(micro + 8 * SETUP_A, 8 * (SETUP_B - SETUP_A)) == H_SETUP && fnv(micro + 8 * LIT_A, 8 * (LIT_B - LIT_A)) == H_LIT)
+        for (int k = 0; k < 3; k++)
+            if (fnv(micro + 8 * SKIN_A, 8 * (skinn_mod[k].end - SKIN_A)) == skinn_mod[k].hash) { v = k + 1; break; }
+    if (img && !tab[h].img && ntab < 448) { tab[h].img = img; tab[h].v = v; ntab++; }
+    return v;
+}
+void ff12_silh_stats(void)
+{
+    if (silh_state <= 0) return;
+    LOG("SILH f%llu: variant-image calls %llu: drawn from the arena %llu; translated: not a mask target %llu, --cchar "
+        "declined %llu, no GPU form %llu\n", (unsigned long long)hle_frame, (unsigned long long)silh_cnt[0],
+        (unsigned long long)silh_cnt[1], (unsigned long long)silh_cnt[2], (unsigned long long)silh_cnt[3],
+        (unsigned long long)silh_cnt[4]);
+}
+
 /* ------------------------------------------------------------------ VU arithmetic as the translator models it */
 static inline u32 *qa(uint8_t *d, u32 qw) { return (u32 *)(d + 16 * (qw & 0x3FF)); }
 static inline float uf(u32 u) { float f; memcpy(&f, &u, 4); return f; }
@@ -1617,7 +1672,18 @@ int ff12_native2_run(R5900VU0 *r, const uint8_t *micro, uint8_t *data, uint64_t 
     if (mode < 1 || mode > 4) return 0;
     if (addr != 0) return 0;
     int bones = mode2_image(micro, img);
-    if (!bones) return 0;
+    if (!bones) {
+        if (silh_state == 0 || !silh_on()) return 0;
+        int sb = silh_image(micro, img);           /* --silh: a light mask's silhouette from the --cchar arena */
+        if (!sb) return 0;
+        silh_cnt[0]++;
+        if (!(mode == 4 && ff12_gpu_on && ff12_gpu_native2_ok())) { silh_cnt[4]++; return 0; }
+        const u32 *tag = qa(data, 31);
+        if (!ff12_b2_silh_target((tag[1] >> 15) & 0x7FF)) { silh_cnt[2]++; return 0; }
+        if (!ff12_cchar_run(data, sb, 0, kick)) { silh_cnt[3]++; return 0; }
+        silh_cnt[1]++;
+        return 1;
+    }
     (void)r;
     {   /* debug: FF12_N2DBG=<from frame>: the parameter quadwords of the first calls */
         static long long from = -2;

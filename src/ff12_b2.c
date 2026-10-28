@@ -606,6 +606,20 @@ int ff12_b2_cenv(const BeNative *u0, const CenvRef *ref, int nref, uint32_t nv, 
    the uniforms and room allow; the sub-draw carries the chunk id, its palette and skin parameters; ext: the chunk's S/T
    extents (Q = 1, as ff12_b2_m2 takes its vertices') */
 int ff12_b2_char_ok(void) { return b2_state >= 2 && ff12_gpu_on && ff12_gpu_char_ok(); }
+/* --silh (ff12_native2.c): the call's target from the register shadow is a light mask's silhouette scratch - FRAME
+   1fc / 1f0 / 1c0 (the 64 / 128 / 256 masks), the destination alpha test on with DATM 0, FBA 1, untextured: a draw
+   whose colour the mask's DATE sprite overwrites (only the coverage, the alpha MSB, is kept) */
+int ff12_b2_silh_target(uint64_t prim)
+{
+    if (b2_state < 2) return 0;
+    int ctxt = (br.prmodecont & 1) ? (int)((prim >> 9) & 1) : (int)((br.prmode >> 9) & 1);
+    uint64_t attr = (br.prmodecont & 1) ? prim : br.prmode;
+    if (attr & 16) return 0;
+    uint32_t fbp = (uint32_t)(br.frame[ctxt] & 0x1FF);
+    if (fbp != 0x1fc && fbp != 0x1f0 && fbp != 0x1c0) return 0;
+    if (((br.test[ctxt] >> 14) & 3) != 1) return 0;
+    return (int)(br.fba[ctxt] & 1);
+}
 void ff12_b2_char(uint64_t prim, const BeNative2 *u0, uint32_t id, const float *pal, int nmat, const float skin[4],
                   uint32_t nv, uint32_t ni, const float ext[4])
 {
