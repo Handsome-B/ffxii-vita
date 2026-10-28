@@ -7798,8 +7798,11 @@ int ff12_gpu_c3l_on(void)                          /* the --c3l level in effect 
     return ff12_c3l > 0 && ff12_c3 == 2 ? ff12_c3l : 0;
 }
 /* a light-mask chain's target by FRAME: its size (64, 128 or 256) for the scratch (1fc / 1f0 / 1c0), minus that for the
-   mask (1fe / 1f8 / 1e0); 0 none. The 128 x 128 pair only with --c3l 1, the 256 x 256 one with --c3l 2 */
+   mask (1fe / 1f8 / 1e0); 0 none. The 128 x 128 pair with --c3l 1 / 2, the 256 x 256 one with --c3l 2 / 3 (3: that one
+   alone - on the Vita the 128 pair's atlas costs more than it saves, the 256 one pays) */
 static int c3l_c = -1;
+#define C3L_128 (c3l_c == 1 || c3l_c == 2)
+#define C3L_256 (c3l_c >= 2)
 static inline int c3b_kind(uint64_t frame)
 {
     uint32_t fbp = (uint32_t)(frame & 511), fbw = (uint32_t)((frame >> 16) & 63);
@@ -7807,8 +7810,8 @@ static inline int c3b_kind(uint64_t frame)
     if (fbw != 2 && fbw != 4) return 0;
     if (c3l_c < 0) c3l_c = ff12_gpu_c3l_on();
     if (!c3l_c) return 0;
-    if (fbw == 4) return c3l_c < 2 ? 0 : fbp == 0x1c0 ? 256 : fbp == 0x1e0 ? -256 : 0;
-    return fbp == 0x1f0 ? 128 : fbp == 0x1f8 ? -128 : 0;
+    if (fbw == 4) return !C3L_256 ? 0 : fbp == 0x1c0 ? 256 : fbp == 0x1e0 ? -256 : 0;
+    return !C3L_128 ? 0 : fbp == 0x1f0 ? 128 : fbp == 0x1f8 ? -128 : 0;
 }
 /* the mask's TEX0 (TBP TBW PSM TW TH) as the projection samples it: 1fe / 1f8 / 1e0, CT32, sz x sz */
 static inline uint64_t c3b_mtex(int sz)
@@ -7852,8 +7855,9 @@ static inline void c3b_note(uint64_t frame)       /* a draw's FRAME (key_cur) */
     c3b_open = 1;
     c3b_cur = -1;
     if (!c3b_a && !c3b_fail) {
-        if (ff12_gpu_c3l_on()) { c3b_cell = 128 + C3B_GAP; C3B_W = 4 * c3b_cell; C3B_H = 2 * c3b_cell; }
-        if (ff12_gpu_c3l_on() >= 2) C3B_H += 256 + C3B_GAP;   /* (the big slot) */
+        if (c3l_c < 0) c3l_c = ff12_gpu_c3l_on();
+        if (C3L_128) { c3b_cell = 128 + C3B_GAP; C3B_W = 4 * c3b_cell; C3B_H = 2 * c3b_cell; }
+        if (C3L_256) { C3B_H += 256 + C3B_GAP; if (C3B_W < 256 + C3B_GAP) C3B_W = 256 + C3B_GAP; }   /* (the big slot) */
         c3b_a = c3b_new(); c3b_b = c3b_new();
         if (!c3b_a || !c3b_b) { c3b_fail = 1; LOG("C3: --c3 2: no mask atlas (%d x %d): the masks drawn as before\n", C3B_W, C3B_H); }
     }
@@ -7977,7 +7981,7 @@ static void c3b_miss(const void *kp)               /* a draw sampling 1fe as a t
 {
     const Key *k = kp;
     uint32_t pg = (uint32_t)((k->tex0 & 0x3FFF) >> 5), tbw = (uint32_t)((k->tex0 >> 14) & 63);
-    if (c3b_cur >= 0 && ((pg - 0x1feu < 2u && tbw == 1) || (c3l_c > 0 && pg - 0x1f8u < 4u && tbw == 2))) c3b_st[8]++;
+    if (c3b_cur >= 0 && ((pg - 0x1feu < 2u && tbw == 1) || (C3L_128 && pg - 0x1f8u < 4u && tbw == 2))) c3b_st[8]++;
 }
 /* the waiting slots' phase (post: after the shuffle or not) replayed into atlas B, a draw per key */
 static void c3b_replay(int post, const int *todo)
@@ -8185,8 +8189,8 @@ static int c3_add(uint32_t prim, int ctxt, const BeNative *u0, const VtxN *v, in
     int type = (int)(prim & 7), ntri = type == 3 ? nv / 3 : nv - 2;
     if (ntri <= 0 || !(prim & 16)) return 0;
     if (ff12_c3 == 2 && (gs_regs.tex0[ctxt] & 0x3FFFFFFFFull) != 0x198007fc0ull &&
-        (c3l_c <= 0 || (gs_regs.tex0[ctxt] & 0x3FFFFFFFFull) != c3b_mtex(128)) &&
-        (c3l_c < 2 || (gs_regs.tex0[ctxt] & 0x3FFFFFFFFull) != c3b_mtex(256))) {
+        (!C3L_128 || (gs_regs.tex0[ctxt] & 0x3FFFFFFFFull) != c3b_mtex(128)) &&
+        (!C3L_256 || (gs_regs.tex0[ctxt] & 0x3FFFFFFFFull) != c3b_mtex(256))) {
         c3b_st[10]++;                              /* (--c3 2, below; counted: another texture) */
         return 0;
     }
