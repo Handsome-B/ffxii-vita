@@ -91,8 +91,10 @@
 #define FF12_DEF_DSTENCIL    0    /* --dstencil     FF12_DSTENCIL (the dest-alpha soft shadows on the GPU's stencil buffer) */
 #define FF12_DEF_CLUTNAT     0    /* --clutnat      FF12_CLUTNAT (native env batches kept over GS CLUT loads; exact) */
 #define FF12_DEF_SILH        0    /* --silh         FF12_SILH (with --cchar 1: the light masks' caster silhouettes from the arena) */
+#ifndef HLE_VITA
 #define FF12_DEF_UINATIVE    0    /* --uinative     FF12_UINATIVE (the UI sprite expander family's packets: CLUT loads
                                      owed and named, tags decoded in one go; exact) */
+#endif
 #ifndef HLE_VITA
 #define FF12_DEF_N2RN        0    /* --n2rn        FF12_N2RN (render mode 2 also for the renormalising skin images; the shader normalises) */
 #endif
@@ -117,6 +119,7 @@
 #define FF12_DEF_LAZYUP       2    /* --lazyup  (direct updates by layout index; fight -6.8 %, 3 rounds; exact) */
 #define FF12_DEF_C3L          3    /* --c3l     (the 256 light mask in the atlas; fight 30.8 -> 33.6 %; shadow edges <= 6 levels) */
 #define FF12_DEF_N2RN         1    /* --n2rn    (renormalising skins on mode 2; golden 3 f7500 27.1 -> 29.6 %, f2700 +3 %; user QA OK) */
+#define FF12_DEF_UINATIVE     1    /* --uinative (UI expander packets in one go; menu 59.3 -> 64.2 %, license board 40.1 -> 43.4 %; 6 shots identical) */
 #else
 #define FF12_DEF_DMAOFF       0
 #define FF12_DEF_RCLIP        0
