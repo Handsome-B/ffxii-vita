@@ -30,6 +30,7 @@
 #define FF12_DEF_ONEPASS      1    /* --onepass */
 #define FF12_DEF_TEXMGR       2    /* --texmgr       FF12_TEXMGR */
 #define FF12_DEF_TWOPASS      3    /* --twopass */
+#define FF12_DEF_TWOPASS2     0    /* --twopass2     FF12_TWOPASS2 (faster two-pass orderings, NOT exact: an experiment) */
 #define FF12_DEF_B2           2    /* --b2           FF12_B2 */
 #define FF12_DEF_FONTCACHE    2    /* --fontcache    FF12_FONTCACHE */
 #ifndef HLE_VITA

@@ -4890,6 +4890,33 @@ static int two_pass(const Key *k)
     int p2 = key_pass2(k);
     return p2 && !key_onepass(k, p2);
 }
+/* --twopass2 N (host FF12_TWOPASS2=N, default 0): faster orderings of the two-pass alpha tests, NOT exact (they change
+   pixels only where a draw's own primitives overlap, or where a failing pixel lies exactly at the depth already in the
+   buffer; an experiment for the user's visual judgement). Bits:
+   1 (back-ends): the second pass's depth test strict where the first pass wrote depth - GEQUAL as GREATER, ALWAYS as
+     NOTEQUAL (GREATER already is): the pixels the first pass drew hold the fragment's own depth, so the second pass
+     rejects them in the depth test before shading (today it shades them again and then discards / keeps them). Exact
+     for ZB_ONLY (an equal depth written again is the same depth); FB_ONLY / RGB_ONLY lose a failing pixel exactly
+     coplanar with what is there.
+   2 (front end): a two-pass batch is not split into runs (nor flushed) at soft boundaries (CLUT loads that change
+     nothing, key normalisation): its later primitives join the run, so the back-end draws the first pass of all of
+     them, then the second pass of all (the --cchar path's order). Where a later primitive overlaps an earlier one's
+     failing pixels the later one now wins over them (the fringe order). */
+int ff12_twopass2 = -1;
+int ff12_gpu_twopass2_on(void)
+{
+    if (ff12_twopass2 < 0) { const char *e = getenv("FF12_TWOPASS2"); ff12_twopass2 = e ? atoi(e) : FF12_DEF_TWOPASS2; }
+    return ff12_twopass2 > 0;
+}
+static uint64_t cnt_tp2_soft;                      /* --twopass2 2: soft boundaries a two-pass batch went on over */
+/* a two-pass batch that has to keep its primitives' order at soft boundaries (runs / flushes): not with --twopass2 2 */
+static int two_pass_ord(const Key *k)
+{
+    if (!two_pass(k)) return 0;
+    if (ff12_twopass2 < 0) ff12_gpu_twopass2_on();
+    if (ff12_twopass2 & 2) { cnt_tp2_soft++; return 0; }
+    return 1;
+}
 
 /* ---- why batches end (flushes by reason; the reason is set just before the flush call) */
 static const char *const fr_name[FR_N] = {"other", "key", "full", "GS->native", "native->GS", "native kind",
@@ -5685,7 +5712,7 @@ int ff12_gpu_pending_clut(void)
 {
     if (!nbv && !nnv) return 0;
     if (bkey_nat_tex()) {                          /* --clutnat: its palette is its own */
-        if (two_pass(&bkey)) {
+        if (two_pass_ord(&bkey)) {
             if (!(clutrun_on() || keynorm_on())) return 1;
             cnt_cn_soft++;
             ff12_gpu_soft_boundary();
@@ -5693,7 +5720,7 @@ int ff12_gpu_pending_clut(void)
         cnt_cn_chg++;
         return 0;
     }
-    if (!keynorm_on() || !bkey_ok || two_pass(&bkey)) return 1;   /* (a two-pass batch: flushed as before) */
+    if (!keynorm_on() || !bkey_ok || two_pass_ord(&bkey)) return 1;   /* (a two-pass batch: flushed as before) */
     if (!(bkey.prim_bits & 16)) return 0;
     if (bkey.clut_ver == CA_MARK) { cnt_ca_kept++; return 0; }
     int psm = (int)((bkey.tex0 >> 20) & 63);
@@ -6925,7 +6952,7 @@ static void key_soft(void)
     bkr_gen = kc_gen;
     if (!memcmp(&kcr, &bkr, sizeof kcr)) return;
     bkr = kcr;
-    if (two_pass(&bkey)) { cnt_ksoft++; ff12_gpu_soft_boundary(); }
+    if (two_pass_ord(&bkey)) { cnt_ksoft++; ff12_gpu_soft_boundary(); }
 }
 static void key_cur(Key *k, uint32_t prim, int ctxt)
 {
@@ -7304,7 +7331,7 @@ int ff12_gpu_pending_overlaps(uint32_t page, int npages)
     if (!bkey_ok) return 1;
     uint32_t fbp = (uint32_t)(bkey.frame & 511), fbw = (uint32_t)((bkey.frame >> 16) & 63);
     uint32_t span = (fbw ? fbw : 1) * (RT_H / 32);
-    if (two_pass(&bkey) && (nnv || bb_x0 < -1e8f) && !(nnv && clutrun_on() && sg_n < MAX_RUN - 1)) {
+    if (two_pass_ord(&bkey) && (nnv || bb_x0 < -1e8f) && !(nnv && clutrun_on() && sg_n < MAX_RUN - 1)) {
         po_why[0]++;                               /* no box to keep apart (native / clip-space vertices) */
         return 1;
     }
@@ -7350,7 +7377,7 @@ int ff12_gpu_pending_overlaps_box(uint32_t page, int npages, int *why)
     if (!bkey_ok) { *why = 1; return 1; }
     uint32_t fbp = (uint32_t)(bkey.frame & 511), fbw = (uint32_t)((bkey.frame >> 16) & 63);
     uint32_t span = (fbw ? fbw : 1) * (RT_H / 32);
-    if (two_pass(&bkey) && (nnv || bb_x0 < -1e8f) && !(nnv && clutrun_on() && sg_n < MAX_RUN - 1)) { *why = 1; return 1; }
+    if (two_pass_ord(&bkey) && (nnv || bb_x0 < -1e8f) && !(nnv && clutrun_on() && sg_n < MAX_RUN - 1)) { *why = 1; return 1; }
     if ((bkey.prim_bits & 16) && ((((uint32_t)(bkey.tex0 & 0x3FFF) >> 5) - fbp) & 511) < span) {
         if (bkey_nat_tex()) cnt_cn_ovl++;          /* (--clutnat) */
         else { *why = 2; return 1; }
@@ -7382,7 +7409,7 @@ int ff12_gpu_pending_overlaps_box(uint32_t page, int npages, int *why)
 /* the queued batch stays queued over a CLUT load that changed nothing (after ff12_gpu_pending_overlaps said 0) */
 void ff12_gpu_soft_boundary(void)
 {
-    if (!nbv && nnv && (clutrun_on() || keynorm_on()) && two_pass(&bkey)) {   /* --clutrun 1: a native batch, no box: a new run */
+    if (!nbv && nnv && (clutrun_on() || keynorm_on()) && two_pass_ord(&bkey)) {   /* --clutrun 1: a native batch, no box: a new run */
         if (sg_n < MAX_RUN - 1 && nni > sg_nbi) {
             sg_end[sg_n] = nni;
             sg_box[sg_n][0] = sg_box[sg_n][1] = -1e9f; /* (marked within the scissor, as the native batch) */
@@ -7394,7 +7421,7 @@ void ff12_gpu_soft_boundary(void)
         return;
     }
     if (!nbv) return;
-    if (!two_pass(&bkey)) return;                  /* one pass: the GPU keeps the order */
+    if (!two_pass_ord(&bkey)) return;              /* one pass: the GPU keeps the order (--twopass2 2: two-pass too) */
     sb_on = 1;
     sb_nbv = nbv;
     sb_nbi = nbi;
@@ -8646,7 +8673,7 @@ static void gpu_b2_native_(const B2Hdr *h, const B2Soft *s, const void *vv, cons
     /* as ff12_gpu_native_tris / native2_tris for its first call (the rest of the record joined it on the VIF1 side) */
     int go_on = !(nbv || !bkey_ok || nkind != kind || nnv + (int)h->nv > BATCH_V || nni + (int)h->ni > 3 * BATCH_V ||
                   memcmp(&k, &bkey, sizeof k) || memcmp(u, k2 ? (const void *)&nun2 : (const void *)&nun, usz));
-    int tp = norm && two_pass(&k);
+    int tp = norm && two_pass_ord(&k);
     if (go_on && nnv && norm && memcmp(&k0, &bkr, sizeof k0)) {   /* key_soft */
         bkr = k0;
         if (tp) { cnt_ksoft++; ff12_gpu_soft_boundary(); }
@@ -9233,6 +9260,9 @@ void ff12_gpu_stats(void)
                 "%llu, the second pass alone (ATST NEVER) %llu; two-pass batches otherwise %llu\n", ff12_gpu_twopass,
                 (unsigned long long)hle_frame, (unsigned long long)cnt_tp_none[1], (unsigned long long)cnt_tp_none[2],
                 (unsigned long long)cnt_tp_none[4], (unsigned long long)cnt_tp_none[0]);
+        if (ff12_twopass2 > 0)
+            LOG("GPU --twopass2 %d @frame %llu (NOT exact): soft boundaries two-pass batches went on over (bit 2) %llu\n",
+                ff12_twopass2, (unsigned long long)hle_frame, (unsigned long long)cnt_tp2_soft);
         if (ff12_gpu_onepass)
             LOG("GPU one-pass alpha tests @frame %llu: two passes %llu, no test %llu, first pass only %llu, the back-end's "
                 "one pass %llu; --onepass 2 approximations (FB_ONLY with depth writes, no test) %llu\n",

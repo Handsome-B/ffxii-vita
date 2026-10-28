@@ -64,6 +64,8 @@ int ff12_gpu_c3l_on(void);
 int ff12_gpu_dstencil_on(void);
 extern int ff12_lazyup;                            /* --lazyup (ff12_gpu.c) */
 int ff12_gpu_lazyup_on(void);
+extern int ff12_twopass2;                          /* --twopass2 (ff12_gpu.c; not exact: an experiment) */
+int ff12_gpu_twopass2_on(void);
 
 /* the GL back-end's context (the host: src/host/ff12_gpu_egl.c) */
 int ff12_gpu_context(void);

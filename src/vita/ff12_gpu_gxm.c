@@ -1813,6 +1813,17 @@ extern int ff12_gpu_onepass;
    pass without its alpha test (no discard), the second as before; 8 the second pass with the depth test NEVER (its
    geometry, no fragments); 9 no second pass */
 extern int ff12_gpu_twopass;
+/* --twopass2 1 (ff12_gpu.c, NOT exact): the second pass's depth test strict where the first pass wrote depth (GEQUAL as
+   GREATER, ALWAYS as NOTEQUAL): the pixels the first pass drew are rejected before shading */
+extern int ff12_twopass2;
+int ff12_gpu_twopass2_on(void);
+static uint64_t cnt_tp2[2];                        /* --twopass2 1: second passes with the strict test, left as they were */
+static SceGxmDepthFunc tp2_func(SceGxmDepthFunc f)
+{
+    if (f == SCE_GXM_DEPTH_FUNC_GREATER_EQUAL) return SCE_GXM_DEPTH_FUNC_GREATER;
+    if (f == SCE_GXM_DEPTH_FUNC_ALWAYS) return SCE_GXM_DEPTH_FUNC_NOT_EQUAL;
+    return f;
+}
 static uint64_t cnt_tp[4];                         /* second passes: reading the target, with a discard, reading
                                                       variant failed (discard kept), not drawn (--twopass 9) */
 static int op_ok = -1;
@@ -2048,6 +2059,13 @@ static void draw_any(const BeDraw *d, const void *v, size_t vbytes, const uint16
         cnt_tp[p2rd ? 0 : 1]++;
     } else if (d->pass2 && !op) cnt_tp[3]++;
     if (nrun > 1) cnt_runs += (uint64_t)(nrun - 1);
+    SceGxmDepthFunc df1 = zon ? dfunc[d->depth] : SCE_GXM_DEPTH_FUNC_ALWAYS, df2 = df1;   /* (--twopass2 1) */
+    if (fp2 && tp != 8) {
+        if (ff12_twopass2 < 0) ff12_gpu_twopass2_on();
+        int strict = (ff12_twopass2 & 1) && zon && zw == SCE_GXM_DEPTH_WRITE_ENABLED;
+        if (strict) df2 = tp2_func(df1);
+        cnt_tp2[strict ? 0 : 1]++;
+    }
     if (d->env) env_census(d, op, fp2 != NULL, n, nrun);
     sceGxmSetVertexStream(CTX, 0, vd);
     SceGxmIndexFormat ixf = dr_i32 ? SCE_GXM_INDEX_FORMAT_U32 : SCE_GXM_INDEX_FORMAT_U16;
@@ -2063,6 +2081,7 @@ static void draw_any(const BeDraw *d, const void *v, size_t vbytes, const uint16
             if (pass) {
                 gc_fp(fp2);
                 if (tp == 8) gc_depth(SCE_GXM_DEPTH_FUNC_NEVER, d->pass2 != 1 ? SCE_GXM_DEPTH_WRITE_DISABLED : zw);
+                else if (df2 != df1) gc_depth(df2, d->pass2 != 1 ? SCE_GXM_DEPTH_WRITE_DISABLED : zw);   /* (--twopass2 1) */
                 else if (d->pass2 != 1) gc_dwrite(SCE_GXM_DEPTH_WRITE_DISABLED);
             } else gc_fp(fp);
             if (ff->s_tex >= 0) gc_tex((unsigned)ff->s_tex, tx);
@@ -2086,7 +2105,7 @@ static void draw_any(const BeDraw *d, const void *v, size_t vbytes, const uint16
         int i0 = nrun > 1 && k ? d->run[k - 1] : 0, i1 = nrun > 1 && k < nrun - 1 ? d->run[k] : n;
         const void *ix = nrun > 1 ? (const void *)rid[k] : id ? id : seq_idx;
         if (i1 <= i0) continue;
-        if (k && tp == 8) gc_depth(zon ? dfunc[d->depth] : SCE_GXM_DEPTH_FUNC_ALWAYS, zw);
+        if (k && (tp == 8 || df2 != df1)) gc_depth(df1, zw);   /* (--twopass2 1: its function too) */
         else if (k) gc_dwrite(zw);                 /* the first pass's state again */
         gc_fp(fp);
         if (f->s_tex >= 0) gc_tex((unsigned)f->s_tex, tx);
@@ -2108,6 +2127,7 @@ static void draw_any(const BeDraw *d, const void *v, size_t vbytes, const uint16
         if (fp2) {                                 /* the pixels that failed the alpha test */
             gc_fp(fp2);
             if (tp == 8) gc_depth(SCE_GXM_DEPTH_FUNC_NEVER, d->pass2 != 1 ? SCE_GXM_DEPTH_WRITE_DISABLED : zw);
+            else if (df2 != df1) gc_depth(df2, d->pass2 != 1 ? SCE_GXM_DEPTH_WRITE_DISABLED : zw);   /* (--twopass2 1) */
             else if (d->pass2 != 1) gc_dwrite(SCE_GXM_DEPTH_WRITE_DISABLED);
             if (f2->s_tex >= 0) gc_tex((unsigned)f2->s_tex, tx);
             if (f2->s_pal >= 0) gc_tex((unsigned)f2->s_pal, d->pal ? &d->pal->tex : &dummy_tex);
@@ -2445,6 +2465,9 @@ void be_stats(void)
             LOG("GPU --twopass %d: second passes reading the target %llu, with a discard %llu (reading variant failed %llu), "
                 "not drawn (diagnostic) %llu\n", ff12_gpu_twopass, (unsigned long long)cnt_tp[0],
                 (unsigned long long)cnt_tp[1], (unsigned long long)cnt_tp[2], (unsigned long long)cnt_tp[3]);
+        if (ff12_twopass2 > 0)
+            LOG("GPU --twopass2 %d (NOT exact): second passes with the strict depth test %llu, as they were %llu\n",
+                ff12_twopass2, (unsigned long long)cnt_tp2[0], (unsigned long long)cnt_tp2[1]);
         if (ff12_gpu_gxmcache)
             LOG("GPU --gxmcache: state sets skipped / made: depth %llu / %llu, fragment program %llu / %llu, textures %llu / "
                 "%llu; uniforms written directly %llu, by call %llu\n", (unsigned long long)gc_skip[0], (unsigned long long)gc_set[0],
