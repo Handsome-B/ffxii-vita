@@ -65,13 +65,38 @@ static const struct { u32 end; uint64_t hash; } skin_mod[3] = {
     {0x14b, 0x2e8a01fb83ea7d01ull},                /* two weighted matrices */
     {0x161, 0xbb7872ec4f749fc3ull}};               /* three */
 
-/* render mode 2 in this image: the skinning module's matrices a vertex (1..3) | 16 for the culling strip loop; 0 = not
-   the mode (cached per image) */
+/* --n2rn N (host FF12_N2RN; default 0; --native2 4 with its shader): render mode 2's images whose skinning module
+   renormalises the skinned normal (rsqrt / ERLENG after the weighted sum; rigid ends 0x16d, two matrices 0x18c, three
+   0x1b6 - the light masks' silhouette images fe30910e / 5f735e6e / 353017b2 / 360412c8 / 9c6b5cca and ~30 visible-model
+   images, e.g. df8db540 / 9a4431c8 at golden 3) taken as render mode 2: positions are skinned exactly as the plain
+   modules (same inputs, same weighted sum), so the plain skinning runs (m2_skin / nn_skin) and the vertex shader
+   normalises the normal before the lighting (BeNative2 par.y = 1; the character shader too, so --cchar takes them as
+   kind-4 records). Lighting differs from the VU by float rounding (the shader's rsqrt against RSQRT / ERLENG). The CPU
+   forms (--native2 1-3) and the check keep the translated program for them. */
+int ff12_n2rn_opt = -1;
+static int n2rn_state = -1;
+static int n2rn_on(void)
+{
+    if (n2rn_state >= 0) return n2rn_state;
+    const char *e = getenv("FF12_N2RN");
+    int v = ff12_n2rn_opt >= 0 ? ff12_n2rn_opt : e ? atoi(e) : FF12_DEF_N2RN;
+    n2rn_state = v > 0;
+    if (n2rn_state) LOG("NATIVE2: --n2rn 1: the renormalising skinning images as render mode 2 (normals normalised by the vertex shader)\n");
+    return n2rn_state;
+}
+static const struct { u32 end; uint64_t hash; } skinr_mod[3] = {   /* the renormalising skinning modules */
+    {0x16d, 0x585953646e0fefe5ull}, {0x18c, 0xa5c59f0b789aa84dull}, {0x1b6, 0x5db0bbdd49946e48ull}};
+static uint64_t rn_calls, rn_fb;                   /* --n2rn: calls taken; not taken (no GPU form) */
+static int cur_rn;                                 /* the call in progress renormalises (lit_uniforms: par.y) */
+
+/* render mode 2 in this image: the skinning module's matrices a vertex (1..3) | 16 for the culling strip loop | 32 for
+   a renormalising module (--n2rn); 0 = not the mode (cached per image: every image seen, one probe a call) */
 static int mode2_image(const uint8_t *micro, uint64_t img)
 {
-    static struct { uint64_t img; int v; } cache[64];
-    static int next;
-    for (int i = 0; i < 64; i++) if (cache[i].img == img && img) return cache[i].v;
+    static struct { uint64_t img; int v; } tab[512];
+    static int ntab;
+    u32 h = (u32)(img ^ (img >> 31)) & 511;
+    for (int j = 0; j < 512 && tab[h].img; j++, h = (h + 1) & 511) if (tab[h].img == img) return tab[h].v;
     int v = 0, lit = 0;
     if (fnv(micro + 8 * SETUP_A, 8 * (SETUP_B - SETUP_A)) == H_SETUP) {
         if (fnv(micro + 8 * LIT_A, 8 * (LIT_B - LIT_A)) == H_LIT) lit = 1;
@@ -80,9 +105,10 @@ static int mode2_image(const uint8_t *micro, uint64_t img)
     if (lit)
         for (int k = 0; k < 3; k++)
             if (fnv(micro + 8 * SKIN_A, 8 * (skin_mod[k].end - SKIN_A)) == skin_mod[k].hash) { v = (k + 1) | (lit == 2 ? 16 : 0); break; }
-    cache[next].img = img;
-    cache[next].v = v;
-    next = (next + 1) & 63;
+    if (lit == 1 && !v && n2rn_on())
+        for (int k = 0; k < 3; k++)
+            if (fnv(micro + 8 * SKIN_A, 8 * (skinr_mod[k].end - SKIN_A)) == skinr_mod[k].hash) { v = (k + 1) | 32; break; }
+    if (img && !tab[h].img && ntab < 448) { tab[h].img = img; tab[h].v = v; ntab++; }
     return v;
 }
 
@@ -131,6 +157,12 @@ static int silh_image(const uint8_t *micro, uint64_t img)   /* 1..3: the variant
             if (fnv(micro + 8 * SKIN_A, 8 * (skinn_mod[k].end - SKIN_A)) == skinn_mod[k].hash) { v = k + 1; break; }
     if (img && !tab[h].img && ntab < 448) { tab[h].img = img; tab[h].v = v; ntab++; }
     return v;
+}
+void ff12_n2rn_stats(void)
+{
+    if (n2rn_state > 0)
+        LOG("NATIVE2 f%llu: --n2rn: renormalising-image calls taken %llu, translated (no GPU form) %llu\n",
+            (unsigned long long)hle_frame, (unsigned long long)rn_calls, (unsigned long long)rn_fb);
 }
 void ff12_silh_stats(void)
 {
@@ -1379,7 +1411,7 @@ static void lit_uniforms(const Lit *lc, BeNative2 *u)
     for (int i = 0; i < 4; i++) u->m[4 * i + 2] += lc->zoff * lc->M[i][3];
     for (int i = 0; i < 6; i++) for (int q = 0; q < 4; q++) u->l[4 * i + q] = lc->L[i][q];
     for (int i = 0; i < 7; i++) for (int q = 0; q < 4; q++) u->k[4 * i + q] = lc->K[i][q];
-    u->par[0] = lc->keep ? 1.0f : 0.0f; u->par[1] = u->par[2] = u->par[3] = 0.0f;
+    u->par[0] = lc->keep ? 1.0f : 0.0f; u->par[1] = cur_rn ? 1.0f : 0.0f; u->par[2] = u->par[3] = 0.0f;
     memset(u->xf, 0, sizeof u->xf);
 }
 void ff12_native2_uniforms(uint8_t *d, BeNative2 *u)
@@ -1570,7 +1602,7 @@ int ff12_native2_pre(const R5900VU0 *r, const uint8_t *micro, const uint8_t *dat
     mode_init();
     if (mode != 9 || addr != 0) return 0;
     int bones = mode2_image(micro, img);
-    if (!bones) return 0;
+    if (!bones || (bones & 32)) return 0;          /* (--n2rn: not checked; the microcode runs) */
     memcpy(chk_mem, data, sizeof chk_mem);
     memcpy(chk_in, data, sizeof chk_in);
     chk_bones = bones;
@@ -1704,6 +1736,18 @@ int ff12_native2_run(R5900VU0 *r, const uint8_t *micro, uint8_t *data, uint64_t 
     run_kick = kick;
     np_img = img;
     int vs = mode == 4 && ff12_gpu_on && ff12_gpu_native2_ok() ? 2 : (mode == 3 || mode == 4) && ff12_gpu_on && ff12_gpu_native_ok();
+    if (bones & 32) {                              /* --n2rn: the GPU form with its own shader only */
+        if (vs != 2) { rn_fb++; return 0; }
+        rn_calls++;
+        bones &= 31;
+        cur_rn = 1;
+        if (ff12_cchar_run(data, bones & 15, bones >> 4, kick)) { cur_rn = 0; run_calls++; run_by_bones[bones & 15]++; return 1; }
+        m2_exec(data, bones, r, kick_packet, NULL, vs);
+        cur_rn = 0;
+        run_calls++;
+        run_by_bones[bones & 15]++;
+        return 1;
+    }
     if (vs == 2 && ff12_cchar_run(data, bones & 15, bones >> 4, kick)) {   /* --cchar: drawn from the character arena */
         run_calls++;
         run_by_bones[bones & 15]++;

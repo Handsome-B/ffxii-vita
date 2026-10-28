@@ -527,6 +527,7 @@ void ff12_cchar_stats(void)
     if (!c_state || hle_frame < last + 600) return;
     last = hle_frame;
     ff12_silh_stats();
+    { void ff12_n2rn_stats(void); ff12_n2rn_stats(); }
     LOG("CCHAR f%llu: calls %llu, drawn %llu (%llu passes); fallbacks: no chunk key %llu, culling image %llu, no B2 / shader "
         "%llu, chunk not taken %llu, matrices a vertex changed %llu, bound %llu; chunks defined %llu, hits %llu, resets %llu, "
         "whole-hash checks %llu (changed %llu); REFs %llu, chunk REFs %llu (VIF MODE / ROW %llu, split %llu); ids %u, arena "
