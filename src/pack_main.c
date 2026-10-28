@@ -1056,6 +1056,10 @@ int ff12_gamespeed = -1;                           /* -1: FF12_GAMESPEED / the d
 long long ff12_gamespeed_from;                     /* @F: the first vblank it acts on */
 int ff12_catchup = -1;                             /* -1: FF12_CATCHUP / the default */
 int ff12_speedb_live = 1;                          /* 0 once both switches are known to be off */
+/* frameskip meter for the --netlog heartbeat (vita/ff12_netlog_hb.c, another thread: 32-bit counters, wrap-safe):
+   rendered frames, logic steps (A x B, x100) and the VBlanks of game logic the frames covered (k x the interval asked,
+   x100; the game's own slow motion in B left out), so game speed = logic VBlanks / real VBlanks */
+volatile uint32_t ff12_fsk_frames, ff12_fsk_steps100, ff12_fsk_lvbl100;
 static void gamespeed_parse(const char *s)
 {
     ff12_gamespeed = atoi(s);
@@ -1109,11 +1113,11 @@ void ff12_speedb_update(int where)
     int newf = sb.tot_prev != 0 && (tot - sb.tot_prev) != (cnt - sb.cnt_prev);
     sb.tot_prev = tot, sb.cnt_prev = cnt;
     float k = 1.0f;
+    uint32_t el, iv;
+    memcpy(&el, hle_ram + 0x56BF40u, 4);
+    memcpy(&iv, hle_ram + 0x56BF44u, 4);
     if (st == 2) {
         if (ff12_catchup > 0) {
-            uint32_t el, iv;
-            memcpy(&el, hle_ram + 0x56BF40u, 4);
-            memcpy(&iv, hle_ram + 0x56BF44u, 4);
             if (iv >= 1 && iv <= 4 && el > iv) {
                 k = (float)el / (float)iv;
                 if (k > (float)ff12_catchup) k = (float)ff12_catchup;
@@ -1124,6 +1128,9 @@ void ff12_speedb_update(int where)
     if (newf) {                                    /* (stats: this frame's A x B as the step loop will see it) */
         sb.frames++;
         sb.steps += (double)a * (double)want;
+        ff12_fsk_frames++;
+        ff12_fsk_steps100 += (uint32_t)((double)a * (double)want * 100.0 + 0.5);
+        ff12_fsk_lvbl100 += (uint32_t)((double)k * (double)(iv >= 1 && iv <= 4 ? iv : 2) * 100.0 + 0.5);
         int kk = (int)(k * 2.0f + 0.5f);
         sb.n_k[kk < 8 ? kk : 7]++;
 #ifndef HLE_VITA
