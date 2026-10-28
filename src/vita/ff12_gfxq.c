@@ -417,7 +417,7 @@ static void gs_do(uint32_t kind, uint32_t a, uint32_t nb, uint64_t b, uint64_t f
         else { GZ_SCOPE(rec_path3); gs_gif((int)a, d, nb / 16); }
         break;
     }
-    case R_PATH1: { GZ_SCOPE(rec_path1); gs_path1_kick(d, 0); break; }
+    case R_PATH1: { GZ_SCOPE(rec_path1); extern int gs_ui_kick; gs_ui_kick = (int)a; gs_path1_kick(d, 0); gs_ui_kick = 0; break; }
     case R_NVS: { GZ_SCOPE(rec_native); gs_native_vs(b, d, d + sizeof(BeNative), (int)a); break; }
     case R_NVS2: {                                 /* BeNative2, a vertices, then the indices (the rest) */
         GZ_SCOPE(rec_native);
@@ -449,6 +449,7 @@ static int gs_main(SceSize args, void *argp)
         if (ff12_gsp_on)                           /* --gsprog: the record's source (batch items: each its own) */
             ff12_gsp_switch(r->kind == R_PRESENT ? GSP_PRESENT : r->kind == R_STORE || r->kind == R_FRAME ? GSP_FRAME
                             : r->kind == R_BATCH ? ff12_gsp_tag : (uint16_t)r->pad);
+        if (r->kind == R_PRESENT || r->kind == R_STORE) GS_UI_SETTLE();   /* (--uinative: owed CLUT loads done first) */
         switch (r->kind) {
         case R_PRESENT: {
             ff12_present_frame = r->frame;
@@ -724,14 +725,15 @@ void ff12_gsq_path1(const uint8_t *vu1mem, uint32_t qw)
     }
     if (n > 1024) n = 1024;
     uint32_t s = qw & 0x3FF, first = 1024 - s < n ? 1024 - s : n;
-    uint8_t *o = bat_item(&q2, &b2, R_PATH1, 0, 16 * n, 0, 0);
+    extern int ff12_vif1_ui_kick;                  /* (--uinative: a UI expander's kick) */
+    uint8_t *o = bat_item(&q2, &b2, R_PATH1, (uint32_t)ff12_vif1_ui_kick, 16 * n, 0, 0);
     if (o) {
         memcpy(o, vu1mem + 16 * s, 16 * (size_t)first);
         if (first < n) memcpy(o + 16 * first, vu1mem, 16 * (size_t)(n - first));
         return;
     }
     Rec *r = q_reserve(&q2, rec_bytes(16 * 1024));
-    r->kind = R_PATH1; r->a = 0; r->nb = 16 * n; r->pad = ff12_gsp_src;
+    r->kind = R_PATH1; r->a = (uint32_t)ff12_vif1_ui_kick; r->nb = 16 * n; r->pad = ff12_gsp_src;
     o = (uint8_t *)(r + 1);
     memcpy(o, vu1mem + 16 * s, 16 * (size_t)first);
     if (first < n) memcpy(o + 16 * first, vu1mem, 16 * (size_t)(n - first));

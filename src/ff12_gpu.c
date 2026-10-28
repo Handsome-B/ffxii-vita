@@ -739,6 +739,8 @@ uint64_t ff12_gpu_mem_name(uint32_t bp, uint32_t bw, int psm, int w, int h)
     if (gs_b2t_ndef) gs_b2t_need(bp, bw, psm, 0, 0, w, h, 7);   /* (--b2tex: deferred transfers there first) */
     return tex_cid(bp, bw, psm, w, h, 0xC1D7ull);
 }
+int ff12_gpu_mem_unnamed(void) { return cid_unnamed; }   /* (the last ff12_gpu_mem_name's blocks without a name) */
+uint32_t ff12_gpu_name_gen(void) { return chg_ctr; }    /* (bumped by every change of a block's name: names since equal) */
 /* the transfer in progress (named in ff12_gpu_image when its data comes, if no page changed epoch meanwhile) */
 static int tp_on;
 static uint32_t tp_bp, tp_bw, tp_ep;
@@ -5496,17 +5498,43 @@ static void dst_clear(const BeDraw *d0, int w, int h)
 
 /* a GS draw's normalised key k (after --glyphbatch's rv_key): made an atlas key if the draw can take its palette now
    (sets ca_cur, ca_w); 1: k changed */
-static int ca_key(Key *k)
+/* --uinative (ff12_gs.c ui_pal): the row the next draws take - an owed CLUT load's entries by their name - instead of
+   the CLUT buffer's (-1: none); ca_last_row: the row the last draw took (ca_done; -1 none) */
+int ff12_gpu_ui_row = -1;
+static int ca_last_row = -1;
+int ff12_gpu_ui_chk = -1;                          /* --uinative 2: the named row the draw's own lookup must equal */
+uint64_t ff12_gpu_ui_chk_key, ff12_gpu_ui_chk_t0;
+uint64_t ff12_gpu_ui_cnt[8];                       /* draws with a forced row, forced rows refused (must stay 0), rows
+                                                      noted, looked up, found */
+#define cnt_ui_forced ff12_gpu_ui_cnt[0]
+#define cnt_ui_bad ff12_gpu_ui_cnt[1]
+#define cnt_ui_note ff12_gpu_ui_cnt[2]
+#define cnt_ui_get ff12_gpu_ui_cnt[3]
+#define cnt_ui_hit ff12_gpu_ui_cnt[4]
+static int ca_pre(const Key *k)                    /* ca_key's conditions before the palette */
 {
-    ca_cur = 0;
     if (!(k->prim_bits & 16) || !ca_on() || (rv_cur && !rva_on()) || k->ntex || c3_in) return 0;
     int psm = (int)((k->tex0 >> 20) & 63);
     if (!(psm == T8 || psm == T8H || psm == T4 || psm == T4HL || psm == T4HH)) return 0;
     if (ff12_c3 == 2 && (((k->frame >> 16) & 63) == 1 || c3b_kind(k->frame))) return 0;   /* (--c3 2: c3b_take keeps those batches' vertices) */
     if (two_pass(k)) return 0;
+    return 1;
+}
+static int ca_key(Key *k)
+{
+    ca_cur = 0;
+    ca_last_row = -1;
+    if (!ca_pre(k)) { if (ff12_gpu_ui_row >= 0) cnt_ui_bad++; return 0; }
+    int psm = (int)((k->tex0 >> 20) & 63);
     int ppsm = (psm == T4 || psm == T4HL || psm == T4HH) ? T4 : T8;
     int off = ppsm == T4 ? (int)((k->tex0 >> 56) & 31) * 16 : 0;
-    if (ca_lver != gs_clut_ver || ca_ltexa != k->texa || ca_lpsm != ppsm || ca_loff != off) {
+    if (ff12_gpu_ui_row >= 0) {                    /* --uinative: an owed load's row (its entries, not the buffer's) */
+        ca_lrow = ff12_gpu_ui_row;
+        ca_used[ca_lrow] = 1;
+        ca_lok = 1;
+        ca_lver = ~0u;                             /* (the next lookup by the buffer made anew) */
+        cnt_ui_forced++;
+    } else if (ca_lver != gs_clut_ver || ca_ltexa != k->texa || ca_lpsm != ppsm || ca_loff != off) {
         int ne = ppsm == T4 ? 16 : 256, gpu = 0;
         if (gcl_n) for (int i = 0; i < ne && !gpu; i++) gpu = gcl_on[(off + i) & 255];
         ca_lok = !gpu;                             /* (--gpureint entries from a target: palon 2, flushed as before) */
@@ -5536,6 +5564,23 @@ static int ca_key(Key *k)
         } else ca_lrow = ca_row(ppsm, k->texa, off);
         ca_lver = gs_clut_ver; ca_ltexa = k->texa; ca_lpsm = ppsm; ca_loff = off;
     }
+    if (ff12_gpu_ui_chk >= 0) {                    /* --uinative 2: the named row against the buffer's */
+        int bad = !ca_lok || ca_ne[ca_lrow] != ca_ne[ff12_gpu_ui_chk] ||
+                  memcmp(ca_pal[ca_lrow], ca_pal[ff12_gpu_ui_chk], sizeof ca_pal[0]);
+        ff12_gpu_ui_cnt[5]++;
+        if (bad) {
+            ff12_gpu_ui_cnt[6]++;
+            static int lim = 30;
+            if (lim > 0) {
+                lim--;
+                LOG("UICHK f%llu: named row %d differs from the buffer's row %d (lok %d, ne %d/%d) key %016llx TEX0 %016llx "
+                    "draw TEX0 %016llx TEXA %llx\n", (unsigned long long)hle_frame, ff12_gpu_ui_chk, ca_lrow, ca_lok,
+                    ca_ne[ff12_gpu_ui_chk], ca_ne[ca_lrow], (unsigned long long)ff12_gpu_ui_chk_key,
+                    (unsigned long long)ff12_gpu_ui_chk_t0, (unsigned long long)k->tex0, (unsigned long long)k->texa);
+            }
+        }
+        ff12_gpu_ui_chk = -1;
+    }
     if (!ca_lok) return 0;
     k->clut_ver = CA_MARK;
     if (ppsm == T4) k->tex0 &= ~(31ull << 56);
@@ -5554,6 +5599,51 @@ static inline void ca_done(void)                   /* after a draw's vertices: i
     ca_stamp[ca_lrow] = ca_bser;
     cnt_ca_draws++;
     ca_cur = 0;
+    ca_last_row = ca_lrow;
+}
+/* --uinative: atlas rows by an owed CLUT load's name (ff12_gs.c ui_pal: the content name of its entries, CPSM, size,
+   CSA, TEXA); a row stays found while it holds what it held then (ca_rgen) */
+#define UIR_N 1024
+static struct { uint64_t k; int16_t row; uint32_t gen; } uir[UIR_N];
+int ff12_gpu_ui_row_get(uint64_t k)
+{
+    unsigned s = (unsigned)((k ^ (k >> 29) ^ (k >> 47)) & (UIR_N - 1));
+    cnt_ui_get++;
+    if (uir[s].k != k || !ca_h[uir[s].row] || ca_rgen[uir[s].row] != uir[s].gen) return -1;
+    cnt_ui_hit++;
+    return uir[s].row;
+}
+void ff12_gpu_ui_row_mark(void) { ca_last_row = -1; }   /* (before such a run: no row taken yet) */
+void ff12_gpu_ui_row_note(uint64_t k)              /* after a run drawn with that name's entries in the buffer */
+{
+    if (ca_last_row < 0) return;
+    unsigned s = (unsigned)((k ^ (k >> 29) ^ (k >> 47)) & (UIR_N - 1));
+    uir[s].k = k; uir[s].row = (int16_t)ca_last_row; uir[s].gen = ca_rgen[ca_last_row];
+    cnt_ui_note++;
+}
+/* a draw of attribute attr in context ctxt with the GS state now would take its palette from the atlas (ca_key's
+   conditions; --glyphbatch's per-vertex rectangle only with its atlas form) */
+static void key_of(Key *k, uint32_t prim, int ctxt);
+int ff12_gpu_ui_can(uint32_t attr, int ctxt)
+{
+    if (gb_on() && !rva_on()) return 0;
+    static struct { uint64_t f, z, t, a; uint32_t bits; int ctxt, psm, c3, ok; } uc = {.ctxt = -1};   /* (the last answer:
+                                                      ca_pre reads PRIM's bits, TEX0's PSM, FRAME, ZBUF, TEST, ALPHA) */
+    uint32_t bits = attr & (16 | 64 | 256);
+    int psm = (int)((gs_regs.tex0[ctxt] >> 20) & 63);
+    if (uc.ctxt == ctxt && uc.bits == bits && uc.psm == psm && uc.c3 == c3_in && uc.f == gs_regs.frame[ctxt] &&
+        uc.z == gs_regs.zbuf[ctxt] && uc.t == gs_regs.test[ctxt] && uc.a == gs_regs.alpha[ctxt]) return uc.ok;
+    uc.ctxt = ctxt; uc.bits = bits; uc.psm = psm; uc.c3 = c3_in; uc.f = gs_regs.frame[ctxt]; uc.z = gs_regs.zbuf[ctxt];
+    uc.t = gs_regs.test[ctxt]; uc.a = gs_regs.alpha[ctxt];
+    Key k;
+    key_of(&k, attr, ctxt);
+    if (!keynorm_on()) return 0;
+    key_norm(&k);
+    int was = rv_cur;
+    rv_cur = 0;
+    int ok = ca_pre(&k);
+    rv_cur = was;
+    return uc.ok = ok;
 }
 void ff12_gpu_flush_r(int why)                     /* ff12_gs.c's: 1 CLUT load (overlap), 2 CLUT changed, 3 CSM2 */
 {
@@ -8672,6 +8762,7 @@ void ff12_gpu_cchar_rec(const void *rec)
 
 void ff12_gpu_cenv_rec(const void *rec)
 {
+    GS_UI_SETTLE();                                /* (--uinative) */
     const CenvGsDef *g = (const CenvGsDef *)rec;
     if (g->kind >= CR_CDEF) { ff12_gpu_cchar_rec(rec); return; }   /* (--cchar's records, by the same road) */
     c3_before_all();                               /* (--c3) */

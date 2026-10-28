@@ -108,6 +108,7 @@ static void kp_kick(uint32_t qw)
     }
 }
 void (*ff12_vu1_kick_hook)(uint32_t qw);           /* set: kicks recorded there instead of sent (FF12_NATIVE6E8=check) */
+int ff12_vif1_ui_kick;                             /* the kick being handed on is a UI expander's (--uinative) */
 void rt_vu1_xgkick(R5900Ctx *c, uint32_t qw)
 {
     (void)c;
@@ -115,6 +116,10 @@ void rt_vu1_xgkick(R5900Ctx *c, uint32_t qw)
     ff12_vu1_stats[3]++;
     COBS(ff12_cobs_xgkick(data, qw));              /* (host FF12_COBS: the packet, with its builder) */
     if (kp_state) kp_kick(qw);
+#ifndef HLE_VITA
+    { extern void ff12_ui_dump(uint64_t img, uint32_t entry, const uint8_t *data, uint32_t qw);
+      ff12_ui_dump(img_hash, kp_addr, data, qw); }   /* (host debug FF12_UIDUMP) */
+#endif
     {
         const uint32_t *t = (const uint32_t *)(data + 16 * (qw & 0x3FF));
         if (((t[1] >> 14) & 1) && ((t[1] >> 15) & 0x7FF) == 0x3c) cap_kick3c = 1;
@@ -145,7 +150,14 @@ void rt_vu1_xgkick(R5900Ctx *c, uint32_t qw)
     ff12_native6e8_kick(data, qw);                 /* FF12_NATIVE6E8=check */
     PZ_SCOPE(path1);                               /* the GS's intake of the packet (apart from the VU1 code) */
     V1P_SCOPE(V1P_PATH1);
+    {   /* --uinative: the UI expander family's kicks are marked for the GS side (ff12_ui.c) */
+        static uint64_t ui_img = ~0ull;
+        static int ui_fam;
+        if (img_hash != ui_img) { extern int ff12_ui_family(uint64_t img); ui_img = img_hash; ui_fam = ff12_ui_family(img_hash) != 0; }
+        ff12_vif1_ui_kick = ui_fam;
+    }
     ff12_to_path1(data, qw);
+    ff12_vif1_ui_kick = 0;
 }
 
 static void vu1_init(void)

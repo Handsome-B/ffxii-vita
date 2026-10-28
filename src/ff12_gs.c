@@ -2751,6 +2751,178 @@ int ff12_clutbox = -1;
 int ff12_lmask = -1;                               /* --lmask N (host FF12_LMASK=N), default 0 */
 uint64_t ff12_lmask_noread;                        /* --lmask 1: CLUT loads that read no memory */
 uint64_t ff12_csm2ovl_kept, ff12_csm2ovl_why[5];
+/* ------------------------------------------------------------------ --uinative: the UI expanders' CLUT loads owed
+   --uinative 1 (host FF12_UINATIVE=1, default 0; exact): the PATH1 packets of the UI sprite expander family (VU1
+   8983eb83 and its copies, ff12_ui.c: the VIF1 side marks the kicks) are taken by ui_kick (below, at gs_path1_kick):
+   each GIF tag decoded in one go (A+D state registers, PRE PRIM, the vertex registers: a triangle run as gif_fast_any
+   draws it), and their CLUT loads (a TEX0 with CLD per element: the license board loads a 256-entry CLUT for each of
+   its ~500 tiles a frame, the battle HUD a 16-entry slice per element) owed instead of done: the load is due (CLD, CBP0
+   as clut_load checks them), its entries are named by GS memory's content name (the --texpool name of the 16 x 16 /
+   8 x 2 CLUT, as clut_load's memo; by the pages' epochs where the blocks have no transfer's name, as the memo too), and
+   a run of draws that reads exactly those entries (a T8 draw after an owed 256-entry load and nothing else owed; a T4
+   draw whose CSA slice an owed 16-entry load wrote, or an owed 256-entry one when no 16-entry load wrote it since: TEX2
+   makes the board's T8 tiles T4) takes its palette's atlas row by that name (--clutatlas: ff12_gpu_ui_row_get, the row
+   the first such run found after the loads were done for real; ff12_gpu_ui_can: the run's draws take atlas palettes).
+   Anything else settles the owed loads - done for real, in their order (the last per slice: the buffer, CBP0, the
+   slices' names and the CLUT version end as the loads in sequence leave them): a name not known yet, other draws
+   reading owed entries, a run whose target (FRAME / ZBUF of its context, 16 page rows) holds an owed CLUT's page, a load
+   that cannot be owed, a tag this path does not take, and any other GS-side work - every GS-side entry (GIF PATH2 / 3,
+   other PATH1 packets, native draws, B2 / cenv records, the vblank block, stores, the Vita's present) starts with
+   GS_UI_SETTLE, so owed loads stay owed only across the family's consecutive packets. Not owed: CSM2, 16-entry loads
+   at CSA >= 16, a CLUT a queued batch may still draw on (clut_load's own test), no --texpool name, --b2tex deferred
+   transfers, --dofrt check. --uinative 2 (host check): a named row found is not forced - the loads are settled, the run
+   finds its own row and the two rows' palettes are compared (UINATIVE line: check / bad, bad must stay 0).
+   Debug: FF12_UI_NORUN=1 vertex by vertex, FF12_UI_NODEFER=1 nothing owed, FF12_UIDBG=<n> tags left to the general walk;
+   FF12_UIDUMP (ff12_ui.c) the packets. */
+int ff12_uinative = -1;
+int gs_ui_kick;                                    /* the PATH1 packet being taken is a UI-family program's */
+static int ui_defer, ui_force;                     /* in ui_kick: loads may be owed; settling: CLD / CBP0 not tested */
+typedef struct { uint64_t tex0, nm; uint32_t seq; } UiOwe;
+static UiOwe ui_ow8, ui_ow4[16];                   /* an owed 256-entry load; owed 16-entry loads by slice (tex0 0: none) */
+int gs_ui_nowe;                                    /* owed loads (they stay owed between the family's packets;
+                                                      any other GS-side work settles them first: GS_UI_SETTLE) */
+static uint32_t ui_seq;
+uint64_t gs_ui_st[16];                             /* packets taken, tags taken, tags left to the general walk (packets),
+                                                      loads owed, loads settled, runs with a named row, runs settled for
+                                                      a row (name unknown), runs settled (other entries), loads not owed
+                                                      (format, a queued batch, no name), runs settled for their target,
+                                                      loads owed by page epochs */
+static void clut_load(uint64_t tex0);
+static int ui_clut_defer(uint64_t tex0)
+{
+    uint32_t cbp = (uint32_t)(tex0 >> 37) & 0x3FFF;
+    int psm = (int)((tex0 >> 20) & 63), cpsm = (int)((tex0 >> 51) & 15), csm = (int)((tex0 >> 55) & 1);
+    int csa = (int)((tex0 >> 56) & 31), n = (psm == T8 || psm == T8H) ? 256 : 16;
+    if (csm || gs_dofchk > 0 || B2T_LIVE() || (n == 16 && csa >= 16) ||
+        !(cpsm == CT32 || cpsm == CT24 || cpsm == CT16 || cpsm == CT16S)) { gs_ui_st[8]++; return 0; }
+    uint32_t pg = (cbp >> 5) & 511;
+    extern int ff12_gpu_pending_overlaps(uint32_t page, int npages);
+    extern int ff12_gpu_pending_overlaps_box(uint32_t page, int npages, int *why);
+    int why = 0;
+    if (ff12_clutbox < 0) { const char *e = getenv("FF12_CLUTBOX"); ff12_clutbox = e ? atoi(e) : FF12_DEF_CLUTBOX; }
+    if (ff12_clutbox > 0 ? ff12_gpu_pending_overlaps_box(pg, 2, &why) : ff12_gpu_pending_overlaps(cbp >> 5, 2)) {
+        gs_ui_st[9]++;
+        return 0;
+    }
+    extern uint64_t ff12_gpu_mem_name(uint32_t bp, uint32_t bw, int psm, int w, int h);
+    extern int ff12_gpu_mem_unnamed(void);
+    extern uint32_t ff12_gpu_name_gen(void);
+    int rpsm = cpsm == CT32 || cpsm == CT24 ? CT32 : cpsm;
+    static struct { uint64_t key, nm; uint32_t gen; int unnamed; } nc[8];   /* (names made since no block name changed) */
+    static unsigned ncn;
+    uint64_t ck = (uint64_t)cbp | (uint64_t)rpsm << 14 | (uint64_t)n << 20 | 1ull << 40;
+    uint32_t gen = ff12_gpu_name_gen();
+    uint64_t nm = 0;
+    int unnamed = 0;
+    for (int i = 0; i < 8 && !nm; i++)
+        if (nc[i].key == ck && nc[i].gen == gen) { nm = nc[i].nm; unnamed = nc[i].unnamed; }
+    if (!nm) {
+        nm = ff12_gpu_mem_name(cbp, 1, rpsm, n == 256 ? 16 : 8, n == 256 ? 16 : 2);
+        unnamed = ff12_gpu_mem_unnamed();
+        if (nm && ff12_gpu_name_gen() == gen) {
+            unsigned i = ncn++ & 7;
+            nc[i].key = ck; nc[i].nm = nm; nc[i].gen = gen; nc[i].unnamed = unnamed;
+        }
+    }
+    if (!nm) { gs_ui_st[10]++; return 0; }
+    if (unnamed) gs_ui_st[12]++;    /* (named by its pages' epochs, as clut_load's memo) */
+    UiOwe o = {tex0, nm, ++ui_seq};
+    if (n == 256) { ui_ow8 = o; memset(ui_ow4, 0, sizeof ui_ow4); gs_ui_nowe = 1; }
+    else { if (!ui_ow4[csa].tex0) gs_ui_nowe++; ui_ow4[csa] = o; }
+    gs_ui_st[3]++;
+    return 1;
+}
+static void ui_settle(void);
+void gs_ui_settle_now(void) { if (!ui_defer) ui_settle(); }   /* (GS_UI_SETTLE: GS-side work other than ui_kick) */
+static void ui_settle(void)                        /* the owed loads done, in their order */
+{
+    if (!gs_ui_nowe) return;
+    GZ_SCOPE(uisettle);
+    UiOwe l[17];
+    int k = 0;
+    if (ui_ow8.tex0) l[k++] = ui_ow8;
+    for (int s = 0; s < 16; s++) if (ui_ow4[s].tex0) l[k++] = ui_ow4[s];
+    for (int i = 1; i < k; i++)                    /* (by sequence) */
+        for (int j = i; j > 0 && l[j].seq < l[j - 1].seq; j--) { UiOwe t = l[j]; l[j] = l[j - 1]; l[j - 1] = t; }
+    ui_ow8.tex0 = 0;
+    memset(ui_ow4, 0, sizeof ui_ow4);
+    gs_ui_nowe = 0;
+    int d = ui_defer;
+    ui_defer = 0; ui_force = 1;
+    for (int i = 0; i < k; i++) clut_load(l[i].tex0);
+    ui_force = 0; ui_defer = d;
+    gs_ui_st[4] += (uint64_t)k;
+}
+/* before a run of draws with attribute attr in context ctxt: the palette they read, if owed - a named row (forced for
+   the run) or the loads settled (*note: the row the run finds is that name's afterwards) */
+extern int ff12_gpu_ui_row;
+int ff12_gpu_ui_row_get(uint64_t key);
+void ff12_gpu_ui_row_note(uint64_t key);
+void ff12_gpu_ui_row_mark(void);
+int ff12_gpu_ui_can(uint32_t attr, int ctxt);
+extern uint64_t ff12_gpu_ui_cnt[8];
+static int ui_owe_hit(int ctxt)                    /* an owed CLUT on a page the run may draw (FRAME / ZBUF, 16 rows) */
+{
+    uint32_t fbw = (uint32_t)((gs_regs.frame[ctxt] >> 16) & 63), span = 16 * (fbw ? fbw : 1);
+    uint32_t f0 = (uint32_t)(gs_regs.frame[ctxt] & 511), z0 = (uint32_t)(gs_regs.zbuf[ctxt] & 511);
+    for (int s = -1; s < 16; s++) {
+        const UiOwe *o = s < 0 ? &ui_ow8 : &ui_ow4[s];
+        if (!o->tex0) continue;
+        uint32_t pg = (uint32_t)(o->tex0 >> 42) & 511;   /* (CBP >> 5: the CLUT's page; and the next) */
+        for (uint32_t p = pg; p <= pg + 1; p++)
+            if (((p - f0) & 511) < span || ((p - z0) & 511) < span) return 1;
+    }
+    return 0;
+}
+static void ui_pal(uint32_t attr, int ctxt, uint64_t *note)
+{
+    *note = 0;
+    ff12_gpu_ui_row = -1;
+    if (gs_ui_nowe && ui_owe_hit(ctxt)) { ui_settle(); gs_ui_st[11]++; }   /* (its draws may write an owed CLUT: read first) */
+    if (!gs_ui_nowe || !(attr & 16)) return;
+    uint64_t t0 = gs_regs.tex0[ctxt];
+    int psm = (int)((t0 >> 20) & 63);
+    int p8 = psm == T8 || psm == T8H, p4 = psm == T4 || psm == T4HL || psm == T4HH;
+    if (!p8 && !p4) return;                        /* (no CLUT entries read) */
+    const UiOwe *o = NULL;
+    int s = 0;                                     /* a T4 draw's slice (of a 256-entry load, or a 16-entry load's own) */
+    if (p8) { if (ui_ow8.tex0 && gs_ui_nowe == 1) o = &ui_ow8; }
+    else {
+        s = (int)((t0 >> 56) & 31);
+        if (s < 16 && ui_ow4[s].tex0) o = &ui_ow4[s];
+        else if (s < 16 && ui_ow8.tex0) o = &ui_ow8;   /* (the slice of the owed 256: the T8 load, TEX2 to T4) */
+        else if (s < 16) return;                   /* (its slice is the buffer's) */
+    }
+    if (!o) {
+        ui_settle(); gs_ui_st[7]++; return;
+    }
+    int cpsm = (int)((o->tex0 >> 51) & 15), psml = (int)((o->tex0 >> 20) & 63);
+    int n8 = psml == T8 || psml == T8H, base = n8 ? 0 : (int)((o->tex0 >> 56) & 31);
+    uint64_t key = (o->nm ^ ((uint64_t)cpsm << 1 | (uint64_t)p8 << 6 | (uint64_t)n8 << 7 | (uint64_t)base << 8 |
+                             (uint64_t)s << 16) * 0x9E3779B97F4A7C15ull) ^ (gs_regs.texa * 0xD6E8FEB86659FD93ull);
+    key = key ? key : 1;
+    int r = ff12_gpu_ui_row_get(key);
+    if (r >= 0 && ff12_gpu_ui_can(attr, ctxt)) {
+        if (ff12_uinative == 2) {                  /* (check: settled; the draw's own row compared with this one) */
+            extern int ff12_gpu_ui_chk;
+            extern uint64_t ff12_gpu_ui_chk_key, ff12_gpu_ui_chk_t0;
+            ui_settle();
+            ff12_gpu_ui_chk = r; ff12_gpu_ui_chk_key = key; ff12_gpu_ui_chk_t0 = t0;
+            gs_ui_st[5]++;
+            return;
+        }
+        ff12_gpu_ui_row = r; gs_ui_st[5]++; return;
+    }
+    ui_settle();
+    *note = key;
+    ff12_gpu_ui_row_mark();
+    gs_ui_st[6]++;
+}
+static void ui_pal_done(uint64_t note)
+{
+    if (note) ff12_gpu_ui_row_note(note);
+    ff12_gpu_ui_row = -1;
+}
 static void clut_load(uint64_t tex0)
 {
     PZ_SCOPE(gsclut);
@@ -2758,9 +2930,13 @@ static void clut_load(uint64_t tex0)
     uint32_t cld = (uint32_t)(tex0 >> 61) & 7, cbp = (uint32_t)(tex0 >> 37) & 0x3FFF;
     int psm = (int)((tex0 >> 20) & 63), cpsm = (int)((tex0 >> 51) & 15), csm = (int)((tex0 >> 55) & 1);
     int csa = (int)((tex0 >> 56) & 31);
-    if (cld == 0) return;
-    if ((cld == 4 || cld == 5) && clut_tex0_cbp == cbp) return;
+    if (!ui_force) {                               /* (--uinative: an owed load done now - it was due then) */
+        if (cld == 0) return;
+        if ((cld == 4 || cld == 5) && clut_tex0_cbp == cbp) return;
+    }
     clut_tex0_cbp = cbp;
+    if (ui_defer && ui_clut_defer(tex0)) return;   /* --uinative: owed (its palette by name), else after the owed ones */
+    if (gs_ui_nowe && !ui_force) { ui_settle(); clut_tex0_cbp = cbp; }
     GSP_ADD(clut_loads, 1);                        /* (--gsprog) */
     int n = (psm == T8 || psm == T8H) ? 256 : 16;
     if (gs_dofchk > 0) {                           /* (--dofrt check: the entries it loads, marked or not) */
@@ -3301,6 +3477,7 @@ static int shs_packet(const uint8_t *d)
 
 void gs_gif(int path, const uint8_t *data, uint32_t n)
 {
+    GS_UI_SETTLE();
     PZ_SCOPE(gs);
     uint64_t prog = ff12_cur_prog;                   /* debug attribution: PATH2 / PATH3 draws count as program 2 / 3 */
     ff12_cur_prog = (uint64_t)(path & 3);
@@ -3552,6 +3729,7 @@ static float edge(float ax, float ay, float bx, float by, float px, float py)
    the vertex registers are left as the kicks leave them. v[] in GS terms (XYOFFSET applied). */
 void gs_native_tris(uint64_t prim, int set_prim, const GsVertex *v, int nv, const uint8_t *adc)
 {
+    GS_UI_SETTLE();                                /* (not in ui_kick's own runs) */
     if (set_prim) gs_regs.prim = prim;
     prim = gs_regs.prim;
     vn = 0;
@@ -3598,6 +3776,7 @@ void gs_native_tris(uint64_t prim, int set_prim, const GsVertex *v, int nv, cons
    draws them another way. The vertex queue is left empty. */
 int gs_native_tris_h(uint64_t prim, const GsHVertex *v, int nv)
 {
+    GS_UI_SETTLE();
     if (!ff12_gpu_on) return 0;
     gs_regs.prim = prim;
     vn = 0;
@@ -3615,6 +3794,7 @@ int gs_native_tris_h(uint64_t prim, const GsHVertex *v, int nv)
 /* a run of a native render mode's vertices for the native vertex shader (PRIM written first); 0 = not possible */
 int gs_native_vs(uint64_t prim, const void *u, const void *v, int nv)
 {
+    GS_UI_SETTLE();
     if (!ff12_gpu_on || !ff12_gpu_native_ok()) return 0;
     gs_regs.prim = prim;
     vn = 0;
@@ -3632,6 +3812,7 @@ int gs_native_vs(uint64_t prim, const void *u, const void *v, int nv)
 /* render mode 2's triangles for its vertex shader (PRIM written first); 0 = not possible */
 int gs_native_vs2(uint64_t prim, const void *u, const void *v, int nv, const uint16_t *idx, int ni)
 {
+    GS_UI_SETTLE();
     if (!ff12_gpu_on || !ff12_gpu_native2_ok()) return 0;
     gs_regs.prim = prim;
     vn = 0;
@@ -3650,6 +3831,7 @@ int gs_native_vs2(uint64_t prim, const void *u, const void *v, int nv, const uin
    (PRIM, the vertex queue), its triangles drawn at once */
 void gs_b2_native(const void *rec)
 {
+    GS_UI_SETTLE();
     const B2Hdr *h = (const B2Hdr *)rec;
     gs_regs.prim = h->last_prim;
     vn = 0;
@@ -3965,9 +4147,223 @@ int gs_display_rgb(uint8_t *rgb, int maxw, int maxh, int *w, int *h)
     return 1;
 }
 
+/* --uinative (see ui_clut_defer): the A+D registers ui_kick writes itself (reg_write: no vertex kick, transfer) */
+static int ui_ad_ok(int a)
+{
+    return a == 0x00 || (a >= 0x06 && a <= 0x4f && a != 0x0c && a != 0x0d) || a == 0x7f;   /* (PRIM and the state
+                                                      registers; not XYZ, transfers, SIGNAL / FINISH / LABEL) */
+}
+static int ui_on(void)
+{
+    if (ff12_uinative < 0) {
+        const char *e = getenv("FF12_UINATIVE");
+        ff12_uinative = e ? atoi(e) : FF12_DEF_UINATIVE;
+        if (ff12_uinative > 0) LOG("GS: --uinative %d: the UI expanders' packets taken in one go, CLUT loads owed by name\n",
+                                   ff12_uinative);
+    }
+    return ff12_uinative > 0 && ff12_gpu_on;
+}
+static void path1_walk(const uint8_t *vu1mem, uint32_t qw);
+/* the vertex registers of a PACKED tag (rl[0..nr): 1 RGBAQ, 2 ST, 3 UV, 4 XYZF2, 5 XYZ2), nloop loops from quadword
+   b: a triangle run as gif_fast_any draws it (PRE, or no vertex queued), else vertex by vertex as gif_qword; the
+   palette first (ui_pal). The registers end as the general walk leaves them */
+static void ui_verts(const uint8_t *mem, uint32_t b, uint32_t nloop, uint32_t nr, const uint8_t *rl, int pre)
+{
+    uint64_t prim = gs_regs.prim;
+    uint32_t type = (uint32_t)prim & 7;
+    int ctxt = (gs_regs.prmodecont & 1) ? (int)((prim >> 9) & 1) : (int)((gs_regs.prmode >> 9) & 1);
+    uint32_t attr = (gs_regs.prmodecont & 1) ? (uint32_t)prim : (((uint32_t)gs_regs.prmode & ~7u) | type);
+    uint64_t note;
+    ui_pal(attr, ctxt, &note);
+    static int norun = -1;                         /* (debug: FF12_UI_NORUN=1: vertex by vertex always) */
+    if (norun < 0) norun = getenv("FF12_UI_NORUN") != NULL;
+    int nxyz = 0;
+    for (uint32_t j = 0; j < nr; j++) nxyz += rl[j] >= 4;
+    if (!norun && nxyz && type >= 3 && type <= 5 && (pre || vn == 0) && nloop * nr <= 1024) {
+        int32_t ox = (int32_t)(gs_regs.xyoffset[ctxt] & 0xFFFF), oy = (int32_t)((gs_regs.xyoffset[ctxt] >> 32) & 0xFFFF);
+        static GsVertex gv[1024];
+        static uint8_t adc[1024];
+        int any_adc = 0, nv = 0;
+        uint32_t s0 = (uint32_t)gs_regs.st, t0 = (uint32_t)(gs_regs.st >> 32), qr;
+        memcpy(&qr, &gs_regs.q, 4);
+        uint64_t rgbaq = gs_regs.rgbaq, uv = gs_regs.uv, fog = gs_regs.fog, xyz = gs_xyz_cur;
+        uint32_t z = gs_z_cur;
+        for (uint32_t i = 0; i < nloop; i++)
+            for (uint32_t j = 0; j < nr; j++, b++) {
+                uint32_t w[4];
+                memcpy(w, mem + 16 * (b & 0x3FF), 16);
+                switch (rl[j]) {
+                case 1:
+                    rgbaq = (uint64_t)(w[0] & 255) | ((uint64_t)(w[1] & 255) << 8) | ((uint64_t)(w[2] & 255) << 16) |
+                            ((uint64_t)(w[3] & 255) << 24) | ((uint64_t)qr << 32);
+                    break;
+                case 2: s0 = w[0]; t0 = w[1]; qr = w[2]; rgbaq = (rgbaq & 0xFFFFFFFFull) | ((uint64_t)w[2] << 32); break;
+                case 3: uv = (uint64_t)(w[0] & 0x3FFF) | ((uint64_t)(w[1] & 0x3FFF) << 16); break;
+                default: {
+                    xyz = (uint64_t)(w[0] & 0xFFFF) | ((uint64_t)(w[1] & 0xFFFF) << 16);
+                    if (rl[j] == 4) { z = (w[2] >> 4) & 0xFFFFFF; fog = (w[3] >> 4) & 0xFF; }
+                    else z = w[2];
+                    GsVertex *g = &gv[nv];
+                    uint32_t qq = (uint32_t)(rgbaq >> 32);
+                    memcpy(&g->s, &s0, 4);
+                    memcpy(&g->t, &t0, 4);
+                    memcpy(&g->q, &qq, 4);
+                    g->r = (uint8_t)rgbaq; g->g = (uint8_t)(rgbaq >> 8); g->b = (uint8_t)(rgbaq >> 16); g->a = (uint8_t)(rgbaq >> 24);
+                    g->u = (uint16_t)(uv & 0x3FFF); g->v = (uint16_t)((uv >> 16) & 0x3FFF);
+                    g->f = (uint8_t)fog;
+                    g->x = (int32_t)(w[0] & 0xFFFF) - ox;
+                    g->y = (int32_t)(w[1] & 0xFFFF) - oy;
+                    g->z = z;
+                    adc[nv] = (uint8_t)((w[3] >> 15) & 1);
+                    any_adc |= adc[nv];
+                    nv++;
+                }
+                }
+            }
+        gs_native_tris(prim, 0, gv, nv, any_adc ? adc : NULL);
+        gs_regs.st = (uint64_t)s0 | ((uint64_t)t0 << 32);   /* the registers as the general path leaves them */
+        memcpy(&gs_regs.q, &qr, 4);
+        gs_regs.rgbaq = rgbaq;
+        gs_regs.uv = uv;
+        gs_regs.fog = fog;
+        gs_xyz_cur = xyz;
+        gs_z_cur = z;
+        ui_pal_done(note);
+        return;
+    }
+    for (uint32_t i = 0; i < nloop; i++)           /* (gif_qword's PACKED vertex registers) */
+        for (uint32_t j = 0; j < nr; j++, b++) {
+            uint32_t w[4];
+            uint64_t hi;
+            memcpy(w, mem + 16 * (b & 0x3FF), 16);
+            memcpy(&hi, mem + 16 * (b & 0x3FF) + 8, 8);
+            switch (rl[j]) {
+            case 1:
+                gs_regs.rgbaq = (uint64_t)(w[0] & 255) | ((uint64_t)(w[1] & 255) << 8) | ((uint64_t)(w[2] & 255) << 16) |
+                                ((uint64_t)(w[3] & 255) << 24) | ((uint64_t)(*(uint32_t *)&gs_regs.q) << 32);
+                break;
+            case 2:
+                gs_regs.st = (uint64_t)w[0] | ((uint64_t)w[1] << 32);
+                memcpy(&gs_regs.q, &w[2], 4);
+                gs_regs.rgbaq = (gs_regs.rgbaq & 0xFFFFFFFFull) | ((uint64_t)w[2] << 32);
+                break;
+            case 3: gs_regs.uv = (uint64_t)(w[0] & 0x3FFF) | ((uint64_t)(w[1] & 0x3FFF) << 16); break;
+            case 4: {
+                uint64_t v = (uint64_t)(w[0] & 0xFFFF) | ((uint64_t)(w[1] & 0xFFFF) << 16) |
+                             ((uint64_t)((w[2] >> 4) & 0xFFFFFF) << 32) | ((uint64_t)((w[3] >> 4) & 0xFF) << 56);
+                reg_write((hi >> 47) & 1 ? 0x0c : 0x04, v);
+                break;
+            }
+            default: {
+                uint64_t v = (uint64_t)(w[0] & 0xFFFF) | ((uint64_t)(w[1] & 0xFFFF) << 16) | ((uint64_t)w[2] << 32);
+                reg_write((hi >> 47) & 1 ? 0x0d : 0x05, v);
+                break;
+            }
+            }
+        }
+    ui_pal_done(note);
+}
+/* --uinative: a UI-family packet - each PACKED tag of A+D registers (ui_ad_ok), vertex registers, or leading A+D then
+   one loop of vertex registers, taken in one go; anything else settles the owed loads and the general walk takes the
+   rest of the packet. The tag state ends as gif_qword leaves it */
+static void ui_kick(const uint8_t *mem, uint32_t qw)
+{
+    GZ_SCOPE(uikick);
+    GifPath *g = &gp[1];
+    g->active = 0;
+    gs_ui_st[0]++;
+    static int nodefer = -1;                       /* (debug: FF12_UI_NODEFER=1: no load owed) */
+    if (nodefer < 0) nodefer = getenv("FF12_UI_NODEFER") != NULL;
+    ui_defer = !nodefer;
+    for (int guard = 0; guard < 1024; guard++) {
+        uint64_t lo, hi;
+        memcpy(&lo, mem + 16 * (qw & 0x3FF), 8);
+        memcpy(&hi, mem + 16 * (qw & 0x3FF) + 8, 8);
+        uint32_t nloop = (uint32_t)(lo & 0x7FFF), eop = (uint32_t)(lo >> 15) & 1, pre = (uint32_t)(lo >> 46) & 1;
+        uint32_t nreg = (uint32_t)(lo >> 60) & 15;
+        if (!nreg) nreg = 16;
+        uint8_t rl[16];
+        int ok = ((lo >> 58) & 3) == 0 && nloop > 0 && nloop * nreg <= 1024, nad = 0, nvx = 0;
+        for (uint32_t j = 0; ok && j < nreg; j++) {
+            rl[j] = (uint8_t)((hi >> (4 * j)) & 15);
+            if (rl[j] == 0xE) { if (nvx) ok = 0; nad++; }
+            else if (rl[j] >= 1 && rl[j] <= 5) nvx++;
+            else ok = 0;
+        }
+        if (ok && nvx && nad && nloop != 1) ok = 0;
+        uint32_t b = qw + 1;
+        if (ok && nad)
+            for (uint32_t i = 0; ok && i < (nvx ? 1u : nloop); i++)
+                for (int j = 0; ok && j < nad; j++)
+                    ok = ui_ad_ok(mem[16 * ((b + i * nreg + (uint32_t)j) & 0x3FF) + 8]);
+        if (!ok) {                                 /* the general walk from this tag on */
+            static int dbg = -1;                   /* (debug: FF12_UIDBG=<n>: the first n such tags) */
+            if (dbg < 0) { const char *e = getenv("FF12_UIDBG"); dbg = e ? atoi(e) : 0; }
+            if (dbg > 0) {
+                dbg--;
+                uint64_t a0 = 0;
+                memcpy(&a0, mem + 16 * (b & 0x3FF) + 8, 8);
+                LOG("UIDBG f%llu general walk: tag %016llx %016llx (first A+D register %02llx)\n",
+                    (unsigned long long)hle_frame, (unsigned long long)lo, (unsigned long long)hi,
+                    (unsigned long long)(a0 & 0xFF));
+            }
+            ui_settle();
+            ui_defer = 0;
+            gs_ui_st[2]++;
+            path1_walk(mem, qw);
+            return;
+        }
+        gs_stats[1]++;                             /* the tag, as gif_qword counts it */
+        if (pre) reg_write(0x00, (lo >> 47) & 0x7FF);
+        if (!nvx)
+            for (uint32_t i = 0; i < nloop * nreg; i++) {
+                uint64_t a, d;
+                memcpy(&d, mem + 16 * ((b + i) & 0x3FF), 8);
+                memcpy(&a, mem + 16 * ((b + i) & 0x3FF) + 8, 8);
+                reg_write((int)(a & 0xFF), d);
+            }
+        else {
+            for (int j = 0; j < nad; j++) {
+                uint64_t a, d;
+                memcpy(&d, mem + 16 * ((b + (uint32_t)j) & 0x3FF), 8);
+                memcpy(&a, mem + 16 * ((b + (uint32_t)j) & 0x3FF) + 8, 8);
+                reg_write((int)(a & 0xFF), d);
+            }
+            ui_verts(mem, b + (uint32_t)nad, nloop, nreg - (uint32_t)nad, rl + nad, (int)pre);
+        }
+        gs_ui_st[1]++;
+        g->nloop = 0; g->eop = eop; g->flg = 0; g->nreg = nreg; g->regs = hi; g->regi = 0; g->active = 0;
+        qw = b + nloop * nreg;
+        if (eop) break;
+    }
+    ui_defer = 0;                                  /* (the owed loads stay owed: the next packet may be the family's) */
+    static uint64_t said;
+    if (hle_frame / 600 != said) {
+        said = hle_frame / 600;
+        LOG("UINATIVE f%llu: packets %llu, tags %llu (general walk %llu); CLUT loads owed %llu, settled %llu, not owed %llu; "
+            "runs with a named row %llu, settled for a row %llu, settled (other entries) %llu; GPU: forced rows %llu "
+            "(refused %llu), rows noted %llu, found %llu of %llu; check %llu bad %llu; not owed: format %llu, a queued "
+            "batch %llu, no name %llu; settled for the target %llu; owed by page epochs %llu\n",
+            (unsigned long long)hle_frame, (unsigned long long)gs_ui_st[0], (unsigned long long)gs_ui_st[1],
+            (unsigned long long)gs_ui_st[2], (unsigned long long)gs_ui_st[3], (unsigned long long)gs_ui_st[4],
+            (unsigned long long)(gs_ui_st[8] + gs_ui_st[9] + gs_ui_st[10]), (unsigned long long)gs_ui_st[5], (unsigned long long)gs_ui_st[6],
+            (unsigned long long)gs_ui_st[7], (unsigned long long)ff12_gpu_ui_cnt[0], (unsigned long long)ff12_gpu_ui_cnt[1],
+            (unsigned long long)ff12_gpu_ui_cnt[2], (unsigned long long)ff12_gpu_ui_cnt[4],
+            (unsigned long long)ff12_gpu_ui_cnt[3], (unsigned long long)ff12_gpu_ui_cnt[5],
+            (unsigned long long)ff12_gpu_ui_cnt[6], (unsigned long long)gs_ui_st[8], (unsigned long long)gs_ui_st[9],
+            (unsigned long long)gs_ui_st[10], (unsigned long long)gs_ui_st[11], (unsigned long long)gs_ui_st[12]);
+    }
+}
+
 /* PATH1 (XGKICK): the GIF packet at quadword qw of VU1 memory (16 KB, wrapping), up to the end of its EOP tag */
 void gs_path1_kick(const uint8_t *vu1mem, uint32_t qw)
 {
+    if (gs_ui_kick && ui_on()) { ui_kick(vu1mem, qw); return; }
+    path1_walk(vu1mem, qw);
+}
+static void path1_walk(const uint8_t *vu1mem, uint32_t qw)
+{
+    GS_UI_SETTLE();
     GifPath *g = &gp[1];
     g->active = 0;
     for (int guard = 0; guard < 1024; guard++) {
@@ -4010,6 +4406,7 @@ uint64_t gs_store_stats[4];                        /* calls, bytes, pixels, call
 GsStoreSplit gs_store_split;
 size_t gs_store_image(uint64_t bb, uint64_t pos, uint64_t rg, uint8_t *dst, size_t cap)
 {
+    GS_UI_SETTLE();
     GsStoreSplit *sp = &gs_store_split;
     uint64_t t0 = ff12_split_now(), t1, t2;
     sp->need = sp->gpu = sp->pack = 0;

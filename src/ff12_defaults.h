@@ -85,7 +85,9 @@
 #define FF12_DEF_DSTENCIL    0    /* --dstencil     FF12_DSTENCIL (the dest-alpha soft shadows on the GPU's stencil buffer) */
 #define FF12_DEF_CLUTNAT     0    /* --clutnat      FF12_CLUTNAT (native env batches kept over GS CLUT loads; exact) */
 #define FF12_DEF_SILH        0    /* --silh         FF12_SILH (with --cchar 1: the light masks' caster silhouettes from the arena) */
-#define FF12_DEF_N2RN        0    /* --n2rn         FF12_N2RN (render mode 2 also for the renormalising skin images; the shader normalises) */
+#define FF12_DEF_UINATIVE    0    /* --uinative     FF12_UINATIVE (the UI sprite expander family's packets: CLUT loads
+                                     owed and named, tags decoded in one go; exact) */
+#define FF12_DEF_N2RN        0    /* --n2rn        FF12_N2RN (render mode 2 also for the renormalising skin images; the shader normalises) */
 #ifdef HLE_VITA                    /* --c3           FF12_C3: the Vita only (approximate shadows; the host stays */
 #define FF12_DEF_C3           2    /* the exact reference for qc) (2026-10-24) */
 #define FF12_DEF_NCULL        5    /* --ncull        (2026-10-26: native env cull, exact; golden 2 windows -6 %; the */

@@ -66,6 +66,12 @@ void ff12_frame_block(uint64_t prev, uint64_t frame);
 /* host debug view: the display buffer (DISPFB2, else FRAME_1) as 24-bit RGB, w x h; returns 0 when none */
 int gs_display_rgb(uint8_t *rgb, int maxw, int maxh, int *w, int *h);
 void gs_path1_kick(const uint8_t *vu1mem, uint32_t qw);   /* XGKICK: one GIF packet from VU1 memory */
+/* --uinative (ff12_gs.c): CLUT loads of the UI expanders' packets owed by name; GS-side work other than those packets
+   settles them first (every GS-side entry: GIF, PATH1, native draws, B2 / cenv records, the vblank block, stores, CPU
+   reads of GS memory) */
+extern int gs_ui_nowe;
+void gs_ui_settle_now(void);
+#define GS_UI_SETTLE() do { if (gs_ui_nowe) gs_ui_settle_now(); } while (0)
 
 /* addresses in 32-bit words / pixels of the swizzled formats (bp in 64-word blocks, bw in 64-pixel units) */
 uint32_t gs_addr32(uint32_t bp, uint32_t bw, int x, int y);
