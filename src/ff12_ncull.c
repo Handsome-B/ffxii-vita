@@ -60,7 +60,7 @@
 
 int ff12_ncull_on = FF12_DEF_NCULL;                                 /* --ncull: 0 off, 1 native, 5 + box tests not on VU0; host: 2 / 6 check
                                                       1 / 5, 4 / 7 check + perturbed, 3 original counted */
-int ff12_ncsp;                                     /* --ncsp N (field), bits: 1 --ncull 5's group send makes its 10 MMIO safe points
+int ff12_ncsp = FF12_DEF_NCSP;                                     /* --ncsp N (field), bits: 1 --ncull 5's group send makes its 10 MMIO safe points
                                                       as one exact span (hle_safe_points: at once when no event is due);
                                                       2 the box packets' world matrix / box prefetched an item ahead */
 static uint64_t ic_sum, ic_n;                      /* host FF12_ICOUNT window: instructions of the calls (1, 3) */

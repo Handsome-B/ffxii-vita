@@ -1345,7 +1345,7 @@ void hle_pack_pace(uint64_t vtime)                 /* (core idle points: every g
    line); 3: as 1; 4 / 5, 6 / 7: as 1 / 2 with the four-box kernels bx4p, bx4a (device: slower, 2.1 us/box against
    1.5; ff12_vu0cull.c)
    --bcbench F (debug): device timings of the box code kernels on one group at frame F (BCBENCH lines)
-   --ncsp N (field; default 0): 1: --ncull 5's group send makes its 10 MMIO safe points as one exact span (core
+   --ncsp N (field; default FF12_DEF_NCSP): 1: --ncull 5's group send makes its 10 MMIO safe points as one exact span (core
    hle_safe_points; ff12_ncull.c)
    --vu0cull N (default 0; 1: the environment cull's VU0 box tests in C but the last box of a call, exact; 2: check,
    the C codes against the translated program, ff12_vu0cull.c)
