@@ -133,6 +133,7 @@
 #define FF12_DEF_UINATIVE     1    /* --uinative (UI expander packets in one go; menu 59.3 -> 64.2 %, license board 40.1 -> 43.4 %; 6 shots identical) */
 #define FF12_DEF_TWOPASS2     3    /* --twopass2 (2026-10-28 device: GPU busy -5..-9 %, hall -4 %, opening -2 %; 4 fight shots identical; user watched) */
 #define FF12_DEF_SHUFHLE      2    /* --shufhle (light-mask sweep native; needs core safept; device bridge CS 48.7 -> 50.6 %, exact) */
+#define FF12_DEF_CCHAR3B      1    /* --cchar3b (C4 M3b: character DMA chunks compacted at kick time; exact; device golden 2 3 rounds: opening 50.5 -> 51.0 %, bridge CS 51.7 -> 52.3, fight 41.4 -> 41.7; crowds expected more) */
 #else
 #define FF12_DEF_DMAOFF       0
 #define FF12_DEF_RCLIP        0
