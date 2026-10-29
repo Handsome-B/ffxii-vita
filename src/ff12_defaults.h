@@ -23,6 +23,7 @@
 #define FF12_DEF_GPUREINT     1    /* --gpureint     FF12_GPUREINT */
 #define FF12_DEF_INTAKE       2    /* --intake       FF12_INTAKE */
 #define FF12_DEF_INTAKEMB     8    /* --intakemb     FF12_INTAKE_MB (was 16) */
+#define FF12_DEF_TEXGEN       0    /* --texgen       FF12_TEXGEN (TEXPROV step 1: --intake compares skipped by write stamps; exact) */
 #define FF12_DEF_SHUFFLE      2    /* --shuffle      FF12_SHUFFLE */
 #define FF12_DEF_ZALWAYS      1    /* --zalways      FF12_ZALWAYS */
 #define FF12_DEF_NATIVE6E8    1    /* --native6e8    FF12_NATIVE6E8 */

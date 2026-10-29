@@ -343,11 +343,15 @@ FF12_HOT int ff12_cchar3b_rec(const void *rec, uint32_t nb, uint64_t frame)
                 v_alone++;
                 ptrdiff_t was = ff12_gfx_src_delta;
                 ff12_gfx_src_delta = src - d;
+                extern uint32_t ff12_tg_rseq;      /* (--texgen: the compacted copy: no read stamp) */
+                uint32_t tgr = ff12_tg_rseq;
+                ff12_tg_rseq = 0;
                 if (h->off) ff12_chunk_cur(h->off, d, 16u * h->n);
                 ff12_cchar_data_pre_g(ff12_vc_hooks, d, h->n);
                 ff12_vif1_data(d, 4u * h->n);
                 ff12_cchar_data_post_g(ff12_vc_hooks);
                 if (h->off) ff12_chunk_cur(0, NULL, 0);
+                ff12_tg_rseq = tgr;
                 ff12_gfx_src_delta = was;
             } else {
                 ff12_cchar_data_pre_g(ff12_vc_hooks, d, h->n);   /* (no VIF state read: only the pending REF dropped) */

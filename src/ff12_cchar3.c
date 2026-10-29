@@ -421,6 +421,11 @@ FF12_HOT static void replay_ser(const uint8_t *p, u32 addr, u32 n, uint64_t fram
 {
     ptrdiff_t was = ff12_gfx_src_delta;
     ff12_gfx_src_delta = (ptrdiff_t)((intptr_t)(hle_ram + addr) - (intptr_t)p);
+    /* --texgen: the stored bytes are the guest's REF'd bytes at DMA time (this instance's exactness argument,
+       ff12_cchar3.h; --cchar3 2 checks it), i.e. as read in the record's vblank */
+    extern uint32_t ff12_tg_rseq;
+    uint32_t tgr = ff12_tg_rseq;
+    ff12_tg_rseq = (uint32_t)frame + 2u;
     { extern int ff12_v1mem; extern uint64_t ff12_v1mem_b[5];
       if (ff12_v1mem) { ff12_v1mem_b[0] += 16u * n; if (ff12_v1mem & 32) { extern void ff12_v1mem_touch(const void *, uint32_t); ff12_v1mem_touch(p, 16u * n); } } }   /* (debug --v1mem) */
     if (ser) {                                     /* (--vif1cut 1: the payload as a named chunk; none is current here:
@@ -431,6 +436,7 @@ FF12_HOT static void replay_ser(const uint8_t *p, u32 addr, u32 n, uint64_t fram
         ff12_gfx_do(1, NULL, p, n, frame);
         ff12_chunk_cur(0, NULL, 0);
     } else ff12_gfx_do(1, NULL, p, n, frame);
+    ff12_tg_rseq = tgr;
     ff12_gfx_src_delta = was;
 }
 static void replay(const uint8_t *p, u32 addr, u32 n, uint64_t frame) { replay_ser(p, addr, n, frame, 0); }

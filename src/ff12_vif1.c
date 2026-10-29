@@ -576,8 +576,12 @@ static void cenv_replay(const CenvRec *r)          /* the mesh's VIF codes run a
     extern ptrdiff_t ff12_gfx_src_delta;
     ptrdiff_t was = ff12_gfx_src_delta;
     ff12_gfx_src_delta = 0;
+    extern uint32_t ff12_tg_rseq;                  /* (--texgen: EE memory read now, on this thread: no stamp) */
+    uint32_t tgr = ff12_tg_rseq;
+    ff12_tg_rseq = 0;
     if (ff12_v1mem) ff12_v1mem_b[1] += 16u * r->qwc;   /* (debug --v1mem) */
     ff12_vif1_data(hle_ram + (r->addr & 0x1FFFFFF0u), 4 * r->qwc);
+    ff12_tg_rseq = tgr;
     ff12_gfx_src_delta = was;
 }
 FF12_HOT void ff12_vif1_cenv(const CenvRec *r)
@@ -1242,7 +1246,11 @@ FF12_HOT static size_t vif1_exec(const uint32_t *buf, size_t n, const uint8_t *s
 /* the VIF1 commands in the FIFO; returns when the next command's data has not arrived */
 FF12_HOT static void vif1_run(void)
 {
+    extern uint32_t ff12_tg_rseq;                  /* (--texgen: data from the FIFO's copies are not EE data in place) */
+    uint32_t tgr = ff12_tg_rseq;
+    ff12_tg_rseq = 0;
     size_t i = vif1_exec(fifo, fifo_n, NULL);
+    ff12_tg_rseq = tgr;
     memmove(fifo, fifo + i, (fifo_n - i) * 4);
     fifo_n -= i;
     int keep = 0;                                  /* the runs still in the FIFO, moved down by i words */
@@ -1335,7 +1343,16 @@ FF12_HOT static void stream_items(const uint32_t *w, uint32_t from, uint32_t n, 
         ff12_gfx_src_delta = was;
     }
 }
+FF12_HOT static void vif1_stream_(const uint32_t *w, uint32_t n, const Ff12VSeg *sg, int ns, int cross);
 FF12_HOT void ff12_vif1_stream(const uint32_t *w, uint32_t n, const Ff12VSeg *sg, int ns, int cross)
+{
+    extern uint32_t ff12_tg_rseq;                  /* (--texgen: --cchar3b's copies: no read stamp) */
+    uint32_t tgr = ff12_tg_rseq;
+    ff12_tg_rseq = 0;
+    vif1_stream_(w, n, sg, ns, cross);
+    ff12_tg_rseq = tgr;
+}
+static void vif1_stream_(const uint32_t *w, uint32_t n, const Ff12VSeg *sg, int ns, int cross)
 {
     if (!n) return;
     if (fifo_n || !ns || sg[0].at) { stream_items(w, 0, n, sg, ns); return; }

@@ -39,6 +39,7 @@
 #include "ff12_defaults.h"
 #include "ff12_intake.h"
 #include "ff12_v1f.h"
+#include "ff12_texgen.h"
 
 int ff12_intake = -1;
 int ff12_intake_mb = -1;
@@ -162,6 +163,8 @@ typedef struct {
     uint8_t fails, skip;                           /* changed uploads in a row; uploads left before the next compare */
     uint32_t cser, coff;                           /* --vif1fast (V1F_CHK): data are bytes [coff, coff + len) of the
                                                       game's chunk content cser (0: not known) */
+    uint32_t tg;                                   /* --texgen: data are EE [src, src + len) as read at this stamp (0: no) */
+    uint8_t tgvol;                                 /* --texgen: a skip was found wrong once: always compared */
 } Ent;
 #define EN 4096                                    /* entries (open addressing, 8 probes) */
 #define IDLE_F 2u                                  /* an entry used in the last IDLE_F vblanks is not evicted */
@@ -249,6 +252,7 @@ FF12_HOT static Ent *ent_get(int path, const uint8_t *src, uint64_t bb, uint64_t
     if (!nb) { PC(path, C_NOCACHE)++; return NULL; }
     t->src = src; t->bb = bb; t->pos = pos; t->rg = rg; t->len = len;
     t->buf = nb; t->data = nb->data; t->lastf = now; t->valid = 0; t->hok = 0; t->fails = 0; t->skip = 0;
+    t->tg = 0; t->tgvol = 0;
     t->prev = t->next = -1;
     lru_front(t);
     ent_bytes += len;
@@ -488,9 +492,33 @@ typedef struct {
     int found;                                     /* e held an earlier upload's data (a compare was made) */
     uint32_t cser, coff;                           /* this upload's bytes: those of chunk content cser at coff (0: no) */
     int known;                                     /* e's data are that chunk content's: equal, nothing to compare */
+    uint32_t tgr, tgpa;                            /* --texgen: all data so far are EE [tgpa, tgpa + done) read at stamps
+                                                      >= tgr (0: not so) */
 } ST;
 static SG sg[4];
 static ST st[4];
+
+/* --texgen: the stats (ff12_tg_st) and a skip found wrong */
+enum { TG_HITS, TG_HITB, TG_SMALL, TG_NOSTAMP, TG_BROKEN, TG_WRITTEN, TG_VOL, /* 7-9: ff12_texgen.c */
+       TG_VBYTES = 10, TG_MISS, TG_MISSB, TG_SMALLB, TG_NORB, TG_NOSB, TG_P3B, TG_WRITTENB, TG_N };
+#define TGS(k) ff12_tg_st[k]
+static int tg_on;                                  /* (ff12_texgen_on(), read once per scan) */
+static uint32_t tg_vn;
+static void tg_miss(ST *t, int path, size_t m)
+{
+    Ent *e = t->e;
+    TGS(TG_MISS)++;
+    TGS(TG_MISSB) += m;
+    e->tgvol = 1;
+    uint32_t b0 = (t->tgpa + (uint32_t)t->done) >> TG_SHIFT, b1 = (t->tgpa + (uint32_t)(t->done + m) - 1) >> TG_SHIFT, mx = 0;
+    for (uint32_t b = b0; b <= b1 && b < TG_NBLK; b++) if (ff12_tg_blk[b] > mx) mx = ff12_tg_blk[b];
+    if (TGS(TG_MISS) <= 200)
+        LOG("TEXGEN MISS f%llu: PATH%d EE %08x+%x (upload %08x len %zu, BITBLTBUF %016llx TRXPOS %016llx TRXREG %016llx): "
+            "the copy's stamp %u, this read %u, the blocks' newest write %u, floor %u: CHANGED WITHOUT A STAMPED WRITE "
+            "(the key is volatile now)\n", (unsigned long long)hle_frame, path, t->tgpa + (unsigned)t->done, (unsigned)m,
+            t->tgpa, t->len, (unsigned long long)t->bb, (unsigned long long)t->pos, (unsigned long long)t->rg, e->tg,
+            t->tgr, mx, (unsigned)ff12_tg_floor);
+}
 static uint64_t vc_chk[2];                         /* (host FF12_VIF1CUT_CHECK: bytes compared, mismatching uploads) */
 static uint64_t s_bb, s_pos, s_rg;                 /* BITBLTBUF, TRXPOS, TRXREG as the scanned paths wrote them */
 
@@ -508,7 +536,7 @@ static int bits_of(int psm)
 FF12_HOT static void trx_begin(int path, uint64_t dir)
 {
     ST *t = &st[path];
-    if (t->on && t->e && !t->cmp) { t->e->valid = 0; t->e->cser = 0; }   /* (an unfinished rewrite) */
+    if (t->on && t->e && !t->cmp) { t->e->valid = 0; t->e->cser = 0; t->e->tg = 0; }   /* (an unfinished rewrite) */
     t->on = 0;
     pin[path] = t->e = NULL;
     t->ord++;
@@ -551,10 +579,36 @@ FF12_HOT static void trx_bytes(int path, const uint8_t *p, size_t k, const uint8
             t->known = t->cmp && t->cser && e->cser == t->cser && e->coff == t->coff;
         }
         if (!t->hash && !t->e) { t->on = 0; return; }   /* (--intake 3: left to the GS side) */
+        t->tgr = 0;                                /* --texgen: a PATH2 upload of REF'd data from EE memory, not small */
+        if (tg_on) {
+            uintptr_t o = (uintptr_t)src - (uintptr_t)hle_ram;
+            if (t->len <= (size_t)ff12_texgen_min) { TGS(TG_SMALL)++; TGS(TG_SMALLB) += t->len; }
+            else if (path != 2 || !src || o >= hle_ram_end || t->len > hle_ram_end - o || !ff12_tg_rseq) {
+                TGS(TG_NOSTAMP)++;
+                TGS(path == 3 ? TG_P3B : !ff12_tg_rseq ? TG_NORB : TG_NOSB) += t->len;
+            }
+            else { t->tgr = ff12_tg_rseq; t->tgpa = (uint32_t)o; }
+        }
+    } else if (t->tgr) {                           /* --texgen: the next piece goes on from the same EE run */
+        if (!src || src != hle_ram + t->tgpa + t->done || !ff12_tg_rseq) { t->tgr = 0; TGS(TG_BROKEN)++; }
+        else if (ff12_tg_rseq < t->tgr) t->tgr = ff12_tg_rseq;
     }
     size_t r = t->len - t->done, m = k < r ? k : r;
     if (t->cmp) {
+        int tgh = 0;                               /* --texgen: no write into these bytes since the copy's were read */
+        if (!t->known && t->tgr && t->e->tg) {
+            if (t->e->tgvol) TGS(TG_VOL)++;
+            else if (ff12_tg_unwritten(t->tgpa + (uint32_t)t->done, (uint32_t)m, t->e->tg < t->tgr ? t->e->tg : t->tgr)) tgh = 1;
+            else { TGS(TG_WRITTEN)++; TGS(TG_WRITTENB) += m; }
+        }
+        if (tgh && (tg_on == 2 || (ff12_texgen_verify > 0 && ++tg_vn >= (uint32_t)ff12_texgen_verify))) {
+            tg_vn = 0;                             /* (checked: compared anyway) */
+            TGS(TG_VBYTES) += m;
+            if (!same(t->e->data + t->done, p, m)) tg_miss(t, path, m);
+            tgh = !t->e->tgvol;
+        }
         if (t->known) PC(path, C_KNOWN) += m;     /* (the game's thread compared this chunk with its last content) */
+        else if (tgh) { TGS(TG_HITB) += m; if (!t->done) TGS(TG_HITS)++; }
         else PC(path, C_CMP) += m;
 #ifndef HLE_VITA
         if (t->known && (t->cser & 0x80000000u)) {   /* host FF12_VIF1CUT_CHECK=1: --vif1cut 1's named uploads compared */
@@ -563,13 +617,14 @@ FF12_HOT static void trx_bytes(int path, const uint8_t *p, size_t k, const uint8
             if (vck) { vc_chk[0] += m; if (!same(t->e->data + t->done, p, m)) vc_chk[1]++; }
         }
 #endif
-        if (t->known || same(t->e->data + t->done, p, m)) {
+        if (t->known || tgh || same(t->e->data + t->done, p, m)) {
             if (rb && m == k) { *rb = t->e->buf; *roff = t->done; }
             goto adv;
         }
         t->cmp = 0;                                /* differs: the equal prefix from the copy, the rest below */
         t->e->valid = 0;
         t->e->cser = 0;
+        t->e->tg = 0;
         if (t->hash) {
             t->H = hash_pf(FF12_IMG_H0, t->e->data, t->done / 8);
             PC(path, C_HASH) += t->done;
@@ -578,6 +633,7 @@ FF12_HOT static void trx_bytes(int path, const uint8_t *p, size_t k, const uint8
     if (t->e && !ent_own(t->e, t->done)) {      /* (no memory for a copy of its own: not cached this time) */
         t->e->valid = 0;
         t->e->cser = 0;
+        t->e->tg = 0;
         t->e = NULL;
         pin[path] = NULL;
     }
@@ -601,11 +657,13 @@ adv:
         give = 1;
         e->cser = t->cser;                         /* (its data are this upload's bytes) */
         e->coff = t->coff;
+        if (t->tgr && t->tgr > e->tg) e->tg = t->tgr;   /* (--texgen: equal to EE as read at both stamps) */
         PC(path, C_HIT)++;
     } else if (e) {
         e->valid = 1;
         e->cser = t->cser;
         e->coff = t->coff;
+        e->tg = t->tgr;
         e->hok = (uint8_t)t->hash;
         if (t->hash) e->H = t->H;
         if (t->found) {                            /* changed: back off */
@@ -683,6 +741,7 @@ FF12_HOT void ff12_intake_scan(int path, const uint8_t *d, uint32_t nq, const ui
 {
     tm_nseg = 0;
     if (path < 2 || path > 3 || !ff12_intake_on()) return;
+    tg_on = in_state >= 2 ? ff12_texgen_on() : 0;
     int tm = ff12_texmgr_on() >= 2 && in_state >= 2;
 #ifndef HLE_VITA
     int ic = ff12_icount_begin(0);
@@ -804,6 +863,20 @@ void ff12_intake_stats(void)
                 "compared %llu (other data at the end) + %llu (incomplete, too large)\n", ff12_upskip,
                 (unsigned long long)ff12_usk_tgt, (unsigned long long)ff12_usk_cst[0], (unsigned long long)ff12_usk_cst[1],
                 (unsigned long long)ff12_usk_cst[2], (unsigned long long)ff12_usk_cst[3]);
+    }
+    if (tg_on || ff12_texgen > 0) {
+        uint64_t *g = ff12_tg_st;
+        LOG("GS texgen (--texgen %d): skipped %llu uploads, %llu KB not compared; compared: small %llu, no stamp %llu, "
+            "source run broken %llu, written %llu, volatile %llu; verified %llu KB, MISMATCHES %llu (%llu KB); writes "
+            "stamped %llu (%llu KB), all-memory %llu\n", ff12_texgen, (unsigned long long)g[TG_HITS],
+            (unsigned long long)(g[TG_HITB] >> 10), (unsigned long long)g[TG_SMALL], (unsigned long long)g[TG_NOSTAMP],
+            (unsigned long long)g[TG_BROKEN], (unsigned long long)g[TG_WRITTEN], (unsigned long long)g[TG_VOL],
+            (unsigned long long)(g[TG_VBYTES] >> 10), (unsigned long long)g[TG_MISS], (unsigned long long)(g[TG_MISSB] >> 10),
+            (unsigned long long)g[7], (unsigned long long)(g[8] >> 10), (unsigned long long)g[9]);
+        LOG("GS texgen: compared KB by why: small %llu, not REF'd / not a stamped run %llu, not EE %llu, PATH3 %llu, "
+            "written %llu\n", (unsigned long long)(g[TG_SMALLB] >> 10), (unsigned long long)(g[TG_NORB] >> 10),
+            (unsigned long long)(g[TG_NOSB] >> 10), (unsigned long long)(g[TG_P3B] >> 10),
+            (unsigned long long)(g[TG_WRITTENB] >> 10));
     }
     if (tm_state > 0)
         LOG("GS texmgr (--texmgr %d): producer references %llu (%llu KB not copied on), copies on write %llu, copies made "

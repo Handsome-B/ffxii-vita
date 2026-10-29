@@ -172,8 +172,11 @@ static int kick_native(R5900Ctx *c, uint32_t start, int pre, int batch)
     }
     /* D8_CHCR = STR: the model's normal-mode fromSPR into the MFIFO ring, D8's completion, the drain's walk */
     hle_stat_mmio++;
-    for (uint32_t i = 0; i < 8; i++)
-        memcpy(hle_ram + (ring(madr0 + 16 * i, rbsr, rbor) & 0x1FFFFFF0u), spr_q(sadr0 + 16 * i), 16);
+    for (uint32_t i = 0; i < 8; i++) {             /* (hle_ram_wrote: a pack's write watch, --texgen) */
+        uint8_t *q_ = hle_ram + (ring(madr0 + 16 * i, rbsr, rbor) & 0x1FFFFFF0u);
+        memcpy(q_, spr_q(sadr0 + 16 * i), 16);
+        hle_ram_wrote(q_, 16);
+    }
     uint32_t madr1 = madr0 + 128u;
     reg_set(D8_CHCR, 0);
     reg_set(D8_QWC, 0);
@@ -339,8 +342,11 @@ static void sweep_rest(R5900Ctx *c, void (*guest)(R5900Ctx *))
             hle_stat_mmio += 6;
             hle_safe_points(c, 50, 7);                             /* (the poll's and the kick's first six: quiet) */
             hle_stat_mmio++;
-            for (uint32_t i = 0; i < 8; i++)
-                memcpy(hle_ram + (ring(madr0 + 16 * i, rbsr, rbor) & 0x1FFFFFF0u), spr_q(sadr0 + 16 * i), 16);
+            for (uint32_t i = 0; i < 8; i++) {
+                uint8_t *q_ = hle_ram + (ring(madr0 + 16 * i, rbsr, rbor) & 0x1FFFFFF0u);
+                memcpy(q_, spr_q(sadr0 + 16 * i), 16);
+                hle_ram_wrote(q_, 16);
+            }
             const uint32_t tag_at = madr0, dmadr = tag_at + 128u;   /* (the ring empty: D1_TADR = D8_MADR) */
             dr.madr = ring(madr0 + 128u, rbsr, rbor); dr.sadr = sadr0 + 128u; dr.d1madr = dmadr;
             hle_dmac_raise(8);

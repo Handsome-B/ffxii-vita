@@ -31,6 +31,7 @@
 #include "ff12_gsp.h"
 #include "ff12_eep.h"
 #include "ff12_cenv.h"
+#include "ff12_texgen.h"
 
 #define Q_BYTES (16u << 20)                        /* a ring's bytes (the game's ring: --gfxqkb) */
 #define Q_CHUNK (256u << 10)                       /* data bytes per record at most */
@@ -445,7 +446,9 @@ FF12_HOT static int vif_main(SceSize args, void *argp)
             extern ptrdiff_t ff12_gfx_src_delta;
             ff12_gfx_src_delta = (ptrdiff_t)((intptr_t)r->b - (intptr_t)(r + 1));
             if (r->pad) ff12_chunk_cur(r->pad, (const uint8_t *)(r + 1), r->nb);   /* (--vif1fast: its content) */
-            ff12_gfx_do((int)r->a, NULL, (const uint8_t *)(r + 1), r->nb / 16, r->frame);
+            ff12_tg_rseq = r->a & TG_A_REF ? (uint32_t)r->frame + 2u : 0;   /* (--texgen: REF'd, read in that vblank) */
+            ff12_gfx_do((int)(r->a & 0xFF), NULL, (const uint8_t *)(r + 1), r->nb / 16, r->frame);
+            ff12_tg_rseq = 0;
             if (r->pad) ff12_chunk_cur(0, NULL, 0);
             ff12_gfx_src_delta = 0;
             break;
@@ -475,7 +478,9 @@ FF12_HOT static int vif_main(SceSize args, void *argp)
                     extern ptrdiff_t ff12_gfx_src_delta;
                     ff12_gfx_src_delta = (ptrdiff_t)((intptr_t)it->b - (intptr_t)d);
                     if (it->pad) ff12_chunk_cur(it->pad, d, it->nb);
-                    ff12_gfx_do((int)it->a, NULL, d, it->nb / 16, it->frame);
+                    ff12_tg_rseq = it->a & TG_A_REF ? (uint32_t)it->frame + 2u : 0;
+                    ff12_gfx_do((int)(it->a & 0xFF), NULL, d, it->nb / 16, it->frame);
+                    ff12_tg_rseq = 0;
                     if (it->pad) ff12_chunk_cur(0, NULL, 0);
                     ff12_gfx_src_delta = 0;
                 }
@@ -635,9 +640,12 @@ int ff12_gfxq_put(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n)
         put_ref_kind[cmd == 0x50 || cmd == 0x51 ? 0 : cmd >= 0x60 ? 1 : 2] += 16ull * n;
         put_ref_cmd[cmd][0] += 16ull * n;
     }
+    static int tg = -1;                            /* --texgen: REF'd data marked (their read stamp: the record's vblank) */
+    if (tg < 0) tg = ff12_texgen_on() > 0;
+    uint32_t ca = (uint32_t)ch | (tg && hle_pack_gfx_ref ? TG_A_REF : 0u);
     while (n) {
         uint32_t k = n < Q_CHUNK / 16 ? n : Q_CHUNK / 16;
-        uint8_t *bd = bat_item(&q1, &b1, R_DATA, (uint32_t)ch, 16 * k, (uint64_t)(uintptr_t)data, hle_frame);
+        uint8_t *bd = bat_item(&q1, &b1, R_DATA, ca, 16 * k, (uint64_t)(uintptr_t)data, hle_frame);
         if (bd) {                                  /* (--vif1fast: the copy's content named, in the item's pad) */
             uint8_t es = ff12_eep_sub;
             ff12_eep_sub = EEP_S_COPY;
@@ -649,7 +657,7 @@ int ff12_gfxq_put(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n)
             continue;
         }
         Rec *r = q_reserve(&q1, rec_bytes(16 * k));
-        r->kind = R_DATA; r->a = (uint32_t)ch; r->nb = 16 * k; r->frame = hle_frame; r->b = (uint64_t)(uintptr_t)data;
+        r->kind = R_DATA; r->a = ca; r->nb = 16 * k; r->frame = hle_frame; r->b = (uint64_t)(uintptr_t)data;
         uint8_t es = ff12_eep_sub;
         ff12_eep_sub = EEP_S_COPY;
         memcpy(r + 1, data, 16 * (size_t)k);

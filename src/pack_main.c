@@ -15,6 +15,7 @@
 #include "ff12_icount.h"
 #include "ff12_v1f.h"
 #include "ff12_cobs.h"
+#include "ff12_texgen.h"
 #include "ff12_cenv.h"
 #include "ff12_cchar.h"
 #include "ff12_cchar3.h"
@@ -200,6 +201,7 @@ HLE_FN(ff12_mpeg_getpicture)
         uint32_t out = ARG(1), bytes_out = ARG(2) * 16u * 16u * 4u;
         if (out && bytes_out && out + bytes_out <= hle_ram_end)
             for (uint32_t k = 0; k < bytes_out; k += 4) hle_ram[out + k + 3] = 0x80, hle_ram[out + k] = hle_ram[out + k + 1] = hle_ram[out + k + 2] = 0;
+        if (out && bytes_out && out + bytes_out <= hle_ram_end && ff12_texgen_on()) ff12_tg_wrote(out, bytes_out);
     }
     int ret = fed || !mov_eos ? 0 : -1;
     if (n++ < 3 || (mov_eos && fed))
@@ -648,8 +650,10 @@ static void pack_gfx(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n
     if (ch != 0 && !tag) ICW(ff12_ic_note, ff12_ic_n_note, ser = ff12_chunk_note(data, data, 16 * n));
     if (ser) ff12_chunk_cur(ser, data, 16 * n);
     ff12_eep_sub = EEP_S_GFXDO;
+    if (ch != 0 && !tag && hle_pack_gfx_ref && ff12_texgen_on()) ff12_tg_rseq = ff12_tg_now();   /* (--texgen: REF'd, read now) */
     if (ch != 0) ICW(ff12_ic_all, ff12_ic_n_all, ff12_gfx_do(ch, tag, data, n, hle_frame));   /* (host FF12_ICOUNT) */
     else ICW(ff12_ic_vif0, ff12_ic_n_vif0, ff12_gfx_do(ch, tag, data, n, hle_frame));   /* (VIF0: the game's thread) */
+    ff12_tg_rseq = 0;
     if (ser) ff12_chunk_cur(0, NULL, 0);
     EEP_SUB_END();
 }
@@ -962,6 +966,8 @@ HLE_FN(ff12_c_mapsetup)
 {
     uint32_t obj = ARG(0);
     GUEST_FN(ff12_c_mapsetup)(c);
+    if (ff12_texgen_on()) ff12_tg_wrote_all();     /* (--texgen: a map load's own writers - the decompressor - are not
+                                                      stamped: every key is compared once more after it) */
     if (hle_vita_mem_log) {                        /* Vita: the system's free memory at every map load (VITA mem:) */
         char why[64];
         snprintf(why, sizeof why, "map load f%llu (object %08x)", (unsigned long long)hle_frame, (unsigned)obj);
@@ -1195,6 +1201,7 @@ void ff12_speedb_update(int where)
     }
     if (b != want) {
         memcpy(hle_ram + SB_ADDR, &want, 4);
+        if (ff12_texgen_on()) ff12_tg_wrote(SB_ADDR, 4);
         if (ff12_catchup <= 0 && sb.n_log++ < 8)
             LOG("GAMESPEED: speed B %g -> %g at vblank %llu (state %d)\n", b, want, (unsigned long long)hle_frame, st);
     }
@@ -1397,7 +1404,7 @@ static void ff12_config(void)
     LOG("CONFIG: rtsync=%d nativevs=%d native2=%d gpubusy=%d gsthread=%d lazywt=%d texpool=%d gsmem=%d clutrun=%d "
         "keynorm=%d%s gpureint=%d intake=%d intakemb=%d shuffle=%d zalways=%d native6e8=%d gfxbatch=%d onepass=%d "
         "texmgr=%d twopass=%d b2=%d fontcache=%d glyphbatch=%d uppart=%d selfcopy=%d csm2ovl=%d vif1fast=%d "
-        "vif1fastmask=%d n2neon=%d lmask=%d shufsweep=%d cenv=%d cenvn=%d c3=%d postn=%d clutatlas=%d dmaoff=%d cchar=%d cchar3=%d cchar3b=%d vif1cut=%d clutfast=%d fxmemo=%d rbdefer=%d dofrt=%d c3l=%d dstencil=%d clutbox=%d lazyup=%d silh=%d n2rn=%d uinative=%d twopass2=%d shufhle=%d texsnap=%d gamespeed=%d@%lld catchup=%d\n",
+        "vif1fastmask=%d n2neon=%d lmask=%d shufsweep=%d cenv=%d cenvn=%d c3=%d postn=%d clutatlas=%d dmaoff=%d cchar=%d cchar3=%d cchar3b=%d vif1cut=%d clutfast=%d fxmemo=%d rbdefer=%d dofrt=%d c3l=%d dstencil=%d clutbox=%d lazyup=%d silh=%d n2rn=%d uinative=%d twopass2=%d shufhle=%d texsnap=%d texgen=%d gamespeed=%d@%lld catchup=%d\n",
         ff12_gpu_rtsync, nvs, cfg_e(ff12_native2_opt, "FF12_NATIVE2"), ff12_gpu_busy_opt, ff12_gfxq_on,
         cfg_b(ff12_gpu_lazywt, "FF12_LAZYWT", FF12_DEF_LAZYWT), cfg_o(ff12_texpool, "FF12_TEXPOOL", FF12_DEF_TEXPOOL),
         cfg_o(ff12_gsmem, "FF12_GSMEM", FF12_DEF_GSMEM), cfg_b(ff12_gpu_clutrun, "FF12_CLUTRUN", FF12_DEF_CLUTRUN),
@@ -1421,7 +1428,7 @@ static void ff12_config(void)
         cfg_o(ff12_clutbox, "FF12_CLUTBOX", FF12_DEF_CLUTBOX),
         (ff12_gpu_lazyup_on(), ff12_lazyup), cfg_o(ff12_silh_opt, "FF12_SILH", FF12_DEF_SILH), cfg_o(ff12_n2rn_opt, "FF12_N2RN", FF12_DEF_N2RN),
         cfg_o(ff12_uinative, "FF12_UINATIVE", FF12_DEF_UINATIVE), (ff12_gpu_twopass2_on(), ff12_twopass2), (ff12_shufhle_on(), ff12_shufhle),
-        cfg_o(ff12_texsnap, "FF12_TEXSNAP", FF12_DEF_TEXSNAP), gs_eff, gs_from, cu_eff);
+        cfg_o(ff12_texsnap, "FF12_TEXSNAP", FF12_DEF_TEXSNAP), ff12_texgen_on(), gs_eff, gs_from, cu_eff);
 }
 #ifdef HLE_VITA
 /* the core's Vita options this game defaults (defaults reset 2026-10-23; args.txt overrides them: --paced 0,
@@ -1472,6 +1479,12 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     if (!strcmp(argv[*i], "--fontcache") && *i + 1 < argc) { extern int ff12_gpu_fontcache; ff12_gpu_fontcache = atoi(argv[++*i]); return 1; }
     /* --texsnap N (host FF12_TEXSNAP; default 0; exact): font-cache pages kept by their whole pending sequence (ff12_gpu.c); 2: check only */
     if (!strcmp(argv[*i], "--texsnap") && *i + 1 < argc) { extern int ff12_texsnap; ff12_texsnap = atoi(argv[++*i]); return 1; }
+    /* --texgen N (host FF12_TEXGEN=N, =check: 2; default 0; exact): --intake's compare skipped for uploads of EE data no
+       stamped write touched since the copy's (ff12_texgen.h); 2: host check (compared anyway, mismatches reported);
+       --texgenmin N: uploads of N bytes or less always compared (1024); --texgenverify N: every Nth skip compared (64) */
+    if (!strcmp(argv[*i], "--texgen") && *i + 1 < argc) { ff12_texgen = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--texgenmin") && *i + 1 < argc) { ff12_texgen_min = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--texgenverify") && *i + 1 < argc) { ff12_texgen_verify = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--glyphbatch") && *i + 1 < argc) { extern int ff12_gpu_glyphbatch; ff12_gpu_glyphbatch = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--clutatlas") && *i + 1 < argc) { extern int ff12_gpu_clutatlas; ff12_gpu_clutatlas = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--upskip") && *i + 1 < argc) { extern int ff12_upskip; ff12_upskip = atoi(argv[++*i]); return 1; }
@@ -1630,6 +1643,7 @@ HLE_FN(ff12_gs_storeimage)
             gs_store_split.t_end = ff12_split_now();
         }
     }
+    if (got > 0 && ff12_texgen_on()) ff12_tg_wrote(phys, (uint32_t)n);   /* (--texgen: done; the game waited for it) */
     uint64_t t_ret = ff12_split_now(), us = (t_ret - t0) / 1000;
 #ifndef HLE_VITA
     {   /* debug (host): FF12_STOREIMG_DUMP=<dir>: each 24 / 32-bit capture as <dir>/store_<frame>_<dst>.ppm */
