@@ -155,6 +155,7 @@ HOOK(00325040, ff12_ui_stage)                       /* the UI stage (from fn_001
 HOOK(002c9a80, ff12_fx_draw)                        /* an effect's draw: --uicache */
 HOOK(0026c7b0, ff12_c_texbind)                      /* env texture bind (desc, variant, ctx, out, cache) */
 HOOK(0025d518, ff12_c_kick)                         /* the packet kick: every builder's scratchpad chunk */
+HOOK(00266c98, ff12_c_kickroom)                     /* fn_00266b78's MFIFO room check, just before D8_CHCR: --cchar3b */
 HOOK(0037f5f8, ff12_c_caster)                       /* one shadow caster's silhouette */
 HOOK(0026c510, ff12_c_proj)                         /* shadow projection onto the static receivers */
 /* ---- debug: the sound driver's command RPC (cmd, arg, length, data) -> reply word */

@@ -68,6 +68,7 @@
 #ifndef HLE_VITA
 #define FF12_DEF_CCHAR3      0    /* --cchar3       FF12_CCHAR3 (C4 M3a: the builder's static REF data stored; the Vita: 1) */
 #endif
+#define FF12_DEF_CCHAR3B     0    /* --cchar3b      FF12_CCHAR3B (C4 M3b: the builder's chunks compacted at the kick) */
 #ifndef HLE_VITA
 #define FF12_DEF_FXMEMO      0    /* --fxmemo       FF12_FXMEMO (menufx: dst-independent effect batches drawn once, kept; exact;
                                      the Vita: 1) */

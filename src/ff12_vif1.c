@@ -22,6 +22,7 @@
 #include "ff12_v1f.h"
 #include "ff12_cobs.h"
 #include "ff12_cenv.h"
+#include "ff12_cchar3.h"
 
 extern int ff12_split_on, ff12_split_src;          /* debug: FF12_VIF1SPLIT (pack_main.c) */
 extern uint64_t ff12_split_mscal[2], ff12_split_unpack_qw[2];
@@ -1177,6 +1178,55 @@ void ff12_vif1_data(const uint8_t *p, uint32_t nwords)
     seg_at[nseg] = fifo_n; seg_src[nseg++] = p + ff12_gfx_src_delta;
     fifo_n += nwords;
     vif1_run();
+}
+
+/* --cchar3b (ff12_cchar3.h): a run of DMA items as one stream of VIF words w[0, n), made of segments (sg[k].at: the
+   first word of item k; sg[k].src: where the item's words came from, its EE source - what ff12_vif1_data would get as
+   p + ff12_gfx_src_delta - or NULL: the words themselves, a tag copy's). The commands run as the items one by one would
+   run them, with the same data and the same source pointer per command: a command and its data's start in one item ->
+   that item's source; a command at an item's last word whose data start in the next item -> that item's source when
+   cross (host, or --texmgr: ff12_vif1_data's FIFO path takes p + delta then), else its words (p, the Vita's copy). An
+   unfinished command at the end, or a FIFO not empty at the start, goes the items' way (ff12_vif1_data per item piece
+   with its delta: exactly the calls the items would have made). */
+static inline const uint8_t *seg_base(const uint32_t *w, const Ff12VSeg *sg, int k)
+{
+    return sg[k].src ? sg[k].src : (const uint8_t *)(w + sg[k].at);
+}
+static void stream_items(const uint32_t *w, uint32_t from, uint32_t n, const Ff12VSeg *sg, int ns)
+{
+    for (int k = 0; k < ns; k++) {
+        uint32_t a = sg[k].at, b = k + 1 < ns ? sg[k + 1].at : n;
+        if (b <= from || a == b) continue;
+        if (a < from) a = from;
+        ptrdiff_t was = ff12_gfx_src_delta;
+        ff12_gfx_src_delta = seg_base(w, sg, k) - (const uint8_t *)(w + sg[k].at);
+        ff12_vif1_data((const uint8_t *)(w + a), b - a);
+        ff12_gfx_src_delta = was;
+    }
+}
+void ff12_vif1_stream(const uint32_t *w, uint32_t n, const Ff12VSeg *sg, int ns, int cross)
+{
+    if (!n) return;
+    if (fifo_n || !ns || sg[0].at) { stream_items(w, 0, n, sg, ns); return; }
+    PZ_SCOPE(vif1);
+    V1P_SCOPE(V1P_VIF);
+    if (!micro) vu1_init();
+    int pf = ff12_v1f(V1F_PF), k = 0;
+    uint32_t i = 0;
+    while (i < n) {
+        size_t need = cmd_need(w[i]);
+        if (i + need > n) break;
+        while (k + 1 < ns && sg[k + 1].at <= i) k++;
+        int kd = k;                                /* the segment of the data's first word */
+        while (kd + 1 < ns && sg[kd + 1].at <= i + 1) kd++;
+        const uint8_t *ds;
+        if (kd == k) ds = seg_base(w, sg, k) + 4 * (size_t)(i + 1 - sg[k].at);
+        else ds = (cross ? seg_base(w, sg, kd) : (const uint8_t *)(w + sg[kd].at)) + 4 * (size_t)(i + 1 - sg[kd].at);
+        if (pf) pf_cmd(w + i, need);
+        vif1_cmd(w[i], w + i + 1, ds);
+        i += (uint32_t)need;
+    }
+    if (i < n) stream_items(w, i, n, sg, ns);
 }
 
 /* --cchar (ff12_cchar.h): MASK and MODE, which the next UNPACKs apply */

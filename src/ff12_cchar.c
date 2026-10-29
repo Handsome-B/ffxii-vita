@@ -111,6 +111,15 @@ void ff12_cchar_data_pre(const uint8_t *data, uint32_t n)
     r_st0 = ff12_vu1_stats[0];
     r_cand = 1;
 }
+/* --cchar3b: 1 if ff12_cchar_data_pre would read the VIF state for these data (a candidate chunk: it must see the
+   commands before it run); 0: it only drops the pending REF */
+int ff12_cchar_data_wants(const uint8_t *data, uint32_t n)
+{
+    if (!r_pend || n != r_qwc || n < 4) return 0;
+    const u32 *w = (const u32 *)data;
+    u32 c1 = (w[1] >> 24) & 0x7F;
+    return w[0] == 0x01000104u && (c1 == 0x68 || c1 == 0x6C);
+}
 void ff12_cchar_data_post(void)
 {
     if (!r_cand) return;

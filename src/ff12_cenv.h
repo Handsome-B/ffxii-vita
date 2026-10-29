@@ -119,6 +119,7 @@ int ff12_b2_cenv(const BeNative *u, const CenvRef *ref, int nref, uint32_t nv, u
 int ff12_b2_prmodecont(void);                      /* ff12_b2.c: the shadow's PRMODECONT */
 /* --cenv 2: the predicted strips, compared in ff12_to_native_m1 (pack_main.c) */
 extern int ff12_cenv_chk_n;
+int ff12_cenv_quiet(void);                          /* --cchar3b: hle_pack_gfx's --cenv part idle */
 void ff12_cenv_chk_m1(uint64_t prim, const BeNative *u, const VtxN *v, int nv);
 void ff12_cenv_chk_gfx(const uint8_t *tag, uint32_t n);   /* ff12_gfx_do after a VIF1 tag / data: the mesh's end */
 void ff12_vif1_cenv_chk_end(void);                 /* ff12_vif1.c: the VIF / VU state now against the prediction */

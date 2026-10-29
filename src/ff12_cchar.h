@@ -49,6 +49,7 @@ int ff12_cchar_mode(void);                         /* 0 off, 1 on, 2 check */
 void ff12_cchar_tag(const uint8_t *tag);           /* ff12_gfx_do: a VIF1 DMA tag (after its VIF codes ran) */
 void ff12_cchar_data_pre(const uint8_t *data, uint32_t n);   /* ff12_gfx_do: VIF1 data, before / after it ran */
 void ff12_cchar_data_post(void);
+int ff12_cchar_data_wants(const uint8_t *data, uint32_t n);   /* --cchar3b: data_pre would read the VIF state */
 /* ff12_native2.c, render mode 2's MSCAL 0 in the GPU form with its own shader: 1 = drawn here (the call is done) */
 int ff12_cchar_run(uint8_t *d, int bones, int cull, void (*kick)(uint32_t qw));
 /* --cchar 2: native2's pass (its strip vertices vv[n], drawn triangles ix[ni]) against the prediction */

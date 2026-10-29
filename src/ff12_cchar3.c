@@ -105,6 +105,12 @@ static uint64_t gc_ui_notdirect;                   /* (--uicache: REF data witho
 static u32 rng_lo[2], rng_hi[2];
 static int nrng;
 
+void (*ff12_cchar3_sink)(const void *rec, uint32_t nb);
+static void emit(const void *rec, uint32_t nb)
+{
+    if (ff12_cchar3_sink) ff12_cchar3_sink(rec, nb);   /* (--cchar3b: into its record) */
+    else ff12_cenv_emit(rec, nb);
+}
 static void emit_reset(Cache *K)
 {
     memset(K->tab, 0, sizeof K->tab);
@@ -112,7 +118,7 @@ static void emit_reset(Cache *K)
     K->s_next = 0;
     K->c_next = 0;
     C3Rec r = {K->kind0 + 3, 0, 0, 0};
-    ff12_cenv_emit(&r, sizeof r);
+    emit(&r, sizeof r);
     K->gc[G_RESET]++;
 }
 void ff12_cchar3_mapload(void)
@@ -173,7 +179,7 @@ static void send(u32 kind, u32 addr, u32 n, u32 off, const uint8_t *data)
     C3Rec *r = (C3Rec *)buf;
     r->kind = kind; r->n = n; r->addr = addr; r->off = off;
     if (data) memcpy(r + 1, data, 16u * (size_t)n);
-    ff12_cenv_emit(buf, (uint32_t)nb);
+    emit(buf, (uint32_t)nb);
 }
 /* the key: the whole data up to C3_WHOLE quadwords, else 4 cache lines (64 bytes, line-aligned) spread over it */
 static uint64_t key(Cache *K, const uint8_t *data, u32 n)
@@ -374,6 +380,7 @@ static void replay(const uint8_t *p, u32 addr, u32 n, uint64_t frame)
 int ff12_cchar3_rec(const void *rec, uint32_t nb, uint64_t frame)
 {
     const C3Rec *r = (const C3Rec *)rec;
+    if (r->kind == CR_C3B) return ff12_cchar3b_rec(rec, nb, frame);
     if (r->kind < CR_C3DEF || r->kind > CR_UCRESET) return 0;
     const int i = r->kind >= CR_UCDEF;             /* the instance */
     const u32 kind = r->kind - (i ? (u32)(CR_UCDEF - CR_C3DEF) : 0u);
@@ -439,6 +446,7 @@ static void cost_line(int i)                       /* the deciding cost per take
 }
 void ff12_cchar3_report(void)
 {
+    ff12_cchar3b_report();
     if (m_state > 0) cost_line(0);
     if (u_state > 0) cost_line(1);
     const uint64_t *gc = cc[0].gc, *v = vc[0];

@@ -688,6 +688,12 @@ void ff12_cenv_bind_end(uint32_t ctx, uint32_t wp)
     cut_used += len;
 }
 
+/* --cchar3b: 1 when hle_pack_gfx's --cenv part can take nothing and keeps no state a run of character items would
+   change (outside the env draw, no cut or taken REF pending, no check) */
+int ff12_cenv_quiet(void)
+{
+    return !g_open && !cut_left && !cut_end && !skip_left && cut_i >= cut_n && !ff12_cenv_chk_n && ff12_cenv_mode() < 2;
+}
 void ff12_cenv_leave(void)
 {
     if (!g_open) return;

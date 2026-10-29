@@ -604,6 +604,13 @@ void hle_pack_gfx(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n)
 }
 static void pack_gfx(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n)
 {
+    if (ff12_cchar3b_pend) {                       /* (--cchar3b: a compacted chunk's marker; its record's put) */
+        int took;
+        EEP_SUB(EEP_S_GFXQ);
+        took = ff12_cchar3b_gfx(ch, tag, data, n);
+        EEP_SUB_END();
+        if (took) return;
+    }
     if (ch == 1 && cenv_live > 0) {                /* (--cenv: a plain env mesh's REF) */
         int took;
         EEP_SUB(EEP_S_CENV);
@@ -785,6 +792,16 @@ static void vif_vblank(uint64_t frame)
         ff12_gsp_switch(GSP_OUT);
     } else ICW(ff12_ic_gs, ff12_ic_n_gs, ff12_frame_block(prev, frame));
 }
+/* --cchar3b's record (ff12_cchar3b.c): what ff12_gfx_do does first for VIF1 data of this vblank */
+void ff12_gfx_vblank(uint64_t frame)
+{
+    if (ff12_v1p_nwin) {
+        ff12_v1p_frame = frame;
+        if (!ff12_v1p_depth()) ff12_v1p_tick(frame);
+    }
+    if (!gs_mem) gs_init();
+    if (frame != last_frame) vif_vblank(frame);
+}
 void ff12_cenv_do(const void *rec, uint32_t nb, uint64_t frame)
 {
     if (ff12_cchar3_rec(rec, nb, frame)) return;   /* (--cchar3: the builder's stored REF data) */
@@ -956,7 +973,14 @@ HLE_FN(ff12_c_envcull)
     FF12_COBS_GUEST(ff12_c_envcull, COBS_ENVCULL);
 }
 FF12_COBS_HOOK(ff12_c_charpass, COBS_CHARPASS)     /* 001a3d50 character pass (ctx) */
-FF12_COBS_HOOK(ff12_c_charobj, COBS_CHAROBJ)       /* 001a01d0 one render object (obj, a1, pass) */
+/* 001a01d0 one render object (obj, a1, pass); --cchar3b: its kicks (the builder's and the one after it) compacted */
+void GUEST_FN(ff12_c_charobj)(R5900Ctx *c);
+HLE_FN(ff12_c_charobj)
+{
+    ff12_cchar3b_depth++;
+    FF12_COBS_GUEST(ff12_c_charobj, COBS_CHAROBJ);
+    ff12_cchar3b_depth--;
+}
 /* 0019e198 the character builder (obj, obj2, root, rec, bones, t1, pass); --cchar3 (ff12_cchar3.h): its static REF data
    (mesh chunks, texture images inside the objects' model containers) kept by the VIF1 side while it runs */
 void GUEST_FN(ff12_c_charbuild)(R5900Ctx *c);
@@ -964,7 +988,9 @@ HLE_FN(ff12_c_charbuild)
 {
     int on = ff12_cchar3_mode() > 0;
     if (on) ff12_cchar3_enter(ARG(0), ARG(1));
+    ff12_cchar3b_depth++;                          /* (--cchar3b: also the shadow casters' calls, fn_0037f5f8) */
     FF12_COBS_GUEST(ff12_c_charbuild, COBS_CHARBUILD);
+    ff12_cchar3b_depth--;
     if (on) ff12_cchar3_leave();
 }
 /* 0026c7b0 env texture bind (desc, variant, ctx, out, cache); --cenvn 1: inside the env draw, a (descriptor, variant)
@@ -1004,6 +1030,15 @@ HLE_FN(ff12_c_kick)
     if (!on && !obs) { ff12_shufhle_orig(c, GUEST_FN(ff12_c_kick)); return; }   /* (FF12_ICOUNT) */
 #endif
     FF12_COBS_GUEST(ff12_c_kick, COBS_KICK);
+}
+/* 00266c98 fn_00266b78's MFIFO room check (D8_QWC, D8_MADR, D1_TADR read; 0 = room): with room, the next guest access
+   is the D8_CHCR store that kicks the chunk [D8_SADR, + D8_QWC); --cchar3b (ff12_cchar3.h) compacts a character chunk
+   here; a pure pass-through otherwise */
+void GUEST_FN(ff12_c_kickroom)(R5900Ctx *c);
+HLE_FN(ff12_c_kickroom)
+{
+    GUEST_FN(ff12_c_kickroom)(c);
+    if ((ff12_cchar3b_depth > 0 || ff12_cchar3b_pend) && c->r[2].d[0] == 0) ff12_cchar3b_kick();
 }
 FF12_COBS_HOOK(ff12_c_caster, COBS_CASTER)         /* 0037f5f8 one shadow caster's silhouette */
 FF12_COBS_HOOK(ff12_c_proj, COBS_PROJ)             /* 0026c510 shadow projection onto the receivers */
@@ -1265,6 +1300,9 @@ void hle_pack_pace(uint64_t vtime)                 /* (core idle points: every g
    model containers - kept by the VIF1 side and named by a record instead of copied every frame; 2 (check) each hit's
    stored copy compared with the guest's bytes, nothing changes; default 0, host FF12_CCHAR3=N; ff12_cchar3.h),
    --cchar3mb N (its store, MB, default 2),
+   --cchar3b N (option C, C4 M3b: 1 the character builder's DMA chunks compacted at the kick - the run of tags up to the
+   chunk's last one walked by the DMA model as one CNT, its items made at DMA time and sent as one record, run by the
+   VIF1 side as one VIF stream; 2 also checks the ring's copy; default 0, host FF12_CCHAR3B=N; ff12_cchar3.h),
    --uicache N (default 0, host FF12_UICACHE: 1 the same for the REF'd IMAGE data of the UI stage fn_00325040, the effects'
    fn_002c9a80 and the env draw; 2 check; ff12_cchar3.h), --uicachemb N (its store, MB, default 6),
    --cenvn N (option C: 1 the environment's textures native - decoded once per area from their EE descriptors, named
@@ -1351,7 +1389,7 @@ static void ff12_config(void)
     LOG("CONFIG: rtsync=%d nativevs=%d native2=%d gpubusy=%d gsthread=%d lazywt=%d texpool=%d gsmem=%d clutrun=%d "
         "keynorm=%d%s gpureint=%d intake=%d intakemb=%d shuffle=%d zalways=%d native6e8=%d gfxbatch=%d onepass=%d "
         "texmgr=%d twopass=%d b2=%d fontcache=%d glyphbatch=%d uppart=%d selfcopy=%d csm2ovl=%d vif1fast=%d "
-        "vif1fastmask=%d n2neon=%d lmask=%d shufsweep=%d cenv=%d cenvn=%d c3=%d postn=%d clutatlas=%d dmaoff=%d cchar=%d cchar3=%d clutfast=%d fxmemo=%d rbdefer=%d dofrt=%d c3l=%d dstencil=%d clutbox=%d lazyup=%d silh=%d n2rn=%d uinative=%d twopass2=%d shufhle=%d gamespeed=%d@%lld catchup=%d\n",
+        "vif1fastmask=%d n2neon=%d lmask=%d shufsweep=%d cenv=%d cenvn=%d c3=%d postn=%d clutatlas=%d dmaoff=%d cchar=%d cchar3=%d cchar3b=%d clutfast=%d fxmemo=%d rbdefer=%d dofrt=%d c3l=%d dstencil=%d clutbox=%d lazyup=%d silh=%d n2rn=%d uinative=%d twopass2=%d shufhle=%d gamespeed=%d@%lld catchup=%d\n",
         ff12_gpu_rtsync, nvs, cfg_e(ff12_native2_opt, "FF12_NATIVE2"), ff12_gpu_busy_opt, ff12_gfxq_on,
         cfg_b(ff12_gpu_lazywt, "FF12_LAZYWT", FF12_DEF_LAZYWT), cfg_o(ff12_texpool, "FF12_TEXPOOL", FF12_DEF_TEXPOOL),
         cfg_o(ff12_gsmem, "FF12_GSMEM", FF12_DEF_GSMEM), cfg_b(ff12_gpu_clutrun, "FF12_CLUTRUN", FF12_DEF_CLUTRUN),
@@ -1369,6 +1407,7 @@ static void ff12_config(void)
         cfg_o(ff12_cenvn_opt, "FF12_CENVN", FF12_DEF_CENVN),
         (ff12_gpu_c3_on(), ff12_c3), ff12_gpu_postn_on(), cfg_o(ff12_gpu_clutatlas, "FF12_CLUTATLAS", FF12_DEF_CLUTATLAS), ff12_dmaoff,
         cfg_o(ff12_cchar_opt, "FF12_CCHAR", FF12_DEF_CCHAR), cfg_o(ff12_cchar3_opt, "FF12_CCHAR3", FF12_DEF_CCHAR3),
+        ff12_cchar3b_mode(),
         cfg_o(ff12_clutfast, "FF12_CLUTFAST", FF12_DEF_CLUTFAST), ff12_gpu_fxmemo_on(), ff12_gpu_rbdefer_on(), (ff12_gpu_dofrt_on(), ff12_dofrt),
         (ff12_gpu_c3l_on(), ff12_c3l), (ff12_gpu_dstencil_on(), ff12_dstencil),
         cfg_o(ff12_clutbox, "FF12_CLUTBOX", FF12_DEF_CLUTBOX),
@@ -1505,6 +1544,7 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     if (!strcmp(argv[*i], "--ccharmb") && *i + 1 < argc) { ff12_cchar_mb = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--cchar3") && *i + 1 < argc) { ff12_cchar3_opt = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--cchar3mb") && *i + 1 < argc) { ff12_cchar3_mb = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--cchar3b") && *i + 1 < argc) { ff12_cchar3b_opt = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--uicache") && *i + 1 < argc) { ff12_uicache_opt = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--uicachemb") && *i + 1 < argc) { ff12_uicache_mb = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--b2tex") && *i + 1 < argc) { extern int ff12_b2tex; ff12_b2tex = atoi(argv[++*i]); return 1; }

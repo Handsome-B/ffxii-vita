@@ -59,6 +59,37 @@ enum { CR_C3DEF = 48, CR_C3REF, CR_C3CHK, CR_C3RESET,
        CR_UCDEF = 52, CR_UCREF, CR_UCCHK, CR_UCRESET };   /* (--uicache: the same records, the second instance) */
 typedef struct { uint32_t kind, n, addr, off; } C3Rec;   /* DEF / CHK: then the n quadwords */
 int ff12_cchar3_rec(const void *rec, uint32_t nb, uint64_t frame);   /* the VIF1 side (ff12_cenv_do): 1 = one of these */
+extern void (*ff12_cchar3_sink)(const void *rec, uint32_t nb);   /* set (--cchar3b): the records go there, not out */
+
+/* --cchar3b N (C4 M3b, default 0; host FF12_CCHAR3B=N; ff12_cchar3b.c, design C4_M3.md 5.2): kick-time compaction of
+ * the character builder's DMA chunks. In fn_00266c98's hook (fn_00266b78's MFIFO room check: D8_SADR / D8_QWC set, the
+ * next guest access the D8_CHCR store that copies the chunk into the VIF1 MFIFO ring and lets the stalled drain walk
+ * it), while the character builder or its object (fn_0019e198 / fn_001a01d0) runs: the chunk's tags are walked in the
+ * scratchpad; the run of CNT / REF tags from its first quadword up to (not including) its last tag - the one
+ * fn_00266b78 looked at - becomes one CNT of the same size: only its first quadword is overwritten (CNT, QWC = the run's
+ * quadwords - 1, ADDR a marker), the rest stays. The guest kick runs as before (same registers, MMIO, interrupt, ring
+ * room; the walk ends on the same last tag, so D1_TADR / MADR / CHCR end where they did). In hle_pack_gfx (DMA time,
+ * in the walk) the marker's tag and data are taken: the original quadword goes back into the ring and the scratchpad
+ * at once (before any guest code or safe point), and the run's items - every tag, CNT data, REF data read now, as the
+ * walk would have read it - go as one record (CR_C3B), --cchar3's stored payloads inside it. The VIF1 side runs the
+ * items as one VIF word stream (ff12_vif1_stream: same commands, data and source pointers as item by item), M1's
+ * (--cchar) chunk hooks and --cchar3's replays at their places.
+ * 2 (host, check): the same, and the ring's copy of the run compared with the scratchpad's at DMA time. */
+extern int ff12_cchar3b_opt;                       /* --cchar3b N (pack_main.c); -1: host FF12_CCHAR3B */
+extern int ff12_cchar3b_depth;                     /* > 0 while fn_001a01d0 / fn_0019e198 run */
+int ff12_cchar3b_mode(void);
+extern int ff12_cchar3b_pend;                      /* a compacted chunk in the kick: hle_pack_gfx asks ff12_cchar3b_gfx */
+void ff12_cchar3b_kick(void);                      /* fn_00266c98's hook, after it said "room" */
+int ff12_cchar3b_gfx(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n);   /* 1 = taken */
+int ff12_cchar3b_rec(const void *rec, uint32_t nb, uint64_t frame);   /* the VIF1 side */
+void ff12_cchar3b_report(void);
+enum { CR_C3B = 56, CR_C3BTAG, CR_C3BDATA };       /* CR_C3B: C3Rec {kind, 0, 0, 0} then sub-records (C3Rec + bytes):
+                                                      CR_C3BTAG {n 0, addr: the tag's ring address, off: 1 = its words'
+                                                      source is the copy} + 16 bytes; CR_C3BDATA {n quadwords, addr: EE
+                                                      source, off: --vif1fast chunk serial} + data; CR_C3DEF / REF / CHK /
+                                                      RESET as alone */
+typedef struct { uint32_t at; const uint8_t *src; } Ff12VSeg;   /* ff12_vif1_stream's items (src NULL: the words) */
+void ff12_vif1_stream(const uint32_t *w, uint32_t n, const Ff12VSeg *sg, int ns, int cross);
 void ff12_cchar3_stats(void);                      /* a line every 600 vblanks */
 void ff12_cchar3_report(void);                     /* end of run */
 
