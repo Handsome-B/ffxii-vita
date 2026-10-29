@@ -24,6 +24,7 @@
 #define FF12_DEF_INTAKE       2    /* --intake       FF12_INTAKE */
 #define FF12_DEF_INTAKEMB     8    /* --intakemb     FF12_INTAKE_MB (was 16) */
 #ifndef HLE_VITA
+#define FF12_DEF_NATX         0    /* --natx         (crowdee: generated locals-mode natives of hot EE functions; exact) */
 #define FF12_DEF_BCEXT        0    /* --bcext        (field: env cull box codes by the clip forms' extents; exact) */
 #define FF12_DEF_NCSP         0    /* --ncsp         (field: --ncull 5 group send safe points as one span, prefetch; exact) */
 #endif
@@ -149,6 +150,7 @@
 #define FF12_DEF_VIF1CUT     31    /* --vif1cut (VIF1-thread cuts, exact; device 3 rounds: g2 opening 43.6 -> 45.7 %, f8600 57.1 -> 58.4, g3 f2700 41.4 -> 44.4, hall 34.8 -> 35.9; zone change 2053 shots identical) */
 #define FF12_DEF_BCEXT        1    /* --bcext (env cull box codes by the clip forms' extents, exact; device golden 4 3 rounds: Estersand f4600-7300 46.7 -> 50.7 %, East Gate 50.5 -> 51.5, town crowd 39.7 -> 40.2; golden 2 opening 51.6 -> 52.7, f8600 57.0 -> 59.5, bridge CS 52.4 -> 54.2, fight 42.5 -> 42.7; device checks g4/g2 0 mismatches) */
 #define FF12_DEF_NCSP         3    /* --ncsp (with --bcext 1 in the A/B above) */
+#define FF12_DEF_NATX         1    /* --natx (device golden 4 3 rounds: crowds 41.4 -> 42.6 / 39.8 -> 41.2 %, field +1 %; golden 2 neutral; device check 1.38 M calls 0 different) */
 #else
 #define FF12_DEF_DMAOFF       0
 #define FF12_DEF_RCLIP        0

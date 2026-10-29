@@ -16,8 +16,9 @@
 #include <stdio.h>
 #include <string.h>
 #include "hle.h"
+#include "ff12_defaults.h"
 
-int ff12_nat_on;                                   /* --natx N */
+int ff12_nat_on = FF12_DEF_NATX;                                   /* --natx N */
 int ff12_nat_phase;                                /* 0 normal, 1 a check's native run, 2 its translated run */
 uint32_t ff12_nat_be_n, ff12_nat_where;            /* the check run's back-edges (counted, no safe point) */
 static uint64_t n_checked, n_diff, n_unchk, n_ovf;
