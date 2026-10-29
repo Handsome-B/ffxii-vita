@@ -24,6 +24,7 @@
 
 #include <stdint.h>
 
+extern int ff12_eep_top;                           /* --eeproftop N: own-time functions listed (default 40) */
 extern int ff12_eep_hz;                            /* --eeprof N (0: off) */
 extern volatile uint8_t ff12_eep_wait;             /* the game thread waits: 1 a present slot, 2 ring 1 room, 3 a store */
 #define EEP_W_PRESENT 1

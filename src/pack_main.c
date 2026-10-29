@@ -21,6 +21,7 @@ extern int ff12_ncsp;                             /* --ncsp (ff12_ncull.c) */
 #include "ff12_cenv.h"
 #include "ff12_cchar.h"
 #include "ff12_cchar3.h"
+extern int ff12_nat_on;                           /* --natx (ff12_natx.c) */
 #include <time.h>
 extern int ff12_speedb_live;                       /* --gamespeed / --catchup (below) */
 void ff12_speedb_update(int where);
@@ -42,6 +43,7 @@ void hle_pack_report(void)
     ff12_speedb_report();
     ff12_vif1_report();
     ff12_b2_report();
+    { void ff12_nat_report(void); ff12_nat_report(); }
     { void ff12_vu0cull_report(void); ff12_vu0cull_report(); }
     { void ff12_ncull_report(void); ff12_ncull_report(); }
     ff12_cchar3_report();
@@ -1414,7 +1416,7 @@ static void ff12_config(void)
     LOG("CONFIG: rtsync=%d nativevs=%d native2=%d gpubusy=%d gsthread=%d lazywt=%d texpool=%d gsmem=%d clutrun=%d "
         "keynorm=%d%s gpureint=%d intake=%d intakemb=%d shuffle=%d zalways=%d native6e8=%d gfxbatch=%d onepass=%d "
         "texmgr=%d twopass=%d b2=%d fontcache=%d glyphbatch=%d uppart=%d selfcopy=%d csm2ovl=%d vif1fast=%d "
-        "vif1fastmask=%d n2neon=%d lmask=%d shufsweep=%d cenv=%d cenvn=%d c3=%d postn=%d clutatlas=%d dmaoff=%d cchar=%d cchar3=%d cchar3b=%d vif1cut=%d clutfast=%d fxmemo=%d rbdefer=%d dofrt=%d c3l=%d dstencil=%d clutbox=%d lazyup=%d silh=%d n2rn=%d uinative=%d twopass2=%d shufhle=%d texsnap=%d texgen=%d bcext=%d ncsp=%d gamespeed=%d@%lld catchup=%d\n",
+        "vif1fastmask=%d n2neon=%d lmask=%d shufsweep=%d cenv=%d cenvn=%d c3=%d postn=%d clutatlas=%d dmaoff=%d cchar=%d cchar3=%d cchar3b=%d vif1cut=%d clutfast=%d fxmemo=%d rbdefer=%d dofrt=%d c3l=%d dstencil=%d clutbox=%d lazyup=%d silh=%d n2rn=%d uinative=%d twopass2=%d shufhle=%d texsnap=%d texgen=%d bcext=%d ncsp=%d natx=%d gamespeed=%d@%lld catchup=%d\n",
         ff12_gpu_rtsync, nvs, cfg_e(ff12_native2_opt, "FF12_NATIVE2"), ff12_gpu_busy_opt, ff12_gfxq_on,
         cfg_b(ff12_gpu_lazywt, "FF12_LAZYWT", FF12_DEF_LAZYWT), cfg_o(ff12_texpool, "FF12_TEXPOOL", FF12_DEF_TEXPOOL),
         cfg_o(ff12_gsmem, "FF12_GSMEM", FF12_DEF_GSMEM), cfg_b(ff12_gpu_clutrun, "FF12_CLUTRUN", FF12_DEF_CLUTRUN),
@@ -1438,7 +1440,7 @@ static void ff12_config(void)
         cfg_o(ff12_clutbox, "FF12_CLUTBOX", FF12_DEF_CLUTBOX),
         (ff12_gpu_lazyup_on(), ff12_lazyup), cfg_o(ff12_silh_opt, "FF12_SILH", FF12_DEF_SILH), cfg_o(ff12_n2rn_opt, "FF12_N2RN", FF12_DEF_N2RN),
         cfg_o(ff12_uinative, "FF12_UINATIVE", FF12_DEF_UINATIVE), (ff12_gpu_twopass2_on(), ff12_twopass2), (ff12_shufhle_on(), ff12_shufhle),
-        cfg_o(ff12_texsnap, "FF12_TEXSNAP", FF12_DEF_TEXSNAP), ff12_texgen_on(), ff12_bcext, ff12_ncsp, gs_eff, gs_from, cu_eff);
+        cfg_o(ff12_texsnap, "FF12_TEXSNAP", FF12_DEF_TEXSNAP), ff12_texgen_on(), ff12_bcext, ff12_ncsp, ff12_nat_on, gs_eff, gs_from, cu_eff);
 }
 #ifdef HLE_VITA
 /* the core's Vita options this game defaults (defaults reset 2026-10-23; args.txt overrides them: --paced 0,
@@ -1493,6 +1495,7 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
        stamped write touched since the copy's (ff12_texgen.h); 2: host check (compared anyway, mismatches reported);
        --texgenmin N: uploads of N bytes or less always compared (1024); --texgenverify N: every Nth skip compared (64) */
     if (!strcmp(argv[*i], "--texgen") && *i + 1 < argc) { ff12_texgen = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--natx") && *i + 1 < argc) { extern int ff12_nat_on; ff12_nat_on = atoi(argv[++*i]); return 1; }   /* (ff12_natx.c) */
     if (!strcmp(argv[*i], "--texgenmin") && *i + 1 < argc) { ff12_texgen_min = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--texgenverify") && *i + 1 < argc) { ff12_texgen_verify = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--glyphbatch") && *i + 1 < argc) { extern int ff12_gpu_glyphbatch; ff12_gpu_glyphbatch = atoi(argv[++*i]); return 1; }
@@ -1523,6 +1526,7 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     }
     if (!strcmp(argv[*i], "--gpuprof") && *i + 1 < argc) { ff12_gsp_gpuprof = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--eeprof") && *i + 1 < argc) { ff12_eep_hz = atoi(argv[++*i]); return 1; }   /* (Vita, ff12_eep.h) */
+    if (!strcmp(argv[*i], "--eeproftop") && *i + 1 < argc) { ff12_eep_top = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--spufast") && *i + 1 < argc) { extern int hle_x_set(const char *, int); hle_x_set("spufast", atoi(argv[++*i])); return 1; }   /* (core hle_spu2.c: x_spufast) */
     if (!strcmp(argv[*i], "--gfxspin") && *i + 1 < argc) { ff12_gfxq_spin = atoi(argv[++*i]); return 1; }   /* (vita/ff12_gfxq.c) */
     if (!strcmp(argv[*i], "--gfxqkb") && *i + 1 < argc) { ff12_gfxq_kb = atoi(argv[++*i]); return 1; }   /* (vita/ff12_gfxq.c) */

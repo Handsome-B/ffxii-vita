@@ -274,7 +274,7 @@ static void report(void)
     for (int pass = 0; pass < 2; pass++) {         /* 0: own samples, 1: inclusive */
         memset(done, 0, sizeof done);
         uint32_t shown = 0;
-        for (int k = 0; k < 40; k++) {
+        for (int k = 0; k < (pass ? 40 : ff12_eep_top); k++) {
             int b = -1;
             for (uint32_t i = 0; i < AC; i++) {
                 uint32_t v = pass ? agg[i].incl : agg[i].n;
