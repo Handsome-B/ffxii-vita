@@ -16,6 +16,8 @@
 #include "ff12_v1f.h"
 #include "ff12_cobs.h"
 #include "ff12_texgen.h"
+extern int ff12_bcext;                            /* --bcext (ff12_vu0cull.c) */
+extern int ff12_ncsp;                             /* --ncsp (ff12_ncull.c) */
 #include "ff12_cenv.h"
 #include "ff12_cchar.h"
 #include "ff12_cchar3.h"
@@ -1337,6 +1339,14 @@ void hle_pack_pace(uint64_t vtime)                 /* (core idle points: every g
    <img>@<entry>[,...] (host FF12_GSPSKIP: those programs' draws dropped, a visual check), --gpuprof N (Vita, with
    --gsprog: every Nth frame's scenes split by source, for the GPU time by source; each window's frame-time split),
    --eeprof N (Vita, with --gsprog: the game thread sampled N times a second by guest function, ff12_eep.h);
+   --bcext N (field; default FF12_DEF_BCEXT): --ncull 5's box codes decided from the extents of the corners' clip
+   forms l - s w, l + s w (93-96 % of boxes; exact by margin, the rest by the corners as before), one box at a time
+   (box_code_neon4); 2: check, every box decided so also run through the exact scalar box_code, mismatches counted (BCEXT report
+   line); 3: as 1; 4 / 5, 6 / 7: as 1 / 2 with the four-box kernels bx4p, bx4a (device: slower, 2.1 us/box against
+   1.5; ff12_vu0cull.c)
+   --bcbench F (debug): device timings of the box code kernels on one group at frame F (BCBENCH lines)
+   --ncsp N (field; default 0): 1: --ncull 5's group send makes its 10 MMIO safe points as one exact span (core
+   hle_safe_points; ff12_ncull.c)
    --vu0cull N (default 0; 1: the environment cull's VU0 box tests in C but the last box of a call, exact; 2: check,
    the C codes against the translated program, ff12_vu0cull.c)
    --ncull N (default 0; 1: the environment cull fn_00267ad8 in native C, exact - the same guest writes, calls and
@@ -1404,7 +1414,7 @@ static void ff12_config(void)
     LOG("CONFIG: rtsync=%d nativevs=%d native2=%d gpubusy=%d gsthread=%d lazywt=%d texpool=%d gsmem=%d clutrun=%d "
         "keynorm=%d%s gpureint=%d intake=%d intakemb=%d shuffle=%d zalways=%d native6e8=%d gfxbatch=%d onepass=%d "
         "texmgr=%d twopass=%d b2=%d fontcache=%d glyphbatch=%d uppart=%d selfcopy=%d csm2ovl=%d vif1fast=%d "
-        "vif1fastmask=%d n2neon=%d lmask=%d shufsweep=%d cenv=%d cenvn=%d c3=%d postn=%d clutatlas=%d dmaoff=%d cchar=%d cchar3=%d cchar3b=%d vif1cut=%d clutfast=%d fxmemo=%d rbdefer=%d dofrt=%d c3l=%d dstencil=%d clutbox=%d lazyup=%d silh=%d n2rn=%d uinative=%d twopass2=%d shufhle=%d texsnap=%d texgen=%d gamespeed=%d@%lld catchup=%d\n",
+        "vif1fastmask=%d n2neon=%d lmask=%d shufsweep=%d cenv=%d cenvn=%d c3=%d postn=%d clutatlas=%d dmaoff=%d cchar=%d cchar3=%d cchar3b=%d vif1cut=%d clutfast=%d fxmemo=%d rbdefer=%d dofrt=%d c3l=%d dstencil=%d clutbox=%d lazyup=%d silh=%d n2rn=%d uinative=%d twopass2=%d shufhle=%d texsnap=%d texgen=%d bcext=%d ncsp=%d gamespeed=%d@%lld catchup=%d\n",
         ff12_gpu_rtsync, nvs, cfg_e(ff12_native2_opt, "FF12_NATIVE2"), ff12_gpu_busy_opt, ff12_gfxq_on,
         cfg_b(ff12_gpu_lazywt, "FF12_LAZYWT", FF12_DEF_LAZYWT), cfg_o(ff12_texpool, "FF12_TEXPOOL", FF12_DEF_TEXPOOL),
         cfg_o(ff12_gsmem, "FF12_GSMEM", FF12_DEF_GSMEM), cfg_b(ff12_gpu_clutrun, "FF12_CLUTRUN", FF12_DEF_CLUTRUN),
@@ -1428,7 +1438,7 @@ static void ff12_config(void)
         cfg_o(ff12_clutbox, "FF12_CLUTBOX", FF12_DEF_CLUTBOX),
         (ff12_gpu_lazyup_on(), ff12_lazyup), cfg_o(ff12_silh_opt, "FF12_SILH", FF12_DEF_SILH), cfg_o(ff12_n2rn_opt, "FF12_N2RN", FF12_DEF_N2RN),
         cfg_o(ff12_uinative, "FF12_UINATIVE", FF12_DEF_UINATIVE), (ff12_gpu_twopass2_on(), ff12_twopass2), (ff12_shufhle_on(), ff12_shufhle),
-        cfg_o(ff12_texsnap, "FF12_TEXSNAP", FF12_DEF_TEXSNAP), ff12_texgen_on(), gs_eff, gs_from, cu_eff);
+        cfg_o(ff12_texsnap, "FF12_TEXSNAP", FF12_DEF_TEXSNAP), ff12_texgen_on(), ff12_bcext, ff12_ncsp, gs_eff, gs_from, cu_eff);
 }
 #ifdef HLE_VITA
 /* the core's Vita options this game defaults (defaults reset 2026-10-23; args.txt overrides them: --paced 0,
@@ -1516,6 +1526,9 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     if (!strcmp(argv[*i], "--spufast") && *i + 1 < argc) { extern int hle_x_set(const char *, int); hle_x_set("spufast", atoi(argv[++*i])); return 1; }   /* (core hle_spu2.c: x_spufast) */
     if (!strcmp(argv[*i], "--gfxspin") && *i + 1 < argc) { ff12_gfxq_spin = atoi(argv[++*i]); return 1; }   /* (vita/ff12_gfxq.c) */
     if (!strcmp(argv[*i], "--gfxqkb") && *i + 1 < argc) { ff12_gfxq_kb = atoi(argv[++*i]); return 1; }   /* (vita/ff12_gfxq.c) */
+    if (!strcmp(argv[*i], "--ncsp") && *i + 1 < argc) { extern int ff12_ncsp; ff12_ncsp = atoi(argv[++*i]); return 1; }   /* (ff12_ncull.c) */
+    if (!strcmp(argv[*i], "--bcbench") && *i + 1 < argc) { extern int ff12_bcbench; ff12_bcbench = atoi(argv[++*i]); return 1; }   /* (debug: ff12_vu0cull.c) */
+    if (!strcmp(argv[*i], "--bcext") && *i + 1 < argc) { ff12_bcext = atoi(argv[++*i]); return 1; }   /* (ff12_vu0cull.c) */
     if (!strcmp(argv[*i], "--vu0cull") && *i + 1 < argc) { extern int ff12_vu0cull_on; ff12_vu0cull_on = atoi(argv[++*i]); return 1; }   /* (ff12_vu0cull.c) */
     if (!strcmp(argv[*i], "--ncull") && *i + 1 < argc) { extern int ff12_ncull_on; ff12_ncull_on = atoi(argv[++*i]); return 1; }   /* (ff12_ncull.c) */
     if (!strcmp(argv[*i], "--dmaoff") && *i + 1 < argc) { ff12_dmaoff = atoi(argv[++*i]); return 1; }   /* (ff12_cenv.h) */

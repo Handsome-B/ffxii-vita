@@ -60,6 +60,9 @@
 
 int ff12_ncull_on = FF12_DEF_NCULL;                                 /* --ncull: 0 off, 1 native, 5 + box tests not on VU0; host: 2 / 6 check
                                                       1 / 5, 4 / 7 check + perturbed, 3 original counted */
+int ff12_ncsp;                                     /* --ncsp N (field), bits: 1 --ncull 5's group send makes its 10 MMIO safe points
+                                                      as one exact span (hle_safe_points: at once when no event is due);
+                                                      2 the box packets' world matrix / box prefetched an item ahead */
 static uint64_t ic_sum, ic_n;                      /* host FF12_ICOUNT window: instructions of the calls (1, 3) */
 static uint64_t ic_dma, ic_dman;                   /* ... of which the box tests' send / sync calls (1) */
 static uint64_t ic_box, ic_boxn;                   /* ... of which the box codes computed in C (5) */
@@ -248,6 +251,19 @@ static inline void qcopyn(R5900Ctx *c, uint32_t d, uint32_t s, uint32_t n)
     for (uint32_t r = 0; r < n; r++) qcopy(c, d + 16 * r, s + 16 * r);
 }
 static inline void pf(R5900Ctx *c, uint32_t a) { if (a < hle_ram_end) __builtin_prefetch(c->ram + a); }
+/* (--ncsp 2: guest RAM read ahead for prefetching only: plain RAM or 0, no accessor, no side effect) */
+static inline uint32_t peek32(R5900Ctx *c, uint32_t a)
+{
+    uint32_t v = 0;
+    if (a < hle_ram_end && 4u <= hle_ram_end - a && !(a & 3)) memcpy(&v, c->ram + a, 4);
+    return v;
+}
+static inline uint32_t peek16(R5900Ctx *c, uint32_t a)
+{
+    uint16_t v = 0;
+    if (a < hle_ram_end && 2u <= hle_ram_end - a && !(a & 1)) memcpy(&v, c->ram + a, 2);
+    return v;
+}
 
 /* the pending store of a micro call's result (the original's s5: VF20-VF23 to it at the next call's set-up) */
 static inline void s5flush(R5900Ctx *c, uint32_t s5) { if (s5) sq4(c, 20, s5); }
@@ -291,11 +307,16 @@ static void v_send(R5900Ctx *c, const uint8_t *bx, uint32_t n)   /* fn_0025d6d0 
     uint32_t s1 = LW(a0) & 0x0FFFFFFFu;
     if (LW(a0 + 12)) s1 |= 0x80000000u;
     if ((int32_t)s1 >= 0) { setr(c, 4, 0); call(c, 0x0025d768u, fn_00446760); }   /* FlushCache(0) */
+    if (ff12_ncsp & 1) {                           /* --ncsp 1: the 10 in a row as one exact span (core hle_safe_points) */
+        hle_stat_mmio += 10;
+        if (!hle_in_intr) hle_safe_points(c, 50, 10);
+    } else {
     v_mmio(c); v_mmio(c);                          /* VIF0_ERR read, |= 2 */
     v_mmio(c); v_mmio(c);                          /* D0_CHCR read, write (TTE on, TIE off) */
     v_mmio(c);                                     /* sceDmaSync: D0_CHCR read */
     v_mmio(c); v_mmio(c); v_mmio(c);               /* sceDmaSend: D0_CHCR read, D0_TADR read, write */
     v_mmio(c); v_mmio(c);                          /* D0_CHCR read, D0_QWC write */
+    }
     hle_stat_mmio++;                               /* D0_CHCR write: the DMA */
     ff12_vif0_skip_now(bx, n);
     hle_dmac_raise(0);
@@ -330,13 +351,33 @@ static void bc_mats(R5900Ctx *c, uint32_t obj)     /* the box phase's start: whi
     }
     bc_nm = nm;
 }
+void ff12_bcbench_run(const uint8_t *boxes, uint32_t n);
+extern int ff12_bcbench;
+uint64_t hle_plat_pace_now_us(void);
+static uint64_t bb_inv, bb_all_us, bb_groups;
+static uint32_t box_codes2(const uint8_t *bx, uint32_t n, const uint32_t *ix, const uint32_t *mt);
 static uint32_t box_codes(const uint8_t *bx, uint32_t n, const uint32_t *ix, const uint32_t *mt)
+{
+    if (!ff12_bcbench) return box_codes2(bx, n, ix, mt);
+    ff12_bcbench_run(bx, n);
+    uint64_t t0 = hle_plat_pace_now_us();
+    uint32_t v = box_codes2(bx, n, ix, mt);
+    bb_all_us += hle_plat_pace_now_us() - t0;
+    bb_groups++;
+    if ((bb_groups & 0xFFFFu) == 0)
+        LOG("BCBENCH f%llu: %llu groups, box codes %.1f us per group (timer included), table invalidations %llu\n",
+            (unsigned long long)hle_frame, (unsigned long long)bb_groups, (double)bb_all_us / bb_groups,
+            (unsigned long long)bb_inv);
+    return v;
+}
+static uint32_t box_codes2(const uint8_t *bx, uint32_t n, const uint32_t *ix, const uint32_t *mt)
 {
     if (!bc_tab) {
         bc_tab = calloc(BC_N, sizeof *bc_tab);
         if (!bc_tab) return ff12_vu0cull_vi01(bx, n, 0, 0);
     }
     if (memcmp(bc_sel, rt_vu0_mem, 128)) {        /* the selectors changed (or the first call): all again */
+        bb_inv++;
         memcpy(bc_sel, rt_vu0_mem, 128);
         for (uint32_t k = 0; k < BC_N; k++) bc_tab[k].valid = 0;
     }
@@ -869,7 +910,20 @@ static void ncull_run(R5900Ctx *c)
                         uint32_t item = items + 48u * ix, inst = insts + 96u * ix;
                         gix[k] = ix;
                         gmt[k] = LHU(item + 20);
-                        if (k + 1 < s0) {                  /* (the next item's records, ahead of their use) */
+                        if (ff12_ncsp & 2) {               /* --ncsp 2: the next item's world matrix and box (its records
+                                                              were fetched one item ago), the records two ahead; across
+                                                              groups (the list runs on) */
+                            if (done + k + 1 < (int32_t)peek32(c, s3 + 8)) {
+                                uint32_t nx = peek16(c, list), ni = items + 48u * nx, nw = peek32(c, insts + 96u * nx + 88);
+                                pf(c, nw); pf(c, nw + 32);
+                                uint32_t ob = peek32(c, otab + ((uint32_t)(int32_t)(int16_t)peek16(c, ni) << 2) + 4);
+                                pf(c, otab + ((ob & 0xffffffu) << 4));
+                                if (done + k + 2 < (int32_t)peek32(c, s3 + 8)) {
+                                    uint32_t n2 = peek16(c, list + 2);
+                                    pf(c, items + 48u * n2); pf(c, insts + 96u * n2 + 88);
+                                }
+                            }
+                        } else if (k + 1 < s0) {           /* (the next item's records, ahead of their use) */
                             uint32_t nx = LHU(list);
                             pf(c, items + 48u * nx); pf(c, insts + 96u * nx + 88);
                         }
