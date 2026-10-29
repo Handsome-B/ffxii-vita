@@ -1353,6 +1353,17 @@ static BeRt *srt;                                  /* the open scene's target an
 static int rc_cur[4];                              /* --rclip: the open scene's region clip (x0 y0 x1 y1, x1 y1 past) */
 static uint64_t cnt_rclip_set, cnt_rclip_draws, cnt_hrep;
 static BeZb *szb;
+/* --gspbe 1 (debug, with --gsprog): the back-end's time by part, per source (GSPROG ... back-end lines): where the GS
+   thread waits inside sceGxm (a full ring, a scene queue) instead of working */
+static inline uint64_t bx_t0(void) { return (ff12_gspbe & 1) && ff12_gsp_act ? (uint64_t)sceKernelGetProcessTimeWide() : 0; }
+static void bx_add(int k, uint64_t t0)
+{
+    if (!t0 || !ff12_gsp_act) return;
+    uint64_t us = (uint64_t)sceKernelGetProcessTimeWide() - t0;
+    GspRow *g = ff12_gsp_row();
+    g->bx_us[k] += us; g->bx_n[k]++;
+    if (us >= 200) { g->bx_st[k]++; g->bx_st_us[k] += us; }
+}
 static void scene_end(void)
 {
     if (!srt) return;
@@ -1378,7 +1389,9 @@ static void scene_end(void)
             LOG("GPU busy monitor: %s\n", gb_thread >= 0 ? "started on core 2" : "NOT started");
         }
     }
+    uint64_t bt = bx_t0();
     sceGxmEndScene(CTX, NULL, fence ? &nf : NULL);
+    bx_add(3, bt);
     ep_cur++;
     srt = NULL;
     szb = NULL;
@@ -1504,7 +1517,9 @@ static void scene_begin(BeRt *r, BeZb *z)
     int same_rt = srt == r;                        /* (--gsprog) */
     hle_gxm_close_scene();
     se_why = SE_PRESENT;
+    uint64_t bt = bx_t0();
     int e = sceGxmBeginScene(CTX, 0, r->grt, NULL, NULL, NULL, &r->surf, z ? &z->ds : NULL);
+    bx_add(4, bt);
     if (e < 0) {
         static int warned;
         if (warned++ < 8) LOG("GPU: sceGxmBeginScene %dx%d: %08x\n", r->w, r->h, (unsigned)e);
@@ -1607,7 +1622,9 @@ static void arena_use(const void *p)
 static void set_uniforms_fast(const BeDraw *d, const float *atest, const Fs *f, const BeNative *u)
 {
     void *vb, *fb;
+    uint64_t bt = bx_t0();
     sceGxmReserveVertexDefaultUniformBuffer(CTX, &vb);
+    bx_add(2, bt);
     float sc[2] = {2.0f / (float)d->rt->w, 2.0f / (float)d->rt->h};
     if (dr_char) {                                 /* --cchar: the batch's mode-2 uniforms, the sub-draw's skin, palette */
         UW(vb, vo_c[0], sc, 2);
@@ -1632,7 +1649,9 @@ static void set_uniforms_fast(const BeDraw *d, const float *atest, const Fs *f, 
         UW(vb, vo_n[6], u->par, 4);
         UW(vb, vo_n[7], u->xf, 4);
     } else UW(vb, dr_ra ? vo_ra : dr_rv ? vo_r : dr_atl ? vo_a : vo_scale, sc, 2);
+    bt = bx_t0();
     sceGxmReserveFragmentDefaultUniformBuffer(CTX, &fb);
+    bx_add(2, bt);
     if (f->o_tsize >= 0) UW(fb, f->o_tsize, d->tsize, 4);
     if (f->o_toff >= 0) UW(fb, f->o_toff, d->toff, 4);
     if (f->o_mode >= 0) UW(fb, f->o_mode, d->mode, 4);
@@ -1922,8 +1941,17 @@ static void env_census_log(void)
 }
 static uint32_t cs_ep;                             /* --cenv: the last epoch that drew from the static arena */
 static uint32_t cc_ep;                             /* --cchar: the same for the character arena */
+static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint16_t *idx, int n, const BeNative *u,
+                      int placed);
 static void draw_any(const BeDraw *d, const void *v, size_t vbytes, const uint16_t *idx, int n, const BeNative *u,
                      int placed)
+{
+    uint64_t bt = bx_t0();
+    draw_any_(d, v, vbytes, idx, n, u, placed);
+    bx_add(0, bt);
+}
+static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint16_t *idx, int n, const BeNative *u,
+                      int placed)
 {
     {   /* --fbprobe 1: once, before the first draw */
         static int probed;
@@ -2092,8 +2120,11 @@ static void draw_any(const BeDraw *d, const void *v, size_t vbytes, const uint16
                 if (!sb->ni || sb->nmat <= 0 || sb->nmat > BE_CHAR_MAXMAT || sb->i0 + sb->ni > (uint32_t)n) continue;
                 dr_sub = sb;
                 set_uniforms(d, pass ? at : d->atest, ff, NULL);
-                if (!ff12_gpu_null)
+                if (!ff12_gpu_null) {
+                    uint64_t bt = bx_t0();
                     sceGxmDraw(CTX, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U32, ixb + 4 * (size_t)sb->i0, sb->ni);
+                    bx_add(1, bt);
+                }
                 dr_n++;
                 se_draws++;
             }
@@ -2113,7 +2144,9 @@ static void draw_any(const BeDraw *d, const void *v, size_t vbytes, const uint16
         gpal_bind(d, f);
         if (ff12_gpu_gxmcache) {                   /* (no timing) */
             set_uniforms(d, d->atest, f, u);
+            uint64_t bt = bx_t0();
             if (!ff12_gpu_null) sceGxmDraw(CTX, SCE_GXM_PRIMITIVE_TRIANGLES, ixf, ix, (unsigned)(i1 - i0));
+            bx_add(1, bt);
         } else {
             SceInt64 t0 = sceKernelGetProcessTimeWide();
             set_uniforms(d, d->atest, f, u);
@@ -2133,7 +2166,9 @@ static void draw_any(const BeDraw *d, const void *v, size_t vbytes, const uint16
             if (f2->s_pal >= 0) gc_tex((unsigned)f2->s_pal, d->pal ? &d->pal->tex : &dummy_tex);
             gpal_bind(d, f2);
             set_uniforms(d, at, f2, u);
+            uint64_t bt = bx_t0();
             if (!ff12_gpu_null) sceGxmDraw(CTX, SCE_GXM_PRIMITIVE_TRIANGLES, ixf, ix, (unsigned)(i1 - i0));
+            bx_add(1, bt);
         }
     }
 }

@@ -46,6 +46,9 @@
 #define GSP_CLS(t) ((t) & 0x4800u)
 #define GSP_NTAG 0x8000u
 
+extern int ff12_gspbe;                             /* --gspbe bits (host FF12_GSPBE): 1 back-end parts (Vita), 2 zones
+                                                      by source (needs --gsprof 1 / FF12_GSPROF_AT), 4 thread run time (Vita) */
+void ff12_gsp_zone_add(int slot, uint64_t us);    /* (ff12_gz.c, --gspbe 2) */
 extern int ff12_gsp_on;                            /* --gsprog / --gspskip given: tags are kept */
 extern int ff12_gsp_act;                           /* the GS side: a window open (the counters run) */
 extern uint16_t ff12_gsp_src;                      /* the VIF1 side: whose GS work is being handed on */
@@ -91,6 +94,12 @@ typedef struct {
     uint64_t batches, bverts;                      /* batches it began (when drawn) */
     uint64_t texdec, texdec_px, direct, direct_px, img_bytes, rb, rb_px, rb_clut, rtup, rtup_px, clut_loads;
     uint64_t waits, wait_us, scenes, scene_depth;
+    uint64_t run_us, pre_thr, pre_intr;           /* (--gspbe 4, Vita) the GS thread's run time (runClocks) and preemptions */
+    uint64_t pend_n, pend_bytes;                   /* (--gspbe 2) pending transfers it made be written (swizzled) into GS memory */
+    uint64_t pgdec_n, pgdec_px;                    /* (--gspbe 2) texture pages decoded (tex_get's page-wise decode) */
+    uint32_t zus[64];                              /* (--gspbe 2, with --gsprof 1) GS-thread zone self time (us) by zone slot (ff12_gz.c GZ_MAX) */
+    uint64_t bx_us[5], bx_n[5], bx_st[5], bx_st_us[5];   /* (Vita --gspbe 1) back-end time by part: draws (draw_any), sceGxmDraw,
+                                                      uniform reserves, scene ends, scene begins; calls >= 200 us */
     int32_t bx0, by0, bx1, by1;                    /* its primitives' screen box */
 #define GSP_NKEY 6
     struct { uint64_t frame, tex0, alpha, test; uint32_t prim; uint64_t prims, px; } key[GSP_NKEY + 1];   /* [N]: the rest */

@@ -35,6 +35,7 @@
 #endif
 #define FF12_DEF_B2           2    /* --b2           FF12_B2 */
 #define FF12_DEF_FONTCACHE    2    /* --fontcache    FF12_FONTCACHE */
+#define FF12_DEF_TEXSNAP      0    /* --texsnap      FF12_TEXSNAP (hudgs: font-cache pages kept by their whole pending sequence; exact) */
 #ifndef HLE_VITA
 #define FF12_DEF_GLYPHBATCH   1    /* --glyphbatch   FF12_GLYPHBATCH (the Vita: 2) */
 #endif

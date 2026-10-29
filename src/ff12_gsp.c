@@ -8,8 +8,10 @@
 #include "ff12_eep.h"
 #ifdef HLE_VITA
 #include <psp2/kernel/processmgr.h>
+#include <psp2/kernel/threadmgr.h>
 #endif
 
+int ff12_gspbe;                                    /* --gspbe (ff12_gsp.h) */
 int ff12_gsp_on, ff12_gsp_act, ff12_gsp_skipany, ff12_gsp_gpuprof, ff12_gsp_split;
 uint16_t ff12_gsp_src, ff12_gsp_last, ff12_gsp_tag = GSP_OUT, ff12_gsp_dtag = 0xFFFFu;
 uint64_t ff12_gsp_nsplit;
@@ -88,6 +90,7 @@ void ff12_gsp_init(void)
 {
     static int done;
     if (done) return;
+    { const char *e = getenv("FF12_GSPBE"); if (e) ff12_gspbe = atoi(e); }   /* (host; Vita: --gspbe) */
     done = 1;
     const char *e = getenv("FF12_GSPROG");
     if (e && !nwin && !ff12_gsp_parse(e)) LOG("FF12_GSPROG %s: not understood (<from>:<frames>[,...])\n", e);
@@ -271,11 +274,39 @@ GspRow *ff12_gsp_row_(uint16_t tag)
     return g;
 }
 
+void ff12_gsp_zone_add(int slot, uint64_t us)
+{
+    if (slot >= 0 && slot < 64) ff12_gsp_row()->zus[slot] += (uint32_t)us;
+}
+/* (--gspbe 4, Vita) the GS thread's run time and preemption counts so far */
+static uint64_t run_last[3];
+static void run_now(uint64_t v[3])
+{
+#ifdef HLE_VITA
+    SceKernelThreadInfo ti;
+    memset(&ti, 0, sizeof ti);
+    ti.size = sizeof ti;
+    if (sceKernelGetThreadInfo(sceKernelGetThreadId(), &ti) >= 0) {
+        v[0] = ti.runClocks; v[1] = ti.threadPreemptCount; v[2] = ti.intrPreemptCount;
+        return;
+    }
+#endif
+    v[0] = v[1] = v[2] = 0;
+}
+static void run_add(GspRow *g)
+{
+    uint64_t v[3];
+    run_now(v);
+    g->run_us += v[0] - run_last[0]; g->pre_thr += v[1] - run_last[1]; g->pre_intr += v[2] - run_last[2];
+    memcpy(run_last, v, sizeof v);
+}
 void ff12_gsp_switch_(uint16_t tag)
 {
     if (ff12_gsp_act) {
         uint64_t t = now_ns();
         reads++;
+        if (ff12_gspbe & 4) run_add(ff12_gsp_row());
+        if (ff12_gspbe & 2) { extern void ff12_gz_flush(void); ff12_gz_flush(); }
         ff12_gsp_row()->ns += t - t_last;
         t_last = t;
         ff12_gsp_row_(tag)->items++;
@@ -485,6 +516,38 @@ static void report(long long from, long long n, uint64_t frame)
                 (unsigned long long)g->waits, g->wait_us / 1e3, (unsigned long long)g->scenes,
                 (unsigned long long)g->scene_depth, g->bx0, g->by0, g->bx1, g->by1);
         }
+        if (g->run_us) {                           /* (Vita --gspbe 4) */
+            LOG("GSPROG f%lld   thread: run %.2f ms (off-CPU %.2f ms), preempted by threads %llu, by interrupts %llu\n", from,
+                g->run_us / 1e3, g->ns > g->run_us * 1000u ? (g->ns - g->run_us * 1000u) / 1e6 : 0.0,
+                (unsigned long long)g->pre_thr, (unsigned long long)g->pre_intr);
+        }
+        {                                          /* (--gspbe 2) the zones' self time in this source's work */
+            extern const char *ff12_gz_name(int slot);
+            char zl[700];
+            int o = 0;
+            uint32_t z[64];
+            memcpy(z, g->zus, sizeof z);
+            for (int r = 0; r < 10 && o < (int)sizeof zl - 60; r++) {
+                int b = -1;
+                for (int i = 0; i < 64; i++) if (z[i] && (b < 0 || z[i] > z[b])) b = i;
+                if (b < 0) break;
+                o += snprintf(zl + o, sizeof zl - (size_t)o, "%s%s %.2f ms", o ? "; " : "", ff12_gz_name(b), z[b] / 1e3);
+                z[b] = 0;
+            }
+            if (o) LOG("GSPROG f%lld   zones: %s; pending transfers applied %llu (%llu KB); texture pages decoded %llu (%lluK px)\n",
+                       from, zl, (unsigned long long)g->pend_n, (unsigned long long)(g->pend_bytes >> 10),
+                       (unsigned long long)g->pgdec_n, (unsigned long long)(g->pgdec_px / 1000));
+        }
+        if (g->bx_n[0] || g->bx_n[3] || g->bx_n[4]) {   /* (Vita --gspbe 1) */
+            static const char *const bxn[5] = {"draws", "sceGxmDraw", "uniform reserves", "scene ends", "scene begins"};
+            char bl[600];
+            int o = 0;
+            for (int i = 0; i < 5; i++)
+                o += snprintf(bl + o, sizeof bl - (size_t)o, "%s%s %llu %.2f ms (>= 200 us: %llu, %.2f ms)", i ? "; " : "", bxn[i],
+                              (unsigned long long)g->bx_n[i], g->bx_us[i] / 1e3, (unsigned long long)g->bx_st[i],
+                              g->bx_st_us[i] / 1e3);
+            LOG("GSPROG f%lld   back-end: %s\n", from, bl);
+        }
         for (int q = 0; q <= GSP_NKEY && g->prims; q++) {
             if (!g->key[q].prims) continue;
             if (q == GSP_NKEY) {
@@ -610,6 +673,7 @@ void ff12_gsp_tick(uint64_t frame)
     reads = 0;
     memset(gc_pk, 0, sizeof gc_pk); memset(gc_qw, 0, sizeof gc_qw); gc_up = gc_cont = gc_moved = gc_moved_qw = 0; memset(gc_why, 0, sizeof gc_why);
     t_open = t_last = now_ns();
+    if (ff12_gspbe & 4) run_now(run_last);
     ff12_gsp_act = 1;
     ff12_gsp_row()->items++;
     LOG("GSPROG f%lld: window open (to f%lld) at frame %llu\n", from, end, (unsigned long long)frame);

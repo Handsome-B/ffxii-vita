@@ -5,7 +5,7 @@
 #include "ff12_gz.h"
 
 int ff12_gz_on;                                    /* --gsprof 1 (set by the GS thread when it starts) */
-#define GZ_MAX 48
+#define GZ_MAX 64
 static const char *gz_name[GZ_MAX] = {"(outside zones, idle included)"};
 static uint64_t gz_us[GZ_MAX], gz_n[GZ_MAX], gz_base[GZ_MAX];
 static int gz_nslots = 1, gz_cur;
@@ -72,10 +72,21 @@ int ff12_gz_slot(const char *name)
     return gz_nslots++;
 }
 
+const char *ff12_gz_name(int slot) { return slot >= 0 && slot < gz_nslots ? gz_name[slot] : "?"; }
+#include "ff12_gsp.h"
+static inline void gz_tag(int slot, uint64_t us) { if ((ff12_gspbe & 2) && ff12_gsp_act) ff12_gsp_zone_add(slot, us); }
+void ff12_gz_flush(void)                           /* (--gspbe 2: a source switch: the open zone's time so far is the old one's) */
+{
+    if (!ff12_gz_on || !gz_t) return;
+    uint64_t t = now_us();
+    gz_us[gz_cur] += t - gz_t;
+    gz_tag(gz_cur, t - gz_t);
+    gz_t = t;
+}
 int ff12_gz_begin(int slot)
 {
     uint64_t t = now_us();
-    if (gz_t) gz_us[gz_cur] += t - gz_t;
+    if (gz_t) { gz_us[gz_cur] += t - gz_t; gz_tag(gz_cur, t - gz_t); }
     gz_t = t;
     int prev = gz_cur;
     gz_cur = slot;
@@ -88,6 +99,7 @@ void ff12_gz_end(const int *prev)
     if (*prev < 0) return;
     uint64_t t = now_us();
     gz_us[gz_cur] += t - gz_t;
+    gz_tag(gz_cur, t - gz_t);
     gz_t = t;
     gz_cur = *prev;
 }
@@ -96,7 +108,7 @@ void ff12_gz_report(void)
 {
     if (!ff12_gz_on) return;
     uint64_t t = now_us();                         /* the open zone's time so far */
-    if (gz_t) gz_us[gz_cur] += t - gz_t;
+    if (gz_t) { gz_us[gz_cur] += t - gz_t; gz_tag(gz_cur, t - gz_t); }
     gz_t = t;
     uint64_t d[GZ_MAX], all = 0;
     for (int i = 0; i < gz_nslots; i++) { d[i] = gz_us[i] - gz_base[i]; gz_base[i] = gz_us[i]; all += d[i]; }

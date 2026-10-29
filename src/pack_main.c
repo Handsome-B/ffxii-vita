@@ -1354,7 +1354,7 @@ static int cfg_b(int v, const char *n, int def) { const char *e = getenv(n); ret
 static int cfg_e(int v, const char *n) { const char *e = getenv(n); return e ? atoi(e) : v > 0 ? v : 0; }
 static void ff12_config(void)
 {
-    extern int ff12_clutbox, ff12_uinative, ff12_shufhle;
+    extern int ff12_clutbox, ff12_uinative, ff12_shufhle, ff12_texsnap;
     int ff12_shufhle_on(void);
     int gs_eff = ff12_gamespeed;                     /* --gamespeed N[@F]: as hle_pack_pace resolves it */
     long long gs_from = ff12_gamespeed_from;
@@ -1389,7 +1389,7 @@ static void ff12_config(void)
     LOG("CONFIG: rtsync=%d nativevs=%d native2=%d gpubusy=%d gsthread=%d lazywt=%d texpool=%d gsmem=%d clutrun=%d "
         "keynorm=%d%s gpureint=%d intake=%d intakemb=%d shuffle=%d zalways=%d native6e8=%d gfxbatch=%d onepass=%d "
         "texmgr=%d twopass=%d b2=%d fontcache=%d glyphbatch=%d uppart=%d selfcopy=%d csm2ovl=%d vif1fast=%d "
-        "vif1fastmask=%d n2neon=%d lmask=%d shufsweep=%d cenv=%d cenvn=%d c3=%d postn=%d clutatlas=%d dmaoff=%d cchar=%d cchar3=%d cchar3b=%d clutfast=%d fxmemo=%d rbdefer=%d dofrt=%d c3l=%d dstencil=%d clutbox=%d lazyup=%d silh=%d n2rn=%d uinative=%d twopass2=%d shufhle=%d gamespeed=%d@%lld catchup=%d\n",
+        "vif1fastmask=%d n2neon=%d lmask=%d shufsweep=%d cenv=%d cenvn=%d c3=%d postn=%d clutatlas=%d dmaoff=%d cchar=%d cchar3=%d cchar3b=%d clutfast=%d fxmemo=%d rbdefer=%d dofrt=%d c3l=%d dstencil=%d clutbox=%d lazyup=%d silh=%d n2rn=%d uinative=%d twopass2=%d shufhle=%d texsnap=%d gamespeed=%d@%lld catchup=%d\n",
         ff12_gpu_rtsync, nvs, cfg_e(ff12_native2_opt, "FF12_NATIVE2"), ff12_gpu_busy_opt, ff12_gfxq_on,
         cfg_b(ff12_gpu_lazywt, "FF12_LAZYWT", FF12_DEF_LAZYWT), cfg_o(ff12_texpool, "FF12_TEXPOOL", FF12_DEF_TEXPOOL),
         cfg_o(ff12_gsmem, "FF12_GSMEM", FF12_DEF_GSMEM), cfg_b(ff12_gpu_clutrun, "FF12_CLUTRUN", FF12_DEF_CLUTRUN),
@@ -1412,7 +1412,8 @@ static void ff12_config(void)
         (ff12_gpu_c3l_on(), ff12_c3l), (ff12_gpu_dstencil_on(), ff12_dstencil),
         cfg_o(ff12_clutbox, "FF12_CLUTBOX", FF12_DEF_CLUTBOX),
         (ff12_gpu_lazyup_on(), ff12_lazyup), cfg_o(ff12_silh_opt, "FF12_SILH", FF12_DEF_SILH), cfg_o(ff12_n2rn_opt, "FF12_N2RN", FF12_DEF_N2RN),
-        cfg_o(ff12_uinative, "FF12_UINATIVE", FF12_DEF_UINATIVE), (ff12_gpu_twopass2_on(), ff12_twopass2), (ff12_shufhle_on(), ff12_shufhle), gs_eff, gs_from, cu_eff);
+        cfg_o(ff12_uinative, "FF12_UINATIVE", FF12_DEF_UINATIVE), (ff12_gpu_twopass2_on(), ff12_twopass2), (ff12_shufhle_on(), ff12_shufhle),
+        cfg_o(ff12_texsnap, "FF12_TEXSNAP", FF12_DEF_TEXSNAP), gs_eff, gs_from, cu_eff);
 }
 #ifdef HLE_VITA
 /* the core's Vita options this game defaults (defaults reset 2026-10-23; args.txt overrides them: --paced 0,
@@ -1461,6 +1462,8 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     if (!strcmp(argv[*i], "--lazywt") && *i + 1 < argc) { extern int ff12_gpu_lazywt; ff12_gpu_lazywt = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--texpool") && *i + 1 < argc) { extern int ff12_texpool; ff12_texpool = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--fontcache") && *i + 1 < argc) { extern int ff12_gpu_fontcache; ff12_gpu_fontcache = atoi(argv[++*i]); return 1; }
+    /* --texsnap N (host FF12_TEXSNAP; default 0; exact): font-cache pages kept by their whole pending sequence (ff12_gpu.c); 2: check only */
+    if (!strcmp(argv[*i], "--texsnap") && *i + 1 < argc) { extern int ff12_texsnap; ff12_texsnap = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--glyphbatch") && *i + 1 < argc) { extern int ff12_gpu_glyphbatch; ff12_gpu_glyphbatch = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--clutatlas") && *i + 1 < argc) { extern int ff12_gpu_clutatlas; ff12_gpu_clutatlas = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--upskip") && *i + 1 < argc) { extern int ff12_upskip; ff12_upskip = atoi(argv[++*i]); return 1; }
@@ -1518,6 +1521,8 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
 #ifdef HLE_VITA
     if (!strcmp(argv[*i], "--gxmcache") && *i + 1 < argc) { extern int ff12_gpu_gxmcache; ff12_gpu_gxmcache = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--hwpal") && *i + 1 < argc) { extern int ff12_hwpal_opt; ff12_hwpal_opt = atoi(argv[++*i]); return 1; }
+    /* --gspbe 1 (debug, with --gsprog): the back-end's time by part per source (sceGxm waits; ff12_gpu_gxm.c) */
+    if (!strcmp(argv[*i], "--gspbe") && *i + 1 < argc) { extern int ff12_gspbe; ff12_gspbe = atoi(argv[++*i]); return 1; }
     /* --rclip N (default 0): scissors aligned to N pixels by the region clip, not the shader's discard (ff12_gpu_gxm.c) */
     /* --shot f1,f2,... (Vita): those frames' pictures as shot_<frame>.ppm in the data folder */
     if (!strcmp(argv[*i], "--shot") && *i + 1 < argc) {

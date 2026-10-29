@@ -985,6 +985,7 @@ static int gsm_flush(void)                         /* 1 if something was owed th
             gs_need_by[w]++;
             gs_need_bytes[w] += bytes;
             gs_gsmem_stats[2]++;
+            if (ff12_gspbe & 2) { GSP_ADD(pend_n, 1); GSP_ADD(pend_bytes, bytes); }   /* (--gspbe 2) */
         }
         if (e->nlb <= 0) { pend_remove(k); k--; gs_lazy_stats[1]++; }
     }
@@ -1065,6 +1066,7 @@ static void pend_remove(int k)
 static void pend_apply_one(int k)
 {
     Pend e = *pend[k];
+    if (ff12_gspbe & 2) { GSP_ADD(pend_n, 1); GSP_ADD(pend_bytes, e.len); }   /* (--gspbe 2) */
     {   /* debug: FF12_SWZDBG=<from frame>: why pending transfers are swizzled (first 30), with the asker's transfer */
         static long long from = -2;
         static int lim = 30;
@@ -1141,8 +1143,29 @@ void gs_mem_need(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, int h)
     for (int i = 0; i < n && !hit; i++) hit = page_pend[pg[i]] != 0;
     if (!hit) return;
     PZ_SCOPE(gstrx);
+    static int gz_w[10] = {-1, -1, -1, -1, -1, -1, -1, -1, -1, -1};   /* (--gsprof: a zone per reason, trx_need<why>) */
+    static const char *const gz_wn[10] = {"trx_need0", "trx_need1", "trx_need2", "trx_need3", "trx_need4", "trx_need5",
+                                          "trx_need6", "trx_need7", "trx_need8", "trx_need9"};
+    int gz_wprev __attribute__((cleanup(ff12_gz_end))) = ff12_gz_enter(&gz_w[why], gz_wn[why]);
     if (gsmem_on()) {                              /* block by block (--gsmem) */
         gw_rect(bp, bw, psm, x, y, w, h);
+#ifndef HLE_VITA
+        {   /* debug (host): FF12_NEEDLOG=<frame>: that frame's readers that swizzle (reason, rectangle, bytes, source) */
+            static long long nf = -2;
+            if (nf == -2) { const char *ev = getenv("FF12_NEEDLOG"); nf = ev ? atoll(ev) : -1; }
+            if (nf >= 0 && (long long)hle_frame == nf) {
+                uint64_t b0 = gs_need_bytes[why < 9 ? why : 0];
+                gs_rq_hit[why] += (uint64_t)gsm_flush();
+                char nm[96];
+                extern const char *ff12_gsp_tag_name(uint16_t tag, char *b, size_t n);
+                LOG("NEEDLOG f%llu why %d bp %04x bw %u psm %d %d,%d %dx%d: %llu bytes swizzled (%s)\n", (unsigned long long)hle_frame,
+                    why, bp, bw, psm, x, y, w, h, (unsigned long long)(gs_need_bytes[why < 9 ? why : 0] - b0),
+                    ff12_gsp_tag_name(ff12_gsp_tag, nm, sizeof nm));
+                gw_clear();
+                return;
+            }
+        }
+#endif
         gs_rq_hit[why] += (uint64_t)gsm_flush();
         gw_clear();
         return;
@@ -1213,6 +1236,56 @@ static uint32_t sig_ver(const Pend *e)
     sigc[v].vseq = e->seq; sigc[v].used = ++sigc_clock;
     if (!++sigc_ver) ++sigc_ver;
     return sigc[v].ver = sigc_ver;
+}
+/* --texsnap: page p's whole pending sequence (ff12_gs.h) */
+uint64_t gs_ts_why[8];                             /* [0] yes; no: 1 off / B2T, 2 too many, 3 a transfer without data,
+                                                      4 no version */
+static int ts_owes(const Pend *e, int p, BGeo *g)  /* e still owes a block of page p */
+{
+    pend_bgeo(e, g);
+    for (uint32_t a = (uint32_t)p * 32; a < (uint32_t)p * 32 + 32; a++) {
+        int bx, by;
+        if (blk_mseq[a] < e->seq && bg_inv(g, a, &bx, &by)) return 1;
+    }
+    return 0;
+}
+int gs_ts_sig(int p, GsTs *s)
+{
+    s->n = 0;
+    if (!gsmem_on() || B2T_LIVE() || p < 0 || p > 511) { gs_ts_why[1]++; return 0; }
+    if (!page_pend[p]) { gs_ts_why[0]++; return 1; }   /* (nothing pending there) */
+    for (int k = 0; k < npend; k++) {              /* (by the page bit set, as gsm_flush finds a reader's writers) */
+        const Pend *e = pend[k];
+        if (!(e->pgm[p >> 6] & (1ull << (p & 63)))) continue;
+        BGeo g;
+        if (!ts_owes(e, p, &g)) continue;          /* (all of its part of p is in memory already) */
+        if (!e->data) { gs_ts_why[3]++; return 0; }
+        if (s->n == GS_TS_MAX) { gs_ts_why[2]++; s->n = 0; return 0; }
+        GsTsEnt *t = &s->e[s->n];
+        t->bb = e->bb; t->pos = e->pos; t->rg = e->rg; t->len = (uint32_t)e->len;
+        t->ref = e->ref; t->data = e->ref ? e->data : NULL; t->ver = 0;
+        if (!e->ref && !(t->ver = sig_ver(e))) { gs_ts_why[4]++; s->n = 0; return 0; }
+        s->n++;
+    }
+    gs_ts_why[0]++;
+    return 1;
+}
+void gs_ts_settle(int p)
+{
+    for (int k = 0; k < npend; k++) {
+        Pend *e = pend[k];
+        if (!(e->pgm[p >> 6] & (1ull << (p & 63)))) continue;
+        BGeo g;
+        pend_bgeo(e, &g);
+        for (uint32_t a = (uint32_t)p * 32; a < (uint32_t)p * 32 + 32; a++) {
+            int bx, by;
+            if (blk_mseq[a] >= e->seq || !bg_inv(&g, a, &bx, &by)) continue;
+            blk_mseq[a] = e->seq;                  /* (as gsm_flush leaves a block it swizzled) */
+            if (blk_owed[a]) blk_owed[a]--;
+            e->nlb--;
+        }
+        if (e->nlb <= 0) { pend_remove(k); k--; gs_lazy_stats[1]++; }   /* (nothing owed anywhere: gone, as gsm_flush drops it) */
+    }
 }
 #define SIG_NO(r) do { gs_sig_why[r]++; s->n = 0; if (lg) LOG("SIGLOG   no (%d)\n", r); return 0; } while (0)
 int gs_page_sig(uint32_t bp, uint32_t bw, int psm, int p, GsSig *s)

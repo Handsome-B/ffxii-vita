@@ -95,6 +95,19 @@ typedef struct { int n; GsSigEnt e[GS_SIG_MAX]; } GsSig;
 int gs_page_sig(uint32_t bp, uint32_t bw, int psm, int p, GsSig *s);
 extern uint64_t gs_sig_why[12], gs_sig_cmp_bytes;
 #endif
+/* --texsnap (ff12_gpu.c, hudgs): GS page p's whole pending sequence - every pending transfer that still owes a block
+   of p, oldest first, any format: registers, length, and its bytes by reference (--texmgr 2: the cache copy and the
+   place in it, held by the caller so it stays immutable) or by version (sig_ver) - gs_ts_sig 1 and *s; 0: not so
+   (gs_ts_why). gs_ts_settle(p): p's blocks count as written by those transfers (memory already holds what they would
+   leave there: the caller checked it), as a reader's swizzle would leave the bookkeeping, without the swizzle. */
+#ifndef GS_TS_MAX
+#define GS_TS_MAX 12
+typedef struct { uint64_t bb, pos, rg; uint32_t len, ver; const void *ref; const uint8_t *data; } GsTsEnt;
+typedef struct { int n; GsTsEnt e[GS_TS_MAX]; } GsTs;
+int gs_ts_sig(int p, GsTs *s);
+void gs_ts_settle(int p);
+extern uint64_t gs_ts_why[8];
+#endif
 void gs_mem_need_all(void);
 extern uint64_t gs_lazy_stats[3], gs_need_by[9];
 extern int gs_need_why;

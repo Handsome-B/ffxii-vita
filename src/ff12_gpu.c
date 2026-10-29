@@ -571,6 +571,59 @@ static uint32_t fc_take(int p)
     if (!++fc_serctr) ++fc_serctr;
     return fc_ser[p] = fc_serctr;
 }
+/* ------------------------------------------------------------------ --texsnap (hudgs)
+   --texsnap 1 (host FF12_TEXSNAP=1; default 0; exact): a --fontcache 2 texture page whose pending transfers do not make
+   all of it (fc2's signature refused: FF12's UI sheets are re-uploaded each frame in parts and in other formats) keeps
+   its snapshot when (a) GS memory's page is the snapshot byte for byte (nothing wrote it since but what was compared)
+   and (b) its whole pending sequence (gs_ts_sig: every transfer still owing a block of it, any format, by registers
+   and bytes) equals the sequence that was put into memory just before the snapshot was taken or last found equal.
+   Then memory after the sequence = the snapshot: the sequence writes the same bytes where it writes (the snapshot holds
+   them: it was taken after the same sequence), and leaves the rest as memory has it (= the snapshot). So the page is
+   neither swizzled nor compared nor decoded; its blocks count as written (gs_ts_settle). Bytes by reference (--texmgr
+   2) compare by the cache copy and place, the copy held (ff12_tm_ref) so that it stays immutable and is not reused;
+   other bytes by sig_ver. --texsnap 2 (host check): the shortcut's decision only - the page goes the old way and must
+   come out the same (TEXSNAP line: check / bad; bad must stay 0). */
+int ff12_texsnap = -1;
+static int ts_on(void)
+{
+    if (ff12_texsnap < 0) { const char *e = getenv("FF12_TEXSNAP"); ff12_texsnap = e ? atoi(e) : FF12_DEF_TEXSNAP; }
+    return ff12_texsnap > 0;
+}
+static GsTs *ts_snap[512];                         /* the sequence behind snapshot p (NULL: none) */
+static uint32_t ts_ser[512];                       /* ... of that snapshot serial */
+static uint64_t ts_held;                           /* bytes of the cache copies held (counted per holder) */
+static uint64_t cnt_ts[8];                         /* skipped (pages), recorded, refused: no snapshot sequence, sequence
+                                                      differs, memory differs; check: agreed, bad; cleared for room */
+static void ts_hold(GsTs *s, int d)
+{
+    for (int i = 0; i < s->n; i++)
+        if (s->e[i].ref) {
+            if (d > 0) { ff12_tm_ref((TmBuf *)(uintptr_t)s->e[i].ref); ts_held += s->e[i].len; }
+            else { ff12_tm_unref((TmBuf *)(uintptr_t)s->e[i].ref); ts_held -= s->e[i].len; }
+        }
+}
+static void ts_clear(int p) { if (ts_snap[p]) { ts_hold(ts_snap[p], -1); free(ts_snap[p]); ts_snap[p] = NULL; } }
+static void ts_record(int p, const GsTs *s, uint32_t ser)   /* p's snapshot (serial ser) is memory after sequence s */
+{
+    ts_clear(p);
+    if (!s || !ser || ser != fc_ser[p]) return;
+    if (ts_held > (16u << 20)) { for (int i = 0; i < 512; i++) ts_clear(i); cnt_ts[7]++; }   /* (copies held: bounded) */
+    if (!(ts_snap[p] = malloc(sizeof *s))) return;
+    *ts_snap[p] = *s;
+    ts_hold(ts_snap[p], 1);
+    ts_ser[p] = ser;
+    cnt_ts[1]++;
+}
+static int ts_eq(const GsTs *a, const GsTs *b)
+{
+    if (a->n != b->n) return 0;
+    for (int i = 0; i < a->n; i++) {
+        const GsTsEnt *x = &a->e[i], *y = &b->e[i];
+        if (x->bb != y->bb || x->pos != y->pos || x->rg != y->rg || x->len != y->len || x->ref != y->ref ||
+            x->data != y->data || x->ver != y->ver) return 0;
+    }
+    return 1;
+}
 /* debug: FF12_FONTLOG=<frame>: for that frame and the next two, the transfers into pages that a page-wise texture
    decode read (fc_watch) and those decodes (500 lines) */
 static uint8_t fc_watch[512];
@@ -3957,6 +4010,7 @@ static BeTex *tex_get(uint64_t t0, uint64_t texa, int *tw_out, int *th_out)
     rb_why = "texture";
     rb_key = t0 & 0x3FFFFFFFFull;
     {   /* debug: the textures that make read-backs (first 24 distinct TEX0 values) */
+        GZ_SCOPE(tg_dirty);
         static uint64_t seen[24];
         static int nseen;
         dirty_rt_acc = 0;
@@ -3974,11 +4028,12 @@ static BeTex *tex_get(uint64_t t0, uint64_t texa, int *tw_out, int *th_out)
     }
     /* the GPU drew there: memory first, where the batch samples (the rest stays the target's: a later batch that
        samples it reads it back then, and the texture is decoded again) */
+    { GZ_SCOPE(tg_memrd);
     ff12_gpu_mem_read(tbp, tbw, psm, 0, 0, tfr_cols > 0 && tfr_cols < tw ? tfr_cols : tw,
-                      tfr_rows > 0 && tfr_rows < th ? tfr_rows : th);
+                      tfr_rows > 0 && tfr_rows < th ? tfr_rows : th); }
     rb_why = "?";
     max_ver_acc = 0;
-    for_pages(tbp, tbw, psm, 0, 0, tw, th, acc_max_ver);
+    { GZ_SCOPE(tg_ver); for_pages(tbp, tbw, psm, 0, 0, tw, th, acc_max_ver); }
     /* page-aligned: the pages the batch samples (a copy is good when those are up to date) */
     int ppw, pph;
     psm_page(psm, &ppw, &pph);
@@ -4009,13 +4064,14 @@ static BeTex *tex_get(uint64_t t0, uint64_t texa, int *tw_out, int *th_out)
         }
         if (good) {
             c->used = ++use_clock; cnt_texhit++; tl_how = c->stamp >= max_ver_acc ? "hit" : "hit-pages";
-            if (!c->ctag && c->stamp >= max_ver_acc) c->ctag = tex_ctag(tbp, tbw, psm, tw, th);   /* all of it current */
+            if (!c->ctag && c->stamp >= max_ver_acc) { GZ_SCOPE(tg_ctag1); c->ctag = tex_ctag(tbp, tbw, psm, tw, th); }   /* all of it current */
             return c->tex;
         }
         ndup++;
         if (!e || c->used > e->used) e = c;        /* the most recent copy */
     }
-    uint64_t ct = tex_ctag(tbp, tbw, psm, tw, th);
+    uint64_t ct;
+    { GZ_SCOPE(tg_ctag); ct = tex_ctag(tbp, tbw, psm, tw, th); }
     for (int j = 0; j < ncand; j++) {              /* a copy decoded from what memory holds now */
         Tex *c = &texs[cand[j]];
         if (c->ctag != ct) continue;
@@ -4035,7 +4091,7 @@ static BeTex *tex_get(uint64_t t0, uint64_t texa, int *tw_out, int *th_out)
     }
     uint64_t cid = 0;
     if (texpool_on()) {                            /* --texpool: a pooled texture with this content */
-        cid = tex_cid(tbp, tbw, psm, tw, th, kta);
+        { GZ_SCOPE(tg_cid); cid = tex_cid(tbp, tbw, psm, tw, th, kta); }
         int i = pool_find(cid, clutted, tw, th);
         if (i >= 0) {
             if (!e) {
@@ -4127,16 +4183,64 @@ static BeTex *tex_get(uint64_t t0, uint64_t texa, int *tw_out, int *th_out)
     static uint8_t fc2_ok[512], fc2_skip[512];
     const int fc2 = need_part && fc2_on() && aligned && e->tex && tex_owned(e) && e->pst && e->npst == pgx * pgy &&
                     pgx * pgy <= 512;
+    /* --texsnap: each changed page's whole pending sequence (before it goes into memory), by texture page */
+    static GsTs ts_cur[64];
+    static int16_t ts_slot[512];
+    static uint8_t ts_skip[512], ts_would[512];
+    static int ts_init, ts_nslot;
+    if (!ts_init) { memset(ts_slot, -1, sizeof ts_slot); ts_init = 1; }
+    for (int k = 0; k < 512 && ts_nslot; k++) ts_slot[k] = -1;   /* (a previous call's) */
+    ts_nslot = 0;
+    const int tson = fc2 && ts_on();
     if (fc2) {
         const uint32_t *ser = e->pst + pgx * pgy;
         for (int py = sy0; py <= sy1; py++)
             for (int qx = sx0; qx <= sx1; qx++) {
                 int p = (int)(((tbp >> 5) + (uint32_t)py * pbwp + (uint32_t)qx) & 511), i = py * pgx + qx;
                 fc2_ok[i] = fc2_skip[i] = 0;
+                ts_skip[i] = ts_would[i] = 0;
                 if (!tfr_pg(i)) continue;              /* (--glyphbatch: a page no draw samples) */
                 if (page_ver[p] > e->pst[i]) {
+                    GZ_SCOPE(tg_sig);
                     fc2_ok[i] = (uint8_t)gs_page_sig(tbp, tbw, psm, p, &fc2_sig[i]);
                     fc2_skip[i] = fc2_ok[i] && ser[i] && ser[i] == fc_ser[p] && fc_sig_eq(&fc2_sig[i], &fc_sig[p]);
+                }
+                if (tson && page_ver[p] > e->pst[i] && !fc2_skip[i] && ts_nslot < 64) {   /* --texsnap */
+                    GZ_SCOPE(tg_ts);
+                    GsTs *c = &ts_cur[ts_nslot];
+                    if (gs_ts_sig(p, c)) {
+                        ts_slot[i] = (int16_t)ts_nslot++;
+                        if (!ts_snap[p] || ts_ser[p] != fc_ser[p] || !ser[i] || ser[i] != fc_ser[p]) cnt_ts[2]++;
+                        else if (!ts_eq(c, ts_snap[p])) {
+                            cnt_ts[3]++;
+#ifndef HLE_VITA
+                            static long long lf = -2;   /* debug (host): FF12_TSLOG=<frame>: that frame's differing sequences */
+                            if (lf == -2) { const char *ev = getenv("FF12_TSLOG"); lf = ev ? atoll(ev) : -1; }
+                            if (lf >= 0 && (long long)hle_frame == lf) {
+                                const GsTs *q[2] = {ts_snap[p], c};
+                                for (int w = 0; w < 2; w++) {
+                                    LOG("TSLOG f%llu page %03x %s: %d\n", (unsigned long long)hle_frame, p, w ? "now" : "snap", q[w]->n);
+                                    for (int j = 0; j < q[w]->n; j++)
+                                        LOG("TSLOG    bb %016llx pos %llx rg %llx len %u ver %u ref %p data %p\n",
+                                            (unsigned long long)q[w]->e[j].bb, (unsigned long long)q[w]->e[j].pos,
+                                            (unsigned long long)q[w]->e[j].rg, q[w]->e[j].len, q[w]->e[j].ver, q[w]->e[j].ref,
+                                            (const void *)q[w]->e[j].data);
+                                }
+                            }
+#endif
+                        }
+                        else {
+                            if (ff12_rbd_live)     /* (--rbdefer: owed words there first, as gs_mem_need does) */
+                                ff12_gpu_rbd_need(tbp, tbw, psm, qx * ppw, py * pph, ppw, pph, 1);
+                            if (memcmp(fc_snap[p], gs_mem + (size_t)p * 2048, 8192)) cnt_ts[4]++;
+                            else if (ff12_texsnap == 2) ts_would[i] = 1;
+                            else {                 /* memory after the sequence = the snapshot: nothing to put in */
+                                gs_ts_settle(p);
+                                fc2_skip[i] = 1; ts_skip[i] = 1;
+                                cnt_ts[0]++;
+                            }
+                        }
+                    }
                 }
                 if (!fc2_skip[i])                  /* (all of the GS page: fc_sig_set needs all of it current) */
                     gs_mem_need(tbp, tbw, psm, qx * ppw, py * pph, ppw, pph);
@@ -4177,7 +4281,7 @@ static BeTex *tex_get(uint64_t t0, uint64_t texa, int *tw_out, int *th_out)
                     }
                     /* --fontcache 2: the pending transfers make the snapshot's page again (not put into memory) */
                     if (fc2 && fc2_skip[py * pgx + qx]) {
-                        cnt_fc_sig++;
+                        if (!ts_skip[py * pgx + qx]) cnt_fc_sig++;
                         px_fc_sig += (uint64_t)(pw < tw - qx * pw ? pw : tw - qx * pw) * (ph < th - py * ph ? ph : th - py * ph);
                         e->ndw = 0;
                         continue;
@@ -4185,14 +4289,23 @@ static BeTex *tex_get(uint64_t t0, uint64_t texa, int *tw_out, int *th_out)
                     if (fc2) cnt_fc_signo++;
                     /* --fontcache: memory's page byte for byte as when this page of the texture was last decoded (its
                        snapshot unchanged since): the same texels, nothing to decode or write */
-                    if (ser && ser[py * pgx + qx] && ser[py * pgx + qx] == fc_ser[p] &&
-                        !memcmp(fc_snap[p], gs_mem + (size_t)p * 2048, 8192)) {
+                    int same;
+                    { GZ_SCOPE(tg_cmp); same = ser && ser[py * pgx + qx] && ser[py * pgx + qx] == fc_ser[p] &&
+                                               !memcmp(fc_snap[p], gs_mem + (size_t)p * 2048, 8192); }
+                    if (same) {
                         cnt_fc_same++;
+                        if (tson) {                /* --texsnap: the snapshot = memory after this sequence */
+                            int sl = ts_slot[py * pgx + qx];
+                            if (ts_would[py * pgx + qx]) cnt_ts[5]++;
+                            if (sl >= 0) ts_record(p, &ts_cur[sl], fc_ser[p]);
+                            else ts_clear(p);
+                        }
                         px_fc_same += (uint64_t)(pw < tw - qx * pw ? pw : tw - qx * pw) * (ph < th - py * ph ? ph : th - py * ph);
                         e->ndw = 0;
                         if (fc2 && fc2_ok[py * pgx + qx]) fc_sig_set(p, &fc2_sig[py * pgx + qx]);   /* (memory = the snapshot = their page) */
                         continue;
                     }
+                    GZ_SCOPE(tg_dec);
                     int rw = pw < tw - qx * pw ? pw : tw - qx * pw, rh = ph < th - py * ph ? ph : th - py * ph;
                     if (e->idx) {
                         gs_decode_index(psm, tbp, tbw, qx * pw, py * ph, rw, rh, (uint8_t *)px, rw);
@@ -4202,9 +4315,21 @@ static BeTex *tex_get(uint64_t t0, uint64_t texa, int *tw_out, int *th_out)
                     be_tex_write(e->tex, qx * pw, py * ph, rw, rh, px);
                     e->ndw = 0;
                     cnt_texdec++; px_texdec += (uint64_t)rw * rh; tl_npg++;
+                    if (ff12_gspbe & 2) { GSP_ADD(pgdec_n, 1); GSP_ADD(pgdec_px, (uint64_t)rw * rh); }   /* (--gspbe 2) */
                     GSP_ADD(texdec, 1); GSP_ADD(texdec_px, (uint64_t)rw * rh);
                     hist_add(hdec, (t0 & 0x3FFFFFFFFull) | (1ull << 63), (uint64_t)rw * rh);
                     if (ser) ser[py * pgx + qx] = fc_take(p);
+                    if (tson) {                    /* --texsnap: the new snapshot = memory after this sequence */
+                        int sl = ts_slot[py * pgx + qx];
+                        if (ts_would[py * pgx + qx]) {
+                            cnt_ts[6]++;
+                            static int lim = 20;
+                            if (lim > 0) { lim--; LOG("TEXSNAP f%llu BAD: TEX0 %09llx page %03x would have been kept but decodes anew\n",
+                                                      (unsigned long long)hle_frame, (unsigned long long)key, p); }
+                        }
+                        if (sl >= 0 && ser) ts_record(p, &ts_cur[sl], ser[py * pgx + qx]);
+                        else ts_clear(p);
+                    }
                     if (fc2 && fc2_ok[py * pgx + qx] && ser && ser[py * pgx + qx]) fc_sig_set(p, &fc2_sig[py * pgx + qx]);   /* (the snapshot: their page) */
                 }
             tl_how = part ? "pages-part" : "pages";
@@ -6164,6 +6289,23 @@ void ff12_gpu_flush(void)
     fr_cur = FR_OTHER;
     SHUF_SYNC();
     if (!nbv && !nnv) return;
+#ifndef HLE_VITA
+    {   /* debug (host): FF12_HUDTRACE=<from frame>:<n>: each flush - why, the batch's source, key, size, box */
+        static long long tf = -2; static int tn;
+        if (tf == -2) { const char *e = getenv("FF12_HUDTRACE"); tf = -1; if (e) sscanf(e, "%lld:%d", &tf, &tn); }
+        if (tf >= 0 && (long long)hle_frame >= tf && tn > 0) {
+            tn--;
+            extern const char *ff12_gsp_tag_name(uint16_t tag, char *b, size_t n);
+            char nm[96], nm2[96];
+            LOG("HUDTRACE f%llu why %d src %s by %s nat %d nv %d ni %d box %.0f,%.0f-%.0f,%.0f FRAME %llx ZBUF %llx TEST %llx "
+                "ALPHA %llx TEX0 %llx CLAMP %llx SCISSOR %llx prim %x cv %x\n", (unsigned long long)hle_frame, why,
+                ff12_gsp_tag_name(gsp_btag_now(), nm, sizeof nm), ff12_gsp_tag_name(ff12_gsp_tag, nm2, sizeof nm2), nnv > 0,
+                nbv, nbi, bb_x0, bb_y0, bb_x1, bb_y1, (unsigned long long)bkey.frame, (unsigned long long)bkey.zbuf,
+                (unsigned long long)bkey.test, (unsigned long long)bkey.alpha, (unsigned long long)bkey.tex0,
+                (unsigned long long)bkey.clamp, (unsigned long long)bkey.scissor, bkey.prim_bits, bkey.clut_ver);
+        }
+    }
+#endif
     int dst_was = dst_run;                         /* (--dstencil: a run of its draws goes on only through this flush) */
     dst_run = 0;
     ca_bser++;                                     /* (--clutatlas: rows the queued batch used are free after this) */
@@ -9251,6 +9393,16 @@ void ff12_gpu_stats(void)
             (unsigned long long)gs_sig_why[4], (unsigned long long)gs_sig_why[5], (unsigned long long)gs_sig_why[6],
             (unsigned long long)gs_sig_why[7], (unsigned long long)gs_sig_why[8], (unsigned long long)gs_sig_why[9],
             (unsigned long long)gs_sig_why[10], (unsigned long long)gs_sig_why[11], (unsigned long long)gs_sig_cmp_bytes);
+    if (ts_on())
+        LOG("GPU --texsnap %d @frame %llu: pages kept by their sequence %llu, sequences recorded %llu; refused: no snapshot "
+            "sequence %llu, sequence differs %llu, memory differs %llu; check: agreed %llu, BAD %llu (must stay 0); "
+            "cleared for room %llu (held %llu KB); gs_ts_sig yes %llu, no: off %llu, too many %llu, no data %llu, no "
+            "version %llu, count %llu\n", ff12_texsnap, (unsigned long long)hle_frame, (unsigned long long)cnt_ts[0],
+            (unsigned long long)cnt_ts[1], (unsigned long long)cnt_ts[2], (unsigned long long)cnt_ts[3],
+            (unsigned long long)cnt_ts[4], (unsigned long long)cnt_ts[5], (unsigned long long)cnt_ts[6],
+            (unsigned long long)cnt_ts[7], (unsigned long long)(ts_held >> 10), (unsigned long long)gs_ts_why[0],
+            (unsigned long long)gs_ts_why[1], (unsigned long long)gs_ts_why[2], (unsigned long long)gs_ts_why[3],
+            (unsigned long long)gs_ts_why[4], (unsigned long long)gs_ts_why[5]);
     if (lz_on())
         if (cnt_lzm_calls)
             LOG("GPU --lmask 2: pending target writes merged %llu times: %llu writes drawn as %llu\n",
