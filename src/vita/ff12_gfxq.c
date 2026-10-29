@@ -21,6 +21,7 @@
 #include <psp2/kernel/processmgr.h>
 #include <psp2/kernel/threadmgr.h>
 #include "hle.h"
+#include "ff12_hot.h"
 #include "ff12_gs.h"
 #include "ff12_gpu_be.h"
 #include "ff12_gz.h"
@@ -97,7 +98,7 @@ static void q_wait_room(Q *q, uint32_t need)
     if (q == &q1) ff12_eep_wait = 0;
     if (vp >= 0) ff12_v1p_leave(vp);
 }
-static void q_wake(Q *q)
+FF12_HOT static void q_wake(Q *q)
 {
     mb();
     if (q->cons_sleep) {
@@ -109,7 +110,7 @@ static void q_wake(Q *q)
     }
 }
 /* room for a record of `bytes` (header included, a multiple of 64) at the head, contiguous */
-static Rec *q_reserve(Q *q, uint32_t bytes)
+FF12_HOT static Rec *q_reserve(Q *q, uint32_t bytes)
 {
     uint32_t to_end = q->size - q->head % q->size;
     if (to_end < bytes) {                          /* the rest of the ring is skipped */
@@ -122,7 +123,7 @@ static Rec *q_reserve(Q *q, uint32_t bytes)
     q_wait_room(q, bytes);
     return (Rec *)(q->buf + q->head % q->size);
 }
-static void q_publish(Q *q, uint32_t bytes)
+FF12_HOT static void q_publish(Q *q, uint32_t bytes)
 {
     mb();
     q->head += bytes;
@@ -156,7 +157,7 @@ static void bat_flush(Q *q, Bat *bt)
 }
 /* an item's data space in the open batch (one opened if none); NULL: batches off or the item too large - it goes
    alone (the open batch published first) */
-static uint8_t *bat_item(Q *q, Bat *bt, uint32_t kind, uint32_t a, uint32_t nb, uint64_t b, uint64_t frame)
+FF12_HOT static uint8_t *bat_item(Q *q, Bat *bt, uint32_t kind, uint32_t a, uint32_t nb, uint64_t b, uint64_t frame)
 {
     uint32_t ib = item_bytes(nb);
     if (!ff12_gfxq_batch || ib > B_CAP / 4) { bat_flush(q, bt); return NULL; }
@@ -170,7 +171,7 @@ static uint8_t *bat_item(Q *q, Bat *bt, uint32_t kind, uint32_t a, uint32_t nb, 
     return (uint8_t *)(it + 1);
 }
 /* the consumer: the next record (NULL: stopped and empty); q_done after it */
-static const Rec *q_next(Q *q)
+FF12_HOT static const Rec *q_next(Q *q)
 {
     for (;;) {
         uint32_t t = q->tail;
@@ -199,7 +200,7 @@ static const Rec *q_next(Q *q)
         return r;
     }
 }
-static void q_done(Q *q, const Rec *r)
+FF12_HOT static void q_done(Q *q, const Rec *r)
 {
     uint32_t len = rec_bytes(r->nb);
     mb();                                          /* done with the bytes before the tail moves */
@@ -321,10 +322,104 @@ static void store_do(const Rec *r)
    and presents kept), 2 the VIF1 thread drops the VIF1 / GIF data as well - how fast the game's own threads run when
    graphics cost nothing (nothing flows back from these threads to the game) */
 extern int ff12_gsnull_opt;
-static int vif_main(SceSize args, void *argp)
+
+/* debug --v1mem N (ff12_v1p.h): per 100 vblanks, ring 1's bytes and how far behind the producer this thread reads them
+   (bytes in flight: what was written since the record's bytes were), ring 2's, the busy time, and with the PMU the
+   busy time's events; 2 / 8: each record's bytes read once first (8: with PLD ahead), timed */
+static struct {
+    uint64_t f0, recs, b1, infl1, max1, infl2, max2, b2_0, touch_us, touch_b, busy0, pmu_cc, pmu[FF12_PMU_NEV], kb0[5];
+    uint32_t cc0, e0[FF12_PMU_NEV];
+} vm;
+static uint32_t vm_sink;
+static void vm_touch(const uint8_t *p, uint32_t n)
+{
+    uint32_t s = 0;
+    if (ff12_v1mem & 8)
+        for (uint32_t k = 0; k < n; k += 32) { __builtin_prefetch(p + k + 512); s += *(const volatile uint32_t *)(p + k); }
+    else
+        for (uint32_t k = 0; k < n; k += 32) s += *(const volatile uint32_t *)(p + k);
+    vm_sink += s;
+}
+/* --v1mem 32: a --cchar3 store payload read once before its replay, timed (ff12_cchar3.c) */
+static uint64_t vm_st_us, vm_st_b, vm_items;
+void ff12_v1mem_touch(const void *p, uint32_t n)
+{
+    uint64_t t = now_us();
+    vm_touch((const uint8_t *)p, n);
+    vm_st_us += now_us() - t;
+    vm_st_b += n;
+}
+static uint64_t vm_frame(const Rec *r)
+{
+    if (r->kind == R_BATCH) return r->nb ? ((const Item *)(r + 1))->frame : 0;
+    return r->frame;
+}
+static void vm_log(uint64_t f)
+{
+    uint64_t busy = 0;
+    for (int k = 0; k < S_N; k++) busy += st_vif.busy[k];
+    if (vm.f0 && vm.recs) {
+        double nf = (double)(f - vm.f0);
+        char pm[400] = "";
+        if (ff12_pmu_ok && vm.pmu_cc) {
+            double c = (double)vm.pmu_cc;
+            snprintf(pm, sizeof pm, "; PMU busy %.1f ms/vblank: D-stall %.1f%% I-stall %.1f%% write-stall %.1f%% PLD-stall "
+                     "%.1f%%, L1D refills %.0f/vblank (%.1f stall cycles each), IPC %.2f", c / 444e3 / nf,
+                     100.0 * vm.pmu[0] / c, 100.0 * vm.pmu[1] / c, 100.0 * vm.pmu[4] / c, 100.0 * vm.pmu[5] / c,
+                     vm.pmu[2] / nf, vm.pmu[2] ? (double)vm.pmu[0] / vm.pmu[2] : 0.0, vm.pmu[3] / c);
+        }
+        LOG("V1MEM f%llu-%llu: busy %.1f ms/vblank; ring 1 %.0f KB/vblank in %.0f records, in flight avg %.0f KB max %.0f KB; "
+            "ring 2 %.0f KB/vblank, in flight avg %.0f KB max %.0f KB; touch %.2f ms/vblank (%.0f KB, %.0f MB/s); read KB/vblank: "
+            "cchar3 store %.0f, cenv replay %.0f, DIRECT %.0f, UNPACK src %.0f, MPG %.0f; store touch %.2f ms/vblank (%.0f MB/s); "
+            "batch items %.0f/vblank%s\n",
+            (unsigned long long)vm.f0, (unsigned long long)f, (busy - vm.busy0) / 1e3 / nf, vm.b1 / 1024.0 / nf,
+            vm.recs / nf, vm.infl1 / 1024.0 / vm.recs, vm.max1 / 1024.0, (q2.bytes - vm.b2_0) / 1024.0 / nf,
+            vm.infl2 / 1024.0 / vm.recs, vm.max2 / 1024.0, vm.touch_us / 1e3 / nf, vm.touch_b / 1024.0 / nf,
+            vm.touch_us ? vm.touch_b / (double)vm.touch_us : 0.0, (ff12_v1mem_b[0] - vm.kb0[0]) / 1024.0 / nf,
+            (ff12_v1mem_b[1] - vm.kb0[1]) / 1024.0 / nf, (ff12_v1mem_b[2] - vm.kb0[2]) / 1024.0 / nf,
+            (ff12_v1mem_b[3] - vm.kb0[3]) / 1024.0 / nf, (ff12_v1mem_b[4] - vm.kb0[4]) / 1024.0 / nf,
+            vm_st_us / 1e3 / nf, vm_st_us ? vm_st_b / (double)vm_st_us : 0.0, vm_items / nf, pm);
+    }
+    memset(&vm, 0, sizeof vm);
+    vm.f0 = f;
+    vm.busy0 = busy;
+    vm.b2_0 = q2.bytes;
+    memcpy(vm.kb0, ff12_v1mem_b, sizeof vm.kb0);
+    vm_st_us = vm_st_b = vm_items = 0;
+}
+static void vm_rec(const Rec *r)
+{
+    uint64_t f = vm_frame(r);
+    if (f && f >= vm.f0 + 100) vm_log(f - f % 100);
+    uint32_t i1 = q1.head - q1.tail, i2 = q2.head - q2.tail, nb = rec_bytes(r->nb);
+    vm.recs++;
+    vm.b1 += nb;
+    vm.infl1 += i1;
+    if (i1 > vm.max1) vm.max1 = i1;
+    vm.infl2 += i2;
+    if (i2 > vm.max2) vm.max2 = i2;
+    if (ff12_v1mem & 10) {
+        uint64_t t = now_us();
+        vm_touch((const uint8_t *)r, nb);
+        vm.touch_us += now_us() - t;
+        vm.touch_b += nb;
+    }
+    if (ff12_pmu_ok) { vm.cc0 = ff12_pmu_cc(); ff12_pmu_read(vm.e0); }
+}
+static void vm_done(void)
+{
+    if (!ff12_pmu_ok) return;
+    uint32_t c = ff12_pmu_cc(), e[FF12_PMU_NEV];
+    ff12_pmu_read(e);
+    vm.pmu_cc += (uint32_t)(c - vm.cc0);
+    for (int k = 0; k < FF12_PMU_NEV; k++) vm.pmu[k] += (uint32_t)(e[k] - vm.e0[k]);
+}
+
+FF12_HOT static int vif_main(SceSize args, void *argp)
 {
     (void)args; (void)argp;
     LOG("GS threads: VIF1 / VU1%s on core 1\n", ff12_gs_fwd ? "" : " / GS / GPU");
+    if (ff12_v1mem) LOG("V1MEM: --v1mem %d, PMUSERENR %x\n", ff12_v1mem, ff12_pmu_init());
     const Rec *r;
     uint64_t t0 = now_us();
     for (;;) {
@@ -343,6 +438,7 @@ static int vif_main(SceSize args, void *argp)
             store_idle_from = 0;
         }
         st_vif.idle += t1 - t0;
+        if (ff12_v1mem) vm_rec(r);
         if (ff12_gsnull_opt >= 2 && (r->kind == R_DATA || r->kind == R_TAG || r->kind == R_BATCH)) goto done1;
         switch (r->kind) {
         case R_DATA: {                             /* (the data's EE address: a key for --intake 2) */
@@ -384,10 +480,12 @@ static int vif_main(SceSize args, void *argp)
                     ff12_gfx_src_delta = 0;
                 }
                 o += item_bytes(it->nb);
+                if (ff12_v1mem) vm_items++;
             }
             break;
         }
     done1:
+        if (ff12_v1mem) vm_done();
         t0 = now_us();
         st_vif.busy[slot(r)] += t0 - t1;
         q_done(&q1, r);
@@ -465,6 +563,7 @@ static int gs_main(SceSize args, void *argp)
                 if (ff12_gsp_on) ff12_gsp_switch(it->kind == R_FRAME ? GSP_FRAME : (uint16_t)it->pad);
                 gs_do(it->kind, it->a, it->nb, it->b, it->frame, (const uint8_t *)(it + 1));
                 o += item_bytes(it->nb);
+                if (ff12_v1mem) vm_items++;
             }
             break;
         default: gs_do(r->kind, r->a, r->nb, r->b, r->frame, d); break;
@@ -681,7 +780,7 @@ void hle_pack_gfx_quiesce(void)
 }
 
 /* ------------------------------------------------------------------ the VIF1 thread -> the GS thread (--gsthread 2) */
-void ff12_gsq_gif(int path, const uint8_t *d, uint32_t nq)
+FF12_HOT void ff12_gsq_gif(int path, const uint8_t *d, uint32_t nq)
 {
     while (nq) {
         uint32_t k = nq < Q_CHUNK / 16 ? nq : Q_CHUNK / 16;
@@ -697,7 +796,7 @@ void ff12_gsq_gif(int path, const uint8_t *d, uint32_t nq)
 }
 
 /* --texmgr 2: GIF data that are a cached copy's, by reference (the caller's reference goes with the record) */
-void ff12_gsq_gifref(int path, TmBuf *b, uint32_t off, uint32_t nq)
+FF12_HOT void ff12_gsq_gifref(int path, TmBuf *b, uint32_t off, uint32_t nq)
 {
     GifRef x = {(uint64_t)(uintptr_t)b, off, nq};
     uint8_t *bd = bat_item(&q2, &b2, R_GIFREF, (uint32_t)path, sizeof x, 0, 0);
@@ -710,7 +809,7 @@ void ff12_gsq_gifref(int path, TmBuf *b, uint32_t off, uint32_t nq)
 
 /* a PATH1 packet: its GIF tags walked to the EOP in VU1 memory (wrapping at 1024 quadwords, as gs_path1_kick reads
    it), copied out from quadword 0 */
-void ff12_gsq_path1(const uint8_t *vu1mem, uint32_t qw)
+FF12_HOT void ff12_gsq_path1(const uint8_t *vu1mem, uint32_t qw)
 {
     uint32_t n = 0;
     for (int guard = 0; guard < 1024 && n < 1024; guard++) {
@@ -740,7 +839,7 @@ void ff12_gsq_path1(const uint8_t *vu1mem, uint32_t qw)
     q_publish(&q2, rec_bytes(16 * n));
 }
 
-void ff12_gsq_native_vs(uint64_t prim, const void *u, const void *v, int nv)
+FF12_HOT void ff12_gsq_native_vs(uint64_t prim, const void *u, const void *v, int nv)
 {
     uint32_t nb = (uint32_t)(sizeof(BeNative) + (size_t)nv * sizeof(VtxN));
     uint8_t *bd = bat_item(&q2, &b2, R_NVS, (uint32_t)nv, nb, prim, 0);
@@ -752,7 +851,7 @@ void ff12_gsq_native_vs(uint64_t prim, const void *u, const void *v, int nv)
     q_publish(&q2, rec_bytes(nb));
 }
 
-void ff12_gsq_native_vs2(uint64_t prim, const void *u, const void *v, int nv, const uint16_t *idx, int ni)
+FF12_HOT void ff12_gsq_native_vs2(uint64_t prim, const void *u, const void *v, int nv, const uint16_t *idx, int ni)
 {
     uint32_t nb = (uint32_t)(sizeof(BeNative2) + (size_t)nv * sizeof(VtxN2) + (size_t)ni * 2);
     uint8_t *p = bat_item(&q2, &b2, R_NVS2, (uint32_t)nv, nb, prim, 0);
@@ -778,7 +877,7 @@ void ff12_gsq_frame(uint64_t prev, uint64_t frame)
 
 /* --vif1fast: a B2 record written in place - in the open batch when small (published with the batch), else alone */
 static Rec *b2_lone;
-void *ff12_gsq_b2_begin(uint32_t nb)
+FF12_HOT void *ff12_gsq_b2_begin(uint32_t nb)
 {
     uint8_t *bd = bat_item(&q2, &b2, R_B2, 0, nb, 0, 0);
     b2_lone = NULL;
@@ -788,7 +887,7 @@ void *ff12_gsq_b2_begin(uint32_t nb)
     b2_lone = r;
     return r + 1;
 }
-void ff12_gsq_b2_end(void)
+FF12_HOT void ff12_gsq_b2_end(void)
 {
     if (!b2_lone) return;
     q_publish(&q2, rec_bytes(b2_lone->nb));
@@ -807,7 +906,7 @@ void ff12_gsq_cenv(const void *rec, uint32_t nb)
 }
 
 /* --b2: a batch record of render mode 1's calls (ff12_b2.c): in the open batch when small, else alone */
-void ff12_gsq_b2(const void *rec, uint32_t nb)
+FF12_HOT void ff12_gsq_b2(const void *rec, uint32_t nb)
 {
     uint8_t *bd = bat_item(&q2, &b2, R_B2, 0, nb, 0, 0);
     if (bd) { memcpy(bd, rec, nb); return; }

@@ -40,6 +40,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "hle.h"
+#include "ff12_hot.h"
 #include "ff12_defaults.h"
 #include "r5900_rt.h"
 #include "ff12_gs.h"
@@ -645,7 +646,7 @@ static void native_rec(uint32_t qw) { rec_kick(nk, nkq, &nnk, chk_mem, qw); }
 extern void (*ff12_vu1_kick_hook)(uint32_t qw);    /* ff12_vif1.c: kicks recorded instead of sent */
 
 /* before the call: 1 = this call is checked (the native result made on a copy) */
-int ff12_native6e8_pre(R5900Ctx *c, const uint8_t *micro, uint8_t *data, uint64_t img, uint32_t addr, uint32_t top,
+FF12_HOT int ff12_native6e8_pre(R5900Ctx *c, const uint8_t *micro, uint8_t *data, uint64_t img, uint32_t addr, uint32_t top,
                        int (*prog)(R5900Ctx *, uint32_t))
 {
     mode_init();
@@ -758,7 +759,7 @@ void ff12_native6e8_post(const R5900VU0 *r, const uint8_t *data)
 }
 
 /* the native run: 1 = done (the microcode does not run) */
-int ff12_native6e8_run(R5900Ctx *c, const uint8_t *micro, uint8_t *data, uint64_t img, uint32_t addr, uint32_t top,
+FF12_HOT int ff12_native6e8_run(R5900Ctx *c, const uint8_t *micro, uint8_t *data, uint64_t img, uint32_t addr, uint32_t top,
                        void (*kick)(uint32_t qw), int (*prog)(R5900Ctx *, uint32_t))
 {
     mode_init();

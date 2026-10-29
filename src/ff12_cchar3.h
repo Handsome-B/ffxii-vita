@@ -90,6 +90,30 @@ enum { CR_C3B = 56, CR_C3BTAG, CR_C3BDATA };       /* CR_C3B: C3Rec {kind, 0, 0,
                                                       RESET as alone */
 typedef struct { uint32_t at; const uint8_t *src; } Ff12VSeg;   /* ff12_vif1_stream's items (src NULL: the words) */
 void ff12_vif1_stream(const uint32_t *w, uint32_t n, const Ff12VSeg *sg, int ns, int cross);
+/* --vif1cut N (default 0; host FF12_VIF1CUT=N; work/vif1cut/VIF1CUT.md): the VIF1 thread's work cut, exact. Bits:
+ *   1  --cchar3 / --uicache store replays named: each stored payload (immutable from its DEF to the store's reset: the
+ *      game's thread appends, never rewrites) gets a content serial of the VIF1 side's own (high bit set: never one of
+ *      the game's thread's V1F_CHK serials) and is replayed as that chunk (ff12_chunk_cur): an --intake 2 upload from
+ *      it whose cache entry holds that serial at that offset is equal without the two-stream compare (and --texmgr 2
+ *      lends the cache's copy). Character textures are re-sent every frame from a cold 2-8 MB store.
+ *   2  an MPG whose data are a named chunk's (bit 1, or --vif1fast's V1F_CHK serials) at the same offset, address and
+ *      size as the upload micro memory holds from that chunk needs no memcmp (micro memory is written by MPG alone;
+ *      host FF12_VIF1CUT_CHECK=1 compares anyway and counts mismatches).
+ *   4  --vif1fast's read-ahead (V1F_PF) asks for a DIRECT's first 256 bytes + --vif1pf, not up to 4 KB of its IMAGE
+ *      data: those are read by --intake's compare, which reads ahead itself, or not at all (a named upload, bit 1); a
+ *      burst of PLDs past the A9's line-fill buffers stalls the core. (Prefetch only: nothing else changes.
+ *   8  the one-word register / no-op VIF codes (NOP, STCYCL, OFFSET, BASE, ITOP, STMOD, MSKPATH3, MARK, FLUSH*: ~55 %
+ *      of the codes) done inline in the parse loops, without the generic size decode and dispatch call.
+ *  16  a V4-32 UNPACK without mask / MODE / skipping writes (the matrices, VU 75-77, most small UNPACKs) copied in
+ *      vif1_cmd, without unpack()'s per-call debug checks (the same bytes as unpack_fast's memcpy case).
+ *  32  per VIF1 item, the hooks that would return at once are not called: --cchar's data_pre / post / wants behind
+ *      their pending flags, --cenv 2's mesh-end check behind its wait flag, the SEQ trace behind its variable. */
+extern int ff12_vc_hooks;                          /* bit 32 on (set by ff12_vif1cut()) */
+extern int ff12_vif1cut_opt;                       /* --vif1cut N (pack_main.c); -1: host FF12_VIF1CUT */
+int ff12_vif1cut(void);                            /* the bits on */
+enum { VC_C3SER = 1, VC_MPGSER = 2, VC_PFDIR = 4, VC_FASTCMD = 8, VC_UNPK = 16, VC_HOOKS = 32 };
+extern uint64_t ff12_vc_st[8];                     /* (stats) replays named, their bytes, MPG compares skipped, their
+                                                      bytes, MPGs compared, DIRECT bytes inside replays */
 void ff12_cchar3_stats(void);                      /* a line every 600 vblanks */
 void ff12_cchar3_report(void);                     /* end of run */
 

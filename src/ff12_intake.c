@@ -35,6 +35,7 @@
 #include <string.h>
 #include <time.h>
 #include "hle.h"
+#include "ff12_hot.h"
 #include "ff12_defaults.h"
 #include "ff12_intake.h"
 #include "ff12_v1f.h"
@@ -49,7 +50,7 @@ static int in_paths;
 static int envi(const char *n, int def) { const char *e = getenv(n); return e ? atoi(e) : def; }
 int ff12_texmgr = -1;
 static int tm_state = -1;
-int ff12_texmgr_on(void)
+FF12_HOT int ff12_texmgr_on(void)
 {
     if (tm_state >= 0) return tm_state;
     if (ff12_texmgr < 0) ff12_texmgr = envi("FF12_TEXMGR", FF12_DEF_TEXMGR);
@@ -71,7 +72,7 @@ static TmBuf *tm_alloc(size_t len)
     return b;
 }
 void ff12_tm_ref(TmBuf *b) { __atomic_add_fetch(&b->refs, 1, __ATOMIC_RELAXED); }
-void ff12_tm_unref(TmBuf *b)
+FF12_HOT void ff12_tm_unref(TmBuf *b)
 {
     if (!b) return;
     if (__atomic_sub_fetch(&b->refs, 1, __ATOMIC_ACQ_REL) == 0) {   /* (the last reader's reads done before the free) */
@@ -80,7 +81,7 @@ void ff12_tm_unref(TmBuf *b)
     }
 }
 static int tm_shared(TmBuf *b) { return __atomic_load_n(&b->refs, __ATOMIC_ACQUIRE) > 1; }
-int ff12_intake_on(void)
+FF12_HOT int ff12_intake_on(void)
 {
     if (in_state >= 0) return in_state;
     if (ff12_intake < 0) ff12_intake = envi("FF12_INTAKE", FF12_DEF_INTAKE);
@@ -204,7 +205,7 @@ static void ent_free(Ent *e)
     e->prev = e->next = -1;
 }
 /* the entry of this upload, or a new one (NULL: not cached); *found: it holds this upload's last data */
-static Ent *ent_get(int path, const uint8_t *src, uint64_t bb, uint64_t pos, uint64_t rg, size_t len, int *found)
+FF12_HOT static Ent *ent_get(int path, const uint8_t *src, uint64_t bb, uint64_t pos, uint64_t rg, size_t len, int *found)
 {
     *found = 0;
     if (!ent_budget) {                             /* --intakemb N (host FF12_INTAKE_MB=N), default 16 */
@@ -291,7 +292,7 @@ static uint64_t hash_pf(uint64_t H, const uint8_t *p, size_t nwords)
 }
 static int same_old(const uint8_t *a, const uint8_t *b, size_t n);
 int ff12_intake_cmp = -1;
-static int same(const uint8_t *a, const uint8_t *b, size_t n)
+FF12_HOT static int same(const uint8_t *a, const uint8_t *b, size_t n)
 {
     if (ff12_intake_cmp != 1) {
         if (ff12_intake_cmp < 0) ff12_intake_cmp = envi("FF12_INTAKE_CMP", 1) ? 1 : 0;
@@ -460,7 +461,13 @@ uint32_t ff12_chunk_note(const uint8_t *key, const uint8_t *bytes, uint32_t n)
     ck_st[3]++;
     return e->ser = ck_new_ser();
 }
-void ff12_chunk_cur(uint32_t ser, const uint8_t *base, uint32_t n)
+FF12_HOT uint32_t ff12_chunk_at(const uint8_t *p, uint32_t n, uint32_t *off)
+{
+    if (!ck_ser || p < ck_base || p > ck_end || n > (size_t)(ck_end - p)) return 0;
+    *off = (uint32_t)(p - ck_base);
+    return ck_ser;
+}
+FF12_HOT void ff12_chunk_cur(uint32_t ser, const uint8_t *base, uint32_t n)
 {
     ck_ser = ser;
     ck_base = base;
@@ -484,6 +491,7 @@ typedef struct {
 } ST;
 static SG sg[4];
 static ST st[4];
+static uint64_t vc_chk[2];                         /* (host FF12_VIF1CUT_CHECK: bytes compared, mismatching uploads) */
 static uint64_t s_bb, s_pos, s_rg;                 /* BITBLTBUF, TRXPOS, TRXREG as the scanned paths wrote them */
 
 static int bits_of(int psm)
@@ -497,7 +505,7 @@ static int bits_of(int psm)
     }
 }
 
-static void trx_begin(int path, uint64_t dir)
+FF12_HOT static void trx_begin(int path, uint64_t dir)
 {
     ST *t = &st[path];
     if (t->on && t->e && !t->cmp) { t->e->valid = 0; t->e->cser = 0; }   /* (an unfinished rewrite) */
@@ -515,7 +523,7 @@ static void trx_begin(int path, uint64_t dir)
 
 /* IMAGE data of this path: k bytes (a multiple of 16) at p, from EE address src (NULL: unknown); *rb (--texmgr 2):
    the cached copy that holds all k bytes (at *roff), compared equal */
-static void trx_bytes(int path, const uint8_t *p, size_t k, const uint8_t *src, TmBuf **rb, size_t *roff)
+FF12_HOT static void trx_bytes(int path, const uint8_t *p, size_t k, const uint8_t *src, TmBuf **rb, size_t *roff)
 {
     ST *t = &st[path];
     if (!t->on) return;
@@ -548,6 +556,13 @@ static void trx_bytes(int path, const uint8_t *p, size_t k, const uint8_t *src, 
     if (t->cmp) {
         if (t->known) PC(path, C_KNOWN) += m;     /* (the game's thread compared this chunk with its last content) */
         else PC(path, C_CMP) += m;
+#ifndef HLE_VITA
+        if (t->known && (t->cser & 0x80000000u)) {   /* host FF12_VIF1CUT_CHECK=1: --vif1cut 1's named uploads compared */
+            static int vck = -1;
+            if (vck < 0) vck = envi("FF12_VIF1CUT_CHECK", 0);
+            if (vck) { vc_chk[0] += m; if (!same(t->e->data + t->done, p, m)) vc_chk[1]++; }
+        }
+#endif
         if (t->known || same(t->e->data + t->done, p, m)) {
             if (rb && m == k) { *rb = t->e->buf; *roff = t->done; }
             goto adv;
@@ -664,7 +679,7 @@ static TmSeg tm_seg[TM_SEGS];
 static int tm_nseg;
 int ff12_intake_segs(const TmSeg **s) { *s = tm_seg; int n = tm_nseg; tm_nseg = 0; return n; }
 
-void ff12_intake_scan(int path, const uint8_t *d, uint32_t nq, const uint8_t *src)
+FF12_HOT void ff12_intake_scan(int path, const uint8_t *d, uint32_t nq, const uint8_t *src)
 {
     tm_nseg = 0;
     if (path < 2 || path > 3 || !ff12_intake_on()) return;
@@ -765,6 +780,9 @@ void ff12_intake_stats(void)
         (unsigned long long)(ent_budget >> 10), (unsigned long long)pr_malloc, (unsigned long long)pr_calls,
         (unsigned long long)(pr_us / 1000), (unsigned long long)ff12_in_trx[0], (unsigned long long)(ff12_in_trx[1] >> 10),
         (unsigned long long)(ff12_in_trx[2] >> 10), (unsigned long long)ff12_in_trx[3], (unsigned long long)ff12_in_trx[4]);
+    if (vc_chk[0])
+        LOG("GS intake: --vif1cut check: %llu KB of named uploads compared, MISMATCHES %llu\n",
+            (unsigned long long)(vc_chk[0] >> 10), (unsigned long long)vc_chk[1]);
     if (ck_st[0])
         LOG("GS intake: --vif1fast chunks (the game's thread): notes %llu, equal %llu, changed %llu, new %llu, left alone %llu, "
             "evicted %llu, no room %llu, compared %llu KB, cache %llu KB\n", (unsigned long long)ck_st[0],

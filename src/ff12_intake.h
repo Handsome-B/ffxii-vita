@@ -73,6 +73,8 @@ void gs_gif_ref(int path, TmBuf *b, uint32_t off, uint32_t nq);
    chunk whose data it is reading (ser 0: none) */
 uint32_t ff12_chunk_note(const uint8_t *key, const uint8_t *bytes, uint32_t n);
 void ff12_chunk_cur(uint32_t ser, const uint8_t *base, uint32_t n);
+uint32_t ff12_chunk_at(const uint8_t *p, uint32_t n, uint32_t *off);   /* the current chunk's serial if it holds
+                                                      [p, p + n) (*off: p's offset in it); 0: none / not all in it */
 extern int ff12_v1f_chunk_mb;                      /* --vif1chunkmb N: the chunks' copies, MB (default 8) */
 
 /* stats (the log line: ff12_intake_log, every 50 vblanks with FF12_INTAKE_LOG) */

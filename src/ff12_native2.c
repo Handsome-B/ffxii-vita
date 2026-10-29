@@ -36,6 +36,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "hle.h"
+#include "ff12_hot.h"
 #include "ff12_defaults.h"
 #include "r5900_rt.h"
 #include "ff12_gs.h"
@@ -1597,7 +1598,7 @@ static void rec_kick(Kick *k, u32 (*q)[KQW][4], int *nk_, const uint8_t *d, u32 
 static void native_rec(uint8_t *d, u32 qw) { rec_kick(nk, nkq, &nnk, d, qw); }
 
 /* before the call: 1 = this call is checked (the native result made on a copy) */
-int ff12_native2_pre(const R5900VU0 *r, const uint8_t *micro, const uint8_t *data, uint64_t img, uint32_t addr)
+FF12_HOT int ff12_native2_pre(const R5900VU0 *r, const uint8_t *micro, const uint8_t *data, uint64_t img, uint32_t addr)
 {
     mode_init();
     if (mode != 9 || addr != 0) return 0;
@@ -1697,7 +1698,7 @@ static uint8_t *run_data;
 static Direct run_dv;
 static void kick_packet(uint8_t *d, u32 qw) { (void)d; run_kick(qw); }
 
-int ff12_native2_run(R5900VU0 *r, const uint8_t *micro, uint8_t *data, uint64_t img, uint32_t addr,
+FF12_HOT int ff12_native2_run(R5900VU0 *r, const uint8_t *micro, uint8_t *data, uint64_t img, uint32_t addr,
                      void (*kick)(uint32_t qw))
 {
     mode_init();

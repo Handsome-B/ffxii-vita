@@ -17,6 +17,7 @@
 #include <string.h>
 #include <stddef.h>
 #include "hle.h"
+#include "ff12_hot.h"
 #include "ff12_defaults.h"
 #include "ff12_gs.h"
 #include "ff12_gpu.h"
@@ -354,7 +355,7 @@ int ff12_b2_init(void)
     return b2_state;
 }
 
-void ff12_b2_gif(int path, const uint8_t *d, uint32_t nq)
+FF12_HOT void ff12_b2_gif(int path, const uint8_t *d, uint32_t nq)
 {
     path &= 3;
     BGif *g = &bg[path];
@@ -387,7 +388,7 @@ done:
     if (bar) barrier(bar);
 }
 
-void ff12_b2_path1(const uint8_t *vu1mem, uint32_t qw)
+FF12_HOT void ff12_b2_path1(const uint8_t *vu1mem, uint32_t qw)
 {
     BGif *g = &bg[1];
     g->active = 0;

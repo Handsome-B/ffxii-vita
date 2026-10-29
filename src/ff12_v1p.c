@@ -7,6 +7,7 @@
 #include "ff12_v1p.h"
 #ifdef HLE_VITA
 #include <psp2/kernel/processmgr.h>
+#include <psp2/kernel/threadmgr.h>
 #endif
 
 int ff12_v1p_act, ff12_v1p_nwin;
@@ -15,10 +16,56 @@ uint64_t ff12_v1p_frame;
 static struct { long long from, n; } win[WMAX];
 static int wcur;                                   /* the next window to open / the open one */
 
-/* the clock: ns (Vita: the process time, 1 us steps) */
+/* debug --v1mem N (Vita): the VIF1 thread's memory behaviour (vita/ff12_gfxq.c: ring stats, touch; here: the PMU).
+   ff12_pmu_init (on the VIF1 thread's core): PMUSERENR read (PL0 may always read it); when it lets user mode use the
+   PMU, the cycle counter and 6 event counters (PMU_EV) are set up on this core and ff12_pmu_ok = 1. With --v1mem 4 and
+   the PMU usable, --vif1prof's zones run on the cycle counter (444 MHz) and also sum the events per zone (VIF1PMU). */
+int ff12_v1mem, ff12_pmu_ok;
+uint64_t ff12_v1mem_b[5];
+uint32_t ff12_pmu_user;                            /* PMUSERENR as read */
+#ifdef HLE_VITA
+static const uint32_t pmu_ev[FF12_PMU_NEV] = {0x61, 0x60, 0x03, 0x68, 0x81, 0x80};
+static const char *const pmu_evname[FF12_PMU_NEV] = {"D-stall", "I-stall", "L1D refill", "instr", "write stall", "PLD stall"};
+uint32_t ff12_pmu_init(void)
+{
+    uint32_t u, pmcr;
+    __asm__ volatile("mrc p15, 0, %0, c9, c14, 0" : "=r"(u));
+    ff12_pmu_user = u;
+    if (!(u & 1)) return u;
+    __asm__ volatile("mrc p15, 0, %0, c9, c12, 0" : "=r"(pmcr));
+    uint32_t n = (pmcr >> 11) & 31;
+    for (uint32_t k = 0; k < FF12_PMU_NEV && k < n; k++) {
+        __asm__ volatile("mcr p15, 0, %0, c9, c12, 5" :: "r"(k));
+        __asm__ volatile("isb");
+        __asm__ volatile("mcr p15, 0, %0, c9, c13, 1" :: "r"(pmu_ev[k]));
+    }
+    uint32_t en = 0x80000000u | ((1u << (n < FF12_PMU_NEV ? n : FF12_PMU_NEV)) - 1);
+    __asm__ volatile("mcr p15, 0, %0, c9, c12, 1" :: "r"(en));
+    pmcr = (pmcr & ~8u) | 1u | 2u | 4u;            /* E, P / C reset, D off (every cycle) */
+    __asm__ volatile("mcr p15, 0, %0, c9, c12, 0" :: "r"(pmcr));
+    __asm__ volatile("isb");
+    uint32_t c0 = ff12_pmu_cc(), c1;
+    for (volatile int k = 0; k < 1000; k++) {}
+    c1 = ff12_pmu_cc();
+    uint32_t e[FF12_PMU_NEV];
+    ff12_pmu_read(e);
+    LOG("V1MEM PMU: PMUSERENR %x PMCR %x (%u counters), cycle counter %u -> %u, events %u %u %u %u %u %u\n", u, pmcr, n,
+        c0, c1, e[0], e[1], e[2], e[3], e[4], e[5]);
+    ff12_pmu_ok = c1 != c0 && n >= FF12_PMU_NEV;
+    return u;
+}
+const char *ff12_pmu_name(int k) { return pmu_evname[k]; }
+static int v1p_pmu;                                /* this window runs on the PMU */
+static uint64_t cc_ext;
+static uint32_t cc_last;
+static uint32_t ev_last[FF12_PMU_NEV];
+#endif
+
+/* the clock: ns (Vita: the process time, 1 us steps; --v1mem 4 with the PMU: the cycle counter) */
 static inline uint64_t now_ns(void)
 {
 #ifdef HLE_VITA
+    if (v1p_pmu) { uint32_t c = ff12_pmu_cc(); cc_ext += (uint32_t)(c - cc_last); cc_last = c; return cc_ext * 9 / 4; }
     return (uint64_t)sceKernelGetProcessTimeWide() * 1000u;
 #else
     struct timespec t;
@@ -32,16 +79,32 @@ static const char *const zname[V1P_NFIXED] = {
     "VIF code parsing", "UNPACK", "MPG upload", "MSCAL setup (hash, lookup, native checks)",
     "DIRECT to GS side", "PATH3 to GS side", "intake scan", "PATH1 kick to GS side", "native batch submit",
     "B2 record building", "GS ring full: waiting", "vblank / present / store", "mode2 setup", "mode2 skinning",
-    "mode2 strip loop"};
+    "mode2 strip loop", "gfx_do own", "cchar3b record own", "cchar3 replay own", "cchar M1 hooks", "cenv record"};
 #define PMAX 192                                   /* programs per window (more: the rest in one slot) */
 #define ZMAX (V1P_NFIXED + PMAX + 1)
-typedef struct { uint64_t self, incl, n, nat, nat_incl, img; uint32_t addr; } Z;
+typedef struct { uint64_t self, incl, n, nat, nat_incl, img; uint32_t addr; uint64_t ev[FF12_PMU_NEV]; } Z;
 static Z z[ZMAX];
 static int nprog;
 static uint16_t ptab[1024];                        /* (img, addr) -> slot + 1 */
 #define SMAX 48
 static struct { int zone; uint64_t t0; } stk[SMAX];
-static int depth, cur;
+static int depth;
+static volatile int cur;                           /* (volatile: --v1mem 16's sampler reads it from another core) */
+/* --v1mem 16 (Vita): the window sampled, not timed - zones change `cur` alone (no clock read), a thread on core 0
+   counts `cur` every ~0.37 ms (sceKernelDelayThread's least sleep): the shares without the clock reads' distortion */
+static int v1p_samp;
+static volatile uint32_t samp[ZMAX], samp_n;
+#ifdef HLE_VITA
+int ff12_v1p_samp_main(SceSize args, void *argp)
+{
+    (void)args; (void)argp;
+    for (;;) {
+        sceKernelDelayThread(100);
+        if (ff12_v1p_act && v1p_samp) { int c = cur; if (c >= 0 && c < ZMAX) { samp[c]++; samp_n++; } }
+    }
+    return 0;
+}
+#endif
 static uint64_t t_last, t_open, reads;
 static int nat_flag;
 static uint64_t read_ns;                           /* the clock read's own cost (measured at a window's opening) */
@@ -69,9 +132,17 @@ int ff12_v1p_parse(const char *s)
 
 static inline uint64_t tick_to(int next)           /* the interval so far to the zone running; `next` runs from now */
 {
+    if (v1p_samp) { cur = next; return 0; }
     uint64_t t = now_ns();
     reads++;
     z[cur].self += t - t_last;
+#ifdef HLE_VITA
+    if (v1p_pmu) {
+        uint32_t e[FF12_PMU_NEV];
+        ff12_pmu_read(e);
+        for (int k = 0; k < FF12_PMU_NEV; k++) { z[cur].ev[k] += (uint32_t)(e[k] - ev_last[k]); ev_last[k] = e[k]; }
+    }
+#endif
     t_last = t;
     cur = next;
     return t;
@@ -160,6 +231,21 @@ static void report(long long from, long long n, uint64_t frames)
                       100.0 * z[b].self / w, (unsigned long long)z[b].n);
     }
     LOG("%s\n", line);
+#ifdef HLE_VITA
+    if (v1p_pmu) {                                 /* per zone (and the programs together): the events */
+        uint64_t pe[FF12_PMU_NEV] = {0}, pc = 0;
+        for (int i = V1P_NFIXED; i < ZMAX; i++) { pc += z[i].self; for (int k = 0; k < FF12_PMU_NEV; k++) pe[k] += z[i].ev[k]; }
+        for (int i = -1; i < V1P_NFIXED; i++) {
+            const uint64_t *e = i < 0 ? pe : z[i].ev;
+            uint64_t ns = i < 0 ? pc : z[i].self, cyc = ns * 4 / 9;
+            if (!cyc || ns < wall / 1000) continue;
+            LOG("VIF1PMU f%lld %s: %.1f ms; D-stall %.1f%% I-stall %.1f%% write-stall %.1f%% PLD-stall %.1f%%; L1D refills %llu "
+                "(%.1f stall cycles each); instr %llu (IPC %.2f)\n", from, i < 0 ? "VU1 programs" : zname[i], ns / 1e6,
+                100.0 * e[0] / cyc, 100.0 * e[1] / cyc, 100.0 * e[4] / cyc, 100.0 * e[5] / cyc, (unsigned long long)e[2],
+                e[2] ? (double)e[0] / e[2] : 0.0, (unsigned long long)e[3], (double)e[3] / cyc);
+        }
+    }
+#endif
     LOG("VIF1PROF f%lld programs: %d (with what they call: %.1f ms, %.1f%%); per program (image@entry, T translated / N "
         "native / NT both): calls, native calls, incl ms (%%), self ms, us/call incl\n", from, nprog, progs_incl / 1e6,
         100.0 * progs_incl / w);
@@ -192,6 +278,14 @@ void ff12_v1p_tick(uint64_t frame)
         if (f < end || depth) return;
         tick_to(V1P_OUT);                          /* the window's end */
         ff12_v1p_act = 0;
+        if (v1p_samp) {                            /* (sampled: the shares of the wall) */
+            t_last = now_ns();
+            uint64_t wall = t_last - t_open, n = samp_n ? samp_n : 1;
+            for (int i = 0; i < ZMAX; i++) z[i].self = z[i].incl = samp[i] * wall / n;
+            LOG("VIF1PROF f%lld: SAMPLED (--v1mem 16): %u samples, zone times = sample shares of the wall; entry counts "
+                "are exact; incl = self\n", from, (unsigned)samp_n);
+            v1p_samp = 0;
+        }
         report(from, win[wcur].n, w_frames);
         wcur++;
         while (wcur < ff12_v1p_nwin && win[wcur].from + win[wcur].n <= f) wcur++;   /* (windows passed: skipped) */
@@ -200,6 +294,21 @@ void ff12_v1p_tick(uint64_t frame)
         end = from + win[wcur].n;
     }
     if (f < from || f >= end) return;
+#ifdef HLE_VITA
+    v1p_pmu = ff12_pmu_ok && (ff12_v1mem & 4);     /* (--v1mem 4: the window on the PMU) */
+    if (v1p_pmu) { cc_last = ff12_pmu_cc(); ff12_pmu_read(ev_last); }
+#endif
+#ifdef HLE_VITA
+    if (ff12_v1mem & 16) {
+        static SceUID th = -1;
+        extern int ff12_v1p_samp_main(SceSize, void *);
+        if (th < 0) {
+            th = sceKernelCreateThread("ff12_v1samp", ff12_v1p_samp_main, 0x10000100, 0x4000, 0, SCE_KERNEL_CPU_MASK_USER_0, NULL);
+            if (th >= 0) sceKernelStartThread(th, 0, NULL);
+        }
+        if (th >= 0) { memset((void *)samp, 0, sizeof samp); samp_n = 0; v1p_samp = 1; }
+    }
+#endif
     memset(z, 0, sizeof z);                        /* a window opens */
     memset(ptab, 0, sizeof ptab);
     nprog = depth = 0;
@@ -222,3 +331,6 @@ int ff12_v1p_where(int *idx, long long *from, long long *n)
     if (wcur < ff12_v1p_nwin) *from = win[wcur].from, *n = win[wcur].n;
     return ff12_v1p_nwin;
 }
+#ifndef HLE_VITA
+void ff12_v1mem_touch(const void *p, uint32_t n) { (void)p; (void)n; }   /* (--v1mem 32: the Vita's, vita/ff12_gfxq.c) */
+#endif

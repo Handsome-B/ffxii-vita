@@ -14,6 +14,7 @@
 #endif
 #include <stddef.h>
 #include "hle.h"
+#include "ff12_hot.h"
 #include "hle_prof.h"
 #include "ff12_gs.h"
 #include "ff12_intake.h"
@@ -110,7 +111,7 @@ static void kp_kick(uint32_t qw)
 }
 void (*ff12_vu1_kick_hook)(uint32_t qw);           /* set: kicks recorded there instead of sent (FF12_NATIVE6E8=check) */
 int ff12_vif1_ui_kick;                             /* the kick being handed on is a UI expander's (--uinative) */
-void rt_vu1_xgkick(R5900Ctx *c, uint32_t qw)
+FF12_HOT void rt_vu1_xgkick(R5900Ctx *c, uint32_t qw)
 {
     (void)c;
     if (ff12_vu1_kick_hook) { ff12_vu1_kick_hook(qw); return; }
@@ -190,19 +191,44 @@ static uint64_t hash64w(const uint8_t *p, size_t n)  /* the memo key's data hash
     for (; k < n; k++) h = (h ^ p[k]) * 0x100000001B3ull;
     return h;
 }
-static void mpg_note(uint32_t a, const void *d, uint32_t nb, int contiguous)
+/* --vif1cut 2 (ff12_cchar3.h): the uploads micro memory holds, each named by its chunk (serial, offset) */
+static struct { uint32_t a, nb, ser, off; } mpgn[32];
+static int mpgn_n;
+static int mpgn_same(uint32_t a, uint32_t nb, uint32_t ser, uint32_t off)
+{
+    for (int k = 0; k < mpgn_n; k++)
+        if (mpgn[k].a == a && mpgn[k].nb == nb && mpgn[k].ser == ser && mpgn[k].off == off) return 1;
+    return 0;
+}
+static void mpgn_set(uint32_t a, uint32_t nb, uint32_t ser, uint32_t off)   /* [a, a + nb) now holds these bytes */
+{
+    for (int k = 0; k < mpgn_n; k++)
+        if (mpgn[k].a < a + nb && a < mpgn[k].a + mpgn[k].nb) mpgn[k--] = mpgn[--mpgn_n];   /* (overwritten) */
+    if (!ser) return;
+    if (mpgn_n == 32) mpgn[0] = mpgn[--mpgn_n];
+    mpgn[mpgn_n].a = a; mpgn[mpgn_n].nb = nb; mpgn[mpgn_n].ser = ser; mpgn[mpgn_n].off = off;
+    mpgn_n++;
+}
+FF12_HOT static void mpg_note(uint32_t a, const void *d, uint32_t nb, int contiguous)
 {
     if (!img_dirty) { mpg_chain = img_hash; mpg_chain_ok = 1; }
     if (!contiguous) mpg_chain_ok = 0;
     if (mpg_chain_ok) mpg_chain = (mpg_chain ^ hash64w(d, nb) ^ ((uint64_t)a << 32 | nb)) * 0x100000001B3ull + 0x9E3779B97F4A7C15ull;
     img_dirty = 1;
 }
-static void img_rehash(void)
+static uint64_t rh_st[3];                          /* (host stats) image rehashes: memo hits, misses, chain broken */
+#ifndef HLE_VITA
+#define RH_ST(k) (rh_st[k]++)
+#else
+#define RH_ST(k) ((void)0)
+#endif
+FF12_HOT static void img_rehash(void)
 {
     if (!img_dirty) return;
     uint32_t slot = (uint32_t)(mpg_chain >> 54);
-    if (mpg_chain_ok && mpg_memo[slot].key == mpg_chain && mpg_memo[slot].hash) img_hash = mpg_memo[slot].hash;
+    if (mpg_chain_ok && mpg_memo[slot].key == mpg_chain && mpg_memo[slot].hash) { img_hash = mpg_memo[slot].hash; RH_ST(0); }
     else {
+        RH_ST(mpg_chain_ok ? 1 : 2);
         img_hash = fnv(micro, 16384);
         if (mpg_chain_ok) { mpg_memo[slot].key = mpg_chain; mpg_memo[slot].hash = img_hash; }
     }
@@ -217,7 +243,7 @@ static void img_rehash(void)
 static struct { uint64_t img; uint32_t addr; const Ff12Vu1Unit *u; } vu1_memo[1024];
 static uint64_t *req_img;                          /* per requirement: the image hash it was last checked on ... */
 static uint8_t *req_ok;                            /* ... and the result */
-static const Ff12Vu1Unit *vu1_find(uint32_t addr)
+FF12_HOT static const Ff12Vu1Unit *vu1_find(uint32_t addr)
 {
     if (&ff12_vu1_nents == NULL) {                 /* no generated table linked: said once, loudly */
         static int said;
@@ -320,7 +346,7 @@ static int vu1_prof_run(const Ff12Vu1Unit *p, uint32_t addr, const struct timesp
     return r;
 }
 
-static void native_kick(uint32_t qw)
+FF12_HOT static void native_kick(uint32_t qw)
 {
     COBS(ff12_cobs_natk = 1);                      /* (host FF12_COBS: the P event's "native" mark) */
     rt_vu1_xgkick(&vu1, qw);
@@ -363,7 +389,7 @@ static int vu1_ran(int r, uint32_t addr)
 
 static int kp_last_nat;                           /* b4diag: the call just made was a native render mode */
 static void mscal_body(uint32_t addr);
-static void mscal(uint32_t addr)                  /* b4diag: FF12_KICKPROF also times each call (native or not) */
+FF12_HOT static void mscal(uint32_t addr)                  /* b4diag: FF12_KICKPROF also times each call (native or not) */
 {
     if (kp_state != 1) { mscal_body(addr); return; }
     struct timespec a, b;
@@ -374,7 +400,7 @@ static void mscal(uint32_t addr)                  /* b4diag: FF12_KICKPROF also 
     Kp *k = kp_cur();
     if (k) { k->ns += (uint64_t)(b.tv_sec - a.tv_sec) * 1000000000ull + (uint64_t)(b.tv_nsec - a.tv_nsec); k->nat += kp_last_nat; }
 }
-static void mscal_body(uint32_t addr)
+FF12_HOT static void mscal_body(uint32_t addr)
 {
     PZ_SCOPE(vu1);
     V1P_SCOPE(V1P_MSCAL);                          /* (--vif1prof) */
@@ -550,11 +576,13 @@ static void cenv_replay(const CenvRec *r)          /* the mesh's VIF codes run a
     extern ptrdiff_t ff12_gfx_src_delta;
     ptrdiff_t was = ff12_gfx_src_delta;
     ff12_gfx_src_delta = 0;
+    if (ff12_v1mem) ff12_v1mem_b[1] += 16u * r->qwc;   /* (debug --v1mem) */
     ff12_vif1_data(hle_ram + (r->addr & 0x1FFFFFF0u), 4 * r->qwc);
     ff12_gfx_src_delta = was;
 }
-void ff12_vif1_cenv(const CenvRec *r)
+FF12_HOT void ff12_vif1_cenv(const CenvRec *r)
 {
+    V1P_SCOPE(V1P_CENV);                           /* (--vif1prof) */
     if (r->kind != CR_DRAW) { ff12_cenv_vif(r); return; }
     if (!micro) vu1_init();
     int chk = ff12_cenv_mode() == 2;
@@ -779,7 +807,7 @@ UP_AI void up_blend(uint32_t f, uint32_t usn, uint32_t addr, uint32_t n, uint32_
 
 /* UNPACK without filling writes (WL <= CL): each vector's bytes at a fixed stride, a loop per format (and sign
    extension); the mask, ROW / COL and the modes as the old form applies them */
-static void unpack_fast(uint32_t f, uint32_t usn, uint32_t addr, uint32_t n, uint32_t m, const uint8_t *src)
+FF12_HOT static void unpack_fast(uint32_t f, uint32_t usn, uint32_t addr, uint32_t n, uint32_t m, const uint8_t *src)
 {
     if (!m && !mode && cl == wl) {                 /* one vector after another */
         if (f == 12 && (addr & 0x3FF) + n <= 1024) { memcpy(data + 16 * (addr & 0x3FF), src, 16 * (size_t)n); return; }
@@ -806,7 +834,22 @@ static void unpack_fast(uint32_t f, uint32_t usn, uint32_t addr, uint32_t n, uin
 }
 
 static int up_dbg = -1;                           /* an UNPACK debug variable is set */
-static void unpack(uint32_t cmd, uint32_t num, uint32_t imm, const uint32_t *w)
+/* --vif1cut 16 (ff12_cchar3.h): a V4-32 UNPACK without mask, MODE or skipping writes copied in vif1_cmd, without
+   unpack()'s checks of the debug variables (only when none is set: they are read here as unpack() reads them) */
+static int up_fast = -1;
+static int up_fast_init(void)
+{
+    if (up_dbg < 0)
+        up_dbg = getenv("FF12_UPDBG") || getenv("FF12_PRIMDBG") || getenv("FF12_UNPACKHIST") || getenv("FF12_SEQTRACE") ||
+                 getenv("FF12_MAT0FIX");
+    if (unpk_chk < 0) unpk_chk = getenv("FF12_UNPACKCHK") != NULL;
+    up_fast = (ff12_vif1cut() & VC_UNPK) && !up_dbg && !unpk_chk && !ff12_vif1_unpk_slow;
+#ifndef HLE_VITA
+    if (getenv("FF12_COBS") || getenv("FF12_V1STAT")) up_fast = 0;
+#endif
+    return up_fast;
+}
+FF12_HOT static void unpack(uint32_t cmd, uint32_t num, uint32_t imm, const uint32_t *w)
 {
     uint32_t vn = (cmd >> 2) & 3, vl = cmd & 3, n = num ? num : 256, m = (cmd >> 4) & 1;
     uint32_t usn = (imm >> 14) & 1, addr = (imm & 0x3FF) + ((imm >> 15) & 1 ? tops : 0);
@@ -1020,9 +1063,25 @@ static size_t cmd_need(uint32_t w)
     return 1;
 }
 
-static void vif1_cmd(uint32_t w, const uint32_t *d, const uint8_t *dsrc)
+#ifndef HLE_VITA
+/* host debug FF12_V1STAT=1: VIF1 commands by code; UNPACKs by source (a --vif1cut named payload or not) and size */
+static int v1s = -1;
+static uint64_t v1s_cmd[128], v1s_unp[2][2], v1s_unpn[2][5];
+#endif
+FF12_HOT static void vif1_cmd(uint32_t w, const uint32_t *d, const uint8_t *dsrc)
 {
     uint32_t cmd = (w >> 24) & 0x7F, num = (w >> 16) & 0xFF, imm = w & 0xFFFF;
+#ifndef HLE_VITA
+    if (v1s < 0) { const char *e = getenv("FF12_V1STAT"); v1s = e && atoi(e); }
+    if (v1s) {
+        v1s_cmd[cmd]++;
+        if (cmd >= 0x60) {
+            uint32_t o, k = (ff12_chunk_at((const uint8_t *)d, 4, &o) >> 31) & 1, n = num ? num : 256;
+            v1s_unp[k][0]++; v1s_unp[k][1] += n;
+            v1s_unpn[k][n <= 1 ? 0 : n <= 4 ? 1 : n <= 16 ? 2 : n <= 64 ? 3 : 4]++;
+        }
+    }
+#endif
     {
         switch (cmd) {
         case 0x00: break;                                        /* NOP */
@@ -1047,10 +1106,24 @@ static void vif1_cmd(uint32_t w, const uint32_t *d, const uint8_t *dsrc)
             PZ_SCOPE(vifmpg);
             V1P_SCOPE(V1P_MPG);
             uint32_t a = (imm * 8u) & 0x3FFF, nb = 8u * (num ? num : 256);
+            if (ff12_v1mem) ff12_v1mem_b[4] += nb;   /* (debug --v1mem) */
             if (a + nb <= 0x4000) {                              /* the same program again: nothing to hash */
-                if (memcmp(micro + a, d, nb)) { memcpy(micro + a, d, nb); mpg_note(a, d, nb, 1); }
+                uint32_t coff = 0, ser = (ff12_vif1cut() & VC_MPGSER) ? ff12_chunk_at((const uint8_t *)d, nb, &coff) : 0;
+                if (ser && mpgn_same(a, nb, ser, coff)) {        /* (--vif1cut 2: micro memory holds these bytes) */
+                    ff12_vc_st[2]++;
+                    ff12_vc_st[3] += nb;
+#ifndef HLE_VITA
+                    static int vck = -1;
+                    if (vck < 0) { const char *e = getenv("FF12_VIF1CUT_CHECK"); vck = e && atoi(e); }
+                    if (vck && memcmp(micro + a, d, nb)) ff12_vc_st[6]++;
+#endif
+                } else {
+                    if (memcmp(micro + a, d, nb)) { memcpy(micro + a, d, nb); mpg_note(a, d, nb, 1); }
+                    mpgn_set(a, nb, ser, coff);
+                }
                 mpg_log(a, nb);
             } else {
+                mpgn_n = 0;
                 for (uint32_t k = 0; k < nb; k++) micro[(a + k) & 0x3FFF] = ((const uint8_t *)d)[k];
                 mpg_note(a, d, nb, 0);
                 mpg_log(a, 0x4000 - a);
@@ -1061,6 +1134,7 @@ static void vif1_cmd(uint32_t w, const uint32_t *d, const uint8_t *dsrc)
         }
         case 0x50: case 0x51:
             if (ff12_seq()) LOG("SEQ VIF1 DIRECT %u qw\n", imm ? imm : 65536);
+            if (ff12_v1mem) ff12_v1mem_b[2] += 16u * (imm ? imm : 65536);   /* (debug --v1mem) */
             ff12_direct_buf = (const uint8_t *)d; ff12_direct_src = dsrc;
             ff12_to_gif(2, (const uint8_t *)d, imm ? imm : 65536);
             ff12_direct_buf = ff12_direct_src = NULL;
@@ -1070,6 +1144,19 @@ static void vif1_cmd(uint32_t w, const uint32_t *d, const uint8_t *dsrc)
                 /* (host FF12_COBS: the UNPACK - VU address, format, EE source, data - with its builder) */
                 COBS(ff12_cobs_unpack(cmd, num, (imm & 0x3FF) + ((imm >> 15) & 1 ? tops : 0), d,
                                       4 * unpack_words(cmd, num), dsrc));
+                if (ff12_v1mem) ff12_v1mem_b[3] += 4u * unpack_words(cmd, num);   /* (debug --v1mem) */
+                if (cmd == 0x6C && !mode && cl == wl && (up_fast > 0 || (up_fast < 0 && up_fast_init())) &&
+                    ff12_split_on != 1) {          /* --vif1cut 16: V4-32 unmasked, one vector after another */
+                    uint32_t n = num ? num : 256, a = ((imm & 0x3FF) + ((imm >> 15) & 1 ? tops : 0)) & 0x3FF;
+                    if (a + n <= 1024) {           /* (unpack_fast's memcpy case: the same bytes) */
+                        V1P_SCOPE(V1P_UNPACK);
+                        const uint8_t *s = (const uint8_t *)d;
+                        uint8_t *q = data + 16 * a;
+                        for (uint32_t k = 0; k < n; k++) { up_v4 v; memcpy(&v, s + 16 * k, 16); memcpy(q + 16 * k, &v, 16); }
+                        ff12_vu1_stats[4] += n;
+                        break;
+                    }
+                }
                 PZ_SCOPE(vifunpk); V1P_SCOPE(V1P_UNPACK); unpack(cmd, num, imm, d);
             }
             break;
@@ -1085,20 +1172,64 @@ static void vif1_cmd(uint32_t w, const uint32_t *d, const uint8_t *dsrc)
 int ff12_v1f_pfdist = 512;                         /* --vif1pf N (bytes) */
 #define PF_MAX 4096u
 static const uint8_t *pf_at;                       /* the next line not asked for yet */
-static inline void pf_cmd(const uint32_t *cmd, size_t need)
+static int pf_dcap = -1;                           /* --vif1cut 4: a DIRECT's data asked for up to PF_DCAP bytes */
+#define PF_DCAP 256u
+/* the words at pos (nb bytes) of a command whose code word is w (it may be elsewhere: the FIFO) */
+static inline void pf_cmdw(uint32_t w, const void *at, size_t nb)
 {
-    const uint8_t *pos = (const uint8_t *)cmd, *lim = pos + 4 * need + ff12_v1f_pfdist, *a = pf_at;
+    if (pf_dcap && nb > PF_DCAP && ((w >> 24) & 0x7E) == 0x50) {   /* (DIRECT / DIRECTHL: its IMAGE data are read by
+                                                      --intake's compare, which reads ahead itself, or not at all - a
+                                                      named upload, --vif1cut 1) */
+        if (pf_dcap < 0) pf_dcap = (ff12_vif1cut() & VC_PFDIR) != 0;
+        if (pf_dcap) nb = PF_DCAP;
+    }
+    const uint8_t *pos = (const uint8_t *)at, *lim = pos + nb + ff12_v1f_pfdist, *a = pf_at;
     if (lim > pos + PF_MAX) lim = pos + PF_MAX;
     if (a < pos || a > pos + PF_MAX) a = (const uint8_t *)((uintptr_t)pos & ~(uintptr_t)31);   /* (another buffer) */
     for (; a < lim; a += 32) __builtin_prefetch(a);
     pf_at = a;
 }
+static inline void pf_cmd(const uint32_t *cmd, size_t need) { pf_cmdw(cmd[0], cmd, 4 * need); }
 
-static size_t vif1_exec(const uint32_t *buf, size_t n, const uint8_t *src)
+/* --vif1cut 8: the one-word commands that only set a register or do nothing here (NOP, STCYCL, OFFSET, BASE, ITOP,
+   STMOD, MSKPATH3, MARK, FLUSHE / FLUSH / FLUSHA: ~55 % of FF12's VIF1 codes) done in the parse loop, without the
+   generic path's size decode and call (vif1_cmd's cases, the same register writes). Not while a debug trace or
+   count wants every code (host FF12_SEQTRACE, FF12_V1STAT). */
+#define TRIV_MASK 0x000B00FFu                      /* codes 0x00-0x07, 0x10, 0x11, 0x13 */
+static int triv_on = -1;
+static int triv_init(void)
+{
+    triv_on = (ff12_vif1cut() & VC_FASTCMD) != 0;
+#ifndef HLE_VITA
+    if (getenv("FF12_SEQTRACE") || getenv("FF12_V1STAT")) triv_on = 0;
+#endif
+    return triv_on;
+}
+static inline int vif1_triv(uint32_t w)            /* 1: done here */
+{
+    uint32_t cmd = (w >> 24) & 0x7F, imm = w & 0xFFFF;
+    if (cmd > 0x13 || !((TRIV_MASK >> cmd) & 1)) return 0;
+    switch (cmd) {
+    case 0x01: cl = imm & 0xFF; wl = (imm >> 8) & 0xFF; break;
+    case 0x02: ofst = imm & 0x3FF; dbf = 0; tops = base; break;
+    case 0x03: base = imm & 0x3FF; break;
+    case 0x04: itops = imm & 0x3FF; break;
+    case 0x05: mode = imm & 3; break;
+    default: break;                                /* NOP, MSKPATH3, MARK, FLUSHE / FLUSH / FLUSHA */
+    }
+    return 1;
+}
+FF12_HOT static size_t vif1_exec(const uint32_t *buf, size_t n, const uint8_t *src)
 {
     size_t i = 0;
     int pf = src && ff12_v1f(V1F_PF);              /* (not the FIFO: src NULL) */
+    int triv = triv_on < 0 ? triv_init() : triv_on;
     while (i < n) {
+        if (triv && vif1_triv(buf[i])) {
+            if (pf) pf_cmd(buf + i, 1);
+            i++;
+            continue;
+        }
         size_t need = cmd_need(buf[i]);
         if (i + need > n) break;
         if (pf) pf_cmd(buf + i, need);
@@ -1109,7 +1240,7 @@ static size_t vif1_exec(const uint32_t *buf, size_t n, const uint8_t *src)
 }
 
 /* the VIF1 commands in the FIFO; returns when the next command's data has not arrived */
-static void vif1_run(void)
+FF12_HOT static void vif1_run(void)
 {
     size_t i = vif1_exec(fifo, fifo_n, NULL);
     memmove(fifo, fifo + i, (fifo_n - i) * 4);
@@ -1126,7 +1257,7 @@ static void vif1_run(void)
 
 int ff12_vif1_fifo_copy;                           /* --vif1fifo 1: the old way (a transfer after an unfinished command copied
                                                       into the FIFO whole) */
-void ff12_vif1_data(const uint8_t *p, uint32_t nwords)
+FF12_HOT void ff12_vif1_data(const uint8_t *p, uint32_t nwords)
 {
     PZ_SCOPE(vif1);
     V1P_SCOPE(V1P_VIF);
@@ -1140,7 +1271,7 @@ void ff12_vif1_data(const uint8_t *p, uint32_t nwords)
         if (tmk < 0) tmk = ff12_texmgr_on();
         const uint8_t *psrc = tmk ? p + ff12_gfx_src_delta : p;
         if (fifo_n == 1 && need - 1 <= nwords) {
-            if (ff12_v1f(V1F_PF)) pf_cmd((const uint32_t *)p, need - 1);   /* (its data where they are) */
+            if (ff12_v1f(V1F_PF)) pf_cmdw(fifo[0], p, 4 * (need - 1));   /* (its data where they are) */
             vif1_cmd(fifo[0], (const uint32_t *)p, psrc);
             p += 4 * (need - 1);
             nwords -= (uint32_t)(need - 1);
@@ -1192,7 +1323,7 @@ static inline const uint8_t *seg_base(const uint32_t *w, const Ff12VSeg *sg, int
 {
     return sg[k].src ? sg[k].src : (const uint8_t *)(w + sg[k].at);
 }
-static void stream_items(const uint32_t *w, uint32_t from, uint32_t n, const Ff12VSeg *sg, int ns)
+FF12_HOT static void stream_items(const uint32_t *w, uint32_t from, uint32_t n, const Ff12VSeg *sg, int ns)
 {
     for (int k = 0; k < ns; k++) {
         uint32_t a = sg[k].at, b = k + 1 < ns ? sg[k + 1].at : n;
@@ -1204,7 +1335,7 @@ static void stream_items(const uint32_t *w, uint32_t from, uint32_t n, const Ff1
         ff12_gfx_src_delta = was;
     }
 }
-void ff12_vif1_stream(const uint32_t *w, uint32_t n, const Ff12VSeg *sg, int ns, int cross)
+FF12_HOT void ff12_vif1_stream(const uint32_t *w, uint32_t n, const Ff12VSeg *sg, int ns, int cross)
 {
     if (!n) return;
     if (fifo_n || !ns || sg[0].at) { stream_items(w, 0, n, sg, ns); return; }
@@ -1212,8 +1343,14 @@ void ff12_vif1_stream(const uint32_t *w, uint32_t n, const Ff12VSeg *sg, int ns,
     V1P_SCOPE(V1P_VIF);
     if (!micro) vu1_init();
     int pf = ff12_v1f(V1F_PF), k = 0;
+    int triv = triv_on < 0 ? triv_init() : triv_on;
     uint32_t i = 0;
     while (i < n) {
+        if (triv && vif1_triv(w[i])) {             /* (--vif1cut 8; its data: none) */
+            if (pf) pf_cmd(w + i, 1);
+            i++;
+            continue;
+        }
         size_t need = cmd_need(w[i]);
         if (i + need > n) break;
         while (k + 1 < ns && sg[k + 1].at <= i) k++;
@@ -1234,6 +1371,21 @@ uint32_t ff12_vif1_mask(int *m) { *m = (int)mode; return mask; }
 
 void ff12_vif1_report(void)
 {
+#ifndef HLE_VITA
+    if (v1s > 0) {
+        LOG("V1STAT image rehash: memo hits %llu, misses %llu (16 KB hashed), chain broken %llu\n",
+            (unsigned long long)rh_st[0], (unsigned long long)rh_st[1], (unsigned long long)rh_st[2]);
+        char l[1200];
+        int o = snprintf(l, sizeof l, "V1STAT commands:");
+        for (int c = 0; c < 128; c++) if (v1s_cmd[c] && c < 0x60) o += snprintf(l + o, sizeof l - o, " %02x:%llu", c, (unsigned long long)v1s_cmd[c]);
+        LOG("%s\n", l);
+        for (int k = 0; k < 2; k++)
+            LOG("V1STAT UNPACK %s: calls %llu vectors %llu; by vectors 1 / 2-4 / 5-16 / 17-64 / more: %llu %llu %llu %llu %llu\n",
+                k ? "from named payloads" : "other", (unsigned long long)v1s_unp[k][0], (unsigned long long)v1s_unp[k][1],
+                (unsigned long long)v1s_unpn[k][0], (unsigned long long)v1s_unpn[k][1], (unsigned long long)v1s_unpn[k][2],
+                (unsigned long long)v1s_unpn[k][3], (unsigned long long)v1s_unpn[k][4]);
+    }
+#endif
     if (vu1_bk_calls)
         LOG("VU1BK: %llu back-edges in %llu translated calls\n", (unsigned long long)vu1_bk_sum,
             (unsigned long long)vu1_bk_calls);

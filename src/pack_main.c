@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "hle.h"
+#include "ff12_hot.h"
 #include "ff12_defaults.h"
 #include "ff12_eep.h"
 #include "ff12_b2.h"
@@ -486,14 +487,14 @@ extern const uint8_t *ff12_direct_src;
 #define GSW(x) do { if (ff12_gsp_on) { ff12_gsp_switch(ff12_gsp_src); GSW_(x); ff12_gsp_switch(GSP_OUT); } else GSW_(x); } \
                while (0)
 void ff12_gsq_gifref(int path, TmBuf *b, uint32_t off, uint32_t nq) __attribute__((weak));
-static void to_gif_copy(int path, const uint8_t *d, uint32_t nq)
+FF12_HOT static void to_gif_copy(int path, const uint8_t *d, uint32_t nq)
 {
     if (!nq) return;
     if (ff12_gs_fwd) ff12_gsq_gif(path, d, nq);
     else GSW(gs_gif(path, d, nq));
 }
 static void to_gif_(int path, const uint8_t *d, uint32_t nq);
-void ff12_to_gif(int path, const uint8_t *d, uint32_t nq)
+FF12_HOT void ff12_to_gif(int path, const uint8_t *d, uint32_t nq)
 {
     V1P_SCOPE_N(gif, path == 2 ? V1P_DIRECT : path == 3 ? V1P_GIF3 : V1P_PATH1);   /* (--vif1prof) */
     uint16_t gsp_was = ff12_gsp_src;               /* (--gsprog: DIRECT / PATH3 named after the last program) */
@@ -501,7 +502,7 @@ void ff12_to_gif(int path, const uint8_t *d, uint32_t nq)
     to_gif_(path, d, nq);
     ff12_gsp_src = gsp_was;
 }
-static void to_gif_(int path, const uint8_t *d, uint32_t nq)
+FF12_HOT static void to_gif_(int path, const uint8_t *d, uint32_t nq)
 {
     B1(ff12_b1_gif(path, d, nq, path == 2 ? ff12_direct_src : path == 3 ? ff12_gif3_src : NULL));
     if (ff12_b2_live) ff12_b2_gif(path, d, nq);    /* --b2: the shadow; its queued batch first at a barrier */
@@ -536,7 +537,7 @@ static void to_gif_(int path, const uint8_t *d, uint32_t nq)
     }
     to_gif_copy(path, d + 16 * (size_t)i, nq - i);
 }
-void ff12_to_path1(const uint8_t *vu1mem, uint32_t qw)
+FF12_HOT void ff12_to_path1(const uint8_t *vu1mem, uint32_t qw)
 {
     if (ff12_gsp_on) ff12_gsp_kicklog(vu1mem, qw);   /* (debug, host FF12_GSPKICK) */
     B1(ff12_b1_path1(vu1mem, qw));
@@ -544,7 +545,7 @@ void ff12_to_path1(const uint8_t *vu1mem, uint32_t qw)
     if (ff12_gs_fwd) ff12_gsq_path1(vu1mem, qw);
     else { extern int gs_ui_kick, ff12_vif1_ui_kick; GSW({ gs_ui_kick = ff12_vif1_ui_kick; gs_path1_kick(vu1mem, qw); gs_ui_kick = 0; }); }
 }
-void ff12_to_native_vs(uint64_t prim, const void *u, const void *v, int nv)
+FF12_HOT void ff12_to_native_vs(uint64_t prim, const void *u, const void *v, int nv)
 {
     V1P_SCOPE(V1P_NATSUB);
     COBS(ff12_cobs_draw(1, prim, nv, 0));         /* (host FF12_COBS: the native draw, with its builder) */
@@ -554,7 +555,7 @@ void ff12_to_native_vs(uint64_t prim, const void *u, const void *v, int nv)
     else GSW(gs_native_vs(prim, u, v, nv));
     B1(ff12_b1_native_done());
 }
-void ff12_to_native_vs2(uint64_t prim, const void *u, const void *v, int nv, const uint16_t *idx, int ni)
+FF12_HOT void ff12_to_native_vs2(uint64_t prim, const void *u, const void *v, int nv, const uint16_t *idx, int ni)
 {
     V1P_SCOPE(V1P_NATSUB);
     COBS(ff12_cobs_draw(2, prim, nv, ni));
@@ -793,7 +794,7 @@ static void vif_vblank(uint64_t frame)
     } else ICW(ff12_ic_gs, ff12_ic_n_gs, ff12_frame_block(prev, frame));
 }
 /* --cchar3b's record (ff12_cchar3b.c): what ff12_gfx_do does first for VIF1 data of this vblank */
-void ff12_gfx_vblank(uint64_t frame)
+FF12_HOT void ff12_gfx_vblank(uint64_t frame)
 {
     if (ff12_v1p_nwin) {
         ff12_v1p_frame = frame;
@@ -802,7 +803,7 @@ void ff12_gfx_vblank(uint64_t frame)
     if (!gs_mem) gs_init();
     if (frame != last_frame) vif_vblank(frame);
 }
-void ff12_cenv_do(const void *rec, uint32_t nb, uint64_t frame)
+FF12_HOT void ff12_cenv_do(const void *rec, uint32_t nb, uint64_t frame)
 {
     if (ff12_cchar3_rec(rec, nb, frame)) return;   /* (--cchar3: the builder's stored REF data) */
     if (!gs_mem) gs_init();
@@ -811,7 +812,7 @@ void ff12_cenv_do(const void *rec, uint32_t nb, uint64_t frame)
 }
 
 /* one transfer's data (frame: the vblank it was sent in) */
-void ff12_gfx_do(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n, uint64_t frame)
+FF12_HOT void ff12_gfx_do(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n, uint64_t frame)
 {
     int vif0_aside = ch == 0 && ff12_gfxq_on;      /* VIF0 on the game's thread: none of the graphics thread's state */
     if (ff12_v1p_nwin && ch != 0) {                /* --vif1prof: the frame seen (Vita: vif_main ticks between records) */
@@ -819,12 +820,19 @@ void ff12_gfx_do(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n, ui
         if (!ff12_v1p_depth()) ff12_v1p_tick(frame);
     }
     int v1p_rec __attribute__((cleanup(ff12_v1p_end))) = ff12_v1p_act && ch != 0 && !ff12_v1p_depth() ? ff12_v1p_enter(V1P_REC) : -1;   /* (host; Vita: vif_main has it open) */
+    int v1p_gd __attribute__((cleanup(ff12_v1p_end))) = ff12_v1p_act && ch != 0 ? ff12_v1p_enter(V1P_GFXDO) : -1;   /* (its own part) */
     if (!gs_mem && !vif0_aside) gs_init();
     if (frame != last_frame && !vif0_aside) vif_vblank(frame);
     if (ch == 1) {                                   /* VIF1: the TTE tag's upper half is two VIF codes */
-        if (tag) { SPLIT_T0(0); ff12_vif1_data(tag + 8, 2); SPLIT_T1(0); ff12_cenv_chk_gfx(tag, 0); ff12_cchar_tag(tag); }
+        if (tag) {
+            SPLIT_T0(0); ff12_vif1_data(tag + 8, 2); SPLIT_T1(0);
+            if (!ff12_vc_hooks || ff12_cenv_chkw) ff12_cenv_chk_gfx(tag, 0);   /* (--vif1cut 32: only when it acts) */
+            ff12_cchar_tag(tag);
+        }
         else {
-            if (ff12_seq())                          /* debug: where the camera-matrix UNPACK (V4-32 x4 -> 0x3c) comes from */
+            static int seq_env = -1;                 /* (--vif1cut 32: no call while FF12_SEQTRACE is not set) */
+            if (seq_env < 0) seq_env = getenv("FF12_SEQTRACE") != NULL;
+            if ((!ff12_vc_hooks || seq_env) && ff12_seq())   /* debug: where the camera-matrix UNPACK (V4-32 x4 -> 0x3c) comes from */
                 for (uint32_t k = 0; k + 1 < 4 * n; k++)
                     if (((const uint32_t *)data)[k] == 0x6c04003cu) {
                         const uint8_t *p = data + 4 * k;
@@ -846,11 +854,11 @@ void ff12_gfx_do(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n, ui
                                 if (!memcmp(hle_ram + a, rt_vu0_mem, 64)) LOG("SEQ   sine table copy in EE RAM at %08x\n", a);
                     }
             SPLIT_T0(1);
-            ff12_cchar_data_pre(data, n);            /* (--cchar: a chunk's REF noted) */
+            ff12_cchar_data_pre_g(ff12_vc_hooks, data, n);   /* (--cchar: a chunk's REF noted) */
             ff12_vif1_data(data, 4 * n);
-            ff12_cchar_data_post();
+            ff12_cchar_data_post_g(ff12_vc_hooks);
             SPLIT_T1(1);
-            ff12_cenv_chk_gfx(NULL, n);              /* (--cenv 2: the checked mesh's end) */
+            if (!ff12_vc_hooks || ff12_cenv_chkw) ff12_cenv_chk_gfx(NULL, n);   /* (--cenv 2: the checked mesh's end) */
         }
     } else if (ch == 0) {                            /* VIF0: VU0 micro-program overlays and data (FF12_VIF0=0: dropped) */
         static int on = -1;
@@ -1389,7 +1397,7 @@ static void ff12_config(void)
     LOG("CONFIG: rtsync=%d nativevs=%d native2=%d gpubusy=%d gsthread=%d lazywt=%d texpool=%d gsmem=%d clutrun=%d "
         "keynorm=%d%s gpureint=%d intake=%d intakemb=%d shuffle=%d zalways=%d native6e8=%d gfxbatch=%d onepass=%d "
         "texmgr=%d twopass=%d b2=%d fontcache=%d glyphbatch=%d uppart=%d selfcopy=%d csm2ovl=%d vif1fast=%d "
-        "vif1fastmask=%d n2neon=%d lmask=%d shufsweep=%d cenv=%d cenvn=%d c3=%d postn=%d clutatlas=%d dmaoff=%d cchar=%d cchar3=%d cchar3b=%d clutfast=%d fxmemo=%d rbdefer=%d dofrt=%d c3l=%d dstencil=%d clutbox=%d lazyup=%d silh=%d n2rn=%d uinative=%d twopass2=%d shufhle=%d texsnap=%d gamespeed=%d@%lld catchup=%d\n",
+        "vif1fastmask=%d n2neon=%d lmask=%d shufsweep=%d cenv=%d cenvn=%d c3=%d postn=%d clutatlas=%d dmaoff=%d cchar=%d cchar3=%d cchar3b=%d vif1cut=%d clutfast=%d fxmemo=%d rbdefer=%d dofrt=%d c3l=%d dstencil=%d clutbox=%d lazyup=%d silh=%d n2rn=%d uinative=%d twopass2=%d shufhle=%d texsnap=%d gamespeed=%d@%lld catchup=%d\n",
         ff12_gpu_rtsync, nvs, cfg_e(ff12_native2_opt, "FF12_NATIVE2"), ff12_gpu_busy_opt, ff12_gfxq_on,
         cfg_b(ff12_gpu_lazywt, "FF12_LAZYWT", FF12_DEF_LAZYWT), cfg_o(ff12_texpool, "FF12_TEXPOOL", FF12_DEF_TEXPOOL),
         cfg_o(ff12_gsmem, "FF12_GSMEM", FF12_DEF_GSMEM), cfg_b(ff12_gpu_clutrun, "FF12_CLUTRUN", FF12_DEF_CLUTRUN),
@@ -1407,7 +1415,7 @@ static void ff12_config(void)
         cfg_o(ff12_cenvn_opt, "FF12_CENVN", FF12_DEF_CENVN),
         (ff12_gpu_c3_on(), ff12_c3), ff12_gpu_postn_on(), cfg_o(ff12_gpu_clutatlas, "FF12_CLUTATLAS", FF12_DEF_CLUTATLAS), ff12_dmaoff,
         cfg_o(ff12_cchar_opt, "FF12_CCHAR", FF12_DEF_CCHAR), cfg_o(ff12_cchar3_opt, "FF12_CCHAR3", FF12_DEF_CCHAR3),
-        ff12_cchar3b_mode(),
+        ff12_cchar3b_mode(), ff12_vif1cut(),
         cfg_o(ff12_clutfast, "FF12_CLUTFAST", FF12_DEF_CLUTFAST), ff12_gpu_fxmemo_on(), ff12_gpu_rbdefer_on(), (ff12_gpu_dofrt_on(), ff12_dofrt),
         (ff12_gpu_c3l_on(), ff12_c3l), (ff12_gpu_dstencil_on(), ff12_dstencil),
         cfg_o(ff12_clutbox, "FF12_CLUTBOX", FF12_DEF_CLUTBOX),
@@ -1512,6 +1520,7 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     if (!strcmp(argv[*i], "--vif1fast") && *i + 1 < argc) { ff12_vif1fast = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--vif1chunkmb") && *i + 1 < argc) { ff12_v1f_chunk_mb = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--vif1pf") && *i + 1 < argc) { extern int ff12_v1f_pfdist; ff12_v1f_pfdist = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--v1mem") && *i + 1 < argc) { ff12_v1mem = atoi(argv[++*i]); return 1; }   /* (debug, ff12_v1p.h) */
     if (!strcmp(argv[*i], "--vif1fastmask") && *i + 1 < argc) { ff12_vif1fast_mask = (int)strtol(argv[++*i], NULL, 0); return 1; }
     if (!strcmp(argv[*i], "--vif1unpk") && *i + 1 < argc) { extern int ff12_vif1_unpk_slow; ff12_vif1_unpk_slow = !atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--vif1fifo") && *i + 1 < argc) { extern int ff12_vif1_fifo_copy; ff12_vif1_fifo_copy = atoi(argv[++*i]); return 1; }
@@ -1550,6 +1559,7 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     if (!strcmp(argv[*i], "--cchar3") && *i + 1 < argc) { ff12_cchar3_opt = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--cchar3mb") && *i + 1 < argc) { ff12_cchar3_mb = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--cchar3b") && *i + 1 < argc) { ff12_cchar3b_opt = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--vif1cut") && *i + 1 < argc) { ff12_vif1cut_opt = atoi(argv[++*i]); return 1; }   /* (ff12_cchar3.h) */
     if (!strcmp(argv[*i], "--uicache") && *i + 1 < argc) { ff12_uicache_opt = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--uicachemb") && *i + 1 < argc) { ff12_uicache_mb = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--b2tex") && *i + 1 < argc) { extern int ff12_b2tex; ff12_b2tex = atoi(argv[++*i]); return 1; }

@@ -17,6 +17,7 @@
 #include <string.h>
 #include <math.h>
 #include "hle.h"
+#include "ff12_hot.h"
 #include "ff12_defaults.h"
 #include "r5900_rt.h"
 #include "ff12_gs.h"
@@ -263,7 +264,7 @@ static Qw pkt[1024];
 /* render mode 1 without the microcode when no vertex needs the clipper (the same GS packet, kicked from where the
    loop puts it; VI01 as the mode's last instruction leaves it); 0 = run the microcode. On unless FF12_NATIVE is set
    to something else (off, check) */
-int ff12_native_run(R5900VU0 *r, const uint8_t *micro, uint8_t *data, uint64_t img, uint32_t addr, uint32_t top,
+FF12_HOT int ff12_native_run(R5900VU0 *r, const uint8_t *micro, uint8_t *data, uint64_t img, uint32_t addr, uint32_t top,
                     void (*kick)(uint32_t qw))
 {
     if (run_on < 0) {
@@ -464,7 +465,7 @@ void ff12_native_m1_uniforms(const R5900VU0 *r, BeNative *u)
 }
 
 /* before the call: the native result (when the call is render mode 1); 1 = checking this call */
-int ff12_native_pre(const R5900VU0 *r, const uint8_t *micro, const uint8_t *data, uint64_t img, uint32_t addr,
+FF12_HOT int ff12_native_pre(const R5900VU0 *r, const uint8_t *micro, const uint8_t *data, uint64_t img, uint32_t addr,
                     uint32_t top)
 {
     if (chk_on < 0) { const char *e = getenv("FF12_NATIVE"); chk_on = e && !strcmp(e, "check"); }

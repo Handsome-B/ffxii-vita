@@ -50,6 +50,18 @@ void ff12_cchar_tag(const uint8_t *tag);           /* ff12_gfx_do: a VIF1 DMA ta
 void ff12_cchar_data_pre(const uint8_t *data, uint32_t n);   /* ff12_gfx_do: VIF1 data, before / after it ran */
 void ff12_cchar_data_post(void);
 int ff12_cchar_data_wants(const uint8_t *data, uint32_t n);   /* --cchar3b: data_pre would read the VIF state */
+/* --vif1cut 32 (ff12_cchar3.h): the calls made only when they do something - data_pre with a REF pending (else it
+   only clears the candidate), data_post with a candidate (else it returns), data_wants with a REF pending */
+extern int ff12_cchar_rp, ff12_cchar_rc;           /* (ff12_cchar.c's r_pend, r_cand) */
+static inline void ff12_cchar_data_pre_g(int g, const uint8_t *data, uint32_t n)
+{
+    if (!g || ff12_cchar_rp) ff12_cchar_data_pre(data, n); else ff12_cchar_rc = 0;
+}
+static inline void ff12_cchar_data_post_g(int g) { if (!g || ff12_cchar_rc) ff12_cchar_data_post(); }
+static inline int ff12_cchar_data_wants_g(int g, const uint8_t *data, uint32_t n)
+{
+    return (!g || ff12_cchar_rp) ? ff12_cchar_data_wants(data, n) : 0;
+}
 /* ff12_native2.c, render mode 2's MSCAL 0 in the GPU form with its own shader: 1 = drawn here (the call is done) */
 int ff12_cchar_run(uint8_t *d, int bones, int cull, void (*kick)(uint32_t qw));
 /* --cchar 2: native2's pass (its strip vertices vv[n], drawn triangles ix[ni]) against the prediction */

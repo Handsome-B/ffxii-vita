@@ -20,10 +20,12 @@
 #include <stdlib.h>
 #include <string.h>
 #include "hle.h"
+#include "ff12_hot.h"
 #include "ff12_defaults.h"
 #include "ff12_cenv.h"
 #include "ff12_cchar.h"
 #include "ff12_cchar3.h"
+#include "ff12_v1p.h"
 #include "ff12_intake.h"
 #include "ff12_icount.h"
 #include "ff12_eep.h"
@@ -277,7 +279,7 @@ int ff12_cchar3b_gfx(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n
 }
 
 /* ------------------------------------------------------------------ the VIF1 side */
-void ff12_gfx_vblank(uint64_t frame);              /* pack_main.c: gs_init and the vblank block, as ff12_gfx_do */
+FF12_HOT void ff12_gfx_vblank(uint64_t frame);              /* pack_main.c: gs_init and the vblank block, as ff12_gfx_do */
 void ff12_vif1_data(const uint8_t *p, uint32_t nwords);
 void ff12_chunk_cur(uint32_t ser, const uint8_t *base, uint32_t n);
 extern ptrdiff_t ff12_gfx_src_delta;
@@ -287,7 +289,7 @@ static Ff12VSeg *sg;
 static int sg_n, sg_cap;
 static uint64_t v_recs, v_items, v_flush, v_alone;
 static int cross = -1;
-static void sw_add(const uint8_t *w, u32 nw, const uint8_t *src)
+FF12_HOT static void sw_add(const uint8_t *w, u32 nw, const uint8_t *src)
 {
     if (sw_n + nw > sw_cap) {
         sw_cap = (sw_n + nw) * 2 + 4096;
@@ -305,7 +307,7 @@ static void sw_add(const uint8_t *w, u32 nw, const uint8_t *src)
     memcpy(sw + sw_n, w, 4u * nw);
     sw_n += nw;
 }
-static void sw_flush(void)
+FF12_HOT static void sw_flush(void)
 {
     if (!sw_n) return;
     if (cross < 0) {                               /* (ff12_vif1_data's FIFO path: p + delta with --texmgr; host: p is
@@ -319,9 +321,10 @@ static void sw_flush(void)
     sw_n = 0;
     sg_n = 0;
 }
-int ff12_cchar3b_rec(const void *rec, uint32_t nb, uint64_t frame)
+FF12_HOT int ff12_cchar3b_rec(const void *rec, uint32_t nb, uint64_t frame)
 {
     const uint8_t *p = (const uint8_t *)rec + sizeof(C3Rec), *e = (const uint8_t *)rec + nb;
+    V1P_SCOPE(V1P_C3B);                            /* (--vif1prof) */
     v_recs++;
     ff12_gfx_vblank(frame);
     sw_n = 0; sg_n = 0;
@@ -335,21 +338,21 @@ int ff12_cchar3b_rec(const void *rec, uint32_t nb, uint64_t frame)
             p = d + 16;
         } else if (h->kind == CR_C3BDATA) {
             const uint8_t *src = hle_ram + h->addr;
-            if (h->off || ff12_cchar_data_wants(d, h->n)) {   /* on its own: a chunk M1 reads, --vif1fast content */
+            if (h->off || ff12_cchar_data_wants_g(ff12_vc_hooks, d, h->n)) {   /* on its own: a chunk M1 reads, --vif1fast content */
                 sw_flush();
                 v_alone++;
                 ptrdiff_t was = ff12_gfx_src_delta;
                 ff12_gfx_src_delta = src - d;
                 if (h->off) ff12_chunk_cur(h->off, d, 16u * h->n);
-                ff12_cchar_data_pre(d, h->n);
+                ff12_cchar_data_pre_g(ff12_vc_hooks, d, h->n);
                 ff12_vif1_data(d, 4u * h->n);
-                ff12_cchar_data_post();
+                ff12_cchar_data_post_g(ff12_vc_hooks);
                 if (h->off) ff12_chunk_cur(0, NULL, 0);
                 ff12_gfx_src_delta = was;
             } else {
-                ff12_cchar_data_pre(d, h->n);     /* (no VIF state read: only the pending REF dropped) */
+                ff12_cchar_data_pre_g(ff12_vc_hooks, d, h->n);   /* (no VIF state read: only the pending REF dropped) */
                 sw_add(d, 4u * h->n, src);
-                ff12_cchar_data_post();
+                ff12_cchar_data_post_g(ff12_vc_hooks);
             }
             p = d + 16u * (size_t)h->n;
         } else {                                   /* --cchar3's records: a stored payload replayed at its place */

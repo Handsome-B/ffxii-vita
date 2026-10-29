@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "ff12_gs.h"
+#include "ff12_hot.h"
 #include "hle.h"
 #include "ff12_defaults.h"
 #include "hle_prof.h"
@@ -213,7 +214,7 @@ static void dl_trx(void)
 #define dl_poke() ((void)0)
 #endif
 static int seq_off;                                /* FF12_SEQTRACE not set (known after ff12_seq's first call) */
-int ff12_seq(void)
+FF12_HOT int ff12_seq(void)
 {
     static long long f = -2;
     static int n;

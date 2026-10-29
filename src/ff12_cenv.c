@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "hle.h"
+#include "ff12_hot.h"
 #include "ff12_defaults.h"
 #include "ff12_gpu.h"
 #include "ff12_cenv.h"
@@ -14,7 +15,7 @@
 int ff12_cenv_opt = -1;
 int ff12_cenv_mb = 4;
 static int c_state = -1;
-int ff12_cenv_mode(void)
+FF12_HOT int ff12_cenv_mode(void)
 {
     if (c_state >= 0) return c_state;
     const char *e = getenv("FF12_CENV");
@@ -869,7 +870,8 @@ typedef struct { uint64_t prim; BeNative u; const VtxN *v; int nv; } ChkStrip;
 static ChkStrip chk_q[4096];
 int ff12_cenv_chk_n;
 static int chk_i;
-static int chk_wait;                               /* 1: the REF's tag next, 2: its data */
+int ff12_cenv_chkw;                                /* 1: the REF's tag next, 2: its data (ff12_cenv.h: --vif1cut 32's guard) */
+#define chk_wait ff12_cenv_chkw
 static uint32_t chk_left;
 /* (ff12_vif1.c) a prediction: the strips (the queue filled by ff12_cenv_chk_push), the mesh's quadwords */
 void ff12_cenv_chk_begin(uint32_t qwc)
@@ -910,7 +912,7 @@ void ff12_cenv_chk_m1(uint64_t prim, const BeNative *u, const VtxN *v, int nv)
     if (chk_i == ff12_cenv_chk_n) ff12_cenv_chk_n = chk_i = 0;
 }
 /* ff12_gfx_do after a VIF1 tag or data: the end of the checked mesh's REF data (its VIF / VU state then compared) */
-void ff12_cenv_chk_gfx(const uint8_t *tag, uint32_t n)
+FF12_HOT void ff12_cenv_chk_gfx(const uint8_t *tag, uint32_t n)
 {
     if (!chk_wait) return;
     if (chk_wait == 1) {

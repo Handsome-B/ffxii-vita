@@ -7,10 +7,12 @@
 #include <string.h>
 #include <math.h>
 #include "hle.h"
+#include "ff12_hot.h"
 #include "ff12_defaults.h"
 #include "r5900_rt.h"
 #include "ff12_gpu.h"
 #include "ff12_cenv.h"
+#include "ff12_v1p.h"
 #include "ff12_cchar.h"
 
 typedef uint32_t u32;
@@ -18,7 +20,7 @@ typedef uint32_t u32;
 int ff12_cchar_opt = -1;
 int ff12_cchar_mb = 2;
 static int c_state = -1;
-int ff12_cchar_mode(void)
+FF12_HOT int ff12_cchar_mode(void)
 {
     if (c_state >= 0) return c_state;
     const char *e = getenv("FF12_CCHAR");
@@ -62,7 +64,9 @@ static const char *const why_name[D_N] = {"counts", "index offsets", "bone slot"
 
 /* ------------------------------------------------------------------ the chunk's REF (ff12_gfx_do) */
 extern uint64_t ff12_vu1_stats[8];                 /* ff12_vif1.c: [0] MSCALs, [4] UNPACK vectors */
-static int r_pend, r_cand;
+int ff12_cchar_rp, ff12_cchar_rc;                  /* (ff12_cchar.h: the inline guards of --vif1cut 32) */
+#define r_pend ff12_cchar_rp
+#define r_cand ff12_cchar_rc
 static u32 r_addr, r_qwc;
 static uint64_t r_hash, r_full, r_st0;
 static u32 r_mask;
@@ -72,7 +76,7 @@ static u32 c_addr, c_qwc, c_mask;
 static uint64_t c_hash, c_full, c_unpk, c_mscal;
 static int c_has_full;
 static u32 full_turn;
-void ff12_cchar_tag(const uint8_t *tag)
+FF12_HOT void ff12_cchar_tag(const uint8_t *tag)
 {
     if (c_state <= 0 && ff12_cchar_mode() <= 0) return;
     uint64_t t;
@@ -86,7 +90,7 @@ void ff12_cchar_tag(const uint8_t *tag)
     r_qwc = (u32)(t & 0xFFFF);
     cnt[K_REFS]++;
 }
-void ff12_cchar_data_pre(const uint8_t *data, uint32_t n)
+FF12_HOT void ff12_cchar_data_pre(const uint8_t *data, uint32_t n)
 {
     r_cand = 0;
     if (!r_pend) return;
@@ -113,14 +117,14 @@ void ff12_cchar_data_pre(const uint8_t *data, uint32_t n)
 }
 /* --cchar3b: 1 if ff12_cchar_data_pre would read the VIF state for these data (a candidate chunk: it must see the
    commands before it run); 0: it only drops the pending REF */
-int ff12_cchar_data_wants(const uint8_t *data, uint32_t n)
+FF12_HOT int ff12_cchar_data_wants(const uint8_t *data, uint32_t n)
 {
     if (!r_pend || n != r_qwc || n < 4) return 0;
     const u32 *w = (const u32 *)data;
     u32 c1 = (w[1] >> 24) & 0x7F;
     return w[0] == 0x01000104u && (c1 == 0x68 || c1 == 0x6C);
 }
-void ff12_cchar_data_post(void)
+FF12_HOT void ff12_cchar_data_post(void)
 {
     if (!r_cand) return;
     r_cand = 0;

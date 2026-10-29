@@ -28,6 +28,11 @@ enum {
     V1P_N2SETUP,    /* render mode 2 (ff12_native2.c m2_exec): setup */
     V1P_N2SKIN,     /*   skinning */
     V1P_N2STRIP,    /*   the strip loop / lighting (its submits and kicks are NATSUB / PATH1 / DIRECT) */
+    V1P_GFXDO,      /* ff12_gfx_do's own part (an item's entry: the vblank check, hooks, debug checks) */
+    V1P_C3B,        /* --cchar3b: a compacted chunk's record, its own part (sub-items, the stream's words gathered) */
+    V1P_C3REP,      /* --cchar3: a stored payload's record, its own part (the store copy at a DEF) */
+    V1P_CCHAR,      /* --cchar (M1): the chunk hooks (unused: a zone per hook call cost more than the hooks) */
+    V1P_CENV,       /* --cenv: an env mesh's record (draw: batches tested, B2 / strips handed on) */
     V1P_NFIXED      /* then the programs' slots */
 };
 
@@ -52,5 +57,27 @@ static inline void ff12_v1p_prog_end(const int *prev) { if (*prev >= 0) ff12_v1p
 #define V1P_PROG(img, addr) \
     int v1p_prog __attribute__((cleanup(ff12_v1p_prog_end))) = ff12_v1p_act ? ff12_v1p_prog_enter(img, addr) : -1
 int ff12_v1p_parse(const char *s);                 /* --vif1prof's value; 0: not understood */
+
+/* debug --v1mem N (Vita; ff12_v1p.c, vita/ff12_gfxq.c): 1 ring stats per 100 vblanks (V1MEM lines), 2 each ring-1
+   record read once before its work (timed: its bytes' memory cost), 4 --vif1prof on the PMU (cycles + events per zone),
+   8 the touch with PLD ahead. The PMU: usable when the kernel lets user mode (PMUSERENR.EN) - probed, logged. */
+extern int ff12_v1mem, ff12_pmu_ok;
+/* bytes the VIF1 side read by kind (always counted): 0 --cchar3 store replays, 1 --cenv replays from EE RAM, 2 DIRECT
+   data, 3 UNPACK source data, 4 MPG data */
+extern uint64_t ff12_v1mem_b[5];
+#define FF12_PMU_NEV 6
+uint32_t ff12_pmu_init(void);                      /* on the core to count (the VIF1 thread); returns PMUSERENR */
+const char *ff12_pmu_name(int k);
+#ifdef HLE_VITA
+static inline uint32_t ff12_pmu_cc(void) { uint32_t c; __asm__ volatile("mrc p15, 0, %0, c9, c13, 0" : "=r"(c)); return c; }
+static inline void ff12_pmu_read(uint32_t e[FF12_PMU_NEV])
+{
+    for (uint32_t k = 0; k < FF12_PMU_NEV; k++) {
+        __asm__ volatile("mcr p15, 0, %0, c9, c12, 5" :: "r"(k));
+        __asm__ volatile("isb");
+        __asm__ volatile("mrc p15, 0, %0, c9, c13, 2" : "=r"(e[k]));
+    }
+}
+#endif
 
 #endif

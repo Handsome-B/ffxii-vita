@@ -8,9 +8,12 @@
 #include <stdlib.h>
 #include <string.h>
 #include "hle.h"
+#include "ff12_hot.h"
 #include "ff12_defaults.h"
 #include "ff12_cenv.h"
 #include "ff12_cchar3.h"
+#include "ff12_intake.h"
+#include "ff12_v1p.h"
 #include "ff12_icount.h"
 
 typedef uint32_t u32;
@@ -370,18 +373,73 @@ static uint8_t *store_alloc(size_t sz, const char *name)
 }
 void ff12_gfx_do(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n, uint64_t frame);
 extern ptrdiff_t ff12_gfx_src_delta;               /* (pack_main.c: the data's EE address minus the bytes' address) */
-static void replay(const uint8_t *p, u32 addr, u32 n, uint64_t frame)
+
+/* --vif1cut 1 (ff12_cchar3.h): the stored payloads' content serials, by store offset (per instance; cleared at the
+   store's reset: offsets are reused after it) */
+int ff12_vif1cut_opt = -1;
+int ff12_vc_hooks;
+static int vc_state = -1;
+uint64_t ff12_vc_st[8];
+FF12_HOT int ff12_vif1cut(void)
+{
+    if (vc_state >= 0) return vc_state;
+    const char *e = getenv("FF12_VIF1CUT");
+    int m = ff12_vif1cut_opt >= 0 ? ff12_vif1cut_opt : e ? atoi(e) : FF12_DEF_VIF1CUT;
+    vc_state = m < 0 ? 0 : m;
+    ff12_vc_hooks = (vc_state & VC_HOOKS) != 0;
+    if (vc_state)
+        LOG("VIF1CUT: --vif1cut %d:%s\n", vc_state, vc_state & VC_C3SER ? " the --cchar3 / --uicache stored payloads "
+            "replayed as named chunks (--intake compares and MPG memcmps of unchanged ones skipped)" : "");
+    return vc_state;
+}
+#define VS_N C3_TN                                 /* (an epoch holds fewer entries than the game's table: C3_TN / 2) */
+static struct { u32 off1, ser; } vs_tab[2][VS_N];  /* off1: offset + 1 (0 free) */
+static u32 vs_next = 0x80000000u;                  /* (the game's thread's serials count up from 1: never this high) */
+static u32 vs_slot(u32 off) { u32 h = (off >> 4) * 0x9E3779B1u; return (h >> 16) & (VS_N - 1); }
+static u32 vs_def(int i, u32 off)
+{
+    u32 s = vs_slot(off);
+    for (u32 k = 0; k < VS_N; k++, s = (s + 1) & (VS_N - 1))
+        if (!vs_tab[i][s].off1 || vs_tab[i][s].off1 == off + 1) {
+            if (++vs_next == 0) vs_next = 0x80000000u;
+            vs_tab[i][s].off1 = off + 1;
+            vs_tab[i][s].ser = vs_next;
+            return vs_next;
+        }
+    return 0;
+}
+static u32 vs_get(int i, u32 off)
+{
+    u32 s = vs_slot(off);
+    for (u32 k = 0; k < VS_N; k++, s = (s + 1) & (VS_N - 1)) {
+        if (!vs_tab[i][s].off1) return 0;
+        if (vs_tab[i][s].off1 == off + 1) return vs_tab[i][s].ser;
+    }
+    return 0;
+}
+FF12_HOT static void replay_ser(const uint8_t *p, u32 addr, u32 n, uint64_t frame, u32 ser)
 {
     ptrdiff_t was = ff12_gfx_src_delta;
     ff12_gfx_src_delta = (ptrdiff_t)((intptr_t)(hle_ram + addr) - (intptr_t)p);
-    ff12_gfx_do(1, NULL, p, n, frame);
+    { extern int ff12_v1mem; extern uint64_t ff12_v1mem_b[5];
+      if (ff12_v1mem) { ff12_v1mem_b[0] += 16u * n; if (ff12_v1mem & 32) { extern void ff12_v1mem_touch(const void *, uint32_t); ff12_v1mem_touch(p, 16u * n); } } }   /* (debug --v1mem) */
+    if (ser) {                                     /* (--vif1cut 1: the payload as a named chunk; none is current here:
+                                                      every item that names one clears it after itself) */
+        ff12_vc_st[0]++;
+        ff12_vc_st[1] += 16u * n;
+        ff12_chunk_cur(ser, p, 16u * n);
+        ff12_gfx_do(1, NULL, p, n, frame);
+        ff12_chunk_cur(0, NULL, 0);
+    } else ff12_gfx_do(1, NULL, p, n, frame);
     ff12_gfx_src_delta = was;
 }
-int ff12_cchar3_rec(const void *rec, uint32_t nb, uint64_t frame)
+static void replay(const uint8_t *p, u32 addr, u32 n, uint64_t frame) { replay_ser(p, addr, n, frame, 0); }
+FF12_HOT int ff12_cchar3_rec(const void *rec, uint32_t nb, uint64_t frame)
 {
     const C3Rec *r = (const C3Rec *)rec;
     if (r->kind == CR_C3B) return ff12_cchar3b_rec(rec, nb, frame);
     if (r->kind < CR_C3DEF || r->kind > CR_UCRESET) return 0;
+    V1P_SCOPE(V1P_C3REP);                          /* (--vif1prof) */
     const int i = r->kind >= CR_UCDEF;             /* the instance */
     const u32 kind = r->kind - (i ? (u32)(CR_UCDEF - CR_C3DEF) : 0u);
     uint64_t *v = vc[i];
@@ -393,21 +451,26 @@ int ff12_cchar3_rec(const void *rec, uint32_t nb, uint64_t frame)
     }
     size_t bytes = 16u * (size_t)r->n;
     const uint8_t *d = (const uint8_t *)(r + 1);
-    if (kind == CR_C3RESET) { v[V_RESET]++; return 1; }
+    if (kind == CR_C3RESET) {
+        v[V_RESET]++;
+        if (ff12_vif1cut() & VC_C3SER) memset(vs_tab[i], 0, sizeof vs_tab[i]);   /* (offsets are reused from here) */
+        return 1;
+    }
     if ((size_t)r->off + bytes > store_cap[i] || (kind != CR_C3REF && nb < sizeof *r + bytes)) {
         v[V_BAD]++;                                /* (never: the game's thread keeps the offsets inside the store) */
         return 1;
     }
     uint8_t *s = store[i] + r->off;
+    const int vc = ff12_vif1cut() & VC_C3SER;
     switch (kind) {
     case CR_C3DEF:
         memcpy(s, d, bytes);
         v[V_DEF]++;
-        replay(s, r->addr, r->n, frame);
+        replay_ser(s, r->addr, r->n, frame, vc ? vs_def(i, r->off) : 0);
         break;
     case CR_C3REF:
         v[V_REF]++;
-        replay(s, r->addr, r->n, frame);
+        replay_ser(s, r->addr, r->n, frame, vc ? vs_get(i, r->off) : 0);
         break;
     case CR_C3CHK:
         if (memcmp(s, d, bytes)) {
@@ -447,6 +510,11 @@ static void cost_line(int i)                       /* the deciding cost per take
 void ff12_cchar3_report(void)
 {
     ff12_cchar3b_report();
+    if (ff12_vc_st[0])
+        LOG("VIF1CUT f%llu: stored payloads replayed as named chunks %llu (%.1f MB); MPG compares skipped %llu (%.1f MB)%s\n",
+            (unsigned long long)hle_frame, (unsigned long long)ff12_vc_st[0], ff12_vc_st[1] / 1048576.0,
+            (unsigned long long)ff12_vc_st[2], ff12_vc_st[3] / 1048576.0,
+            ff12_vc_st[6] ? " - CHECK: MPG MISMATCHES" : "");
     if (m_state > 0) cost_line(0);
     if (u_state > 0) cost_line(1);
     const uint64_t *gc = cc[0].gc, *v = vc[0];
