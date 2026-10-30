@@ -861,6 +861,14 @@ void ff12_bcbench_run(const uint8_t *boxes, uint32_t n)
         (unsigned long long)(t3 - t2), (unsigned long long)(t4 - t3), (unsigned long long)(t5 - t4),
         (unsigned long long)(t6 - t5), (unsigned long long)acc);
 }
+/* --nvis 16 (ff12_ncull.c): one box's code (as vi01's) with the corner selectors given (VU 0-7 as the cull saw them) */
+uint32_t ff12_vu0cull_code1(const uint8_t *box, const uint8_t *sel)
+{
+    float s[8][3];
+    for (int k = 0; k < 8; k++)
+        for (int l = 0; l < 3; l++) { uint32_t v; memcpy(&v, sel + 16 * k + 4 * l, 4); s[k][l] = CL(v); }
+    return box_code(box, s);
+}
 uint32_t ff12_vu0cull_vi01(const uint8_t *boxes, uint32_t n, uint32_t known, uint32_t kcodes)
 {
     const uint8_t *vm = rt_vu0_mem;

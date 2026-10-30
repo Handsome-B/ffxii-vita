@@ -256,7 +256,7 @@ static void report(void)
                                             "box codes", "sends", "last group", "begin", "textures", "meshes", "items", "record", "side effects",
                                             "nchar build", "nchar helpers", "nchar record", "nchar put",
                                             "nanim head", "nanim load", "nanim math", "nanim anim",
-                                            "nanim guest", "nanim euler"};
+                                            "nanim guest", "nanim euler", "nvis"};
         int ns[EEP_NSUB] = {0}, nn[EEP_NSUB] = {0};
         for (int i = 0; i < nsmp; i++) {
             if (smp[i].zone == 6 && smp[i].sub < EEP_S_NC_SETUP) ns[smp[i].sub]++;

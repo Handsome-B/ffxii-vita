@@ -74,9 +74,9 @@ static void st_log(void)
         (unsigned long long)st[S_AGAIN], (unsigned long long)st[S_FB_SPECIAL], (unsigned long long)st[S_FB_ENTRY],
         (unsigned long long)st[S_FB_MESH], (unsigned long long)st[S_FB_TEX]);
 #ifndef HLE_VITA
-    LOG("NENV f%llu: host time (ms): begin %.1f, textures %.1f, meshes %.1f, items %.1f, record %.1f, side %.1f\n",
+    LOG("NENV f%llu: host time (ms): begin %.1f, textures %.1f, meshes %.1f, items %.1f, record %.1f, side %.1f, nvis %.1f\n",
         (unsigned long long)hle_frame, ne_ns[EEP_S_NE_BEGIN] / 1e6, ne_ns[EEP_S_NE_TEX] / 1e6, ne_ns[EEP_S_NE_MESH] / 1e6,
-        ne_ns[EEP_S_NE_ITEM] / 1e6, ne_ns[EEP_S_NE_EMIT] / 1e6, ne_ns[EEP_S_NE_SIDE] / 1e6);
+        ne_ns[EEP_S_NE_ITEM] / 1e6, ne_ns[EEP_S_NE_EMIT] / 1e6, ne_ns[EEP_S_NE_SIDE] / 1e6, ne_ns[EEP_S_NE_VIS] / 1e6);
 #endif
     if (vt_n)
         LOG("NENV f%llu: the original's cost: %llu passes, vtime %.0f cycles / pass, back-edges %.0f / pass; items "
@@ -131,6 +131,13 @@ static void charge_n(R5900Ctx *c, uint64_t milli)
 }
 static void charge(R5900Ctx *c, uint32_t listed, uint32_t drawn)
 {
+#ifndef HLE_VITA
+    {   /* host debug FF12_NENV_CHARGEALL=1: every listed item charged as drawn (runs whose visibility differs keep step) */
+        static int ca = -1;
+        if (ca < 0) { const char *e = getenv("FF12_NENV_CHARGEALL"); ca = e ? atoi(e) : 0; }
+        if (ca) drawn = listed;
+    }
+#endif
     charge_n(c, NENV_VT_BASE + (uint64_t)NENV_VT_LISTED * listed + (uint64_t)NENV_VT_DRAWN * drawn);
 }
 static void charge_items(R5900Ctx *c, uint32_t drawn) { charge_n(c, (uint64_t)NENV_VT_DRAWN * drawn); }
@@ -251,9 +258,27 @@ static uint32_t morph_dyn(uint32_t mesh, uint32_t ctrl)
 }
 
 /* the pass: 1 = drawn here (--nenv 1), 0 = the original runs (a fallback, or --nenv 2) */
+extern int ff12_nvis;
+void ff12_nvis_begin(R5900Ctx *c, uint32_t obj);
+int ff12_nvis_fast(uint32_t ix, uint32_t item, uint32_t inst, uint32_t mtab, uint32_t mats);
+long long ff12_nvisprof;
+uint64_t hle_plat_pace_now_us(void);
+uint32_t ff12_nvis_cs(void);
 int ff12_nenv_draw(R5900Ctx *c, uint32_t obj, uint32_t pass)
 {
     int mode = ff12_nenv_mode();
+#ifndef HLE_VITA
+    {   /* (host: draws of a pass per cull) */
+        static uint32_t lcs[2], lobj[2], again, tot; static uint64_t lra;
+        uint32_t cs = ff12_nvis_cs();
+        tot++;
+        if (pass < 2 && cs && lcs[pass] == cs && lobj[pass] == obj && again++ < 10)
+            LOG("NENV f%llu: pass %u of obj %08x drawn again without a cull (ra %08llx, before %08llx; %u of %u)\n", (unsigned long long)hle_frame, pass, obj,
+                (unsigned long long)c->r[31].d[0], (unsigned long long)lra, again, tot);
+        if (pass < 2) { lcs[pass] = cs; lobj[pass] = obj; }
+        lra = c->r[31].d[0];
+    }
+#endif
 #ifndef HLE_VITA
     {   /* host debug FF12_NENV_DUMP=<frame>:<dir>: guest RAM and the scratchpad at the first env pass from that frame */
         static long long df = -2; static char dd[256];
@@ -308,6 +333,25 @@ int ff12_nenv_draw(R5900Ctx *c, uint32_t obj, uint32_t pass)
     const uint32_t itab = gw(obj + 0x12c), mtab = gw(obj + 0x130), itb = gw(obj + 0x150), mats = gw(obj + 0x158);
     const uint32_t ntab = gw(obj + 0x148), stab = gw(obj + 0x15c);
     uint32_t drawn = 0, why = ~0u;
+    const int nv16 = (ff12_nvis & 16) != 0;       /* --nvis 16: the cull wrote no codes; visibility decided here */
+    if (nv16) ff12_nvis_begin(c, obj);
+    if (nv16 && ff12_nvisprof < 0 && (long long)hle_frame >= -ff12_nvisprof) {   /* --nvisprof -F (debug): one pass's calls
+                                                      timed as a whole, cold then warm (no timer between calls) */
+        ff12_nvisprof = 0;
+        uint64_t t[4]; uint32_t nl = 0, cul = 0;
+        for (int r = 0; r < 3; r++) {
+            t[r] = hle_plat_pace_now_us();
+            for (uint32_t i = 0; i < count; i++) {
+                if (((gh(codes + 2 * (i >> 3)) >> (2 * (i & 7))) & 3) >= 2) continue;
+                const uint32_t ix = gh(items + 2 * i);
+                int v = ff12_nvis_fast(ix, itab + 48 * ix, itb + 96 * ix, mtab, mats);
+                if (!r) { nl++; cul += !v; }
+            }
+        }
+        t[3] = hle_plat_pace_now_us();
+        LOG("NVISPROF2 f%llu: pass of %u listed (%u culled): run 1 (cold) %.3f us a call, run 2 %.3f, run 3 %.3f\n",
+            (unsigned long long)hle_frame, nl, cul, (double)(t[1] - t[0]) / nl, (double)(t[2] - t[1]) / nl, (double)(t[3] - t[2]) / nl);
+    }
     for (int again = 0; again < 2; again++) {
         uint64_t resets = ff12_cenv_resets();
         r_n = r_nm = r_nl = 0;
@@ -326,8 +370,26 @@ int ff12_nenv_draw(R5900Ctx *c, uint32_t obj, uint32_t pass)
         for (uint32_t i = 0; i < count; i++) {
             uint32_t code = (gh(codes + 2 * (i >> 3)) >> (2 * (i & 7))) & 3;
             if (code >= 2) continue;
-            drawn++;
             const uint32_t idx = gh(items + 2 * i), item = itab + 48 * idx, inst = itb + 96 * idx;
+            if (nv16) {
+                NE(EEP_S_NE_VIS);
+                if (ff12_nvisprof > 0 && (long long)hle_frame >= ff12_nvisprof) {   /* --nvisprof F (debug): 200 passes' calls timed */
+                    static uint64_t pus, pn, pz, pcul, pass0;
+                    static uint32_t lastser;
+                    uint64_t t0 = hle_plat_pace_now_us();
+                    int v = ff12_nvis_fast(idx, item, inst, mtab, mats);
+                    uint64_t t1 = hle_plat_pace_now_us();
+                    uint64_t t2 = hle_plat_pace_now_us();
+                    pus += t1 - t0; pz += t2 - t1; pn++; pcul += !v;
+                    if (serial != lastser) { lastser = serial; if (++pass0 > 100) {
+                        LOG("NVISPROF f%llu: %llu calls (culled %llu) in 100 passes: %.3f us a call (timer pair %.3f us)\n",
+                            (unsigned long long)hle_frame, (unsigned long long)pn, (unsigned long long)pcul, (double)(pus - pz) / pn, (double)pz / pn);
+                        ff12_nvisprof = 0; } }
+                    if (!v) continue;
+                } else
+                if (!ff12_nvis_fast(idx, item, inst, mtab, mats)) continue;
+            }
+            drawn++;
             for (uint32_t j = i + 1; j < count && j < i + 16; j++)   /* (the next drawn item's records, ahead of use) */
                 if (((gh(codes + 2 * (j >> 3)) >> (2 * (j & 7))) & 3) < 2) {
                     uint32_t nx = gh(items + 2 * j);
@@ -548,6 +610,32 @@ hybrid:
     st[S_NATIVE]++;
     charge(c, count, drawn);
     NE0(eep0);
+#ifndef HLE_VITA
+    {   /* host debug FF12_NCULL_SCRAMBLE=<bits>: after this pass's native draw, the cull's outputs changed (who else reads
+           them?): 1 this pass's list (index ^ 1), 2 its items' instance +0x58 (^ 0x40: the next node matrix), 4 the LOD
+           cache (obj +340, all groups: -2), 8 the last item seen per node group (G + 1076: ^ 1), 16 the node depth
+           bytes (material +192 tables of this pass's items: ^ 3), 32 this pass's count (+0x08 of the list: 0) */
+        static int sm = -1;
+        if (sm < 0) { const char *e = getenv("FF12_NCULL_SCRAMBLE"); sm = e ? atoi(e) : 0; }
+        if (sm) {
+            if (sm & 2) for (uint32_t i = 0; i < count; i++) { uint32_t ix = gh(items + 2 * i); sw_(itb + 96 * ix + 0x58, gw(itb + 96 * ix + 0x58) ^ 0x40); }
+            if (sm & 16) for (uint32_t i = 0; i < count; i++) {   /* (as the cull indexes them: fl bit 30 items) */
+                uint32_t ix = gh(items + 2 * i), it = itab + 48 * ix, mt = mats + 208 * gh(it + 20), tb = gw(mt + 192);
+                if (!(gw(it + 12) & 0x40000000u) || !tb) continue;
+                int32_t a3 = (int16_t)gh(gw(obj + 328) + ((uint32_t)gh(it + 2) << 4) + 2);
+                if (a3 >= 0) sb_(tb + (uint32_t)a3, gb(tb + (uint32_t)a3) ^ 3);
+            }
+            if (sm & 64) for (uint32_t i = 0; i < count; i++) {   /* (the instance's own matrix: animated, billboards) */
+                uint32_t ix = gh(items + 2 * i), in = itb + 96 * ix;
+                if (gw(in + 0x58) == in) sw_(in + 48, u32f(f32(gw(in + 48)) + 1.0f));
+            }
+            if (sm & 1) for (uint32_t i = 0; i < count; i++) sh_(items + 2 * i, gh(items + 2 * i) ^ 1);
+            if (sm & 4) { int32_t nl = (int32_t)gw(obj + 292); uint32_t p = gw(obj + 340); for (int32_t k = 0; k < nl && k < 4096; k++) sw_(p + 4 * (uint32_t)k, 0xFFFFFFFEu); }
+            if (sm & 8) for (uint32_t k = 0; k < 32; k++) sh_(0x004a7e00u + 1076 + 2 * k, gh(0x004a7e00u + 1076 + 2 * k) ^ 1);
+            if (sm & 32) sw_(list + 8, 0);
+        }
+    }
+#endif
 #ifndef HLE_VITA
     {   /* host debug FF12_NENV_SCRAMBLE=1: the pass's visibility halfwords overwritten after use (who else reads them?) */
         static int sc = -1;

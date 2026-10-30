@@ -197,6 +197,36 @@ static uint32_t xf_w(R5900Ctx *c, uint32_t ma)
     st_lazy++;
     const uint32_t w24 = c->vu0.vf[24].w[3], w25 = c->vu0.vf[25].w[3], w26 = c->vu0.vf[26].w[3], w27 = c->vu0.vf[27].w[3];
     uint32_t r[4];
+    extern int ff12_nvis;
+    if (ff12_nvis & 64) {                          /* --nvis 64: w = 0 r0 + 0 r1 + 0 r2 + 1 r3 is r3 but for the sign of
+                                                      a zero (the VU adds no rounding to a zero; no overflow): the
+                                                      callers only compare it (FLT), which sees no zero's sign */
+        uint32_t a = vu0_fmac1(VU0_MUL, 0u, w24, m[3].w[0], 0, 0);
+        a = vu0_fmac1(VU0_MADD, a, w25, m[3].w[1], 0, 0);
+        a = vu0_fmac1(VU0_MADD, a, w26, m[3].w[2], 0, 0);
+        a = vu0_fmac1(VU0_MADD, a, w27, m[3].w[3], 0, 0);
+#ifndef HLE_VITA
+        {   /* (host: the full chain's w against it, every transform) */
+            static uint64_t nchk, nbad;
+            uint32_t q[4];
+            for (int j = 0; j < 4; j++) {
+                uint32_t b = vu0_fmac1(VU0_MUL, 0u, w24, m[j].w[0], 0, 0);
+                b = vu0_fmac1(VU0_MADD, b, w25, m[j].w[1], 0, 0);
+                b = vu0_fmac1(VU0_MADD, b, w26, m[j].w[2], 0, 0);
+                q[j] = vu0_fmac1(VU0_MADD, b, w27, m[j].w[3], 0, 0);
+            }
+            uint32_t b = vu0_fmac1(VU0_MUL, 0u, q[0], 0u, 0, 0);
+            b = vu0_fmac1(VU0_MADD, b, q[1], 0u, 0, 0);
+            b = vu0_fmac1(VU0_MADD, b, q[2], 0u, 0, 0);
+            b = vu0_fmac1(VU0_MADD, b, q[3], 0x3F800000u, 0, 0);
+            nchk++;
+            if ((b & 0x7FFFFFFFu) != (a & 0x7FFFFFFFu) || ((b & 0x7FFFFFFFu) && b != a)) { if (nbad++ < 10) LOG("XFW check: %08x full, %08x short\n", b, a); }
+            if ((nchk & 0x3FFFF) == 0) LOG("XFW check: %llu transforms, %llu differ\n", (unsigned long long)nchk, (unsigned long long)nbad);
+        }
+#endif
+        NSUB(sub);
+        return a;
+    }
     for (int j = 0; j < 4; j++) {                  /* lane w of VF04+j: the same MUL / MADD chain as vu0_fmac's */
         uint32_t a = vu0_fmac1(VU0_MUL, 0u, w24, m[j].w[0], 0, 0);
         a = vu0_fmac1(VU0_MADD, a, w25, m[j].w[1], 0, 0);
@@ -563,6 +593,19 @@ static void dl_flush(R5900Ctx *c)
             uint32_t a = e->dst + 16 * q, i = ((a - 0x70000000u) & (HLE_SPR_SIZE - 1)) >> 4;
             if (dl_seen[i]) continue;
             dl_seen[i] = 1;
+#ifndef HLE_VITA
+            {   /* host debug FF12_NVIS_REPLAY=<lo>:<hi> (hex scratchpad offsets): only those quadwords replayed */
+                static int rl = -1; static unsigned rlo, rhi;
+                if (rl < 0) { const char *e = getenv("FF12_NVIS_REPLAY"); rl = e && sscanf(e, "%x:%x", &rlo, &rhi) == 2; }
+                if (rl && !(16 * i >= rlo && 16 * i < rhi)) continue;
+                static int sk = -1; static unsigned slo, shi;   /* FF12_NVIS_SKIP=<lo>:<hi>: those not replayed */
+                if (sk < 0) { const char *e = getenv("FF12_NVIS_SKIP"); sk = e && sscanf(e, "%x:%x", &slo, &shi) == 2; }
+                if (sk && 16 * i >= slo && 16 * i < shi) continue;
+                static unsigned mn = ~0u, mx;
+                if (16 * i < mn) mn = 16 * i;
+                if (16 * i > mx) { mx = 16 * i; if ((mx & 0xFF) == 0) LOG("NVIS replay range %x..%x\n", mn, mx); }
+            }
+#endif
             uint8_t *d = (uint8_t *)hptr(a, 16);
             if (!d) continue;
             if (e->val) memcpy(d, e->v, 16);
@@ -573,9 +616,264 @@ static void dl_flush(R5900Ctx *c)
     st_dl_w += dl_n;
     dl_n = 0;
 }
+
+/* --nvis 8: the box as a world-space oriented box (centre P, half axes H[k] = W column k x half extent k): each clip
+   plane's exact separation test (an OBB against a plane is exact up to rounding), so only boxes that truly cross a
+   plane (or w = 0) go to the exact test. 1: made */
+static int obb_world(const uint8_t *wq, const uint8_t *bq, float P[3], float H[9])
+{
+    float w[4][4], mn[3], mx[3];
+    memcpy(w, wq, 64); memcpy(mn, bq, 12); memcpy(mx, bq + 16, 12);
+    if (w[0][3] != 0.0f || w[1][3] != 0.0f || w[2][3] != 0.0f || w[3][3] != 1.0f) return 0;
+    float c[3], e[3];
+    for (int k = 0; k < 3; k++) { c[k] = 0.5f * (mn[k] + mx[k]); e[k] = 0.5f * (mx[k] - mn[k]); }
+    float s = 0.0f;
+    for (int k = 0; k < 3; k++) {
+        P[k] = w[0][k] * c[0] + w[1][k] * c[1] + w[2][k] * c[2] + w[3][k];
+        for (int j = 0; j < 3; j++) { H[3 * j + k] = w[j][k] * e[j]; s += fabsf(H[3 * j + k]); }
+        s += fabsf(P[k]);
+    }
+    return s < 1e30f;
+}
+/* the code from the oriented box and the material matrix; -1: the exact test decides */
+static int obb_test(const uint8_t *aq, const float P[3], const float H[9])
+{
+    float a[4][4];
+    memcpy(a, aq, 64);
+    const float rw[4] = {a[0][3], a[1][3], a[2][3], a[3][3]};
+#define OB_R(n0, n1, n2) (fabsf((n0) * H[0] + (n1) * H[1] + (n2) * H[2]) + fabsf((n0) * H[3] + (n1) * H[4] + (n2) * H[5]) + \
+                          fabsf((n0) * H[6] + (n1) * H[7] + (n2) * H[8]))
+    float dw = rw[0] * P[0] + rw[1] * P[1] + rw[2] * P[2] + rw[3], rr = OB_R(rw[0], rw[1], rw[2]);
+    float mag = fabsf(rw[0] * P[0]) + fabsf(rw[1] * P[1]) + fabsf(rw[2] * P[2]) + fabsf(rw[3]) + rr;
+    float ws;
+    if (dw - rr > mag * (1.0f / 65536.0f)) ws = 1.0f;
+    else if (dw + rr < -mag * (1.0f / 65536.0f)) ws = -1.0f;
+    else { st_sph[2]++; st_sph_why[6]++; return -1; }
+    int inside = 1;
+    for (int l = 0; l < 3; l++) {
+        const float rl[4] = {a[0][l], a[1][l], a[2][l], a[3][l]};
+        for (int sg = -1; sg <= 1; sg += 2) {
+            float n0 = sg * rl[0] - ws * rw[0], n1 = sg * rl[1] - ws * rw[1], n2 = sg * rl[2] - ws * rw[2], n3 = sg * rl[3] - ws * rw[3];
+            float d = n0 * P[0] + n1 * P[1] + n2 * P[2] + n3, r = OB_R(n0, n1, n2);
+            float m = (fabsf(rl[0] * P[0]) + fabsf(rl[1] * P[1]) + fabsf(rl[2] * P[2]) + fabsf(rl[3]) + mag + r) * (1.0f / 65536.0f);
+            if (d - r > m) return 3;
+            if (!(-d - r > m)) { if (inside) st_sph_why[2 * l + (sg > 0)]++; inside = 0; }
+        }
+    }
+#undef OB_R
+    if (inside) return 0;
+    st_sph[2]++;
+    return -1;
+}
+
+/* the same test four planes at a time (NEON intrinsics; the host: ff12_neonshim.h lane by lane), the planes made once
+   a call per material, the decisions by integer compares of the float bits (no VCMP + VMRS on the A9) */
+#if defined(__ARM_NEON)
+#include <arm_neon.h>
+#else
+#include "ff12_neonshim.h"
+#endif
+#undef SH                                   /* (the shim's helper macro; ncull's store again) */
+#define SH(a, v) rtx_sh(c, (uint32_t)(a), (uint16_t)(v))
+typedef struct { float px[2][8], py[2][8], pz[2][8], pw[2][8]; float rw[4]; uint32_t call, sk; float zs, zt, ze; } ObbMat;   /* [ws][plane]; sk: x / y / w columns' hash; z column = zs w + zt + e (|e|_1 = ze) */
+#define OM_N 1024
+static ObbMat *om;
+static uint32_t om_call;
+static const ObbMat *om_get(uint32_t matidx, const uint8_t *aq)
+{
+    if (!om) { om = calloc(OM_N, sizeof *om); if (!om) abort(); }
+    if (matidx >= OM_N) return NULL;
+    ObbMat *m = &om[matidx];
+    if (m->call == om_call) return m;
+    float a[4][4];
+    memcpy(a, aq, 64);
+    for (int q = 0; q < 4; q++) m->rw[q] = a[q][3];
+    for (int w = 0; w < 2; w++) {
+        const float ws = w ? -1.0f : 1.0f;
+        for (int k = 0; k < 8; k++) {
+            int pl = k < 6 ? k : k - 6, l = pl >> 1;   /* (planes 6, 7: repeats of 0, 1) */
+            float sg = (pl & 1) ? 1.0f : -1.0f;
+            m->px[w][k] = sg * a[0][l] - ws * a[0][3]; m->py[w][k] = sg * a[1][l] - ws * a[1][3];
+            m->pz[w][k] = sg * a[2][l] - ws * a[2][3]; m->pw[w][k] = sg * a[3][l] - ws * a[3][3];
+        }
+    }
+    {   /* (materials differ in the z column only, mostly: the side planes' key) */
+        uint32_t h = 2166136261u, v;
+        for (int q = 0; q < 4; q++) for (int l = 0; l < 4; l++) if (l != 2) { memcpy(&v, &a[q][l], 4); h = (h ^ v) * 16777619u; }
+        m->sk = h | 1u;
+        float ww = a[0][3] * a[0][3] + a[1][3] * a[1][3] + a[2][3] * a[2][3], zw = a[0][2] * a[0][3] + a[1][2] * a[1][3] + a[2][2] * a[2][3];
+        m->zs = ww > 0.0f ? zw / ww : 0.0f;
+        m->zt = a[3][2] - m->zs * a[3][3];
+        m->ze = fabsf(a[0][2] - m->zs * a[0][3]) + fabsf(a[1][2] - m->zs * a[1][3]) + fabsf(a[2][2] - m->zs * a[2][3]) +
+                fabsf(a[3][2] - m->zs * a[3][3] - m->zt);
+    }
+    m->call = om_call;
+    return m;
+}
+static inline int32_t fsign_pos(float x) { int32_t i; memcpy(&i, &x, 4); return i > 0; }   /* x > 0 (finite) */
+/* --nvis 16: the box's "outside" bit (code bit 1: all corners past one plane, |w| as VU CLIP) without w's sign: a
+   corner has l > |w| iff l - w > 0 and l + w > 0, so the box is outside +l iff min(l - w) > 0 and min(l + w) > 0
+   over its corners (= over the box: linear forms), both forms are planes of the ObbMat ([0]: l - w, [1]: l + w; the
+   same for -l). 3: outside (by a margin of 2^-16 of the magnitudes), 0: not outside (every plane has a form whose
+   min is below 0; cl: the cluster rule, whose max is: then every box inside the cluster is not outside), -1: the
+   margin decides (the exact code). h: 0 the side planes (x-, x+, y-, y+), 1 the z planes (and x again), 2 both */
+static int obb_c(const ObbMat *m, const float P[3], const float H[9], int h, int cl)
+{
+    const float *rw = m->rw;
+    float rr = fabsf(rw[0] * H[0] + rw[1] * H[1] + rw[2] * H[2]) + fabsf(rw[0] * H[3] + rw[1] * H[4] + rw[2] * H[5]) +
+               fabsf(rw[0] * H[6] + rw[1] * H[7] + rw[2] * H[8]);
+    float mag = fabsf(rw[0] * P[0]) + fabsf(rw[1] * P[1]) + fabsf(rw[2] * P[2]) + fabsf(rw[3]) + rr;
+    const int32x4_t z = vreinterpretq_s32_u32(vdupq_n_u32(0));
+    uint32x4_t out = vdupq_n_u32(0), in = vdupq_n_u32(~0u);
+    for (int hh = h == 1 ? 1 : 0; hh <= (h == 0 ? 0 : 1); hh++) {
+        uint32x4_t o = vdupq_n_u32(~0u), n = vdupq_n_u32(0);
+        for (int w = 0; w < 2; w++) {
+            const float32x4_t px = vld1q_f32(&m->px[w][4 * hh]), py = vld1q_f32(&m->py[w][4 * hh]);
+            const float32x4_t pz = vld1q_f32(&m->pz[w][4 * hh]), pw = vld1q_f32(&m->pw[w][4 * hh]);
+            float32x4_t d = vmlaq_n_f32(vmlaq_n_f32(vmlaq_n_f32(pw, px, P[0]), py, P[1]), pz, P[2]);
+            float32x4_t r = vabsq_f32(vmlaq_n_f32(vmlaq_n_f32(vmulq_n_f32(px, H[0]), py, H[1]), pz, H[2]));
+            r = vaddq_f32(r, vabsq_f32(vmlaq_n_f32(vmlaq_n_f32(vmulq_n_f32(px, H[3]), py, H[4]), pz, H[5])));
+            r = vaddq_f32(r, vabsq_f32(vmlaq_n_f32(vmlaq_n_f32(vmulq_n_f32(px, H[6]), py, H[7]), pz, H[8])));
+            float32x4_t mm = vaddq_f32(vaddq_f32(vabsq_f32(vmulq_n_f32(px, P[0])), vabsq_f32(vmulq_n_f32(py, P[1]))),
+                                       vaddq_f32(vabsq_f32(vmulq_n_f32(pz, P[2])), vabsq_f32(pw)));
+            mm = vmulq_n_f32(vaddq_f32(vaddq_f32(mm, r), vdupq_n_f32(mag)), 1.0f / 65536.0f);
+            float32x4_t lo = vsubq_f32(d, r), hi = vaddq_f32(d, r);   /* the form's min / max over the box */
+            o = vandq_u32(o, vcgtq_s32(vreinterpretq_s32_f32(vsubq_f32(lo, mm)), z));            /* min > m */
+            float32x4_t neg = vsubq_f32(vsubq_f32(vdupq_n_f32(0.0f), cl ? hi : lo), mm);                            /* -(min or max) > m */
+            n = vorrq_u32(n, vcgtq_s32(vreinterpretq_s32_f32(neg), z));
+        }
+        out = vorrq_u32(out, o);
+        in = vandq_u32(in, n);
+    }
+    uint32x2_t o2 = vorr_u32(vget_low_u32(out), vget_high_u32(out)), i2 = vand_u32(vget_low_u32(in), vget_high_u32(in));
+    if (vget_lane_u32(o2, 0) | vget_lane_u32(o2, 1)) return 3;
+    if (vget_lane_u32(i2, 0) & vget_lane_u32(i2, 1)) return 0;
+    return -1;
+}
+static int obb_test4(const ObbMat *m, const float P[3], const float H[9])
+{
+    const float *rw = m->rw;
+    float dw = rw[0] * P[0] + rw[1] * P[1] + rw[2] * P[2] + rw[3];
+    float rr = fabsf(rw[0] * H[0] + rw[1] * H[1] + rw[2] * H[2]) + fabsf(rw[0] * H[3] + rw[1] * H[4] + rw[2] * H[5]) +
+               fabsf(rw[0] * H[6] + rw[1] * H[7] + rw[2] * H[8]);
+    float mag = fabsf(rw[0] * P[0]) + fabsf(rw[1] * P[1]) + fabsf(rw[2] * P[2]) + fabsf(rw[3]) + rr;
+    float e = mag * (1.0f / 65536.0f);
+    int w;
+    if (fsign_pos(dw - rr - e)) w = 0;
+    else if (fsign_pos(-dw - rr - e)) w = 1;
+    else { st_sph[2]++; st_sph_why[6]++; return -1; }
+    const int32x4_t z = vreinterpretq_s32_u32(vdupq_n_u32(0));
+    uint32x4_t out = vdupq_n_u32(0), in = vdupq_n_u32(~0u);
+    for (int h = 0; h < 2; h++) {
+        const float32x4_t px = vld1q_f32(&m->px[w][4 * h]), py = vld1q_f32(&m->py[w][4 * h]);
+        const float32x4_t pz = vld1q_f32(&m->pz[w][4 * h]), pw = vld1q_f32(&m->pw[w][4 * h]);
+        float32x4_t d = vmlaq_n_f32(vmlaq_n_f32(vmlaq_n_f32(pw, px, P[0]), py, P[1]), pz, P[2]);
+        float32x4_t r = vabsq_f32(vmlaq_n_f32(vmlaq_n_f32(vmulq_n_f32(px, H[0]), py, H[1]), pz, H[2]));
+        r = vaddq_f32(r, vabsq_f32(vmlaq_n_f32(vmlaq_n_f32(vmulq_n_f32(px, H[3]), py, H[4]), pz, H[5])));
+        r = vaddq_f32(r, vabsq_f32(vmlaq_n_f32(vmlaq_n_f32(vmulq_n_f32(px, H[6]), py, H[7]), pz, H[8])));
+        float32x4_t mm = vaddq_f32(vaddq_f32(vabsq_f32(vmulq_n_f32(px, P[0])), vabsq_f32(vmulq_n_f32(py, P[1]))),
+                                   vaddq_f32(vabsq_f32(vmulq_n_f32(pz, P[2])), vabsq_f32(pw)));
+        mm = vmulq_n_f32(vaddq_f32(vaddq_f32(mm, r), vdupq_n_f32(mag)), 1.0f / 65536.0f);
+        float32x4_t o = vsubq_f32(vsubq_f32(d, r), mm);
+        float32x4_t ni = vsubq_f32(vsubq_f32(vsubq_f32(vdupq_n_f32(0.0f), d), r), mm);
+        out = vorrq_u32(out, vcgtq_s32(vreinterpretq_s32_f32(o), z));
+        in = vandq_u32(in, vcgtq_s32(vreinterpretq_s32_f32(ni), z));
+    }
+    uint32x2_t o2 = vorr_u32(vget_low_u32(out), vget_high_u32(out)), i2 = vand_u32(vget_low_u32(in), vget_high_u32(in));
+    if (vget_lane_u32(o2, 0) | vget_lane_u32(o2, 1)) return 3;
+    if (vget_lane_u32(i2, 0) & vget_lane_u32(i2, 1)) return 0;
+    st_sph[2]++;
+    return -1;
+}
+
+/* the compact form: one record a group (its writes are known from it: header, per item material (when its slot
+   changed) / world matrix / box, tail, the two closing quadwords), replayed the same way (in reverse, each quadword once) */
+typedef struct { uint32_t t1, p1, p2, s0, mat[8], wm[8], box[8]; uint16_t ix[8]; } GLog;   /* (wm 0: from ix at the flush) */
+static uint32_t gl_items, gl_insts, gl_otab;   /* (--nvis 16: the call's tables for those) */
+static GLog *gl;
+static uint64_t st_gl_lazy, st_gl_early;
+static uint32_t gl_seen_n;
+static uint32_t gl_n, gl_cap;
+static GLog *gl_new(void)
+{
+    if (gl_n == gl_cap) { gl_cap = gl_cap ? 2 * gl_cap : 1024; gl = realloc(gl, gl_cap * sizeof *gl); if (!gl) abort(); }
+    return &gl[gl_n++];
+}
+static inline void gl_put(R5900Ctx *c, uint32_t a, const uint32_t *v, uint32_t src)   /* one quadword: value or copy */
+{
+    uint32_t i = ((a - 0x70000000u) & (HLE_SPR_SIZE - 1)) >> 4;
+    if (dl_seen[i]) return;
+    dl_seen[i] = 1;
+    gl_seen_n++;
+    uint8_t *d = (uint8_t *)hptr(a, 16);
+    if (!d) return;
+    if (v) memcpy(d, v, 16);
+    else { const uint8_t *s = hptr(src, 16); if (s) memcpy(d, s, 16); else qcopy(c, a, src); }
+    st_dl_q++;
+}
+static void gl_flush(R5900Ctx *c)
+{
+    if (!gl_n) return;
+    memset(dl_seen, 0, sizeof dl_seen);
+    /* (every write lies in [t1, t1 + its length + the closing pair) of a group: with the groups' starts few, the
+       union is those ranges; once all of it is written, the older groups change nothing) */
+    uint32_t bs[4], bl[4], nb = 0, want = ~0u;
+    for (uint32_t g = 0; g < gl_n && nb <= 4; g++) {
+        uint32_t t1 = gl[g].t1, len = 10u * gl[g].s0 + 4u, k;   /* (the closing pair right after the group) */
+        for (k = 0; k < nb && bs[k] != t1; k++) {}
+        if (k == nb) { if (nb == 4) { nb = 5; break; } bs[nb] = t1; bl[nb++] = len; }
+        else if (len > bl[k]) bl[k] = len;
+    }
+    if (nb <= 4) {
+        want = 0;
+        for (uint32_t k = 0; k < nb; k++) want += bl[k];
+        for (uint32_t g = 0; g < gl_n && want != ~0u; g++) {   /* (the closing pair: inside a range, else no early end) */
+            for (int pp = 0; pp < 2; pp++) {
+                uint32_t a = pp ? gl[g].p2 : gl[g].p1, k;
+                for (k = 0; k < nb && !(a >= bs[k] && a < bs[k] + 16u * bl[k]); k++) {}
+                if (k == nb) { want = ~0u; break; }
+            }
+        }
+        for (uint32_t k = 0; k < nb && want != ~0u; k++)   /* (ranges must not overlap) */
+            for (uint32_t j = k + 1; j < nb; j++)
+                if (bs[k] < bs[j] + 16u * bl[j] && bs[j] < bs[k] + 16u * bl[k]) { want = ~0u; break; }
+    }
+    gl_seen_n = 0;
+    for (uint32_t g = gl_n; g-- > 0;) {
+        if (gl_seen_n == want) { st_gl_early++; break; }
+        const GLog *e = &gl[g];
+        const uint32_t s0 = e->s0, c2[4] = {0x70000000u, 0, 0, 0}, c1[4] = {0x10000000u, 0, 0, 0x10000000u};
+        const uint32_t tl[4] = {0, s0 | 0x04000000u, 0x14000000u, 0x10000000u};
+        const uint32_t hd[4] = {(10u * s0 + 2u) | 0x10000000u, 0, 0x01000404u, ((5u * s0) << 17) | 0x6c000008u};
+        gl_put(c, e->p2, c2, 0);
+        gl_put(c, e->p1, c1, 0);
+        gl_put(c, e->t1 + 16 + 160 * s0, tl, 0);
+        for (uint32_t k = s0; k-- > 0;) {
+            uint32_t a = e->t1 + 16 + 160 * k;
+            if (!e->wm[k]) {                       /* (--nvis 16: the item's matrix and box read now, when still needed) */
+                uint32_t i0 = (a - 0x70000000u) & (HLE_SPR_SIZE - 1);
+                int need = 0;
+                for (uint32_t q = 4; q < 10; q++) need |= !dl_seen[((i0 >> 4) + q) & (HLE_SPR_SIZE / 16 - 1)];
+                if (need) {
+                    uint32_t ix = e->ix[k], item = gl_items + 48u * ix;
+                    GLog *w = (GLog *)e;
+                    w->wm[k] = LW(gl_insts + 96u * ix + 88);
+                    w->box[k] = gl_otab + ((LW(gl_otab + ((uint32_t)LH(item) << 2) + 4) & 0xffffffu) << 4);
+                    st_gl_lazy++;
+                } else { if (e->mat[k]) for (uint32_t q = 4; q-- > 0;) gl_put(c, a + 16 * q, NULL, (e->mat[k] & ~15u) + 16 * q); continue; }
+            }
+            gl_put(c, a + 144, NULL, (e->box[k] & ~15u) + 16); gl_put(c, a + 128, NULL, e->box[k] & ~15u);
+            for (uint32_t q = 4; q-- > 0;) gl_put(c, a + 64 + 16 * q, NULL, (e->wm[k] & ~15u) + 16 * q);
+            if (e->mat[k]) for (uint32_t q = 4; q-- > 0;) gl_put(c, a + 16 * q, NULL, (e->mat[k] & ~15u) + 16 * q);
+        }
+        gl_put(c, e->t1, hd, 0);
+    }
+    st_dl_w += gl_n;
+    gl_n = 0;
+}
 #define SC_N 4096
 #define SC_NODES 8192
-typedef struct { uint32_t wm, box, ngen; float P[3], r2s; uint16_t node; uint8_t ok; } SphC;
+typedef struct { uint32_t wm, box, ngen; float P[3], H[9]; uint16_t node; uint8_t ok; } SphC;
 static SphC *sc;
 static uint8_t (*sc_ncopy)[64];
 static uint32_t *sc_ngen, sc_sig[6];
@@ -583,7 +881,195 @@ static uint16_t *sc_nused;
 static uint8_t *sc_nmark;
 static uint32_t sc_nu;
 static uint64_t st_sc_hit, st_sc_miss, st_sc_node;
+static uint32_t sc_made;                           /* (entries made: the clusters' rebuild trigger) */
 static int nv_chk = -1;
+static int nv_cover = -1;
+static uint64_t st_cov[2][2], st_cov_bad, st_vis[2];   /* [exact culled][native kept]; native visibility verdicts */
+long long ff12_nvisbench;                          /* --nvisbench F (debug): device timings of the --nvis 8 parts once */
+#ifndef HLE_VITA                                   /* host: the --nvis 8 parts' time (the NVIS line) */
+#include <time.h>
+static uint64_t nt_ns[3], nt_t;
+static uint64_t nt_now(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec; }
+#define NT0() (nt_t = nt_now())
+#define NT(k) (nt_ns[k] += nt_now() - nt_t, nt_t = nt_now())
+#else
+#define NT0() ((void)0)
+#define NT(k) ((void)0)
+#endif
+static uint64_t st_unset[2];   /* --nvis 8: unsettled boxes the exact test drew (0) / culled (1) */
+/* --nvis 32: the map's static items in a 4-level hierarchy of clusters (Morton order of the cached world boxes'
+   centres; level l: 4^(l+1) consecutive items), each cluster's world box holding its items' boxes. An item is judged
+   by its clusters when its matrix, box and node generation are those they were built with, top level down: a cluster
+   outside a plane -> the item too; inside every plane -> the item too; else the level below, then the item's own
+   test. A cluster's verdict is kept for the pass (4 materials). Built again when 64+ new boxes were cached (or 1+ and
+   240 passes later) */
+#define CL_LV 4
+#define CL_NONE 0xFFFFu
+/* one record an item, what the env pass asks per item in one place (one cache line for two items: the A9's misses
+   are the cost): as the cull listed it (h*), as the clusters were built with it (c*) */
+typedef struct { uint32_t hst, hwm, cwm, cbox, cngen; uint16_t hmat, cpos, cnode; uint8_t hkind, pad[5]; } NvRec;
+typedef struct { float P[3], H[9]; uint32_t stamp[4], sst[2], ssk[2]; uint16_t mat[4]; int8_t res[4], sres[2]; uint8_t rr, sr; } Clu;   /* (verdicts of the pass: z planes by material (4), side planes by key (2)) */
+static NvRec *nr;
+static void nr_alloc(void) { if (!nr) { nr = calloc(SC_N, sizeof *nr); if (!nr) abort(); for (uint32_t k = 0; k < SC_N; k++) nr[k].cpos = 0xFFFFu; } }
+static Clu *clu[CL_LV];
+typedef struct { float wlo, whi, wmag, reach; uint8_t sv; } Leaf;   /* a pass's leaf: side verdict, w over it */
+static Leaf *leafv;
+#define CL_K 4                                     /* (walks a call: one per side key - the sky's materials differ) */
+static Leaf *leafk[CL_K];
+static uint32_t lk_call[CL_K] = {~0u, ~0u, ~0u, ~0u}, lk_sk[CL_K], lk_rr;
+static uint64_t st_cl_walks;
+static uint32_t cl_cnt[CL_LV], lv_call = ~0u, lv_sk;
+static uint32_t clu_n, cl_made, cl_age;
+static uint64_t st_cl_none, st_cl_stale, st_cl_build, st_cl_test, st_cl_item[3];   /* items judged: out / in / own test */
+static void cl_drop(void) { if (nr) for (uint32_t k = 0; k < SC_N; k++) nr[k].cpos = CL_NONE; clu_n = 0; cl_made = 0; for (int l = 0; l < CL_LV; l++) cl_cnt[l] = 0; }
+static uint32_t cl_spread(uint32_t v) { v &= 1023u; v = (v | v << 16) & 0x030000FFu; v = (v | v << 8) & 0x0300F00Fu; v = (v | v << 4) & 0x030C30C3u; v = (v | v << 2) & 0x09249249u; return v; }
+static uint64_t *cl_key;
+static int cl_cmp(const void *a, const void *b) { uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b; return x < y ? -1 : x > y; }
+static void cl_build(void)
+{
+    nr_alloc();
+    if (!cl_key) {
+        cl_key = malloc(SC_N * 8);
+        for (int l = 0; l < CL_LV; l++) clu[l] = malloc((SC_N / 4 + 1) * sizeof(Clu));
+        for (int k = 0; k < CL_K; k++) { leafk[k] = malloc((SC_N / 4 + 1) * sizeof(Leaf)); if (!leafk[k]) abort(); }
+        leafv = leafk[0];
+        if (!cl_key || !clu[CL_LV - 1] || !leafv) abort();
+    }
+    cl_drop();
+    float mn[3] = {1e30f, 1e30f, 1e30f}, mx[3] = {-1e30f, -1e30f, -1e30f};
+    uint32_t n = 0;
+    for (uint32_t k = 0; k < SC_N; k++) {
+        const SphC *e = &sc[k];
+        if (!e->ok || e->ngen != sc_ngen[e->node]) continue;
+        for (int a = 0; a < 3; a++) { if (e->P[a] < mn[a]) mn[a] = e->P[a]; if (e->P[a] > mx[a]) mx[a] = e->P[a]; }
+        n++;
+    }
+    if (!n) return;
+    float sc3[3];
+    for (int a = 0; a < 3; a++) sc3[a] = mx[a] > mn[a] ? 1023.0f / (mx[a] - mn[a]) : 0.0f;
+    n = 0;
+    for (uint32_t k = 0; k < SC_N; k++) {
+        const SphC *e = &sc[k];
+        if (!e->ok || e->ngen != sc_ngen[e->node]) continue;
+        uint32_t q[3];
+        for (int a = 0; a < 3; a++) q[a] = (uint32_t)((e->P[a] - mn[a]) * sc3[a]);
+        cl_key[n++] = (uint64_t)(cl_spread(q[0]) | cl_spread(q[1]) << 1 | cl_spread(q[2]) << 2) << 32 | k;
+    }
+    qsort(cl_key, n, 8, cl_cmp);
+    for (int l = 0; l < CL_LV; l++) {
+        const uint32_t sz = 4u << (2 * l);
+        uint32_t m = 0;
+        for (uint32_t b = 0; b < n; b += sz) {
+            float lo[3] = {1e30f, 1e30f, 1e30f}, hi[3] = {-1e30f, -1e30f, -1e30f};
+            for (uint32_t j = b; j < n && j < b + sz; j++) {
+                uint32_t k = (uint32_t)cl_key[j];
+                const SphC *e = &sc[k];
+                for (int a = 0; a < 3; a++) {
+                    float r = fabsf(e->H[a]) + fabsf(e->H[3 + a]) + fabsf(e->H[6 + a]);
+                    if (e->P[a] - r < lo[a]) lo[a] = e->P[a] - r;
+                    if (e->P[a] + r > hi[a]) hi[a] = e->P[a] + r;
+                }
+                if (!l) { nr[k].cwm = e->wm; nr[k].cbox = e->box; nr[k].cngen = e->ngen; nr[k].cnode = e->node; nr[k].cpos = (uint16_t)j; }
+            }
+            Clu *u = &clu[l][m++];
+            memset(u, 0, sizeof *u);
+            for (int a = 0; a < 3; a++) { u->P[a] = 0.5f * (lo[a] + hi[a]); u->H[4 * a] = 0.5f * (hi[a] - lo[a]) * (1.0f + 1.0f / 4096.0f); }
+            for (int k = 0; k < 4; k++) u->stamp[k] = ~0u;
+            u->sst[0] = u->sst[1] = ~0u;
+        }
+        if (!l) clu_n = m;
+        cl_cnt[l] = m;
+    }
+    lv_call = ~0u;
+    for (int k = 0; k < CL_K; k++) lk_call[k] = ~0u;
+    cl_made = sc_made;
+    cl_age = 0;
+    st_cl_build++;
+}
+/* a pass's walk (once, with the side planes, which all materials of the pass share but the sky's): the hierarchy top
+   down; each leaf's side verdict (1 outside: its 4 items too, 2 inside, 0 straddles) and its w range. The z planes
+   per material: the z column is zs w + zt (+ a rounding rest e), so "outside +z" (z > |w|: z - w > 0 and z + w > 0)
+   and "outside -z" are conditions on w alone, decided on the leaf's w range (linear in w: its ends), the rest e
+   bounded by |e|_1 x the leaf's reach in the margin */
+static void cl_leafw(const ObbMat *m, const Clu *u, Leaf *L)
+{
+    const float *rw = m->rw, *P = u->P, *H = u->H;
+    float d = rw[0] * P[0] + rw[1] * P[1] + rw[2] * P[2] + rw[3];
+    float r = fabsf(rw[0] * H[0] + rw[1] * H[1] + rw[2] * H[2]) + fabsf(rw[0] * H[3] + rw[1] * H[4] + rw[2] * H[5]) +
+              fabsf(rw[0] * H[6] + rw[1] * H[7] + rw[2] * H[8]);
+    L->wlo = d - r; L->whi = d + r;
+    L->wmag = fabsf(rw[0] * P[0]) + fabsf(rw[1] * P[1]) + fabsf(rw[2] * P[2]) + fabsf(rw[3]) + r;
+    float re = 1.0f;
+    for (int k = 0; k < 3; k++) re += fabsf(P[k]) + fabsf(H[3 * k]) + fabsf(H[3 * k + 1]) + fabsf(H[3 * k + 2]);
+    L->reach = re;
+}
+static void cl_mark(const ObbMat *m, int l, uint32_t idx, uint8_t v)
+{
+    uint32_t a = idx << (2 * l), b = (idx + 1) << (2 * l);
+    if (b > cl_cnt[0]) b = cl_cnt[0];
+    for (uint32_t k = a; k < b; k++) { leafv[k].sv = v; if (v != 1) cl_leafw(m, &clu[0][k], &leafv[k]); }
+}
+static void cl_walk1(const ObbMat *m, int l, uint32_t idx)
+{
+    const Clu *u = &clu[l][idx];
+    int r = obb_c(m, u->P, u->H, 0, 1);
+    st_cl_test++;
+    if (r == 3) { cl_mark(m, l, idx, 1); return; }
+    if (r == 0) { cl_mark(m, l, idx, 2); return; }
+    if (!l) { leafv[idx].sv = 0; cl_leafw(m, u, &leafv[idx]); return; }
+    for (uint32_t k = 4 * idx; k < 4 * idx + 4 && k < cl_cnt[l - 1]; k++) cl_walk1(m, l - 1, k);
+}
+/* z by the w range: 3 outside, 0 inside (max rule), -1 else */
+static inline int posbits(float x) { int32_t i; memcpy(&i, &x, 4); return i > 0; }   /* x > 0 (finite), no VMRS */
+static int cl_z(const ObbMat *m, const Leaf *L)
+{
+    const float s = m->zs, t = m->zt;
+    const float mg = (fabsf(s) + 1.0f) * L->wmag * (1.0f / 16384.0f) + fabsf(t) * (1.0f / 16384.0f) + 2.0f * m->ze * L->reach;
+    /* the forms f0(w) = (s-1) w + t, f1(w) = (s+1) w + t and their negations (-z): at the leaf's w ends. P_k: f_k > mg
+       at both ends, N_k: f_k < -mg at both ends (as sign tests of the differences: a difference too small for a normal
+       float reads "not decided" - the own test). Outside: P0 and P1 (+z), or N0 and N1 (-z); inside: (N0 or N1) and
+       (P0 or P1) - the rules of the four forms (s-1, s+1, -(s+1), -(s-1)) as before */
+    const float A0 = s - 1.0f, A1 = s + 1.0f;
+    const float a0 = A0 * L->wlo + t, b0 = A0 * L->whi + t, a1 = A1 * L->wlo + t, b1 = A1 * L->whi + t;
+    const int P0 = posbits(a0 - mg) & posbits(b0 - mg), P1 = posbits(a1 - mg) & posbits(b1 - mg);
+    const int N0 = posbits(-mg - a0) & posbits(-mg - b0), N1 = posbits(-mg - a1) & posbits(-mg - b1);
+    if ((P0 & P1) | (N0 & N1)) return 3;
+    if ((N0 | N1) & (P0 | P1)) return 0;
+    return -1;
+}
+/* the item's verdict by its leaf: 3 out, 0 in, -1 its own test */
+static int cl_judge(uint32_t ix, uint32_t wm, uint32_t box, uint32_t mat, const ObbMat *m)
+{
+    if (ix >= SC_N || !nr || !clu_n) return -1;
+    const NvRec *c = &nr[ix];
+    if (c->cpos == CL_NONE) { st_cl_none++; return -1; }
+    if (c->cwm != wm || (box && c->cbox != box) || c->cngen != sc_ngen[c->cnode]) { st_cl_stale++; return -1; }   /* (box 0: not read; an item's box is its mesh's: fixed for the map) */
+    (void)mat;
+    int s = 0;
+    if (ff12_nvis & 64) {                          /* --nvis 64: a walk per side key (up to CL_K a call) */
+        while (s < CL_K && !(lk_call[s] == om_call && lk_sk[s] == m->sk)) s++;
+        if (s == CL_K) {
+            for (s = 0; s < CL_K && lk_call[s] == om_call; s++) {}
+            if (s == CL_K) s = (int)(lk_rr++ % CL_K);
+            leafv = leafk[s];
+            for (uint32_t q = 0; q < cl_cnt[CL_LV - 1]; q++) cl_walk1(m, CL_LV - 1, q);
+            lk_call[s] = om_call; lk_sk[s] = m->sk;
+            st_cl_walks++;
+        }
+    } else {
+        if (lv_call != om_call) {
+            leafv = leafk[0];
+            for (uint32_t q = 0; q < cl_cnt[CL_LV - 1]; q++) cl_walk1(m, CL_LV - 1, q);
+            lv_call = om_call; lv_sk = m->sk;
+        }
+        if (m->sk != lv_sk) return -1;
+    }
+    const Leaf *L = &leafk[s][c->cpos >> 2];
+    if (L->sv == 1) return 3;
+    int z = cl_z(m, L);
+    if (z == 3) return 3;
+    return L->sv == 2 && z == 0 ? 0 : -1;
+}
 static void sc_begin(R5900Ctx *c, uint32_t obj)   /* a call's start: the map's tables, the used nodes compared */
 {
     if (!sc) {
@@ -597,6 +1083,7 @@ static void sc_begin(R5900Ctx *c, uint32_t obj)   /* a call's start: the map's t
         memset(sc, 0, SC_N * sizeof *sc);
         memset(sc_nmark, 0, SC_NODES);
         sc_nu = 0;
+        cl_drop();
         return;
     }
     const uint32_t nodes = sig[3];
@@ -607,7 +1094,7 @@ static void sc_begin(R5900Ctx *c, uint32_t obj)   /* a call's start: the map's t
     }
 }
 /* the item's world sphere (cached when its matrix is a node's); 0: none (the exact test) */
-static int sc_get(uint32_t ix, uint32_t wm, uint32_t box, float P[3], float *r2s)
+static int sc_get(uint32_t ix, uint32_t wm, uint32_t box, float P[3], float H[9])
 {
     const uint32_t nodes = sc_sig[3];
     const uint32_t nd = (wm - nodes) >> 6;
@@ -615,24 +1102,389 @@ static int sc_get(uint32_t ix, uint32_t wm, uint32_t box, float P[3], float *r2s
     if (cacheable) {
         SphC *e = &sc[ix];
         if (e->ok && e->wm == wm && e->box == box && e->node == nd && e->ngen == sc_ngen[nd]) {
-            memcpy(P, e->P, 12); *r2s = e->r2s; st_sc_hit++; return 1;
+            memcpy(P, e->P, 12); memcpy(H, e->H, 36); st_sc_hit++; return 1;
         }
     }
     st_sc_miss++;
     const uint8_t *wq = hptr(wm & ~15u, 64), *bq = hptr(box & ~15u, 32);
-    if (!wq || !bq || !sph_world(wq, bq, P, r2s)) return 0;
+    if (!wq || !bq || !obb_world(wq, bq, P, H)) return 0;
     if (cacheable) {
         if (!sc_nmark[nd]) { sc_nmark[nd] = 1; sc_nused[sc_nu++] = (uint16_t)nd; memcpy(sc_ncopy[nd], wq, 64); }
         else if (memcmp(sc_ncopy[nd], wq, 64)) { memcpy(sc_ncopy[nd], wq, 64); sc_ngen[nd]++; }
         SphC *e = &sc[ix];
-        e->wm = wm; e->box = box; e->node = (uint16_t)nd; e->ngen = sc_ngen[nd]; memcpy(e->P, P, 12); e->r2s = *r2s; e->ok = 1;
+        e->wm = wm; e->box = box; e->node = (uint16_t)nd; e->ngen = sc_ngen[nd]; memcpy(e->P, P, 12); memcpy(e->H, H, 36); e->ok = 1;
+        sc_made++;
     }
     return 1;
 }
 
+/* --nvis 16 (nenv): the env pass's own visibility. A pass's start: the map's cached world boxes checked against their
+   nodes (sc_begin), the material planes made again from memory as it is now */
+static uint32_t nv_obj;
+/* --nvis 16: what the cull's item loop knew of each listed item (its matrix, material, kind), for this call
+   (nv_cs): the env pass and the box tests' packets use these instead of reading the item and instance again */
+static uint32_t nv_cs;
+uint32_t ff12_nvis_cs(void) { return nv_cs; }
+static uint64_t st_h_use, st_h_bad;
+static uint8_t nv_sel[128];                        /* (VU 0-7, the corner selectors, at the call) */
+static uint64_t st_vis_ex[2];                      /* undecided boxes: the exact code kept / culled */
+uint32_t ff12_vu0cull_code1(const uint8_t *box, const uint8_t *sel);
+void ff12_nvis_begin(R5900Ctx *c, uint32_t obj)
+{
+    if (sc && sc_sig[0] == obj) {
+        sc_begin(c, obj); om_call++; nv_obj = obj;
+        if (ff12_nvis & 32) {                      /* --nvis 32: the clusters */
+            cl_age++;
+            if (sc_made - cl_made >= 64 || (sc_made != cl_made && cl_age >= 240)) cl_build();
+        }
+    }
+    else nv_obj = 0;
+}
+static uint32_t h32(uint32_t a) { const uint8_t *p = hptr(a, 4); uint32_t v = 0; if (p) memcpy(&v, p, 4); return v; }
+static uint32_t h16(uint32_t a) { const uint8_t *p = hptr(a, 2); uint16_t v = 0; if (p) memcpy(&v, p, 2); return v; }
+/* may the item be on screen? Its cached world box against its material's clip planes (exact per plane up to 2^-16:
+   an item the exact box test draws is always kept); billboards, uncached and undecided items: yes */
+static uint32_t nv_csobj;                          /* (the map object of the call nv_cs) */
+int ff12_nvis_vis(uint32_t ix, uint32_t kind, uint32_t mat, uint32_t wm, uint32_t mats, uint32_t box);
+static int vis_core(uint32_t ix, uint32_t kind, uint32_t mat, uint32_t wm, uint32_t mats, uint32_t box, uint32_t item, uint32_t mtab)
+{
+    if (!nv_obj || kind) return 1;
+    const ObbMat *m = mat < OM_N && om && om[mat].call == om_call ? &om[mat] : NULL;   /* (made this pass: no reads) */
+    const uint8_t *aq = NULL;
+    if (!m) {
+        aq = hptr((mats + 208u * mat) & ~15u, 64);
+        if (!aq) return 1;
+        m = om_get(mat, aq);
+    }
+    if ((ff12_nvis & 32) && m) {
+        int r = cl_judge(ix, wm, box, mat, m);
+        if (r == 3) { st_cl_item[0]++; st_vis[1]++; return 0; }
+        if (r == 0) { st_cl_item[1]++; st_vis[0]++; return 1; }
+        st_cl_item[2]++;
+    }
+    if (!box) box = mtab + 16u * (h32(mtab + 4u * (uint32_t)((int32_t)(int16_t)h16(item) + 1)) & 0xFFFFFFu);
+    float P[3], H[9];
+    if (!sc_get(ix, wm, box, P, H)) return 1;
+    if (!aq) aq = hptr((mats + 208u * mat) & ~15u, 64);
+    if (!aq) return 1;
+    int s = m ? obb_c(m, P, H, 2, 0) : obb_test(aq, P, H);
+    if (s < 0) {                                   /* undecided (crosses a plane, or w = 0): the exact code */
+        uint8_t b[160];
+        const uint8_t *wq = hptr(wm & ~15u, 64), *bq = hptr(box & ~15u, 32);
+        if (!wq || !bq) return 1;
+        memcpy(b, aq, 64); memcpy(b + 64, wq, 64); memcpy(b + 128, bq, 32);
+        s = (int)(ff12_vu0cull_code1(b, nv_sel) & 2u) ? 3 : 0;
+        st_vis_ex[s == 3]++;
+        if (ff12_nvisbench && (long long)hle_frame >= ff12_nvisbench) {   /* --nvisbench F with --nvis 16 (debug) */
+            ff12_nvisbench = 0;
+            volatile int sink = 0;
+            uint64_t t0 = hle_plat_pace_now_us();
+            for (int r = 0; r < 2000; r++) sink += (int)ff12_vu0cull_code1(b, nv_sel);
+            uint64_t t1 = hle_plat_pace_now_us();
+            for (int r = 0; r < 20000; r++) { float P2_[3], H2_[9]; sink += sc_get(ix, wm, box, P2_, H2_); }
+            uint64_t t2 = hle_plat_pace_now_us();
+            for (int r = 0; r < 20000; r++) sink += m ? obb_test4(m, P, H) : 0;
+            uint64_t t3 = hle_plat_pace_now_us();
+            for (int r = 0; r < 20000; r++) sink += ff12_nvis_vis(ix, 0, mat, wm, mats, box);
+            uint64_t t4 = hle_plat_pace_now_us();
+            LOG("NVISBENCH16 f%llu: exact code (1 box) %.3f us, sc_get %.3f us, obb_test4 %.3f us, visible (undecided item, whole) %.3f us (%d)\n",
+                (unsigned long long)hle_frame, (t1 - t0) / 2000.0, (t2 - t1) / 20000.0, (t3 - t2) / 20000.0, (t4 - t3) / 20000.0, sink);
+        }
+    }
+    st_vis[s == 3]++;
+    return s != 3;
+}
+int ff12_nvis_vis(uint32_t ix, uint32_t kind, uint32_t mat, uint32_t wm, uint32_t mats, uint32_t box)
+{
+    return vis_core(ix, kind, mat, wm, mats, box, 0, 0);
+}
+/* the env pass's question: the item as the cull listed it (no reads of the item or instance) when it did */
+static int nvis_fast_(uint32_t ix, uint32_t item, uint32_t inst, uint32_t mtab, uint32_t mats);
+#ifndef HLE_VITA
+static uint64_t nf_ns, nf_n;
+#endif
+int ff12_nvis_fast(uint32_t ix, uint32_t item, uint32_t inst, uint32_t mtab, uint32_t mats)
+{
+#ifndef HLE_VITA
+    uint64_t t0 = nt_now();
+    int r = nvis_fast_(ix, item, inst, mtab, mats);
+    nf_ns += nt_now() - t0;
+    if ((++nf_n & 0xFFFFF) == 0) LOG("NVIS fast: %llu calls, %.3f us each\n", (unsigned long long)nf_n, nf_ns / 1e3 / nf_n);
+    return r;
+#else
+    return nvis_fast_(ix, item, inst, mtab, mats);
+#endif
+}
+static int nvis_fast_(uint32_t ix, uint32_t item, uint32_t inst, uint32_t mtab, uint32_t mats)
+{
+    if (!nv_obj) return 1;
+    if (ix < SC_N && nr && nr[ix].hst == nv_cs && nv_csobj == nv_obj) {
+        st_h_use++;
+#ifndef HLE_VITA
+        {
+            uint32_t k = h16(item + 10);
+            if ((nr[ix].hkind != (k > 255 ? 255 : k) || (!k && (nr[ix].hwm != h32(inst + 88) || nr[ix].hmat != h16(item + 20)))) && st_h_bad++ < 10)   /* (kinds 1-4: their matrix made after; not used) */
+                LOG("NVIS 16 f%llu: item %u changed since the cull (matrix %08x / %08x)\n", (unsigned long long)hle_frame, ix,
+                    nr[ix].hwm, h32(inst + 88));
+        }
+#endif
+        return vis_core(ix, nr[ix].hkind, nr[ix].hmat, nr[ix].hwm, mats, 0, item, mtab);
+    }
+    return vis_core(ix, h16(item + 10), h16(item + 20), h32(inst + 88), mats, 0, item, mtab);
+}
+
+int ff12_nvis_visible(uint32_t ix, uint32_t item, uint32_t inst, uint32_t mats, uint32_t box)
+{
+    return ff12_nvis_vis(ix, h16(item + 10), h16(item + 20), h32(inst + 88), mats, box);
+}
+
 /* the whole method on c (a0 = the map object), as fn_00267ad8; returns with v0 = 1 */
+#ifndef HLE_VITA
+/* host debug FF12_NCULL_STATIC=1: do the items' fields (48 B) and the instances' +0x50 change after a map's first cull? */
+static void static_check(R5900Ctx *c, uint32_t obj)
+{
+    static int on = -1; static uint32_t sobj, sn, ssig; static uint8_t *snap; static uint64_t calls, chg_it[48], chg_in, items_chg;
+    if (on < 0) { const char *e = getenv("FF12_NCULL_STATIC"); on = e && atoi(e); }
+    if (!on) return;
+    uint32_t n = LW(obj + 296), it = LW(obj + 300), in = LW(obj + 336);
+    if (n > 8192) return;
+    const uint8_t *pi = hptr(it, 48 * n), *pn = hptr(in, 96 * n);
+    if (!pi || !pn) return;
+    uint32_t sig = obj ^ it ^ in ^ n;
+    if (!snap || sig != ssig) {
+        free(snap); snap = malloc(52u * n); ssig = sig; sobj = obj; sn = n;
+        for (uint32_t k = 0; k < n; k++) { memcpy(snap + 52 * k, pi + 48 * k, 48); memcpy(snap + 52 * k + 48, pn + 96 * k + 80, 4); }
+        return;
+    }
+    calls++;
+    for (uint32_t k = 0; k < n; k++) {
+        int any = 0;
+        for (int b = 0; b < 48; b++) if (snap[52 * k + b] != pi[48 * k + b]) { chg_it[b]++; any = 1; }
+        if (memcmp(snap + 52 * k + 48, pn + 96 * k + 80, 4)) { chg_in++; any = 1; }
+        if (any) { items_chg++; memcpy(snap + 52 * k, pi + 48 * k, 48); memcpy(snap + 52 * k + 48, pn + 96 * k + 80, 4); }
+    }
+    if ((calls & 1023) == 0) {
+        char s[600]; int m = 0;
+        for (int b = 0; b < 48; b++) if (chg_it[b]) m += snprintf(s + m, sizeof s - m, " +%d:%llu", b, (unsigned long long)chg_it[b]);
+        LOG("NCULL static f%llu: %llu calls, item changes %llu (bytes%s), instance +0x50 changes %llu\n", (unsigned long long)hle_frame,
+            (unsigned long long)calls, (unsigned long long)items_chg, m ? s : " none", (unsigned long long)chg_in);
+    }
+    (void)sobj; (void)sn;
+}
+#endif
+/* --nvis 64 (with 8 | 2; nenv, "ncull2"): the cull's item loop and box-test groups over host data.
+   - The items' fields (48-byte records: never written after a map's first cull, FF12_NCULL_STATIC, NENV.md 2.12.1) as
+     32-byte host records made at the map's first cull (NI), a slice of 256 items checked against guest memory each
+     call (any change: all made again). The instances (+0x50 changes) and every other table are read as before.
+   - The materials' fields the loop tests (+188 fade, +196 / +200 / +204 depth range, +192 node bytes) once a call (the
+     loop writes none of them); the depth test's range ends made once (the same FPU operations).
+   - The depth transform's w memoised per node matrix for the call (the node matrices and VF24-VF27 do not change in
+     the loop; a VU0 micro call or a billboard product starts a new memo generation); the transform left pending (lz)
+     is the original's last, as before.
+   - Pass lists, counts, the last item per node group written by host stores (counts and last items at the loop's end:
+     the same final values); instance +0x58 stored only when it changes (the same memory).
+   - The box-test groups but the call's last: no packet, no log record per item - each group's geometry (start, size,
+     closing pair, its list position) only. Its visibility code per item from the native test at the cull (clusters,
+     own box test, exact VU code in the margin: never culls a box the exact test draws, FF12_NVIS_COVER), code 1 for
+     visible (the clipping path, should the original draw it) and 3 for culled: the env pass and a fallback original read
+     them as before. The P2 context's halves and put pointers kept in host variables, stored before the last group.
+   - The scratchpad's final state (the light loop reads leftovers: 2.10): the groups replayed newest first from their
+     geometry, each quadword once (material quadwords where the slot's material changed against the item 16 before in
+     the same list), ending once every quadword of the groups' ranges is written.
+   Virtual time: the same back-edges and safe points as --nvis 8 (per item, per group). */
+typedef struct { uint64_t gm; uint32_t fl, box; uint16_t mat, kind; int16_t node, lodg, lodl, mesh; } NI;   /* 32 B */
+static NI *ni;
+static uint8_t *ni_raw;                            /* (the 48-byte records as snapshotted, + the mesh offset word) */
+static uint32_t *ni_ow;
+static uint32_t ni_n, ni_cap, ni_sig[4], ni_rot;
+static uint64_t st_ni_build, st_ni_chg, st_ni_calls;
+static void ni_make(uint32_t k, const uint8_t *p, uint32_t otab)
+{
+    NI *e = &ni[k];
+    memcpy(ni_raw + 48u * k, p, 48);
+    int16_t s; uint16_t u;
+    memcpy(&s, p + 0, 2); e->mesh = s;
+    memcpy(&s, p + 2, 2); e->node = s;
+    memcpy(&s, p + 6, 2); e->lodg = s;
+    memcpy(&s, p + 8, 2); e->lodl = s;
+    memcpy(&u, p + 10, 2); e->kind = u;
+    memcpy(&e->fl, p + 12, 4);
+    memcpy(&u, p + 20, 2); e->mat = u;
+    memcpy(&e->gm, p + 32, 8);
+    const uint8_t *o = hptr(otab + ((uint32_t)(int32_t)e->mesh << 2) + 4, 4);
+    uint32_t w = 0;
+    if (o) memcpy(&w, o, 4);
+    ni_ow[k] = w;
+    e->box = otab + ((w & 0xffffffu) << 4);
+}
+/* 1: ni[] holds the call's items */
+static int ni_ok(uint32_t obj, uint32_t items, uint32_t otab, uint32_t n)
+{
+    const uint8_t *p = hptr(items, 48u * n);
+    if (!p || n > 65535u) return 0;
+    st_ni_calls++;
+    const uint32_t sig[4] = {obj, items, otab, n};
+    if (!ni || memcmp(sig, ni_sig, sizeof sig)) {
+        if (n > ni_cap) {
+            free(ni); free(ni_raw); free(ni_ow);
+            ni_cap = n + 256;
+            ni = malloc(ni_cap * sizeof *ni); ni_raw = malloc(48u * ni_cap); ni_ow = malloc(4u * ni_cap);
+            if (!ni || !ni_raw || !ni_ow) abort();
+        }
+        for (uint32_t k = 0; k < n; k++) ni_make(k, p + 48u * k, otab);
+        memcpy(ni_sig, sig, sizeof sig);
+        ni_n = n; ni_rot = 0;
+        st_ni_build++;
+        return 1;
+    }
+    /* a slice a call against guest memory: the records and their mesh offset words */
+    uint32_t a = ni_rot, b = a + 256u < n ? a + 256u : n, bad = 0;
+    for (uint32_t k = a; k < b && !bad; k++) {
+        if (memcmp(ni_raw + 48u * k, p + 48u * k, 48)) bad = 1;
+        else {
+            const uint8_t *o = hptr(otab + ((uint32_t)(int32_t)ni[k].mesh << 2) + 4, 4);
+            uint32_t w = 0;
+            if (o) memcpy(&w, o, 4);
+            if (w != ni_ow[k]) bad = 1;
+        }
+    }
+    ni_rot = b >= n ? 0 : b;
+    if (bad) {
+        st_ni_chg++;
+        static int lg;
+        if (lg++ < 10) LOG("NCULL2 f%llu: an item record changed since the snapshot (items %u-%u): made again\n",
+                           (unsigned long long)hle_frame, a, b);
+        for (uint32_t k = 0; k < n; k++) ni_make(k, p + 48u * k, otab);
+    }
+    return 1;
+}
+/* the materials' fields the item loop reads, once a call */
+typedef struct { uint32_t far, nearv, tab; uint8_t ok, on; } NMat;
+static NMat *nmt;
+static uint32_t nmt_cap;
+/* the depth transform's w per node matrix (memo generation nw_g; a VU0 micro call / billboard: a new one) */
+#define NW_N 8192
+static uint32_t *nw_w, *nw_gen, nw_g;
+static uint64_t st_nw_hit, st_nw_miss;
+static uint32_t xf_w_memo(R5900Ctx *c, uint32_t ma, uint32_t nodes)
+{
+    const uint32_t d = ma - nodes, k = d >> 6;
+    if ((d & 63) || k >= NW_N || !nw_w) return xf_w(c, ma);
+    if (nw_gen[k] == nw_g) {
+        const uint8_t *p = hptr(ma & ~15u, 64);   /* (the pending transform: this matrix, as xf_w leaves it) */
+        if (p) {
+            memcpy(lz.m, p, 64);
+            lz.on = 1;
+            st_lazy++; st_nw_hit++;
+            return nw_w[k];
+        }
+    }
+    st_nw_miss++;
+    uint32_t w = xf_w(c, ma);
+    nw_w[k] = w; nw_gen[k] = nw_g;
+    return w;
+}
+/* the groups' geometry (the scratchpad replay) */
+typedef struct { uint32_t t1, p1, p2, lpos, lbase, s0; } GGeo;
+static GGeo *gg;
+static uint32_t gg_n, gg_cap;
+static uint64_t st_gg_groups, st_gg_early, st_gg_visited;
+static void gg_flush(R5900Ctx *c, uint32_t items, uint32_t insts, uint32_t otab, uint32_t mats)
+{
+    if (!gg_n) return;
+    memset(dl_seen, 0, sizeof dl_seen);
+    uint32_t bs[4], bl[4], nb = 0, want = ~0u;
+    for (uint32_t g = 0; g < gg_n && nb <= 4; g++) {
+        uint32_t t1 = gg[g].t1, len = 10u * gg[g].s0 + 4u, k;
+        for (k = 0; k < nb && bs[k] != t1; k++) {}
+        if (k == nb) { if (nb == 4) { nb = 5; break; } bs[nb] = t1; bl[nb++] = len; }
+        else if (len > bl[k]) bl[k] = len;
+    }
+    if (nb <= 4) {
+        want = 0;
+        for (uint32_t k = 0; k < nb; k++) want += bl[k];
+        for (uint32_t g = 0; g < gg_n && want != ~0u; g++)
+            for (int pp = 0; pp < 2; pp++) {
+                uint32_t a = pp ? gg[g].p2 : gg[g].p1, k;
+                for (k = 0; k < nb && !(a >= bs[k] && a < bs[k] + 16u * bl[k]); k++) {}
+                if (k == nb) { want = ~0u; break; }
+            }
+        for (uint32_t k = 0; k < nb && want != ~0u; k++)
+            for (uint32_t j = k + 1; j < nb; j++)
+                if (bs[k] < bs[j] + 16u * bl[j] && bs[j] < bs[k] + 16u * bl[k]) { want = ~0u; break; }
+    }
+    gl_seen_n = 0;
+    for (uint32_t g = gg_n; g-- > 0;) {
+        if (gl_seen_n == want) { st_gg_early++; break; }
+        st_gg_visited++;
+        const GGeo *e = &gg[g];
+        const uint32_t s0 = e->s0, c2[4] = {0x70000000u, 0, 0, 0}, c1[4] = {0x10000000u, 0, 0, 0x10000000u};
+        const uint32_t tl[4] = {0, s0 | 0x04000000u, 0x14000000u, 0x10000000u};
+        const uint32_t hd[4] = {(10u * s0 + 2u) | 0x10000000u, 0, 0x01000404u, ((5u * s0) << 17) | 0x6c000008u};
+        gl_put(c, e->p2, c2, 0);
+        gl_put(c, e->p1, c1, 0);
+        gl_put(c, e->t1 + 16 + 160 * s0, tl, 0);
+        const uint32_t p0 = (e->lpos - e->lbase) >> 1;
+        for (uint32_t k = s0; k-- > 0;) {
+            const uint32_t a = e->t1 + 16 + 160 * k, p = p0 + k;
+            const uint32_t ix = LHU(e->lpos + 2 * k), item = items + 48u * ix;
+            const uint32_t mat = LHU(item + 20);
+            int chg = 1;                           /* (the slot's material: the item 16 before in this list) */
+            if (p >= 16) { uint32_t pm = LHU(items + 48u * LHU(e->lbase + 2 * (p - 16)) + 20); chg = (int32_t)(int16_t)pm != (int32_t)mat; }
+            const uint32_t i0 = (a - 0x70000000u) & (HLE_SPR_SIZE - 1);
+            int need = 0;
+            for (uint32_t q = chg ? 0 : 4; q < 10; q++) need |= !dl_seen[((i0 >> 4) + q) & (HLE_SPR_SIZE / 16 - 1)];
+            if (!need) continue;
+            const uint32_t wm = LW(insts + 96u * ix + 88);
+            const uint32_t box = otab + ((LW(otab + ((uint32_t)LH(item) << 2) + 4) & 0xffffffu) << 4);
+            gl_put(c, a + 144, NULL, (box & ~15u) + 16); gl_put(c, a + 128, NULL, box & ~15u);
+            for (uint32_t q = 4; q-- > 0;) gl_put(c, a + 64 + 16 * q, NULL, (wm & ~15u) + 16 * q);
+            if (chg) for (uint32_t q = 4; q-- > 0;) gl_put(c, a + 16 * q, NULL, ((mats + 208u * mat) & ~15u) + 16 * q);
+        }
+        gl_put(c, e->t1, hd, 0);
+    }
+    st_gg_groups += gg_n;
+    gg_n = 0;
+}
+
+/* --nvis 128 (with 64): --nvis 6's exact box-code memo first (bc_tab: per item, its material's matrix version - the
+   materials compared each call, bc_mats - and the 96 bytes of world matrix and box the packet would carry, equal to
+   the entry's), the native test on a miss, its verdict kept (code 0 drawn / 2 culled: the exact test's, coverage) */
+static uint64_t st_bm_hit, st_bm_miss;
+static void nc2_memo_begin(void)
+{
+    if (!bc_tab) { bc_tab = calloc(BC_N, sizeof *bc_tab); if (!bc_tab) abort(); }
+    if (memcmp(bc_sel, rt_vu0_mem, 128)) { memcpy(bc_sel, rt_vu0_mem, 128); for (uint32_t k = 0; k < BC_N; k++) bc_tab[k].valid = 0; }
+}
+static int nc2_memo(uint32_t ix, uint32_t mat, uint32_t wm, uint32_t box, int put)   /* get: code or -1; put: code */
+{
+    if (ix >= BC_N || mat >= bc_nm || bc_mchg[mat]) return -1;
+    const uint8_t *wq = hptr(wm & ~15u, 64), *bq = hptr(box & ~15u, 32);
+    if (!wq || !bq) return -1;
+    BoxMemo *m = &bc_tab[ix];
+    if (put >= 0) {
+        m->ver = bc_mver[mat]; m->mat = (uint16_t)mat; memcpy(m->in, wq, 64); memcpy(m->in + 64, bq, 32);
+        m->code = (uint8_t)put; m->valid = 1;
+        return put;
+    }
+    if (m->valid && m->mat == mat && m->ver == bc_mver[mat] && !memcmp(m->in, wq, 64) && !memcmp(m->in + 64, bq, 32)) {
+        st_bm_hit++;
+        return m->code;
+    }
+    st_bm_miss++;
+    return -1;
+}
+static uint32_t nc2ni_box(uint32_t ix, uint32_t obj) { return ni && ni_sig[0] == obj && ix < ni_n ? ni[ix].box : 0; }
 static void ncull_run(R5900Ctx *c)
 {
+#ifndef HLE_VITA
+    static_check(c, ARG(0));
+#endif
+    if (ff12_nvis & 80) {                         /* (--nvis 16 / 64: the items as listed, this call) */
+        nr_alloc();
+        if (!++nv_cs) { for (uint32_t k = 0; k < SC_N; k++) nr[k].hst = 0; nv_cs = 1; }
+        nv_csobj = ARG(0);
+    }
     const uint32_t obj = ARG(0), sp0 = (uint32_t)c->r[29].d[0], sp = sp0 - 1184u;
     const uint64_t ra = c->r[31].d[0];
     const uint8_t eep_prev = ff12_eep_sub;         /* (--eeprof: the parts below as sub-zones of the game thread) */
@@ -900,27 +1752,68 @@ static void ncull_run(R5900Ctx *c)
 
     /* the items */
     NSUB(EEP_S_NC_ITEM);
+    extern long long ff12_nvisprof;
+    const int prof = (ff12_nvis & 64) && ff12_nvisprof > 0 && (long long)hle_frame >= ff12_nvisprof;
+    uint64_t tp0 = prof ? hle_plat_pace_now_us() : 0, tp1 = 0;
     if (n > 0) {
         const uint32_t mats = LW(obj + 344), nodes308 = LW(obj + 308);
         const uint32_t t3 = 0x3dccccccu;           /* 0.1 */
         R5900Reg128 bb1[4], bb2[4];                /* the kind 1 / 2 bases (sp+416, sp+480) */
         for (int k = 0; k < 4; k++) { LQ(sp + 416 + 16 * k, &bb1[k]); LQ(sp + 480 + 16 * k, &bb2[k]); }
         uint32_t it = LW(obj + 300), in = LW(obj + 336);
+        /* --nvis 64: the items from host records, the materials' fields once (ncull2 above) */
+        const int nc2 = (ff12_nvis & 64) && ni_ok(obj, it, otab, (uint32_t)n);
+        const uint32_t nm_n = LW(obj + 392), gt0 = LW(obj + 328);
+        uint32_t lb[2] = {0, 0}, lc[2] = {0, 0};
+        int32_t lastg[32];
+        if (nc2) {
+            if (nm_n > nmt_cap) { free(nmt); nmt_cap = nm_n + 64; nmt = malloc(nmt_cap * sizeof *nmt); if (!nmt) abort(); }
+            for (uint32_t m = 0; m < nm_n; m++) {
+                const uint32_t t0 = mats + 208u * m;
+                NMat *e = &nmt[m];
+                const uint32_t f204 = LW(t0 + 204);
+                e->ok = !FLT(LW(t0 + 188), t3);
+                e->on = FLT(0u, f204);
+                e->far = fpu_add(LW(t0 + 200), f204);
+                e->nearv = fpu_sub(LW(t0 + 196), f204);
+                e->tab = LW(t0 + 192);
+            }
+            if (!nw_w) { nw_w = calloc(NW_N, 4); nw_gen = calloc(NW_N, 4); if (!nw_w || !nw_gen) abort(); }
+            if (!++nw_g) { memset(nw_gen, 0, NW_N * 4); nw_g = 1; }
+            lb[0] = LW(obj + 352); lb[1] = LW(obj + 368);
+            lc[0] = LW(obj + 360); lc[1] = LW(obj + 376);
+            for (int k = 0; k < 32; k++) lastg[k] = -1;
+        }
         for (int32_t i = 0; i < n; i++, it += 48, in += 96) {
             if (i) BE(0x00268610u);
             NSUB(EEP_S_NC_ITEM);
             st_items++;
+            const NI *e = nc2 ? &ni[i] : NULL;
+            uint32_t fl, matix;
+            if (nc2) {
+                if (i + 6 < n) __builtin_prefetch(c->ram + ((in + 6 * 96 + 80) & (HLE_RAM_SIZE - 1)));
+                if (gmask & e->gm) continue;
+                fl = e->fl;
+                if (!(fl & bitsel)) continue;
+                if (req && (~fl & 0x10000000u)) continue;
+                matix = e->mat;
+                if (matix < nm_n && !nmt[matix].ok) continue;
+                if (matix >= nm_n && FLT(LW(mats + 208u * matix + 188), t3)) continue;
+            } else {
             if (i + 2 < n) { pf(c, it + 96); pf(c, in + 192); pf(c, in + 192 + 64); }   /* (two items ahead) */
             if (i + 1 < n && it + 70 <= hle_ram_end) {      /* (the next item's material; a plain read, no MMIO) */
                 uint16_t nm; memcpy(&nm, c->ram + it + 68, 2);
                 pf(c, mats + 208u * nm + 188);
             }
             if (gmask & rtx_ld(c, it + 32)) continue;
-            const uint32_t fl = LW(it + 12);
+            fl = LW(it + 12);
             if (!(fl & bitsel)) continue;
             if (req && (~fl & 0x10000000u)) continue;
-            const uint32_t t0 = mats + 208u * LHU(it + 20);
-            if (FLT(LW(t0 + 188), t3)) continue;
+            matix = LHU(it + 20);
+            if (FLT(LW(mats + 208u * matix + 188), t3)) continue;
+            }
+            const uint32_t t0 = mats + 208u * matix;
+            const NMat *mt = nc2 && matix < nm_n ? &nmt[matix] : NULL;
             uint32_t v2;
             if (fl & 0x40000000u) {                /* per node: depth test once a frame, cached in the material's bytes */
                 int32_t a3 = LH(LW(obj + 328) + ((uint32_t)LH(it + 2) << 4) + 2);
@@ -933,7 +1826,7 @@ static void ncull_run(R5900Ctx *c)
                         a2 = 1;
                         if (FLT(0u, LW(t0 + 204))) {
                             uint32_t m = nodes308 + ((uint32_t)LH(LW(obj + 320) + ((uint32_t)a3 << 4) + 2) << 6);
-                            uint32_t w = xf_w(c, m), f1 = LW(t0 + 204), t1 = 0;
+                            uint32_t w = nc2 ? xf_w_memo(c, m, nodes308) : xf_w(c, m), f1 = LW(t0 + 204), t1 = 0;
                             if (FLT(fpu_add(LW(t0 + 200), f1), w)) t1 = 1;
                             if (FLT(w, fpu_sub(LW(t0 + 196), f1))) t1 = 1;
                             a1 = LW(t0 + 192);
@@ -944,11 +1837,18 @@ static void ncull_run(R5900Ctx *c)
                 }
                 if (a2 == 2) continue;
             }
-            v2 = LHU(it + 2) << 16;
+            v2 = (nc2 ? (uint32_t)(uint16_t)e->node : LHU(it + 2)) << 16;
         mat:;
+            uint32_t wcur, isnode;                 /* (the matrix +0x58 now holds; a node's) */
             {                                      /* the instance's matrix (+0x58); animated: node x local */
                 uint32_t loc = LW(in + 80), nm = nodes308 + (uint32_t)((int32_t)v2 >> 10);
-                SW(in + 88, nm);
+                if (!nc2) SW(in + 88, nm);
+                else {                             /* (stored only when it changes: the same memory) */
+                    uint32_t *hp = in + 92 <= hle_ram_end ? (uint32_t *)(c->ram + in + 88) : NULL;
+                    if (!hp) SW(in + 88, nm);
+                    else if (*hp != nm) *hp = nm;
+                }
+                wcur = nm; isnode = 1;
                 if (loc) {
                     lz_flush(c);
                     s5flush(c, s5);
@@ -958,10 +1858,12 @@ static void ncull_run(R5900Ctx *c)
                     NSUB(EEP_S_NC_ITEM);
                     cv_anim++;
                     SW(s5 + 88, s5);
+                    wcur = in; isnode = 0;
+                    nw_g++;                        /* (a micro call: VU0 registers) */
                 }
             }
             {                                      /* LOD: the level chosen once a frame per LOD group */
-                int32_t g = LH(it + 6);
+                int32_t g = nc2 ? e->lodg : LH(it + 6);
                 if (g >= 0) {
                     uint32_t a2p = LW(obj + 340) + 4u * (uint32_t)g;
                     int32_t lv = (int32_t)LW(a2p);
@@ -988,9 +1890,16 @@ static void ncull_run(R5900Ctx *c)
                         else lv = (int32_t)LW(a2p);
                         NSUB(EEP_S_NC_ITEM);
                     }
-                    if (LH(it + 8) != lv) continue;
+                    if ((nc2 ? e->lodl : LH(it + 8)) != lv) continue;
                 }
             }
+            if (mt) {                              /* the depth test (--nvis 64: the material's range ends made once) */
+                if (!(fl & 0x40000000u) && mt->on) {
+                    if (s5) { s5flush(c, s5); s5 = 0; }
+                    uint32_t w = isnode ? xf_w_memo(c, wcur, nodes308) : xf_w(c, wcur);
+                    if (FLT(mt->far, w) || FLT(w, mt->nearv)) continue;
+                }
+            } else
             if (!(fl & 0x40000000u) && FLT(0u, LW(t0 + 204))) {   /* the depth test */
                 if (s5) { s5flush(c, s5); s5 = 0; }
                 uint32_t w = xf_w(c, LW(in + 88)), f1 = LW(t0 + 204), out = 0;
@@ -998,13 +1907,22 @@ static void ncull_run(R5900Ctx *c)
                 if (FLT(w, fpu_sub(LW(t0 + 196), f1))) out = 1;
                 if (out) continue;
             }
-            {                                      /* into pass list (flag bit 14) */
+            if (nc2) {                             /* into pass list (flag bit 14): host stores, counts at the end */
+                const uint32_t sel = ((uint32_t)((int32_t)fl >> 10) & 0x10u) >> 4, a = lb[sel] + 2 * lc[sel];
+                uint8_t *hp = a + 2 <= hle_ram_end ? c->ram + a : NULL;
+                if (hp) { uint16_t v = (uint16_t)i; memcpy(hp, &v, 2); } else SH(a, (uint32_t)i);
+                lc[sel]++;
+                st_listed++;
+            } else {                               /* into pass list (flag bit 14) */
                 uint32_t b = obj + (((uint32_t)((int32_t)fl >> 10)) & 0x10u), cnt = LW(b + 360);
                 SW(b + 360, cnt + 1);
                 SH(LW(b + 352) + 2 * cnt, (uint32_t)i);
                 st_listed++;
             }
-            uint32_t kind = LHU(it + 10);
+            uint32_t kind = nc2 ? e->kind : LHU(it + 10);
+            if (nr && (uint32_t)i < SC_N) {    /* (--nvis 16 / 64: the item as listed) */
+                nr[i].hwm = nc2 ? wcur : LW(in + 88); nr[i].hmat = (uint16_t)matix; nr[i].hkind = (uint8_t)(kind > 255 ? 255 : kind); nr[i].hst = nv_cs;
+            }
             if (kind >= 1 && kind <= 4) {
                 NSUB(EEP_S_NC_BB);
                 cv_kind[kind]++;
@@ -1081,7 +1999,18 @@ static void ncull_run(R5900Ctx *c)
                 }
                 sq4(c, 6, in);
                 SW(in + 88, in);
+                if (nr && (uint32_t)i < SC_N) nr[i].hwm = in;
+                nw_g++;
                 NSUB(EEP_S_NC_ITEM);
+            }
+            if (nc2) {                             /* the last item seen per node group (stored at the end) */
+                if (gt0 == 0) continue;
+                const uint32_t ga = gt0 + ((uint32_t)(int32_t)e->node << 4);
+                int32_t g;
+                if (ga + 2 <= hle_ram_end) { int16_t v; memcpy(&v, c->ram + ga, 2); g = v; } else g = LH(ga);
+                if (g < 0 || g >= 32) continue;
+                lastg[g] = i;
+                continue;
             }
             {                                      /* the last item seen per node group */
                 uint32_t gt = LW(obj + 328);
@@ -1091,10 +2020,15 @@ static void ncull_run(R5900Ctx *c)
                 SH(G + 1076 + 2 * (uint32_t)g, (uint32_t)i & 0xffffu);
             }
         }
+        if (nc2) {
+            SW(obj + 360, lc[0]); SW(obj + 376, lc[1]);
+            for (int k = 0; k < 32; k++) if (lastg[k] >= 0) SH(G + 1076 + 2 * (uint32_t)k, (uint32_t)lastg[k] & 0xffffu);
+        }
     }
     lz_flush(c);
     s5flush(c, s5);
 
+    if (prof) tp1 = hle_plat_pace_now_us();
     NSUB(EEP_S_NC_PACK);
     /* the box tests: per pass list, groups of 8 through VIF0 / VU0 (skip mode: all but the call's last group with
        VI01 computed here, their VIF0 data not parsed - ff12_vif0.c ff12_vif0_skip_boxes) */
@@ -1102,12 +2036,38 @@ static void ncull_run(R5900Ctx *c)
         uint32_t s3 = obj + 352;
         const int skip = ncull_skip && image_b();
         if (skip) bc_mats(c, obj);
-        if (skip && (ff12_nvis & 8)) sc_begin(c, obj);
+        if (skip && (ff12_nvis & 8)) { sc_begin(c, obj); om_call++; }
 #ifndef HLE_VITA
         if (nv_chk < 0) { const char *e = getenv("FF12_SPH_CHECK"); nv_chk = e && atoi(e); }
 #else
         nv_chk = 0;
 #endif
+#ifndef HLE_VITA
+        if (nv_cover < 0) { const char *e = getenv("FF12_NVIS_COVER"); nv_cover = e && atoi(e); }
+#else
+        nv_cover = 0;
+#endif
+        if (ff12_nvis & 16) { nv_obj = obj; memcpy(nv_sel, rt_vu0_mem, 128); gl_items = LW(obj + 300); gl_insts = LW(obj + 336); gl_otab = otab; }
+        /* --nvis 64: the groups by their geometry, the P2 context in host variables (ncull2 above) */
+        int nc2g = 0;
+        uint32_t p2cur = 0, p2put[2] = {0, 0}, p2base[2] = {0, 0};
+        const int nc2ni = (ff12_nvis & 64) && ni && ni_sig[0] == obj && ni_n == LW(obj + 296);
+        if (skip && (ff12_nvis & 72) == 72 && nr) {
+            const uint32_t mx = 16u * (10u * 8u + 4u);
+            p2cur = LW(P2 + 32);
+            p2base[0] = LW(P2); p2put[0] = LW(P2 + 4); p2base[1] = LW(P2 + 16); p2put[1] = LW(P2 + 20);
+            nc2g = p2cur <= 1u && spr_addr(p2base[0]) && spr_addr(p2base[0] + mx - 16) && spr_addr(p2base[1]) &&
+                   spr_addr(p2base[1] + mx - 16) && spr_addr(p2put[p2cur & 1]) && spr_addr(p2put[p2cur & 1] + mx - 16);
+            if (nc2g) {
+                gg_n = 0;
+                nv_obj = obj; memcpy(nv_sel, rt_vu0_mem, 128);
+                if (ff12_nvis & 128) nc2_memo_begin();
+                if (ff12_nvis & 32) {              /* (the clusters: made again when 64+ new boxes were cached) */
+                    cl_age++;
+                    if (sc_made - cl_made >= 64 || (sc_made != cl_made && cl_age >= 240)) cl_build();
+                }
+            }
+        }
         const uint32_t lastl = (int32_t)LW(obj + 376) > 0 ? obj + 368 : obj + 352;   /* the list of the last group */
         uint32_t pvi = 0;                          /* the previous group's VI01 when computed here */
         int pnv = 0;                               /* (--nvis: the previous group's halfword written already) */
@@ -1116,6 +2076,7 @@ static void ncull_run(R5900Ctx *c)
             if (pass == 0) BE(0x00268fb8u);
             int32_t cnt = (int32_t)LW(s3 + 8);
             uint32_t list = LW(s3), vis = LW(s3 + 4);
+            const uint32_t lbase = list;
             int32_t done = 0, s1 = 0;
             if (cnt == 0) continue;
             int16_t slot[24];                      /* the material in each packet slot (sp+960, 16 + the words after) */
@@ -1126,38 +2087,132 @@ static void ncull_run(R5900Ctx *c)
                 for (;;) {
                     int32_t s0 = cnt - done;
                     if (!(s0 < 9)) s0 = 8;
+                    if (nc2g && !(s3 == lastl && done + s0 >= cnt)) {   /* --nvis 64 (ncull2 above) */
+                        pnv = 1;
+                        st_groups++;
+                        st_nvis_groups++;
+                        const uint32_t h = p2cur, t1 = p2put[h], q = 10u * (uint32_t)s0 + 2u;
+                        p2put[h] = t1 + 16u * q;
+                        if (gg_n == gg_cap) { gg_cap = gg_cap ? 2 * gg_cap : 1024; gg = realloc(gg, gg_cap * sizeof *gg); if (!gg) abort(); }
+                        GGeo *ge = &gg[gg_n++];
+                        ge->t1 = t1; ge->s0 = (uint32_t)s0; ge->lpos = list; ge->lbase = lbase;
+                        const uint8_t *lp = hptr(list, 2u * (uint32_t)s0);
+                        const uint32_t mats = LW(obj + 344);
+                        uint32_t v = 0;
+                        NSUB(EEP_S_NC_BOX);
+                        for (int32_t k = 0; k < s0; k++) {
+                            uint32_t ix;
+                            if (lp) { uint16_t x; memcpy(&x, lp + 2 * k, 2); ix = x; } else ix = LHU(list + 2u * (uint32_t)k);
+                            uint32_t kind, mat, wm;
+                            if (ix < SC_N && nr[ix].hst == nv_cs) { kind = nr[ix].hkind; mat = nr[ix].hmat; wm = nr[ix].hwm; }
+                            else { kind = LHU(items + 48u * ix + 10); mat = LHU(items + 48u * ix + 20); wm = LW(insts + 96u * ix + 88); }
+                            const uint32_t box = nc2ni && ix < ni_n ? ni[ix].box :
+                                otab + ((LW(otab + ((uint32_t)LH(items + 48u * ix) << 2) + 4) & 0xffffffu) << 4);
+                            int si = s1 < 24 ? s1 : 23;
+                            if ((int32_t)slot[si] != (int32_t)mat) slot[si] = (int16_t)mat;   /* lh against lhu, as the original */
+                            int vk;
+                            const int mc = (ff12_nvis & 128) ? nc2_memo(ix, mat, wm, box, -1) : -1;
+                            if (mc >= 0) vk = !(mc & 2);
+                            else {
+                                vk = vis_core(ix, kind >= 1 && kind <= 4 ? 0 : kind, mat, wm, mats, box, 0, 0);   /* (billboards: their own matrix, made above) */
+                                if (ff12_nvis & 128) nc2_memo(ix, mat, wm, box, vk ? 0 : 2);
+                            }
+                            v |= (vk ? 1u : 3u) << (2 * k);
+                            if (nv_cover) {                /* (host FF12_NVIS_COVER: the exact codes below) */
+                                memcpy(nv_buf + 160 * k, nv_ptr((mats + 208u * mat) & ~15u, 64), 64);
+                                memcpy(nv_buf + 160 * k + 64, nv_ptr(wm & ~15u, 64), 64);
+                                memcpy(nv_buf + 160 * k + 128, nv_ptr(box & ~15u, 32), 32);
+                            }
+                            s1++;
+                            if (k + 1 < s0) BE(0x002690a8u);
+                        }
+                        if (nv_cover) {
+                            uint32_t x = ff12_vu0cull_vi01(nv_buf, (uint32_t)s0, 0, 0);
+                            for (int32_t k = 0; k < s0; k++) {
+                                const int ex = ((x >> (2 * k)) & 2) != 0, nk = ((v >> (2 * k)) & 2) == 0;
+                                st_cov[ex ? 0 : 1][nk]++;
+                                if (!ex && !nk && st_cov_bad++ < 20)
+                                    LOG("NVIS cover f%llu: item %u drawn by the exact test, culled by the native visibility\n",
+                                        (unsigned long long)hle_frame, (unsigned)(lp ? ((const uint16_t *)lp)[k] : 0));
+                            }
+                        }
+                        NSUB(EEP_S_NC_PACK);
+                        list += 2u * (uint32_t)s0;
+                        for (int32_t k = s0; k < 8; k++) v |= 3u << (2 * k);
+                        p2cur ^= 1u; p2put[p2cur] = p2base[p2cur];    /* fn_0025d6a0 */
+                        if (vis + 2 <= hle_ram_end && !(vis & 1)) { uint16_t v16 = (uint16_t)v; memcpy(c->ram + vis, &v16, 2); }
+                        else SH(vis, v);
+                        vis += 2;
+                        ge->p1 = p2put[h]; ge->p2 = p2put[h] + 16u; p2put[h] += 32u;   /* fn_0025d6d0's closing pair */
+                        if (!hle_in_intr) { uint32_t nm = done ? 12u : 11u; hle_stat_mmio += nm; hle_safe_points(c, 50, nm); }
+                        done += s0;
+                        s1 -= ((s1 < 0 ? s1 + 15 : s1) >> 4) << 4;
+                        cnt = (int32_t)LW(s3 + 8);
+                        if (!(done < cnt)) break;
+                        BE(0x00269010u);
+                        continue;
+                    }
                     if (skip && (ff12_nvis & 8) && !(s3 == lastl && done + s0 >= cnt)) {   /* --nvis 8 (above) */
                         pnv = 1;
                         st_groups++;
                         st_nvis_groups++;
                         uint32_t h = P2 + 16 * LW(P2 + 32), t1 = LW(h + 4), q = 10u * (uint32_t)s0 + 2u;
                         SW(h + 4, t1 + 16 * q);
-                        dl_val(c, t1, q | 0x10000000u, 0, 0x01000404u, ((5u * (uint32_t)s0) << 17) | 0x6c000008u);
+                        const int gx = spr_addr(t1) && spr_addr(t1 + 16 * q + 16);   /* (the compact log: the scratchpad) */
+                        GLog *ge = gx ? gl_new() : NULL;
+                        if (ge) { ge->t1 = t1; ge->s0 = (uint32_t)s0; }
+                        else dl_val(c, t1, q | 0x10000000u, 0, 0x01000404u, ((5u * (uint32_t)s0) << 17) | 0x6c000008u);
                         uint32_t a3 = t1 + 16, known = 0, kc = 0;
                         const uint32_t mats = LW(obj + 344);
                         for (int32_t k = 0; k < s0; k++) {
                             uint32_t ix = LHU(list);
                             list += 2;
                             uint32_t item = items + 48u * ix, inst = insts + 96u * ix;
-                            uint32_t mat = LHU(item + 20), wm = LW(inst + 88);
-                            uint32_t box = otab + ((LW(otab + ((uint32_t)LH(item) << 2) + 4) & 0xffffffu) << 4);
+                            uint32_t mat = ix < SC_N && nr && nr[ix].hst == nv_cs ? nr[ix].hmat : LHU(item + 20), wm = 0, box = 0;
+                            const int lazy = ge && (ff12_nvis & 16) && !nv_cover;   /* (--nvis 16: read at the flush) */
+                            if (!lazy) { wm = LW(inst + 88); box = otab + ((LW(otab + ((uint32_t)LH(item) << 2) + 4) & 0xffffffu) << 4); }
                             int si = s1 < 24 ? s1 : 23;
+                            uint32_t mw = 0;
                             if ((int32_t)slot[si] != (int32_t)mat) {   /* lh against lhu, as the original */
                                 slot[si] = (int16_t)mat;
-                                dl_copy(c, a3, mats + 208u * mat, 4);
+                                mw = mats + 208u * mat;
+                                if (!ge) dl_copy(c, a3, mw, 4);
                             }
-                            a3 += 64;
-                            dl_copy(c, a3, wm, 4);
-                            a3 += 64;
-                            dl_copy(c, a3, box, 2);
-                            a3 += 32;
+                            if (ge) { ge->mat[k] = mw; ge->wm[k] = wm; ge->box[k] = box; ge->ix[k] = (uint16_t)ix; }
+                            else { dl_copy(c, a3 + 64, wm, 4); dl_copy(c, a3 + 128, box, 2); }
+                            a3 += 160;
+                            if ((ff12_nvis & 16) && !nv_cover) {   /* --nvis 16: no codes here (the env pass decides) */
+                                s1++;
+                                if (k + 1 < s0) BE(0x002690a8u);
+                                continue;
+                            }
                             const uint8_t *aq = nv_ptr((mats + 208u * mat) & ~15u, 64);
-                            float P[3], r2s;
+                            float P[3], H[9];
                             NSUB(EEP_S_NC_BOX);
-                            int sc_ok = LHU(item + 10) == 0 && sc_get(ix, wm, box, P, &r2s);   /* (kinds 1-4: billboards) */
-                            int s = sc_ok ? sph_test(aq, P, r2s) : -1;
+                            NT0();
+                            int sc_ok = LHU(item + 10) == 0 && sc_get(ix, wm, box, P, H);   /* (kinds 1-4: billboards) */
+                            NT(0);
+                            const ObbMat *om_m = sc_ok ? om_get(mat, aq) : NULL;
+                            int s = om_m ? obb_test4(om_m, P, H) : sc_ok ? obb_test(aq, P, H) : -1;
+                            NT(1);
+                            if (ff12_nvisbench && om_m && (long long)hle_frame >= ff12_nvisbench) {   /* --nvisbench F (debug) */
+                                ff12_nvisbench = 0;
+                                volatile int sink = 0;
+                                uint64_t t0 = hle_plat_pace_now_us();
+                                for (int r = 0; r < 20000; r++) sink += obb_test4(om_m, P, H);
+                                uint64_t t1 = hle_plat_pace_now_us();
+                                for (int r = 0; r < 20000; r++) { float P2_[3], H2_[9]; sink += sc_get(ix, wm, box, P2_, H2_); }
+                                uint64_t t2 = hle_plat_pace_now_us();
+                                for (int r = 0; r < 20000; r++) sink += om_get(mat, aq) != NULL;
+                                uint64_t t3 = hle_plat_pace_now_us();
+                                for (int r = 0; r < 2000; r++) sink += (int)ff12_vu0cull_vi01(nv_buf, 1, 0, 0);
+                                uint64_t t4 = hle_plat_pace_now_us();
+                                LOG("NVISBENCH f%llu: obb_test4 %.3f us, sc_get %.3f us, om_get %.3f us, exact test (1 box) %.3f us (%d)\n",
+                                    (unsigned long long)hle_frame, (t1 - t0) / 20000.0, (t2 - t1) / 20000.0, (t3 - t2) / 20000.0,
+                                    (t4 - t3) / 2000.0, sink);
+                            }
                             if (s >= 0) { known |= 1u << k; kc |= (uint32_t)s << (2 * k); st_sph[s ? 1 : 0]++; }
-                            if (s < 0 || nv_chk) {
+                            if (s < 0 || nv_chk || nv_cover) {
                                 memcpy(nv_buf + 160 * k, aq, 64);
                                 memcpy(nv_buf + 160 * k + 64, nv_ptr(wm & ~15u, 64), 64);
                                 memcpy(nv_buf + 160 * k + 128, nv_ptr(box & ~15u, 32), 32);
@@ -1166,10 +2221,34 @@ static void ncull_run(R5900Ctx *c)
                             s1++;
                             if (k + 1 < s0) BE(0x002690a8u);
                         }
-                        dl_val(c, a3, 0, (uint32_t)s0 | 0x04000000u, 0x14000000u, 0x10000000u);
+                        if (!ge) dl_val(c, a3, 0, (uint32_t)s0 | 0x04000000u, 0x14000000u, 0x10000000u);
                         { uint32_t hh = 1u - LW(P2 + 32); SW(P2 + 32, hh); SW(P2 + 16 * hh + 4, LW(P2 + 16 * hh)); }   /* fn_0025d6a0 */
                         NSUB(EEP_S_NC_BOX);
-                        uint32_t v = ff12_vu0cull_vi01(nv_buf, (uint32_t)s0, known, kc);
+                        uint32_t full = (s0 >= 8 ? 0xFFu : (1u << s0) - 1u), v;
+                        if (ff12_nvis & 16) {              /* --nvis 16: every listed item code 0 (the env pass's own
+                                                              visibility: ff12_nvis_visible); unused slots 3 */
+                            if (nv_cover) {                /* (host FF12_NVIS_COVER: every box the exact test draws is
+                                                              one ff12_nvis_visible keeps) */
+                                uint32_t x = ff12_vu0cull_vi01(nv_buf, (uint32_t)s0, 0, 0);
+                                for (int32_t k = 0; k < s0; k++) {
+                                    uint32_t ix = LHU(list - 2u * (uint32_t)(s0 - k)), item = items + 48u * ix, inst = insts + 96u * ix;
+                                    uint32_t box = otab + ((LW(otab + ((uint32_t)LH(item) << 2) + 4) & 0xffffffu) << 4);
+                                    int vk = ff12_nvis_visible(ix, item, inst, mats, box);
+                                    st_cov[((x >> (2 * k)) & 2) ? 0 : 1][vk]++;
+                                    if (!((x >> (2 * k)) & 2) && !vk && st_cov_bad++ < 20)
+                                        LOG("NVIS cover f%llu: item %u drawn by the exact test, culled by the native visibility\n",
+                                            (unsigned long long)hle_frame, ix);
+                                }
+                            }
+                            v = 0;
+                            for (int32_t k = s0; k < 8; k++) v |= 3u << (2 * k);
+                            known = full;
+                        } else if ((known & full) == full && !nv_chk) {   /* (all settled: no exact test call; unused slots 3) */
+                            v = kc;
+                            for (int32_t k = s0; k < 8; k++) v |= 3u << (2 * k);
+                        } else { NT0(); v = ff12_vu0cull_vi01(nv_buf, (uint32_t)s0, known, kc); NT(2); }
+                        for (int32_t k = 0; k < s0; k++)   /* (the exact test's verdicts on the unsettled boxes) */
+                            if (!(known >> k & 1)) st_unset[(v >> (2 * k)) & 2 ? 1 : 0]++;
                         if (nv_chk) {                      /* (host FF12_SPH_CHECK: the settled boxes against the exact test) */
                             uint32_t x = ff12_vu0cull_vi01(nv_buf, (uint32_t)s0, 0, 0);
                             for (int32_t k = 0; k < s0; k++)
@@ -1186,10 +2265,10 @@ static void ncull_run(R5900Ctx *c)
                         {                                  /* fn_0025d6d0's closing quadwords (the send itself: none) */
                             uint32_t a0 = P2 + 16u * (1u - LW(P2 + 32)), p = LW(a0 + 4);
                             SW(a0 + 4, p + 16);
-                            dl_val(c, p, 0x10000000u, 0, 0, 0x10000000u);
+                            if (ge) ge->p1 = p; else dl_val(c, p, 0x10000000u, 0, 0, 0x10000000u);
                             p = LW(a0 + 4);
                             SW(a0 + 4, p + 16);
-                            dl_val(c, p, 0x70000000u, 0, 0, 0);
+                            if (ge) ge->p2 = p; else dl_val(c, p, 0x70000000u, 0, 0, 0);
                         }
                         if (!hle_in_intr) { uint32_t nm = done ? 12u : 11u; hle_stat_mmio += nm; hle_safe_points(c, 50, nm); }
                         done += s0;
@@ -1237,7 +2316,14 @@ static void ncull_run(R5900Ctx *c)
                         BE(0x00269010u);
                         continue;
                     }
-                    dl_flush(c);                           /* (--nvis 8: the logged groups' scratchpad first) */
+                    dl_flush(c); gl_flush(c);              /* (--nvis 8: the logged groups' scratchpad first) */
+                    if (nc2g) {                            /* (--nvis 64: the groups' scratchpad, the P2 context) */
+                        NSUB(EEP_S_NC_SEND);
+                        gg_flush(c, items, insts, otab, LW(obj + 344));
+                        SW(P2 + 32, p2cur); SW(P2 + 4, p2put[0]); SW(P2 + 20, p2put[1]);
+                        nc2g = 0;
+                        NSUB(EEP_S_NC_PACK);
+                    }
                     uint32_t h = P2 + 16 * LW(P2 + 32), t1 = LW(h + 4);
                     uint32_t q = 10u * (uint32_t)s0 + 2u;
                     SW(h + 4, t1 + 16 * q);
@@ -1328,8 +2414,48 @@ static void ncull_run(R5900Ctx *c)
                 pnat = 0;
             }
         }
+        if (nc2g) {                                /* (--nvis 64: no group on VU0 this call) */
+            gg_flush(c, LW(obj + 300), LW(obj + 336), otab, LW(obj + 344));
+            SW(P2 + 32, p2cur); SW(P2 + 4, p2put[0]); SW(P2 + 20, p2put[1]);
+        }
+    }
+    if (prof) {                                    /* --nvisprof F with --nvis 64 (debug): device times of the parts */
+        static uint64_t a_it, a_pk, a_b0, a_b1[3], a_b2, a_n, a_l, a_calls;
+        uint64_t tp2 = hle_plat_pace_now_us();
+        a_it += tp1 - tp0; a_pk += tp2 - tp1; a_n += (uint64_t)n; a_calls++;
+        const uint32_t mats = LW(obj + 344);
+        volatile uint32_t sink = 0;
+        for (int b = 0; b < 5; b++) {
+            uint64_t t0 = hle_plat_pace_now_us();
+            uint32_t nl = 0;
+            for (int ps = 0; ps < 2; ps++) {
+                const uint32_t cnt = LW(obj + 360 + 16 * ps), la = LW(obj + 352 + 16 * ps);
+                const uint8_t *lp = hptr(la, 2 * cnt);
+                if (!lp) continue;
+                for (uint32_t k = 0; k < cnt; k++) {
+                    uint16_t ix; memcpy(&ix, lp + 2 * k, 2);
+                    if (ix >= SC_N || nr[ix].hst != nv_cs) continue;
+                    nl++;
+                    const NvRec *r = &nr[ix];
+                    if (b == 0) sink += r->hmat + r->hwm;
+                    else if (b <= 3) sink += vis_core(ix, r->hkind >= 1 && r->hkind <= 4 ? 0 : r->hkind, r->hmat, r->hwm, mats, nc2ni_box(ix, obj), 0, 0);
+                    else if (r->hmat < OM_N && om && om[r->hmat].call == om_call) sink += cl_judge(ix, r->hwm, 0, r->hmat, &om[r->hmat]);
+                }
+            }
+            uint64_t dt = hle_plat_pace_now_us() - t0;
+            if (b == 0) { a_b0 += dt; a_l += nl; } else if (b <= 3) a_b1[b - 1] += dt; else a_b2 += dt;
+        }
+        if (a_calls >= 60) {
+            LOG("NCULL2PROF f%llu: %llu calls, %.0f items / %.0f listed a call; item loop %.3f us an item, groups %.3f us a listed item; "
+                "bench a listed item: records %.3f us, visibility %.3f / %.3f / %.3f us (3 runs), cluster verdict only %.3f us (%u)\n",
+                (unsigned long long)hle_frame, (unsigned long long)a_calls, (double)a_n / a_calls, (double)a_l / a_calls,
+                (double)a_it / a_n, (double)a_pk / a_l, (double)a_b0 / a_l, (double)a_b1[0] / a_l, (double)a_b1[1] / a_l,
+                (double)a_b1[2] / a_l, (double)a_b2 / a_l, (unsigned)sink);
+            ff12_nvisprof = 0;
+        }
     }
     dl_flush(c);
+    gl_flush(c);
     if (ncull_skip && (ff12_nvis & 1) && st_nvis_groups) {   /* --nvis: the sends' MMIO safe points, as one charge */
         static uint64_t charged;
         uint64_t n = st_nvis_groups - nv_charged - charged;
@@ -1528,21 +2654,42 @@ void ff12_ncull_report(void)
         (unsigned long long)st_bc_hit, (unsigned long long)st_bc_miss, (unsigned long long)st_bc_skip);
     if (ff12_nvis)
         LOG("NVIS (--nvis %d): native groups %llu; sphere codes: outside %llu, inside %llu, left to the box test %llu; "
-            "world spheres cached %llu, made %llu, node changes %llu; scratchpad log %llu writes, %llu quadwords kept; "
+            "unsettled boxes drawn %llu, culled %llu; host ms: cache %.1f, box test %.1f, exact %.1f; world spheres cached %llu, made %llu, node changes %llu; scratchpad log %llu writes, %llu quadwords kept; "
             "checked %llu, wrong %llu; undecided by: w %llu, first plane straddled x- %llu x+ %llu y- %llu y+ %llu z- %llu z+ %llu\n", ff12_nvis, (unsigned long long)st_nvis_groups, (unsigned long long)st_sph[1],
-            (unsigned long long)st_sph[0], (unsigned long long)st_sph[2], (unsigned long long)st_sc_hit,
+            (unsigned long long)st_sph[0], (unsigned long long)st_sph[2], (unsigned long long)st_unset[0], (unsigned long long)st_unset[1],
+#ifndef HLE_VITA
+            nt_ns[0] / 1e6, nt_ns[1] / 1e6, nt_ns[2] / 1e6,
+#else
+            0.0, 0.0, 0.0,
+#endif
+            (unsigned long long)st_sc_hit,
             (unsigned long long)st_sc_miss, (unsigned long long)st_sc_node, (unsigned long long)st_dl_w, (unsigned long long)st_dl_q,
             (unsigned long long)st_sph_chk,
             (unsigned long long)st_sph_bad, (unsigned long long)st_sph_why[6], (unsigned long long)st_sph_why[0],
             (unsigned long long)st_sph_why[1], (unsigned long long)st_sph_why[2], (unsigned long long)st_sph_why[3],
             (unsigned long long)st_sph_why[4], (unsigned long long)st_sph_why[5]);
+    if (ff12_nvis & 80)
+        LOG("NVIS 16: native visibility kept %llu, culled %llu; cover: exact drawn & kept %llu, exact drawn & culled %llu "
+            "(must be 0), exact culled & kept %llu, both culled %llu; lazy matrix reads %llu; items as listed %llu (changed since: %llu, must be 0); scratchpad log flushes ended early %llu; undecided by the exact code: kept %llu, culled %llu; clusters (32): %u, builds %llu, tests %llu, items out %llu, in %llu, own test %llu (not in one %llu, changed %llu)\n", (unsigned long long)st_vis[0], (unsigned long long)st_vis[1],
+            (unsigned long long)st_cov[1][1], (unsigned long long)st_cov[1][0], (unsigned long long)st_cov[0][1],
+            (unsigned long long)st_cov[0][0], (unsigned long long)st_gl_lazy, (unsigned long long)st_h_use, (unsigned long long)st_h_bad, (unsigned long long)st_gl_early, (unsigned long long)st_vis_ex[0], (unsigned long long)st_vis_ex[1], clu_n, (unsigned long long)st_cl_build,
+            (unsigned long long)st_cl_test, (unsigned long long)st_cl_item[0], (unsigned long long)st_cl_item[1], (unsigned long long)st_cl_item[2], (unsigned long long)st_cl_none, (unsigned long long)st_cl_stale);
+    if (ff12_nvis & 64)
+        LOG("NCULL2 (--nvis 64): item snapshots made %llu (records changed %llu, calls %llu); depth w memo hits %llu, made %llu; "
+            "groups by geometry %llu, replayed %llu (ended early %llu)\n", (unsigned long long)st_ni_build,
+            (unsigned long long)st_ni_chg, (unsigned long long)st_ni_calls, (unsigned long long)st_nw_hit,
+            (unsigned long long)st_nw_miss, (unsigned long long)st_gg_groups, (unsigned long long)st_gg_visited,
+            (unsigned long long)st_gg_early);
+    if (ff12_nvis & 64)
+        LOG("NCULL2 clusters: walks %llu (one per side key a call); box-code memo (128) hits %llu, misses %llu\n",
+            (unsigned long long)st_cl_walks, (unsigned long long)st_bm_hit, (unsigned long long)st_bm_miss);
 #ifndef HLE_VITA
     if (ic_n) {
         static const char *nm[] = {"set-up", "items", "transforms", "LOD", "billboards", "animated", "packets",
                                    "box codes", "sends", "last group"};
         char b[600];
         int m = 0;
-        for (int k = EEP_S_NC_SETUP; k < EEP_NSUB; k++)
+        for (int k = EEP_S_NC_SETUP; k < EEP_S_NE_BEGIN; k++)
             m += snprintf(b + m, sizeof b - m, "%s%s %.0f", k > EEP_S_NC_SETUP ? ", " : "", nm[k - EEP_S_NC_SETUP],
                           (double)ic_part[k] / (double)ic_n);
         LOG("NCULL icount by part (host instructions per call): %s\n", b);

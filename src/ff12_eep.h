@@ -72,7 +72,8 @@ extern volatile uint8_t ff12_eep_sub;
 #define EEP_S_NA_ANIM 34                           /* --nanim: the animation sampling (native, own code) */
 #define EEP_S_NA_GUEST 35                          /* --nanim: the animation's guest calls (key decoders, bone set-up) */
 #define EEP_S_NA_EUL 36                            /* --nanim: the animation's Euler sin / cos, micro call, deferred stores */
-#define EEP_NSUB 37
+#define EEP_S_NE_VIS 37                            /* --nvis 16: the env pass's own visibility */
+#define EEP_NSUB 38
 #define EEP_SUB(x) uint8_t eep_sub_prev_ = ff12_eep_sub; ff12_eep_sub = (x)
 #define EEP_SUB_END() (ff12_eep_sub = eep_sub_prev_)
 void ff12_eep_open(long long from);                /* (Vita) a --gsprog window opens / closes (ff12_gsp_tick) */

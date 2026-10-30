@@ -1605,6 +1605,8 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     if (!strcmp(argv[*i], "--cenvn") && *i + 1 < argc) { ff12_cenvn_opt = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--nenv") && *i + 1 < argc) { ff12_nenv_opt = atoi(argv[++*i]); return 1; }   /* (ff12_nenv.h) */
     if (!strcmp(argv[*i], "--nvis") && *i + 1 < argc) { extern int ff12_nvis; ff12_nvis = atoi(argv[++*i]); return 1; }   /* (ff12_ncull.c) */
+    if (!strcmp(argv[*i], "--nvisbench") && *i + 1 < argc) { extern long long ff12_nvisbench; ff12_nvisbench = atoll(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--nvisprof") && *i + 1 < argc) { extern long long ff12_nvisprof; ff12_nvisprof = atoll(argv[++*i]); return 1; }   /* (ff12_nenv.c, debug) */
     /* --envdiag N (DIAGNOSTIC, default 0, changes the picture): one GPU cost removed from the env draws (ff12_gpu.c) */
     if (!strcmp(argv[*i], "--envdiag") && *i + 1 < argc) { extern int ff12_envdiag; ff12_envdiag = atoi(argv[++*i]); return 1; }
     /* --envmip N (default 0): the env's native textures with mip chains (1 point levels, 2 RGBA8 averaged; ff12_gpu.c) */
