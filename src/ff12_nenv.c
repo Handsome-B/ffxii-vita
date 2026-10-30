@@ -1,0 +1,842 @@
+/* ff12_nenv.c - --nenv N: the environment pass drawn natively from the map object (design: ff12_nenv.h). The item
+ * loop below follows fn_002694f8 (work/c_research/d_2694f8.txt; helpers work/cenv/d_*.txt): which items it draws, the
+ * VU1 inputs each one leaves for the render mode 1 header (0x3438) and entry 0xf0, and the GS registers fn_002677e0
+ * writes. Game-derived addresses are the engine's (ENGINE_MAP 3); nothing of the game's data is in this file. */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+#include "hle.h"
+#include "r5900_rt.h"
+#include "ff12_hot.h"
+#include "ff12_defaults.h"
+#include "ff12_gpu.h"
+#include "ff12_gsp.h"
+#include "ff12_b2.h"
+#include "ff12_nenv.h"
+#include "ff12_eep.h"
+#ifdef HLE_VITA
+#define NE(x) (ff12_eep_sub = (x))
+#else                                              /* host: the parts' time (the NENV time line) */
+#include <time.h>
+static uint64_t ne_ns[EEP_NSUB], ne_t0;
+static int ne_cur;
+static uint64_t ne_now(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec; }
+static void ne_zone(int x) { uint64_t t = ne_now(); if (ne_cur) ne_ns[ne_cur] += t - ne_t0; ne_t0 = t; ne_cur = x; }
+#define NE(x) (ff12_eep_sub = (x), ne_zone(x))
+#endif
+#ifdef HLE_VITA
+#define NE0(x) (ff12_eep_sub = (x))
+#else
+#define NE0(x) (ff12_eep_sub = (x), ne_zone(0))
+#endif
+
+int ff12_nenv_opt = -1;
+static int n_state = -1;
+int ff12_nenv_mode(void)
+{
+    if (n_state >= 0) return n_state;
+    const char *e = getenv("FF12_NENV");
+    int m = ff12_nenv_opt >= 0 ? ff12_nenv_opt : e ? atoi(e) : 0;
+    if (m > 0 && (ff12_cenv_mode() != 1 || ff12_cenvn_mode() != 1)) {
+        LOG("NENV: --nenv %d needs --cenv 1 --cenvn 1 (the mesh and texture caches): off\n", m);
+        m = 0;
+    }
+    n_state = m <= 0 ? 0 : m >= 2 ? 2 : 1;
+    if (n_state)
+        LOG("NENV: --nenv %d: the environment pass %s\n", n_state, n_state == 2
+            ? "predicted from the map object and checked against the original's draws (check, nothing changes)"
+            : "drawn natively from the map object (fn_002694f8 not run)");
+    return n_state;
+}
+
+static int ram_ok2(uint32_t a, uint32_t n) { return a && (a & (HLE_RAM_SIZE - 1)) + (uint64_t)n <= HLE_RAM_SIZE; }
+static float f32(uint32_t u) { float f; memcpy(&f, &u, 4); return f; }
+static uint32_t u32f(float f) { uint32_t u; memcpy(&u, &f, 4); return u; }
+static uint64_t gd(uint32_t a) { return (uint64_t)gw(a) | (uint64_t)gw(a + 4) << 32; }
+static void g16f(float *o, uint32_t a, int n) { for (int k = 0; k < n; k++) o[k] = f32(gw(a + 4u * (uint32_t)k)); }
+
+/* ------------------------------------------------------------------ statistics */
+enum { S_CALLS, S_NATIVE, S_FALLBACK, S_EMPTY, S_ITEMS, S_DRAWN, S_FB_SPECIAL, S_FB_ENTRY, S_FB_MESH, S_FB_TEX,
+       S_MATS, S_AGAIN, S_CHK_CALLS, S_HYBRID, S_N };
+static uint64_t st[S_N];
+static uint64_t vt_sum, vt_n, be_sum, vt_items, vt_drawn;   /* --nenv 2: the original's cost */
+static void st_log(void)
+{
+    static uint64_t last;
+    if (hle_frame < last + 600) return;
+    last = hle_frame;
+    LOG("NENV f%llu: game side: passes %llu (native %llu, with items left to the original %llu, original %llu, empty %llu), items listed %llu, drawn %llu, "
+        "matrix sets %llu, rebuilt after a cache reset %llu; items left to the original: special mesh %llu, VU1 "
+        "entry %llu, mesh %llu, texture %llu\n", (unsigned long long)hle_frame, (unsigned long long)st[S_CALLS],
+        (unsigned long long)st[S_NATIVE], (unsigned long long)st[S_HYBRID], (unsigned long long)st[S_FALLBACK], (unsigned long long)st[S_EMPTY],
+        (unsigned long long)st[S_ITEMS], (unsigned long long)st[S_DRAWN], (unsigned long long)st[S_MATS],
+        (unsigned long long)st[S_AGAIN], (unsigned long long)st[S_FB_SPECIAL], (unsigned long long)st[S_FB_ENTRY],
+        (unsigned long long)st[S_FB_MESH], (unsigned long long)st[S_FB_TEX]);
+#ifndef HLE_VITA
+    LOG("NENV f%llu: host time (ms): begin %.1f, textures %.1f, meshes %.1f, items %.1f, record %.1f, side %.1f\n",
+        (unsigned long long)hle_frame, ne_ns[EEP_S_NE_BEGIN] / 1e6, ne_ns[EEP_S_NE_TEX] / 1e6, ne_ns[EEP_S_NE_MESH] / 1e6,
+        ne_ns[EEP_S_NE_ITEM] / 1e6, ne_ns[EEP_S_NE_EMIT] / 1e6, ne_ns[EEP_S_NE_SIDE] / 1e6);
+#endif
+    if (vt_n)
+        LOG("NENV f%llu: the original's cost: %llu passes, vtime %.0f cycles / pass, back-edges %.0f / pass; items "
+            "listed %.1f, drawn %.1f / pass\n", (unsigned long long)hle_frame, (unsigned long long)vt_n,
+            (double)vt_sum / vt_n, (double)be_sum / vt_n, (double)vt_items / vt_n, (double)vt_drawn / vt_n);
+}
+
+/* ------------------------------------------------------------------ the record being built */
+static uint8_t *rb;
+static size_t rcap;
+static uint32_t r_n, r_nm;
+static NenvItem *r_it;
+#define DYN_CAP (256u << 10)
+static uint8_t *dyn_buf;                           /* (the record's dynamic section: morph meshes' vertices) */
+static uint32_t dyn_n;
+static NenvMat *r_mat;
+static NenvMtl *r_mtl;
+static uint32_t r_nl;
+#define MTN 1024                                   /* the pass's (material, product) -> NenvMtl index */
+static uint32_t mt_key[MTN], mt_val[MTN], mt_gen[MTN], mt_g;
+#define MAXI 3072                                  /* (drawn items a pass: the field ~700; more: left to the original) */
+#define MAXM 3072
+#define MAXL 512
+static void r_init(void)
+{
+    if (!rb) {
+        rcap = sizeof(NenvHdr) + (size_t)MAXI * sizeof(NenvItem) + (size_t)MAXM * sizeof(NenvMat) + (size_t)MAXL * sizeof(NenvMtl);
+        r_mtl = malloc((size_t)MAXL * sizeof(NenvMtl));
+        dyn_buf = malloc(DYN_CAP);
+        rcap += DYN_CAP;
+        rb = malloc(rcap);
+        r_it = malloc((size_t)MAXI * sizeof(NenvItem));
+        r_mat = malloc((size_t)MAXM * sizeof(NenvMat));
+        if (!rb || !r_it || !r_mat || !r_mtl) { LOG("NENV: no memory\n"); abort(); }
+    }
+}
+
+/* the costs of the original (--nenv 2 fits; charged as back-edges in --nenv 1) */
+/* fit over golden 4 to f5400 (3848 passes, --nenv 2, vtfit.py): vtime = 3096 + 6.405 listed + 17.80 drawn cycles a pass
+   (back-edges, MMIO accesses and syscalls together); charged as back-edges of 8 cycles, in 1/1000 */
+#define NENV_VT_BASE 3096000u
+#define NENV_VT_LISTED 6405u
+#define NENV_VT_DRAWN 17800u
+static uint64_t vt_frac;                           /* (the fractions carried: the total stays the fit's) */
+static void charge_n(R5900Ctx *c, uint64_t milli)
+{
+    vt_frac += milli;
+    uint64_t n = vt_frac / 8000u;
+    vt_frac -= n * 8000u;
+    hle_where = 0x002694f8u;
+    for (uint64_t k = 0; k < n; k++) RC_BACKEDGE(c);
+}
+static void charge(R5900Ctx *c, uint32_t listed, uint32_t drawn)
+{
+    charge_n(c, NENV_VT_BASE + (uint64_t)NENV_VT_LISTED * listed + (uint64_t)NENV_VT_DRAWN * drawn);
+}
+static void charge_items(R5900Ctx *c, uint32_t drawn) { charge_n(c, (uint64_t)NENV_VT_DRAWN * drawn); }
+
+void fn_0026d298(R5900Ctx *c);
+static uint32_t f_i[MAXI], f_n;                   /* the items left to the original (pass-list positions) */
+static uint32_t h_addr[65536 / 8 + 1], h_old[65536 / 8 + 1], h_n;   /* the visibility halfwords hidden from it */
+enum { FX_TRIG, FX_GRP, FX_LOG, FX_BIND, FX_LEV, FX_HDR, FX_CLUT, FX_COL, FX_UV, FX_N };
+static uint32_t fx[FX_N], lfx[FX_N];   /* the pass's counts of the original's parts (its cost's fit) */
+#define IM_N 8192
+typedef struct { uint64_t gen; uint32_t addr, qwc, id, call; uint8_t tex; } IMemo;
+static IMemo imemo[IM_N];
+static uint32_t serial, last_count, last_drawn, last_pass;
+
+/* --- morph (special) meshes, type 0 / 1 (VU1 entry 0x228: fn_002692b8, NENV.md 2.5): the item's vertices for this
+   frame, made here (each draw's: two keyframe blocks blended by the controller's time) - a NenvDyn in the record's
+   dynamic section, drawn strip by strip (B2 kind 1 with the native texture) */
+static uint32_t mv[1024][4], mw[1024];             /* VU1 data memory relative to TOPS, the sub-chunk that wrote it */
+static int m_unpack(const uint8_t *p, uint32_t qwc, uint32_t ser)
+{
+    const uint32_t *w = (const uint32_t *)p;
+    uint32_t nw = 4 * qwc, i = 0, cl = 0, wl = 0, cyc = 0;
+    while (i < nw) {
+        uint32_t c = w[i], cmd = (c >> 24) & 0xFF, num = (c >> 16) & 0xFF, imm = c & 0xFFFF;
+        if (cmd == 0x00 || cmd == 0x10 || cmd == 0x11 || cmd == 0x13 || cmd == 0x17) { i++; continue; }   /* (MSCNT: the batch's end) */
+        if (cmd == 0x01) { cl = imm & 0xFF; wl = (imm >> 8) & 0xFF; cyc = 1; i++; continue; }
+        uint32_t f = cmd & 0x6F;
+        if (cmd < 0x60 || cmd > 0x7F || (cmd & 0x10) || (f != 0x6C && f != 0x6D && f != 0x6E) || !cyc || cl != wl || !cl ||
+            !(imm & 0x8000)) return 0;
+        uint32_t n = num ? num : 256, usn = (imm >> 14) & 1, a = imm & 0x3FF;
+        uint32_t vb = f == 0x6C ? 16 : f == 0x6D ? 8 : 4, words = (n * vb + 3) / 4;
+        if (i + 1 + words > nw || a + n > 1024) return 0;
+        const uint8_t *src = (const uint8_t *)(w + i + 1);
+        for (uint32_t k = 0; k < n; k++) {
+            uint32_t *q = mv[a + k];
+            if (f == 0x6C) memcpy(q, src + 16 * k, 16);
+            else if (f == 0x6D) { int16_t h[4]; memcpy(h, src + 8 * k, 8); for (int e = 0; e < 4; e++) q[e] = usn ? (uint16_t)h[e] : (uint32_t)(int32_t)h[e]; }
+            else { const uint8_t *b = src + 4 * k; for (int e = 0; e < 4; e++) q[e] = usn ? b[e] : (uint32_t)(int32_t)(int8_t)b[e]; }
+            mw[a + k] = ser;
+        }
+        i += 1 + words;
+    }
+    return 1;
+}
+/* the NenvDyn of a morph item into dyn_buf (its offset; ~0u: not this path's) */
+static uint32_t morph_dyn(uint32_t mesh, uint32_t ctrl)
+{
+    const uint32_t type = gw(mesh + 0x30), nfr = gw(mesh + 0x34);
+    if (type > 1 || !nfr) return ~0u;              /* (types 2 / 3 blend colours never unpacked: left to the original) */
+    float f12 = 0.0f;
+    if (ctrl) { uint32_t p = gw(ctrl + 0x9c); f12 = p ? f32(gw(p)) : 0.0f; f12 = f12 * f32(0x3c23d70au); }
+    int32_t s5 = f12 != f12 ? 0 : f12 >= 2147483520.0f ? 0x7FFFFFFF : f12 <= -2147483648.0f ? (int32_t)0x80000000 : (int32_t)f12;
+    if (s5 < 0) s5 = 0;
+    if (!((uint32_t)s5 < nfr)) s5 = (int32_t)nfr - 1;
+    f12 = f12 - (float)s5;
+    if (s5 & 1) f12 = 1.0f - f12;
+    const float f20 = type == 1 ? f12 : 0.0f, f22 = 0.0f;
+    const uint32_t wq[4] = {u32f(1.0f - f22), u32f(f22), u32f(1.0f - f20), u32f(f20)};
+    const uint32_t a2 = mesh + 0x40, cnt = gw(a2);
+    if (!cnt || cnt > 64 || !dyn_buf) return ~0u;
+    NenvDyn *d = (NenvDyn *)(dyn_buf + dyn_n);
+    uint32_t off = dyn_n, nb = 0, ns = 0, nv = 0;
+    static CenvBatch mb[64]; static CenvStrip ms[64 * 16]; static VtxN mvx[64 * 64];
+    for (uint32_t k = 0; k < cnt; k++) {
+        const uint32_t sub = a2 + 16 * (gw(a2 + 4 + 4 * k) & 0xFFFFFF), s4 = gw(sub), s2 = gw(sub + 4), s3 = gw(sub + 12);
+        if (s2 <= s4 || !s3 || s3 > 1024) return ~0u;
+        const uint32_t fa = sub + 16 * (s3 * (uint32_t)s5 + s2), ca = sub + 16 * s4;
+        if (!ram_ok2(fa, 32 * s3) || !ram_ok2(ca, 16 * (s2 - s4))) return ~0u;
+        memset(mw, 0, sizeof mw);
+        if (!m_unpack(hle_ram + fa, 2 * s3, 1) || !m_unpack(hle_ram + ca, s2 - s4, 2)) return ~0u;
+        const uint32_t T = 2, n = mv[T][3] & 0xFFFF;
+        if (!mw[T] || !n || n > 64 || nb >= 64) return ~0u;
+        CenvBatch *b = &mb[nb];
+        b->v0 = (uint16_t)nv; b->nv = (uint16_t)n; b->s0 = (uint16_t)ns;
+        uint32_t jj = 0;
+        for (uint32_t kk = 0; jj < n; kk++) {      /* the strip tags (as cenv's dec_batch) */
+            if (T + kk >= 1024 || !mw[T + kk] || ns >= 64 * 16) return ~0u;
+            const uint32_t *tag = mv[T + kk];
+            uint32_t nloop = tag[0] & 0x7FFF, prim = (tag[1] >> 15) & 0x7FF, ty = prim & 7;
+            if (!nloop || nloop > 1000 || !((tag[1] >> 14) & 1) || ((tag[1] >> 26) & 3) != 0 || (tag[1] >> 28) != 3 ||
+                (tag[2] & 0xFFF) != 0x412 || nloop < 3 || ty < 3 || ty > 5) return ~0u;
+            ms[ns].nloop = (uint16_t)nloop; ms[ns].prim = (uint16_t)prim; ns++;
+            jj += nloop;
+        }
+        if (jj != n || nv + n > 64 * 64) return ~0u;
+        b->ns = (uint16_t)(ns - b->s0);
+        b->ext[0] = b->ext[2] = 1e30f; b->ext[1] = b->ext[3] = -1e30f;
+        for (uint32_t j = 0; j < n; j++) {         /* module 0x3a5 (posA w.z + posB w.w; colour cA w.x + cB w.y = cA), then
+                                                      the loop's inputs as run_vs reads them */
+            const uint32_t *pc = mv[T + 8 + j], *pa = mv[T + 40 + j], *pb = mv[T + 56 + j], *ps = mv[T + 104 + j];
+            if (!mw[T + 8 + j] || !mw[T + 40 + j] || !mw[T + 56 + j] || !mw[T + 104 + j] || (int32_t)ps[2] != 4096) return ~0u;
+            VtxN *o = &mvx[nv + j];
+            float pos[4];
+            for (int q = 0; q < 4; q++)
+                pos[q] = f32(vu0_fmac1(VU0_MADD, vu0_fmac1(VU0_MUL, 0, pa[q], wq[2], 0, 0), pb[q], wq[3], 0, 0));
+            o->x = pos[0]; o->y = pos[1]; o->z = pos[2]; o->w = pos[3];
+            for (int q = 0; q < 4; q++) { int32_t cc = (int32_t)pc[q]; o->c[q] = (uint8_t)(cc < 0 ? 0 : cc > 255 ? 255 : cc); }
+            o->s = (float)(int32_t)ps[0] / 4096.0f; o->t = (float)(int32_t)ps[1] / 4096.0f; o->q = (float)(int32_t)ps[2] / 4096.0f;
+            if (o->s < b->ext[0]) b->ext[0] = o->s;
+            if (o->s > b->ext[1]) b->ext[1] = o->s;
+            if (o->t < b->ext[2]) b->ext[2] = o->t;
+            if (o->t > b->ext[3]) b->ext[3] = o->t;
+        }
+        const uint32_t pk[3] = {0, n / 2, n - 1};
+        for (int q = 0; q < 3; q++) memcpy(b->pick[q], &mvx[nv + pk[q]].x, 16);
+        nv += n;
+        nb++;
+    }
+    uint32_t bytes = (uint32_t)((sizeof(NenvDyn) + nb * sizeof(CenvBatch) + ns * sizeof(CenvStrip) + nv * sizeof(VtxN) + 15u) & ~15u);
+    if (dyn_n + bytes > DYN_CAP) return ~0u;
+    d->nb = nb; d->ns = ns; d->nv = nv; d->pad = 0;
+    uint8_t *o = (uint8_t *)(d + 1);
+    memcpy(o, mb, nb * sizeof(CenvBatch)); o += nb * sizeof(CenvBatch);
+    memcpy(o, ms, ns * sizeof(CenvStrip)); o += ns * sizeof(CenvStrip);
+    memcpy(o, mvx, nv * sizeof(VtxN));
+    dyn_n += bytes;
+    return off;
+}
+
+/* the pass: 1 = drawn here (--nenv 1), 0 = the original runs (a fallback, or --nenv 2) */
+int ff12_nenv_draw(R5900Ctx *c, uint32_t obj, uint32_t pass)
+{
+    int mode = ff12_nenv_mode();
+#ifndef HLE_VITA
+    {   /* host debug FF12_NENV_DUMP=<frame>:<dir>: guest RAM and the scratchpad at the first env pass from that frame */
+        static long long df = -2; static char dd[256];
+        if (df == -2) { const char *e = getenv("FF12_NENV_DUMP"); df = -1; if (e && sscanf(e, "%lld:%255s", &df, dd) != 2) df = -1; }
+        if (df >= 0 && (long long)hle_frame >= df) {
+            char pth[300]; snprintf(pth, sizeof pth, "%s/ram_%lld.bin", dd, df);
+            FILE *f = fopen(pth, "wb"); if (f) { fwrite(hle_ram, 1, hle_ram_end, f); fwrite(hle_spr, 1, HLE_SPR_SIZE, f); fclose(f); }
+            LOG("NENV: RAM dump at frame %llu -> %s\n", (unsigned long long)hle_frame, pth);
+            df = -1;
+        }
+    }
+#endif
+    if (!mode || pass > 1 || !obj) return 0;
+    st_log();
+    r_init();
+    st[S_CALLS]++;
+    serial++;
+    const uint32_t list = obj + 0x160 + 16 * pass;
+    uint32_t count = gw(list + 8);
+    if (!gw(obj + 0x114) || !gw(obj + 0x19c) || !count) {   /* (the original returns at once) */
+        if (mode != 1) return 0;
+        st[S_EMPTY]++;
+        charge(c, 0, 0);
+        return 1;
+    }
+    if (count > 65536) return 0;
+    uint8_t eep0 = ff12_eep_sub;
+    NE(EEP_S_NE_BEGIN);
+    ff12_cenv_nenv_begin(obj);
+    NE(EEP_S_NE_ITEM);
+    /* the pass's constants (0x002694f8-0x0026997c) */
+    float tint[4];
+    g16f(tint, 0x004a7ee0u, 4);                    /* G + 0xe0: the global tint (fn_002663a0) */
+    const float w0 = tint[3];
+    const int32_t aref0 = (int32_t)(w0 * 64.0f);   /* fn_00267648: 0x00576284, 0x00576290, 0x00576298 */
+    const uint32_t prbase = w0 < f32(0x3f7fbe76u) ? 72u : 8u;
+    const float fscale = w0;
+    const uint32_t fogen = gw(0x004a7decu);
+    uint32_t light5 = 0;                           /* fn_0039ad48: a type-5 entry in the list at [0x00581d88] */
+    for (uint32_t e = gw(0x00581d88u), k = 0; e && k < 4096; e = gw(e + 0x0c), k++)
+        if (gb(e + 0x13) == 5) { light5 = 1; break; }
+    uint64_t gmask = 0;                            /* fn_00266730 */
+    {
+        const uint32_t G = 0x004a7e00u;
+        if (gw(G + 0x398)) {
+            gmask = gd(G + 0x3a8);
+            if (gw(G + 0x414)) gmask = (gmask | gd(G + 0x3b8)) & ~gd(G + 0x3b0);
+            gmask = (gmask | gd(G + 0x3e0)) & ~gd(G + 0x3d8);
+        }
+    }
+    const uint32_t items = gw(list), codes = gw(list + 4);
+    const uint32_t itab = gw(obj + 0x12c), mtab = gw(obj + 0x130), itb = gw(obj + 0x150), mats = gw(obj + 0x158);
+    const uint32_t ntab = gw(obj + 0x148), stab = gw(obj + 0x15c);
+    uint32_t drawn = 0, why = ~0u;
+    for (int again = 0; again < 2; again++) {
+        uint64_t resets = ff12_cenv_resets();
+        r_n = r_nm = r_nl = 0;
+        dyn_n = 0;
+        f_n = 0;
+        if (!++mt_g) { memset(mt_gen, 0, sizeof mt_gen); mt_g = 1; }
+        drawn = 0;
+        why = ~0u;
+        /* the item loop's state (the original's stack slots) */
+        int32_t last_mat = -1, last_prod = -1, last_node = -1, last_s7 = -1;
+        uint32_t last_bound = 0, last_var = 255, last_lod = 0;
+        int32_t last_s1 = -1;
+        int last_cond = 0, last_uv = 0;
+        memset(fx, 0, sizeof fx);
+        float sp76 = w0;
+        for (uint32_t i = 0; i < count; i++) {
+            uint32_t code = (gh(codes + 2 * (i >> 3)) >> (2 * (i & 7))) & 3;
+            if (code >= 2) continue;
+            drawn++;
+            const uint32_t idx = gh(items + 2 * i), item = itab + 48 * idx, inst = itb + 96 * idx;
+            for (uint32_t j = i + 1; j < count && j < i + 16; j++)   /* (the next drawn item's records, ahead of use) */
+                if (((gh(codes + 2 * (j >> 3)) >> (2 * (j & 7))) & 3) < 2) {
+                    uint32_t nx = gh(items + 2 * j);
+                    __builtin_prefetch(hle_ram + ((itab + 48 * nx) & (HLE_RAM_SIZE - 1)));
+                    __builtin_prefetch(hle_ram + ((itb + 96 * nx) & (HLE_RAM_SIZE - 1)));
+                    __builtin_prefetch(hle_ram + ((itb + 96 * nx + 64) & (HLE_RAM_SIZE - 1)));
+                    break;
+                }
+            const uint32_t flags = gw(item + 0x0c);
+            const int32_t mi = (int16_t)gh(item);
+            const uint32_t t0 = gw(mtab + 4 * (uint32_t)(mi + 1)) & 0xFFFFFF, t1 = gw(mtab + 4 * (uint32_t)(mi + 2)) & 0xFFFFFF;
+            const uint32_t mesh = mtab + 16 * t0, qwc = t1 - t0 - 4;
+            /* an item this path does not draw is left to the original (the pass's other items hidden from it); the
+               state below still follows it, as the original's own loop does */
+            NE(EEP_S_NE_TEX);
+            uint32_t fb = 0, desc, ntex = ff12_cenv_item_tex(obj, item, inst, &desc), id = ~0u;
+            NE(EEP_S_NE_MESH);
+            uint32_t dyn = ~0u;
+            if (gw(mesh + 0x30)) {                 /* a morph mesh: entry 0x228 only (bits 7 / 8: 0x3c0 / 0x540) */
+                if (!(flags & ((1u << 7) | (1u << 8))) && ntex != ~0u) dyn = morph_dyn(mesh, gw(inst + 0x50));
+                if (dyn == ~0u) fb = S_FB_SPECIAL;
+                else id = NENV_DYN;
+            }
+            else if ((flags & ((1u << 7) | (1u << 8))) || (light5 && (flags & 0x8000))) fb = S_FB_ENTRY;
+            else if (dyn != ~0u) {}
+            else if (ntex == ~0u) fb = S_FB_TEX;
+            else {                                 /* the item's mesh id: its memo (same cache generation, looked up
+                                                      through the cache - its sample check - within 16 passes) */
+                IMemo *im = idx < IM_N ? &imemo[idx] : NULL;
+                uint64_t gen = ff12_cenv_resets();
+                if (im && im->gen == gen + 1 && im->addr == mesh + 0x40 && im->qwc == qwc && im->tex == (ntex != 0) &&
+                    serial - im->call < 16u) id = im->id;
+                else {
+                    id = ff12_cenv_mesh_id(mesh + 0x40, qwc, ntex != 0);
+                    if (im && id != ~0u) { im->gen = gen + 1; im->addr = mesh + 0x40; im->qwc = qwc; im->tex = ntex != 0; im->id = id; im->call = serial; }
+                }
+                if (id == ~0u) fb = S_FB_MESH;
+            }
+            if (fb) {}
+            else if (r_n >= MAXI) fb = S_FB_MESH;
+            NE(EEP_S_NE_ITEM);
+            NenvItem tmp, *it = fb ? &tmp : &r_it[r_n++];
+            memset(it, 0, sizeof *it);
+            if (fb) {
+                st[fb]++;
+                if (f_n < MAXI) f_i[f_n++] = i;
+                static unsigned nl;
+                if (nl++ < 30)
+                    LOG("NENV f%llu: pass %u item %u (#%u) to the original: %s (mesh %08x +0x30 %08x, flags %08x, "
+                        "descriptor %08x: PSM %02x %ux%u of %ux%u)\n", (unsigned long long)hle_frame, pass, idx, i,
+                        fb == S_FB_SPECIAL ? "special mesh" : fb == S_FB_ENTRY ? "VU1 entry" : fb == S_FB_TEX ?
+                        "texture" : "mesh", mesh, gw(mesh + 0x30), flags, desc, desc ? gb(desc) : 0,
+                        desc ? gh(desc + 6) : 0, desc ? gh(desc + 8) : 0, desc ? 1u << (gb(desc + 3) & 15) : 0,
+                        desc ? 1u << (gb(desc + 4) & 15) : 0);
+            }
+            it->id = id; it->ntex = ntex; it->addr = dyn != ~0u ? dyn : mesh + 0x40; it->qwc = qwc; it->idx = idx;
+            /* the material, the product, the node: the header's inputs (0x00269bcc-0x00269c98, 0x00269ea8-0x0026a050) */
+            const uint32_t matidx = gh(item + 0x14), mat = mats + 208 * matidx;
+            int trig = 0;
+            if ((int32_t)matidx != last_mat) { last_mat = (int32_t)matidx; last_prod = -1; trig = 1; }
+            const int32_t prod = (int32_t)gb(item + 0x1e) * (int32_t)gb(item + 0x1f);
+            if (prod != last_prod) { last_prod = prod; trig = 1; }
+            if (last_bound != desc) last_node = -1;
+            const int32_t node = (int16_t)gh(item + 2);
+            if (node != last_node) { last_node = node; trig = 1; }
+            if (trig || !r_nm) {
+                if (r_nm >= MAXM) { why = S_FB_MESH; break; }   /* (never: one a drawn item at most) */
+                NenvMat *m = &r_mat[r_nm++];
+                uint32_t key = matidx << 16 ^ (uint32_t)prod, s = (key * 0x9E3779B1u) >> 22;
+                while (mt_gen[s] == mt_g && mt_key[s] != key) s = (s + 1) & (MTN - 1);
+                if (mt_gen[s] != mt_g) {           /* (a new (material, product) in this pass) */
+                    if (r_nl >= MAXL || r_nl >= MTN / 2) { why = S_FB_MESH; break; }
+                    NenvMtl *l = &r_mtl[r_nl];
+                    g16f(l->m44, mat + 0x80, 16);
+                    l->m44[14] = l->m44[14] + (float)prod;   /* (VU 47.z: row 3 z + the product, an FPU add) */
+                    g16f(l->m60, mat + 0x40, 16);
+                    mt_gen[s] = mt_g; mt_key[s] = key; mt_val[s] = r_nl++;
+                }
+                m->mtl = mt_val[s];
+                g16f(m->w, gw(inst + 0x58), 16);
+                st[S_MATS]++;
+            }
+            it->mat = r_nm - 1;
+            /* the UV scroll and the controller's colour (0x00269c9c-0x00269d14) */
+            const uint32_t ctrl = gw(inst + 0x50);
+            int cctl = 0;
+            if (ctrl) {
+                uint32_t v1 = gw(ctrl + 0x40), p;
+                if (v1 & 0x400) { p = gw(ctrl + 0x94); it->uv[0] = p ? f32(gw(p)) : 0.0f; }
+                if (v1 & 0x800) { p = gw(ctrl + 0x98); it->uv[1] = p ? -f32(gw(p)) : 0.0f; }
+                cctl = (v1 & 0x2f000) != 0;
+            }
+            /* the mode, the visibility group, the node scalar (0x00269bd0, 0x00269d40-0x00269e60) */
+            uint32_t s6 = (flags >> 1) & 7, a4 = gb(item + 0x17);
+            int hidden = 0;
+            const uint32_t grp = gb(item + 0x1c);
+            if (grp != 255 && grp != 0 && !((gmask >> (grp & 63)) & 1)) { hidden = 1; if (!s6) s6 = 1; }
+            int32_t s7 = -1;
+            if (flags & (1u << 30)) s7 = (int16_t)gh(ntab + 16 * (uint32_t)node + 2);
+            int nodechg = 0;
+            if (s7 != last_s7) {
+                sp76 = s7 >= 0 ? f32(gw(stab + 12 * (uint32_t)s7 + 8)) : w0;
+                last_s7 = s7;
+                nodechg = 1;
+            }
+            if (s7 >= 0 && sp76 < 1.0f) { s6 = 1; a4 = 1; }
+            /* fn_002677e0(ctx, s6, bit 6, bit 28 | bit 10, desc != 0, bit 12, bits 16-17, clamp, a4) */
+            const uint32_t a2 = (flags >> 6) & 1, a3 = ((flags >> 28) & 1) | ((flags >> 10) & 1), t1b = (flags >> 12) & 1;
+            const uint32_t t2 = (flags >> 16) & 3, nf = ~flags;
+            const uint32_t clamp = ((nf & 0x10) ? 1u : 0u) | ((nf & 0x20) ? 4u : 0u);
+            uint32_t test = a3 ? 0x30000u : 0x50000u, prmode = prbase;
+            int32_t aref = a4 ? (int32_t)((float)(int32_t)a4 * fscale) : (int32_t)(fscale * 96.0f);
+            if (t2 == 2) { prmode |= 0x40; test |= 0x1001; }
+            if (a3) test |= 0x1001;
+            else if (s6) test |= ((uint32_t)aref << 4) | 0x100b;
+            else if (t2 == 0) test |= ((uint32_t)aref0 << 4) | 0xb;
+            if (fogen && t1b) prmode |= 0x20;
+            if (desc) prmode |= 0x10;
+            if (s6) prmode |= 0x40;
+            if (a2) prmode |= 0x80;
+            it->prmode = prmode; it->test = test; it->clamp = clamp;
+            it->alpha = gd(0x004d0678u + 8 * s6);
+            if (desc)                              /* TEX0 as fn_0026c7b0 makes it, TBP / CBP the env slots' base, no CLD */
+                it->tex0 = (uint64_t)gb(desc + 2) << 14 | (uint64_t)gb(desc) << 20 | (uint64_t)gb(desc + 3) << 26 |
+                           (uint64_t)gb(desc + 4) << 30 | 1ull << 34;
+            if (trig) fx[FX_TRIG]++;
+            if (grp != 255 && grp != 0) fx[FX_GRP]++;
+            if (desc) {                            /* the bind (0x0026a228-0x0026a5c4): its count, levels, uploads */
+                uint32_t lod = gb(item + 0x16), var = gb(item + 0x1d);
+                int32_t s1b = (int32_t)(nf & 0x200);
+                if (lod != last_lod) { last_lod = lod; if (lod) fx[FX_LOG]++; last_bound = 0; }
+                if (last_bound == desc && (var != last_var || s1b != last_s1)) last_bound = 0;
+                if (last_bound != desc) {
+                    fx[FX_BIND]++;
+                    int32_t lv = (int8_t)gb(desc + 5);
+                    if (lv >= 8) lv = 7;
+                    if (lv > 0) fx[FX_LEV] += (uint32_t)lv;
+                    if (gw(desc + 0x1c)) fx[FX_HDR] += lv > 0 ? (uint32_t)lv : 0;
+                    if (gb(desc) == 0x13 || gb(desc) == 0x14) fx[FX_CLUT]++;
+                    last_var = var; last_s1 = s1b;
+                }
+                last_bound = desc;
+            }
+            /* VU 3: the colour when the item asks for one, else the tint (0x0026a054-0x0026a1c0) */
+            float tw[4] = {tint[0], tint[1], tint[2], sp76};
+            int cond = ((flags >> 13) & 1) || cctl || hidden || nodechg;
+            if (cond || last_cond) fx[FX_COL]++;
+            last_cond = cond;
+            { int uvs = ctrl && (gw(ctrl + 0x40) & 0xc00); if (uvs || last_uv) fx[FX_UV]++; last_uv = uvs; }
+            if (cond) {
+                float col[4];
+                g16f(col, inst + 0x40, 4);
+                if (cctl)
+                    for (int q = 0; q < 4; q++) {
+                        uint32_t p = gw(ctrl + 0xa0 + 4 * (uint32_t)q);
+                        float cv = p ? f32(gw(p)) : f32(gw(ctrl + 0x50 + 4 * (uint32_t)q));
+                        col[q] = f32(vu0_fmac1(VU0_MUL, 0, u32f(col[q]), u32f(cv), 0, 0));
+                    }
+                for (int q = 0; q < 4; q++) col[q] = f32(vu0_fmac1(VU0_MUL, 0, u32f(col[q]), u32f(tw[q]), 0, 0));
+                if (hidden) col[3] = col[3] * f32(gw(0x004a82d8u + 4 * grp));
+                memcpy(it->cs, col, 16);
+            } else memcpy(it->cs, tw, 16);
+        }
+        if (why != ~0u || ff12_cenv_resets() == resets) break;
+        st[S_AGAIN]++;                             /* (a cache reset on the way dropped ids named above: again) */
+    }
+    NE(EEP_S_NE_EMIT);
+    if (why != ~0u || (!r_n && f_n)) { NE0(eep0); st[S_FALLBACK]++; if (why != ~0u) st[why]++; return 0; }
+    st[S_ITEMS] += count;
+    last_count = count; last_drawn = drawn; last_pass = pass;
+    memcpy(lfx, fx, sizeof fx);
+    st[S_DRAWN] += drawn;
+    /* the record */
+    NenvHdr *h = (NenvHdr *)rb;
+    memset(h, 0, sizeof *h);
+    h->kind = CR_NENV; h->n = r_n; h->nmat = r_nm; h->nmtl = r_nl; h->pass = pass; h->serial = serial;
+    h->flags = (mode == 2 ? NF_CHECK : 0) | (gw(obj + 0xe0) == 1 ? NF_ZMSK : 0) | (fogen ? NF_FOG : 0);
+    h->zbuf = gd(0x004a7b78u);
+    h->fogcol = gw(0x004a7dd4u);
+    h->tbp = gw(0x004a84d4u) & 0x3FFF;
+    for (uint32_t k = 0; k < r_n; k++) r_it[k].tex0 |= (uint64_t)h->tbp | (uint64_t)h->tbp << 37;
+    uint8_t *o = rb + sizeof *h;
+    memcpy(o, r_it, r_n * sizeof(NenvItem)); o += r_n * sizeof(NenvItem);
+    memcpy(o, r_mat, r_nm * sizeof(NenvMat)); o += r_nm * sizeof(NenvMat);
+    memcpy(o, r_mtl, r_nl * sizeof(NenvMtl)); o += r_nl * sizeof(NenvMtl);
+    h->ndyn = dyn_n;
+    memcpy(o, dyn_buf, dyn_n); o += dyn_n;
+    ff12_cenv_emit(rb, (uint32_t)(o - rb));
+    NE(EEP_S_NE_SIDE);
+    if (mode == 2) { NE0(eep0); st[S_CHK_CALLS]++; return 0; }
+    if (f_n) goto hybrid;                          /* (the original runs: it makes its own set-up) */
+    /* what the original leaves that the game can read (ff12_nenv.h) */
+    sw_(0x004a84d8u, gw(0x004a84d4u));             /* fn_0026e188: the GS slot allocator's reset */
+    sw_(0x004a84dcu, 0);
+    sw_(0x004a84e0u, 0);
+    {
+        int32_t nb = (int32_t)gw(obj + 0x190);     /* the bind cache's reset */
+        uint32_t bc = gw(obj + 0x184);
+        for (int32_t k = 0; k < nb && k < 4096; k++) { sb_(bc + 40u * (uint32_t)k + 0x20, 0xff); sw_(bc + 40u * (uint32_t)k, 0); sw_(bc + 40u * (uint32_t)k + 4, 0); }
+    }
+    fn_0026d298(c);                                /* the LOD TEX1 template 0x004a8498 */
+hybrid:
+    if (f_n) {                                     /* the original draws the rest: the natively drawn items hidden from it
+                                                      (visibility code 2), put back by ff12_nenv_restore */
+        st[S_HYBRID]++;
+        h_n = 0;
+        for (uint32_t k = 0, j = 0; k < count; k++) {
+            uint32_t a = codes + 2 * (k >> 3), sh = 2 * (k & 7), v = gh(a), code = (v >> sh) & 3;
+            if (code >= 2) continue;
+            if (j < f_n && f_i[j] == k) { j++; continue; }
+            if (!h_n || h_addr[h_n - 1] != a) { h_addr[h_n] = a; h_old[h_n] = v; h_n++; }
+            sh_(a, (uint16_t)((gh(a) & ~(3u << sh)) | (2u << sh)));
+        }
+        charge_items(c, drawn - f_n);
+        NE0(eep0);
+        return 2;
+    }
+    st[S_NATIVE]++;
+    charge(c, count, drawn);
+    NE0(eep0);
+#ifndef HLE_VITA
+    {   /* host debug FF12_NENV_SCRAMBLE=1: the pass's visibility halfwords overwritten after use (who else reads them?) */
+        static int sc = -1;
+        if (sc < 0) { const char *e = getenv("FF12_NENV_SCRAMBLE"); sc = e ? atoi(e) : 0; }
+        if (sc) for (uint32_t k = 0; k < (count + 7) / 8; k++) sh_(codes + 2 * k, 0x5555);
+    }
+#endif
+    return 1;
+}
+void ff12_nenv_restore(void)
+{
+    for (uint32_t k = 0; k < h_n; k++) sh_(h_addr[k], (uint16_t)h_old[k]);
+    h_n = 0;
+}
+
+/* --nenv 2: the original ran for a pass whose record went ahead: its cost */
+extern uint64_t hle_stat_backedges;
+extern uint64_t hle_stat_syscalls, hle_stat_mmio, hle_stat_intr;
+static uint64_t mm0, sy0, in0;
+void ff12_nenv_before_guest(void) { mm0 = hle_stat_mmio; sy0 = hle_stat_syscalls; in0 = hle_stat_intr; }
+void ff12_nenv_after_guest(R5900Ctx *c, uint64_t vt0, uint64_t be0)
+{
+    (void)c;
+    uint64_t dv = hle_vtime - vt0, db = hle_stat_backedges + hle_backedge_count - be0;
+    vt_sum += dv;
+    be_sum += db;
+    vt_items += last_count;
+    vt_drawn += last_drawn;
+    vt_n++;
+    static FILE *f;                                /* host FF12_NENV_VTLOG=<file>: one line a pass (the fit's data) */
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("FF12_NENV_VTLOG"); on = e != NULL; if (e) f = fopen(e, "w"); }
+    if (f) {
+        fprintf(f, "%llu %u %u %u %llu %llu %llu %llu %llu", (unsigned long long)hle_frame, last_pass, last_count,
+                last_drawn, (unsigned long long)dv, (unsigned long long)db, (unsigned long long)(hle_stat_mmio - mm0),
+                (unsigned long long)(hle_stat_syscalls - sy0), (unsigned long long)(hle_stat_intr - in0));
+        for (int k = 0; k < FX_N; k++) fprintf(f, " %u", lfx[k]);
+        fprintf(f, "\n");
+    }
+    last_count = last_drawn = 0;
+}
+
+/* ================================================================== the VIF1 side */
+void ff12_to_gif(int path, const uint8_t *d, uint32_t nq);
+void ff12_to_native_m1(uint64_t prim, const void *u, const void *v, int nv);
+enum { V_PASSES, V_ITEMS, V_B2, V_STRIP, V_DYN, V_DEGEN, V_NOMESH, V_CHK_OK, V_CHK_BAD, V_CHK_SKIP, V_CHK_LEFT, V_N };
+static uint64_t vs[V_N];
+int ff12_nenv_chk_n;
+
+/* A+D writes to the GS model (and B2's shadow), as a PATH2 DIRECT */
+static uint64_t ad_buf[2 * 16 + 2];
+static int ad_n;
+static void ad(int r, uint64_t v) { ad_buf[2 + 2 * ad_n] = v; ad_buf[3 + 2 * ad_n] = (uint64_t)r; ad_n++; }
+static void ad_send(void)
+{
+    if (!ad_n) return;
+    ad_buf[0] = (uint64_t)ad_n | 1ull << 15 | 1ull << 60;   /* NLOOP, EOP, PACKED, NREG 1 */
+    ad_buf[1] = 0xE;                               /* A+D */
+    ff12_to_gif(2, (const uint8_t *)ad_buf, (uint32_t)ad_n + 1);
+    ad_n = 0;
+}
+
+/* the header 0x3438's transform (VF01..04 = M44 x (M60 x W), columns; the VU's products and sums in its order) */
+static void col_mul(float *o, const float *A, const float *b)   /* o = A b: A's columns A[0..3], A[4..7] .. */
+{
+    for (int q = 0; q < 4; q++) {
+        uint32_t acc = vu0_fmac1(VU0_MUL, 0, u32f(A[q]), u32f(b[0]), 0, 0);
+        acc = vu0_fmac1(VU0_MADD, acc, u32f(A[4 + q]), u32f(b[1]), 0, 0);
+        acc = vu0_fmac1(VU0_MADD, acc, u32f(A[8 + q]), u32f(b[2]), 0, 0);
+        acc = vu0_fmac1(VU0_MADD, acc, u32f(A[12 + q]), u32f(b[3]), 0, 0);
+        o[q] = f32(acc);
+    }
+}
+static void header(float *m, const NenvMat *s, const NenvMtl *mtls)
+{
+    float t[16];
+    const NenvMtl *l = &mtls[s->mtl];
+    for (int i = 0; i < 4; i++) col_mul(t + 4 * i, l->m60, s->w + 4 * i);
+    for (int i = 0; i < 4; i++) col_mul(m + 4 * i, l->m44, t + 4 * i);
+}
+static int degenerate(const float *m, const float pick[3][4], uint32_t n)   /* (ff12_native_m1_degenerate's arithmetic) */
+{
+    if (n < 2) return 0;
+    float sx[3], sy[3];
+    for (int i = 0; i < 3; i++) {
+        float p[4];
+        for (int q = 0; q < 4; q++)
+            p[q] = m[q] * pick[i][0] + m[4 + q] * pick[i][1] + m[8 + q] * pick[i][2] + m[12 + q] * pick[i][3];
+        if (!(fabsf(p[3]) > 1e-20f)) return 0;
+        sx[i] = p[0] / p[3];
+        sy[i] = p[1] / p[3];
+    }
+    for (int i = 1; i < 3; i++)
+        if (!(fabsf(sx[i] - sx[0]) < 0.1f && fabsf(sy[i] - sy[0]) < 0.1f)) return 0;
+    return 1;
+}
+
+/* --nenv 2: the predicted items, matched in order with --cenv's DRAWs */
+static NenvItem *cq;
+static float (*cq_m)[16];
+static int cq_cap, cq_i;
+static uint32_t cq_serial;
+
+static void draw_dyn(const NenvItem *it, const BeNative *u, const uint8_t *dynsec)
+{
+    const NenvDyn *d = (const NenvDyn *)(dynsec + it->addr);
+    const CenvBatch *b = (const CenvBatch *)(d + 1);
+    const CenvStrip *s = (const CenvStrip *)(b + d->nb);
+    const VtxN *v = (const VtxN *)(s + d->ns);
+    extern uint32_t ff12_b2_m1_ntex;
+    ff12_b2_m1_ntex = it->ntex;
+    if (ff12_gsp_on) { ff12_gsp_mscal(0xf66ab18b703c7c57ull, 0x118); ff12_gsp_prog_native(ff12_gsp_last); }
+    vs[V_DYN]++;
+    for (uint32_t k = 0; k < d->nb; k++) {
+        if (degenerate(u->m, b[k].pick, b[k].nv)) { vs[V_DEGEN]++; continue; }
+        uint32_t v0 = b[k].v0;
+        for (uint32_t j = b[k].s0; j < (uint32_t)b[k].s0 + b[k].ns; j++) {
+            ff12_to_native_m1(s[j].prim, u, v + v0, s[j].nloop);
+            v0 += s[j].nloop;
+        }
+    }
+    ff12_b2_m1_ntex = 0;
+}
+static void draw_item(const NenvItem *it, const BeNative *u)
+{
+    const CenvMesh *m = ff12_cenv_mesh(it->id);
+    if (!m || m->addr != it->addr || m->qwc != it->qwc) { vs[V_NOMESH]++; return; }
+    CenvRef ref[CENV_MAX_BATCH];
+    int nref = 0;
+    uint32_t nv = 0, ni = 0;
+    uint64_t prim0 = 0, primN = 0;
+    float ext[4] = {1e30f, -1e30f, 1e30f, -1e30f};
+    static uint8_t dr[CENV_MAX_BATCH];
+    for (uint32_t k = 0; k < m->nb; k++) {
+        const CenvBatch *b = &m->b[k];
+        dr[k] = !degenerate(u->m, b->pick, b->nv);
+        if (!dr[k]) { vs[V_DEGEN]++; continue; }
+        if (nref && ref[nref - 1].b0 + ref[nref - 1].nb == k) ref[nref - 1].nb++;
+        else { ref[nref].id = (uint16_t)it->id; ref[nref].b0 = (uint16_t)k; ref[nref].nb = 1; ref[nref].pad = 0; nref++; }
+        nv += b->nv;
+        ni += b->ni;
+        if (!prim0) prim0 = m->s[b->s0].prim | (1ull << 32);
+        primN = m->s[b->s0 + b->ns - 1].prim;
+        if (b->ext[0] < ext[0]) ext[0] = b->ext[0];
+        if (b->ext[1] > ext[1]) ext[1] = b->ext[1];
+        if (b->ext[2] < ext[2]) ext[2] = b->ext[2];
+        if (b->ext[3] > ext[3]) ext[3] = b->ext[3];
+    }
+    prim0 &= 0x7FF;
+    if (!nref) return;
+    if (ff12_gsp_on) { ff12_gsp_mscal(0xf66ab18b703c7c57ull, 0x118); ff12_gsp_prog_native(ff12_gsp_last); }
+    static int strip = -1;                         /* (host debug FF12_NENV_STRIP=1: every item strip by strip) */
+    if (strip < 0) { const char *e = getenv("FF12_NENV_STRIP"); strip = e && atoi(e); }
+    if (!strip && ff12_b2_live && ff12_b2_cenv(u, ref, nref, nv, ni, prim0, primN, ext, it->ntex)) { vs[V_B2]++; return; }
+    vs[V_STRIP]++;                                 /* strip by strip through the GS model: its registers first */
+    ad(0x1b, it->prmode); ad(0x47, it->test); ad(0x42, it->alpha); ad(0x08, it->clamp);
+    if (it->ntex) ad(0x06, it->tex0);
+    ad_send();
+    extern uint32_t ff12_b2_m1_ntex;
+    ff12_b2_m1_ntex = it->ntex;                    /* (B2's kind-1 records name the native texture) */
+    for (uint32_t k = 0; k < m->nb; k++) {
+        if (!dr[k]) continue;
+        const CenvBatch *b = &m->b[k];
+        uint32_t v0 = b->v0;
+        for (uint32_t s = b->s0; s < (uint32_t)b->s0 + b->ns; s++) {
+            ff12_to_native_m1(m->s[s].prim, u, m->v + v0, m->s[s].nloop);
+            v0 += m->s[s].nloop;
+        }
+    }
+    ff12_b2_m1_ntex = 0;
+}
+
+static void vlog(void)
+{
+    static uint64_t last;
+    if (hle_frame < last + 600) return;
+    last = hle_frame;
+    LOG("NENV f%llu: VIF1 side: passes %llu, items %llu (B2 kind 3 %llu, strip by strip %llu, no mesh %llu), degenerate "
+        "batches %llu, morph items %llu%s", (unsigned long long)hle_frame, (unsigned long long)vs[V_PASSES], (unsigned long long)vs[V_ITEMS],
+        (unsigned long long)vs[V_B2], (unsigned long long)vs[V_STRIP], (unsigned long long)vs[V_NOMESH],
+        (unsigned long long)vs[V_DEGEN], (unsigned long long)vs[V_DYN], ff12_nenv_mode() == 2 ? "" : "\n");
+    if (ff12_nenv_mode() == 2)
+        LOG("; check: items equal %llu, differ %llu, predicted not drawn by --cenv %llu, left at the next pass %llu\n",
+            (unsigned long long)vs[V_CHK_OK], (unsigned long long)vs[V_CHK_BAD], (unsigned long long)vs[V_CHK_SKIP],
+            (unsigned long long)vs[V_CHK_LEFT]);
+}
+
+FF12_HOT void ff12_nenv_vif(const NenvHdr *h)
+{
+    vlog();
+    vs[V_PASSES]++;
+    const NenvItem *items = (const NenvItem *)(h + 1);
+    const NenvMat *mats = (const NenvMat *)(items + h->n);
+    const NenvMtl *mtls = (const NenvMtl *)(mats + h->nmat);
+    const uint8_t *dynsec = (const uint8_t *)(mtls + h->nmtl);
+    if (h->flags & NF_CHECK) {                     /* --nenv 2: queued for the DRAWs of the original's pass */
+        if (cq_i < ff12_nenv_chk_n) vs[V_CHK_LEFT] += (uint64_t)(ff12_nenv_chk_n - cq_i);
+        if ((int)h->n > cq_cap) {
+            free(cq); free(cq_m);
+            cq_cap = (int)h->n + 1024;
+            cq = malloc((size_t)cq_cap * sizeof *cq);
+            cq_m = malloc((size_t)cq_cap * sizeof *cq_m);
+            if (!cq || !cq_m) abort();
+        }
+        int32_t lm = -1;
+        float m[16];
+        for (uint32_t k = 0; k < h->n; k++) {
+            cq[k] = items[k];
+            if ((int32_t)items[k].mat != lm) { lm = (int32_t)items[k].mat; header(m, &mats[lm], mtls); }
+            memcpy(cq_m[k], m, sizeof m);
+        }
+        ff12_nenv_chk_n = (int)h->n;
+        cq_i = 0;
+        cq_serial = h->serial;
+        return;
+    }
+    /* the pass's set-up as the original sends it: ZBUF without Z writes, FOGCOL, COLCLAMP, PRMODECONT 0 */
+    if (h->flags & NF_ZMSK) ad(0x4e, h->zbuf | 1ull << 32);
+    if (h->flags & NF_FOG) ad(0x3d, h->fogcol);
+    ad(0x46, 1);
+    ad(0x1a, 0);
+    ad_send();
+    int32_t lm = -1;
+    BeNative u;
+    memset(&u, 0, sizeof u);
+    u.par[0] = 255.0f;
+    const NenvItem *last = NULL, *lastt = NULL;
+    for (uint32_t k = 0; k < h->n; k++) {
+        const NenvItem *it = &items[k];
+        vs[V_ITEMS]++;
+        if ((int32_t)it->mat != lm) { lm = (int32_t)it->mat; header(u.m, &mats[lm], mtls); }
+        memcpy(u.cs, it->cs, 16);
+        u.par[1] = it->uv[0];
+        u.par[2] = it->uv[1];
+        ff12_b2_reg(0x1b, it->prmode);
+        ff12_b2_reg(0x47, it->test);
+        ff12_b2_reg(0x42, it->alpha);
+        ff12_b2_reg(0x08, it->clamp);
+        if (it->ntex) { ff12_b2_reg(0x06, it->tex0); lastt = it; }
+        if (it->id == NENV_DYN) draw_dyn(it, &u, dynsec);
+        else draw_item(it, &u);
+        last = it;
+    }
+    /* what the pass leaves in the GS (its last item's state; TEST_1, PRMODECONT and ZBUF as the original's end) */
+    if (last) { ad(0x1b, last->prmode); ad(0x42, last->alpha); ad(0x08, last->clamp); }
+    if (lastt) ad(0x06, lastt->tex0);
+    ad(0x47, 0x50000);
+    ad(0x1a, 1);
+    if (h->flags & NF_ZMSK) ad(0x4e, h->zbuf);
+    ad_send();
+}
+
+/* --nenv 2: a --cenv DRAW of the original's pass (u: the uniforms from the VU1 registers) against the prediction */
+void ff12_nenv_chk_draw(const CenvRec *r, const BeNative *u)
+{
+    while (cq_i < ff12_nenv_chk_n && (cq[cq_i].addr != r->addr || cq[cq_i].qwc != r->qwc)) { cq_i++; vs[V_CHK_SKIP]++; }
+    if (cq_i >= ff12_nenv_chk_n) return;
+    const NenvItem *p = &cq[cq_i];
+    const float *pm = cq_m[cq_i];
+    cq_i++;
+    uint64_t sh[8];
+    ff12_b2_shadow(sh);
+    const uint64_t tmask = (0x3Full << 14) | (0x3Full << 20) | (0xFull << 26) | (0xFull << 30) | (7ull << 34);
+    uint32_t pad = r->pad & ~CENV_NTEX_CHECK;
+    int bad = p->id != r->id ? 1 : pad != p->ntex ? 2 : memcmp(pm, u->m, 64) ? 3 : memcmp(p->cs, u->cs, 16) ? 4 :
+              (u32f(p->uv[0]) != u32f(u->par[1]) || u32f(p->uv[1]) != u32f(u->par[2])) ? 5 :
+              sh[0] != p->prmode ? 6 : sh[2] != p->test ? 7 : sh[3] != p->alpha ? 8 : sh[4] != p->clamp ? 9 :
+              ((p->prmode & 0x10) && (sh[5] & tmask) != (p->tex0 & tmask)) ? 10 : 0;
+    if (!bad) { vs[V_CHK_OK]++; return; }
+    vs[V_CHK_BAD]++;
+    static unsigned n;
+    if (n++ >= 40) return;
+    static const char *const what[11] = {"", "mesh id", "texture", "transform", "colour", "UV scroll", "PRMODE", "TEST",
+                                         "ALPHA", "CLAMP", "TEX0"};
+    LOG("NENV check f%llu: pass %u item %u (#%d): %s differs: id %u/%u ntex %u/%u PRMODE %llx/%x TEST %llx/%x ALPHA "
+        "%llx/%llx CLAMP %llx/%x TEX0 %llx/%llx\n", (unsigned long long)hle_frame, cq_serial, p->idx, cq_i - 1, what[bad],
+        r->id, p->id, pad, p->ntex, (unsigned long long)sh[0], p->prmode, (unsigned long long)sh[2], p->test,
+        (unsigned long long)sh[3], (unsigned long long)p->alpha, (unsigned long long)sh[4], p->clamp,
+        (unsigned long long)(sh[5] & tmask), (unsigned long long)(p->tex0 & tmask));
+    if (bad == 3 || bad == 4 || bad == 5) {
+        LOG("NENV check   m (actual / predicted):");
+        for (int q = 0; q < 16; q++) LOG(" %08x/%08x", u32f(u->m[q]), u32f(pm[q]));
+        LOG("\nNENV check   cs %g %g %g %g / %g %g %g %g, uv %g %g / %g %g\n", u->cs[0], u->cs[1], u->cs[2], u->cs[3],
+            p->cs[0], p->cs[1], p->cs[2], p->cs[3], u->par[1], u->par[2], p->uv[0], p->uv[1]);
+    }
+}
+
+#ifdef HLE_VITA
+/* (build workaround: mk/Makefile.vita's text/data gap check uses gawk's strtonum, absent with mawk on the build box,
+   so its 8 KB relink pad never comes; this pad moves the text end away from the data segment's boundary instead) */
+__asm__(".section .text.zz_nenv_pad,\"ax\"\n\t.space 8192\n\t.text\n");
+#endif

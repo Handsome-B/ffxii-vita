@@ -23,6 +23,7 @@
 #include "ff12_v1f.h"
 #include "ff12_cobs.h"
 #include "ff12_cenv.h"
+#include "ff12_nenv.h"
 #include "ff12_cchar3.h"
 
 extern int ff12_split_on, ff12_split_src;          /* debug: FF12_VIF1SPLIT (pack_main.c) */
@@ -587,6 +588,7 @@ static void cenv_replay(const CenvRec *r)          /* the mesh's VIF codes run a
 FF12_HOT void ff12_vif1_cenv(const CenvRec *r)
 {
     V1P_SCOPE(V1P_CENV);                           /* (--vif1prof) */
+    if (r->kind == CR_NENV) { ff12_nenv_vif((const NenvHdr *)r); return; }   /* (--nenv) */
     if (r->kind != CR_DRAW) { ff12_cenv_vif(r); return; }
     if (!micro) vu1_init();
     int chk = ff12_cenv_mode() == 2;
@@ -600,6 +602,7 @@ FF12_HOT void ff12_vif1_cenv(const CenvRec *r)
     if (!ff12_native_m1_vs_ok(&vu1.vu0, micro, img_hash, addr)) { ff12_cenv_cnt[CC_FB_NATIVE]++; if (!chk) cenv_replay(r); return; }
     BeNative u;
     ff12_native_m1_uniforms(&vu1.vu0, &u);
+    if (ff12_nenv_chk_n) ff12_nenv_chk_draw(r, &u);   /* (--nenv 2) */
     /* the batches drawn (runs of them) and what they add up to */
     CenvRef ref[CENV_MAX_BATCH];
     int nref = 0;

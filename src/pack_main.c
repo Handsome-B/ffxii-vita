@@ -19,6 +19,7 @@
 extern int ff12_bcext;                            /* --bcext (ff12_vu0cull.c) */
 extern int ff12_ncsp;                             /* --ncsp (ff12_ncull.c) */
 #include "ff12_cenv.h"
+#include "ff12_nenv.h"
 #include "ff12_cchar.h"
 #include "ff12_cchar3.h"
 extern int ff12_nat_on;                           /* --natx (ff12_natx.c) */
@@ -395,6 +396,7 @@ int hle_pack_display_tex(uintptr_t *tex, float uv[4])
    target read back: one GPU wait each), for picture checks of switches on the device (e.g. --rclip) */
 static long long shot_at[16];
 static int shot_n;
+static char shot_tag[32];                         /* --shottag T: shot_<T>_<frame>.ppm (runs of one queue keep apart) */
 int ff12_gpu_display_rgb(uint64_t dispfb, uint8_t *rgb, int w, int h);
 static void shot_take(uint64_t dispfb, int W, int H)
 {
@@ -408,7 +410,7 @@ static void shot_take(uint64_t dispfb, int W, int H)
         if (!rgb) return;
         if (ff12_gpu_display_rgb(dispfb, rgb, W, H)) {
             char p[160];
-            snprintf(p, sizeof p, "ux0:data/ps2rc/" HLE_PACK_NAME "/shot_%06lld.ppm", asked);
+            snprintf(p, sizeof p, "ux0:data/ps2rc/" HLE_PACK_NAME "/shot_%s%s%06lld.ppm", shot_tag, shot_tag[0] ? "_" : "", asked);
             FILE *f = fopen(p, "wb");
             if (f) {
                 fprintf(f, "P6\n%d %d\n255\n", W, H);
@@ -949,12 +951,23 @@ HLE_FN(ff12_shadow_masks)
 void GUEST_FN(ff12_c_envdraw)(R5900Ctx *c);
 HLE_FN(ff12_c_envdraw)
 {
+    static int nenv_live = -1;                     /* --nenv (ff12_nenv.h): the pass drawn natively from the map object */
+    if (nenv_live < 0) nenv_live = ff12_nenv_mode();
+    int nr = nenv_live == 1 ? ff12_nenv_draw(c, ARG(0), ARG(1)) : 0;
+    if (nr == 1) return;
+    if (nenv_live == 2) ff12_nenv_draw(c, ARG(0), ARG(1));   /* (check: its record ahead of the original's draws) */
+    extern uint64_t hle_stat_backedges;
+    extern uint32_t hle_backedge_count;
+    uint64_t vt0 = hle_vtime, be0 = hle_stat_backedges + hle_backedge_count;
+    if (nenv_live == 2) ff12_nenv_before_guest();
     if (cenv_live < 0) cenv_live = ff12_cenv_mode() > 0;
     if (cenv_live) ff12_cenv_enter(ARG(0), ARG(1));
     ff12_uicache_enter();                          /* (--uicache: its uploads --cenvn leaves) */
     FF12_COBS_GUEST(ff12_c_envdraw, COBS_ENVDRAW);
     ff12_uicache_leave();
     if (cenv_live) ff12_cenv_leave();
+    if (nenv_live == 2) ff12_nenv_after_guest(c, vt0, be0);
+    if (nr == 2) ff12_nenv_restore();
 }
 /* 00325040 the UI stage (from fn_001808f0) and 002c9a80 an effect's draw: --uicache (ff12_cchar3.h) takes their REF'd IMAGE
    data while they run; pure pass-throughs otherwise */
@@ -1569,12 +1582,15 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
         while (a && *a && shot_n < 16) { shot_at[shot_n++] = atoll(a); a = strchr(a, ','); if (a) a++; }
         return 1;
     }
+    if (!strcmp(argv[*i], "--shottag") && *i + 1 < argc) { snprintf(shot_tag, sizeof shot_tag, "%s", argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--rclip") && *i + 1 < argc) { extern int ff12_rclip; ff12_rclip = atoi(argv[++*i]); return 1; }
 #endif
     if (!strcmp(argv[*i], "--b2") && *i + 1 < argc) { ff12_b2_opt = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--cenv") && *i + 1 < argc) { ff12_cenv_opt = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--cenvmb") && *i + 1 < argc) { ff12_cenv_mb = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--cenvn") && *i + 1 < argc) { ff12_cenvn_opt = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--nenv") && *i + 1 < argc) { ff12_nenv_opt = atoi(argv[++*i]); return 1; }   /* (ff12_nenv.h) */
+    if (!strcmp(argv[*i], "--nvis") && *i + 1 < argc) { extern int ff12_nvis; ff12_nvis = atoi(argv[++*i]); return 1; }   /* (ff12_ncull.c) */
     /* --envdiag N (DIAGNOSTIC, default 0, changes the picture): one GPU cost removed from the env draws (ff12_gpu.c) */
     if (!strcmp(argv[*i], "--envdiag") && *i + 1 < argc) { extern int ff12_envdiag; ff12_envdiag = atoi(argv[++*i]); return 1; }
     /* --envmip N (default 0): the env's native textures with mip chains (1 point levels, 2 RGBA8 averaged; ff12_gpu.c) */

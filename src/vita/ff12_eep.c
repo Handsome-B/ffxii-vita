@@ -253,7 +253,7 @@ static void report(void)
         static const char *sn[EEP_NSUB] = {"core", "VIF0", "VU0 micro", "VU0 image check", "ring put", "cenv",
                                             "chunk note", "transfer here", "REF cache", "ring copy", "ring wait / wake",
                                             "set-up", "items", "transforms", "LOD", "billboards", "animated", "packets",
-                                            "box codes", "sends", "last group"};
+                                            "box codes", "sends", "last group", "begin", "textures", "meshes", "items", "record", "side effects"};
         int ns[EEP_NSUB] = {0}, nn[EEP_NSUB] = {0};
         for (int i = 0; i < nsmp; i++) {
             if (smp[i].zone == 6 && smp[i].sub < EEP_S_NC_SETUP) ns[smp[i].sub]++;
@@ -265,10 +265,15 @@ static void report(void)
             m += snprintf(sb + m, sizeof sb - m, "%s%s %d (%.2f ms/frame)", k ? ", " : "", sn[k], ns[k], ns[k] * per);
         LOG("GSPROG f%lld EEPROF dma: %s\n", w_from, sb);
         m = 0;
-        for (int k = EEP_S_NC_SETUP; k < EEP_NSUB; k++)
+        for (int k = EEP_S_NC_SETUP; k < EEP_S_NE_BEGIN; k++)
             m += snprintf(sb + m, sizeof sb - m, "%s%s %d (%.2f ms/frame)", k > EEP_S_NC_SETUP ? ", " : "", sn[k], nn[k],
                           nn[k] * per);
         LOG("GSPROG f%lld EEPROF ncull: %s\n", w_from, sb);
+        m = 0;
+        for (int k = EEP_S_NE_BEGIN; k < EEP_NSUB; k++)
+            m += snprintf(sb + m, sizeof sb - m, "%s%s %d (%.2f ms/frame)", k > EEP_S_NE_BEGIN ? ", " : "", sn[k], nn[k],
+                          nn[k] * per);
+        LOG("GSPROG f%lld EEPROF nenv: %s\n", w_from, sb);
     }
     static uint8_t done[AC];
     for (int pass = 0; pass < 2; pass++) {         /* 0: own samples, 1: inclusive */

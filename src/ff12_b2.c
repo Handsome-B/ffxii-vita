@@ -31,6 +31,7 @@
 
 int ff12_b2_opt = -1;
 int ff12_b2_live;
+uint32_t ff12_b2_m1_ntex;                          /* --nenv: the native texture (id + 1) of the next kind-1 calls; 0 none */
 static int b2_state = -1;                          /* -1 not read, else the mode (0 off, 1 render mode 1) */
 static int b2_check, b2_stat;
 
@@ -93,6 +94,14 @@ static void reg(int r, uint64_t v)
     case 0x4e: case 0x4f: br.zbuf[r - 0x4e] = v; break;
     default: br_ver--; break;                      /* (the GS model's other registers: plain stores, or none) */
     }
+}
+
+/* --nenv (ff12_nenv.h): the shadow written as by an A+D write (the native env pass's per-item state), and read */
+void ff12_b2_reg(int r, uint64_t v) { reg(r, v); }
+void ff12_b2_shadow(uint64_t out[8])
+{
+    out[0] = br.prmode; out[1] = br.prmodecont; out[2] = br.test[0]; out[3] = br.alpha[0]; out[4] = br.clamp[0];
+    out[5] = br.tex0[0]; out[6] = br.zbuf[0]; out[7] = br.colclamp;
 }
 
 static void qword(int path, const uint8_t *q)
@@ -283,6 +292,7 @@ static void send(void)
     h->nv = pb.nv; h->ni = pb.ni; h->ntri = pb.ntri; h->nsoft = pb.nsoft; h->ncalls = (uint32_t)pb.n;
     memcpy(h->ext, pb.ext, sizeof h->ext);
     h->kind = (uint32_t)pb.kind;
+    if (pb.kind == 1) h->pad[1] = pb.ntex;      /* (--nenv: kind 1 with a native texture) */
     if (pb.kind == 2 || pb.kind == 4) h->u2 = pb.u2;
     else h->u = pb.u;
     uint8_t *p = rb + sizeof *h;
@@ -695,7 +705,8 @@ int ff12_b2_m1(uint64_t prim, const BeNative *u0, const VtxN *v, int nv)
     /* --vif1fast (V1F_B2K): the last call of this batch had the same PRIM and no register its key or uniforms read
        was written since: its raw / normalised keys and XYOFFSET / Z scale are this call's (key_of / key_norm / the
        compares skipped), and only the program's own uniforms are compared */
-    if (pb.n > 0 && pb.kind == 1 && pb.kver == br_ver && pb.last_prim == prim && ff12_v1f(V1F_B2K))
+    uint32_t ntx = (attr & 16) ? ff12_b2_m1_ntex : 0;   /* (--nenv: a native texture for these vertices) */
+    if (pb.n > 0 && pb.kind == 1 && pb.kver == br_ver && pb.last_prim == prim && pb.ntex == ntx && ff12_v1f(V1F_B2K))
         return m1_same(prim, u0, v, nv, type, ntri, attr, ctxt);
     BKey kr, kn;
     key_of(&kr, attr, ctxt);
@@ -711,6 +722,7 @@ int ff12_b2_m1(uint64_t prim, const BeNative *u0, const VtxN *v, int nv)
     u.xf[3] = zpsm == Z24 ? 1.0f / 16777216.0f : (zpsm == Z16 || zpsm == Z16S) ? 1.0f / 65536.0f : 1.0f / 4294967296.0f;
     int go_on = pb.n > 0;
     if (go_on && pb.kind != 1) { go_on = 0; c_end_kind++; }
+    else if (go_on && pb.ntex != ntx) { go_on = 0; c_end_key++; }
     else if (go_on && memcmp(&kn, &pb.kn, sizeof kn)) { go_on = 0; c_end_key++; }
     else if (go_on && (pb.nv + (uint32_t)nv > BATCH_V || pb.ni + 3u * (uint32_t)ntri > 3u * BATCH_V)) { go_on = 0; c_end_room++; }
     else if (go_on && memcmp(&u, &pb.u, sizeof u)) { go_on = 0; c_end_uni++; }
@@ -726,6 +738,7 @@ int ff12_b2_m1(uint64_t prim, const BeNative *u0, const VtxN *v, int nv)
     if (!go_on) {
         send();
         pb.kind = 1;
+        pb.ntex = ntx;
         pb.kn = kn;
         pb.kr0 = kr;
         pb.u = u;

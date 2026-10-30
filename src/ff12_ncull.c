@@ -52,6 +52,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 #include "ff12_defaults.h"
 #include "hle.h"
 #include "r5900_rt.h"
@@ -212,6 +213,21 @@ static uint32_t xf_w(R5900Ctx *c, uint32_t ma)
 
 /* --ncull 5: the box tests' VIF0 / VU0 work skipped for all but the call's last group (ff12_vif0.c, ff12_vu0cull.c) */
 static int ncull_skip;
+/* --nvis N (with --ncull 5; nenv's option C), the box tests' groups but the call's last:
+   2: the P2 packet built in the scratchpad as before (host copies, not quadword accessors) and nothing sent - no
+      FlushCache, DMA, VIF0 / VU0 effect, channel 0 completion; the codes computed here (box_codes) from the packet;
+      its 11 MMIO accesses charged as a span. Guest RAM and the scratchpad stay the original's (host dump f4790 equal):
+      the light manager reads the packets' leftovers in the scratchpad (nvis 1 changes character lighting).
+   1 (experiment, not exact): no packet at all - the codes from the records in place; the scratchpad then differs.
+   The VU0 data memory / registers, D0 / VIF0 state are not the original's (the call's last group, run on VU0 as
+   before, leaves what later code reads). */
+static uint64_t st_nvis_groups, st_nvis_chk, st_nvis_bad;
+static uint8_t nv_buf[160 * 8];
+static int nv_vu0 = -1;
+static uint64_t nv_charged;
+static const uint8_t nv_zero[64];
+static const uint8_t *hptr(uint32_t a, uint32_t n);
+static const uint8_t *nv_ptr(uint32_t a, uint32_t n) { const uint8_t *p = hptr(a, n); return p ? p : nv_zero; }
 static uint64_t st_skipped;
 extern const uint8_t *ff12_vif0_skip_boxes;
 extern uint32_t ff12_vif0_skip_n;
@@ -241,12 +257,18 @@ static const uint8_t *hptr(uint32_t a, uint32_t n)
 
 /* n quadwords from guest s to guest d as LQ / SQ move them (each address's quadword): one host copy when both lie in
    guest RAM (what rtx_lq / rtx_sq read and write there), else quadword by quadword through them */
+int ff12_nvis = 0;                                  /* --nvis (below) */
 static inline void qcopyn(R5900Ctx *c, uint32_t d, uint32_t s, uint32_t n)
 {
     d &= ~15u; s &= ~15u;
     if (d < hle_ram_end && 16u * n <= hle_ram_end - d && s < hle_ram_end && 16u * n <= hle_ram_end - s) {
         memmove(c->ram + d, c->ram + s, 16u * n);
         return;
+    }
+    if (ff12_nvis) {                               /* --nvis: the scratchpad (the P2 packets) by one host copy too */
+        uint8_t *hd = (uint8_t *)hptr(d, 16u * n);
+        const uint8_t *hs = hptr(s, 16u * n);
+        if (hd && hs) { memmove(hd, hs, 16u * n); return; }
     }
     for (uint32_t r = 0; r < n; r++) qcopy(c, d + 16 * r, s + 16 * r);
 }
@@ -304,6 +326,12 @@ static void v_send(R5900Ctx *c, const uint8_t *bx, uint32_t n)   /* fn_0025d6d0 
     SW(a0 + 4, p + 16);
     rtx_sd(c, p, 0x70000000ull);
     rtx_sd(c, p + 8, 0);
+    if (ff12_nvis & 2) {                          /* --nvis 2: the packet in guest RAM as before, nothing sent (no
+                                                      FlushCache, DMA, VIF0 or VU0 effect); its MMIO charged */
+        hle_stat_mmio += 11;
+        if (!hle_in_intr) hle_safe_points(c, 50, 11);
+        return;
+    }
     uint32_t s1 = LW(a0) & 0x0FFFFFFFu;
     if (LW(a0 + 12)) s1 |= 0x80000000u;
     if ((int32_t)s1 >= 0) { setr(c, 4, 0); call(c, 0x0025d768u, fn_00446760); }   /* FlushCache(0) */
@@ -370,6 +398,67 @@ static uint32_t box_codes(const uint8_t *bx, uint32_t n, const uint32_t *ix, con
             (unsigned long long)bb_inv);
     return v;
 }
+/* --nvis 4 (with --nenv 1: the codes are read by the env pass alone - host FF12_NENV_SCRAMBLE): a box whose bounding
+   sphere lies wholly on one side of w = 0 and wholly outside one clip plane (l against |w|) gets code 3, wholly
+   inside all six code 0, by a margin of 2^-10 of the terms' size; the rest goes to the exact test. Exact for what the
+   env pass draws (code < 2); codes 0 / 1 and 2 / 3 are not told apart. */
+static uint64_t st_sph[3], st_sph_chk, st_sph_bad, st_sph_why[8];
+/* the box's bounding sphere in world space (P, r2s = radius squared); 0: not affine / not finite */
+static int sph_world(const uint8_t *wq, const uint8_t *bq, float P[3], float *r2s_)
+{
+    float w[4][4], mn[3], mx[3];
+    memcpy(w, wq, 64); memcpy(mn, bq, 12); memcpy(mx, bq + 16, 12);
+    if (w[0][3] != 0.0f || w[1][3] != 0.0f || w[2][3] != 0.0f || w[3][3] != 1.0f) return 0;   /* (affine only) */
+    float c[3], e[3];
+    for (int k = 0; k < 3; k++) { c[k] = 0.5f * (mn[k] + mx[k]); e[k] = 0.5f * (mx[k] - mn[k]); }
+    float r2 = e[0] * e[0] + e[1] * e[1] + e[2] * e[2], s2 = 0.0f;
+    for (int j = 0; j < 3; j++) {                  /* the world matrix's largest column: a bound on its scale */
+        float n2 = w[j][0] * w[j][0] + w[j][1] * w[j][1] + w[j][2] * w[j][2];
+        if (n2 > s2) s2 = n2;
+    }
+    float r2s = r2 * s2;
+    for (int k = 0; k < 3; k++) P[k] = w[0][k] * c[0] + w[1][k] * c[1] + w[2][k] * c[2] + w[3][k];
+    if (!(r2s < 1e30f) || !(fabsf(P[0]) + fabsf(P[1]) + fabsf(P[2]) < 1e30f)) return 0;
+    *r2s_ = r2s;
+    return 1;
+}
+/* the code from the sphere and the material matrix (its 4 columns at aq); -1: the exact test decides */
+static int sph_test(const uint8_t *aq, const float P[3], float r2s)
+{
+    float a[4][4];
+    memcpy(a, aq, 64);
+    const float rad = sqrtf(r2s);
+    float rw[4] = {a[0][3], a[1][3], a[2][3], a[3][3]};   /* clip w = rw . (P, 1) */
+    float dw = rw[0] * P[0] + rw[1] * P[1] + rw[2] * P[2] + rw[3];
+    float nw = sqrtf(rw[0] * rw[0] + rw[1] * rw[1] + rw[2] * rw[2]) * rad;
+    float mag = fabsf(rw[0] * P[0]) + fabsf(rw[1] * P[1]) + fabsf(rw[2] * P[2]) + fabsf(rw[3]) + nw;
+    float ws;                                       /* w's sign over the whole sphere: |w| = ws * w (the CLIP's |w|) */
+    if (dw - nw > mag * (1.0f / 1024.0f)) ws = 1.0f;
+    else if (dw + nw < -mag * (1.0f / 1024.0f)) ws = -1.0f;   /* (wholly behind the camera) */
+    else { st_sph[2]++; st_sph_why[6]++; return -1; }   /* (w may reach 0 or less: the exact test) */
+    int inside = 1;
+    for (int l = 0; l < 3; l++) {
+        float rl[4] = {a[0][l], a[1][l], a[2][l], a[3][l]};
+        for (int sg = -1; sg <= 1; sg += 2) {      /* outside when sg * l - |w| > 0 */
+            float n0 = sg * rl[0] - ws * rw[0], n1 = sg * rl[1] - ws * rw[1], n2 = sg * rl[2] - ws * rw[2], n3 = sg * rl[3] - ws * rw[3];
+            /* outside: d - m0 > ex (1 + 2^-10), inside: -d - m0 > the same; ex = |n| rad compared squared (no root) */
+            float d = n0 * P[0] + n1 * P[1] + n2 * P[2] + n3, ex2 = (n0 * n0 + n1 * n1 + n2 * n2) * r2s * 1.0020f;
+            float m0 = (fabsf(rl[0] * P[0]) + fabsf(rl[1] * P[1]) + fabsf(rl[2] * P[2]) + fabsf(rl[3]) + mag) * (1.0f / 1024.0f);
+            float dm = d - m0, dp = -d - m0;
+            if (dm > 0.0f && dm * dm > ex2) return 3;
+            if (!(dp > 0.0f && dp * dp > ex2)) { if (inside) st_sph_why[2 * l + (sg > 0)]++; inside = 0; }
+        }
+    }
+    if (inside) return 0;
+    st_sph[2]++;
+    return -1;
+}
+static int sph_code(const uint8_t *q)
+{
+    float P[3], r2s;
+    if (!sph_world(q + 64, q + 128, P, &r2s)) { st_sph[2]++; return -1; }
+    return sph_test(q, P, r2s);
+}
 static uint32_t box_codes2(const uint8_t *bx, uint32_t n, const uint32_t *ix, const uint32_t *mt)
 {
     if (!bc_tab) {
@@ -382,7 +471,16 @@ static uint32_t box_codes2(const uint8_t *bx, uint32_t n, const uint32_t *ix, co
         for (uint32_t k = 0; k < BC_N; k++) bc_tab[k].valid = 0;
     }
     uint32_t known = 0, kc = 0, elig = 0;
+    if (ff12_nvis & 4)                             /* --nvis 4: the boxes a bounding sphere settles (sph_codes) */
+        for (uint32_t i = 0; i < n; i++) {
+            int s = sph_code(bx + 160 * i);
+            if (s < 0) continue;
+            known |= 1u << i;
+            kc |= (uint32_t)s << (2 * i);
+            st_sph[s ? 1 : 0]++;
+        }
     for (uint32_t i = 0; i < n; i++) {
+        if (known >> i & 1) continue;
         if (ix[i] >= BC_N || mt[i] >= bc_nm || bc_mchg[mt[i]]) continue;
         elig |= 1u << i;
         const BoxMemo *m = &bc_tab[ix[i]];
@@ -392,8 +490,22 @@ static uint32_t box_codes2(const uint8_t *bx, uint32_t n, const uint32_t *ix, co
         }
     }
     uint32_t v = ff12_vu0cull_vi01(bx, n, known, kc);
+#ifndef HLE_VITA
+    static int sck = -1;                           /* host FF12_SPH_CHECK=1: the sphere's codes against the exact ones */
+    if (sck < 0) { const char *e = getenv("FF12_SPH_CHECK"); sck = e && atoi(e); }
+    if (sck && (ff12_nvis & 4)) {
+        uint32_t x = ff12_vu0cull_vi01(bx, n, 0, 0);
+        for (uint32_t i = 0; i < n; i++)
+            if (known >> i & 1) {
+                st_sph_chk++;
+                if (((v >> (2 * i)) & 2) != ((x >> (2 * i)) & 2) && st_sph_bad++ < 20)
+                    LOG("NVIS sphere check f%llu: box %u: sphere code %u, exact %u\n", (unsigned long long)hle_frame, i,
+                        (v >> (2 * i)) & 3, (x >> (2 * i)) & 3);
+            }
+    }
+#endif
     for (uint32_t i = 0; i < n; i++) {
-        if (known >> i & 1) { st_bc_hit++; continue; }
+        if (known >> i & 1) { st_bc_hit++; continue; }   /* (--nvis 4: the sphere's too) */
         st_bc_miss++;
         if (!(elig >> i & 1)) { st_bc_skip++; continue; }
         BoxMemo *m = &bc_tab[ix[i]];
@@ -404,6 +516,118 @@ static uint32_t box_codes2(const uint8_t *bx, uint32_t n, const uint32_t *ix, co
         m->valid = 1;
     }
     return v;
+}
+
+
+/* --nvis 8 (with 2; nenv): the box-test groups but the call's last made with no packet copies and, where a cached world
+   sphere settles the box, no read of its world matrix or box:
+   - the scratchpad writes the original makes (header, the material / world matrix / box quadwords, tail, the two closing
+     quadwords) are logged (destination, source address or value) and replayed before the next real group: in reverse,
+     each scratchpad quadword once (the last writer's) - the scratchpad ends as the original leaves it (the light
+     manager reads its leftovers: NENV.md 2.3);
+   - the codes: per item a world sphere (sph_world) cached by item, keyed by its world matrix pointer and box address,
+     valid while its node matrix (the node table obj+0x134, 64 bytes a node: compared at each call) is unchanged and the
+     map object's tables are the same; animated / billboard instances (their own matrices) are not cached. Boxes the
+     sphere does not settle go to the exact test (ff12_vu0cull_vi01). The codes differ from the original's only in 0 / 1
+     and 2 / 3 (and use each item's own material: the env pass alone reads them). */
+typedef struct { uint32_t dst, src, nq, val; uint32_t v[4]; } DLog;   /* val 1: v; else nq quadwords from src */
+static DLog *dl;
+static uint32_t dl_n, dl_cap;
+static uint8_t dl_seen[HLE_SPR_SIZE / 16];
+static uint64_t st_dl_w, st_dl_q;
+static int spr_addr(uint32_t a) { return a - 0x70000000u < HLE_SPR_SIZE; }
+static DLog *dl_new(void)
+{
+    if (dl_n == dl_cap) { dl_cap = dl_cap ? 2 * dl_cap : 4096; dl = realloc(dl, dl_cap * sizeof *dl); if (!dl) abort(); }
+    return &dl[dl_n++];
+}
+static void dl_val(R5900Ctx *c, uint32_t a, uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3)
+{
+    if (!spr_addr(a)) { SW(a, w0); SW(a + 4, w1); SW(a + 8, w2); SW(a + 12, w3); return; }   /* (not the scratchpad: now) */
+    DLog *e = dl_new();
+    e->dst = a & ~15u; e->val = 1; e->nq = 1; e->v[0] = w0; e->v[1] = w1; e->v[2] = w2; e->v[3] = w3;
+}
+static void dl_copy(R5900Ctx *c, uint32_t d, uint32_t s, uint32_t n)
+{
+    if (!spr_addr(d)) { qcopyn(c, d, s, n); return; }
+    DLog *e = dl_new();
+    e->dst = d & ~15u; e->src = s & ~15u; e->nq = n; e->val = 0;
+}
+static void dl_flush(R5900Ctx *c)
+{
+    if (!dl_n) return;
+    memset(dl_seen, 0, sizeof dl_seen);
+    for (uint32_t k = dl_n; k-- > 0;) {
+        const DLog *e = &dl[k];
+        for (uint32_t q = 0; q < e->nq; q++) {
+            uint32_t a = e->dst + 16 * q, i = ((a - 0x70000000u) & (HLE_SPR_SIZE - 1)) >> 4;
+            if (dl_seen[i]) continue;
+            dl_seen[i] = 1;
+            uint8_t *d = (uint8_t *)hptr(a, 16);
+            if (!d) continue;
+            if (e->val) memcpy(d, e->v, 16);
+            else { const uint8_t *s = hptr(e->src + 16 * q, 16); if (s) memcpy(d, s, 16); else qcopy(c, a, e->src + 16 * q); }
+            st_dl_q++;
+        }
+    }
+    st_dl_w += dl_n;
+    dl_n = 0;
+}
+#define SC_N 4096
+#define SC_NODES 8192
+typedef struct { uint32_t wm, box, ngen; float P[3], r2s; uint16_t node; uint8_t ok; } SphC;
+static SphC *sc;
+static uint8_t (*sc_ncopy)[64];
+static uint32_t *sc_ngen, sc_sig[6];
+static uint16_t *sc_nused;
+static uint8_t *sc_nmark;
+static uint32_t sc_nu;
+static uint64_t st_sc_hit, st_sc_miss, st_sc_node;
+static int nv_chk = -1;
+static void sc_begin(R5900Ctx *c, uint32_t obj)   /* a call's start: the map's tables, the used nodes compared */
+{
+    if (!sc) {
+        sc = calloc(SC_N, sizeof *sc); sc_ncopy = calloc(SC_NODES, 64); sc_ngen = calloc(SC_NODES, 4);
+        sc_nused = calloc(SC_NODES, 2); sc_nmark = calloc(SC_NODES, 1);
+        if (!sc || !sc_ncopy || !sc_ngen || !sc_nused || !sc_nmark) abort();
+    }
+    uint32_t sig[6] = {obj, LW(obj + 300), LW(obj + 304), LW(obj + 308), LW(obj + 344), LW(obj + 296)};
+    if (memcmp(sig, sc_sig, sizeof sig)) {         /* another map (or tables): everything again */
+        memcpy(sc_sig, sig, sizeof sig);
+        memset(sc, 0, SC_N * sizeof *sc);
+        memset(sc_nmark, 0, SC_NODES);
+        sc_nu = 0;
+        return;
+    }
+    const uint32_t nodes = sig[3];
+    for (uint32_t k = 0; k < sc_nu; k++) {
+        uint32_t nd = sc_nused[k];
+        const uint8_t *p = hptr(nodes + 64u * nd, 64);
+        if (p && memcmp(p, sc_ncopy[nd], 64)) { memcpy(sc_ncopy[nd], p, 64); sc_ngen[nd]++; st_sc_node++; }
+    }
+}
+/* the item's world sphere (cached when its matrix is a node's); 0: none (the exact test) */
+static int sc_get(uint32_t ix, uint32_t wm, uint32_t box, float P[3], float *r2s)
+{
+    const uint32_t nodes = sc_sig[3];
+    const uint32_t nd = (wm - nodes) >> 6;
+    const int cacheable = ix < SC_N && wm >= nodes && !((wm - nodes) & 63) && nd < SC_NODES;
+    if (cacheable) {
+        SphC *e = &sc[ix];
+        if (e->ok && e->wm == wm && e->box == box && e->node == nd && e->ngen == sc_ngen[nd]) {
+            memcpy(P, e->P, 12); *r2s = e->r2s; st_sc_hit++; return 1;
+        }
+    }
+    st_sc_miss++;
+    const uint8_t *wq = hptr(wm & ~15u, 64), *bq = hptr(box & ~15u, 32);
+    if (!wq || !bq || !sph_world(wq, bq, P, r2s)) return 0;
+    if (cacheable) {
+        if (!sc_nmark[nd]) { sc_nmark[nd] = 1; sc_nused[sc_nu++] = (uint16_t)nd; memcpy(sc_ncopy[nd], wq, 64); }
+        else if (memcmp(sc_ncopy[nd], wq, 64)) { memcpy(sc_ncopy[nd], wq, 64); sc_ngen[nd]++; }
+        SphC *e = &sc[ix];
+        e->wm = wm; e->box = box; e->node = (uint16_t)nd; e->ngen = sc_ngen[nd]; memcpy(e->P, P, 12); e->r2s = *r2s; e->ok = 1;
+    }
+    return 1;
 }
 
 /* the whole method on c (a0 = the map object), as fn_00267ad8; returns with v0 = 1 */
@@ -878,8 +1102,15 @@ static void ncull_run(R5900Ctx *c)
         uint32_t s3 = obj + 352;
         const int skip = ncull_skip && image_b();
         if (skip) bc_mats(c, obj);
+        if (skip && (ff12_nvis & 8)) sc_begin(c, obj);
+#ifndef HLE_VITA
+        if (nv_chk < 0) { const char *e = getenv("FF12_SPH_CHECK"); nv_chk = e && atoi(e); }
+#else
+        nv_chk = 0;
+#endif
         const uint32_t lastl = (int32_t)LW(obj + 376) > 0 ? obj + 368 : obj + 352;   /* the list of the last group */
         uint32_t pvi = 0;                          /* the previous group's VI01 when computed here */
+        int pnv = 0;                               /* (--nvis: the previous group's halfword written already) */
         int pnat = 0;
         for (int32_t pass = 1; pass >= 0; pass--, s3 += 16) {
             if (pass == 0) BE(0x00268fb8u);
@@ -895,6 +1126,118 @@ static void ncull_run(R5900Ctx *c)
                 for (;;) {
                     int32_t s0 = cnt - done;
                     if (!(s0 < 9)) s0 = 8;
+                    if (skip && (ff12_nvis & 8) && !(s3 == lastl && done + s0 >= cnt)) {   /* --nvis 8 (above) */
+                        pnv = 1;
+                        st_groups++;
+                        st_nvis_groups++;
+                        uint32_t h = P2 + 16 * LW(P2 + 32), t1 = LW(h + 4), q = 10u * (uint32_t)s0 + 2u;
+                        SW(h + 4, t1 + 16 * q);
+                        dl_val(c, t1, q | 0x10000000u, 0, 0x01000404u, ((5u * (uint32_t)s0) << 17) | 0x6c000008u);
+                        uint32_t a3 = t1 + 16, known = 0, kc = 0;
+                        const uint32_t mats = LW(obj + 344);
+                        for (int32_t k = 0; k < s0; k++) {
+                            uint32_t ix = LHU(list);
+                            list += 2;
+                            uint32_t item = items + 48u * ix, inst = insts + 96u * ix;
+                            uint32_t mat = LHU(item + 20), wm = LW(inst + 88);
+                            uint32_t box = otab + ((LW(otab + ((uint32_t)LH(item) << 2) + 4) & 0xffffffu) << 4);
+                            int si = s1 < 24 ? s1 : 23;
+                            if ((int32_t)slot[si] != (int32_t)mat) {   /* lh against lhu, as the original */
+                                slot[si] = (int16_t)mat;
+                                dl_copy(c, a3, mats + 208u * mat, 4);
+                            }
+                            a3 += 64;
+                            dl_copy(c, a3, wm, 4);
+                            a3 += 64;
+                            dl_copy(c, a3, box, 2);
+                            a3 += 32;
+                            const uint8_t *aq = nv_ptr((mats + 208u * mat) & ~15u, 64);
+                            float P[3], r2s;
+                            NSUB(EEP_S_NC_BOX);
+                            int sc_ok = LHU(item + 10) == 0 && sc_get(ix, wm, box, P, &r2s);   /* (kinds 1-4: billboards) */
+                            int s = sc_ok ? sph_test(aq, P, r2s) : -1;
+                            if (s >= 0) { known |= 1u << k; kc |= (uint32_t)s << (2 * k); st_sph[s ? 1 : 0]++; }
+                            if (s < 0 || nv_chk) {
+                                memcpy(nv_buf + 160 * k, aq, 64);
+                                memcpy(nv_buf + 160 * k + 64, nv_ptr(wm & ~15u, 64), 64);
+                                memcpy(nv_buf + 160 * k + 128, nv_ptr(box & ~15u, 32), 32);
+                            }
+                            NSUB(EEP_S_NC_PACK);
+                            s1++;
+                            if (k + 1 < s0) BE(0x002690a8u);
+                        }
+                        dl_val(c, a3, 0, (uint32_t)s0 | 0x04000000u, 0x14000000u, 0x10000000u);
+                        { uint32_t hh = 1u - LW(P2 + 32); SW(P2 + 32, hh); SW(P2 + 16 * hh + 4, LW(P2 + 16 * hh)); }   /* fn_0025d6a0 */
+                        NSUB(EEP_S_NC_BOX);
+                        uint32_t v = ff12_vu0cull_vi01(nv_buf, (uint32_t)s0, known, kc);
+                        if (nv_chk) {                      /* (host FF12_SPH_CHECK: the settled boxes against the exact test) */
+                            uint32_t x = ff12_vu0cull_vi01(nv_buf, (uint32_t)s0, 0, 0);
+                            for (int32_t k = 0; k < s0; k++)
+                                if (known >> k & 1) {
+                                    st_sph_chk++;
+                                    if (((v >> (2 * k)) & 2) != ((x >> (2 * k)) & 2) && st_sph_bad++ < 20)
+                                        LOG("NVIS 8 sphere check f%llu: box %d: sphere %u, exact %u\n", (unsigned long long)hle_frame, k,
+                                            (v >> (2 * k)) & 3, (x >> (2 * k)) & 3);
+                                }
+                        }
+                        NSUB(EEP_S_NC_PACK);
+                        SH(vis, v);
+                        vis += 2;
+                        {                                  /* fn_0025d6d0's closing quadwords (the send itself: none) */
+                            uint32_t a0 = P2 + 16u * (1u - LW(P2 + 32)), p = LW(a0 + 4);
+                            SW(a0 + 4, p + 16);
+                            dl_val(c, p, 0x10000000u, 0, 0, 0x10000000u);
+                            p = LW(a0 + 4);
+                            SW(a0 + 4, p + 16);
+                            dl_val(c, p, 0x70000000u, 0, 0, 0);
+                        }
+                        if (!hle_in_intr) { uint32_t nm = done ? 12u : 11u; hle_stat_mmio += nm; hle_safe_points(c, 50, nm); }
+                        done += s0;
+                        s1 -= ((s1 < 0 ? s1 + 15 : s1) >> 4) << 4;
+                        cnt = (int32_t)LW(s3 + 8);
+                        if (!(done < cnt)) break;
+                        BE(0x00269010u);
+                        continue;
+                    }
+                    if (skip && ff12_nvis == 1 && !(s3 == lastl && done + s0 >= cnt)) {   /* --nvis: the group's codes from the
+                                                      records in place (the call's last group runs on VU0 as before:
+                                                      the VU0 state it leaves is read later - character lighting) */
+                        pnv = 1;
+                        uint32_t gix[8], gmt[8];
+                        const uint32_t mats = LW(obj + 344);
+                        st_groups++;
+                        st_nvis_groups++;
+                        for (int32_t k = 0; k < s0; k++) {
+                            uint32_t ix = LHU(list);
+                            list += 2;
+                            uint32_t item = items + 48u * ix, inst = insts + 96u * ix;
+                            uint32_t mat = LHU(item + 20), wm = LW(inst + 88);
+                            uint32_t box = otab + ((LW(otab + ((uint32_t)LH(item) << 2) + 4) & 0xffffffu) << 4);
+                            gix[k] = ix; gmt[k] = mat;
+                            if (k + 1 < s0) { uint32_t nx = peek16(c, list); pf(c, items + 48u * nx); pf(c, insts + 96u * nx + 88); }
+                            memcpy(nv_buf + 160 * k, nv_ptr((mats + 208u * mat) & ~15u, 64), 64);
+                            memcpy(nv_buf + 160 * k + 64, nv_ptr(wm & ~15u, 64), 64);
+                            memcpy(nv_buf + 160 * k + 128, nv_ptr(box & ~15u, 32), 32);
+                            s1++;
+                            if (k + 1 < s0) BE(0x002690a8u);
+                        }
+                        NSUB(EEP_S_NC_BOX);
+                        uint32_t v = box_codes(nv_buf, (uint32_t)s0, gix, gmt);
+                        NSUB(EEP_S_NC_PACK);
+                        SH(vis, v);
+                        vis += 2;
+                        if (nv_vu0 < 0) { const char *e = getenv("FF12_NVIS_VU0"); nv_vu0 = e ? atoi(e) : 1; }
+                        if (nv_vu0 & 1) ff12_vif0_skip_now(nv_buf, (uint32_t)s0);   /* (VU0 data memory as the UNPACK leaves it) */
+                        if (nv_vu0 & 2) hle_dmac_raise(0);
+                        if ((nv_vu0 & 4) && !hle_in_intr) { hle_stat_mmio += 12; hle_safe_points(c, 50, 12); nv_charged++; }
+                        done += s0;
+                        s1 -= ((s1 < 0 ? s1 + 15 : s1) >> 4) << 4;
+                        cnt = (int32_t)LW(s3 + 8);
+                        if (!(done < cnt)) break;
+                        BE(0x00269010u);
+                        continue;
+                    }
+                    dl_flush(c);                           /* (--nvis 8: the logged groups' scratchpad first) */
                     uint32_t h = P2 + 16 * LW(P2 + 32), t1 = LW(h + 4);
                     uint32_t q = 10u * (uint32_t)s0 + 2u;
                     SW(h + 4, t1 + 16 * q);
@@ -953,12 +1296,13 @@ static void ncull_run(R5900Ctx *c)
                     ICW(ic_dma, ic_dman, {
                         if (bx) v_swap(c);                 /* (5: the guest's calls reproduced, vsend below) */
                         else call(c, 0x002691ccu, fn_0025d6a0);
-                        if (done != 0) {
+                        if (done != 0 && !pnv) {
                             if (bx) v_mmio(c);             /* fn_0025d7d0: sceDmaSync's read of D0_CHCR */
                             else call(c, 0x002691dcu, fn_0025d7d0);
                             SH(vis, pnat ? pvi : (uint32_t)vu0_cfc2(c, 1));
                             vis += 2;
                         }
+                        pnv = 0;
                         done += s0;
                         if (bx) {
                             NSUB(EEP_S_NC_BOX);
@@ -976,6 +1320,7 @@ static void ncull_run(R5900Ctx *c)
                     BE(0x00269010u);
                 }
             }
+            if (done != 0 && pnv) { pnv = 0; continue; }   /* (--nvis: each group's halfword written already) */
             if (done != 0) {
                 NSUB(EEP_S_NC_LAST);
                 call(c, 0x00269238u, fn_0025d7d0);
@@ -983,6 +1328,13 @@ static void ncull_run(R5900Ctx *c)
                 pnat = 0;
             }
         }
+    }
+    dl_flush(c);
+    if (ncull_skip && (ff12_nvis & 1) && st_nvis_groups) {   /* --nvis: the sends' MMIO safe points, as one charge */
+        static uint64_t charged;
+        uint64_t n = st_nvis_groups - nv_charged - charged;
+        charged = st_nvis_groups - nv_charged;
+        if (n && !hle_in_intr) hle_safe_points(c, 50, (uint32_t)(12 * n));
     }
 done:
     SW(obj + 412, 1);
@@ -1174,6 +1526,16 @@ void ff12_ncull_report(void)
         (unsigned long long)cv_kind[1], (unsigned long long)cv_kind[2], (unsigned long long)cv_kind[3],
         (unsigned long long)cv_kind[4], (unsigned long long)st_skipped,
         (unsigned long long)st_bc_hit, (unsigned long long)st_bc_miss, (unsigned long long)st_bc_skip);
+    if (ff12_nvis)
+        LOG("NVIS (--nvis %d): native groups %llu; sphere codes: outside %llu, inside %llu, left to the box test %llu; "
+            "world spheres cached %llu, made %llu, node changes %llu; scratchpad log %llu writes, %llu quadwords kept; "
+            "checked %llu, wrong %llu; undecided by: w %llu, first plane straddled x- %llu x+ %llu y- %llu y+ %llu z- %llu z+ %llu\n", ff12_nvis, (unsigned long long)st_nvis_groups, (unsigned long long)st_sph[1],
+            (unsigned long long)st_sph[0], (unsigned long long)st_sph[2], (unsigned long long)st_sc_hit,
+            (unsigned long long)st_sc_miss, (unsigned long long)st_sc_node, (unsigned long long)st_dl_w, (unsigned long long)st_dl_q,
+            (unsigned long long)st_sph_chk,
+            (unsigned long long)st_sph_bad, (unsigned long long)st_sph_why[6], (unsigned long long)st_sph_why[0],
+            (unsigned long long)st_sph_why[1], (unsigned long long)st_sph_why[2], (unsigned long long)st_sph_why[3],
+            (unsigned long long)st_sph_why[4], (unsigned long long)st_sph_why[5]);
 #ifndef HLE_VITA
     if (ic_n) {
         static const char *nm[] = {"set-up", "items", "transforms", "LOD", "billboards", "animated", "packets",

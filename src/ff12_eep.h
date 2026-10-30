@@ -54,7 +54,14 @@ extern volatile uint8_t ff12_eep_sub;
 #define EEP_S_NC_BOX 18                            /* --ncull 5: the box codes in C */
 #define EEP_S_NC_SEND 19                           /* the guest's swap / sync / send calls of a group not run on VU0 */
 #define EEP_S_NC_LAST 20                           /* the same for a group run on VU0 (the last; all with --ncull 1) */
-#define EEP_NSUB 21
+/* --nenv (ff12_nenv.c): the native env pass's parts on the game thread (reported as "EEPROF nenv") */
+#define EEP_S_NE_BEGIN 21                          /* the caches' set-up: map check, rotating whole-data checks */
+#define EEP_S_NE_TEX 22                            /* the items' textures (descriptor, --cenvn's cache) */
+#define EEP_S_NE_MESH 23                           /* the items' meshes (--cenv's cache) */
+#define EEP_S_NE_ITEM 24                           /* the item loop's state, colours, GS registers, matrices */
+#define EEP_S_NE_EMIT 25                           /* the record (copies, ring put) */
+#define EEP_S_NE_SIDE 26                           /* what the original leaves; the charge */
+#define EEP_NSUB 27
 #define EEP_SUB(x) uint8_t eep_sub_prev_ = ff12_eep_sub; ff12_eep_sub = (x)
 #define EEP_SUB_END() (ff12_eep_sub = eep_sub_prev_)
 void ff12_eep_open(long long from);                /* (Vita) a --gsprog window opens / closes (ff12_gsp_tick) */

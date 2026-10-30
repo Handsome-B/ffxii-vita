@@ -70,13 +70,19 @@ static CenvBatch d_b[CENV_MAX_BATCH];
 static CenvStrip d_s[CENV_MAX_BATCH * 8];
 static VtxN d_v[16384];
 static uint16_t d_i[3 * 16384];
-static uint32_t d_nb, d_ns, d_nv, d_ni, d_flags;
+static uint32_t d_nb, d_ns, d_nv, d_ni, d_flags, d_nost;
 static uint16_t d_cl, d_wl;
 static uint64_t g_why[8];                          /* why a mesh is not taken (the log) */
 enum { W_FORMAT, W_TAGS, W_DATA, W_Q, W_ROOM, W_STRIP };
 
-static uint32_t vm[1024][4];                       /* VU1 data memory relative to TOPS, as the stream writes it */
-static uint32_t vw[1024];                          /* the batch that wrote each quadword */
+static uint32_t vm2[2][1024][4];                   /* VU1 data memory relative to TOPS, as the stream writes it: per
+                                                      buffer (TOPS alternates at each MSCNT: batch s writes buffer s & 1) */
+static uint32_t vw2[2][1024];                      /* the batch that wrote each quadword */
+#define vm vm2[(ser - 1) & 1]
+#define vw vw2[(ser - 1) & 1]
+/* a quadword batch ser reads: written by it, or by an earlier batch of the same buffer (the double buffer's stale
+   data the program reads again: a static mesh's own earlier batch, the same on every draw) */
+#define VW_OK(x) (vw[x] != 0 && vw[x] <= ser)
 
 static float f32(uint32_t u) { float f; memcpy(&f, &u, 4); return f; }
 
@@ -84,12 +90,12 @@ static float f32(uint32_t u) { float f; memcpy(&f, &u, 4); return f; }
 static int dec_batch(uint32_t ser)
 {
     const uint32_t T = 2;
-    if (vw[T] != ser) { g_why[W_DATA]++; return 0; }
+    if (!VW_OK(T)) { g_why[W_DATA]++; return 0; }
     uint32_t n = vm[T][3] & 0xFFFF;
     if (!n || d_nb >= CENV_MAX_BATCH) { g_why[W_ROOM]++; return 0; }
     uint32_t jj = 0, kk = 0, s0 = d_ns;
     for (; jj < n; kk++) {                         /* the strip tags (run_vs's test, and they add up to n exactly) */
-        if (T + kk >= 1024 || vw[T + kk] != ser) { g_why[W_DATA]++; return 0; }
+        if (T + kk >= 1024 || !VW_OK(T + kk)) { g_why[W_DATA]++; return 0; }
         const uint32_t *tag = vm[T + kk];
         uint32_t nloop = tag[0] & 0x7FFF;
         if (!nloop || nloop > 1000 || kk > 255 || !((tag[1] >> 14) & 1) || ((tag[1] >> 26) & 3) != 0 ||
@@ -109,8 +115,10 @@ static int dec_batch(uint32_t ser)
     b->ext[0] = b->ext[2] = 1e30f; b->ext[1] = b->ext[3] = -1e30f;
     for (uint32_t j = 0; j < n; j++) {
         uint32_t ac = T + 8 + j, ap = T + 40 + j, as = T + 104 + j;
-        if (as >= 1024 || vw[ac] != ser || vw[ap] != ser || vw[as] != ser) { g_why[W_DATA]++; return 0; }
-        const uint32_t *pc = vm[ac], *pp = vm[ap], *ps = vm[as];
+        if (as >= 1024 || !VW_OK(ac) || !VW_OK(ap)) { g_why[W_DATA]++; return 0; }
+        static const uint32_t st0[4] = {0, 0, 4096, 0};   /* (no ST unpacked: an untextured mesh's - the item must be
+                                                      untextured to be drawn from it, d_nost) */
+        const uint32_t *pc = vm[ac], *pp = vm[ap], *ps = VW_OK(as) ? vm[as] : (d_nost = 1, st0);
         if ((int32_t)ps[2] != 4096) { g_why[W_Q]++; return 0; }   /* Q = 1: the S / T extents need no division */
         VtxN *o = &d_v[d_nv + j];                  /* as run_vs (its scalar form) */
         o->x = f32(pp[0]); o->y = f32(pp[1]); o->z = f32(pp[2]); o->w = f32(pp[3]);
@@ -155,7 +163,8 @@ static int dec_mesh(const uint8_t *p, uint32_t qwc)
     const uint32_t *w = (const uint32_t *)p;
     uint32_t nw = 4 * qwc, i = 0, ser = 1, cl = 0, wl = 0, cyc = 0;
     d_nb = d_ns = d_nv = d_ni = 0;
-    memset(vw, 0, sizeof vw);
+    memset(vw2, 0, sizeof vw2);
+    d_nost = 0;
     while (i < nw) {
         uint32_t c = w[i], cmd = (c >> 24) & 0xFF, num = (c >> 16) & 0xFF, imm = c & 0xFFFF;
         switch (cmd) {
@@ -195,7 +204,7 @@ static int dec_mesh(const uint8_t *p, uint32_t qwc)
 }
 
 /* --- the ids, the arena room, the meshes' identity ---------------------------------------------------------------- */
-typedef struct { uint32_t addr, qwc, id, nv; uint64_t sh, fh; uint8_t st; } GEnt;   /* st: 0 empty, 1 ok, 2 not taken, 3 gone */
+typedef struct { uint32_t addr, qwc, id, nv, hcall; uint64_t sh, fh; uint8_t st, nost; } GEnt;   /* nost: no ST data (untextured items only) */   /* st: 0 empty, 1 ok, 2 not taken, 3 gone */
 #define GN 16384
 static GEnt gt[GN];
 static uint32_t g_next_id, g_next_v, g_cap_v, g_rot;
@@ -264,12 +273,26 @@ static uint8_t *def_buf;
 static size_t def_cap;
 /* the mesh at addr (qwc quadwords) as an id: decoded and defined the first time (or after its data changed); NULL:
    not taken (its REF goes on) */
+/* --nenv's game-thread cost: a cached mesh's / texture's 16-quadword sample hash (16 scattered reads: cache misses on the
+   Vita) once every HASH_EVERY env draws, not at every use. What it guards against stays guarded: a map load drops every
+   id (the set-up hook, the map object's tables), the rotating whole-data checks cover the rest; a sample-visible change
+   is now seen up to HASH_EVERY draws (8 frames) later. Animated CLUTs are still compared every draw (a word hash). */
+#define HASH_EVERY 16u
+static uint64_t hash_words(const uint8_t *p, uint32_t n)
+{
+    uint64_t h = 0xCBF29CE484222325ull ^ n;
+    for (uint32_t k = 0; k + 8 <= n; k += 8) { uint64_t w; memcpy(&w, p + k, 8); h = (h ^ w) * 0x100000001B3ull; h ^= h >> 29; }
+    return h;
+}
 static GEnt *g_mesh(uint32_t addr, uint32_t qwc)
 {
     const uint8_t *p = hle_ram + (addr & (HLE_RAM_SIZE - 1));
     if ((addr & (HLE_RAM_SIZE - 1)) + 16ull * qwc > HLE_RAM_SIZE || !qwc) return NULL;
-    uint64_t sh = sample_hash(p, qwc);
     GEnt *e = g_find(addr, qwc);
+    if (e && e->st == 1 && (uint32_t)g_cnt[G_CALLS] - e->hcall < HASH_EVERY) { g_cnt[G_HIT]++; return e; }   /* (its sample
+                                                      hash checked within the last HASH_EVERY env draws: see below) */
+    uint64_t sh = sample_hash(p, qwc);
+    if (e) e->hcall = (uint32_t)g_cnt[G_CALLS];
     if (e && e->sh == sh) {
         if (e->st == 2) { g_cnt[G_SKIPBAD]++; return NULL; }
         if (g_verify < 0) { const char *v = getenv("FF12_CENV_VERIFY"); g_verify = v ? atoi(v) : 0; }
@@ -294,7 +317,8 @@ static GEnt *g_mesh(uint32_t addr, uint32_t qwc)
     if (g_next_id >= CENV_MAX_ID || g_next_v + d_nv > g_cap_v) g_reset();
     e = g_new(addr, qwc);
     if (!e) { g_reset(); e = g_new(addr, qwc); if (!e) return NULL; }
-    e->addr = addr; e->qwc = qwc; e->sh = sh; e->fh = ff12_img_hash(p, 16 * (size_t)qwc); e->st = 1;
+    e->addr = addr; e->qwc = qwc; e->sh = sh; e->fh = ff12_img_hash(p, 16 * (size_t)qwc); e->st = 1; e->nost = (uint8_t)d_nost;
+    e->hcall = (uint32_t)g_cnt[G_CALLS];
     e->id = g_next_id++; e->nv = d_nv;
     g_any = 1;
     uint32_t nb = cenv_def_bytes(d_nb, d_ns, d_nv, d_ni);
@@ -385,7 +409,7 @@ static void m_check(uint32_t obj)
    hdr + h(hdr + 12) when the header +0x1c is set (and hdr[17] levels > 0), else at +0x14; the CLUT at [+0x20 + 4 *
    variant], else [+0x18]: T8 16 x 16 entries, T4 8 x 2, of CPSM CT32 or CT16. */
 enum { PSM_CT32 = 0, PSM_CT24 = 1, PSM_CT16 = 2, PSM_T8 = 0x13, PSM_T4 = 0x14 };
-typedef struct { uint32_t desc, var, pix, clut, pbytes, cbytes, id, call; uint16_t psm, cpsm, w, h, tw, th;
+typedef struct { uint32_t desc, var, pix, clut, pbytes, cbytes, id, call, hcall; uint16_t psm, cpsm, w, h, tw, th;
                  uint64_t ph, ch, fh; uint8_t st; } TEnt;   /* st: 0 empty, 1 defined, 2 not native */
 #define TN 8192
 static TEnt tt[TN];
@@ -435,8 +459,11 @@ static uint32_t t_desc(uint32_t obj, uint32_t item, uint32_t inst)
     return base + 96u * (uint32_t)a3;
 }
 /* the texture of (descriptor, variant) as an id, defined (or its CLUT sent again) when new or changed; NULL: not native */
+static int t_tall, t_taller = 1;   /* (FF12_NENV_TALL, below) */
 static TEnt *t_get(uint32_t desc, uint32_t var)
 {
+    { static int i; if (!i) { i = 1; const char *e = getenv("FF12_NENV_TALL"); extern int ff12_nenv_mode(void);
+      t_tall = e ? atoi(e) : ff12_nenv_mode() == 1; } }
     uint32_t s = t_slot(desc, var);
     TEnt *e = NULL, *fr = NULL;
     for (uint32_t k = 0; k < TN; k++, s = (s + 1) & (TN - 1)) {
@@ -455,6 +482,12 @@ static TEnt *t_get(uint32_t desc, uint32_t var)
     int clutted = n.psm == PSM_T8 || n.psm == PSM_T4;
     uint32_t why = ~0u;
     if (n.psm != PSM_CT32 && n.psm != PSM_CT24 && n.psm != PSM_CT16 && !clutted) why = TW_PSM;
+    else if (t_tall && clutted && n.w == n.tw && n.h < n.th && n.th <= 1024 && t_taller) n.h = n.th;   /* (--nenv's
+        (default under --nenv 1; host FF12_NENV_TALL=0 off): a T4 / T8 declared taller than uploaded - the fight's
+        translucent panels, 256 x 257 of 256 x 512, sampled past its rows with REPEAT - takes the rows past the uploaded
+        ones from EE memory after them, not GS memory's other data (the PS2 shows whatever the slot allocator put
+        there: a pattern; here a plain panel - picture-equivalent, U against the real PS2) */
+    if (why != ~0u) {}
     else if (n.w != n.tw || n.h != n.th || n.tw > 1024 || n.th > 1024) why = TW_SIZE;   /* (smaller than TEX0 says:
         the GS samples what lies past it in GS memory - a T4 256 x 257 of 256 x 512 does, with REPEAT - so it stays) */
     else if (clutted && n.cpsm != PSM_CT32 && n.cpsm != PSM_CT16) why = TW_CPSM;
@@ -477,11 +510,13 @@ static TEnt *t_get(uint32_t desc, uint32_t var)
         if (e) *e = n; else if (fr) *fr = n;
         return NULL;
     }
-    n.ph = sample_hash(hle_ram + (n.pix & (HLE_RAM_SIZE - 1)), (n.pbytes + 15) / 16);
-    n.ch = n.cbytes ? fnv64(hle_ram + (n.clut & (HLE_RAM_SIZE - 1)), n.cbytes, 0xCBF29CE484222325ull) : 0;
+    if (e && e->st == 1 && e->pix == n.pix && call - e->hcall < HASH_EVERY) { n.ph = e->ph; n.hcall = e->hcall; }
+    else { n.ph = sample_hash(hle_ram + (n.pix & (HLE_RAM_SIZE - 1)), (n.pbytes + 15) / 16); n.hcall = call; }
+    n.ch = n.cbytes ? hash_words(hle_ram + (n.clut & (HLE_RAM_SIZE - 1)), n.cbytes) : 0;
     if (e && e->st == 1 && e->pix == n.pix && e->psm == n.psm && e->cpsm == n.cpsm && e->w == n.w && e->h == n.h &&
         e->tw == n.tw && e->th == n.th && e->ph == n.ph && e->clut == n.clut) {
         e->call = call;
+        e->hcall = n.hcall;
         if (e->ch != n.ch) { e->ch = n.ch; t_emit(e, 1); t_cnt[T_CLUT]++; }
         else t_cnt[T_HIT]++;
         return e;
@@ -631,7 +666,8 @@ void ff12_cenv_enter(uint32_t obj, uint32_t pass)
                 uint32_t desc = t_desc(obj, item, inst + 96 * idx), var = gb(item + 0x1d);
                 TEnt *te = desc ? t_get(desc, var) : NULL;
                 if (!desc) t_cnt[T_NODESC]++;
-                int ok = plain && te && g_mesh(mesh + 0x40, t1 - t0 - 4) != NULL;
+                GEnt *ge = plain && te ? g_mesh(mesh + 0x40, t1 - t0 - 4) : NULL;
+                int ok = ge && !ge->nost;
                 if (ok) { ntex = te->id + 1; t_cnt[T_ITEMS_N]++; }
                 else { t_cnt[T_ITEMS_K]++; if (desc) k_add(desc, var); }
             }
@@ -776,6 +812,7 @@ int ff12_cenv_gfx(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n)
     uint32_t qwc = (uint32_t)(t & 0xFFFF), addr = (uint32_t)(t >> 32) & 0x7FFFFFF0u;
     if (!x_has(addr, qwc)) return 0;
     GEnt *e = g_mesh(addr, qwc);
+    if (e && e->nost) e = NULL;                    /* (--cenv: the item may be textured) */
     if (!e) { g_call_bad++; g_frame_bad++; return 0; }
     CenvRec r;
     memset(&r, 0, sizeof r);
@@ -951,4 +988,33 @@ void ff12_cenv_stats(void)
         LOG("; check: strips equal %llu, differ %llu, predicted not drawn %llu, VIF / VU state after the mesh differs "
             "%llu\n", (unsigned long long)c[CC_CHK_OK], (unsigned long long)c[CC_CHK_BAD],
             (unsigned long long)c[CC_CHK_MISS], (unsigned long long)c[CC_CHK_STATE_BAD]);
+}
+
+/* ================================================================== --nenv (ff12_nenv.c): the env pass drawn natively
+   from the map object, the meshes and textures of this file's caches named by id (the game's thread) */
+uint64_t ff12_cenv_resets(void) { return g_cnt[G_RESET]; }
+void ff12_cenv_nenv_begin(uint32_t obj)            /* a native env pass begins: as ff12_cenv_enter's set-up */
+{
+    g_log();
+    g_cnt[G_CALLS]++;
+    m_check(obj);
+    if (ff12_cenvn_mode() && t_next_id >= CENV_MAX_TEX) g_reset();
+    static uint32_t k;                             /* (--nenv: the whole-data checks at a quarter of the rate: the game
+                                                      thread's cost, 1.4 ms/frame on the device in the field) */
+    if ((k++ & 3) == 0) { if (ff12_cenvn_mode()) t_rotate(); g_rotate(); }
+}
+/* the mesh at addr (qwc quadwords) as an id (defined the first time); ~0u: this path cannot draw it */
+uint32_t ff12_cenv_mesh_id(uint32_t addr, uint32_t qwc, int textured)
+{
+    GEnt *e = g_mesh(addr, qwc);
+    return e && !(textured && e->nost) ? e->id : ~0u;
+}
+/* the item's texture: 0 none (untextured), id + 1, ~0u not native (the descriptor in *desc) */
+uint32_t ff12_cenv_item_tex(uint32_t obj, uint32_t item, uint32_t inst, uint32_t *desc)
+{
+    uint32_t d = t_desc(obj, item, inst);
+    *desc = d;
+    if (!d) return 0;
+    TEnt *te = ff12_cenvn_mode() == 1 ? t_get(d, gb(item + 0x1d)) : NULL;
+    return te ? te->id + 1 : ~0u;
 }
