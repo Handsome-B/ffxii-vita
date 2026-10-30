@@ -62,8 +62,10 @@ static unsigned bar;                               /* barrier events in the pack
 static uint32_t br_ver;                            /* bumped by every write of a register a call's key or uniforms read
                                                       (all of br but PRIM): --vif1fast key reuse (m1_same) */
 
+static int nreg_pkt, prim_tag0;                    /* the packet's register writes; a PRIM written by an empty tag's PRE */
 static void reg(int r, uint64_t v)
 {
+    nreg_pkt++;
     switch (r) {
     case 0x00: br.prim = v; bar |= 1u << BR_PRIM; return;
     case 0x04: case 0x05: case 0x0c: case 0x0d: bar |= 1u << BR_KICK; return;
@@ -118,7 +120,7 @@ static void qword(int path, const uint8_t *q)
         if (!g->nreg) g->nreg = 16;
         g->regs = hi;
         g->regi = 0;
-        if ((lo >> 46) & 1) reg(0x00, (lo >> 47) & 0x7FF);
+        if ((lo >> 46) & 1) { reg(0x00, (lo >> 47) & 0x7FF); if (!(lo & 0x7FFF)) prim_tag0++; }
         g->active = g->nloop != 0;
         return;
     }
@@ -293,7 +295,7 @@ static void send(void)
     memcpy(h->ext, pb.ext, sizeof h->ext);
     h->kind = (uint32_t)pb.kind;
     if (pb.kind == 1) h->pad[1] = pb.ntex;      /* (--nenv: kind 1 with a native texture) */
-    if (pb.kind == 2 || pb.kind == 4) h->u2 = pb.u2;
+    if (pb.kind == 2 || pb.kind == 4) { h->u2 = pb.u2; h->pad[2] = pb.ntex; }   /* (--nchartex: kinds 2 / 4) */
     else h->u = pb.u;
     uint8_t *p = rb + sizeof *h;
     if (pb.kind == 3) {                            /* (kind 3: the refs; nsoft 0) */
@@ -329,13 +331,21 @@ static void send(void)
     ff12_gsp_src = gsp_was;
 }
 
+static uint64_t c4b[8];                            /* barriers ending a kind-4 batch, by event */
 /* a barrier: the queued batch goes to the GS side first (bits: the events) */
 static void barrier(unsigned bits)
 {
     if (!pb.n) return;
+    extern int ff12_nchar_k4join;
+    if (ff12_nchar_k4join && bits == (1u << BR_PRIM) && pb.kind == 4 && nreg_pkt == 1 && prim_tag0 == 1) {
+        pb.last_prim = br.prim;                    /* (--nchar: a pass's empty PRIM tag; the GS side ends the record
+                                                      with this PRIM as it would have after the tag) */
+        c4b[7]++;
+        return;
+    }
     /* (a CLUT load is always one: the GS model decides at the load whether the queued batch is drawn first - it may draw
        where the CLUT is read - and it must have the batch queued then) */
-    for (int k = 0; k < BR_N; k++) if (bits & (1u << k)) { c_bar[k]++; break; }
+    for (int k = 0; k < BR_N; k++) if (bits & (1u << k)) { c_bar[k]++; if (pb.kind == 4) c4b[k]++; break; }
     send();
 }
 
@@ -370,6 +380,7 @@ FF12_HOT void ff12_b2_gif(int path, const uint8_t *d, uint32_t nq)
     path &= 3;
     BGif *g = &bg[path];
     bar = 0;
+    nreg_pkt = prim_tag0 = 0;
     if (ff12_v1f(V1F_B2W)) {                       /* --vif1fast: by tags */
         for (uint32_t i = 0; i < nq;) {
             uint32_t m = loop_pass(g, nq - i);
@@ -403,6 +414,7 @@ FF12_HOT void ff12_b2_path1(const uint8_t *vu1mem, uint32_t qw)
     BGif *g = &bg[1];
     g->active = 0;
     bar = 0;
+    nreg_pkt = prim_tag0 = 0;
     if (ff12_v1f(V1F_B2W)) {                       /* --vif1fast: by tags (the same 1024-quadword guard) */
         for (uint32_t n = 0; n < 1024;) {
             uint32_t m = loop_pass(g, 1024 - n);
@@ -479,6 +491,7 @@ static int soft_point(void)
     return 1;
 }
 
+extern int ff12_nchar_nt_on;                       /* ff12_nchar.c: a native character texture table is open */
 int ff12_b2_m2(uint64_t prim, const BeNative2 *u0, const VtxN2 *v, int nv, const uint16_t *idx, int ni)
 {
     if (b2_state < 2) return 0;
@@ -503,8 +516,11 @@ int ff12_b2_m2(uint64_t prim, const BeNative2 *u0, const VtxN2 *v, int nv, const
     u.xf[1] = (float)((br.xyoffset[ctxt] >> 32) & 0xFFFF) / 16.0f;
     u.xf[2] = 0.5f - 1.0f / 64.0f;
     u.xf[3] = zpsm == Z24 ? 1.0f / 16777216.0f : (zpsm == Z16 || zpsm == Z16S) ? 1.0f / 65536.0f : 1.0f / 4294967296.0f;
+    uint32_t ntex = 0;                             /* (--nchartex: the object's native texture for this TEX0) */
+    if ((attr & 16) && ff12_nchar_nt_on) { uint32_t ff12_nchar_ntex(uint64_t); ntex = ff12_nchar_ntex(br.tex0[ctxt]); }
     int go_on = pb.n > 0;                          /* (as ff12_gpu_native2_tris) */
     if (go_on && pb.kind != 2) { go_on = 0; c_end_kind++; }
+    else if (go_on && pb.ntex != ntex) { go_on = 0; c_end_key++; }
     else if (go_on && memcmp(&kn, &pb.kn, sizeof kn)) { go_on = 0; c_end_key++; }
     else if (go_on && (pb.nv + (uint32_t)nv > BATCH_V || pb.ni + (uint32_t)ni > 3u * BATCH_V)) { go_on = 0; c_end_room++; }
     else if (go_on && memcmp(&u, &pb.u2, sizeof u)) { go_on = 0; c_end_uni++; }
@@ -512,6 +528,7 @@ int ff12_b2_m2(uint64_t prim, const BeNative2 *u0, const VtxN2 *v, int nv, const
     if (!go_on) {
         send();
         pb.kind = 2;
+        pb.ntex = ntex;
         pb.kn = kn;
         pb.kr0 = kr;
         pb.u2 = u;
@@ -631,8 +648,10 @@ int ff12_b2_silh_target(uint64_t prim)
     if (((br.test[ctxt] >> 14) & 3) != 1) return 0;
     return (int)(br.fba[ctxt] & 1);
 }
+static uint64_t c4e[8];                            /* kind 4 joins: none queued, kind, texture, key, raw key, room, uniforms, joined */
+void ff12_b2_c4e_log(void) { LOG("B2 f%llu: kind-4 batches ended by barriers: PRIM %llu, kick %llu, transfer %llu, CLUT %llu, native %llu, sync %llu; PRIM-only tags passed %llu\n", (unsigned long long)hle_frame, (unsigned long long)c4b[0], (unsigned long long)c4b[1], (unsigned long long)c4b[2], (unsigned long long)c4b[3], (unsigned long long)c4b[4], (unsigned long long)c4b[5], (unsigned long long)c4b[7]); LOG("B2 f%llu: kind 4 calls: nothing queued %llu; ended by kind %llu, texture %llu, key %llu, raw key %llu, room %llu, uniforms %llu; joined %llu\n", (unsigned long long)hle_frame, (unsigned long long)c4e[0], (unsigned long long)c4e[1], (unsigned long long)c4e[2], (unsigned long long)c4e[3], (unsigned long long)c4e[4], (unsigned long long)c4e[5], (unsigned long long)c4e[6], (unsigned long long)c4e[7]); }
 void ff12_b2_char(uint64_t prim, const BeNative2 *u0, uint32_t id, const float *pal, int nmat, const float skin[4],
-                  uint32_t nv, uint32_t ni, const float ext[4])
+                  uint32_t nv, uint32_t ni, const float ext[4], uint32_t ntex)
 {
     br.prim = prim;                                /* (as ff12_b2_m2: the call writes PRIM first) */
     int type = (int)(prim & 7);
@@ -653,14 +672,19 @@ void ff12_b2_char(uint64_t prim, const BeNative2 *u0, uint32_t id, const float *
     if (nmat < 1) nmat = 1;
     if (nmat > BE_CHAR_MAXMAT) nmat = BE_CHAR_MAXMAT;
     int go_on = pb.n > 0;
-    if (go_on && pb.kind != 4) { go_on = 0; c_end_kind++; }
-    else if (go_on && memcmp(&kn, &pb.kn, sizeof kn)) { go_on = 0; c_end_key++; }
-    else if (go_on && memcmp(&kr, &pb.kr, sizeof kr)) { go_on = 0; c_end_key++; }
-    else if (go_on && (pnsub >= MAX_CSUB || pnpal + 16u * (uint32_t)nmat > MAX_CPAL || pb.ni + ni > 3u * BATCH_V)) { go_on = 0; c_end_room++; }
-    else if (go_on && memcmp(&u, &pb.u2, sizeof u)) { go_on = 0; c_end_uni++; }
+    if (!(attr & 16)) ntex = 0;
+    if (!pb.n) c4e[0]++;
+    if (go_on && pb.kind != 4) { go_on = 0; c_end_kind++; c4e[1]++; }
+    else if (go_on && pb.ntex != ntex) { go_on = 0; c_end_key++; c4e[2]++; }
+    else if (go_on && memcmp(&kn, &pb.kn, sizeof kn)) { go_on = 0; c_end_key++; c4e[3]++; }
+    else if (go_on && memcmp(&kr, &pb.kr, sizeof kr)) { go_on = 0; c_end_key++; c4e[4]++; }
+    else if (go_on && (pnsub >= MAX_CSUB || pnpal + 16u * (uint32_t)nmat > MAX_CPAL || pb.ni + ni > 3u * BATCH_V)) { go_on = 0; c_end_room++; c4e[5]++; }
+    else if (go_on && memcmp(&u, &pb.u2, sizeof u)) { go_on = 0; c_end_uni++; c4e[6]++; }
+    else if (go_on) c4e[7]++;
     if (!go_on) {
         send();
         pb.kind = 4;
+        pb.ntex = ntex;
         pb.kn = kn;
         pb.kr0 = kr;
         pb.u2 = u;

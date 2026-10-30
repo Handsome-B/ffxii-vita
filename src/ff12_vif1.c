@@ -471,6 +471,7 @@ FF12_HOT static void mscal_body(uint32_t addr)
         if (ff12_v1p_act) ff12_v1p_prog_native();
         return;
     }
+    { void ff12_nchar_vif_translated(void); ff12_nchar_vif_translated(); }   /* (--nchartex: this model's draws need GS memory) */
     static int vprof = -1;                         /* debug: FF12_VU1PROF: time by program (every 600 frames) */
     if (vprof < 0) { extern int ff12_vu1prof_opt; vprof = ff12_vu1prof_opt || getenv("FF12_VU1PROF") != NULL; }
     struct timespec vt0;
@@ -1386,6 +1387,9 @@ static void vif1_stream_(const uint32_t *w, uint32_t n, const Ff12VSeg *sg, int 
     if (i < n) stream_items(w, i, n, sg, ns);
 }
 
+/* --ncharskip (ff12_cchar.c): VU1 data memory, micro memory and the image hash as an MSCAL now would see them */
+uint8_t *ff12_vif1_vu1data(void) { if (!micro) vu1_init(); return data; }
+uint64_t ff12_vif1_img_now(const uint8_t **m) { if (!micro) vu1_init(); img_rehash(); *m = micro; return img_hash; }
 /* --cchar (ff12_cchar.h): MASK and MODE, which the next UNPACKs apply */
 uint32_t ff12_vif1_mask(int *m) { *m = (int)mode; return mask; }
 

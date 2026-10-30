@@ -438,6 +438,20 @@ static void t_emit(const TEnt *e, int clut_only)
     memset(o, 0, (size_t)(tdef_buf + nb - o));
     ff12_cenv_emit(r, nb);
 }
+static void t_emit_p(const TEnt *e, const uint8_t *pix)
+{
+    uint32_t pb = e->pbytes, nb = cenv_tex_bytes(pb, e->cbytes);
+    if (nb > tdef_cap) { free(tdef_buf); tdef_cap = nb + 65536; tdef_buf = malloc(tdef_cap); if (!tdef_buf) abort(); }
+    CenvTexDef *r = (CenvTexDef *)tdef_buf;
+    memset(r, 0, sizeof *r);
+    r->kind = CR_TEXDEF; r->id = e->id; r->psm = e->psm; r->cpsm = e->cpsm; r->w = e->w; r->h = e->h;
+    r->tw = e->tw; r->th = e->th; r->pbytes = pb; r->cbytes = e->cbytes; r->flags = 0;
+    uint8_t *o = (uint8_t *)(r + 1);
+    memcpy(o, pix, pb); o += pb;
+    if (e->cbytes) { memcpy(o, hle_ram + (e->clut & (HLE_RAM_SIZE - 1)), e->cbytes); o += e->cbytes; }
+    memset(o, 0, (size_t)(tdef_buf + nb - o));
+    ff12_cenv_emit(r, nb);
+}
 /* the item's descriptor (0: none) */
 static uint32_t t_desc(uint32_t obj, uint32_t item, uint32_t inst)
 {
@@ -533,6 +547,133 @@ static TEnt *t_get(uint32_t desc, uint32_t var)
     t_cnt[T_DEF]++;
     return e;
 }
+/* --nchartex (ff12_nchar.c): a character texture as an id in the same table (id + 1; 0: not native). Key: the pixel
+   address (as the descriptor) and the CLUT address | 1 (as the variant: env variants are small indices). The data are
+   the builder's IMAGE uploads: pixels linear w x h in psm, the CLUT as uploaded (CT32 16 x 16 for T8, 8 x 2 for T4).
+   call: the builder call's serial (checked once a call). */
+uint64_t ff12_cenv_tex_char_st[4];                 /* defined, CLUT re-sent, hits, not native */
+/* the uploaded rectangle (dpsm, dbw, dw x dh at block 0) read back in the sampling format (psm, tbw, tw x th), as the GS
+   memory would hand it out: a T8 / T4 texture uploaded as CT32 */
+#include "ff12_gs.h"
+static uint8_t *cv_buf, *cv_lin;
+static size_t cv_cap, cv_lcap;
+static const uint8_t *convert(const uint8_t *src, int dpsm, int dbw, int dw, int dh, int psm, int tbw, int tw, int th,
+                              uint32_t *nbytes)
+{
+    if (dpsm != PSM_CT32 || (psm != PSM_T8 && psm != PSM_T4) || dbw < 1 || tbw < 1) return NULL;
+    uint32_t maxw = 0;
+    for (int y = 0; y < dh; y += dh - 1 > 0 ? dh - 1 : 1) for (int x = 0; x < dw; x += dw - 1 > 0 ? dw - 1 : 1) {
+        uint32_t a = gs_addr32(0, (uint32_t)dbw, x, y); if (a > maxw) maxw = a; if (dw == 1) break; }
+    maxw = (maxw | 2047u) + 2049u;                 /* (whole pages, and the far corners' page) */
+    if (maxw > (1u << 20)) return NULL;
+    if (4ull * maxw > cv_cap) { free(cv_buf); cv_cap = 4ull * maxw + 65536; cv_buf = malloc(cv_cap); if (!cv_buf) abort(); }
+    memset(cv_buf, 0, 4ull * maxw);
+    uint32_t *wd = (uint32_t *)cv_buf;
+    const uint32_t *s32 = (const uint32_t *)src;
+    for (int y = 0; y < dh; y++)
+        for (int x = 0; x < dw; x++) {
+            uint32_t a = gs_addr32(0, (uint32_t)dbw, x, y);
+            if (a >= maxw) return NULL;
+            wd[a] = s32[y * dw + x];
+        }
+    uint32_t n = psm == PSM_T8 ? (uint32_t)(tw * th) : (uint32_t)(tw * th + 1) / 2;
+    if (n > cv_lcap) { free(cv_lin); cv_lcap = n + 65536; cv_lin = malloc(cv_lcap); if (!cv_lin) abort(); }
+    memset(cv_lin, 0, n);
+    for (int y = 0; y < th; y++)
+        for (int x = 0; x < tw; x++) {
+            uint32_t v;
+            if (psm == PSM_T8) {
+                uint32_t a = gs_addr8(0, (uint32_t)tbw, x, y);
+                if (a / 4 >= maxw) return NULL;
+                v = cv_buf[a];
+                cv_lin[y * tw + x] = (uint8_t)v;
+            } else {
+                uint32_t a = gs_addr4(0, (uint32_t)tbw, x, y);
+                if (a / 8 >= maxw) return NULL;
+                v = (cv_buf[a >> 1] >> ((a & 1) * 4)) & 15;
+                uint32_t o = (uint32_t)(y * tw + x);
+                cv_lin[o >> 1] |= (uint8_t)(v << ((o & 1) * 4));
+            }
+        }
+    *nbytes = n;
+    return cv_lin;
+}
+uint32_t ff12_cenv_tex_char(uint32_t pix, uint32_t clut, int psm, int w, int h, int tw, int th, uint32_t call,
+                            int dpsm, int dbw, int tbw)
+{
+    if (!ff12_cenvn_mode()) return 0;
+    { static int dbg = -1; if (dbg < 0) { const char *e = getenv("FF12_NCHARTEX_ONLY"); dbg = e ? atoi(e) : 0; }   /* (debug: one PSM only) */
+      if (dbg && dbg != psm) return 0; }
+    uint32_t desc = pix, var = clut | 1u;
+    uint32_t s = t_slot(desc, var);
+    TEnt *e = NULL, *fr = NULL;
+    for (uint32_t k = 0; k < TN; k++, s = (s + 1) & (TN - 1)) {
+        if (!tt[s].st) { fr = &tt[s]; break; }
+        if (tt[s].desc == desc && tt[s].var == var) { e = &tt[s]; break; }
+    }
+    call |= 0x80000000u;
+    if (e && e->call == call) return e->st == 1 ? e->id + 1 : 0;
+    TEnt n;
+    memset(&n, 0, sizeof n);
+    n.desc = desc; n.var = var; n.call = call;
+    n.psm = (uint16_t)psm; n.cpsm = PSM_CT32; n.tw = (uint16_t)tw; n.th = (uint16_t)th; n.w = (uint16_t)w; n.h = (uint16_t)h;
+    n.pix = pix;
+    int clutted = psm == PSM_T8 || psm == PSM_T4;
+    int conv = dpsm != psm;                        /* (uploaded in another format: converted through GS addressing) */
+    int ok = (psm == PSM_CT32 || psm == PSM_CT24 || psm == PSM_CT16 || clutted) && (conv || (w == tw && h == th)) &&
+             tw <= 1024 && th <= 1024 && (!conv || (dpsm == PSM_CT32 && clutted));
+    if (ok) {
+        uint32_t px = (uint32_t)w * (uint32_t)h;
+        int sp = conv ? dpsm : psm;
+        n.pbytes = sp == PSM_CT32 ? 4 * px : sp == PSM_CT24 ? 3 * px : sp == PSM_CT16 ? 2 * px : sp == PSM_T8 ? px : (px + 1) / 2;
+        if (clutted) { n.clut = clut; n.cbytes = psm == PSM_T8 ? 1024u : 64u; }
+        ok = ram_ok(n.pix, n.pbytes) && (!clutted || ram_ok(n.clut, n.cbytes)) && n.pbytes <= (1u << 20);
+    }
+    if (!ok) {
+        ff12_cenv_tex_char_st[3]++;
+        n.st = 2;
+        if (e) *e = n; else if (fr) *fr = n;
+        return 0;
+    }
+    n.ph = sample_hash(hle_ram + (n.pix & (HLE_RAM_SIZE - 1)), (n.pbytes + 15) / 16);
+    n.ch = n.cbytes ? fnv64(hle_ram + (n.clut & (HLE_RAM_SIZE - 1)), n.cbytes, 0xCBF29CE484222325ull) : 0;
+    if (e && e->st == 1 && e->pix == n.pix && e->psm == n.psm && e->w == n.w && e->h == n.h && e->tw == n.tw &&
+        e->th == n.th && e->ph == n.ph && e->clut == n.clut) {
+        e->call = call;
+        if (e->ch != n.ch) { e->ch = n.ch; t_emit(e, 1); ff12_cenv_tex_char_st[1]++; }
+        else ff12_cenv_tex_char_st[2]++;
+        return e->id + 1;
+    }
+    if (!e && !fr) return 0;
+    if (t_next_id >= CENV_MAX_TEX) { t_cnt[T_BIG]++; return 0; }
+    n.id = t_next_id++;
+    const uint8_t *cvd = NULL;
+    uint32_t cvn = 0;
+    { static int dbg = -1; if (dbg < 0) dbg = getenv("FF12_NCHARTEX_LOG") != NULL;
+      if (dbg) LOG("NCHARTEX def id %u pix %08x clut %08x psm %x dpsm %x %dx%d dbw %d -> %dx%d tbw %d\n", t_next_id, pix, clut, psm, dpsm, w, h, dbw, tw, th, tbw); }
+    if (conv) {
+        cvd = convert(hle_ram + (n.pix & (HLE_RAM_SIZE - 1)), dpsm, dbw, w, h, psm, tbw, tw, th, &cvn);
+        if (!cvd) {
+            ff12_cenv_tex_char_st[3]++;
+            n.st = 2;
+            if (e) *e = n; else if (fr) *fr = n;
+            return 0;
+        }
+    }
+    n.fh = ff12_img_hash(hle_ram + (n.pix & (HLE_RAM_SIZE - 1)), n.pbytes);
+    n.st = 1;
+    if (!e) e = fr;
+    *e = n;
+    g_any = 1;
+    if (conv) {                                    /* (the converted pixels: tw x th in psm) */
+        TEnt c2 = *e;
+        c2.w = (uint16_t)tw; c2.h = (uint16_t)th; c2.pbytes = cvn;
+        t_emit_p(&c2, cvd);
+    } else t_emit(e, 0);
+    ff12_cenv_tex_char_st[0]++;
+    return e->id + 1;
+}
+
 /* one defined texture's pixels hashed whole per env draw (in turn): a write its sample missed defines it again */
 static void t_rotate(void)
 {

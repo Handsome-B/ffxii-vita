@@ -94,6 +94,6 @@ extern int ff12_n2rn_opt;                          /* --n2rn N (pack_main.c); -1
 extern int ff12_silh_opt;                          /* --silh N (pack_main.c); -1: host FF12_SILH */
 int ff12_b2_char_ok(void);                         /* ff12_b2.c: kind 4 can be made (--b2 2, the GPU, the shader) */
 void ff12_b2_char(uint64_t prim, const BeNative2 *u, uint32_t id, const float *pal, int nmat, const float skin[4],
-                  uint32_t nv, uint32_t ni, const float ext[4]);
+                  uint32_t nv, uint32_t ni, const float ext[4], uint32_t ntex);
 
 #endif

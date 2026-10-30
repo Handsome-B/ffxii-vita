@@ -83,7 +83,7 @@ void ff12_cchar3b_kick(void);                      /* fn_00266c98's hook, after 
 int ff12_cchar3b_gfx(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n);   /* 1 = taken */
 int ff12_cchar3b_rec(const void *rec, uint32_t nb, uint64_t frame);   /* the VIF1 side */
 void ff12_cchar3b_report(void);
-enum { CR_C3B = 56, CR_C3BTAG, CR_C3BDATA };       /* CR_C3B: C3Rec {kind, 0, 0, 0} then sub-records (C3Rec + bytes):
+enum { CR_C3B = 56, CR_C3BTAG, CR_C3BDATA, CR_C3BNTEX, CR_C3BWORDS, CR_NCPAL = 72, CR_NCMATS };   /* (--ncharpal: CR_NCPAL {n} + n matrices of 64 bytes, the record's palette grows; CR_NCMATS {n} + n x {u32 VU address, u32 palette index}: per entry the words STCYCL 4/4, UNPACK V4-32 x4 -> address, the matrix) */   /* CR_C3BWORDS (--nchar): C3Rec {kind, n words} + the VIF words, padded to 16 */   /* CR_C3BNTEX (--nchartex): C3Rec {kind, n} + n x {u64 TEX0, u32 id + 1, pad} */       /* CR_C3B: C3Rec {kind, 0, 0, 0} then sub-records (C3Rec + bytes):
                                                       CR_C3BTAG {n 0, addr: the tag's ring address, off: 1 = its words'
                                                       source is the copy} + 16 bytes; CR_C3BDATA {n quadwords, addr: EE
                                                       source, off: --vif1fast chunk serial} + data; CR_C3DEF / REF / CHK /

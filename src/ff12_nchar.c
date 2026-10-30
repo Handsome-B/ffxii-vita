@@ -1,0 +1,1035 @@
+/* ff12_nchar.c - option C proper (agent nchar, 2026-10-29): the character builder off the game thread's packet path.
+ * work/nchar/NCHAR.md.
+ *
+ * --nchar N (default 0; host FF12_NCHAR):
+ *   1 replace: fn_0019e198 (the character builder: obj, obj2, root, rec, bones, t1, pass) runs as native C. It reads the
+ *     same scene data (@FOR draw lists, @FDM skin groups / materials / batches, @FTE / @FCT, the bone set, the actor and
+ *     root flags), keeps every guest-visible side effect (the bone-set word [bones + 0x284], the caster flag, the texture
+ *     slot table / VRAM allocator / obj2+0xe0 slot cache through the game's own helpers called as guest code, the locals
+ *     on the guest stack the helpers and the next calls read), counts the same loop back-edges, and makes the chain of
+ *     DMA tags and inline data the builder would have written - into a C buffer, not the scratchpad: no packet writes, no
+ *     kicks (no MMIO, no DMA walk, no ring copy). The chain - led by the packets already in the half (fn_0019ce60's
+ *     lights and constants), which are taken out of the half - goes to the VIF1 side as one record in --cchar3b's CR_C3B
+ *     format (the VIF1 side, --cchar3's stored payloads, M1's GPU skinning and the GS side unchanged).
+ *     Left to the original (counted): an extra chain (obj+0x1c8), animated CLUTs, another C state open.
+ *   2 check (host): each call is predicted first (the native builder with its side effects), the side-effect areas saved,
+ *     restored to before; then the original runs and its chunks (copied at the kicks) are compared with the prediction
+ *     (tags + inline data, the kicks' CNT 0 terminators dropped) and the side-effect areas with the prediction's.
+ *     Needs --cchar3b 0 (the chunks as written).
+ * --ncharx N (MEASUREMENT ONLY, default 0, changes the picture): bit 0: fn_0019e198 called from fn_001a01d0 returns at
+ *   once; bit 1: fn_001a01d0 returns at once; bit 2: the shadow casters' builder calls return at once; with --nchar 1:
+ *   bit 3 the texture / CLUT uploads left out of the chain, bit 4 no record at all (the native builder still runs). */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "hle.h"
+#include "r5900_rt.h"
+#include "ff12_cenv.h"
+#include "ff12_cchar3.h"
+#include "ff12_eep.h"
+#ifndef HLE_VITA
+#include <time.h>
+static uint64_t tns(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec; }
+static uint64_t t_run, t_emit;
+uint64_t ff12_nchar_tbuild, ff12_nchar_ttake;
+#define TNS() tns()
+#else
+#define TNS() 0
+#endif
+
+typedef uint32_t u32;
+typedef uint64_t u64;
+
+int ff12_ncharx_opt = -1;
+int ff12_nchartex_opt = -1;                        /* --nchartex N (pack_main.c); -1: host FF12_NCHARTEX */
+static int nt_mode = -1;
+static int nchartex(void)
+{
+    if (nt_mode >= 0) return nt_mode;
+    const char *e = getenv("FF12_NCHARTEX");
+    nt_mode = ff12_nchartex_opt >= 0 ? ff12_nchartex_opt : e ? atoi(e) : 0;
+    int ff12_cenvn_mode(void);
+    if (nt_mode && !ff12_cenvn_mode()) { LOG("NCHAR: --nchartex needs --cenvn 1: off\n"); nt_mode = 0; }
+    if (nt_mode) LOG("NCHAR: --nchartex %d: character textures native (decoded once, named by their pixels and CLUT; no "
+                     "uploads, no CLUT loads)\n", nt_mode);
+    return nt_mode;
+}
+/* --nchartex: the native texture table of the object being built (game thread) and of the record being run (VIF1 side) */
+#define NT_MAX 64
+typedef struct { uint64_t tex0; uint32_t id, pad; } NtPair;
+static NtPair nt_bld[NT_MAX + 1];
+static u32 nt_bn, nt_cur_key;
+const void *ff12_nchar_emit_nt;
+uint32_t ff12_nchar_emit_ntn;
+static NtPair nt_run[NT_MAX];
+static u32 nt_rn;
+int ff12_nchar_nt_on;
+#define TEX0_KEY(v) ((v) & ~(7ull << 61))           /* (CLD left out: the chain's copy has it cleared) */
+/* the models whose draws all go native (their uploads may be cut): learnt on the VIF1 side per model key - the first
+   records of a key keep their uploads (a probe); a record in which a VU1 program ran translated (an image native2 does
+   not take: its packets read GS memory) marks the key bad for good. The VIF1 side writes, the game thread reads (a
+   stale read only keeps the uploads once more). */
+#define KS_N 8192
+static volatile uint32_t ks_key[KS_N];
+static volatile uint8_t ks_st[KS_N];               /* 0 free, 1 good, 2 bad */
+static int ks_get(uint32_t key)
+{
+    for (uint32_t k = 0, s = (key * 0x9E3779B1u) >> 19; k < KS_N; k++, s = (s + 1) & (KS_N - 1)) {
+        uint8_t st = ks_st[s];
+        if (!st) return 0;
+        if (ks_key[s] == key) return st;
+    }
+    return 0;
+}
+static void ks_set(uint32_t key, int st)
+{
+    for (uint32_t k = 0, s = (key * 0x9E3779B1u) >> 19; k < KS_N; k++, s = (s + 1) & (KS_N - 1)) {
+        if (!ks_st[s]) { ks_key[s] = key; __sync_synchronize(); ks_st[s] = (uint8_t)st; return; }
+        if (ks_key[s] == key) { if (ks_st[s] != 2) ks_st[s] = (uint8_t)st; return; }
+    }
+}
+static uint32_t nt_key, nt_keyon, nt_bad;
+uint64_t ff12_nchar_vst[4];                        /* VIF1 side: keys good, bad, records with a table */
+void ff12_nchar_ntab(const void *pairs, uint32_t n)
+{
+    if (!pairs) {                                  /* (the record's end) */
+        if (nt_keyon) { ks_set(nt_key, nt_bad ? 2 : 1); ff12_nchar_vst[nt_bad ? 1 : 0]++; }
+        nt_keyon = 0; nt_rn = 0; ff12_nchar_nt_on = 0;
+        return;
+    }
+    const NtPair *q = (const NtPair *)pairs;
+    if (n && q[0].id == 0xFFFFFFFFu) { nt_key = (uint32_t)q[0].tex0; nt_keyon = 1; nt_bad = 0; q++; n--; }
+    if (n > NT_MAX) n = NT_MAX;
+    if (n) memcpy(nt_run, q, n * sizeof(NtPair));
+    nt_rn = n;
+    ff12_nchar_nt_on = nt_rn > 0;
+    if (n) ff12_nchar_vst[2]++;
+}
+void ff12_nchar_vif_translated(void) { if (nt_keyon) nt_bad = 1; }   /* ff12_vif1.c: a VU1 program ran translated */
+uint32_t ff12_nchar_ntex(uint64_t tex0)
+{
+    uint64_t k = TEX0_KEY(tex0);
+    for (u32 i = 0; i < nt_rn; i++) if (nt_run[i].tex0 == k) return nt_run[i].id;
+    { static unsigned nl; if (nl++ < 30) { char b[512]; int o = 0; for (u32 i = 0; i < nt_rn && o < 480; i++) o += snprintf(b + o, sizeof b - o, " %llx", (unsigned long long)nt_run[i].tex0);
+        LOG("NCHARTEX miss f%llu: tex0 %llx not in%s\n", (unsigned long long)hle_frame, (unsigned long long)tex0, b); } }
+    return 0;
+}
+static u32 nt_find(uint64_t tex0)
+{
+    uint64_t k = TEX0_KEY(tex0);
+    for (u32 i = 0; i < nt_bn; i++) if (nt_bld[i].tex0 == k) return nt_bld[i].id;
+    return 0;
+}
+int ff12_nchar_opt = -1;
+int ff12_nchar_k4join;                             /* --ncharjoin N (default 1 with --nchar 1): a kind-4 batch is not ended by a
+                                                      pass's empty PRIM tag (ff12_b2.c) */
+int ff12_ncharjoin_opt = -1;
+int ff12_ncharring_opt = -1;
+int ff12_ncharwords_opt = -1;
+int ff12_ncharpal_opt = -1;                        /* --ncharpal N (default 1): bone matrices once per record */                      /* --ncharwords N (default 1): CNTs and small REFs as one VIF word run */                       /* --ncharring N (default 1): the chain copied into the MFIFO ring first */
+int ff12_nchar_depth;                              /* inside fn_001a01d0 */
+int ff12_ncharx(void)
+{
+    static int v = -1;
+    if (v >= 0) return v;
+    const char *e = getenv("FF12_NCHARX");
+    v = ff12_ncharx_opt >= 0 ? ff12_ncharx_opt : e ? atoi(e) : 0;
+    if (v) LOG("NCHAR: --ncharx %d (MEASUREMENT: character builder calls skipped, the picture is wrong)\n", v);
+    return v;
+}
+static int n_state = -1;
+int ff12_nchar_mode(void)
+{
+    if (n_state >= 0) return n_state;
+    const char *e = getenv("FF12_NCHAR");
+    int m = ff12_nchar_opt >= 0 ? ff12_nchar_opt : e ? atoi(e) : 0;
+    n_state = m <= 0 ? 0 : m >= 2 ? 2 : 1;
+    { const char *j = getenv("FF12_NCHARJOIN"); ff12_nchar_k4join = n_state == 1 && (ff12_ncharjoin_opt >= 0 ? ff12_ncharjoin_opt : j ? atoi(j) : 1); }
+#ifdef HLE_VITA
+    if (n_state == 2) n_state = 1;
+#endif
+    if (n_state)
+        LOG("NCHAR: --nchar %d: the character builder fn_0019e198 %s\n", n_state,
+            n_state == 2 ? "predicted natively and checked against the original (check, nothing changes)"
+                         : "run natively: no packets, no kicks; its chain goes to the VIF1 side as one record");
+    return n_state;
+}
+
+/* ------------------------------------------------------------------ counters */
+enum { N_CALLS, N_NATIVE, N_FB_C8, N_FB_ANIM, N_FB_STATE, N_BATCH, N_QW, N_TEX, N_CLUT, N_HALFQW, N_KICKS,
+       N_CHK, N_CHK_OK, N_CHK_CHAIN, N_CHK_SIDE, N_CHK_SKIP, N_BE, N_GBE, N_GMMIO, N_GVT, N_GKICK, N_PBE, N_EXTRA, N_EXTRAQW, N_DEFER, N_NTX, N_NTX_KEPT, N_NTX_CUTQW, N_NTX_PROBE, N_NTX_BADKEY, N_N };
+static u64 nc[N_N];
+
+/* ------------------------------------------------------------------ the chain being made */
+static uint8_t *vq;
+static u32 vn, vcap;
+static uint8_t *vput(void)
+{
+    if (vn == vcap) {
+        vcap = vcap ? 2 * vcap : 4096;
+        vq = realloc(vq, 16u * (size_t)vcap);
+        if (!vq) { LOG("NCHAR: no memory for the chain\n"); abort(); }
+    }
+    return vq + 16u * vn++;
+}
+static void q4(u32 a, u32 b, u32 c, u32 d) { u32 w[4] = {a, b, c, d}; memcpy(vput(), w, 16); }
+static void q2(u64 lo, u64 hi) { uint8_t *p = vput(); memcpy(p, &lo, 8); memcpy(p + 8, &hi, 8); }
+
+/* the original's room checks on a virtual half (the real one's start, end and capacity): the kicks it would have made */
+static u32 h_cur, h_end, h_cap, h_kicks;
+static void room(u32 need)
+{
+    if (h_cur + need >= h_end) { h_kicks++; h_cur = h_end - h_cap; }
+}
+static inline void adv(u32 bytes) { h_cur += bytes; }
+
+/* ------------------------------------------------------------------ guest state */
+static R5900Ctx *C;
+static int count_be;                               /* 1: back-edges counted (replace), 0: check's prediction */
+static inline void BE(u32 a)
+{
+    nc[N_BE]++;
+    if (!count_be) return;
+    hle_where = a;
+    if (++hle_backedge_count >= RC_BACKEDGE_PERIOD) hle_backedge_slow(C);
+}
+static inline u64 gd(u32 a) { u64 v; memcpy(&v, hle_ram + (a & (HLE_RAM_SIZE - 1)), 8); return v; }
+static inline void sd_(u32 a, u64 v) { memcpy(hle_ram + (a & (HLE_RAM_SIZE - 1)), &v, 8); }
+static inline int32_t sbv(u32 a) { return (int8_t)gb(a); }
+static inline int32_t shv(u32 a) { return (int16_t)gh(a); }
+static uint64_t t_gcall, n_gcall, t_tex;
+static u32 gcall(u32 fn, int n, u32 a0, u32 a1, u32 a2)
+{
+#ifndef HLE_VITA
+    uint64_t t0 = tns(); u32 r = hle_call(C, fn, n, a0, a1, a2); t_gcall += tns() - t0; n_gcall++; return r;
+#else
+    EEP_SUB(EEP_S_NCH_HELP);
+    u32 r = hle_call(C, fn, n, a0, a1, a2);
+    EEP_SUB_END();
+    return r;
+#endif
+}
+
+/* the game's small helpers without loops or calls out, as native C (the same reads and writes; no back-edges) */
+static u32 h_1a0870(u32 a0)                        /* slot table lookup: the entry of slot id a0, else 0 */
+{
+    a0 &= 0xffff;
+    u32 e = gw(0x475ac0u) + 48u * (a0 & 0xff);
+    return gh(e) == a0 ? e : 0;
+}
+static u32 h_1a0ad0(u32 a0, u32 a1)                /* room in allocator a0 for a1 bytes */
+{
+    u32 b = 0x475ad0u + 4u * a0;
+    return a1 < gw(b + 8) - gw(b) ? 1u : 0u;
+}
+static u32 h_1a0af8(u32 a0, u32 a1, u32 a2)        /* allocate a1 bytes from the bottom (a2 0) or the top (1) */
+{
+    if (!h_1a0ad0(a0, a1)) return 0;
+    if (a2 == 0) { u32 p = 0x475ad0u + 4u * a0, s = gw(p); sw_(p, s + a1); return s; }
+    if (a2 == 1) { u32 p = 0x475ad8u + 4u * a0, v = gw(p) - a1; sw_(p, v); return v; }
+    return 0;
+}
+static u32 h_19b488(u32 o2, u32 c)                 /* a CLUT's source address */
+{
+    u32 a2 = gw(o2 + 0x1ec);
+    if (a2 == 0xffffffffu) return 0;
+    a2 += gw(o2 + 0x1d0);
+    if (!(c < gw(a2 + 12))) return 0;
+    u32 v1 = a2 + 48 + 16 * c;
+    return a2 + gw(v1 + 12) + (u32)((int32_t)gh(v1 + 2) * (int32_t)sbv(o2 + 0xaa));
+}
+static int nat_help = -1;
+#define NH() (nat_help < 0 ? (nat_help = getenv("FF12_NCHARHELP") ? atoi(getenv("FF12_NCHARHELP")) : 1) : nat_help)
+#define H870(x) (NH() ? h_1a0870(x) : gcall(0x001a0870, 1, (x), 0, 0))
+#define HAD0(a, b) (NH() ? h_1a0ad0(a, b) : gcall(0x001a0ad0, 2, (a), (b), 0))
+#define HAF8(a, b, c2) (NH() ? h_1a0af8(a, b, c2) : gcall(0x001a0af8, 3, (a), (b), (c2)))
+#define H488(a, b) (NH() ? h_19b488(a, b) : gcall(0x0019b488, 2, (a), (b), 0))                          /* (FF12_NCHARHELP=0: the helpers as guest calls, for A/B) */
+
+/* ------------------------------------------------------------------ fn_0019d868: the skin group's header (VU 65-66, TEST) */
+static void nb_d868(u32 obj, u32 s4, u32 pair, u32 pass)
+{
+    room(64);
+    q4(0x10000002u, 0, 0x01000404u, 0x6c020041u); adv(16);
+    u32 p0 = gw(pair), p1 = gw(pair + 4), w4 = gw(s4 + 4);
+    q4(w4 & 1, (p0 || p1) ? 1u : 0u, p1, p0); adv(16);
+    q4((u32)sbv(s4 + 8), (u32)sbv(s4 + 9), (w4 >> 28) & 1, (w4 >> 29) & 1); adv(16);
+    room(96);
+    q4(0x10000003u, 0, 0, 0x50000003u); adv(16);
+    q2(0x1000000000008002ull, 14); adv(16);
+    float f1;
+    if (pass && (gd(obj + 0x200) & (1ull << 37))) f1 = (float)(int32_t)gb(obj + 0xac);
+    else f1 = (float)(int32_t)((w4 >> 1) & 0x7f);
+    float f0;
+    u32 fw = gw(0x474e4c);
+    memcpy(&f0, &fw, 4);
+    f1 = f1 * f0;
+    int32_t s1;
+    if (f1 >= 2147483648.0f) s1 = 0x7fffffff;
+    else if (f1 <= -2147483648.0f) s1 = (int32_t)0x80000000u;
+    else s1 = (int32_t)f1;                         /* (cvt.w.s: towards zero) */
+    u32 a0 = gw(obj + 0xdc);
+    if (a0) {
+        u64 sp = C->r[29].d[0];
+        C->r[29].d[0] = sp - 64;                   /* (d868's frame) */
+        u32 v0 = gcall(0x0018b288, 1, a0, 0, 0);
+        C->r[29].d[0] = sp;
+        if (v0 && (gw(v0 + 0x134) & 8)) {
+            int32_t m = (int32_t)gw(0x475ab0);
+            if (!(m < s1)) s1 = m;
+        }
+    }
+    int caster = (gw(obj + 8) & 8) != 0;
+    q2(caster ? 0x34000ull : (((u64)(int64_t)s1 << 4) | 0x5100dull), 71);
+    q2(caster ? 0x34000ull : (((u64)(int64_t)s1 << 4) | 0x51001ull), 72);
+    adv(32);
+}
+
+/* ------------------------------------------------------------------ fn_0019dc40: the material (ALPHA, CLAMP, VU 70-71) */
+static u32 dcare[4096], ndc;                     /* chain quadwords whose upper 8 bytes are stale stack (check) */
+static u32 dc_loc;                                 /* its frame's two TEX0 words on the guest stack (read uninitialised
+                                                      when the material names no texture: kept in guest memory) */
+static void nb_dc40(u32 m, u32 nib, u32 tex0, u32 pass)
+{
+    room(160);
+    q4(0x10000008u, 0, 0, 0x50000005u); adv(16);
+    q2(0x1000000000008004ull, 14); adv(16);
+    u64 al1 = pass ? 0x800000004aull : 0x8000000044ull, al2 = al1;
+    u32 h0 = gh(m), cnt = gb(m + 2), t1 = m + 12;
+    if (!pass && (h0 & 1)) {
+        for (u32 k = 0; k < cnt; k++) {
+            u64 v = (u64)gb(t1) | ((u64)gb(t1 + 1) << 32);
+            if (k == 0) al1 = v; else if (k == 1) al2 = v;
+            t1 += 2;
+            if (k + 1 < cnt) BE(0x19ddd0);
+        }
+    }
+    q2(al1, 66); q2(al2, 67); adv(32);
+    u64 cl1 = 0, cl2 = 0;
+    if (h0 & 4) {
+        for (u32 k = 0; k < cnt; k++) {
+            u32 b = gb(t1);
+            u64 v = (u64)((b & 1) | (((b >> 1) & 1) << 2));
+            if (k == 0) cl1 = v; else if (k == 1) cl2 = v;
+            t1 += 2;
+            if (k + 1 < cnt) BE(0x19de60);
+        }
+    }
+    q2(cl1, 8); q2(cl2, 9); adv(32);
+    for (u32 k = 0; k < cnt; k++) {
+        u32 i = gw(nib + 4 * k);
+        sd_(dc_loc + 8 * k, gd(tex0 + 8 * i));
+        if (k + 1 < cnt) BE(0x19dec8);
+    }
+    q4(0, 0, 0x01000101u, 0x6c020046u); adv(16);
+    u32 h2 = gh(m + 2);
+    q4((h2 >> 8) & 1, (h2 >> 9) & 1, 0, 0); adv(16);
+    if (cnt < 2 && ndc < 4096) dcare[ndc++] = vn;   /* (the second word: stale stack, unused - check masks it) */
+    {
+        u64 lo = gd(dc_loc), hi = gd(dc_loc + 8);
+        if (nt_bn) {                               /* (--nchartex: a native texture's TEX0 without its CLUT load) */
+            if (nt_find(lo)) lo = TEX0_KEY(lo);
+            if (cnt >= 2 && nt_find(hi)) hi = TEX0_KEY(hi);
+        }
+        q2(lo, hi); adv(16);
+    }
+}
+
+/* ------------------------------------------------------------------ the extra chains (obj+0x1c4 / 0x1c8) */
+/* fn_0036d760 says how many quadwords, then fn_0036d298 / fn_0036d520 (guest code) write them at a packet pointer and
+   return its end: the guest writes them into the scratchpad's free room (after the half's packets, else the other
+   half: both hold nothing the drain still needs - it walked them inside the kick), copied into the chain from there */
+static void nb_extra(u32 obj, u32 writer)
+{
+    u32 a0 = gw(obj + 0x1c4), a1 = gw(obj + 0x1c8);
+    u32 nq = gcall(0x0036d760, 2, a0, a1, 0);
+    room(16u * nq + 16u);
+    u32 idx = gw(0x4a7bc0u), half = 0x4a7ba0u + 16u * idx, cap = 16u * gw(half + 8), at = gw(half + 4);
+    if (at + 16u * nq + 16u > gw(half) + cap) at = gw(0x4a7ba0u + 16u * (1u - idx));
+    u32 end = gcall(writer, 3, a0, a1, at);
+    nc[N_EXTRA]++;
+    if (end > at && end - at < 0x4000u) {
+        u32 n = (end - at) / 16u;
+        for (u32 k = 0; k < n; k++) memcpy(vput(), hle_ram + ((at + 16u * k) & (HLE_RAM_SIZE - 1)), 16);
+        adv(end - at);
+        nc[N_EXTRAQW] += n;
+    }
+}
+
+/* ------------------------------------------------------------------ fn_0019e198 */
+typedef struct { u32 obj, obj2, root, rec, bones, t1, pass; } NbArgs;
+uint32_t ff12_cenv_tex_char(uint32_t pix, uint32_t clut, int psm, int w, int h, int tw, int th, uint32_t call, int dpsm,
+                            int dbw, int tbw);   /* ff12_cenv.c */
+static u32 tx_pix[256], tx_r0[256], tx_r1[256], cl_src[256], cl_bytes[256], cl_r0[256], cl_r1[256];
+static uint16_t tx_w[256], tx_h[256];
+static uint8_t tx_dpsm[256], tx_on[256], tx_keep[256], tx_nat[256], cl_on[256], cl_keep[256], cl_nat[256];
+/* 0: left to the original (nothing done); 1: done (vq / vn: the chain) */
+static int nb_run(const NbArgs *A, u32 spb)
+{
+    const int noup = (ff12_ncharx() & 8) != 0;
+    int ntx = nchartex() > 0 && count_be;          /* (replace only) */
+    nt_bn = 0;
+    nt_cur_key = 0;
+    const u32 obj = A->obj, obj2 = A->obj2, root = A->root, rec = A->rec, bones = A->bones, t1 = A->t1 & 1,
+              pass = A->pass;
+    vn = 0;
+    ndc = 0;
+    h_kicks = 0;
+    const u32 T0 = spb + 0, SLOT = spb + 304, CLA = spb + 432, NIB = spb + 560, PAIR = spb + 576, TL = spb + 592,
+              CL = spb + 624, ARR = spb + 256;
+    int32_t act_i = shv(rec + 0xa8);
+    int32_t lod = sbv(obj + 0xab), var2 = sbv(obj2 + 0xa9);
+    u32 rec_a6 = gb(rec + 0xa6);
+    u32 actor = 0;
+    if (act_i != -1) {
+        u32 a = gw(0x475b84) + 0x680u * (u32)act_i;
+        actor = gw(a + 0x264) ? a : 0;
+    }
+    u32 c1d0 = gw(obj2 + 0x1d0), o1d0 = gw(obj + 0x1d0), r1d0 = gw(root + 0x1d0);
+    u32 FOR = 0, FDM = 0, FTE = 0, FCT = 0, s0f = 0;
+    if (c1d0 && o1d0 && r1d0) {
+        u32 fdm = gw(obj2 + 0x1dc), ofor = gw(obj + 0x1d8), cfor = gw(obj2 + 0x1d8), fte = gw(obj2 + 0x1e8),
+            fct = gw(obj2 + 0x1ec);
+        if (fdm != 0xffffffffu && ofor != 0xffffffffu && cfor != 0xffffffffu && fte != 0xffffffffu && fct != 0xffffffffu) {
+            FDM = c1d0 + fdm; FOR = o1d0 + ofor; s0f = c1d0 + cfor; FTE = c1d0 + fte; FCT = c1d0 + fct;
+        }
+    }
+    if (FOR && gw(FOR) != 0x524f4640u) FOR = 0;
+    u32 osfl = gw(obj + 8);
+    int caster = (osfl & 8) != 0;
+    u32 vsel = (u32)sbv(obj + 0xa8);
+    if (FOR && FTE && FCT && !caster) {            /* animated CLUTs: left to the original (fn_0039f368 writes them) */
+        u32 eb = FOR + gh(FOR + 0x38), n = gb(FOR + 0x30), e = 0;
+        for (u32 k = 0; k < n; k++) if (gb(eb + 0xe0 * k) == vsel) { e = eb + 0xe0 * k; break; }
+        if (e && sbv(root + 0xaa) != 3) {
+            u32 s5 = t1 ? e + 128 : e + (u32)lod * 32 + 32, s3 = t1 ? gb(e + 0x1c) : gb(e + 5 + (u32)lod);
+            u32 sp812 = s0f + gh(s0f + 0x34), sp816 = s0f + gh(s0f + 0x36), str = gb(FOR + 0x32);
+            for (u32 k = 0; k < s3; k++) {
+                u32 it = gb(s5 + k), t0 = gb(it * 3 + sp812 + (u32)lod);
+                u32 c = gb(sp816 + 2 * (str * (u32)var2 + t0) + 1);
+                if (gw(obj2 + 0x120 + 4 * c) != 0xffffffffu) { nc[N_FB_ANIM]++; return 0; }
+            }
+        }
+    }
+    if (ntx) {                                     /* (--nchartex: the model's key; its state learnt on the VIF1 side) */
+        uint32_t ab = actor ? (uint32_t)((gd(actor + 0x488) >> 27) & 1) : (uint32_t)((gd(0x488) >> 27) & 1);
+        uint32_t k = c1d0 * 0x9E3779B1u ^ (vsel & 0xff) * 0x85EBCA77u ^ ((u32)lod & 0xff) * 0xC2B2AE3Du ^ t1 * 0x27D4EB2Fu ^
+                     ab * 0x165667B1u ^ (u32)((gd(root + 0x200) >> 32) & 1) * 0xD3A2646Cu ^ rec_a6 * 0xFD7046C5u ^ obj2;
+        nt_cur_key = k ? k : 1;
+        int st = ks_get(nt_cur_key);
+        if (st != 1) { ntx = 0; nc[st == 2 ? N_NTX_BADKEY : N_NTX_PROBE]++; }
+    }
+    /* ---- from here the original's effects */
+    u32 set = (gd(rec + 0xa0) & (0xfull << 56)) ? bones + 64 : bones;
+    sw_(bones + 0x284, set);
+    const u32 sp768 = set;
+    gcall(0x0045ea54, 3, SLOT, 0, 128);            /* (memset of the slot words) */
+    u32 sp736 = 0;
+    if (caster) {
+        u64 f = gd(obj + 0x200);
+        sp736 = ((f >> 32) & 1) ? 0xffffffffu : 0;
+        sd_(obj + 0x200, f & ~(1ull << 32));
+    }
+    if (!FOR || !FTE || !FCT) goto restore;
+    {
+        u32 sp812 = s0f + gh(s0f + 0x34), sp816 = s0f + gh(s0f + 0x36), entries = FOR + gh(FOR + 0x38);
+        u32 half = 0x4a7ba0u + 16u * gw(0x4a7bc0u);
+        h_cap = 16u * gw(half + 8); h_end = gw(half) + h_cap; h_cur = gw(half + 4);
+        room(32);
+        q2(gd(0x004efc90u), 0); adv(16);
+        u32 n = gb(FOR + 0x30), e = entries, s4 = 0;
+        if (!n) goto tail;
+        if (gb(e) != vsel) {
+            for (;;) {
+                s4++;
+                e += 0xe0;
+                if (!((int32_t)s4 < (int32_t)n)) goto tail;
+                if (gb(e) == vsel) break;
+                BE(0x19e4d0);
+            }
+        }
+        u32 s5 = t1 ? e + 128 : e + (u32)lod * 32 + 32;
+        u32 s3 = t1 ? gb(e + 0x1c) : gb(e + 5 + (u32)lod);
+        u32 str = gb(FOR + 0x32);
+        if (!caster) {
+            u32 s8 = 0, nclut = 0;
+            memset(tx_on, 0, sizeof tx_on); memset(tx_keep, 0, sizeof tx_keep); memset(tx_nat, 0, sizeof tx_nat);
+            memset(cl_on, 0, sizeof cl_on); memset(cl_keep, 0, sizeof cl_keep); memset(cl_nat, 0, sizeof cl_nat);
+            u32 ntex = gb(FTE + 0x30);
+            for (u32 k = 0; k < ntex; k++) {
+                sb_(TL + s8, gb(FTE + 0x31 + k));
+                s8 = (s8 + 1) & 0xff;
+                if (k + 1 < ntex) BE(0x19e588);
+            }
+            for (u32 k = 0; k < s3; k++) {
+                u32 it = gb(s5 + k), t0 = gb(it * 3 + sp812 + (u32)lod);
+                u32 p = sp816 + 2 * (str * (u32)var2 + t0);
+                u32 cl = gb(p + 1), tx = gb(p);
+                u32 j = 0;
+                if (s8 && tx != gb(TL)) {
+                    for (j = 1; j < s8; j++) { if (gb(TL + j) == tx) break; BE(0x19e630); }
+                }
+                if (j == s8) { sb_(TL + j, tx); s8 = (j + 1) & 0xff; }
+                j = 0;
+                if (nclut && cl != gb(CL)) {
+                    for (j = 1; j < nclut; j++) { if (gb(CL + j) == cl) break; BE(0x19e698); }
+                }
+                if (j == nclut) { sb_(CL + j, cl); nclut = (j + 1) & 0xff; }
+                if (k + 1 < s3) BE(0x19e5c8);
+            }
+            u32 tot = 0;
+            for (u32 k = 0; k < s8; k++) { tot += gw(FTE + 32 * gb(TL + k) + 0x40); if (k + 1 < s8) BE(0x19e6f8); }
+            for (u32 k = 0; k < nclut; k++) { tot += gh(FCT + 16 * gb(CL + k) + 0x30); if (k + 1 < nclut) BE(0x19e730); }
+            if (!HAD0(1, tot)) {
+                gcall(0x001a0a30, 2, 1, 0, 0);
+                gcall(0x001a0a30, 2, 1, 1, 0);
+                gcall(0x001a08e8, 0, 0, 0, 0);
+            }
+            for (u32 k = 0; k < s8; k++) {
+                u32 t = gb(TL + k), s1 = FTE + 32 * t + 0x40;
+                u32 sl = H870(gh(obj2 + 0xe0 + 2 * t));
+                if (!sl) {
+                    gcall(0x0019b920, 3, obj2, t, s1);
+                    sl = gcall(0x001a08a0, 1, gw(s1 + 0x1c), 0, 0);
+                    if (!sl) { if (k + 1 < s8) BE(0x19e798); continue; }
+                    sh_(obj2 + 0xe0 + 2 * t, gh(sl));
+                } else if (gw(sl + 4) != gw(s1 + 0x1c)) {
+                    gcall(0x0019b920, 3, obj2, t, s1);
+                    sl = gcall(0x001a08a0, 1, gw(s1 + 0x1c), 0, 0);
+                    sh_(obj2 + 0xe0 + 2 * t, gh(sl));
+                }
+                u32 pix = gw(sl + 0x10) + FTE, w = gh(sl + 0x26), h = gh(sl + 0x28), psm = gh(sl + 0x2a);
+                tx_pix[t] = pix; tx_w[t] = (uint16_t)w; tx_h[t] = (uint16_t)h; tx_dpsm[t] = (uint8_t)psm; tx_r0[t] = vn;
+                u32 sz = gw(sl + 0x18);
+                u32 va = HAF8(1, gw(s1), 0);
+                sw_(sl + 0x14, va);
+                sh_(sl + 0x1c, (uint16_t)(gh(sl + 0x1c) | 1));
+                sw_(SLOT + 4 * t, gh(sl));
+                u32 vsave = vn;
+                room(112);
+                q4(0x10000005u, 0, 0, 0x50000005u); adv(16);
+                q2(0x1000000000000004ull, 14); adv(16);
+                u32 dbw = w >> 6;
+                u64 bb = ((u64)(gw(sl + 0x14) >> 8) << 32) | ((u64)psm << 56) | (dbw ? (u64)dbw << 48 : 1ull << 48);
+                q2(bb, 0x50); adv(16);
+                q2(0, 0x51); adv(16);
+                q2((u64)w | ((u64)h << 32), 0x52); adv(16);
+                q2(0, 0x53); adv(16);
+                if ((int32_t)sz > 0x3ffff) {
+                    int32_t left = (int32_t)sz;
+                    u32 a = pix;
+                    while (left > 0) {
+                        room(64);
+                        int32_t piece = left > 0x3ffff ? 0x40000 : left;
+                        left -= piece;
+                        u32 nq = (u32)(piece >> 4);
+                        q4(0x10000001u, 0, 0, 0x50000001u); adv(16);
+                        q2((u64)(nq | 0x8000) | (1ull << 59), 0); adv(16);
+                        q4(nq | 0x30000000u, a, 0, nq | 0x50000000u); adv(16);
+                        a += (u32)piece;
+                        if (left > 0) BE(0x19ea70);
+                    }
+                } else {
+                    room(64);
+                    u32 nq = (u32)((int32_t)(sz + (((int32_t)sz < 0) ? 15 : 0)) >> 4);
+                    q4(0x10000001u, 0, 0, 0x50000001u); adv(16);
+                    q2((u64)(nq | 0x8000) | (1ull << 59), 0); adv(16);
+                    q4(nq | 0x30000000u, pix, 0, nq | 0x50000000u); adv(16);
+                }
+                nc[N_TEX]++;
+                tx_r1[t] = vn; tx_on[t] = 1;
+                if (noup) vn = vsave;                 /* (--ncharx 8: measurement, the upload left out) */
+                if (k + 1 < s8) BE(0x19e798);
+            }
+            for (u32 k = 0; k < nclut; k++) {
+                u32 c = gb(CL + k), cs = FCT + 16 * c + 0x30;
+                u32 va = HAF8(1, gh(cs), 1);
+                sw_(CLA + 4 * c, va);
+                cl_r0[c] = vn;
+                u32 vsave = vn;
+                room(144);
+                q4(0x10000006u, 0, 0, 0x50000006u); adv(16);
+                q2(0x1000000000000004ull, 14); adv(16);
+                u32 dbw = gb(cs + 4) >> 6;
+                int32_t vs = (int32_t)va;
+                u64 bb = ((u64)(u32)((vs + (vs < 0 ? 255 : 0)) >> 8) << 32) | (dbw ? (u64)dbw << 48 : 1ull << 48);
+                q2(bb, 0x50); adv(16);
+                q2(0, 0x51); adv(16);
+                q2((u64)gb(cs + 4) | ((u64)gh(cs + 6) << 32), 0x52); adv(16);
+                q2(0, 0x53); adv(16);
+                u32 nq = gh(cs + 2) >> 4;
+                q2((u64)(nq | 0x8000) | (1ull << 59), 0); adv(16);
+                u32 src = H488(obj2, c);
+                q4(nq | 0x30000000u, src, 0, nq | 0x50000000u); adv(16);
+                nc[N_CLUT]++;
+                cl_src[c] = src; cl_bytes[c] = 16u * nq; cl_r1[c] = vn; cl_on[c] = 1;
+                if (noup) vn = vsave;
+                if (k + 1 < nclut) BE(0x19ed00);
+            }
+            /* the TEX0 per draw-list texture item (the builder's sp + 8 * item) */
+            for (u32 k = 0; k < s3; k++) {
+                u32 it = gb(s5 + k), t0 = gb(it * 3 + sp812 + (u32)lod);
+                u32 p = sp816 + 2 * (str * (u32)var2 + t0);
+                u32 tx = gb(p), cl = gb(p + 1);
+                u32 sl = H870(gh(SLOT + 4 * tx));
+                if (sl) {
+                    u64 cbp = (u64)(int64_t)(int32_t)gw(CLA + 4 * cl) >> 8;
+                    u64 tbp = gw(sl + 0x14) >> 8;
+                    u32 tbw = (u32)gh(sl + 0x1e) >> 6;
+                    u64 psm = gh(sl + 0x22), tw = gb(sl + 0x2e), th = gb(sl + 0x2f);
+                    u64 base = tbp | (1ull << 61) | (tw << 26) | (1ull << 34) | (th << 30) | (cbp << 37) | (psm << 20);
+                    u64 tex0v = tbw < 2 ? base | 0x8000ull : base | ((u64)tbw << 14);
+                    sd_(T0 + 8 * it, tex0v);
+                    if (ntx) {                         /* (--nchartex: (pixels, CLUT) as a native texture) */
+                        u32 id = 0;
+                        int clutted = psm == 0x13 || psm == 0x14;
+                        if (tx_on[tx] && (!clutted || (cl_on[cl] && cl_bytes[cl] == (psm == 0x13 ? 1024u : 64u))))
+                            { uint64_t q0 = TNS(); id = ff12_cenv_tex_char(tx_pix[tx], clutted ? cl_src[cl] : 0, (int)psm, tx_w[tx], tx_h[tx],
+                                                    1 << (tw & 15), 1 << (th & 15), (u32)(hle_frame >> 6), tx_dpsm[tx],
+                                                    tx_w[tx] >> 6 ? tx_w[tx] >> 6 : 1, tbw < 2 ? 2 : (int)tbw);
+#ifndef HLE_VITA
+                              t_tex += TNS() - q0;
+#else
+                              (void)q0;
+#endif
+                            }
+                        if (id && !nt_find(tex0v) && nt_bn < NT_MAX) { nt_bld[nt_bn].tex0 = TEX0_KEY(tex0v); nt_bld[nt_bn].id = id; nt_bn++; }
+                        if (!id) {
+                            static unsigned nl;
+                            if (nl++ < 20) LOG("NCHAR tex not native: tx %u on %d dpsm %u psm %u w %u h %u tw %u th %u clut %u on %d bytes %u\n",
+                                               tx, tx_on[tx], tx_dpsm[tx], (u32)psm, tx_w[tx], tx_h[tx], 1u << (tw & 15), 1u << (th & 15),
+                                               cl, cl_on[cl], cl_bytes[cl]);
+                        }
+                        if (!id || nt_bn >= NT_MAX) { tx_keep[tx] = 1; if (clutted) cl_keep[cl] = 1; nc[N_NTX_KEPT]++; }
+                        else { tx_nat[tx] = 1; if (clutted) cl_nat[cl] = 1; nc[N_NTX]++; }
+                    }
+                } else if (ntx) { tx_keep[tx] = 1; cl_keep[cl] = 1; }
+                if (k + 1 < s3) BE(0x19f150);
+            }
+        }
+        if (ntx) {                                 /* (--nchartex: the uploads no draw of this object needs) */
+            static uint8_t *drop;
+            static u32 dcap;
+            if (vn > dcap) { dcap = vn + 4096; drop = realloc(drop, dcap); if (!drop) abort(); }
+            memset(drop, 0, vn);
+            u32 any = 0;
+            for (u32 k = 0; k < 256; k++) {
+                if (tx_on[k] && !tx_keep[k] && tx_r0[k] < tx_r1[k] && tx_r1[k] <= vn) { memset(drop + tx_r0[k], 1, tx_r1[k] - tx_r0[k]); any = 1; }
+                if (cl_on[k] && !cl_keep[k] && cl_r0[k] < cl_r1[k] && cl_r1[k] <= vn) { memset(drop + cl_r0[k], 1, cl_r1[k] - cl_r0[k]); any = 1; }
+            }
+            if (any) {
+                u32 w = 0;
+                for (u32 r = 0; r < vn; r++) {
+                    if (drop[r]) { nc[N_NTX_CUTQW]++; continue; }
+                    if (w != r) memcpy(vq + 16u * w, vq + 16u * r, 16);
+                    w++;
+                }
+                vn = w;
+            }
+            for (u32 k = 0; k < 256; k++) if (tx_on[k] || cl_on[k]) { tx_on[k] = tx_keep[k] = tx_nat[k] = 0; cl_on[k] = cl_keep[k] = cl_nat[k] = 0; }
+        }
+        /* 0x19f258: TEXFLUSH */
+        room(64);
+        q4(0x10000002u, 0, 0, 0x50000002u); adv(16);
+        q2(0x1000000000008001ull, 14); adv(16);
+        q2(1, 63); adv(16);
+        if (gw(obj + 0x1c8)) nb_extra(obj, 0x0036d298);
+        /* the draw list */
+        u32 lst = (t1 ? gh(e + 0xe) : gh(e + 8 + 2 * (u32)lod)) + entries;
+        u32 cnt = t1 ? gh(e + 0x16) : gh(e + 0x10 + 2 * (u32)lod);
+        if (!cnt) goto tail;
+        u32 i5 = lst, i6 = lst, i7 = lst;
+        u32 last_sg = 0, last_m = 0, last_skin = 0, last_strip = 0, g = 0, mi = 0;
+        for (u32 left = cnt; left; left--) {
+            u32 mode = t1 ? gb(e + 1) : gb(e + 2 + (u32)lod);
+            if (mode == 1) {
+                u32 b1 = gb(i7 + 1), b0 = gb(i7);
+                sw_(NIB, b1 & 15); sw_(NIB + 4, b1 >> 4); mi = b0 >> 5; g = b0 & 31;
+            } else if (mode == 2) {
+                u32 b2 = gb(i6 + 2);
+                g = gb(i6); sw_(NIB, b2 & 15); mi = gb(i6 + 1); sw_(NIB + 4, b2 >> 4);
+            } else if (mode == 3) {
+                g = gb(i5); sw_(NIB, gb(i5 + 2)); mi = gb(i5 + 1); sw_(NIB + 4, gb(i5 + 3));
+            }
+            u32 tab = gw(FDM + 4 + 4 * (u32)lod + 0x30) + FDM;
+            u32 sg = gh(tab + 2 * g + 4) + FDM;
+            u32 mat = gh(sg + 2 * mi + 0xc) + FDM;
+            if (sg != last_sg) {
+                sw_(PAIR, 0); sw_(PAIR + 4, 0);
+                if (gw(rec) & 0x1000) {
+                    u32 w4 = gw(sg + 4), a1 = (w4 >> 8) & 0x3ff;
+                    if (a1 != 1023) {
+                        u32 v = gcall(0x001b0bc8, 2, rec, a1, 0);
+                        sw_(PAIR, v == 32767 ? (u32)sbv(sg + 2) : v);
+                        w4 = gw(sg + 4);
+                    }
+                    a1 = (w4 >> 18) & 0x3ff;
+                    if (a1 != 1023) {
+                        u32 v = gcall(0x001b0bc8, 2, rec, a1, 0);
+                        sw_(PAIR + 4, v == 32767 ? (u32)sbv(sg + 3) : v);
+                    }
+                } else {
+                    sw_(PAIR, (u32)sbv(sg + 2)); sw_(PAIR + 4, (u32)sbv(sg + 3));
+                }
+                nb_d868(obj, sg, PAIR, pass);
+                last_sg = sg;
+            }
+            if (mat != last_m) {
+                nb_dc40(mat, NIB, T0, pass);
+                last_m = mat;
+            }
+            if (mode >= 1 && mode <= 3) {          /* (the original's dead loads: its back-edges and stack bytes) */
+                u32 a0, a1;
+                if (mode == 1) { u32 v = gb(i7 + 1); a0 = v & 15; a1 = v >> 4; }
+                else if (mode == 2) { u32 v = gb(i6 + 2); a0 = v & 15; a1 = v >> 4; }
+                else { a0 = gb(i5 + 2); a1 = gb(i5 + 3); }
+                sw_(ARR, a0); sw_(ARR + 4, a1);
+                u32 nn = gb(mat + 2);
+                for (u32 j = 0; j < nn; j++) {
+                    u32 x = gw(ARR + 4 * j), t0 = gb(x * 3 + sp812 + (u32)lod), q = sp816 + 2 * t0;
+                    sw_(ARR + 16 + 4 * j, gb(q)); sw_(ARR + 32 + 4 * j, gb(q + 1));
+                    if (j + 1 < nn) BE(mode == 1 ? 0x19f700 : mode == 2 ? 0x19f7a0 : 0x19f830);
+                }
+            }
+            u32 bl = gh(mat + 4) + FDM, nbat = gh(mat + 6);
+            for (u32 s8 = 0; s8 < nbat; s8++) {
+                u32 sp724 = 1;
+                u32 b = gh(bl + 2 * s8) + FDM;
+                room(80);
+                q4(0x10000003u, 0, 0x01000404u, 0x6c03004bu); adv(16);
+                u32 bc = gw(b + 0xc), b10 = gw(b + 0x10);
+                q4(bc & 0x3ff, (bc >> 10) & 0x3ff, (bc >> 20) & 0x3ff, b10 & 0x3ff); adv(16);
+                q4(gb(b + 0x1a), gh(b + 0x14), gh(b + 0x16), gb(b + 0x1b)); adv(16);
+                q4((b10 >> 10) & 0x3ff, (b10 >> 20) & 0x3ff, 100, gb(b + 0x18)); adv(16);
+                u32 a2 = gw(b + 0x18), sk;
+                if (gd(actor + 0x488) & 0x08000000ull) sk = gw(0x475a30u + 0x20 + ((a2 >> 6) & 0x3c));
+                else sk = gw(0x475a30u + 4 * ((a2 >> 8) & 15) + (rec_a6 ? 16 : 0));
+                u32 stp = gw(0x475a70u + 4 * ((a2 >> 12) & 15) + ((gd(root + 0x200) & (1ull << 32)) ? 32 : 0));
+                if (!sk || !stp) sp724 = 0;
+                if (sk != last_skin && sk) { room(32); last_skin = sk; q2(gd(sk), 0); adv(16); }
+                if (stp != last_strip && stp) { room(32); last_strip = stp; q2(gd(stp), 0); adv(16); }
+                u32 w4 = gw(sg + 4), nm = gb(b + 0x18);
+                room(((nm << (w4 & 1)) * 16) + 16);
+                u32 np = (w4 & 1) ? 2 : 1, bt = FDM + gw(b + 4), vo = 0;
+                for (u32 p = 0; p < np; p++) {
+                    for (u32 j = 0; j < nm; j++) {
+                        u32 idx = gh(bt);
+                        bt += 2;
+                        u32 addr = sp768 + (u32)(656 * (int32_t)idx);
+                        q4(0x30000004u, addr, 0x01000404u, (vo + 100) | 0x6c040000u); adv(16);
+                        vo += 4;
+                        if (j + 1 < nm) BE(0x19fd20);
+                    }
+                    if (p + 1 < np) BE(0x19fd08);
+                }
+                room(96);
+                q4(gw(b + 8) | 0x30000000u, gw(b) + FDM, 0, 0); adv(16);
+                q4(0x10000003u, 0, sp724 ? 0x15000000u : 0, 0); adv(16);
+                q4(0, 0, 0x11000000u, 0x50000001u); adv(16);
+                q4(0x8000, 0, 0, 0); adv(16);
+                q4(0x13000000u, 0, 0, 0); adv(16);
+                if (gd(root + 0x200) & (1ull << 32)) {
+                    nb_d868(obj, sg, PAIR, pass);
+                    nb_dc40(mat, NIB, T0, pass);
+                    last_sg = 0; last_m = 0;
+                }
+                nc[N_BATCH]++;
+                if (s8 + 1 < nbat) BE(0x19f8b8);
+            }
+            i5 += 4; i6 += 3; i7 += 2;
+            if (left > 1) BE(0x19f470);
+        }
+    }
+tail:
+    if (gw(obj + 0x1c8)) nb_extra(obj, 0x0036d520);
+    room(64);
+    q4(0x10000002u, 0, 0x11000000u, 0x50000001u); adv(16);
+    q4(0x8000, 0, 0, 0); adv(16);
+    q4(0x13000000u, 0, 0, 0); adv(16);
+    h_kicks++;                                     /* (the builder's own final kick) */
+restore:
+    if (caster) {
+        u64 f = gd(obj + 0x200);
+        sd_(obj + 0x200, (f & ~(1ull << 32)) | ((u64)(sp736 & 1) << 32));
+    }
+    return 1;
+}
+
+/* the normalised walk of a chain: tags and CNT data, the kicks' "CNT 0, NOP NOP" terminators dropped */
+static u32 norm(const uint8_t *q, u32 n, uint8_t *out)
+{
+    u32 o = 0;
+    for (u32 p = 0; p < n;) {
+        u64 t;
+        u32 hi[2];
+        memcpy(&t, q + 16u * p, 8); memcpy(hi, q + 16u * p + 8, 8);
+        u32 id = (u32)(t >> 28) & 7, c = (u32)(t & 0xFFFF);
+        if (id == 1 && c == 0 && !hi[0] && !hi[1] && (u32)(t >> 32) == 0) { p++; continue; }
+        memcpy(out + 16u * o++, q + 16u * p, 16);
+        p++;
+        if (id == 1) for (u32 k = 0; k < c && p < n; k++, p++) memcpy(out + 16u * o++, q + 16u * p, 16);
+    }
+    return o;
+}
+
+/* ------------------------------------------------------------------ check mode (host): the original's chunks */
+int ff12_nchar_capture;                            /* 1: the kick hook copies chunks here */
+#ifndef HLE_VITA
+static double fit[5];
+static uint8_t *ck_chain;
+static u32 ck_n, ck_cap, ck_skip, ck_kicks;
+void ff12_nchar_kick(void)                         /* fn_00266c98's hook (room said yes): [D8_SADR, + D8_QWC) */
+{
+    if (!ff12_nchar_capture) return;
+    ck_kicks++;
+    u32 qwc = (u32)hle_mem_read(NULL, 0x1000d020u, 4) & 0xFFFF, sadr = (u32)hle_mem_read(NULL, 0x1000d080u, 4) & 0x3FF0u;
+    for (u32 p = 0; p < qwc; p++) {
+        if (ck_skip) { ck_skip--; continue; }
+        if (ck_n == ck_cap) { ck_cap = ck_cap ? 2 * ck_cap : 4096; ck_chain = realloc(ck_chain, 16u * (size_t)ck_cap); }
+        memcpy(ck_chain + 16u * ck_n++, hle_spr + sadr + 16u * p, 16);
+    }
+}
+#else
+void ff12_nchar_kick(void) { }
+#endif
+
+void ff12_cchar3b_emit_chain(const uint8_t *q, uint32_t nq, uint32_t ea);   /* ff12_cchar3b.c */
+
+/* the hook (pack_main.c, fn_0019e198): 1 = done here (the original must not run) */
+static uint8_t *pre;
+static u32 pre_cap;
+static int vt_a = -1, vt_b;
+int ff12_ncharvt[2];                               /* --ncharvt A,B (pack_main.c): A + 1, B */
+static void vt_init(void)
+{
+    const char *e = getenv("FF12_NCHARVT");
+    if (ff12_ncharvt[0]) { vt_a = ff12_ncharvt[0] - 1; vt_b = ff12_ncharvt[1]; }
+    else if (e) { vt_a = atoi(e); const char *k = strchr(e, ','); vt_b = k ? atoi(k + 1) : 0; }
+    else { vt_a = 5900; vt_b = 5190; }
+    LOG("NCHAR: virtual time charged per native call: %d + %d per kick saved\n", vt_a, vt_b);
+}
+int ff12_nchar_build(R5900Ctx *c, void (*guest)(R5900Ctx *))
+{
+    int mode = n_state >= 0 ? n_state : ff12_nchar_mode();
+    if (!mode) return 0;
+    nc[N_CALLS]++;
+    extern int ff12_uicache_depth;
+    if (ff12_uicache_depth > 0 || !ff12_cenv_quiet()) { nc[N_FB_STATE]++; return 0; }
+    C = c;
+    NbArgs A = {ARG(0), ARG(1), ARG(2), ARG(3), ARG(4), ARG(5), ARG(6)};
+    u32 sp0 = (u32)c->r[29].d[0], spb = sp0 - 960;
+    dc_loc = spb - 80;
+    if (mode == 1) {
+        u64 sp_save = c->r[29].d[0];
+        c->r[29].d[0] = (u64)(int64_t)(int32_t)spb;   /* (the helpers' frames below the builder's) */
+        count_be = 1;
+        uint64_t ta = TNS();
+        int ok;
+        { EEP_SUB(EEP_S_NCH_BUILD); ok = nb_run(&A, spb); EEP_SUB_END(); }
+        uint64_t tb = TNS();
+#ifndef HLE_VITA
+        t_run += tb - ta;
+#endif
+        c->r[29].d[0] = sp_save;
+        if (!ok) return 0;
+        /* the virtual time of what the original also did and this does not (its kicks: the half's begin / kick code,
+           the MMIO accesses, the DMA interrupt's handler): check mode's fit on golden 4 (FF12_NCHAR=2 "beyond" line),
+           a + b per kick of the original's room checks; --ncharvt A,B overrides (0,0: nothing charged) */
+        if (vt_a < 0) vt_init();
+        u64 cost = (u64)vt_a + (u64)vt_b * h_kicks;
+        if (cost) hle_safe_point(c, cost);
+        u32 half = 0x4a7ba0u + 16u * gw(0x4a7bc0u), hs = gw(half), hc = gw(half + 4);
+        u32 np = hc > hs ? (hc - hs) / 16u : 0;
+        if (np && vn) {                            /* the half's packets (fn_0019ce60's) lead; the half is emptied */
+            if (np > pre_cap) { pre_cap = np + 256; pre = realloc(pre, 16u * (size_t)pre_cap); }
+            memcpy(pre, hle_ram + (hs & (HLE_RAM_SIZE - 1)), 16u * np);
+            u32 keep = vn;
+            for (u32 k = 0; k < np; k++) vput();
+            memmove(vq + 16u * np, vq, 16u * (size_t)keep);
+            memcpy(vq, pre, 16u * np);
+            sw_(half + 4, hs);
+            nc[N_HALFQW] += np;
+        }
+        nc[N_NATIVE]++;
+        nc[N_QW] += vn;
+        nc[N_KICKS] += h_kicks;
+        if (vn && !(ff12_ncharx() & 16)) {          /* (--ncharx 16: measurement, no record) */
+            int on3 = ff12_cchar3_mode() > 0;
+            if (on3) ff12_cchar3_enter(A.obj, A.obj2);
+            static NtPair em[NT_MAX + 1];
+            u32 en = 0;
+            if (nt_cur_key) { em[0].tex0 = nt_cur_key; em[0].id = 0xFFFFFFFFu; en = 1; }
+            memcpy(em + en, nt_bld, nt_bn * sizeof(NtPair)); en += nt_bn;
+            ff12_nchar_emit_nt = em; ff12_nchar_emit_ntn = en;
+            { EEP_SUB(EEP_S_NCH_REC); ff12_cchar3b_emit_chain(vq, vn, 0x00100000u); EEP_SUB_END(); }
+            ff12_nchar_emit_ntn = 0;
+            if (on3) ff12_cchar3_leave();
+        }
+#ifndef HLE_VITA
+        t_emit += TNS() - tb;
+#endif
+        return 1;
+    }
+#ifndef HLE_VITA
+    static uint8_t *snap, *post, *pn, *gn;
+    static u32 pn_cap, gn_cap;
+    const u32 tab = gw(0x475ac0u);
+    struct { u32 a, n; } ar[] = {{tab, 256 * 48}, {0x475ac0u, 32}, {A.obj2 + 0xe0, 64}, {A.bones + 0x284, 4},
+                                 {A.obj + 0x200, 8}, {spb, 256}, {spb + 304, 128}, {spb + 432, 128},
+                                 {A.obj2 + 0x120, 64}};
+    const int nar = (int)(sizeof ar / sizeof ar[0]);
+    if (!snap) { snap = malloc(256 * 48 + 16384); post = malloc(256 * 48 + 16384); }
+    size_t o = 0;
+    for (int k = 0; k < nar; k++) { memcpy(snap + o, hle_ram + (ar[k].a & (HLE_RAM_SIZE - 1)), ar[k].n); o += ar[k].n; }
+    u32 bec = hle_backedge_count, wh = hle_where;
+    R5900Reg128 rsave[32];
+    memcpy(rsave, c->r, sizeof rsave);              /* (the helpers' calls clobber the argument registers) */
+    u64 sp_save = c->r[29].d[0];
+    c->r[29].d[0] = (u64)(int64_t)(int32_t)spb;
+    count_be = 0;
+    u64 be0 = nc[N_BE];
+    u64 e0 = hle_vtime + 8ull * hle_backedge_count;
+    int ok = nb_run(&A, spb);
+    u64 pcost = hle_vtime + 8ull * hle_backedge_count - e0 + 8ull * (nc[N_BE] - be0);
+    c->r[29].d[0] = sp_save;
+    hle_backedge_count = bec; hle_where = wh;
+    memcpy(c->r, rsave, sizeof rsave);
+    if (!ok) { nc[N_CHK_SKIP]++; return 0; }
+    nc[N_PBE] += nc[N_BE] - be0;
+    u32 pkicks = h_kicks;
+    o = 0;
+    for (int k = 0; k < nar; k++) {
+        memcpy(post + o, hle_ram + (ar[k].a & (HLE_RAM_SIZE - 1)), ar[k].n);
+        memcpy(hle_ram + (ar[k].a & (HLE_RAM_SIZE - 1)), snap + o, ar[k].n);
+        o += ar[k].n;
+    }
+    if (vn + 64 > pn_cap) { pn_cap = vn + 4096; pn = realloc(pn, 16u * (size_t)pn_cap); }
+    static uint8_t *dmask;
+    static u32 dm_cap;
+    if (vn > dm_cap) { dm_cap = vn + 4096; dmask = realloc(dmask, dm_cap); }
+    memset(dmask, 0, vn);
+    for (u32 k = 0; k < ndc; k++) if (dcare[k] < vn) dmask[dcare[k]] = 1;
+    u32 npn = norm(vq, vn, pn), pvn = vn;
+    u32 half = 0x4a7ba0u + 16u * gw(0x4a7bc0u);
+    ck_skip = (gw(half + 4) - gw(half)) / 16u;
+    ck_n = 0; ck_kicks = 0;
+    ff12_nchar_capture = 1;
+    u64 be1 = hle_stat_backedges + hle_backedge_count, mm1 = hle_stat_mmio, vt1 = hle_vtime;
+    u64 g0 = hle_vtime + 8ull * hle_backedge_count;
+    guest(c);
+    {   /* the original's cost the native builder does not make (virtual time): fit d = a + b * kicks */
+        double d = (double)(int64_t)(hle_vtime + 8ull * hle_backedge_count - g0 - pcost), k = (double)ck_kicks;
+        fit[0] += 1; fit[1] += k; fit[2] += k * k; fit[3] += d; fit[4] += k * d;
+    }
+    ff12_nchar_capture = 0;
+    nc[N_GBE] += hle_stat_backedges + hle_backedge_count - be1;
+    nc[N_GMMIO] += hle_stat_mmio - mm1;
+    nc[N_GVT] += hle_vtime - vt1;
+    nc[N_GKICK] += ck_kicks;
+    if (ck_n + 64 > gn_cap) { gn_cap = ck_n + 4096; gn = realloc(gn, 16u * (size_t)gn_cap); }
+    u32 ngn = norm(ck_chain, ck_n, gn);
+    nc[N_CHK]++;
+    if (ngn == npn) {                              /* the masked words (chain and norm positions agree: same tags) */
+        u32 o2 = 0;
+        for (u32 p = 0; p < pvn && o2 < npn;) {    /* (map the chain's quadwords to norm's: norm drops only terminators) */
+            u64 tg; memcpy(&tg, vq + 16u * p, 8);
+            u32 hw[2]; memcpy(hw, vq + 16u * p + 8, 8);
+            u32 id = (u32)(tg >> 28) & 7, cc = (u32)(tg & 0xFFFF);
+            if (id == 1 && cc == 0 && !hw[0] && !hw[1] && (u32)(tg >> 32) == 0) { p++; continue; }
+            o2++; p++;
+            if (id == 1) for (u32 k = 0; k < cc && p < pvn; k++, p++, o2++) if (dmask[p]) memcpy(gn + 16u * o2 + 8, pn + 16u * o2 + 8, 8);
+        }
+    }
+    int bad = 0;
+    if (ngn != npn || memcmp(gn, pn, 16u * npn)) {
+        nc[N_CHK_CHAIN]++;
+        bad = 1;
+        static unsigned nl;
+        if (nl++ < 16) {
+            u32 k = 0;
+            while (k < npn && k < ngn && !memcmp(gn + 16u * k, pn + 16u * k, 16)) k++;
+            const u32 *g = (const u32 *)(gn + 16u * k), *p = (const u32 *)(pn + 16u * k);
+            LOG("NCHAR check f%llu: obj %08x obj2 %08x t1 %u pass %u: chain differs at quadword %u of %u / %u: original "
+                "%08x %08x %08x %08x, native %08x %08x %08x %08x\n", (unsigned long long)hle_frame, A.obj, A.obj2, A.t1,
+                A.pass, k, ngn, npn, k < ngn ? g[0] : 0, k < ngn ? g[1] : 0, k < ngn ? g[2] : 0, k < ngn ? g[3] : 0,
+                k < npn ? p[0] : 0, k < npn ? p[1] : 0, k < npn ? p[2] : 0, k < npn ? p[3] : 0);
+        }
+    }
+    o = 0;
+    for (int k = 0; k < nar; k++) {
+        if (memcmp(post + o, hle_ram + (ar[k].a & (HLE_RAM_SIZE - 1)), ar[k].n)) {
+            static unsigned nl;
+            if (!bad) nc[N_CHK_SIDE]++;
+            bad = 1;
+            if (nl++ < 16) {
+                u32 i = 0;
+                while (i < ar[k].n && post[o + i] == hle_ram[(ar[k].a + i) & (HLE_RAM_SIZE - 1)]) i++;
+                LOG("NCHAR check f%llu: obj %08x: side-effect area %d (%08x, %u bytes) differs at +%u\n",
+                    (unsigned long long)hle_frame, A.obj, k, ar[k].a, ar[k].n, i);
+            }
+        }
+        o += ar[k].n;
+    }
+    if (!bad) nc[N_CHK_OK]++;
+    if (pkicks != ck_kicks) {
+        static unsigned nl;
+        if (nl++ < 8) LOG("NCHAR check f%llu: obj %08x: kicks predicted %u, made %u\n", (unsigned long long)hle_frame,
+                          A.obj, pkicks, ck_kicks);
+    }
+    return 1;
+#else
+    (void)guest;
+    return 0;
+#endif
+}
+
+/* fn_0025d518's hook inside fn_001a01d0: fn_0019ce60's final kick (fn_001b58f8 from 0x19d828) is not made - its packet
+   stays in the half and leads the native builder's chain (ff12_nchar_build takes the half); when the builder does not
+   run natively the half goes as before (the builder's own kicks or fn_001a01d0's). 1 = the kick is left out */
+int ff12_nchar_defer(R5900Ctx *c)
+{
+    if (n_state != 1 || (u32)c->r[31].d[0] != 0x0019d830u) return 0;
+    nc[N_DEFER]++;
+    if (vt_a < 0) vt_init();
+    if (vt_b > 0) hle_safe_point(c, (u64)vt_b);
+    return 1;
+}
+
+void ff12_nchar_stats(void)
+{
+    static u64 last;
+    if (n_state <= 0 || hle_frame < last + 600) return;
+    last = hle_frame;
+    { void ff12_b2_c4e_log(void); ff12_b2_c4e_log(); }
+    { void ff12_cchar3b_kinds_log(void); ff12_cchar3b_kinds_log(); }
+    LOG("NCHAR f%llu: builder calls %llu, native %llu (left to the original: extra chain %llu, animated CLUT %llu, "
+        "state %llu); batches %llu, textures %llu, CLUTs %llu, chain qw %llu (+%llu from the half), kicks saved %llu, "
+        "back-edges %llu; extra chains %llu (%llu qw); light kicks deferred %llu; native textures: items %llu (kept GS's %llu), upload qw cut %llu; model keys: probes %llu, bad %llu (VIF1 side: good %llu, bad %llu)\n",
+        (unsigned long long)hle_frame, (unsigned long long)nc[N_CALLS], (unsigned long long)nc[N_NATIVE],
+        (unsigned long long)nc[N_FB_C8], (unsigned long long)nc[N_FB_ANIM], (unsigned long long)nc[N_FB_STATE],
+        (unsigned long long)nc[N_BATCH], (unsigned long long)nc[N_TEX], (unsigned long long)nc[N_CLUT],
+        (unsigned long long)nc[N_QW], (unsigned long long)nc[N_HALFQW], (unsigned long long)nc[N_KICKS],
+        (unsigned long long)nc[N_BE], (unsigned long long)nc[N_EXTRA], (unsigned long long)nc[N_EXTRAQW],
+        (unsigned long long)nc[N_DEFER], (unsigned long long)nc[N_NTX], (unsigned long long)nc[N_NTX_KEPT],
+        (unsigned long long)nc[N_NTX_CUTQW], (unsigned long long)nc[N_NTX_PROBE], (unsigned long long)nc[N_NTX_BADKEY],
+        (unsigned long long)ff12_nchar_vst[0], (unsigned long long)ff12_nchar_vst[1]);
+#ifndef HLE_VITA
+    LOG("NCHAR f%llu: host time: guest helper calls %llu, %.1f ms; texture ids %.1f ms\n", (unsigned long long)hle_frame, (unsigned long long)n_gcall, t_gcall / 1e6, t_tex / 1e6);
+    LOG("NCHAR f%llu: host time: native builder %.1f ms, record %.1f ms (of which built %.1f, cchar3 takes %.1f; total so far)\n", (unsigned long long)hle_frame,
+        t_run / 1e6, t_emit / 1e6, ff12_nchar_tbuild / 1e6, ff12_nchar_ttake / 1e6);
+#endif
+#ifndef HLE_VITA
+    if (n_state == 2 && fit[0] > 1) {
+        double det = fit[0] * fit[2] - fit[1] * fit[1];
+        double b = det ? (fit[0] * fit[4] - fit[1] * fit[3]) / det : 0, a = (fit[3] - b * fit[1]) / fit[0];
+        LOG("NCHAR check f%llu: cycles the original costs beyond the native builder: mean %.1f per call, fit %.1f + %.1f per "
+            "kick (kicks per call %.2f)\n", (unsigned long long)hle_frame, fit[3] / fit[0], a, b, fit[1] / fit[0]);
+    }
+#endif
+    if (n_state == 2)
+        LOG("NCHAR check f%llu: calls compared %llu: equal %llu, chain differs %llu, side effects differ %llu, not "
+            "predicted %llu; original: back-edges %llu (predicted own %llu), MMIO %llu, kicks %llu, vtime %llu cycles\n",
+            (unsigned long long)hle_frame, (unsigned long long)nc[N_CHK], (unsigned long long)nc[N_CHK_OK],
+            (unsigned long long)nc[N_CHK_CHAIN], (unsigned long long)nc[N_CHK_SIDE], (unsigned long long)nc[N_CHK_SKIP],
+            (unsigned long long)nc[N_GBE], (unsigned long long)nc[N_PBE], (unsigned long long)nc[N_GMMIO],
+            (unsigned long long)nc[N_GKICK], (unsigned long long)nc[N_GVT]);
+}

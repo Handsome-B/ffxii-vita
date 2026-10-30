@@ -1545,6 +1545,18 @@ static void m2_exec(uint8_t *d, int kind, const R5900VU0 *r, KickFn kick, Direct
 /* ------------------------------------------------------------------ options, the check */
 int ff12_native2_opt = FF12_DEF_NATIVE2;           /* --native2 (pack_main.c); FF12_NATIVE2 first */
 static int mode = -1;                              /* 0 off, 1 packet, 2 direct, 9 check */
+static void mode_init(void);
+/* --ncharskip (ff12_cchar.c): for an MSCAL 0 on this image, the bones a vertex if it goes to --cchar's GPU form with
+   no culling loop (| 32: the renormalising form), else 0 */
+int ff12_native2_cchar_image(const uint8_t *micro, uint64_t img)
+{
+    mode_init();
+    if (mode != 4 || !ff12_gpu_on || !ff12_gpu_native2_ok()) return 0;
+    int b = mode2_image(micro, img);
+    if (!b || (b & 16)) return 0;
+    if ((b & 32) && !n2rn_on()) return 0;
+    return b;
+}
 static void mode_init(void)
 {
     if (mode >= 0) return;

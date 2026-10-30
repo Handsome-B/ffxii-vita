@@ -413,6 +413,7 @@ static const CEnt *chk_e;
 static float chk_pal[2][BE_CHAR_MAXMAT * 16];
 static int chk_np, chk_pass, chk_bones, chk_bound[2];
 
+extern int ff12_nchar_nt_on;
 int ff12_cchar_run(uint8_t *d, int bones, int cull, void (*kick)(uint32_t qw))
 {
     int mode = ff12_cchar_mode();
@@ -469,13 +470,97 @@ int ff12_cchar_run(uint8_t *d, int bones, int cull, void (*kick)(uint32_t qw))
         }
         ff12_native2_pass_head(d);
         BeNative2 u;
+        /* the pass's depth offset (mem 0.w) and lighting flag (mem 1.z) go per sub-draw (skin z / w; the shader adds
+           z * w to the clip z and keeps the vertex colour as the floor when w < 0.5): the passes of an object then share
+           one batch's uniforms */
+        u32 *m0 = qa(d, 0), *m1 = qa(d, 1);
+        u32 zw = m0[3], kz = m1[2];
+        float zoff = cf(zw);
+        int keep = (int16_t)(kz & 0xFFFF) > 0;
+        m0[3] = 0; m1[2] = 0;
         ff12_native2_uniforms(d, &u);
-        float skin[4] = {p ? -1.0f : 1.0f, (float)bones, 0.0f, 0.0f};
-        ff12_b2_char(prim, &u, e->id, pal[p], e->nmat, skin, e->nv, e->ni, e->ext);
+        m0[3] = zw; m1[2] = kz;
+        float skin[4] = {p ? -1.0f : 1.0f, (float)bones, zoff, keep ? 1.0f : 0.0f};
+        uint32_t ntex = 0;                         /* (--nchartex: the object's native texture for VU 71's TEX0) */
+        if (ff12_nchar_nt_on) { uint32_t ff12_nchar_ntex(uint64_t); ntex = ff12_nchar_ntex((uint64_t)qa(d, 71)[0] | (uint64_t)qa(d, 71)[1] << 32); }
+        ff12_b2_char(prim, &u, e->id, pal[p], e->nmat, skin, e->nv, e->ni, e->ext, ntex);
         cnt[K_PASSES]++;
     }
     cnt[K_DRAWN]++;
     return 1;
+}
+
+/* --ncharskip (ff12_cchar3.c, a mesh chunk's stored payload about to be replayed): when the chunk is decoded already and
+   the MSCAL after it will draw it from the arena (the image, the B2 / shader, the matrices a vertex, the bound of both
+   passes with the palette and VU state in place now - the same tests ff12_cchar_run makes), the chunk is not unpacked:
+   the candidate is set as data_pre / data_post would set it (its sample hash memoised by store offset). 1 = skipped */
+int ff12_cchar_skip_opt = -1;
+static struct { u32 off, n; uint64_t h; } sk_h[4096];
+static uint64_t sk_cnt[4];                         /* skipped, not decoded, would fall back, other */
+void ff12_cchar_skip_reset(void) { memset(sk_h, 0, sizeof sk_h); }
+int ff12_cchar_skip(const uint8_t *data, u32 addr, u32 n, u32 off)
+{
+    if (c_state != 1 || !r_pend) return 0;
+    if (ff12_cchar_skip_opt < 0) { const char *e = getenv("FF12_NCHARSKIP"); ff12_cchar_skip_opt = e ? atoi(e) : 1; }
+    if (!ff12_cchar_skip_opt) return 0;
+    if (n != r_qwc || n < 4 || (addr & (HLE_RAM_SIZE - 1) & ~15u) != r_addr) { sk_cnt[3]++; return 0; }
+    const u32 *w = (const u32 *)data;
+    u32 c1 = (w[1] >> 24) & 0x7F;
+    if (w[0] != 0x01000104u || (c1 != 0x68 && c1 != 0x6C)) { sk_cnt[3]++; return 0; }
+    int vmode;
+    u32 mask = ff12_vif1_mask(&vmode);
+    for (int f = 0; f < 16; f++) { u32 s = (mask >> (2 * f)) & 3; if (s == 1 || s == 2) vmode = 1; }
+    if (vmode) { sk_cnt[3]++; return 0; }
+    const uint8_t *micro;
+    uint64_t ff12_vif1_img_now(const uint8_t **m);
+    int ff12_native2_cchar_image(const uint8_t *micro, uint64_t img);
+    uint64_t img = ff12_vif1_img_now(&micro);
+    int b = ff12_native2_cchar_image(micro, img);
+    if (!b || !ff12_b2_char_ok()) { sk_cnt[3]++; return 0; }
+    int bones = b & 15;
+    u32 s = (off * 0x9E3779B1u ^ n) & 4095;
+    uint64_t h;
+    if (sk_h[s].off == off + 1 && sk_h[s].n == n) h = sk_h[s].h;
+    else {
+        h = 0xCBF29CE484222325ull ^ n;
+        for (u32 k = 0; k < 16; k++) { u32 q = (u32)((uint64_t)k * (n - 1) / 15); h = whash(data + 16 * (size_t)q, 16, h); }
+        sk_h[s].off = off + 1; sk_h[s].n = n; sk_h[s].h = h;
+    }
+    uint8_t *ff12_vif1_vu1data(void);
+    uint8_t *d = ff12_vif1_vu1data();
+    uint64_t key = h ^ ((uint64_t)mask << 17);
+    key = whash((const uint8_t *)qa(d, 75), 32, key);
+    key ^= (uint64_t)r_addr * 0x9E3779B97F4A7C15ull ^ (uint64_t)n << 48;
+    CEnt *fr;
+    CEnt *e = c_find(key, r_addr, n, &fr);
+    if (!e || e->st != 1 || e->bones != bones) { sk_cnt[1]++; return 0; }
+    ff12_native2_setup_head(d);                    /* (mem 0-2, as ff12_cchar_run makes them first: idempotent) */
+    int np = (int16_t)ilw(d, 65, 0) > 0 ? 2 : 1;
+    u32 mb0 = ilw(d, 77, 2), step = 4 * ilw(d, 77, 3);
+    for (int p = 0; p < np; p++) {
+        float pal[BE_CHAR_MAXMAT * 16];
+        u32 mb = (mb0 + (u32)p * step) & 0xFFFF;
+        for (int k = 0; k < e->nmat; k++)
+            for (int c = 0; c < 4; c++)
+                for (int l = 0; l < 4; l++) pal[16 * k + 4 * c + l] = cf(qa(d, mb + 4 * (u32)k + (u32)c)[l]);
+        if (!bound(d, e, pal, p ? -1.0f : 1.0f, cf(qa(d, 0)[p ? 2 : 3]))) { sk_cnt[2]++; return 0; }
+    }
+    r_pend = 0;                                    /* (as data_pre / data_post with these data) */
+    r_cand = 0;
+    c_ok = 1;
+    c_addr = r_addr; c_qwc = n; c_hash = h; c_mask = mask; c_has_full = 0;
+    c_unpk = ff12_vu1_stats[4];
+    c_mscal = ff12_vu1_stats[0];
+    cnt[K_CAND]++;
+    sk_cnt[0]++;
+    return 1;
+}
+void ff12_cchar_skip_stats(void)
+{
+    if (sk_cnt[0] | sk_cnt[1] | sk_cnt[2])
+        LOG("CCHAR f%llu: --ncharskip: mesh unpacks skipped %llu; unpacked: not decoded yet %llu, would fall back %llu, "
+            "other %llu\n", (unsigned long long)hle_frame, (unsigned long long)sk_cnt[0], (unsigned long long)sk_cnt[1],
+            (unsigned long long)sk_cnt[2], (unsigned long long)sk_cnt[3]);
 }
 
 /* --cchar 2: native2's pass against the prediction */
@@ -551,6 +636,7 @@ void ff12_cchar_stats(void)
         (unsigned long long)cnt[K_HIT], (unsigned long long)cnt[K_RESET], (unsigned long long)cnt[K_FULLCHK],
         (unsigned long long)cnt[K_FULLBAD], (unsigned long long)cnt[K_REFS], (unsigned long long)cnt[K_CAND],
         (unsigned long long)cnt[K_CAND_MODE], (unsigned long long)cnt[K_CAND_SPLIT], g_next_id, g_next_v, g_cap_v);
+    ff12_cchar_skip_stats();
     LOG("CCHAR f%llu: chunks not taken by reason:", (unsigned long long)hle_frame);
     for (int k = 0; k < D_N; k++) if (why[k]) LOG(" %s %llu", why_name[k], (unsigned long long)why[k]);
     LOG("\n");

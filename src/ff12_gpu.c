@@ -8822,6 +8822,7 @@ static void gpu_b2_native_(const B2Hdr *h, const B2Soft *s, const void *vv, cons
     k0.fba = h->r0[5]; k0.pabe = h->r0[6]; k0.colclamp = h->r0[7];
     if (h->prim_bits & 16) { k0.tex0 = h->r0[8]; k0.clamp = h->r0[9]; k0.texa = h->r0[10]; }
     if ((h->kind == 3 || h->kind == 1) && (h->prim_bits & 16)) kr.ntex = k0.ntex = h->pad[1];   /* (--cenvn; kind 1: --nenv) */
+    if ((h->kind == 2 || h->kind == 4) && (h->prim_bits & 16)) kr.ntex = k0.ntex = h->pad[2];   /* (--nchartex) */
     Key k = kr;
     int norm = keynorm_on();
     if (norm) key_norm(&k);

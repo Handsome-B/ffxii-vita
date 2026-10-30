@@ -327,6 +327,19 @@ static int uicache_gfx(const uint8_t *tag, const uint8_t *data, uint32_t n)
     return r;
 }
 
+/* --nchar (ff12_cchar3b_emit_chain): a REF whose entry was found unchanged in this vblank already - its REF record
+   sent at once, without the tag / range / key steps (the same record take() would send); 0: go the usual way */
+int ff12_cchar3_take_quick(uint32_t addr, uint32_t n)
+{
+    Cache *K = &cc[0];
+    if (*K->state != 1 || !K->s_cap) return 0;
+    Ent *fr, *e = find(K, addr, n, &fr);
+    if (!e || e->vb != (u32)hle_frame + 1u) return 0;
+    K->gc[G_TAKEN]++; K->gc[G_SAME]++; K->gc[G_HIT]++; K->gc[G_HITBYTES] += 16u * n;
+    K->r_pend = 0;
+    send(K->kind0 + 1, addr, n, e->off, NULL);
+    return 1;
+}
 int ff12_cchar3_gfx(const uint8_t *tag, const uint8_t *data, uint32_t n)
 {
     int r;
@@ -459,6 +472,7 @@ FF12_HOT int ff12_cchar3_rec(const void *rec, uint32_t nb, uint64_t frame)
     const uint8_t *d = (const uint8_t *)(r + 1);
     if (kind == CR_C3RESET) {
         v[V_RESET]++;
+        if (!i) { void ff12_cchar_skip_reset(void); ff12_cchar_skip_reset(); }
         if (ff12_vif1cut() & VC_C3SER) memset(vs_tab[i], 0, sizeof vs_tab[i]);   /* (offsets are reused from here) */
         return 1;
     }
@@ -476,6 +490,10 @@ FF12_HOT int ff12_cchar3_rec(const void *rec, uint32_t nb, uint64_t frame)
         break;
     case CR_C3REF:
         v[V_REF]++;
+        if (!i) {                                  /* (--ncharskip: a decoded chunk the next MSCAL draws natively) */
+            int ff12_cchar_skip(const uint8_t *data, uint32_t addr, uint32_t n, uint32_t off);
+            if (ff12_cchar_skip(s, r->addr, r->n, r->off)) break;
+        }
         replay_ser(s, r->addr, r->n, frame, vc ? vs_get(i, r->off) : 0);
         break;
     case CR_C3CHK:

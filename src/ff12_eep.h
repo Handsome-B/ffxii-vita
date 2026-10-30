@@ -61,7 +61,11 @@ extern volatile uint8_t ff12_eep_sub;
 #define EEP_S_NE_ITEM 24                           /* the item loop's state, colours, GS registers, matrices */
 #define EEP_S_NE_EMIT 25                           /* the record (copies, ring put) */
 #define EEP_S_NE_SIDE 26                           /* what the original leaves; the charge */
-#define EEP_NSUB 27
+#define EEP_S_NCH_BUILD 27                         /* --nchar: the native builder (its own code) */
+#define EEP_S_NCH_HELP 28                          /* its guest helper calls */
+#define EEP_S_NCH_REC 29                           /* the record's build */
+#define EEP_S_NCH_PUT 30                           /* the record's hand-on (ring 1 put) */
+#define EEP_NSUB 31
 #define EEP_SUB(x) uint8_t eep_sub_prev_ = ff12_eep_sub; ff12_eep_sub = (x)
 #define EEP_SUB_END() (ff12_eep_sub = eep_sub_prev_)
 void ff12_eep_open(long long from);                /* (Vita) a --gsprog window opens / closes (ff12_gsp_tick) */

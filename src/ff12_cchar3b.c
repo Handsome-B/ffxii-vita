@@ -19,6 +19,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include "hle.h"
 #include "ff12_hot.h"
 #include "ff12_defaults.h"
@@ -178,8 +179,16 @@ static void rb_need(size_t k)
     if (!q) { LOG("CCHAR3B: no memory for a record of %u bytes\n", (unsigned)rb_cap); abort(); }
     rb = q;
 }
+static uint64_t rb_kb[96], rb_kn[96];             /* (debug: record bytes / items by sub-record kind) */
+void ff12_cchar3b_kinds_log(void)
+{
+    char l[1024]; int o = snprintf(l, sizeof l, "CCHAR3B record bytes by kind:");
+    for (int k = 0; k < 96; k++) if (rb_kn[k]) o += snprintf(l + o, sizeof l - o, " %d:%llu/%llu", k, (unsigned long long)rb_kn[k], (unsigned long long)rb_kb[k]);
+    LOG("%s\n", l);
+}
 static void rb_add(const void *h, const void *d, size_t nd)
 {
+    { u32 k = ((const C3Rec *)h)->kind; if (k < 96) { rb_kn[k]++; rb_kb[k] += 16 + nd; } }
     rb_need(sizeof(C3Rec) + nd);
     memcpy(rb + rb_n, h, sizeof(C3Rec));
     if (nd) memcpy(rb + rb_n + sizeof(C3Rec), d, nd);
@@ -187,6 +196,7 @@ static void rb_add(const void *h, const void *d, size_t nd)
 }
 static void sink(const void *rec, uint32_t nb)     /* --cchar3's records (DEF / REF / CHK / RESET) */
 {
+    { u32 k = ((const C3Rec *)rec)->kind; if (k < 96) { rb_kn[k]++; rb_kb[k] += nb; } }
     rb_need(nb);
     memcpy(rb + rb_n, rec, nb);
     rb_n += (nb + 15u) & ~15u;                     /* (whole quadwords: nb is 16 + 16 n) */
@@ -197,11 +207,18 @@ static void item_data(const uint8_t *orig, const uint8_t *bytes, u32 n, u32 ea)
 {
     if (!n) return;
     bc[B_ITEMS]++;
+#ifndef HLE_VITA
+    struct timespec ta_; clock_gettime(CLOCK_MONOTONIC, &ta_);
+#endif
     if (ff12_cchar3_depth > 0) {
         int took;
         EEP_SUB(EEP_S_CACHE);
         took = ff12_cchar3_gfx(NULL, orig, n);
         EEP_SUB_END();
+#ifndef HLE_VITA
+        { extern uint64_t ff12_nchar_ttake; struct timespec tb_; clock_gettime(CLOCK_MONOTONIC, &tb_);
+          ff12_nchar_ttake += (uint64_t)(tb_.tv_sec - ta_.tv_sec) * 1000000000ull + (uint64_t)(tb_.tv_nsec - ta_.tv_nsec); }
+#endif
         if (took) return;
     }
     u32 ser = ff12_chunk_note(orig, bytes, 16u * n);
@@ -245,6 +262,140 @@ static void expand(void)
     bc[B_RECS]++;
     bc[B_RECBYTES] += rb_n;
     ff12_cenv_emit(rb, (uint32_t)rb_n);
+}
+
+/* --nchar 1 (ff12_nchar.c): a chain made natively (tags + inline data, REF data in RAM), as one CR_C3B record built as
+   expand() builds one: the chain is first placed in the MFIFO ring at D8_MADR (where a kick would have copied it; the
+   drain has walked everything before it), so its data's EE addresses are real */
+void ff12_cchar3b_emit_chain(const uint8_t *q, uint32_t nq, uint32_t ea)
+{
+#ifndef HLE_VITA
+    struct timespec ts0; clock_gettime(CLOCK_MONOTONIC, &ts0);
+    uint64_t t_in = (uint64_t)ts0.tv_sec * 1000000000ull + (uint64_t)ts0.tv_nsec;
+#endif
+    (void)ea;
+    u32 rbsr = reg(D_RBSR), rbor = reg(D_RBOR), madr = reg(D8_MADR);
+    u32 lo = rbor, hi = rbor + rbsr + 16u, at = (madr & rbsr) | rbor;
+    if (rbsr < 0x1000u || hi > hle_ram_end || (rbor & 15u)) { lo = 0; hi = 0; }
+    if (hi && at + 16u * nq > hi) at = lo;
+    static int noring = -1;                        /* (--nchar: FF12_NCHARRING=0 / --ncharring 0: the chain not copied into the ring) */
+    if (noring < 0) { extern int ff12_ncharring_opt; const char *e = getenv("FF12_NCHARRING"); noring = !(ff12_ncharring_opt >= 0 ? ff12_ncharring_opt : e ? atoi(e) : 1); }
+    if (!noring && hi && at + 16u * nq <= hi) memcpy(hle_ram + at, q, 16u * (size_t)nq);
+    else at = 0;
+    const uint8_t *base = at ? hle_ram + at : q;
+    rb_n = 0;
+    C3Rec h0 = {CR_C3B, 0, 0, 0};
+    rb_add(&h0, NULL, 0);
+    {   /* (--nchartex: the TEX0 -> native texture pairs first) */
+        extern const void *ff12_nchar_emit_nt; extern uint32_t ff12_nchar_emit_ntn;
+        if (ff12_nchar_emit_ntn) { C3Rec hn = {CR_C3BNTEX, ff12_nchar_emit_ntn, 0, 0}; rb_add(&hn, ff12_nchar_emit_nt, 16u * ff12_nchar_emit_ntn); }
+    }
+    ff12_cchar3_sink = sink;
+    static int words = -1;                         /* (--ncharwords N, default 1: CNTs and small REFs as one VIF word run) */
+    if (words < 0) { extern int ff12_ncharwords_opt; const char *e = getenv("FF12_NCHARWORDS"); words = ff12_ncharwords_opt >= 0 ? ff12_ncharwords_opt : e ? atoi(e) : 1; }
+    static uint32_t *wb;
+    static size_t wb_n, wb_cap;
+    wb_n = 0;
+#define WB_NEED(k) do { if (wb_n + (k) > wb_cap) { wb_cap = (wb_n + (k)) * 2 + 4096; wb = realloc(wb, 4 * wb_cap); if (!wb) abort(); } } while (0)
+#define WB_FLUSH() do { if (wb_n) { size_t pad = (wb_n + 3) & ~(size_t)3; WB_NEED(pad - wb_n); while (wb_n < pad) wb[wb_n++] = 0; \
+        C3Rec hw = {CR_C3BWORDS, (u32)wb_words, 0, 0}; rb_add(&hw, wb, 4 * wb_n); bc[B_ITEMS]++; wb_n = 0; wb_words = 0; } } while (0)
+    size_t wb_words = 0;
+    static int pal = -1;                           /* (--ncharpal N, default 1) */
+    if (pal < 0) { extern int ff12_ncharpal_opt; const char *e = getenv("FF12_NCHARPAL"); pal = ff12_ncharpal_opt >= 0 ? ff12_ncharpal_opt : e ? atoi(e) : 1; }
+    static u32 pal_a[256], pal_n, mats[130], pal_gen, ph_gen[512];
+    static uint16_t ph_ix[512];
+    pal_gen++;
+    static uint8_t newm[64 * 64];
+    pal_n = 0;
+    for (u32 p = 0; p < nq;) {
+        const uint8_t *tq = base + 16u * p;
+        uint64_t t;
+        memcpy(&t, tq, 8);
+        u32 id = (u32)(t >> 28) & 7, n = (u32)(t & 0xFFFF);
+        if (pal && id == 3 && n == 4 && ((const u32 *)tq)[2] == 0x01000404u && (((const u32 *)tq)[3] & 0xFFFFFC00u) == 0x6c040000u) {
+            /* (--ncharpal: a bone matrix REF: the record's palette holds each matrix once, the VIF1 side makes the words) */
+            WB_FLUSH();
+            u32 nm = 0, nn = 0, p2 = p;
+            while (p2 < nq) {
+                const uint8_t *t2 = base + 16u * p2;
+                uint64_t tt; memcpy(&tt, t2, 8);
+                if (((tt >> 28) & 7) != 3 || (tt & 0xFFFF) != 4 || ((const u32 *)t2)[2] != 0x01000404u ||
+                    (((const u32 *)t2)[3] & 0xFFFFFC00u) != 0x6c040000u || nm >= 64) break;
+                u32 a = (u32)(tt >> 32) & 0x1FFFFFF0u, ix = ~0u, hs = ((a >> 4) * 0x9E3779B1u) >> 23;
+                for (u32 k = 0; k < 512; k++, hs = (hs + 1) & 511) {
+                    if (ph_gen[hs] != pal_gen) break;
+                    if (pal_a[ph_ix[hs]] == a) { ix = ph_ix[hs]; break; }
+                }
+                if (ix == ~0u && pal_n < 256) {
+                    ix = pal_n; pal_a[pal_n++] = a;
+                    ph_gen[hs] = pal_gen; ph_ix[hs] = (uint16_t)ix;
+                    memcpy(newm + 64u * nn, hle_ram + a, 64); nn++;
+                }
+                if (ix == ~0u) break;
+                mats[2 * nm] = ((const u32 *)t2)[3] & 0x3FFu; mats[2 * nm + 1] = ix; nm++;
+                p2++;
+            }
+            if (nm) {
+                if (nn) { C3Rec hp = {CR_NCPAL, nn, 0, 0}; rb_add(&hp, newm, 64u * nn); }
+                C3Rec hm = {CR_NCMATS, nm, 0, 0};
+                rb_add(&hm, mats, 8u * nm + ((nm & 1) ? 8u : 0u));
+                bc[B_ITEMS] += 2;
+                p = p2;
+                continue;
+            }
+        }
+        if (words && (id == 1 || (id == 3 && n < 8))) {   /* (the tag's VIF words and its data, as the stream has them) */
+            u32 nd = id == 1 ? (p + 1 + n > nq ? nq - p - 1 : n) : n;
+            const uint8_t *dp = id == 1 ? base + 16u * (p + 1) : hle_ram + ((u32)(t >> 32) & 0x1FFFFFF0u);
+            WB_NEED(2 + 4 * (size_t)nd + 4);
+            memcpy(wb + wb_n, tq + 8, 8); wb_n += 2;
+            memcpy(wb + wb_n, dp, 16u * nd); wb_n += 4 * (size_t)nd;
+            wb_words = wb_n;
+            p += id == 1 ? 1 + nd : 1;
+            continue;
+        }
+        WB_FLUSH();
+        C3Rec h = {CR_C3BTAG, 0, at ? at + 16u * p : 0, 1};
+        if (id == 3 && n >= 8 && ff12_cchar3_depth > 0) {   /* (a REF taken unchanged in this vblank already: quick) */
+            int ff12_cchar3_take_quick(uint32_t addr, uint32_t n);
+            u32 a = (u32)(t >> 32) & 0x1FFFFFF0u;
+            rb_add(&h, tq, 16);
+            bc[B_ITEMS]++;
+            if (ff12_cchar3_take_quick(a, n)) { bc[B_ITEMS]++; p += 1; continue; }
+            ff12_cchar3_gfx(tq, NULL, 0);
+            item_data(hle_ram + a, hle_ram + a, n, a);
+            p += 1;
+            continue;
+        }
+        rb_add(&h, tq, 16);
+        bc[B_ITEMS]++;
+        if (ff12_cchar3_depth > 0) ff12_cchar3_gfx(tq, NULL, 0);
+        if (id == 1) {
+            if (p + 1 + n > nq) n = nq - p - 1;
+            if (at) item_data(base + 16u * (p + 1), base + 16u * (p + 1), n, at + 16u * (p + 1));
+            else {                                 /* (no ring: the data's EE address the scratchpad's, as a kick's) */
+                bc[B_ITEMS]++;
+                C3Rec hd = {CR_C3BDATA, n, 0x00000010u, 0};
+                if (n) rb_add(&hd, base + 16u * (p + 1), 16u * (size_t)n);
+            }
+            p += 1 + n;
+        } else {
+            u32 a = (u32)(t >> 32) & 0x1FFFFFF0u;
+            if (id == 3 || id == 4) item_data(hle_ram + a, hle_ram + a, n, a);
+            p += 1;
+        }
+    }
+    WB_FLUSH();
+#undef WB_FLUSH
+#undef WB_NEED
+    ff12_cchar3_sink = NULL;
+    bc[B_RECS]++;
+    bc[B_RECBYTES] += rb_n;
+#ifndef HLE_VITA
+    { extern uint64_t ff12_nchar_tbuild; struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+      ff12_nchar_tbuild += (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec - t_in; }
+#endif
+    { EEP_SUB(EEP_S_NCH_PUT); ff12_cenv_emit(rb, (uint32_t)rb_n); EEP_SUB_END(); }
 }
 
 /* hle_pack_gfx while a compacted chunk is in the kick: the marker's tag and data; 1 = taken */
@@ -321,8 +472,10 @@ FF12_HOT static void sw_flush(void)
     sw_n = 0;
     sg_n = 0;
 }
+static uint32_t rpal[16 * 256], rp_n;              /* --ncharpal: the record's palette (VIF1 side) */
 FF12_HOT int ff12_cchar3b_rec(const void *rec, uint32_t nb, uint64_t frame)
 {
+    rp_n = 0;
     const uint8_t *p = (const uint8_t *)rec + sizeof(C3Rec), *e = (const uint8_t *)rec + nb;
     V1P_SCOPE(V1P_C3B);                            /* (--vif1prof) */
     v_recs++;
@@ -336,6 +489,35 @@ FF12_HOT int ff12_cchar3b_rec(const void *rec, uint32_t nb, uint64_t frame)
             sw_add(d + 8, 2, h->off ? NULL : hle_ram + h->addr + 8);   /* (the words: the tag's upper half) */
             ff12_cchar_tag(d);
             p = d + 16;
+        } else if (h->kind == CR_NCPAL) {           /* (--ncharpal: matrices into the record's palette) */
+            u32 k = h->n;
+            if (rp_n + k > 256) k = rp_n < 256 ? 256 - rp_n : 0;
+            memcpy(rpal + 16u * rp_n, d, 64u * k);
+            rp_n += k;
+            p = d + 64u * (size_t)h->n;
+            continue;
+        } else if (h->kind == CR_NCMATS) {          /* (the words the matrix REFs carried, made here) */
+            const u32 *m = (const u32 *)d;
+            for (u32 k = 0; k < h->n; k++) {
+                u32 wv[18];
+                wv[0] = 0x01000404u; wv[1] = 0x6c040000u | (m[2 * k] & 0x3FFu);
+                u32 ix = m[2 * k + 1] < rp_n ? m[2 * k + 1] : 0;
+                memcpy(wv + 2, rpal + 16u * ix, 64);
+                sw_add((const uint8_t *)wv, 18, NULL);
+            }
+            p = d + 8u * (size_t)h->n + ((h->n & 1) ? 8u : 0u);
+            continue;
+        } else if (h->kind == CR_C3BWORDS) {        /* (--nchar: CNTs and small REFs as one VIF word run) */
+            static const uint8_t cnt0[16] = {0, 0, 0, 0x10};
+            ff12_cchar_tag(cnt0);                  /* (M1: no REF pending, as after a CNT tag) */
+            sw_add(d, h->n, NULL);
+            p = d + 16u * (((size_t)h->n + 3) / 4);
+            continue;
+        } else if (h->kind == CR_C3BNTEX) {         /* (--nchartex: the object's TEX0 -> native texture table) */
+            void ff12_nchar_ntab(const void *pairs, uint32_t n);
+            ff12_nchar_ntab(d, h->n);
+            p = d + 16u * (size_t)h->n;
+            continue;
         } else if (h->kind == CR_C3BDATA) {
             const uint8_t *src = hle_ram + h->addr;
             if (h->off || ff12_cchar_data_wants_g(ff12_vc_hooks, d, h->n)) {   /* on its own: a chunk M1 reads, --vif1fast content */
@@ -368,6 +550,7 @@ FF12_HOT int ff12_cchar3b_rec(const void *rec, uint32_t nb, uint64_t frame)
         }
     }
     sw_flush();
+    { void ff12_nchar_ntab(const void *pairs, uint32_t n); ff12_nchar_ntab(NULL, 0); }
     return 1;
 }
 

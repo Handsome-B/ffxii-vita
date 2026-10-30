@@ -795,6 +795,7 @@ static void vif_vblank(uint64_t frame)
     if (ff12_b2_live) ff12_b2_sync();              /* --b2: the queued batch before the vblank block */
     if (ff12_cenv_mode()) ff12_cenv_stats();
     if (ff12_cchar_mode()) ff12_cchar_stats();
+    { void ff12_nchar_stats(void); ff12_nchar_stats(); }
     ff12_cchar3_stats();
     if (ff12_gs_fwd) ff12_to_frame(prev, frame);
     else if (ff12_gsp_on) {                        /* (--gsprog on the host: the vblank block's own row) */
@@ -1006,17 +1007,26 @@ HLE_FN(ff12_c_envcull)
 FF12_COBS_HOOK(ff12_c_charpass, COBS_CHARPASS)     /* 001a3d50 character pass (ctx) */
 /* 001a01d0 one render object (obj, a1, pass); --cchar3b: its kicks (the builder's and the one after it) compacted */
 void GUEST_FN(ff12_c_charobj)(R5900Ctx *c);
+int ff12_ncharx(void);
+extern int ff12_nchar_depth, ff12_ncharx_opt;
 HLE_FN(ff12_c_charobj)
 {
+    if (ff12_ncharx() & 2) return;                 /* (--ncharx: measurement) */
+    ff12_nchar_depth++;
     ff12_cchar3b_depth++;
     FF12_COBS_GUEST(ff12_c_charobj, COBS_CHAROBJ);
     ff12_cchar3b_depth--;
+    ff12_nchar_depth--;
 }
 /* 0019e198 the character builder (obj, obj2, root, rec, bones, t1, pass); --cchar3 (ff12_cchar3.h): its static REF data
    (mesh chunks, texture images inside the objects' model containers) kept by the VIF1 side while it runs */
 void GUEST_FN(ff12_c_charbuild)(R5900Ctx *c);
 HLE_FN(ff12_c_charbuild)
 {
+    { int x = ff12_ncharx(); if (x && (x & (ff12_nchar_depth > 0 ? 1 : 4))) return; }   /* (--ncharx: measurement) */
+    { int ff12_nchar_build(R5900Ctx *, void (*)(R5900Ctx *)); extern int ff12_nchar_opt;
+      static int nn = -1; if (nn < 0) { int ff12_nchar_mode(void); nn = ff12_nchar_mode(); }
+      if (nn && ff12_nchar_build(c, GUEST_FN(ff12_c_charbuild))) return; }   /* (--nchar: the builder natively) */
     int on = ff12_cchar3_mode() > 0;
     if (on) ff12_cchar3_enter(ARG(0), ARG(1));
     ff12_cchar3b_depth++;                          /* (--cchar3b: also the shadow casters' calls, fn_0037f5f8) */
@@ -1049,6 +1059,7 @@ void ff12_shufhle_orig(R5900Ctx *c, void (*guest)(R5900Ctx *));
 void GUEST_FN(ff12_c_kick)(R5900Ctx *c);
 HLE_FN(ff12_c_kick)
 {
+    { int ff12_nchar_defer(R5900Ctx *c); if (ff12_nchar_depth > 0 && ff12_nchar_defer(c)) return; }   /* (--nchar 1) */
     static int on = -1, obs;                       /* (host FF12_COBS observes the kicks: the original then) */
     if (on < 0) {
 #ifndef HLE_VITA
@@ -1070,6 +1081,7 @@ HLE_FN(ff12_c_kickroom)
 {
     GUEST_FN(ff12_c_kickroom)(c);
     if ((ff12_cchar3b_depth > 0 || ff12_cchar3b_pend) && c->r[2].d[0] == 0) ff12_cchar3b_kick();
+    { extern int ff12_nchar_capture; void ff12_nchar_kick(void); if (ff12_nchar_capture && c->r[2].d[0] == 0) ff12_nchar_kick(); }
 }
 FF12_COBS_HOOK(ff12_c_caster, COBS_CASTER)         /* 0037f5f8 one shadow caster's silhouette */
 FF12_COBS_HOOK(ff12_c_proj, COBS_PROJ)             /* 0026c510 shadow projection onto the receivers */
@@ -1600,6 +1612,15 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     if (!strcmp(argv[*i], "--envate") && *i + 1 < argc) { extern int ff12_envate; ff12_envate = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--envsc") && *i + 1 < argc) { extern int ff12_envsc; ff12_envsc = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--hrep") && *i + 1 < argc) { extern int ff12_hrep; ff12_hrep = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--nchar") && *i + 1 < argc) { extern int ff12_nchar_opt; ff12_nchar_opt = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--ncharvt") && *i + 1 < argc) { extern int ff12_ncharvt[2]; const char *s = argv[++*i], *k = strchr(s, ',');
+        ff12_ncharvt[0] = atoi(s) + 1; ff12_ncharvt[1] = k ? atoi(k + 1) : 0; return 1; }
+    if (!strcmp(argv[*i], "--nchartex") && *i + 1 < argc) { extern int ff12_nchartex_opt; ff12_nchartex_opt = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--ncharjoin") && *i + 1 < argc) { extern int ff12_ncharjoin_opt; ff12_ncharjoin_opt = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--ncharring") && *i + 1 < argc) { extern int ff12_ncharring_opt; ff12_ncharring_opt = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--ncharwords") && *i + 1 < argc) { extern int ff12_ncharwords_opt; ff12_ncharwords_opt = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--ncharpal") && *i + 1 < argc) { extern int ff12_ncharpal_opt; ff12_ncharpal_opt = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--ncharx") && *i + 1 < argc) { ff12_ncharx_opt = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--cchar") && *i + 1 < argc) { ff12_cchar_opt = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--ccharmb") && *i + 1 < argc) { ff12_cchar_mb = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--cchar3") && *i + 1 < argc) { ff12_cchar3_opt = atoi(argv[++*i]); return 1; }
