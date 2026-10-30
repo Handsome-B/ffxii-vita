@@ -21,6 +21,7 @@
  *   8: relaxed (not exact): the micro program's matrix products with NEON's arithmetic (micro_neon; host: micro_rn,
  *     its C model). With 2: the bone array's words that differ from the original's, by ulps (the run continues on
  *     the relaxed results). 16 (Vita): the NEON code compared with the C model under RN + FZ (the first 20000 bones). */
+#include "ff12_defaults.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -39,7 +40,7 @@ int ff12_nanim_mode(void)
 {
     if (a_state >= 0) return a_state;
     const char *e = getenv("FF12_NANIM");
-    int m = ff12_nanim_opt >= 0 ? ff12_nanim_opt : e ? atoi(e) : 0;
+    int m = ff12_nanim_opt >= 0 ? ff12_nanim_opt : e ? atoi(e) : FF12_DEF_NANIM;
     a_state = m < 0 ? 0 : m;
 #ifdef HLE_VITA
     if (a_state & 2) a_state &= ~2;
