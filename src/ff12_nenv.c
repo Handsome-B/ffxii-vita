@@ -37,7 +37,7 @@ int ff12_nenv_mode(void)
 {
     if (n_state >= 0) return n_state;
     const char *e = getenv("FF12_NENV");
-    int m = ff12_nenv_opt >= 0 ? ff12_nenv_opt : e ? atoi(e) : 0;
+    int m = ff12_nenv_opt >= 0 ? ff12_nenv_opt : e ? atoi(e) : FF12_DEF_NENV;
     if (m > 0 && (ff12_cenv_mode() != 1 || ff12_cenvn_mode() != 1)) {
         LOG("NENV: --nenv %d needs --cenv 1 --cenvn 1 (the mesh and texture caches): off\n", m);
         m = 0;

@@ -257,7 +257,7 @@ static const uint8_t *hptr(uint32_t a, uint32_t n)
 
 /* n quadwords from guest s to guest d as LQ / SQ move them (each address's quadword): one host copy when both lie in
    guest RAM (what rtx_lq / rtx_sq read and write there), else quadword by quadword through them */
-int ff12_nvis = 0;                                  /* --nvis (below) */
+int ff12_nvis = FF12_DEF_NVIS;                                  /* --nvis (below) */
 static inline void qcopyn(R5900Ctx *c, uint32_t d, uint32_t s, uint32_t n)
 {
     d &= ~15u; s &= ~15u;
