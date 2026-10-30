@@ -25,6 +25,9 @@
 #define FF12_DEF_INTAKEMB     8    /* --intakemb     FF12_INTAKE_MB (was 16) */
 #ifndef HLE_VITA
 #define FF12_DEF_NENV         0    /* --nenv (Vita: 1) */
+#define FF12_DEF_NCHAR        0    /* --nchar (Vita: 1) */
+#define FF12_DEF_NCHARTEX     0    /* --nchartex (Vita: 1) */
+#define FF12_DEF_NCHARRING    1    /* --ncharring (Vita: 0) */
 #define FF12_DEF_NVIS         0    /* --nvis (Vita: 6) */
 #define FF12_DEF_NATX         0    /* --natx         (crowdee: generated locals-mode natives of hot EE functions; exact) */
 #define FF12_DEF_BCEXT        0    /* --bcext        (field: env cull box codes by the clip forms' extents; exact) */
@@ -155,6 +158,9 @@
 #define FF12_DEF_NATX         1    /* --natx (device golden 4 3 rounds: crowds 41.4 -> 42.6 / 39.8 -> 41.2 %, field +1 %; golden 2 neutral; device check 1.38 M calls 0 different) */
 #define FF12_DEF_NENV         1    /* --nenv (device g4/g2 3 rounds: field 52.2 -> 58.0 %, East Gate +6.9 %, town +6.3 %, g2 bridge CS +9.9 %, fight +5.6 %) */
 #define FF12_DEF_NVIS         6    /* --nvis (with --nenv 1 in the A/B above) */
+#define FF12_DEF_NCHAR        1    /* --nchar (device g4, 3 B runs vs main 4be8a20 baselines: crowds 44.4 -> 50.2 %, 42.8 -> 48.2 %; g2 opening +10 %, fight +6.6 %) */
+#define FF12_DEF_NCHARTEX     1    /* --nchartex (with --nchar 1 above) */
+#define FF12_DEF_NCHARRING    0    /* --ncharring (with --nchar 1 above) */
 #else
 #define FF12_DEF_DMAOFF       0
 #define FF12_DEF_RCLIP        0

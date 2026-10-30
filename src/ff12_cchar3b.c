@@ -279,7 +279,7 @@ void ff12_cchar3b_emit_chain(const uint8_t *q, uint32_t nq, uint32_t ea)
     if (rbsr < 0x1000u || hi > hle_ram_end || (rbor & 15u)) { lo = 0; hi = 0; }
     if (hi && at + 16u * nq > hi) at = lo;
     static int noring = -1;                        /* (--nchar: FF12_NCHARRING=0 / --ncharring 0: the chain not copied into the ring) */
-    if (noring < 0) { extern int ff12_ncharring_opt; const char *e = getenv("FF12_NCHARRING"); noring = !(ff12_ncharring_opt >= 0 ? ff12_ncharring_opt : e ? atoi(e) : 1); }
+    if (noring < 0) { extern int ff12_ncharring_opt; const char *e = getenv("FF12_NCHARRING"); noring = !(ff12_ncharring_opt >= 0 ? ff12_ncharring_opt : e ? atoi(e) : FF12_DEF_NCHARRING); }
     if (!noring && hi && at + 16u * nq <= hi) memcpy(hle_ram + at, q, 16u * (size_t)nq);
     else at = 0;
     const uint8_t *base = at ? hle_ram + at : q;

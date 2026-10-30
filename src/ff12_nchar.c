@@ -19,6 +19,7 @@
  * --ncharx N (MEASUREMENT ONLY, default 0, changes the picture): bit 0: fn_0019e198 called from fn_001a01d0 returns at
  *   once; bit 1: fn_001a01d0 returns at once; bit 2: the shadow casters' builder calls return at once; with --nchar 1:
  *   bit 3 the texture / CLUT uploads left out of the chain, bit 4 no record at all (the native builder still runs). */
+#include "ff12_defaults.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -47,7 +48,7 @@ static int nchartex(void)
 {
     if (nt_mode >= 0) return nt_mode;
     const char *e = getenv("FF12_NCHARTEX");
-    nt_mode = ff12_nchartex_opt >= 0 ? ff12_nchartex_opt : e ? atoi(e) : 0;
+    nt_mode = ff12_nchartex_opt >= 0 ? ff12_nchartex_opt : e ? atoi(e) : FF12_DEF_NCHARTEX;
     int ff12_cenvn_mode(void);
     if (nt_mode && !ff12_cenvn_mode()) { LOG("NCHAR: --nchartex needs --cenvn 1: off\n"); nt_mode = 0; }
     if (nt_mode) LOG("NCHAR: --nchartex %d: character textures native (decoded once, named by their pixels and CLUT; no "
@@ -142,7 +143,7 @@ int ff12_nchar_mode(void)
 {
     if (n_state >= 0) return n_state;
     const char *e = getenv("FF12_NCHAR");
-    int m = ff12_nchar_opt >= 0 ? ff12_nchar_opt : e ? atoi(e) : 0;
+    int m = ff12_nchar_opt >= 0 ? ff12_nchar_opt : e ? atoi(e) : FF12_DEF_NCHAR;
     n_state = m <= 0 ? 0 : m >= 2 ? 2 : 1;
     { const char *j = getenv("FF12_NCHARJOIN"); ff12_nchar_k4join = n_state == 1 && (ff12_ncharjoin_opt >= 0 ? ff12_ncharjoin_opt : j ? atoi(j) : 1); }
 #ifdef HLE_VITA
