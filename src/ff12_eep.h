@@ -24,6 +24,7 @@
 
 #include <stdint.h>
 
+extern int ff12_eep_loops;                         /* --eeprofloops N: the top N loop addresses (the back-edge position now) */
 extern int ff12_eep_top;                           /* --eeproftop N: own-time functions listed (default 40) */
 extern int ff12_eep_hz;                            /* --eeprof N (0: off) */
 extern volatile uint8_t ff12_eep_wait;             /* the game thread waits: 1 a present slot, 2 ring 1 room, 3 a store */
@@ -65,7 +66,13 @@ extern volatile uint8_t ff12_eep_sub;
 #define EEP_S_NCH_HELP 28                          /* its guest helper calls */
 #define EEP_S_NCH_REC 29                           /* the record's build */
 #define EEP_S_NCH_PUT 30                           /* the record's hand-on (ring 1 put) */
-#define EEP_NSUB 31
+#define EEP_S_NA_HEAD 31                           /* --nanim: the bone loop: order list, parent, the previous bone's stores */
+#define EEP_S_NA_LOAD 32                           /* its inputs (and their clamp test) */
+#define EEP_S_NA_MATH 33                           /* its products */
+#define EEP_S_NA_ANIM 34                           /* --nanim: the animation sampling (native, own code) */
+#define EEP_S_NA_GUEST 35                          /* --nanim: the animation's guest calls (key decoders, bone set-up) */
+#define EEP_S_NA_EUL 36                            /* --nanim: the animation's Euler sin / cos, micro call, deferred stores */
+#define EEP_NSUB 37
 #define EEP_SUB(x) uint8_t eep_sub_prev_ = ff12_eep_sub; ff12_eep_sub = (x)
 #define EEP_SUB_END() (ff12_eep_sub = eep_sub_prev_)
 void ff12_eep_open(long long from);                /* (Vita) a --gsprog window opens / closes (ff12_gsp_tick) */

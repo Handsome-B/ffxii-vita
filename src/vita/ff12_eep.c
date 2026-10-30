@@ -254,7 +254,9 @@ static void report(void)
                                             "chunk note", "transfer here", "REF cache", "ring copy", "ring wait / wake",
                                             "set-up", "items", "transforms", "LOD", "billboards", "animated", "packets",
                                             "box codes", "sends", "last group", "begin", "textures", "meshes", "items", "record", "side effects",
-                                            "nchar build", "nchar helpers", "nchar record", "nchar put"};
+                                            "nchar build", "nchar helpers", "nchar record", "nchar put",
+                                            "nanim head", "nanim load", "nanim math", "nanim anim",
+                                            "nanim guest", "nanim euler"};
         int ns[EEP_NSUB] = {0}, nn[EEP_NSUB] = {0};
         for (int i = 0; i < nsmp; i++) {
             if (smp[i].zone == 6 && smp[i].sub < EEP_S_NC_SETUP) ns[smp[i].sub]++;
@@ -323,6 +325,25 @@ static void report(void)
         if (!pass && (int)shown < nsmp)
             LOG("GSPROG f%lld EEPROF excl (rest): %u (%.1f%%) %.2f ms/frame\n", w_from, (unsigned)(nsmp - shown),
                 100.0 * (nsmp - shown) / nsmp, (nsmp - shown) * per);
+    }
+    if (ff12_eep_loops > 0) {                      /* --eeprofloops N: the loop now (a back-edge's position), top N */
+        static uint32_t lk[4096], ln[4096];
+        memset(lk, 0, sizeof lk); memset(ln, 0, sizeof ln);
+        for (int i = 0; i < nsmp; i++) {
+            uint32_t a = smp[i].a[0];
+            if (!a) continue;
+            uint32_t h = (a * 2654435761u) >> 20;
+            for (int q = 0; q < 4096; q++, h = (h + 1) & 4095u)
+                if (lk[h] == a || !lk[h]) { lk[h] = a; ln[h]++; break; }
+        }
+        for (int k = 0; k < ff12_eep_loops; k++) {
+            int b = -1;
+            for (int q = 0; q < 4096; q++) if (ln[q] && (b < 0 || ln[q] > ln[b])) b = q;
+            if (b < 0) break;
+            LOG("GSPROG f%lld EEPROF loop %08x (fn_%08x): %u (%.2f ms/frame)\n", w_from, (unsigned)lk[b],
+                (unsigned)fn_of(lk[b]), (unsigned)ln[b], ln[b] * per);
+            ln[b] = 0;
+        }
     }
     for (int r = 0; r < NROOT; r++)
         LOG("GSPROG f%lld EEPROF root fn_%08x: innermost %d (%.2f ms/frame), inclusive %d (%.2f ms/frame)\n", w_from,

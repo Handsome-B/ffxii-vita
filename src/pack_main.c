@@ -796,6 +796,7 @@ static void vif_vblank(uint64_t frame)
     if (ff12_cenv_mode()) ff12_cenv_stats();
     if (ff12_cchar_mode()) ff12_cchar_stats();
     { void ff12_nchar_stats(void); ff12_nchar_stats(); }
+    { void ff12_nanim_stats(void); ff12_nanim_stats(); }
     ff12_cchar3_stats();
     if (ff12_gs_fwd) ff12_to_frame(prev, frame);
     else if (ff12_gsp_on) {                        /* (--gsprog on the host: the vblank block's own row) */
@@ -1552,6 +1553,7 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     if (!strcmp(argv[*i], "--gpuprof") && *i + 1 < argc) { ff12_gsp_gpuprof = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--eeprof") && *i + 1 < argc) { ff12_eep_hz = atoi(argv[++*i]); return 1; }   /* (Vita, ff12_eep.h) */
     if (!strcmp(argv[*i], "--eeproftop") && *i + 1 < argc) { ff12_eep_top = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--eeprofloops") && *i + 1 < argc) { ff12_eep_loops = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--spufast") && *i + 1 < argc) { extern int hle_x_set(const char *, int); hle_x_set("spufast", atoi(argv[++*i])); return 1; }   /* (core hle_spu2.c: x_spufast) */
     if (!strcmp(argv[*i], "--gfxspin") && *i + 1 < argc) { ff12_gfxq_spin = atoi(argv[++*i]); return 1; }   /* (vita/ff12_gfxq.c) */
     if (!strcmp(argv[*i], "--gfxqkb") && *i + 1 < argc) { ff12_gfxq_kb = atoi(argv[++*i]); return 1; }   /* (vita/ff12_gfxq.c) */
@@ -1620,6 +1622,8 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     if (!strcmp(argv[*i], "--ncharring") && *i + 1 < argc) { extern int ff12_ncharring_opt; ff12_ncharring_opt = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--ncharwords") && *i + 1 < argc) { extern int ff12_ncharwords_opt; ff12_ncharwords_opt = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--ncharpal") && *i + 1 < argc) { extern int ff12_ncharpal_opt; ff12_ncharpal_opt = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--nanim") && *i + 1 < argc) { extern int ff12_nanim_opt; ff12_nanim_opt = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--nanimpf") && *i + 1 < argc) { extern int ff12_nanim_pf; ff12_nanim_pf = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--ncharx") && *i + 1 < argc) { ff12_ncharx_opt = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--cchar") && *i + 1 < argc) { ff12_cchar_opt = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--ccharmb") && *i + 1 < argc) { ff12_cchar_mb = atoi(argv[++*i]); return 1; }
