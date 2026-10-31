@@ -100,7 +100,8 @@
 #define FF12_DEF_RBDEFER     0
 #endif
 #ifdef HLE_VITA                    /* --dofrt        FF12_DOFRT (the DOF downsample into a private target; exact by */
-#define FF12_DEF_DOFRT       1    /* FF12_DOFRT_CHECK; 2026-10-27 device golden 3 f2700 / f7500 -19 / -18 %, 16 shots */
+#define FF12_DEF_DOFRT       2    /* FF12_DOFRT_CHECK; 2026-10-27 device golden 3 f2700 / f7500 -19 / -18 %, 16 shots; */
+                                  /* 2 since 2026-10-31: native bilinear DOF, user: looks way better, speed equal */
 #else                             /* identical; the host keeps 0) */
 #define FF12_DEF_DOFRT       0
 #endif
