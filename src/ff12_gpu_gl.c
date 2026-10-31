@@ -110,6 +110,8 @@ static GLuint prog_g, prog_n, prog_n2, prog_r;   /* (prog_r: --glyphbatch, the c
 static GLuint prog_a;                              /* --clutatlas: the palette atlas row per vertex */
 static GLuint prog_ra;                             /* --glyphbatch 2: both (the row in the rectangle's high bits) */
 static GLuint prog_c;                              /* --cchar: render mode 2's shader with the skinning in front */
+static GLuint prog_d;                              /* --dofrt 2: the depth of field's shader (BeDraw.dof) */
+static GLint ud_scale, ud_tex, ud_tsize, ud_toff, ud_mode, ud_dof, ud_dmode;
 static GLint loc[7][15], un_m[4], un_cs, un_par, un_xf, u2_m[4], u2_l[6], u2_k[7], u2_par, u2_xf;
 static GLint uc_m[4], uc_l[6], uc_k[7], uc_par, uc_xf, uc_skin, uc_pal;
 static void use_prog(int native)
@@ -359,6 +361,32 @@ int be_init(void)
             }
             LOG("GPU: per-vertex clamp + palette atlas shaders (--glyphbatch 2) %s\n", prog_ra ? "ready" : "NOT available");
         }
+    }
+    {   /* --dofrt 2: the depth of field's fragment shader with the GS vertex shader (optional; compiled when asked for) */
+        extern int ff12_gpu_dofrt_on(void);
+        extern int ff12_dofrt;
+        GLuint vd = ff12_gpu_dofrt_on() && ff12_dofrt == 2 ? compile(VS_TYPE, vsrc) : 0;
+        GLuint fd = vd ? compile(FS_TYPE, fs_dof_src) : 0;
+        if (vd && fd) {
+            prog_d = glCreateProgram();
+            glAttachShader(prog_d, vd);
+            glAttachShader(prog_d, fd);
+            glBindAttribLocation(prog_d, a_pos, "a_pos");
+            glBindAttribLocation(prog_d, a_col, "a_col");
+            glBindAttribLocation(prog_d, a_stq, "a_stq");
+            glBindAttribLocation(prog_d, a_w, "a_w");
+            glLinkProgram(prog_d);
+            GLint okd = 0;
+            glGetProgramiv(prog_d, GL_LINK_STATUS, &okd);
+            if (!okd) prog_d = 0;
+            else {
+                ud_scale = glGetUniformLocation(prog_d, "u_scale"); ud_tex = glGetUniformLocation(prog_d, "u_tex");
+                ud_tsize = glGetUniformLocation(prog_d, "u_tsize"); ud_toff = glGetUniformLocation(prog_d, "u_toff");
+                ud_mode = glGetUniformLocation(prog_d, "u_mode"); ud_dof = glGetUniformLocation(prog_d, "u_dof");
+                ud_dmode = glGetUniformLocation(prog_d, "u_dmode");
+            }
+        }
+        if (vd) LOG("GPU: depth of field shader (--dofrt 2) %s\n", prog_d ? "ready" : "NOT available");
     }
     u_scale = glGetUniformLocation(prog, "u_scale");
     u_tsize = glGetUniformLocation(prog, "u_tsize");
@@ -662,6 +690,47 @@ void be_draw_char(const BeDraw *d, const BeNative2 *u, const VtxC *arena, const 
     du2 = NULL; dvc = NULL; dsub = NULL; dnsub = 0;
 }
 int be_shuffle_ok(void) { return 0; }             /* (OpenGL ES 2 reads no target in a fragment shader) */
+int be_dof_ok(void) { return prog_d != 0; }
+/* --dofrt 2 (BeDraw.dof): its own program, no depth, the texture sampled bilinear for this draw */
+static void dof_draw(const BeDraw *d, const Vtx *v, int n, const uint16_t *idx, int ni)
+{
+    BeRt *r = d->rt;
+    if (!prog_d || (!d->tex_rt && !d->tex) || d->tex_rt == r) return;
+    glBindFramebuffer(GL_FRAMEBUFFER, r->fbo);
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, 0);
+    if (st_on > 0) {
+        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_STENCIL_ATTACHMENT, GL_RENDERBUFFER, 0);
+        glDisable(GL_STENCIL_TEST);
+    }
+    glDisable(GL_DEPTH_TEST);
+    glDepthMask(GL_FALSE);
+    glViewport(0, 0, r->w, r->h);
+    glEnable(GL_SCISSOR_TEST);
+    glScissor(d->sx, d->sy, d->sw, d->sh);
+    glColorMask((d->cmask & 1) != 0, (d->cmask & 2) != 0, (d->cmask & 4) != 0, (d->cmask & 8) != 0);
+    glUseProgram(prog_d);
+    if (d->blend) {
+        glEnable(GL_BLEND);
+        glBlendEquationSeparate(d->beq == BE_REVSUB ? GL_FUNC_REVERSE_SUBTRACT : GL_FUNC_ADD, GL_FUNC_ADD);
+        glBlendFuncSeparate(bf(d->bsrc), bf(d->bdst), GL_ONE, GL_ZERO);
+    } else glDisable(GL_BLEND);
+    glUniform2f(ud_scale, 2.0f / (float)r->w, 2.0f / (float)r->h);
+    glUniform1i(ud_tex, 0);
+    glUniform4fv(ud_tsize, 1, d->tsize);
+    glUniform4fv(ud_toff, 1, d->toff);
+    glUniform4fv(ud_mode, 1, d->mode);
+    glUniform4fv(ud_dof, 9, d->dofu);
+    glUniform1f(ud_dmode, (float)d->dof);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, d->tex_rt ? d->tex_rt->tex : d->tex->tex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    set_attribs(v);
+    if (idx) glDrawElements(GL_TRIANGLES, ni, GL_UNSIGNED_SHORT, idx);
+    else glDrawArrays(GL_TRIANGLES, 0, n);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+}
 int be_rv_ok(void) { return prog_r != 0; }
 int be_atl_ok(void) { return prog_a != 0; }
 int be_rvatl_ok(void) { return prog_ra != 0; }
@@ -705,6 +774,7 @@ static void draw_any(const BeDraw *d, const Vtx *v, int n, const VtxN *vn, const
                 v0 ? *(const uint32_t *)&v0->q : 0, v0 ? *(const uint32_t *)&v0->w : 0);
         }
     }
+    if (d->dof && !u && !du2 && !dvc) { dof_draw(d, v, n, idx, ni); return; }   /* (--dofrt 2) */
     use_prog(dvc ? 5 : du2 ? 2 : u ? 1 : d->rv ? (d->atl && prog_ra ? 6 : 3) : d->atl && prog_a ? 4 : 0);
     BeRt *r = d->rt;
     glBindFramebuffer(GL_FRAMEBUFFER, r->fbo);

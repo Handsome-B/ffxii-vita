@@ -481,4 +481,66 @@ static int __attribute__((unused)) rv_sub(char *o, size_t cap, const char *s, co
     return 1;
 }
 
+/* --dofrt 2 (BeDraw.dof): the depth of field's own shaders; the texture is bound with a BILINEAR sampler (the GS's
+   TEX1 61 on its downsample and composite). dof 1, the downsample: the GS's S / Q, T / Q mapping clamped to u_dof[0]
+   (texel units), the texel as it is (a render target's alpha stays in its / 128 domain). dof 2, the composite: v_stq.xy
+   is the GS pixel; per tap k the texel (p - u_dof[k].xy) * u_dof[8].xy where p is inside u_dof[4 + k] (x0 y0 x1 y1),
+   lerped in by its alpha (/ 128 domain: As / 128); out: the sum S, alpha the product P of the (1 - a)s, for the blend
+   ONE, SRC_ALPHA: Cd * P + S = the 4 GS steps (Cs - Cd) * As + Cd in order (no per-step rounding) */
+static const char *const fs_dof_src __attribute__((unused)) =
+    "#ifdef GL_ES\nprecision highp float;\n#endif\n"
+    "uniform sampler2D u_tex;\n"
+    "uniform vec4 u_tsize;\n"
+    "uniform vec4 u_toff;\n"
+    "uniform vec4 u_mode;\n"
+    "uniform vec4 u_dof[9];\n"
+    "uniform float u_dmode;\n"
+    "varying vec4 v_col;\n"
+    "varying vec3 v_stq;\n"
+    "void main() {\n"
+    "  if (u_dmode < 1.5) {\n"
+    "    vec2 uv = u_mode.z > 0.5 ? v_stq.xy : v_stq.xy / v_stq.z * u_tsize.xy;\n"
+    "    uv = clamp(uv, u_dof[0].xy, u_dof[0].zw);\n"
+    "    gl_FragColor = texture2D(u_tex, (uv + u_toff.xy) / u_tsize.zw);\n"
+    "  } else {\n"
+    "    vec2 p = v_stq.xy;\n"
+    "    vec3 s = vec3(0.0);\n"
+    "    float pr = 1.0;\n"
+    "    for (int k = 0; k < 4; k++) {\n"
+    "      vec4 o = u_dof[k], r = u_dof[4 + k];\n"
+    "      vec4 t = texture2D(u_tex, (p - o.xy) * u_dof[8].xy * u_dof[8].zw);\n"
+    "      float a = (p.x >= r.x && p.y >= r.y && p.x < r.z && p.y < r.w) ? t.a : 0.0;\n"
+    "      s = mix(s, t.rgb, a);\n"
+    "      pr *= 1.0 - a;\n"
+    "    }\n"
+    "    gl_FragColor = vec4(s, pr);\n"
+    "  }\n"
+    "}\n";
+/* the same for sceGxm (Cg; the GS vertex shader's outputs; compiled as shader variants V_DOF 1 / 2) */
+static const char *const fs_dof1_gxm __attribute__((unused)) =
+    "float4 main(float4 v_col : TEXCOORD0, float3 v_stq : TEXCOORD1, float3 v_pix : TEXCOORD2,\n"
+    "            uniform sampler2D u_tex, uniform float4 u_tsize, uniform float4 u_toff, uniform float4 u_mode,\n"
+    "            uniform float4 u_dof[9]) : COLOR {\n"
+    "  float2 uv = v_stq.xy;\n"
+    "  if (u_mode.z < 0.5) uv = v_stq.xy / v_stq.z * u_tsize.xy;\n"
+    "  uv = clamp(uv, u_dof[0].xy, u_dof[0].zw);\n"
+    "  return tex2D(u_tex, (uv + u_toff.xy) / u_tsize.zw);\n"
+    "}\n";
+static const char *const fs_dof2_gxm __attribute__((unused)) =
+    "float4 main(float4 v_col : TEXCOORD0, float3 v_stq : TEXCOORD1, float3 v_pix : TEXCOORD2,\n"
+    "            uniform sampler2D u_tex, uniform float4 u_dof[9]) : COLOR {\n"
+    "  float2 p = v_stq.xy;\n"
+    "  float3 s = float3(0.0, 0.0, 0.0);\n"
+    "  float pr = 1.0;\n"
+    "  for (int k = 0; k < 4; k++) {\n"
+    "    float4 o = u_dof[k];\n"
+    "    float4 r = u_dof[4 + k];\n"
+    "    float4 t = tex2D(u_tex, (p - o.xy) * u_dof[8].xy * u_dof[8].zw);\n"
+    "    float a = (p.x >= r.x && p.y >= r.y && p.x < r.z && p.y < r.w) ? t.a : 0.0;\n"
+    "    s = lerp(s, t.rgb, a);\n"
+    "    pr = pr * (1.0 - a);\n"
+    "  }\n"
+    "  return float4(s, pr);\n"
+    "}\n";
+
 #endif

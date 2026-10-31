@@ -222,6 +222,7 @@ static SceGxmShaderPatcherId fs_id;
 typedef struct {
     SceGxmShaderPatcherId id;
     const SceGxmProgramParameter *tsize, *toff, *mode, *clamp, *atest, *afix, *palon, *sc, *prtsz;
+    const SceGxmProgramParameter *dof;             /* (--dofrt 2's u_dof[9]) */
     int s_tex, s_pal, s_pidx, s_prt;               /* sampler resource indices (-1: unused) */
     int fast;                                      /* --gxmcache 1: the uniforms written directly (offsets checked) */
     int16_t o_tsize, o_toff, o_mode, o_clamp, o_atest, o_afix, o_palon, o_sc;   /* their offsets (floats; -1: unused) */
@@ -334,6 +335,7 @@ extern int ff12_gpu_fsvar;                         /* --fsvar 0: the uber shader
    shader's wrap makes a jump at every repeat: the smallest level there). Texel for texel the same at level 0 (the
    texture's size is a power of two, TEX0's) */
 #define V_MIP (1ull << 40)
+#define V_DOF(x) ((uint64_t)(x) << 41)              /* --dofrt 2 (BeDraw.dof 1 / 2): the depth of field's own shaders */
 /* --hrep (BeDraw.hrep): the same without mips - REPEAT axes wrapped by the sampler (a copy of the texture's control
    words with REPEAT addressing; hrep_ok: a power of two, sampled at its own size, no offset). Exact: uv is an integer
    texel number, (uv + 0.5) / n wraps to texel uv mod n */
@@ -370,6 +372,7 @@ static uint64_t variant_of(const BeDraw *d, const float *atest, int op, int cmas
 {
     uint64_t v = 0;
     if (d->shuf) return V_OP(3);                   /* the channel shuffle in place (nothing else of the state) */
+    if (d->dof) return V_DOF((uint64_t)(d->dof & 3));   /* (--dofrt 2: its shader; no scissor test, no alpha test) */
     if (d->env && ff12_envdiag == 3) return V_MIN; /* (diagnostic) */
     if (!(d->sx <= 0 && d->sy <= 0 && d->sx + d->sw >= d->rt->w && d->sy + d->sh >= d->rt->h) &&
         !(d->env && ff12_envdiag == 6) && !rclip_ok(d) && !d->scin) v |= V_SC;   /* (--envsc: proven inside) */   /* (--envdiag 6, diagnostic: the env without its
@@ -411,6 +414,7 @@ static void variant_src(char *buf, uint64_t v)
 {
     char *o = buf;
     int op = (int)((v >> 19) & 3);
+    if (v & V_DOF(3)) { cat(&o, ((v >> 41) & 3) == 1 ? fs_dof1_gxm : fs_dof2_gxm); return; }   /* (--dofrt 2) */
     if (v & V_MIN) {                               /* --envdiag 3 (diagnostic): the vertex colour only */
         cat(&o, "float4 main(float4 v_col : TEXCOORD0, float3 v_stq : TEXCOORD1, float3 v_pix : TEXCOORD2) : COLOR {\n"
                 "  return float4(floor(v_col.rgb) / 255.0, 0.5);\n}\n");
@@ -634,6 +638,8 @@ static void fs_params(Fs *f, const SceGxmProgram *p)
         if (qs[i] && *os[i] < 0) f->fast = 0;
     }
     if (f->prtsz) f->fast = 0;                     /* (--gpureint's u_prtsz: set_uniforms_fast does not write it) */
+    f->dof = param_opt(p, "u_dof");
+    if (f->dof) f->fast = 0;                       /* (--dofrt 2: nor u_dof) */
 }
 
 static const Fs *uber_for(uint64_t v)
@@ -1682,6 +1688,7 @@ static void set_uniforms(const BeDraw *d, const float *atest, const Fs *f, const
     if (f->afix) sceGxmSetUniformDataF(fb, f->afix, 0, 1, &d->afix);
     if (f->palon) sceGxmSetUniformDataF(fb, f->palon, 0, 1, &d->palon);
     if (f->prtsz) sceGxmSetUniformDataF(fb, f->prtsz, 0, 4, d->prtsz);
+    if (f->dof && d->dofu) sceGxmSetUniformDataF(fb, f->dof, 0, 36, d->dofu);
     if (f->sc) {
         float s[4] = {(float)d->sx, (float)d->sy, (float)(d->sx + d->sw), (float)(d->sy + d->sh)};
         if (d->sx <= 0 && d->sy <= 0 && d->sx + d->sw >= d->rt->w && d->sy + d->sh >= d->rt->h) s[0] = -1.0f;   /* all */
@@ -2009,7 +2016,15 @@ static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint1
         vp_cur = vpc; gc.fp = NULL;
     }
     if (cp) { tx = &cp->tex; cp->use = ep_cur; }
-    else if (d->tex_rt) { if (d->tex_rt != r) { tx = &d->tex_rt->tex; d->tex_rt->use = ep_cur; } }
+    else if (d->tex_rt) {
+        if (d->tex_rt != r) { tx = &d->tex_rt->tex; d->tex_rt->use = ep_cur; }
+        if (d->dof && tx != &dummy_tex) {          /* (--dofrt 2: its control words with a bilinear sampler) */
+            txr = *tx;
+            sceGxmTextureSetMinFilter(&txr, SCE_GXM_TEXTURE_FILTER_LINEAR);
+            sceGxmTextureSetMagFilter(&txr, SCE_GXM_TEXTURE_FILTER_LINEAR);
+            tx = &txr;
+        }
+    }
     else if (d->tex) {
         tx = d->mip && d->tex->mips > 1 && !d->rv ? &d->tex->texm : &d->tex->tex;   /* (--envmip: V_MIP's) */
         if (tx == &d->tex->tex && hrep_ok(d)) {    /* (--hrep: its control words with REPEAT addressing) */
@@ -2392,6 +2407,15 @@ int be_native2_ok(void) { return vprog_n2 != NULL; }
 int be_rv_ok(void) { return vprog_r != NULL; }   /* --glyphbatch: the per-vertex clamp shaders compiled at init */
 int be_atl_ok(void) { return vprog_a != NULL; }
 int be_rvatl_ok(void) { return vprog_ra != NULL; }   /* --glyphbatch 2 */
+int be_dof_ok(void)                                /* --dofrt 2: both depth of field variants compiled (checked once) */
+{
+    static int ok = -1;
+    if (ok < 0) {
+        ok = ff12_gpu_fsvar && !is_uber(fs_for(V_DOF(1))) && !is_uber(fs_for(V_DOF(2)));
+        LOG("GPU: depth of field shaders (--dofrt 2) %s\n", ok ? "ready" : "NOT available (--dofrt 1's drawing instead)");
+    }
+    return ok;
+}
 int be_shuffle_ok(void)
 {
     static int ok = -1;

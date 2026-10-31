@@ -6283,6 +6283,132 @@ static int dof_class(const Key *k, int native, uint32_t fbp, uint32_t fbw, int f
     return 0;
 }
 
+/* ------------------------------------------------------------------ --dofrt 2: the depth of field drawn natively
+   On --dofrt 1's private target (the same recognition, dof_class), two of the effect's three phases get the GPU's own
+   drawing (be_dof_ok: the shaders compiled; else --dofrt 1's): the downsample's 8 sprites with a bilinear sampler (the
+   GS's TEX1 61; the GS-path shader samples point), and the composite's 4 tap layers x 16 sprites (4 blended full-screen
+   layers) as ONE quad whose shader takes the 4 taps (BeDraw.dof 2: blend ONE, SRC_ALPHA; the GS's 4 ALPHA 44 steps in
+   one, no per-step rounding). The taps come from the batch's own sprites (each sprite's S T -> pixel mapping; grouped by
+   offset), so the game's parameters (focus, bands, radius) need no porting; the depth bands stay the game's sprites
+   (exact: they are depth tested). The frame's alpha keeps the bands' (the GS writes the last tap's texel alpha there;
+   nothing reads it before the next frame's clear: draw log g5 f19400, the UI after it has no DATE / destination-alpha
+   blend). Not exact: bilinear vs the GS-path's point sampling, one rounding instead of four. */
+static float dof2_u[2][36];                        /* the uniforms (BeDraw.dofu) of the downsample, the composite */
+static uint64_t dof2_st[8];                        /* native downsamples, composites; fallbacks: not sprites, taps
+                                                      (more than 4 / scale), colour / blend / TFX, coverage, no shader */
+static int ff12_gpu_dof2_on(void)
+{
+    static int ok = -1;
+    if (ff12_dofrt != 2) return 0;
+    if (ok < 0) ok = be_dof_ok();
+    if (!ok) dof2_st[7]++;
+    return ok;
+}
+/* dofx 1: the downsample - set d up for the bilinear shader (drawn as the batch). dofx 2: the composite - drawn here as
+   one quad (1; 0: not taken, the batch is drawn as before) */
+static int dof2_draw(BeDraw *d, const Key *k, int dofx, const Vtx *v, int n, const uint16_t *idx, int ni, int sx0, int sy0,
+                     int sx1, int sy1, int rw, int rh)
+{
+    if (!ff12_gpu_dof2_on() || !d->tex_rt || d->tex_rt == d->rt) return 0;
+    int tfx = (int)((k->tex0 >> 35) & 3), fst = (k->prim_bits & 256) != 0, cnt = idx ? ni : n;
+    float tw = d->tsize[0], th = d->tsize[1];
+    const float eps = 1.0f / 64.0f;
+    if (tfx > 1 || cnt < 6 || cnt % 6) { dof2_st[3]++; return 0; }
+    for (int i = 0; i < cnt; i++) {               /* modulate by 128 (or decal): the texel as it is */
+        const Vtx *a = &v[idx ? idx[i] : i];
+        if (tfx == 0 && (a->c[0] != 128 || a->c[1] != 128 || a->c[2] != 128 || a->c[3] != 128)) { dof2_st[4]++; return 0; }
+    }
+    if (dofx == 1) {
+        float *u = dof2_u[0];
+        int wms = (int)(k->clamp & 3), wmt = (int)((k->clamp >> 2) & 3);
+        u[0] = wms == 2 ? (float)((k->clamp >> 4) & 1023) + 0.5f : wms == 1 ? 0.5f : -1e9f;
+        u[2] = wms == 2 ? (float)((k->clamp >> 14) & 1023) + 0.5f : wms == 1 ? tw - 0.5f : 1e9f;
+        u[1] = wmt == 2 ? (float)((k->clamp >> 24) & 1023) + 0.5f : wmt == 1 ? 0.5f : -1e9f;
+        u[3] = wmt == 2 ? (float)((k->clamp >> 34) & 1023) + 0.5f : wmt == 1 ? th - 0.5f : 1e9f;
+        d->dof = 1; d->dofu = u;
+        d->atest[0] = 0.0f; d->pass2 = 0; d->onepass = 0; d->nrun = 0; d->date = 0; d->rv = 0; d->atl = 0;
+        d->palon = 0.0f;
+        dof2_st[0]++;
+        return 0;
+    }
+    if ((k->alpha & 0xFF) != 0x44 || !(k->prim_bits & 64) || !((k->tex0 >> 34) & 1)) { dof2_st[4]++; return 0; }
+    /* the taps: per sprite (2 triangles: (x0 y0) (x1 y0) (x0 y1) | (x1 y0) (x1 y1) (x0 y1)) its pixel -> texel map */
+    float go[4][2], gr[4][4], gk[2] = {0.0f, 0.0f}, garea[4];
+    int ng = 0;
+    for (int i = 0; i < cnt; i += 6) {
+        const Vtx *a = &v[idx ? idx[i] : i], *b = &v[idx ? idx[i + 4] : i + 4];
+        const Vtx *a1 = &v[idx ? idx[i + 1] : i + 1], *a2 = &v[idx ? idx[i + 2] : i + 2];
+        if (a1->y != a->y || a1->x != b->x || a2->x != a->x || a2->y != b->y) { dof2_st[2]++; return 0; }
+        float X0 = a->x - 0.5f + eps, Y0 = a->y - 0.5f + eps, X1 = b->x - 0.5f + eps, Y1 = b->y - 0.5f + eps;
+        float qa = fst || a->q == 0.0f ? 1.0f : a->q, qb = fst || b->q == 0.0f ? 1.0f : b->q;
+        float u0 = fst ? a->s : a->s / qa * tw, v0 = fst ? a->t : a->t / qa * th;
+        float u1 = fst ? b->s : b->s / qb * tw, v1 = fst ? b->t : b->t / qb * th;
+        if (u1 == u0 || v1 == v0 || X1 <= X0 || Y1 <= Y0) { dof2_st[2]++; return 0; }
+        float kx = (X1 - X0) / (u1 - u0), ky = (Y1 - Y0) / (v1 - v0);
+        if (!gk[0]) { gk[0] = kx; gk[1] = ky; }
+        else if (fabsf(kx - gk[0]) > 1e-3f * fabsf(gk[0]) || fabsf(ky - gk[1]) > 1e-3f * fabsf(gk[1])) { dof2_st[3]++; return 0; }
+        float ox = X0 - u0 * kx, oy = Y0 - v0 * ky;
+        int g = 0;
+        while (g < ng && (fabsf(go[g][0] - ox) > 1.0f / 32 || fabsf(go[g][1] - oy) > 1.0f / 32)) g++;
+        if (g == ng) {
+            if (ng == 4) { dof2_st[3]++; return 0; }
+            go[g][0] = ox; go[g][1] = oy;
+            gr[g][0] = X0; gr[g][1] = Y0; gr[g][2] = X1; gr[g][3] = Y1;
+            garea[g] = 0.0f;
+            ng++;
+        }
+        if (X0 < gr[g][0]) gr[g][0] = X0;
+        if (Y0 < gr[g][1]) gr[g][1] = Y0;
+        if (X1 > gr[g][2]) gr[g][2] = X1;
+        if (Y1 > gr[g][3]) gr[g][3] = Y1;
+        garea[g] += (X1 - X0) * (Y1 - Y0);
+    }
+    float *u = dof2_u[1];
+    memset(u, 0, 36 * sizeof *u);
+    int qx0 = 1 << 30, qy0 = 1 << 30, qx1 = -(1 << 30), qy1 = -(1 << 30);
+    for (int g = 0; g < 4; g++) {
+        if (g >= ng) { u[16 + 4 * g] = u[17 + 4 * g] = 1e9f; u[18 + 4 * g] = u[19 + 4 * g] = -1e9f; continue; }
+        float area = (gr[g][2] - gr[g][0]) * (gr[g][3] - gr[g][1]);
+        if (fabsf(area - garea[g]) > 1.0f) { dof2_st[5]++; return 0; }   /* (the layer's sprites tile its box) */
+        /* (the toff offset folded in: texel = (p - o) / k + toff) */
+        u[4 * g] = go[g][0] - d->toff[0] * gk[0]; u[4 * g + 1] = go[g][1] - d->toff[1] * gk[1];
+        /* the pixels the GS draws: x with X0 <= x < X1 (sprites own their top and left edges) */
+        float r0 = ceilf(gr[g][0]), r1 = ceilf(gr[g][1]), r2 = ceilf(gr[g][2]), r3 = ceilf(gr[g][3]);
+        u[16 + 4 * g] = r0; u[17 + 4 * g] = r1; u[18 + 4 * g] = r2; u[19 + 4 * g] = r3;
+        if ((int)r0 < qx0) qx0 = (int)r0;
+        if ((int)r1 < qy0) qy0 = (int)r1;
+        if ((int)r2 > qx1) qx1 = (int)r2;
+        if ((int)r3 > qy1) qy1 = (int)r3;
+    }
+    u[32] = 1.0f / gk[0]; u[33] = 1.0f / gk[1]; u[34] = 1.0f / d->tsize[2]; u[35] = 1.0f / d->tsize[3];
+    if (qx0 < sx0) qx0 = sx0;                      /* the quad: the layers' union inside the scissor */
+    if (qy0 < sy0) qy0 = sy0;
+    if (qx1 > sx1 + 1) qx1 = sx1 + 1;
+    if (qy1 > sy1 + 1) qy1 = sy1 + 1;
+    if (qx0 < 0) qx0 = 0;
+    if (qy0 < 0) qy0 = 0;
+    if (qx1 > rw) qx1 = rw;
+    if (qy1 > rh) qy1 = rh;
+    dof2_st[1]++;
+    if (qx1 <= qx0 || qy1 <= qy0) return 1;
+    BeDraw e = *d;
+    e.dof = 2; e.dofu = u;
+    e.blend = 1; e.beq = BE_ADD; e.bsrc = BF_ONE; e.bdst = BF_SRC_ALPHA;
+    e.cmask &= 7;                                  /* (the frame's alpha keeps the bands') */
+    e.zb = NULL; e.depth = DT_OFF; e.zwrite = 0; e.sten = 0;
+    e.atest[0] = 0.0f; e.pass2 = 0; e.onepass = 0; e.nrun = 0; e.run = NULL; e.date = 0; e.rv = 0; e.atl = 0;
+    e.palon = 0.0f; e.pal = NULL; e.afix = -1.0f;
+    float X0 = (float)qx0, Y0 = (float)qy0, X1 = (float)qx1, Y1 = (float)qy1;
+    Vtx q[6] = {{X0, Y0, 0, {128, 128, 128, 128}, X0 - 0.5f, Y0 - 0.5f, 1, 1.0f},
+                {X1, Y0, 0, {128, 128, 128, 128}, X1 - 0.5f, Y0 - 0.5f, 1, 1.0f},
+                {X0, Y1, 0, {128, 128, 128, 128}, X0 - 0.5f, Y1 - 0.5f, 1, 1.0f},
+                {X1, Y0, 0, {128, 128, 128, 128}, X1 - 0.5f, Y0 - 0.5f, 1, 1.0f},
+                {X1, Y1, 0, {128, 128, 128, 128}, X1 - 0.5f, Y1 - 0.5f, 1, 1.0f},
+                {X0, Y1, 0, {128, 128, 128, 128}, X0 - 0.5f, Y1 - 0.5f, 1, 1.0f}};
+    be_draw(&e, q, 6);
+    return 1;
+}
+
 void ff12_gpu_flush(void)
 {
     int why = fr_cur;
@@ -6836,7 +6962,10 @@ void ff12_gpu_flush(void)
         bb_x1 = bb_y1 = 1e9f;
         if (c3_ov && c3_bbv) { bb_x0 = c3_bb[0]; bb_y0 = c3_bb[1]; bb_x1 = c3_bb[2]; bb_y1 = c3_bb[3]; }   /* (--c3) */
     } else {
-        int fxm = fxm_on() > 0 ? fxm_try(&d, k, r, bv, n, seq ? NULL : bi, seq ? n : ni, sx0, sy0, sx1, sy1) : 0;
+        int fxm = dofx && ff12_dofrt == 2 ? 0 : fxm_on() > 0 ? fxm_try(&d, k, r, bv, n, seq ? NULL : bi, seq ? n : ni, sx0, sy0, sx1, sy1) : 0;
+        if (dofx && ff12_dofrt == 2 && dof2_draw(&d, k, dofx, bv, n, seq ? NULL : bi, seq ? n : ni, sx0, sy0, sx1, sy1,
+                                                 r ? r->w : 0, r ? r->h : 0))
+            fxm = 1;                               /* --dofrt 2: the composite drawn as one quad */
         if (fxm == 1) ;                            /* --fxmemo: drawn back from the kept copy */
         else if (bv_placed) be_draw_batch(&d, bv, n, seq ? NULL : bi, seq ? n : ni, NULL);
         else if (seq) be_draw(&d, bv, n);
@@ -9241,6 +9370,12 @@ void ff12_gpu_stats(void)
             ff12_dofrt, (unsigned long long)dof_st[0], (unsigned long long)dof_st[1], (unsigned long long)dof_st[2],
             (unsigned long long)dof_st[3], (unsigned long long)dof_st[4], (unsigned long long)dof_st[5],
             (unsigned long long)dof_st[6]);
+    if (ff12_dofrt == 2)
+        LOG("GPU --dofrt 2: native downsamples %llu, composites %llu (one quad each); left to --dofrt 1's drawing: not "
+            "sprites %llu, taps / scale %llu, colour / blend / TFX %llu, layer coverage %llu, no shader %llu\n",
+            (unsigned long long)dof2_st[0], (unsigned long long)dof2_st[1], (unsigned long long)dof2_st[2],
+            (unsigned long long)dof2_st[3], (unsigned long long)dof2_st[4], (unsigned long long)dof2_st[5],
+            (unsigned long long)dof2_st[7]);
     if (gs_dofchk > 0)
         LOG("DOFCHK @frame %llu: DOF nibbles marked %llu (now %llu); covering writes %llu (nibbles cleared %llu); reads "
             "checked %llu, READS MEETING DOF PIXELS %llu (nibbles %llu); draws onto DOF pixels %llu; copies carrying "

@@ -111,6 +111,15 @@ typedef struct {
     int sten;                                      /* --dstencil: the depth buffer's stencil (zb set, be_stencil_ok):
                                                       0 untouched, no test; 1 := 1 where the depth test passes; 2 := 0
                                                       there; 3 drawn only where it is 1 (not written) */
+    /* --dofrt 2 (be_dof_ok; ff12_gpu.c dof2_*): the depth of field's own fragment shader, the texture (tex_rt) sampled
+       BILINEAR. 1 the downsample: the GS's S / Q T / Q mapping (tsize, toff, mode[2] FST) clamped to dofu[0] (u0 v0 u1
+       v1, texel units), the texel written as it is. 2 the composite, one quad for the GS's 4 tap layers: Vtx.s / .t =
+       the GS pixel x / y; tap k (0..3) samples texel ((x, y) - dofu[4k..4k+1]) * dofu[32..33], normalised by dofu[34..35],
+       where (x, y) is inside dofu[16 + 4k ..] (x0 y0 x1 y1, end exclusive); the colour out is the 4 lerps' sum S (by the
+       texels' alpha, / 128 domain) and the alpha the product P of the (1 - alpha)s: blended ONE, SRC_ALPHA it is the
+       GS's 4 ALPHA (Cs - Cd) * As + Cd steps in one */
+    int dof;
+    const float *dofu;                             /* (36 floats) */
 } BeDraw;
 extern int ff12_envdiag;                           /* --envdiag N (DIAGNOSTIC, default 0; changes the picture): one cost
                                                       removed from the env draws only (ff12_gpu.c) */
@@ -179,6 +188,7 @@ void be_draw_char(const BeDraw *d, const BeNative2 *u, const VtxC *arena, const 
                   int nsub);
 int be_char_ok(void);                              /* the character vertex shader is there */
 int be_shuffle_ok(void);
+int be_dof_ok(void);                               /* BeDraw.dof works (--dofrt 2: its shader compiled) */
 int be_stencil_ok(void);                           /* depth buffers have a stencil (--dstencil asked; BeDraw.sten) */
 int be_atl_ok(void);                               /* BeDraw.atl works (the palette atlas shaders compiled) */
 int be_rv_ok(void);                                /* BeDraw.rv works (the per-vertex clamp shaders compiled) */
