@@ -27,12 +27,22 @@
  * VU1 memory afterwards: setup's scalar writes (mem 0-2) and the mirrored pass's (mem 0, 1, 77.z) are made; the colour
  * and UV tables are left unconverted and the skinned outputs are not written (each call unpacks its own chunk).
  * Fallbacks (counted, the call goes on as native2's): no chunk key, a chunk this path cannot decode (index offsets out
- * of range, more than 8 matrices, weights not convex, ...), the bound, L2 images, no B2 (--b2 2) / no character shader.
+ * of range, more than 8 matrices (12 with --ncut 2), weights not convex, ...), the bound, L2 images, no B2 (--b2 2) / no character shader.
  *
  * --cchar 2 (host, check): everything is decoded and bounded, native2's CPU path runs and each pass's drawn triangles
  * and vertices are compared with the prediction (the triangles as unwelded vertex triples: equal when the bound held;
  * the vertices skinned on the CPU in float against native2's: position, normal, colour, S T).
- * --ccharmb N: the arena (default 2 MB). */
+ * --ccharmb N: the arena (default 2 MB).
+ * --ncut 1 (default 0; host FF12_NCUT=1; branch ncut, work/ncut/NCUT.md): a pass whose bound fails is tested the other way
+ * too - when for one of the 7 planes the largest value over the chunk (the same slot boxes) is below 0, every vertex is
+ * at w <= 0 or outside the box, native2 drops every triangle, and the pass draws nothing (its packet head still goes to
+ * the GIF; --ncharskip skips its unpack). Cutscenes build characters far off screen every frame (golden 5 hallway: 142
+ * of 336 chunk calls a frame); they took native2's CPU skinning and strip loop to draw nothing. --cchar 2 checks it
+ * ("all-out passes native2 drew nothing / DREW").
+ * --ncut 2 (bit): render mode 2's FOUR-matrix skinning images (the high-detail cutscene models; module hashes from
+ * branch vu1fx) drawn here too: VtxC keeps 4 slots (bi[3]) and 3 weights, the shader weighs the 4th by 1 - the others;
+ * calls this path does not take run the microcode translated, as before. Bit 2 also lets a chunk name up to 12
+ * palette matrices (BE_CHAR_MAXMAT, the shader's u_bpal[48]; was 8). --ncut 3 = both. */
 #ifndef FF12_CCHAR_H
 #define FF12_CCHAR_H
 

@@ -484,6 +484,7 @@ FF12_HOT int ff12_cchar3_rec(const void *rec, uint32_t nb, uint64_t frame)
     const int vc = ff12_vif1cut() & VC_C3SER;
     switch (kind) {
     case CR_C3DEF:
+        { void ff12_ncut_dbg_tick(uint64_t, int, int); if (!i) ff12_ncut_dbg_tick(frame, 0, 0); }
         memcpy(s, d, bytes);
         v[V_DEF]++;
         replay_ser(s, r->addr, r->n, frame, vc ? vs_def(i, r->off) : 0);
@@ -492,7 +493,7 @@ FF12_HOT int ff12_cchar3_rec(const void *rec, uint32_t nb, uint64_t frame)
         v[V_REF]++;
         if (!i) {                                  /* (--ncharskip: a decoded chunk the next MSCAL draws natively) */
             int ff12_cchar_skip(const uint8_t *data, uint32_t addr, uint32_t n, uint32_t off);
-            if (ff12_cchar_skip(s, r->addr, r->n, r->off)) break;
+            { void ff12_ncut_dbg_tick(uint64_t, int, int); int sk_ = ff12_cchar_skip(s, r->addr, r->n, r->off); ff12_ncut_dbg_tick(frame, 1, sk_); if (sk_) break; }
         }
         replay_ser(s, r->addr, r->n, frame, vc ? vs_get(i, r->off) : 0);
         break;

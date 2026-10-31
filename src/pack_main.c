@@ -1713,6 +1713,7 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     if (!strcmp(argv[*i], "--nchar") && *i + 1 < argc) { extern int ff12_nchar_opt; ff12_nchar_opt = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--ncharvt") && *i + 1 < argc) { extern int ff12_ncharvt[2]; const char *s = argv[++*i], *k = strchr(s, ',');
         ff12_ncharvt[0] = atoi(s) + 1; ff12_ncharvt[1] = k ? atoi(k + 1) : 0; return 1; }
+    if (!strcmp(argv[*i], "--ncut") && *i + 1 < argc) { extern int ff12_ncut_o; ff12_ncut_o = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--nchartex") && *i + 1 < argc) { extern int ff12_nchartex_opt; ff12_nchartex_opt = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--ncharjoin") && *i + 1 < argc) { extern int ff12_ncharjoin_opt; ff12_ncharjoin_opt = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--ncharring") && *i + 1 < argc) { extern int ff12_ncharring_opt; ff12_ncharring_opt = atoi(argv[++*i]); return 1; }

@@ -176,14 +176,17 @@ static const char *const vs_native2_gxm __attribute__((unused)) =
 #define VS_CHAR_SKIN_GL \
     "  vec3 q = vec3(a_pos.x * u_skin.x, a_pos.y, a_pos.z);\n" \
     "  vec3 nq = vec3(a_nrm.x * u_skin.x, a_nrm.y, a_nrm.z) * (1.0 / 32768.0);\n" \
-    "  int b0 = int(a_bi.x) * 4, b1 = int(a_bi.y) * 4, b2 = int(a_bi.z) * 4;\n" \
+    "  int b0 = int(a_bi.x) * 4, b1 = int(a_bi.y) * 4, b2 = int(a_bi.z) * 4, b3 = int(a_bi.w) * 4;\n" \
     "  vec3 w = u_skin.y < 1.5 ? vec3(1.0, 0.0, 0.0) : (u_skin.y < 2.5 ? vec3(a_w.x, a_w.y, 0.0) : a_w);\n" \
+    "  float w3 = u_skin.y > 3.5 ? 1.0 - w.x - w.y - w.z : 0.0;\n" \
     "  vec3 sp = (u_bpal[b0].xyz * q.x + u_bpal[b0 + 1].xyz * q.y + u_bpal[b0 + 2].xyz * q.z + u_bpal[b0 + 3].xyz) * w.x\n" \
     "          + (u_bpal[b1].xyz * q.x + u_bpal[b1 + 1].xyz * q.y + u_bpal[b1 + 2].xyz * q.z + u_bpal[b1 + 3].xyz) * w.y\n" \
-    "          + (u_bpal[b2].xyz * q.x + u_bpal[b2 + 1].xyz * q.y + u_bpal[b2 + 2].xyz * q.z + u_bpal[b2 + 3].xyz) * w.z;\n" \
+    "          + (u_bpal[b2].xyz * q.x + u_bpal[b2 + 1].xyz * q.y + u_bpal[b2 + 2].xyz * q.z + u_bpal[b2 + 3].xyz) * w.z\n" \
+    "          + (u_bpal[b3].xyz * q.x + u_bpal[b3 + 1].xyz * q.y + u_bpal[b3 + 2].xyz * q.z + u_bpal[b3 + 3].xyz) * w3;\n" \
     "  vec3 sn = (u_bpal[b0].xyz * nq.x + u_bpal[b0 + 1].xyz * nq.y + u_bpal[b0 + 2].xyz * nq.z) * w.x\n" \
     "          + (u_bpal[b1].xyz * nq.x + u_bpal[b1 + 1].xyz * nq.y + u_bpal[b1 + 2].xyz * nq.z) * w.y\n" \
-    "          + (u_bpal[b2].xyz * nq.x + u_bpal[b2 + 1].xyz * nq.y + u_bpal[b2 + 2].xyz * nq.z) * w.z;\n"
+    "          + (u_bpal[b2].xyz * nq.x + u_bpal[b2 + 1].xyz * nq.y + u_bpal[b2 + 2].xyz * nq.z) * w.z\n" \
+    "          + (u_bpal[b3].xyz * nq.x + u_bpal[b3 + 1].xyz * nq.y + u_bpal[b3 + 2].xyz * nq.z) * w3;\n"
 static const char *const vs_char_src __attribute__((unused)) =
     "attribute vec3 a_pos;\n"
     "attribute vec3 a_nrm;\n"
@@ -194,7 +197,7 @@ static const char *const vs_char_src __attribute__((unused)) =
     "uniform vec2 u_scale;\n"
     "uniform vec4 u_m0, u_m1, u_m2, u_m3, u_l0, u_l1, u_l2, u_l3, u_l4, u_l5, u_k0, u_k1, u_k2, u_k3, u_k4, u_k5, u_k6;\n"
     "uniform vec4 u_par, u_xf, u_skin;\n"
-    "uniform vec4 u_bpal[32];\n"
+    "uniform vec4 u_bpal[48];\n"
     "varying vec4 v_col;\n"
     "varying vec3 v_stq;\n"
     "void main() {\n"
@@ -218,7 +221,7 @@ static const char *const vs_char_gxm __attribute__((unused)) =
     "          uniform float4 u_l1, uniform float4 u_l2, uniform float4 u_l3, uniform float4 u_l4, uniform float4 u_l5,\n"
     "          uniform float4 u_k0, uniform float4 u_k1, uniform float4 u_k2, uniform float4 u_k3, uniform float4 u_k4,\n"
     "          uniform float4 u_k5, uniform float4 u_k6, uniform float4 u_par, uniform float4 u_xf, uniform float4 u_skin,\n"
-    "          uniform float4 u_bpal[32],\n"
+    "          uniform float4 u_bpal[48],\n"
     "          float4 out v_position : POSITION, float4 out v_col : TEXCOORD0, float3 out v_stq : TEXCOORD1,\n"
     "          float3 out v_pix : TEXCOORD2) {\n"
     "  float3 q = float3(a_pos.x * u_skin.x, a_pos.y, a_pos.z);\n"
@@ -226,13 +229,17 @@ static const char *const vs_char_gxm __attribute__((unused)) =
     "  int b0 = (int)a_bi.x * 4;\n"
     "  int b1 = (int)a_bi.y * 4;\n"
     "  int b2 = (int)a_bi.z * 4;\n"
+    "  int b3 = (int)a_bi.w * 4;\n"
     "  float3 w = u_skin.y < 1.5 ? float3(1.0, 0.0, 0.0) : (u_skin.y < 2.5 ? float3(a_w.x, a_w.y, 0.0) : a_w);\n"
+    "  float w3 = u_skin.y > 3.5 ? 1.0 - w.x - w.y - w.z : 0.0;\n"
     "  float3 sp = (u_bpal[b0].xyz * q.x + u_bpal[b0 + 1].xyz * q.y + u_bpal[b0 + 2].xyz * q.z + u_bpal[b0 + 3].xyz) * w.x\n"
     "            + (u_bpal[b1].xyz * q.x + u_bpal[b1 + 1].xyz * q.y + u_bpal[b1 + 2].xyz * q.z + u_bpal[b1 + 3].xyz) * w.y\n"
-    "            + (u_bpal[b2].xyz * q.x + u_bpal[b2 + 1].xyz * q.y + u_bpal[b2 + 2].xyz * q.z + u_bpal[b2 + 3].xyz) * w.z;\n"
+    "            + (u_bpal[b2].xyz * q.x + u_bpal[b2 + 1].xyz * q.y + u_bpal[b2 + 2].xyz * q.z + u_bpal[b2 + 3].xyz) * w.z\n"
+    "            + (u_bpal[b3].xyz * q.x + u_bpal[b3 + 1].xyz * q.y + u_bpal[b3 + 2].xyz * q.z + u_bpal[b3 + 3].xyz) * w3;\n"
     "  float3 sn = (u_bpal[b0].xyz * nq.x + u_bpal[b0 + 1].xyz * nq.y + u_bpal[b0 + 2].xyz * nq.z) * w.x\n"
     "            + (u_bpal[b1].xyz * nq.x + u_bpal[b1 + 1].xyz * nq.y + u_bpal[b1 + 2].xyz * nq.z) * w.y\n"
-    "            + (u_bpal[b2].xyz * nq.x + u_bpal[b2 + 1].xyz * nq.y + u_bpal[b2 + 2].xyz * nq.z) * w.z;\n"
+    "            + (u_bpal[b2].xyz * nq.x + u_bpal[b2 + 1].xyz * nq.y + u_bpal[b2 + 2].xyz * nq.z) * w.z\n"
+    "            + (u_bpal[b3].xyz * nq.x + u_bpal[b3 + 1].xyz * nq.y + u_bpal[b3 + 2].xyz * nq.z) * w3;\n"
     "  float snd = dot(sn, sn);\n"
     "  if (u_par.y > 0.5 && snd > 0.0) sn = sn * rsqrt(snd);\n"
     "  float4 p = u_m0 * sp.x + u_m1 * sp.y + u_m2 * sp.z + u_m3;\n"

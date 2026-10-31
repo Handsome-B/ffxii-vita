@@ -41,7 +41,7 @@ typedef struct {                                   /* the mode-2 vertex shader's
    the character vertex shader: the model-space position, the normal (1.15 fixed: n / 32768), the vertex colour (0..255),
    S T, the bone slots (matrices of the draw's palette) and their weights (render mode 2's skinning modules' inputs) */
 typedef struct { float x, y, z; int16_t nx, ny, nz, pad; uint8_t c[4]; float s, t; uint8_t bi[4]; float w[3]; } VtxC;
-#define BE_CHAR_MAXMAT 8                           /* palette matrices a sub-draw (the shader's u_pal: 4 columns each) */
+#define BE_CHAR_MAXMAT 12                          /* palette matrices a sub-draw (the shader's u_pal: 4 columns each) */
 typedef struct {                                   /* one chunk's pass inside a character batch */
     uint32_t i0, ni;                               /* its indices in the batch's index list */
     int nmat;                                      /* palette matrices (4 columns of 4 floats each, column-major) */

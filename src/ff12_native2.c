@@ -130,6 +130,14 @@ static int img_tabsz(void)                         /* the image tables' size: 51
 {
     return n2b4_on() & 8 ? 4096 : 512;
 }
+/* --ncut 2 (work/ncut/NCUT.md): render mode 2's images whose skinning module weighs FOUR matrices a vertex (the
+   setup and strip loop are the 14 images' own; offsets in the input's 3rd quadword, weights in the 4th; module hashes:
+   --n2b4's): drawn by --cchar's GPU form (4 slots a vertex, the 4th weight 1 - the others); when
+   --cchar does not take a call (bound, culling image, ...) --n2b4's native path runs it if on, else the microcode
+   (128: --cchar first) */
+int ff12_ncut_opt(void);
+static uint64_t b4_taken, b4_left;
+void ff12_native2_b4(uint64_t *t, uint64_t *l) { *t = b4_taken; *l = b4_left; }
 static int mode2_image(const uint8_t *micro, uint64_t img)
 {
     static struct { uint64_t img; int v; } tab[4096];
@@ -162,6 +170,13 @@ static int mode2_image(const uint8_t *micro, uint64_t img)
         static int nlog;
         if (v && nlog < 64 && ++nlog) LOG("NATIVE2: --n2b4: image %016llx taken as render mode 2 (%d matrices%s%s)\n", (unsigned long long)img,
                    v & 15, v & 16 ? ", culling strip loop" : "", v & 32 ? ", renormalising" : "");
+    }
+    if (lit && (ff12_ncut_opt() & 2)) {           /* --ncut 2: four matrices to --cchar first */
+        if ((v & 64) && (v & 15) == 4 && !(v & 16)) v |= 128;
+        else if (!v) {
+            if (fnv(micro + 8 * SKIN_A, 8 * (SKIN4_B - SKIN_A)) == H_SKIN4) v = 4 | (lit == 2 ? 16 : 0) | 128;
+            else if (lit == 1 && fnv(micro + 8 * SKIN_A, 8 * (SKIN4R_B - SKIN_A)) == H_SKIN4R) v = 4 | 32 | 128;
+        }
     }
     if (img && !tab[h].img && ntab < tsz * 7 / 8) { tab[h].img = img; tab[h].v = v; ntab++; }
     return v;
@@ -1693,7 +1708,7 @@ int ff12_native2_cchar_image(const uint8_t *micro, uint64_t img)
     mode_init();
     if (mode != 4 || !ff12_gpu_on || !ff12_gpu_native2_ok()) return 0;
     int b = mode2_image(micro, img);
-    if (!b || (b & (16 | 64))) return 0;
+    if (!b || (b & 16) || ((b & 64) && !(b & 128))) return 0;   /* (--n2b4 images: only those --ncut 2 hands to --cchar) */
     if ((b & 32) && !n2rn_on()) return 0;
     return b;
 }
@@ -1890,6 +1905,19 @@ FF12_HOT int ff12_native2_run(R5900VU0 *r, const uint8_t *micro, uint8_t *data, 
     run_kick = kick;
     np_img = img;
     int vs = mode == 4 && ff12_gpu_on && ff12_gpu_native2_ok() ? 2 : (mode == 3 || mode == 4) && ff12_gpu_on && ff12_gpu_native_ok();
+    if (bones & 128) {                             /* --ncut 2: four matrices - --cchar's GPU form, else the microcode */
+        int b = bones & 63;
+        int ok = 0;
+        if (vs == 2 && (!(b & 32) || n2rn_on())) {
+            cur_rn = (b & 32) != 0;
+            ok = ff12_cchar_run(data, b & 15, (b & 31) >> 4, kick);
+            cur_rn = 0;
+        }
+        if (ok) { b4_taken++; run_calls++; return 1; }
+        b4_left++;
+        if (!(bones & 64)) return 0;               /* (no --n2b4: the microcode) */
+        bones &= ~128;                             /* (--n2b4's native path) */
+    }
     int b4 = bones & 64;                           /* --n2b4: not handed to --cchar */
     bones &= ~64;
     if (b4) b4_calls[(bones & 15) != 4 ? 2 : (bones & 32) ? 1 : 0]++;

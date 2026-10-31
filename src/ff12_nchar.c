@@ -850,6 +850,19 @@ int ff12_nchar_build(R5900Ctx *c, void (*guest)(R5900Ctx *))
             sw_(half + 4, hs);
             nc[N_HALFQW] += np;
         }
+#ifndef HLE_VITA
+        { /* debug (host, FF12_NCUTDBG=from:to): one line per native builder call in the frames */
+            static long long dbf = -2, dbt; static u64 db_b;
+            if (dbf == -2) { const char *e = getenv("FF12_NCUTDBG"); dbf = -1; if (e) { dbf = atoll(e); const char *q = strchr(e, ':'); dbt = q ? atoll(q + 1) : dbf + 4; } }
+            if (dbf >= 0 && (long long)hle_frame >= dbf && (long long)hle_frame < dbt)
+                LOG("NCUTDBG f%llu obj %08x obj2 %08x root %08x rec %08x cont %08x lod %d var %d vsel %d t1 %u pass %u caster %u ra %08x: batches %llu qw %u kicks %u\n",
+                    (unsigned long long)hle_frame, A.obj, A.obj2, A.root, A.rec, gw(A.obj2 + 0x1d0), sbv(A.obj + 0xab), sbv(A.obj2 + 0xa9), sbv(A.obj + 0xa8),
+                    A.t1, A.pass, (gw(A.obj + 8) & 8) != 0, (u32)c->r[31].d[0], (unsigned long long)(nc[N_BATCH] - db_b), vn, h_kicks);
+            db_b = nc[N_BATCH];
+            { void ff12_ncut_dbg_counts(uint64_t *, uint64_t *, uint64_t *); uint64_t a, b, c2; ff12_ncut_dbg_counts(&a, &b, &c2);
+              if (dbf >= 0 && (long long)hle_frame >= dbf && (long long)hle_frame < dbt) LOG("NCUTDBG   (VIF1 side so far: M1 calls %llu, all out %llu, drawn %llu)\n", (unsigned long long)a, (unsigned long long)b, (unsigned long long)c2); }
+        }
+#endif
         nc[N_NATIVE]++;
         nc[N_QW] += vn;
         nc[N_KICKS] += h_kicks;

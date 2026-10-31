@@ -471,7 +471,10 @@ FF12_HOT static void mscal_body(uint32_t addr)
         if (ff12_v1p_act) ff12_v1p_prog_native();
         return;
     }
-    { void ff12_nchar_vif_translated(void); ff12_nchar_vif_translated(); }   /* (--nchartex: this model's draws need GS memory) */
+    { void ff12_nchar_vif_translated(void); ff12_nchar_vif_translated(); }
+#ifndef HLE_VITA
+    { void ff12_ncut_dbg_tr(uint64_t); static int on = -1; if (on < 0) on = getenv("FF12_NCUTDBG") != NULL; if (on) ff12_ncut_dbg_tr(img_hash); }
+#endif   /* (--nchartex: this model's draws need GS memory) */
     static int vprof = -1;                         /* debug: FF12_VU1PROF: time by program (every 600 frames) */
     if (vprof < 0) { extern int ff12_vu1prof_opt; vprof = ff12_vu1prof_opt || getenv("FF12_VU1PROF") != NULL; }
     struct timespec vt0;

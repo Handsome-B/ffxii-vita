@@ -20,6 +20,7 @@ typedef uint32_t u32;
 int ff12_cchar_opt = -1;
 int ff12_cchar_mb = 2;
 static int c_state = -1;
+int ff12_ncut_opt(void);
 FF12_HOT int ff12_cchar_mode(void)
 {
     if (c_state >= 0) return c_state;
@@ -55,11 +56,11 @@ static uint64_t whash(const uint8_t *p, size_t n, uint64_t h)   /* 8 bytes a ste
 /* ------------------------------------------------------------------ counters */
 enum { K_CALLS, K_DRAWN, K_PASSES, K_FB_NOKEY, K_FB_CULL, K_FB_B2, K_FB_BAD, K_FB_BONES, K_FB_BOUND, K_DEF, K_RESET,
        K_HIT, K_REFS, K_CAND, K_CAND_MODE, K_CAND_SPLIT, K_FULLCHK, K_FULLBAD, K_CHK_CALLS, K_CHK_PASS, K_CHK_TRI_OK,
-       K_CHK_TRI_BAD, K_CHK_TRI_SKIP, K_CHK_V, K_CHK_V_POS, K_CHK_V_NRM, K_CHK_V_COL, K_CHK_V_ST, K_CHK_MISS, K_N };
+       K_CHK_TRI_BAD, K_CHK_TRI_SKIP, K_CHK_V, K_CHK_V_POS, K_CHK_V_NRM, K_CHK_V_COL, K_CHK_V_ST, K_CHK_MISS, K_OUT_PASS, K_OUT_CALL, K_CHK_OUT_OK, K_CHK_OUT_BAD, K_N };
 static uint64_t cnt[K_N];
 enum { D_COUNTS, D_INDEX, D_SLOT, D_MATS, D_WEIGHT, D_COLOUR, D_NORMAL, D_FLOAT, D_ROOM, D_NOTRI, D_N };
 static uint64_t why[D_N];
-static const char *const why_name[D_N] = {"counts", "index offsets", "bone slot", "more than 8 matrices", "weights",
+static const char *const why_name[D_N] = {"counts", "index offsets", "bone slot", "more than 12 matrices", "weights",
                                           "colour", "normal", "position", "room", "no triangle"};
 
 /* ------------------------------------------------------------------ the chunk's REF (ff12_gfx_do) */
@@ -230,23 +231,26 @@ static int decode(uint8_t *d, int bones, CEnt *e)
             for (int l = 0; l < 4; l++) { if (C[l] > 255) return D_COLOUR; o->c[l] = (uint8_t)C[l]; }
             o->s = uf(vu0_itof(U[0], 12));
             o->t = uf(vu0_itof(U[1], 12));
-            u32 sl[3];
+            u32 sl[4] = {0, 0, 0, 0};
             float wsum = 0.0f;
             for (int l = 0; l < bones; l++) {
                 u32 off = S[l] & 0xFFFF;
+#ifndef HLE_VITA
+                if (!(off & 3) && (off >> 2) >= BE_CHAR_MAXMAT) { static unsigned mx[2]; unsigned m = (off >> 2) + 1; if (m > mx[bones == 4]) { mx[bones == 4] = m; LOG("NCUTDBG decode: %s-matrix chunk needs %u palette matrices\n", bones == 4 ? "four" : "1-3", m); } }
+#endif
                 if (off & 3 || (off >> 2) >= BE_CHAR_MAXMAT) return (off >> 2) >= BE_CHAR_MAXMAT && !(off & 3) ? D_MATS : D_SLOT;
                 sl[l] = off >> 2;
                 if (bones > 1) {
                     float w = cf(W[l]);
                     if (!(w >= 0.0f) || w > 1.0f) return D_WEIGHT;
-                    o->w[l] = w;
+                    if (l < 3) o->w[l] = w;   /* (--ncut 2, 4 matrices: the 4th is 1 - the others in the shader) */
                     wsum += w;
                 }
             }
             if (bones > 1 && !(fabsf(wsum - 1.0f) <= 1e-5f)) return D_WEIGHT;   /* (the bound needs a convex combination) */
             if (bones == 1) { o->w[0] = 1.0f; sl[1] = sl[2] = sl[0]; }
             else if (bones == 2) sl[2] = sl[0];
-            for (int l = 0; l < 3; l++) o->bi[l] = (uint8_t)sl[l];
+            for (int l = 0; l < 4; l++) o->bi[l] = (uint8_t)sl[l];
             for (int l = 0; l < bones; l++) {
                 u32 k = sl[l];
                 if ((int)k + 1 > nmat) nmat = (int)k + 1;
@@ -271,6 +275,7 @@ static int decode(uint8_t *d, int bones, CEnt *e)
     }
     if (!d_ni) return D_NOTRI;
     if (nmat <= 0) return D_SLOT;
+    if (nmat > 8 && !(ff12_ncut_opt() & 2)) return D_MATS;   /* (9-12 palette matrices: --ncut 2) */
     e->nmat = (uint8_t)nmat;
     e->ne = ne;
     memcpy(e->ext, ext, sizeof ext);
@@ -367,6 +372,45 @@ static CEnt *c_get(uint8_t *d, int bones, uint64_t key)
    1))_xyz) is linear in the model position, so its minimum over the slot's box is the centre's value minus the
    absolute coefficients times the half extents; a vertex of 2 / 3 matrices is a convex combination of its matrices'
    results (checked at decode), so f is at least the smallest of its slots' minima */
+/* --ncut 1: the pass's vertices all dropped by native2 (each at w <= 0 or outside the box (0, mem 28) in x, y or z by
+   the same test): for one of the 7 planes, the largest value over the chunk is below 0 with the rounding allowance -
+   a vertex at w > 0 fails that plane's strict test (x / w <= 0, x / w >= box, ...), one at w <= 0 is behind. The
+   largest value of a linear form over a slot's box is the centre's value plus the absolute coefficients times the half
+   extents; a vertex of 2 / 3 matrices is a convex combination of its slots' results (checked at decode). 1 = all out */
+int ff12_ncut_o = -1;
+void ff12_ncut_dbg_counts(uint64_t *calls, uint64_t *out, uint64_t *drawn);
+int ff12_ncut_opt(void)
+{
+    if (ff12_ncut_o < 0) { const char *e = getenv("FF12_NCUT"); ff12_ncut_o = e ? atoi(e) : 0; }
+    return ff12_ncut_o;
+}
+static int out_all(float T[4][4], const float box[3], const CEnt *e, const float *pal, float xs, float zoff)
+{
+    static const float A[7][4] = {{1, 0, 0, 0}, {-1, 0, 0, 0}, {0, 1, 0, 0}, {0, -1, 0, 0}, {0, 0, 1, 0}, {0, 0, -1, 0}, {0, 0, 0, 1}};
+    const float aw[7] = {0.0f, box[0], 0.0f, box[1], 0.0f, box[2], 0.0f};
+    for (int t = 0; t < 7; t++) {
+        float a[4] = {A[t][0], A[t][1], A[t][2], A[t][3] + aw[t] + A[t][2] * zoff};
+        float h[4];
+        for (int j = 0; j < 4; j++) h[j] = a[0] * T[j][0] + a[1] * T[j][1] + a[2] * T[j][2] + a[3] * T[j][3];
+        int all = 1;
+        for (int k = 0; k < e->nmat && all; k++) {
+            if (!e->bused[k]) continue;
+            const float *C = pal + 16 * k;
+            float g[4];
+            for (int i = 0; i < 4; i++) g[i] = h[0] * C[4 * i] + h[1] * C[4 * i + 1] + h[2] * C[4 * i + 2];
+            g[3] += h[3];
+            float cx = e->bc[k][0] * xs;
+            float ab = fabsf(g[0]) * e->be[k][0] + fabsf(g[1]) * e->be[k][1] + fabsf(g[2]) * e->be[k][2];
+            float v = g[0] * cx + g[1] * e->bc[k][1] + g[2] * e->bc[k][2] + g[3] + ab;   /* (the largest) */
+            float err = 1e-5f * (fabsf(g[0] * cx) + fabsf(g[1] * e->bc[k][1]) + fabsf(g[2] * e->bc[k][2]) + fabsf(g[3]) + ab +
+                                 fabsf(h[0]) + fabsf(h[1]) + fabsf(h[2]) + fabsf(h[3]));
+            if (!(v < -err)) all = 0;
+        }
+        if (all) return 1;
+    }
+    return 0;
+}
+uint64_t ff12_ncut_bfail[8];
 static int bound(uint8_t *d, const CEnt *e, const float *pal, float xs, float zoff)
 {
     float T[4][4], box[3];
@@ -394,6 +438,8 @@ static int bound(uint8_t *d, const CEnt *e, const float *pal, float xs, float zo
             float err = 1e-5f * (fabsf(g[0] * cx) + fabsf(g[1] * e->bc[k][1]) + fabsf(g[2] * e->bc[k][2]) + fabsf(g[3]) + ab +
                                  fabsf(h[0]) + fabsf(h[1]) + fabsf(h[2]) + fabsf(h[3]));
             if (!(v > cmin[t] + err)) {
+                { extern uint64_t ff12_ncut_bfail[8]; ff12_ncut_bfail[t]++; }
+                if (ff12_ncut_opt() & 1) return out_all(T, box, e, pal, xs, zoff) ? 2 : 0;
                 static unsigned nl;
                 if (nl++ < 8)
                     LOG("CCHAR f%llu: bound: test %d slot %d: %g (box %g %g %g, zoff %g, centre %g %g %g, half %g %g %g, "
@@ -430,6 +476,9 @@ int ff12_cchar_run(uint8_t *d, int bones, int cull, void (*kick)(uint32_t qw))
     CEnt *e = c_get(d, bones, key);
     if (!e) return 0;
     if (e->bones != bones) { cnt[K_FB_BONES]++; return 0; }
+#ifndef HLE_VITA
+    { extern uint64_t ff12_ncut_h[16]; ff12_ncut_h[bones & 3]++; ff12_ncut_h[4 + ((e->nmat > 8 ? 8 : e->nmat) & 7)]++; ff12_ncut_h[12] += e->nv; ff12_ncut_h[13] += e->ni / 3; }
+#endif
     ff12_native2_setup_head(d);                    /* (mem 0-2: idempotent, native2's setup redoes them on a fallback) */
     int np = (int16_t)ilw(d, 65, 0) > 0 ? 2 : 1;
     u32 mb0 = ilw(d, 77, 2), step = 4 * ilw(d, 77, 3);
@@ -451,6 +500,7 @@ int ff12_cchar_run(uint8_t *d, int bones, int cull, void (*kick)(uint32_t qw))
         return 0;
     }
     if (!bok[0] || (np > 1 && !bok[1])) { cnt[K_FB_BOUND]++; return 0; }
+    if (bok[0] == 2 && (np < 2 || bok[1] == 2)) cnt[K_OUT_CALL]++;
     const u32 *tag = qa(d, 31);
     uint64_t prim = ((tag[1] >> 15) & 0x7FF & ~7u) | 3;
     for (int p = 0; p < np; p++) {
@@ -469,6 +519,7 @@ int ff12_cchar_run(uint8_t *d, int bones, int cull, void (*kick)(uint32_t qw))
             kick(0x22);
         }
         ff12_native2_pass_head(d);
+        if (bok[p] == 2) { cnt[K_OUT_PASS]++; continue; }   /* (--ncut 1: native2 drops every triangle: nothing drawn) */
         BeNative2 u;
         /* the pass's depth offset (mem 0.w) and lighting flag (mem 1.z) go per sub-draw (skin z / w; the shader adds
            z * w to the clip z and keeps the vertex colour as the floor when w < 0.5): the passes of an object then share
@@ -572,7 +623,14 @@ void ff12_cchar_chk_pass(const uint8_t *d0, const VtxN2 *vv, int n, const uint16
     int p = chk_pass++;
     cnt[K_CHK_PASS]++;
     if (!e->corner || !e->v || !e->tri || (u32)n != e->ne) { cnt[K_CHK_MISS]++; return; }
-    if (!chk_bound[p]) cnt[K_CHK_TRI_SKIP]++;      /* (native2 may leave triangles out: not compared) */
+    if (chk_bound[p] == 2) {                       /* (--ncut 1: all out, native2 must draw nothing) */
+        if (ni) {
+            static unsigned nl;
+            cnt[K_CHK_OUT_BAD]++;
+            if (nl++ < 12) LOG("CCHAR check f%llu: chunk %08x pass %d: predicted all out, native2 drew %d indices\n",
+                               (unsigned long long)hle_frame, e->addr, p, ni);
+        } else cnt[K_CHK_OUT_OK]++;
+    } else if (!chk_bound[p]) cnt[K_CHK_TRI_SKIP]++;   /* (native2 may leave triangles out: not compared) */
     else {
         int bad = ni != (int)e->ni;
         for (int i = 0; !bad && i < ni; i++) if (e->corner[ix[i]] != e->tri[i]) bad = 1;
@@ -619,6 +677,48 @@ void ff12_cchar_chk_pass(const uint8_t *d0, const VtxN2 *vv, int n, const uint16
     if (chk_pass >= chk_np) chk_e = NULL;
 }
 
+#ifndef HLE_VITA
+uint64_t ff12_ncut_h[16];
+void ff12_ncut_dbg_tr(uint64_t img);
+/* debug (host, FF12_NCUTDBG=from:to): per frame of the window, the VIF1 side's character counts (ff12_cchar3.c calls) */
+void ff12_ncut_dbg_tick(uint64_t frame, int kind, int skipped)
+{
+    static long long dbf = -2, dbt; static uint64_t last_f, c0[K_N], ev[4];
+    if (dbf == -2) { const char *e = getenv("FF12_NCUTDBG"); dbf = -1; if (e) { dbf = atoll(e); const char *q = strchr(e, ':'); dbt = q ? atoll(q + 1) : dbf + 4; } }
+    if (dbf < 0) return;
+    if (frame != last_f) {
+        if ((long long)last_f >= dbf && (long long)last_f < dbt)
+            LOG("NCUTDBG v%llu: C3 DEF %llu REF %llu (mesh skips %llu); M1 calls %llu drawn %llu passes %llu; fallbacks: cull %llu bound %llu nokey %llu bad %llu\n",
+                (unsigned long long)last_f, (unsigned long long)ev[0], (unsigned long long)ev[1], (unsigned long long)ev[2],
+                (unsigned long long)(cnt[K_CALLS] - c0[K_CALLS]), (unsigned long long)(cnt[K_DRAWN] - c0[K_DRAWN]),
+                (unsigned long long)(cnt[K_PASSES] - c0[K_PASSES]), (unsigned long long)(cnt[K_FB_CULL] - c0[K_FB_CULL]),
+                (unsigned long long)(cnt[K_FB_BOUND] - c0[K_FB_BOUND]), (unsigned long long)(cnt[K_FB_NOKEY] - c0[K_FB_NOKEY]),
+                (unsigned long long)(cnt[K_FB_BAD] - c0[K_FB_BAD]));
+        if ((long long)last_f >= dbf && (long long)last_f < dbt)
+            LOG("NCUTDBG v%llu: all-out passes %llu calls %llu\n", (unsigned long long)last_f,
+                (unsigned long long)(cnt[K_OUT_PASS] - c0[K_OUT_PASS]), (unsigned long long)(cnt[K_OUT_CALL] - c0[K_OUT_CALL]));
+        if ((long long)last_f >= dbf && (long long)last_f < dbt)
+            LOG("NCUTDBG v%llu: bound tests failed (cumulative) x>0 %llu x<box %llu y>0 %llu y<box %llu z>0 %llu z<box %llu w>0 %llu\n", (unsigned long long)last_f,
+                (unsigned long long)ff12_ncut_bfail[0], (unsigned long long)ff12_ncut_bfail[1], (unsigned long long)ff12_ncut_bfail[2],
+                (unsigned long long)ff12_ncut_bfail[3], (unsigned long long)ff12_ncut_bfail[4], (unsigned long long)ff12_ncut_bfail[5],
+                (unsigned long long)ff12_ncut_bfail[6]);
+        if ((long long)last_f >= dbf && (long long)last_f < dbt) {
+            LOG("NCUTDBG v%llu: M1 chunks by matrices a vertex 1/2/3/4: %llu %llu %llu %llu; palette matrices a chunk 1-8+:", (unsigned long long)last_f,
+                (unsigned long long)ff12_ncut_h[1], (unsigned long long)ff12_ncut_h[2], (unsigned long long)ff12_ncut_h[3], (unsigned long long)ff12_ncut_h[0]);
+            for (int k = 1; k <= 8; k++) LOG(" %llu", (unsigned long long)ff12_ncut_h[4 + (k & 7)]);
+            LOG("; vertices %llu, triangles %llu\n", (unsigned long long)ff12_ncut_h[12], (unsigned long long)ff12_ncut_h[13]);
+            ff12_ncut_dbg_tr(0);
+        }
+        memset(ff12_ncut_h, 0, sizeof ff12_ncut_h);
+        memcpy(c0, cnt, sizeof c0); memset(ev, 0, sizeof ev); last_f = frame;
+    }
+    if (kind >= 0 && kind < 2) ev[kind]++;
+    ev[2] += (uint64_t)(skipped != 0);
+}
+
+#else
+void ff12_ncut_dbg_tick(uint64_t frame, int kind, int skipped) { (void)frame; (void)kind; (void)skipped; }
+#endif
 void ff12_cchar_stats(void)
 {
     static uint64_t last;
@@ -637,6 +737,18 @@ void ff12_cchar_stats(void)
         (unsigned long long)cnt[K_FULLBAD], (unsigned long long)cnt[K_REFS], (unsigned long long)cnt[K_CAND],
         (unsigned long long)cnt[K_CAND_MODE], (unsigned long long)cnt[K_CAND_SPLIT], g_next_id, g_next_v, g_cap_v);
     ff12_cchar_skip_stats();
+    if (ff12_ncut_opt())
+        LOG("CCHAR f%llu: --ncut %d: passes with every vertex outside (nothing drawn) %llu, calls all outside %llu; check: "
+            "all-out passes native2 drew nothing %llu, DREW %llu\n", (unsigned long long)hle_frame, ff12_ncut_opt(),
+            (unsigned long long)cnt[K_OUT_PASS], (unsigned long long)cnt[K_OUT_CALL], (unsigned long long)cnt[K_CHK_OUT_OK],
+            (unsigned long long)cnt[K_CHK_OUT_BAD]);
+    if (ff12_ncut_opt() & 2) {
+        void ff12_native2_b4(uint64_t *, uint64_t *);
+        uint64_t t, l;
+        ff12_native2_b4(&t, &l);
+        LOG("CCHAR f%llu: --ncut 2: four-matrix calls drawn from the arena %llu, left to the microcode %llu\n",
+            (unsigned long long)hle_frame, (unsigned long long)t, (unsigned long long)l);
+    }
     LOG("CCHAR f%llu: chunks not taken by reason:", (unsigned long long)hle_frame);
     for (int k = 0; k < D_N; k++) if (why[k]) LOG(" %s %llu", why_name[k], (unsigned long long)why[k]);
     LOG("\n");
@@ -648,3 +760,21 @@ void ff12_cchar_stats(void)
             (unsigned long long)cnt[K_CHK_TRI_SKIP], (unsigned long long)cnt[K_CHK_V], (unsigned long long)cnt[K_CHK_V_POS],
             (unsigned long long)cnt[K_CHK_V_NRM], (unsigned long long)cnt[K_CHK_V_COL], (unsigned long long)cnt[K_CHK_V_ST]);
 }
+
+void ff12_ncut_dbg_counts(uint64_t *calls, uint64_t *out, uint64_t *drawn) { *calls = cnt[K_CALLS]; *out = cnt[K_OUT_CALL]; *drawn = cnt[K_DRAWN]; }
+
+#ifndef HLE_VITA
+/* debug (host, FF12_NCUTDBG): translated VU1 calls by image in the frame (img 0: log and clear) */
+void ff12_ncut_dbg_tr(uint64_t img)
+{
+    static uint64_t im[32], n[32];
+    if (!img) {
+        LOG("NCUTDBG   translated VU1 calls:");
+        for (int k = 0; k < 32 && im[k]; k++) LOG(" %016llx x%llu", (unsigned long long)im[k], (unsigned long long)n[k]);
+        LOG("\n");
+        memset(im, 0, sizeof im); memset(n, 0, sizeof n);
+        return;
+    }
+    for (int k = 0; k < 32; k++) { if (im[k] == img) { n[k]++; return; } if (!im[k]) { im[k] = img; n[k] = 1; return; } }
+}
+#endif
