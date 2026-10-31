@@ -1143,6 +1143,29 @@ FF12_HOT static void vif1_cmd(uint32_t w, const uint32_t *d, const uint8_t *dsrc
         case 0x50: case 0x51:
             if (ff12_seq()) LOG("SEQ VIF1 DIRECT %u qw\n", imm ? imm : 65536);
             if (ff12_v1mem) ff12_v1mem_b[2] += 16u * (imm ? imm : 65536);   /* (debug --v1mem) */
+#ifndef HLE_VITA
+            {   /* host debug FF12_DIRLOG=<from frame>:<frames> (vu1fx): each DIRECT - quadwords, EE source, the first
+                   GIF tag and the quadword after it */
+                static long long dl_from = -2, dl_n;
+                if (dl_from == -2) {
+                    const char *e = getenv("FF12_DIRLOG");
+                    dl_from = e ? atoll(e) : -1;
+                    dl_n = e && strchr(e, ':') ? atoll(strchr(e, ':') + 1) : 1;
+                }
+                if (dl_from >= 0 && (long long)hle_frame >= dl_from && (long long)hle_frame < dl_from + dl_n) {
+                    LOG("DIRLOG f%llu nq %u src %08x tag %08x%08x %08x%08x q1 %08x %08x %08x %08x\n",
+                        (unsigned long long)hle_frame, imm ? imm : 65536,
+                        dsrc ? (unsigned)(dsrc - hle_ram) : 0xFFFFFFFFu, d[1], d[0], d[3], d[2], d[4], d[5], d[6], d[7]);
+                    uint32_t nq = imm ? imm : 65536;
+                    if (nq <= 12 && !((d[1] >> 26) & 3) && (d[2] & 0xF) == 0xE && ((d[1] >> 28) & 15) == 1) {
+                        char l[600]; int o = 0;             /* (PACKED A+D: the registers and their data) */
+                        for (uint32_t k = 1; k < nq; k++)
+                            o += snprintf(l + o, sizeof l - o, " %02x=%08x%08x", d[4 * k + 2] & 0xFF, d[4 * k + 1], d[4 * k]);
+                        LOG("DIRLOG  ad%s\n", l);
+                    }
+                }
+            }
+#endif
             ff12_direct_buf = (const uint8_t *)d; ff12_direct_src = dsrc;
             ff12_to_gif(2, (const uint8_t *)d, imm ? imm : 65536);
             ff12_direct_buf = ff12_direct_src = NULL;

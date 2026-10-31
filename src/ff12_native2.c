@@ -90,14 +90,54 @@ static const struct { u32 end; uint64_t hash; } skinr_mod[3] = {   /* the renorm
 static uint64_t rn_calls, rn_fb;                   /* --n2rn: calls taken; not taken (no GPU form) */
 static int cur_rn;                                 /* the call in progress renormalises (lit_uniforms: par.y) */
 
+/* --n2b4 N (host FF12_N2B4; default 0; vu1fx 2026-10-31): render mode 2's images whose skinning module weighs FOUR
+   matrices a vertex (the setup and the strip loop are the 14 images' own; offsets in the input's 3rd quadword x y z w,
+   weights in the 4th). They were the heaviest translated VU1 programs of golden 5's effect windows (~0.9-1.1 ms a
+   call against ~0.15 ms for a native mode-2 call): the Remora (eda404b0 / c45d914c, plain) and the crash / burning and
+   hallway-cutscene models (99db2a78 / 3ab9629e / 53525d67 / a6cacc8f, renormalising). Bits:
+     1  the plain module [0x100, 0x177) (23 L1 + 2 L2 images seen): every form, exact (m2_skin4 keeps the microcode's
+        order of loads, stores and sums - its 4th matrix adds column 3 second: ((C0 x + C3) + C1 y) + C2 z);
+     2  the renormalising module [0x100, 0x1d7) (normals normalised by ERLENG / RSQRT after the sum; 4 L1 images):
+        as --n2rn (needs it), the GPU form with its own shader only; positions in the plain order;
+     4  the culling strip loop (L2) with a renormalising module (rigid / 2 / 3 matrices, and 4 with bit 2; 14 images
+        seen, e.g. 1987de72 / 15d36a4e / 647d6677 / e71d6a6f): as --n2rn, the GPU form only (the back-face test is
+        made on the CPU from the skinned positions, as for the plain L2 images);
+     8  the image tables of mode2_image / silh_image 4096 entries instead of 512 (golden 5 meets more than 448 images:
+        each call of an image not in the full table hashed the modules again; NATIVE2 "image table misses").
+   Four-matrix calls are not handed to --cchar (its records have up to 3 matrices): they run m2_exec. */
+#define SKIN4_B 0x177
+#define SKIN4R_B 0x1d7
+static const uint64_t H_SKIN4 = 0x748558697945dfeeull, H_SKIN4R = 0x44119e16cc8df372ull;
+int ff12_n2b4_opt = -1;
+static int n2b4_state = -1;
+static uint64_t b4_calls[3];                       /* --n2b4: calls taken (4 plain, 4 renormalising, L2 renormalising) */
+static int n2b4_on(void)
+{
+    if (n2b4_state >= 0) return n2b4_state;
+    const char *e = getenv("FF12_N2B4");
+    int v = ff12_n2b4_opt >= 0 ? ff12_n2b4_opt : e ? atoi(e) : FF12_DEF_N2B4;
+    n2b4_state = v > 0 ? v & 15 : 0;
+    if (n2b4_state) LOG("NATIVE2: --n2b4 %d: four-matrix skinning images%s%s%s as render mode 2%s\n", n2b4_state,
+                        n2b4_state & 1 ? "" : " (none)", n2b4_state & 2 ? " (renormalising too)" : "",
+                        n2b4_state & 4 ? ", culling renormalising images" : "", n2b4_state & 8 ? "; image tables 4096" : "");
+    return n2b4_state;
+}
+
 /* render mode 2 in this image: the skinning module's matrices a vertex (1..3) | 16 for the culling strip loop | 32 for
    a renormalising module (--n2rn); 0 = not the mode (cached per image: every image seen, one probe a call) */
+static uint64_t img_miss;                          /* calls that hashed the modules (image not in the table) */
+static int img_tabsz(void)                         /* the image tables' size: 512, 4096 with --n2b4 bit 8 */
+{
+    return n2b4_on() & 8 ? 4096 : 512;
+}
 static int mode2_image(const uint8_t *micro, uint64_t img)
 {
-    static struct { uint64_t img; int v; } tab[512];
+    static struct { uint64_t img; int v; } tab[4096];
     static int ntab;
-    u32 h = (u32)(img ^ (img >> 31)) & 511;
-    for (int j = 0; j < 512 && tab[h].img; j++, h = (h + 1) & 511) if (tab[h].img == img) return tab[h].v;
+    const int tsz = img_tabsz(), tmask = tsz - 1;
+    u32 h = (u32)(img ^ (img >> 31)) & (u32)tmask;
+    for (int j = 0; j < tsz && tab[h].img; j++, h = (h + 1) & (u32)tmask) if (tab[h].img == img) return tab[h].v;
+    img_miss++;
     int v = 0, lit = 0;
     if (fnv(micro + 8 * SETUP_A, 8 * (SETUP_B - SETUP_A)) == H_SETUP) {
         if (fnv(micro + 8 * LIT_A, 8 * (LIT_B - LIT_A)) == H_LIT) lit = 1;
@@ -109,7 +149,21 @@ static int mode2_image(const uint8_t *micro, uint64_t img)
     if (lit == 1 && !v && n2rn_on())
         for (int k = 0; k < 3; k++)
             if (fnv(micro + 8 * SKIN_A, 8 * (skinr_mod[k].end - SKIN_A)) == skinr_mod[k].hash) { v = (k + 1) | 32; break; }
-    if (img && !tab[h].img && ntab < 448) { tab[h].img = img; tab[h].v = v; ntab++; }
+    int b4 = n2b4_on();
+    if (lit && !v && b4) {                         /* --n2b4 */
+        if ((b4 & 1) && fnv(micro + 8 * SKIN_A, 8 * (SKIN4_B - SKIN_A)) == H_SKIN4) v = 4 | (lit == 2 ? 16 : 0);
+        else if ((b4 & 2) && lit == 1 && n2rn_on() && fnv(micro + 8 * SKIN_A, 8 * (SKIN4R_B - SKIN_A)) == H_SKIN4R) v = 4 | 32;
+        else if ((b4 & 4) && lit == 2 && n2rn_on()) {
+            for (int k = 0; k < 3; k++)
+                if (fnv(micro + 8 * SKIN_A, 8 * (skinr_mod[k].end - SKIN_A)) == skinr_mod[k].hash) { v = (k + 1) | 16 | 32; break; }
+            if (!v && (b4 & 2) && fnv(micro + 8 * SKIN_A, 8 * (SKIN4R_B - SKIN_A)) == H_SKIN4R) v = 4 | 16 | 32;
+        }
+        if (v) v |= 64;                            /* (64: an --n2b4 image - not for --cchar) */
+        static int nlog;
+        if (v && nlog < 64 && ++nlog) LOG("NATIVE2: --n2b4: image %016llx taken as render mode 2 (%d matrices%s%s)\n", (unsigned long long)img,
+                   v & 15, v & 16 ? ", culling strip loop" : "", v & 32 ? ", renormalising" : "");
+    }
+    if (img && !tab[h].img && ntab < tsz * 7 / 8) { tab[h].img = img; tab[h].v = v; ntab++; }
     return v;
 }
 
@@ -148,15 +202,16 @@ static const struct { u32 end; uint64_t hash; } skinn_mod[3] = {   /* the renorm
     {0x1b6, 0x5db0bbdd49946e48ull}};               /* three */
 static int silh_image(const uint8_t *micro, uint64_t img)   /* 1..3: the variant's matrices a vertex; 0 not one */
 {
-    static struct { uint64_t img; int v; } tab[512];   /* (every image seen: one probe a call) */
+    static struct { uint64_t img; int v; } tab[4096];  /* (every image seen: one probe a call) */
     static int ntab;
-    u32 h = (u32)(img ^ (img >> 31)) & 511;
-    for (int j = 0; j < 512 && tab[h].img; j++, h = (h + 1) & 511) if (tab[h].img == img) return tab[h].v;
+    const int tsz = img_tabsz(), tmask = tsz - 1;
+    u32 h = (u32)(img ^ (img >> 31)) & (u32)tmask;
+    for (int j = 0; j < tsz && tab[h].img; j++, h = (h + 1) & (u32)tmask) if (tab[h].img == img) return tab[h].v;
     int v = 0;
     if (fnv(micro + 8 * SETUP_A, 8 * (SETUP_B - SETUP_A)) == H_SETUP && fnv(micro + 8 * LIT_A, 8 * (LIT_B - LIT_A)) == H_LIT)
         for (int k = 0; k < 3; k++)
             if (fnv(micro + 8 * SKIN_A, 8 * (skinn_mod[k].end - SKIN_A)) == skinn_mod[k].hash) { v = k + 1; break; }
-    if (img && !tab[h].img && ntab < 448) { tab[h].img = img; tab[h].v = v; ntab++; }
+    if (img && !tab[h].img && ntab < tsz * 7 / 8) { tab[h].img = img; tab[h].v = v; ntab++; }
     return v;
 }
 void ff12_n2rn_stats(void)
@@ -344,8 +399,90 @@ static inline void xform(const float *m, const float p[3], const float n[3], flo
     }
 }
 
+/* four weighted matrices (--n2b4): the module at 0x100-0x176, 2 vertices a turn (A at -8, B at -4: P, N, offsets x y z
+   w, weights x y z w), from the end down. Per turn, in the microcode's order: B's 1st, A's 2nd, B's 2nd, A's 3rd and
+   4th matrices, the next A's offsets, B's 3rd matrix, the next A's normal, B's 4th matrix (columns 3 and 0), store
+   A's position, B's 4th column 1, the next A's weights, column 2, store A's normal, the next A's 1st matrix, the next
+   B's position, offsets, normal, the next A's position, the next B's weights, store B's position, then B's normal.
+   Each vertex: ((t0 + t1) + t2) + t3, t_b = (M_b (p, 1)) * w_b and the normal alike; the 4th matrix's position adds
+   column 3 second (plain module: ((C0 x + C3) + C1 y) + C2 z; std = 1: the renormalising module's order, column 3
+   last). VF18 (B's normal) / VF19 (B's 4th matrix, column 0) as left for the culling strip loop. */
+static inline void xf4(const float *m, const float p[3], const float n[3], float w, int c3second, float po[3], float no[3])
+{
+    for (int l = 0; l < 3; l++) {
+        float a = c3second ? ((m[l] * p[0] + m[12 + l]) + m[4 + l] * p[1]) + m[8 + l] * p[2]
+                           : ((m[l] * p[0] + m[4 + l] * p[1]) + m[8 + l] * p[2]) + m[12 + l];
+        float b = (m[l] * n[0] + m[4 + l] * n[1]) + m[8 + l] * n[2];
+        po[l] = a * w;
+        no[l] = b * w;
+    }
+}
+static void m2_skin4(uint8_t *d, int std)
+{
+    u32 n = ilw(d, 76, 0), in = ilw(d, 75, 0), mb = ilw(d, 77, 2), out = ilw(d, 77, 0);
+    float s = cf(qa(d, 1)[0]);
+    pal_init(mb, ilw(d, 77, 3), out, n, 2);
+    pal_mb = mb;
+    u32 i = n, v2 = (in + 4 * n) & 0xFFFF, v4 = (out + 2 * n) & 0xFFFF;
+    Q4 NA = ldq(d, v2 - 7), NB = ldq(d, v2 - 3), PA = ldq(d, v2 - 8), PB = ldq(d, v2 - 4);
+    Q4 XA = ldq(d, v2 - 6), WA = ldq(d, v2 - 5), XB = ldq(d, v2 - 2), WB = ldq(d, v2 - 1);
+    float MA0[16];
+    lmat(d, XA.w[0] & 0xFFFF, MA0);
+    do {
+        float pa[3] = {cf(PA.w[0]) * s, cf(PA.w[1]), cf(PA.w[2])}, pb[3] = {cf(PB.w[0]) * s, cf(PB.w[1]), cf(PB.w[2])};
+        float na[3] = {itof(NA.w[0], 15) * s, itof(NA.w[1], 15), itof(NA.w[2], 15)};
+        float nb[3] = {itof(NB.w[0], 15) * s, itof(NB.w[1], 15), itof(NB.w[2], 15)};
+        v2 = (v2 - 8) & 0xFFFF;
+        float MB0[16], MA1[16], MB1[16], MA2[16], MA3[16], MB2[16], MB3[16], nMA0[16];
+        lmat(d, XB.w[0] & 0xFFFF, MB0);
+        lmat(d, XA.w[1] & 0xFFFF, MA1);
+        lmat(d, XB.w[1] & 0xFFFF, MB1);
+        lmat(d, XA.w[2] & 0xFFFF, MA2);
+        lmat(d, XA.w[3] & 0xFFFF, MA3);
+        Q4 nXA = ldq(d, v2 - 6);
+        lmat(d, XB.w[2] & 0xFFFF, MB2);
+        Q4 nNA = ldq(d, v2 - 7);
+        float t[3], u[3], PAo[3], NAo[3], PBo[3], NBo[3];
+        const float *ma[4] = {MA0, MA1, MA2, MA3}, *mbm[4] = {MB0, MB1, MB2, MB3};
+        for (int b = 0; b < 4; b++) {
+            xf4(ma[b], pa, na, cf(WA.w[b]), b == 3 && !std, t, u);
+            for (int l = 0; l < 3; l++) {
+                PAo[l] = b ? PAo[l] + t[l] : t[l];
+                NAo[l] = b ? NAo[l] + u[l] : u[l];
+            }
+        }
+        u32 ob3 = XB.w[3] & 0xFFFF, a3 = pal_mb + ob3;   /* B's 4th matrix: columns 1 2 after A's position store */
+        int cb3 = pal_on && !(ob3 & 3) && (ob3 >> 2) < pal_n;
+        if (cb3) lmat(d, ob3, MB3);
+        else { lcol(d, a3, 3, MB3 + 12); lcol(d, a3, 0, MB3); }
+        sq3(d, v4 - 4, PAo);
+        if (!cb3) lcol(d, a3, 1, MB3 + 4);
+        Q4 nWA = ldq(d, v2 - 5);
+        if (!cb3) lcol(d, a3, 2, MB3 + 8);
+        sq3(d, v4 - 3, NAo);
+        lmat(d, nXA.w[0] & 0xFFFF, nMA0);          /* (after both stores: the cache or the load as the loop makes it) */
+        Q4 nPB = ldq(d, v2 - 4), nXB = ldq(d, v2 - 2), nNB = ldq(d, v2 - 3), nPA = ldq(d, v2 - 8), nWB = ldq(d, v2 - 1);
+        for (int b = 0; b < 4; b++) {
+            xf4(mbm[b], pb, nb, cf(WB.w[b]), b == 3 && !std, t, u);
+            for (int l = 0; l < 3; l++) {
+                PBo[l] = b ? PBo[l] + t[l] : t[l];
+                NBo[l] = b ? NBo[l] + u[l] : u[l];
+            }
+        }
+        cull_a[0] = NBo[0]; cull_a[1] = NBo[1];    /* VF18: B's normal; VF19: B's 4th matrix, column 0 */
+        cull_b[0] = MB3[0]; cull_b[1] = MB3[1];
+        sq3(d, v4 - 2, PBo);
+        sq3(d, v4 - 1, NBo);
+        memcpy(MA0, nMA0, sizeof MA0);
+        XA = nXA; NA = nNA; WA = nWA; PB = nPB; XB = nXB; NB = nNB; PA = nPA; WB = nWB;
+        v4 = (v4 - 4) & 0xFFFF;
+        i = (i - 2) & 0xFFFF;
+    } while ((int16_t)i > 0);
+}
+
 static void m2_skin(uint8_t *d, int bones)
 {
+    if (bones == 4) { m2_skin4(d, cur_rn); return; }
     u32 n = ilw(d, 76, 0), in = ilw(d, 75, 0), mb = ilw(d, 77, 2), out = ilw(d, 77, 0);
     float s = cf(qa(d, 1)[0]);                      /* x scale: 1, -1 (the second pass) */
     int per = bones == 1 ? 3 : 2;
@@ -495,7 +632,7 @@ static void m2_skin(uint8_t *d, int bones)
 static int np_state = -1;
 static long long np_from, np_n;
 static uint64_t np_img;
-typedef struct { uint64_t img; uint64_t calls, passes, sv, lv, ns[6], bones[4]; } Np;
+typedef struct { uint64_t img; uint64_t calls, passes, sv, lv, ns[6], bones[5]; } Np;
 static Np np[32];
 static int nnp;
 static Np *np_cur;
@@ -1006,10 +1143,10 @@ static inline float nn_recip(float w)
 
 static float nn_palf[256][4] __attribute__((aligned(16)));   /* the palette's quadwords, clamped (64 matrices) */
 static uint64_t nn_passes, nn_skin_fb, nn_slow, nn_used;
-static uint32_t nn_xoff[3][3];                    /* the extra vertices' matrix offsets (vertex j - jmin, matrix) */
-static uint8_t nn_xdir[3][3];                      /* 1: outside the palette, loaded where it points (nn_xm) */
-static float nn_xm[3][3][16] __attribute__((aligned(16)));
-static const float *nn_xmp[3][3];                  /* the extra vertices' matrices */
+static uint32_t nn_xoff[3][4];                    /* the extra vertices' matrix offsets (vertex j - jmin, matrix) */
+static uint8_t nn_xdir[3][4];                      /* 1: outside the palette, loaded where it points (nn_xm) */
+static float nn_xm[3][4][16] __attribute__((aligned(16)));
+static const float *nn_xmp[3][4];                  /* the extra vertices' matrices */
 static uint64_t nn_fbr[6];                         /* fallbacks: count, range, in/out overlap, palette/out overlap,
                                                       offset (a vertex), offset (an extra vertex before the input) */   /* nn_used: the pass's matrices (bit k: palette matrix k) */
 /* the skinning can run in any order: the inputs (the extra vertices before them included), the outputs and the
@@ -1055,6 +1192,7 @@ static __attribute__((noinline)) void nn_skin_scalar(uint8_t *d, int bones, int 
     u32 n = ilw(d, 76, 0), in = ilw(d, 75, 0), out = ilw(d, 77, 0);
     int sn = (int16_t)n;
     float s = cf(qa(d, 1)[0]);
+    int c3s = bones == 4 && nn_cur == 1 && !cur_rn;   /* the plain 4-matrix module's order (mode 2 / NEON: column 3 last) */
     for (int j = jmin; j < sn; j++) {
         const u32 *I = qa(d, (u32)((int)in + 4 * j));
         float p0 = cf(I[0]) * s, p1 = cf(I[1]), p2 = cf(I[2]);
@@ -1064,7 +1202,8 @@ static __attribute__((noinline)) void nn_skin_scalar(uint8_t *d, int bones, int 
             const float *m = j < 0 ? nn_xmp[j - jmin][k] : nn_palf[I[8 + k] & 0xFFFF];
             float w = bones > 1 ? cf(I[12 + k]) : 1.0f;
             for (int l = 0; l < 3; l++) {
-                float x = ((m[l] * p0 + m[4 + l] * p1) + m[8 + l] * p2) + m[12 + l];
+                float x = k == 3 && c3s ? ((m[l] * p0 + m[12 + l]) + m[4 + l] * p1) + m[8 + l] * p2   /* (--n2b4 plain, exact) */
+                                        : ((m[l] * p0 + m[4 + l] * p1) + m[8 + l] * p2) + m[12 + l];
                 float y = (m[l] * n0 + m[4 + l] * n1) + m[8 + l] * n2;
                 if (bones > 1) { x = x * w; y = y * w; }
                 if (k) { x = a[l] + x; y = b[l] + y; }
@@ -1101,7 +1240,8 @@ static __attribute__((noinline)) void nn_skin_neon(uint8_t *d, int bones, int jm
             if (bones > 1) {
                 if (k == 0) { x = vmulq_lane_f32(x, vget_low_f32(W), 0); y = vmulq_lane_f32(y, vget_low_f32(W), 0); }
                 else if (k == 1) { x = vmulq_lane_f32(x, vget_low_f32(W), 1); y = vmulq_lane_f32(y, vget_low_f32(W), 1); }
-                else { x = vmulq_lane_f32(x, vget_high_f32(W), 0); y = vmulq_lane_f32(y, vget_high_f32(W), 0); }
+                else if (k == 2) { x = vmulq_lane_f32(x, vget_high_f32(W), 0); y = vmulq_lane_f32(y, vget_high_f32(W), 0); }
+                else { x = vmulq_lane_f32(x, vget_high_f32(W), 1); y = vmulq_lane_f32(y, vget_high_f32(W), 1); }
             }
             if (k) { x = vaddq_f32(po, x); y = vaddq_f32(no, y); }
             po = x;
@@ -1496,7 +1636,7 @@ static void m2_exec(uint8_t *d, int kind, const R5900VU0 *r, KickFn kick, Direct
     Np *P = np_state ? np_get() : NULL;
     np_cur = P;
     uint64_t t0 = P ? np_ns() : 0, t1;
-    if (P) { P->calls++; P->bones[bones & 3]++; }
+    if (P) { P->calls++; P->bones[bones]++; }
     V1P_SCOPE(V1P_N2SETUP);                        /* (--vif1prof: the phases switch this zone) */
     if (cull) {                                    /* VF18 / VF19 as the caller leaves them */
         for (int l = 0; l < 2; l++) { cull_a[l] = cf(r->vf[18].w[l]); cull_b[l] = cf(r->vf[19].w[l]); }
@@ -1553,7 +1693,7 @@ int ff12_native2_cchar_image(const uint8_t *micro, uint64_t img)
     mode_init();
     if (mode != 4 || !ff12_gpu_on || !ff12_gpu_native2_ok()) return 0;
     int b = mode2_image(micro, img);
-    if (!b || (b & 16)) return 0;
+    if (!b || (b & (16 | 64))) return 0;
     if ((b & 32) && !n2rn_on()) return 0;
     return b;
 }
@@ -1580,7 +1720,7 @@ static uint8_t chk_mem[16384], chk_in[16384];
 static int chk_bones;
 static R5900VU0 chk_regs;
 static uint64_t chk_by_cull;
-static uint64_t chk_calls, chk_bad_pkt, chk_bad_mem, chk_bad_regs, chk_kick_bad, chk_vtx, chk_by_bones[4];
+static uint64_t chk_calls, chk_bad_pkt, chk_bad_mem, chk_bad_regs, chk_kick_bad, chk_vtx, chk_by_bones[5];
 static uint64_t chk_regmask[64];                   /* registers differing: VF 0-31, ACC 32, VI 33-48, others */
 
 /* a GIF packet's length in quadwords (tags until EOP), at most KQW */
@@ -1614,7 +1754,7 @@ FF12_HOT int ff12_native2_pre(const R5900VU0 *r, const uint8_t *micro, const uin
 {
     mode_init();
     if (mode != 9 || addr != 0) return 0;
-    int bones = mode2_image(micro, img);
+    int bones = mode2_image(micro, img) & ~64;
     if (!bones || (bones & 32)) return 0;          /* (--n2rn: not checked; the microcode runs) */
     memcpy(chk_mem, data, sizeof chk_mem);
     memcpy(chk_in, data, sizeof chk_in);
@@ -1691,10 +1831,11 @@ void ff12_native2_post(const R5900VU0 *r, const uint8_t *data)
     static uint64_t bucket;                        /* the totals every 50 frames too (windows of the run) */
     if (chk_calls % 20000 == 0 || hle_frame / 50 != bucket) {
         bucket = hle_frame / 50;
-        LOG("NATIVE2 check f%llu: %llu calls (rigid %llu, 2 matrices %llu, 3 %llu), packets differ %llu, memory differs %llu, "
+        LOG("NATIVE2 check f%llu: %llu calls (rigid %llu, 2 matrices %llu, 3 %llu, 4 %llu), packets differ %llu, memory differs %llu, "
             "registers differ %llu; vertices %llu\n", (unsigned long long)hle_frame, (unsigned long long)chk_calls,
             (unsigned long long)chk_by_bones[1],
-            (unsigned long long)chk_by_bones[2], (unsigned long long)chk_by_bones[3], (unsigned long long)chk_bad_pkt,
+            (unsigned long long)chk_by_bones[2], (unsigned long long)chk_by_bones[3], (unsigned long long)chk_by_bones[4],
+            (unsigned long long)chk_bad_pkt,
             (unsigned long long)chk_bad_mem, (unsigned long long)chk_bad_regs, (unsigned long long)chk_vtx);
         LOG("NATIVE2 check: registers differing (calls):");
         for (int i = 1; i < 64; i++)
@@ -1705,7 +1846,7 @@ void ff12_native2_post(const R5900VU0 *r, const uint8_t *data)
 }
 
 /* the native run: 1 = done (the microcode does not run) */
-static uint64_t run_calls, run_by_bones[4];
+static uint64_t run_calls, run_by_bones[5];
 static uint8_t *run_data;
 static Direct run_dv;
 static void kick_packet(uint8_t *d, u32 qw) { (void)d; run_kick(qw); }
@@ -1749,24 +1890,27 @@ FF12_HOT int ff12_native2_run(R5900VU0 *r, const uint8_t *micro, uint8_t *data, 
     run_kick = kick;
     np_img = img;
     int vs = mode == 4 && ff12_gpu_on && ff12_gpu_native2_ok() ? 2 : (mode == 3 || mode == 4) && ff12_gpu_on && ff12_gpu_native_ok();
+    int b4 = bones & 64;                           /* --n2b4: not handed to --cchar */
+    bones &= ~64;
+    if (b4) b4_calls[(bones & 15) != 4 ? 2 : (bones & 32) ? 1 : 0]++;
     if (bones & 32) {                              /* --n2rn: the GPU form with its own shader only */
-        if (vs != 2) { rn_fb++; return 0; }
+        if (vs != 2) { rn_fb++; if (b4) b4_calls[(bones & 15) != 4 ? 2 : 1]--; return 0; }
         rn_calls++;
         bones &= 31;
         cur_rn = 1;
-        if (ff12_cchar_run(data, bones & 15, bones >> 4, kick)) { cur_rn = 0; run_calls++; run_by_bones[bones & 15]++; return 1; }
+        if (!b4 && ff12_cchar_run(data, bones & 15, bones >> 4, kick)) { cur_rn = 0; run_calls++; run_by_bones[bones & 15]++; return 1; }
         m2_exec(data, bones, r, kick_packet, NULL, vs);
         cur_rn = 0;
         run_calls++;
         run_by_bones[bones & 15]++;
         return 1;
     }
-    if (vs == 2 && ff12_cchar_run(data, bones & 15, bones >> 4, kick)) {   /* --cchar: drawn from the character arena */
+    if (vs == 2 && !b4 && ff12_cchar_run(data, bones & 15, bones >> 4, kick)) {   /* --cchar: drawn from the character arena */
         run_calls++;
         run_by_bones[bones & 15]++;
         return 1;
     }
-    cc_chk = vs == 2 && ff12_cchar_mode() == 2;
+    cc_chk = vs == 2 && !b4 && ff12_cchar_mode() == 2;
     m2_exec(data, bones, r, kick_packet, mode == 2 && !ff12_gs_fwd ? &run_dv : NULL, vs);   /* (--gsthread 2: packets) */
     cc_chk = 0;
     {   /* debug: FF12_N2POISON=1: the registers the microcode would leave (VF01-31, ACC, VI01-15, MAC, Q, P) set to
@@ -1783,11 +1927,16 @@ FF12_HOT int ff12_native2_run(R5900VU0 *r, const uint8_t *micro, uint8_t *data, 
     run_calls++;
     run_by_bones[bones & 15]++;
     if (run_calls % 100000 == 0)
-        LOG("NATIVE2: render mode 2 native %llu calls (rigid %llu, 2 matrices %llu, 3 %llu); vertex shader: %llu triangles, "
+        LOG("NATIVE2: render mode 2 native %llu calls (rigid %llu, 2 matrices %llu, 3 %llu, 4 %llu; --n2b4 images: 4 plain %llu, "
+            "4 renormalising %llu, culling renormalising %llu); vertex shader: %llu triangles, "
             "%llu drawn, %llu dropped with a vertex at w <= 0, %llu runs\n", (unsigned long long)run_calls,
             (unsigned long long)run_by_bones[1], (unsigned long long)run_by_bones[2], (unsigned long long)run_by_bones[3],
+            (unsigned long long)run_by_bones[4], (unsigned long long)b4_calls[0], (unsigned long long)b4_calls[1],
+            (unsigned long long)b4_calls[2],
             (unsigned long long)vs_tris, (unsigned long long)vs_drawn, (unsigned long long)vs_behind,
             (unsigned long long)vs_runs);
+    if (run_calls % 100000 == 0)
+        LOG("NATIVE2: image table misses (module hashes computed) %llu\n", (unsigned long long)img_miss);
     if (run_calls % 100000 == 0 && n2_entries)
         LOG("NATIVE2: strip entries %llu, distinct vertices %llu (FF12_N2STAT)\n", (unsigned long long)n2_entries,
             (unsigned long long)n2_uniq);

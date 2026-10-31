@@ -177,5 +177,7 @@
 #define FF12_DEF_NCULL        0
 #define FF12_DEF_CLUTFAST     0
 #endif
+#define FF12_DEF_SHUFREC      0    /* --shufrec  FF12_SHUFREC (vu1fx: --shufhle 2's quiet sweep copies to the VIF1 side as one DIRECT a run) */
+#define FF12_DEF_N2B4         0    /* --n2b4     FF12_N2B4 (vu1fx: render mode 2's four-matrix skinning images natively; bits 1 plain, 2 renormalising, 4 culling renormalising) */
 
 #endif

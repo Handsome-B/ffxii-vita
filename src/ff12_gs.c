@@ -3557,10 +3557,16 @@ void gs_gif(int path, const uint8_t *data, uint32_t n)
     ff12_cur_prog = (uint64_t)(path & 3);
     GifPath *g = &gp[path & 3];
     ff12_in_gif[path & 3] += 16 * (uint64_t)n;
-    if (path == 2 && n == 7 && !g->active && shs_fast() && shs_packet(data)) {
-        gif_cur_path = 0;
-        ff12_cur_prog = prog;
-        return;
+    if (path == 2 && n >= 7 && n % 7 == 0 && !g->active && shs_fast()) {
+        uint32_t i = 0;                              /* (--shufrec: a run of copy packets in one DIRECT, each taken so) */
+        while (i < n && shs_packet(data + 16 * (size_t)i)) i += 7;
+        if (i == n) {
+            gif_cur_path = 0;
+            ff12_cur_prog = prog;
+            return;
+        }
+        data += 16 * (size_t)i;                      /* (the rest: the general walk) */
+        n -= i;
     }
     for (uint32_t i = 0; i < n;) {
         if (g->active && g->flg >= 2) {              /* IMAGE data: the whole run in one transfer call */

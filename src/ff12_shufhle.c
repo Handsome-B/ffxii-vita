@@ -247,6 +247,41 @@ static int m2_bad;                                 /* --shufhle 2 refused for go
    and registers, the put pointer, the native kick. It stops before the loop's last test, so the translated code
    makes that test, its store and the epilogue as before; and it stops early (the translated loop goes on) on
    anything unexpected. The first call checks fn_0036cad8's real chunk against chunk_of (a mismatch turns mode 2 off) */
+/* --shufrec 1 (vu1fx 2026-10-31; host FF12_SHUFREC; default 0; with --shufhle 2): the copies of the native loop's quiet
+   kicks (their registers kept here) are handed to the VIF1 side as ONE data call a run - a quadword of VIF codes (the
+   chunk's FLUSH, then DIRECT 7 x n) and the n copy packets (7 quadwords each, as the ring holds them) - instead of two
+   hle_pack_gfx calls a copy (the CNT tag, then its 7 quadwords). Guest state is made as before (the ring's words, the DMA
+   registers, the safe points); only the VIF1 side's items change: one record, one VIF parse, one intake walk and one
+   GS-side record for up to SR_MAX copies (the GS side takes each 7-quadword copy packet of a DIRECT by its --shufsweep
+   fast path, ff12_gs.c shs_packet). Golden 5 f15600: ~1340 copies a vblank (the ground shadow's 1024 + ~5 light
+   masks' 64), each ~2 items, 2 VIF codes, an intake scan and a DIRECT hand-off on the device's VIF1 thread. The run is
+   handed on before anything else could reach the VIF1 side: a safe point that may act, a kick left to the slow path or
+   the original, the sweep's end. */
+int ff12_shufrec = -1;
+static int sr_on(void)
+{
+    if (ff12_shufrec < 0) {
+        const char *e = getenv("FF12_SHUFREC");
+        ff12_shufrec = e ? atoi(e) : FF12_DEF_SHUFREC;
+        if (ff12_shufrec > 0) LOG("SHUFREC: --shufrec %d: the light-mask sweeps' copies to the VIF1 side as one DIRECT a run\n", ff12_shufrec);
+    }
+    return ff12_shufrec > 0;
+}
+#define SR_MAX 256
+static uint32_t sr_buf[4 + 28 * SR_MAX] __attribute__((aligned(16)));
+static uint32_t sr_n, sr_flush_w2;
+static uint64_t sr_st[2];                          /* runs handed on, copies in them */
+static void sr_flush(void)
+{
+    if (!sr_n) return;
+    sr_buf[0] = 0; sr_buf[1] = 0;                  /* (NOP NOP, the chunk's flush code, DIRECT 7 n) */
+    sr_buf[2] = sr_flush_w2;
+    sr_buf[3] = 0x50000000u | (7u * sr_n);
+    if (hle_pack_gfx) hle_pack_gfx(1, NULL, (const uint8_t *)sr_buf, 1 + 7 * sr_n);
+    sr_st[0]++;
+    sr_st[1] += sr_n;
+    sr_n = 0;
+}
 static void sweep_rest(R5900Ctx *c, void (*guest)(R5900Ctx *))
 {
     const uint32_t sp = (uint32_t)c->r[29].d[0], s8 = (uint32_t)c->r[30].d[0];
@@ -286,17 +321,18 @@ static void sweep_rest(R5900Ctx *c, void (*guest)(R5900Ctx *))
 #define DR_FLUSH() do { if (dr.on) { reg_set_(D8_SADR, dr.sadr); reg_set_(D8_MADR, dr.madr); reg_set_(D1_TADR, dr.madr); \
                                     reg_set_(D1_MADR, dr.d1madr); dr.on = 0; } } while (0)
     const int sp_ram = sp >= 64u && sp + 128u < hle_ram_end;
+    int sr = sr_on() && hle_pack_gfx;              /* --shufrec */
     for (;;) {
         uint32_t s3 = (uint32_t)c->r[19].d[0];
         /* quiet for the whole copy: the back-edge's safe point (8 cycles a back-edge, 1024 at most), the poll's and the
            kick's eight */
         const int quiet = sp_ram && !hle_in_intr && !(hle_dmac_stat & (1u << 24)) &&   /* (D8's interrupt masked) */
                           hle_safe_points_quiet(8u * 1024u + 50u * 8u, 1) && hle_safe_points_quiet(50, 10);
-        if (!quiet) DR_FLUSH();
+        if (!quiet) { sr_flush(); DR_FLUSH(); }
         if (s3 < s8) RC_BACKEDGE_AT(c, 0x0037ff58u);               /* 0x37ffd4: the inner loop goes on */
         else {
             uint32_t v1 = gw(sp + 68) + 8u;
-            if (v1 >= s8) { DR_FLUSH(); return; }                  /* (the last copy done: the translated code ends it) */
+            if (v1 >= s8) { sr_flush(); DR_FLUSH(); return; }      /* (the last copy done: the translated code ends it) */
             sw_(sp + 68, v1);                                      /* 0x37ffdc: the outer loop's counter */
             setr(c, 3, sx(v1)); setr(c, 2, 1);
             RC_BACKEDGE_AT(c, 0x0037ff30u);
@@ -350,7 +386,21 @@ static void sweep_rest(R5900Ctx *c, void (*guest)(R5900Ctx *))
             const uint32_t tag_at = madr0, dmadr = tag_at + 128u;   /* (the ring empty: D1_TADR = D8_MADR) */
             dr.madr = ring(madr0 + 128u, rbsr, rbor); dr.sadr = sadr0 + 128u; dr.d1madr = dmadr;
             hle_dmac_raise(8);
-            if (hle_pack_gfx) {
+            if (hle_pack_gfx && sr) {                              /* --shufrec: the copy packet to the run */
+                const uint32_t *tw = (const uint32_t *)(hle_ram + tag_at);
+                const uint32_t fc = tw[2] >> 24;          /* (the first code: NOP or a FLUSH, no IRQ bit) */
+                if (sr_n && tw[2] != sr_flush_w2) sr_flush();
+                if (!sr_n) sr_flush_w2 = tw[2];
+                if (tw[3] == 0x50000007u && (fc == 0 || fc == 0x10 || fc == 0x11 || fc == 0x13)) {
+                    uint32_t *o = sr_buf + 4 + 28 * sr_n;
+                    for (uint32_t i = 1; i <= 7; i++) memcpy(o + 4 * (i - 1), hle_ram + (ring(tag_at + 16 * i, rbsr, rbor) & 0x1FFFFFF0u), 16);
+                    if (++sr_n == SR_MAX) sr_flush();
+                } else {                                           /* (not the chunk's codes: as before, in order) */
+                    sr_flush();
+                    sr = 0;
+                }
+            }
+            if (hle_pack_gfx && !sr) {
                 hle_pack_gfx(1, hle_ram + tag_at, NULL, 0);
                 uint32_t a = tag_at + 16u, n = 7, end = rbor + rbsr + 16u;
                 while (n) {
@@ -371,6 +421,7 @@ static void sweep_rest(R5900Ctx *c, void (*guest)(R5900Ctx *))
             continue;
         }
     slow:
+        sr_flush();
         DR_FLUSH();
         {
             uint32_t st;
@@ -433,6 +484,9 @@ void ff12_shufhle_tick(void)
                 "kicks with the registers kept %llu), kicks whose safe points went at once %llu\n", (unsigned long long)hle_frame,
                 (unsigned long long)st_m2[1], (unsigned long long)st_m2[0], (unsigned long long)st_m2[2],
                 (unsigned long long)st_m2[3], (unsigned long long)st_batch);
+        if (ff12_shufrec > 0)
+            LOG("SHUFHLE f%llu: --shufrec: runs handed to the VIF1 side %llu, copies in them %llu\n", (unsigned long long)hle_frame,
+                (unsigned long long)sr_st[0], (unsigned long long)sr_st[1]);
 #ifndef HLE_VITA
         if (n_nat || n_orig)
             LOG("SHUFHLE f%llu: FF12_ICOUNT instructions per sweep kick: native %.0f (%llu), original %.0f (%llu)\n",
