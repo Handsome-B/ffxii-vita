@@ -178,6 +178,11 @@
 #define FF12_DEF_CLUTFAST     0
 #endif
 #define FF12_DEF_SHUFREC      0    /* --shufrec  FF12_SHUFREC (vu1fx: --shufhle 2's quiet sweep copies to the VIF1 side as one DIRECT a run) */
+#ifdef HLE_VITA                    /* --ncut FF12_NCUT (ncut 2026-10-31: device g5 hallway 65.8 -> 77.1 %, whole +4 %) */
+#define FF12_DEF_NCUT         3
+#else
+#define FF12_DEF_NCUT         0
+#endif
 #ifdef HLE_VITA                    /* 2026-10-31 device g5: hallway 41.0 -> 65.7 %, Remora 37.9 -> 47.8 %, whole +15 % */
 #define FF12_DEF_N2B4         15
 #else

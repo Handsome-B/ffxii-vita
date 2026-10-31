@@ -381,7 +381,7 @@ int ff12_ncut_o = -1;
 void ff12_ncut_dbg_counts(uint64_t *calls, uint64_t *out, uint64_t *drawn);
 int ff12_ncut_opt(void)
 {
-    if (ff12_ncut_o < 0) { const char *e = getenv("FF12_NCUT"); ff12_ncut_o = e ? atoi(e) : 0; }
+    if (ff12_ncut_o < 0) { const char *e = getenv("FF12_NCUT"); ff12_ncut_o = e ? atoi(e) : FF12_DEF_NCUT; }
     return ff12_ncut_o;
 }
 static int out_all(float T[4][4], const float box[3], const CEnt *e, const float *pal, float xs, float zoff)
