@@ -636,6 +636,134 @@ static void bones_fast(R5900Ctx *c, int mode)
     c->r[6].d[0] = (u64)(int64_t)(int32_t)(r16 + 192);
 }
 
+/* ---- --nfast bit 0 (agent nfast): the bone loop fast, not exact. The outputs the game reads (NSKEL: [bone+644], the
+   world matrix +128, the skinning matrix at [bone+644], rec+160) and the VU0 / GPR state the original leaves (cheap: once
+   per call); the products with NEON (round to nearest, flush to zero, no operand clamps, no trivial-operand tests);
+   each bone's results stored at once (its children are later in the order list and read them from RAM). */
+int ff12_nfast_mode(void);
+static u64 nf_cnt[2];                              /* calls, bones */
+#if NA_NEON
+typedef float32x4_t v4f;
+#define V4LD(p) vld1q_f32((const float *)(p))
+#define V4ST(p, x) vst1q_f32((float *)(p), x)
+static inline __attribute__((always_inline)) v4f mm4n(v4f a0, v4f a1, v4f a2, v4f a3, v4f t)
+{
+    float32x2_t lo = vget_low_f32(t), hi = vget_high_f32(t);
+    v4f x = vmulq_lane_f32(a0, lo, 0);
+    x = vmlaq_lane_f32(x, a1, lo, 1);
+    x = vmlaq_lane_f32(x, a2, hi, 0);
+    return vmlaq_lane_f32(x, a3, hi, 1);
+}
+static inline __attribute__((always_inline)) v4f mul4s(v4f a, v4f s, int l)
+{
+    return l == 0 ? vmulq_lane_f32(a, vget_low_f32(s), 0) : l == 1 ? vmulq_lane_f32(a, vget_low_f32(s), 1)
+         : l == 2 ? vmulq_lane_f32(a, vget_high_f32(s), 0) : vmulq_lane_f32(a, vget_high_f32(s), 1);
+}
+#else
+typedef struct { float v[4]; } v4f;
+static inline v4f V4LD(const void *p) { v4f r; memcpy(r.v, p, 16); return r; }
+#define V4ST(p, x) do { v4f x_ = (x); memcpy((p), x_.v, 16); } while (0)
+static inline v4f mm4n(v4f a0, v4f a1, v4f a2, v4f a3, v4f t)
+{
+    v4f r;
+    for (int l = 0; l < 4; l++) {
+        float x = a0.v[l] * t.v[0];
+        x = x + a1.v[l] * t.v[1];
+        x = x + a2.v[l] * t.v[2];
+        r.v[l] = x + a3.v[l] * t.v[3];
+    }
+    return r;
+}
+static inline v4f mul4s(v4f a, v4f s, int l) { v4f r; for (int k = 0; k < 4; k++) r.v[k] = a.v[k] * s.v[l]; return r; }
+#endif
+static void bones_nfast(R5900Ctx *c)
+{
+    R5900VU0 *v = &c->vu0;
+    const u32 rec = (u32)c->r[4].d[0];
+    const int32_t i0 = lh_(rec + 136), n = lh_(rec + 138);
+    const u32 bones = gw(rec + 132), oth = gw(rec + 12);
+    const u32 r30 = oth ? gw(oth + 132) : 0, r22 = bones + 496;
+    const u64 fl = gd_(rec + 160);
+    const int bank = (fl & (0xF000ull << 44)) != (0x8000ull << 41);
+    uint8_t *const R = hle_ram;
+    const u32 AMK = HLE_RAM_SIZE - 1;
+    u32 ord = bones + 656u * (u32)i0, r16 = 0, r7 = 0, r8 = 0;
+    v4f w0, w1, w2, w3, q0, q1, q2, q3, o0, o1, o2, o3;
+    nf_cnt[0]++;
+    EEP_SUB(EEP_S_NA_MATH);
+    for (int32_t j = 0; j < n; j++) {
+        const int32_t bi = lh_(ord + 2u * (u32)j);
+        if (j + 2 < n) {                           /* the bone two ahead: the lines the loop reads and writes */
+            const uint8_t *nb = R + ((bones + 656u * (u32)lh_(ord + 2u * (u32)(j + 2))) & AMK);
+            static const uint16_t L[] = {0, 32, 64, 96, 128, 160, 192, 224, 256, 320, 352, 384, 544, 576, 608, 640};
+            for (unsigned k = 0; k < sizeof L / sizeof L[0]; k++) __builtin_prefetch(nb + L[k], 1, 0);
+        }
+        r16 = bones + 656u * (u32)bi;
+        const u32 sk = bank ? r16 + 64 : r16;
+        sw_(r16 + 644, sk);
+        const int32_t p = lh_(r16 + 624);
+        u32 r17 = bones + 656u * (u32)p + 128;
+        if (p == -1) {
+            const int32_t p2 = lh_(r16 + 630);
+            r17 = r22;
+            if (p2 != -1 && r30) r17 = r30 + 656u * (u32)p2 + 128;
+        }
+        const uint8_t *pa = R + (r17 & AMK & ~15u), *pb = R + ((r16 + 192) & AMK), *pm = R + ((r16 + 560) & AMK);
+        const uint8_t *pt = R + ((r16 + 336) & AMK);
+#if !NA_NEON
+        const unsigned rn_ = rn_on();              /* (host: NEON's round to nearest, the model of the Vita's results) */
+#endif
+        const v4f a0 = V4LD(pa), a1 = V4LD(pa + 16), a2 = V4LD(pa + 32), a3 = V4LD(pa + 48);
+        const v4f p0 = mm4n(a0, a1, a2, a3, V4LD(pb)), p1 = mm4n(a0, a1, a2, a3, V4LD(pb + 16));
+        const v4f p2 = mm4n(a0, a1, a2, a3, V4LD(pb + 32)), p3 = mm4n(a0, a1, a2, a3, V4LD(pb + 48));
+        w0 = mm4n(p0, p1, p2, p3, V4LD(pm)); w1 = mm4n(p0, p1, p2, p3, V4LD(pm + 16));
+        w2 = mm4n(p0, p1, p2, p3, V4LD(pm + 32)); w3 = mm4n(p0, p1, p2, p3, V4LD(pm + 48));
+        const v4f s = V4LD(R + ((r16 + 256) & AMK));
+        q0 = mul4s(w0, s, 0); q1 = mul4s(w1, s, 1); q2 = mul4s(w2, s, 2); q3 = mul4s(w3, s, 3);
+        o0 = mm4n(q0, q1, q2, q3, V4LD(pt)); o1 = mm4n(q0, q1, q2, q3, V4LD(pt + 16));
+        o2 = mm4n(q0, q1, q2, q3, V4LD(pt + 32)); o3 = mm4n(q0, q1, q2, q3, V4LD(pt + 48));
+        uint8_t *pw = R + ((r16 + 128) & AMK), *po = R + (sk & AMK & ~15u);
+        V4ST(pw, w0); V4ST(pw + 16, w1); V4ST(pw + 32, w2); V4ST(pw + 48, w3);
+        V4ST(po, o0); V4ST(po + 16, o1); V4ST(po + 32, o2); V4ST(po + 48, o3);
+        r7 = r16 + 128; r8 = sk;
+#if !NA_NEON
+        rn_off(rn_);
+#endif
+        if (j + 1 < n) {                           /* (the loop's back-edge: virtual time as the original) */
+            hle_where = 0x001ae7e8u;
+            if (++hle_backedge_count >= RC_BACKEDGE_PERIOD) hle_backedge_slow(c);
+        }
+    }
+    EEP_SUB_END();
+    nf_cnt[1] += n > 0 ? (u64)n : 0;
+    const u64 nf = (fl & (~0ull >> 4)) | (0x8000ull << 45);
+    sd__(rec + 160, nf);
+    if (n > 0) {                                   /* the VU0 registers the last micro call leaves (cheap: once) */
+        const uint8_t *pb = R + ((r16 + 192) & AMK), *pm = R + ((r16 + 560) & AMK), *pt = R + ((r16 + 336) & AMK);
+        V4ST(v->vf[4].w, w0); V4ST(v->vf[5].w, w1); V4ST(v->vf[6].w, w2); V4ST(v->vf[7].w, w3);
+        memcpy(v->vf[8].w, pb, 64);
+        memcpy(v->vf[12].w, pm, 64);
+        memcpy(v->vf[16].w, R + ((r16 + 256) & AMK), 16);
+        memcpy(v->vf[20].w, pt, 64);
+        V4ST(v->vf[24].w, q0); V4ST(v->vf[25].w, q1); V4ST(v->vf[26].w, q2); V4ST(v->vf[27].w, q3);
+        V4ST(v->vf[28].w, o0); V4ST(v->vf[29].w, o1); V4ST(v->vf[30].w, o2); V4ST(v->vf[31].w, o3);
+        u32 mac = 0;
+        for (int l = 0; l < 4; l++) {
+            u32 r = v->vf[31].w[l], sh = 3u - (u32)l;
+            mac |= (((r & 0x7FFFFFFFu) == 0) << sh) | ((r >> 31) << (4 + sh));
+        }
+        v->vi[17] = mac;
+        v->vi[26] = 0x39u;
+        c->r[5].d[0] = (u64)(int64_t)(int32_t)(r16 + 560);
+        c->r[6].d[0] = (u64)(int64_t)(int32_t)(r16 + 192);
+    }
+    memcpy(&c->r[2], &v->vf[4], 16);
+    c->r[3].d[0] = nf;
+    c->r[4].d[0] = 0x8000ull << 45;
+    c->r[7].d[0] = (u64)(int64_t)(int32_t)r7;
+    c->r[8].d[0] = (u64)(int64_t)(int32_t)r8;
+}
+
 /* fn_001ae768(rec), in the translation's order; c's registers as the original leaves them */
 static void bones_fast(R5900Ctx *c, int mode);
 static void bones_native(R5900Ctx *c, int mode)
@@ -645,7 +773,7 @@ static void bones_native(R5900Ctx *c, int mode)
         const int32_t n0 = lh_(rec0 + 138), j0 = lh_(rec0 + 136);
         int q = n0 <= 0;
         for (int32_t j = 0; j < n0 && !q; j++) q = (gh(b0 + 656u * (u32)lh_(b0 + 656u * (u32)j0 + 2u * (u32)j) + 640) & 0x10) != 0;
-        if (!q) { bones_fast(c, mode); return; }
+        if (!q) { if (ff12_nfast_mode() & 1) bones_nfast(c); else bones_fast(c, mode); return; }
     }
     R5900VU0 *v = &c->vu0;
     u32 fpr[13], fcr = c->fcr31;
@@ -966,6 +1094,141 @@ static u32 samp(R5900Ctx *c, const GRegs *g4, u32 ra4, u32 ch, u32 anim, u32 t, 
     c->fpr[20].u = f20_in;
     return fpu_add(f4, f2);
 }
+/* ---- --nfast bit 2 (4): the key-stream decoders as native C (integer code and the same FPU operations: the values are
+   the original's), the sampler without the guest-call bookkeeping (its stack frame, the callee-saved registers). The
+   decoders: a channel's two cursors (+16: the key index stream, +22: the value stream; h[+0] run offset, b[+2] count in
+   the run, b[+3] segment, h[+4] key in the segment) over the animation's key data at anim + [anim+48]. */
+static inline u32 kd_e08(u32 s, u32 cur)           /* fn_001a7e08: the index stream's segment record */
+{
+    u32 r3 = s + 12;
+    if ((int32_t)gw(s) < 0) r3 = s + 28u * gw(s + 12) + 16;
+    return r3 + 8u * gb(cur + 3);
+}
+static inline u32 kd_e40(u32 s, u32 cur)           /* fn_001a7e40: the value stream's segment record */
+{
+    u32 r3;
+    if ((int32_t)gw(s) >= 0) r3 = s + 12 + 8u * gw(s + 4);
+    else r3 = s + 8u * gw(s + 4) + 28u * gw(s + 12) + 16;
+    return r3 + 16u * gb(cur + 3);
+}
+static inline u32 kd_178(u32 s, u32 cur) { return s + 4 + 4u * gb(cur + 3); }                       /* fn_001a8178 */
+static inline u32 kd_190(u32 s, u32 cur) { return s + 4 + 4u * gb(s + 1) + 12u * gb(cur + 3); }      /* fn_001a8190 */
+static inline void kd_b50(u32 base, u32 cur)       /* fn_001a7b50: the run-length cursor one element on */
+{
+    int32_t h0 = (int16_t)gh(cur);
+    u32 cnt = (u32)gb(cur + 2) + 1;
+    const u32 b = gb(base + (u32)h0);
+    if ((int32_t)((b & 0x3f) - cnt) <= 0) {
+        u32 st = (b & 0x40) ? 1u : cnt;
+        h0 += 1 + (int32_t)(st << (b >> 7));
+        sh_(cur, (uint16_t)h0);
+        cnt = 0;
+    }
+    sb_(cur + 2, (uint8_t)cnt);
+}
+static inline int32_t kd_bd0(u32 base, u32 cur)    /* fn_001a7bd0: the element (8 / 16 bits, signed) at the cursor */
+{
+    const u32 p = base + (u32)(int32_t)(int16_t)gh(cur);
+    const u32 b = gb(p);
+    u32 idx = (b & 0x40) ? 0u : gb(cur + 2);
+    const u32 a = p + (idx << ((b & 0x80) >> 7)) + 1;
+    const u32 w = gw(a);                           /* (lwr / lwl: the unaligned word) */
+    const u32 sh = 24u - ((b & 0x80) >> 4);
+    return (int32_t)(w << sh) >> sh;
+}
+static inline void kd_reset(u32 cur)
+{
+    const u32 b3 = gb(cur + 3);
+    sb_(cur + 2, 0); sh_(cur + 4, 0); sh_(cur + 0, 0); sb_(cur + 3, (uint8_t)(b3 + 1));
+}
+static inline u32 kd_data(u32 anim) { return anim + gw(anim + 48); }
+static void kd_step_i(u32 anim, u32 s, u32 cur, int vb)   /* fn_001a7c58 / fn_001a7fa8: the index stream's next key */
+{
+    if (!vb) {
+        const u32 seg = kd_e08(s, cur), r7 = (u32)gh(cur + 4) + 1;
+        if ((int32_t)r7 < (int32_t)(u32)gh(seg + 6)) { sh_(cur + 4, (uint16_t)r7); kd_b50(kd_data(anim) + gw(seg), cur); return; }
+        if (!(((seg - s) - 4) >> 3 < gw(s + 4))) return;
+        kd_reset(cur);
+    } else {
+        const u32 seg = kd_178(s, cur), r7 = (u32)gh(cur + 4) + 1;
+        if ((int32_t)r7 < (int32_t)(u32)gb(seg + 3)) {
+            sh_(cur + 4, (uint16_t)r7); kd_b50(kd_data(anim) + (gw(seg) & 0x1ffffu), cur); return;
+        }
+        if (!(((seg - s) >> 2) < (u32)gb(s + 1))) return;
+        kd_reset(cur);
+    }
+}
+static u32 kd_lerp(u32 anim, u32 s, u32 cur, u32 f12, int vb)   /* fn_001a7e98 / fn_001a81b8: the value at the cursor */
+{
+    if (!vb) {
+        const u32 seg = kd_e40(s, cur);
+        const int32_t v = kd_bd0(kd_data(anim) + gw(seg), cur);
+        return fpu_add(f12, fpu_mul(fpu_cvt_s((u32)v), gw(seg + 12)));
+    }
+    const u32 seg = kd_190(s, cur);
+    const int32_t v = kd_bd0(kd_data(anim) + (gw(seg) & 0x1ffffu), cur);
+    return fpu_add(f12, fpu_mul(fpu_cvt_s((u32)v), gw(seg + 8)));
+}
+static void kd_step_v(u32 anim, u32 s, u32 cur, u32 outp, int vb)   /* fn_001a7d18 / fn_001a8068: the value stream's next key */
+{
+    if (!vb) {
+        const u32 seg = kd_e40(s, cur), r6 = (u32)gh(cur + 4) + 1;
+        if ((int32_t)r6 < (int32_t)(u32)gh(seg + 6)) { sh_(cur + 4, (uint16_t)r6); kd_b50(kd_data(anim) + gw(seg), cur); return; }
+        const u32 r7 = seg + 16;
+        if (!((((r7 - s) - (gw(s + 4) << 3) - 12) >> 4) < gw(s + 8))) return;
+        kd_reset(cur);
+        sw_(outp, kd_lerp(anim, s, cur, gw(r7 + 8), 0));
+    } else {
+        const u32 seg = kd_190(s, cur), r6 = (u32)gh(cur + 4) + 1;
+        if ((int32_t)r6 < (int32_t)(u32)gb(seg + 3)) {
+            sh_(cur + 4, (uint16_t)r6); kd_b50(kd_data(anim) + (gw(seg) & 0x1ffffu), cur); return;
+        }
+        const u32 r7 = seg + 12;
+        if (!((((r7 - s) - ((u32)gb(s + 1) << 2) - 4) / 12u) < (u32)gb(s + 2))) return;
+        kd_reset(cur);
+        sw_(outp, kd_lerp(anim, s, cur, gw(r7 + 4), 1));
+    }
+}
+static u32 kd_idx(u32 anim, u32 s, u32 cur, u32 r7, int vb)   /* fn_001a7f18 / fn_001a8240: the key frame */
+{
+    if (!vb) {
+        const u32 seg = kd_e08(s, cur);
+        return r7 + (u32)kd_bd0(kd_data(anim) + gw(seg), cur);
+    }
+    const u32 seg = kd_178(s, cur);
+    return r7 + (u32)kd_bd0(kd_data(anim) + (gw(seg) & 0x1ffffu), cur);
+}
+static u64 kd_cnt[2];                              /* native key steps, checked (host FF12_NFAST_KCHK) differing */
+/* fn_001a6c30 fast: one channel's value at time t (no guest calls, no frame) */
+static u32 samp_fast(R5900Ctx *c, u32 ch, u32 anim, u32 t)
+{
+    const int vb = gw(anim + 52) == 1;
+    const u32 key = gh(ch);
+    u32 s2 = 0;
+    if ((u64)key < (u64)(int64_t)(int32_t)gw(anim + 12)) s2 = vb ? anim + gh(anim + 64 + 2 * key) : anim + gw(anim + 64 + 4 * key);
+    if (fcmp_le(fpu_cvt_s((u32)lh_(ch + 6)), t)) {
+        for (;;) {
+            if (lh_(ch + 4) == lh_(ch + 6)) { sh_(ch + 4, 0xFFFFu); return gw(ch + 8); }
+            n_cnt[4]++; kd_cnt[0]++;
+            kd_step_i(anim, s2, ch + 16, vb);
+            sw_(ch + 8, gw(ch + 12));
+            kd_step_v(anim, s2, ch + 22, ch + 12, vb);
+            u32 v1 = gh(ch + 6);
+            sh_(ch + 4, (uint16_t)v1);
+            sh_(ch + 6, (uint16_t)kd_idx(anim, s2, ch + 16, (u32)(int32_t)(int16_t)v1, vb));
+            sw_(ch + 12, kd_lerp(anim, s2, ch + 22, gw(ch + 8), vb));
+            if (!fcmp_le(fpu_cvt_s((u32)(int32_t)(int16_t)gh(ch + 6)), t)) break;
+            be_at(c, vb ? 0x001a6d90u : 0x001a6cb0u);
+        }
+    }
+    const int32_t k0 = lh_(ch + 4), k1 = lh_(ch + 6);
+    const u32 f2 = gw(ch + 8);
+    const u32 f3 = fpu_sub(gw(ch + 12), f2);
+    const int32_t d = (int32_t)((u32)k1 - (u32)k0);
+    u32 f4 = fpu_cvt_s((u32)d);
+    if (d != 0) f4 = fpu_mul(f3, fpu_div(fpu_sub(t, fpu_cvt_s((u32)k0)), f4));
+    return fpu_add(f4, f2);
+}
 /* the bone's value into its +632 instance chain at +off (the chain loop's head: its back-edge) */
 static inline void chain_store(R5900Ctx *c, u32 s2, u32 off, u32 v, u32 head)
 {
@@ -1048,6 +1311,7 @@ static void anim_native(R5900Ctx *c)
     u32 ef[12];
     for (int i = 0; i < 12; i++) ef[i] = c->fpr[20 + i].u;
     n_cnt[1]++;
+    const int nf_kd = (ff12_nfast_mode() & 4) != 0;
     EEP_SUB(EEP_S_NA_ANIM);
     /* prologue: the saved registers, a0 / a1, the unit matrix at sp+96 (fn_001b2848 -> 0045cbf0), sp+0..15 */
     sd_(sp + 936, e.s[7]); sw_(sp + 816, a0); sd_(sp + 928, e.s[6]); sw_(sp + 1048, ef[11]);
@@ -1129,7 +1393,8 @@ static void anim_native(R5900Ctx *c)
                     g.s[1] = k == 8 ? 256 : s1v[k];
                     if (!(mask & (1u << k)) || lh_(s8 + 28u * (u32)k + 4) == -1) continue;
                     n_cnt[3]++;
-                    u32 v = samp(c, &g, ras[k], s8 + 28u * (u32)k, gw(sp + 828), gw(s7 + 12), ef[0]);
+                    u32 v = nf_kd ? samp_fast(c, s8 + 28u * (u32)k, gw(sp + 828), gw(s7 + 12))
+                                  : samp(c, &g, ras[k], s8 + 28u * (u32)k, gw(sp + 828), gw(s7 + 12), ef[0]);
                     if (k < 6 || !(gh(s2 + 640) & 2)) chain_store(c, s2, base[k] + 16u * sel, v, head[k]);
                     f840 |= k < 3 ? 1u : k < 6 ? 2u : 4u;
                     sw_(sp + 840, f840);
@@ -1366,6 +1631,9 @@ void ff12_nanim_stats(void)
     LOG("NANIM f%llu: bone loops %llu, bones %llu (from a quaternion %llu; by the fast loop %llu, with clamped inputs %llu)\n",
         (unsigned long long)hle_frame, (unsigned long long)a_cnt[0], (unsigned long long)a_cnt[1],
         (unsigned long long)a_cnt[2], (unsigned long long)f_cnt[0], (unsigned long long)f_cnt[1]);
+    if (nf_cnt[0])
+        LOG("NANIM nfast f%llu: bone loops %llu, bones %llu (NEON, not exact)\n", (unsigned long long)hle_frame,
+            (unsigned long long)nf_cnt[0], (unsigned long long)nf_cnt[1]);
     if (t_cnt[0])
         LOG("NANIM sparse test f%llu: bones %llu, sparse differs from the full products %llu\n",
             (unsigned long long)hle_frame, (unsigned long long)t_cnt[0], (unsigned long long)t_cnt[1]);

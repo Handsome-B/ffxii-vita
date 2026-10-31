@@ -151,6 +151,12 @@ HOOK(0026a920, ff12_c_mapsetup)                     /* the map object's one-time
 HOOK(001a3d50, ff12_c_charpass)                     /* character pass (ctx 0x475b90): GS context, render pool walk */
 HOOK(001ae768, ff12_nanim_bones)                    /* one character's bone loop (rec): --nanim (ff12_nanim.c) */
 HOOK(001a4be8, ff12_nanim_anim)                     /* one object's animation sampling: --nanim bit 12 (ff12_nanim.c) */
+HOOK(00374310, ff12_nfam_post)                      /* one character's post-bone family (rec): --nfam (ff12_nfam.c) */
+HOOK(00373dc8, ff12_nfam_pre)                       /* one character's pre-bone family (rec): --nfam bit 5 (ff12_nfam.c) */
+HOOK(0045c960, ff12_nfast_mulmat)                   /* sceVu0MulMatrix: --nfast bit 4 (ff12_nfast.c) */
+HOOK(0045ccf8, ff12_nfast_rotz)                     /* sceVu0RotMatrixZ: --nfast bit 4 */
+HOOK(0045cda0, ff12_nfast_rotx)                     /* sceVu0RotMatrixX: --nfast bit 4 */
+HOOK(0045ce48, ff12_nfast_roty)                     /* sceVu0RotMatrixY: --nfast bit 4 */
 HOOK(001a01d0, ff12_c_charobj)                      /* one render object (obj, a1, pass) */
 HOOK(0019e198, ff12_c_charbuild)                    /* character builder (obj, obj, root, rec, bones, t1, pass) */
 HOOK(00325040, ff12_ui_stage)                       /* the UI stage (from fn_001808f0): --uicache */

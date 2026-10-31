@@ -29,6 +29,8 @@
 #define FF12_DEF_NCHARTEX     0    /* --nchartex (Vita: 1) */
 #define FF12_DEF_NCHARRING    1    /* --ncharring (Vita: 0) */
 #define FF12_DEF_NANIM        0    /* --nanim (Vita: 20545) */
+#define FF12_DEF_NFAM         0    /* --nfam (the per-character family under fn_001af1a8 as exact native C) */
+#define FF12_DEF_NFAST        0    /* --nfast (agent nfast: character logic fast, not exact; bits per part) */
 #define FF12_DEF_NVIS         0    /* --nvis (Vita: 106) */
 #define FF12_DEF_NATX         0    /* --natx         (crowdee: generated locals-mode natives of hot EE functions; exact) */
 #define FF12_DEF_BCEXT        0    /* --bcext        (field: env cull box codes by the clip forms' extents; exact) */
@@ -162,6 +164,8 @@
 #define FF12_DEF_NCHAR        1    /* --nchar (device g4, 3 B runs vs main 4be8a20 baselines: crowds 44.4 -> 50.2 %, 42.8 -> 48.2 %; g2 opening +10 %, fight +6.6 %) */
 #define FF12_DEF_NCHARTEX     1    /* --nchartex (with --nchar 1 above) */
 #define FF12_DEF_NCHARRING    0    /* --ncharring (with --nchar 1 above) */
+#define FF12_DEF_NFAM         0    /* --nfam (agent nfam: default off until device A/B) */
+#define FF12_DEF_NFAST        0    /* --nfast (agent nfast: default off until device A/B) */
 #define FF12_DEF_NANIM        20545 /* --nanim (exact native bones + animation; device g4 3 rounds: crowds +1.2 / +1.7 / +2.4 %, field flat) */
 #else
 #define FF12_DEF_DMAOFF       0
