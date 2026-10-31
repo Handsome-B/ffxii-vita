@@ -17,7 +17,81 @@
 #include "ff12_gpu_shaders.h"
 static int st_on = -1;                             /* --dstencil: depth buffers have a stencil (be_stencil_ok) */
 
-struct BeTex { GLuint tex; int w, h, fmt; };
+struct BeTex { GLuint tex; int w, h, fmt; void *sim; int scls; uint64_t suse; };
+
+/* debug (host, flick): FF12_HEAPSIM=<twoend> - the Vita's textures heap (ff12_buddy.h, 40 MB) run on this back-end's
+   texture calls: be_tex_new / be_tex_free as the sceGxm back-end's, a write into a texture a draw used in the last 2
+   vblanks given new memory (the old freed 2 vblanks later: the GPU's lag). Logged every 300 vblanks: used, the largest
+   free block, the requests it had no room for (HEAPSIM lines) */
+#include "ff12_buddy.h"
+static int hs_on = -1;
+static Heap hs_heap = {"sim"};
+static uint64_t hs_fail, hs_fail_big, hs_new, hs_orph;
+static size_t hs_min_largest = (size_t)-1;
+typedef struct { void *p; int c; uint64_t f; } HsLater;
+static HsLater *hs_later;
+static int hs_nl, hs_cl;
+static int hs_init(void)
+{
+    if (hs_on >= 0) return hs_on;
+    const char *e = getenv("FF12_HEAPSIM");
+    hs_on = e != NULL;
+    if (hs_on) {
+        hs_heap.base = (uint8_t *)(uintptr_t)0x10000000u;
+        hs_heap.size = 40u << 20;
+        hs_heap.twoend = atoi(e) > 0;
+        LOG("HEAPSIM: on, 40 MB, twoend %d\n", hs_heap.twoend);
+    }
+    return hs_on;
+}
+static void hs_reclaim(void)
+{
+    int w = 0;
+    for (int i = 0; i < hs_nl; i++)
+        if (hle_frame >= hs_later[i].f + 2) heap_put(&hs_heap, hs_later[i].p, hs_later[i].c);
+        else hs_later[w++] = hs_later[i];
+    hs_nl = w;
+}
+static void hs_free(void *p, int c, uint64_t use)
+{
+    if (!p) return;
+    if (use + 2 <= hle_frame) { heap_put(&hs_heap, p, c); return; }
+    if (hs_nl == hs_cl) { hs_cl = hs_cl ? hs_cl * 2 : 256; hs_later = realloc(hs_later, (size_t)hs_cl * sizeof *hs_later); }
+    hs_later[hs_nl++] = (HsLater){p, c, hle_frame};
+}
+static void *hs_take(size_t sz, int *c)
+{
+    hs_reclaim();
+    void *p = heap_take(&hs_heap, sz, c);
+    if (!p && hs_nl) {                             /* (the Vita: finish, then everything freed) */
+        for (int i = 0; i < hs_nl; i++) heap_put(&hs_heap, hs_later[i].p, hs_later[i].c);
+        hs_nl = 0;
+        p = heap_take(&hs_heap, sz, c);
+    }
+    if (!p) {
+        hs_fail++;
+        if (sz >= (1u << 20)) hs_fail_big++;
+        static uint64_t said_f = ~0ull;
+        if (hle_frame != said_f) {
+            said_f = hle_frame;
+            LOG("HEAPSIM f%llu: no room for %u KB (%u KB used, largest free %u KB)\n", (unsigned long long)hle_frame,
+                (unsigned)(sz >> 10), (unsigned)(hs_heap.used >> 10), (unsigned)(heap_largest(&hs_heap) >> 10));
+        }
+    }
+    return p;
+}
+static void hs_tick(void)
+{
+    static uint64_t last;
+    size_t lg = heap_largest(&hs_heap);
+    if (lg < hs_min_largest) hs_min_largest = lg;
+    if (hle_frame < last + 300) return;
+    last = hle_frame;
+    LOG("HEAPSIM f%llu: %u KB used, largest free %u KB (lowest so far %u KB); textures %llu, given new memory %llu, "
+        "no room %llu (1 MB+ %llu)\n", (unsigned long long)hle_frame, (unsigned)(hs_heap.used >> 10),
+        (unsigned)(lg >> 10), (unsigned)(hs_min_largest >> 10), (unsigned long long)hs_new, (unsigned long long)hs_orph,
+        (unsigned long long)hs_fail, (unsigned long long)hs_fail_big);
+}
 struct BeRt { GLuint tex, fbo; int w, h; };
 struct BeZb { GLuint rb; };
 
@@ -316,6 +390,7 @@ BeTex *be_tex_new(int w, int h, int fmt, const void *px)
     tex_params();
     GLenum f = fmt == BE_L8 ? GL_LUMINANCE : GL_RGBA;
     glTexImage2D(GL_TEXTURE_2D, 0, f, w, h, 0, f, GL_UNSIGNED_BYTE, px);
+    if (hs_init()) { t->sim = hs_take(BUDDY_ALIGN((size_t)w, 8) * h * (fmt == BE_RGBA8 ? 4 : 1), &t->scls); hs_new++; }
     return t;
 }
 
@@ -327,6 +402,11 @@ BeTex *be_tex_new_mip(int w, int h, int fmt, int levels, const void *const *lv)
 
 void be_tex_write(BeTex *t, int x, int y, int w, int h, const void *px)
 {
+    if (hs_on > 0 && t->sim && t->suse + 2 > hle_frame && t->suse) {   /* (a draw may still read it: new memory) */
+        int c;
+        void *n = hs_take(BUDDY_ALIGN((size_t)t->w, 8) * t->h * (t->fmt == BE_RGBA8 ? 4 : 1), &c);
+        if (n) { hs_free(t->sim, t->scls, t->suse); t->sim = n; t->scls = c; t->suse = 0; hs_orph++; }
+    }
     glBindTexture(GL_TEXTURE_2D, t->tex);
     glTexSubImage2D(GL_TEXTURE_2D, 0, x, y, w, h, t->fmt == BE_L8 ? GL_LUMINANCE : GL_RGBA, GL_UNSIGNED_BYTE, px);
 }
@@ -335,6 +415,7 @@ int be_tex_ok(const BeTex *t) { return t != NULL; }
 void be_tex_free(BeTex *t)
 {
     if (!t) return;
+    if (hs_on > 0) hs_free(t->sim, t->scls, t->suse);
     glDeleteTextures(1, &t->tex);
     free(t);
 }
@@ -597,6 +678,33 @@ static void draw_any(const BeDraw *d, const Vtx *v, int n, const VtxN *vn, const
 {
     extern int ff12_gpu_null;                      /* --gpunull 1: no GL work per batch (profiling the CPU side) */
     if (ff12_gpu_null) return;
+    if (hs_on > 0) {                               /* (FF12_HEAPSIM: the textures this draw reads) */
+        if (d->tex) d->tex->suse = hle_frame ? hle_frame : 1;
+        if (d->pal) d->pal->suse = hle_frame ? hle_frame : 1;
+        if (d->pidx) d->pidx->suse = hle_frame ? hle_frame : 1;
+        hs_tick();
+    }
+    {   /* debug (flick): FF12_DRAWLOG=f0:f1 - the BeDraws sampling a 1024 x 1024 texture / untextured low on the screen */
+        static int on = -1;
+        static long long f0, f1;
+        if (on < 0) { const char *e = getenv("FF12_DRAWLOG"); on = e && sscanf(e, "%lld:%lld", &f0, &f1) == 2; }
+        if (on && (long long)hle_frame >= f0 && (long long)hle_frame <= f1 &&
+            ((d->tex && d->tex->w == 1024) || (!d->tex && !d->tex_rt && d->sy >= 300))) {
+            int x0 = d->sx < 0 ? 0 : d->sx, y0 = d->sy < 0 ? 0 : d->sy;
+            int x1 = d->sx + d->sw > d->rt->w ? d->rt->w : d->sx + d->sw, y1 = d->sy + d->sh > d->rt->h ? d->rt->h : d->sy + d->sh;
+            int rc = x0 % 32 == 0 && y0 % 32 == 0 && (x1 % 32 == 0 || x1 == d->rt->w) && (y1 % 32 == 0 || y1 == d->rt->h);
+            const Vtx *v0 = v;
+            LOG("DL f%llu rt%p %dx%d n%d ni%d tex%p fmt%d pal%p sc%d,%d,%d,%d rc%d bl%d/%d/%d/%d cm%x pal%.0f "
+                "toff%.0f,%.0f,%.0f,%.0f mode%.0f,%.0f,%.0f,%.0f at%.2f,%.2f,%.2f p2%d op%d rv%d atl%d dt%d zb%p zw%d date%d "
+                "v0 %.1f,%.1f c%u,%u,%u,%u q%08x w%08x\n", (unsigned long long)hle_frame, (void *)d->rt, d->rt->w, d->rt->h,
+                n, ni, (void *)d->tex, d->tex ? d->tex->fmt : -1, (void *)d->pal, d->sx, d->sy, d->sw, d->sh, rc, d->blend,
+                d->beq, d->bsrc, d->bdst, d->cmask, d->palon, d->toff[0], d->toff[1], d->toff[2], d->toff[3], d->mode[0],
+                d->mode[1], d->mode[2], d->mode[3], d->atest[0], d->atest[1], d->atest[2], d->pass2, d->onepass, d->rv,
+                d->atl, d->depth, (void *)d->zb, d->zwrite, d->date, v0 ? v0->x : 0.0f, v0 ? v0->y : 0.0f,
+                v0 ? v0->c[0] : 0, v0 ? v0->c[1] : 0, v0 ? v0->c[2] : 0, v0 ? v0->c[3] : 0,
+                v0 ? *(const uint32_t *)&v0->q : 0, v0 ? *(const uint32_t *)&v0->w : 0);
+        }
+    }
     use_prog(dvc ? 5 : du2 ? 2 : u ? 1 : d->rv ? (d->atl && prog_ra ? 6 : 3) : d->atl && prog_a ? 4 : 0);
     BeRt *r = d->rt;
     glBindFramebuffer(GL_FRAMEBUFFER, r->fbo);

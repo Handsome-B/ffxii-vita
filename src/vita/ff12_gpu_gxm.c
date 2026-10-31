@@ -32,96 +32,10 @@
 #define CTX hle_gxm_ctx
 
 /* ------------------------------------------------------------------ heaps */
-/* a buddy heap: blocks of 2^c bytes (c >= 8) at offsets (from base) that are multiples of their size; a freed block
-   joins its free buddy (offset ^ size) into the block of the next size, so freed memory does not stay in pieces too
-   small for a large texture (FF12's 1024 x 1024 atlases: 1 MB) */
-typedef struct {
-    const char *name;
-    uint8_t *base;
-    size_t size, top, used;
-    uint32_t *fl[32];                              /* the free blocks of each size (offsets) */
-    int nf[32], cf[32];
-    int32_t *fpos;                                 /* per 256 bytes: a free block starting there, its place in fl */
-    uint8_t *fcls;                                 /* per 256 bytes: that block's size class + 1 (0: none) */
-} Heap;
+/* the buddy heap (ff12_buddy.h, shared with the host's simulation); texheap.twoend: --texheap2 (default 1) */
+#include "ff12_buddy.h"
 static Heap texheap = {"textures"}, rtheap = {"render targets"}, shheap = {"texture copies"};
-
-static int cls_of(size_t n)
-{
-    int c = 8;
-    while (((size_t)1 << c) < n) c++;
-    return c;
-}
-static int heap_tables(Heap *h)
-{
-    if (h->fcls) return 1;
-    size_t u = h->size >> 8;
-    h->fpos = malloc(u * sizeof *h->fpos);
-    h->fcls = calloc(u, 1);
-    return h->fpos && h->fcls;
-}
-static void fl_push(Heap *h, size_t off, int c)
-{
-    if (h->nf[c] == h->cf[c]) {
-        h->cf[c] = h->cf[c] ? h->cf[c] * 2 : 16;
-        h->fl[c] = realloc(h->fl[c], (size_t)h->cf[c] * sizeof *h->fl[c]);
-    }
-    h->fpos[off >> 8] = h->nf[c];
-    h->fcls[off >> 8] = (uint8_t)(c + 1);
-    h->fl[c][h->nf[c]++] = (uint32_t)off;
-}
-static void fl_remove(Heap *h, size_t off, int c)
-{
-    int i = h->fpos[off >> 8];
-    uint32_t last = h->fl[c][--h->nf[c]];
-    h->fl[c][i] = last;
-    h->fpos[last >> 8] = i;
-    h->fcls[off >> 8] = 0;
-}
-static size_t fl_pop(Heap *h, int c)
-{
-    size_t off = h->fl[c][h->nf[c] - 1];
-    fl_remove(h, off, c);
-    return off;
-}
-static void heap_put(Heap *h, void *p, int c)
-{
-    size_t off = (size_t)((uint8_t *)p - h->base);
-    h->used -= (size_t)1 << c;
-    for (; c < 31; c++) {                          /* joined with its free buddy while there is one */
-        size_t sz = (size_t)1 << c, b = off ^ sz;
-        if (b + sz > h->top || h->fcls[b >> 8] != c + 1) break;
-        fl_remove(h, b, c);
-        off &= ~sz;
-    }
-    fl_push(h, off, c);
-}
-static void *heap_take(Heap *h, size_t n, int *cls)
-{
-    int c = cls_of(n);
-    *cls = c;
-    if (!heap_tables(h)) return NULL;
-    size_t sz = (size_t)1 << c, off;
-    if (h->nf[c]) off = fl_pop(h, c);
-    else if (ALIGN(h->top, sz) + sz <= h->size) {  /* new memory; the gap below it to the free lists */
-        off = ALIGN(h->top, sz);
-        for (size_t t = h->top; t < off;) {
-            int g = 8;
-            while (g < c && !(t & ((size_t)1 << g)) && t + ((size_t)2 << g) <= off) g++;
-            fl_push(h, t, g);
-            t += (size_t)1 << g;
-        }
-        h->top = off + sz;
-    } else {                                       /* a larger free block: the low part, its upper halves to the lists */
-        int k = c + 1;
-        while (k < 32 && !h->nf[k]) k++;
-        if (k == 32) return NULL;
-        off = fl_pop(h, k);
-        for (int j = k - 1; j >= c; j--) fl_push(h, off + ((size_t)1 << j), j);
-    }
-    h->used += sz;
-    return h->base + off;
-}
+int ff12_texheap2 = 1;                             /* --texheap2 N (pack_main.c): small and large textures kept apart */
 
 /* GPU progress: epochs (one per scene) and the last one the GPU has finished, from its notification word */
 static uint32_t ep_cur = 1, ep_done;
@@ -135,7 +49,8 @@ static int busy(uint32_t use)
 }
 
 /* frees waiting for the GPU */
-typedef struct { Heap *h; void *p; int c; uint32_t ep; } Later;
+typedef struct { Heap *h; void *p; int c; uint32_t ep; } Later;   /* (h NULL: a texture's own memory block, c its uid) */
+static void ov_release(SceUID uid);
 static Later *later;
 static int nlater, clater;
 static void heap_free(Heap *h, void *p, int c, uint32_t last_use)
@@ -153,7 +68,7 @@ static void reclaim(void)
     int w = 0;
     busy(ep_cur);                                  /* the GPU's progress read */
     for (int i = 0; i < nlater; i++)
-        if (later[i].ep <= ep_done) heap_put(later[i].h, later[i].p, later[i].c);
+        if (later[i].ep <= ep_done) { if (later[i].h) heap_put(later[i].h, later[i].p, later[i].c); else ov_release(later[i].c); }
         else later[w++] = later[i];
     nlater = w;
 }
@@ -247,6 +162,7 @@ static uint16_t *seq_idx;                          /* 0, 1, 2, ... (SEQ_N of the
 
 /* ------------------------------------------------------------------ objects */
 struct BeTex { SceGxmTexture tex; void *mem; int cls; int w, h, fmt, stride; uint32_t use; uint8_t *sh; int shcls;
+               SceUID ouid;                     /* (> 0: mem is a memory block of its own - the heap had no room, tex_ov) */
                void *pal; int pcls; uint32_t puse;      /* (BE_P8: its palette, 1 KB of texheap; puse: its last draw) */
                SceGxmTexture texm; int mips; };         /* (--envmip: be_tex_new_mip's, all its levels; mips > 1) */
 struct BeRt { SceGxmTexture tex; SceGxmColorSurface surf; SceGxmRenderTarget *grt; void *mem; int cls, w, h; uint32_t use; };
@@ -1140,17 +1056,79 @@ int be_init(void)
         LOG("GPU: %s heap: %u KB of %s\n", hs[i]->name, (unsigned)(hs[i]->size >> 10),
             type == SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW ? "CDRAM" : "main memory");
     }
+    texheap.twoend = ff12_texheap2 > 0;
+    LOG("GPU: --texheap2 %d (textures heap: small blocks from the bottom, 256 KB and up from the top)\n", ff12_texheap2);
     hle_vita_mem_log("GPU back-end ready (vertex arena, heaps)");
     return 1;
 }
 
 /* ------------------------------------------------------------------ textures */
+/* A texture the heap has no room for gets a memory block of its own (flick, 2026-10-30): the buddy heap can be in
+   pieces - device golden 2 f6792 / f7522: "the textures heap is full (17695 KB used of 40960 KB), 1048576 bytes asked"
+   - and a texture without memory draws as nothing (be_tex_new's dummy): FF12's 1024 x 1024 font atlas (T4 2aa0 / 2a00)
+   was such a texture for one of the two frame buffers' dialogue draws, so the dialogue text vanished every other frame
+   (dialogue flicker, work/flick/FLICK.md). CDRAM first, then main memory; OV_MAX in all (the rest: as before). Freed
+   like heap memory, once the GPU is done with it (later[]'s h NULL). */
+#define OV_MAX (24u << 20)
+static size_t ov_bytes, ov_peak;
+static uint64_t cnt_ov, cnt_ov_fail;
+static struct { SceUID uid; size_t sz; } ov_tab[64];
+static void *tex_ov(size_t sz, SceUID *uid)
+{
+    *uid = 0;
+    size_t asz = ALIGN(sz, 256 * 1024);
+    int slot = -1;
+    for (int i = 0; i < 64 && slot < 0; i++) if (!ov_tab[i].uid) slot = i;
+    if (slot < 0 || ov_bytes + asz > OV_MAX) { cnt_ov_fail++; return NULL; }
+    SceUID u = -1;
+    void *m = hle_gxm_mem_alloc_named(SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW, asz, &u, "ff12_texov");
+    if (!m) m = hle_gxm_mem_alloc_named(SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_NC_RW, ALIGN(sz, 4096), &u, "ff12_texov");
+    if (!m) { cnt_ov_fail++; return NULL; }
+    ov_tab[slot].uid = u; ov_tab[slot].sz = asz;
+    ov_bytes += asz;
+    if (ov_bytes > ov_peak) ov_peak = ov_bytes;
+    cnt_ov++;
+    static int said;
+    if (said++ < 8) LOG("GPU: texture of %u KB in a memory block of its own (the heap had no room; %u KB of such now)\n",
+                        (unsigned)(sz >> 10), (unsigned)(ov_bytes >> 10));
+    *uid = u;
+    return m;
+}
+static void ov_release(SceUID uid)
+{
+    for (int i = 0; i < 64; i++)
+        if (ov_tab[i].uid == uid) { ov_bytes -= ov_tab[i].sz; ov_tab[i].uid = 0; break; }
+    hle_gxm_mem_free(uid);
+}
+static void tex_mem_free(void *mem, int cls, SceUID ouid, uint32_t last_use)   /* (heap memory, or tex_ov's block) */
+{
+    if (!mem) return;
+    if (ouid <= 0) { heap_free(&texheap, mem, cls, last_use); return; }
+    if (!busy(last_use)) { ov_release(ouid); return; }
+    if (nlater == clater) {
+        clater = clater ? clater * 2 : 256;
+        later = realloc(later, (size_t)clater * sizeof *later);
+    }
+    later[nlater++] = (Later){NULL, mem, (int)ouid, last_use};
+}
 BeTex *be_tex_new(int w, int h, int fmt, const void *px)
 {
     BeTex *t = calloc(1, sizeof *t);
     if (!t) return NULL;
     t->w = w; t->h = h; t->fmt = fmt; t->stride = (int)ALIGN(w, 8);
-    t->mem = alloc_or_wait(&texheap, (size_t)t->stride * h * (fmt == BE_RGBA8 ? 4 : 1), &t->cls);
+    size_t sz = (size_t)t->stride * h * (fmt == BE_RGBA8 ? 4 : 1);
+    t->mem = alloc_or_wait(&texheap, sz, &t->cls);
+    if (!t->mem) {                                 /* (the heap in pieces: a block of its own, not no texture) */
+        t->mem = tex_ov(sz, &t->ouid);
+        static uint64_t said_f = ~0ull;            /* (once a vblank, uncapped: where it happens) */
+        if (hle_frame != said_f) {
+            said_f = hle_frame;
+            LOG("GPU: f%llu: no room in the textures heap for %dx%d (%u KB; %u KB used of %u KB, largest free %u KB): %s\n",
+                (unsigned long long)hle_frame, w, h, (unsigned)(sz >> 10), (unsigned)(texheap.used >> 10),
+                (unsigned)(texheap.size >> 10), (unsigned)(heap_largest(&texheap) >> 10),
+                t->mem ? "a block of its own" : "NO MEMORY (draws as nothing)");
+        }
+    }
     if (t->mem) tex_setup(&t->tex, t->mem, fmt, w, h);
     else t->tex = dummy_tex;
     if (px) be_tex_write(t, 0, 0, w, h, px);
@@ -1251,8 +1229,8 @@ void be_tex_write(BeTex *t, int x, int y, int w, int h, const void *px)
                 orph_us += (uint64_t)(sceKernelGetProcessTimeWide() - t0);
                 orph_kb += sz >> 10;
             }
-            heap_free(&texheap, t->mem, t->cls, t->use);
-            t->mem = n; t->cls = c;
+            tex_mem_free(t->mem, t->cls, t->ouid, t->use);
+            t->mem = n; t->cls = c; t->ouid = 0;
             tex_setup(&t->tex, n, t->fmt, t->w, t->h);
             if (t->pal) sceGxmTextureSetPalette(&t->tex, t->pal);
             t->use = 0;                            /* the new memory: no draw has it yet (later writes go straight in) */
@@ -1299,7 +1277,7 @@ void be_tex_free(BeTex *t)
 {
     if (!t) return;
     heap_free(&texheap, t->pal, t->pcls, t->puse);
-    heap_free(&texheap, t->mem, t->cls, t->use);
+    tex_mem_free(t->mem, t->cls, t->ouid, t->use);
     if (t->sh) { heap_put(&shheap, t->sh, t->shcls); sh_bytes -= (size_t)1 << t->shcls; }
     free(t);
 }
@@ -2071,6 +2049,26 @@ static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint1
         f = fn;
     }
     SceGxmFragmentProgram *fp = fprog(d, d->cmask, f, native, rd);
+    {   /* --drawlog F0:F1 (debug, flick): the draws sampling a 1024 x 1024 texture, presents F0..F1 */
+        extern long long ff12_dl_f0, ff12_dl_f1;
+        extern uint64_t ff12_present_frame;
+        if (ff12_dl_f0 >= 0 && (long long)ff12_present_frame >= ff12_dl_f0 && (long long)ff12_present_frame <= ff12_dl_f1 &&
+            ((d->tex && d->tex->w == 1024) || (!d->tex && !d->tex_rt && d->sy >= 300))) {
+            const Vtx *v0 = (const Vtx *)vd;
+            LOG("DL pf%llu ep%u rt%p %dx%d n%d nat%d v%09llx uber%d fp%p rd%d tex%p mem%p fmt%d use%u pal%p pmem%p "
+                "sc%d,%d,%d,%d rc%d,%d,%d,%d bl%d/%d/%d/%d cm%x pal%.0f toff%.0f,%.0f,%.0f,%.0f mode%.0f,%.0f,%.0f,%.0f "
+                "at%.2f,%.2f,%.2f p2%d op%d rv%d atl%d dt%d zw%d date%d v0 %.1f,%.1f c%u,%u,%u,%u s%.1f t%.1f q%08x w%08x\n",
+                (unsigned long long)ff12_present_frame, (unsigned)ep_cur, (void *)r, r->w, r->h, n, native,
+                (unsigned long long)variant_of(d, d->atest, op, d->cmask), is_uber(f), (void *)fp, rd, (void *)d->tex,
+                d->tex ? d->tex->mem : NULL, d->tex ? d->tex->fmt : -1, d->tex ? d->tex->use : 0, (void *)d->pal,
+                d->pal ? d->pal->mem : NULL, d->sx, d->sy, d->sw, d->sh, rc_cur[0], rc_cur[1], rc_cur[2], rc_cur[3],
+                d->blend, d->beq, d->bsrc, d->bdst, d->cmask, d->palon, d->toff[0], d->toff[1], d->toff[2], d->toff[3],
+                d->mode[0], d->mode[1], d->mode[2], d->mode[3], d->atest[0], d->atest[1], d->atest[2], d->pass2, op,
+                dr_rv, dr_atl | dr_ra << 1, d->depth, d->zwrite, d->date, v0 ? v0->x : 0.0f, v0 ? v0->y : 0.0f,
+                v0 ? v0->c[0] : 0, v0 ? v0->c[1] : 0, v0 ? v0->c[2] : 0, v0 ? v0->c[3] : 0, v0 ? v0->s : 0.0f,
+                v0 ? v0->t : 0.0f, v0 ? *(const uint32_t *)&v0->q : 0, v0 ? *(const uint32_t *)&v0->w : 0);
+        }
+    }
     if (!fp) return;
     const Fs *f2 = NULL;                           /* the second pass's */
     SceGxmFragmentProgram *fp2 = NULL;
@@ -2418,6 +2416,13 @@ void be_draw_native2(const BeDraw *d, const BeNative2 *u, const VtxN2 *v, int nv
 void be_stats(void)
 {
     env_census_log();
+    LOG("GPU sceGxm textures heap: %u KB used of %u KB, largest free block %u KB (--texheap2 %d)\n",
+        (unsigned)(texheap.used >> 10), (unsigned)(texheap.size >> 10), (unsigned)(heap_largest(&texheap) >> 10),
+        texheap.twoend);
+    if (cnt_ov || cnt_ov_fail)
+        LOG("GPU sceGxm textures in blocks of their own (the heap had no room): %llu made, %u KB now, peak %u KB, refused "
+            "%llu\n", (unsigned long long)cnt_ov, (unsigned)(ov_bytes >> 10), (unsigned)(ov_peak >> 10),
+            (unsigned long long)cnt_ov_fail);
     if (cnt_pal_set) LOG("GPU sceGxm --hwpal: palettes written %llu (given new memory %llu)\n",
                          (unsigned long long)cnt_pal_set, (unsigned long long)cnt_pal_orphan);
     if (cnt_cc_draws) LOG("GPU sceGxm --cchar: %llu character batches, %llu sub-draws, %llu arena waits\n",

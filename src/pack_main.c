@@ -394,8 +394,62 @@ int hle_pack_display_tex(uintptr_t *tex, float uv[4])
 #ifdef HLE_VITA
 /* --shot f1,f2,... (Vita): the picture of those frames written as ux0:data/ps2rc/<pack>/shot_<frame>.ppm (the display
    target read back: one GPU wait each), for picture checks of switches on the device (e.g. --rclip) */
-static long long shot_at[16];
+static long long shot_at[64];
 static int shot_n;
+/* --flickmon F0:F1 (Vita, debug): every present of game frames F0..F1 read back (one GPU wait each) and logged as
+   "FLK f<frame> fb<DISPFB> lum<mean> lo<bright px in the lower third> h<hash of the lower third>"; when the lower
+   third's bright pixels fall below half of the present before (text gone), that present, the one before and the one
+   after are written as shot_fm_<frame>_<k>.ppm (24 files at most) */
+static long long fm_f0 = -1, fm_f1 = -1;
+long long ff12_dl_f0 = -1, ff12_dl_f1 = -1;       /* --drawlog (vita/ff12_gpu_gxm.c) */
+static uint8_t *fm_prev;
+static long long fm_prev_fr;
+static int fm_prev_lo = -1, fm_saves, fm_next, fm_k;
+static void fm_write(const uint8_t *rgb, int W, int H, long long fr, const char *why)
+{
+    if (fm_saves >= 24) return;
+    char p[160];
+    snprintf(p, sizeof p, "ux0:data/ps2rc/" HLE_PACK_NAME "/shot_fm_%06lld_%d.ppm", fr, fm_k++);
+    FILE *f = fopen(p, "wb");
+    if (!f) return;
+    fprintf(f, "P6\n%d %d\n255\n", W, H);
+    fwrite(rgb, 3, (size_t)W * H, f);
+    fclose(f);
+    fm_saves++;
+    LOG("FLK shot %s f%lld: %s\n", why, fr, p);
+}
+int ff12_gpu_display_rgb(uint64_t dispfb, uint8_t *rgb, int w, int h);
+static void fm_take(uint64_t dispfb, int W, int H)
+{
+    extern uint64_t ff12_present_frame;
+    long long fr = ff12_present_frame ? (long long)ff12_present_frame : (long long)hle_frame;
+    if (fr < fm_f0 || fr > fm_f1 || W <= 0 || H <= 0 || W > 1024 || H > 1024) return;
+    uint8_t *rgb = malloc((size_t)W * H * 3);
+    if (!rgb) return;
+    if (!ff12_gpu_display_rgb(dispfb, rgb, W, H)) { free(rgb); return; }
+    uint64_t lum = 0;
+    for (size_t i = 0; i < (size_t)W * H * 3; i += 3) lum += rgb[i] + rgb[i + 1] + rgb[i + 2];
+    int lo = 0;
+    uint32_t hh = 2166136261u;
+    for (int y = H * 2 / 3; y < H; y++)
+        for (int x = 0; x < W; x++) {
+            const uint8_t *c = rgb + 3 * ((size_t)y * W + x);
+            if (c[0] > 180 && c[1] > 180 && c[2] > 180) lo++;
+            hh = (hh ^ (c[0] | c[1] << 8 | c[2] << 16)) * 16777619u;
+        }
+    LOG("FLK f%lld fb%llx lum%llu lo%d h%08x\n", fr, (unsigned long long)dispfb, (unsigned long long)(lum / ((uint64_t)W * H * 3)),
+        lo, hh);
+    if (fm_next) { fm_write(rgb, W, H, fr, "after"); fm_next = 0; }
+    else if (fm_prev_lo > 300 && lo < fm_prev_lo / 2) {
+        if (fm_prev) fm_write(fm_prev, W, H, fm_prev_fr, "before");
+        fm_write(rgb, W, H, fr, "drop");
+        fm_next = 1;
+    }
+    fm_prev_lo = lo;
+    fm_prev_fr = fr;
+    free(fm_prev);
+    fm_prev = rgb;
+}
 static char shot_tag[32];                         /* --shottag T: shot_<T>_<frame>.ppm (runs of one queue keep apart) */
 int ff12_gpu_display_rgb(uint64_t dispfb, uint8_t *rgb, int w, int h);
 static void shot_take(uint64_t dispfb, int W, int H)
@@ -442,6 +496,7 @@ static int display_tex(uintptr_t *tex, float uv[4])
     }
 #ifdef HLE_VITA
     if (shot_n) shot_take(dispfb, W, H);           /* (--shot) */
+    if (fm_f0 >= 0) fm_take(dispfb, W, H);         /* (--flickmon) */
 #endif
     return W > 0 && ff12_gpu_display_tex(dispfb, W, H, tex, uv);
 }
@@ -726,6 +781,29 @@ void ff12_frame_block(uint64_t prev, uint64_t frame)
                 (unsigned long long)hle_frame, (unsigned long long)pm, (unsigned long long)d1, s1, (unsigned long long)d2, s2);
         }
     }
+#ifndef HLE_VITA
+    {   /* debug (host, flick): FF12_PRESENT_PPM=<dir>:<first>:<last> - the Vita's present path (ff12_gpu_display_rgb,
+           display_rt) at each vblank with graphics, for the DISPFB of the vblank before (what the Vita's present at the
+           odd vblank between showed: no transfers there) -> <dir>/present_<frame-1>.ppm */
+        static int on = -1;
+        static char pd[256];
+        static long long p0, p1;
+        static uint64_t prev_df;
+        if (on < 0) { const char *e = getenv("FF12_PRESENT_PPM"); on = e && sscanf(e, "%255[^:]:%lld:%lld", pd, &p0, &p1) == 3; }
+        uint64_t pm = hle_mem_read(NULL, 0x12000000u, 8);
+        uint64_t df = hle_mem_read(NULL, (pm & 2) ? 0x12000090u : 0x12000070u, 8);
+        if (on && ff12_gpu_on && prev_df && (long long)hle_frame >= p0 && (long long)hle_frame <= p1) {
+            static uint8_t rgb[512 * 448 * 3];
+            if (ff12_gpu_display_rgb(prev_df, rgb, 512, 448)) {
+                char p[300];
+                snprintf(p, sizeof p, "%s/present_%06llu.ppm", pd, (unsigned long long)hle_frame - 1);
+                FILE *f = fopen(p, "wb");
+                if (f) { fprintf(f, "P6\n512 448\n255\n"); fwrite(rgb, 3, sizeof rgb / 3, f); fclose(f); }
+            }
+        }
+        prev_df = df;
+    }
+#endif
     static int lt = -1;                          /* test of the Vita's display path: FF12_LIVE_TEST=<dir> */
     static char ld[256];
     if (lt < 0) { const char *e = getenv("FF12_LIVE_TEST"); lt = e != NULL; if (e) snprintf(ld, sizeof ld, "%s", e); }
@@ -1595,9 +1673,12 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     /* --shot f1,f2,... (Vita): those frames' pictures as shot_<frame>.ppm in the data folder */
     if (!strcmp(argv[*i], "--shot") && *i + 1 < argc) {
         const char *a = argv[++*i];
-        while (a && *a && shot_n < 16) { shot_at[shot_n++] = atoll(a); a = strchr(a, ','); if (a) a++; }
+        while (a && *a && shot_n < 64) { shot_at[shot_n++] = atoll(a); a = strchr(a, ','); if (a) a++; }
         return 1;
     }
+    if (!strcmp(argv[*i], "--texheap2") && *i + 1 < argc) { extern int ff12_texheap2; ff12_texheap2 = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--drawlog") && *i + 1 < argc) { extern long long ff12_dl_f0, ff12_dl_f1; sscanf(argv[++*i], "%lld:%lld", &ff12_dl_f0, &ff12_dl_f1); return 1; }
+    if (!strcmp(argv[*i], "--flickmon") && *i + 1 < argc) { sscanf(argv[++*i], "%lld:%lld", &fm_f0, &fm_f1); return 1; }
     if (!strcmp(argv[*i], "--shottag") && *i + 1 < argc) { snprintf(shot_tag, sizeof shot_tag, "%s", argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--rclip") && *i + 1 < argc) { extern int ff12_rclip; ff12_rclip = atoi(argv[++*i]); return 1; }
 #endif
