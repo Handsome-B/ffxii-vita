@@ -1519,6 +1519,15 @@ static void ff12_config(void)
 #else
     const char *gxm = "";
 #endif
+#ifdef HLE_TRANSLATION
+    /* --natx natives are made from the v0 translation's text (tools/ff12_natgen.py): in a program translated by an ABI
+       back-end (v4: registers in locals, only the ABI registers in the context at calls) they break the game (host
+       golden 4: stuck before the first scene; work/abi/ABI.md). v4 keeps every function's registers in locals anyway. */
+    if (ff12_nat_on && strncmp(HLE_TRANSLATION, "v0", 2) != 0) {
+        LOG("NATX: --natx %d ignored: the translation is %s, not v0 (the natives are v0 code)\n", ff12_nat_on, HLE_TRANSLATION);
+        ff12_nat_on = 0;
+    }
+#endif
     LOG("CONFIG: rtsync=%d nativevs=%d native2=%d gpubusy=%d gsthread=%d lazywt=%d texpool=%d gsmem=%d clutrun=%d "
         "keynorm=%d%s gpureint=%d intake=%d intakemb=%d shuffle=%d zalways=%d native6e8=%d gfxbatch=%d onepass=%d "
         "texmgr=%d twopass=%d b2=%d fontcache=%d glyphbatch=%d uppart=%d selfcopy=%d csm2ovl=%d vif1fast=%d "

@@ -1,0 +1,5 @@
+# Functions the v4 (ABI-mode) translation keeps exact on top of the core's non-ABI detector (work/abi/mk_nonabi_v4.py
+# merges them into work/non_abi_v4.json): a call of an exact function is a full boundary (the caller's registers all go
+# to the context), so a hook there sees the whole register file as in v0. Only hooks that read ra / callee-saved
+# registers as data belong here (all hooks: the boot fails - work/abi/ABI.md).
+0025d518   # ff12_c_kick: --nchar's deferred kick tests ra == 0019d830; --shufhle's sweep tests ra, s2-s8 and writes s0 / ra into a frame

@@ -53,17 +53,19 @@ zones = [["vif1", "ff12.vif1", 0, 1], ["vu1", "ff12.vu1", 0, 1], ["gs", "ff12.gs
 # initsys_table = 0x00000000
 
 [translate]                                # ps2rc/pipeline/translate.py
-variant = "v0"                             # v0 = exact everywhere (start here); v4 / v5s1..v5s4 / v5s4y2 = ABI mode
+variant = "v4"                             # v4 = ABI mode (abi, 2026-10-30: device g4 +13-16 %); v0 = exact everywhere
 unit = "main"                              # base name of the generated units
 # functions = "{work}/functions.pkl"       # a function set saved once (omitted: discovery runs from the entry point)
-# non_abi = "{work}/non_abi.json"          # functions translated exact in ABI mode ({"exact_starts": {...}})
-# exempt = true
+non_abi = "{work}/non_abi_v4.json"         # functions translated exact in ABI mode: the core detector (ps2rc.analysis.abi;
+                                           # work/abi/non_abi.py), 57 of 17441 ({"exact_starts": {...}})
+exempt = true
 overlays = true                            # [overlays] sections (needs the core's scheme "elf")
 # vfloc_skip = "lists/vfloc_skip.txt"
 # psp_rules = true                         # argument-liveness rules for hooked functions / syscalls (ABI variants)
 
 [build]                                    # mk/build.sh
-translation = "{work}/trans_ov_1026"            # the translation (translate.py's output; with the overlays)
+translation = "{work}/trans_v4_1030"       # the translation (translate.py's output; with the overlays): back-end v4
+# translation = "{work}/trans_ov_1026"     # (v0, exact: the A/B side; or TRANS=<dir> for mk/build.sh)
 hooks = "hooks.def"
 pkg_out = "{work}/psp"                     # where EBOOT.PBP goes
 y_hdr = ""                                 # runtime-header levers of the back-end (e.g. "mb,be" with v5s4y2)
