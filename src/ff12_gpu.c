@@ -3498,6 +3498,7 @@ static void texpool_image(uint32_t bp, uint32_t bw, int psm, int x, int y, int w
         ff12_in_trx[2] += len;
     }
     if (up_n && up_bp == bp && up_bw == bw && up_psm == psm && up_x == x && up_y == y && up_w == w && up_h == h) {
+        GZ_SCOPE(tp_pgtag);
         uint64_t hsh = tag_mix(tag_mix((uint64_t)bp | (uint64_t)bw << 14 | (uint64_t)psm << 20, (uint64_t)x | (uint64_t)y << 16 |
                                        (uint64_t)w << 32 | (uint64_t)h << 48), H);
         for (int k = 0; k < up_n; k++) {
@@ -3511,6 +3512,7 @@ static void texpool_image(uint32_t bp, uint32_t bw, int psm, int x, int y, int w
     uint32_t bpw;
     if (tp_on && tp_ep == ep_ctr && tp_bp == bp && tp_bw == bw && tp_psm == psm && tp_x == x && tp_y == y && tp_w == w &&
         tp_h == h && blk_geom(psm, bw, &bxs, &bys, &wide, &bpw, &s16)) {
+        GZ_SCOPE(tp_names);
         /* its blocks: named by the transfer without its base and their offset from the base; a block it writes in
            part (or a format that keeps some bits: 24-bit, the high-bit formats) with the name it had before as well */
         uint64_t hb = tag_mix(tag_mix((uint64_t)bw | (uint64_t)psm << 8 | (uint64_t)x << 16 | (uint64_t)y << 32,
@@ -3533,6 +3535,7 @@ static void texpool_image(uint32_t bp, uint32_t bw, int psm, int x, int y, int w
             }
     }
     tp_on = 0;
+    GZ_SCOPE(tp_dir);
     const int dl = ff12_lazyup > 0 && (ff12_lazyup & 2), dn = dl ? dir_n : ntex;   /* (--lazyup 2: the direct list) */
     dir_n = 0;
     for (int q = 0; q < dn; q++) {

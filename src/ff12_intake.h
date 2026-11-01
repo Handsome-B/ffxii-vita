@@ -17,6 +17,7 @@ int ff12_intake_on(void);                          /* 0 off, 1 hash on the produ
 /* the producer side: a GIF stream of nq quadwords on PATH `path` (2 DIRECT, 3 GIF DMA), before it goes to the GS;
    src: where its first quadword came from (EE memory, a key only; NULL unknown) */
 void ff12_intake_scan(int path, const uint8_t *d, uint32_t nq, const uint8_t *src);
+int ff12_intake_idle(int path);                    /* (--direct0) the producer's walk of that path is between packets */
 
 /* the GS side: the hash of transfer number `ord` of PATH `path` (its TRXDIR writes counted from 1) if the producer made
    it for exactly this destination and length; 1 = *H set */

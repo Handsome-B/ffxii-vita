@@ -484,7 +484,7 @@ FF12_HOT void ff12_chunk_cur(uint32_t ser, const uint8_t *base, uint32_t n)
 }
 
 /* ------------------------------------------------------------------ the producer's walk of the GIF stream */
-typedef struct { int active; uint32_t nloop, nreg, flg, regi, skipq, admask; uint64_t regs; } SG;   /* skipq: quadwords that
+typedef struct { int active; uint32_t nloop, nreg, flg, regi, skipq, admask, eop; uint64_t regs; } SG;   /* skipq: quadwords that
                                                    cannot write a transfer register; admask: the A+D descriptors */
 typedef struct {
     int on, bad;
@@ -502,6 +502,8 @@ typedef struct {
 } ST;
 static SG sg[4];
 static ST st[4];
+/* --direct0 (vif1): the path is between packets (the last tag's EOP seen, no data owed): an empty tag there is nothing */
+int ff12_intake_idle(int path) { const SG *g = &sg[path & 3]; return !g->active && !g->skipq && (g->eop || !g->nloop); }
 
 /* --texgen: the stats (ff12_tg_st) and a skip found wrong */
 enum { TG_HITS, TG_HITB, TG_SMALL, TG_NOSTAMP, TG_BROKEN, TG_WRITTEN, TG_VOL, /* 7-9: ff12_texgen.c */
@@ -787,6 +789,7 @@ FF12_HOT void ff12_intake_scan(int path, const uint8_t *d, uint32_t nq, const ui
         i++;
         if (!g->active) {                          /* a GIFtag */
             g->nloop = (uint32_t)(lo & 0x7FFF);
+            g->eop = (uint32_t)(lo >> 15) & 1;
             g->flg = (uint32_t)(lo >> 58) & 3;
             g->nreg = (uint32_t)(lo >> 60) & 15;
             if (!g->nreg) g->nreg = 16;
@@ -869,6 +872,7 @@ void ff12_intake_stats(void)
                 (unsigned long long)ff12_usk_tgt, (unsigned long long)ff12_usk_cst[0], (unsigned long long)ff12_usk_cst[1],
                 (unsigned long long)ff12_usk_cst[2], (unsigned long long)ff12_usk_cst[3]);
     }
+    { extern int ff12_direct0; extern uint64_t ff12_direct0_n; if (ff12_direct0 > 0) LOG("VIF1 --direct0: empty DIRECTs dropped %llu\n", (unsigned long long)ff12_direct0_n); }
     if (tg_on || ff12_texgen > 0) {
         uint64_t *g = ff12_tg_st;
         LOG("GS texgen (--texgen %d): skipped %llu uploads, %llu KB not compared; compared: small %llu, no stamp %llu, "

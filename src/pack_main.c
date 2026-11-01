@@ -1641,6 +1641,7 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     if (!strcmp(argv[*i], "--texfilt") && *i + 1 < argc) { extern int ff12_texfilt; ff12_texfilt = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--uifam2") && *i + 1 < argc) { extern int ff12_uifam2; ff12_uifam2 = atoi(argv[++*i]); return 1; }   /* (ff12_ui.c) */
     if (!strcmp(argv[*i], "--uicull") && *i + 1 < argc) { extern int ff12_uicull; ff12_uicull = atoi(argv[++*i]); return 1; }   /* (ff12_gpu.c) */
+    if (!strcmp(argv[*i], "--direct0") && *i + 1 < argc) { extern int ff12_direct0; ff12_direct0 = atoi(argv[++*i]); return 1; }   /* (ff12_vif1.c) */
     if (!strcmp(argv[*i], "--tfrows") && *i + 1 < argc) { extern int ff12_tfrows; ff12_tfrows = atoi(argv[++*i]); return 1; }   /* (ff12_gpu.c) */
 #ifdef HLE_VITA
     if (!strcmp(argv[*i], "--tfbench") && *i + 1 < argc) { extern int ff12_tfbench; ff12_tfbench = atoi(argv[++*i]); return 1; }

@@ -1054,6 +1054,11 @@ static void mat0fix(uint32_t cmd, uint32_t n, uint32_t addr)
 static size_t seg_at[64];
 static const uint8_t *seg_src[64];
 static int nseg;
+/* --direct0 1 (uiupload, default 0; exact): a one-quadword DIRECT holding an empty GIF tag (NLOOP 0, EOP, no PRE) while
+   PATH2 is between packets is dropped on the VIF1 side - no intake scan, no hand-off, no GS-side record (golden 3
+   cutscene: 250 of 838 DIRECTs a present). The GS model's state after such a tag is the state before it */
+int ff12_direct0 = 0;
+uint64_t ff12_direct0_n;
 const uint8_t *ff12_direct_buf, *ff12_direct_src;      /* the DIRECT data in progress, and where it came from */
 extern ptrdiff_t ff12_gfx_src_delta;                   /* (pack_main.c) */
 static const uint8_t *fifo_src(size_t i)
@@ -1148,6 +1153,11 @@ FF12_HOT static void vif1_cmd(uint32_t w, const uint32_t *d, const uint8_t *dsrc
         }
         case 0x50: case 0x51:
             if (ff12_seq()) LOG("SEQ VIF1 DIRECT %u qw\n", imm ? imm : 65536);
+            if (ff12_direct0 > 0 && imm == 1 && ff12_intake_on() && ff12_intake_idle(2) && !(d[0] & 0x7FFF) && (d[0] & 0x8000) &&
+                !(d[1] & 0x4000)) {                          /* --direct0: an empty EOP tag (no PRE) between packets: nothing */
+                ff12_direct0_n++;
+                break;
+            }
             if (ff12_v1mem) ff12_v1mem_b[2] += 16u * (imm ? imm : 65536);   /* (debug --v1mem) */
 #ifndef HLE_VITA
             {   /* host debug FF12_DIRLOG=<from frame>:<frames> (vu1fx): each DIRECT - quadwords, EE source, the first
