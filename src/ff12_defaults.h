@@ -119,8 +119,12 @@
 #else                             /* UI the game samples nearest, is not the PS2's intent: off); the host keeps 0, the */
 #define FF12_DEF_TEXFILT     0    /* point-sampled reference */
 #endif
+#ifdef HLE_VITA
+#define FF12_DEF_TFROWS      2    /* licboard 2026-11-01: Vita default (menu replay license board 25.8 -> 48.4 %) */
+#else
 #define FF12_DEF_TFROWS      0    /* --tfrows       FF12_TFROWS (licboard: a bilinear CLUT-atlas batch holds up to N rows, 2..4,
                                      the sceGxm back-end's P8 view per row; 0: one row a batch) */
+#endif
 #define FF12_DEF_DSTENCIL    0    /* --dstencil     FF12_DSTENCIL (the dest-alpha soft shadows on the GPU's stencil buffer) */
 #define FF12_DEF_CLUTNAT     0    /* --clutnat      FF12_CLUTNAT (native env batches kept over GS CLUT loads; exact) */
 #define FF12_DEF_GAMESPEED   0    /* --gamespeed N[@F] FF12_GAMESPEED (logic steps per render in the field from vblank F;

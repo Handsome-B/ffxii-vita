@@ -7797,7 +7797,11 @@ static void gsp_nat(uint32_t prim, int ctxt, uint64_t ntri)
    vertices all lie outside the context's SCISSOR on one side draws nothing - dropped before the batch (key, CLUT row,
    vertices). The license board kicks its whole grid every frame, ~80 % of the tiles off the 512 x 448 frame (host
    f2500: boxes from x -536 to 616) */
+#ifdef HLE_VITA
+int ff12_uicull = 1;                           /* licboard 2026-11-01: Vita default */
+#else
 int ff12_uicull = 0;
+#endif
 static uint64_t cnt_uicull, cnt_uicull_all;
 extern int gs_ui_kick;
 static int ui_culled(int ctxt, const GsVertex *v, int nv)

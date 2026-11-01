@@ -648,7 +648,11 @@ void ff12_to_native_m1(uint64_t prim, const void *u, const void *v, int nv)
 
 /* --gsthread 1 (Vita): VIF1 / GIF transfers go to the graphics thread (vita/ff12_gfxq.c), which calls ff12_gfx_do */
 int ff12_gfxq_on = FF12_DEF_GSTHREAD;              /* --gsthread */
-int ff12_storelag = 0;                             /* --storelag N (licboard; vita/ff12_gfxq.c) */
+#ifdef HLE_VITA
+int ff12_storelag = 3;                             /* licboard 2026-11-01: Vita default */
+#else
+int ff12_storelag = 0;
+#endif                                             /* --storelag N (licboard; vita/ff12_gfxq.c) */
 int ff12_gfxq_spin = 2000;                         /* --gfxspin N (vita/ff12_gfxq.c): the VIF1 thread's spins before it sleeps */
 int ff12_gfxq_kb = 16384;                          /* --gfxqkb N (vita/ff12_gfxq.c): the game -> VIF1 ring */
 int ff12_gfxq_batch = FF12_DEF_GFXBATCH;                            /* --gfxbatch (vita/ff12_gfxq.c) */

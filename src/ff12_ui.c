@@ -25,7 +25,11 @@ static const uint64_t ui_imgs[] = {
 /* --uifam2 1 (licboard, default 0): the menu overlay's expander as the current build loads it (device / host menu replay
    2026-11-01: the main menu, equipment and license board kick 21a536f5 / eef70ba7 / 22fe38ef - the same entries a10 /
    800 / 0 / 18b0 - not 9c3ea5fb / 44d07874, so --uinative no longer took the menu's packets) */
+#ifdef HLE_VITA
+int ff12_uifam2 = 1;                           /* licboard 2026-11-01: Vita default */
+#else
 int ff12_uifam2 = 0;
+#endif
 static const uint64_t ui_imgs2[] = { 0x21a536f5b946d525ull, 0xeef70ba7f51c1bb6ull, 0x22fe38efc443aa70ull };
 int ff12_ui_family(uint64_t img)                   /* 1 + its index, 0: not of the family */
 {
