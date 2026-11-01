@@ -185,6 +185,11 @@
 #define FF12_DEF_CLUTFAST     0
 #endif
 #define FF12_DEF_SHUFREC      0    /* --shufrec  FF12_SHUFREC (vu1fx: --shufhle 2's quiet sweep copies to the VIF1 side as one DIRECT a run) */
+#define FF12_DEF_B2CPY        0    /* --b2cpy    FF12_B2CPY (gsfight: B2's fast flush while lazy GPU copies are live) */
+#define FF12_DEF_B2SWAP       0    /* --b2swap   FF12_B2SWAP (gsfight: B2's fast flush across a named env texture change) */
+#define FF12_DEF_E4RINGS      0    /* --e4rings  FF12_E4RINGS (gsfight, effects: E4 soft shadows with at most N rings) */
+#define FF12_DEF_E3SKIP       0    /* --e3skip   FF12_E3SKIP (gsfight: EFFECTS_CENSUS E3's unread post copies not drawn) */
+#define FF12_DEF_SHUFFAST     0    /* --shuffast FF12_SHUFFAST (gsfight: --c3 2's swallowed sweep copies taken before trx_start) */
 #ifdef HLE_VITA                    /* --ncut FF12_NCUT (ncut 2026-10-31: device g5 hallway 65.8 -> 77.1 %, whole +4 %) */
 #define FF12_DEF_NCUT         3
 #else

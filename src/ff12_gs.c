@@ -3544,6 +3544,35 @@ static int shs_packet(const uint8_t *d)
     gs_regs.trxpos = lo[3];
     gs_regs.trxreg = lo[4];
     gs_regs.trxdir = lo[5];
+    if (ff12_gpu_on && !def_cap && !usk_live && !gs_b2t_ndef && (gs_dofchk == 0 || (gs_dofchk < 0 && !gs_dofchk_on()))) {
+        /* --shuffast 1 (ff12_gpu.c ff12_gpu_shuf_fast): a copy --c3 2's atlas takes, without trx_start's bookkeeping.
+           What trx_start does for it first, kept: the path's transfer order, the transfer registers' state, the DOF
+           target's page check; left out: the destination's pending transfers applied before the copy (the copy writes
+           no GS memory: they land unchanged, in order, when a reader needs them). */
+        extern int ff12_gpu_shuf_fast(uint32_t sbp, uint32_t dbp);
+        extern void ff12_gpu_dof_trx(uint64_t bb, uint64_t pos, uint64_t rg);
+        extern int ff12_shuffast;
+        if (ff12_shuffast > 0 || ff12_shuffast < 0) {
+            uint32_t bp = (uint32_t)(lo[2] & 0x3FFF);
+            cap_G = 0;
+            ++trx_ord[2];
+            trx_x = (int)((lo[3] >> 32) & 2047);
+            trx_y = (int)((lo[3] >> 48) & 2047);
+            trx_nbits = 0;
+            trx_bits = 0;
+            cap_defer = 0;
+            if (dw_on) { gs_gsmem_stats[6]++; dw_on = 0; }
+            src_pending = 0;
+            ff12_gpu_dof_trx(gs_regs.bitbltbuf, gs_regs.trxpos, gs_regs.trxreg);
+            if (ff12_gpu_shuf_fast(bp, bp)) {
+                trx_active = 0;
+                gs_stats[3]++;
+                gs_shs_st[0]++;
+                return 1;
+            }
+            --trx_ord[2];                          /* (not taken: trx_start makes all of it again) */
+        }
+    }
     trx_start();
     gs_shs_st[0]++;
     return 1;

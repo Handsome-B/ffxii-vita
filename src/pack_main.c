@@ -1583,6 +1583,11 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     if (!strcmp(argv[*i], "--fxmemo") && *i + 1 < argc) { extern int ff12_fxmemo; ff12_fxmemo = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--n2rn") && *i + 1 < argc) { ff12_n2rn_opt = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--shufrec") && *i + 1 < argc) { extern int ff12_shufrec; ff12_shufrec = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--shuffast") && *i + 1 < argc) { extern int ff12_shuffast; ff12_shuffast = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--b2cpy") && *i + 1 < argc) { extern int ff12_b2cpy; ff12_b2cpy = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--b2swap") && *i + 1 < argc) { extern int ff12_b2swap; ff12_b2swap = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--e4rings") && *i + 1 < argc) { extern int ff12_e4rings; ff12_e4rings = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--e3skip") && *i + 1 < argc) { extern int ff12_e3skip; ff12_e3skip = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--n2b4") && *i + 1 < argc) { extern int ff12_n2b4_opt; ff12_n2b4_opt = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--silh") && *i + 1 < argc) { ff12_silh_opt = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--clutbox") && *i + 1 < argc) { extern int ff12_clutbox; ff12_clutbox = atoi(argv[++*i]); return 1; }
