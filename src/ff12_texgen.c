@@ -38,7 +38,7 @@ int ff12_texgen_on(void)
         ff12_texgen = !e ? FF12_DEF_TEXGEN : !strcmp(e, "check") ? 2 : atoi(e);
     }
     if (ff12_texgen_min < 0) { const char *e = getenv("FF12_TEXGEN_MIN"); ff12_texgen_min = e ? atoi(e) : 1024; }
-    if (ff12_texgen_verify < 0) { const char *e = getenv("FF12_TEXGEN_VERIFY"); ff12_texgen_verify = e ? atoi(e) : 64; }
+    if (ff12_texgen_verify < 0) { const char *e = getenv("FF12_TEXGEN_VERIFY"); ff12_texgen_verify = e ? atoi(e) : FF12_DEF_TEXGENVERIFY; }
     tg_state = ff12_texgen > 0 ? (ff12_texgen > 2 ? 2 : ff12_texgen) : 0;
     if (tg_state) {
         hle_ram_written_hook = core_wrote;

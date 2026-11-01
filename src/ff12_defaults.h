@@ -43,7 +43,14 @@
 #define FF12_DEF_BCEXT        0    /* --bcext        (field: env cull box codes by the clip forms' extents; exact) */
 #define FF12_DEF_NCSP         0    /* --ncsp         (field: --ncull 5 group send safe points as one span, prefetch; exact) */
 #endif
-#define FF12_DEF_TEXGEN       0    /* --texgen       FF12_TEXGEN (TEXPROV step 1: --intake compares skipped by write stamps; exact) */
+#ifdef HLE_VITA                    /* --texgen       FF12_TEXGEN (TEXPROV step 1: --intake compares skipped by write stamps; exact) */
+#define FF12_DEF_TEXGEN       1    /* the Vita: 1 (uiupload: the stamps replace the VIF1 byte compare of unchanged uploads;
+                                     host --texgen 2 checker: 0 mismatches over golden 5 / menu; device A/B in UIUPLOAD.md) */
+#define FF12_DEF_TEXGENVERIFY 0    /* --texgenverify N: every Nth stamped skip compared anyway (a check switch: off on the Vita) */
+#else
+#define FF12_DEF_TEXGEN       0
+#define FF12_DEF_TEXGENVERIFY 64
+#endif
 #define FF12_DEF_SHUFFLE      2    /* --shuffle      FF12_SHUFFLE */
 #define FF12_DEF_ZALWAYS      1    /* --zalways      FF12_ZALWAYS */
 #define FF12_DEF_NATIVE6E8    1    /* --native6e8    FF12_NATIVE6E8 */
