@@ -3354,7 +3354,7 @@ static void reg_write(int reg, uint64_t v)
         r->tex0[reg - 6] = v; dl_clut(v); clut_load(v); break;
     case 0x08: case 0x09: r->clamp[reg - 8] = v; break;
     case 0x0a: r->fog = v >> 56; break;
-    case 0x14: case 0x15: r->tex1[reg - 0x14] = v; break;
+    case 0x14: case 0x15: r->tex1[reg - 0x14] = v; if (ff12_texfilt > 0) gs_key_ver++; break;   /* (--texfilt: in the key) */
     case 0x16: case 0x17: {                          /* TEX2: the TEX0 fields PSM, CBP, CPSM, CSM, CSA, CLD */
         uint64_t m = 0xFFFFFFE0000FFFFFull & ~(63ull << 14);
         m = (63ull << 20) | (0x3FFFull << 37) | (15ull << 51) | (1ull << 55) | (31ull << 56) | (7ull << 61);

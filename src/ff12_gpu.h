@@ -66,6 +66,16 @@ extern int ff12_lazyup;                            /* --lazyup (ff12_gpu.c) */
 int ff12_gpu_lazyup_on(void);
 extern int ff12_twopass2;                          /* --twopass2 (ff12_gpu.c; not exact: an experiment) */
 int ff12_gpu_twopass2_on(void);
+/* --texfilt N (host FF12_TEXFILT=N, default 0; ff12_gpu.c): the GS's TEX1 filter honoured (bit 1: bilinear where TEX1's
+   MMAG / MMIN ask for it; bit 2: also on scaled UI sprites the game draws nearest - polish, not the PS2; bit 4: always
+   the shader's 4 taps, never the sampler's bilinear - diagnostic). ff12_tf_class: a TEX1 value's class for the batch
+   key (Key.kpad / B2's BKey.pad: 0 texfilt off or no texture, else TF_ON | TF_LIN ...) */
+extern int ff12_texfilt;
+int ff12_gpu_texfilt_on(void);
+#define TF_ON 1u                                   /* (texfilt on: the class is set) */
+#define TF_LIN 2u                                  /* bilinear (TEX1 as PCSX2 reads it: LCM 0 either filter linear,
+                                                      LCM 1 MMAG where K <= 0 else MMIN) */
+uint32_t ff12_tf_class(uint64_t tex1);
 
 /* the GL back-end's context (the host: src/host/ff12_gpu_egl.c) */
 int ff12_gpu_context(void);

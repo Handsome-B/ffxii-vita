@@ -44,6 +44,7 @@ typedef struct {
     uint32_t nv, ni, ntri, nsoft, ncalls;
     float ext[4];                                  /* the last segment's S/Q T/Q extents (s0 s1 t0 t1; TME only) */
     uint32_t kind, pad[3];                         /* 1 render mode 1 (u, VtxN), 2 render mode 2 (u2, VtxN2) */
+    uint32_t tf, tf0, tpad[2];                     /* --texfilt: the last / first call's TEX1 class (ff12_tf_class) */
     BeNative u;                                    /* the uniforms, XYOFFSET / Z scale filled */
     BeNative2 u2;
 } B2Hdr;

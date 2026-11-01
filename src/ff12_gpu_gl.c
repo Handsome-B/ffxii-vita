@@ -104,7 +104,7 @@ struct BeZb { GLuint rb; };
 #endif
 static GLuint prog;
 static GLint u_scale, u_tsize, u_toff, u_mode, u_clamp, u_atest, u_afix, u_tex, u_pal, u_palon, u_pidx, u_prt, u_prtsz,
-    u_date, u_dtex;
+    u_date, u_dtex, u_filt;
 /* the native render modes' program (the same fragment shader): its uniform locations, swapped in by use_prog */
 static GLuint prog_g, prog_n, prog_n2, prog_r;   /* (prog_r: --glyphbatch, the clamp rectangle per vertex) */
 static GLuint prog_a;                              /* --clutatlas: the palette atlas row per vertex */
@@ -112,7 +112,7 @@ static GLuint prog_ra;                             /* --glyphbatch 2: both (the 
 static GLuint prog_c;                              /* --cchar: render mode 2's shader with the skinning in front */
 static GLuint prog_d;                              /* --dofrt 2: the depth of field's shader (BeDraw.dof) */
 static GLint ud_scale, ud_tex, ud_tsize, ud_toff, ud_mode, ud_dof, ud_dmode;
-static GLint loc[7][15], un_m[4], un_cs, un_par, un_xf, u2_m[4], u2_l[6], u2_k[7], u2_par, u2_xf;
+static GLint loc[7][16], un_m[4], un_cs, un_par, un_xf, u2_m[4], u2_l[6], u2_k[7], u2_par, u2_xf;
 static GLint uc_m[4], uc_l[6], uc_k[7], uc_par, uc_xf, uc_skin, uc_pal;
 static void use_prog(int native)
 {
@@ -120,13 +120,13 @@ static void use_prog(int native)
     prog = native == 6 ? prog_ra : native == 5 ? prog_c : native == 4 ? prog_a : native == 3 ? prog_r : native == 2 ? prog_n2 : native ? prog_n : prog_g;
     u_scale = l[0]; u_tsize = l[1]; u_toff = l[2]; u_mode = l[3]; u_clamp = l[4]; u_atest = l[5]; u_afix = l[6];
     u_tex = l[7]; u_pal = l[8]; u_palon = l[9]; u_pidx = l[10]; u_prt = l[11]; u_prtsz = l[12];
-    u_date = l[13]; u_dtex = l[14];
+    u_date = l[13]; u_dtex = l[14]; u_filt = l[15];
 }
 static void get_locs(GLuint p, GLint *l)
 {
-    static const char *const nm[15] = {"u_scale", "u_tsize", "u_toff", "u_mode", "u_clamp", "u_atest", "u_afix", "u_tex",
-                                       "u_pal", "u_palon", "u_pidx", "u_prt", "u_prtsz", "u_date", "u_dtex"};
-    for (int i = 0; i < 15; i++) l[i] = glGetUniformLocation(p, nm[i]);
+    static const char *const nm[16] = {"u_scale", "u_tsize", "u_toff", "u_mode", "u_clamp", "u_atest", "u_afix", "u_tex",
+                                       "u_pal", "u_palon", "u_pidx", "u_prt", "u_prtsz", "u_date", "u_dtex", "u_filt"};
+    for (int i = 0; i < 16; i++) l[i] = glGetUniformLocation(p, nm[i]);
 }
 enum { a_pos, a_col, a_stq, a_w };
 
@@ -403,6 +403,7 @@ int be_init(void)
     u_prtsz = glGetUniformLocation(prog, "u_prtsz");
     u_date = glGetUniformLocation(prog, "u_date");
     u_dtex = glGetUniformLocation(prog, "u_dtex");
+    u_filt = glGetUniformLocation(prog, "u_filt");
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
     return 1;
 }
@@ -523,6 +524,7 @@ static void rt_blit(BeRt *r, int x0, int y0, int w, int h, const uint32_t *px)
     glUniform1f(u_afix, -1.0f);
     glUniform1f(u_palon, 0.0f);
     glUniform4f(u_date, 0, 0, 0, 0);
+    glUniform1f(u_filt, 0.0f);
     float X0 = (float)x0, Y0 = (float)y0, X1 = (float)(x0 + w), Y1 = (float)(y0 + h), W = (float)w, H = (float)h;
     Vtx q[6] = {{X0, Y0, 0, {255, 255, 255, 128}, 0, 0, 1, 1.0f}, {X1, Y0, 0, {255, 255, 255, 128}, W, 0, 1, 1.0f},
                 {X0, Y1, 0, {255, 255, 255, 128}, 0, H, 1, 1.0f}, {X1, Y0, 0, {255, 255, 255, 128}, W, 0, 1, 1.0f},
@@ -854,6 +856,7 @@ static void draw_any(const BeDraw *d, const Vtx *v, int n, const VtxN *vn, const
         glBindTexture(GL_TEXTURE_2D, tex);
     }
     glUniform1f(u_palon, d->palon);
+    glUniform1f(u_filt, (float)d->filt);          /* (--texfilt: the shader's 4 taps, as the GS filters; 2 per vertex) */
     if (d->date) {                                 /* DATE: the target's alpha before the draw, from a copy */
         static GLuint dcopy;
         static int dw, dh;

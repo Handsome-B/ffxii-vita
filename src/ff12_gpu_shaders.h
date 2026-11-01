@@ -34,16 +34,25 @@ static const char *const fs_src __attribute__((unused)) =
     "uniform vec4 u_date;\n"       /* DATE (BeDraw.date: 1 drawn where the target's alpha MSB is 0, 2 where it is 1),
                                       the target's width, height; u_dtex: a copy of the target (window position) */
     "uniform sampler2D u_dtex;\n"
+    "uniform float u_filt;\n"     /* --texfilt (BeDraw.filt): 1 bilinear - 4 taps, each wrapped and looked up as the GS
+                                      does a tap, weighted; 0 the one point tap (the same maths as before); 2 (glyph
+                                      batches) per vertex: MINV's bit 15 (RV_LOCAL_GL's rvf) */
     "varying vec4 v_col;\n"
     "varying vec3 v_stq;\n"
     "void main() {\n"
     "  if (u_date.x > 0.5 && (texture2D(u_dtex, gl_FragCoord.xy / u_date.yz).a > 254.5 / 255.0) != (u_date.x > 1.5))\n"
     "    discard;\n"
     "  vec4 c = floor(v_col);\n"
+    "#ifndef TFL\n#define TFL u_filt\n#endif\n"
     "  if (u_toff.w > 0.5) {\n"
-    "    vec2 uv = u_mode.z > 0.5 ? v_stq.xy : v_stq.xy / v_stq.z * u_tsize.xy;\n"
-    "    uv = floor(uv);\n"
+    "    vec2 uc = u_mode.z > 0.5 ? v_stq.xy : v_stq.xy / v_stq.z * u_tsize.xy;\n"
+    "    vec2 i0 = floor(uc), fw = vec2(0.0);\n"
+    "    if (TFL > 0.5) { uc -= 0.5; i0 = floor(uc); fw = uc - i0; }\n"
+    "    vec4 ta = vec4(0.0);\n"
     "    float ms = mod(u_mode.w, 4.0), mt = floor(u_mode.w / 4.0);\n"
+    "    for (int k = 0; k < 4; k++) {\n"
+    "    vec2 o = vec2(mod(float(k), 2.0), floor(float(k) / 2.0));\n"
+    "    vec2 uv = i0 + o;\n"
     "    if (ms < 0.5) uv.x = mod(uv.x, u_tsize.x); else if (ms < 1.5) uv.x = clamp(uv.x, 0.0, u_tsize.x - 1.0);\n"
     "    else if (ms < 2.5) uv.x = clamp(uv.x, u_clamp.x, u_clamp.y); else uv.x = mod(uv.x, u_clamp.x + 1.0) + u_clamp.y;\n"
     "    if (mt < 0.5) uv.y = mod(uv.y, u_tsize.y); else if (mt < 1.5) uv.y = clamp(uv.y, 0.0, u_tsize.y - 1.0);\n"
@@ -60,6 +69,11 @@ static const char *const fs_src __attribute__((unused)) =
     "        t.a = t.a * 128.0 / 255.0;\n"
     "      } else t = texture2D(u_pal, pc);\n"
     "    }\n"
+    "    vec2 wv = mix(1.0 - fw, fw, o);\n"
+    "    ta += t * (wv.x * wv.y);\n"
+    "    if (TFL < 0.5) break;\n"
+    "    }\n"
+    "    vec4 t = ta;\n"
     "    t = floor(vec4(t.rgb * 255.0, u_toff.z < 0.0 ? -u_toff.z - 1.0 : t.a * u_toff.z) + 0.5);\n"
     "    if (u_mode.x < 0.5) { c.rgb = floor(t.rgb * c.rgb / 128.0); if (u_mode.y > 0.5) c.a = floor(t.a * c.a / 128.0); }\n"
     "    else if (u_mode.x < 1.5) { c.rgb = t.rgb; if (u_mode.y > 0.5) c.a = t.a; }\n"
@@ -402,7 +416,9 @@ static const char *const vs_rv_gxm __attribute__((unused)) =
     "  v_rc = a_rc;\n"
     "  v_position = float4(a_pos.x * u_scale.x - 1.0, a_pos.y * u_scale.y - 1.0, a_pos.z * 2.0 - 1.0, 1.0);\n"
     "}\n";
-#define RV_LOCAL_GL "  vec4 u_clamp = floor(v_rc + 0.5);\n"
+#define RV_LOCAL_GL "  vec4 u_clamp = floor(v_rc + 0.5);\n  float rvf = u_clamp.z > 32767.5 ? 1.0 : 0.0;\n  u_clamp.z -= rvf * 32768.0;\n" \
+                    "#define TFL (u_filt > 1.5 ? rvf : u_filt)\n"   /* (--texfilt 2 on a glyph batch: MINV's bit 15 = bilinear) */
+#define RV_LOCAL_FLV_CG "  float4 u_clamp = floor(v_rc + 0.5);\n  float rvf = u_clamp.z > 32767.5 ? 1.0 : 0.0;\n  u_clamp.z -= rvf * 32768.0;\n"
 #define RV_LOCAL_CG "  float4 u_clamp = floor(v_rc + 0.5);\n"
 /* --clutatlas (BeDraw.atl): the GS vertex shader with W = 1 and Vtx.w as the palette atlas row, a varying (v_pr; in the
    Cg one a float4 like --glyphbatch's v_rc, its x); the GS fragment shaders made over by rv_sub: v_pr declared and the

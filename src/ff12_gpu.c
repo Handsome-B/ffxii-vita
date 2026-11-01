@@ -4465,7 +4465,8 @@ static Rt *tex_from_rt_(uint64_t t0, int *offx, int *offy, const char **why)
 typedef struct {                                   /* everything a draw's look depends on */
     uint64_t frame, zbuf, test, alpha, tex0, clamp, scissor, texa, fba, pabe, colclamp;
     uint32_t prim_bits, clut_ver;                  /* TME FST ABE (+ IIP handled per vertex) */
-    uint32_t ntex, kpad;                           /* --cenvn (kind 3): the native texture (id + 1; | CENV_NTEX_CHECK) */
+    uint32_t ntex, kpad;                           /* --cenvn (kind 3): the native texture (id + 1; | CENV_NTEX_CHECK);
+                                                      kpad: --texfilt's TEX1 class (ff12_tf_class; 0 when off) */
 } Key;
 #define BATCH_V 6144
 /* the batch's vertices: in the back-end's memory (be_batch_mem: written in place, drawn without a copy), or here
@@ -4859,6 +4860,7 @@ int ff12_gpu_init(void)
     LOG("GPU: render-target sync method %d (--rtsync)\n", ff12_gpu_rtsync);
     if (!be_init()) { ff12_gpu_state = -1; return 0; }
     pal_tex = be_tex_new(256, 1, BE_RGBA8, NULL);
+    if (ff12_gpu_texfilt_on()) LOG("GPU: --texfilt %d (TEX1's bilinear honoured)\n", ff12_texfilt);
     ca_init();                                     /* (--clutatlas) */
     if (reint_on()) {
         pidx_tex = be_tex_new(256, 1, BE_RGBA8, NULL);
@@ -4868,6 +4870,10 @@ int ff12_gpu_init(void)
     ff12_gpu_on = 1;
     ff12_gpu_state = 2;
     LOG("GPU: back-end on (%s)\n", be_name());
+#ifdef HLE_VITA
+    { extern int ff12_tfbench; extern void be_tfbench(void); if (ff12_tfbench) be_tfbench(); }   /* (--tfbench: texfilt) */
+    { extern void be_tf_selftest(void); if (ff12_texfilt > 0) be_tf_selftest(); }   /* (--texfilt: does P8 filter right) */
+#endif
     return 1;
 }
 
@@ -5084,13 +5090,22 @@ static void fr_keydiff(const Key *a, const Key *b)  /* a: the new key, b: the ba
     if (!memcmp(&x, &y, sizeof x)) kf_norm_same++;
     if (((a->clamp & 3) == 2 || ((a->clamp >> 2) & 3) == 2) && (m & (1u << KF_CLAMP))) kf_clamp_rc++;
 }
+/* --texfilt: batches ended by a key that differs from the queued batch's only in TEX1's class */
+static uint64_t tf_splits, tf_b2diff, tf_splits2[8];   /* (tf_splits2: by native kind, 0 GS) */
+static void tf_split_note(const Key *a)
+{
+    if (ff12_texfilt <= 0 || !bkey_ok || a->kpad == bkey.kpad) return;
+    Key x = *a;
+    x.kpad = bkey.kpad;
+    if (!memcmp(&x, &bkey, sizeof x)) tf_splits++;
+}
 /* a GS draw ends the batch (before its flush): why */
 static void fr_gs(const Key *k, int full)
 {
     if (!nbv && !nnv) return;
     if (nnv) fr_cur = FR_N2G;
     else if (!bkey_ok) fr_cur = FR_OTHER;
-    else if (memcmp(k, &bkey, sizeof *k)) { fr_cur = FR_KEY; if (flushwhy_on()) fr_keydiff(k, &bkey); }
+    else if (memcmp(k, &bkey, sizeof *k)) { fr_cur = FR_KEY; tf_split_note(k); if (flushwhy_on()) fr_keydiff(k, &bkey); }
     else fr_cur = full ? FR_FULL : FR_OTHER;
 }
 static void fr_newkey(void) { if (flushwhy_on()) kf_prev = bkey; }   /* (before bkey is replaced) */
@@ -5100,7 +5115,7 @@ static void fr_nat(const Key *k, int kind, int full, int part)
     if (!nbv && !nnv) return;
     if (nbv) fr_cur = FR_G2N;
     else if (!bkey_ok) fr_cur = FR_OTHER;
-    else if (memcmp(k, &bkey, sizeof *k)) { fr_cur = FR_KEY; if (flushwhy_on()) fr_keydiff(k, &bkey); }
+    else if (memcmp(k, &bkey, sizeof *k)) { fr_cur = FR_KEY; tf_split_note(k); if (flushwhy_on()) fr_keydiff(k, &bkey); }
     else if (nkind != kind) fr_cur = FR_NKIND;
     else if (full) fr_cur = FR_FULL;
     else { fr_cur = FR_NUNI; if (part >= 0) nu_cnt[kind - 1][part & 7]++; }
@@ -5491,6 +5506,7 @@ static uint32_t ca_stamp[CA_ROWS];                 /* the batch (ca_bser) whose 
 static uint8_t ca_used[CA_ROWS];                   /* found again since the clock passed it */
 static int ca_clock, ca_dlo = CA_ROWS, ca_dhi = -1;   /* the clock; rows not yet written to ca_tex */
 static uint32_t ca_bser = 1;                       /* the queued batch's serial (bumped by each flush) */
+static int ca_brow0 = CA_ROWS, ca_brow1 = -1;      /* --texfilt: the queued batch's lowest / highest row */
 /* the draw being put (ca_key): uses the atlas, its row (as Vtx.w); the row of the last lookup and its CLUT state */
 static int ca_cur;
 static float ca_w;
@@ -5735,6 +5751,10 @@ static int ca_key(Key *k)
     }
     if (!ca_lok) return 0;
     k->clut_ver = CA_MARK;
+    if (k->kpad & TF_LIN) k->kpad = (k->kpad & 0xFFu) | (uint32_t)(ca_lrow + 1) << 8;   /* (--texfilt: a bilinear atlas
+                                                      batch keeps one row - the back-end's P8 view of it - not the 4 taps
+                                                      of several: device g5 f9000-14500, a 64 x 64 T4 effect over the
+                                                      screen in many rows cost 3-9 %) */
     if (ppsm == T4) k->tex0 &= ~(31ull << 56);
     ca_cur = 1;
     ca_w = (float)ca_lrow;
@@ -5749,6 +5769,8 @@ static inline void ca_done(void)                   /* after a draw's vertices: i
 {
     if (!ca_cur) return;
     ca_stamp[ca_lrow] = ca_bser;
+    if (ca_lrow < ca_brow0) ca_brow0 = ca_lrow;    /* (--texfilt: the queued batch's rows) */
+    if (ca_lrow > ca_brow1) ca_brow1 = ca_lrow;
     cnt_ca_draws++;
     ca_cur = 0;
     ca_last_row = ca_lrow;
@@ -6221,6 +6243,72 @@ int ff12_gpu_dofrt_on(void)
     if (ff12_dofrt < 0) { const char *e = getenv("FF12_DOFRT"); ff12_dofrt = e ? atoi(e) : FF12_DEF_DOFRT; }
     return ff12_dofrt > 0;
 }
+
+/* --texfilt N (host FF12_TEXFILT=N; default 0: every texture point-sampled, as before): TEX1's filter honoured
+   (ff12_gpu.h). The class goes into the batch key (a change of filter ends the batch), BeDraw.filt says it to the
+   back-end. The texels a filtered batch samples reach half a texel further (the second tap): its decoded extent is
+   widened by that, unless REGION_CLAMP holds the taps inside (texfilt_widen) */
+int ff12_texfilt = -1;
+static uint64_t tf_cls_mix, tf_cls_mip;            /* keys made from a TEX1 whose MMAG / MMIN differ, that asks for mips */
+int ff12_gpu_texfilt_on(void)
+{
+    if (ff12_texfilt < 0) { const char *e = getenv("FF12_TEXFILT"); ff12_texfilt = e ? atoi(e) : FF12_DEF_TEXFILT; }
+    return ff12_texfilt > 0;
+}
+uint32_t ff12_tf_class(uint64_t tex1)
+{
+    int lcm = (int)(tex1 & 1), mxl = (int)((tex1 >> 2) & 7), mag = (int)((tex1 >> 5) & 1), mmin = (int)((tex1 >> 6) & 7);
+    int minlin = mmin == 1 || (mmin & 4) != 0;
+    int k = (int)((tex1 >> 32) & 0xFFF);
+    if (k & 0x800) k -= 0x1000;                    /* (K: signed 7.4 fixed point) */
+    int lin = !lcm ? (mag || minlin) : k <= 0 ? mag : minlin;
+    { static int nk = -1; if (nk < 0) { const char *e = getenv("FF12_TFKEY"); nk = e && *e == '0'; } if (nk) lin = 0; }   /* (debug: class ignored) */
+    if (mag != minlin) tf_cls_mix++;               /* (counted per key made: the batch key keeps TF_ON / TF_LIN only, so */
+    if (mxl > 0 && mmin >= 2) tf_cls_mip++;        /* that nothing else of TEX1 ends a batch) */
+    return TF_ON | (lin ? TF_LIN : 0);
+}
+/* the stats: batches / indices by how they were sampled: [0] point (TEX1 nearest), [1] bilinear, [2] bilinear wanted but
+   kept point (a texture the back-end cannot filter: none here yet); by source [0] GS-memory texture, [1] render
+   target, [2] --cenvn env texture, [3] other; LOD-dependent (MMAG != MMIN) and mip-asking batches */
+static uint64_t tf_b[3][4], tf_i[3][4], tf_wid, tf_polish, tf_nowid_rt, tf_clamped;
+static int tf_clampx;                              /* (the batch being flushed: filtered, extent not widened) */
+static uint64_t tf_why[7];                         /* filtered indices: clutatlas, gpureint, REGION_REPEAT, REPEAT not at
+                                                      the texture's own size / offset (4 taps), REPEAT the sampler can
+                                                      wrap, CLAMP / REGION_CLAMP only */
+/* a filtered batch's extent widened by half a texel (the second tap) only when that brings in no page the point
+   extent did not have: a new page costs a decode, a target's page a read-back (~80 us a page on the Vita), and the
+   wider page set makes later transfers into those pages end batches and decode again (device g5 2026-10-31: +2 %
+   flushes, GS thread +3 %). Otherwise the taps are clamped to the point extent instead (texfilt_clamp: the back-end
+   sees REGION_CLAMP to it), so no undecoded texel is read; the edge's last half texel repeats the edge texel */
+static uint8_t tfw_pg[64];                         /* (pages of the extent as point sampling has it) */
+static int tfw_hit;
+static void tfw_mark(int p) { tfw_pg[p >> 3] |= (uint8_t)(1u << (p & 7)); }
+static void tfw_test(int p) { if (!(tfw_pg[p >> 3] >> (p & 7) & 1)) tfw_hit = 1; }
+static void tf_rect(int wm, float lo, float hi, float n, int *a, int *b)   /* (as the flush: first texel, end; 0 0 all) */
+{
+    *b = (wm == 1 || (wm == 0 && lo >= 0.0f && hi <= n)) ? (int)ceilf(hi) : 0;
+    *a = lo > 0.0f ? (int)floorf(lo) : 0;
+    if (*b <= 0 || *a >= *b) { *a = 0; *b = (int)n; }
+    if (*b > (int)n) *b = (int)n;
+}
+static int tf_widen_ok(uint64_t tex0, int wms, int wmt, float ftw, float fth, float s0, float s1, float t0, float t1)
+{
+    if (wms == 2 && wmt == 2) return 1;            /* (REGION_CLAMP: the extent is MINU..MAXU either way) */
+    uint32_t tbp = (uint32_t)(tex0 & 0x3FFF), tbw = (uint32_t)((tex0 >> 14) & 63);
+    int psm = (int)((tex0 >> 20) & 63);
+    if (ftw > 1024.0f) ftw = 1024.0f;
+    if (fth > 1024.0f) fth = 1024.0f;
+    int a0, a1, b0, b1, c0, c1, d0, d1;
+    tf_rect(wms == 2 ? 1 : wms, s0, s1, ftw, &a0, &a1); tf_rect(wmt == 2 ? 1 : wmt, t0, t1, fth, &b0, &b1);
+    tf_rect(wms == 2 ? 1 : wms, s0 - 0.5f, s1 + 0.5f, ftw, &c0, &c1); tf_rect(wmt == 2 ? 1 : wmt, t0 - 0.5f, t1 + 0.5f, fth, &d0, &d1);
+    if (a0 == c0 && a1 == c1 && b0 == d0 && b1 == d1) return 1;
+    memset(tfw_pg, 0, sizeof tfw_pg);
+    tfw_hit = 0;
+    for_pages(tbp, tbw, psm, a0, b0, a1 - a0, b1 - b0, tfw_mark);
+    for_pages(tbp, tbw, psm, c0, d0, c1 - c0, d1 - d0, tfw_test);
+    if (tfw_hit) tf_nowid_rt++;
+    return !tfw_hit;
+}
 static BeRt *dof_rt;
 static int dof_w, dof_ph, dof_valid, dof_used, dof_hit;   /* dof_ph: 1 the last batch was the bands, 2 a downsample */
 static uint32_t dof_fbp, dof_fbw;
@@ -6435,6 +6523,8 @@ void ff12_gpu_flush(void)
     int dst_was = dst_run;                         /* (--dstencil: a run of its draws goes on only through this flush) */
     dst_run = 0;
     ca_bser++;                                     /* (--clutatlas: rows the queued batch used are free after this) */
+    int ca_one = ca_brow0 == ca_brow1 ? ca_brow0 : -1;   /* (--texfilt: one atlas row for the whole batch) */
+    ca_brow0 = CA_ROWS; ca_brow1 = -1;
     if (!c3_in) c3_other = 1;                      /* (--c3: a light mask may have changed) */
     int b2q = b2_q;
     b2_q = 0;
@@ -6491,6 +6581,25 @@ void ff12_gpu_flush(void)
     nccs = nccs_pal = 0;
     ns0 = nt0 = 1e30f; ns1 = nt1 = -1e30f;
     const Key *k = &bkey;
+    {   /* --texfilt census: this batch's key is the last one's but for TEX1's class (the class alone split them) */
+        static Key lastk;
+        static int lastn;
+        if (ff12_texfilt > 0 && k->kpad != lastk.kpad) {
+            Key x = *k;
+            x.kpad = lastk.kpad;
+            if (!memcmp(&x, &lastk, sizeof x)) {
+                tf_splits2[native ? (nkind & 7) : 0]++;
+                static int lim = 40;
+                if (lim > 0 && getenv("FF12_TFSPLITLOG")) {
+                    lim--;
+                    LOG("TFSPLIT f%llu: kind %d (last %d) TEX0 %016llx CLAMP %llx prim %x class %u -> %u, %d / %d verts\n",
+                        (unsigned long long)hle_frame, native ? nkind : 0, lastn, (unsigned long long)k->tex0,
+                        (unsigned long long)k->clamp, k->prim_bits, lastk.kpad, k->kpad, native ? nn_v : n, nbv);
+                }
+            }
+        }
+        lastk = *k; lastn = native ? nkind : 0;
+    }
     BeDraw d;
     memset(&d, 0, sizeof d);
     d.env = native && nkind == 3;                  /* (--cenv's env batch: the back-end's census, --envdiag) */
@@ -6601,6 +6710,15 @@ void ff12_gpu_flush(void)
                     n ? bv[0].s : 0.0f, n ? bv[0].t : 0.0f);
             }
         }
+        /* --texfilt 2 (polish, not the PS2): a GS batch of texel-coordinate (FST) draws the game samples nearest but draws
+           scaled - its texels' extent and its pixels' differ by more than 5 % on an axis - filtered anyway. Not the
+           glyph batches (--glyphbatch: text keeps its point-sampled look) */
+        int tf_pol = 0;
+        if ((ff12_texfilt & 2) && k->kpad && !(k->kpad & TF_LIN) && !native && n && (k->prim_bits & 256) &&
+            !(k->clamp & CLAMP_RV) && bb_x1 > bb_x0 && bb_y1 > bb_y0) {
+            float sx = (ex_keep[1] - ex_keep[0]) / (bb_x1 - bb_x0), sy = (ex_keep[3] - ex_keep[2]) / (bb_y1 - bb_y0);
+            tf_pol = fabsf(sx - 1.0f) > 0.05f || fabsf(sy - 1.0f) > 0.05f;
+        }
         {   /* the texels the batch samples: its texture coordinates' extent, unless they repeat or go below 0 */
             int fst = (k->prim_bits & 256) != 0, wms = (int)(k->clamp & 3), wmt = (int)((k->clamp >> 2) & 3);
             float ftw = (float)(1 << ((k->tex0 >> 26) & 15)), fth = (float)(1 << ((k->tex0 >> 30) & 15));
@@ -6633,6 +6751,15 @@ void ff12_gpu_flush(void)
                 if (b0 < tmin) tmin = b0;
                 if (a1 > smax) smax = a1;
                 if (b1 > tmax) tmax = b1;
+            }
+            static int tf_nowid = -1;              /* (debug: host FF12_TFWIDEN=0 keeps point sampling's extents) */
+            if (tf_nowid < 0) { const char *e = getenv("FF12_TFWIDEN"); tf_nowid = e && !strcmp(e, "0"); }
+            tf_clampx = 0;
+            if ((k->kpad & TF_LIN) || tf_pol) {    /* --texfilt: the taps reach half a texel further */
+                if (!tf_nowid && tf_widen_ok(k->tex0, wms, wmt, ftw, fth, smin, smax, tmin, tmax)) {
+                    smin -= 0.5f; smax += 0.5f; tmin -= 0.5f; tmax += 0.5f;
+                    tf_wid++;
+                } else tf_clampx = 1;
             }
             tfr_cols = (wms == 1 || (wms == 0 && smin >= 0.0f && smax <= ftw)) ? (int)ceilf(smax) : 0;
             tfr_rows = (wmt == 1 || (wmt == 0 && tmin >= 0.0f && tmax <= fth)) ? (int)ceilf(tmax) : 0;
@@ -6852,6 +6979,42 @@ void ff12_gpu_flush(void)
         d.clampr[0] = (float)((k->clamp >> 4) & 1023); d.clampr[1] = (float)((k->clamp >> 14) & 1023);
         d.clampr[2] = (float)((k->clamp >> 24) & 1023); d.clampr[3] = (float)((k->clamp >> 34) & 1023);
         if (k->clamp & CLAMP_RV) { d.rv = 1; cnt_rv_batches++; }   /* --glyphbatch: the rectangles in the vertices */
+        if (k->kpad) {                             /* --texfilt: TEX1's filter (the class in the key) */
+            d.filt = (k->kpad & TF_LIN) != 0 || tf_pol;
+            if (d.rv) d.filt = 2;                  /* (a glyph batch: each draw's class in its vertices) */
+            if (d.filt && atl && ca_one >= 0) d.prow = ca_one + 1;   /* (one atlas row: the back-end's P8 view) */
+            if (d.filt && tf_clampx && !d.rv && !nt && !d.tex_rt) {   /* (not widened: the taps kept to the point extent) */
+                int m = (int)d.mode[3], ms = m & 3, mt = (m >> 2) & 3;
+                if (ms < 2 && b2_tfr[1] > 0) { ms = 2; d.clampr[0] = (float)b2_tfr[0]; d.clampr[1] = (float)(b2_tfr[1] - 1); }
+                if (mt < 2 && b2_tfr[3] > 0) { mt = 2; d.clampr[2] = (float)b2_tfr[2]; d.clampr[3] = (float)(b2_tfr[3] - 1); }
+                d.mode[3] = (float)(ms + 4 * mt);
+                tf_clamped++;
+            }
+            tf_polish += (uint64_t)tf_pol;
+            if (d.filt) {                          /* (why a back-end may need the 4 taps: the stats' reasons) */
+                int ws = wms, wt = wmt, rep = ws == 0 || wt == 0;
+                int rown = rep && (d.tex_rt || d.rv || d.toff[0] != 0.0f || d.toff[1] != 0.0f || d.tsize[0] != d.tsize[2] ||
+                                   d.tsize[1] != d.tsize[3]);
+                {   /* (debug: host FF12_TFTAPLOG=<frame>: the batches that need the taps, from that frame) */
+                    static long long tl = -2;
+                    static int lim = 60;
+                    if (tl == -2) { const char *e = getenv("FF12_TFTAPLOG"); tl = e ? atoll(e) : -1; }
+                    int why = d.atl ? (d.prow ? 6 : 0) : d.palon > 1.5f ? 1 : (ws == 3 || wt == 3) ? 2 : rown ? 3 : 9;
+                    float area = native ? 1e9f : (bb_x1 - bb_x0) * (bb_y1 - bb_y0);
+                    if (tl >= 0 && (long long)hle_frame >= tl && why <= 3 && lim > 0 && area > 4000.0f) {
+                        lim--;
+                        LOG("TFTAP f%llu why %d native %d kind %d TEX0 %016llx CLAMP %llx prim %x tw %.0f th %.0f box %.1f,%.1f-%.1f,%.1f "
+                            "st %.3f..%.3f %.3f..%.3f n %d\n", (unsigned long long)hle_frame, why, native, nkind,
+                            (unsigned long long)k->tex0, (unsigned long long)k->clamp, k->prim_bits, d.tsize[0], d.tsize[1],
+                            bb_x0, bb_y0, bb_x1, bb_y1, tfr_dbg[0], tfr_dbg[1], tfr_dbg[2], tfr_dbg[3], native ? nn_i : seq ? n : ni);
+                    }
+                }
+                tf_why[d.atl ? (d.prow ? 6 : 0) : d.palon > 1.5f ? 1 : (ws == 3 || wt == 3) ? 2 : rown ? 3 : rep ? 4 : 5] +=
+                    (uint64_t)(native ? nn_i : seq ? n : ni);
+            }
+            int src = c3_ov || d.tex_rt ? 1 : nt ? 2 : d.tex ? 0 : 3, ci = native ? nn_i : seq ? n : ni;
+            tf_b[d.filt][src]++; tf_i[d.filt][src] += (uint64_t)ci;   /* ([2]: glyph batches, the class per vertex) */
+        }
     } else {
         d.toff[2] = 255.0f;
     }
@@ -7088,6 +7251,7 @@ static void key_of(Key *k, uint32_t prim, int ctxt)
         k->clamp = gs_regs.clamp[ctxt];
         k->texa = gs_regs.texa;
         k->clut_ver = gs_clut_ver;
+        if (ff12_texfilt > 0) k->kpad = ff12_tf_class(gs_regs.tex1[ctxt]);   /* (--texfilt) */
     }
 }
 
@@ -7165,7 +7329,20 @@ static int clamp_inside(Key *k, const GsVertex *v, int nv, int sprite)
    state queued (it joins). The rectangle: a REGION_CLAMP axis (also one clamp_inside made CLAMP: its texels are inside
    it, so the clamp changes nothing either way) its MIN .. MAX; a CLAMP axis 0 .. size - 1 (the shader's CLAMP), its
    texels for tex_get as the flush measures a CLAMP batch's (the coordinates' extent). Sets rv_cur, rv_pk, rv_ur. */
+static int rv_key_(Key *k, uint64_t rawc, const GsVertex *v, int nv, int sprite, int lin);
+/* --texfilt: a glyph batch's key carries no filter class (TF_ON alone): each draw's class rides in its vertices
+   (MINV's bit 15, the rectangle's values being 10-bit), so text the game samples nearest and icons it samples
+   bilinear on the same page stay one batch (device g5: the class in these keys made +2 % flushes). A bilinear draw's
+   CLAMP axis gets its decoded texels as the rectangle (its taps never read past them) */
 static int rv_key(Key *k, uint64_t rawc, const GsVertex *v, int nv, int sprite)
+{
+    uint32_t kp = k->kpad;
+    if (kp) k->kpad = TF_ON;
+    int r = rv_key_(k, rawc, v, nv, sprite, (kp & TF_LIN) != 0);
+    if (!r) k->kpad = kp;
+    return r;
+}
+static int rv_key_(Key *k, uint64_t rawc, const GsVertex *v, int nv, int sprite, int lin)
 {
     rv_cur = 0;
     if ((k->prim_bits & (16 | 256)) != (16 | 256)) return 0;
@@ -7202,6 +7379,7 @@ static int rv_key(Key *k, uint64_t rawc, const GsVertex *v, int nv, int sprite)
             int cols = (int)ceilf(e1), c0 = e0 > 0.0f ? (int)floorf(e0) : 0;
             if (cols < 1 || c0 >= cols) { c0 = 0; cols = sz; }
             rv_ur[2 * ax] = c0; rv_ur[2 * ax + 1] = cols - 1;
+            if (lin) { rv_pk[2 * ax] = (uint16_t)c0; rv_pk[2 * ax + 1] = (uint16_t)(cols - 1); }   /* (--texfilt) */
         }
     }
     {   /* its texture pages (as tex_get counts them: T4 / T8 / ... page sizes, the grid of the 1024-capped size) */
@@ -7216,6 +7394,7 @@ static int rv_key(Key *k, uint64_t rawc, const GsVertex *v, int nv, int sprite)
         if (rv_pg[3] >= gy) rv_pg[3] = gy - 1;
     }
     k->clamp = CLAMP_RV | 2u | 2u << 2;
+    if (lin) rv_pk[2] |= 0x8000u;                  /* (--texfilt: this draw bilinear) */
     rv_cur = 1;
     cnt_rv_draws++;
     return 1;
@@ -8892,6 +9071,7 @@ static void gpu_b2_char(const B2Hdr *h, const uint8_t *p, const Key *k, const Ke
                   nccs_pal + (int)h->pad[1] > CC_SUB * BE_CHAR_MAXMAT * 16 || memcmp(k, &bkey, sizeof *k) ||
                   memcmp(k0, &bkr, sizeof *k0) || memcmp(&h->u2, &nun2, sizeof nun2));
     if (!go_on) {
+        if ((nbv || nnv) && nkind == 4) tf_split_note(k);   /* (--texfilt's census) */
         if (nbv || nnv) { fr_cur = FR_B2; cnt_b2_pre++; ff12_gpu_flush(); }
         fr_newkey();
         bkey = *k; bkr = *k0; bkr_gen = kc_gen;
@@ -8950,6 +9130,11 @@ static void gpu_b2_native_(const B2Hdr *h, const B2Soft *s, const void *vv, cons
     k0.frame = h->r0[0]; k0.zbuf = h->r0[1]; k0.test = h->r0[2]; k0.alpha = h->r0[3]; k0.scissor = h->r0[4];
     k0.fba = h->r0[5]; k0.pabe = h->r0[6]; k0.colclamp = h->r0[7];
     if (h->prim_bits & 16) { k0.tex0 = h->r0[8]; k0.clamp = h->r0[9]; k0.texa = h->r0[10]; }
+    if (h->prim_bits & 16) { kr.kpad = h->tf; k0.kpad = h->tf0; }   /* (--texfilt: the VIF1 side's TEX1 classes) */
+    if ((h->prim_bits & 16) && ff12_texfilt > 0) {   /* (census: the GS model's TEX1 now gives another class) */
+        uint32_t g0 = ff12_tf_class(gs_regs.tex1[0]), g1 = ff12_tf_class(gs_regs.tex1[1]);
+        if (h->tf != g0 && h->tf != g1) tf_b2diff++;
+    }
     if ((h->kind == 3 || h->kind == 1) && (h->prim_bits & 16)) kr.ntex = k0.ntex = h->pad[1];   /* (--cenvn; kind 1: --nenv) */
     if ((h->kind == 2 || h->kind == 4) && (h->prim_bits & 16)) kr.ntex = k0.ntex = h->pad[2];   /* (--nchartex) */
     Key k = kr;
@@ -8968,6 +9153,7 @@ static void gpu_b2_native_(const B2Hdr *h, const B2Soft *s, const void *vv, cons
         if (tp) { cnt_ksoft++; ff12_gpu_soft_boundary(); }
     }
     if (!go_on) {
+        if ((nbv || nnv) && nkind == kind) tf_split_note(&k);   /* (--texfilt's census) */
         if (nbv || nnv) { fr_cur = FR_B2; cnt_b2_pre++; ff12_gpu_flush(); }
         fr_newkey();
         bkey = k; bkr = k0; bkr_gen = kc_gen;
@@ -9370,6 +9556,32 @@ void ff12_gpu_stats(void)
             ff12_dofrt, (unsigned long long)dof_st[0], (unsigned long long)dof_st[1], (unsigned long long)dof_st[2],
             (unsigned long long)dof_st[3], (unsigned long long)dof_st[4], (unsigned long long)dof_st[5],
             (unsigned long long)dof_st[6]);
+    if (ff12_texfilt > 0) {
+        LOG("GPU --texfilt %d: batches (indices) point: GS-memory textures %llu (%llu), targets %llu (%llu), env %llu (%llu), "
+            "other %llu (%llu); bilinear: %llu (%llu), %llu (%llu), %llu (%llu), %llu (%llu); glyph batches (the class per vertex) %llu (%llu); keys made with MMAG != MMIN "
+            "%llu, with mips asked %llu (all: the LOD and the game's levels not modelled), extents widened %llu (not: a new page %llu; taps clamped to the extent %llu); scaled UI filtered (--texfilt 2) %llu; batches ended by TEX1's class alone %llu, B2 records whose class the GS model's TEX1 does not give %llu\n", ff12_texfilt,
+            (unsigned long long)tf_b[0][0], (unsigned long long)tf_i[0][0], (unsigned long long)tf_b[0][1],
+            (unsigned long long)tf_i[0][1], (unsigned long long)tf_b[0][2], (unsigned long long)tf_i[0][2],
+            (unsigned long long)tf_b[0][3], (unsigned long long)tf_i[0][3], (unsigned long long)tf_b[1][0],
+            (unsigned long long)tf_i[1][0], (unsigned long long)tf_b[1][1], (unsigned long long)tf_i[1][1],
+            (unsigned long long)tf_b[1][2], (unsigned long long)tf_i[1][2], (unsigned long long)tf_b[1][3],
+            (unsigned long long)tf_i[1][3], (unsigned long long)(tf_b[2][0] + tf_b[2][1] + tf_b[2][2] + tf_b[2][3]),
+            (unsigned long long)(tf_i[2][0] + tf_i[2][1] + tf_i[2][2] + tf_i[2][3]), (unsigned long long)tf_cls_mix, (unsigned long long)tf_cls_mip,
+            (unsigned long long)tf_wid, (unsigned long long)tf_nowid_rt, (unsigned long long)tf_clamped, (unsigned long long)tf_polish,
+            (unsigned long long)tf_splits, (unsigned long long)tf_b2diff);
+        LOG("GPU --texfilt: consecutive batches the class alone keeps apart, by kind: GS %llu, native 1 %llu, 2 %llu, 3 (env) %llu, 4 (characters) %llu\n",
+            (unsigned long long)tf_splits2[0], (unsigned long long)tf_splits2[1], (unsigned long long)tf_splits2[2],
+            (unsigned long long)tf_splits2[3], (unsigned long long)tf_splits2[4]);
+        memset(tf_splits2, 0, sizeof tf_splits2);
+        LOG("GPU --texfilt: filtered indices by kind: clutatlas %llu, gpureint %llu, REGION_REPEAT %llu, REPEAT off its own "
+            "size %llu (these four: the shader's taps), REPEAT the sampler wraps %llu, clamped %llu; clutatlas batches of one "
+            "row (a P8 view of it) %llu\n",
+            (unsigned long long)tf_why[0], (unsigned long long)tf_why[1], (unsigned long long)tf_why[2],
+            (unsigned long long)tf_why[3], (unsigned long long)tf_why[4], (unsigned long long)tf_why[5],
+            (unsigned long long)tf_why[6]);
+        memset(tf_why, 0, sizeof tf_why);
+        memset(tf_b, 0, sizeof tf_b); memset(tf_i, 0, sizeof tf_i); tf_wid = tf_polish = tf_nowid_rt = tf_clamped = tf_splits = tf_b2diff = 0;
+    }
     if (ff12_dofrt == 2)
         LOG("GPU --dofrt 2: native downsamples %llu, composites %llu (one quad each); left to --dofrt 1's drawing: not "
             "sprites %llu, taps / scale %llu, colour / blend / TFX %llu, layer coverage %llu, no shader %llu\n",

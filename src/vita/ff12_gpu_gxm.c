@@ -350,6 +350,71 @@ static int hrep_ok(const BeDraw *d)
            d->tsize[3] == (float)t->h && d->toff[0] == 0.0f && d->toff[1] == 0.0f;
 }
 
+/* --texfilt (BeDraw.filt): how a filtered draw samples. V_FLH: the sampler's bilinear (the control words copied with a
+   LINEAR filter) at the continuous texel position, clamped to the texel centres CLAMP / REGION_CLAMP allow (both taps
+   then stay inside: the same as the GS clamping each tap), a REPEAT axis wrapped by the sampler (the texture a power of
+   two at its own size: hrep's conditions). A CLUT texture (L8, the palette a texture) is sampled through a P8 view of
+   it with that palette (tf_p8view: the GPU's palette applied before it filters, as the GS's CLUT). V_FL4: four point
+   taps in the shader, each wrapped / clamped as the GS wraps a tap and looked up in the palette, then weighted - for
+   what the sampler cannot do: the palette atlas (--clutatlas: a row per vertex), --gpureint's entries, REGION_REPEAT,
+   REPEAT without the sampler (--texfilt 4: always) */
+#define V_FLH (1ull << 43)
+#define V_FL4 (1ull << 44)
+#define V_FLV (1ull << 45)                         /* (BeDraw.filt 2, glyph batches: point or bilinear per vertex, by
+                                                      MINV's bit 15 - a point draw's position snapped to its texel's
+                                                      centre, where the bilinear sampler returns that texel) */
+extern int ff12_texfilt;
+int ff12_tf_p8ok = 1;                              /* the device's P8 filters after the palette (--tfbench answers;
+                                                      --texfilt 8: treat it as not: the 4 taps instead) */
+static uint64_t cnt_tf[4], cnt_tf_p8v, cnt_tf_lost;   /* filtered draws: -, sampler, 4 taps, -; P8 views; variant failed */
+static int tf_rep_ok(const BeDraw *d)              /* a REPEAT axis can be the sampler's (as hrep_ok, any palette) */
+{
+    const BeTex *t = d->tex;
+    if (!t || d->tex_rt || d->rv) return 0;
+    if (d->mip && t->mips > 1) return 1;           /* (--envmip: the mip chain repeats already) */
+    if ((t->w & (t->w - 1)) || (t->h & (t->h - 1))) return 0;
+    return d->tsize[0] == (float)t->w && d->tsize[1] == (float)t->h && d->tsize[2] == (float)t->w &&
+           d->tsize[3] == (float)t->h && d->toff[0] == 0.0f && d->toff[1] == 0.0f;
+}
+/* 0 point, 1 V_FLH, 2 V_FL4; *p8v: V_FLH through a P8 view of an L8 texture with the draw's palette */
+static int tf_mode_(const BeDraw *d, int *p8v);
+/* why the last tf_mode_ chose the taps (the stats): 1 REGION_REPEAT; REPEAT the sampler cannot wrap: 2 a target, 3 a glyph
+   batch, 4 no texture, 5 not a power of two, 6 an offset, 7 sampled at another size; 8 --gpureint, 9 atlas rows, 10 other
+   palette; 11 P8 */
+static int tf_wbe;
+static uint64_t tf_wbe_n[12], tf_wbe_i[12];
+static int tf_wbe_log = 20;
+static int tf_mode(const BeDraw *d, int *p8v)
+{
+    int r = tf_mode_(d, p8v);
+    if ((ff12_texfilt & 32) || (r == 2 && (ff12_texfilt & 16))) { *p8v = 0; r = 0; }   /* (diagnostics: 32 all, 16 the
+                                                      taps' draws sampled point; the front end as with 1) */
+    return r;
+}
+static int tf_mode_(const BeDraw *d, int *p8v)
+{
+    *p8v = 0;
+    if (!d->filt || d->toff[3] < 0.5f || d->dof || d->shuf || (!d->tex && !d->tex_rt)) return 0;
+    int m = (int)d->mode[3], ws = m & 3, wt = (m >> 2) & 3;
+    if (ff12_texfilt & 4) return 2;                /* (diagnostic: the shader's taps always) */
+    if (ws == 3 || wt == 3) { tf_wbe = 1; return 2; }
+    if ((ws == 0 || wt == 0) && !tf_rep_ok(d)) {
+        tf_wbe = d->tex_rt ? 2 : d->rv ? 3 : !d->tex ? 4 : ((d->tex->w & (d->tex->w - 1)) || (d->tex->h & (d->tex->h - 1))) ? 5 :
+                 (d->toff[0] != 0.0f || d->toff[1] != 0.0f) ? 6 : 7;   /* (7: tsize not the texture's size) */
+        return 2;
+    }
+    if (d->palon > 0.5f) {                         /* the shader's palette: a P8 view, or the taps */
+        tf_wbe = d->palon > 1.5f ? 8 : (d->atl && !d->prow) ? 9 : 10;
+        if (d->palon > 1.5f || (d->atl && !d->prow) || !d->tex || d->tex->fmt != BE_L8 || !d->pal || !d->pal->mem ||
+            ((uintptr_t)d->pal->mem & (SCE_GXM_PALETTE_ALIGNMENT - 1)) || !ff12_tf_p8ok || (ff12_texfilt & 8)) return 2;
+        *p8v = 1;
+        return 1;
+    }
+    if (d->tex && d->tex->fmt == BE_P8 && (!ff12_tf_p8ok || (ff12_texfilt & 8))) { tf_wbe = 11; return 2; }   /* (P8: the 4 taps
+                                                      read colours) */
+    return 1;
+}
+
 /* --rclip N (default 0): a scissor whose edges are on multiples of N pixels (N > 0; 32: GXM's tiles, the region clip's
    granularity as this back-end's notes have it) is drawn with the region clip (sceGxmSetRegionClip, outside clipped)
    instead of the shader's test - no discard, so opaque draws keep the GPU's hidden-surface removal. Exact where the
@@ -382,16 +447,22 @@ static uint64_t variant_of(const BeDraw *d, const float *atest, int op, int cmas
         if (d->mode[2] > 0.5f) v |= V_FST;
         int m = (int)d->mode[3];
         v |= V_WS((uint32_t)(m & 3)) | V_WT((uint32_t)((m >> 2) & 3));
-        if (d->palon > 0.5f) v |= V_PAL;
+        int p8v, fl = tf_mode(d, &p8v);           /* (--texfilt) */
+        if (fl) v |= fl == 1 ? V_FLH : V_FL4;
+        if (d->filt == 2 && d->rv) v |= V_FLV;    /* (a glyph batch: its vertices carry the flag, point or not) */
+        if (d->palon > 0.5f && !p8v) v |= V_PAL;
         if (d->palon > 1.5f && d->pidx && d->pal_rt) v |= V_GPAL;
         if (d->toff[2] < 0.0f) v |= V_CT24;
         int tfx = (int)d->mode[0];
         v |= V_TFX((uint32_t)(tfx & 3));
         if (d->mode[1] > 0.5f) v |= V_TCC;
         if (d->rv) v |= V_RV;
-        if ((d->mip && d->tex && d->tex->mips > 1 && !d->rv) || hrep_ok(d)) v |= V_MIP;   /* (V_MIP: --envmip, --hrep) */
+        if (((d->mip && d->tex && d->tex->mips > 1 && !d->rv) || hrep_ok(d)) && fl != 2) v |= V_MIP;   /* (V_MIP: --envmip,
+                                                      --hrep; not with the 4 taps: they wrap themselves) */
     }
-    if (d->atl && (d->rv ? vprog_ra != NULL : vprog_a != NULL)) v |= V_ATL;   /* (--glyphbatch 2: with V_RV) */
+    int p8x, flx = tf_mode(d, &p8x);
+    if (d->atl && (d->rv ? vprog_ra != NULL : vprog_a != NULL) && !(flx == 1 && p8x)) v |= V_ATL;   /* (--glyphbatch 2:
+                                                      with V_RV; --texfilt's P8 view of one row: no lookup) */
     if (atest[0] > 0.5f) {
         v |= V_ATE | V_ATST((uint32_t)((int)atest[1] & 7));
         if (atest[3] > 0.5f) v |= V_AINV;
@@ -449,21 +520,56 @@ static void variant_src(char *buf, uint64_t v)
     if (date) cat(&o, date == 1 ? "  if (float4(dst).a > 254.5) discard;\n" : "  if (float4(dst).a < 254.5) discard;\n");
     cat(&o, "  float4 c = floor(v_col);\n");
     if (v & V_TEX) {
-        if (v & V_RV) cat(&o, RV_LOCAL_CG);
-        cat(&o, (v & V_FST) ? "  float2 uv = floor(v_stq.xy);\n" : "  float2 uv = floor(v_stq.xy / v_stq.z * u_tsize.xy);\n");
+        if (v & V_RV) cat(&o, (v & V_FLV) ? RV_LOCAL_FLV_CG : RV_LOCAL_CG);
         static const char *const ws[4] = {"  uv.x = wrapc(uv.x, u_tsize.x);\n", "  uv.x = clamp(uv.x, 0.0, u_tsize.x - 1.0);\n",
                                           "  uv.x = clamp(uv.x, u_clamp.x, u_clamp.y);\n",
                                           "  uv.x = wrapc(uv.x, u_clamp.x + 1.0) + u_clamp.y;\n"};
         static const char *const wt[4] = {"  uv.y = wrapc(uv.y, u_tsize.y);\n", "  uv.y = clamp(uv.y, 0.0, u_tsize.y - 1.0);\n",
                                           "  uv.y = clamp(uv.y, u_clamp.z, u_clamp.w);\n",
                                           "  uv.y = wrapc(uv.y, u_clamp.z + 1.0) + u_clamp.w;\n"};
-        if (!((v & V_MIP) && ((v >> 3) & 3) == 0)) cat(&o, ws[(v >> 3) & 3]);   /* (V_MIP: REPEAT by the sampler) */
-        if (!((v & V_MIP) && ((v >> 5) & 3) == 0)) cat(&o, wt[(v >> 5) & 3]);
-        cat(&o, "  float4 t = tex2D(u_tex, (uv + u_toff.xy + 0.5) / u_tsize.zw);\n");
-        if (v & V_GPAL) cat(&o, GPAL_CG);
-        else if ((v & V_PAL) && (v & V_ATL))
-            cat(&o, "  t = tex2D(u_pal, float2((floor(t.r * 255.0 + 0.5) + 0.5) " CA_PAL_CG ");\n");
-        else if (v & V_PAL) cat(&o, "  t = tex2D(u_pal, float2((floor(t.r * 255.0 + 0.5) + 0.5) / 256.0, 0.5));\n");
+        const char *uvc = (v & V_FST) ? "v_stq.xy" : "v_stq.xy / v_stq.z * u_tsize.xy";
+        if (v & V_FLH) {                           /* --texfilt: the sampler's bilinear, the position clamped to the
+                                                      texel centres the GS's clamp allows (both taps inside) */
+            static const char *const hs[3] = {"", "  uv.x = clamp(uv.x, 0.5, u_tsize.x - 0.5);\n",
+                                              "  uv.x = clamp(uv.x, u_clamp.x + 0.5, u_clamp.y + 0.5);\n"};
+            static const char *const ht[3] = {"", "  uv.y = clamp(uv.y, 0.5, u_tsize.y - 0.5);\n",
+                                              "  uv.y = clamp(uv.y, u_clamp.z + 0.5, u_clamp.w + 0.5);\n"};
+            if (v & V_FLV) {                       /* (per vertex: the point position first, a texel's centre) */
+                cat(&o, "  float2 uv = floor("); cat(&o, uvc); cat(&o, ");\n");
+                cat(&o, ws[(v >> 3) & 3]); cat(&o, wt[(v >> 5) & 3]);
+                cat(&o, "  float2 up = uv + 0.5;\n");
+                cat(&o, "  uv = "); cat(&o, uvc); cat(&o, ";\n");
+            } else { cat(&o, "  float2 uv = "); cat(&o, uvc); cat(&o, ";\n"); }
+            int a = (int)((v >> 3) & 3), b = (int)((v >> 5) & 3);
+            cat(&o, hs[a < 3 ? a : 0]);           /* (REPEAT: the sampler's; REGION_REPEAT never here) */
+            cat(&o, ht[b < 3 ? b : 0]);
+            if (v & V_FLV) cat(&o, "  uv = rvf > 0.5 ? uv : up;\n");
+            cat(&o, "  float4 t = tex2D(u_tex, (uv + u_toff.xy) / u_tsize.zw);\n");
+        } else {
+            int taps = (v & V_FL4) ? 4 : 1;
+            if (taps == 4) {                       /* --texfilt: 4 point taps, each as the GS wraps it, through the
+                                                      palette, weighted */
+                cat(&o, "  float2 uf = "); cat(&o, uvc); cat(&o, " - 0.5;\n");
+                cat(&o, "  float2 i0 = floor(uf); float2 fw = uf - i0;\n  float4 ta = float4(0.0, 0.0, 0.0, 0.0);\n");
+                if (v & V_FLV) cat(&o, "  if (rvf < 0.5) { i0 = floor(uf + 0.5); fw = float2(0.0, 0.0); }\n");
+            }
+            static const char *const off[4] = {"0.0, 0.0", "1.0, 0.0", "0.0, 1.0", "1.0, 1.0"};
+            static const char *const wgt[4] = {"(1.0 - fw.x) * (1.0 - fw.y)", "fw.x * (1.0 - fw.y)", "(1.0 - fw.x) * fw.y",
+                                               "fw.x * fw.y"};
+            for (int k = 0; k < taps; k++) {
+                if (taps == 4) { cat(&o, "  { float2 uv = i0 + float2("); cat(&o, off[k]); cat(&o, ");\n"); }
+                else { cat(&o, "  float2 uv = floor("); cat(&o, uvc); cat(&o, ");\n"); }
+                if (!((v & V_MIP) && ((v >> 3) & 3) == 0)) cat(&o, ws[(v >> 3) & 3]);   /* (V_MIP: REPEAT by the sampler) */
+                if (!((v & V_MIP) && ((v >> 5) & 3) == 0)) cat(&o, wt[(v >> 5) & 3]);
+                cat(&o, "  float4 t = tex2D(u_tex, (uv + u_toff.xy + 0.5) / u_tsize.zw);\n");
+                if (v & V_GPAL) cat(&o, GPAL_CG);
+                else if ((v & V_PAL) && (v & V_ATL))
+                    cat(&o, "  t = tex2D(u_pal, float2((floor(t.r * 255.0 + 0.5) + 0.5) " CA_PAL_CG ");\n");
+                else if (v & V_PAL) cat(&o, "  t = tex2D(u_pal, float2((floor(t.r * 255.0 + 0.5) + 0.5) / 256.0, 0.5));\n");
+                if (taps == 4) { cat(&o, "  ta += t * ("); cat(&o, wgt[k]); cat(&o, "); }\n"); }
+            }
+            if (taps == 4) cat(&o, "  float4 t = ta;\n");
+        }
         cat(&o, (v & V_CT24) ? "  t = floor(float4(t.rgb * 255.0, -u_toff.z - 1.0) + 0.5);\n"
                              : "  t = floor(float4(t.rgb * 255.0, t.a * u_toff.z) + 0.5);\n");
         int tfx = (int)((v >> 9) & 3), tcc = (v & V_TCC) != 0;
@@ -671,7 +777,7 @@ static const Fs *fs_for_(uint64_t v)
     Var *x = &vars[nvars++];
     x->v = v;
     x->state = -1;
-    static char src[6144];
+    static char src[16384];                        /* (--texfilt's 4 taps with --gpureint's lookup: ~5 KB) */
     variant_src(src, v);
     SceInt64 t0 = sceKernelGetProcessTimeWide();
     SceGxmProgram *p = hle_gxm_compile(src, 1, "GS variant");
@@ -2064,6 +2170,37 @@ static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint1
         f = fn;
     }
     SceGxmFragmentProgram *fp = fprog(d, d->cmask, f, native, rd);
+    const SceGxmTexture *tx0 = tx;                 /* (the texture as the uber shader samples it) */
+    {   /* --texfilt: the sampler's bilinear (V_FLH) on a copy of the control words; V_FL4 point taps of level 0 */
+        int p8v, fl = tf_mode(d, &p8v);
+        if (fl && is_uber(f)) { cnt_tf_lost++; fl = 0; }   /* (the variant did not compile: point, as before) */
+        if (fl) cnt_tf[fl]++;
+        if (fl == 2) {                             /* (the taps' census) */
+            tf_wbe_n[tf_wbe]++; tf_wbe_i[tf_wbe] += (uint64_t)n;
+            if (tf_wbe >= 5 && tf_wbe <= 7 && tf_wbe_log > 0) {
+                tf_wbe_log--;
+                LOG("GPU --texfilt taps: why %d tex %dx%d fmt %d tsize %.0f %.0f %.0f %.0f toff %.0f %.0f mode %.0f env %d mip %d native %d n %d\n",
+                    tf_wbe, d->tex ? d->tex->w : 0, d->tex ? d->tex->h : 0, d->tex ? d->tex->fmt : -1, d->tsize[0], d->tsize[1],
+                    d->tsize[2], d->tsize[3], d->toff[0], d->toff[1], d->mode[3], d->env, d->mip, native, n);
+            }
+        }
+        if (fl == 2 && d->tex && tx == &d->tex->texm) tx = tx0 = &d->tex->tex;
+        if (fl == 1 && tx != &dummy_tex) {
+            if (tx != &txr) { txr = *tx; tx = &txr; }
+            sceGxmTextureSetMinFilter(&txr, SCE_GXM_TEXTURE_FILTER_LINEAR);
+            sceGxmTextureSetMagFilter(&txr, SCE_GXM_TEXTURE_FILTER_LINEAR);
+            int m = (int)d->mode[3];
+            if ((m & 3) == 0 || ((m >> 2) & 3) == 0) {   /* (a REPEAT axis: the sampler wraps; tf_rep_ok said it can) */
+                sceGxmTextureSetUAddrMode(&txr, SCE_GXM_TEXTURE_ADDR_REPEAT);
+                sceGxmTextureSetVAddrMode(&txr, SCE_GXM_TEXTURE_ADDR_REPEAT);
+            }
+            if (p8v) {                             /* the CLUT texture as P8 with the batch's palette */
+                sceGxmTextureSetFormat(&txr, SCE_GXM_TEXTURE_FORMAT_P8_ABGR);
+                sceGxmTextureSetPalette(&txr, (const uint8_t *)d->pal->mem + (d->atl && d->prow ? (size_t)(d->prow - 1) * 1024u : 0));
+                cnt_tf_p8v++;
+            }
+        }
+    }
     {   /* --drawlog F0:F1 (debug, flick): the draws sampling a 1024 x 1024 texture, presents F0..F1 */
         extern long long ff12_dl_f0, ff12_dl_f1;
         extern uint64_t ff12_present_frame;
@@ -2125,7 +2262,7 @@ static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint1
                 else if (df2 != df1) gc_depth(df2, d->pass2 != 1 ? SCE_GXM_DEPTH_WRITE_DISABLED : zw);   /* (--twopass2 1) */
                 else if (d->pass2 != 1) gc_dwrite(SCE_GXM_DEPTH_WRITE_DISABLED);
             } else gc_fp(fp);
-            if (ff->s_tex >= 0) gc_tex((unsigned)ff->s_tex, tx);
+            if (ff->s_tex >= 0) gc_tex((unsigned)ff->s_tex, is_uber(ff) ? tx0 : tx);
             if (ff->s_pal >= 0) gc_tex((unsigned)ff->s_pal, d->pal ? &d->pal->tex : &dummy_tex);
             gpal_bind(d, ff);
             for (int k = 0; k < dr_nsub; k++) {
@@ -2152,7 +2289,7 @@ static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint1
         if (k && (tp == 8 || df2 != df1)) gc_depth(df1, zw);   /* (--twopass2 1: its function too) */
         else if (k) gc_dwrite(zw);                 /* the first pass's state again */
         gc_fp(fp);
-        if (f->s_tex >= 0) gc_tex((unsigned)f->s_tex, tx);
+        if (f->s_tex >= 0) gc_tex((unsigned)f->s_tex, is_uber(f) ? tx0 : tx);
         if (f->s_pal >= 0) gc_tex((unsigned)f->s_pal, d->pal ? &d->pal->tex : &dummy_tex);
         gpal_bind(d, f);
         if (ff12_gpu_gxmcache) {                   /* (no timing) */
@@ -2175,7 +2312,7 @@ static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint1
             if (tp == 8) gc_depth(SCE_GXM_DEPTH_FUNC_NEVER, d->pass2 != 1 ? SCE_GXM_DEPTH_WRITE_DISABLED : zw);
             else if (df2 != df1) gc_depth(df2, d->pass2 != 1 ? SCE_GXM_DEPTH_WRITE_DISABLED : zw);   /* (--twopass2 1) */
             else if (d->pass2 != 1) gc_dwrite(SCE_GXM_DEPTH_WRITE_DISABLED);
-            if (f2->s_tex >= 0) gc_tex((unsigned)f2->s_tex, tx);
+            if (f2->s_tex >= 0) gc_tex((unsigned)f2->s_tex, is_uber(f2) ? tx0 : tx);
             if (f2->s_pal >= 0) gc_tex((unsigned)f2->s_pal, d->pal ? &d->pal->tex : &dummy_tex);
             gpal_bind(d, f2);
             set_uniforms(d, at, f2, u);
@@ -2447,6 +2584,18 @@ void be_stats(void)
         LOG("GPU sceGxm textures in blocks of their own (the heap had no room): %llu made, %u KB now, peak %u KB, refused "
             "%llu\n", (unsigned long long)cnt_ov, (unsigned)(ov_bytes >> 10), (unsigned)(ov_peak >> 10),
             (unsigned long long)cnt_ov_fail);
+    if (ff12_texfilt > 0)
+        LOG("GPU sceGxm --texfilt %d: filtered draws by the sampler %llu (P8 views of CLUT textures %llu), by 4 shader taps "
+            "%llu, left point (no variant) %llu; P8 filters after the palette: %s\n", ff12_texfilt,
+            (unsigned long long)cnt_tf[1], (unsigned long long)cnt_tf_p8v, (unsigned long long)cnt_tf[2],
+            (unsigned long long)cnt_tf_lost, ff12_tf_p8ok ? "assumed" : "no");
+    if (ff12_texfilt > 0) {
+        char b[512];
+        int o = 0;
+        for (int i = 1; i < 12; i++) o += snprintf(b + o, sizeof b - (size_t)o, " %d: %llu (%llu)", i, (unsigned long long)tf_wbe_n[i],
+                                                (unsigned long long)tf_wbe_i[i]);
+        LOG("GPU sceGxm --texfilt taps by why (draws (indices)):%s\n", b);
+    }
     if (cnt_pal_set) LOG("GPU sceGxm --hwpal: palettes written %llu (given new memory %llu)\n",
                          (unsigned long long)cnt_pal_set, (unsigned long long)cnt_pal_orphan);
     if (cnt_cc_draws) LOG("GPU sceGxm --cchar: %llu character batches, %llu sub-draws, %llu arena waits\n",
@@ -2540,4 +2689,170 @@ void be_stats(void)
         dr_us[0] = dr_us[1] = 0;
         dr_n = 0;
     }
+}
+
+/* ------------------------------------------------------------------ --tfbench 1 (agent texfilt; synthetic data only,
+   nothing of the game's): once at GPU start, before the first draw. (1) Does P8 (the GPU's palette) filter after the
+   palette? A 16 x 16 texture of indices 0 / 255 in alternate columns (palette: 0 black, 255 white, 1..254 red) drawn
+   1:1 at half a texel's offset with BeDraw.filt: a pixel between a black and a white texel is grey (128) if the
+   palette comes before the filter, red if the indices are filtered (index ~127). The same through each of --texfilt's
+   ways: P8 by the sampler, an L8 + palette texture as a P8 view, the shader's 4 taps (L8 + palette), RGBA8 by the
+   sampler, and point (black / white). (2) GPU time per full-screen layer (960 x 544, blended, a 512 x 512 texture
+   stretched over it, FST): (9 layers - 1 layer) / 8, median of 5, the GPU idle before each; RGBA8 / P8 / L8 + palette,
+   point and filtered each way. Logged as TFBENCH lines */
+int ff12_tfbench;
+static void tfb_quad(Vtx *q, float w, float h, float s0, float t0, float s1, float t1, int a)
+{
+    static const int cx[6] = {0, 1, 0, 1, 1, 0}, cy[6] = {0, 0, 1, 0, 1, 1};
+    for (int k = 0; k < 6; k++) {
+        memset(&q[k], 0, sizeof q[k]);
+        q[k].x = cx[k] ? w : 0.0f; q[k].y = cy[k] ? h : 0.0f; q[k].z = 0.0f;
+        q[k].c[0] = q[k].c[1] = q[k].c[2] = 128; q[k].c[3] = (uint8_t)a;
+        q[k].s = cx[k] ? s1 : s0; q[k].t = cy[k] ? t1 : t0; q[k].q = 1.0f; q[k].w = 1.0f;
+    }
+}
+static void tfb_draw(BeDraw *d, BeRt *r, BeTex *t, BeTex *pal, int filt, int blend, const Vtx *q)
+{
+    memset(d, 0, sizeof *d);
+    d->rt = r; d->cmask = 15; d->sx = 0; d->sy = 0; d->sw = r->w; d->sh = r->h; d->depth = DT_OFF;
+    d->tex = t; d->pal = pal; d->palon = pal ? 1.0f : 0.0f;
+    d->tsize[0] = d->tsize[2] = (float)t->w; d->tsize[1] = d->tsize[3] = (float)t->h;
+    d->toff[2] = 255.0f; d->toff[3] = 1.0f;
+    d->mode[0] = 1.0f; d->mode[1] = 1.0f; d->mode[2] = 1.0f; d->mode[3] = 5.0f;   /* DECAL + alpha, texel coordinates, CLAMP */
+    d->afix = -1.0f; d->filt = filt;
+    if (blend) { d->blend = 1; d->beq = BE_ADD; d->bsrc = BF_SRC_ALPHA; d->bdst = BF_INV_SRC_ALPHA; }
+    be_draw(d, q, 6);
+}
+/* --texfilt at GPU start (the Vita): P8's filter checked as --tfbench's first part does it - an L8 + palette texture as
+   a P8 view and a P8 texture, each drawn bilinear by the sampler; both grey: ff12_tf_p8ok stays 1, else 0 (the CLUT
+   textures then take the shader's 4 taps). A few ms, once */
+void be_tf_selftest(void)
+{
+    static uint32_t pal[256];
+    static uint8_t ix[16 * 16];
+    for (int i = 0; i < 256; i++) pal[i] = 0x800000FFu;
+    pal[0] = 0x80000000u; pal[255] = 0x80FFFFFFu;
+    for (int i = 0; i < 16 * 16; i++) ix[i] = (i & 1) ? 255 : 0;
+    BeTex *tp8 = be_tex_new(16, 16, BE_P8, ix), *tl8 = be_tex_new(16, 16, BE_L8, ix), *tpal = be_tex_new(256, 1, BE_RGBA8, pal);
+    BeRt *r = be_rt_new(16, 16);
+    int keep = ff12_texfilt, ok = 0, n = 0;
+    ff12_tf_p8ok = 1;
+    if (tp8 && tl8 && tpal && r && be_tex_pal(tp8, pal)) {
+        static Vtx q[6];
+        BeDraw d;
+        tfb_quad(q, 16.0f, 16.0f, 0.5f, 0.0f, 16.5f, 16.0f, 128);
+        ff12_texfilt = 1;
+        for (int c = 0; c < 2; c++) {
+            uint64_t s0 = cnt_tf[1];
+            tfb_draw(&d, r, c ? tl8 : tp8, c ? tpal : NULL, 1, 0, q);
+            uint32_t px[16];
+            be_rt_read(r, 0, 4, 16, 1, px);
+            unsigned rr = px[4] & 255, gg = (px[4] >> 8) & 255, bb = (px[4] >> 16) & 255;
+            int grey = rr > 100 && rr < 156 && gg > 100 && gg < 156 && bb > 100 && bb < 156 && cnt_tf[1] > s0;
+            LOG("GPU --texfilt: P8 check %s: pixel 4 R %u G %u B %u -> %s\n", c ? "L8 + palette as a P8 view" : "P8 texture",
+                rr, gg, bb, grey ? "filtered after the palette" : "NOT filtered after the palette");
+            ok += grey; n++;
+        }
+    }
+    ff12_texfilt = keep;
+    ff12_tf_p8ok = n == 2 && ok == 2;
+    LOG("GPU --texfilt: CLUT textures filtered by %s\n", ff12_tf_p8ok ? "the sampler (P8)" : "the shader's 4 taps");
+    be_tex_free(tp8); be_tex_free(tl8); be_tex_free(tpal); be_rt_free(r);
+}
+static int tfb_cmp(const void *a, const void *b) { int64_t x = *(const int64_t *)a, y = *(const int64_t *)b; return x < y ? -1 : x > y; }
+void be_tfbench(void)
+{
+    LOG("TFBENCH: start (--tfbench %d)\n", ff12_tfbench);
+    hle_plat_log_flush();
+    int keep = ff12_texfilt;
+    static uint32_t pal[256], rgba[16 * 16];
+    static uint8_t ix[16 * 16];
+    for (int i = 0; i < 256; i++) pal[i] = 0x800000FFu;                 /* red (alpha byte 0x80) */
+    pal[0] = 0x80000000u; pal[255] = 0x80FFFFFFu;                       /* black, white */
+    for (int y = 0; y < 16; y++)
+        for (int x = 0; x < 16; x++) { ix[y * 16 + x] = (x & 1) ? 255 : 0; rgba[y * 16 + x] = pal[ix[y * 16 + x]]; }
+    BeTex *tp8 = be_tex_new(16, 16, BE_P8, ix), *tl8 = be_tex_new(16, 16, BE_L8, ix), *tc = be_tex_new(16, 16, BE_RGBA8, rgba);
+    BeTex *tpal = be_tex_new(256, 1, BE_RGBA8, pal);
+    int p8 = tp8 && be_tex_pal(tp8, pal);
+    BeRt *r = be_rt_new(16, 16);
+    if (!r || !tl8 || !tc || !tpal) { LOG("TFBENCH: no memory\n"); return; }
+    static Vtx q[6];
+    BeDraw d;
+    tfb_quad(q, 16.0f, 16.0f, 0.5f, 0.0f, 16.5f, 16.0f, 128);   /* pixel x samples s = x + 1: between texels x, x + 1 */
+    static const struct { const char *name; int what, filt, tf; } cs[] = {
+        {"P8 point", 0, 0, 1}, {"P8 sampler bilinear (V_FLH)", 0, 1, 1}, {"P8 4 taps (V_FL4)", 0, 1, 5},
+        {"L8+palette point (shader lookup)", 1, 0, 1}, {"L8+palette as a P8 view, sampler bilinear", 1, 1, 1},
+        {"L8+palette 4 taps (V_FL4)", 1, 1, 5}, {"RGBA8 point", 2, 0, 1}, {"RGBA8 sampler bilinear", 2, 1, 1},
+        {"RGBA8 4 taps", 2, 1, 5}};
+    for (unsigned c = 0; c < sizeof cs / sizeof cs[0]; c++) {
+        if (cs[c].what == 0 && !p8) { LOG("TFBENCH correctness %-44s: no P8 texture\n", cs[c].name); continue; }
+        ff12_texfilt = cs[c].tf;
+        uint64_t l0 = cnt_tf[1], l2 = cnt_tf[2], lv = cnt_tf_p8v, lost = cnt_tf_lost;
+        tfb_draw(&d, r, cs[c].what == 0 ? tp8 : cs[c].what == 1 ? tl8 : tc, cs[c].what == 1 ? tpal : NULL, cs[c].filt, 0, q);
+        uint32_t px[16];
+        be_rt_read(r, 0, 4, 16, 1, px);
+        char s[256];
+        int o = 0;
+        for (int x = 0; x < 8; x++) o += snprintf(s + o, sizeof s - (size_t)o, " %02x%02x%02x", px[x] & 255, (px[x] >> 8) & 255, (px[x] >> 16) & 255);
+        unsigned rr = px[4] & 255, gg = (px[4] >> 8) & 255, bb = (px[4] >> 16) & 255;
+        const char *verdict = rr > 100 && rr < 156 && gg > 100 && gg < 156 && bb > 100 && bb < 156 ? "GREY: filtered after the palette"
+                            : rr > 200 && gg < 50 ? "RED: the indices were filtered"
+                            : (rr < 8 && gg < 8) || (rr > 247 && gg > 247) ? "black/white: point" : "other";
+        LOG("TFBENCH correctness %-44s: pixels 0..7 of row 4 (RGB)%s -> %s (sampler %llu, taps %llu, P8 views %llu, no variant %llu)\n",
+            cs[c].name, s, verdict, (unsigned long long)(cnt_tf[1] - l0), (unsigned long long)(cnt_tf[2] - l2),
+            (unsigned long long)(cnt_tf_p8v - lv), (unsigned long long)(cnt_tf_lost - lost));
+        hle_plat_log_flush();
+    }
+    /* (2) cost per full-screen layer */
+    enum { TW = 512 };
+    uint8_t *bi = malloc(TW * TW);
+    uint32_t *bc = malloc((size_t)TW * TW * 4);
+    static uint32_t bp[256];
+    BeRt *big = be_rt_new(960, 544);
+    if (!bi || !bc || !big) { LOG("TFBENCH: no memory for the timing\n"); ff12_texfilt = keep; return; }
+    uint32_t sd = 12345;
+    for (int i = 0; i < 256; i++) { sd = sd * 1103515245u + 12345u; bp[i] = (sd >> 8 & 0x00FFFFFFu) | 0x40000000u; }   /* (alpha byte 0x40: blended) */
+    for (int i = 0; i < TW * TW; i++) { sd = sd * 1103515245u + 12345u; bi[i] = (uint8_t)(sd >> 16); bc[i] = bp[bi[i]]; }
+    BeTex *xp8 = be_tex_new(TW, TW, BE_P8, bi), *xl8 = be_tex_new(TW, TW, BE_L8, bi), *xc = be_tex_new(TW, TW, BE_RGBA8, bc);
+    BeTex *xpal = be_tex_new(256, 1, BE_RGBA8, bp);
+    int xp = xp8 && be_tex_pal(xp8, bp);
+    tfb_quad(q, 960.0f, 544.0f, 0.0f, 0.0f, (float)TW, (float)TW, 128);
+    static const struct { const char *name; int what, filt, tf; } ts[] = {
+        {"RGBA8 point", 2, 0, 1}, {"RGBA8 sampler bilinear (V_FLH)", 2, 1, 1}, {"RGBA8 4 taps (V_FL4)", 2, 1, 5},
+        {"P8 point", 0, 0, 1}, {"P8 sampler bilinear (V_FLH)", 0, 1, 1}, {"P8 4 taps (V_FL4)", 0, 1, 5},
+        {"L8+palette point (shader lookup)", 1, 0, 1}, {"L8+palette P8 view bilinear (V_FLH)", 1, 1, 1},
+        {"L8+palette 4 taps + lookups (V_FL4)", 1, 1, 5}};
+    for (unsigned c = 0; c < sizeof ts / sizeof ts[0]; c++) {
+        BeTex *t = ts[c].what == 0 ? xp8 : ts[c].what == 1 ? xl8 : xc;
+        if (!t || (ts[c].what == 0 && !xp)) { LOG("TFBENCH timing %-40s: no texture\n", ts[c].name); continue; }
+        ff12_texfilt = ts[c].tf;
+        int64_t per[5];
+        uint32_t px;
+        for (int w = 0; w < 2; w++) tfb_draw(&d, big, t, ts[c].what == 1 ? xpal : NULL, ts[c].filt, 1, q);   /* (warm: the variant compiled) */
+        be_rt_read(big, 0, 0, 1, 1, &px);
+        for (int rep = 0; rep < 5; rep++) {
+            int64_t tt[2];
+            for (int k = 0; k < 2; k++) {
+                int nl = k ? 9 : 1;
+                be_rt_read(big, 0, 0, 1, 1, &px);   /* (idle) */
+                SceInt64 t0 = sceKernelGetProcessTimeWide();
+                for (int i = 0; i < nl; i++) tfb_draw(&d, big, t, ts[c].what == 1 ? xpal : NULL, ts[c].filt, 1, q);
+                be_rt_read(big, 0, 0, 1, 1, &px);
+                tt[k] = (int64_t)(sceKernelGetProcessTimeWide() - t0);
+            }
+            per[rep] = (tt[1] - tt[0]) / 8;
+        }
+        qsort(per, 5, sizeof per[0], tfb_cmp);
+        LOG("TFBENCH timing %-40s: %lld us per full-screen layer (min %lld, max %lld)\n", ts[c].name,
+            (long long)per[2], (long long)per[0], (long long)per[4]);
+        hle_plat_log_flush();
+        sceKernelPowerTick(SCE_KERNEL_POWER_TICK_DEFAULT);
+    }
+    ff12_texfilt = keep;
+    be_tex_free(tp8); be_tex_free(tl8); be_tex_free(tc); be_tex_free(tpal);
+    be_tex_free(xp8); be_tex_free(xl8); be_tex_free(xc); be_tex_free(xpal);
+    be_rt_free(r); be_rt_free(big);
+    free(bi); free(bc);
+    LOG("TFBENCH: done\n");
+    hle_plat_log_flush();
 }

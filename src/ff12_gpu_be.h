@@ -120,6 +120,15 @@ typedef struct {
        GS's 4 ALPHA (Cs - Cd) * As + Cd steps in one */
     int dof;
     const float *dofu;                             /* (36 floats) */
+    /* --texfilt (ff12_gpu.c): 1 the texture sampled bilinear as the GS's TEX1 asks (texel centres at + 0.5; each tap
+       wrapped / clamped as the GS's CLAMP says: CLAMP and REGION_CLAMP keep both taps inside, so no texel outside the
+       region is read). The back-end chooses how: the sampler's bilinear where that is the same (direct colour, or a
+       palette the GPU applies before it filters - sceGxm P8 - with CLAMP / REGION_CLAMP, or REPEAT the sampler wraps),
+       else 4 point taps in the shader, each through the palette, then weighted (the GS filters after the CLUT). 2 (glyph
+       batches, BeDraw.rv): per vertex - MINV's bit 15 in Vtx.q / .w set: that draw bilinear, else point */
+    int filt;
+    int prow;                                      /* --texfilt with --clutatlas: the batch's one atlas row + 1 (0: not
+                                                      one row) - sampled through a P8 view of that row, not the taps */
 } BeDraw;
 extern int ff12_envdiag;                           /* --envdiag N (DIAGNOSTIC, default 0; changes the picture): one cost
                                                       removed from the env draws only (ff12_gpu.c) */

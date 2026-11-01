@@ -52,7 +52,7 @@ static uint64_t c_calls, c_tris, c_batches, c_verts, c_fallback, c_soft, c_bar[B
 /* ------------------------------------------------------------------ the register shadow (B1's, without memory) */
 typedef struct {
     uint64_t prim, prmodecont, prmode, tex0[2], clamp[2], xyoffset[2], texa, scissor[2], alpha[2], colclamp, test[2],
-             pabe, fba[2], frame[2], zbuf[2];
+             pabe, fba[2], frame[2], zbuf[2], tex1[2];
 } B2Regs;
 static B2Regs br;
 typedef struct { int active; uint32_t nloop, nreg, flg, regi, eop; uint64_t regs; uint32_t skp, kck; } BGif;   /* skp, kck:
@@ -76,6 +76,10 @@ static void reg(int r, uint64_t v)
     switch (r) {
     case 0x06: case 0x07: br.tex0[r - 6] = v; if ((v >> 61) & 7) bar |= 1u << BR_CLUT; break;
     case 0x08: case 0x09: br.clamp[r - 8] = v; break;
+    case 0x14: case 0x15:                          /* TEX1: in the key with --texfilt only */
+        br.tex1[r - 0x14] = v;
+        if (ff12_texfilt <= 0) br_ver--;
+        break;
     case 0x16: case 0x17: {                        /* TEX2: TEX0's PSM, CBP, CPSM, CSM, CSA, CLD */
         uint64_t m = (63ull << 20) | (0x3FFFull << 37) | (15ull << 51) | (1ull << 55) | (31ull << 56) | (7ull << 61);
         br.tex0[r - 0x16] = (br.tex0[r - 0x16] & ~m) | (v & m);
@@ -209,6 +213,7 @@ static void key_of(BKey *k, uint32_t attr, int c)
     k->scissor = br.scissor[c]; k->fba = br.fba[c]; k->pabe = br.pabe; k->colclamp = br.colclamp;
     k->bits = attr & (16 | 64 | 256);
     if (attr & 16) { k->tex0 = br.tex0[c]; k->clamp = br.clamp[c]; k->texa = br.texa; }
+    if ((attr & 16) && ff12_texfilt > 0) k->pad = ff12_tf_class(br.tex1[c]);   /* (--texfilt: as ff12_gpu.c's Key.kpad) */
 }
 static void key_norm(BKey *k)
 {
@@ -284,6 +289,7 @@ static void send(void)
     h->frame = pb.kr.frame; h->zbuf = pb.kr.zbuf; h->test = pb.kr.test; h->alpha = pb.kr.alpha;
     h->scissor = pb.kr.scissor; h->fba = pb.kr.fba; h->pabe = pb.kr.pabe; h->colclamp = pb.kr.colclamp;
     h->tex0 = pb.kr.tex0; h->clamp = pb.kr.clamp; h->texa = pb.kr.texa;
+    h->tf = pb.kr.pad; h->tf0 = pb.kr0.pad;        /* (--texfilt) */
     {
         const BKey *a = &pb.kr0;
         uint64_t r0[11] = {a->frame, a->zbuf, a->test, a->alpha, a->scissor, a->fba, a->pabe, a->colclamp, a->tex0, a->clamp, a->texa};
@@ -468,6 +474,7 @@ static void check_key(const BKey *kr, uint32_t attr, int c)
     kg.scissor = gs_regs.scissor[c]; kg.fba = gs_regs.fba[c]; kg.pabe = gs_regs.pabe; kg.colclamp = gs_regs.colclamp;
     kg.bits = attr & (16 | 64 | 256);
     if (attr & 16) { kg.tex0 = gs_regs.tex0[c]; kg.clamp = gs_regs.clamp[c]; kg.texa = gs_regs.texa; }
+    if ((attr & 16) && ff12_texfilt > 0) kg.pad = ff12_tf_class(gs_regs.tex1[c]);
     c_chk++;
     if (memcmp(&kg, kr, sizeof kg) || gs_regs.xyoffset[c] != br.xyoffset[c]) {
         if (c_chk_bad++ < 20)
