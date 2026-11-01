@@ -73,7 +73,18 @@ extern volatile uint8_t ff12_eep_sub;
 #define EEP_S_NA_GUEST 35                          /* --nanim: the animation's guest calls (key decoders, bone set-up) */
 #define EEP_S_NA_EUL 36                            /* --nanim: the animation's Euler sin / cos, micro call, deferred stores */
 #define EEP_S_NE_VIS 37                            /* --nvis 16: the env pass's own visibility */
-#define EEP_NSUB 38
+#define EEP_S_NA_ORIG 38                           /* (crowd2) --nanim: fn_001a4be8's calls the native path does not take (the original) */
+#define EEP_S_C2_OBJ 39                            /* (crowd2) ff12_c2.c's wrappers: fn_00259998 */
+#define EEP_S_C2_BPASS 40                          /* fn_001b0f48 */
+#define EEP_S_C2_REC 41                            /* fn_001af1a8 */
+#define EEP_S_C2_AI 42                             /* fn_001f9ff0 */
+#define EEP_S_C2_3DA 43                            /* fn_003da670 */
+#define EEP_S_C2_APASS 44                          /* fn_002633d0 */
+#define EEP_S_NCH_TEX 45                           /* (crowd2) --nchar's builder: its textures / CLUTs part */
+#define EEP_S_NCH_BAT 46                           /* its batches */
+#define EEP_S_NCH_PAL 47                           /* the record: the bone matrix palette */
+#define EEP_S_NCH_WORDS 48                         /* the record: CNTs and small REFs as VIF words */
+#define EEP_NSUB 49
 #define EEP_SUB(x) uint8_t eep_sub_prev_ = ff12_eep_sub; ff12_eep_sub = (x)
 #define EEP_SUB_END() (ff12_eep_sub = eep_sub_prev_)
 void ff12_eep_open(long long from);                /* (Vita) a --gsprog window opens / closes (ff12_gsp_tick) */

@@ -651,6 +651,7 @@ int ff12_gfxq_on = FF12_DEF_GSTHREAD;              /* --gsthread */
 int ff12_gfxq_spin = 2000;                         /* --gfxspin N (vita/ff12_gfxq.c): the VIF1 thread's spins before it sleeps */
 int ff12_gfxq_kb = 16384;                          /* --gfxqkb N (vita/ff12_gfxq.c): the game -> VIF1 ring */
 int ff12_gfxq_batch = FF12_DEF_GFXBATCH;                            /* --gfxbatch (vita/ff12_gfxq.c) */
+int ff12_gq_ahead = 2;                                             /* --gqahead N (crowd2; vita/ff12_gfxq.c GQ_AHEAD: presents the game may queue) */
 int ff12_gfxq_put(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n) __attribute__((weak));
 void ff12_gfx_do(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n, uint64_t frame);
 /* --cenv (ff12_cenv.h): a record of the game's thread to the VIF1 side, in DMA order (the Vita's ring 1, else here) */
@@ -877,6 +878,7 @@ static void vif_vblank(uint64_t frame)
     { void ff12_nanim_stats(void); ff12_nanim_stats(); }
     { void ff12_nfam_stats(void); ff12_nfam_stats(); }
     { void ff12_nfast_stats(void); ff12_nfast_stats(); }
+    { void ff12_c2_stats(void); ff12_c2_stats(); }
     ff12_cchar3_stats();
     if (ff12_gs_fwd) ff12_to_frame(prev, frame);
     else if (ff12_gsp_on) {                        /* (--gsprog on the host: the vblank block's own row) */
@@ -1670,6 +1672,8 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     if (!strcmp(argv[*i], "--onepass") && *i + 1 < argc) { extern int ff12_gpu_onepass; ff12_gpu_onepass = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--twopass") && *i + 1 < argc) { extern int ff12_gpu_twopass; ff12_gpu_twopass = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--gfxbatch") && *i + 1 < argc) { ff12_gfxq_batch = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--c3lazy") && *i + 1 < argc) { extern int ff12_c3lazy_opt; ff12_c3lazy_opt = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--gqahead") && *i + 1 < argc) { ff12_gq_ahead = atoi(argv[++*i]); if (ff12_gq_ahead < 1) ff12_gq_ahead = 1; if (ff12_gq_ahead > 4) ff12_gq_ahead = 4; LOG("GQ: --gqahead %d: presents the game may queue before it waits\n", ff12_gq_ahead); return 1; }
     if (!strcmp(argv[*i], "--vif1fast") && *i + 1 < argc) { ff12_vif1fast = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--vif1chunkmb") && *i + 1 < argc) { ff12_v1f_chunk_mb = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--vif1pf") && *i + 1 < argc) { extern int ff12_v1f_pfdist; ff12_v1f_pfdist = atoi(argv[++*i]); return 1; }

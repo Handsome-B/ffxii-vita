@@ -88,10 +88,12 @@ static inline u32 lines(const uint8_t *p, size_t n)   /* the 64-byte cache lines
 #define C3_CH 256u                                 /* bytes: the turn check's chunk (4 cache lines) */
 #define C3_TN 16384                                /* entries (open addressing) */
 enum { G_TAKEN, G_DEF, G_HIT, G_CHK, G_HITBYTES, G_DEFBYTES, G_STALE, G_RESET, G_FULLCHK, G_OUT, G_SMALL, G_SPLIT,
-       G_NOTRAM, G_MAPLOAD, G_BIG, G_MPG, G_LINES, G_SAME, G_N };   /* G_LINES: the source's cache lines read to decide
+       G_NOTRAM, G_MAPLOAD, G_BIG, G_MPG, G_LINES, G_SAME, G_LAZY, G_LAZYBAD, G_DYN, G_N };   /* G_LINES: the source's cache lines read to decide
                                                       (host: per taken REF, the Vita's cost driver); G_SAME: hits decided
                                                       without reading the source */
-typedef struct { u32 addr, n, off, st; uint64_t h; u32 vb, cidx, crot, nch; } Ent;   /* st: 0 empty, 1 used; vb: the
+typedef struct { u32 addr, n, off, st; uint64_t h; u32 vb, cidx, crot, nch, vchk, cg, dyn; } Ent;   /* (crowd2 --c3lazy: vchk the vblank
+                                                      + 1 of its last full check, cg its container's header hash then, dyn
+                                                      1 once its content changed) */   /* st: 0 empty, 1 used; vb: the
                                                       vblank + 1 it was last checked in; its chunks' hashes ch[cidx ..
                                                       + nch), the next to check crot */
 typedef struct {                                   /* one instance: 0 the characters (--cchar3), 1 the UI (--uicache) */
@@ -105,8 +107,29 @@ typedef struct {                                   /* one instance: 0 the charac
 static Cache cc[2] = {{.kind0 = CR_C3DEF, .mb = &ff12_cchar3_mb, .state = &m_state},
                       {.kind0 = CR_UCDEF, .mb = &ff12_uicache_mb, .state = &u_state}};
 static uint64_t gc_ui_notdirect;                   /* (--uicache: REF data without DIRECT left alone) */
-static u32 rng_lo[2], rng_hi[2];
+static u32 rng_lo[2], rng_hi[2], rng_cg[2];
 static int nrng;
+/* --c3lazy N (crowd2, default 0): a character REF whose entry was fully checked within the last N vblanks, whose
+   container's header (its first 64 bytes) hashes as it did then, and whose content never changed (not dyn), is taken
+   without reading its source; every entry is still read in full at least every N vblanks, and a changed one is read
+   every time from then on. Map loads reset the cache as before. FF12_C3LAZY_CHK=1 (host): the lazy hits read anyway,
+   counted when the key differs (G_LAZYBAD: a hit that would have been stale). */
+int ff12_c3lazy_opt = -1;
+static int lz_n = -1, lz_chk;
+static int c3lazy(void)
+{
+    if (lz_n >= 0) return lz_n;
+    const char *e = getenv("FF12_C3LAZY");
+    lz_n = ff12_c3lazy_opt >= 0 ? ff12_c3lazy_opt : e ? atoi(e) : FF12_DEF_C3LAZY;
+    if (lz_n < 0) lz_n = 0;
+#ifndef HLE_VITA
+    lz_chk = getenv("FF12_C3LAZY_CHK") != NULL;
+#endif
+    if (lz_n) LOG("CCHAR3: --c3lazy %d: a static REF source fully read at least every %d vblanks (its container header every time)%s\n",
+                  lz_n, lz_n, lz_chk ? ", lazy hits checked" : "");
+    return lz_n;
+}
+static u32 cur_cg;                                  /* the container header hash of the REF being taken (0: not known) */
 
 void (*ff12_cchar3_sink)(const void *rec, uint32_t nb);
 static void emit(const void *rec, uint32_t nb)
@@ -138,6 +161,7 @@ static void add_range(u32 obj)
     for (int k = 0; k < nrng; k++) if (rng_lo[k] == base) return;
     rng_lo[nrng] = base;
     rng_hi[nrng] = base + size;
+    rng_cg[nrng] = c3lazy() ? (u32)(whash(hle_ram + base, 64, 0x9E3779B97F4A7C15ull) ^ size) | 1u : 0;
     nrng++;
 }
 void ff12_cchar3_enter(uint32_t obj, uint32_t obj2)
@@ -216,6 +240,12 @@ static int take(Cache *K, const uint8_t *data, uint32_t n)
     K->gc[G_TAKEN]++;
     uint64_t h = 0;
     if (e && e->vb == vb) { K->gc[G_SAME]++; goto hit; }   /* found unchanged in this vblank already */
+    if (K == &cc[0] && lz_n > 0 && e && !e->dyn && cur_cg && e->cg == cur_cg && vb - e->vchk < (u32)lz_n) {
+        K->gc[G_LAZY]++;                           /* (--c3lazy: fully checked lately, its container unchanged) */
+        if (lz_chk) { if (key(K, data, n) != e->h) K->gc[G_LAZYBAD]++; }
+        e->vb = vb;
+        goto hit;
+    }
     h = key(K, data, n);
     if (e && e->h == h) {
         if (e->nch) {                              /* one chunk, in turn */
@@ -232,9 +262,12 @@ static int take(Cache *K, const uint8_t *data, uint32_t n)
             e->crot = k + 1 < e->nch ? k + 1 : 0;
         }
         e->vb = vb;
+        e->vchk = vb;                              /* (--c3lazy: the key and one chunk read now) */
+        e->cg = cur_cg;
         goto hit;
     }
 def:;                                              /* a new entry, or new content at a known source: stored anew */
+    const u32 was_dyn = e ? (e->dyn | 1u) : 0;     /* (--c3lazy: a known source with new content is dynamic from now on) */
     const u32 nch = n > C3_WHOLE ? (bytes + C3_CH - 1) / C3_CH : 0;
     if (K->s_next + bytes > K->s_cap || K->c_next + nch > K->c_cap || (!e && K->t_used >= C3_TN / 2)) {
         emit_reset(K);
@@ -245,6 +278,8 @@ def:;                                              /* a new entry, or new conten
     if (!e) { e = fr; K->t_used++; }
     e->st = 1; e->addr = K->r_addr; e->n = n; e->h = h; e->off = K->s_next;
     e->vb = vb; e->cidx = K->c_next; e->nch = nch; e->crot = 0;
+    e->vchk = vb; e->cg = cur_cg; e->dyn = was_dyn;
+    if (was_dyn) K->gc[G_DYN]++;
     for (u32 k = 0; k < nch; k++) {
         u32 o = k * C3_CH;
         K->ch[e->cidx + k] = chash(data + o, bytes - o < C3_CH ? bytes - o : C3_CH);
@@ -292,7 +327,8 @@ static int cchar3_gfx(const uint8_t *tag, const uint8_t *data, uint32_t n)
     if (!ref_data(K, tag, data, n)) return 0;
     u32 r_addr = K->r_addr;
     int in = 0;
-    for (int k = 0; k < nrng && !in; k++) in = r_addr >= rng_lo[k] && r_addr + 16u * n <= rng_hi[k];
+    cur_cg = 0;
+    for (int k = 0; k < nrng && !in; k++) { in = r_addr >= rng_lo[k] && r_addr + 16u * n <= rng_hi[k]; if (in) cur_cg = rng_cg[k]; }
     if (!in) {                                     /* the skin / strip microcode chains (0x475a30 / 0x475a70's REFs:
                                                       NOP, MPG ... in the ELF's data, 0x004f0110-0x004fb6a0 seen) */
         const u32 *w = (const u32 *)data;
@@ -554,6 +590,10 @@ void ff12_cchar3_report(void)
             (unsigned long long)gc[G_MAPLOAD], (unsigned long long)gc[G_OUT], (unsigned long long)gc[G_SMALL], (unsigned long long)gc[G_BIG],
             (unsigned long long)gc[G_SPLIT], (unsigned long long)gc[G_NOTRAM], (unsigned long long)v[V_DEF],
             (unsigned long long)v[V_REF], (unsigned long long)v[V_BAD]);
+        if (lz_n > 0)
+            LOG("CCHAR3 lazy f%llu: hits without reading the source %llu (of which would-be stale, host check %llu); sources "
+                "seen changing %llu\n", (unsigned long long)hle_frame, (unsigned long long)gc[G_LAZY],
+                (unsigned long long)gc[G_LAZYBAD], (unsigned long long)gc[G_DYN]);
         if (m_state == 2)
             LOG("CCHAR3 check f%llu: hits compared %llu: equal %llu, MISMATCHES %llu\n", (unsigned long long)hle_frame,
                 (unsigned long long)gc[G_CHK], (unsigned long long)v[V_CHK_OK], (unsigned long long)v[V_CHK_BAD]);

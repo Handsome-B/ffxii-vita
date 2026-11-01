@@ -31,6 +31,7 @@
 #define FF12_DEF_NANIM        0    /* --nanim (Vita: 20545) */
 #define FF12_DEF_NFAM         0    /* --nfam (the per-character family under fn_001af1a8 as exact native C; Vita: 767) */
 #define FF12_DEF_NFAST        0    /* --nfast (agent nfast: character logic fast, not exact; bits per part; Vita: 29) */
+#define FF12_DEF_C3LAZY       0    /* --c3lazy N (crowd2: character REF sources fully read every N vblanks; proposed Vita 8) */
 #define FF12_DEF_NVIS         0    /* --nvis (Vita: 106) */
 #define FF12_DEF_NATX         0    /* --natx         (crowdee: generated locals-mode natives of hot EE functions; exact) */
 #define FF12_DEF_BCEXT        0    /* --bcext        (field: env cull box codes by the clip forms' extents; exact) */
@@ -172,6 +173,7 @@
 #define FF12_DEF_NCHARRING    0    /* --ncharring (with --nchar 1 above) */
 #define FF12_DEF_NFAM       767    /* --nfam (with --nfast 29: device golden 4 B vs bases, crowds +9.0 / +9.3 %, field +2 %) */
 #define FF12_DEF_NFAST       29    /* --nfast (NEON bones, native key decoders, fast family, native libvu0; eeprof f2300 / f7800 62.4 -> 56.8 / 65.6 -> 59.6 ms) */
+#define FF12_DEF_C3LAZY       0    /* --c3lazy N (crowd2, work/crowd2/CROWD2.md: proposed 8 with --nfast 253: g4 crowds +3.5 / +4.9 %) */
 #define FF12_DEF_NANIM        20545 /* --nanim (exact native bones + animation; device g4 3 rounds: crowds +1.2 / +1.7 / +2.4 %, field flat) */
 #else
 #define FF12_DEF_DMAOFF       0

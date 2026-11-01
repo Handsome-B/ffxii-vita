@@ -1,7 +1,9 @@
 /* ff12_hprof.c - host debug FF12_HPROF=<file>[:<us>]: the EE thread's host PC sampled every <us> (default 200) of its
  * own CPU time (a POSIX CPU-time timer, SIGPROF to that thread); at exit the samples' PCs as text (one per line, hex)
  * after a line "base <address of ff12_hprof_start>" - mapped to functions with nm (work/nanim/tools/hprof.py).
- * Started by ff12_hprof_start() on the EE thread (ff12_nanim.c). Host only. */
+ * Started by ff12_hprof_start() on the EE thread (ff12_nanim.c). Host only.
+ * FF12_HPROF_WIN=f0-f1[,f0-f1...] (crowd2): only samples while hle_frame is inside a window; each sample line then
+ * starts with the window's index ("<w> <pc>"). */
 #define _GNU_SOURCE
 #include <signal.h>
 #include <stdio.h>
@@ -18,18 +20,40 @@ void ff12_hprof_start(void);
 static uintptr_t *hp;
 static volatile unsigned hn;
 static char hp_file[512];
+static uint8_t *hw;                                /* (FF12_HPROF_WIN) the sample's window */
+static uint64_t win_lo[16], win_hi[16];
+static int nwin;
+extern uint64_t hle_frame;
+extern volatile uint8_t ff12_eep_sub;
+static int hp_zone = -1;                           /* (FF12_HPROF_ZONE=n: only samples inside eeprof zone n) */
 
 static void hp_sig(int s, siginfo_t *si, void *uc)
 {
     (void)s; (void)si;
-    if (hn < HP_MAX) hp[hn++] = (uintptr_t)((ucontext_t *)uc)->uc_mcontext.gregs[REG_RIP];
+    int w = 0;
+    if (hp_zone >= 0 && ff12_eep_sub != hp_zone) return;
+    if (nwin) {
+        const uint64_t f = hle_frame;
+        for (w = 0; w < nwin; w++) if (f >= win_lo[w] && f < win_hi[w]) break;
+        if (w == nwin) return;
+    }
+    if (hn < HP_MAX) { if (hw) hw[hn] = (uint8_t)w; hp[hn++] = (uintptr_t)((ucontext_t *)uc)->uc_mcontext.gregs[REG_RIP]; }
 }
 void ff12_hprof_dump(void)
 {
     FILE *f = fopen(hp_file, "w");
     if (!f) return;
     fprintf(f, "base %llx\n", (unsigned long long)(uintptr_t)&ff12_hprof_start);
-    for (unsigned i = 0; i < hn; i++) fprintf(f, "%llx\n", (unsigned long long)hp[i]);
+    for (unsigned i = 0; i < hn; i++) {
+        if (hw) fprintf(f, "%u %llx\n", hw[i], (unsigned long long)hp[i]);
+        else fprintf(f, "%llx\n", (unsigned long long)hp[i]);
+    }
+    FILE *m = fopen("/proc/self/maps", "r");          /* (crowd2) the shared objects, for samples outside the binary */
+    if (m) {
+        char l[1024];
+        while (fgets(l, sizeof l, m)) if (strstr(l, " r-xp ") || strstr(l, " r-xs ")) fprintf(f, "map %s", l);
+        fclose(m);
+    }
     fclose(f);
 }
 void ff12_hprof_start(void)
@@ -45,6 +69,18 @@ void ff12_hprof_start(void)
     if (col) { us = atol(col + 1); *col = 0; if (us < 20) us = 20; }
     hp = malloc(sizeof *hp * HP_MAX);
     if (!hp) return;
+    { const char *z = getenv("FF12_HPROF_ZONE"); if (z) hp_zone = atoi(z); }
+    const char *wv = getenv("FF12_HPROF_WIN");
+    for (const char *q = wv; q && *q && nwin < 16;) {
+        char *e1, *e2;
+        unsigned long long a = strtoull(q, &e1, 10);
+        if (*e1 != '-') break;
+        unsigned long long b = strtoull(e1 + 1, &e2, 10);
+        win_lo[nwin] = a; win_hi[nwin] = b; nwin++;
+        q = *e2 == ',' ? e2 + 1 : e2;
+        if (*e2 != ',') break;
+    }
+    if (nwin) hw = malloc(HP_MAX);
     struct sigaction sa;
     memset(&sa, 0, sizeof sa);
     sa.sa_sigaction = hp_sig;

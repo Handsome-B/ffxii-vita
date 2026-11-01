@@ -256,17 +256,22 @@ static void report(void)
                                             "box codes", "sends", "last group", "begin", "textures", "meshes", "items", "record", "side effects",
                                             "nchar build", "nchar helpers", "nchar record", "nchar put",
                                             "nanim head", "nanim load", "nanim math", "nanim anim",
-                                            "nanim guest", "nanim euler", "nvis"};
-        int ns[EEP_NSUB] = {0}, nn[EEP_NSUB] = {0};
+                                            "nanim guest", "nanim euler", "nvis", "nanim original", "c2 objupd 259998", "c2 bonepass 1b0f48", "c2 bonerec 1af1a8", "c2 npcai 1f9ff0", "c2 3da670", "c2 animpass 2633d0", "nchar textures", "nchar batches", "nchar rec palette", "nchar rec words"};
+        int ns[EEP_NSUB] = {0}, nn[EEP_NSUB] = {0}, no[EEP_NSUB] = {0};
         for (int i = 0; i < nsmp; i++) {
             if (smp[i].zone == 6 && smp[i].sub < EEP_S_NC_SETUP) ns[smp[i].sub]++;
+            else if (smp[i].sub && smp[i].sub < EEP_S_NC_SETUP) no[smp[i].sub]++;   /* (crowd2: the DMA-model parts used outside it, e.g. --nchar's record takes the REF cache) */
             if (smp[i].sub >= EEP_S_NC_SETUP) nn[smp[i].sub]++;   /* (--ncull's parts: in any zone) */
         }
-        char sb[600];
+        char sb[1200];
         int m = 0;
         for (int k = 0; k < EEP_S_NC_SETUP; k++)
             m += snprintf(sb + m, sizeof sb - m, "%s%s %d (%.2f ms/frame)", k ? ", " : "", sn[k], ns[k], ns[k] * per);
         LOG("GSPROG f%lld EEPROF dma: %s\n", w_from, sb);
+        m = 0;
+        for (int k = 1; k < EEP_S_NC_SETUP; k++)
+            m += snprintf(sb + m, sizeof sb - m, "%s%s %d (%.2f ms/frame)", k > 1 ? ", " : "", sn[k], no[k], no[k] * per);
+        LOG("GSPROG f%lld EEPROF dma parts outside the DMA model: %s\n", w_from, sb);
         m = 0;
         for (int k = EEP_S_NC_SETUP; k < EEP_S_NE_BEGIN; k++)
             m += snprintf(sb + m, sizeof sb - m, "%s%s %d (%.2f ms/frame)", k > EEP_S_NC_SETUP ? ", " : "", sn[k], nn[k],

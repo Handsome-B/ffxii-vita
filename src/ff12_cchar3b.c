@@ -312,7 +312,9 @@ void ff12_cchar3b_emit_chain(const uint8_t *q, uint32_t nq, uint32_t ea)
         uint64_t t;
         memcpy(&t, tq, 8);
         u32 id = (u32)(t >> 28) & 7, n = (u32)(t & 0xFFFF);
+        ff12_eep_sub = EEP_S_NCH_REC;
         if (pal && id == 3 && n == 4 && ((const u32 *)tq)[2] == 0x01000404u && (((const u32 *)tq)[3] & 0xFFFFFC00u) == 0x6c040000u) {
+            ff12_eep_sub = EEP_S_NCH_PAL;                 /* (crowd2) */
             /* (--ncharpal: a bone matrix REF: the record's palette holds each matrix once, the VIF1 side makes the words) */
             WB_FLUSH();
             u32 nm = 0, nn = 0, p2 = p;
@@ -345,6 +347,7 @@ void ff12_cchar3b_emit_chain(const uint8_t *q, uint32_t nq, uint32_t ea)
             }
         }
         if (words && (id == 1 || (id == 3 && n < 8))) {   /* (the tag's VIF words and its data, as the stream has them) */
+            ff12_eep_sub = EEP_S_NCH_WORDS;               /* (crowd2) */
             u32 nd = id == 1 ? (p + 1 + n > nq ? nq - p - 1 : n) : n;
             const uint8_t *dp = id == 1 ? base + 16u * (p + 1) : hle_ram + ((u32)(t >> 32) & 0x1FFFFFF0u);
             WB_NEED(2 + 4 * (size_t)nd + 4);

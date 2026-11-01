@@ -1504,12 +1504,329 @@ static void anim_native(R5900Ctx *c)
     c->r[30].d[0] = e.s[8]; c->r[29].d[0] = sx(sp0); c->r[31].d[0] = e.ra;
     for (int i = 0; i < 12; i++) c->fpr[20 + i].u = ef[i];
 }
+/* ---- --nfast bit 5 (32, agent crowd2, work/crowd2/CROWD2.md): the animation's pose sampling without the exact
+   bookkeeping. The same cases as anim_native (anim_native_ok), the same decisions, the same guest calls (instance
+   lookup, channel list, bone set-up, the animation's end) and the same back-edges (virtual time), but: no copy of the
+   original's stack frame (its locals and saved registers), the channels' interpolation and the Euler rows in plain
+   float (the game thread's FPU mode: on the Vita round toward zero + flush to zero, as the EE; no operand clamps: the
+   inputs are finite), each bone's Euler rows and deferred copies stored at once (the original stores them while the
+   next bone runs), and the VU0 registers the micro program leaves not written (nothing reads them before setting
+   them). NOT exact (the stack below sp, the VU0 registers; the rows within an ulp or so). */
+static u64 fs_cnt[4];                              /* fast calls, bones, channels, Euler bones */
+u64 ff12_nanim_o30[4];                             /* (crowd2) of the a1 0x30 ones: 0x10 only, 0x20 only, both (index 1, 2, 3) */
+u64 ff12_nanim_orig[6];                            /* (crowd2) original runs: off, flags / no anim, a1 0x30, time 0, rate, VU0 image */
+static inline u32 samp_fast2(R5900Ctx *c, u32 ch, u32 anim, u32 t)
+{
+    if (fcmp_le(fpu_cvt_s((u32)lh_(ch + 6)), t)) {
+        const int vb = gw(anim + 52) == 1;
+        const u32 key = gh(ch);
+        u32 s2 = 0;
+        if ((u64)key < (u64)(int64_t)(int32_t)gw(anim + 12)) s2 = vb ? anim + gh(anim + 64 + 2 * key) : anim + gw(anim + 64 + 4 * key);
+        for (;;) {
+            if (lh_(ch + 4) == lh_(ch + 6)) { sh_(ch + 4, 0xFFFFu); return gw(ch + 8); }
+            n_cnt[4]++; kd_cnt[0]++;
+            kd_step_i(anim, s2, ch + 16, vb);
+            sw_(ch + 8, gw(ch + 12));
+            kd_step_v(anim, s2, ch + 22, ch + 12, vb);
+            u32 v1 = gh(ch + 6);
+            sh_(ch + 4, (uint16_t)v1);
+            sh_(ch + 6, (uint16_t)kd_idx(anim, s2, ch + 16, (u32)(int32_t)(int16_t)v1, vb));
+            sw_(ch + 12, kd_lerp(anim, s2, ch + 22, gw(ch + 8), vb));
+            if (!fcmp_le(fpu_cvt_s((u32)(int32_t)(int16_t)gh(ch + 6)), t)) break;
+            be_at(c, vb ? 0x001a6d90u : 0x001a6cb0u);
+        }
+    }
+    const int32_t k0 = lh_(ch + 4), d = (int32_t)((u32)lh_(ch + 6) - (u32)k0);
+    const u32 f2 = gw(ch + 8);
+    if (d == 0) return f2;
+    const float v2 = U_(f2);
+    return B_((U_(gw(ch + 12)) - v2) * ((U_(t) - (float)k0) / (float)d) + v2);
+}
+/* a bone's Euler angles (+400..+408) -> the sin / cos table (0x478920, 32768 entries) -> its rotation rows at +192,
+   +208, +224 (image c entry 0x50's products in its grouping) */
+static inline void euler_rows(u32 s2)
+{
+    float sn[3], cs[3];
+    for (int q = 0; q < 3; q++) {
+        const u32 w = fpu_cvt_w(fpu_mul(gw(s2 + 400 + 4u * (u32)q), 0x45a2f83du));
+        sn[q] = U_(gw(0x00478920u + ((w & 0x7fffu) << 2)));
+        cs[q] = U_(gw(0x00478920u + (((w + 8191u) & 0x7fffu) << 2)));
+    }
+    const float sx = sn[0], sy = sn[1], sz = sn[2], cx = cs[0], cy = cs[1], cz = cs[2];
+    const float y20 = sy * cz, y21 = sy * sz;
+    float r[12];
+    r[0] = cy * cz; r[1] = cy * sz; r[2] = 0.0f + -sy; r[3] = 0.0f;
+    r[4] = y20 * sx + cx * -sz; r[5] = y21 * sx + cx * cz; r[6] = cy * sx; r[7] = 0.0f;
+    r[8] = y20 * cx + -sx * -sz; r[9] = y21 * cx + -sx * cz; r[10] = cy * cx; r[11] = 0.0f;
+    memcpy(hle_ram + ((s2 + 192) & (HLE_RAM_SIZE - 1) & ~15u), r, 48);
+}
+static inline void cp16(u32 d, u32 s) { memcpy(hle_ram + (d & (HLE_RAM_SIZE - 1) & ~15u), hle_ram + (s & (HLE_RAM_SIZE - 1) & ~15u), 16); }
+/* fn_001a39c0 (a resource handle -> its data, through fn_001a3ac8 / fn_0020fdd0) and fn_001b0e80 (table, index -> the
+   instance; it caches two resolved handles at tab+36 / tab+8) as native C: the same loads, stores and results */
+static u32 n_39c0(u32 x)
+{
+    if (!x) return 0;
+    if (!(x & 3)) return x;
+    if ((x & 0xf0000000u) || x <= 0x000fffffu) return 0;
+    const u32 v = gw((x & ~3u) + 8) + 64u;
+    return v < 65u ? 0 : v;
+}
+static u32 n_0e80(u32 tab, u32 idx)
+{
+    if (idx == 0xffffffffu) return 0;
+    if (gw(tab + 32)) sw_(tab + 36, n_39c0(gw(tab + 32)));
+    const u32 sh = gw(tab + 52) & 31, r19 = gw(tab + 36) + (idx << 4);
+    const int32_t r18 = (int32_t)idx >> sh;
+    if (gw(tab + 4)) sw_(tab + 8, n_39c0(gw(tab + 4)));
+    const u32 r6 = gw(gw(tab + 8) + ((u32)r18 << 5) + 16);
+    if (gw(r19) == 0xffffffffu) return 0;
+    return gw(tab + 48) * (gw(tab + 56) & idx) + r6;
+}
+/* ---- --nfast bit 6 (64, crowd2): the pose blend of object flag 0x10 (a1 +126; a cross-fade from the previous pose
+   with weight f31 = a1 +128, which the tail raises by +132 until it passes 1) natively, for the bones whose +648 bit 25
+   is set: their Euler matrix (fn_001b2b00) -> a quaternion (fn_001b3118 + fn_001b3538) at +272, the slerp from +288
+   (fn_001b35c0: its arctangent series and the sin table), the lerps of the translation +304 -> +432 and the scale
+   +320 -> +464 (fn_001aa2d8), the matrix at +192 (fn_001b3438, the translation row by fn_001aa318) - the same
+   operations in the same order in plain float */
+static inline float sintab(float a) { return U_(gw(0x00478920u + ((fpu_cvt_w(fpu_mul(B_(a), 0x45a2f83du)) & 0x7fffu) << 2))); }
+static inline float costab(float a) { return U_(gw(0x00478920u + (((fpu_cvt_w(fpu_mul(B_(a), 0x45a2f83du)) + 8191u) & 0x7fffu) << 2))); }
+static void euler_mat(float M[16], float ax, float ay, float az)   /* fn_001b2b00 */
+{
+    const float sx = sintab(ax), sy = sintab(ay), sz = sintab(az), cx = costab(ax), cy = costab(ay), cz = costab(az);
+    const float f1 = cz * sy, f4 = sz * sy;
+    M[0] = cz * cy; M[1] = sz * cy; M[2] = -sy; M[3] = 0.0f;
+    M[4] = f1 * sx + cx * -sz; M[5] = f4 * sx + cz * cx; M[6] = cy * sx; M[7] = 0.0f;
+    M[8] = f1 * cx + sz * sx; M[9] = f4 * cx + cz * -sx; M[10] = cy * cx; M[11] = 0.0f;
+    M[12] = 0.0f; M[13] = 0.0f; M[14] = 0.0f; M[15] = 1.0f;
+}
+static void mat_quat(float q[4], const float M[16])   /* fn_001b3118, then fn_001b3538 (normalise) */
+{
+    const float tr = (M[0] + M[5]) + M[10];
+    if (0.0f <= tr) {
+        float r = __builtin_sqrtf(tr + 1.0f);
+        q[3] = r * 0.5f;
+        r = r == 0.0f ? U_(F_FMAX) : 0.5f / r;
+        q[0] = (M[9] - M[6]) * r; q[1] = (M[2] - M[8]) * r; q[2] = (M[4] - M[1]) * r;
+    } else {
+        u32 i = M[0] < M[5] ? 1 : 0;
+        if (M[5 * i] < M[10]) i = 2;
+        const u32 j = gw(0x00478910u + 4 * i), k = gw(0x00478910u + 4 * j);
+        if (i > 2 || j > 2 || k > 2) { q[0] = q[1] = q[2] = 0.0f; q[3] = 1.0f; return; }
+        float r = __builtin_sqrtf((M[5 * i] - (M[5 * j] + M[5 * k])) + 1.0f);
+        q[i] = r * 0.5f;
+        if (r != 0.0f) r = 0.5f / r;
+        q[3] = (M[4 * k + j] - M[4 * j + k]) * r;
+        q[j] = (M[4 * j + i] + M[4 * i + j]) * r;
+        q[k] = (M[4 * k + i] + M[4 * i + k]) * r;
+    }
+    const float n = ((q[0] * q[0] + q[1] * q[1]) + q[2] * q[2]) + q[3] * q[3];
+    if (0.0f < n) { const float r = 1.0f / __builtin_sqrtf(n); for (int l = 0; l < 4; l++) q[l] *= r; }
+    else { const float r = 1.0f / __builtin_sqrtf(3.0f); q[0] = q[1] = q[2] = r; q[3] = 1.0f; }
+}
+static void slerp_q(float o[4], const float a[4], const float b[4], float t)   /* fn_001b35c0 */
+{
+    float d = ((a[0] * b[0] + a[1] * b[1]) + a[2] * b[2]) + a[3] * b[3];
+    int neg = 0;
+    if (d < 0.0f) { neg = 1; d = -d; }
+    if (1.0f < d) { memcpy(o, a, 16); return; }
+    const float u = 1.0f - t;
+    float th;
+    if (d <= 0.0f) th = U_(0x3fc90fdbu);
+    else {
+        const float sn = __builtin_sqrtf(1.0f - d * d);
+        const float sq = sn + d;
+        const float Q = sq == 0.0f ? U_(F_FMAX) : (sn - d) / sq;
+        const float x1 = 0.0f + Q, x2 = x1 * x1;
+        float acc = U_(0x3f7ffff5u) * x1, p = x2 * x1;
+        static const u32 cf[7] = {0xbeaaa61cu, 0x3e4c40a6u, 0xbe0e6c63u, 0x3dc577dfu, 0xbd6501c4u, 0x3cb31652u, 0xbb84d737u};
+        for (int k = 0; k < 7; k++) { acc = acc + p * U_(cf[k]); p = p * x2; }
+        th = acc + U_(0x3f490fdbu) * 1.0f;
+    }
+    const float st = sintab(th);
+    if (st == 0.0f) { memcpy(o, a, 16); return; }
+    const float iv = 1.0f / st;
+    const float wa = sintab(u * th) * iv;
+    float wb = sintab(t * th) * iv;
+    if (neg) wb = -wb;
+    for (int l = 0; l < 4; l++) o[l] = a[l] * wa + b[l] * wb;
+}
+static inline void lerp3w(float o[4], const float a[4], const float b[4], float t)   /* fn_001aa2d8 */
+{
+    const float u = 1.0f - t;
+    for (int l = 0; l < 3; l++) o[l] = a[l] * u + b[l] * t;
+    o[3] = 1.0f;
+}
+static inline void ld4(float v[4], u32 a) { memcpy(v, hle_ram + (a & (HLE_RAM_SIZE - 1) & ~15u), 16); }
+static inline void st4(u32 a, const float v[4]) { memcpy(hle_ram + (a & (HLE_RAM_SIZE - 1) & ~15u), v, 16); }
+static u64 bl_cnt[2];                              /* blend calls, blended bones */
+static void quat_mat_f(float m[16], const float q[4])   /* fn_001b3438 in plain float (quat_mat's operations) */
+{
+    const float f11 = q[0], f5 = q[1], f9i = q[2], f8i = q[3];
+    const float n = ((f11 * f11 + f5 * f5) + f9i * f9i) + f8i * f8i;
+    const float f6i = 0.0f < n ? 2.0f / n : 0.0f;
+    const float f0 = f5 * f6i, f1 = f9i * f6i, f4 = f11 * f6i;
+    const float f2 = f5 * f0, f9 = f9i * f1, f3 = f11 * f4, f10 = f8i * f1, f6 = f11 * f1, f4b = f8i * f4, f1b = f5 * f1,
+                f8 = f8i * f0, f0b = f11 * f0;
+    m[0] = 1.0f - (f2 + f9); m[1] = f0b - f10; m[2] = f6 + f8; m[3] = 0.0f;
+    m[4] = f0b + f10; m[5] = 1.0f - (f3 + f9); m[6] = f1b - f4b; m[7] = 0.0f;
+    m[8] = f6 - f8; m[9] = f1b + f4b; m[10] = 1.0f - (f3 + f2); m[11] = 0.0f;
+    m[12] = 0.0f; m[13] = 0.0f; m[14] = 0.0f; m[15] = 1.0f;
+}
+static void blend_bone(u32 s2, float w)
+{
+    float M[16], q[4], qa[4], o[4], ta[4], tb[4], tr[4];
+    euler_mat(M, U_(gw(s2 + 400)), U_(gw(s2 + 404)), U_(gw(s2 + 408)));
+    mat_quat(q, M);
+    st4(s2 + 272, q);
+    ld4(qa, s2 + 288);
+    slerp_q(o, qa, q, w);
+    ld4(ta, s2 + 304); ld4(tb, s2 + 432);
+    lerp3w(tr, ta, tb, w);
+    quat_mat_f(M, o);
+    memcpy(M + 12, tr, 16);                        /* (fn_001aa318: the translation row) */
+    memcpy(hle_ram + ((s2 + 192) & (HLE_RAM_SIZE - 1) & ~15u), M, 64);
+    ld4(ta, s2 + 320); ld4(tb, s2 + 464);
+    lerp3w(tr, ta, tb, w);
+    st4(s2 + 256, tr);
+    bl_cnt[1]++;
+}
+static void anim_fast(R5900Ctx *c)
+{
+    const u32 sp0 = (u32)c->r[29].d[0], sp = sp0 - 1056;
+    const u32 a0 = (u32)c->r[4].d[0], a1 = (u32)c->r[5].d[0], s7 = (u32)c->r[6].d[0];
+    GRegs e;                                       /* the entry's callee-saved registers (the guest calls get them) */
+    for (int i = 0; i < 8; i++) e.s[i] = c->r[16 + i].d[0];
+    e.s[8] = c->r[30].d[0]; e.ra = c->r[31].d[0]; e.sp = sp0;
+    n_cnt[1]++; fs_cnt[0]++;
+    EEP_SUB(EEP_S_NA_ANIM);
+    GRegs g = e;
+    g.sp = sp;
+    const u32 ob = n_0e80(gw(s7 + 88), gw(s7 + 92));
+    const u32 bones = gw(ob + 132);
+    const u32 sel = (gh(a1 + 126) >> 5) & 1;
+    const u32 aset = gw(s7 + 96), adata = gw(s7 + 100);
+    sh_(s7 + 8, (uint16_t)(gh(s7 + 8) & 0xfbffu));
+    const u32 list = n_39c0(gw(a0 + 624)) + gw(a0 + 628);
+    const int fl10 = (gh(a1 + 126) & 0x10) != 0;   /* (--nfast 64: the pose blend; anim_native_ok let it through) */
+    float w31 = 0.0f;
+    if (fl10) {
+        bl_cnt[0]++;
+        if (lh_(a0 + 764) == 16) w31 = U_(gw(a1 + 128));
+        else {
+            c->r[4].d[0] = sx((u32)lh_(a0 + 764)); c->r[5].d[0] = sx((u32)lh_(a0 + 766)); c->fpr[12].u = gw(a1 + 128);
+            gcall(c, &g, 0x00376fa8u, 0x001a4cf8u);
+            w31 = U_(c->fpr[0].u);
+        }
+    }
+    static const uint16_t base[9] = {400, 404, 408, 432, 436, 440, 464, 468, 472};
+    static const u32 head[9] = {0x001a5968u, 0x001a59e0u, 0x001a5a58u, 0x001a5f30u, 0x001a5fa8u, 0x001a6020u,
+                                0x001a6098u, 0x001a6120u, 0x001a61a8u};
+    if (lh_(a0 + 632) > 0) {
+        const u32 m4 = (gw(aset + 4) >> 4) & 3, t = gw(s7 + 12);
+        u32 mask = 0;
+        for (int32_t j = 0;;) {
+            const u32 s8 = list + 264u * (u32)j;
+            if (m4 == 1) mask = gh(aset + gw(s8 + 252) + 2) & 0x1ffu;
+            const u32 s2 = bones + 656u * (u32)lh_(s8 + 256);
+            n_cnt[2]++; fs_cnt[1]++;
+            if ((int8_t)gb(s2 + 650) == 0) {
+                c->r[4].d[0] = sx(ob); c->r[5].d[0] = sx(s2);
+                gcall(c, &g, 0x001a4098u, 0x001a58f4u);
+            } else {
+                sb_(s2 + 650, (uint8_t)(gb(s2 + 650) & 0xfeu));   /* (bit 16 of the doubleword at +648) */
+                u32 f840 = 0;
+                const u32 nochain = gh(s2 + 640) & 2;
+                for (int k = 0; k < 9; k++) {
+                    if (!(mask & (1u << k))) continue;
+                    const u32 ch = s8 + 28u * (u32)k;
+                    if (lh_(ch + 4) == -1) continue;
+                    n_cnt[3]++; fs_cnt[2]++;
+                    const u32 v = samp_fast2(c, ch, adata, t);
+                    if (k < 6 || !nochain) chain_store(c, s2, base[k] + 16u * sel, v, head[k]);
+                    f840 |= k < 3 ? 1u : k < 6 ? 2u : 4u;
+                }
+                if (fl10 && (gw(s2 + 648) & 0x02000000u)) {
+                    ff12_eep_sub = EEP_S_NA_EUL; blend_bone(s2, w31); ff12_eep_sub = EEP_S_NA_ANIM;
+                } else {
+                    if (f840 & 1) { n_cnt[5]++; fs_cnt[3]++; ff12_eep_sub = EEP_S_NA_EUL; euler_rows(s2); ff12_eep_sub = EEP_S_NA_ANIM; }
+                    if (f840 & 2) cp16(s2 + 240, s2 + 432);
+                    if (f840 & 4) cp16(s2 + 256, s2 + 464);
+                }
+            }
+            j++;
+            if (j >= lh_(a0 + 632)) break;
+            be_at(c, 0x001a5888u);
+        }
+    }
+    /* the tail (1a6820): the blend's weight, the time, the animation's end (as anim_native, with flag 0x10's parts) */
+    {
+        if (!(gw(a0 + 12) & 0x10000000u) && (gh(a1 + 126) & 0x10)) {
+            const u32 wv = fpu_add(gw(a1 + 128), gw(a1 + 132));
+            sw_(a1 + 128, wv);
+            if (1.0f < F(wv)) sh_(a1 + 126, (uint16_t)(gh(a1 + 126) & 0xffefu));
+        }
+        u32 o12 = gw(a0 + 12);
+        g.s[0] = e.s[0];
+        if (!(o12 & 0x40000u)) {
+            u32 f3 = fpu_cvt_s(gh(s7 + 26)), f0 = fpu_div(gw(s7 + 32), f3);
+            u32 f1 = fpu_add(gw(s7 + 16), f0), f2 = fpu_add(gw(s7 + 12), f0);
+            sw_(s7 + 16, f1);
+            sw_(s7 + 12, f2);
+            if (F(0x4a1e3400u) < F(f1)) sw_(s7 + 16, 0x4a1e3400u);
+            u32 n22 = gh(s7 + 22);
+            if (!(F(gw(s7 + 12)) <= F(fpu_cvt_s(n22 - 1u)))) {
+                sw_(a0 + 12, gw(a0 + 12) | 0x08000000u);
+                u32 f0b = fpu_cvt_s(gh(s7 + 24)), f1b = fpu_cvt_s(n22);
+                sw_(s7 + 12, f0b);
+                int go4b18 = F(f0b) < F(f1b) || (gh(a1 + 126) & 0x40);
+                if (go4b18) {
+                    int32_t h86 = lh_(s7 + 86);
+                    if (h86 != -1) { h86 = (int16_t)(h86 - 1); sh_(s7 + 86, (uint16_t)h86); }
+                    if ((h86 & 0xffff) == 0) { sh_(s7 + 86, 0xFFFFu); sh_(s7 + 4, 2); }
+                    else {
+                        c->r[4].d[0] = sx(a0); c->r[5].d[0] = sx(a1); c->r[6].d[0] = sx(s7);
+                        gcall(c, &g, 0x001a4b18u, 0x001a699cu);
+                        sh_(a1 + 126, (uint16_t)(gh(a1 + 126) & 0xffbfu));
+                        sw_(a0 + 12, gw(a0 + 12) & 0xf7ffffffu);
+                    }
+                } else {
+                    int rel = (int32_t)gw(a0 + 668) & 1;
+                    const u32 f126 = gh(a1 + 126);
+                    if (rel && (f126 & 0x10)) goto tail_end;   /* (1a69d8: a blending object at its end, flag 0x668: nothing) */
+                    if (!rel && (f126 & 0x10)) {          /* (1a6a20: the blend ends with the animation) */
+                        sh_(a1 + 126, (uint16_t)(f126 & 0xffefu));
+                        const u32 r5 = gw(a0 + 804);
+                        if (!(gw(a0 + 12) & 0x1000u) && r5) {
+                            const u32 f1 = gw(r5 + 128);
+                            if (F(f1) < F(0x3f7d70a3u) && 0.0f <= F(f1)) {
+                                sd_(a0 + 664, gd_(a0 + 664) | (1ull << 34));
+                                sw_(a0 + 796, gw(r5 + 128));
+                                sw_(a0 + 800, gw(r5 + 132));
+                            }
+                        }
+                    }
+                    sh_(s7 + 4, 2);
+                    sw_(s7 + 12, fpu_cvt_s(gh(s7 + 22) - 1u));
+                    c->r[4].d[0] = sx(a0); c->r[5].d[0] = sx(a1); c->r[6].d[0] = sx(ob);
+                    c->r[7].d[0] = sx(bones); c->r[8].d[0] = sx(list);
+                    gcall(c, &g, 0x001a48a0u, rel ? 0x001a6a18u : 0x001a6adcu);
+                }
+            }
+        }
+    }
+tail_end:
+    EEP_SUB_END();
+    for (int i = 0; i < 8; i++) c->r[16 + i].d[0] = e.s[i];
+    c->r[30].d[0] = e.s[8]; c->r[29].d[0] = sx(sp0); c->r[31].d[0] = e.ra;
+}
 /* the cases the native path takes (read only, before any write) */
 static int anim_native_ok(R5900Ctx *c)
 {
     const u32 a1 = (u32)c->r[5].d[0], s7 = (u32)c->r[6].d[0];
     if (!(gh(s7 + 8) & 2) || lh_(s7 + 72) == -1) return 0;
-    if (gh(a1 + 126) & 0x30) return 0;
+    if (gh(a1 + 126) & 0x30) {
+        if ((gh(a1 + 126) & 0x30) != 0x10 || (ff12_nfast_mode() & 96) != 96) return 0;   /* (--nfast 64: anim_fast blends) */
+    }
     if (F(gw(s7 + 12)) == 0.0f) return 0;          /* path A (time 0) */
     u32 r = gw(s7 + 32);
     if (!(F(r) == 0.0f || F(r) == 30.0f)) return 0;   /* the blend path */
@@ -1526,7 +1843,78 @@ HLE_FN(ff12_nanim_anim)
     int m = a_state >= 0 ? a_state : ff12_nanim_mode();
     n_cnt[0]++;
     if (!(m & 4096) || !anim_native_ok(c) || !img_c()) {
+        {   /* (crowd2: why the original runs - by the first failing test) */
+            const u32 a1 = (u32)c->r[5].d[0], s7 = (u32)c->r[6].d[0], r = gw(s7 + 32);
+            int why = !(m & 4096) ? 0 : (!(gh(s7 + 8) & 2) || lh_(s7 + 72) == -1) ? 1 : (gh(a1 + 126) & 0x30) ? 2
+                    : F(gw(s7 + 12)) == 0.0f ? 3 : !(F(r) == 0.0f || F(r) == 30.0f) ? 4 : 5;
+            ff12_nanim_orig[why]++;
+            if (why == 2) ff12_nanim_o30[(gh(a1 + 126) >> 4) & 3]++;
+        }
+        uint8_t z = ff12_eep_sub;
+        ff12_eep_sub = EEP_S_NA_ORIG;
         if (y_nat_001a4be8) y_nat_001a4be8(c); else GUEST_FN(ff12_nanim_anim)(c);
+        ff12_eep_sub = z;
+        return;
+    }
+    if (ff12_nfast_mode() & 32) {
+#ifndef HLE_VITA
+        /* (crowd2, host) FF12_NSAMP_CHK=N: every N-th fast call run first on the side, then anim_native (exact) from the
+           same state; RAM compared outside the 4 KB below sp: words equal / within 8 ulps (floats) / other; back-edges */
+        static int fchk = -1;
+        if (fchk < 0) { const char *e = getenv("FF12_NSAMP_CHK"); fchk = e ? atoi(e) : 0; }
+        static u64 fk[6];                          /* checked, words differing: close, far; calls with far words; back-edges differ */
+        if (fchk > 0 && fs_cnt[0] % (u64)fchk == 0) {
+            if (!an_snap) { an_snap = malloc(HLE_RAM_SIZE); an_nat = malloc(HLE_RAM_SIZE); }
+            memcpy(an_snap, hle_ram, HLE_RAM_SIZE);
+            R5900Ctx save = *c;
+            u32 bec = hle_backedge_count, wh = hle_where;
+            u64 vt = hle_vtime, sb = hle_stat_backedges;
+            int ii = hle_in_intr;
+            hle_in_intr = 1;
+            anim_fast(c);
+            u64 be_f = (hle_stat_backedges - sb) + hle_backedge_count - bec;
+            memcpy(an_nat, hle_ram, HLE_RAM_SIZE);
+            memcpy(hle_ram, an_snap, HLE_RAM_SIZE);
+            *c = save;
+            hle_backedge_count = bec; hle_where = wh; hle_vtime = vt; hle_stat_backedges = sb;
+            if (y_nat_001a4be8) y_nat_001a4be8(c); else GUEST_FN(ff12_nanim_anim)(c);   /* (the original) */
+            hle_in_intr = ii;
+            u64 be_n = (hle_stat_backedges - sb) + hle_backedge_count - bec;
+            fk[0]++;
+            const u32 sp0 = (u32)save.r[29].d[0], slo = sp0 - 4096;
+            u64 close = 0, far = 0;
+            u32 farat = 0, fa = 0, fb = 0;
+            for (size_t i = 0; i < HLE_RAM_SIZE; i += 65536) {
+                if (!memcmp(an_nat + i, hle_ram + i, 65536)) continue;
+                for (size_t k = i; k < i + 65536; k += 4) {
+                    u32 x, y;
+                    memcpy(&x, an_nat + k, 4); memcpy(&y, hle_ram + k, 4);
+                    if (x == y || (k >= slo && k < sp0)) continue;
+                    int64_t ux = (int32_t)x < 0 ? -(int64_t)(x & 0x7fffffffu) : (int64_t)x;
+                    int64_t uy = (int32_t)y < 0 ? -(int64_t)(y & 0x7fffffffu) : (int64_t)y;
+                    int64_t du = ux - uy;
+                    if (du < 0) du = -du;
+                    if (du <= 8 && ((x >> 23) & 0xff) != 0 && ((x >> 23) & 0xff) != 0xff) close++;
+                    else { if (!far) { farat = (u32)k; fa = x; fb = y; } far++; }
+                }
+            }
+            fk[1] += close; fk[2] += far;
+            if (far) {
+                fk[3]++;
+                static unsigned nl;
+                if (nl++ < 24) LOG("NSAMP check f%llu: obj %08x: %llu words differ beyond 8 ulps, first at %08x: fast %08x exact %08x (close words %llu)\n",
+                                   (unsigned long long)hle_frame, (u32)save.r[4].d[0], (unsigned long long)far, farat, fa, fb,
+                                   (unsigned long long)close);
+            }
+            if (be_f != be_n) fk[4]++;
+            if (fk[0] % 2000 == 0)
+                LOG("NSAMP check f%llu: calls checked %llu; words within 8 ulps %llu, beyond %llu (in %llu calls); back-edges differ %llu\n",
+                    (unsigned long long)hle_frame, (unsigned long long)fk[0], (unsigned long long)fk[1],
+                    (unsigned long long)fk[2], (unsigned long long)fk[3], (unsigned long long)fk[4]);
+            return;
+        }
+#endif
+        anim_fast(c);
         return;
     }
 #ifndef HLE_VITA
@@ -1649,6 +2037,15 @@ void ff12_nanim_stats(void)
             (unsigned long long)hle_frame, (unsigned long long)n_cnt[0], (unsigned long long)n_cnt[1],
             (unsigned long long)n_cnt[2], (unsigned long long)n_cnt[3], (unsigned long long)n_cnt[4],
             (unsigned long long)n_cnt[5]);
+    if (fs_cnt[0] || ff12_nanim_orig[1] + ff12_nanim_orig[2] + ff12_nanim_orig[3] + ff12_nanim_orig[4] + ff12_nanim_orig[5])
+        LOG("NANIM fast f%llu: calls %llu (blending %llu, bones blended %llu), bones %llu, channels %llu, Euler bones %llu; the original ran: flags %llu, "
+            "a1 0x30 %llu (0x10 %llu, 0x20 %llu, both %llu), time 0 %llu, rate %llu, VU0 image %llu\n", (unsigned long long)hle_frame,
+            (unsigned long long)fs_cnt[0], (unsigned long long)bl_cnt[0], (unsigned long long)bl_cnt[1],
+            (unsigned long long)fs_cnt[1], (unsigned long long)fs_cnt[2],
+            (unsigned long long)fs_cnt[3], (unsigned long long)ff12_nanim_orig[1], (unsigned long long)ff12_nanim_orig[2],
+            (unsigned long long)ff12_nanim_o30[1], (unsigned long long)ff12_nanim_o30[2], (unsigned long long)ff12_nanim_o30[3],
+            (unsigned long long)ff12_nanim_orig[3], (unsigned long long)ff12_nanim_orig[4],
+            (unsigned long long)ff12_nanim_orig[5]);
     if (an_k[0])
         LOG("NANIM anim check f%llu: checked %llu, equal %llu; RAM differs %llu, stack only %llu, VU0 %llu, registers %llu, "
             "back-edges %llu\n", (unsigned long long)hle_frame, (unsigned long long)an_k[0], (unsigned long long)an_k[1],

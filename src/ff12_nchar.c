@@ -451,6 +451,7 @@ static int nb_run(const NbArgs *A, u32 spb)
         u32 s5 = t1 ? e + 128 : e + (u32)lod * 32 + 32;
         u32 s3 = t1 ? gb(e + 0x1c) : gb(e + 5 + (u32)lod);
         u32 str = gb(FOR + 0x32);
+        ff12_eep_sub = EEP_S_NCH_TEX;                 /* (crowd2: the textures / CLUTs part) */
         if (!caster) {
             u32 s8 = 0, nclut = 0;
             memset(tx_on, 0, sizeof tx_on); memset(tx_keep, 0, sizeof tx_keep); memset(tx_nat, 0, sizeof tx_nat);
@@ -638,6 +639,7 @@ static int nb_run(const NbArgs *A, u32 spb)
         u32 lst = (t1 ? gh(e + 0xe) : gh(e + 8 + 2 * (u32)lod)) + entries;
         u32 cnt = t1 ? gh(e + 0x16) : gh(e + 0x10 + 2 * (u32)lod);
         if (!cnt) goto tail;
+        ff12_eep_sub = EEP_S_NCH_BAT;                 /* (crowd2: the batches) */
         u32 i5 = lst, i6 = lst, i7 = lst;
         u32 last_sg = 0, last_m = 0, last_skin = 0, last_strip = 0, g = 0, mi = 0;
         for (u32 left = cnt; left; left--) {

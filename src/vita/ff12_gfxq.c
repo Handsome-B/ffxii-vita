@@ -35,7 +35,8 @@
 
 #define Q_BYTES (16u << 20)                        /* a ring's bytes (the game's ring: --gfxqkb) */
 #define Q_CHUNK (256u << 10)                       /* data bytes per record at most */
-#define GQ_AHEAD 2                                 /* presents the game may queue before it waits */
+extern int ff12_gq_ahead;                          /* --gqahead N (pack_main.c; default 2) */
+#define GQ_AHEAD ff12_gq_ahead                     /* presents the game may queue before it waits */
 enum { R_WRAP, R_DATA, R_TAG, R_PRESENT, R_GIF, R_PATH1, R_NVS, R_FRAME, R_NVS2, R_BATCH, R_GIFREF, R_B2, R_STORE, R_CENV,
        R_CENV2 };
 /* R_CENV (ring 1, --cenv): a CenvRec from the game's thread (ff12_cenv.h), for the VIF1 side in DMA order;

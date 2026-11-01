@@ -64,7 +64,7 @@ overlays = true                            # [overlays] sections (needs the core
 # psp_rules = true                         # argument-liveness rules for hooked functions / syscalls (ABI variants)
 
 [build]                                    # mk/build.sh
-translation = "{work}/trans_v4_1030"       # the translation (translate.py's output; with the overlays): back-end v4
+translation = "{work}/trans_v4_crowd2"     # (crowd2: main's trans_v4_1030 re-made with this branch's hooks.def; ABI.md 0.1) back-end v4
 # translation = "{work}/trans_ov_1026"     # (v0, exact: the A/B side; or TRANS=<dir> for mk/build.sh)
 hooks = "hooks.def"
 pkg_out = "{work}/psp"                     # where EBOOT.PBP goes

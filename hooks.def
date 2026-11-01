@@ -168,3 +168,10 @@ HOOK(0037f5f8, ff12_c_caster)                       /* one shadow caster's silho
 HOOK(0026c510, ff12_c_proj)                         /* shadow projection onto the static receivers */
 /* ---- debug: the sound driver's command RPC (cmd, arg, length, data) -> reply word */
 HOOK(00443328, ff12_snd_cmd)
+/* ---- crowd2 (work/crowd2/CROWD2.md): measurement wrappers (src/ff12_c2.c): the original inside an eeprof zone */
+HOOK(00259998, ff12_c2_objupd)                      /* the object update */
+HOOK(001b0f48, ff12_c2_bonepass)                    /* the bone pass */
+HOOK(001af1a8, ff12_c2_bonerec)                     /* one record's families + bone loop */
+HOOK(001f9ff0, ff12_c2_npcai)                       /* an NPC's behaviour step */
+HOOK(003da670, ff12_c2_3da670)                      /* (fn_003da340 / fn_003daa08's caller) */
+HOOK(002633d0, ff12_c2_animpass)                    /* the animation pass */
