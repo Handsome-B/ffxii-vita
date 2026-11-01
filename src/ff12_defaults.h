@@ -172,8 +172,8 @@
 #define FF12_DEF_NCHARTEX     1    /* --nchartex (with --nchar 1 above) */
 #define FF12_DEF_NCHARRING    0    /* --ncharring (with --nchar 1 above) */
 #define FF12_DEF_NFAM       767    /* --nfam (with --nfast 29: device golden 4 B vs bases, crowds +9.0 / +9.3 %, field +2 %) */
-#define FF12_DEF_NFAST       29    /* --nfast (NEON bones, native key decoders, fast family, native libvu0; eeprof f2300 / f7800 62.4 -> 56.8 / 65.6 -> 59.6 ms) */
-#define FF12_DEF_C3LAZY       0    /* --c3lazy N (crowd2, work/crowd2/CROWD2.md: proposed 8 with --nfast 253: g4 crowds +3.5 / +4.9 %) */
+#define FF12_DEF_NFAST      253    /* 253 since 2026-10-31 (crowd2: +fast pose sampling 32, native blends 64, object update 128); was 29: --nfast (NEON bones, native key decoders, fast family, native libvu0; eeprof f2300 / f7800 62.4 -> 56.8 / 65.6 -> 59.6 ms) */
+#define FF12_DEF_C3LAZY       8    /* --c3lazy N (crowd2, work/crowd2/CROWD2.md: 8 with --nfast 253: g4 crowds +3.5 / +4.9 %) */
 #define FF12_DEF_NANIM        20545 /* --nanim (exact native bones + animation; device g4 3 rounds: crowds +1.2 / +1.7 / +2.4 %, field flat) */
 #else
 #define FF12_DEF_DMAOFF       0
