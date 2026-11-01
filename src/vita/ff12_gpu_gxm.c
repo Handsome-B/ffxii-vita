@@ -224,6 +224,7 @@ typedef struct {
     const SceGxmProgramParameter *tsize, *toff, *mode, *clamp, *atest, *afix, *palon, *sc, *prtsz;
     const SceGxmProgramParameter *dof;             /* (--dofrt 2's u_dof[9]) */
     int s_tex, s_pal, s_pidx, s_prt;               /* sampler resource indices (-1: unused) */
+    int s_tx[3];                                   /* (--tfrows: u_tex1..3, the P8 views of rows 2..4) */
     int fast;                                      /* --gxmcache 1: the uniforms written directly (offsets checked) */
     int16_t o_tsize, o_toff, o_mode, o_clamp, o_atest, o_afix, o_palon, o_sc;   /* their offsets (floats; -1: unused) */
 } Fs;
@@ -360,13 +361,18 @@ static int hrep_ok(const BeDraw *d)
    REPEAT without the sampler (--texfilt 4: always) */
 #define V_FLH (1ull << 43)
 #define V_FL4 (1ull << 44)
+/* --tfrows (BeDraw.nprow 2..4): a bilinear atlas batch of several rows through a P8 view of each (u_tex, u_tex1..3);
+   the vertex's row (v_pr.x, its slot after draw_any's remap: 0..n-1) chooses. x = n - 1 */
+#define V_P8M(x) ((uint64_t)(x) << 46)
+static SceGxmTexture p8m_tx[4];                    /* the draw's views (draw_any) */
+static int p8m_n;
 #define V_FLV (1ull << 45)                         /* (BeDraw.filt 2, glyph batches: point or bilinear per vertex, by
                                                       MINV's bit 15 - a point draw's position snapped to its texel's
                                                       centre, where the bilinear sampler returns that texel) */
 extern int ff12_texfilt;
 int ff12_tf_p8ok = 1;                              /* the device's P8 filters after the palette (--tfbench answers;
                                                       --texfilt 8: treat it as not: the 4 taps instead) */
-static uint64_t cnt_tf[4], cnt_tf_p8v, cnt_tf_lost;   /* filtered draws: -, sampler, 4 taps, -; P8 views; variant failed */
+static uint64_t cnt_tf[4], cnt_tf_p8v, cnt_tf_lost, cnt_tf_p8m;   /* filtered draws: -, sampler, 4 taps, -; P8 views; variant failed */
 static int tf_rep_ok(const BeDraw *d)              /* a REPEAT axis can be the sampler's (as hrep_ok, any palette) */
 {
     const BeTex *t = d->tex;
@@ -404,8 +410,9 @@ static int tf_mode_(const BeDraw *d, int *p8v)
         return 2;
     }
     if (d->palon > 0.5f) {                         /* the shader's palette: a P8 view, or the taps */
-        tf_wbe = d->palon > 1.5f ? 8 : (d->atl && !d->prow) ? 9 : 10;
-        if (d->palon > 1.5f || (d->atl && !d->prow) || !d->tex || d->tex->fmt != BE_L8 || !d->pal || !d->pal->mem ||
+        int pm = d->atl && !d->prow && d->nprow >= 2 && d->nprow <= 4;   /* (--tfrows: a view per row) */
+        tf_wbe = d->palon > 1.5f ? 8 : (d->atl && !d->prow && !pm) ? 9 : 10;
+        if (d->palon > 1.5f || (d->atl && !d->prow && !pm) || !d->tex || d->tex->fmt != BE_L8 || !d->pal || !d->pal->mem ||
             ((uintptr_t)d->pal->mem & (SCE_GXM_PALETTE_ALIGNMENT - 1)) || !ff12_tf_p8ok || (ff12_texfilt & 8)) return 2;
         *p8v = 1;
         return 1;
@@ -449,6 +456,7 @@ static uint64_t variant_of(const BeDraw *d, const float *atest, int op, int cmas
         v |= V_WS((uint32_t)(m & 3)) | V_WT((uint32_t)((m >> 2) & 3));
         int p8v, fl = tf_mode(d, &p8v);           /* (--texfilt) */
         if (fl) v |= fl == 1 ? V_FLH : V_FL4;
+        if (fl == 1 && p8v && d->atl && !d->prow && d->nprow >= 2) v |= V_P8M((uint64_t)(d->nprow - 1));   /* (--tfrows) */
         if (d->filt == 2 && d->rv) v |= V_FLV;    /* (a glyph batch: its vertices carry the flag, point or not) */
         if (d->palon > 0.5f && !p8v) v |= V_PAL;
         if (d->palon > 1.5f && d->pidx && d->pal_rt) v |= V_GPAL;
@@ -506,10 +514,15 @@ static void variant_src(char *buf, uint64_t v)
     if (v & V_RV) cat(&o, "            float4 v_rc : TEXCOORD3,\n");
     if ((v & V_RV) && (v & V_ATL)) cat(&o, "            float4 v_pr : TEXCOORD4,\n");   /* (--glyphbatch 2) */
     else if (v & V_ATL) cat(&o, "            float4 v_pr : TEXCOORD3,\n");
+    else if (v & V_P8M(3)) cat(&o, (v & V_RV) ? "            float4 v_pr : TEXCOORD4,\n" : "            float4 v_pr : TEXCOORD3,\n");
+    int p8m = (int)((v >> 46) & 3);                /* (--tfrows: the extra views) */
     if (rd) cat(&o, "            __regformat unsigned char4 dst : FRAGCOLOR,\n");
     cat(&o, (v & V_RV) ? "            uniform sampler2D u_tex, uniform float4 u_tsize, uniform float4 u_toff,\n"
                        : "            uniform sampler2D u_tex, uniform float4 u_tsize, uniform float4 u_toff, uniform float4 u_clamp,\n");
     cat(&o, "            uniform float4 u_atest, uniform float u_afix, uniform sampler2D u_pal, uniform float4 u_sc");
+    if (p8m >= 1) cat(&o, ", uniform sampler2D u_tex1");
+    if (p8m >= 2) cat(&o, ", uniform sampler2D u_tex2");
+    if (p8m >= 3) cat(&o, ", uniform sampler2D u_tex3");
     cat(&o, (v & V_GPAL) ? ",\n            uniform sampler2D u_pidx, uniform sampler2D u_prt, uniform float4 u_prtsz) : COLOR {\n"
                          : ") : COLOR {\n");
     if (p2) cat(&o, "  float keep = 0.0;\n");   /* (--twopass 1: outside the scissor the pixel is kept, not discarded) */
@@ -544,7 +557,12 @@ static void variant_src(char *buf, uint64_t v)
             cat(&o, hs[a < 3 ? a : 0]);           /* (REPEAT: the sampler's; REGION_REPEAT never here) */
             cat(&o, ht[b < 3 ? b : 0]);
             if (v & V_FLV) cat(&o, "  uv = rvf > 0.5 ? uv : up;\n");
-            cat(&o, "  float4 t = tex2D(u_tex, (uv + u_toff.xy) / u_tsize.zw);\n");
+            if (p8m) {                             /* (--tfrows: the vertex's view) */
+                cat(&o, "  float2 tc = (uv + u_toff.xy) / u_tsize.zw;\n  float4 t = tex2D(u_tex, tc);\n");
+                cat(&o, "  float4 t1 = tex2D(u_tex1, tc); t = v_pr.x > 0.5 ? t1 : t;\n");
+                if (p8m >= 2) cat(&o, "  float4 t2 = tex2D(u_tex2, tc); t = v_pr.x > 1.5 ? t2 : t;\n");
+                if (p8m >= 3) cat(&o, "  float4 t3 = tex2D(u_tex3, tc); t = v_pr.x > 2.5 ? t3 : t;\n");
+            } else cat(&o, "  float4 t = tex2D(u_tex, (uv + u_toff.xy) / u_tsize.zw);\n");
         } else {
             int taps = (v & V_FL4) ? 4 : 1;
             if (taps == 4) {                       /* --texfilt: 4 point taps, each as the GS wraps it, through the
@@ -735,6 +753,11 @@ static void fs_params(Fs *f, const SceGxmProgram *p)
     const SceGxmProgramParameter *pi = param_opt(p, "u_pidx"), *pr = param_opt(p, "u_prt");
     f->s_pidx = pi ? (int)sceGxmProgramParameterGetResourceIndex(pi) : -1;
     f->s_prt = pr ? (int)sceGxmProgramParameterGetResourceIndex(pr) : -1;
+    for (int i = 0; i < 3; i++) {                  /* --tfrows */
+        static const char *const nm[3] = {"u_tex1", "u_tex2", "u_tex3"};
+        const SceGxmProgramParameter *px = param_opt(p, nm[i]);
+        f->s_tx[i] = px ? (int)sceGxmProgramParameterGetResourceIndex(px) : -1;
+    }
     const SceGxmProgramParameter *const qs[8] = {f->tsize, f->toff, f->mode, f->clamp, f->atest, f->afix, f->palon, f->sc};
     static const int nc[8] = {4, 4, 4, 4, 4, 1, 1, 4};
     int16_t *os[8] = {&f->o_tsize, &f->o_toff, &f->o_mode, &f->o_clamp, &f->o_atest, &f->o_afix, &f->o_palon, &f->o_sc};
@@ -1965,6 +1988,8 @@ static void gpal_bind(const BeDraw *d, const Fs *f)
     if (f->s_prt >= 0) sceGxmSetFragmentTexture(CTX, (unsigned)f->s_prt, d->pal_rt ? &d->pal_rt->tex : &dummy_tex);
     if (f->s_pidx >= 0 && f->s_pidx < 2) gc.txv[f->s_pidx] = 0;   /* (--gxmcache: that slot is not what it remembers) */
     if (f->s_prt >= 0 && f->s_prt < 2) gc.txv[f->s_prt] = 0;
+    for (int i = 0; i < 3; i++)                    /* --tfrows: the other rows' P8 views */
+        if (f->s_tx[i] >= 0) gc_tex((unsigned)f->s_tx[i], i + 1 < p8m_n ? &p8m_tx[i + 1] : &dummy_tex);
 }
 static int dr_i32;                                 /* draw_any's indices are u32 (be_draw_native_s) */
 static int dr_vp1, dr_vp_set;                      /* --envdiag 4: draw_any's batch into a 1x1 pixel viewport; set */
@@ -2196,8 +2221,36 @@ static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint1
             }
             if (p8v) {                             /* the CLUT texture as P8 with the batch's palette */
                 sceGxmTextureSetFormat(&txr, SCE_GXM_TEXTURE_FORMAT_P8_ABGR);
-                sceGxmTextureSetPalette(&txr, (const uint8_t *)d->pal->mem + (d->atl && d->prow ? (size_t)(d->prow - 1) * 1024u : 0));
+                int pm = d->atl && !d->prow && d->nprow >= 2 && d->nprow <= 4 && !is_uber(f) && !u;
+                size_t r0 = d->atl && d->prow ? (size_t)(d->prow - 1) : pm ? (size_t)d->prows[0] : 0;
+                sceGxmTextureSetPalette(&txr, (const uint8_t *)d->pal->mem + (d->atl ? r0 * 1024u : 0));
                 cnt_tf_p8v++;
+                p8m_n = 0;
+                if (pm) {                          /* --tfrows: a view per row; the vertices' rows made slots */
+                    void *vc = arena_get(vbytes);
+                    if (vc) {
+                        memcpy(vc, vd, vbytes);    /* (a copy: the batch's own may be in place and kept, --fxmemo) */
+                        Vtx *vv = (Vtx *)vc;
+                        for (int i = 0; i < n; i++) {
+                            int row;
+                            uint16_t q[2];
+                            if (dr_ra) { memcpy(q, &vv[i].q, 4); row = (q[0] >> 10) | (q[1] >> 10) << 6; }
+                            else row = (int)(vv[i].w + 0.5f);
+                            int sl = 0;
+                            for (int j = 1; j < d->nprow; j++) if (d->prows[j] == row) sl = j;
+                            if (dr_ra) { q[0] = (uint16_t)((q[0] & 1023u) | (unsigned)sl << 10); q[1] &= 1023u; memcpy(&vv[i].q, q, 4); }
+                            else vv[i].w = (float)sl;
+                        }
+                        vd = vc;
+                        arena_use(vc);
+                        for (int j = 0; j < d->nprow; j++) {
+                            p8m_tx[j] = txr;
+                            sceGxmTextureSetPalette(&p8m_tx[j], (const uint8_t *)d->pal->mem + (size_t)d->prows[j] * 1024u);
+                        }
+                        p8m_n = d->nprow;
+                        cnt_tf_p8m++;
+                    } else return;
+                }
             }
         }
     }
@@ -2589,6 +2642,7 @@ void be_stats(void)
             "%llu, left point (no variant) %llu; P8 filters after the palette: %s\n", ff12_texfilt,
             (unsigned long long)cnt_tf[1], (unsigned long long)cnt_tf_p8v, (unsigned long long)cnt_tf[2],
             (unsigned long long)cnt_tf_lost, ff12_tf_p8ok ? "assumed" : "no");
+    if (cnt_tf_p8m) LOG("GPU sceGxm --tfrows: atlas batches through a P8 view per row %llu\n", (unsigned long long)cnt_tf_p8m);
     if (ff12_texfilt > 0) {
         char b[512];
         int o = 0;

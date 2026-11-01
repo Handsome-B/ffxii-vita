@@ -648,6 +648,7 @@ void ff12_to_native_m1(uint64_t prim, const void *u, const void *v, int nv)
 
 /* --gsthread 1 (Vita): VIF1 / GIF transfers go to the graphics thread (vita/ff12_gfxq.c), which calls ff12_gfx_do */
 int ff12_gfxq_on = FF12_DEF_GSTHREAD;              /* --gsthread */
+int ff12_storelag = 0;                             /* --storelag N (licboard; vita/ff12_gfxq.c) */
 int ff12_gfxq_spin = 2000;                         /* --gfxspin N (vita/ff12_gfxq.c): the VIF1 thread's spins before it sleeps */
 int ff12_gfxq_kb = 16384;                          /* --gfxqkb N (vita/ff12_gfxq.c): the game -> VIF1 ring */
 int ff12_gfxq_batch = FF12_DEF_GFXBATCH;                            /* --gfxbatch (vita/ff12_gfxq.c) */
@@ -1600,6 +1601,9 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     if (!strcmp(argv[*i], "--dstencil") && *i + 1 < argc) { ff12_dstencil = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--dofrt") && *i + 1 < argc) { extern int ff12_dofrt; ff12_dofrt = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--texfilt") && *i + 1 < argc) { extern int ff12_texfilt; ff12_texfilt = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--uifam2") && *i + 1 < argc) { extern int ff12_uifam2; ff12_uifam2 = atoi(argv[++*i]); return 1; }   /* (ff12_ui.c) */
+    if (!strcmp(argv[*i], "--uicull") && *i + 1 < argc) { extern int ff12_uicull; ff12_uicull = atoi(argv[++*i]); return 1; }   /* (ff12_gpu.c) */
+    if (!strcmp(argv[*i], "--tfrows") && *i + 1 < argc) { extern int ff12_tfrows; ff12_tfrows = atoi(argv[++*i]); return 1; }   /* (ff12_gpu.c) */
 #ifdef HLE_VITA
     if (!strcmp(argv[*i], "--tfbench") && *i + 1 < argc) { extern int ff12_tfbench; ff12_tfbench = atoi(argv[++*i]); return 1; }
 #endif
@@ -1658,6 +1662,7 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     if (!strcmp(argv[*i], "--eeproftop") && *i + 1 < argc) { ff12_eep_top = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--eeprofloops") && *i + 1 < argc) { ff12_eep_loops = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--spufast") && *i + 1 < argc) { extern int hle_x_set(const char *, int); hle_x_set("spufast", atoi(argv[++*i])); return 1; }   /* (core hle_spu2.c: x_spufast) */
+    if (!strcmp(argv[*i], "--storelag") && *i + 1 < argc) { ff12_storelag = atoi(argv[++*i]); LOG("GS: --storelag %d\n", ff12_storelag); return 1; }   /* (vita/ff12_gfxq.c) */
     if (!strcmp(argv[*i], "--gfxspin") && *i + 1 < argc) { ff12_gfxq_spin = atoi(argv[++*i]); return 1; }   /* (vita/ff12_gfxq.c) */
     if (!strcmp(argv[*i], "--gfxqkb") && *i + 1 < argc) { ff12_gfxq_kb = atoi(argv[++*i]); return 1; }   /* (vita/ff12_gfxq.c) */
     if (!strcmp(argv[*i], "--ncsp") && *i + 1 < argc) { extern int ff12_ncsp; ff12_ncsp = atoi(argv[++*i]); return 1; }   /* (ff12_ncull.c) */

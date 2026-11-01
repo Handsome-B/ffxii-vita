@@ -748,11 +748,55 @@ int hle_pack_present_async(void (*fn)(void))
 /* sceGsExecStoreImage with the threads running (pack_main.c ff12_gs_storeimage): a record behind every transfer the
    game sent before the call, done where the GS work is done; the game waits until it is (the destination is the
    game's memory). -1: the threads are not running - the caller reads GS memory itself */
+/* --storelag N (licboard, default 0; NOT exact - an effect a frame late): a capture the game repeats every frame (the
+   same rectangle into the same buffer within N vblanks of the last: the party-change message's blurred, desaturated
+   background is a 128 x 112 CT24 copy of the frame read back at 2e00 each present, the EE then filters and re-uploads
+   it) gets the previous one's pixels at once and the new read is queued behind the GS work without the game waiting
+   for it (into a buffer of its own, waited for at the next capture). The wait it saves drained the whole pipeline each
+   present (device party replay f6550-7050: the game waited 7.9 ms a present, the VIF1 / GS threads idle after each).
+   A capture that is not such a repeat (a scene transition's) or is small (< 16 KB: pixel probes) stays synchronous and exact */
+extern int ff12_storelag;                          /* (pack_main.c) */
+static struct { uint64_t bb, pos, rg, frame; size_t cap; uint8_t *buf; long res; int ok; } sls[4];   /* (by rectangle:
+                                                      the message captures two each present, 256 x 224 and 128 x 112) */
+static int sl_pend;                                /* reads queued without a wait (each signals sem_store once) */
+static uint64_t sl_lag, sl_sync;
 long ff12_gfxq_store(uint64_t bb, uint64_t pos, uint64_t rg, uint8_t *dst, size_t cap)
 {
     if (!ff12_gfxq_on || !started) return -1;
-    if (sem_store < 0) sem_store = sceKernelCreateSema("ff12_store", 0, 0, 1, NULL);
+    if (sem_store < 0) sem_store = sceKernelCreateSema("ff12_store", 0, 0, 8, NULL);
     if (sem_store < 0) return -1;
+    if (sl_pend) {                                 /* (--storelag: the last captures' reads, done by now as a rule) */
+        SceUInt64 t0 = sceKernelGetProcessTimeWide();
+        ff12_eep_wait = EEP_W_STORE;
+        while (sl_pend) { sceKernelWaitSema(sem_store, 1, NULL); sl_pend--; }
+        ff12_eep_wait = 0;
+        game_wait_store += (uint64_t)(sceKernelGetProcessTimeWide() - t0);
+        mb();
+    }
+    int si = -1;
+    if (ff12_storelag > 0)
+        for (int k = 0; k < 4; k++) {
+            if (sls[k].buf && hle_frame - sls[k].frame > 60u) {   /* (a slot unused for a second: its copy freed - the
+                                                      Vita's heap has ~2 MB to spare in golden 5; slots kept for every
+                                                      transition capture ran it out at a map load) */
+                free(sls[k].buf); sls[k].buf = NULL; sls[k].ok = 0;
+            }
+            if (sls[k].bb == bb && sls[k].pos == pos && sls[k].rg == rg && sls[k].cap == cap && sls[k].frame) si = k;
+        }
+    if (si >= 0 && sls[si].ok && sls[si].res > 0 && hle_frame - sls[si].frame <= (uint64_t)ff12_storelag) {
+        memcpy(dst, sls[si].buf, cap);             /* the previous capture now; this one's read behind the GS work */
+        sls[si].frame = hle_frame;
+        bat_flush(&q1, &b1);
+        StoreReq q = {bb, pos, rg, (uint64_t)(uintptr_t)sls[si].buf, (uint64_t)cap, 0};
+        Rec *r = q_reserve(&q1, rec_bytes(sizeof q));
+        r->kind = R_STORE; r->a = 0; r->nb = sizeof q; r->frame = hle_frame; r->b = 0;
+        memcpy(r + 1, &q, sizeof q);
+        q_publish(&q1, rec_bytes(sizeof q));
+        sl_pend++;
+        if ((++sl_lag & 1023) == 1) LOG("STORELAG f%llu: %llu captures a frame late, %llu synchronous\n",
+                                        (unsigned long long)hle_frame, (unsigned long long)sl_lag, (unsigned long long)sl_sync);
+        return sls[si].res;
+    }
     gs_store_split.t_enq = ff12_split_now();
     bat_flush(&q1, &b1);                           /* the transfers before it on their way first */
     StoreReq q = {bb, pos, rg, (uint64_t)(uintptr_t)dst, (uint64_t)cap, 0};
@@ -766,6 +810,29 @@ long ff12_gfxq_store(uint64_t bb, uint64_t pos, uint64_t rg, uint8_t *dst, size_
     ff12_eep_wait = 0;
     game_wait_store += (uint64_t)(sceKernelGetProcessTimeWide() - t0);
     mb();
+    if (ff12_storelag > 0 && store_res > 0 && cap >= 16384 && cap <= (256u << 10)) {   /* (--storelag: kept for a repeat;
+                                                      not the small probes: golden 4's 8 x 8 reads at 1c00, several a
+                                                      frame) */
+        if (si < 0) {                              /* a slot: free, else the oldest */
+            si = 0;
+            for (int k = 0; k < 4; k++) {
+                if (!sls[k].frame) { si = k; break; }
+                if (sls[k].frame < sls[si].frame) si = k;
+            }
+        }
+        /* a copy only for a repeat (the same rectangle again within N vblanks): the first of a kind keeps its key */
+        int rep = sls[si].frame && sls[si].bb == bb && sls[si].pos == pos && sls[si].rg == rg && sls[si].cap == cap &&
+                  hle_frame - sls[si].frame <= (uint64_t)ff12_storelag;
+        if (!rep) { free(sls[si].buf); sls[si].buf = NULL; sls[si].ok = 0; }
+        else {
+            if (!sls[si].buf || sls[si].cap < cap) { free(sls[si].buf); sls[si].buf = malloc(cap); }
+            sls[si].ok = sls[si].buf != NULL;
+            if (sls[si].ok) memcpy(sls[si].buf, dst, cap);
+        }
+        sls[si].bb = bb; sls[si].pos = pos; sls[si].rg = rg; sls[si].cap = cap; sls[si].res = store_res;
+        sls[si].frame = hle_frame;
+        sl_sync++;
+    }
     return store_res;
 }
 

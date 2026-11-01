@@ -5574,6 +5574,21 @@ static uint8_t ca_used[CA_ROWS];                   /* found again since the cloc
 static int ca_clock, ca_dlo = CA_ROWS, ca_dhi = -1;   /* the clock; rows not yet written to ca_tex */
 static uint32_t ca_bser = 1;                       /* the queued batch's serial (bumped by each flush) */
 static int ca_brow0 = CA_ROWS, ca_brow1 = -1;      /* --texfilt: the queued batch's lowest / highest row */
+/* --tfrows N (licboard, default 0; 2..4): a bilinear atlas batch may hold up to N palette rows, the back-end sampling
+   them through N P8 views (one per row, chosen by the vertex's row) instead of 4 shader taps; 0: one row per bilinear
+   atlas batch (63bda08's rule: the license board's tiles alternate two palettes, so every tile was its own flush -
+   device menu replay f2420: 289 flushes, 74 ms of GS work per present). The queued batch's distinct rows (tr_n > 4:
+   more than tracked); a bilinear draw whose row is new while the batch has N ends it (the key's row tag flips) */
+int ff12_tfrows = -1;
+static int tr_n, tr_rows[4], tr_tag, tr_ptag = -1;
+static uint64_t cnt_tr_multi, cnt_tr_split, cnt_tr_over;
+static int tfrows_on(void)
+{
+    if (ff12_tfrows < 0) { const char *e = getenv("FF12_TFROWS"); ff12_tfrows = e ? atoi(e) : FF12_DEF_TFROWS; }
+    if (ff12_tfrows > 4) ff12_tfrows = 4;
+    return ff12_tfrows >= 2 ? ff12_tfrows : 0;
+}
+static int tr_has(int row) { for (int i = 0; i < tr_n && i < 4; i++) if (tr_rows[i] == row) return 1; return 0; }
 /* the draw being put (ca_key): uses the atlas, its row (as Vtx.w); the row of the last lookup and its CLUT state */
 static int ca_cur;
 static float ca_w;
@@ -5818,7 +5833,13 @@ static int ca_key(Key *k)
     }
     if (!ca_lok) return 0;
     k->clut_ver = CA_MARK;
-    if (k->kpad & TF_LIN) k->kpad = (k->kpad & 0xFFu) | (uint32_t)(ca_lrow + 1) << 8;   /* (--texfilt: a bilinear atlas
+    tr_ptag = -1;
+    if ((k->kpad & TF_LIN) && tfrows_on()) {       /* --tfrows: up to N rows; a new row past them flips the tag */
+        int tag = tr_tag;
+        if (!tr_has(ca_lrow) && tr_n >= ff12_tfrows) { tag ^= 1; cnt_tr_split++; }
+        tr_ptag = tag;
+        k->kpad = (k->kpad & 0xFFu) | (uint32_t)(0x800 + tag) << 8;
+    } else if (k->kpad & TF_LIN) k->kpad = (k->kpad & 0xFFu) | (uint32_t)(ca_lrow + 1) << 8;   /* (--texfilt: a bilinear atlas
                                                       batch keeps one row - the back-end's P8 view of it - not the 4 taps
                                                       of several: device g5 f9000-14500, a 64 x 64 T4 effect over the
                                                       screen in many rows cost 3-9 %) */
@@ -5838,6 +5859,8 @@ static inline void ca_done(void)                   /* after a draw's vertices: i
     ca_stamp[ca_lrow] = ca_bser;
     if (ca_lrow < ca_brow0) ca_brow0 = ca_lrow;    /* (--texfilt: the queued batch's rows) */
     if (ca_lrow > ca_brow1) ca_brow1 = ca_lrow;
+    if (tr_ptag >= 0) tr_tag = tr_ptag;            /* (--tfrows: the batch's tag) */
+    if (!tr_has(ca_lrow)) { if (tr_n < 4) tr_rows[tr_n] = ca_lrow; if (tr_n < 5) tr_n++; }
     cnt_ca_draws++;
     ca_cur = 0;
     ca_last_row = ca_lrow;
@@ -6625,6 +6648,8 @@ void ff12_gpu_flush(void)
     ca_bser++;                                     /* (--clutatlas: rows the queued batch used are free after this) */
     int ca_one = ca_brow0 == ca_brow1 ? ca_brow0 : -1;   /* (--texfilt: one atlas row for the whole batch) */
     ca_brow0 = CA_ROWS; ca_brow1 = -1;
+    int tr_bn = tr_n, tr_brows[4] = {tr_rows[0], tr_rows[1], tr_rows[2], tr_rows[3]};   /* (--tfrows: its rows) */
+    tr_n = 0;
     if (!c3_in) c3_other = 1;                      /* (--c3: a light mask may have changed) */
     int b2q = b2_q;
     b2_q = 0;
@@ -7095,6 +7120,10 @@ void ff12_gpu_flush(void)
             d.filt = (k->kpad & TF_LIN) != 0 || tf_pol;
             if (d.rv) d.filt = 2;                  /* (a glyph batch: each draw's class in its vertices) */
             if (d.filt && atl && ca_one >= 0) d.prow = ca_one + 1;   /* (one atlas row: the back-end's P8 view) */
+            else if (d.filt && atl && tfrows_on() && tr_bn >= 2) {   /* (--tfrows: a P8 view per row) */
+                if (tr_bn <= ff12_tfrows) { d.nprow = tr_bn; memcpy(d.prows, tr_brows, sizeof d.prows); cnt_tr_multi++; }
+                else cnt_tr_over++;
+            }
             if (d.filt && tf_clampx && !d.rv && !nt && !d.tex_rt) {   /* (not widened: the taps kept to the point extent) */
                 int m = (int)d.mode[3], ms = m & 3, mt = (m >> 2) & 3;
                 if (ms < 2 && b2_tfr[1] > 0) { ms = 2; d.clampr[0] = (float)b2_tfr[0]; d.clampr[1] = (float)(b2_tfr[1] - 1); }
@@ -7764,9 +7793,41 @@ static void gsp_nat(uint32_t prim, int ctxt, uint64_t ntri)
     gsp_bnote();
 }
 
+/* --uicull 1 (licboard, default 0; exact): a primitive of a UI expander's packet (gs_ui_kick: --uinative's family) whose
+   vertices all lie outside the context's SCISSOR on one side draws nothing - dropped before the batch (key, CLUT row,
+   vertices). The license board kicks its whole grid every frame, ~80 % of the tiles off the 512 x 448 frame (host
+   f2500: boxes from x -536 to 616) */
+int ff12_uicull = 0;
+static uint64_t cnt_uicull, cnt_uicull_all;
+extern int gs_ui_kick;
+static int ui_culled(int ctxt, const GsVertex *v, int nv)
+{
+    if (!ff12_uicull || !gs_ui_kick || nv <= 0) return 0;
+    cnt_uicull_all++;
+    uint64_t sc = gs_regs.scissor[ctxt];
+    int32_t x0 = (int32_t)(sc & 2047) * 16, x1 = (int32_t)((sc >> 16) & 2047) * 16;
+    int32_t y0 = (int32_t)((sc >> 32) & 2047) * 16, y1 = (int32_t)((sc >> 48) & 2047) * 16;
+    int32_t ax = v[0].x, bx = v[0].x, ay = v[0].y, by = v[0].y;
+    for (int i = 1; i < nv; i++) {
+        if (v[i].x < ax) ax = v[i].x;
+        if (v[i].x > bx) bx = v[i].x;
+        if (v[i].y < ay) ay = v[i].y;
+        if (v[i].y > by) by = v[i].y;
+    }
+    /* (a pixel's sample is at its integer position: nothing inside when the extent ends before the first column / row
+       or begins a whole pixel after the last) */
+    if (bx < x0 || ax > x1 + 16 || by < y0 || ay > y1 + 16) { cnt_uicull++; return 1; }
+#ifndef HLE_VITA
+    {   static int nd = -1; if (nd < 0) { const char *e = getenv("FF12_UICULLDBG"); nd = e ? atoi(e) : 0; }
+        if (nd > 0 && hle_frame >= 2500) { nd--; LOG("UICULL f%llu kept: x %d..%d y %d..%d scissor %d..%d %d..%d nv %d\n",
+            (unsigned long long)hle_frame, ax / 16, bx / 16, ay / 16, by / 16, x0 / 16, x1 / 16, y0 / 16, y1 / 16, nv); } }
+#endif
+    return 0;
+}
 void ff12_gpu_draw(uint32_t prim, int ctxt, const GsVertex *v, int nv)
 {
     if (ff12_gsp_skipped(prim, gs_regs.tex0[ctxt])) return;   /* (--gspskip) */
+    if (ui_culled(ctxt, v, nv)) return;            /* (--uicull) */
     ff12_gs_ev++;                                  /* (B2: GS-side work) */
     put_begin((prim & 16) != 0);
     gpu_draw_(prim, ctxt, v, nv);
@@ -8165,6 +8226,7 @@ static int e4_filter(uint32_t prim, int ctxt, const GsVertex *v, int nv, const G
 void ff12_gpu_tris(uint32_t prim, int ctxt, const GsVertex *v, int nv, const uint8_t *adc)
 {
     if (ff12_gsp_skipped(prim, gs_regs.tex0[ctxt])) return;   /* (--gspskip) */
+    if (ui_culled(ctxt, v, nv)) return;            /* (--uicull) */
     if (ff12_e4rings != 0) {                       /* (--e4rings) */
         const GsVertex *vo;
         if (e4_filter(prim, ctxt, v, nv, &vo)) return;
@@ -9881,6 +9943,12 @@ void ff12_gpu_stats(void)
             (unsigned long long)tf_why[3], (unsigned long long)tf_why[4], (unsigned long long)tf_why[5],
             (unsigned long long)tf_why[6]);
         memset(tf_why, 0, sizeof tf_why);
+        if (ff12_uicull) LOG("GPU --uicull: UI primitives outside the scissor dropped %llu of %llu\n",
+                             (unsigned long long)cnt_uicull, (unsigned long long)cnt_uicull_all);
+        if (tfrows_on())
+            LOG("GPU --tfrows %d: bilinear atlas batches of 2..%d rows (a P8 view each) %llu, of more rows (the taps) %llu, "
+                "batches a new row ended %llu\n", ff12_tfrows, ff12_tfrows, (unsigned long long)cnt_tr_multi,
+                (unsigned long long)cnt_tr_over, (unsigned long long)cnt_tr_split);
         memset(tf_b, 0, sizeof tf_b); memset(tf_i, 0, sizeof tf_i); tf_wid = tf_polish = tf_nowid_rt = tf_clamped = tf_splits = tf_b2diff = 0;
     }
     if (ff12_dofrt == 2)

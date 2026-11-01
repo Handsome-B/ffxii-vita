@@ -22,9 +22,16 @@ static const uint64_t ui_imgs[] = {
     0x8983eb83972d05c9ull, 0x4da02bd9483a62fbull, 0x11208db05ce07ac4ull, 0x2eacafa2b4675e34ull,
     0x44d07874070f6707ull, 0x9c3ea5fbcdc39148ull,
 };
+/* --uifam2 1 (licboard, default 0): the menu overlay's expander as the current build loads it (device / host menu replay
+   2026-11-01: the main menu, equipment and license board kick 21a536f5 / eef70ba7 / 22fe38ef - the same entries a10 /
+   800 / 0 / 18b0 - not 9c3ea5fb / 44d07874, so --uinative no longer took the menu's packets) */
+int ff12_uifam2 = 0;
+static const uint64_t ui_imgs2[] = { 0x21a536f5b946d525ull, 0xeef70ba7f51c1bb6ull, 0x22fe38efc443aa70ull };
 int ff12_ui_family(uint64_t img)                   /* 1 + its index, 0: not of the family */
 {
     for (unsigned i = 0; i < sizeof ui_imgs / sizeof ui_imgs[0]; i++) if (ui_imgs[i] == img) return (int)i + 1;
+    if (ff12_uifam2 > 0)
+        for (unsigned i = 0; i < sizeof ui_imgs2 / sizeof ui_imgs2[0]; i++) if (ui_imgs2[i] == img) return (int)(i + 1 + sizeof ui_imgs / sizeof ui_imgs[0]);
     return 0;
 }
 

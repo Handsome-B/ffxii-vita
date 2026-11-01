@@ -129,6 +129,8 @@ typedef struct {
     int filt;
     int prow;                                      /* --texfilt with --clutatlas: the batch's one atlas row + 1 (0: not
                                                       one row) - sampled through a P8 view of that row, not the taps */
+    int nprow, prows[4];                           /* --tfrows: 2..4 atlas rows (prow 0) - a P8 view each, the vertex's row
+                                                      choosing (the GL back-end ignores it: the taps, exact) */
 } BeDraw;
 extern int ff12_envdiag;                           /* --envdiag N (DIAGNOSTIC, default 0; changes the picture): one cost
                                                       removed from the env draws only (ff12_gpu.c) */
