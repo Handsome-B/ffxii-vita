@@ -35,6 +35,7 @@
 #define FF12_DEF_NCHARTEX     0    /* --nchartex (Vita: 1) */
 #define FF12_DEF_NCHARRING    1    /* --ncharring (Vita: 0) */
 #define FF12_DEF_NANIM        0    /* --nanim (Vita: 20545) */
+#define FF12_DEF_NHALF        0    /* --nhalf (nhalf 2026-10-30, ported by crowd3: distant NPCs' sampling + bones every other frame; NOT exact, visual; off until the user's QA) */
 #define FF12_DEF_NFAM         0    /* --nfam (the per-character family under fn_001af1a8 as exact native C; Vita: 767) */
 #define FF12_DEF_NFAST        0    /* --nfast (agent nfast: character logic fast, not exact; bits per part; Vita: 29) */
 #define FF12_DEF_C3LAZY       0    /* --c3lazy N (crowd2: character REF sources fully read every N vblanks; proposed Vita 8) */
@@ -193,6 +194,7 @@
 #define FF12_DEF_NFAM       767    /* --nfam (with --nfast 29: device golden 4 B vs bases, crowds +9.0 / +9.3 %, field +2 %) */
 #define FF12_DEF_NFAST      253    /* 253 since 2026-10-31 (crowd2: +fast pose sampling 32, native blends 64, object update 128); was 29: --nfast (NEON bones, native key decoders, fast family, native libvu0; eeprof f2300 / f7800 62.4 -> 56.8 / 65.6 -> 59.6 ms) */
 #define FF12_DEF_C3LAZY       8    /* --c3lazy N (crowd2, work/crowd2/CROWD2.md: 8 with --nfast 253: g4 crowds +3.5 / +4.9 %) */
+#define FF12_DEF_NHALF        0    /* --nhalf (crowd3: off until the user's QA) */
 #define FF12_DEF_NANIM        20545 /* --nanim (exact native bones + animation; device g4 3 rounds: crowds +1.2 / +1.7 / +2.4 %, field flat) */
 #else
 #define FF12_DEF_DMAOFF       0
@@ -239,5 +241,9 @@
 #else
 #define FF12_DEF_N2B4         0    /* --n2b4     FF12_N2B4 (vu1fx: render mode 2's four-matrix skinning images natively; bits 1 plain, 2 renormalising, 4 culling renormalising) */
 #endif
+/* --envsub FF12_ENVSUB (crowd3 2026-11-01): 1 an env (kind 3) record whose key equals the queued batch's joins it as a
+   run with its own uniforms (one flush, one draw per run) instead of a flush of its own; 2 also the VIF1 side keeps such
+   items in one record (uniform runs after its refs: golden 6 records -70 %); exact (both platforms) */
+#define FF12_DEF_ENVSUB       2
 
 #endif

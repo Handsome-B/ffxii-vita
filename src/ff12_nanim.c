@@ -893,7 +893,19 @@ static uint8_t *k_ram, *k_save;
 static u64 u_hist[7], u_max, u_words, u_part[4], r_hist[7];
 static double r_max;   /* relaxed: ulps 1, 2, 3-4, 5-16, 17-256, 257-65536, more; by bone part */
 static size_t k_cap;
+int ff12_nhalf_bones(R5900Ctx *c);                 /* ff12_nhalf.c: 1 = a distant NPC's loop skipped this frame */
+void ff12_nhalf_bones_done(R5900Ctx *c, u32 rec);
+int ff12_nhalf_anim(u32 ob);
+void ff12_nhalf_anim_seen(void);
+static void nanim_bones_body(R5900Ctx *c);
 HLE_FN(ff12_nanim_bones)
+{
+    if (ff12_nhalf_bones(c)) return;
+    const u32 rec_ = (u32)c->r[4].d[0];
+    nanim_bones_body(c);
+    ff12_nhalf_bones_done(c, rec_);
+}
+static void nanim_bones_body(R5900Ctx *c)
 {
     int m = a_state >= 0 ? a_state : ff12_nanim_mode();
 #ifndef HLE_VITA
@@ -1329,6 +1341,7 @@ static void anim_native(R5900Ctx *c)
     c->r[4].d[0] = sx(gw(s7 + 88)); c->r[5].d[0] = sx(gw(s7 + 92));
     gcall(c, &g, 0x001b0e80u, 0x001a4c9cu);
     const u32 ob = (u32)c->r[2].d[0];
+    const int nh_skip = ff12_nhalf_anim(ob);        /* --nhalf: a distant NPC's sampling skipped this frame */
     sw_(sp + 856, ob);
     const u32 bones = gw(ob + 132);
     sw_(sp + 852, bones);
@@ -1349,7 +1362,7 @@ static void anim_native(R5900Ctx *c)
     sw_(sp + 848, list);
     g.s[8] = sx(list);
     u32 mask = 0, prev = 0, pfl = 0;
-    if (lh_(a0 + 632) > 0) {
+    if (lh_(a0 + 632) > 0 && !nh_skip) {
         for (int32_t j = 0;;) {
             const u32 s8 = list + 264u * (u32)j;
             g.s[8] = sx(s8);
@@ -1702,6 +1715,7 @@ static void anim_fast(R5900Ctx *c)
     GRegs g = e;
     g.sp = sp;
     const u32 ob = n_0e80(gw(s7 + 88), gw(s7 + 92));
+    const int nh_skip = ff12_nhalf_anim(ob);        /* --nhalf: a distant NPC's sampling skipped this frame */
     const u32 bones = gw(ob + 132);
     const u32 sel = (gh(a1 + 126) >> 5) & 1;
     const u32 aset = gw(s7 + 96), adata = gw(s7 + 100);
@@ -1721,7 +1735,7 @@ static void anim_fast(R5900Ctx *c)
     static const uint16_t base[9] = {400, 404, 408, 432, 436, 440, 464, 468, 472};
     static const u32 head[9] = {0x001a5968u, 0x001a59e0u, 0x001a5a58u, 0x001a5f30u, 0x001a5fa8u, 0x001a6020u,
                                 0x001a6098u, 0x001a6120u, 0x001a61a8u};
-    if (lh_(a0 + 632) > 0) {
+    if (lh_(a0 + 632) > 0 && !nh_skip) {
         const u32 m4 = (gw(aset + 4) >> 4) & 3, t = gw(s7 + 12);
         u32 mask = 0;
         for (int32_t j = 0;;) {
@@ -1852,6 +1866,7 @@ HLE_FN(ff12_nanim_anim)
         }
         uint8_t z = ff12_eep_sub;
         ff12_eep_sub = EEP_S_NA_ORIG;
+        ff12_nhalf_anim_seen();
         if (y_nat_001a4be8) y_nat_001a4be8(c); else GUEST_FN(ff12_nanim_anim)(c);
         ff12_eep_sub = z;
         return;

@@ -904,6 +904,7 @@ static void vif_vblank(uint64_t frame)
     ff12_ncobj_stats();
     { void ff12_nchar_stats(void); ff12_nchar_stats(); }
     { void ff12_nanim_stats(void); ff12_nanim_stats(); }
+    { void ff12_nhalf_stats(void); ff12_nhalf_stats(); }
     { void ff12_nfam_stats(void); ff12_nfam_stats(); }
     { void ff12_nfast_stats(void); ff12_nfast_stats(); }
     { void ff12_c2_stats(void); ff12_c2_stats(); }
@@ -1765,6 +1766,7 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
        batches inside the scissor left out; REPEAT by the sampler (ff12_gpu.c) */
     if (!strcmp(argv[*i], "--envate") && *i + 1 < argc) { extern int ff12_envate; ff12_envate = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--envsc") && *i + 1 < argc) { extern int ff12_envsc; ff12_envsc = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--envsub") && *i + 1 < argc) { extern int ff12_envsub; ff12_envsub = atoi(argv[++*i]); return 1; }   /* (crowd3, ff12_gpu.c) */
     if (!strcmp(argv[*i], "--hrep") && *i + 1 < argc) { extern int ff12_hrep; ff12_hrep = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--nchar") && *i + 1 < argc) { extern int ff12_nchar_opt; ff12_nchar_opt = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--ncharvt") && *i + 1 < argc) { extern int ff12_ncharvt[2]; const char *s = argv[++*i], *k = strchr(s, ',');
@@ -1778,6 +1780,8 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     if (!strcmp(argv[*i], "--nfast") && *i + 1 < argc) { extern int ff12_nfast_opt; ff12_nfast_opt = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--nfam") && *i + 1 < argc) { extern int ff12_nfam_opt; ff12_nfam_opt = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--nanim") && *i + 1 < argc) { extern int ff12_nanim_opt; ff12_nanim_opt = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--nhalf") && *i + 1 < argc) { extern int ff12_nhalf_opt; ff12_nhalf_opt = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--nhalfd") && *i + 1 < argc) { extern float ff12_nhalf_d; ff12_nhalf_d = (float)atof(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--nanimpf") && *i + 1 < argc) { extern int ff12_nanim_pf; ff12_nanim_pf = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--ncharx") && *i + 1 < argc) { ff12_ncharx_opt = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--ccull") && *i + 1 < argc) { extern int ff12_ccull_opt; ff12_ccull_opt = atoi(argv[++*i]); return 1; }

@@ -4526,10 +4526,60 @@ static uint64_t cnt_cs_def, cnt_cs_reset, cnt_cs_rec, cnt_cs_miss, cnt_cs_full;
    unknown mesh batch: alpha 0..255, the box infinite) */
 static int na0 = 256, na1 = -1;
 static float nbox[8] = {INFINITY, INFINITY, INFINITY, INFINITY, -INFINITY, -INFINITY, -INFINITY, -INFINITY};
+/* --envsub: a kind-3 batch's runs, each with its own uniforms (env items differing from the queued batch only in their
+   uniforms - mostly the object matrix: 70 % of golden 6's env records - join it as a run instead of flushing it):
+   run k's uniforms, its vertex alpha range and box (the --envate / --envsc proofs are made per run, all must hold) */
+static BeNative sg_u[MAX_RUN];
+static int sg_ea[MAX_RUN][2], sg_ue;               /* sg_ue: the queued batch has runs with their own uniforms */
+static float sg_eb[MAX_RUN][8];
+static int rna0 = 256, rna1 = -1;                  /* the current run's (na0 / na1 / nbox are the whole batch's) */
+static float rnbox[8] = {INFINITY, INFINITY, INFINITY, INFINITY, -INFINITY, -INFINITY, -INFINITY, -INFINITY};
+static uint64_t cnt_esub, cnt_esub_full, cnt_esub_ate, cnt_esub_sc;
+int ff12_envsub = -1;
+static int envsub_on(void)
+{
+    if (ff12_envsub < 0) { const char *e = getenv("FF12_ENVSUB"); ff12_envsub = e ? atoi(e) : FF12_DEF_ENVSUB; }
+    return ff12_envsub > 0;
+}
+int ff12_gpu_envsub(void) { envsub_on(); return ff12_envsub; }   /* (the VIF1 side's --envsub 2 runs, ff12_b2.c) */
+static uint64_t cnt_esub_rec, cnt_esub_recfl;     /* --envsub 2: uniform runs in records taken as runs / flushed */
 static void nrange_reset(void)
 {
     na0 = 256; na1 = -1;
     for (int i = 0; i < 4; i++) { nbox[i] = INFINITY; nbox[4 + i] = -INFINITY; }
+    rna0 = 256; rna1 = -1;
+    for (int i = 0; i < 4; i++) { rnbox[i] = INFINITY; rnbox[4 + i] = -INFINITY; }
+}
+/* --envsub (kind 3): the queued run ends here (its env ranges kept); the next one begins with the current uniforms */
+static void env_run_cut(void)
+{
+    sg_end[sg_n] = nni;
+    sg_box[sg_n][0] = sg_box[sg_n][1] = -1e9f;     /* (marked within the scissor, as the native batch) */
+    sg_box[sg_n][2] = sg_box[sg_n][3] = 1e9f;
+    sg_ea[sg_n][0] = rna0; sg_ea[sg_n][1] = rna1;
+    memcpy(sg_eb[sg_n], rnbox, sizeof rnbox);
+    sg_n++;
+    sg_nbi = nni;
+    cnt_nrun++;
+    sg_u[sg_n] = nun;
+    rna0 = 256; rna1 = -1;
+    for (int i = 0; i < 4; i++) { rnbox[i] = INFINITY; rnbox[4 + i] = -INFINITY; }
+}
+/* the runs' uniforms and env ranges of the batch being flushed (static: the GS thread's alone) */
+static BeNative fl_ru[MAX_RUN];
+static int fl_ea[MAX_RUN][2];
+static float fl_eb[MAX_RUN][8];
+static int env_runs_take(int nrun)                 /* 1: the batch has runs with their own uniforms (fl_* hold them) */
+{
+    int ue = sg_ue && nrun > 0;
+    sg_ue = 0;
+    if (!ue) return 0;
+    memcpy(fl_ru, sg_u, (size_t)(nrun + 1) * sizeof *fl_ru);
+    memcpy(fl_ea, sg_ea, (size_t)nrun * sizeof *fl_ea);
+    memcpy(fl_eb, sg_eb, (size_t)nrun * sizeof *fl_eb);
+    fl_ea[nrun][0] = rna0; fl_ea[nrun][1] = rna1;
+    memcpy(fl_eb[nrun], rnbox, sizeof rnbox);
+    return 1;
 }
 /* --cenvn (ff12_cenv.h): the environment's textures from their descriptors. T8 / T4: the indices as an L8 texture of
    TEX0's size and the texture's own palette (the CLUT de-swizzled as the GS's CSM1 load reads it: a T8 entry i is the
@@ -6316,6 +6366,24 @@ static void env_proofs(BeDraw *d, const Key *k, const BeNative *u, int ta0, int 
         if (d->scin) cnt_esc_in++; else cnt_esc_out++;
     }
 }
+/* --envsub: the same for a batch in runs with their own uniforms (fl_ru, fl_ea, fl_eb): a proof holds if it holds for
+   every run (cnt_esub_ate / _sc: proofs some runs had but the batch lost by the join) */
+static void env_proofs_runs(BeDraw *d, const Key *k, int nr, int ta0, int ta1)
+{
+    if (ff12_envate > 0 && d->atest[0] > 0.5f) {
+        int nf = 0;
+        for (int r = 0; r < nr; r++) nf += env_ate_free(k, &fl_ru[r], ta0, ta1, fl_ea[r][0], fl_ea[r][1]);
+        if (nf == nr) { d->atest[0] = 0.0f; d->pass2 = 0; d->onepass = 0; cnt_eate_free++; }
+        else { cnt_eate_kept++; if (nf) cnt_esub_ate++; }
+    }
+    d->scin = 0;
+    if (ff12_envsc > 0 && !c3x_rt) {
+        int ni = 0;
+        for (int r = 0; r < nr; r++) ni += env_sc_inside(k, &fl_ru[r], fl_eb[r]);
+        d->scin = ni == nr;
+        if (d->scin) cnt_esc_in++; else { cnt_esc_out++; if (ni) cnt_esub_sc++; }
+    }
+}
 
 /* ------------------------------------------------------------------ --dofrt: the depth of field's target, private
    --dofrt N (host FF12_DOFRT=N; default 0). The cutscene depth of field (EFFECTS_CENSUS.md E1; fn_0025dc00 at render
@@ -6697,6 +6765,7 @@ void ff12_gpu_flush(void)
         run_end[nrun] = nnv ? nni : ni;
     }
     sg_n = 0; sg_nbi = 0;
+    int ue = nnv && nkind == 3 ? env_runs_take(nrun) : (sg_ue = 0);   /* (--envsub: the runs' own uniforms) */
     cnt_bv += (uint64_t)n; cnt_bi += (uint64_t)ni;
     float ex_keep[4] = {ex_s0, ex_s1, ex_t0, ex_t1};
     ex_s0 = ex_t0 = INFINITY; ex_s1 = ex_t1 = -INFINITY;
@@ -7191,7 +7260,8 @@ void ff12_gpu_flush(void)
     }
     float e_at0 = d.atest[0];                      /* (B2's fast flush: the BeDraw before env_proofs) */
     int e_p2 = d.pass2, e_op = d.onepass;
-    if (d.env) env_proofs(&d, k, &nun, eta0, eta1, ea0, ea1, ebox);
+    if (d.env && ue) env_proofs_runs(&d, k, nrun + 1, eta0, eta1);
+    else if (d.env) env_proofs(&d, k, &nun, eta0, eta1, ea0, ea1, ebox);
     /* the destination alpha test: the back-end reads the target's alpha MSB (the light masks: a silhouette drawn
        only where no other was (DATM 0), then a sprite only over the silhouettes (DATM 1)) */
     if (((k->test >> 14) & 1) && fpsm != CT24) d.date = 1 + (int)((k->test >> 15) & 1);
@@ -7257,6 +7327,7 @@ void ff12_gpu_flush(void)
 #endif
     }
     if (nrun) { d.nrun = nrun + 1; d.run = run_end; }
+    if (ue) d.runu = fl_ru;
 #ifndef HLE_VITA
     if (ff12_b1_on > 0) ff12_b1_flush(native, d.tex_rt != NULL, (int)d.palon, d.pass2, nrun, d.onepass);
 #endif
@@ -7265,6 +7336,7 @@ void ff12_gpu_flush(void)
     BeNative2 un2x = nun2, *pun2 = &nun2;
     if (c3x_rt && (c3x_dx || c3x_dy)) {            /* --c3 2: into the atlas slot */
         if (native) {                              /* (the window position: clip / w - XYOFFSET) */
+            if (ue) for (int q = 0; q <= nrun; q++) { fl_ru[q].xf[0] -= (float)c3x_dx; fl_ru[q].xf[1] -= (float)c3x_dy; }
             unx.xf[0] -= (float)c3x_dx; unx.xf[1] -= (float)c3x_dy; pun = &unx;
             un2x.xf[0] -= (float)c3x_dx; un2x.xf[1] -= (float)c3x_dy; pun2 = &un2x;
         } else for (int i = 0; i < n; i++) {
@@ -7299,7 +7371,7 @@ void ff12_gpu_flush(void)
     if (bv_placed) batch_mem();                    /* the back-end has that room now: the next batch's */
     {
         int nr = 1;
-        if (d.pass2 && nrun) { nr = 0; for (int q = 0; q <= nrun; q++) nr += run_end[q] > (q ? run_end[q - 1] : 0); }
+        if ((d.pass2 || d.runu) && nrun) { nr = 0; for (int q = 0; q <= nrun; q++) nr += run_end[q] > (q ? run_end[q - 1] : 0); }
         fr_draws += (uint64_t)(nr * (d.pass2 && !d.onepass ? 2 : 1));
         if (ff12_gsp_on) gsp_flushed(why, (uint64_t)(nr * (d.pass2 && !d.onepass ? 2 : 1)), (uint64_t)(native ? nn_v : n));
     }
@@ -8074,6 +8146,7 @@ void ff12_gpu_soft_boundary(void)
 {
     if (!nbv && nnv && (clutrun_on() || keynorm_on()) && two_pass_ord(&bkey)) {   /* --clutrun 1: a native batch, no box: a new run */
         if (sg_n < MAX_RUN - 1 && nni > sg_nbi) {
+            if (nkind == 3) { env_run_cut(); return; }   /* (--envsub: the runs keep their uniforms and ranges) */
             sg_end[sg_n] = nni;
             sg_box[sg_n][0] = sg_box[sg_n][1] = -1e9f; /* (marked within the scissor, as the native batch) */
             sg_box[sg_n][2] = sg_box[sg_n][3] = 1e9f;
@@ -8732,7 +8805,7 @@ static inline void c3b_note(uint64_t frame)       /* a draw's FRAME (key_cur) */
 }
 static void c3b_reset_batch(void)                  /* the batch dropped (as a flush leaves it) */
 {
-    nbv = 0; nbi = 0; bseq = 1; sg_n = 0; sg_nbi = 0;
+    nbv = 0; nbi = 0; bseq = 1; sg_n = 0; sg_nbi = 0; sg_ue = 0;
     ex_s0 = ex_t0 = INFINITY; ex_s1 = ex_t1 = -INFINITY;
     rvb_reset();
     nnv = nni = 0;
@@ -9363,6 +9436,7 @@ static int b2_fast(int why)
     int nrun = sg_n, run_end[MAX_RUN];
     if (nrun) { memcpy(run_end, sg_end, (size_t)nrun * sizeof *run_end); run_end[nrun] = nni; }
     sg_n = 0; sg_nbi = 0;
+    int ue = nkind == 3 ? env_runs_take(nrun) : (sg_ue = 0);   /* (--envsub: the runs' own uniforms) */
     int nn_v = nnv, nn_i = nni, n_ccs = nccs;
     nnv = nni = 0;
     nccs = nccs_pal = 0;
@@ -9381,9 +9455,10 @@ static int b2_fast(int why)
         cnt_b2_swap++;
         cnt_ct_draw++;
     }
-    d.nrun = 0; d.run = NULL;
+    d.nrun = 0; d.run = NULL; d.runu = NULL;
     d.env = nkind == 3;
-    if (d.env) env_proofs(&d, k, &nun, b2c.eta[0], b2c.eta[1], ea0, ea1, ebox);   /* (this batch's ranges) */
+    if (d.env && ue) env_proofs_runs(&d, k, nrun + 1, b2c.eta[0], b2c.eta[1]);   /* (--envsub: each run's ranges) */
+    else if (d.env) env_proofs(&d, k, &nun, b2c.eta[0], b2c.eta[1], ea0, ea1, ebox);   /* (this batch's ranges) */
     cnt_date += d.date != 0;
     uint64_t sc = k->scissor;
     int sx0 = (int)(sc & 2047), sx1 = (int)((sc >> 16) & 2047), sy0 = (int)((sc >> 32) & 2047), sy1 = (int)((sc >> 48) & 2047);
@@ -9393,6 +9468,7 @@ static int b2_fast(int why)
     sct_key(k);
 #endif
     if (nrun) { d.nrun = nrun + 1; d.run = run_end; }
+    if (ue) d.runu = fl_ru;
 #ifndef HLE_VITA
     if (ff12_b1_on > 0) ff12_b1_flush(1, 0, (int)d.palon, d.pass2, nrun, d.onepass);
 #endif
@@ -9405,7 +9481,7 @@ static int b2_fast(int why)
     if (bv_placed) batch_mem();
     {
         int nr = 1;
-        if (d.pass2 && nrun) { nr = 0; for (int q = 0; q <= nrun; q++) nr += run_end[q] > (q ? run_end[q - 1] : 0); }
+        if ((d.pass2 || d.runu) && nrun) { nr = 0; for (int q = 0; q <= nrun; q++) nr += run_end[q] > (q ? run_end[q - 1] : 0); }
         fr_draws += (uint64_t)(nr * (d.pass2 && !d.onepass ? 2 : 1));
         if (ff12_gsp_on) gsp_flushed(FR_B2, (uint64_t)(nr * (d.pass2 && !d.onepass ? 2 : 1)), 0);
     }
@@ -9483,6 +9559,7 @@ void ff12_gpu_b2_native(const B2Hdr *h, const B2Soft *s, const void *vv, const u
     gpu_b2_native_(h, s, vv, idx);
     if (ff12_gsp_act) { ff12_gsp_nat(h->prim_bits | 3, h->ntri, h->frame, h->tex0, h->alpha, h->test); gsp_bnote(); }
 }
+static uint64_t c3j[11];                          /* kind-3 joins: joined, after GS draws, no key, kind, room, key+uniforms, key, uniforms (m, cs/par, xf) */
 static void gpu_b2_native_(const B2Hdr *h, const B2Soft *s, const void *vv, const uint16_t *idx)
 {
     c3_other = 1;
@@ -9517,7 +9594,23 @@ static void gpu_b2_native_(const B2Hdr *h, const B2Soft *s, const void *vv, cons
     /* as ff12_gpu_native_tris / native2_tris for its first call (the rest of the record joined it on the VIF1 side) */
     int go_on = !(nbv || !bkey_ok || nkind != kind || nnv + (int)h->nv > BATCH_V || nni + (int)h->ni > 3 * BATCH_V ||
                   memcmp(&k, &bkey, sizeof k) || memcmp(u, k2 ? (const void *)&nun2 : (const void *)&nun, usz));
+    if (!go_on && kind == 3 && nkind == 3 && nnv && !nbv && bkey_ok && envsub_on() && nnv + (int)h->nv <= BATCH_V &&
+        nni + (int)h->ni <= 3 * BATCH_V && !memcmp(&k, &bkey, sizeof k)) {   /* --envsub: the uniforms alone differ */
+        if (nni == sg_nbi) { nun = h->u; sg_u[sg_n] = h->u; sg_ue |= sg_n > 0; go_on = 1; cnt_esub++; }   /* (empty run) */
+        else if (sg_n < MAX_RUN - 1) { env_run_cut(); nun = h->u; sg_u[sg_n] = h->u; sg_ue = 1; go_on = 1; cnt_esub++; }
+        else cnt_esub_full++;
+    }
     int tp = norm && two_pass_ord(&k);
+    if (kind == 3) {                               /* (census: why a kind-3 record does not join the queued batch) */
+        int r = go_on ? 0 : nbv ? 1 : !bkey_ok ? 2 : nkind != kind ? 3 : (nnv + (int)h->nv > BATCH_V || nni + (int)h->ni > 3 * BATCH_V) ? 4
+              : memcmp(&k, &bkey, sizeof k) ? (memcmp(u, &nun, usz) ? 5 : 6) : 7;
+        c3j[r]++;
+        if (r == 7) {                              /* uniforms alone: which part */
+            if (memcmp(h->u.m, nun.m, sizeof nun.m)) c3j[8]++;
+            if (memcmp(h->u.cs, nun.cs, sizeof nun.cs) || memcmp(h->u.par, nun.par, sizeof nun.par)) c3j[9]++;
+            if (memcmp(h->u.xf, nun.xf, sizeof nun.xf)) c3j[10]++;
+        }
+    }
     if (go_on && nnv && norm && memcmp(&k0, &bkr, sizeof k0)) {   /* key_soft */
         bkr = k0;
         if (tp) { cnt_ksoft++; ff12_gpu_soft_boundary(); }
@@ -9531,11 +9624,30 @@ static void gpu_b2_native_(const B2Hdr *h, const B2Soft *s, const void *vv, cons
         if (k2) nun2 = h->u2;
         else nun = h->u;
         nkind = kind;
+        if (kind == 3) { sg_u[sg_n] = h->u; sg_ue = 0; }   /* (--envsub: the first run's uniforms) */
     }
     kc_ctxt = -1;                                  /* the key cache: rebuilt (and compared with bkey) at the next draw */
     if (kind == 3) {                               /* --cenv: the named batches' indices (their vertices are the arena's) */
         const CenvRef *ref = (const CenvRef *)vv;
+        const CenvRun *rr = (const CenvRun *)(ref + h->pad[0]);   /* (--envsub 2: the record's uniform runs) */
+        uint32_t nrr = h->pad[2], ri = 0;
         for (uint32_t j = 0; j < h->pad[0]; j++) {
+            for (; ri < nrr && rr[ri].ref0 <= j; ri++) {   /* a uniform run begins at this ref */
+                if (envsub_on() && nni == sg_nbi) { nun = rr[ri].u; sg_u[sg_n] = rr[ri].u; sg_ue |= sg_n > 0; cnt_esub_rec++; }
+                else if (envsub_on() && sg_n < MAX_RUN - 1) {
+                    env_run_cut(); nun = rr[ri].u; sg_u[sg_n] = rr[ri].u; sg_ue = 1; cnt_esub_rec++;
+                } else {                           /* (the run table full: the batch drawn, a new one with these) */
+                    if (nbv || nnv) { fr_cur = FR_B2; cnt_b2_pre++; ff12_gpu_flush(); }
+                    fr_newkey();
+                    bkey = k; bkr = k0; bkr_gen = kc_gen;
+                    bkey_ok = 1;
+                    nun = rr[ri].u;
+                    nkind = 3;
+                    sg_u[sg_n] = rr[ri].u; sg_ue = 0;
+                    kc_ctxt = -1;
+                    cnt_esub_recfl++;
+                }
+            }
             const CsMesh *m = ref[j].id < CENV_MAX_ID ? &cs_mesh[ref[j].id] : NULL;
             if (!m || !m->idx || (uint32_t)ref[j].b0 + ref[j].nb > m->nb) { cnt_cs_miss++; continue; }
             uint32_t i0 = m->rng[ref[j].b0][0], i1 = m->rng[ref[j].b0 + ref[j].nb - 1][0] + m->rng[ref[j].b0 + ref[j].nb - 1][1];
@@ -9546,12 +9658,16 @@ static void gpu_b2_native_(const B2Hdr *h, const B2Soft *s, const void *vv, cons
                 for (uint32_t b = ref[j].b0; b < (uint32_t)ref[j].b0 + ref[j].nb; b++) {
                     if (m->arng[b][0] < na0) na0 = m->arng[b][0];
                     if (m->arng[b][1] > na1) na1 = m->arng[b][1];
+                    if (m->arng[b][0] < rna0) rna0 = m->arng[b][0];
+                    if (m->arng[b][1] > rna1) rna1 = m->arng[b][1];
                     for (int q = 0; q < 4; q++) {
                         if (m->box[b][q] < nbox[q]) nbox[q] = m->box[b][q];
                         if (m->box[b][4 + q] > nbox[4 + q]) nbox[4 + q] = m->box[b][4 + q];
+                        if (m->box[b][q] < rnbox[q]) rnbox[q] = m->box[b][q];
+                        if (m->box[b][4 + q] > rnbox[4 + q]) rnbox[4 + q] = m->box[b][4 + q];
                     }
                 }
-            else { na0 = 0; na1 = 255; nbox[0] = -INFINITY; nbox[4] = INFINITY; }
+            else { na0 = 0; na1 = 255; nbox[0] = -INFINITY; nbox[4] = INFINITY; rna0 = 0; rna1 = 255; rnbox[0] = -INFINITY; rnbox[4] = INFINITY; }
         }
         nnv += (int)h->nv;
         if (h->prim_bits & 16) {
@@ -9808,6 +9924,15 @@ void ff12_gpu_stats(void)
         LOG("GPU --cenv: meshes defined %llu, resets %llu, kind-3 records %llu, refs missing %llu, arena full %llu\n",
             (unsigned long long)cnt_cs_def, (unsigned long long)cnt_cs_reset, (unsigned long long)cnt_cs_rec,
             (unsigned long long)cnt_cs_miss, (unsigned long long)cnt_cs_full);
+    if (cnt_cs_rec)
+        LOG("GPU --envsub %d: env records joined as runs %llu, run table full %llu; records' own runs taken %llu, drawn apart %llu; proofs lost to a join: alpha test %llu, scissor %llu\n",
+            ff12_envsub, (unsigned long long)cnt_esub, (unsigned long long)cnt_esub_full, (unsigned long long)cnt_esub_rec,
+            (unsigned long long)cnt_esub_recfl, (unsigned long long)cnt_esub_ate, (unsigned long long)cnt_esub_sc);
+    if (cnt_cs_rec)
+        LOG("GPU --cenv joins: joined %llu; ended after GS draws %llu, no key %llu, kind %llu, room %llu, key and uniforms %llu, key %llu, uniforms only %llu (matrix %llu, colour %llu, xyoffset %llu)\n",
+            (unsigned long long)c3j[0], (unsigned long long)c3j[1], (unsigned long long)c3j[2], (unsigned long long)c3j[3],
+            (unsigned long long)c3j[4], (unsigned long long)c3j[5], (unsigned long long)c3j[6], (unsigned long long)c3j[7],
+            (unsigned long long)c3j[8], (unsigned long long)c3j[9], (unsigned long long)c3j[10]);
     if (ff12_envate > 0 || ff12_envsc > 0)
         LOG("GPU --envate %d: env alpha tests left out %llu, kept %llu; --envsc %d: env batches inside the scissor %llu, "
             "not proven %llu; --hrep %d\n", ff12_envate, (unsigned long long)cnt_eate_free, (unsigned long long)cnt_eate_kept,

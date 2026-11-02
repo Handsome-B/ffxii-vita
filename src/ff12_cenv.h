@@ -114,6 +114,11 @@ typedef struct {                                   /* a mesh as the VIF1 side ke
 const CenvMesh *ff12_cenv_mesh(uint32_t id);
 /* the item's batches as runs of batches drawn (degenerate ones left out) */
 typedef struct { uint16_t id, b0, nb, pad; } CenvRef;
+/* --envsub 2: a kind-3 record's uniform runs (B2Hdr.pad[2] of them after its refs): from ref ref0 on, the uniforms u
+   (the record's own h->u for the refs before the first) */
+typedef struct { uint32_t ref0, pad[3]; BeNative u; } CenvRun;
+#define CENV_MAX_RUN 63
+int ff12_gpu_envsub(void);                         /* ff12_gpu.c: --envsub's level */
 int ff12_b2_cenv(const BeNative *u, const CenvRef *ref, int nref, uint32_t nv, uint32_t ni, uint64_t prim,
                  uint64_t last_prim, const float ext[4], uint32_t ntex);   /* ff12_b2.c: 1 = batched (kind 3) */
 int ff12_b2_prmodecont(void);                      /* ff12_b2.c: the shadow's PRMODECONT */

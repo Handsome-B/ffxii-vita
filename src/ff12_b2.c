@@ -255,7 +255,10 @@ static uint32_t rec_cap;
 #define MAX_REF 1024
 static CenvRef pref[MAX_REF];
 static uint32_t pnref;
-static uint64_t c_calls3, c_tris3, c_rec3;
+static uint64_t c_calls3, c_tris3, c_rec3, c_run3;
+static CenvRun prun[CENV_MAX_RUN];                 /* --envsub 2: the record's uniform runs */
+static uint32_t pnrun;
+static BeNative pu0;                               /* (kind 3: the record's first uniforms; pb.u the current run's) */
 /* --cchar (kind 4, ff12_cchar.h): the batch's sub-draws (a chunk's pass each) and their palettes */
 #define MAX_CSUB 64
 #define MAX_CPAL (MAX_CSUB * BE_CHAR_MAXMAT * 16)
@@ -272,7 +275,7 @@ static void send(void)
     V1P_SCOPE(V1P_B2);                             /* (--vif1prof: the record made here, its hand-over NATSUB) */
     uint16_t gsp_was = ff12_gsp_src;               /* (--gsprog: the record is its batch's source's) */
     ff12_gsp_src = pb_gsp;
-    uint32_t nb = pb.kind == 3 ? (uint32_t)((sizeof(B2Hdr) + pnref * sizeof(CenvRef) + 15u) & ~15u)
+    uint32_t nb = pb.kind == 3 ? (uint32_t)((sizeof(B2Hdr) + pnref * sizeof(CenvRef) + pnrun * sizeof(CenvRun) + 15u) & ~15u)
                 : pb.kind == 4 ? (uint32_t)((sizeof(B2Hdr) + pnsub * sizeof(CcSub) + pnpal * 4u + 15u) & ~15u)
                                : b2_rec_bytes((uint32_t)pb.kind, pb.nsoft, pb.nv, pb.ni);
     uint8_t *rb = NULL;                            /* --vif1fast (V1F_B2R): the record made in the GS ring itself */
@@ -307,8 +310,12 @@ static void send(void)
     if (pb.kind == 3) {                            /* (kind 3: the refs; nsoft 0) */
         h->pad[0] = pnref;
         h->pad[1] = pb.ntex;
-        memcpy(p, pref, pnref * sizeof(CenvRef));
+        h->pad[2] = pnrun;                         /* (--envsub 2: the uniform runs after the refs) */
+        if (pnrun) h->u = pu0;
+        memcpy(p, pref, pnref * sizeof(CenvRef)); p += pnref * sizeof(CenvRef);
+        if (pnrun) memcpy(p, prun, pnrun * sizeof(CenvRun));
         pnref = 0;
+        pnrun = 0;
         c_rec3++;
     } else if (pb.kind == 4) {                     /* (kind 4: the sub-draws, their palettes; nsoft 0) */
         h->pad[0] = pnsub;
@@ -599,7 +606,11 @@ int ff12_b2_cenv(const BeNative *u0, const CenvRef *ref, int nref, uint32_t nv, 
     else if (go_on && pb.ntex != ntex) { go_on = 0; c_end_key++; }
     else if (go_on && memcmp(&kn, &pb.kn, sizeof kn)) { go_on = 0; c_end_key++; }
     else if (go_on && (pb.nv + nv > BATCH_V || pb.ni + ni > 3u * BATCH_V || pnref + (uint32_t)nref > MAX_REF)) { go_on = 0; c_end_room++; }
-    else if (go_on && memcmp(&u, &pb.u, sizeof u)) { go_on = 0; c_end_uni++; }
+    int newrun = 0;                                /* --envsub 2: the uniforms alone differ - a run in this record */
+    if (go_on && memcmp(&u, &pb.u, sizeof u)) {
+        if (pnrun < CENV_MAX_RUN && ff12_gpu_envsub() >= 2 && !memcmp(&kr, &pb.kr, sizeof kr)) newrun = 1;
+        else { go_on = 0; c_end_uni++; }
+    }
     else if (go_on && memcmp(&kr, &pb.kr, sizeof kr)) go_on = 0;
     if (!go_on) {
         send();
@@ -608,10 +619,19 @@ int ff12_b2_cenv(const BeNative *u0, const CenvRef *ref, int nref, uint32_t nv, 
         pb.kn = kn;
         pb.kr0 = kr;
         pb.u = u;
+        pu0 = u;
         pb.nv = pb.ni = pb.ntri = pb.nsoft = 0;
         pnref = 0;
+        pnrun = 0;
         pb.keynorm = norm;
         ext_reset(pb.ext);
+    }
+    if (newrun) {
+        prun[pnrun].ref0 = pnref;
+        prun[pnrun].u = u;
+        pnrun++;
+        pb.u = u;
+        c_run3++;
     }
     pb.kr = kr;
     pb.last_prim = last_prim;
@@ -869,8 +889,8 @@ void ff12_b2_report(void)
         (unsigned long long)hle_frame, (unsigned long long)c_calls2, (unsigned long long)c_tris2,
         (unsigned long long)c_fallback2, (unsigned long long)c_end_kind);
     if (c_calls3)
-        LOG("B2 f%llu: --cenv (kind 3): %llu items, %llu triangles in %llu records\n", (unsigned long long)hle_frame,
-            (unsigned long long)c_calls3, (unsigned long long)c_tris3, (unsigned long long)c_rec3);
+        LOG("B2 f%llu: --cenv (kind 3): %llu items, %llu triangles in %llu records (uniform runs inside them %llu)\n", (unsigned long long)hle_frame,
+            (unsigned long long)c_calls3, (unsigned long long)c_tris3, (unsigned long long)c_rec3, (unsigned long long)c_run3);
     if (c_calls4)
         LOG("B2 f%llu: --cchar (kind 4): %llu chunk passes, %llu triangles in %llu records\n", (unsigned long long)hle_frame,
             (unsigned long long)c_calls4, (unsigned long long)c_tris4, (unsigned long long)c_rec4);

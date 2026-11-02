@@ -31,8 +31,31 @@ static u64 w_cnt[8];                               /* calls per wrapper (host st
     void GUEST_FN(name)(R5900Ctx *c); \
     HLE_FN(name) { w_cnt[(zone) - EEP_S_C2_OBJ]++; uint8_t z_ = ff12_eep_sub; ff12_eep_sub = (zone); GUEST_FN(name)(c); ff12_eep_sub = z_; }
 
-C2_WRAP(ff12_c2_bonepass, EEP_S_C2_BPASS)           /* fn_001b0f48: the bone pass over the instance records */
-C2_WRAP(ff12_c2_bonerec, EEP_S_C2_REC)              /* fn_001af1a8: one record's pre family, bone loop, post family */
+/* (crowd3: --nhalf asks whether a bone loop is the bone pass's - fn_001b0f48 -> fn_001af1a8 -> fn_001ae768 - or an
+   on-demand update from game logic; under v4 / v5 c->r[31] cannot tell, these two wrappers do) */
+int ff12_c2_recpass;                               /* 1: inside fn_001af1a8 called by the bone pass itself */
+static int c2_bpass, c2_recdepth;
+void GUEST_FN(ff12_c2_bonepass)(R5900Ctx *c);
+HLE_FN(ff12_c2_bonepass)                            /* fn_001b0f48: the bone pass over the instance records */
+{
+    w_cnt[EEP_S_C2_BPASS - EEP_S_C2_OBJ]++; uint8_t z_ = ff12_eep_sub; ff12_eep_sub = EEP_S_C2_BPASS;
+    c2_bpass++;
+    GUEST_FN(ff12_c2_bonepass)(c);
+    c2_bpass--;
+    ff12_eep_sub = z_;
+}
+void GUEST_FN(ff12_c2_bonerec)(R5900Ctx *c);
+HLE_FN(ff12_c2_bonerec)                             /* fn_001af1a8: one record's pre family, bone loop, post family */
+{
+    w_cnt[EEP_S_C2_REC - EEP_S_C2_OBJ]++; uint8_t z_ = ff12_eep_sub; ff12_eep_sub = EEP_S_C2_REC;
+    int was = ff12_c2_recpass;
+    ff12_c2_recpass = c2_bpass > 0 && c2_recdepth == 0;
+    c2_recdepth++;
+    GUEST_FN(ff12_c2_bonerec)(c);
+    c2_recdepth--;
+    ff12_c2_recpass = was;
+    ff12_eep_sub = z_;
+}
 C2_WRAP(ff12_c2_npcai, EEP_S_C2_AI)                 /* fn_001f9ff0: an NPC's behaviour step (script VM fn_001f8258, ...) */
 C2_WRAP(ff12_c2_3da670, EEP_S_C2_3DA)               /* fn_003da670: (calls fn_003da340 / fn_003daa08) */
 C2_WRAP(ff12_c2_animpass, EEP_S_C2_APASS)           /* fn_002633d0: the animation pass (fn_001a4be8 per object) */

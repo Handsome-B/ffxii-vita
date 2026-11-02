@@ -954,9 +954,16 @@ static void draw_any(const BeDraw *d, const Vtx *v, int n, const VtxN *vn, const
         for (int i = 4; i < 6; i++) glDisableVertexAttribArray((GLuint)i);
         return;
     }
-    int cnt = idx ? ni : n, nrun = d->pass2 && d->nrun > 1 ? d->nrun : 1;
+    int cnt = idx ? ni : n, nrun = (d->pass2 || d->runu) && d->nrun > 1 ? d->nrun : 1;
     for (int k = 0; k < nrun; k++) {               /* runs: each with both passes before the next */
         int i0 = k ? d->run[k - 1] : 0, i1 = k < nrun - 1 ? d->run[k] : cnt;
+        if (u && d->runu && nrun > 1) {            /* (--envsub: the run's own uniforms) */
+            const BeNative *uk = &d->runu[k];
+            for (int i = 0; i < 4; i++) glUniform4fv(un_m[i], 1, uk->m + 4 * i);
+            glUniform4fv(un_cs, 1, uk->cs);
+            glUniform4fv(un_par, 1, uk->par);
+            glUniform4fv(un_xf, 1, uk->xf);
+        }
         if (k) {                                   /* the first pass's state again */
             glColorMask(cm[0], cm[1], cm[2], cm[3]);
             glDepthMask(d->zb && d->zwrite ? GL_TRUE : GL_FALSE);

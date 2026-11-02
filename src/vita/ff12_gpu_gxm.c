@@ -2085,7 +2085,7 @@ static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint1
     const SceGxmTexture *tx = &dummy_tex;
     SceGxmTexture txr;                             /* (--hrep's copy) */
     BeRt *cp = d->tex_rt == r ? self_copy(r) : NULL; /* the waits first (they end the scene) */
-    int nrun = d->pass2 && d->nrun > 1 ? d->nrun : 1;
+    int nrun = (d->pass2 || d->runu) && d->nrun > 1 ? d->nrun : 1;   /* (--envsub: runs with their own uniforms) */
     void *vd = placed ? (void *)v : arena_get(vbytes);
     void *id = NULL;
     size_t esz = dr_i32 ? 4 : 2;                   /* (--cenv: u32 indices into the static arena) */
@@ -2349,6 +2349,7 @@ static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint1
         int i0 = nrun > 1 && k ? d->run[k - 1] : 0, i1 = nrun > 1 && k < nrun - 1 ? d->run[k] : n;
         const void *ix = nrun > 1 ? (const void *)rid[k] : id ? id : seq_idx;
         if (i1 <= i0) continue;
+        const BeNative *uk = d->runu && nrun > 1 ? &d->runu[k] : u;   /* (--envsub: the run's own uniforms) */
         if (k && (tp == 8 || df2 != df1)) gc_depth(df1, zw);   /* (--twopass2 1: its function too) */
         else if (k) gc_dwrite(zw);                 /* the first pass's state again */
         gc_fp(fp);
@@ -2356,13 +2357,13 @@ static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint1
         if (f->s_pal >= 0) gc_tex((unsigned)f->s_pal, d->pal ? &d->pal->tex : &dummy_tex);
         gpal_bind(d, f);
         if (ff12_gpu_gxmcache) {                   /* (no timing) */
-            set_uniforms(d, d->atest, f, u);
+            set_uniforms(d, d->atest, f, uk);
             uint64_t bt = bx_t0();
             if (!ff12_gpu_null) sceGxmDraw(CTX, SCE_GXM_PRIMITIVE_TRIANGLES, ixf, ix, (unsigned)(i1 - i0));
             bx_add(1, bt);
         } else {
             SceInt64 t0 = sceKernelGetProcessTimeWide();
-            set_uniforms(d, d->atest, f, u);
+            set_uniforms(d, d->atest, f, uk);
             SceInt64 t1 = sceKernelGetProcessTimeWide();
             if (!ff12_gpu_null) sceGxmDraw(CTX, SCE_GXM_PRIMITIVE_TRIANGLES, ixf, ix, (unsigned)(i1 - i0));
             dr_us[0] += (uint64_t)(t1 - t0);
@@ -2378,7 +2379,7 @@ static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint1
             if (f2->s_tex >= 0) gc_tex((unsigned)f2->s_tex, is_uber(f2) ? tx0 : tx);
             if (f2->s_pal >= 0) gc_tex((unsigned)f2->s_pal, d->pal ? &d->pal->tex : &dummy_tex);
             gpal_bind(d, f2);
-            set_uniforms(d, at, f2, u);
+            set_uniforms(d, at, f2, uk);
             uint64_t bt = bx_t0();
             if (!ff12_gpu_null) sceGxmDraw(CTX, SCE_GXM_PRIMITIVE_TRIANGLES, ixf, ix, (unsigned)(i1 - i0));
             bx_add(1, bt);

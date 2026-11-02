@@ -93,6 +93,8 @@ typedef struct {
        draw's count), each drawn with both passes before the next (a later run's may overlap an earlier one's) */
     int nrun;
     const int *run;
+    const BeNative *runu;                          /* --envsub: run k's native uniforms (nrun of them, drawn as runs even
+                                                      in one pass); NULL: u for every run */
     int date;                                      /* the destination alpha test (TEST.DATE): 0 off, 1 drawn only where
                                                       the target's alpha MSB is 0 (DATM 0), 2 only where it is 1 (DATM
                                                       1); MSB 1 = the target's alpha >= 0x80, stored as 255 */
