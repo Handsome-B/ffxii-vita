@@ -97,14 +97,16 @@ int ff12_gpu_char_ok(void);                        /* ff12_gpu.c: the GPU path a
 
 /* a B2 record of kind 4 (ff12_b2.c -> ff12_gpu.c): B2Hdr (u2: the uniforms; pad[0] sub-draws, pad[1] palette floats),
    then CcSub[pad[0]], float pal[pad[1]] */
-typedef struct { uint32_t id, nmat, pal, ni; float skin[4]; } CcSub;   /* pal: its first float in the record's */
+typedef struct { uint32_t id, nmat, pal, ni; float skin[4], clip[4]; } CcSub;   /* pal: its first float in the record's; clip:
+                                                                                   BeCharSub.clip */
 int ff12_b2_silh_target(uint64_t prim);           /* ff12_b2.c (--silh): the call draws a light mask's silhouette */
 void ff12_silh_stats(void);                        /* ff12_native2.c (--silh) */
 extern int ff12_n2rn_opt;                          /* --n2rn N (pack_main.c); -1: host FF12_N2RN */
 extern int ff12_silh_opt;                          /* --silh N (pack_main.c); -1: host FF12_SILH */
 int ff12_b2_char_ok(void);                         /* ff12_b2.c: kind 4 can be made (--b2 2, the GPU, the shader) */
 void ff12_b2_char(uint64_t prim, const BeNative2 *u, uint32_t id, const float *pal, int nmat, const float skin[4],
-                  uint32_t nv, uint32_t ni, const float ext[4], uint32_t ntex);
+                  uint32_t nv, uint32_t ni, const float ext[4], uint32_t ntex, const float clip[4]);   /* clip: BeCharSub.clip
+                                                                                                         (NULL: off) */
 
 /* --nchar 3 (agent chars, work/chars/CHARS.md): the character builder's output as a draw record per object, no VIF
  * replay. The native builder (ff12_nchar.c) emits CR_NCOBJ instead of the chain: the object's state as VIF words (the
@@ -114,7 +116,10 @@ void ff12_b2_char(uint64_t prim, const BeNative2 *u, uint32_t id, const float *p
  * palette (NI_PAL). The VIF1 side (ff12_cchar.c) writes VU 75-77, uploads the chains into micro memory only when it
  * does not hold them, makes the MSCAL's VIF bookkeeping, and draws the chunk from the GPU arena (decoded once from its
  * bytes: an NI_DEF the first time the game thread sees them) with the record's palette: no UNPACK, no MPG compare, no
- * VIF parsing of the batch, no store replay. */
+ * VIF parsing of the batch, no store replay. Every pass is skinned on the GPU (agent ncgpu, work/ncgpu/NCGPU.md): up to
+ * BE_CHAR_MAXMAT (24) palette matrices a chunk, render mode 2's strip-loop drop rule (a triangle with a corner outside
+ * the screen box or at w <= 0) in the shader when the bound cannot rule such a vertex out (BeCharSub.clip), the culling
+ * loop's back faces by the sub-draw's cull; there is no CPU skinning path. */
 enum { CR_NCOBJ = 74 };
 /* FF12_NCREC_ONLY (the Vita): characters go as these records only - the builder's chain (--nchar 1), --cchar3b's kick
    compaction and record, --cchar3's store / replay for the builder, M1's chunk REF hooks and native2's render mode 2

@@ -45,7 +45,9 @@ typedef struct {                                   /* the mode-2 vertex shader's
    the character vertex shader: the model-space position, the normal (1.15 fixed: n / 32768), the vertex colour (0..255),
    S T, the bone slots (matrices of the draw's palette) and their weights (render mode 2's skinning modules' inputs) */
 typedef struct { float x, y, z; int16_t nx, ny, nz, pad; uint8_t c[4]; float s, t; uint8_t bi[4]; float w[3]; } VtxC;
-#define BE_CHAR_MAXMAT 12                          /* palette matrices a sub-draw (the shader's u_pal: 4 columns each) */
+#define BE_CHAR_MAXMAT 24                          /* palette matrices a sub-draw (the shader's u_bpal: 4 columns each; was 12:
+                                                      chunks of 13-17 were skinned on the CPU) */
+#define BE_CHAR_PALAVG 12                          /* (palette room of the batch buffers: this many a sub-draw on average) */
 typedef struct {                                   /* one chunk's pass inside a character batch */
     uint32_t i0, ni;                               /* its indices in the batch's index list */
     int nmat;                                      /* palette matrices (4 columns of 4 floats each, column-major) */
@@ -55,6 +57,11 @@ typedef struct {                                   /* one chunk's pass inside a 
     int cull;                                      /* --nchar 3 (render mode 2's culling strip loop on the GPU): 0 none, 1
                                                       the triangles whose area in GS coordinates (x right, y down; the
                                                       shoelace over the index order) is >= 0 not drawn, 2 those < 0 */
+    float clip[4];                                 /* --nchar 3, render mode 2's drop rule (a pass that may have a vertex
+                                                      outside): w 1 = a triangle with a corner at w <= 0 or outside the box
+                                                      (0, x) (0, y) (0, z) in GS screen coordinates (x / w, y / w, z / w + the
+                                                      depth offset) is not drawn (the GPU clips it to nothing: Vita CLP0,
+                                                      OpenGL ES a discard); w 0 = all drawn */
 } BeCharSub;
 
 typedef struct BeTex BeTex;                        /* a sampled texture */

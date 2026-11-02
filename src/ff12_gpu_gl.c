@@ -113,7 +113,7 @@ static GLuint prog_c;                              /* --cchar: render mode 2's s
 static GLuint prog_d;                              /* --dofrt 2: the depth of field's shader (BeDraw.dof) */
 static GLint ud_scale, ud_tex, ud_tsize, ud_toff, ud_mode, ud_dof, ud_dmode;
 static GLint loc[7][16], un_m[4], un_cs, un_par, un_xf, u2_m[4], u2_l[6], u2_k[7], u2_par, u2_xf;
-static GLint uc_m[4], uc_l[6], uc_k[7], uc_par, uc_xf, uc_skin, uc_pal, uc_env;
+static GLint uc_m[4], uc_l[6], uc_k[7], uc_par, uc_xf, uc_skin, uc_pal, uc_env, uc_clip;
 static void use_prog(int native)
 {
     GLint *l = loc[native];
@@ -259,12 +259,16 @@ int be_init(void)
         }
         LOG("GPU: render mode 2 vertex shader %s\n", prog_n2 ? "ready" : "NOT available");
     }
-    {   /* --cchar: the character vertex shader (render mode 2's with the skinning) with the same fragment shader */
-        GLuint vc = compile(VS_TYPE, vs_char_src);
-        if (vc) {
+    {   /* --cchar: the character vertex shader (render mode 2's with the skinning) with the same fragment shader, and
+           render mode 2's drop rule (BeCharSub.clip: OpenGL ES 2 has no user clip plane - v_clip below 0 discarded) */
+        static char fsc[16384];
+        GLuint vc = compile(VS_TYPE, vs_char_src), fc = 0;
+        if (rv_sub(fsc, sizeof fsc, fsrc, "void main() {\n", "varying highp float v_clip;\nvoid main() {\n  if (v_clip < 0.0) discard;\n"))
+            fc = compile(FS_TYPE, fsc);
+        if (vc && fc) {
             prog_c = glCreateProgram();
             glAttachShader(prog_c, vc);
-            glAttachShader(prog_c, fs);
+            glAttachShader(prog_c, fc);
             static const char *const an[6] = {"a_pos", "a_col", "a_st", "a_nrm", "a_bi", "a_w"};
             for (int i = 0; i < 6; i++) glBindAttribLocation(prog_c, (GLuint)i, an[i]);
             glLinkProgram(prog_c);
@@ -286,7 +290,8 @@ int be_init(void)
                 uc_skin = glGetUniformLocation(prog_c, "u_skin");
                 uc_pal = glGetUniformLocation(prog_c, "u_bpal");
                 uc_env = glGetUniformLocation(prog_c, "u_env");
-                if (uc_skin < 0 || uc_pal < 0 || uc_env < 0) prog_c = 0;
+                uc_clip = glGetUniformLocation(prog_c, "u_clip");
+                if (uc_skin < 0 || uc_pal < 0 || uc_env < 0 || uc_clip < 0) prog_c = 0;
             }
         }
         LOG("GPU: character vertex shader (--cchar) %s\n", prog_c ? "ready" : "NOT available");
@@ -940,6 +945,7 @@ static void draw_any(const BeDraw *d, const Vtx *v, int n, const VtxN *vn, const
                 const BeCharSub *s = &dsub[k];
                 if (!s->ni || s->nmat <= 0 || s->nmat > BE_CHAR_MAXMAT) continue;
                 glUniform4fv(uc_skin, 1, s->skin);
+                glUniform4fv(uc_clip, 1, s->clip);
                 glUniform4fv(uc_pal, 4 * s->nmat, s->pal);
                 if (s->cull) {                     /* (--nchar 3: window coordinates are GS coordinates here: a positive
                                                       shoelace area is GL's counter-clockwise, its front with GL_CCW) */

@@ -186,7 +186,12 @@ static const char *const vs_native2_gxm __attribute__((unused)) =
 /* --cchar (ff12_cchar.h): render mode 2's vertex shader with the skinning in front (the skinning modules' maths: the
    model's x scaled by u_skin.x, position' = sum over the vertex's matrices of (C0 x + C1 y + C2 z + C3) * weight, the
    normal the same without C3; rigid (u_skin.y 1): one matrix, no weight); then the transform and lighting of
-   vs_native2. VtxC: a_nrm 1.15 fixed, a_col 0..1, a_bi the palette slots (matrix k = u_bpal[4k .. 4k + 3]) */
+   vs_native2. VtxC: a_nrm 1.15 fixed, a_col 0..1, a_bi the palette slots (matrix k = u_bpal[4k .. 4k + 3]).
+   u_clip (BeCharSub.clip, --nchar 3): with w on, a vertex at w <= 0 or outside the box (0, u_clip.x / y / z) in GS
+   screen coordinates (native2's test: x / w, y / w, z / w with the depth offset) gets the clip distance -1e9, every
+   other 1: a triangle with such a corner is clipped to a sliver at its other edge (no pixel) - render mode 2's strip
+   loop drops it (the ADC bit at mem[33].w). The Vita: the hardware's user clip plane (CLP0); OpenGL ES 2 has none:
+   v_clip is a varying and the characters' fragment shader discards below 0 (fs_char_clip) */
 #define VS_CHAR_SKIN_GL \
     "  vec3 q = vec3(a_pos.x * u_skin.x, a_pos.y, a_pos.z);\n" \
     "  vec3 nq = vec3(a_nrm.x * u_skin.x, a_nrm.y, a_nrm.z) * (1.0 / 32768.0);\n" \
@@ -211,9 +216,11 @@ static const char *const vs_char_src __attribute__((unused)) =
     "uniform vec2 u_scale;\n"
     "uniform vec4 u_m0, u_m1, u_m2, u_m3, u_l0, u_l1, u_l2, u_l3, u_l4, u_l5, u_k0, u_k1, u_k2, u_k3, u_k4, u_k5, u_k6;\n"
     "uniform vec4 u_par, u_xf, u_skin, u_env;\n"
-    "uniform vec4 u_bpal[48];\n"
+    "uniform vec4 u_bpal[96];\n"
+    "uniform vec4 u_clip;\n"
     "varying vec4 v_col;\n"
     "varying vec3 v_stq;\n"
+    "varying highp float v_clip;\n"
     "void main() {\n"
     VS_CHAR_SKIN_GL
     "  if (u_par.y > 0.5) { float nd = dot(sn, sn); if (nd > 0.0) sn = sn * inversesqrt(nd); }\n"
@@ -234,6 +241,9 @@ static const char *const vs_char_src __attribute__((unused)) =
     "    else { r.z += 1.0; r = 0.5 - r * (0.5 * inversesqrt(dot(r, r))); st = r.xy; }\n"
     "  }\n"
     "  v_stq = vec3(st, 1.0);\n"
+    "  vec3 sv = p.xyz * (1.0 / p.w);\n"
+    "  bool vin = p.w > 0.0 && sv.x > 0.0 && sv.x < u_clip.x && sv.y > 0.0 && sv.y < u_clip.y && sv.z > 0.0 && sv.z < u_clip.z;\n"
+    "  v_clip = u_clip.w > 0.5 && !vin ? -1.0e9 : 1.0;\n"
     "  float xh = p.x + (u_xf.z - u_xf.x) * p.w, yh = p.y + (u_xf.z - u_xf.y) * p.w;\n"
     "  gl_Position = vec4(xh * u_scale.x - p.w, yh * u_scale.y - p.w, p.z * u_xf.w * 2.0 - p.w, p.w);\n"
     "}\n";
@@ -243,9 +253,9 @@ static const char *const vs_char_gxm __attribute__((unused)) =
     "          uniform float4 u_l1, uniform float4 u_l2, uniform float4 u_l3, uniform float4 u_l4, uniform float4 u_l5,\n"
     "          uniform float4 u_k0, uniform float4 u_k1, uniform float4 u_k2, uniform float4 u_k3, uniform float4 u_k4,\n"
     "          uniform float4 u_k5, uniform float4 u_k6, uniform float4 u_par, uniform float4 u_xf, uniform float4 u_skin,\n"
-    "          uniform float4 u_env, uniform float4 u_bpal[48],\n"
+    "          uniform float4 u_env, uniform float4 u_bpal[96], uniform float4 u_clip,\n"
     "          float4 out v_position : POSITION, float4 out v_col : TEXCOORD0, float3 out v_stq : TEXCOORD1,\n"
-    "          float3 out v_pix : TEXCOORD2) {\n"
+    "          float3 out v_pix : TEXCOORD2, float out v_clip : CLP0) {\n"
     "  float3 q = float3(a_pos.x * u_skin.x, a_pos.y, a_pos.z);\n"
     "  float3 nq = float3(a_nrm.x * u_skin.x, a_nrm.y, a_nrm.z) * (1.0 / 32768.0);\n"
     "  int b0 = (int)a_bi.x * 4;\n"
@@ -281,6 +291,9 @@ static const char *const vs_char_gxm __attribute__((unused)) =
     "    else { r.z = r.z + 1.0; r = 0.5 - r * (0.5 * rsqrt(dot(r, r))); st = r.xy; }\n"
     "  }\n"
     "  v_stq = float3(st, 1.0);\n"
+    "  float3 sv = p.xyz * (1.0 / p.w);\n"
+    "  float vin = (p.w > 0.0 && sv.x > 0.0 && sv.x < u_clip.x && sv.y > 0.0 && sv.y < u_clip.y && sv.z > 0.0 && sv.z < u_clip.z) ? 1.0 : 0.0;\n"
+    "  v_clip = (u_clip.w > 0.5 && vin < 0.5) ? -1.0e9 : 1.0;\n"
     "  float xh = p.x + (u_xf.z - u_xf.x) * p.w;\n"
     "  float yh = p.y + (u_xf.z - u_xf.y) * p.w;\n"
     "  v_pix = float3(xh, yh, p.w);\n"

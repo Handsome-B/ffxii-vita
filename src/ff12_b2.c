@@ -264,7 +264,7 @@ static uint32_t pnrun;
 static BeNative pu0;                               /* (kind 3: the record's first uniforms; pb.u the current run's) */
 /* --cchar (kind 4, ff12_cchar.h): the batch's sub-draws (a chunk's pass each) and their palettes */
 #define MAX_CSUB 64
-#define MAX_CPAL (MAX_CSUB * BE_CHAR_MAXMAT * 16)
+#define MAX_CPAL (MAX_CSUB * BE_CHAR_PALAVG * 16)   /* (room checked per call) */
 static CcSub psub[MAX_CSUB];
 static float ppal[MAX_CPAL];
 static uint32_t pnsub, pnpal;
@@ -664,6 +664,10 @@ int ff12_b2_cenv(const BeNative *u0, const CenvRef *ref, int nref, uint32_t nv, 
    the uniforms and room allow; the sub-draw carries the chunk id, its palette and skin parameters; ext: the chunk's S/T
    extents (Q = 1, as ff12_b2_m2 takes its vertices') */
 int ff12_b2_char_ok(void) { return b2_state >= 2 && ff12_gpu_on && ff12_gpu_char_ok(); }
+/* --ncdrop 2 (a check of the GPU drop rule, BeCharSub.clip; default 0): every character sub-draw with the drop rule and
+   the box's right edge at the screen's middle (XYOFFSET x + 256) - each triangle with a corner in the right half is not
+   drawn, so the characters there vanish (host: the discard, Vita: the user clip plane CLP0) */
+int ff12_ncdrop_opt;
 /* --silh (ff12_native2.c): the call's target from the register shadow is a light mask's silhouette scratch - FRAME
    1fc / 1f0 / 1c0 (the 64 / 128 / 256 masks), the destination alpha test on with DATM 0, FBA 1, untextured: a draw
    whose colour the mask's DATE sprite overwrites (only the coverage, the alpha MSB, is kept) */
@@ -681,7 +685,7 @@ int ff12_b2_silh_target(uint64_t prim)
 static uint64_t c4e[8];                            /* kind 4 joins: none queued, kind, texture, key, raw key, room, uniforms, joined */
 void ff12_b2_c4e_log(void) { LOG("B2 f%llu: kind-4 batches ended by barriers: PRIM %llu, kick %llu, transfer %llu, CLUT %llu, native %llu, sync %llu; PRIM-only tags passed %llu\n", (unsigned long long)hle_frame, (unsigned long long)c4b[0], (unsigned long long)c4b[1], (unsigned long long)c4b[2], (unsigned long long)c4b[3], (unsigned long long)c4b[4], (unsigned long long)c4b[5], (unsigned long long)c4b[7]); LOG("B2 f%llu: kind 4 calls: nothing queued %llu; ended by kind %llu, texture %llu, key %llu, raw key %llu, room %llu, uniforms %llu; joined %llu\n", (unsigned long long)hle_frame, (unsigned long long)c4e[0], (unsigned long long)c4e[1], (unsigned long long)c4e[2], (unsigned long long)c4e[3], (unsigned long long)c4e[4], (unsigned long long)c4e[5], (unsigned long long)c4e[6], (unsigned long long)c4e[7]); }
 void ff12_b2_char(uint64_t prim, const BeNative2 *u0, uint32_t id, const float *pal, int nmat, const float skin[4],
-                  uint32_t nv, uint32_t ni, const float ext[4], uint32_t ntex)
+                  uint32_t nv, uint32_t ni, const float ext[4], uint32_t ntex, const float clip[4])
 {
     br.prim = prim;                                /* (as ff12_b2_m2: the call writes PRIM first) */
     int type = (int)(prim & 7);
@@ -745,6 +749,9 @@ void ff12_b2_char(uint64_t prim, const BeNative2 *u0, uint32_t id, const float *
     CcSub *sb = &psub[pnsub++];
     sb->id = id; sb->nmat = (uint32_t)nmat | (uint32_t)cull << 8; sb->pal = pnpal; sb->ni = ni;
     memcpy(sb->skin, skin, sizeof sb->skin);
+    if (clip) memcpy(sb->clip, clip, sizeof sb->clip);
+    else memset(sb->clip, 0, sizeof sb->clip);
+    if (ff12_ncdrop_opt == 2 && clip) { sb->clip[0] = u.xf[0] + 256.0f; sb->clip[3] = 1.0f; }   /* (--ncdrop 2: the test) */
     memcpy(ppal + pnpal, pal, 64u * (uint32_t)nmat);
     pnpal += 16u * (uint32_t)nmat;
     pb.nv += nv;

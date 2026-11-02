@@ -60,12 +60,13 @@ enum { K_CALLS, K_DRAWN, K_PASSES, K_FB_NOKEY, K_FB_CULL, K_FB_B2, K_FB_BAD, K_F
        K_CHK_TRI_BAD, K_CHK_TRI_SKIP, K_CHK_V, K_CHK_V_POS, K_CHK_V_NRM, K_CHK_V_COL, K_CHK_V_ST, K_CHK_MISS, K_OUT_PASS, K_OUT_CALL, K_CHK_OUT_OK, K_CHK_OUT_BAD, K_N };
 static uint64_t cnt[K_N];
 static int nc_dec;                                 /* --nchar 3's decode: up to NC_MAXSLOT palette matrices whatever --ncut
-                                                      says; more than BE_CHAR_MAXMAT or weights not convex: nc_cpuonly */
+                                                      says (more than BE_CHAR_MAXMAT: not decodable, D_MATS); weights not
+                                                      convex: nc_ncvx (drawn, every pass with the drop rule) */
 #define NC_MAXSLOT 64
-static int nc_cpuonly;
+static int nc_ncvx;
 enum { D_COUNTS, D_INDEX, D_SLOT, D_MATS, D_WEIGHT, D_COLOUR, D_NORMAL, D_FLOAT, D_ROOM, D_NOTRI, D_N };
 static uint64_t why[D_N];
-static const char *const why_name[D_N] = {"counts", "index offsets", "bone slot", "more than 12 matrices", "weights",
+static const char *const why_name[D_N] = {"counts", "index offsets", "bone slot", "more than 24 matrices", "weights",
                                           "colour", "normal", "position", "room", "no triangle"};
 
 /* ------------------------------------------------------------------ the chunk's REF (ff12_gfx_do) */
@@ -155,9 +156,11 @@ typedef struct {
     u32 vregs[12];                                 /* --nchar 3: the VIF1 registers the chunk's codes leave */
     uint64_t key, full;
     uint8_t st, bones, nmat, has_full;             /* st: 0 empty, 1 defined, 2 not taken */
+    uint8_t ncvx;                                  /* --nchar 3: weights not convex (the bound does not hold: every pass
+                                                      with the drop rule, never taken as all-out) */
     float ext[4];
-    float bc[BE_CHAR_MAXMAT][3], be[BE_CHAR_MAXMAT][3];   /* per slot: the model-space box (centre, half extent) */
-    uint8_t bused[BE_CHAR_MAXMAT];
+    uint32_t bo, bused;                            /* per palette slot: its model-space box in nb_pool[bo + slot] (centre
+                                                      x y z, half extent x y z); bused: the slots a vertex names */
     uint16_t *corner;                              /* --cchar 2: strip entry -> vertex; the vertices; the triangles */
     VtxC *v;
     uint16_t *tri;
@@ -165,6 +168,16 @@ typedef struct {
 #define CN 4096
 static CEnt ct[CN];
 static u32 g_next_id, g_next_v, g_cap_v;
+/* the defined chunks' slot boxes (was 2 x 12 x 3 floats in each of the CN entries: 1.2 MB; now the slots the ids use,
+   made with the ids and reset with them) */
+#define NB_POOL 12288
+static float nb_pool[NB_POOL][6];
+static u32 nb_next, nb_high;
+#define EB(e, k) (nb_pool[(e)->bo + (u32)(k)])
+#define EBU(e, k) (((e)->bused >> (k)) & 1u)
+typedef char nb_mask_fits[BE_CHAR_MAXMAT <= 32 ? 1 : -1];
+static float d_bb[BE_CHAR_MAXMAT][6];             /* decode's slot boxes (centre, half extent): the caller keeps them */
+static u32 d_bused;
 static int g_any;
 static void to_gs(const void *rec, uint32_t nb)
 {
@@ -173,6 +186,13 @@ static void to_gs(const void *rec, uint32_t nb)
     else ff12_gpu_cenv_rec(rec);
 }
 static void ent_free(CEnt *e) { free(e->corner); free(e->v); free(e->tri); }
+static void nb_keep(CEnt *n)                       /* (a defined entry: decode's slot boxes into the pool; room checked) */
+{
+    n->bo = nb_next;
+    memcpy(nb_pool[nb_next], d_bb, (size_t)n->nmat * sizeof nb_pool[0]);
+    nb_next += n->nmat;
+    if (nb_next > nb_high) nb_high = nb_next;
+}
 volatile uint32_t ff12_ncobj_vep;                  /* (--nchar 3: the game thread's chunk table follows these resets) */
 static void g_reset(void)
 {
@@ -183,6 +203,7 @@ static void g_reset(void)
     for (u32 k = 0; k < CN; k++) ent_free(&ct[k]);
     memset(ct, 0, sizeof ct);
     g_next_id = g_next_v = 0;
+    nb_next = 0;
     g_any = 0;
     CcGsDef r;
     memset(&r, 0, sizeof r);
@@ -216,10 +237,10 @@ static int decode(uint8_t *d, int bones, CEnt *e)
     u32 ncv = nc ? (nc + 3) & ~3u : 4, nuv = nu ? nu : 1;   /* the entries setup converts (its loops run once at least) */
     float bmin[NC_MAXSLOT][3], bmax[NC_MAXSLOT][3];
     const u32 lim = nc_dec ? NC_MAXSLOT : BE_CHAR_MAXMAT;
-    nc_cpuonly = 0;
+    nc_ncvx = 0;
     for (int k = 0; k < NC_MAXSLOT; k++)
         for (int l = 0; l < 3; l++) { bmin[k][l] = 1e30f; bmax[k][l] = -1e30f; }
-    memset(e->bused, 0, sizeof e->bused);
+    d_bused = 0;
     memset(uw_on, 0, sizeof uw_on);
     d_nv = d_ni = 0;
     int nmat = 0;
@@ -266,7 +287,7 @@ static int decode(uint8_t *d, int bones, CEnt *e)
             }
             if (bones > 1 && !(fabsf(wsum - 1.0f) <= 1e-5f)) {   /* (the bound needs a convex combination) */
                 if (!nc_dec) return D_WEIGHT;
-                nc_cpuonly = 1;
+                nc_ncvx = 1;
             }
             if (bones == 1) { o->w[0] = 1.0f; sl[1] = sl[2] = sl[0]; }
             else if (bones == 2) sl[2] = sl[0];
@@ -274,7 +295,7 @@ static int decode(uint8_t *d, int bones, CEnt *e)
             for (int l = 0; l < bones; l++) {
                 u32 k = sl[l];
                 if ((int)k + 1 > nmat) nmat = (int)k + 1;
-                if (k < BE_CHAR_MAXMAT) e->bused[k] = 1;
+                if (k < BE_CHAR_MAXMAT) d_bused |= 1u << k;
                 for (int q = 0; q < 3; q++) {
                     if (p[q] < bmin[k][q]) bmin[k][q] = p[q];
                     if (p[q] > bmax[k][q]) bmax[k][q] = p[q];
@@ -296,15 +317,17 @@ static int decode(uint8_t *d, int bones, CEnt *e)
     if (!d_ni) return D_NOTRI;
     if (nmat <= 0) return D_SLOT;
     if (nmat > 8 && !(ff12_ncut_opt() & 2) && !nc_dec) return D_MATS;   /* (9-12 palette matrices: --ncut 2) */
-    if (nmat > BE_CHAR_MAXMAT) nc_cpuonly = 1;
+    if (nmat > BE_CHAR_MAXMAT) return D_MATS;     /* (the shader's palette: --nchar 3 counts it, not drawn) */
     e->nmat = (uint8_t)nmat;
     e->ne = ne;
+    e->ncvx = (uint8_t)nc_ncvx;
+    e->bused = d_bused;
     memcpy(e->ext, ext, sizeof ext);
-    for (int k = 0; k < nmat && k < BE_CHAR_MAXMAT; k++)
+    for (int k = 0; k < nmat; k++)
         for (int q = 0; q < 3; q++) {
-            if (!e->bused[k]) { e->bc[k][q] = e->be[k][q] = 0.0f; continue; }
-            e->bc[k][q] = 0.5f * (bmin[k][q] + bmax[k][q]);
-            e->be[k][q] = 0.5f * (bmax[k][q] - bmin[k][q]) * 1.0001f + 1e-4f;   /* (rounding of the centre form) */
+            if (!((d_bused >> k) & 1u)) { d_bb[k][q] = d_bb[k][3 + q] = 0.0f; continue; }
+            d_bb[k][q] = 0.5f * (bmin[k][q] + bmax[k][q]);
+            d_bb[k][3 + q] = 0.5f * (bmax[k][q] - bmin[k][q]) * 1.0001f + 1e-4f;   /* (rounding of the centre form) */
         }
     return -1;
 }
@@ -352,12 +375,13 @@ static CEnt *c_get(uint8_t *d, int bones, uint64_t key)
         cnt[K_FB_BAD]++;
         return NULL;
     }
-    if (g_next_id >= CCHAR_MAX_ID || g_next_v + d_nv > g_cap_v) {
+    if (g_next_id >= CCHAR_MAX_ID || g_next_v + d_nv > g_cap_v || nb_next + n.nmat > NB_POOL) {
         g_reset();
         c_find(key, c_addr, c_qwc, &fr);
         if (!fr) return NULL;
     }
     n.st = 1;
+    nb_keep(&n);
     n.id = g_next_id++;
     n.voff = g_next_v;
     n.nv = d_nv;
@@ -418,15 +442,15 @@ static int out_all(float T[4][4], const float box[3], const CEnt *e, const float
         for (int j = 0; j < 4; j++) h[j] = a[0] * T[j][0] + a[1] * T[j][1] + a[2] * T[j][2] + a[3] * T[j][3];
         int all = 1;
         for (int k = 0; k < e->nmat && all; k++) {
-            if (!e->bused[k]) continue;
+            if (!EBU(e, k)) continue;
             const float *C = pal + 16 * k;
             float g[4];
             for (int i = 0; i < 4; i++) g[i] = h[0] * C[4 * i] + h[1] * C[4 * i + 1] + h[2] * C[4 * i + 2];
             g[3] += h[3];
-            float cx = e->bc[k][0] * xs;
-            float ab = fabsf(g[0]) * e->be[k][0] + fabsf(g[1]) * e->be[k][1] + fabsf(g[2]) * e->be[k][2];
-            float v = g[0] * cx + g[1] * e->bc[k][1] + g[2] * e->bc[k][2] + g[3] + ab;   /* (the largest) */
-            float err = 1e-5f * (fabsf(g[0] * cx) + fabsf(g[1] * e->bc[k][1]) + fabsf(g[2] * e->bc[k][2]) + fabsf(g[3]) + ab +
+            float cx = EB(e, k)[0] * xs;
+            float ab = fabsf(g[0]) * EB(e, k)[3] + fabsf(g[1]) * EB(e, k)[4] + fabsf(g[2]) * EB(e, k)[5];
+            float v = g[0] * cx + g[1] * EB(e, k)[1] + g[2] * EB(e, k)[2] + g[3] + ab;   /* (the largest) */
+            float err = 1e-5f * (fabsf(g[0] * cx) + fabsf(g[1] * EB(e, k)[1]) + fabsf(g[2] * EB(e, k)[2]) + fabsf(g[3]) + ab +
                                  fabsf(h[0]) + fabsf(h[1]) + fabsf(h[2]) + fabsf(h[3]));
             if (!(v < -err)) all = 0;
         }
@@ -450,16 +474,16 @@ static int bound(uint8_t *d, const CEnt *e, const float *pal, float xs, float zo
         float h[4];
         for (int j = 0; j < 4; j++) h[j] = a[0] * T[j][0] + a[1] * T[j][1] + a[2] * T[j][2] + a[3] * T[j][3];
         for (int k = 0; k < e->nmat; k++) {
-            if (!e->bused[k]) continue;
+            if (!EBU(e, k)) continue;
             const float *C = pal + 16 * k;         /* columns C0..C3 (x y z w each) */
             float g[4];
             for (int i = 0; i < 4; i++) g[i] = h[0] * C[4 * i] + h[1] * C[4 * i + 1] + h[2] * C[4 * i + 2];
             g[3] += h[3];
-            float cx = e->bc[k][0] * xs;
-            float ab = fabsf(g[0]) * e->be[k][0] + fabsf(g[1]) * e->be[k][1] + fabsf(g[2]) * e->be[k][2];
-            float v = g[0] * cx + g[1] * e->bc[k][1] + g[2] * e->bc[k][2] + g[3] - ab;
+            float cx = EB(e, k)[0] * xs;
+            float ab = fabsf(g[0]) * EB(e, k)[3] + fabsf(g[1]) * EB(e, k)[4] + fabsf(g[2]) * EB(e, k)[5];
+            float v = g[0] * cx + g[1] * EB(e, k)[1] + g[2] * EB(e, k)[2] + g[3] - ab;
             /* the rounding allowance: this sum's and the VU's own (single precision, each a few ulps of the terms) */
-            float err = 1e-5f * (fabsf(g[0] * cx) + fabsf(g[1] * e->bc[k][1]) + fabsf(g[2] * e->bc[k][2]) + fabsf(g[3]) + ab +
+            float err = 1e-5f * (fabsf(g[0] * cx) + fabsf(g[1] * EB(e, k)[1]) + fabsf(g[2] * EB(e, k)[2]) + fabsf(g[3]) + ab +
                                  fabsf(h[0]) + fabsf(h[1]) + fabsf(h[2]) + fabsf(h[3]));
             if (!(v > cmin[t] + err)) {
                 { extern uint64_t ff12_ncut_bfail[8]; ff12_ncut_bfail[t]++; }
@@ -468,8 +492,8 @@ static int bound(uint8_t *d, const CEnt *e, const float *pal, float xs, float zo
                 if (nl++ < 8)
                     LOG("CCHAR f%llu: bound: test %d slot %d: %g (box %g %g %g, zoff %g, centre %g %g %g, half %g %g %g, "
                         "h %g %g %g %g)\n", (unsigned long long)hle_frame, t, k, (double)v, (double)box[0], (double)box[1],
-                        (double)box[2], (double)zoff, (double)cx, (double)e->bc[k][1], (double)e->bc[k][2],
-                        (double)e->be[k][0], (double)e->be[k][1], (double)e->be[k][2], (double)h[0], (double)h[1],
+                        (double)box[2], (double)zoff, (double)cx, (double)EB(e, k)[1], (double)EB(e, k)[2],
+                        (double)EB(e, k)[3], (double)EB(e, k)[4], (double)EB(e, k)[5], (double)h[0], (double)h[1],
                         (double)h[2], (double)h[3]);
                 return 0;
             }
@@ -559,7 +583,7 @@ int ff12_cchar_run(uint8_t *d, int bones, int cull, void (*kick)(uint32_t qw))
         float skin[4] = {p ? -1.0f : 1.0f, (float)bones, zoff, keep ? 1.0f : 0.0f};
         uint32_t ntex = 0;                         /* (--nchartex: the object's native texture for VU 71's TEX0) */
         if (ff12_nchar_nt_on) { uint32_t ff12_nchar_ntex(uint64_t); ntex = ff12_nchar_ntex((uint64_t)qa(d, 71)[0] | (uint64_t)qa(d, 71)[1] << 32); }
-        ff12_b2_char(prim, &u, e->id, pal[p], e->nmat, skin, e->nv, e->ni, e->ext, ntex);
+        ff12_b2_char(prim, &u, e->id, pal[p], e->nmat, skin, e->nv, e->ni, e->ext, ntex, NULL);
         cnt[K_PASSES]++;
     }
     cnt[K_DRAWN]++;
@@ -823,7 +847,6 @@ void ff12_vif1_nc_mpg(uint32_t a, const uint8_t *d, uint32_t nb);
 const uint8_t *ff12_vif1_micro(void);
 int ff12_vif1_nc_scratch(const uint32_t *w, uint32_t n, uint8_t *scratch, uint32_t *st);
 extern uint32_t ff12_vif1_mgen;
-void ff12_to_native_vs2(uint64_t prim, const void *u, const void *v, int nv, const uint16_t *idx, int ni);
 void ff12_nchar_ntab(const void *pairs, uint32_t n);
 uint32_t ff12_nchar_ntex(uint64_t tex0);
 extern int ff12_nchar_nt_on;
@@ -831,16 +854,15 @@ int ff12_texmgr_on(void);
 extern int ff12_gfxq_on;
 extern int ff12_gfxq_put(int, const uint8_t *, const uint8_t *, uint32_t) __attribute__((weak));
 
-enum { N_BCACHE, N_HDSKIP, N_ADSKIP, N_UCACHE, N_SCACHE, N_VUIT, N_ADIT, N_ENV, N_ENVPART, N_GCULL, N_CPUONLY, N_RECS, N_BATS, N_NOMSC, N_DRAWN, N_PASSES, N_OUTP, N_CPUP, N_CPUTRI, N_LOST, N_UNKNOWN, N_DEFS, N_DECB, N_DECR,
-       N_DECBAD, N_RAMBAD, N_MPG, N_MPGSKIP, N_NOB2, N_STALEPAL, N_CPUFAIL, N_WORDS, N_NN };
+enum { N_BCACHE, N_HDSKIP, N_ADSKIP, N_UCACHE, N_SCACHE, N_VUIT, N_ADIT, N_ENV, N_ENVPART, N_GCULL, N_NCVX, N_RECS, N_BATS, N_NOMSC, N_DRAWN, N_PASSES, N_OUTP, N_DROPP, N_ADCX, N_LOST, N_UNKNOWN, N_DEFS, N_DECB, N_DECR,
+       N_DECBAD, N_RAMBAD, N_MPG, N_MPGSKIP, N_NOB2, N_STALEPAL, N_MATS, N_WORDS, N_NN };
 static uint64_t ncs[N_NN];
 FF12_FB(unk, "ncobj: unknown image (run as VIF codes)", ncs[N_UNKNOWN])
 FF12_FB(lost, "ncobj: chunk lost", ncs[N_LOST])
 FF12_FB(decbad, "ncobj: chunk not decodable", ncs[N_DECBAD])
-FF12_FB(nob2, "ncobj: no B2 (CPU skinned)", ncs[N_NOB2])
-FF12_FB(cpup, "ncobj: pass skinned on the CPU", ncs[N_CPUP])
-FF12_FB(cpuonly, "ncobj: chunk on the CPU only", ncs[N_CPUONLY])
-FF12_FB(cpufail, "ncobj: CPU skinning failed", ncs[N_CPUFAIL])
+FF12_FB(nob2, "ncobj: no B2 / character shader (pass not drawn)", ncs[N_NOB2])
+FF12_FB(mats, "ncobj: chunk over 24 palette matrices (not drawn)", ncs[N_MATS])
+FF12_FB(adcx, "ncobj: strip loop without ADC bit 15 (GPU rule approximate)", ncs[N_ADCX])
 #ifndef FF12_NCREC_ONLY
 FF12_FB(knokey, "cchar: no chunk key (microcode)", cnt[K_FB_NOKEY])
 FF12_FB(kcull, "cchar: culling image (microcode)", cnt[K_FB_CULL])
@@ -891,8 +913,8 @@ static void nc_flush(void)
 
 /* the skin / strip chains: their MPGs into micro memory unless it holds them (no stream's MPG since) */
 /* --ccull N (default 1; host FF12_CCULL): render mode 2's culling strip loop (L2) on the GPU - the sub-draw's
-   back-face cull (each triangle's 2D cross product against mem[0].y, as the loop tests it); 0: those passes skinned
-   on the CPU; 2: the sceGxm back-end's cull mode the other way round (a device check of the winding) */
+   back-face cull (each triangle's 2D cross product against mem[0].y, as the loop tests it); 0: no cull (back faces
+   drawn: a check); 2: the sceGxm back-end's cull mode the other way round (a device check of the winding) */
 int ff12_ccull_opt = -1;
 static int nc_ccull(void)
 {
@@ -985,7 +1007,7 @@ static CEnt *nc_get(const NcBat *b, const uint32_t *vr, int bones)
     uint64_t key = nc_key(b, vr, bones);
     CEnt *fr;
     CEnt *e = c_find(key, b->addr, b->qwc, &fr);
-    if (e) return e->st == 1 || e->st == 3 ? e : NULL;
+    if (e) return e->st == 1 ? e : NULL;
     if (!fr) { g_reset(); c_find(key, b->addr, b->qwc, &fr); if (!fr) return NULL; }
     V1P_SCOPE(V1P_UNPACK);                         /* (--vif1prof: a chunk's first sight: its codes run, decoded) */
     const uint8_t *bytes = nc_bytes(b);
@@ -1004,16 +1026,9 @@ static CEnt *nc_get(const NcBat *b, const uint32_t *vr, int bones)
         if (w < 0 && d_nv > g_cap_v) w = D_ROOM;
     }
     memcpy(n.vregs, vout, sizeof n.vregs);
-    if (w < 0 && nc_cpuonly) {                     /* (more than BE_CHAR_MAXMAT matrices, weights not convex: every pass
-                                                      skinned here, the chunk decoded again each time) */
-        n.st = 3;
-        *fr = n;
-        g_any = 1;
-        ncs[N_CPUONLY]++;
-        return fr;
-    }
     if (w >= 0) {
         nc_why[w]++;
+        if (w == D_MATS) ncs[N_MATS]++;
         n.st = 2;
         *fr = n;
         g_any = 1;
@@ -1023,12 +1038,14 @@ static CEnt *nc_get(const NcBat *b, const uint32_t *vr, int bones)
                            b->addr, b->qwc, bones, why_name[w]);
         return NULL;
     }
-    if (g_next_id >= CCHAR_MAX_ID || g_next_v + d_nv > g_cap_v) {
+    if (g_next_id >= CCHAR_MAX_ID || g_next_v + d_nv > g_cap_v || nb_next + n.nmat > NB_POOL) {
         g_reset();
         c_find(key, b->addr, b->qwc, &fr);
         if (!fr) return NULL;
     }
     n.st = 1;
+    nb_keep(&n);
+    if (n.ncvx) ncs[N_NCVX]++;
     n.id = g_next_id++;
     n.voff = g_next_v;
     n.nv = d_nv;
@@ -1051,94 +1068,6 @@ static CEnt *nc_get(const NcBat *b, const uint32_t *vr, int bones)
     cnt[K_DEF]++;
     ncs[N_DECB]++;
     return fr;
-}
-
-/* a pass the GPU arena cannot take as it is (a vertex possibly outside the screen box: native2 drops its triangles;
-   the culling strip loop): the chunk decoded again, skinned here, the triangles native2 would draw kept, drawn by
-   render mode 2's vertex shader (native2's GPU form) */
-static VtxN2 nc_vv[MAXE];
-static uint16_t nc_ix[3 * MAXE];
-static int nc_cpu(uint8_t *d, const NcBat *b, const uint32_t *vr, int bones, int kind, const float *pal, int npal, float xs,
-                  uint64_t prim)
-{
-    V1P_SCOPE(V1P_N2SKIN);                         /* (--vif1prof) */
-    const uint8_t *bytes = nc_bytes(b);
-    uint32_t vout[12];
-    CEnt t;
-    memset(&t, 0, sizeof t);
-    nc_dec = 1;
-    int w = bytes && nc_unpack(b, bytes, vr, vout) ? decode(nc_scr, bones, &t) : D_COUNTS;
-    nc_dec = 0;
-    if (w >= 0 || t.nmat > npal) {
-        ncs[N_CPUFAIL]++;
-        return 0;
-    }
-    float M[4][4], box[3];
-    for (int i = 0; i < 4; i++) for (int l = 0; l < 4; l++) M[i][l] = cf(qa(d, 57 + (u32)i)[l]);
-    for (int l = 0; l < 3; l++) box[l] = cf(qa(d, 28)[l]);
-    float zoff = cf(qa(d, 0)[3]);
-    static uint8_t out[MAXE], beh[MAXE];
-    static float sx[MAXE], sy[MAXE];
-    for (u32 v = 0; v < d_nv; v++) {
-        const VtxC *c = &d_v[v];
-        float q[3] = {c->x * xs, c->y, c->z}, nq[3] = {(float)c->nx * xs / 32768.0f, (float)c->ny / 32768.0f, (float)c->nz / 32768.0f};
-        float wt[4] = {bones == 1 ? 1.0f : c->w[0], bones >= 2 ? c->w[1] : 0.0f, bones >= 3 ? c->w[2] : 0.0f, 0.0f};
-        if (bones == 4) wt[3] = 1.0f - c->w[0] - c->w[1] - c->w[2];
-        float sp[3] = {0, 0, 0}, sn[3] = {0, 0, 0};
-        for (int k = 0; k < 4; k++) {
-            if (wt[k] == 0.0f) continue;
-            const float *C = pal + 16 * c->bi[k];
-            for (int l = 0; l < 3; l++) {
-                sp[l] += (C[l] * q[0] + C[4 + l] * q[1] + C[8 + l] * q[2] + C[12 + l]) * wt[k];
-                sn[l] += (C[l] * nq[0] + C[4 + l] * nq[1] + C[8 + l] * nq[2]) * wt[k];
-            }
-        }
-        VtxN2 *o = &nc_vv[v];
-        o->x = sp[0]; o->y = sp[1]; o->z = sp[2]; o->nx = sn[0]; o->ny = sn[1]; o->nz = sn[2];
-        for (int l = 0; l < 4; l++) o->c[l] = (float)c->c[l] * uf(0x3b808083u);
-        o->s = c->s; o->t = c->t;
-        float p[4];
-        for (int l = 0; l < 4; l++) p[l] = ((M[0][l] * sp[0] + M[1][l] * sp[1]) + M[2][l] * sp[2]) + M[3][l];
-        beh[v] = !(p[3] > 0.0f);
-        float r = p[3] != 0.0f ? 1.0f / p[3] : 0.0f, s[3] = {p[0] * r, p[1] * r, p[2] * r + zoff};
-        int o_ = 0;
-        for (int l = 0; l < 3; l++) if (!(s[l] > 0.0f && s[l] < box[l])) o_ = 1;
-        out[v] = (uint8_t)o_;
-        sx[v] = s[0]; sy[v] = s[1];
-    }
-    /* the triangles native2's GPU form draws (m2_vs2_build): per strip entry v (k its place in the loop's group of 4),
-       the ADC word - 0x8000 across a group boundary after an entry outside / culled, mem[33].w after one within the
-       group, else the index table's own -, and no vertex at w <= 0 */
-    u32 sense = ilw(d, 0, 1), adcw = qa(d, 33)[3], n = t.ne, ib = ilw(nc_scr, 75, 3);
-    int cull = (kind & 16) != 0, ni = 0;
-    static uint8_t ov[MAXE];
-    for (u32 v = 0; v < n; v++) {
-        u32 id = d_corner[v];
-        ov[v] = out[id];
-        int k = (int)((v - n) & 3);
-        int cl = 0;
-        if (cull && v >= 2) {                      /* the culling strip loop: the 2D cross product against mem[0].y */
-            u32 a = d_corner[v - 2], bb = d_corner[v - 1];
-            float t1 = sx[a] - sx[id], t2 = sy[bb] - sy[id], t3 = sy[a] - sy[id], t4 = sx[bb] - sx[id];
-            float tt = t1 * t2 - t3 * t4;
-            cl = ((fb_(tt) >> 31) ? 0x80u : 0u) != sense;
-        }
-        int cross = v >= 2 && ((k == 0 && (ov[v - 1] || ov[v - 2] || cl)) || (k == 1 && (ov[v - 2] || cl)));
-        int within = ov[v] || (k >= 1 && v >= 1 && ov[v - 1]) || (k >= 2 && v >= 2 && (ov[v - 2] || cl));
-        u32 aw = cross ? 0x8000u : within ? adcw : qa(nc_scr, ib + v)[3];
-        if (v < 2 || ((aw >> 15) & 1)) continue;
-        u32 a = d_corner[v - 2], bb = d_corner[v - 1];
-        if (beh[a] || beh[bb] || beh[id]) continue;
-        nc_ix[ni++] = (uint16_t)a; nc_ix[ni++] = (uint16_t)bb; nc_ix[ni++] = (uint16_t)id;
-    }
-    ncs[N_CPUP]++;
-    ncs[N_CPUTRI] += (uint64_t)(ni / 3);
-    if (!ni) return 1;
-    BeNative2 u;
-    ff12_native2_uniforms(d, &u);
-    u.par[1] = (kind & 32) ? 1.0f : 0.0f;
-    ff12_to_native_vs2(prim, &u, nc_vv, (int)d_nv, nc_ix, ni);
-    return 1;
 }
 
 static void nc_uniforms(uint8_t *d, BeNative2 *u);
@@ -1169,7 +1098,7 @@ static int nc_bound(uint8_t *d, const CEnt *e, const float *pal, const uint16_t 
     }
     float gl[7][4];
     for (int k = 0; k < e->nmat && k < BE_CHAR_MAXMAT; k++) {
-        if (!e->bused[k]) continue;
+        if (!EBU(e, k)) continue;
         const float *C = pal + 16 * k;
         float (*G)[4];
         u32 j = (u32)k < nm ? ixp[k] : 0xFFFFu;
@@ -1183,12 +1112,12 @@ static int nc_bound(uint8_t *d, const CEnt *e, const float *pal, const uint16_t 
             }
             if (j < 1024) nb_tag[j] = nb_gen;
         }
-        float cx = e->bc[k][0] * xs;
+        float cx = EB(e, k)[0] * xs;
         for (int t = 0; t < 7; t++) {
             const float *g = G[t], *h = nb_h[t];
-            float ab = fabsf(g[0]) * e->be[k][0] + fabsf(g[1]) * e->be[k][1] + fabsf(g[2]) * e->be[k][2];
-            float v = g[0] * cx + g[1] * e->bc[k][1] + g[2] * e->bc[k][2] + g[3] - ab;
-            float err = 1e-5f * (fabsf(g[0] * cx) + fabsf(g[1] * e->bc[k][1]) + fabsf(g[2] * e->bc[k][2]) + fabsf(g[3]) + ab +
+            float ab = fabsf(g[0]) * EB(e, k)[3] + fabsf(g[1]) * EB(e, k)[4] + fabsf(g[2]) * EB(e, k)[5];
+            float v = g[0] * cx + g[1] * EB(e, k)[1] + g[2] * EB(e, k)[2] + g[3] - ab;
+            float err = 1e-5f * (fabsf(g[0] * cx) + fabsf(g[1] * EB(e, k)[1]) + fabsf(g[2] * EB(e, k)[2]) + fabsf(g[3]) + ab +
                                  fabsf(h[0]) + fabsf(h[1]) + fabsf(h[2]) + fabsf(h[3]));
             if (!(v > cmin[t] + err)) {
                 if (!(ff12_ncut_opt() & 1)) return 0;
@@ -1203,7 +1132,7 @@ static int nc_bound(uint8_t *d, const CEnt *e, const float *pal, const uint16_t 
 
 /* the env-mapped strip loop's pass (see nc_bat): its two draws from the arena */
 void ff12_to_gif(int path, const uint8_t *d, uint32_t nq);
-static void nc_env(uint8_t *d, CEnt *e, int bok, const float *pal, int p, int bones, int rn, int gcull)
+static void nc_env(uint8_t *d, CEnt *e, int bok, const float *pal, int p, int bones, int rn, int gcull, const float *clip)
 {
     u32 *m0 = qa(d, 0), *m1 = qa(d, 1);
     float zoff = cf(m0[3]);
@@ -1216,8 +1145,7 @@ static void nc_env(uint8_t *d, CEnt *e, int bok, const float *pal, int p, int bo
     const int sph = ilw(d, 70, 0) == 0;            /* (A: the sphere map when mem[70].x is 0, B the other) */
     const float sv = ilw(d, 70, 1) ? 2.0f : 1.0f, k = cf(qa(d, 2)[0]);
     float skin[4] = {p ? -1.0f : 1.0f, (float)bones, zoff, keep ? 1.0f : 0.0f};
-    if (bok == 0) ncs[N_ENVPART]++;                /* (a vertex possibly outside the box: drawn here all the same) */
-    if (e->st != 1) bok = 2;                       /* (more than BE_CHAR_MAXMAT matrices: not in the arena - never seen) */
+    if (bok == 0) ncs[N_ENVPART]++;                /* (a vertex possibly outside the box: the drop rule on) */
     for (int h = 0; h < 2; h++) {
         if (h) ff12_vif1_nc_kick(0x22);
         uint8_t ad[32];
@@ -1233,7 +1161,7 @@ static void nc_env(uint8_t *d, CEnt *e, int bok, const float *pal, int p, int bo
         u.par[2] = s ? sv : 0.0f;
         u.par[3] = s ? k : 0.0f;
         uint32_t ntex = ff12_nchar_nt_on ? ff12_nchar_ntex((uint64_t)t71[h ? 2 : 0] | (uint64_t)t71[h ? 3 : 1] << 32) : 0;
-        { V1P_SCOPE(V1P_B2); ff12_b2_char(pr, &u, e->id, pal, e->nmat | ((gcull ? (p ? 2 : 1) : 0) << 8), skin, e->nv, e->ni, e->ext, ntex); }
+        { V1P_SCOPE(V1P_B2); ff12_b2_char(pr, &u, e->id, pal, e->nmat | ((gcull ? (p ? 2 : 1) : 0) << 8), skin, e->nv, e->ni, e->ext, ntex, clip); }
         ncs[N_PASSES]++;
         ncs[N_ENV]++;
     }
@@ -1335,12 +1263,17 @@ static void nc_bat(const NcBat *b, const uint16_t *ix, u32 nix)
     ff12_vif1_nc_mscal();
     if (!kind) return;
     if (!e) { ncs[N_LOST]++; return; }
-    int cull = (kind & 16) != 0, rn = (kind & 32) != 0, gpu = ff12_b2_char_ok() && e->st == 1;
-    int gcull = cull && nc_ccull() && (qa(d, 33)[3] & 0x8000u);   /* (adcw without bit 15: the loop culls only across
-                                                      its groups' boundaries - the CPU path) */
-    if (!gpu) ncs[N_NOB2]++;
-    V1P_SCOPE(V1P_N2SETUP);                        /* (--vif1prof: setup, palette, bound; the B2 sends, kicks and CPU
-                                                      passes switch to their own zones) */
+    /* every pass on the GPU: render mode 2's strip loop with the ADC word at mem[33].w (bit 15 in every pass seen) drops
+       a triangle with a corner outside the box or at w <= 0, and the culling loop's back faces: the sub-draw's drop
+       rule (BeCharSub.clip, on when the bound cannot rule such a vertex out) and its back-face cull. Without bit 15
+       the loop drops by a corner's place in its group of 4 (none seen in goldens 2-5): drawn with the same rules,
+       counted loudly (N_ADCX) */
+    int cull = (kind & 16) != 0, rn = (kind & 32) != 0, gpu = ff12_b2_char_ok();
+    const int adc15 = (qa(d, 33)[3] & 0x8000u) != 0;
+    int gcull = cull && nc_ccull();
+    if (cull && !adc15) ncs[N_ADCX]++;
+    V1P_SCOPE(V1P_N2SETUP);                        /* (--vif1prof: setup, palette, bound; the B2 sends and kicks switch
+                                                      to their own zones) */
     nc_setup(d);
     int np = (int16_t)ilw(d, 65, 0) > 0 ? 2 : 1;
     u32 nm = b->vu[11] & 0xFFFF, mb0 = ilw(d, 77, 2), step = 4 * ilw(d, 77, 3);
@@ -1359,11 +1292,11 @@ static void nc_bat(const NcBat *b, const uint16_t *ix, u32 nix)
                     for (int l = 0; l < 4; l++) pal[p][16 * k + 4 * c + l] = cf(qa(d, mb + 4 * (u32)k + (u32)c)[l]);
             }
         }
-        bok[p] = (cull && !gcull) || !gpu ? 0 : nc_bound(d, e, pal[p], ix + (size_t)p * nm, (u32)p * nm + nm <= nix ? nm : 0,
-                                                         p ? -1.0f : 1.0f, cf(qa(d, 0)[p ? 2 : 3]));
-        if ((kind & 64) && !gpu) bok[p] = 0;
+        bok[p] = e->ncvx || !gpu ? 0 : nc_bound(d, e, pal[p], ix + (size_t)p * nm, (u32)p * nm + nm <= nix ? nm : 0,
+                                                p ? -1.0f : 1.0f, cf(qa(d, 0)[p ? 2 : 3]));
+        if (!bok[p] && !cull && !adc15) ncs[N_ADCX]++;
 #ifndef HLE_VITA
-        { static int dbg = -1; if (dbg < 0) dbg = getenv("FF12_NCDBG") ? atoi(getenv("FF12_NCDBG")) : 0;   /* (debug: 1 all-out passes, 2 every pass skinned here) */
+        { static int dbg = -1; if (dbg < 0) dbg = getenv("FF12_NCDBG") ? atoi(getenv("FF12_NCDBG")) : 0;   /* (debug: 1 all-out passes, 2 every pass with the drop rule) */
           if ((dbg & 1) && bok[p] == 2) bok[p] = 0;
           if (dbg & 2) bok[p] = 0; }
 #endif
@@ -1390,12 +1323,13 @@ static void nc_bat(const NcBat *b, const uint16_t *ix, u32 nix)
             memcpy(&m1[0], &mone, 4);
             ff12_vif1_nc_kick(0x22);
         }
-        if (env) { nc_hdv = 0; nc_env(d, e, bok[p], pal[p], p, bones, rn, gcull); continue; }
+        const float clip[4] = {cf(qa(d, 28)[0]), cf(qa(d, 28)[1]), cf(qa(d, 28)[2]), bok[p] ? 0.0f : 1.0f};
+        if (!gpu) ncs[N_NOB2]++;                   /* (no character shader: the GS state as drawn, nothing drawn) */
+        if (env) { nc_hdv = 0; nc_env(d, e, gpu ? bok[p] : 2, pal[p], p, bones, rn, gcull, clip); continue; }
         nc_head(d);
+        if (!gpu) continue;
         if (bok[p] == 2) { ncs[N_OUTP]++; continue; }
-        if (!bok[p] && (nc_cpu(d, b, vr, bones, kind, pal[p], e->nmat, p ? -1.0f : 1.0f, prim) || e->st != 1)) continue;
-        /* (the CPU pass could not read the chunk's bytes - RAM changed under a record in flight, the object being let go:
-           drawn from the arena all the same, a triangle the box test would drop drawn clipped instead) */
+        if (!bok[p]) ncs[N_DROPP]++;
         BeNative2 u;
         u32 *m0 = qa(d, 0), *m1 = qa(d, 1);
         float zoff = cf(m0[3]);
@@ -1404,7 +1338,7 @@ static void nc_bat(const NcBat *b, const uint16_t *ix, u32 nix)
         u.par[1] = rn ? 1.0f : 0.0f;
         float skin[4] = {p ? -1.0f : 1.0f, (float)bones, zoff, keep ? 1.0f : 0.0f};
         uint32_t ntex = ff12_nchar_nt_on ? ff12_nchar_ntex((uint64_t)qa(d, 71)[0] | (uint64_t)qa(d, 71)[1] << 32) : 0;
-        { V1P_SCOPE(V1P_B2); ff12_b2_char(prim, &u, e->id, pal[p], e->nmat | ((gcull ? (p ? 2 : 1) : 0) << 8), skin, e->nv, e->ni, e->ext, ntex); }
+        { V1P_SCOPE(V1P_B2); ff12_b2_char(prim, &u, e->id, pal[p], e->nmat | ((gcull ? (p ? 2 : 1) : 0) << 8), skin, e->nv, e->ni, e->ext, ntex, clip); }
         ncs[N_PASSES]++;
         if (gcull) ncs[N_GCULL]++;
     }
@@ -1505,23 +1439,23 @@ void ff12_ncobj_stats(void)
     static uint64_t last;
     if (!ncs[N_RECS] || hle_frame < last + 600) return;
     last = hle_frame;
-    LOG("NCOBJ f%llu: records %llu, batches %llu (no MSCAL %llu), drawn %llu: GPU passes %llu, all-out passes %llu, CPU-skinned "
-        "passes %llu (%llu triangles, failed %llu); unknown image (run as VIF codes) %llu, chunk lost %llu (RAM changed %llu); chunks: DEFs sent %llu, "
+    LOG("NCOBJ f%llu: records %llu, batches %llu (no MSCAL %llu), drawn %llu: GPU passes %llu, all-out passes %llu, "
+        "passes with the drop rule (a vertex maybe outside) %llu (strip loop without ADC bit 15 %llu); unknown image (run as VIF codes) %llu, chunk lost %llu (RAM changed %llu); chunks: DEFs sent %llu, "
         "decoded from DEF %llu / RAM %llu, not decodable %llu; chain MPGs %llu (held %llu); stale palette slots %llu; no B2 %llu; "
-        "VIF words %llu; chunks drawn on the CPU only %llu; GPU-culled passes %llu; env-mapped draws %llu (a vertex maybe "
+        "VIF words %llu; chunks with weights not convex %llu; GPU-culled passes %llu; env-mapped draws %llu (a vertex maybe "
         "outside: %llu); header items: VU %llu, A+D %llu (the same again, not sent %llu); cached: uniforms %llu, setup %llu; "
         "packet heads the same again, not sent %llu; bound: matrix terms reused %llu\n",
         (unsigned long long)hle_frame, (unsigned long long)ncs[N_RECS], (unsigned long long)ncs[N_BATS],
         (unsigned long long)ncs[N_NOMSC], (unsigned long long)ncs[N_DRAWN], (unsigned long long)ncs[N_PASSES],
-        (unsigned long long)ncs[N_OUTP], (unsigned long long)ncs[N_CPUP], (unsigned long long)ncs[N_CPUTRI],
-        (unsigned long long)ncs[N_CPUFAIL], (unsigned long long)ncs[N_UNKNOWN], (unsigned long long)ncs[N_LOST],
+        (unsigned long long)ncs[N_OUTP], (unsigned long long)ncs[N_DROPP], (unsigned long long)ncs[N_ADCX],
+        (unsigned long long)ncs[N_UNKNOWN], (unsigned long long)ncs[N_LOST],
         (unsigned long long)ncs[N_RAMBAD], (unsigned long long)ncs[N_DEFS], (unsigned long long)ncs[N_DECB],
         (unsigned long long)ncs[N_DECR], (unsigned long long)ncs[N_DECBAD], (unsigned long long)ncs[N_MPG],
         (unsigned long long)ncs[N_MPGSKIP], (unsigned long long)ncs[N_STALEPAL], (unsigned long long)ncs[N_NOB2],
-        (unsigned long long)ncs[N_WORDS], (unsigned long long)ncs[N_CPUONLY], (unsigned long long)ncs[N_GCULL],
+        (unsigned long long)ncs[N_WORDS], (unsigned long long)ncs[N_NCVX], (unsigned long long)ncs[N_GCULL],
         (unsigned long long)ncs[N_ENV], (unsigned long long)ncs[N_ENVPART], (unsigned long long)ncs[N_VUIT], (unsigned long long)ncs[N_ADIT], (unsigned long long)ncs[N_ADSKIP],
         (unsigned long long)ncs[N_UCACHE], (unsigned long long)ncs[N_SCACHE], (unsigned long long)ncs[N_HDSKIP], (unsigned long long)ncs[N_BCACHE]);
     LOG("NCOBJ f%llu: chunks not decodable by reason:", (unsigned long long)hle_frame);
     for (int k = 0; k < D_N; k++) if (nc_why[k]) LOG(" %s %llu", why_name[k], (unsigned long long)nc_why[k]);
-    LOG("; ids %u, arena vertices %u of %u\n", g_next_id, g_next_v, g_cap_v);
+    LOG("; ids %u, arena vertices %u of %u, slot boxes %u of %u (most %u)\n", g_next_id, g_next_v, g_cap_v, nb_next, NB_POOL, nb_high);
 }

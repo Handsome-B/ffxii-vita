@@ -1807,6 +1807,7 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     if (!strcmp(argv[*i], "--nanimpf") && *i + 1 < argc) { extern int ff12_nanim_pf; ff12_nanim_pf = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--ncharx") && *i + 1 < argc) { ff12_ncharx_opt = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--ccull") && *i + 1 < argc) { extern int ff12_ccull_opt; ff12_ccull_opt = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--ncdrop") && *i + 1 < argc) { extern int ff12_ncdrop_opt; ff12_ncdrop_opt = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--cchar") && *i + 1 < argc) { ff12_cchar_opt = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--ccharmb") && *i + 1 < argc) { ff12_cchar_mb = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--cchar3") && *i + 1 < argc) { ff12_cchar3_opt = atoi(argv[++*i]); return 1; }

@@ -4514,7 +4514,7 @@ static uint8_t *cc_base;
 static size_t cc_bytes;
 #define CC_SUB 256
 static BeCharSub ccs[CC_SUB];
-static float ccs_pal[CC_SUB * BE_CHAR_MAXMAT * 16];
+static float ccs_pal[CC_SUB * BE_CHAR_PALAVG * 16];   /* (room checked per record) */
 static int nccs, nccs_pal;
 static uint64_t cnt_cc_def, cnt_cc_reset, cnt_cc_rec, cnt_cc_sub, cnt_cc_miss, cnt_cc_full, cnt_cc_flush;
 /* --cenv (ff12_cenv.h): the environment's cached meshes - their vertices in the back-end's static arena (be_static_mem),
@@ -9521,7 +9521,7 @@ static void gpu_b2_char(const B2Hdr *h, const uint8_t *p, const Key *k, const Ke
     uint32_t ni = 0;
     for (uint32_t j = 0; j < h->pad[0]; j++) ni += sb[j].ni;
     int go_on = !(nbv || !bkey_ok || nkind != 4 || nni + (int)ni > 3 * BATCH_V || nccs + (int)h->pad[0] > CC_SUB ||
-                  nccs_pal + (int)h->pad[1] > CC_SUB * BE_CHAR_MAXMAT * 16 || memcmp(k, &bkey, sizeof *k) ||
+                  nccs_pal + (int)h->pad[1] > CC_SUB * BE_CHAR_PALAVG * 16 || memcmp(k, &bkey, sizeof *k) ||
                   memcmp(k0, &bkr, sizeof *k0) || memcmp(&h->u2, &nun2, sizeof nun2));
     if (!go_on) {
         if ((nbv || nnv) && nkind == 4) tf_split_note(k);   /* (--texfilt's census) */
@@ -9540,6 +9540,7 @@ static void gpu_b2_char(const B2Hdr *h, const uint8_t *p, const Key *k, const Ke
         BeCharSub *c = &ccs[nccs++];
         c->i0 = (uint32_t)nni; c->ni = m->ni; c->nmat = (int)nmat; c->cull = (int)(sb[j].nmat >> 8) & 3;
         memcpy(c->skin, sb[j].skin, sizeof c->skin);
+        memcpy(c->clip, sb[j].clip, sizeof c->clip);
         memcpy(ccs_pal + nccs_pal, pal + sb[j].pal, 64u * nmat);
         c->pal = ccs_pal + nccs_pal;
         nccs_pal += 16 * (int)nmat;
