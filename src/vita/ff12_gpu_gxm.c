@@ -416,7 +416,7 @@ static int tf_mode_(const BeDraw *d, int *p8v)
     *p8v = 0;
     if (!d->filt || d->toff[3] < 0.5f || d->dof || d->shuf || (!d->tex && !d->tex_rt)) return 0;
     int m = (int)d->mode[3], ws = m & 3, wt = (m >> 2) & 3;
-    if (ff12_texfilt & 4) return 2;                /* (diagnostic: the shader's taps always) */
+    if (ff12_texfilt & 4) { tf_wbe = 0; return 2; }   /* (diagnostic: the shader's taps always; why 0: --loudfb's "forced") */
     if (ws == 3 || wt == 3) { tf_wbe = 1; return 2; }
     if ((ws == 0 || wt == 0) && !tf_rep_ok(d)) {
         tf_wbe = d->tex_rt ? 2 : d->rv ? 3 : !d->tex ? 4 : ((d->tex->w & (d->tex->w - 1)) || (d->tex->h & (d->tex->h - 1))) ? 5 :
