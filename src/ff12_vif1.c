@@ -44,6 +44,7 @@ extern const unsigned ff12_vu1_nents __attribute__((weak)), ff12_vu1_nreqs __att
 
 static R5900Ctx vu1;                               /* VU1 registers (its .vu0 member) */
 static uint8_t *micro, *data;                      /* VU1 micro (16 KB) and data (16 KB) memory */
+uint8_t *rt_vu1_micro_mem(void) { return micro; }      /* (host debug: ff12_nfx.c FF12_NFXDUMP) */
 static uint64_t img_hash;
 static int img_dirty = 1;
 uint64_t ff12_vu1_stats[8];                        /* MSCAL, translated runs, skipped, XGKICK, UNPACK qw, MPG,
@@ -151,6 +152,7 @@ FF12_HOT void rt_vu1_xgkick(R5900Ctx *c, uint32_t qw)
     extern void ff12_native2_kick(const uint8_t *data, uint32_t qw);
     extern void ff12_native6e8_kick(const uint8_t *data, uint32_t qw);
     ff12_native_kick(data, qw);                    /* FF12_NATIVE=check */
+    { extern void ff12_nfx_kick(const uint8_t *data, uint32_t qw); ff12_nfx_kick(data, qw); }   /* FF12_NFX=check */
     ff12_native2_kick(data, qw);                   /* FF12_NATIVE2=check */
     ff12_native6e8_kick(data, qw);                 /* FF12_NATIVE6E8=check */
     PZ_SCOPE(path1);                               /* the GS's intake of the packet (apart from the VU1 code) */
@@ -462,7 +464,9 @@ FF12_HOT static void mscal_body(uint32_t addr)
     int nat;
     {
         PZ_SCOPE(native);
-        nat = ff12_native_run(&vu1.vu0, micro, data, img_hash, addr, top, native_kick);
+        extern int ff12_nfx_run(R5900Ctx *c, uint64_t unit, uint64_t img, uint32_t addr, uint8_t *data, void (*kick)(uint32_t qw));
+        nat = lp && ff12_nfx_run(&vu1, lp->id, img_hash, addr, data, native_kick);   /* --nfx: by the translated unit */
+        if (!nat) nat = ff12_native_run(&vu1.vu0, micro, data, img_hash, addr, top, native_kick);
         if (!nat) nat = ff12_native2_run(&vu1.vu0, micro, data, img_hash, addr, native_kick);   /* --native2 */
         if (!nat) nat = ff12_native6e8_run(&vu1, micro, data, img_hash, addr, top, native_kick, lp ? lp->run : NULL);
     }
@@ -506,6 +510,7 @@ FF12_HOT static void mscal_body(uint32_t addr)
                 if (nchk) ff12_native_post(data);
                 if (n2chk) ff12_native2_post(&vu1.vu0, data);
                 if (n6chk) ff12_native6e8_post(&vu1.vu0, data);
+                { extern void ff12_nfx_post(R5900Ctx *c); ff12_nfx_post(&vu1); }   /* FF12_NFX=check */
                 if (capturing && cap_kick3c) {
                     char path[400];
                     const struct { const char *n; const void *p; size_t len; } fl[] = {

@@ -141,7 +141,9 @@
 #define FF12_DEF_TFROWS      0    /* --tfrows       FF12_TFROWS (licboard: a bilinear CLUT-atlas batch holds up to N rows, 2..4,
                                      the sceGxm back-end's P8 view per row; 0: one row a batch) */
 #endif
-#define FF12_DEF_DSTENCIL    0    /* --dstencil     FF12_DSTENCIL (the dest-alpha soft shadows on the GPU's stencil buffer) */
+#define FF12_DEF_DSTENCIL    0    /* --dstencil     FF12_DSTENCIL (the dest-alpha soft shadows on the GPU's stencil buffer; stagefx 2026-11-02:
+                                       stays 0 - device golden 2 fight 64.3 % with 0, 63.7 % with 1 (3 runs each, the run's stencil
+                                       clears); host frames identical either way) */
 #define FF12_DEF_CLUTNAT     0    /* --clutnat      FF12_CLUTNAT (native env batches kept over GS CLUT loads; exact) */
 #define FF12_DEF_GAMESPEED   0    /* --gamespeed N[@F] FF12_GAMESPEED (logic steps per render in the field from vblank F;
                                      a measurement switch: replays desync; work/frameskip/FRAMESKIP.md) */
@@ -243,6 +245,10 @@
 #else
 #define FF12_DEF_N2B4         0    /* --n2b4     FF12_N2B4 (vu1fx: render mode 2's four-matrix skinning images natively; bits 1 plain, 2 renormalising, 4 culling renormalising) */
 #endif
+#define FF12_DEF_NFX          19   /* --nfx      FF12_NFX (stagefx: the effect VU1 programs natively, by translated unit; bits: ff12_nfx.c. 19 = f8ee1c56's
+                                       clipped triangles 1 + E4 2 + 0c40b5e1's sprites 16: the ones faster than the translation on the Vita (device
+                                       VIF1PROF); their translations are not linked on the Vita (pack.toml vita_ldflags). 4 8 32 64 128 256 are exact
+                                       but slower on the Vita (registers kept in memory a step): a choice, the translation stays */
 /* --envsub FF12_ENVSUB (crowd3 2026-11-01): 1 an env (kind 3) record whose key equals the queued batch's joins it as a
    run with its own uniforms (one flush, one draw per run) instead of a flush of its own; 2 also the VIF1 side keeps such
    items in one record (uniform runs after its refs: golden 6 records -70 %); exact (both platforms) */

@@ -1,0 +1,4247 @@
+/* ff12_nfx.c - --nfx: FF12's effect VU1 programs done natively (the port's own code, not a translation of the
+ * microcode; stagefx 2026-11-01).
+ *
+ * The stage-effect producer (fn_0028a7c8, EFFECTS_CENSUS E7: battle abilities, explosions, fire, sparks, heat haze)
+ * and the E4 soft shadows (fn_00383fa0) run translated VU1 programs; the translator's cycle-accurate model makes them
+ * the costliest VU work left on the VIF1 thread (work/census2/CENSUS2.md P1a / P4). Here each program is plain C over
+ * the same VU1 data memory: the same memory writes, the same XGKICKs (the packets, bit for bit), the same registers
+ * left (MAC: the newest FMAC result's flags, as the translation leaves them).
+ *
+ * A program is keyed by the translated unit its (image, entry) resolves to (ff12_vif1.c vu1_find: the unit's id names
+ * the code pieces it requires, so every image that holds the same code - every variant the game uploads - takes the
+ * native path).
+ *   --nfx N (host FF12_NFX; default: ff12_defaults.h): bits choose programs - 1 the polygon-clipping triangle program
+ *          (unit b25ff809, image f8ee1c56: the Remora explosion's particles), ... (the table below); 0 none.
+ *   FF12_NFX=check   every call of a native program runs the translation too: the native run on a copy of VU1
+ *                    memory and registers is compared with it (kicked packets, data memory, VF / VI / ACC / Q / I /
+ *                    clip / MAC). Logged every 50 frames: NFX check ...
+ * The VU arithmetic: ff12_nfx_vu.h. */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include "hle.h"
+#include "ff12_hot.h"
+#include "ff12_defaults.h"
+#include "r5900_rt.h"
+#include "ff12_nfx_vu.h"
+
+typedef void (*NfxKick)(uint32_t qw);
+
+/* ================================================================== unit b25ff809ba022e22 (image f8ee1c56 ...)
+ * Triangles (ST, RGBA, XYZ a vertex) with a per-vertex ADC flag in XYZ.w: each vertex transformed to the screen
+ * (matrix 9-12, ST / Q, colour times the scale at 2 clamped to 0..255), its clip-space position (matrix 4-7) tested;
+ * a vertex outside sets the ADC flag of itself and the next two; a triangle with a drawing vertex goes through a
+ * Sutherland-Hodgman clipper (planes -z +z -x +x -y +y, in ping-pong buffers at 27.x / 28.x) and is kicked as its own
+ * packet (tag 17, double-buffered with 38.x / 39.x). The batch: TOP+0 count, TOP+5 its GIF tag (NLOOP | EOP written
+ * here; the batch is kicked by another entry), the vertices from TOP+6. Entry 0 resets every register first; entry
+ * 0x448 (MSCNT) continues with the next batch. */
+/* The fast form (the same results): the call's constants clamped once (matrices 4-7 and 9-12, the colour scale, the
+ * ST offset: the program reloads them, nothing writes them); a vertex's clip-space transform made once and kept by
+ * the clipper's buffer slot it sits in (the program transforms both ends of every edge on every plane: ~1300
+ * transforms a call in the Remora explosion, ~400 here) - the same arithmetic on the same bits gives the same values;
+ * the registers written once a vertex / an edge with the values the last instruction writing each leaves. */
+static uint64_t b25f_cnt[6];                       /* vertices, triangles clipped, edges, crossings, kicks, empty */
+typedef struct { float a[4], c[4]; u32 code, gen; } B25V;   /* ACC before the last MADD, the result, CLIP judgement */
+static B25V b25_vc[1024];                          /* by the slot's first qw (the buffers 0x35-0xac) */
+static u32 b25_gen = 1;
+typedef struct { float mc[4][4], ms[4][4], scl[4], off[2]; u32 s27[4]; } B25K;
+
+static inline u32 b25_code(const float c[4])
+{
+    u32 x = nv_fb(c[0]), y = nv_fb(c[1]), z = nv_fb(c[2]), w = nv_fb(c[3]);
+    u32 a = (w & 0x7F800000u) ? (w & 0x7FFFFFFFu) : 0x007FFFFFu, r = 0;
+    if ((x & 0x7FFFFFFFu) > a) r |= (x >> 31) ? 2u : 1u;
+    if ((y & 0x7FFFFFFFu) > a) r |= (y >> 31) ? 8u : 4u;
+    if ((z & 0x7FFFFFFFu) > a) r |= (z >> 31) ? 32u : 16u;
+    return r;
+}
+static inline void b25_xf(const float m[4][4], const u32 *p, float acc[4], float out[4])   /* MULA MADDA MADDA MADD */
+{
+    float x = nv_c(p[0]), y = nv_c(p[1]), z = nv_c(p[2]);
+    for (int l = 0; l < 4; l++) {
+        float a = m[0][l] * x;
+        a = a + m[1][l] * y;
+        a = a + m[2][l] * z;
+        acc[l] = a;
+        out[l] = a + m[3][l];
+    }
+}
+static inline void b25_setf(NfxVu *v, int r, const float f[4]) { for (int l = 0; l < 4; l++) v->vf[r][l] = nv_fb(f[l]); }
+static inline void b25_setq(NfxVu *v, int r, const u32 *q) { memcpy(v->vf[r], q, 16); }
+static inline void b25_mac(NfxVu *v, const float f[4]) { for (int l = 0; l < 4; l++) v->mlast[l] = nv_fb(f[l]); v->mmask = 15; v->mset = 1; }
+static inline u32 *b25_q(uint8_t *d, u32 qw) { return nv_m(d, qw); }
+static inline void b25_cpy(uint8_t *d, u32 dst, u32 src) { memcpy(b25_q(d, dst), b25_q(d, src), 16); }
+
+static const B25V *b25_vtx(uint8_t *d, const B25K *k, u32 slot)   /* the slot's transform (made when first wanted) */
+{
+    B25V *e = &b25_vc[slot & 0x3FF];
+    if (e->gen != b25_gen) {
+        b25_xf(k->mc, b25_q(d, slot + 2), e->a, e->c);
+        e->code = b25_code(e->c);
+        e->gen = b25_gen;
+    }
+    return e;
+}
+/* the crossing (subroutines 0x347 .. 0x3eb): P = 19..22, R = 23..26 (raw, cP / cR their clip-space positions) */
+static void b25_isect(NfxVu *v, uint8_t *d, const u32 *P0, const u32 *P1, const u32 *P2, const float cp[4], const u32 *R0,
+                      const u32 *R1, const u32 *R2, const float cr[4], int axis, int neg)
+{
+    b25f_cnt[3]++;
+    float d0[4], d1[4], d2[4], o0[4], o1[4], o2[4], p3[4], s[4];
+    for (int l = 0; l < 4; l++) {
+        d0[l] = nv_c(R0[l]) - nv_c(P0[l]);
+        d1[l] = nv_c(R1[l]) - nv_c(P1[l]);
+        d2[l] = nv_c(R2[l]) - nv_c(P2[l]);
+    }
+    float pw = cp[3], rw = cr[3];
+    if (neg) { v->ireg = 0xBF800000u; pw = pw * -1.0f; rw = rw * -1.0f; }
+    for (int l = 0; l < 3; l++) {
+        p3[l] = nv_uf(nv_fb(cp[l] - pw) & 0x7FFFFFFFu);
+        s[l] = p3[l] + nv_uf(nv_fb(cr[l] - rw) & 0x7FFFFFFFu);
+    }
+    p3[3] = nv_uf(nv_fb(pw) & 0x7FFFFFFFu);
+    nv_div(v, nv_fb(p3[axis]), nv_fb(s[axis]));
+    float t = nv_uf(nv_fb(1.0f * nv_uf(v->q)) & 0x7FFFFFFFu);
+    s[3] = t;
+    for (int l = 0; l < 4; l++) {
+        o0[l] = d0[l] * t + nv_c(P0[l]);
+        o1[l] = d1[l] * t + nv_c(P1[l]);
+        o2[l] = d2[l] * t + nv_c(P2[l]);
+    }
+    b25_setq(v, 20, P0); b25_setq(v, 21, P1); b25_setq(v, 22, P2);
+    b25_setf(v, 23, p3); b25_setf(v, 24, o0); b25_setf(v, 25, o1); b25_setf(v, 26, o2); b25_setf(v, 27, s);
+    b25_mac(v, o2);
+    for (int l = 0; l < 4; l++) {
+        b25_q(d, 19)[l] = nv_fb(o0[l]);
+        b25_q(d, 20)[l] = nv_fb(o1[l]);
+        b25_q(d, 21)[l] = nv_fb(o2[l]);
+    }
+}
+static void b25f_clip_tri(NfxVu *v, uint8_t *d, NfxKick kick, const B25K *k)   /* 0x08b: the triangle in 29..37 */
+{
+    static const struct { u32 both, a, b; int axis, neg; } pl[6] = {
+        {0x820, 0x800, 0x20, 2, 1}, {0x410, 0x400, 0x10, 2, 0}, {0x082, 0x080, 0x02, 0, 1},
+        {0x041, 0x040, 0x01, 0, 0}, {0x208, 0x200, 0x08, 1, 1}, {0x104, 0x100, 0x04, 1, 0}};
+    u32 *vi = v->vi;
+    b25f_cnt[1]++;
+    if (++b25_gen == 0) { memset(b25_vc, 0, sizeof b25_vc); b25_gen = 1; }
+    vi[10] = 3;
+    vi[7] = nv_ilw(d, 27, 0);
+    vi[9] = nv_ilw(d, 28, 0);
+    vi[11] = 0;
+    for (u32 j = 0; j < 9; j++) b25_cpy(d, vi[7] + j, 29 + j);
+    b25_setq(v, 20, b25_q(d, 35)); b25_setq(v, 21, b25_q(d, 36)); b25_setq(v, 22, b25_q(d, 37));
+    for (int j = 0; j < 4; j++) memcpy(v->vf[28 + j], b25_q(d, 4u + (u32)j), 16);
+    for (int p = 0; p < 6; p++) {
+        do {
+            u32 sa = vi[7];
+            vi[8] = 1;
+            b25f_cnt[2]++;
+            if (vi[8] == vi[10]) vi[7] = nv_ilw(d, 27, 0);
+            else vi[7] = (vi[7] + 3) & 0xFFFFu;
+            u32 sb = vi[7];
+            const B25V *A = b25_vtx(d, k, sa), *B = b25_vtx(d, k, sb);
+            const u32 *A0 = b25_q(d, sa), *A1 = b25_q(d, sa + 1), *A2 = b25_q(d, sa + 2);
+            const u32 *B0 = b25_q(d, sb), *B1 = b25_q(d, sb + 1), *B2 = b25_q(d, sb + 2);
+            v->clip = ((((v->clip << 6) | A->code) << 6) | B->code) & 0xFFFFFFu;
+            /* the registers the edge's loads and transforms leave */
+            b25_setq(v, 20, A0); b25_setq(v, 21, A1); b25_setq(v, 22, A2); b25_setf(v, 23, A->c);
+            b25_setq(v, 24, B0); b25_setq(v, 25, B1); b25_setq(v, 26, B2); b25_setf(v, 27, B->c);
+            for (int l = 0; l < 4; l++) v->acc[l] = nv_fb(B->a[l]);
+            b25_mac(v, B->c);
+            vi[1] = (v->clip & pl[p].both) != 0;
+            if (!vi[1]) {
+                memcpy(b25_q(d, vi[9]), A0, 16);
+                memcpy(b25_q(d, vi[9] + 1), A1, 16);
+                memcpy(b25_q(d, vi[9] + 2), A2, 16);
+                B25V *o = &b25_vc[vi[9] & 0x3FF];
+                *o = *A;
+                vi[9] = (vi[9] + 3) & 0xFFFFu;
+                vi[11] = (vi[11] + 1) & 0xFFFFu;
+            } else {
+                vi[1] = (v->clip & pl[p].a) != 0;
+                vi[8] = vi[1];
+                vi[1] = (v->clip & pl[p].b) != 0;
+                vi[8] &= vi[1];
+                if (!vi[8]) {
+                    vi[1] = (v->clip & pl[p].b) != 0;
+                    u32 a0[4], a1[4], a2[4], b0[4], b1[4], b2[4];   /* (19..26 are written: copies) */
+                    memcpy(a0, A0, 16); memcpy(a1, A1, 16); memcpy(a2, A2, 16);
+                    memcpy(b0, B0, 16); memcpy(b1, B1, 16); memcpy(b2, B2, 16);
+                    float ca[4], cb[4];
+                    memcpy(ca, A->c, 16); memcpy(cb, B->c, 16);
+                    if (vi[1]) {                   /* A in, B out: A and the crossing */
+                        memcpy(b25_q(d, 19), a0, 16); memcpy(b25_q(d, 20), a1, 16); memcpy(b25_q(d, 21), a2, 16);
+                        for (int l = 0; l < 4; l++) b25_q(d, 22)[l] = nv_fb(ca[l]);
+                        memcpy(b25_q(d, 23), b0, 16); memcpy(b25_q(d, 24), b1, 16); memcpy(b25_q(d, 25), b2, 16);
+                        for (int l = 0; l < 4; l++) b25_q(d, 26)[l] = nv_fb(cb[l]);
+                        memcpy(b25_q(d, vi[9]), a0, 16); memcpy(b25_q(d, vi[9] + 1), a1, 16); memcpy(b25_q(d, vi[9] + 2), a2, 16);
+                        b25_vc[vi[9] & 0x3FF] = *A;
+                        b25_isect(v, d, a0, a1, a2, ca, b0, b1, b2, cb, pl[p].axis, pl[p].neg);
+                        b25_cpy(d, vi[9] + 3, 19); b25_cpy(d, vi[9] + 4, 20); b25_cpy(d, vi[9] + 5, 21);
+                        b25_setq(v, 20, b25_q(d, 19)); b25_setq(v, 21, b25_q(d, 20)); b25_setq(v, 22, b25_q(d, 21));
+                        b25_vc[(vi[9] + 3) & 0x3FF].gen = 0;
+                        vi[9] = (vi[9] + 6) & 0xFFFFu;
+                        vi[11] = (vi[11] + 2) & 0xFFFFu;
+                        vi[15] = (u32)(0xe3 + 0x66 * p);
+                    } else {                       /* A out, B in: the crossing */
+                        memcpy(b25_q(d, 19), b0, 16); memcpy(b25_q(d, 20), b1, 16); memcpy(b25_q(d, 21), b2, 16);
+                        for (int l = 0; l < 4; l++) b25_q(d, 22)[l] = nv_fb(cb[l]);
+                        memcpy(b25_q(d, 23), a0, 16); memcpy(b25_q(d, 24), a1, 16); memcpy(b25_q(d, 25), a2, 16);
+                        for (int l = 0; l < 4; l++) b25_q(d, 26)[l] = nv_fb(ca[l]);
+                        b25_isect(v, d, b0, b1, b2, cb, a0, a1, a2, ca, pl[p].axis, pl[p].neg);
+                        b25_cpy(d, vi[9], 19); b25_cpy(d, vi[9] + 1, 20); b25_cpy(d, vi[9] + 2, 21);
+                        b25_setq(v, 21, b25_q(d, 19)); b25_setq(v, 22, b25_q(d, 20)); b25_setq(v, 23, b25_q(d, 21));
+                        b25_vc[vi[9] & 0x3FF].gen = 0;
+                        vi[9] = (vi[9] + 3) & 0xFFFFu;
+                        vi[11] = (vi[11] + 1) & 0xFFFFu;
+                        vi[15] = (u32)(0xf7 + 0x66 * p);
+                    }
+                }
+            }
+            vi[10] = (vi[10] - 1) & 0xFFFFu;
+        } while ((int16_t)vi[10] > 0);
+        vi[10] = vi[11];
+        vi[9] = nv_ilw(d, 27, 0);
+        vi[7] = nv_ilw(d, 28, 0);
+        nv_isw(d, 27, 0, vi[7]);
+        nv_isw(d, 28, 0, vi[9]);
+        vi[11] = 0;
+        if (vi[10] == 0) { b25f_cnt[5]++; return; }
+    }
+    /* 0x30a: the polygon to the screen, in place; its tag; kicked when it has 3 vertices or more */
+    vi[8] = vi[10];
+    for (int j = 0; j < 4; j++) memcpy(v->vf[28 + j], b25_q(d, 9u + (u32)j), 16);
+    memcpy(v->vf[27], k->s27, 16);
+    v->vf[26][0] = b25_q(d, 3)[0];
+    v->vf[26][1] = b25_q(d, 3)[1];
+    v->ireg = 0x437F0000u;
+    do {
+        u32 *P0 = b25_q(d, vi[7]), *P1 = b25_q(d, vi[7] + 1), *P2 = b25_q(d, vi[7] + 2);
+        float acc[4], c[4], col[4], sx, sy, sz;
+        sx = nv_c(P0[0]) + k->off[0];
+        sy = nv_c(P0[1]) + k->off[1];
+        b25_xf(k->ms, P2, acc, c);
+        nv_div(v, 0x3F800000u, nv_fb(c[3]));
+        float q = nv_uf(v->q);
+        for (int l = 0; l < 4; l++) c[l] = c[l] * q;
+        sx = sx * q; sy = sy * q; sz = nv_c(P0[2]) * q;
+        for (int l = 0; l < 4; l++) col[l] = nv_c(P1[l]) * k->scl[l];
+        b25_mac(v, col);
+        u32 o[4];
+        for (int l = 0; l < 4; l++) {
+            u32 x = vu0_mini(vu0_max(nv_fb(col[l]), 0u), 0x437F0000u);
+            o[l] = nv_ftoi1(x, 0);
+        }
+        u32 w0 = P0[3];
+        P0[0] = nv_fb(sx); P0[1] = nv_fb(sy); P0[2] = nv_fb(sz); P0[3] = w0;
+        memcpy(P1, o, 16);
+        P2[0] = nv_ftoi1(nv_fb(c[0]), 4); P2[1] = nv_ftoi1(nv_fb(c[1]), 4); P2[2] = nv_ftoi1(nv_fb(c[2]), 4);
+        P2[3] = 0x3F800000u;
+        b25_setq(v, 20, P0); b25_setq(v, 21, P1); b25_setq(v, 22, P2);
+        for (int l = 0; l < 4; l++) v->acc[l] = nv_fb(acc[l]);
+        vi[7] = (vi[7] + 3) & 0xFFFFu;
+        vi[8] = (vi[8] - 1) & 0xFFFFu;
+    } while ((int16_t)vi[8] > 0);
+    vi[7] = (nv_ilw(d, 27, 0) - 1) & 0xFFFFu;
+    memcpy(v->vf[31], b25_q(d, 17), 16);
+    memcpy(b25_q(d, vi[7]), v->vf[31], 16);
+    vi[8] = 0x8000u | vi[10];
+    nv_isw(d, vi[7], 0, vi[8]);
+    vi[10] = (vi[10] - 3) & 0xFFFFu;
+    if ((int16_t)vi[10] >= 0) {
+        b25f_cnt[4]++;
+        kick(vi[7] & 0x3FFu);
+        vi[7] = nv_ilw(d, 27, 0);
+        vi[8] = nv_ilw(d, 28, 0);
+        vi[9] = nv_ilw(d, 38, 0);
+        vi[10] = nv_ilw(d, 39, 0);
+        nv_isw(d, 27, 0, vi[9]);
+        nv_isw(d, 28, 0, vi[10]);
+        nv_isw(d, 38, 0, vi[7]);
+        nv_isw(d, 39, 0, vi[8]);
+    }
+}
+static int b25f_run(NfxVu *restrict v, uint8_t *restrict d, u32 pc, NfxKick kick)
+{
+    u32 *vi = v->vi;
+    if (pc == 0) {                                 /* 0x000: every register 0, the buffers, the setup packet */
+        for (int i = 1; i < 32; i++) memset(v->vf[i], 0, 16);
+        memset(v->mlast, 0, 16);
+        v->mmask = NXYZW;
+        v->mset = 1;
+        for (int i = 1; i < 16; i++) vi[i] = 0;
+        nv_lq(v, 1, NXYZ, d, 8);
+        vi[14] = nv_ilw(d, 1, 3);
+        nv_isw(d, 27, 0, 0x35);
+        nv_isw(d, 28, 0, 0x53);
+        nv_isw(d, 38, 0, 0x71);
+        nv_isw(d, 39, 0, 0x8f);
+        vi[7] = 0xd; vi[9] = 0x8f;
+        kick(vi[7]);
+    } else if (pc != 0x89) return -1;
+    B25K k;                                        /* 2..12 are read only: the call's constants */
+    for (int j = 0; j < 4; j++)
+        for (int l = 0; l < 4; l++) {
+            k.mc[j][l] = nv_c(b25_q(d, 4u + (u32)j)[l]);
+            k.ms[j][l] = nv_c(b25_q(d, 9u + (u32)j)[l]);
+        }
+    for (int l = 0; l < 4; l++) {
+        float f = (float)(int32_t)b25_q(d, 2)[l];
+        k.s27[l] = nv_fb(f);
+        k.scl[l] = f;
+    }
+    k.off[0] = nv_c(b25_q(d, 3)[0]);
+    k.off[1] = nv_c(b25_q(d, 3)[1]);
+    /* 0x02d: the batch */
+    vi[4] = rt_vu1_top & 0x3FFu;
+    vi[3] = nv_ilw(d, vi[4], 0);
+    vi[4] = (vi[4] + 6) & 0xFFFFu;
+    nv_isw(d, 27, 3, vi[14]);
+    nv_isw(d, 28, 3, vi[14]);
+    do {                                           /* 0x032: a vertex */
+        b25f_cnt[0]++;
+        vi[7] = nv_ilw(d, 28, 3);
+        vi[8] = nv_ilw(d, 27, 3);
+        nv_isw(d, 28, 3, vi[8]);
+        vi[8] = nv_ilw(d, vi[4] + 8, 3);
+        nv_isw(d, 27, 3, vi[8]);
+        for (u32 j = 0; j < 6; j++) b25_cpy(d, 29 + j, 32 + j);
+        u32 *I0 = b25_q(d, vi[4]), *I1 = b25_q(d, vi[4] + 1), *I2 = b25_q(d, vi[4] + 2);
+        u32 i0[4], i1[4], i2[4];
+        memcpy(i0, I0, 16); memcpy(i1, I1, 16); memcpy(i2, I2, 16);
+        u32 *m35 = b25_q(d, 35), *m36 = b25_q(d, 36), *m37 = b25_q(d, 37);
+        u32 r2w = m35[3], r4w = m37[3];
+        m35[0] = i0[0]; m35[1] = i0[1]; m35[2] = i0[2];
+        memcpy(m36, i1, 16);
+        m37[0] = i2[0]; m37[1] = i2[1]; m37[2] = i2[2];
+        (void)r4w;
+        float sx = nv_c(i0[0]) + k.off[0], sy = nv_c(i0[1]) + k.off[1];
+        float acc[4], p[4], cacc[4], cp[4], col[4];
+        b25_xf(k.ms, i2, acc, p);
+        nv_div(v, 0x3F800000u, nv_fb(p[3]));
+        float q = nv_uf(v->q);
+        for (int l = 0; l < 4; l++) p[l] = p[l] * q;
+        sx = sx * q; sy = sy * q;
+        float sz = nv_c(i0[2]) * q;
+        for (int l = 0; l < 4; l++) col[l] = nv_c(i1[l]) * k.scl[l];
+        b25_xf(k.mc, i2, cacc, cp);
+        v->clip = ((v->clip << 6) | b25_code(cp)) & 0xFFFFFFu;
+        u32 o3[4], o4[4];
+        for (int l = 0; l < 4; l++) {
+            u32 x = vu0_mini(vu0_max(nv_fb(col[l]), 0u), 0x437F0000u);
+            o3[l] = nv_ftoi1(vu0_mini(vu0_max(x, 0u), 0x437F0000u), 0);
+        }
+        o4[0] = nv_ftoi1(nv_fb(p[0]), 4); o4[1] = nv_ftoi1(nv_fb(p[1]), 4); o4[2] = nv_ftoi1(nv_fb(p[2]), 4); o4[3] = i2[3];
+        I0[0] = nv_fb(sx); I0[1] = nv_fb(sy); I0[2] = nv_fb(sz);
+        memcpy(I1, o3, 16);
+        memcpy(I2, o4, 16);
+        /* the registers the vertex leaves */
+        v->vf[2][0] = nv_fb(sx); v->vf[2][1] = nv_fb(sy); v->vf[2][2] = nv_fb(sz); v->vf[2][3] = r2w;
+        memcpy(v->vf[3], o3, 16);
+        memcpy(v->vf[4], o4, 16);
+        b25_setf(v, 5, cp);
+        v->vf[26][0] = b25_q(d, 3)[0];
+        v->vf[26][1] = b25_q(d, 3)[1];
+        memcpy(v->vf[27], k.s27, 16);
+        for (int j = 0; j < 4; j++) memcpy(v->vf[28 + j], b25_q(d, 4u + (u32)j), 16);
+        for (int l = 0; l < 4; l++) v->acc[l] = nv_fb(cacc[l]);
+        v->ireg = 0x437F0000u;
+        b25_mac(v, cp);
+        vi[1] = (v->clip & 0x3f) != 0;
+        if (vi[1]) {
+            nv_isw(d, vi[4] + 2, 3, vi[14]);
+            nv_isw(d, vi[4] + 5, 3, vi[14]);
+            nv_isw(d, vi[4] + 8, 3, vi[14]);
+        }
+        if (vi[7] != vi[14]) b25f_clip_tri(v, d, kick, &k);
+        vi[4] = (vi[4] + 3) & 0xFFFFu;           /* 0x079 */
+        vi[3] = (vi[3] - 1) & 0xFFFFu;
+    } while ((int16_t)vi[3] > 0);
+    vi[11] = rt_vu1_top & 0x3FFu;                  /* 0x07e: the batch's tag */
+    vi[10] = nv_ilw(d, vi[11], 0);
+    vi[7] = 0x8000u | vi[10];
+    vi[10] = (vi[11] + 5) & 0xFFFFu;
+    nv_isw(d, vi[10], 0, vi[7]);
+    vi[2] = (vi[11] + 2) & 0xFFFFu;
+    return 0x89;
+}
+#ifndef HLE_VITA                                   /* the reference: one helper call an instruction (FF12_NFXREF=1) */
+static uint64_t b25r_cnt[6];                       /* (debug) vertices, triangles clipped, edges, crossings, kicks, empty */
+static void b25r_isect(NfxVu *v, uint8_t *d, int axis, int neg)   /* the subroutines at 0x347 .. 0x3eb */
+{
+    b25r_cnt[3]++;
+    for (int k = 0; k < 8; k++) nv_lq(v, 20 + k, NXYZW, d, 19u + (u32)k);
+    nv_fmac(v, NV_SUB, 24, 24, 20, -1, NXYZW);
+    nv_fmac(v, NV_SUB, 25, 25, 21, -1, NXYZW);
+    nv_fmac(v, NV_SUB, 26, 26, 22, -1, NXYZW);
+    if (neg) {
+        v->ireg = 0xBF800000u;
+        nv_fmac(v, NV_MUL, 23, 23, NV_I, -1, NW);
+        nv_fmac(v, NV_MUL, 27, 27, NV_I, -1, NW);
+    }
+    nv_fmac(v, NV_SUB, 23, 23, 23, 3, NXYZ);
+    nv_fmac(v, NV_SUB, 27, 27, 27, 3, NXYZ);
+    nv_abs(v, 23, 23, NXYZW);
+    nv_abs(v, 27, 27, NXYZW);
+    nv_fmac(v, NV_ADD, 27, 23, 27, -1, NXYZ);
+    nv_div(v, v->vf[23][axis], v->vf[27][axis]);
+    nv_fmac(v, NV_MUL, 27, 0, NV_Q, -1, NW);
+    nv_abs(v, 27, 27, NW);
+    nv_fmac(v, NV_MUL, 24, 24, 27, 3, NXYZW);
+    nv_fmac(v, NV_MUL, 25, 25, 27, 3, NXYZW);
+    nv_fmac(v, NV_MUL, 26, 26, 27, 3, NXYZW);
+    nv_fmac(v, NV_ADD, 24, 24, 20, -1, NXYZW);
+    nv_fmac(v, NV_ADD, 25, 25, 21, -1, NXYZW);
+    nv_fmac(v, NV_ADD, 26, 26, 22, -1, NXYZW);
+    nv_sq(v, 24, NXYZW, d, 19);
+    nv_sq(v, 25, NXYZW, d, 20);
+    nv_sq(v, 26, NXYZW, d, 21);
+}
+static inline void b25r_xf(NfxVu *v, int dst, int src)            /* dst = (vf28..31) * src.xyz1 */
+{
+    nv_fmac(v, NV_MUL, NV_ACC, 28, src, 0, NXYZW);
+    nv_fmac(v, NV_MADD, NV_ACC, 29, src, 1, NXYZW);
+    nv_fmac(v, NV_MADD, NV_ACC, 30, src, 2, NXYZW);
+    nv_fmac(v, NV_MADD, dst, 31, 0, 3, NXYZW);
+}
+static void b25r_clip_tri(NfxVu *v, uint8_t *d, NfxKick kick)      /* 0x08b: the triangle in 29..37 */
+{
+    static const struct { u32 both, a, b; int axis, neg; } pl[6] = {
+        {0x820, 0x800, 0x20, 2, 1}, {0x410, 0x400, 0x10, 2, 0}, {0x082, 0x080, 0x02, 0, 1},
+        {0x041, 0x040, 0x01, 0, 0}, {0x208, 0x200, 0x08, 1, 1}, {0x104, 0x100, 0x04, 1, 0}};
+    u32 *vi = v->vi;
+    b25r_cnt[1]++;
+    vi[10] = 3;
+    for (int k = 0; k < 4; k++) nv_lq(v, 28 + k, NXYZW, d, 4u + (u32)k);
+    vi[7] = nv_ilw(d, 27, 0);
+    vi[9] = nv_ilw(d, 28, 0);
+    vi[11] = 0;
+    for (u32 k = 0; k < 3; k++) {
+        nv_lq(v, 20, NXYZW, d, 29 + 3 * k);
+        nv_lq(v, 21, NXYZW, d, 30 + 3 * k);
+        nv_lq(v, 22, NXYZW, d, 31 + 3 * k);
+        nv_sq(v, 20, NXYZW, d, vi[7] + 3 * k);
+        nv_sq(v, 21, NXYZW, d, vi[7] + 3 * k + 1);
+        nv_sq(v, 22, NXYZW, d, vi[7] + 3 * k + 2);
+    }
+    for (int p = 0; p < 6; p++) {
+        do {
+            nv_lq(v, 20, NXYZW, d, vi[7]);
+            nv_lq(v, 21, NXYZW, d, vi[7] + 1);
+            nv_lq(v, 22, NXYZW, d, vi[7] + 2);
+            vi[8] = 1;
+            b25r_cnt[2]++;
+            if (vi[8] == vi[10]) vi[7] = nv_ilw(d, 27, 0);
+            else vi[7] = (vi[7] + 3) & 0xFFFFu;
+            nv_lq(v, 24, NXYZW, d, vi[7]);
+            nv_lq(v, 25, NXYZW, d, vi[7] + 1);
+            nv_lq(v, 26, NXYZW, d, vi[7] + 2);
+            b25r_xf(v, 23, 22);
+            b25r_xf(v, 27, 26);
+            nv_clip(v, 23, 23);
+            nv_clip(v, 27, 27);
+            vi[1] = (v->clip & pl[p].both) != 0;
+            if (!vi[1]) {
+                nv_sq(v, 20, NXYZW, d, vi[9]);
+                nv_sq(v, 21, NXYZW, d, vi[9] + 1);
+                nv_sq(v, 22, NXYZW, d, vi[9] + 2);
+                vi[9] = (vi[9] + 3) & 0xFFFFu;
+                vi[11] = (vi[11] + 1) & 0xFFFFu;
+            } else {
+                vi[1] = (v->clip & pl[p].a) != 0;
+                vi[8] = vi[1];
+                vi[1] = (v->clip & pl[p].b) != 0;
+                vi[8] &= vi[1];
+                if (!vi[8]) {
+                    vi[1] = (v->clip & pl[p].b) != 0;
+                    nv_sq(v, 20, NXYZW, d, 19);
+                    if (vi[1]) {                   /* A in, B out: A and the crossing */
+                        for (int k = 1; k < 8; k++) nv_sq(v, 20 + k, NXYZW, d, 19u + (u32)k);
+                        nv_sq(v, 20, NXYZW, d, vi[9]);
+                        nv_sq(v, 21, NXYZW, d, vi[9] + 1);
+                        nv_sq(v, 22, NXYZW, d, vi[9] + 2);
+                        b25r_isect(v, d, pl[p].axis, pl[p].neg);
+                        nv_lq(v, 20, NXYZW, d, 19);
+                        nv_lq(v, 21, NXYZW, d, 20);
+                        nv_lq(v, 22, NXYZW, d, 21);
+                        nv_sq(v, 20, NXYZW, d, vi[9] + 3);
+                        nv_sq(v, 21, NXYZW, d, vi[9] + 4);
+                        nv_sq(v, 22, NXYZW, d, vi[9] + 5);
+                        vi[9] = (vi[9] + 6) & 0xFFFFu;
+                        vi[11] = (vi[11] + 2) & 0xFFFFu;
+                        vi[15] = (u32)(0xe3 + 0x66 * p);
+                    } else {                       /* A out, B in: the crossing */
+                        for (int k = 0; k < 4; k++) nv_sq(v, 20 + k, NXYZW, d, 23u + (u32)k);
+                        for (int k = 0; k < 4; k++) nv_sq(v, 24 + k, NXYZW, d, 19u + (u32)k);
+                        b25r_isect(v, d, pl[p].axis, pl[p].neg);
+                        nv_lq(v, 21, NXYZW, d, 19);
+                        nv_lq(v, 22, NXYZW, d, 20);
+                        nv_lq(v, 23, NXYZW, d, 21);
+                        nv_sq(v, 21, NXYZW, d, vi[9]);
+                        nv_sq(v, 22, NXYZW, d, vi[9] + 1);
+                        nv_sq(v, 23, NXYZW, d, vi[9] + 2);
+                        vi[9] = (vi[9] + 3) & 0xFFFFu;
+                        vi[11] = (vi[11] + 1) & 0xFFFFu;
+                        vi[15] = (u32)(0xf7 + 0x66 * p);
+                    }
+                }
+            }
+            vi[10] = (vi[10] - 1) & 0xFFFFu;
+        } while ((int16_t)vi[10] > 0);
+        vi[10] = vi[11];
+        vi[9] = nv_ilw(d, 27, 0);
+        vi[7] = nv_ilw(d, 28, 0);
+        nv_isw(d, 27, 0, vi[7]);
+        nv_isw(d, 28, 0, vi[9]);
+        vi[11] = 0;
+        if (vi[10] == 0) { b25r_cnt[5]++; return; }
+    }
+    /* 0x30a: the polygon to the screen, in place; its tag; kicked when it has 3 vertices or more */
+    vi[8] = vi[10];
+    for (int k = 0; k < 4; k++) nv_lq(v, 28 + k, NXYZW, d, 9u + (u32)k);
+    nv_lq(v, 27, NXYZW, d, 2);
+    nv_itof(v, 27, 27, 0, NXYZW);
+    nv_lq(v, 26, NXY, d, 3);
+    do {
+        nv_lq(v, 20, NXYZW, d, vi[7]);
+        nv_lq(v, 21, NXYZW, d, vi[7] + 1);
+        nv_lq(v, 22, NXYZW, d, vi[7] + 2);
+        nv_fmac(v, NV_ADD, 20, 20, 26, -1, NXY);
+        b25r_xf(v, 22, 22);
+        nv_div(v, v->vf[0][3], v->vf[22][3]);
+        nv_fmac(v, NV_MUL, 22, 22, NV_Q, -1, NXYZW);
+        nv_fmac(v, NV_MUL, 20, 20, NV_Q, -1, NXYZ);
+        nv_fmac(v, NV_MUL, 21, 21, 27, -1, NXYZW);
+        nv_ftoi(v, 22, 22, 4, NXYZ);
+        nv_minmax(v, 1, 21, 21, 0, 0, NXYZW);
+        v->ireg = 0x437F0000u;
+        nv_minmax(v, 0, 21, 21, NV_I, -1, NXYZW);
+        nv_ftoi(v, 21, 21, 0, NXYZW);
+        v->vf[22][3] = 0x3F800000u;
+        nv_sq(v, 20, NXYZW, d, vi[7]);
+        nv_sq(v, 21, NXYZW, d, vi[7] + 1);
+        nv_sq(v, 22, NXYZW, d, vi[7] + 2);
+        vi[7] = (vi[7] + 3) & 0xFFFFu;
+        vi[8] = (vi[8] - 1) & 0xFFFFu;
+    } while ((int16_t)vi[8] > 0);
+    vi[7] = (nv_ilw(d, 27, 0) - 1) & 0xFFFFu;
+    nv_lq(v, 31, NXYZW, d, 17);
+    nv_sq(v, 31, NXYZW, d, vi[7]);
+    vi[8] = 0x8000u | vi[10];
+    nv_isw(d, vi[7], 0, vi[8]);
+    vi[10] = (vi[10] - 3) & 0xFFFFu;
+    if ((int16_t)vi[10] >= 0) {
+        b25r_cnt[4]++;
+        kick(vi[7] & 0x3FFu);
+        vi[7] = nv_ilw(d, 27, 0);
+        vi[8] = nv_ilw(d, 28, 0);
+        vi[9] = nv_ilw(d, 38, 0);
+        vi[10] = nv_ilw(d, 39, 0);
+        nv_isw(d, 27, 0, vi[9]);
+        nv_isw(d, 28, 0, vi[10]);
+        nv_isw(d, 38, 0, vi[7]);
+        nv_isw(d, 39, 0, vi[8]);
+    }
+}
+static int b25r_run(NfxVu *v, uint8_t *d, u32 pc, NfxKick kick)
+{
+    u32 *vi = v->vi;
+    if (pc == 0) {                                 /* 0x000: every register 0, the buffers, the setup packet */
+        for (int i = 1; i < 32; i++) memset(v->vf[i], 0, 16);
+        memset(v->mlast, 0, 16);
+        v->mmask = NXYZW;
+        v->mset = 1;
+        for (int i = 1; i < 16; i++) vi[i] = 0;
+        nv_lq(v, 1, NXYZ, d, 8);
+        vi[14] = nv_ilw(d, 1, 3);
+        vi[7] = 0x35; vi[9] = 0x53;
+        nv_isw(d, 27, 0, vi[7]);
+        nv_isw(d, 28, 0, vi[9]);
+        vi[7] = 0x71; vi[9] = 0x8f;
+        nv_isw(d, 38, 0, vi[7]);
+        nv_isw(d, 39, 0, vi[9]);
+        vi[7] = 0xd;
+        kick(vi[7]);
+    } else if (pc != 0x89) return -1;
+    /* 0x02d: the batch */
+    vi[4] = rt_vu1_top & 0x3FFu;
+    vi[3] = nv_ilw(d, vi[4], 0);
+    vi[4] = (vi[4] + 6) & 0xFFFFu;
+    nv_isw(d, 27, 3, vi[14]);
+    nv_isw(d, 28, 3, vi[14]);
+    do {                                           /* 0x032: a vertex */
+        b25r_cnt[0]++;
+        vi[7] = nv_ilw(d, 28, 3);
+        vi[8] = nv_ilw(d, 27, 3);
+        nv_isw(d, 28, 3, vi[8]);
+        vi[8] = nv_ilw(d, vi[4] + 8, 3);
+        nv_isw(d, 27, 3, vi[8]);
+        for (u32 k = 0; k < 6; k += 3) {
+            nv_lq(v, 2, NXYZW, d, 32 + k);
+            nv_lq(v, 3, NXYZW, d, 33 + k);
+            nv_lq(v, 4, NXYZW, d, 34 + k);
+            nv_sq(v, 2, NXYZW, d, 29 + k);
+            nv_sq(v, 3, NXYZW, d, 30 + k);
+            nv_sq(v, 4, NXYZW, d, 31 + k);
+        }
+        nv_lq(v, 2, NXYZ, d, vi[4]);
+        nv_lq(v, 3, NXYZW, d, vi[4] + 1);
+        nv_lq(v, 4, NXYZ, d, vi[4] + 2);
+        nv_sq(v, 2, NXYZW, d, 35);
+        nv_sq(v, 3, NXYZW, d, 36);
+        nv_sq(v, 4, NXYZW, d, 37);
+        nv_lq(v, 27, NXYZW, d, 2);
+        nv_itof(v, 27, 27, 0, NXYZW);
+        nv_lq(v, 26, NXY, d, 3);
+        nv_fmac(v, NV_ADD, 2, 2, 26, -1, NXY);
+        for (int k = 0; k < 4; k++) nv_lq(v, 28 + k, NXYZW, d, 9u + (u32)k);
+        b25r_xf(v, 4, 4);
+        nv_div(v, v->vf[0][3], v->vf[4][3]);
+        nv_fmac(v, NV_MUL, 4, 4, NV_Q, -1, NXYZW);
+        nv_fmac(v, NV_MUL, 2, 2, NV_Q, -1, NXYZ);
+        nv_fmac(v, NV_MUL, 3, 3, 27, -1, NXYZW);
+        nv_minmax(v, 1, 3, 3, 0, 0, NXYZW);
+        v->ireg = 0x437F0000u;
+        nv_minmax(v, 0, 3, 3, NV_I, -1, NXYZW);
+        nv_lq(v, 4, NW, d, vi[4] + 2);
+        for (int k = 0; k < 4; k++) nv_lq(v, 28 + k, NXYZW, d, 4u + (u32)k);
+        nv_lq(v, 5, NXYZ, d, vi[4] + 2);
+        b25r_xf(v, 5, 5);
+        nv_clip(v, 5, 5);
+        nv_ftoi(v, 4, 4, 4, NXYZ);
+        nv_minmax(v, 1, 3, 3, 0, 0, NXYZW);
+        nv_minmax(v, 0, 3, 3, NV_I, -1, NXYZW);
+        nv_ftoi(v, 3, 3, 0, NXYZW);
+        nv_sq(v, 2, NXYZ, d, vi[4]);
+        nv_sq(v, 3, NXYZW, d, vi[4] + 1);
+        nv_sq(v, 4, NXYZW, d, vi[4] + 2);
+        vi[1] = (v->clip & 0x3f) != 0;
+        if (vi[1]) {
+            nv_isw(d, vi[4] + 2, 3, vi[14]);
+            nv_isw(d, vi[4] + 5, 3, vi[14]);
+            nv_isw(d, vi[4] + 8, 3, vi[14]);
+        }
+        if (vi[7] != vi[14]) b25r_clip_tri(v, d, kick);
+        vi[4] = (vi[4] + 3) & 0xFFFFu;           /* 0x079 */
+        vi[3] = (vi[3] - 1) & 0xFFFFu;
+    } while ((int16_t)vi[3] > 0);
+    vi[11] = rt_vu1_top & 0x3FFu;                  /* 0x07e: the batch's tag */
+    vi[10] = nv_ilw(d, vi[11], 0);
+    vi[7] = 0x8000u | vi[10];
+    vi[10] = (vi[11] + 5) & 0xFFFFu;
+    nv_isw(d, vi[10], 0, vi[7]);
+    vi[2] = (vi[11] + 2) & 0xFFFFu;
+    return 0x89;
+}
+
+#endif
+
+/* ================================================================== unit ccf50b3f76ea638c (E4: 68da417e, e36a7533,
+ * f658131a ...) - the soft shadow of an object (fn_00383fa0): rings of points around a centre (count 3.x, the start
+ * angle and step from 2.w / 3.x and 4.y), scaled per ring, drawn as strips between rings (subroutine 0x078: ring 100
+ * against ring 200) and as strips across one ring (0x0d3: a disc), each vertex transformed (matrix 11-14, 1/w), its
+ * triangle's facing (OPMULA / OPMSUB) and a box test against 2 (a vertex outside the box ends the program: E bits at
+ * 0x0c8 / 0x0fc / 0x137, continued by MSCNT at 0x0ca / 0x0fe / 0x139); kicked by 0x13f into a double buffer at
+ * 0x12c / 0x258 (tags at 0 / 1). Passes: the outer ring, the disc twice, then per ring step (3.y) a strip pair with the
+ * colour of 8 faded by 4.w and the scale stepped by 4.x (x 1.2 a step). */
+static void e4_xf(NfxVu *v, int r)                 /* ring point -> screen: x, z scaled by vf15.x, + vf06, M, 1/w */
+{
+    nv_fmac(v, NV_MUL, r, r, 15, 0, NX | NZ);
+    nv_fmac(v, NV_ADD, r, r, 6, -1, NXYZ);
+    nv_fmac(v, NV_MUL, NV_ACC, 7, r, 0, NXYZW);
+    nv_fmac(v, NV_MADD, NV_ACC, 8, r, 1, NXYZW);
+    nv_fmac(v, NV_MADD, NV_ACC, 9, r, 2, NXYZW);
+    nv_fmac(v, NV_MADD, r, 10, r, 3, NXYZW);
+}
+static inline void e4_box(NfxVu *v, int a, int b, u32 *s0, u32 *s1, u32 *s2, u32 *s3)   /* sub.xyz vf00: 4 MACs */
+{
+    nv_fmac(v, NV_SUB, 0, 1, a, -1, NXYZ); *s0 = nv_mac(v);
+    nv_fmac(v, NV_SUB, 0, 1, b, -1, NXYZ); *s1 = nv_mac(v);
+    nv_fmac(v, NV_SUB, 0, a, 0, -1, NXYZ); *s2 = nv_mac(v);
+    nv_fmac(v, NV_SUB, 0, b, 0, -1, NXYZ); *s3 = nv_mac(v);
+}
+static inline void e4_sqi(NfxVu *v, uint8_t *d, int fs) { nv_sq(v, fs, NXYZW, d, v->vi[2]); v->vi[2] = (v->vi[2] + 1) & 0xFFFFu; }
+
+/* ================================================================== the shared angle routines (E4's 0x14d / 0x15d,
+ * 0c40b5e1's 0x13e / 0x14e, 06426683's 0x044 / 0x054 - the same code), the fast form (the same results) */
+static void lib_anorm_f(NfxVu *v)                  /* vf25.x into [-pi, pi) */
+{
+    u32 *vi = v->vi;
+    float x = nv_c(v->vf[25][0]);
+    u32 s = nv_fb(x - 0.0f) >> 31;
+    vi[12] = 0x80;
+    float c21 = 0.0f + nv_uf(0x3E22F983u), c23 = 0.0f + nv_uf(0x40C90FDBu);
+    vi[13] = vi[12] & (s << 7);
+    u32 I = vi[13] ? 0xC0490FDBu : 0x40490FDBu;
+    float fi = nv_uf(I);
+    float x24 = x + fi, ax = x + fi;
+    float x22 = x24 * c21;
+    u32 i22 = nv_ftoi1(nv_fb(x22), 0);
+    float f22 = (float)(int32_t)i22;
+    float x25 = ax - f22 * c23;
+    x25 = x25 - fi;
+    v->ireg = I;
+    v->vf[21][0] = nv_fb(c21); v->vf[23][0] = nv_fb(c23); v->vf[24][0] = nv_fb(x24);
+    v->vf[22][0] = nv_fb(f22); v->vf[25][0] = nv_fb(x25);
+    v->acc[0] = nv_fb(ax);
+    v->mlast[0] = nv_fb(x25); v->mmask = NX; v->mset = 1;
+}
+static void lib_sincos_f(NfxVu *v)                 /* (cos, sin) of vf25.x into vf26.xy */
+{
+    u32 *vi = v->vi;
+    float x = nv_c(v->vf[25][0]);
+    float y26 = 0.0f + x;
+    u32 m15e = nv_fb(x - nv_uf(0xBFC90FD8u)) >> 31, m15f = nv_fb(x - 0.0f) >> 31, m160 = nv_fb(x - nv_uf(0x3FC90FDBu)) >> 31;
+    float y24 = y26 * -1.0f, x24 = x * -1.0f, x26 = x + 0.0f;
+    vi[12] = 0x80;
+    vi[13] = vi[12] & (m15e << 7);
+    vi[14] = vi[12] & (m15f << 7);
+    vi[12] = vi[12] & (m160 << 7);
+    const float pi = nv_uf(0x40490FDBu), hp = nv_uf(0x3FC90FDBu);
+    if (vi[13]) { x26 = x24 - pi; y26 = y26 + hp; }
+    else if (vi[14]) y26 = y26 + hp;
+    else if (vi[12]) y26 = y24 + hp;
+    else { y26 = y24 + hp; x26 = x24 + pi; }
+    float a[2] = {x26, y26}, p20[2], p24[2], p21[2], ac[2], r[2];
+    for (int l = 0; l < 2; l++) {
+        p20[l] = a[l] * a[l];
+        ac[l] = a[l] * 1.0f;
+        p24[l] = p20[l] * a[l];
+        p21[l] = p24[l] * p20[l];
+        ac[l] = ac[l] + p24[l] * nv_uf(0xBE2AAAA4u);
+        p24[l] = p21[l] * p20[l];
+        ac[l] = ac[l] + p21[l] * nv_uf(0x3C08873Eu);
+        p21[l] = p24[l] * p20[l];
+        ac[l] = ac[l] + p24[l] * nv_uf(0xB94FB21Fu);
+        r[l] = ac[l] + p21[l] * nv_uf(0x362E9C14u);
+    }
+    v->ireg = 0x362E9C14u;
+    for (int l = 0; l < 2; l++) {
+        v->vf[20][l] = nv_fb(p20[l]); v->vf[21][l] = nv_fb(p21[l]); v->vf[24][l] = nv_fb(p24[l]);
+        v->vf[26][l] = nv_fb(r[l]); v->acc[l] = nv_fb(ac[l]); v->mlast[l] = nv_fb(r[l]);
+    }
+    v->mmask = NXY; v->mset = 1;
+}
+
+/* the fast form of the strip loops (0x095 and 0x103; the same results): the subroutine's constants clamped once,
+   a point's arithmetic on floats, the registers written once an iteration (the values each one's last writer leaves) */
+typedef struct { float f15, v6[3], m[4][4], b1[3]; } E4K;
+static void e4k_load(const NfxVu *v, E4K *k)
+{
+    k->f15 = nv_c(v->vf[15][0]);
+    for (int l = 0; l < 3; l++) { k->v6[l] = nv_c(v->vf[6][l]); k->b1[l] = nv_c(v->vf[1][l]); }
+    for (int j = 0; j < 4; j++) for (int l = 0; l < 4; l++) k->m[j][l] = nv_c(v->vf[7 + j][l]);
+}
+static inline void e4_pt(const E4K *k, const u32 *P, float acc[4], float r[4])   /* MULbc.xz ADD.xyz, MULA..MADD */
+{
+    float x = nv_c(P[0]) * k->f15, z = nv_c(P[2]) * k->f15;
+    x = x + k->v6[0];
+    float y = nv_c(P[1]) + k->v6[1];
+    z = z + k->v6[2];
+    float w = nv_c(P[3]);
+    for (int l = 0; l < 4; l++) {
+        float a = k->m[0][l] * x;
+        a = a + k->m[1][l] * y;
+        a = a + k->m[2][l] * z;
+        acc[l] = a;
+        r[l] = a + k->m[3][l] * w;
+    }
+}
+static inline u32 e4_sgn(float a, float b)         /* the sign bits (0xe0) of SUB.xyz's MAC: lane l -> bit 7 - l */
+{
+    return (nv_fb(a - b) >> 31);
+}
+/* one iteration's arithmetic: P, R -> vf29 / vf30 (the screen points), the facing of the strip's last triangle (MAC z
+   sign of OPMSUB) and the box test; the registers left as the microcode leaves them after its last FMAC */
+static void e4_pair(NfxVu *v, const E4K *k, const u32 *P, const u32 *R, u32 *face, u32 *s0, u32 *s1, u32 *s2, u32 *s3)
+{
+    float a29[4], r29[4], a30[4], r30[4], p27[4], p28[4], ac[3], o[3];
+    e4_pt(k, P, a29, r29);
+    nv_div(v, 0x3F800000u, nv_fb(r29[3]));
+    float q = nv_uf(v->q);
+    e4_pt(k, R, a30, r30);
+    for (int l = 0; l < 4; l++) r29[l] = r29[l] * q;
+    nv_div(v, 0x3F800000u, nv_fb(r30[3]));
+    q = nv_uf(v->q);
+    for (int l = 0; l < 4; l++) r30[l] = r30[l] * q;
+    for (int l = 0; l < 4; l++) { p27[l] = nv_c(v->vf[27][l]); p28[l] = nv_c(v->vf[28][l]); }
+    p27[0] = p27[0] - r29[0]; p27[1] = p27[1] - r29[1];
+    p28[0] = r30[0] - r29[0]; p28[1] = r30[1] - r29[1];
+    ac[0] = p27[1] * p28[2]; ac[1] = p27[2] * p28[0]; ac[2] = p27[0] * p28[1];
+    o[0] = ac[0] - p28[1] * p27[2]; o[1] = ac[1] - p28[2] * p27[0]; o[2] = ac[2] - p28[0] * p27[1];
+    (void)o[0]; (void)o[1];
+    *face = (nv_fb(o[2]) >> 31) << 5;
+    u32 a = 0, b = 0, c = 0, e = 0;
+    for (int l = 0; l < 3; l++) {
+        a |= e4_sgn(k->b1[l], r29[l]) << (7 - l);
+        b |= e4_sgn(k->b1[l], r30[l]) << (7 - l);
+        c |= e4_sgn(r29[l], 0.0f) << (7 - l);
+        e |= e4_sgn(r30[l], 0.0f) << (7 - l);
+    }
+    *s0 = a; *s1 = b; *s2 = c; *s3 = e;
+    for (int l = 0; l < 4; l++) {
+        v->vf[27][l] = nv_fb(r29[l]);
+        v->vf[28][l] = nv_fb(r30[l]);
+        v->vf[29][l] = nv_ftoi1(nv_fb(r29[l]), 4);
+        v->vf[30][l] = nv_ftoi1(nv_fb(r30[l]), 4);
+    }
+    v->acc[0] = nv_fb(ac[0]); v->acc[1] = nv_fb(ac[1]); v->acc[2] = nv_fb(ac[2]); v->acc[3] = nv_fb(a30[3]);
+    for (int l = 0; l < 3; l++) v->mlast[l] = nv_fb(r30[l] - 0.0f);
+    v->mmask = NXYZ;
+    v->mset = 1;
+}
+static void e4_it078(NfxVu *v, uint8_t *d, const E4K *k)   /* 0x095 .. 0x0c6 */
+{
+    u32 *vi = v->vi, face, s0, s1, s2, s3;
+    vi[5] = (vi[5] - 1) & 0xFFFFu;
+    e4_pair(v, k, nv_m(d, 100 + vi[4]), nv_m(d, 200 + vi[4]), &face, &s0, &s1, &s2, &s3);
+    vi[10] = 0x20;
+    vi[11] = vi[10] & face;
+    vi[10] = 0xe0;
+    vi[6] = s0; vi[13] = s1; vi[7] = s2; vi[14] = s3;
+    vi[6] = (vi[6] + vi[7]) & 0xFFFFu;
+    vi[13] = (vi[13] + vi[14]) & 0xFFFFu;
+    vi[6] = (vi[6] + vi[13]) & 0xFFFFu;
+    memcpy(nv_m(d, vi[2]), v->vf[14], 16);
+    vi[2] = (vi[2] + 1) & 0xFFFFu;
+    memcpy(nv_m(d, vi[2]), v->vf[29], 16);
+    memcpy(nv_m(d, vi[2] + 1), v->vf[30], 16);
+    vi[3] = (vi[3] + 1) & 0xFFFFu;
+    if (vi[11] == vi[12]) {
+        nv_m(d, vi[2])[3] = v->vf[11][3];
+        nv_m(d, vi[2] + 1)[3] = v->vf[11][3];
+    }
+}
+static void e4_it103(NfxVu *v, uint8_t *d, const E4K *k)   /* 0x103 .. 0x135 */
+{
+    u32 *vi = v->vi, face, s0, s1, s2, s3;
+    vi[5] = (vi[5] - 2) & 0xFFFFu;
+    vi[3] = (vi[3] + 2) & 0xFFFFu;
+    e4_pair(v, k, nv_m(d, vi[4]), nv_m(d, vi[10]), &face, &s0, &s1, &s2, &s3);
+    vi[11] = 0x20 & face;
+    vi[14] = 0xe0;
+    vi[6] = s0; vi[13] = s1; vi[7] = s2; vi[14] = s3;
+    vi[6] = (vi[6] + vi[7]) & 0xFFFFu;
+    vi[13] = (vi[13] + vi[14]) & 0xFFFFu;
+    vi[6] = (vi[6] + vi[13]) & 0xFFFFu;
+    memcpy(nv_m(d, vi[2]), v->vf[14], 16);
+    memcpy(nv_m(d, vi[2] + 2), v->vf[14], 16);
+    memcpy(nv_m(d, vi[2] + 1), v->vf[29], 16);
+    memcpy(nv_m(d, vi[2] + 3), v->vf[30], 16);
+    if (vi[11] == vi[12]) {
+        nv_m(d, vi[2] + 1)[3] = v->vf[11][3];
+        nv_m(d, vi[2] + 3)[3] = v->vf[11][3];
+    }
+}
+
+/* a strip's first pair (0x07b .. 0x090 / 0x0d7 .. 0x0e8, the fast form): P, R to the screen; vf27 / vf28 the points,
+   vf29 / vf30 their FTOI4, ACC / Q / MAC as the second point's MULQ leaves them */
+static void e4_pair0(NfxVu *v, const E4K *k, const u32 *P, const u32 *R, float o27[4], float o28[4])
+{
+    float a27[4], a28[4];
+    e4_pt(k, P, a27, o27);
+    nv_div(v, 0x3F800000u, nv_fb(o27[3]));
+    float q = nv_uf(v->q);
+    e4_pt(k, R, a28, o28);
+    for (int l = 0; l < 4; l++) o27[l] = o27[l] * q;
+    nv_div(v, 0x3F800000u, nv_fb(o28[3]));
+    q = nv_uf(v->q);
+    for (int l = 0; l < 4; l++) o28[l] = o28[l] * q;
+    for (int l = 0; l < 4; l++) {
+        v->vf[27][l] = nv_fb(o27[l]);
+        v->vf[28][l] = nv_fb(o28[l]);
+        v->vf[29][l] = nv_ftoi1(nv_fb(o27[l]), 4);
+        v->vf[30][l] = nv_ftoi1(nv_fb(o28[l]), 4);
+        v->acc[l] = nv_fb(a28[l]);
+        v->mlast[l] = nv_fb(o28[l]);
+    }
+    v->mmask = NXYZW;
+    v->mset = 1;
+}
+static int e4_ref;                                 /* FF12_NFXREF=1: the strip loops one helper an instruction */
+static int ccf5_run(NfxVu *restrict v, uint8_t *restrict d, u32 pc, NfxKick kick)
+{
+    u32 *vi = v->vi;
+    u32 s0, s1, s2, s3, mo;
+    E4K k;                                         /* (the strip loops' constants) */
+    switch (pc) {
+    case 0x000: goto L000;
+    case 0x078: goto S078;
+    case 0x0ca: e4k_load(v, &k); goto L0ca;
+    case 0x0fe: e4k_load(v, &k); goto L0fe;
+    case 0x139: e4k_load(v, &k); goto L139;
+    default: return -1;
+    }
+L000:
+    nv_lq(v, 11, NXYZW, d, 3);
+    nv_lq(v, 1, NXYZW, d, 2);
+    nv_lq(v, 12, NXYZW, d, 8);
+    nv_lq(v, 3, NXYZW, d, 5);
+    nv_itof(v, 11, 11, 0, NX); nv_lq(v, 16, NXYZW, d, 0);
+    nv_fmac(v, NV_MUL, 29, 0, 0, -1, NY | NZ); nv_lq(v, 8, NXYZW, d, 12);
+    nv_fmac(v, NV_ADD, 29, 0, 0, 0, NW); nv_lq(v, 9, NXYZW, d, 13);
+    nv_fmac(v, NV_ADD, 29, 0, 3, 0, NX); nv_lq(v, 2, NXYZW, d, 4);
+    {   /* 0x008: ITOF and DIV read before either writes */
+        u32 s = v->vf[1][3], t = v->vf[11][0];
+        nv_itof(v, 12, 12, 0, NXYZW);
+        nv_div(v, s, t);
+    }
+    nv_lq(v, 7, NXYZW, d, 11);
+    nv_lq(v, 4, NXYZW, d, 6);
+    nv_lq(v, 6, NXYZW, d, 7);
+    nv_fmac(v, NV_MUL, 12, 12, 2, 2, NW); nv_lq(v, 10, NXYZW, d, 14);
+    nv_lq(v, 13, NXYZW, d, 9);
+    nv_lq(v, 5, NXYZW, d, 10);
+    v->ireg = 0x437F0000u;
+    nv_minmax(v, 0, 12, 12, NV_I, -1, NW);
+    nv_fmac(v, NV_ADD, 25, 0, NV_Q, -1, NX);
+    vi[5] = nv_ilw(d, 3, 0);
+    vi[5] = (vi[5] + 1) & 0xFFFFu;
+    vi[15] = 0x16; goto S14d;
+L016:
+    vi[15] = 0x18; goto S15d;
+L018:
+    nv_fmac(v, NV_ADD, 27, 0, 26, 1, NX); vi[1] = 0x12c;
+    nv_fmac(v, NV_SUB, 27, 0, 26, 0, NZ); vi[2] = (vi[1] + 1) & 0xFFFFu;
+    nv_fmac(v, NV_ADD, 28, 0, 26, -1, NX); vi[3] = 0;
+    nv_fmac(v, NV_ADD, 28, 0, 26, 1, NZ); vi[4] = 0;
+    do {                                           /* 0x01c: the unit ring, 300.. */
+        vi[5] = (vi[5] - 1) & 0xFFFFu;
+        nv_sq(v, 29, NXYZW, d, 300 + vi[4]);
+        nv_fmac(v, NV_MUL, NV_ACC, 27, 29, 0, NX | NZ);
+        nv_fmac(v, NV_MADD, 29, 28, 29, 2, NX | NZ);
+        vi[4] = (vi[4] + 1) & 0xFFFFu;
+    } while ((int16_t)vi[5] > 0);
+    nv_fmac(v, NV_ADD, 25, 0, 2, 1, NX);
+    vi[15] = 0x25; goto S14d;
+L025:
+    vi[15] = 0x27; goto S15d;
+L027:
+    nv_fmac(v, NV_ADD, 27, 0, 26, 1, NX); vi[5] = nv_ilw(d, 3, 0);
+    nv_fmac(v, NV_SUB, 27, 0, 26, 0, NZ); vi[5] = (vi[5] + 1) & 0xFFFFu;
+    nv_fmac(v, NV_ADD, 28, 0, 26, -1, NX); vi[4] = 0;
+    nv_fmac(v, NV_ADD, 28, 0, 26, 1, NZ);
+    do {                                           /* 0x02b: rings 100 / 200 */
+        nv_lq(v, 29, NXYZW, d, 300 + vi[4]);
+        vi[5] = (vi[5] - 1) & 0xFFFFu;
+        nv_fmac(v, NV_MUL, 29, 29, 3, 1, NX);
+        nv_fmac(v, NV_MUL, 29, 29, 3, 2, NZ);
+        nv_fmac(v, NV_SUB, 30, 0, 4, 0, NY);
+        nv_fmac(v, NV_ADD, 31, 0, 4, 1, NY);
+        nv_fmac(v, NV_MUL, NV_ACC, 27, 29, 0, NX | NZ);
+        nv_fmac(v, NV_MADD, 29, 28, 29, 2, NX | NZ);
+        nv_fmac(v, NV_ADD, 30, 0, 0, 0, NW);
+        nv_fmac(v, NV_ADD, 31, 0, 0, 0, NW);
+        nv_fmac(v, NV_MUL, 30, 29, 4, 2, NX | NZ);
+        nv_fmac(v, NV_MUL, 31, 29, 4, 3, NX | NZ);
+        nv_sq(v, 30, NXYZW, d, 100 + vi[4]);
+        nv_sq(v, 31, NXYZW, d, 200 + vi[4]);
+        vi[4] = (vi[4] + 1) & 0xFFFFu;
+    } while ((int16_t)vi[5] > 0);
+    nv_fmac(v, NV_ADD, 15, 0, 0, 3, NX); vi[8] = nv_ilw(d, 3, 1);
+    vi[10] = 0xf;
+    kick(vi[10] & 0x3FFu);
+    vi[12] = 0x20;
+    nv_move(v, 14, 13, NXYZW);
+    vi[15] = 0x42; goto S078;
+L042:
+    vi[15] = 0x44; goto S13f;
+L044:
+    vi[12] = 0x20;
+    vi[4] = 0xc8;
+    vi[15] = 0x48; goto S0d3;
+L048:
+    vi[15] = 0x4a; goto S13f;
+L04a:
+    vi[10] = 0x12;
+    kick(vi[10] & 0x3FFu);
+    nv_move(v, 14, 5, NXYZW);
+    vi[9] = 1;
+    vi[12] = 0;
+    vi[4] = 0xc8;
+    vi[15] = 0x52; goto S0d3;
+L052:
+    vi[15] = 0x54; goto S13f;
+L054:
+    vi[12] = 0x20;
+    vi[4] = 0x64;
+    vi[15] = 0x58; goto S0d3;
+L058:
+    vi[15] = 0x5a; goto S13f;
+L05a:                                              /* the ring steps */
+    vi[8] = (vi[8] - 1) & 0xFFFFu;
+    vi[10] = 0x12;
+    kick(vi[10] & 0x3FFu);
+    vi[12] = 0;
+    nv_move(v, 14, 5, NXYZW);
+    vi[15] = 0x61; goto S078;
+L061:
+    vi[15] = 0x63; goto S13f;
+L063:
+    vi[10] = 0x15;
+    kick(vi[10] & 0x3FFu);
+    vi[12] = 0x20;
+    nv_ftoi(v, 14, 12, 0, NXYZW);
+    vi[15] = 0x69; goto S078;
+L069:
+    vi[15] = 0x6b; goto S13f;
+L06b:
+    vi[12] = 0x20;
+    vi[4] = 0xc8;
+    vi[15] = 0x6f; goto S0d3;
+L06f:
+    vi[15] = 0x71; goto S13f;
+L071:
+    nv_fmac(v, NV_MUL, 12, 12, 2, 3, NW); v->ireg = 0x437F0000u;
+    nv_minmax(v, 0, 12, 12, NV_I, -1, NW);
+    nv_fmac(v, NV_SUB, 15, 15, 2, 0, NXYZW); v->ireg = 0x3F99999Au;
+    if ((int16_t)vi[8] > 0) { nv_fmac(v, NV_MUL, 2, 2, NV_I, -1, NX); goto L05a; }
+    nv_fmac(v, NV_MUL, 2, 2, NV_I, -1, NX);
+    return 0x78;                                   /* 0x076 E */
+
+S078:                                              /* a strip: ring 100 against ring 200 */
+    vi[5] = nv_ilw(d, 3, 0);
+    vi[4] = 0;
+    vi[9] = 0;
+    if (!e4_ref) {
+        float o27[4], o28[4];
+        e4k_load(v, &k);
+        const u32 *P = nv_m(d, 100 + vi[4]), *R = nv_m(d, 200 + vi[4]);
+        vi[4] = (vi[4] + 1) & 0xFFFFu;
+        vi[3] = (vi[3] + 1) & 0xFFFFu;
+        e4_pair0(v, &k, P, R, o27, o28);
+        e4_sqi(v, d, 14);
+        nv_sq(v, 29, NXYZW, d, vi[2]);
+        nv_sq(v, 30, NXYZW, d, vi[2] + 1);
+        vi[2] = (vi[2] + 2) & 0xFFFFu;
+        goto L095;
+    }
+    nv_lq(v, 27, NXYZW, d, 100 + vi[4]);
+    nv_lq(v, 28, NXYZW, d, 200 + vi[4]);
+    vi[4] = (vi[4] + 1) & 0xFFFFu;
+    nv_fmac(v, NV_MUL, 27, 27, 15, 0, NX | NZ);
+    nv_fmac(v, NV_MUL, 28, 28, 15, 0, NX | NZ);
+    nv_fmac(v, NV_ADD, 27, 27, 6, -1, NXYZ);
+    nv_fmac(v, NV_ADD, 28, 28, 6, -1, NXYZ);
+    vi[3] = (vi[3] + 1) & 0xFFFFu;
+    nv_fmac(v, NV_MUL, NV_ACC, 7, 27, 0, NXYZW);
+    nv_fmac(v, NV_MADD, NV_ACC, 8, 27, 1, NXYZW);
+    nv_fmac(v, NV_MADD, NV_ACC, 9, 27, 2, NXYZW);
+    nv_fmac(v, NV_MADD, 27, 10, 27, 3, NXYZW);
+    nv_div(v, v->vf[0][3], v->vf[27][3]);
+    nv_fmac(v, NV_MUL, NV_ACC, 7, 28, 0, NXYZW);
+    nv_fmac(v, NV_MADD, NV_ACC, 8, 28, 1, NXYZW);
+    nv_fmac(v, NV_MADD, NV_ACC, 9, 28, 2, NXYZW);
+    nv_fmac(v, NV_MADD, 28, 10, 28, 3, NXYZW);
+    nv_fmac(v, NV_MUL, 27, 27, NV_Q, -1, NXYZW);
+    nv_div(v, v->vf[0][3], v->vf[28][3]);
+    nv_fmac(v, NV_MUL, 28, 28, NV_Q, -1, NXYZW);
+    nv_ftoi(v, 29, 27, 4, NXYZW);
+    nv_ftoi(v, 30, 28, 4, NXYZW);
+    e4_sqi(v, d, 14);
+    nv_sq(v, 29, NXYZW, d, vi[2]);
+    nv_sq(v, 30, NXYZW, d, vi[2] + 1);
+    vi[2] = (vi[2] + 2) & 0xFFFFu;
+    e4k_load(v, &k);
+L095:
+    {
+        do {                                       /* 0x095 */
+            if (e4_ref) goto R095;
+            e4_it078(v, d, &k);
+            goto E0c6;
+R095:
+            nv_lq(v, 29, NXYZW, d, 100 + vi[4]);
+            nv_lq(v, 30, NXYZW, d, 200 + vi[4]);
+            vi[5] = (vi[5] - 1) & 0xFFFFu;
+            nv_fmac(v, NV_MUL, 29, 29, 15, 0, NX | NZ);
+            nv_fmac(v, NV_MUL, 30, 30, 15, 0, NX | NZ);
+            nv_fmac(v, NV_ADD, 29, 29, 6, -1, NXYZ);
+            nv_fmac(v, NV_ADD, 30, 30, 6, -1, NXYZ);
+            nv_fmac(v, NV_MUL, NV_ACC, 7, 29, 0, NXYZW);
+            nv_fmac(v, NV_MADD, NV_ACC, 8, 29, 1, NXYZW);
+            nv_fmac(v, NV_MADD, NV_ACC, 9, 29, 2, NXYZW);
+            nv_fmac(v, NV_MADD, 29, 10, 29, 3, NXYZW);
+            nv_div(v, v->vf[0][3], v->vf[29][3]);
+            nv_fmac(v, NV_MUL, NV_ACC, 7, 30, 0, NXYZW);
+            nv_fmac(v, NV_MADD, NV_ACC, 8, 30, 1, NXYZW);
+            nv_fmac(v, NV_MADD, NV_ACC, 9, 30, 2, NXYZW);
+            nv_fmac(v, NV_MADD, 30, 10, 30, 3, NXYZW);
+            nv_fmac(v, NV_MUL, 29, 29, NV_Q, -1, NXYZW);
+            nv_div(v, v->vf[0][3], v->vf[30][3]);
+            nv_fmac(v, NV_MUL, 30, 30, NV_Q, -1, NXYZW);
+            nv_fmac(v, NV_SUB, 27, 27, 29, -1, NXY);
+            nv_fmac(v, NV_SUB, 28, 30, 29, -1, NXY);
+            nv_opm(v, 0, NV_ACC, 27, 28);
+            nv_opm(v, 1, 0, 28, 27); mo = nv_mac(v);
+            vi[10] = 0x20;
+            nv_move(v, 27, 29, NXYZW);
+            nv_move(v, 28, 30, NXYZW);
+            vi[11] = vi[10] & mo;
+            e4_box(v, 29, 30, &s0, &s1, &s2, &s3);
+            vi[10] = 0xe0;
+            vi[6] = vi[10] & s0;
+            vi[13] = vi[10] & s1;
+            vi[7] = vi[10] & s2;
+            vi[14] = vi[10] & s3;
+            nv_ftoi(v, 29, 29, 4, NXYZW); vi[6] = (vi[6] + vi[7]) & 0xFFFFu;
+            nv_ftoi(v, 30, 30, 4, NXYZW); vi[13] = (vi[13] + vi[14]) & 0xFFFFu;
+            vi[6] = (vi[6] + vi[13]) & 0xFFFFu;
+            e4_sqi(v, d, 14);
+            nv_sq(v, 29, NXYZW, d, vi[2]);
+            nv_sq(v, 30, NXYZW, d, vi[2] + 1);
+            vi[3] = (vi[3] + 1) & 0xFFFFu;
+            if (vi[11] == vi[12]) {
+                nv_sq(v, 11, NW, d, vi[2]);
+                nv_sq(v, 11, NW, d, vi[2] + 1);
+            }
+E0c6:
+            if (vi[6] != 0) return 0xca;           /* 0x0c8 E */
+L0ca:
+            vi[2] = (vi[2] + 2) & 0xFFFFu;
+            if ((int16_t)vi[5] <= 0) break;
+            vi[4] = (vi[4] + 1) & 0xFFFFu;
+        } while (1);
+    }
+    vi[4] = (vi[4] + 1) & 0xFFFFu;
+    nv_lq(v, 29, NXYZW, d, vi[2] - 2);
+    nv_lq(v, 30, NXYZW, d, vi[2] - 1);
+    nv_sq(v, 29, NXYZW, d, vi[1] + 2);
+    nv_sq(v, 30, NXYZW, d, vi[1] + 3);
+    goto JR;
+
+S0d3:                                              /* a strip across one ring (vi04): point k against point n-1-k */
+    vi[5] = nv_ilw(d, 3, 0);
+    vi[10] = (vi[4] + vi[5]) & 0xFFFFu;
+    vi[10] = (vi[10] - 1) & 0xFFFFu;
+    vi[9] = 1;
+    if (!e4_ref) {
+        float o27[4], o28[4];
+        e4k_load(v, &k);
+        e4_pair0(v, &k, nv_m(d, vi[4]), nv_m(d, vi[10]), o27, o28);
+        u32 a = 0, b = 0, c = 0, e = 0;
+        for (int l = 0; l < 3; l++) {
+            a |= e4_sgn(k.b1[l], o27[l]) << (7 - l);
+            b |= e4_sgn(k.b1[l], o28[l]) << (7 - l);
+            c |= e4_sgn(o27[l], 0.0f) << (7 - l);
+            e |= e4_sgn(o28[l], 0.0f) << (7 - l);
+            v->mlast[l] = nv_fb(o28[l] - 0.0f);
+        }
+        v->mmask = NXYZ;
+        vi[14] = 0xe0;
+        vi[6] = a; vi[13] = b; vi[7] = c; vi[14] = e;
+        vi[6] = (vi[6] + vi[7]) & 0xFFFFu;
+        vi[13] = (vi[13] + vi[14]) & 0xFFFFu;
+        vi[6] = (vi[6] + vi[13]) & 0xFFFFu;
+        memcpy(nv_m(d, vi[2]), v->vf[14], 16);
+        memcpy(nv_m(d, vi[2] + 2), v->vf[14], 16);
+        memcpy(nv_m(d, vi[2] + 1), v->vf[29], 16);
+        memcpy(nv_m(d, vi[2] + 3), v->vf[30], 16);
+        if (vi[6] != 0) return 0xfe;
+        goto L0fe;
+    }
+    nv_lq(v, 27, NXYZW, d, vi[4]);
+    nv_lq(v, 28, NXYZW, d, vi[10]);
+    nv_fmac(v, NV_MUL, 27, 27, 15, 0, NX | NZ);
+    nv_fmac(v, NV_MUL, 28, 28, 15, 0, NX | NZ);
+    nv_fmac(v, NV_ADD, 27, 27, 6, -1, NXYZ);
+    nv_fmac(v, NV_ADD, 28, 28, 6, -1, NXYZ);
+    nv_fmac(v, NV_MUL, NV_ACC, 7, 27, 0, NXYZW);
+    nv_fmac(v, NV_MADD, NV_ACC, 8, 27, 1, NXYZW);
+    nv_fmac(v, NV_MADD, NV_ACC, 9, 27, 2, NXYZW);
+    nv_fmac(v, NV_MADD, 27, 10, 27, 3, NXYZW);
+    nv_div(v, v->vf[0][3], v->vf[27][3]);
+    nv_fmac(v, NV_MUL, NV_ACC, 7, 28, 0, NXYZW);
+    nv_fmac(v, NV_MADD, NV_ACC, 8, 28, 1, NXYZW);
+    nv_fmac(v, NV_MADD, NV_ACC, 9, 28, 2, NXYZW);
+    nv_fmac(v, NV_MADD, 28, 10, 28, 3, NXYZW);
+    nv_fmac(v, NV_MUL, 27, 27, NV_Q, -1, NXYZW);
+    nv_div(v, v->vf[0][3], v->vf[28][3]);
+    nv_fmac(v, NV_MUL, 28, 28, NV_Q, -1, NXYZW);
+    e4_box(v, 27, 28, &s0, &s1, &s2, &s3);
+    vi[14] = 0xe0;
+    vi[6] = vi[14] & s0;
+    vi[13] = vi[14] & s1;
+    vi[7] = vi[14] & s2;
+    vi[14] = vi[14] & s3;
+    nv_ftoi(v, 29, 27, 4, NXYZW); vi[6] = (vi[6] + vi[7]) & 0xFFFFu;
+    nv_ftoi(v, 30, 28, 4, NXYZW); vi[13] = (vi[13] + vi[14]) & 0xFFFFu;
+    vi[6] = (vi[6] + vi[13]) & 0xFFFFu;
+    nv_sq(v, 14, NXYZW, d, vi[2]);
+    nv_sq(v, 14, NXYZW, d, vi[2] + 2);
+    nv_sq(v, 29, NXYZW, d, vi[2] + 1);
+    nv_sq(v, 30, NXYZW, d, vi[2] + 3);
+    if (vi[6] != 0) return 0xfe;                   /* 0x0fc E */
+L0fe:
+    vi[2] = (vi[2] + 4) & 0xFFFFu;
+    vi[3] = (vi[3] + 2) & 0xFFFFu;
+    vi[4] = (vi[4] + 1) & 0xFFFFu;
+    vi[10] = (vi[10] - 1) & 0xFFFFu;
+    vi[5] = (vi[5] - 2) & 0xFFFFu;
+    if (e4_ref) e4k_load(v, &k);
+    do {                                           /* 0x103 */
+        if (e4_ref) goto R103;
+        e4_it103(v, d, &k);
+        goto L135;
+R103:
+        vi[5] = (vi[5] - 2) & 0xFFFFu;
+        nv_lq(v, 29, NXYZW, d, vi[4]);
+        nv_lq(v, 30, NXYZW, d, vi[10]);
+        nv_fmac(v, NV_MUL, 29, 29, 15, 0, NX | NZ);
+        nv_fmac(v, NV_MUL, 30, 30, 15, 0, NX | NZ);
+        nv_fmac(v, NV_ADD, 29, 29, 6, -1, NXYZ);
+        nv_fmac(v, NV_ADD, 30, 30, 6, -1, NXYZ);
+        vi[3] = (vi[3] + 2) & 0xFFFFu;
+        nv_fmac(v, NV_MUL, NV_ACC, 7, 29, 0, NXYZW);
+        nv_fmac(v, NV_MADD, NV_ACC, 8, 29, 1, NXYZW);
+        nv_fmac(v, NV_MADD, NV_ACC, 9, 29, 2, NXYZW);
+        nv_fmac(v, NV_MADD, 29, 10, 29, 3, NXYZW);
+        nv_div(v, v->vf[0][3], v->vf[29][3]);
+        nv_fmac(v, NV_MUL, NV_ACC, 7, 30, 0, NXYZW);
+        nv_fmac(v, NV_MADD, NV_ACC, 8, 30, 1, NXYZW);
+        nv_fmac(v, NV_MADD, NV_ACC, 9, 30, 2, NXYZW);
+        nv_fmac(v, NV_MADD, 30, 10, 30, 3, NXYZW);
+        nv_fmac(v, NV_MUL, 29, 29, NV_Q, -1, NXYZW);
+        nv_div(v, v->vf[0][3], v->vf[30][3]);
+        nv_fmac(v, NV_MUL, 30, 30, NV_Q, -1, NXYZW);
+        nv_fmac(v, NV_SUB, 27, 27, 29, -1, NXY);
+        nv_fmac(v, NV_SUB, 28, 30, 29, -1, NXY);
+        nv_opm(v, 0, NV_ACC, 27, 28);
+        nv_opm(v, 1, 0, 28, 27); mo = nv_mac(v);
+        vi[11] = 0x20;
+        nv_move(v, 27, 29, NXYZW);
+        nv_move(v, 28, 30, NXYZW);
+        vi[11] = vi[11] & mo;
+        e4_box(v, 29, 30, &s0, &s1, &s2, &s3);
+        vi[14] = 0xe0;
+        vi[6] = vi[14] & s0;
+        vi[13] = vi[14] & s1;
+        vi[7] = vi[14] & s2;
+        vi[14] = vi[14] & s3;
+        nv_ftoi(v, 29, 29, 4, NXYZW); vi[6] = (vi[6] + vi[7]) & 0xFFFFu;
+        nv_ftoi(v, 30, 30, 4, NXYZW); vi[13] = (vi[13] + vi[14]) & 0xFFFFu;
+        vi[6] = (vi[6] + vi[13]) & 0xFFFFu;
+        nv_sq(v, 14, NXYZW, d, vi[2]);
+        nv_sq(v, 14, NXYZW, d, vi[2] + 2);
+        nv_sq(v, 29, NXYZW, d, vi[2] + 1);
+        nv_sq(v, 30, NXYZW, d, vi[2] + 3);
+        if (vi[11] != vi[12]) goto L135;
+        nv_sq(v, 11, NW, d, vi[2] + 1);
+        nv_sq(v, 11, NW, d, vi[2] + 3);
+L135:
+        if (vi[6] != 0) return 0x139;              /* 0x137 E */
+L139:
+        vi[2] = (vi[2] + 4) & 0xFFFFu;
+        vi[10] = (vi[10] - 1) & 0xFFFFu;
+        int more = (int16_t)vi[5] > 0;
+        vi[4] = (vi[4] + 1) & 0xFFFFu;
+        if (!more) break;
+    } while (1);
+    goto JR;
+
+S13f:                                              /* the packet's tag (vf20 = tag 0 / 1), kicked; the next buffer */
+    nv_lq(v, 20, NXYZW, d, vi[9]);
+    vi[2] = (vi[1] - 0x12c) & 0xFFFFu;
+    vi[3] = (vi[3] + 0x4000) & 0xFFFFu;
+    vi[3] = (vi[3] + 0x4000) & 0xFFFFu;
+    nv_isw(d, vi[1], 0, vi[3]);
+    vi[3] = 0;
+    nv_sq(v, 20, NY | NZ | NW, d, vi[1]);
+    {
+        int eq = vi[2] == 0;
+        vi[2] = 0x258;
+        if (!eq) vi[2] = 0x12c;
+    }
+    kick(vi[1] & 0x3FFu);
+    vi[1] = vi[2];
+    vi[2] = (vi[1] + 1) & 0xFFFFu;
+    goto JR;
+
+S14d:                                              /* vf25.x into [-pi, pi) */
+    if (!e4_ref) { lib_anorm_f(v); goto JR; }
+    nv_fmac(v, NV_SUB, 0, 25, 0, -1, NX); mo = nv_mac(v); vi[12] = 0x80;
+    v->ireg = 0x3E22F983u;
+    nv_fmac(v, NV_ADD, 21, 0, NV_I, -1, NX); v->ireg = 0x40C90FDBu;
+    nv_fmac(v, NV_ADD, 23, 0, NV_I, -1, NX);
+    vi[13] = vi[12] & mo;
+    v->ireg = 0x40490FDBu;
+    if (vi[13] != 0) v->ireg = 0xC0490FDBu;
+    nv_fmac(v, NV_ADD, 24, 25, NV_I, -1, NX);
+    nv_fmac(v, NV_ADD, NV_ACC, 25, NV_I, -1, NX);
+    nv_fmac(v, NV_MUL, 22, 24, 21, 0, NX);
+    nv_ftoi(v, 22, 22, 0, NX);
+    nv_itof(v, 22, 22, 0, NX);
+    nv_fmac(v, NV_MSUB, 25, 22, 23, 0, NX);
+    nv_fmac(v, NV_SUB, 25, 25, NV_I, -1, NX);
+    goto JR;
+
+S15d:                                              /* (cos, sin) of vf25.x into vf26.xy */
+    if (!e4_ref) { lib_sincos_f(v); goto JR; }
+    {
+        u32 m15e, m15f, m160;
+        nv_fmac(v, NV_ADD, 26, 0, 25, 0, NY); v->ireg = 0xBFC90FD8u;
+        nv_fmac(v, NV_SUB, 0, 25, NV_I, -1, NX); m15e = nv_mac(v); v->ireg = 0;
+        nv_fmac(v, NV_SUB, 0, 25, NV_I, -1, NX); m15f = nv_mac(v); v->ireg = 0x3FC90FDBu;
+        nv_fmac(v, NV_SUB, 0, 25, NV_I, -1, NX); m160 = nv_mac(v); v->ireg = 0xBF800000u;
+        nv_fmac(v, NV_MUL, 24, 26, NV_I, -1, NY); vi[12] = 0x80;
+        nv_fmac(v, NV_MUL, 24, 25, NV_I, -1, NX); vi[13] = vi[12] & m15e;
+        nv_fmac(v, NV_ADD, 26, 25, 0, -1, NX); vi[14] = vi[12] & m15f;
+        vi[12] = vi[12] & m160;
+        v->ireg = 0x40490FDBu;
+        if (vi[13]) {                              /* 0x172 */
+            nv_fmac(v, NV_SUB, 26, 24, NV_I, -1, NX); v->ireg = 0x3FC90FDBu;
+            nv_fmac(v, NV_ADD, 26, 26, NV_I, -1, NY);
+        } else {
+            v->ireg = 0x3FC90FDBu;
+            if (vi[14]) {                          /* 0x170 */
+                nv_fmac(v, NV_ADD, 26, 26, NV_I, -1, NY);
+            } else {
+                v->ireg = 0x3FC90FDBu;
+                if (vi[12]) {                      /* 0x16e */
+                    nv_fmac(v, NV_ADD, 26, 24, NV_I, -1, NY);
+                } else {                           /* 0x16b */
+                    nv_fmac(v, NV_ADD, 26, 24, NV_I, -1, NY); v->ireg = 0x40490FDBu;
+                    nv_fmac(v, NV_ADD, 26, 24, NV_I, -1, NX);
+                }
+            }
+        }
+        nv_fmac(v, NV_MUL, 20, 26, 26, -1, NXY);
+        nv_fmac(v, NV_MUL, NV_ACC, 26, 0, 3, NXY);
+        nv_fmac(v, NV_MUL, 24, 20, 26, -1, NXY);
+        nv_fmac(v, NV_MUL, 21, 24, 20, -1, NXY); v->ireg = 0xBE2AAAA4u;
+        nv_fmac(v, NV_MADD, NV_ACC, 24, NV_I, -1, NXY);
+        nv_fmac(v, NV_MUL, 24, 21, 20, -1, NXY); v->ireg = 0x3C08873Eu;
+        nv_fmac(v, NV_MADD, NV_ACC, 21, NV_I, -1, NXY);
+        nv_fmac(v, NV_MUL, 21, 24, 20, -1, NXY); v->ireg = 0xB94FB21Fu;
+        nv_fmac(v, NV_MADD, NV_ACC, 24, NV_I, -1, NXY);
+        v->ireg = 0x362E9C14u;
+        nv_fmac(v, NV_MADD, 26, 21, NV_I, -1, NXY);
+    }
+    goto JR;
+
+JR:                                                /* JR vi15 */
+    switch (vi[15]) {
+    case 0x16: goto L016;
+    case 0x18: goto L018;
+    case 0x25: goto L025;
+    case 0x27: goto L027;
+    case 0x42: goto L042;
+    case 0x44: goto L044;
+    case 0x48: goto L048;
+    case 0x4a: goto L04a;
+    case 0x52: goto L052;
+    case 0x54: goto L054;
+    case 0x58: goto L058;
+    case 0x5a: goto L05a;
+    case 0x61: goto L061;
+    case 0x63: goto L063;
+    case 0x69: goto L069;
+    case 0x6b: goto L06b;
+    case 0x6f: goto L06f;
+    case 0x71: goto L071;
+    default: break;
+    }
+    LOG("NFX: E4 program: JR to 0x%x (not a return point): ended\n", vi[15]);
+    return 0;
+}
+
+/* ================================================================== unit 5f299747317033e3 (line sparks: 18fc4111,
+ * c328d8b6, 4fe8153e, 9e30e2f8, dff11af9, 6840d976, e92eb0a8 ...) - a particle system: per particle (0.x of them,
+ * seeded by R from 1.x) a random direction (RNEXT, normalised), speed and spread from 2 / 10 / 3, then 0.y steps: the
+ * colour (5, faded by 6) into the packet ahead, the position moved (speed shrinking by 4.w, gravity 3), transformed
+ * (13-16, 1/w) and box-tested against 8; two inside points in a row are drawn as a line of 0.z segments (a thin quad
+ * strip: ST-less RGBA + XYZ2 pairs, offset across the line by 7.xy). Packets of 90 vertices in two buffers (0xc8 /
+ * 0x264, tag 17), the last one kicked at the end. Entry 0 only. */
+static uint64_t p5f_cnt[4];                        /* (debug) particles, steps, lines, segments */
+static void p5f_norm(NfxVu *v)                     /* 0x087 / 0x0c9: vf26 scaled to at most 2.w long (by 1.w ... ) */
+{
+    nv_fmac(v, NV_MUL, 27, 26, 26, -1, NXYZ);
+    nv_fmac(v, NV_MUL, NV_ACC, 0, 27, 0, NW);
+    nv_fmac(v, NV_MADD, NV_ACC, 0, 27, 1, NW);
+    nv_fmac(v, NV_MADD, 27, 0, 27, 2, NW);
+    nv_sqrt(v, v->vf[27][3]);
+    nv_fmac(v, NV_ADD, 27, 0, NV_Q, -1, NX);
+    nv_div(v, v->vf[23][3], v->vf[27][0]);
+    nv_fmac(v, NV_ADD, 27, 0, NV_Q, -1, NX);
+    nv_minmax(v, 0, 27, 27, 0, 3, NX);
+    nv_fmac(v, NV_MUL, 26, 26, 27, 0, NXYZ);
+}
+static void p5f_pos(NfxVu *v)                      /* 0x091 / 0x0d3 .. 0x0a4: the screen position into vf25 */
+{
+    nv_fmac(v, NV_ADD, 26, 26, 22, -1, NXYZ);
+    nv_fmac(v, NV_MUL, 27, 1, 1, -1, NX);
+    nv_fmac(v, NV_MUL, 28, 3, 27, 0, NXYZ);
+    nv_fmac(v, NV_ADD, 25, 26, 28, -1, NXYZ);
+    nv_fmac(v, NV_ADD, 25, 25, 2, -1, NXYZ);
+    nv_fmac(v, NV_MUL, NV_ACC, 9, 25, 0, NXYZW);
+    nv_fmac(v, NV_MADD, NV_ACC, 10, 25, 1, NXYZW);
+    nv_fmac(v, NV_MADD, NV_ACC, 11, 25, 2, NXYZW);
+    nv_fmac(v, NV_MADD, 25, 12, 0, 3, NXYZW);
+    nv_div(v, v->vf[0][3], v->vf[25][3]);
+    nv_fmac(v, NV_MUL, 25, 25, NV_Q, -1, NXYZ);
+}
+static inline u32 p5f_inside(NfxVu *v, int r)      /* SUB.xyz vf00 = 0 - p, p - 8; FMAND with 0xe0 twice */
+{
+    nv_fmac(v, NV_SUB, 0, 0, r, -1, NXYZ);
+    u32 m0 = nv_mac(v);
+    nv_fmac(v, NV_SUB, 0, r, 6, -1, NXYZ);
+    u32 m1 = nv_mac(v);
+    return 0xe0 & m0 & m1;
+}
+/* the fast form of a step (0x0b5 .. 0x0f6) and of the segment loop (0x10c .. 0x120): the same arithmetic on floats,
+   the registers written once with the values their last writers leave */
+static inline void p5f_setf(NfxVu *v, int r, int mask, const float *f)
+{
+    for (int l = 0; l < 4; l++) if (mask & (8 >> l)) v->vf[r][l] = nv_fb(f[l]);
+}
+static inline u32 p5f_sg(float a, float b, int l) { return (nv_fb(a - b) >> 31) << (7 - l); }   /* SUB's MAC sign bit */
+static inline void p5f_macf(NfxVu *v, const float *f, int mask)
+{
+    for (int l = 0; l < 4; l++) if (mask & (8 >> l)) v->mlast[l] = nv_fb(f[l]);
+    v->mmask = (u32)mask;
+    v->mset = 1;
+}
+/* 0x0b5 .. 0x0f6 (after the step count): 1 = the step's point and the last are both inside (draw the line) */
+static int p5f_step(NfxVu *v, uint8_t *d)
+{
+    u32 *vi = v->vi;
+    u32 c25[4];
+    for (int l = 0; l < 4; l++) {
+        u32 x = vu0_mini(v->vf[5][l], v->vf[6][3]);
+        c25[l] = nv_ftoi1(vu0_max(x, 0u), 0);
+    }
+    vi[7] = nv_ilw(d, 0, 2);
+    vi[8] = vi[2];
+    do {
+        vi[7] = (vi[7] - 1) & 0xFFFFu;
+        memcpy(nv_m(d, vi[8]), c25, 16);
+        vi[8] = (vi[8] + 4) & 0xFFFFu;
+    } while ((int16_t)vi[7] > 0);
+    float f01x = nv_c(v->vf[1][0]) - nv_c(v->vf[4][3]);
+    float f5[4];
+    for (int l = 0; l < 4; l++) f5[l] = nv_c(v->vf[5][l]) + nv_c(v->vf[7][l]);
+    p5f_setf(v, 5, NXYZW, f5);
+    u32 b01x = vu0_max(nv_fb(f01x), 0u);
+    v->vf[1][0] = b01x;
+    f01x = nv_c(b01x);
+    float f23[4], f26[4], f27[4], f28[3], f25[4], acc[4];
+    for (int l = 0; l < 4; l++) f23[l] = nv_c(v->vf[23][l]);
+    for (int l = 0; l < 3; l++) f26[l] = f23[l] * f01x;
+    for (int l = 0; l < 4; l++) f27[l] = nv_c(v->vf[27][l]);
+    int norm = (nv_ilw(d, 1, 1) & 1) == 1;
+    vi[7] = nv_ilw(d, 1, 1) & 1;
+    vi[8] = 1;
+    if (norm) {                                    /* 0x0c9 */
+        for (int l = 0; l < 3; l++) f27[l] = f26[l] * f26[l];
+        float aw = 1.0f * f27[0];
+        aw = aw + 1.0f * f27[1];
+        f27[3] = aw + 1.0f * f27[2];
+        nv_sqrt(v, nv_fb(f27[3]));
+        f27[0] = 0.0f + nv_uf(v->q);
+        nv_div(v, nv_fb(f23[3]), nv_fb(f27[0]));
+        f27[0] = 0.0f + nv_uf(v->q);
+        f27[0] = nv_uf(vu0_mini(nv_fb(f27[0]), 0x3F800000u));
+        for (int l = 0; l < 3; l++) f26[l] = f26[l] * f27[0];
+    }
+    for (int l = 0; l < 3; l++) f26[l] = f26[l] + nv_c(v->vf[22][l]);
+    f27[0] = f01x * f01x;
+    for (int l = 0; l < 3; l++) {
+        f28[l] = nv_c(v->vf[3][l]) * f27[0];
+        f25[l] = f26[l] + f28[l];
+        f25[l] = f25[l] + nv_c(v->vf[2][l]);
+    }
+    for (int l = 0; l < 4; l++) {
+        float a = nv_c(v->vf[9][l]) * f25[0];
+        a = a + nv_c(v->vf[10][l]) * f25[1];
+        a = a + nv_c(v->vf[11][l]) * f25[2];
+        acc[l] = a;
+    }
+    float t25[4];
+    for (int l = 0; l < 4; l++) t25[l] = acc[l] + nv_c(v->vf[12][l]);
+    nv_div(v, 0x3F800000u, nv_fb(t25[3]));
+    float q = nv_uf(v->q);
+    for (int l = 0; l < 3; l++) t25[l] = t25[l] * q;
+    vi[11] = 0xe0;
+    float s1[3];
+    u32 m0 = 0, m1 = 0;                            /* the MACs' sign bits: 0 - p (0x0ea), p - 8 (0x0eb) */
+    for (int l = 0; l < 3; l++) {
+        m0 |= p5f_sg(0.0f, t25[l], l);
+        s1[l] = t25[l] - nv_c(v->vf[6][l]);
+        m1 |= (nv_fb(s1[l]) >> 31) << (7 - l);
+    }
+    vi[8] = vi[11] & m0 & m1;
+    /* the registers so far */
+    p5f_setf(v, 26, NXYZ, f26);
+    p5f_setf(v, 27, norm ? NXYZW : NX, f27);
+    p5f_setf(v, 28, NXYZ, f28);
+    p5f_setf(v, 25, NXYZW, t25);
+    for (int l = 0; l < 4; l++) v->acc[l] = nv_fb(acc[l]);
+    if (vi[8] != vi[11]) {
+        p5f_macf(v, s1, NXYZ);
+        vi[4] = 1;
+        return 0;
+    }
+    float n26[3], n24[3];
+    for (int l = 0; l < 3; l++) { n26[l] = 0.0f + nv_c(v->vf[24][l]); n24[l] = 0.0f + t25[l]; }
+    vi[7] = vi[4];
+    vi[4] = 0;
+    p5f_setf(v, 26, NXYZ, n26);
+    p5f_setf(v, 24, NXYZ, n24);
+    p5f_macf(v, n24, NXYZ);
+    return vi[7] == 0;
+}
+static void p5f_segs(NfxVu *v, uint8_t *d)         /* 0x10c .. 0x120 */
+{
+    u32 *vi = v->vi;
+    float p28[3], p29[3], lim[3], d27[2], z[3];
+    for (int l = 0; l < 3; l++) { p28[l] = nv_c(v->vf[28][l]); p29[l] = nv_c(v->vf[29][l]); lim[l] = nv_c(v->vf[6][l]); }
+    d27[0] = nv_c(v->vf[27][0]);
+    d27[1] = nv_c(v->vf[27][1]);
+    u32 c25[4], o30[4], o31[4];
+    memcpy(c25, v->vf[25], 16);
+    o31[3] = 0x3F800000u;
+    do {
+        vi[7] = (vi[7] - 1) & 0xFFFFu;
+        o30[3] = nv_m(d, 1)[3];
+        for (int l = 0; l < 3; l++) { o30[l] = nv_ftoi1(nv_fb(p28[l]), 4); o31[l] = nv_ftoi1(nv_fb(p29[l]), 4); }
+        p28[0] = p28[0] + d27[0]; p28[1] = p28[1] + d27[1];
+        p29[0] = p29[0] + d27[0]; p29[1] = p29[1] + d27[1];
+        memcpy(nv_m(d, vi[2] + 2), c25, 16);
+        memcpy(nv_m(d, vi[2] + 1), o30, 16);
+        memcpy(nv_m(d, vi[2] + 3), o31, 16);
+        u32 a = 0, b = 0, c = 0, e = 0;
+        for (int l = 0; l < 3; l++) {
+            a |= p5f_sg(p28[l], lim[l], l);
+            b |= p5f_sg(0.0f, p28[l], l);
+            c |= p5f_sg(p29[l], lim[l], l);
+            z[l] = 0.0f - p29[l];
+            e |= (nv_fb(z[l]) >> 31) << (7 - l);
+        }
+        vi[11] = 0xe0;
+        vi[3] = (vi[3] - 1) & 0xFFFFu;
+        vi[2] = (vi[2] + 4) & 0xFFFFu;
+        vi[10] = 0xe0 & a & b;
+        vi[9] = 0xe0 & c;
+        if (vi[10] != vi[11]) break;
+        vi[9] &= e;
+    } while ((int16_t)vi[7] > 0);
+    p5f_setf(v, 28, NXY, p28);
+    p5f_setf(v, 29, NXY, p29);
+    memcpy(v->vf[30], o30, 16);
+    memcpy(v->vf[31], o31, 16);
+    p5f_macf(v, z, NXYZ);
+}
+
+static inline u32 p5f_rn(u32 r) { return (((r << 1) ^ ((r >> 4) & 1) ^ ((r >> 22) & 1)) & 0x7FFFFFu) | 0x3F800000u; }
+static inline u32 p5f_rn5(NfxVu *v) { u32 r = v->r; for (int k = 0; k < 5; k++) r = p5f_rn(r); v->r = r; return r; }
+static inline float p5f_len(NfxVu *v, const float a[3], float sq[4])   /* sq = a*a, the ACC.w sum; Q = sqrt; -> 0 + Q */
+{
+    for (int l = 0; l < 3; l++) sq[l] = a[l] * a[l];
+    float w = 1.0f * sq[0];
+    w = w + 1.0f * sq[1];
+    sq[3] = w + 1.0f * sq[2];
+    nv_sqrt(v, nv_fb(sq[3]));
+    return 0.0f + nv_uf(v->q);
+}
+/* 0x034 .. 0x0b0: a particle's set-up (the fast form of the code above, the same results) */
+static void p5f_part(NfxVu *v, uint8_t *d)
+{
+    u32 *vi = v->vi;
+    const u32 *m9 = nv_m(d, 9), *m10 = nv_m(d, 10);
+    u32 rx = p5f_rn5(v), ry = p5f_rn5(v), rz = p5f_rn5(v);
+    float d22[3];
+    d22[0] = nv_uf(rx) - nv_c(m9[0]);
+    d22[1] = nv_uf(ry) - nv_c(m9[1]);
+    d22[2] = nv_uf(rz) - nv_c(m9[2]);
+    vi[8] = 2;
+    vi[7] = nv_ilw(d, 1, 1) & vi[8];
+    if (vi[7] == vi[8]) d22[1] = nv_uf(nv_fb(d22[1]) & 0x7FFFFFFFu);
+    float s25[4];
+    float l0 = p5f_len(v, d22, s25);
+    nv_div(v, 0x3F800000u, nv_fb(l0));
+    float q = nv_uf(v->q), f23[4], f22[3], f26[4];
+    for (int l = 0; l < 3; l++) f23[l] = d22[l] * q;
+    u32 r27 = p5f_rn5(v);
+    float z27 = nv_uf(r27) - 1.0f;
+    const float c1y = nv_c(v->vf[1][1]), c1z = nv_c(v->vf[1][2]), c1w = nv_c(v->vf[1][3]);
+    f26[2] = c1z * z27;
+    f26[1] = c1y + f26[2];
+    f23[3] = c1w + f26[1];
+    for (int l = 0; l < 3; l++) f22[l] = f23[l] * f26[1];
+    u32 r25 = p5f_rn5(v);
+    float w25 = nv_uf(r25) - 1.0f;
+    float y25 = nv_c(m10[1]) * w25;
+    float x25 = nv_c(m10[0]) + y25;
+    for (int l = 0; l < 3; l++) { f23[l] = f23[l] * x25; f23[l] = f23[l] * nv_c(m10[2]); }
+    vi[12] = nv_ilw(d, 0, 1);
+    memcpy(v->vf[5], nv_m(d, 5), 16);
+    u32 b01x = vu0_max(nv_m(d, 2)[0], 0u);
+    float f01x = nv_c(b01x);
+    u32 r30 = p5f_rn5(v);
+    float z30 = nv_uf(r30) - 1.0f;
+    const u32 m3w = nv_m(d, 3)[3], m10w = m10[3];
+    float w30 = nv_c(m10w) * z30;
+    float w31 = nv_c(m3w) + w30;
+    float s25b[4];
+    float l1 = p5f_len(v, f23, s25b);
+    nv_div(v, nv_fb(w31), nv_fb(l1));
+    float w04 = c1w + nv_uf(v->q);
+    w04 = w04 * nv_c(v->vf[3][3]);
+    for (int l = 0; l < 3; l++) f26[l] = f23[l] * f01x;
+    float f27[4];
+    for (int l = 0; l < 4; l++) f27[l] = nv_c(v->vf[27][l]);
+    f27[2] = z27;
+    vi[8] = 1;
+    vi[7] = nv_ilw(d, 1, 1) & vi[8];
+    int norm = vi[7] == vi[8];
+    if (norm) {                                    /* 0x087 */
+        f27[0] = p5f_len(v, f26, f27);
+        nv_div(v, nv_fb(f23[3]), nv_fb(f27[0]));
+        f27[0] = 0.0f + nv_uf(v->q);
+        f27[0] = nv_uf(vu0_mini(nv_fb(f27[0]), 0x3F800000u));
+        for (int l = 0; l < 3; l++) f26[l] = f26[l] * f27[0];
+    }
+    float f28[3], f25[4], acc[4];
+    for (int l = 0; l < 3; l++) f26[l] = f26[l] + f22[l];
+    f27[0] = f01x * f01x;
+    for (int l = 0; l < 3; l++) {
+        f28[l] = nv_c(v->vf[3][l]) * f27[0];
+        f25[l] = f26[l] + f28[l];
+        f25[l] = f25[l] + nv_c(v->vf[2][l]);
+    }
+    vi[4] = 1;
+    for (int l = 0; l < 4; l++) {
+        float a = nv_c(v->vf[9][l]) * f25[0];
+        a = a + nv_c(v->vf[10][l]) * f25[1];
+        a = a + nv_c(v->vf[11][l]) * f25[2];
+        acc[l] = a;
+    }
+    float t25[4];
+    for (int l = 0; l < 4; l++) t25[l] = acc[l] + nv_c(v->vf[12][l]);
+    nv_div(v, 0x3F800000u, nv_fb(t25[3]));
+    q = nv_uf(v->q);
+    for (int l = 0; l < 3; l++) t25[l] = t25[l] * q;
+    vi[11] = 0xe0;
+    u32 m0 = 0, m1 = 0;
+    float n24[3];
+    for (int l = 0; l < 3; l++) {
+        m0 |= p5f_sg(0.0f, t25[l], l);
+        m1 |= p5f_sg(t25[l], nv_c(v->vf[6][l]), l);
+        n24[l] = 0.0f + t25[l];
+    }
+    vi[8] = vi[11] & m0 & m1;
+    if (vi[11] == vi[8]) vi[4] = 0;
+    /* the registers it leaves */
+    p5f_setf(v, 22, NXYZ, f22);
+    p5f_setf(v, 23, NXYZW, f23);
+    p5f_setf(v, 24, NXYZ, n24);
+    p5f_setf(v, 25, NXYZW, t25);
+    p5f_setf(v, 26, NXYZ, f26);
+    p5f_setf(v, 27, norm ? NXYZW : (NX | NZ), f27);
+    p5f_setf(v, 28, NXYZ, f28);
+    v->vf[30][2] = nv_fb(z30); v->vf[30][3] = nv_fb(w30);
+    v->vf[31][3] = nv_fb(w31);
+    v->vf[4][3] = nv_fb(w04);
+    v->vf[1][0] = b01x;
+    for (int l = 0; l < 4; l++) v->acc[l] = nv_fb(acc[l]);
+    p5f_macf(v, n24, NXYZ);
+}
+
+/* 0x0f8 .. 0x10a: the line's across vector and start points (the fast form) */
+static void p5f_line(NfxVu *v, uint8_t *d)
+{
+    float f24[3], f26[3], d28[2], f27[2], s28[2], n28[3], n29[3];
+    for (int l = 0; l < 3; l++) { f24[l] = nv_c(v->vf[24][l]); f26[l] = nv_c(v->vf[26][l]); }
+    d28[0] = f24[0] - f26[0];
+    d28[1] = f24[1] - f26[1];
+    f27[0] = 0.0f + d28[1];
+    f27[1] = 0.0f + d28[0];
+    v->ireg = 0xBF800000u;
+    f27[0] = f27[0] * -1.0f;
+    s28[0] = f27[0] * f27[0];
+    s28[1] = f27[1] * f27[1];
+    float aw = 1.0f * s28[0];
+    float w28 = aw + 1.0f * s28[1];
+    nv_rsqrt(v, 0x3F800000u, nv_fb(w28));
+    float q = nv_uf(v->q);
+    f27[0] = f27[0] * q;
+    f27[1] = f27[1] * q;
+    const u32 *m7 = nv_m(d, 7);
+    float c7x = nv_c(m7[0]), c7y = nv_c(m7[1]);
+    f27[0] = f27[0] * c7x;
+    f27[1] = f27[1] * c7x;
+    f27[0] = f27[0] * c7y;
+    for (int l = 0; l < 4; l++) {
+        u32 x = vu0_mini(v->vf[5][l], v->vf[6][3]);
+        v->vf[25][l] = nv_ftoi1(vu0_max(x, 0u), 0);
+    }
+    for (int l = 0; l < 3; l++) { n28[l] = 0.0f + f26[l]; n29[l] = 0.0f + f24[l]; }
+    p5f_setf(v, 28, NXYZ, n28);
+    v->vf[28][3] = nv_fb(w28);
+    p5f_setf(v, 29, NXYZ, n29);
+    p5f_setf(v, 27, NXY, f27);
+    v->vf[31][0] = m7[0]; v->vf[31][1] = m7[1]; v->vf[31][3] = 0x3F800000u;
+    v->acc[3] = nv_fb(aw);
+    p5f_macf(v, n29, NXYZ);
+    v->vi[7] = nv_ilw(d, 0, 2);
+}
+
+static int p5f2_run(NfxVu *restrict v, uint8_t *restrict d, u32 pc, NfxKick kick)
+{
+    u32 *vi = v->vi;
+    if (pc != 0) return -1;
+    vi[1] = nv_ilw(d, 0, 0);
+    nv_lq(v, 1, NW, d, 2);
+    nv_lq(v, 25, NX, d, 2);
+    nv_lq(v, 25, NW, d, 4);
+    nv_fmac(v, NV_MUL, 25, 25, 25, 3, NX);
+    nv_sq(v, 25, NX, d, 2);
+    nv_lq(v, 25, NY, d, 0);
+    nv_itof(v, 25, 25, 0, NY);
+    nv_div(v, v->vf[0][3], v->vf[25][1]);
+    nv_fmac(v, NV_ADD, 3, 1, NV_Q, -1, NW);
+    nv_lq(v, 5, NXYZW, d, 5);
+    nv_lq(v, 7, NXYZW, d, 6);
+    nv_itof(v, 7, 7, 0, NXYZW);
+    nv_itof(v, 5, 5, 0, NXYZW);
+    nv_fmac(v, NV_SUB, 7, 7, 5, -1, NXYZW);
+    nv_fmac(v, NV_MUL, 7, 7, 3, 3, NXYZW);
+    nv_sq(v, 5, NXYZW, d, 5);
+    nv_lq(v, 25, NZ, d, 0);
+    nv_itof(v, 25, 25, 0, NZ); v->ireg = 0x41200000u;
+    nv_minmax(v, 0, 25, 25, NV_I, -1, NZ);
+    nv_ftoi(v, 25, 25, 0, NZ);
+    nv_sq(v, 25, NZ, d, 0);
+    nv_lq(v, 25, NXYZW, d, 11);
+    nv_fmac(v, NV_SUB, 25, 25, 25, 3, NY);
+    nv_fmac(v, NV_ADD, 3, 25, 25, -1, NXYZ);
+    for (int k = 0; k < 4; k++) nv_lq(v, 9 + k, NXYZW, d, 13u + (u32)k);
+    nv_lq(v, 1, NXYZ, d, 2);
+    nv_lq(v, 2, NXYZ, d, 3);
+    nv_lq(v, 6, NXYZW, d, 8);
+    vi[7] = 0x4000;
+    vi[7] = (vi[7] + vi[7]) & 0xFFFFu;
+    vi[8] = 0x5a;
+    vi[7] |= vi[8];
+    nv_isw(d, 17, 0, vi[7]);
+    nv_lq(v, 25, NXYZW, d, 17);
+    nv_sq(v, 25, NXYZW, d, 200);
+    nv_sq(v, 25, NXYZW, d, 612);
+    vi[2] = 0xc9;
+    vi[3] = 0x5a;
+    vi[14] = 0;
+    nv_lq(v, 25, NX, d, 1);
+    nv_rinit(v, v->vf[25][0]);
+L031:                                              /* a particle */
+    if ((int16_t)vi[1] <= 0) goto L145;
+    p5f_cnt[0]++;
+    vi[1] = (vi[1] - 1) & 0xFFFFu;
+    if (!e4_ref) { p5f_part(v, d); goto L0b1; }
+    nv_lq(v, 25, NXYZ, d, 9);
+    for (int k = 0; k < 5; k++) nv_rnext(v, 22, NX);
+    for (int k = 0; k < 5; k++) nv_rnext(v, 22, NY);
+    for (int k = 0; k < 5; k++) nv_rnext(v, 22, NZ);
+    nv_fmac(v, NV_SUB, 22, 22, 25, -1, NXYZ);
+    vi[7] = nv_ilw(d, 1, 1);
+    vi[8] = 2;
+    vi[7] &= vi[8];
+    if (vi[7] == vi[8]) nv_abs(v, 22, 22, NY);
+    nv_fmac(v, NV_MUL, 25, 22, 22, -1, NXYZ);
+    nv_fmac(v, NV_MUL, NV_ACC, 0, 25, 0, NW);
+    nv_fmac(v, NV_MADD, NV_ACC, 0, 25, 1, NW);
+    nv_fmac(v, NV_MADD, 25, 0, 25, 2, NW);
+    nv_sqrt(v, v->vf[25][3]);
+    nv_fmac(v, NV_ADD, 25, 0, NV_Q, -1, NX);
+    nv_div(v, v->vf[0][3], v->vf[25][0]);
+    nv_fmac(v, NV_MUL, 23, 22, NV_Q, -1, NXYZ);
+    for (int k = 0; k < 5; k++) nv_rnext(v, 27, NZ);
+    nv_fmac(v, NV_SUB, 27, 27, 0, 3, NZ);
+    nv_fmac(v, NV_MUL, 26, 1, 27, -1, NZ);
+    nv_fmac(v, NV_ADD, 26, 1, 26, 2, NY);
+    nv_fmac(v, NV_ADD, 23, 1, 26, 1, NW);
+    nv_fmac(v, NV_MUL, 22, 23, 26, 1, NXYZ);
+    nv_lq(v, 25, NXYZ, d, 10);
+    for (int k = 0; k < 5; k++) nv_rnext(v, 25, NW);
+    nv_fmac(v, NV_SUB, 25, 25, 0, 3, NW);
+    nv_fmac(v, NV_MUL, 25, 25, 25, 3, NY);
+    nv_fmac(v, NV_ADD, 25, 25, 25, 1, NX);
+    nv_fmac(v, NV_MUL, 23, 23, 25, 0, NXYZ);
+    nv_fmac(v, NV_MUL, 23, 23, 25, 2, NXYZ);
+    vi[12] = nv_ilw(d, 0, 1);
+    nv_lq(v, 5, NXYZW, d, 5);
+    nv_lq(v, 1, NX, d, 2);
+    nv_minmax(v, 1, 1, 1, 0, -1, NX);
+    nv_lq(v, 31, NW, d, 3);
+    nv_lq(v, 30, NW, d, 10);
+    for (int k = 0; k < 5; k++) nv_rnext(v, 30, NZ);
+    nv_fmac(v, NV_SUB, 30, 30, 0, 3, NZ);
+    nv_fmac(v, NV_MUL, 30, 30, 30, 2, NW);
+    nv_fmac(v, NV_ADD, 31, 31, 30, -1, NW);
+    nv_fmac(v, NV_MUL, 25, 23, 23, -1, NXYZ);
+    nv_fmac(v, NV_MUL, NV_ACC, 0, 25, 0, NW);
+    nv_fmac(v, NV_MADD, NV_ACC, 0, 25, 1, NW);
+    nv_fmac(v, NV_MADD, 25, 0, 25, 2, NW);
+    nv_sqrt(v, v->vf[25][3]);
+    nv_fmac(v, NV_ADD, 25, 0, NV_Q, -1, NX);
+    nv_div(v, v->vf[31][3], v->vf[25][0]);
+    nv_fmac(v, NV_ADD, 4, 1, NV_Q, -1, NW);
+    nv_fmac(v, NV_MUL, 4, 4, 3, -1, NW);
+    nv_fmac(v, NV_MUL, 26, 23, 1, 0, NXYZ);
+    vi[7] = nv_ilw(d, 1, 1);
+    vi[8] = 1;
+    vi[7] &= vi[8];
+    if (vi[7] == vi[8]) p5f_norm(v);
+    p5f_pos(v);
+    vi[4] = 1;                                     /* (0x096: with the transform) */
+    vi[11] = 0xe0;
+    {
+        u32 m = p5f_inside(v, 25);
+        nv_fmac(v, NV_ADD, 24, 0, 25, -1, NXYZ);
+        vi[8] = m;
+    }
+    if (vi[11] == vi[8]) vi[4] = 0;
+L0b1:                                              /* a step */
+    if ((int16_t)vi[12] <= 0) goto L031;
+    vi[12] = (vi[12] - 1) & 0xFFFFu;
+    p5f_cnt[1]++;
+    if (!e4_ref) {
+        if (!p5f_step(v, d)) goto L0b1;
+        goto L0f8;
+    }
+    nv_minmax(v, 0, 25, 5, 6, 3, NXYZW);
+    nv_minmax(v, 1, 25, 25, 0, 0, NXYZW);
+    nv_ftoi(v, 25, 25, 0, NXYZW);
+    vi[7] = nv_ilw(d, 0, 2);
+    vi[8] = vi[2];
+    do {
+        vi[7] = (vi[7] - 1) & 0xFFFFu;
+        nv_sq(v, 25, NXYZW, d, vi[8]);
+        vi[8] = (vi[8] + 4) & 0xFFFFu;
+    } while ((int16_t)vi[7] > 0);
+    nv_fmac(v, NV_SUB, 1, 1, 4, 3, NX);
+    nv_fmac(v, NV_ADD, 5, 5, 7, -1, NXYZW);
+    nv_minmax(v, 1, 1, 1, 0, -1, NX);
+    nv_fmac(v, NV_MUL, 26, 23, 1, 0, NXYZ);
+    vi[7] = nv_ilw(d, 1, 1);
+    vi[8] = 1;
+    vi[7] &= vi[8];
+    if (vi[7] == vi[8]) p5f_norm(v);
+    p5f_pos(v);
+    vi[11] = 0xe0;
+    vi[8] = p5f_inside(v, 25);
+    if (vi[11] != vi[8]) { vi[4] = 1; goto L0b1; }
+    nv_fmac(v, NV_ADD, 26, 0, 24, -1, NXYZ); vi[7] = vi[4];
+    nv_fmac(v, NV_ADD, 24, 0, 25, -1, NXYZ); vi[4] = 0;
+    if (vi[7] != 0) goto L0b1;
+L0f8:                                              /* the line from vf26 to vf24, 0.z segments */
+    if (!e4_ref) { p5f_line(v, d); goto L10c; }
+    nv_fmac(v, NV_SUB, 28, 24, 26, -1, NXY);
+    nv_fmac(v, NV_ADD, 27, 0, 28, 1, NX);
+    nv_fmac(v, NV_ADD, 27, 0, 28, 0, NY); v->ireg = 0xBF800000u;
+    nv_fmac(v, NV_MUL, 27, 27, NV_I, -1, NX);
+    nv_fmac(v, NV_MUL, 28, 27, 27, -1, NXY);
+    nv_fmac(v, NV_MUL, NV_ACC, 0, 28, 0, NW);
+    nv_fmac(v, NV_MADD, 28, 0, 28, 1, NW);
+    nv_rsqrt(v, v->vf[0][3], v->vf[28][3]);
+    nv_fmac(v, NV_MUL, 27, 27, NV_Q, -1, NXY);
+    nv_lq(v, 31, NXY, d, 7);
+    nv_fmac(v, NV_MUL, 27, 27, 31, 0, NXY);
+    nv_fmac(v, NV_MUL, 27, 27, 31, 1, NX);
+    v->vf[31][3] = 0x3F800000u;
+    nv_minmax(v, 0, 25, 5, 6, 3, NXYZW);
+    nv_minmax(v, 1, 25, 25, 0, 0, NXYZW);
+    nv_ftoi(v, 25, 25, 0, NXYZW);
+    nv_fmac(v, NV_ADD, 28, 0, 26, -1, NXYZ);
+    nv_fmac(v, NV_ADD, 29, 0, 24, -1, NXYZ);
+    vi[7] = nv_ilw(d, 0, 2);
+L10c:
+    p5f_cnt[2]++;
+    p5f_cnt[3] += vi[7];
+    if (!e4_ref) p5f_segs(v, d);
+    else do {                                      /* 0x10c: a segment */
+        vi[7] = (vi[7] - 1) & 0xFFFFu;
+        nv_lq(v, 30, NW, d, 1);
+        v->vf[31][3] = 0x3F800000u;
+        nv_ftoi(v, 30, 28, 4, NXYZ);
+        nv_ftoi(v, 31, 29, 4, NXYZ);
+        {
+            u32 s25[4];                            /* (0x112: the SQ reads vf25 as the ADD.xy issues) */
+            memcpy(s25, v->vf[25], 16);
+            nv_fmac(v, NV_ADD, 28, 28, 27, -1, NXY);
+            nv_fmac(v, NV_ADD, 29, 29, 27, -1, NXY);
+            memcpy(nv_m(d, vi[2] + 2), s25, 16);
+        }
+        nv_sq(v, 30, NXYZW, d, vi[2] + 1);
+        nv_sq(v, 31, NXYZW, d, vi[2] + 3);
+        u32 m115, m116, m118, m119;
+        nv_fmac(v, NV_SUB, 0, 28, 6, -1, NXYZ); m115 = nv_mac(v); vi[11] = 0xe0;
+        nv_fmac(v, NV_SUB, 0, 0, 28, -1, NXYZ); m116 = nv_mac(v); vi[3] = (vi[3] - 1) & 0xFFFFu;
+        vi[2] = (vi[2] + 4) & 0xFFFFu;
+        nv_fmac(v, NV_SUB, 0, 29, 6, -1, NXYZ); m118 = nv_mac(v);
+        nv_fmac(v, NV_SUB, 0, 0, 29, -1, NXYZ); m119 = nv_mac(v); vi[10] = vi[11] & m115;
+        vi[10] = vi[10] & m116;
+        int out = vi[10] != vi[11];
+        vi[9] = vi[11] & m118;
+        if (out) break;
+        vi[9] = vi[9] & m119;
+        if (vi[10] != vi[11]) break;
+    } while ((int16_t)vi[7] > 0);
+    if ((int16_t)vi[3] > 0) goto L0b1;             /* 0x123 */
+    vi[8] = 0x4000;                                /* 0x125: a full packet: its tag, kicked, the other buffer */
+    vi[8] = (vi[8] + vi[8]) & 0xFFFFu;
+    vi[9] = 0x7fff;
+    vi[9] |= vi[8];
+    vi[9] = (vi[9] - vi[3]) & 0xFFFFu;
+    vi[9] = (vi[9] + 0x5b) & 0xFFFFu;
+    vi[8] |= vi[9];
+    vi[3] = 0x5a;
+    vi[7] = 1;
+    vi[7] = vi[14] & vi[7];
+    if (vi[7] != 0) {
+        vi[2] = 0x264;
+        nv_isw(d, vi[2], 0, vi[8]);
+        kick(vi[2] & 0x3FFu);
+        vi[2] = 0xc9;
+    } else {
+        vi[2] = 0xc8;
+        nv_isw(d, vi[2], 0, vi[8]);
+        kick(vi[2] & 0x3FFu);
+        vi[2] = 0x265;
+    }
+    vi[14] = (vi[14] + 1) & 0xFFFFu;
+    goto L0b1;
+L145:                                              /* the last packet */
+    vi[7] = 0x5a;
+    vi[7] = (vi[7] - vi[3]) & 0xFFFFu;
+    {
+        int eq = vi[7] == 0;
+        vi[8] = 0x4000;
+        if (eq) return 0x15f;
+    }
+    vi[8] = (vi[8] + vi[8]) & 0xFFFFu;
+    vi[8] |= vi[7];
+    vi[7] = 1;
+    vi[7] = vi[14] & vi[7];
+    if (vi[7] == 0) vi[2] = 0xc8;
+    else vi[2] = 0x264;
+    nv_isw(d, vi[2], 0, vi[8]);
+    kick(vi[2] & 0x3FFu);
+    return 0x15f;
+}
+
+/* ================================================================== unit 7429be93ae017716 (47b3544c, cec516fd,
+ * e936d597 ...) - a batch of untextured-ST triangle-strip vertices (ST, RGBA, XYZ a vertex; TOP+0 count) transformed
+ * four a turn (matrix 9-12, ST by 1/w from ERCPR / DIV, colour times 2 clamped, Z / ADC from 3), the box test against
+ * 8 marking a vertex outside and the next two ADC (w := 1.w); the batch's A+D header (13-16) before it, its tag at
+ * TOP+5, kicked from TOP+2. The microcode is software-pipelined: this is its order, instruction by instruction (an
+ * upper op before the lower op of its pair; no pair reads what the other writes, except DIV / MULQ, done in that order). */
+/* the loop's fast form (0x01b .. 0x05a; the same results): the registers in locals for the whole loop, the constants
+   clamped once, the arithmetic on floats; written back at the end */
+static void p742_loop(NfxVu *restrict v, uint8_t *restrict d)
+{
+    u32 *vi = v->vi;
+    float M[4][4], scl[4], off[2], box[3];
+    for (int j = 0; j < 4; j++) for (int l = 0; l < 4; l++) M[j][l] = nv_c(v->vf[28 + j][l]);
+    for (int l = 0; l < 4; l++) scl[l] = nv_c(v->vf[27][l]);
+    off[0] = nv_c(v->vf[26][0]); off[1] = nv_c(v->vf[26][1]);
+    for (int l = 0; l < 3; l++) box[l] = nv_c(v->vf[1][l]);
+    const u32 adcw = nv_ftoi1(v->vf[26][3], 15);   /* FTOI15.w vf26 (vf26 is not written in the loop) */
+    u32 R[32][4];                                  /* the registers the loop touches (2..21), raw */
+    memcpy(R, v->vf, sizeof R);
+    float acc[4];
+    u32 q = v->q, p = v->p, mac5a[4] = {0, 0, 0, 0};
+#define F(r, l) nv_c(R[r][l])
+    for (;;) {
+        u32 *g = nv_m(d, vi[4]);                   /* (the group: vi04 + k, k < 24: within the 16 KB) */
+        const u32 base = vi[4];
+#define GM(k) nv_m(d, base + (k))
+        float t2[4], t3[4], x;
+        /* 0x01b-0x022: vertex 2 and 3 transformed; P = 1 / T0.w; Q = 1 / T1.w; the colours loaded */
+        x = F(14, 3);
+        u32 pn = nv_fb(x != 0.0f ? 1.0f / x : 0.0f);
+        vi[11] = 0xe0;
+        for (int l = 0; l < 4; l++) {
+            float a = M[0][l] * F(16, 0); a = a + M[1][l] * F(16, 1); a = a + M[2][l] * F(16, 2);
+            t2[l] = a + M[3][l];
+        }
+        {
+            float t = F(15, 3);
+            q = (nv_fb(t) & 0x7FFFFFFFu) == 0 ? ((nv_fb(t) & 0x80000000u) ^ 0) | 0x7F7FFFFFu : nv_fb(1.0f / t);
+        }
+        for (int l = 0; l < 4; l++) {
+            float a = M[0][l] * F(17, 0); a = a + M[1][l] * F(17, 1); a = a + M[2][l] * F(17, 2);
+            t3[l] = a + M[3][l];
+        }
+        memcpy(R[3], GM(1), 16); memcpy(R[6], GM(4), 16); memcpy(R[9], GM(7), 16); memcpy(R[12], GM(10), 16);
+        for (int l = 0; l < 4; l++) R[10][l] = nv_fb(t2[l]);
+        for (int l = 0; l < 4; l++) R[13][l] = nv_fb(t3[l]);
+        float c3[4], c6[4], c9[4], c12[4];
+        for (int l = 0; l < 4; l++) { c3[l] = F(3, l) * scl[l]; c6[l] = F(6, l) * scl[l]; }
+        float q1 = nv_uf(q);
+        for (int l = 0; l < 3; l++) R[7][l] = nv_fb(F(15, l) * q1);
+        for (int l = 0; l < 3; l++) R[5][l] = nv_fb(F(19, l) * q1);
+        {
+            float t = t2[3];
+            q = (nv_fb(t) & 0x7FFFFFFFu) == 0 ? (nv_fb(t) & 0x80000000u) | 0x7F7FFFFFu : nv_fb(1.0f / t);
+        }
+        for (int l = 0; l < 4; l++) c9[l] = F(9, l) * scl[l];
+        R[14][3] = pn;
+        p = pn;
+        for (int l = 0; l < 4; l++) c12[l] = F(12, l) * scl[l];
+        vi[1] = (vi[1] - 4) & 0xFFFFu;
+        u32 b3[4], b6[4], b9[4], b12[4];
+        for (int l = 0; l < 4; l++) { b3[l] = vu0_max(nv_fb(c3[l]), 0u); b6[l] = vu0_max(nv_fb(c6[l]), 0u); }
+        float nx1[3];
+        memcpy(nx1, GM(17), 12);                   /* (raw: next vertex 1's XYZ) */
+        u32 r15n[3], r16n[3], r17n[3];
+        memcpy(r15n, GM(17), 12);
+        float pp = nv_uf(pn);
+        for (int l = 0; l < 3; l++) R[4][l] = nv_fb(F(14, l) * pp);
+        memcpy(r16n, GM(20), 12);
+        for (int l = 0; l < 3; l++) R[2][l] = nv_fb(F(18, l) * pp);
+        memcpy(r17n, GM(23), 12);
+        float q2 = nv_uf(q);
+        for (int l = 0; l < 3; l++) R[10][l] = nv_fb(t2[l] * q2);
+        for (int l = 0; l < 3; l++) R[8][l] = nv_fb(F(20, l) * q2);
+        {
+            float t = t3[3];
+            q = (nv_fb(t) & 0x7FFFFFFFu) == 0 ? (nv_fb(t) & 0x80000000u) | 0x7F7FFFFFu : nv_fb(1.0f / t);
+        }
+        for (int l = 0; l < 4; l++) { b9[l] = vu0_max(nv_fb(c9[l]), 0u); b12[l] = vu0_max(nv_fb(c12[l]), 0u); }
+        u32 r14n[3];
+        memcpy(r14n, GM(14), 12);
+        v->ireg = 0x437F0000u;
+        for (int l = 0; l < 4; l++) {
+            R[3][l] = vu0_mini(b3[l], 0x437F0000u); R[6][l] = vu0_mini(b6[l], 0x437F0000u);
+            R[9][l] = vu0_mini(b9[l], 0x437F0000u); R[12][l] = vu0_mini(b12[l], 0x437F0000u);
+        }
+        R[4][3] = GM(2)[3]; R[7][3] = GM(5)[3]; R[10][3] = GM(8)[3]; R[13][3] = GM(11)[3];
+        float q3 = nv_uf(q);
+        for (int l = 0; l < 3; l++) R[13][l] = nv_fb(t3[l] * q3);
+        memcpy(GM(0), R[2], 12);
+        for (int l = 0; l < 3; l++) R[11][l] = nv_fb(F(21, l) * q3);
+        u32 s18[3], s19[3], s20[3], s21[3];
+        memcpy(s18, GM(12), 12); memcpy(s19, GM(15), 12); memcpy(s20, GM(18), 12); memcpy(s21, GM(21), 12);
+        memcpy(GM(3), R[5], 12);
+        /* 0x037-0x042: the box tests (the MACs' sign bits) */
+        u32 m[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+        for (int l = 0; l < 3; l++) {
+            m[0] |= (nv_fb(F(4, l) - box[l]) >> 31) << (7 - l);
+            m[1] |= (nv_fb(0.0f - F(4, l)) >> 31) << (7 - l);
+            m[2] |= (nv_fb(F(7, l) - box[l]) >> 31) << (7 - l);
+            m[3] |= (nv_fb(0.0f - F(7, l)) >> 31) << (7 - l);
+            m[4] |= (nv_fb(F(10, l) - box[l]) >> 31) << (7 - l);
+            m[5] |= (nv_fb(0.0f - F(10, l)) >> 31) << (7 - l);
+            m[6] |= (nv_fb(F(13, l) - box[l]) >> 31) << (7 - l);
+            m[7] |= (nv_fb(0.0f - F(13, l)) >> 31) << (7 - l);
+        }
+        vi[7] = vi[11] & m[0] & m[1];
+        vi[8] = vi[11] & m[2] & m[3];
+        vi[9] = vi[11] & m[4] & m[5];
+        vi[10] = vi[11] & m[6] & m[7];
+        for (int l = 0; l < 3; l++) {
+            R[4][l] = nv_ftoi1(R[4][l], 4); R[7][l] = nv_ftoi1(R[7][l], 4);
+            R[10][l] = nv_ftoi1(R[10][l], 4); R[13][l] = nv_ftoi1(R[13][l], 4);
+        }
+        for (int l = 0; l < 4; l++) R[3][l] = nv_ftoi1(R[3][l], 0);
+        /* the next group's vertex 0 transformed through 0x044 .. 0x050 */
+        memcpy(R[14], r14n, 12);
+        float n0x = F(14, 0), n0y = F(14, 1), n0z = F(14, 2);
+        float a0[4];
+        for (int l = 0; l < 4; l++) a0[l] = M[0][l] * n0x;
+        memcpy(GM(6), R[8], 12);
+        if (vi[7] != vi[11]) { R[4][3] = adcw; R[7][3] = nv_m(d, 1)[3]; R[10][3] = nv_m(d, 1)[3]; }
+        for (int l = 0; l < 4; l++) R[6][l] = nv_ftoi1(R[6][l], 0);
+        for (int l = 0; l < 4; l++) a0[l] = a0[l] + M[1][l] * n0y;
+        memcpy(GM(9), R[11], 12);
+        if (vi[8] != vi[11]) { R[7][3] = adcw; R[10][3] = nv_m(d, 1)[3]; R[13][3] = nv_m(d, 1)[3]; }
+        for (int l = 0; l < 4; l++) R[9][l] = nv_ftoi1(R[9][l], 0);
+        for (int l = 0; l < 4; l++) a0[l] = a0[l] + M[2][l] * n0z;
+        memcpy(GM(2), R[4], 16);
+        if (vi[9] != vi[11]) { R[10][3] = adcw; R[13][3] = nv_m(d, 1)[3]; GM(14)[3] = vi[14]; }
+        for (int l = 0; l < 4; l++) R[12][l] = nv_ftoi1(R[12][l], 0);
+        for (int l = 0; l < 4; l++) R[14][l] = nv_fb(a0[l] + M[3][l]);
+        memcpy(GM(5), R[7], 16);
+        if (vi[10] != vi[11]) { R[13][3] = adcw; GM(14)[3] = vi[14]; GM(17)[3] = vi[14]; }
+        /* 0x053-0x05a: the next vertex 1 transformed, the stores, the next STs */
+        memcpy(R[15], r15n, 12);
+        float n1x = F(15, 0), n1y = F(15, 1), n1z = F(15, 2);
+        for (int l = 0; l < 4; l++) {
+            float a = M[0][l] * n1x; a = a + M[1][l] * n1y; a = a + M[2][l] * n1z;
+            acc[l] = a;
+            R[15][l] = nv_fb(a + M[3][l]);
+        }
+        memcpy(GM(8), R[10], 16);
+        memcpy(GM(1), R[3], 16);
+        memcpy(GM(11), R[13], 16);
+        memcpy(GM(4), R[6], 16);
+        memcpy(R[16], r16n, 12);
+        memcpy(R[17], r17n, 12);
+        memcpy(R[18], s18, 12); memcpy(R[19], s19, 12); memcpy(R[20], s20, 12); memcpy(R[21], s21, 12);
+        R[18][0] = nv_fb(F(18, 0) + off[0]); R[18][1] = nv_fb(F(18, 1) + off[1]);
+        memcpy(GM(7), R[9], 16);
+        R[19][0] = nv_fb(F(19, 0) + off[0]); R[19][1] = nv_fb(F(19, 1) + off[1]);
+        memcpy(GM(10), R[12], 16);
+        R[20][0] = nv_fb(F(20, 0) + off[0]); R[20][1] = nv_fb(F(20, 1) + off[1]);
+        int more = (int16_t)vi[1] > 0;
+        R[21][0] = nv_fb(F(21, 0) + off[0]); R[21][1] = nv_fb(F(21, 1) + off[1]);
+        mac5a[0] = R[21][0]; mac5a[1] = R[21][1];
+        vi[4] = (vi[4] + 12) & 0xFFFFu;
+        (void)g; (void)nx1;
+#undef GM
+        if (!more) break;
+    }
+#undef F
+    memcpy(&v->vf[2], &R[2], sizeof(u32) * 4 * 20);
+    for (int l = 0; l < 4; l++) v->acc[l] = nv_fb(acc[l]);
+    v->q = q; v->qset = 1;
+    v->p = p; v->pset = 1;
+    v->mlast[0] = mac5a[0]; v->mlast[1] = mac5a[1];
+    v->mmask = NXY;
+    v->mset = 1;
+}
+
+static int p742_run(NfxVu *restrict v, uint8_t *restrict d, u32 pc, NfxKick kick)
+{
+    u32 *vi = v->vi;
+    if (pc != 0) return -1;
+    nv_lq(v, 27, NXYZW, d, 2);
+    vi[4] = rt_vu1_top & 0x3FFu;
+    vi[14] = nv_ilw(d, 1, 3);
+    nv_lq(v, 1, NXYZ, d, 8);
+    nv_itof(v, 27, 27, 0, NXYZW); nv_lq(v, 26, NX | NY | NW, d, 3);
+    vi[1] = nv_ilw(d, vi[4], 0);
+    vi[4] = (vi[4] + 6) & 0xFFFFu;
+    nv_lq(v, 28, NXYZW, d, 9);
+    nv_itof(v, 26, 26, 15, NW); nv_lq(v, 29, NXYZW, d, 10);
+    nv_lq(v, 30, NXYZW, d, 11);
+    nv_lq(v, 31, NXYZW, d, 12);
+    nv_lq(v, 18, NXYZ, d, vi[4]);
+    nv_lq(v, 19, NXYZ, d, vi[4] + 3);
+    nv_lq(v, 20, NXYZ, d, vi[4] + 6);
+    nv_lq(v, 21, NXYZ, d, vi[4] + 9);
+    nv_fmac(v, NV_ADD, 18, 18, 26, -1, NXY); nv_lq(v, 14, NXYZ, d, vi[4] + 2);
+    nv_fmac(v, NV_ADD, 19, 19, 26, -1, NXY); nv_lq(v, 15, NXYZ, d, vi[4] + 5);
+    nv_fmac(v, NV_ADD, 20, 20, 26, -1, NXY); nv_lq(v, 16, NXYZ, d, vi[4] + 8);
+    nv_fmac(v, NV_ADD, 21, 21, 26, -1, NXY); nv_lq(v, 17, NXYZ, d, vi[4] + 11);
+    nv_fmac(v, NV_MUL, NV_ACC, 28, 14, 0, NXYZW); nv_lq(v, 12, NXYZW, d, 13);
+    nv_fmac(v, NV_MADD, NV_ACC, 29, 14, 1, NXYZW); nv_lq(v, 11, NXYZW, d, 14);
+    nv_fmac(v, NV_MADD, NV_ACC, 30, 14, 2, NXYZW); nv_lq(v, 10, NXYZW, d, 15);
+    nv_fmac(v, NV_MADD, 14, 31, 0, 3, NXYZW); nv_lq(v, 9, NXYZW, d, 16);
+    nv_fmac(v, NV_MUL, NV_ACC, 28, 15, 0, NXYZW); nv_sq(v, 12, NXYZW, d, vi[4] - 4);
+    nv_fmac(v, NV_MADD, NV_ACC, 29, 15, 1, NXYZW); nv_sq(v, 11, NXYZW, d, vi[4] - 3);
+    nv_fmac(v, NV_MADD, NV_ACC, 30, 15, 2, NXYZW); nv_sq(v, 10, NXYZW, d, vi[4] - 2);
+    nv_fmac(v, NV_MADD, 15, 31, 0, 3, NXYZW); nv_sq(v, 9, NXYZW, d, vi[4] - 1);
+    if (!e4_ref) p742_loop(v, d);
+    else do {                                      /* 0x01b: four vertices */
+        u32 m37, m38, m39, m3a, m3b, m3c, m3d, m3e;
+        u32 pnew;
+        nv_fmac(v, NV_MUL, NV_ACC, 28, 16, 0, NXYZW);
+        {   /* ERCPR P, vf14w (PCSX2: 0 stays 0) */
+            float x = nv_c(v->vf[14][3]);
+            pnew = nv_fb(x != 0.0f ? 1.0f / x : 0.0f);
+        }
+        nv_fmac(v, NV_MADD, NV_ACC, 29, 16, 1, NXYZW); vi[11] = 0xe0;
+        nv_fmac(v, NV_MADD, NV_ACC, 30, 16, 2, NXYZW);
+        nv_fmac(v, NV_MADD, 10, 31, 0, 3, NXYZW); nv_div(v, v->vf[0][3], v->vf[15][3]);
+        nv_fmac(v, NV_MUL, NV_ACC, 28, 17, 0, NXYZW); nv_lq(v, 3, NXYZW, d, vi[4] + 1);
+        nv_fmac(v, NV_MADD, NV_ACC, 29, 17, 1, NXYZW); nv_lq(v, 6, NXYZW, d, vi[4] + 4);
+        nv_fmac(v, NV_MADD, NV_ACC, 30, 17, 2, NXYZW); nv_lq(v, 9, NXYZW, d, vi[4] + 7);
+        nv_fmac(v, NV_MADD, 13, 31, 0, 3, NXYZW); nv_lq(v, 12, NXYZW, d, vi[4] + 10);
+        nv_fmac(v, NV_MUL, 3, 3, 27, -1, NXYZW);
+        nv_fmac(v, NV_MUL, 6, 6, 27, -1, NXYZW);
+        nv_fmac(v, NV_MUL, 7, 15, NV_Q, -1, NXYZ);
+        nv_fmac(v, NV_MUL, 5, 19, NV_Q, -1, NXYZ); nv_div(v, v->vf[0][3], v->vf[10][3]);
+        nv_fmac(v, NV_MUL, 9, 9, 27, -1, NXYZW); v->vf[14][3] = pnew; v->p = pnew; v->pset = 1;
+        nv_fmac(v, NV_MUL, 12, 12, 27, -1, NXYZW); vi[1] = (vi[1] - 4) & 0xFFFFu;
+        nv_minmax(v, 1, 3, 3, 0, 0, NXYZW);
+        nv_minmax(v, 1, 6, 6, 0, 0, NXYZW); nv_lq(v, 15, NXYZ, d, vi[4] + 17);
+        nv_fmac(v, NV_MUL, 4, 14, 14, 3, NXYZ); nv_lq(v, 16, NXYZ, d, vi[4] + 20);
+        nv_fmac(v, NV_MUL, 2, 18, 14, 3, NXYZ); nv_lq(v, 17, NXYZ, d, vi[4] + 23);
+        nv_fmac(v, NV_MUL, 10, 10, NV_Q, -1, NXYZ);
+        nv_fmac(v, NV_MUL, 8, 20, NV_Q, -1, NXYZ); nv_div(v, v->vf[0][3], v->vf[13][3]);
+        nv_minmax(v, 1, 9, 9, 0, 0, NXYZW); nv_lq(v, 14, NXYZ, d, vi[4] + 14);
+        nv_minmax(v, 1, 12, 12, 0, 0, NXYZW); v->ireg = 0x437F0000u;
+        nv_minmax(v, 0, 3, 3, NV_I, -1, NXYZW); nv_lq(v, 4, NW, d, vi[4] + 2);
+        nv_minmax(v, 0, 6, 6, NV_I, -1, NXYZW); nv_lq(v, 7, NW, d, vi[4] + 5);
+        nv_minmax(v, 0, 9, 9, NV_I, -1, NXYZW); nv_lq(v, 10, NW, d, vi[4] + 8);
+        nv_minmax(v, 0, 12, 12, NV_I, -1, NXYZW); nv_lq(v, 13, NW, d, vi[4] + 11);
+        nv_fmac(v, NV_MUL, 13, 13, NV_Q, -1, NXYZ); nv_sq(v, 2, NXYZ, d, vi[4]);
+        nv_fmac(v, NV_MUL, 11, 21, NV_Q, -1, NXYZ); nv_lq(v, 18, NXYZ, d, vi[4] + 12);
+        nv_fmac(v, NV_SUB, 0, 4, 1, -1, NXYZ); m37 = nv_mac(v); nv_lq(v, 19, NXYZ, d, vi[4] + 15);
+        nv_fmac(v, NV_SUB, 0, 0, 4, -1, NXYZ); m38 = nv_mac(v); nv_lq(v, 20, NXYZ, d, vi[4] + 18);
+        nv_fmac(v, NV_SUB, 0, 7, 1, -1, NXYZ); m39 = nv_mac(v); nv_lq(v, 21, NXYZ, d, vi[4] + 21);
+        nv_fmac(v, NV_SUB, 0, 0, 7, -1, NXYZ); m3a = nv_mac(v); nv_sq(v, 5, NXYZ, d, vi[4] + 3);
+        nv_fmac(v, NV_SUB, 0, 10, 1, -1, NXYZ); m3b = nv_mac(v); vi[7] = vi[11] & m37;
+        nv_fmac(v, NV_SUB, 0, 0, 10, -1, NXYZ); m3c = nv_mac(v); vi[7] = vi[7] & m38;
+        nv_fmac(v, NV_SUB, 0, 13, 1, -1, NXYZ); m3d = nv_mac(v); vi[8] = vi[11] & m39;
+        nv_fmac(v, NV_SUB, 0, 0, 13, -1, NXYZ); m3e = nv_mac(v); vi[8] = vi[8] & m3a;
+        nv_ftoi(v, 4, 4, 4, NXYZ); vi[9] = vi[11] & m3b;
+        nv_ftoi(v, 7, 7, 4, NXYZ); vi[9] = vi[9] & m3c;
+        nv_ftoi(v, 10, 10, 4, NXYZ); vi[10] = vi[11] & m3d;
+        nv_ftoi(v, 13, 13, 4, NXYZ); vi[10] = vi[10] & m3e;
+        nv_ftoi(v, 3, 3, 0, NXYZW);
+        int in7 = vi[7] == vi[11];
+        nv_fmac(v, NV_MUL, NV_ACC, 28, 14, 0, NXYZW); nv_sq(v, 8, NXYZ, d, vi[4] + 6);
+        if (!in7) {
+            nv_ftoi(v, 4, 26, 15, NW); nv_lq(v, 7, NW, d, 1);
+            nv_lq(v, 10, NW, d, 1);
+        }
+        nv_ftoi(v, 6, 6, 0, NXYZW);
+        int in8 = vi[8] == vi[11];
+        nv_fmac(v, NV_MADD, NV_ACC, 29, 14, 1, NXYZW); nv_sq(v, 11, NXYZ, d, vi[4] + 9);
+        if (!in8) {
+            nv_ftoi(v, 7, 26, 15, NW); nv_lq(v, 10, NW, d, 1);
+            nv_lq(v, 13, NW, d, 1);
+        }
+        nv_ftoi(v, 9, 9, 0, NXYZW);
+        int in9 = vi[9] == vi[11];
+        nv_fmac(v, NV_MADD, NV_ACC, 30, 14, 2, NXYZW); nv_sq(v, 4, NXYZW, d, vi[4] + 2);
+        if (!in9) {
+            nv_ftoi(v, 10, 26, 15, NW); nv_lq(v, 13, NW, d, 1);
+            nv_isw(d, vi[4] + 14, 3, vi[14]);
+        }
+        nv_ftoi(v, 12, 12, 0, NXYZW);
+        int in10 = vi[10] == vi[11];
+        nv_fmac(v, NV_MADD, 14, 31, 0, 3, NXYZW); nv_sq(v, 7, NXYZW, d, vi[4] + 5);
+        if (!in10) {
+            nv_ftoi(v, 13, 26, 15, NW); nv_isw(d, vi[4] + 14, 3, vi[14]);
+            nv_isw(d, vi[4] + 17, 3, vi[14]);
+        }
+        nv_fmac(v, NV_MUL, NV_ACC, 28, 15, 0, NXYZW); nv_sq(v, 10, NXYZW, d, vi[4] + 8);
+        nv_fmac(v, NV_MADD, NV_ACC, 29, 15, 1, NXYZW); nv_sq(v, 3, NXYZW, d, vi[4] + 1);
+        nv_fmac(v, NV_MADD, NV_ACC, 30, 15, 2, NXYZW); nv_sq(v, 13, NXYZW, d, vi[4] + 11);
+        nv_fmac(v, NV_MADD, 15, 31, 0, 3, NXYZW); nv_sq(v, 6, NXYZW, d, vi[4] + 4);
+        nv_fmac(v, NV_ADD, 18, 18, 26, -1, NXY); nv_sq(v, 9, NXYZW, d, vi[4] + 7);
+        nv_fmac(v, NV_ADD, 19, 19, 26, -1, NXY); nv_sq(v, 12, NXYZW, d, vi[4] + 10);
+        nv_fmac(v, NV_ADD, 20, 20, 26, -1, NXY);
+        int more = (int16_t)vi[1] > 0;
+        nv_fmac(v, NV_ADD, 21, 21, 26, -1, NXY); vi[4] = (vi[4] + 12) & 0xFFFFu;
+        if (!more) break;
+    } while (1);
+    vi[11] = rt_vu1_top & 0x3FFu;
+    vi[10] = nv_ilw(d, vi[11], 0);
+    vi[7] = 0x4000;
+    vi[7] = (vi[7] + vi[7]) & 0xFFFFu;
+    vi[7] |= vi[10];
+    vi[10] = (vi[11] + 5) & 0xFFFFu;
+    nv_isw(d, vi[10], 0, vi[7]);
+    vi[2] = (vi[11] + 2) & 0xFFFFu;
+    kick(vi[2] & 0x3FFu);
+    return 0x68;
+}
+
+/* ================================================================== unit 0c40b5e1a08bed5c (6e783959, 5699d93a,
+ * 35ab53e7 ...) - up to four rotated sprites a call (records of 15 qw from 2: the centre, half sizes, rotation angle
+ * 4.w, colours 5-8, UV rect 6, the GIF header 9-14), each as two triangles clipped in 2D against four screen edges
+ * (Sutherland-Hodgman, CLIPw against the edge's bound, the colour interpolated x100 / x0.01), packed after its header
+ * with the tag template 1, the last tag's EOP set at the end; kicked from 0x64. The angle helpers at 0x13e / 0x14e
+ * are the same routines as E4's (0x14d / 0x15d). */
+static void p0c4_anorm(NfxVu *v)                   /* 0x13e: vf25.x into [-pi, pi) */
+{
+    u32 *vi = v->vi, mo;
+    nv_fmac(v, NV_SUB, 0, 25, 0, -1, NX); mo = nv_mac(v); vi[12] = 0x80;
+    v->ireg = 0x3E22F983u;
+    nv_fmac(v, NV_ADD, 21, 0, NV_I, -1, NX); v->ireg = 0x40C90FDBu;
+    nv_fmac(v, NV_ADD, 23, 0, NV_I, -1, NX);
+    vi[13] = vi[12] & mo;
+    v->ireg = 0x40490FDBu;
+    if (vi[13] != 0) v->ireg = 0xC0490FDBu;
+    nv_fmac(v, NV_ADD, 24, 25, NV_I, -1, NX);
+    nv_fmac(v, NV_ADD, NV_ACC, 25, NV_I, -1, NX);
+    nv_fmac(v, NV_MUL, 22, 24, 21, 0, NX);
+    nv_ftoi(v, 22, 22, 0, NX);
+    nv_itof(v, 22, 22, 0, NX);
+    nv_fmac(v, NV_MSUB, 25, 22, 23, 0, NX);
+    nv_fmac(v, NV_SUB, 25, 25, NV_I, -1, NX);
+}
+static void p0c4_sincos(NfxVu *v)                  /* 0x14e: (cos, sin) of vf25.x into vf26.xy */
+{
+    u32 *vi = v->vi, m15e, m15f, m160;
+    nv_fmac(v, NV_ADD, 26, 0, 25, 0, NY); v->ireg = 0xBFC90FD8u;
+    nv_fmac(v, NV_SUB, 0, 25, NV_I, -1, NX); m15e = nv_mac(v); v->ireg = 0;
+    nv_fmac(v, NV_SUB, 0, 25, NV_I, -1, NX); m15f = nv_mac(v); v->ireg = 0x3FC90FDBu;
+    nv_fmac(v, NV_SUB, 0, 25, NV_I, -1, NX); m160 = nv_mac(v); v->ireg = 0xBF800000u;
+    nv_fmac(v, NV_MUL, 24, 26, NV_I, -1, NY); vi[12] = 0x80;
+    nv_fmac(v, NV_MUL, 24, 25, NV_I, -1, NX); vi[13] = vi[12] & m15e;
+    nv_fmac(v, NV_ADD, 26, 25, 0, -1, NX); vi[14] = vi[12] & m15f;
+    vi[12] = vi[12] & m160;
+    v->ireg = 0x40490FDBu;
+    if (vi[13]) {
+        nv_fmac(v, NV_SUB, 26, 24, NV_I, -1, NX); v->ireg = 0x3FC90FDBu;
+        nv_fmac(v, NV_ADD, 26, 26, NV_I, -1, NY);
+    } else {
+        v->ireg = 0x3FC90FDBu;
+        if (vi[14]) nv_fmac(v, NV_ADD, 26, 26, NV_I, -1, NY);
+        else {
+            v->ireg = 0x3FC90FDBu;
+            if (vi[12]) nv_fmac(v, NV_ADD, 26, 24, NV_I, -1, NY);
+            else {
+                nv_fmac(v, NV_ADD, 26, 24, NV_I, -1, NY); v->ireg = 0x40490FDBu;
+                nv_fmac(v, NV_ADD, 26, 24, NV_I, -1, NX);
+            }
+        }
+    }
+    nv_fmac(v, NV_MUL, 20, 26, 26, -1, NXY);
+    nv_fmac(v, NV_MUL, NV_ACC, 26, 0, 3, NXY);
+    nv_fmac(v, NV_MUL, 24, 20, 26, -1, NXY);
+    nv_fmac(v, NV_MUL, 21, 24, 20, -1, NXY); v->ireg = 0xBE2AAAA4u;
+    nv_fmac(v, NV_MADD, NV_ACC, 24, NV_I, -1, NXY);
+    nv_fmac(v, NV_MUL, 24, 21, 20, -1, NXY); v->ireg = 0x3C08873Eu;
+    nv_fmac(v, NV_MADD, NV_ACC, 21, NV_I, -1, NXY);
+    nv_fmac(v, NV_MUL, 21, 24, 20, -1, NXY); v->ireg = 0xB94FB21Fu;
+    nv_fmac(v, NV_MADD, NV_ACC, 24, NV_I, -1, NXY);
+    v->ireg = 0x362E9C14u;
+    nv_fmac(v, NV_MADD, 26, 21, NV_I, -1, NXY);
+}
+static void p0c4_isect(NfxVu *v)                   /* 0x123: A (10-12) towards B (13-15) to the edge (vf20) */
+{
+    u32 *vi = v->vi;
+    v->ireg = 0x42C80000u;
+    nv_fmac(v, NV_MUL, 11, 11, NV_I, -1, NXYZW);
+    nv_fmac(v, NV_MUL, 14, 14, NV_I, -1, NXYZW);
+    if (vi[12] != 0) {                             /* an x edge */
+        nv_fmac(v, NV_SUB, 21, 13, 10, -1, NXY);
+        nv_fmac(v, NV_SUB, 22, 20, 10, 0, NX);
+        nv_fmac(v, NV_SUB, 25, 15, 12, -1, NXYZW);
+        nv_fmac(v, NV_SUB, 24, 14, 11, -1, NXYZW);
+        nv_div(v, v->vf[22][0], v->vf[21][0]);
+    } else {                                       /* 0x130: a y edge */
+        nv_fmac(v, NV_SUB, 21, 13, 10, -1, NXY);
+        nv_fmac(v, NV_SUB, 22, 20, 10, 1, NY);
+        nv_fmac(v, NV_SUB, 25, 15, 12, -1, NXYZW);
+        nv_fmac(v, NV_SUB, 24, 14, 11, -1, NXYZW);
+        nv_div(v, v->vf[22][1], v->vf[21][1]);
+    }
+    nv_fmac(v, NV_ADD, NV_ACC, 0, 10, -1, NXY);
+    nv_fmac(v, NV_MADD, 10, 21, NV_Q, -1, NXY);
+    nv_fmac(v, NV_ADD, NV_ACC, 0, 11, -1, NXYZW);
+    nv_fmac(v, NV_MADD, 11, 24, NV_Q, -1, NXYZW);
+    nv_fmac(v, NV_ADD, NV_ACC, 0, 12, -1, NXYZW);
+    nv_fmac(v, NV_MADD, 12, 25, NV_Q, -1, NXYZW); v->ireg = 0x3C23D70Au;
+    nv_fmac(v, NV_MUL, 11, 11, NV_I, -1, NXYZW);
+}
+static inline void p0c4_sqi3(NfxVu *v, uint8_t *d)   /* SQI vf10..12, (vi13++) */
+{
+    for (int k = 0; k < 3; k++) { nv_sq(v, 10 + k, NXYZW, d, v->vi[13]); v->vi[13] = (v->vi[13] + 1) & 0xFFFFu; }
+}
+static int p0c4_run(NfxVu *restrict v, uint8_t *restrict d, u32 pc, NfxKick kick)
+{
+    u32 *vi = v->vi;
+    if (pc != 0) return -1;
+    nv_lq(v, 1, NXYZW, d, 0);
+    vi[3] = 2; vi[6] = 0x42; vi[5] = 4;
+    nv_fmac(v, NV_SUB, 3, 0, 1, 2, NW); vi[1] = 0x64;
+    nv_fmac(v, NV_SUB, 4, 0, 1, 3, NW); vi[2] = 0x64;
+    nv_fmac(v, NV_ADD, 5, 0, 1, 2, NW); nv_isw(d, 80, 0, 0);
+    nv_lq(v, 2, NXYZW, d, 1);
+    nv_sq(v, 3, NW, d, vi[6]); vi[6] = (vi[6] + 1) & 0xFFFFu;
+    nv_sq(v, 4, NW, d, vi[6]); vi[6] = (vi[6] + 1) & 0xFFFFu;
+    nv_sq(v, 5, NW, d, vi[6]); vi[6] = (vi[6] + 1) & 0xFFFFu;
+    nv_sq(v, 1, NW, d, vi[6]); vi[6] = (vi[6] + 1) & 0xFFFFu;
+    do {                                           /* 0x00c: a sprite */
+        vi[10] = nv_ilw(d, vi[3], 0);
+        vi[11] = nv_ilw(d, vi[3], 1);
+        vi[5] = (vi[5] - 1) & 0xFFFFu;
+        int skip = vi[10] == 0;
+        nv_lq(v, 3, NXYZW, d, vi[3] + 1);
+        if (skip) goto L113;
+        nv_lq(v, 4, NXYZW, d, vi[3] + 2);
+        nv_lq(v, 5, NXYZW, d, vi[3] + 3);
+        nv_lq(v, 6, NXYZW, d, vi[3] + 4);
+        nv_fmac(v, NV_SUB, 10, 0, 3, 2, NX); vi[7] = 0x320;
+        nv_fmac(v, NV_SUB, 10, 0, 3, 3, NY); vi[8] = 0x384;
+        nv_fmac(v, NV_SUB, 11, 0, 3, 2, NX); vi[9] = 4;
+        nv_fmac(v, NV_ADD, 11, 0, 3, 3, NY);
+        nv_fmac(v, NV_ADD, 12, 0, 3, 2, NX);
+        nv_fmac(v, NV_ADD, 12, 0, 3, 3, NY);
+        nv_fmac(v, NV_ADD, 13, 0, 3, 2, NX);
+        nv_fmac(v, NV_SUB, 13, 0, 3, 3, NY);
+        for (int k = 0; k < 4; k++) nv_fmac(v, NV_MUL, 10 + k, 10 + k, 4, -1, NXY);
+        nv_fmac(v, NV_ADD, 25, 0, 4, 3, NX);
+        vi[15] = 0x23;
+        if (e4_ref) p0c4_anorm(v); else lib_anorm_f(v);
+        vi[15] = 0x25;
+        if (e4_ref) p0c4_sincos(v); else lib_sincos_f(v);
+        nv_fmac(v, NV_ADD, 27, 0, 26, 1, NX);
+        nv_fmac(v, NV_ADD, 27, 0, 26, 0, NY);
+        nv_fmac(v, NV_SUB, 28, 0, 26, -1, NX);
+        nv_fmac(v, NV_ADD, 28, 0, 26, -1, NY);
+        for (int k = 0; k < 4; k++) {
+            nv_fmac(v, NV_MUL, NV_ACC, 27, 10 + k, 0, NXY);
+            nv_fmac(v, NV_MADD, 10 + k, 28, 10 + k, 1, NXY);
+        }
+        for (int k = 0; k < 4; k++) nv_fmac(v, NV_ADD, 10 + k, 3, 10 + k, -1, NXY);
+        for (int k = 0; k < 4; k++) nv_lq(v, 14 + k, NXYZW, d, vi[3] + 5 + (u32)k);
+        for (int k = 0; k < 4; k++) nv_itof(v, 14 + k, 14 + k, 0, NXYZW);
+        for (int k = 0; k < 4; k++) nv_fmac(v, NV_MUL, 14 + k, 14 + k, 4, 2, NW);
+        for (int k = 0; k < 4; k++) nv_fmac(v, NV_ADD, 18 + k, 0, 0, 3, NZ);
+        nv_fmac(v, NV_SUB, 25, 6, 6, 0, NZ);
+        nv_fmac(v, NV_SUB, 25, 6, 6, 1, NW);
+        v->ireg = 0x3F000000u;
+        nv_fmac(v, NV_MUL, 25, 25, NV_I, -1, NZ | NW);
+        nv_fmac(v, NV_SUB, 6, 6, 25, -1, NZ | NW);
+        nv_fmac(v, NV_SUB, 6, 6, 25, 2, NX);
+        nv_fmac(v, NV_SUB, 6, 6, 25, 3, NY);
+        nv_fmac(v, NV_MUL, 6, 6, 5, -1, NXY);
+        nv_fmac(v, NV_MUL, 6, 6, 5, 0, NZ);
+        nv_fmac(v, NV_MUL, 6, 6, 5, 1, NW);
+        nv_fmac(v, NV_ADD, 6, 6, 25, -1, NZ | NW);
+        nv_fmac(v, NV_ADD, 6, 6, 25, 2, NX);
+        nv_fmac(v, NV_ADD, 6, 6, 25, 3, NY);
+        nv_fmac(v, NV_ADD, 18, 0, 6, -1, NXY);
+        nv_fmac(v, NV_ADD, 19, 0, 6, 0, NX);
+        nv_fmac(v, NV_ADD, 19, 0, 6, 3, NY);
+        nv_fmac(v, NV_ADD, 20, 0, 6, 2, NX);
+        nv_fmac(v, NV_ADD, 20, 0, 6, 3, NY);
+        nv_fmac(v, NV_ADD, 21, 0, 6, 2, NX);
+        nv_fmac(v, NV_ADD, 21, 0, 6, 1, NY); vi[10] = 0x2bc;
+        {   /* 0x060: the two triangles' vertices into 0x2bc (POS, COLOUR, UV; layout by 0.y) */
+            static const int a[2][6] = {{10, 12, 11, 10, 12, 13}, {11, 13, 10, 11, 13, 12}};
+            int s = vi[11] == 0;
+            nv_sq(v, 10, NXYZW, d, vi[10]);        /* (the delay slot: both layouts) */
+            for (int k = s ? 0 : 1; k < 6; k++) nv_sq(v, a[s][k], NXYZW, d, vi[10] + 3 * (u32)k);
+            for (int k = 0; k < 6; k++) nv_sq(v, a[s][k] + 4, NXYZW, d, vi[10] + 3 * (u32)k + 1);
+            for (int k = 0; k < 6; k++) nv_sq(v, a[s][k] + 8, NXYZW, d, vi[10] + 3 * (u32)k + 2);
+        }
+        vi[4] = 0x12;
+        do {                                       /* 0x088: a triangle */
+            vi[4] = (vi[4] - 9) & 0xFFFFu;
+            for (int k = 0; k < 3; k++) {
+                nv_lq(v, 10, NXYZW, d, 700 + vi[4] + (u32)k);
+                nv_lq(v, 11, NXYZW, d, 703 + vi[4] + (u32)k);
+                nv_lq(v, 12, NXYZW, d, 706 + vi[4] + (u32)k);
+                nv_sq(v, 10, NXYZW, d, vi[7] + (u32)k);
+                nv_sq(v, 11, NXYZW, d, vi[7] + 3 + (u32)k);
+                nv_sq(v, 12, NXYZW, d, vi[7] + 6 + (u32)k);
+                nv_sq(v, 10, NXYZW, d, vi[7] + 9 + (u32)k);
+            }
+            vi[9] = 3; vi[6] = 0x3e; vi[10] = 4;
+            do {                                   /* 0x0a1: an edge of the screen */
+                vi[10] = (vi[10] - 1) & 0xFFFFu;
+                vi[11] = vi[7]; vi[7] = vi[8]; vi[8] = vi[11]; vi[13] = vi[7];
+                nv_lq(v, 20, NW, d, vi[6] + 4);
+                vi[15] = nv_ilw(d, vi[6], 0);
+                vi[6] = (vi[6] + 1) & 0xFFFFu;
+                vi[14] = 0;
+                nv_fmac(v, NV_ADD, 20, 0, 20, 3, NXY);
+                do {                               /* 0x0ab: a polygon edge */
+                    vi[9] = (vi[9] - 1) & 0xFFFFu;
+                    for (int k = 0; k < 6; k++) nv_lq(v, 10 + k, NXYZW, d, vi[11] + (u32)k);
+                    vi[11] = (vi[11] + 3) & 0xFFFFu;
+                    nv_clip(v, 10, 20);
+                    vi[12] = v->clip & 0xFFFu;
+                    nv_clip(v, 13, 20);
+                    vi[1] = v->clip & 0xFFFu;
+                    vi[12] &= vi[15];
+                    vi[1] &= vi[15];
+                    if (vi[12] == 0) {
+                        if (vi[1] == 0) {          /* both in */
+                            vi[14] = (vi[14] + 1) & 0xFFFFu;
+                            p0c4_sqi3(v, d);
+                        } else {                   /* 0x0c9: A in, B out */
+                            vi[14] = (vi[14] + 1) & 0xFFFFu;
+                            p0c4_sqi3(v, d);
+                            vi[1] = 3;
+                            vi[12] = vi[15] & vi[1];
+                            vi[1] = 0xd1;
+                            p0c4_isect(v);
+                            vi[14] = (vi[14] + 1) & 0xFFFFu;
+                            p0c4_sqi3(v, d);
+                        }
+                    } else if (vi[1] == 0) {       /* 0x0d9: A out, B in */
+                        vi[1] = 3;
+                        vi[12] = vi[15] & vi[1];
+                        vi[1] = 0xdd;
+                        p0c4_isect(v);
+                        vi[14] = (vi[14] + 1) & 0xFFFFu;
+                        p0c4_sqi3(v, d);
+                    }
+                } while (vi[9] != 0);
+                if (vi[14] == 0) goto L10f;
+                nv_lq(v, 10, NXYZW, d, vi[7]);
+                nv_lq(v, 11, NXYZW, d, vi[7] + 1);
+                nv_lq(v, 12, NXYZW, d, vi[7] + 2);
+                vi[9] = vi[14];
+                nv_sq(v, 10, NXYZW, d, vi[13]);
+                nv_sq(v, 11, NXYZW, d, vi[13] + 1);
+                nv_sq(v, 12, NXYZW, d, vi[13] + 2);
+            } while (vi[10] != 0);
+            /* 0x0ee: the header, the tag, the polygon's vertices */
+            for (int k = 0; k < 6; k++) nv_lq(v, 20 + k, NXYZW, d, vi[3] + 9 + (u32)k);
+            nv_fmac(v, NV_MUL, 10, 0, 0, -1, NW);  /* (with the last LQ) */
+            nv_lq(v, 10, NZ, d, vi[3]);
+            for (int k = 0; k < 6; k++) { nv_sq(v, 20 + k, NXYZW, d, vi[2]); vi[2] = (vi[2] + 1) & 0xFFFFu; }
+            nv_isw(d, 80, 0, vi[2]);
+            nv_ftoi(v, 10, 10, 4, NW); vi[1] = vi[2];
+            nv_sq(v, 2, NXYZW, d, vi[2]); vi[2] = (vi[2] + 1) & 0xFFFFu;
+            vi[10] = vi[9];
+            do {                                   /* 0x0ff */
+                nv_lq(v, 10, NXY, d, vi[7]); vi[7] = (vi[7] + 1) & 0xFFFFu;
+                nv_lq(v, 11, NXYZW, d, vi[7]); vi[7] = (vi[7] + 1) & 0xFFFFu;
+                nv_lq(v, 12, NXYZW, d, vi[7]); vi[7] = (vi[7] + 1) & 0xFFFFu;
+                nv_fmac(v, NV_ADD, 10, 10, 1, -1, NXY);
+                nv_ftoi(v, 11, 11, 0, NXYZW);
+                nv_ftoi(v, 10, 10, 4, NXY);
+                nv_sq(v, 11, NXYZW, d, vi[2] + 1);
+                nv_sq(v, 12, NXYZW, d, vi[2]);
+                vi[10] = (vi[10] - 1) & 0xFFFFu;
+                nv_sq(v, 10, NXYZW, d, vi[2] + 2);
+                vi[2] = (vi[2] + 3) & 0xFFFFu;
+            } while (vi[10] != 0);
+            nv_isw(d, vi[1], 0, vi[9]);
+L10f:       ;
+        } while (vi[4] != 0);
+L113:
+        vi[3] = (vi[3] + 0xf) & 0xFFFFu;
+    } while (vi[5] != 0);
+    vi[4] = nv_ilw(d, 80, 0);
+    vi[9] = nv_ilw(d, vi[4], 0);
+    vi[9] = (vi[9] + 0x4000) & 0xFFFFu;
+    vi[9] = (vi[9] + 0x4000) & 0xFFFFu;
+    nv_isw(d, vi[4], 0, vi[9]);
+    vi[1] = 0x64;
+    if (vi[4] != 0) kick(vi[1] & 0x3FFu);
+    return 0x123;
+}
+
+/* ================================================================== unit f42fc409326647a5 (5603bad4, abe7e810,
+ * c352fae1, bb26daec, 541e8966, a4d07cfc ...) - a particle program: per particle (0.x of them, R seeded from 2.x) a
+ * random direction on a sphere (RNEXT, normalised, scaled by 3.z and 7), a random phase (5, 4.x) along it, a fade by
+ * age (4.x / 4.z, mode bits in 0.y), the position transformed (10-13); then a strip of 24.x vertices from tables
+ * indexed through 23 / 24 (offset, colour, corner), each projected (14-17), its ST from the screen position (3, 1/512),
+ * box-tested against 8 (outside: ADC from 1.w for it and the next); 15 vertices a packet in two buffers (0x39b /
+ * 0x3cd, header 18-21), the strip's last two re-sent at a packet break; the last packet's tag NLOOP | 1.w. Entry 0
+ * resets every register first. */
+/* 0x0af .. 0x0f4: a strip vertex, the fast form (the same results; the two transforms of 0x0c0 and 0x0d5 are the same
+   arithmetic on the same input: made once) */
+static void pf42_vtx(NfxVu *restrict v, uint8_t *restrict d)
+{
+    u32 *vi = v->vi;
+    vi[1] = (vi[1] - 1) & 0xFFFFu;
+    vi[8] = nv_ilw(d, vi[6], 0);
+    vi[9] = nv_ilw(d, 23, 1);
+    vi[8] = (vi[8] + vi[9]) & 0xFFFFu;
+    const u32 *P = nv_m(d, vi[8]);
+    float p25[3];
+    for (int l = 0; l < 3; l++) p25[l] = nv_c(P[l]) + nv_c(v->vf[24][l]);
+    vi[8] = nv_ilw(d, vi[6], 1);
+    vi[9] = nv_ilw(d, 23, 2);
+    vi[8] = (vi[8] + vi[9]) & 0xFFFFu;
+    const u32 *C = nv_m(d, vi[8]);
+    const u32 *m6 = nv_m(d, 6);
+    float w31 = nv_c(m6[3]) * nv_c(v->vf[5][3]);
+    float c26[4];
+    for (int l = 0; l < 3; l++) c26[l] = nv_c(C[l]) * nv_c(m6[l]);
+    c26[3] = nv_c(C[3]) * w31;
+    float M[4][4], t[4], acc[4];
+    for (int j = 0; j < 4; j++) for (int l = 0; l < 4; l++) M[j][l] = nv_c(nv_m(d, 14u + (u32)j)[l]);
+    for (int l = 0; l < 4; l++) {
+        float a = M[0][l] * p25[0];
+        a = a + M[1][l] * p25[1];
+        a = a + M[2][l] * p25[2];
+        acc[l] = a;
+        t[l] = a + M[3][l];
+    }
+    nv_div(v, 0x3F800000u, nv_fb(t[3]));
+    float q = nv_uf(v->q), s27[3];
+    for (int l = 0; l < 3; l++) s27[l] = t[l] * q;
+    s27[0] = s27[0] - nv_c(v->vf[7][0]);
+    s27[1] = s27[1] - nv_c(v->vf[7][1]);
+    s27[0] = s27[0] * nv_uf(0x3B000000u);
+    s27[1] = s27[1] * nv_uf(0x3B000000u);
+    vi[8] = nv_ilw(d, vi[6], 2);
+    vi[9] = nv_ilw(d, 23, 3);
+    vi[8] = (vi[8] + vi[9]) & 0xFFFFu;
+    const u32 *K = nv_m(d, vi[8]);
+    u32 r28[4];
+    memcpy(r28, K, 16);
+    float k28x = nv_c(K[0]) * nv_c(v->vf[7][3]), k28y = nv_c(K[1]) * nv_c(v->vf[7][3]);
+    r28[0] = nv_fb(k28x); r28[1] = nv_fb(k28y);
+    s27[0] = s27[0] - k28x;
+    s27[1] = s27[1] + k28y;
+    float z27 = 0.0f + 1.0f;
+    float p[3];
+    for (int l = 0; l < 3; l++) p[l] = t[l] * q;
+    s27[0] = s27[0] * q; s27[1] = s27[1] * q;
+    float s27z = z27 * q;
+    u32 r25[4];
+    r25[3] = nv_m(d, vi[6])[3];
+    if (vi[4] != 0) {
+        r25[3] = nv_m(d, 1)[3];
+        vi[4] = (vi[4] - 1) & 0xFFFFu;
+    }
+    u32 me2 = 0, me3 = 0;
+    float e3[3];
+    for (int l = 0; l < 3; l++) {
+        me2 |= (nv_fb(0.0f - p[l]) >> 31) << (7 - l);
+        e3[l] = p[l] - nv_c(v->vf[6][l]);
+        me3 |= (nv_fb(e3[l]) >> 31) << (7 - l);
+    }
+    vi[11] = 0xe0;
+    for (int l = 0; l < 3; l++) r25[l] = nv_ftoi1(nv_fb(p[l]), 4);
+    vi[8] = vi[11] & me2 & me3;
+    if (vi[8] != vi[11]) {
+        vi[4] = 2;
+        r25[3] = nv_m(d, 1)[3];
+    }
+    v->ireg = 0x437F0000u;
+    u32 r26[4], r27[4];
+    for (int l = 0; l < 4; l++) r26[l] = nv_ftoi1(vu0_mini(vu0_max(nv_fb(c26[l]), 0u), 0x437F0000u), 0);
+    r27[0] = nv_fb(s27[0]); r27[1] = nv_fb(s27[1]); r27[2] = nv_fb(s27z); r27[3] = nv_fb(t[3]);
+    memcpy(nv_m(d, vi[2]), r27, 16);
+    memcpy(nv_m(d, vi[2] + 1), r26, 16);
+    memcpy(nv_m(d, vi[2] + 2), r25, 16);
+    /* the registers */
+    memcpy(v->vf[25], r25, 16);
+    memcpy(v->vf[26], r26, 16);
+    memcpy(v->vf[27], r27, 16);
+    memcpy(v->vf[28], r28, 16);
+    memcpy(v->vf[31], m6, 16);
+    v->vf[31][3] = nv_fb(w31);
+    for (int j = 0; j < 4; j++) memcpy(v->vf[9 + j], nv_m(d, 14u + (u32)j), 16);
+    for (int l = 0; l < 4; l++) v->acc[l] = nv_fb(acc[l]);
+    for (int l = 0; l < 3; l++) v->mlast[l] = nv_fb(e3[l]);
+    v->mmask = NXYZ;
+    v->mset = 1;
+    vi[2] = (vi[2] + 3) & 0xFFFFu;
+    vi[6] = (vi[6] + 1) & 0xFFFFu;
+    vi[3] = (vi[3] - 1) & 0xFFFFu;
+}
+
+/* 0x057 .. 0x0ac: a particle's set-up, the fast form (the same results) */
+static void pf42_part(NfxVu *restrict v, uint8_t *restrict d)
+{
+    u32 *vi = v->vi;
+    u32 rx = p5f_rn5(v), ry = p5f_rn5(v), rz = p5f_rn5(v), rw = p5f_rn5(v);
+    v->ireg = 0x3FC00000u;
+    float w24 = nv_uf(rw) - 1.0f;
+    float x24[3] = {nv_uf(rx) - 1.5f, nv_uf(ry) - 1.5f, nv_uf(rz) - 1.5f};
+    float s25[4];
+    for (int l = 0; l < 3; l++) s25[l] = x24[l] * x24[l];
+    float aw = 1.0f * s25[0];
+    aw = aw + 1.0f * s25[1];
+    s25[3] = aw + 1.0f * s25[2];
+    nv_rsqrt(v, 0x3F800000u, nv_fb(s25[3]));
+    float q = nv_uf(v->q);
+    const float c7z = nv_c(v->vf[7][2]);
+    for (int l = 0; l < 3; l++) {
+        x24[l] = x24[l] * q;
+        x24[l] = x24[l] * w24;
+        x24[l] = x24[l] * c7z;
+        x24[l] = x24[l] * nv_c(v->vf[5][l]);
+    }
+    const u32 *m5 = nv_m(d, 5);
+    u32 rw23 = p5f_rn5(v);
+    float w23 = nv_uf(rw23) - 1.0f;
+    w23 = w23 + nv_c(v->vf[8][0]);
+    u32 i22 = nv_ftoi1(nv_fb(w23), 0);
+    float f22 = (float)(int32_t)i22;
+    w23 = w23 - f22;
+    float x23[3];
+    for (int l = 0; l < 3; l++) x23[l] = nv_c(m5[l]) * w23;
+    float w24b = 1.0f - w23;
+    for (int l = 0; l < 3; l++) x24[l] = x24[l] + x23[l];
+    x24[0] = x24[0] * w24b;
+    x24[2] = x24[2] * w24b;
+    float w05 = 1.0f * 1.0f;
+    vi[11] = nv_ilw(d, 0, 1);
+    vi[12] = 2;
+    vi[11] = vi[12] & vi[11];
+    int fade = vi[11] == vi[12];
+    float w25b = 0, z25 = 0, w26 = 0, z26 = 0;
+    int f1 = 0, f2 = 0;
+    if (fade) {
+        w25b = w23 - nv_c(v->vf[4][0]);
+        vi[11] = 0x10;
+        vi[8] = vi[11] & ((nv_fb(w25b) >> 31) << 4);
+        if (vi[8] != 0) {
+            nv_div(v, nv_fb(w25b), v->vf[4][0]);
+            w05 = 1.0f * nv_uf(v->q);
+            w05 = w05 + 1.0f;
+        }
+        z25 = nv_c(v->vf[4][2]) - w23;
+        vi[11] = 0x20;
+        vi[8] = vi[11] & ((nv_fb(z25) >> 31) << 5);
+        f1 = 1;
+        if (vi[8] != 0) {
+            w26 = 1.0f - nv_c(v->vf[4][2]);
+            z26 = z25 + w26;
+            nv_div(v, nv_fb(z26), nv_fb(w26));
+            w05 = 1.0f * nv_uf(v->q);
+            f2 = 1;
+        }
+    }
+    float M[4][4], acc[4], t[4];
+    for (int j = 0; j < 4; j++) for (int l = 0; l < 4; l++) M[j][l] = nv_c(nv_m(d, 10u + (u32)j)[l]);
+    for (int l = 0; l < 4; l++) {
+        float a = M[0][l] * x24[0];
+        a = a + M[1][l] * x24[1];
+        a = a + M[2][l] * x24[2];
+        acc[l] = a;
+        t[l] = a + M[3][l];
+    }
+    /* the registers */
+    for (int l = 0; l < 4; l++) v->vf[24][l] = nv_fb(t[l]);
+    for (int l = 0; l < 3; l++) v->vf[25][l] = nv_fb(s25[l]);
+    v->vf[25][3] = nv_fb(s25[3]);
+    if (f1) { v->vf[25][3] = nv_fb(w25b); v->vf[25][2] = nv_fb(z25); }
+    if (f2) { v->vf[26][3] = nv_fb(w26); v->vf[26][2] = nv_fb(z26); }
+    memcpy(v->vf[23], m5, 12);
+    for (int l = 0; l < 3; l++) v->vf[23][l] = nv_fb(x23[l]);
+    v->vf[23][3] = nv_fb(w23);
+    v->vf[22][3] = nv_fb(f22);
+    v->vf[5][3] = nv_fb(w05);
+    for (int j = 0; j < 4; j++) memcpy(v->vf[9 + j], nv_m(d, 10u + (u32)j), 16);
+    for (int l = 0; l < 4; l++) { v->acc[l] = nv_fb(acc[l]); v->mlast[l] = nv_fb(t[l]); }
+    v->mmask = NXYZW;
+    v->mset = 1;
+    vi[1] = nv_ilw(d, 24, 0);
+    vi[6] = nv_ilw(d, 23, 0);
+}
+
+static int pf42_run(NfxVu *restrict v, uint8_t *restrict d, u32 pc, NfxKick kick)
+{
+    u32 *vi = v->vi, mo;
+    if (pc != 0) return -1;
+    for (int i = 1; i < 32; i++) memset(v->vf[i], 0, 16);
+    memset(v->mlast, 0, 16);
+    v->mmask = NXYZW;
+    v->mset = 1;
+    for (int i = 1; i < 16; i++) vi[i] = 0;
+    nv_lq(v, 6, NXYZW, d, 8);
+    nv_lq(v, 7, NXYZW, d, 3);
+    nv_lq(v, 8, NXYZW, d, 4);
+    nv_fmac(v, NV_MUL, 8, 8, 8, 1, NX);
+    for (int k = 0; k < 4; k++) nv_lq(v, 25 + k, NXYZW, d, 18u + (u32)k);
+    vi[7] = 0x39b;
+    for (int k = 0; k < 4; k++) nv_sq(v, 25 + k, NXYZW, d, vi[7] + (u32)k);
+    vi[7] = 0x3cd;
+    for (int k = 0; k < 4; k++) nv_sq(v, 25 + k, NXYZW, d, vi[7] + (u32)k);
+    vi[2] = 0x39f;
+    vi[14] = 0;
+    vi[8] = nv_ilw(d, 24, 0);
+    vi[9] = nv_ilw(d, 24, 1);
+    vi[10] = nv_ilw(d, 24, 2);
+    vi[11] = nv_ilw(d, 24, 3);
+    vi[7] = 0x1a;
+    vi[8] = (vi[8] + vi[7]) & 0xFFFFu;
+    vi[9] = (vi[9] + vi[8]) & 0xFFFFu;
+    vi[10] = (vi[10] + vi[9]) & 0xFFFFu;
+    nv_isw(d, 23, 0, vi[7]);
+    nv_isw(d, 23, 1, vi[8]);
+    nv_isw(d, 23, 2, vi[9]);
+    nv_isw(d, 23, 3, vi[10]);
+    nv_lq(v, 31, NXYZW, d, 6);
+    nv_itof(v, 31, 31, 0, NXYZW);
+    v->ireg = 0x3B808080u;
+    nv_fmac(v, NV_MUL, 31, 31, NV_I, -1, NXYZW);
+    nv_sq(v, 31, NXYZW, d, 6);
+    vi[3] = 0xf;
+    vi[4] = 0;
+    nv_lq(v, 25, NX, d, 2);
+    nv_rinit(v, v->vf[25][0]);
+    vi[5] = nv_ilw(d, 0, 0);
+    nv_lq(v, 5, NXYZ, d, 7);
+    nv_lq(v, 4, NX | NZ, d, 9);
+    nv_fmac(v, NV_SUB, 1, 0, 0, 3, NX);
+    vi[7] = nv_ilw(d, 0, 1);
+    vi[8] = 1;
+    vi[7] &= vi[8];
+    if (vi[7] != vi[8]) nv_fmac(v, NV_ADD, 1, 0, 0, 3, NX);
+L054:                                              /* a particle */
+    if ((int16_t)vi[5] <= 0) goto L10b;
+    vi[5] = (vi[5] - 1) & 0xFFFFu;
+    if (!e4_ref) { pf42_part(v, d); goto L0ad; }
+    for (int k = 0; k < 5; k++) nv_rnext(v, 24, NX);
+    for (int k = 0; k < 5; k++) nv_rnext(v, 24, NY);
+    for (int k = 0; k < 5; k++) nv_rnext(v, 24, NZ);
+    for (int k = 0; k < 5; k++) nv_rnext(v, 24, NW);
+    v->ireg = 0x3FC00000u;
+    nv_fmac(v, NV_SUB, 24, 24, 0, -1, NW);
+    nv_fmac(v, NV_SUB, 24, 24, NV_I, -1, NXYZ);
+    nv_fmac(v, NV_MUL, 25, 24, 24, -1, NXYZ);
+    nv_fmac(v, NV_MUL, NV_ACC, 0, 25, 0, NW);
+    nv_fmac(v, NV_MADD, NV_ACC, 0, 25, 1, NW);
+    nv_fmac(v, NV_MADD, 25, 0, 25, 2, NW);
+    nv_rsqrt(v, v->vf[0][3], v->vf[25][3]);
+    nv_fmac(v, NV_MUL, 24, 24, NV_Q, -1, NXYZ);
+    nv_fmac(v, NV_MUL, 24, 24, 24, 3, NXYZ);
+    nv_fmac(v, NV_MUL, 24, 24, 7, 2, NXYZ);
+    nv_fmac(v, NV_MUL, 24, 24, 5, -1, NXYZ);
+    nv_lq(v, 23, NXYZ, d, 5);
+    for (int k = 0; k < 5; k++) nv_rnext(v, 23, NW);
+    nv_fmac(v, NV_SUB, 23, 23, 0, -1, NW);
+    nv_fmac(v, NV_ADD, 23, 23, 8, 0, NW);
+    nv_ftoi(v, 22, 23, 0, NW);
+    nv_itof(v, 22, 22, 0, NW);
+    nv_fmac(v, NV_SUB, 23, 23, 22, -1, NW);
+    nv_fmac(v, NV_MUL, 23, 23, 23, 3, NXYZ);
+    nv_fmac(v, NV_SUB, 24, 0, 23, -1, NW);
+    nv_fmac(v, NV_ADD, 24, 24, 23, -1, NXYZ);
+    nv_fmac(v, NV_MUL, 24, 24, 24, 3, NX | NZ);
+    nv_fmac(v, NV_MUL, 5, 0, 0, -1, NW);
+    vi[11] = nv_ilw(d, 0, 1);
+    vi[12] = 2;
+    vi[11] = vi[12] & vi[11];
+    if (vi[11] == vi[12]) {                        /* 0x08e: the fade */
+        nv_fmac(v, NV_SUB, 25, 23, 4, 0, NW); mo = nv_mac(v); vi[11] = 0x10;
+        vi[8] = vi[11] & mo;
+        if (vi[8] != 0) {
+            nv_div(v, v->vf[25][3], v->vf[4][0]);
+            nv_fmac(v, NV_MUL, 5, 0, NV_Q, -1, NW);
+            nv_fmac(v, NV_ADD, 5, 5, 0, -1, NW);
+        }
+        nv_fmac(v, NV_SUB, 25, 4, 23, 3, NZ); mo = nv_mac(v); vi[11] = 0x20;
+        vi[8] = vi[11] & mo;
+        if (vi[8] != 0) {
+            nv_fmac(v, NV_SUB, 26, 0, 4, 2, NW);
+            nv_fmac(v, NV_ADD, 26, 25, 26, 3, NZ);
+            nv_div(v, v->vf[26][2], v->vf[26][3]);
+            nv_fmac(v, NV_MUL, 5, 0, NV_Q, -1, NW);
+        }
+    }
+    for (int k = 0; k < 4; k++) nv_lq(v, 9 + k, NXYZW, d, 10u + (u32)k);
+    nv_fmac(v, NV_MUL, NV_ACC, 9, 24, 0, NXYZW);
+    nv_fmac(v, NV_MADD, NV_ACC, 10, 24, 1, NXYZW);
+    nv_fmac(v, NV_MADD, NV_ACC, 11, 24, 2, NXYZW);
+    nv_fmac(v, NV_MADD, 24, 12, 0, 3, NXYZW);
+    vi[1] = nv_ilw(d, 24, 0);
+    vi[6] = nv_ilw(d, 23, 0);
+L0ad:                                              /* a vertex of the strip */
+    if ((int16_t)vi[1] <= 0) goto L054;
+    if (!e4_ref) {
+        pf42_vtx(v, d);
+        goto L0f6;
+    }
+    vi[1] = (vi[1] - 1) & 0xFFFFu;
+    vi[8] = nv_ilw(d, vi[6], 0);
+    vi[9] = nv_ilw(d, 23, 1);
+    vi[8] = (vi[8] + vi[9]) & 0xFFFFu;
+    nv_lq(v, 25, NXYZW, d, vi[8]);
+    nv_fmac(v, NV_ADD, 25, 25, 24, -1, NXYZ);
+    vi[8] = nv_ilw(d, vi[6], 1);
+    vi[9] = nv_ilw(d, 23, 2);
+    vi[8] = (vi[8] + vi[9]) & 0xFFFFu;
+    nv_lq(v, 26, NXYZW, d, vi[8]);
+    nv_lq(v, 31, NXYZW, d, 6);
+    nv_fmac(v, NV_MUL, 31, 31, 5, -1, NW);
+    nv_fmac(v, NV_MUL, 26, 26, 31, -1, NXYZW);
+    for (int k = 0; k < 4; k++) nv_lq(v, 9 + k, NXYZW, d, 14u + (u32)k);
+    nv_fmac(v, NV_MUL, NV_ACC, 9, 25, 0, NXYZW);
+    nv_fmac(v, NV_MADD, NV_ACC, 10, 25, 1, NXYZW);
+    nv_fmac(v, NV_MADD, NV_ACC, 11, 25, 2, NXYZW);
+    nv_fmac(v, NV_MADD, 27, 12, 0, 3, NXYZW);
+    nv_div(v, v->vf[0][3], v->vf[27][3]);
+    nv_fmac(v, NV_MUL, 27, 27, NV_Q, -1, NXYZ);
+    nv_fmac(v, NV_SUB, 27, 27, 7, -1, NXY);
+    v->ireg = 0x3B000000u;
+    nv_fmac(v, NV_MUL, 27, 27, NV_I, -1, NXY);
+    nv_fmac(v, NV_ADD, 27, 0, 0, 3, NZ);
+    vi[8] = nv_ilw(d, vi[6], 2);
+    vi[9] = nv_ilw(d, 23, 3);
+    vi[8] = (vi[8] + vi[9]) & 0xFFFFu;
+    nv_lq(v, 28, NXYZW, d, vi[8]);
+    nv_fmac(v, NV_MUL, 28, 28, 7, 3, NXY);
+    nv_fmac(v, NV_SUB, 27, 27, 28, -1, NX);
+    nv_fmac(v, NV_ADD, 27, 27, 28, -1, NY);
+    for (int k = 0; k < 4; k++) nv_lq(v, 9 + k, NXYZW, d, 14u + (u32)k);
+    nv_fmac(v, NV_MUL, NV_ACC, 9, 25, 0, NXYZW);
+    nv_fmac(v, NV_MADD, NV_ACC, 10, 25, 1, NXYZW);
+    nv_fmac(v, NV_MADD, NV_ACC, 11, 25, 2, NXYZW);
+    nv_fmac(v, NV_MADD, 25, 12, 0, 3, NXYZW);
+    nv_div(v, v->vf[0][3], v->vf[25][3]);
+    nv_fmac(v, NV_MUL, 25, 25, NV_Q, -1, NXYZ);
+    nv_fmac(v, NV_ADD, 27, 0, 0, 3, NZ);
+    nv_fmac(v, NV_MUL, 27, 27, NV_Q, -1, NXYZ);
+    nv_lq(v, 25, NW, d, vi[6]);
+    if (vi[4] != 0) {
+        nv_lq(v, 25, NW, d, 1);
+        vi[4] = (vi[4] - 1) & 0xFFFFu;
+    }
+    {
+        u32 me2, me3;
+        nv_fmac(v, NV_SUB, 0, 0, 25, -1, NXYZ); me2 = nv_mac(v); vi[11] = 0xe0;
+        nv_fmac(v, NV_SUB, 0, 25, 6, -1, NXYZ); me3 = nv_mac(v);
+        nv_ftoi(v, 25, 25, 4, NXYZ);
+        vi[8] = vi[11] & me2;
+        vi[8] = vi[8] & me3;
+    }
+    if (vi[8] != vi[11]) {
+        vi[4] = 2;
+        nv_lq(v, 25, NW, d, 1);
+    }
+    nv_minmax(v, 1, 26, 26, 0, 0, NXYZW); v->ireg = 0x437F0000u;
+    nv_minmax(v, 0, 26, 26, NV_I, -1, NXYZW);
+    nv_ftoi(v, 26, 26, 0, NXYZW);
+    nv_sq(v, 27, NXYZW, d, vi[2]);
+    nv_sq(v, 26, NXYZW, d, vi[2] + 1);
+    nv_sq(v, 25, NXYZW, d, vi[2] + 2);
+    vi[2] = (vi[2] + 3) & 0xFFFFu;
+    vi[6] = (vi[6] + 1) & 0xFFFFu;
+    vi[3] = (vi[3] - 1) & 0xFFFFu;
+L0f6:
+    if ((int16_t)vi[3] > 0) goto L0ad;
+    vi[3] = 0xf;                                   /* 0x0f8: a full packet: kicked, the other buffer */
+    vi[7] = 1;
+    vi[7] = vi[14] & vi[7];
+    if (vi[7] != 0) {
+        vi[2] = 0x3cd;
+        kick(vi[2] & 0x3FFu);
+        vi[2] = 0x39f;
+    } else {
+        vi[2] = 0x39b;
+        kick(vi[2] & 0x3FFu);
+        vi[2] = 0x3d1;
+    }
+    vi[14] = (vi[14] + 1) & 0xFFFFu;
+    vi[6] = (vi[6] - 2) & 0xFFFFu;
+    vi[1] = (vi[1] + 2) & 0xFFFFu;
+    goto L0ad;
+L10b:                                              /* the last packet */
+    vi[7] = 0xf;
+    vi[7] = (vi[7] - vi[3]) & 0xFFFFu;
+    vi[8] = nv_ilw(d, 1, 3);
+    vi[8] = vi[7] | vi[8];
+    vi[7] = 1;
+    vi[7] = vi[14] & vi[7];
+    vi[2] = vi[7] == 0 ? 0x39b : 0x3cd;
+    nv_isw(d, vi[2] + 3, 0, vi[8]);
+    kick(vi[2] & 0x3FFu);
+    return 0x11d;
+}
+
+/* ================================================================== unit e1149e2d206fe36f (9c178391, e037e10a,
+ * 26439ed8, 4ffb546f, 9663c23b, d8791430 ...) - sprites of a particle system: per particle (0.x, R seeded from 1.x)
+ * a random direction (RNEXT x10 a lane, flags in 1.y: flat / upward), speed and spread (2, 10, 9), drift 5, an angle
+ * wrapped and turned into (cos, sin) (0x1ee, 0x169), a frame chosen from a key table (0x1a1: 7.xy, 0.y), the four
+ * corners from the frame's offsets (50 + 5k) rotated / scaled / projected (17-20) and box-tested against 8 (a corner
+ * outside drops the sprite), its colour (5 limited by 8.w), UVs and the frame's tag word (210 + k); 30 sprites a packet
+ * in two buffers (25.x / 26.x, header 21-23), the last one's tag at the end. Entry 0 only. */
+static void pe11_wrap(NfxVu *v)                    /* 0x1ee: vf25.x into [0, 2pi) */
+{
+    u32 *vi = v->vi, m1ef, m1f0, m206;
+    v->ireg = 0x40C90FDBu;
+    nv_fmac(v, NV_SUB, 0, 25, NV_I, -1, NX); m1ef = nv_mac(v); vi[9] = 0x80;
+    nv_fmac(v, NV_SUB, 0, 0, 25, -1, NX); m1f0 = nv_mac(v); v->ireg = 0x3E22F983u;
+    nv_fmac(v, NV_MUL, 26, 25, NV_I, -1, NX); v->ireg = 0x40C90FDBu;
+    vi[7] = vi[9] & m1ef;
+    vi[8] = vi[9] & m1f0;
+    nv_ftoi(v, 26, 26, 0, NX);
+    if (vi[7] == 0) {                              /* 0x1fb: x >= 2pi */
+        nv_itof(v, 26, 26, 0, NX); v->ireg = 0x40C90FDBu;
+        nv_fmac(v, NV_MUL, 26, 26, NV_I, -1, NX);
+        nv_fmac(v, NV_SUB, 25, 25, 26, -1, NX);
+        return;
+    }
+    if (vi[8] != 0) return;                        /* in range */
+    nv_fmac(v, NV_ADD, 0, 25, NV_I, -1, NX); m206 = nv_mac(v);   /* 0x206: x <= 0 */
+    nv_itof(v, 26, 26, 0, NX); v->ireg = 0x40C90FDBu;
+    vi[7] = vi[9] & m206;
+    nv_fmac(v, NV_SUB, 26, 26, 0, 3, NX);
+    if (vi[7] != vi[9]) {
+        nv_fmac(v, NV_ADD, 25, 25, NV_I, -1, NX);
+        return;
+    }
+    nv_fmac(v, NV_MUL, 26, 26, NV_I, -1, NX);
+    nv_fmac(v, NV_SUB, 25, 25, 26, -1, NX);
+}
+static void pe11_sincos(NfxVu *v)                  /* 0x169: (cos, sin) of vf25.x into vf25.xy (by quadrant) */
+{
+    u32 *vi = v->vi, m16a, m176, m177, m179;
+    v->ireg = 0x4096CBE4u;
+    nv_fmac(v, NV_SUB, 0, 25, NV_I, -1, NX); m16a = nv_mac(v); vi[10] = 0x80;
+    nv_fmac(v, NV_ADD, 26, 0, NV_I, -1, NZ); v->ireg = 0x40C90FDBu;
+    nv_fmac(v, NV_ADD, 26, 0, NV_I, -1, NW); v->ireg = 0x3FC90FDBu;
+    nv_fmac(v, NV_ADD, 26, 0, NV_I, -1, NX); v->ireg = 0x40490FDBu;
+    nv_fmac(v, NV_ADD, 26, 0, NV_I, -1, NY); vi[7] = vi[10] & m16a;
+    v->ireg = 0x40C90FDBu;
+    nv_fmac(v, NV_SUB, 26, 26, 0, -1, NW);
+    if (vi[7] == 0) nv_fmac(v, NV_SUB, 25, 25, NV_I, -1, NX);
+    nv_fmac(v, NV_SUB, 0, 25, 0, 0, NX); m176 = nv_mac(v);
+    nv_fmac(v, NV_SUB, 0, 25, 26, 0, NX); m177 = nv_mac(v);
+    nv_fmac(v, NV_SUB, 0, 25, 26, 1, NX);
+    nv_fmac(v, NV_SUB, 0, 25, 26, 2, NX); m179 = nv_mac(v);
+    nv_fmac(v, NV_ADD, 27, 0, 25, 0, NXY); vi[7] = vi[10] & m176;
+    nv_fmac(v, NV_ADD, 28, 0, 26, 0, NXY); vi[8] = vi[10] & m177;
+    nv_fmac(v, NV_SUB, 29, 25, 26, -1, NX);
+    vi[9] = vi[10] & m179;                         /* (0x17d: the branch's delay slot) */
+    if (vi[7] != 0) nv_fmac(v, NV_ADD, 27, 27, 26, 0, NY);   /* 0x188 */
+    else {
+        nv_fmac(v, NV_SUB, 29, 27, 26, 2, NY);
+        if (vi[8] != 0) nv_fmac(v, NV_SUB, 27, 28, 27, -1, NY);   /* 0x187 */
+        else {
+            nv_fmac(v, NV_SUB, 27, 26, 29, -1, NX);
+            if (vi[9] != 0) nv_fmac(v, NV_SUB, 27, 28, 25, 0, NY);   /* 0x185 */
+            else nv_fmac(v, NV_ADD, 27, 0, 29, -1, NY);               /* 0x183 */
+        }
+    }
+    nv_fmac(v, NV_MUL, 29, 27, 27, -1, NXY);
+    nv_fmac(v, NV_MUL, NV_ACC, 27, 0, 3, NXY);
+    nv_fmac(v, NV_MUL, 25, 29, 27, -1, NXY);
+    nv_fmac(v, NV_MUL, 28, 25, 29, -1, NXY); v->ireg = 0xBE2AAAA4u;
+    nv_fmac(v, NV_MADD, NV_ACC, 25, NV_I, -1, NXY);
+    nv_fmac(v, NV_MUL, 25, 28, 29, -1, NXY); v->ireg = 0x3C08873Eu;
+    nv_fmac(v, NV_MADD, NV_ACC, 28, NV_I, -1, NXY);
+    nv_fmac(v, NV_MUL, 28, 25, 29, -1, NXY); v->ireg = 0xB94FB21Fu;
+    nv_fmac(v, NV_MADD, NV_ACC, 25, NV_I, -1, NXY);
+    v->ireg = 0x362E9C14u;
+    nv_fmac(v, NV_MADD, 25, 28, NV_I, -1, NXY);
+}
+static void pe11_key(NfxVu *v, uint8_t *d)         /* 0x1a1: the frame (vi08) from the key table */
+{
+    u32 *vi = v->vi, m1a1;
+    nv_fmac(v, NV_SUB, 0, 25, 25, 1, NX); m1a1 = nv_mac(v); vi[7] = 1;
+    vi[11] = 0xe0;
+    int one = vi[9] == vi[7];
+    v->ireg = 0x3F000000u;
+    if (one) { vi[8] = 0; return; }                /* 0x1ec */
+    vi[11] = vi[11] & m1a1;
+    int z = vi[11] == 0;
+    vi[7] = 0xd2;
+    if (z) {                                       /* 0x1ca */
+        int z10 = vi[10] == 0;
+        v->ireg = 0x3F000000u;
+        if (!z10) {
+            if (vi[8] == 0) { vi[8] = (vi[9] - 1) & 0xFFFFu; return; }   /* 0x1d2 */
+            vi[7] = (vi[7] + vi[8]) & 0xFFFFu;
+            vi[7] = (vi[7] - 1) & 0xFFFFu;
+            vi[8] = nv_ilw(d, vi[7], 0);
+            return;
+        }
+        nv_div(v, v->vf[25][0], v->vf[25][1]);     /* 0x1d4 */
+        nv_fmac(v, NV_ADD, 26, 0, NV_Q, -1, NX);
+        nv_ftoi(v, 26, 26, 0, NX);
+        nv_itof(v, 26, 26, 0, NX);
+        nv_fmac(v, NV_MUL, 26, 26, 25, 1, NX);
+        nv_fmac(v, NV_SUB, 25, 25, 26, -1, NX);
+    }
+    if (vi[8] == 0) {                              /* 0x1a8 */
+        nv_div(v, v->vf[25][0], v->vf[25][2]);
+        nv_fmac(v, NV_ADD, 25, 0, NV_Q, -1, NY);
+        nv_ftoi(v, 25, 25, 0, NY);
+        vi[8] = v->vf[25][1] & 0xFFFFu;
+        return;
+    }
+    nv_ftoi(v, 25, 25, 0, NX); vi[9] = 0;          /* 0x1ba */
+    vi[10] = v->vf[25][0] & 0xFFFFu;
+    do {
+        vi[9] = nv_ilw(d, vi[7], 1);
+        vi[10] = (vi[10] - vi[9]) & 0xFFFFu;
+        vi[7] = (vi[7] + 1) & 0xFFFFu;
+    } while ((int16_t)vi[10] >= 0);
+    vi[7] = (vi[7] - 1) & 0xFFFFu;
+    vi[8] = nv_ilw(d, vi[7], 0);
+}
+/* the fast form of a particle (0x03f .. 0x145; the same results): the arithmetic on floats, each part's registers
+   written once with the values their last writers leave */
+static inline u32 pe11_rnn(NfxVu *v, int n) { u32 r = v->r; for (int k = 0; k < n; k++) r = p5f_rn(r); v->r = r; return r; }
+static inline void pe11_macf(NfxVu *v, int mask, float x, float y, float z, float w)
+{
+    v->mlast[0] = nv_fb(x); v->mlast[1] = nv_fb(y); v->mlast[2] = nv_fb(z); v->mlast[3] = nv_fb(w);
+    v->mmask = (u32)mask;
+    v->mset = 1;
+}
+static void pe11_dir(NfxVu *restrict v, uint8_t *restrict d)   /* 0x03f .. 0x092 */
+{
+    u32 *vi = v->vi;
+    const u32 *m9 = nv_m(d, 9), *m2 = nv_m(d, 2), *m10 = nv_m(d, 10), *m5 = nv_m(d, 5);
+    u32 rx = pe11_rnn(v, 10), ry = pe11_rnn(v, 10), rz = pe11_rnn(v, 10);
+    float d24[3] = {nv_uf(rx) - nv_c(m9[0]), nv_uf(ry) - nv_c(m9[1]), nv_uf(rz) - nv_c(m9[2])};
+    u32 m1y = nv_ilw(d, 1, 1);
+    if (m1y & 4) d24[1] = 0.0f + 0.0f;
+    vi[7] = m1y;
+    vi[8] = m1y & 2;
+    if (vi[8]) d24[1] = nv_uf(nv_fb(d24[1]) & 0x7FFFFFFFu);
+    float s25[3], aw;
+    for (int l = 0; l < 3; l++) s25[l] = d24[l] * d24[l];
+    aw = 1.0f * s25[0];
+    aw = aw + 1.0f * s25[1];
+    float w25 = aw + 1.0f * s25[2];
+    nv_sqrt(v, nv_fb(w25));
+    float x25 = 0.0f + nv_uf(v->q);
+    nv_div(v, 0x3F800000u, nv_fb(x25));
+    float q = nv_uf(v->q), v23[3], v24[3], v25[3];
+    for (int l = 0; l < 3; l++) v23[l] = d24[l] * q;
+    u32 r27 = pe11_rnn(v, 5);
+    float z27 = nv_uf(r27) - 1.0f;
+    float z26 = nv_c(m2[2]) * z27;
+    float y26 = nv_c(m2[1]) + z26;
+    for (int l = 0; l < 3; l++) v24[l] = v23[l] * y26;
+    u32 r26 = pe11_rnn(v, 5);
+    float y26b = nv_uf(r26) - 1.0f;
+    float y25 = nv_c(m10[1]) * y26b;
+    float x25b = nv_c(m10[0]) + y25;
+    float c9w = nv_c(m9[3]), c1x = nv_c(v->vf[1][0]);
+    for (int l = 0; l < 3; l++) {
+        v23[l] = v23[l] * x25b;
+        v23[l] = v23[l] * c9w;
+        v25[l] = v23[l] * c1x;
+        v24[l] = v24[l] + v25[l];
+        v24[l] = v24[l] + nv_c(v->vf[22][l]);
+    }
+    u32 r26b = pe11_rnn(v, 1);
+    float y26c = nv_uf(r26b) - 1.0f;
+    float y25b = nv_c(m5[1]) * y26c;
+    float x25c = nv_c(m5[0]) + y25b;
+    for (int l = 0; l < 3; l++) { v->vf[23][l] = nv_fb(v23[l]); v->vf[24][l] = nv_fb(v24[l]); }
+    v->vf[25][0] = nv_fb(x25c); v->vf[25][1] = nv_fb(y25b); v->vf[25][2] = nv_fb(v25[2]); v->vf[25][3] = m9[3];
+    v->vf[26][0] = m2[0]; v->vf[26][1] = nv_fb(y26c); v->vf[26][2] = nv_fb(z26); v->vf[26][3] = m2[3];
+    v->vf[27][2] = nv_fb(z27);
+    v->acc[3] = nv_fb(aw);
+    pe11_macf(v, NX, x25c, 0, 0, 0);
+}
+static void pe11_corners(NfxVu *restrict v, uint8_t *restrict d, int *out)   /* 0x097 .. 0x0a6, 0x0ac .. 0x11e */
+{
+    /* (0x097 .. 0x0a6 is done by the caller in the generic form; this is 0x0af .. 0x11e) */
+    u32 *vi = v->vi;
+    float a20[2], a21[2];
+    a20[0] = nv_c(v->vf[20][0]); a20[1] = nv_c(v->vf[20][1]);
+    a21[0] = nv_c(v->vf[21][0]); a21[1] = nv_c(v->vf[21][1]);
+    float f26[3], f27[2];
+    f26[0] = 0.0f + a20[0]; f26[1] = 0.0f + a20[1];
+    f27[0] = 0.0f + a21[0]; f27[1] = 0.0f + a21[1];
+    const u32 *m5 = nv_m(d, 5);
+    u32 r31 = pe11_rnn(v, 1);
+    float w31 = nv_uf(r31) - 1.0f;
+    float w30 = nv_c(m5[3]) * w31;
+    f26[2] = nv_c(m5[2]) + w30;
+    float p25[3];
+    for (int l = 0; l < 3; l++) p25[l] = 0.0f + nv_c(v->vf[24][l]);
+    float M[4][4], t25[4], acc[4];
+    for (int j = 0; j < 4; j++) for (int l = 0; l < 4; l++) M[j][l] = nv_c(nv_m(d, 13u + (u32)j)[l]);
+    for (int l = 0; l < 4; l++) {
+        float a = M[0][l] * p25[0];
+        a = a + M[1][l] * p25[1];
+        a = a + M[2][l] * p25[2];
+        t25[l] = a + M[3][l];
+    }
+    float c[4][3];
+    for (int k = 0; k < 4; k++) {
+        const u32 *o = nv_m(d, 50 + vi[7] + (u32)k);
+        float ox = nv_c(o[0]), oy = nv_c(o[1]);
+        float rx = f26[0] * ox, ry = f26[1] * ox;
+        rx = rx + f27[0] * oy;
+        ry = ry + f27[1] * oy;
+        acc[0] = f26[0] * ox; acc[1] = f26[1] * ox;   /* (ACC.xy after the last corner's MULA) */
+        rx = rx * f26[2];
+        ry = ry * f26[2];
+        c[k][0] = rx + t25[0];
+        c[k][1] = ry + t25[1];
+        c[k][2] = 0.0f + t25[2];
+    }
+    for (int j = 0; j < 4; j++) for (int l = 0; l < 4; l++) M[j][l] = nv_c(nv_m(d, 17u + (u32)j)[l]);
+    vi[11] = 0xe0;
+    /* the registers so far */
+    v->vf[26][0] = nv_fb(f26[0]); v->vf[26][1] = nv_fb(f26[1]); v->vf[26][2] = nv_fb(f26[2]);
+    v->vf[27][0] = nv_fb(f27[0]); v->vf[27][1] = nv_fb(f27[1]);
+    v->vf[30][2] = m5[2]; v->vf[30][3] = nv_fb(w30);
+    v->vf[31][3] = nv_fb(w31);
+    for (int l = 0; l < 4; l++) v->vf[25][l] = nv_fb(t25[l]);
+    for (int k = 0; k < 4; k++) {
+        v->vf[28 + k][0] = nv_fb(c[k][0]); v->vf[28 + k][1] = nv_fb(c[k][1]); v->vf[28 + k][2] = nv_fb(c[k][2]);
+    }
+    for (int j = 0; j < 4; j++) memcpy(v->vf[9 + j], nv_m(d, 17u + (u32)j), 16);
+    for (int k = 0; k < 4; k++) {
+        float t[4];
+        for (int l = 0; l < 4; l++) {
+            float a = M[0][l] * c[k][0];
+            a = a + M[1][l] * c[k][1];
+            a = a + M[2][l] * c[k][2];
+            acc[l] = a;
+            t[l] = a + M[3][l];
+        }
+        nv_div(v, 0x3F800000u, nv_fb(t[3]));
+        float q = nv_uf(v->q);
+        for (int l = 0; l < 3; l++) t[l] = t[l] * q;
+        u32 m1 = 0, m2 = 0;
+        float s2[3];
+        for (int l = 0; l < 3; l++) {
+            m1 |= (nv_fb(0.0f - t[l]) >> 31) << (7 - l);
+            s2[l] = t[l] - nv_c(v->vf[6][l]);
+            m2 |= (nv_fb(s2[l]) >> 31) << (7 - l);
+        }
+        u32 *R = v->vf[28 + k];
+        R[0] = nv_ftoi1(nv_fb(t[0]), 4); R[1] = nv_ftoi1(nv_fb(t[1]), 4); R[2] = nv_ftoi1(nv_fb(t[2]), 4);
+        R[3] = nv_fb(t[3]);
+        for (int l = 0; l < 4; l++) v->acc[l] = nv_fb(acc[l]);
+        pe11_macf(v, NXYZ, s2[0], s2[1], s2[2], 0);
+        vi[8] = vi[11] & m1;
+        vi[8] = vi[8] & m2;
+        if (vi[11] != vi[8]) { *out = 1; return; }
+    }
+    *out = 0;
+}
+
+static void pe11_wrap_f(NfxVu *v)                  /* 0x1ee, the fast form */
+{
+    u32 *vi = v->vi;
+    float x = nv_c(v->vf[25][0]);
+    const float tp = nv_uf(0x40C90FDBu);
+    float s1 = x - tp, s2 = 0.0f - x;
+    float m26 = x * nv_uf(0x3E22F983u);
+    v->ireg = 0x40C90FDBu;
+    vi[9] = 0x80;
+    vi[7] = (nv_fb(s1) >> 31) << 7;
+    vi[8] = (nv_fb(s2) >> 31) << 7;
+    u32 i26 = nv_ftoi1(nv_fb(m26), 0);
+    if (vi[7] == 0) {
+        float f = (float)(int32_t)i26;
+        f = f * tp;
+        x = x - f;
+        v->vf[26][0] = nv_fb(f); v->vf[25][0] = nv_fb(x);
+        pe11_macf(v, NX, x, 0, 0, 0);
+        return;
+    }
+    if (vi[8] != 0) { v->vf[26][0] = i26; pe11_macf(v, NX, m26, 0, 0, 0); return; }
+    float s3 = x + tp;
+    float f = (float)(int32_t)i26;
+    vi[7] = vi[9] & ((nv_fb(s3) >> 31) << 7);
+    f = f - 1.0f;
+    if (vi[7] != vi[9]) {
+        x = x + tp;
+        v->vf[26][0] = nv_fb(f); v->vf[25][0] = nv_fb(x);
+        pe11_macf(v, NX, x, 0, 0, 0);
+        return;
+    }
+    f = f * tp;
+    x = x - f;
+    v->vf[26][0] = nv_fb(f); v->vf[25][0] = nv_fb(x);
+    pe11_macf(v, NX, x, 0, 0, 0);
+}
+static void pe11_sincos_f(NfxVu *v)                /* 0x169, the fast form */
+{
+    u32 *vi = v->vi;
+    float x = nv_c(v->vf[25][0]);
+    const float k3h = nv_uf(0x4096CBE4u), tp = nv_uf(0x40C90FDBu), hp = nv_uf(0x3FC90FDBu), pi = nv_uf(0x40490FDBu);
+    float s = x - k3h;
+    vi[10] = 0x80;
+    float c26[4];
+    c26[2] = 0.0f + k3h;
+    c26[3] = 1.0f + tp;                            /* (ADDi.w with VF00: its w is 1) */
+    c26[0] = 0.0f + hp;
+    c26[1] = 0.0f + pi;
+    vi[7] = vi[10] & ((nv_fb(s) >> 31) << 7);
+    c26[3] = c26[3] - 1.0f;
+    if (vi[7] == 0) x = x - tp;
+    u32 m176 = (nv_fb(x - 0.0f) >> 31) << 7, m177 = (nv_fb(x - c26[0]) >> 31) << 7;
+    u32 m179 = (nv_fb(x - c26[2]) >> 31) << 7;
+    float a27[2] = {0.0f + x, 0.0f + x}, a28[2] = {0.0f + c26[0], 0.0f + c26[0]}, a29[2];
+    u32 r29y = v->vf[29][1];
+    vi[7] = vi[10] & m176;
+    vi[8] = vi[10] & m177;
+    a29[0] = x - c26[0];
+    vi[9] = vi[10] & m179;
+    int y29 = 0;
+    if (vi[7] != 0) a27[1] = a27[1] + c26[0];
+    else {
+        a29[1] = a27[1] - c26[2]; y29 = 1;
+        if (vi[8] != 0) a27[1] = a28[1] - a27[1];
+        else {
+            a27[0] = c26[0] - a29[0];
+            if (vi[9] != 0) a27[1] = a28[1] - x;
+            else a27[1] = 0.0f + a29[1];
+        }
+    }
+    (void)r29y; (void)y29;
+    float p29[2], p25[2], p28[2], ac[2];
+    for (int l = 0; l < 2; l++) {
+        p29[l] = a27[l] * a27[l];
+        ac[l] = a27[l] * 1.0f;
+        p25[l] = p29[l] * a27[l];
+        p28[l] = p25[l] * p29[l];
+        ac[l] = ac[l] + p25[l] * nv_uf(0xBE2AAAA4u);
+        p25[l] = p28[l] * p29[l];
+        ac[l] = ac[l] + p28[l] * nv_uf(0x3C08873Eu);
+        p28[l] = p25[l] * p29[l];
+        ac[l] = ac[l] + p25[l] * nv_uf(0xB94FB21Fu);
+        p25[l] = ac[l] + p28[l] * nv_uf(0x362E9C14u);
+    }
+    v->ireg = 0x362E9C14u;
+    for (int l = 0; l < 4; l++) v->vf[26][l] = nv_fb(c26[l]);
+    for (int l = 0; l < 2; l++) {
+        v->vf[27][l] = nv_fb(a27[l]);
+        v->vf[28][l] = nv_fb(p28[l]);
+        v->vf[29][l] = nv_fb(p29[l]);
+        v->vf[25][l] = nv_fb(p25[l]);
+        v->acc[l] = nv_fb(ac[l]);
+    }
+    pe11_macf(v, NXY, p25[0], p25[1], 0, 0);
+}
+static void pe11_store(NfxVu *restrict v, uint8_t *restrict d)   /* 0x120 .. 0x145, the fast form */
+{
+    u32 *vi = v->vi;
+    const u32 w1 = nv_m(d, 1)[3];
+    v->vf[28][3] = w1; v->vf[29][3] = w1; v->vf[30][3] = 0x3F800000u; v->vf[31][3] = 0x3F800000u;
+    memcpy(nv_m(d, vi[2] + 3), v->vf[28], 16);
+    memcpy(nv_m(d, vi[2] + 5), v->vf[29], 16);
+    memcpy(nv_m(d, vi[2] + 7), v->vf[30], 16);
+    memcpy(nv_m(d, vi[2] + 9), v->vf[31], 16);
+    for (int l = 0; l < 4; l++) v->vf[26][l] = nv_ftoi1(vu0_max(vu0_mini(v->vf[5][l], v->vf[6][3]), 0u), 0);
+    memcpy(nv_m(d, vi[2] + 2), v->vf[26], 16);
+    static const u32 at[4] = {1, 4, 6, 8};
+    for (int k = 0; k < 4; k++) {
+        u32 *R = v->vf[28 + k];
+        memcpy(R, nv_m(d, 50 + vi[7] + (u32)k), 16);
+        float z = nv_c(R[2]), w = nv_c(R[3]);
+        R[0] = nv_fb(0.0f + z);
+        R[1] = nv_fb(0.0f + w);
+        R[2] = nv_fb(0.0f + 1.0f);
+    }
+    for (int k = 0; k < 4; k++) memcpy(nv_m(d, vi[2] + at[k]), v->vf[28 + k], 16);
+    vi[7] = (vi[7] + 4) & 0xFFFFu;
+    vi[8] = nv_ilw(d, 50 + vi[7], 0);
+    const u32 *T = nv_m(d, 210 + vi[8]);
+    v->vf[25][2] = T[2]; v->vf[25][3] = T[3];
+    float x = 0.0f + nv_c(T[2]), y = 0.0f + nv_c(T[3]);
+    v->vf[25][0] = nv_fb(x); v->vf[25][1] = nv_fb(y);
+    memcpy(nv_m(d, vi[2]), v->vf[25], 16);
+    pe11_macf(v, NY, 0, y, 0, 0);
+}
+
+static int pe11_run(NfxVu *restrict v, uint8_t *restrict d, u32 pc, NfxKick kick)
+{
+    u32 *vi = v->vi;
+    if (pc != 0) return -1;
+    vi[1] = nv_ilw(d, 0, 0);
+    nv_lq(v, 1, NW, d, 2);
+    vi[7] = 0xfd;
+    vi[8] = 0x280;
+    nv_isw(d, 25, 0, vi[7]);
+    nv_isw(d, 26, 0, vi[8]);
+    nv_lq(v, 5, NXYZW, d, 6);
+    nv_itof(v, 5, 5, 0, NXYZW);
+    nv_lq(v, 6, NXYZW, d, 8);
+    nv_lq(v, 1, NXYZ, d, 2);
+    nv_lq(v, 2, NXYZW, d, 3);
+    nv_lq(v, 3, NXYZW, d, 4);
+    nv_lq(v, 25, NW, d, 4);
+    nv_fmac(v, NV_MUL, 1, 1, 25, 3, NX);
+    nv_lq(v, 25, NXYZW, d, 11);
+    nv_fmac(v, NV_SUB, 25, 25, 25, 3, NY);
+    nv_fmac(v, NV_MUL, 26, 1, 1, -1, NX);
+    nv_fmac(v, NV_MUL, 22, 25, 26, 0, NXYZ);
+    vi[7] = 0x4000;
+    vi[7] = (vi[7] + vi[7]) & 0xFFFFu;
+    vi[8] = 0x1e;
+    vi[7] |= vi[8];
+    nv_isw(d, 23, 0, vi[7]);
+    nv_lq(v, 25, NXYZW, d, 21);
+    nv_lq(v, 26, NXYZW, d, 22);
+    nv_lq(v, 27, NXYZW, d, 23);
+    nv_sq(v, 25, NXYZW, d, 250); nv_sq(v, 26, NXYZW, d, 251); nv_sq(v, 27, NXYZW, d, 252);
+    nv_sq(v, 25, NXYZW, d, 637); nv_sq(v, 26, NXYZW, d, 638); nv_sq(v, 27, NXYZW, d, 639);
+    vi[2] = 0xfd;
+    vi[2] = nv_ilw(d, 25, 0);
+    vi[3] = 0x1e;
+    vi[14] = 0;
+    nv_lq(v, 31, NX, d, 1);
+    nv_rinit(v, v->vf[31][0]);
+    nv_lq(v, 25, NY, d, 4);
+    vi[7] = nv_ilw(d, 7, 0);
+    nv_fmac(v, NV_ADD, 3, 0, 25, 1, NY);
+    nv_lq(v, 25, NY, d, 7);
+    if (vi[7] == 0) {
+        nv_itof(v, 25, 25, 0, NY); nv_lq(v, 26, NZ, d, 4);
+        nv_fmac(v, NV_MUL, 26, 26, 25, 1, NZ);
+        nv_fmac(v, NV_ADD, 3, 0, 26, 2, NY);
+    }
+L03a:                                              /* a particle */
+    if ((int16_t)vi[1] <= 0) goto L156;
+    vi[1] = (vi[1] - 1) & 0xFFFFu;
+    if (!e4_ref) { pe11_dir(v, d); goto L093; }
+    nv_lq(v, 25, NXYZ, d, 9);
+    for (int k = 0; k < 10; k++) nv_rnext(v, 24, NX);
+    for (int k = 0; k < 10; k++) nv_rnext(v, 24, NY);
+    for (int k = 0; k < 10; k++) nv_rnext(v, 24, NZ);
+    nv_fmac(v, NV_SUB, 24, 24, 25, -1, NXYZ);
+    vi[7] = nv_ilw(d, 1, 1);
+    vi[8] = 4;
+    vi[7] &= vi[8];
+    if (vi[7] != 0) nv_fmac(v, NV_ADD, 24, 0, 0, -1, NY);
+    vi[7] = nv_ilw(d, 1, 1);
+    vi[8] = 2;
+    vi[8] = vi[7] & vi[8];
+    if (vi[8] != 0) nv_abs(v, 24, 24, NY);
+    nv_fmac(v, NV_MUL, 25, 24, 24, -1, NXYZ);
+    nv_fmac(v, NV_MUL, NV_ACC, 0, 25, 0, NW);
+    nv_fmac(v, NV_MADD, NV_ACC, 0, 25, 1, NW);
+    nv_fmac(v, NV_MADD, 25, 0, 25, 2, NW);
+    nv_sqrt(v, v->vf[25][3]);
+    nv_fmac(v, NV_ADD, 25, 0, NV_Q, -1, NX);
+    nv_div(v, v->vf[0][3], v->vf[25][0]);
+    nv_fmac(v, NV_MUL, 23, 24, NV_Q, -1, NXYZ);
+    nv_lq(v, 26, NXYZW, d, 2);
+    for (int k = 0; k < 5; k++) nv_rnext(v, 27, NZ);
+    nv_fmac(v, NV_SUB, 27, 27, 0, 3, NZ);
+    nv_fmac(v, NV_MUL, 26, 26, 27, -1, NZ);
+    nv_fmac(v, NV_ADD, 26, 26, 26, 2, NY);
+    nv_fmac(v, NV_MUL, 24, 23, 26, 1, NXYZ);
+    nv_lq(v, 25, NXYZW, d, 10);
+    for (int k = 0; k < 5; k++) nv_rnext(v, 26, NY);
+    nv_fmac(v, NV_SUB, 26, 26, 0, 3, NY);
+    nv_fmac(v, NV_MUL, 25, 25, 26, -1, NY);
+    nv_fmac(v, NV_ADD, 25, 25, 25, 1, NX);
+    nv_fmac(v, NV_MUL, 23, 23, 25, 0, NXYZ);
+    nv_lq(v, 25, NW, d, 9);
+    nv_fmac(v, NV_MUL, 23, 23, 25, 3, NXYZ);
+    nv_fmac(v, NV_MUL, 25, 23, 1, 0, NXYZ);
+    nv_fmac(v, NV_ADD, 24, 24, 25, -1, NXYZ);
+    nv_fmac(v, NV_ADD, 24, 24, 22, -1, NXYZ);
+    nv_lq(v, 25, NXY, d, 5);
+    nv_rnext(v, 26, NY);
+    nv_fmac(v, NV_SUB, 26, 26, 0, 3, NY);
+    nv_fmac(v, NV_MUL, 25, 25, 26, -1, NY);
+    nv_fmac(v, NV_ADD, 25, 25, 25, 1, NX);
+L093:
+    vi[15] = 0x95;
+    if (e4_ref) pe11_wrap(v); else pe11_wrap_f(v);
+    vi[15] = 0x97;
+    if (e4_ref) pe11_sincos(v); else pe11_sincos_f(v);
+    nv_fmac(v, NV_ADD, 21, 0, 25, -1, NXY);
+    nv_fmac(v, NV_ADD, 20, 0, 25, 1, NX);
+    nv_fmac(v, NV_ADD, 20, 0, 25, 0, NY); v->ireg = 0xBF800000u;
+    nv_fmac(v, NV_MUL, 21, 21, NV_I, -1, NX);
+    nv_lq(v, 25, NW, d, 3);
+    nv_lq(v, 25, NX, d, 4);
+    for (int k = 0; k < 5; k++) nv_rnext(v, 25, NZ);
+    nv_fmac(v, NV_SUB, 25, 25, 0, 3, NZ);
+    nv_fmac(v, NV_MUL, 25, 25, 25, 2, NW);
+    nv_fmac(v, NV_ADD, 25, 25, 25, 3, NX);
+    nv_fmac(v, NV_ADD, 25, 0, 3, -1, NY | NZ);
+    vi[8] = nv_ilw(d, 7, 0);
+    vi[9] = nv_ilw(d, 7, 1);
+    vi[10] = nv_ilw(d, 0, 1);
+    vi[15] = 0xac;
+    pe11_key(v, d);
+    vi[7] = (vi[8] + vi[8]) & 0xFFFFu;
+    vi[7] = (vi[7] + vi[7]) & 0xFFFFu;
+    vi[7] = (vi[7] + vi[8]) & 0xFFFFu;
+    if (!e4_ref) {
+        int out;
+        pe11_corners(v, d, &out);
+        if (out) goto L03a;
+        goto L120;
+    }
+    nv_fmac(v, NV_ADD, 26, 0, 20, -1, NXY);
+    nv_fmac(v, NV_ADD, 27, 0, 21, -1, NXY);
+    nv_lq(v, 30, NZ | NW, d, 5);
+    nv_rnext(v, 31, NW);
+    nv_fmac(v, NV_SUB, 31, 31, 0, -1, NW);
+    nv_fmac(v, NV_MUL, 30, 30, 31, -1, NW);
+    nv_fmac(v, NV_ADD, 26, 30, 30, 3, NZ);
+    nv_fmac(v, NV_ADD, 25, 0, 24, -1, NXYZ);
+    for (int k = 0; k < 4; k++) nv_lq(v, 9 + k, NXYZW, d, 13u + (u32)k);
+    nv_fmac(v, NV_MUL, NV_ACC, 9, 25, 0, NXYZW);
+    nv_fmac(v, NV_MADD, NV_ACC, 10, 25, 1, NXYZW);
+    nv_fmac(v, NV_MADD, NV_ACC, 11, 25, 2, NXYZW);
+    nv_fmac(v, NV_MADD, 25, 12, 0, 3, NXYZW);
+    for (int k = 0; k < 4; k++) nv_move(v, 28 + k, 0, NXYZ);
+    for (int k = 0; k < 4; k++) nv_lq(v, 28 + k, NXY, d, 50 + vi[7] + (u32)k);
+    for (int k = 0; k < 4; k++) {
+        nv_fmac(v, NV_MUL, NV_ACC, 26, 28 + k, 0, NXY);
+        nv_fmac(v, NV_MADD, 28 + k, 27, 28 + k, 1, NXY);
+    }
+    for (int k = 0; k < 4; k++) nv_fmac(v, NV_MUL, 28 + k, 28 + k, 26, 2, NXY);
+    for (int k = 0; k < 4; k++) nv_fmac(v, NV_ADD, 28 + k, 28 + k, 25, -1, NXYZ);
+    for (int k = 0; k < 4; k++) nv_lq(v, 9 + k, NXYZW, d, 17u + (u32)k);
+    vi[11] = 0xe0;
+    for (int k = 0; k < 4; k++) {                  /* 0x0dc: the corners to the screen, the box */
+        int r = 28 + k;
+        u32 m1, m2;
+        nv_fmac(v, NV_MUL, NV_ACC, 9, r, 0, NXYZW);
+        nv_fmac(v, NV_MADD, NV_ACC, 10, r, 1, NXYZW);
+        nv_fmac(v, NV_MADD, NV_ACC, 11, r, 2, NXYZW);
+        nv_fmac(v, NV_MADD, r, 12, 0, 3, NXYZW);
+        nv_div(v, v->vf[0][3], v->vf[r][3]);
+        nv_fmac(v, NV_MUL, r, r, NV_Q, -1, NXYZ);
+        nv_fmac(v, NV_SUB, 0, 0, r, -1, NXYZ); m1 = nv_mac(v);
+        nv_fmac(v, NV_SUB, 0, r, 6, -1, NXYZ); m2 = nv_mac(v);
+        nv_ftoi(v, r, r, 4, NXYZ);
+        vi[8] = vi[11] & m1;
+        vi[8] = vi[8] & m2;
+        if (vi[11] != vi[8]) goto L03a;
+    }
+L120:
+    if (!e4_ref) { pe11_store(v, d); goto L146; }
+    nv_lq(v, 28, NW, d, 1);
+    nv_lq(v, 29, NW, d, 1);
+    v->vf[30][3] = 0x3F800000u;
+    v->vf[31][3] = 0x3F800000u;
+    nv_sq(v, 28, NXYZW, d, vi[2] + 3);
+    nv_sq(v, 29, NXYZW, d, vi[2] + 5);
+    nv_sq(v, 30, NXYZW, d, vi[2] + 7);
+    nv_sq(v, 31, NXYZW, d, vi[2] + 9);
+    nv_minmax(v, 0, 26, 5, 6, 3, NXYZW);
+    nv_minmax(v, 1, 26, 26, 0, 0, NXYZW);
+    nv_ftoi(v, 26, 26, 0, NXYZW);
+    nv_sq(v, 26, NXYZW, d, vi[2] + 2);
+    for (int k = 0; k < 4; k++) nv_lq(v, 28 + k, NXYZW, d, 50 + vi[7] + (u32)k);
+    for (int k = 0; k < 4; k++) nv_fmac(v, NV_ADD, 28 + k, 0, 28 + k, 2, NX);
+    for (int k = 0; k < 4; k++) nv_fmac(v, NV_ADD, 28 + k, 0, 28 + k, 3, NY);
+    for (int k = 0; k < 4; k++) nv_fmac(v, NV_ADD, 28 + k, 0, 0, 3, NZ);
+    nv_sq(v, 28, NXYZW, d, vi[2] + 1);
+    nv_sq(v, 29, NXYZW, d, vi[2] + 4);
+    nv_sq(v, 30, NXYZW, d, vi[2] + 6);
+    nv_sq(v, 31, NXYZW, d, vi[2] + 8);
+    vi[7] = (vi[7] + 4) & 0xFFFFu;
+    vi[8] = nv_ilw(d, 50 + vi[7], 0);
+    nv_lq(v, 25, NZ | NW, d, 210 + vi[8]);
+    nv_fmac(v, NV_ADD, 25, 0, 25, 2, NX);
+    nv_fmac(v, NV_ADD, 25, 0, 25, 3, NY);
+    nv_sq(v, 25, NXYZW, d, vi[2]);
+L146:
+    vi[2] = (vi[2] + 10) & 0xFFFFu;
+    vi[3] = (vi[3] - 1) & 0xFFFFu;
+    if (vi[3] != 0) goto L03a;
+    vi[3] = 0x1e;                                  /* 0x14b: a full packet */
+    vi[2] = nv_ilw(d, 25, 0);
+    vi[2] = (vi[2] - 3) & 0xFFFFu;
+    kick(vi[2] & 0x3FFu);
+    vi[7] = nv_ilw(d, 25, 0);
+    vi[2] = nv_ilw(d, 26, 0);
+    nv_isw(d, 25, 0, vi[2]);
+    nv_isw(d, 26, 0, vi[7]);
+    goto L03a;
+L156:                                              /* the last packet */
+    vi[7] = 0x1e;
+    vi[7] = (vi[7] - vi[3]) & 0xFFFFu;
+    {
+        int z = vi[7] == 0;
+        vi[8] = 0x4000;
+        if (z) return 0x169;
+    }
+    vi[8] = (vi[8] + vi[8]) & 0xFFFFu;
+    vi[8] |= vi[7];
+    vi[3] = 0x1e;
+    vi[2] = nv_ilw(d, 25, 0);
+    vi[2] = (vi[2] - 3) & 0xFFFFu;
+    vi[3] = (vi[2] + 2) & 0xFFFFu;
+    nv_isw(d, vi[3], 0, vi[8]);
+    kick(vi[2] & 0x3FFu);
+    return 0x169;
+}
+
+/* ================================================================== unit 06426683d73ce055 (211b8aa9, 2e86f184,
+ * a16670dd ...) - ten 2D vertices a call (offsets 3.., UV 13.., colour alpha 35..) rotated by an angle (30-34: centre,
+ * scale, UV rect; the angle helpers are 0x0c40's), each with a sign test (the box test reads the MAC of 0x027: the
+ * pipeline's stalls put it there); a vertex failing it ends the program (MSCNT continues at 0x1d0). Packet at 0x200
+ * (tag 0, header kicked from 0x2d). */
+static int p064_run(NfxVu *restrict v, uint8_t *restrict d, u32 pc, NfxKick kick)
+{
+    u32 *vi = v->vi;
+    if (pc == 0x3a) goto L03a;
+    if (pc != 0) return -1;
+    vi[10] = 0x2d;
+    kick(vi[10] & 0x3FFu);
+    nv_lq(v, 25, NXYZW, d, 0);
+    nv_lq(v, 1, NXYZW, d, 1);
+    nv_lq(v, 2, NXYZW, d, 2);
+    nv_sq(v, 25, NXYZW, d, 512);
+    vi[1] = 0x200;
+    vi[2] = (vi[1] + 1) & 0xFFFFu;
+    for (int k = 0; k < 5; k++) nv_lq(v, 10 + k, NXYZW, d, 30u + (u32)k);
+    nv_fmac(v, NV_MUL, 11, 11, 12, 0, NZ);
+    nv_fmac(v, NV_MUL, 11, 11, 12, 1, NW);
+    nv_fmac(v, NV_SUB, 14, 14, 14, 0, NZ);
+    nv_fmac(v, NV_SUB, 14, 14, 14, 1, NW);
+    nv_fmac(v, NV_MUL, 14, 14, 13, 0, NZ);
+    nv_fmac(v, NV_MUL, 14, 14, 13, 1, NW);
+    nv_fmac(v, NV_ADD, 25, 0, 12, 3, NX);
+    vi[15] = 0x16;
+    if (e4_ref) p0c4_anorm(v); else lib_anorm_f(v);
+    vi[15] = 0x18;
+    if (e4_ref) p0c4_sincos(v); else lib_sincos_f(v);
+    nv_fmac(v, NV_ADD, 27, 0, 26, 1, NX);
+    nv_fmac(v, NV_ADD, 27, 0, 26, 0, NY);
+    nv_fmac(v, NV_SUB, 28, 0, 26, -1, NX);
+    nv_fmac(v, NV_ADD, 28, 0, 26, -1, NY);
+    vi[5] = 0xa;
+    vi[4] = 0;
+    do {                                           /* 0x01e: a vertex */
+        u32 m27;
+        vi[5] = (vi[5] - 1) & 0xFFFFu;
+        nv_lq(v, 20, NXYZW, d, 3 + vi[4]);
+        nv_lq(v, 21, NXYZW, d, 13 + vi[4]);
+        nv_fmac(v, NV_ADD, 20, 20, 10, 0, NZ);
+        nv_fmac(v, NV_MUL, 20, 20, 11, 2, NX);
+        nv_fmac(v, NV_MUL, 20, 20, 11, 3, NY);
+        nv_fmac(v, NV_MUL, NV_ACC, 27, 20, 0, NXY);
+        nv_fmac(v, NV_MADD, 20, 28, 20, 1, NXY);
+        nv_fmac(v, NV_ADD, 20, 20, 11, -1, NXY);
+        nv_fmac(v, NV_ADD, 20, 20, 1, -1, NXY); m27 = nv_mac(v);
+        nv_fmac(v, NV_SUB, 0, 1, 20, -1, NXY);
+        nv_fmac(v, NV_SUB, 0, 20, 0, -1, NXY); vi[15] = 0xc0;
+        vi[12] = vi[15] & m27;
+        vi[13] = vi[15] & m27;
+        vi[12] = (vi[12] + vi[13]) & 0xFFFFu;
+        nv_lq(v, 22, NXYZW, d, 35 + vi[4]);
+        nv_itof(v, 22, 22, 0, NW);
+        nv_fmac(v, NV_MUL, 22, 22, 12, 2, NW);
+        nv_ftoi(v, 22, 22, 0, NW);
+        nv_fmac(v, NV_MUL, 21, 21, 14, 2, NX);
+        nv_fmac(v, NV_MUL, 21, 21, 14, 3, NY);
+        nv_fmac(v, NV_ADD, 21, 21, 14, -1, NXY);
+        nv_fmac(v, NV_ADD, 21, 0, 0, 3, NZ);
+        nv_ftoi(v, 20, 20, 4, NX | NY | NW);
+        if (vi[12] != 0) return 0x3a;              /* 0x038 E */
+L03a:
+        nv_sq(v, 21, NXYZW, d, vi[2]);
+        nv_sq(v, 22, NXYZW, d, vi[2] + 1);
+        nv_sq(v, 20, NXYZW, d, vi[2] + 2);
+        vi[2] = (vi[2] + 3) & 0xFFFFu;
+        int more = vi[5] != 0;
+        vi[4] = (vi[4] + 1) & 0xFFFFu;
+        if (!more) break;
+    } while (1);
+    kick(vi[1] & 0x3FFu);
+    return 0x44;
+}
+
+/* ================================================================== unit a8a7a071ef72f583 (832ea4c9, a078f144 ...)
+ * - e1149e2d's particle sprites with frame lists: the frames of 54.. (6 qw a frame, 7.y of them) indexed into a table
+ * at 450 (start, count), more than 30 frames ends the program (MSCNT continues at 0x138 / 0x140); per particle the same
+ * direction / speed / sin-cos / key table (base 0x1c2) as e1149e2d, then each frame of its list drawn as a sprite (the
+ * colour from 55 + 6k times 6, the tag word 0x42 into the UV quadword's z); 25 sprites a packet in two buffers (480.x /
+ * 481.x, header 21-24). */
+static void pa8a_key(NfxVu *v, uint8_t *d)         /* 0x1d4: e1149e2d's 0x1a1 with the table at 0x1c2 */
+{
+    u32 *vi = v->vi, m1a1;
+    nv_fmac(v, NV_SUB, 0, 25, 25, 1, NX); m1a1 = nv_mac(v); vi[7] = 1;
+    vi[11] = 0xe0;
+    int one = vi[9] == vi[7];
+    v->ireg = 0x3F000000u;
+    if (one) { vi[8] = 0; return; }
+    vi[11] = vi[11] & m1a1;
+    int z = vi[11] == 0;
+    vi[7] = 0x1c2;
+    if (z) {
+        int z10 = vi[10] == 0;
+        v->ireg = 0x3F000000u;
+        if (!z10) {
+            if (vi[8] == 0) { vi[8] = (vi[9] - 1) & 0xFFFFu; return; }
+            vi[7] = (vi[7] + vi[8]) & 0xFFFFu;
+            vi[7] = (vi[7] - 1) & 0xFFFFu;
+            vi[8] = nv_ilw(d, vi[7], 0);
+            return;
+        }
+        nv_div(v, v->vf[25][0], v->vf[25][1]);
+        nv_fmac(v, NV_ADD, 26, 0, NV_Q, -1, NX);
+        nv_ftoi(v, 26, 26, 0, NX);
+        nv_itof(v, 26, 26, 0, NX);
+        nv_fmac(v, NV_MUL, 26, 26, 25, 1, NX);
+        nv_fmac(v, NV_SUB, 25, 25, 26, -1, NX);
+    }
+    if (vi[8] == 0) {
+        nv_div(v, v->vf[25][0], v->vf[25][2]);
+        nv_fmac(v, NV_ADD, 25, 0, NV_Q, -1, NY);
+        nv_ftoi(v, 25, 25, 0, NY);
+        vi[8] = v->vf[25][1] & 0xFFFFu;
+        return;
+    }
+    nv_ftoi(v, 25, 25, 0, NX); vi[9] = 0;
+    vi[10] = v->vf[25][0] & 0xFFFFu;
+    do {
+        vi[9] = nv_ilw(d, vi[7], 1);
+        vi[10] = (vi[10] - vi[9]) & 0xFFFFu;
+        vi[7] = (vi[7] + 1) & 0xFFFFu;
+    } while ((int16_t)vi[10] >= 0);
+    vi[7] = (vi[7] - 1) & 0xFFFFu;
+    vi[8] = nv_ilw(d, vi[7], 0);
+}
+static int pa8a_run(NfxVu *restrict v, uint8_t *restrict d, u32 pc, NfxKick kick)
+{
+    u32 *vi = v->vi;
+    if (pc == 0x27 || pc == 0x28) goto L028;
+    if (pc != 0) return -1;
+    vi[1] = nv_ilw(d, 0, 0);
+    nv_lq(v, 1, NW, d, 2);
+    nv_lq(v, 5, NXYZW, d, 6);
+    nv_itof(v, 5, 5, 0, NXYZW);
+    nv_lq(v, 6, NXYZW, d, 8);
+    nv_lq(v, 1, NXYZ, d, 2);
+    nv_lq(v, 2, NXYZW, d, 3);
+    nv_lq(v, 3, NXYZW, d, 4);
+    nv_lq(v, 25, NW, d, 4);
+    nv_fmac(v, NV_MUL, 1, 1, 25, 3, NX);
+    nv_lq(v, 25, NXYZW, d, 11);
+    nv_fmac(v, NV_SUB, 25, 25, 25, 3, NY);
+    nv_fmac(v, NV_MUL, 26, 1, 1, -1, NX);
+    nv_fmac(v, NV_MUL, 22, 25, 26, 0, NXYZ);
+    vi[7] = nv_ilw(d, 7, 0);
+    vi[7] = nv_ilw(d, 7, 1);
+    vi[8] = 0;
+    vi[9] = 0;
+    do {                                           /* 0x014: the frames that draw */
+        vi[10] = (vi[9] + vi[9]) & 0xFFFFu;
+        vi[11] = (vi[10] + vi[10]) & 0xFFFFu;
+        vi[10] = (vi[10] + vi[11]) & 0xFFFFu;
+        vi[11] = nv_ilw(d, 54 + vi[10], 2);
+        if (vi[11] != 0) vi[8] = (vi[8] + 1) & 0xFFFFu;
+        vi[9] = (vi[9] + 1) & 0xFFFFu;
+        vi[10] = (vi[7] - vi[9]) & 0xFFFFu;
+    } while ((int16_t)vi[10] > 0);
+    vi[10] = (vi[8] - 0x1e) & 0xFFFFu;
+    if ((int16_t)vi[10] > 0) return 0x27;          /* 0x025 E */
+L028:
+    vi[7] = 0x4000;
+    vi[7] = (vi[7] + vi[7]) & 0xFFFFu;
+    vi[8] = 0x19;
+    vi[7] |= vi[8];
+    nv_isw(d, 24, 0, vi[7]);
+    for (int k = 0; k < 4; k++) nv_lq(v, 25 + k, NXYZW, d, 21u + (u32)k);
+    for (int k = 0; k < 4; k++) nv_sq(v, 25 + k, NXYZW, d, 500u + (u32)k);
+    for (int k = 0; k < 4; k++) nv_sq(v, 25 + k, NXYZW, d, 762u + (u32)k);
+    vi[2] = 0x2fa; nv_isw(d, 481, 0, vi[2]);
+    vi[2] = 0x1f4; nv_isw(d, 480, 0, vi[2]);
+    vi[2] = 0x1f8;
+    vi[3] = 0x19;
+    vi[14] = 0;
+    vi[7] = nv_ilw(d, 7, 1);
+    vi[8] = 0;
+    vi[9] = 0xFFFF;
+    vi[10] = 0;
+    do {                                           /* 0x047: the table at 450 (start, count of each list) */
+        vi[11] = (vi[8] + vi[8]) & 0xFFFFu;
+        vi[11] = (vi[11] + vi[8]) & 0xFFFFu;
+        vi[11] = (vi[11] + vi[11]) & 0xFFFFu;
+        vi[10] = (vi[10] + 1) & 0xFFFFu;
+        vi[11] = nv_ilw(d, 54 + vi[11], 2);
+        if (vi[11] != 0) {
+            nv_isw(d, 450 + vi[9], 3, vi[10]);
+            vi[11] = (vi[8] + vi[8]) & 0xFFFFu;
+            vi[11] = (vi[11] + vi[8]) & 0xFFFFu;
+            vi[11] = (vi[11] + vi[11]) & 0xFFFFu;
+            nv_isw(d, 451 + vi[9], 2, vi[11]);
+            vi[9] = (vi[9] + 1) & 0xFFFFu;
+            vi[8] = (vi[8] + 1) & 0xFFFFu;
+            vi[10] = 0;
+            if (vi[7] != vi[8]) continue;
+            break;
+        }
+        vi[8] = (vi[8] + 1) & 0xFFFFu;
+    } while (vi[7] != vi[8]);
+    vi[10] = (vi[10] + 1) & 0xFFFFu;
+    nv_isw(d, 450 + vi[9], 3, vi[10]);
+    nv_lq(v, 25, NXYZW, d, 6);
+    nv_itof(v, 25, 25, 0, NXYZW);
+    nv_sq(v, 25, NXYZW, d, 6);
+    nv_lq(v, 31, NX, d, 1);
+    nv_rinit(v, v->vf[31][0]);
+    nv_lq(v, 25, NY, d, 4);
+    vi[7] = nv_ilw(d, 7, 0);
+    nv_fmac(v, NV_ADD, 3, 0, 25, 1, NY);
+    nv_lq(v, 25, NY, d, 7);
+    if (vi[7] == 0) {
+        nv_itof(v, 25, 25, 0, NY); nv_lq(v, 26, NZ, d, 4);
+        nv_fmac(v, NV_MUL, 26, 26, 25, 1, NZ);
+        nv_fmac(v, NV_ADD, 3, 0, 26, 2, NY);
+    }
+L077:                                              /* a particle */
+    if ((int16_t)vi[1] <= 0) goto L18a;
+    vi[1] = (vi[1] - 1) & 0xFFFFu;
+    nv_lq(v, 25, NXYZ, d, 9);
+    for (int k = 0; k < 5; k++) nv_rnext(v, 24, NX);
+    for (int k = 0; k < 5; k++) nv_rnext(v, 24, NY);
+    for (int k = 0; k < 5; k++) nv_rnext(v, 24, NZ);
+    nv_fmac(v, NV_SUB, 24, 24, 25, -1, NXYZ);
+    vi[7] = nv_ilw(d, 1, 1);
+    vi[8] = 4;
+    vi[7] &= vi[8];
+    if (vi[7] != 0) nv_fmac(v, NV_ADD, 24, 0, 0, -1, NY);
+    vi[7] = nv_ilw(d, 1, 1);
+    vi[8] = 2;
+    vi[8] = vi[7] & vi[8];
+    if (vi[8] != 0) nv_abs(v, 24, 24, NY);
+    nv_fmac(v, NV_MUL, 25, 24, 24, -1, NXYZ);
+    nv_fmac(v, NV_MUL, NV_ACC, 0, 25, 0, NW);
+    nv_fmac(v, NV_MADD, NV_ACC, 0, 25, 1, NW);
+    nv_fmac(v, NV_MADD, 25, 0, 25, 2, NW);
+    nv_sqrt(v, v->vf[25][3]);
+    nv_fmac(v, NV_ADD, 25, 0, NV_Q, -1, NX);
+    nv_div(v, v->vf[0][3], v->vf[25][0]);
+    nv_fmac(v, NV_MUL, 23, 24, NV_Q, -1, NXYZ);
+    nv_lq(v, 26, NXYZW, d, 2);
+    for (int k = 0; k < 5; k++) nv_rnext(v, 27, NZ);
+    nv_fmac(v, NV_SUB, 27, 27, 0, 3, NZ);
+    nv_fmac(v, NV_MUL, 26, 26, 27, -1, NZ);
+    nv_fmac(v, NV_ADD, 26, 26, 26, 2, NY);
+    nv_fmac(v, NV_MUL, 24, 23, 26, 1, NXYZ);
+    nv_lq(v, 25, NXYZW, d, 10);
+    for (int k = 0; k < 5; k++) nv_rnext(v, 26, NY);
+    nv_fmac(v, NV_SUB, 26, 26, 0, 3, NY);
+    nv_fmac(v, NV_MUL, 25, 25, 26, -1, NY);
+    nv_fmac(v, NV_ADD, 25, 25, 25, 1, NX);
+    nv_fmac(v, NV_MUL, 23, 23, 25, 0, NXYZ);
+    nv_lq(v, 25, NW, d, 9);
+    nv_fmac(v, NV_MUL, 23, 23, 25, 3, NXYZ);
+    nv_fmac(v, NV_MUL, 25, 23, 1, 0, NXYZ);
+    nv_fmac(v, NV_ADD, 24, 24, 25, -1, NXYZ);
+    nv_fmac(v, NV_ADD, 24, 24, 22, -1, NXYZ);
+    nv_lq(v, 25, NXY, d, 5);
+    nv_rnext(v, 26, NY);
+    nv_fmac(v, NV_SUB, 26, 26, 0, 3, NY);
+    nv_fmac(v, NV_MUL, 25, 25, 26, -1, NY);
+    nv_fmac(v, NV_ADD, 25, 25, 25, 1, NX);
+    vi[15] = 0xc3;
+    if (e4_ref) pe11_sincos(v); else pe11_sincos_f(v);
+    nv_fmac(v, NV_ADD, 21, 0, 25, -1, NXY);
+    nv_fmac(v, NV_ADD, 20, 0, 25, 1, NX);
+    nv_fmac(v, NV_ADD, 20, 0, 25, 0, NY); v->ireg = 0xBF800000u;
+    nv_fmac(v, NV_MUL, 21, 21, NV_I, -1, NX);
+    nv_lq(v, 25, NW, d, 3);
+    nv_lq(v, 25, NX, d, 4);
+    for (int k = 0; k < 5; k++) nv_rnext(v, 25, NZ);
+    nv_fmac(v, NV_SUB, 25, 25, 0, 3, NZ);
+    nv_fmac(v, NV_MUL, 25, 25, 25, 2, NW);
+    nv_fmac(v, NV_ADD, 25, 25, 25, 3, NX);
+    nv_fmac(v, NV_ADD, 25, 0, 3, -1, NY | NZ);
+    vi[8] = nv_ilw(d, 7, 0);
+    vi[9] = nv_ilw(d, 7, 1);
+    vi[10] = nv_ilw(d, 0, 1);
+    vi[15] = 0xd8;
+    pa8a_key(v, d);
+    vi[12] = nv_ilw(d, 450 + vi[8], 2);
+    vi[13] = nv_ilw(d, 450 + vi[8], 3);
+    nv_rnext(v, 24, NW);
+    nv_fmac(v, NV_SUB, 24, 24, 0, -1, NW);
+L0dc:                                              /* a frame of the particle's list */
+    vi[7] = vi[12];
+    if ((int16_t)vi[13] <= 0) goto L077;
+    vi[13] = (vi[13] - 1) & 0xFFFFu;
+    nv_fmac(v, NV_ADD, 26, 0, 20, -1, NXY);
+    nv_fmac(v, NV_ADD, 27, 0, 21, -1, NXY);
+    nv_lq(v, 30, NZ | NW, d, 5);
+    nv_fmac(v, NV_MUL, 30, 30, 24, -1, NW);
+    nv_fmac(v, NV_ADD, 26, 30, 30, 3, NZ);
+    nv_fmac(v, NV_ADD, 25, 2, 24, -1, NXYZ);
+    for (int k = 0; k < 4; k++) nv_lq(v, 9 + k, NXYZW, d, 13u + (u32)k);
+    nv_fmac(v, NV_MUL, NV_ACC, 9, 25, 0, NXYZW);
+    nv_fmac(v, NV_MADD, NV_ACC, 10, 25, 1, NXYZW);
+    nv_fmac(v, NV_MADD, NV_ACC, 11, 25, 2, NXYZW);
+    nv_fmac(v, NV_MADD, 25, 12, 0, 3, NXYZW);
+    for (int k = 0; k < 4; k++) nv_move(v, 28 + k, 0, NXYZ);
+    for (int k = 0; k < 4; k++) nv_lq(v, 28 + k, NXY, d, 50 + vi[7] + (u32)k);
+    for (int k = 0; k < 4; k++) {
+        nv_fmac(v, NV_MUL, NV_ACC, 26, 28 + k, 0, NXY);
+        nv_fmac(v, NV_MADD, 28 + k, 27, 28 + k, 1, NXY);
+    }
+    for (int k = 0; k < 4; k++) nv_fmac(v, NV_MUL, 28 + k, 28 + k, 26, 2, NXY);
+    for (int k = 0; k < 4; k++) nv_fmac(v, NV_ADD, 28 + k, 28 + k, 25, -1, NXYZ);
+    for (int k = 0; k < 4; k++) nv_lq(v, 9 + k, NXYZW, d, 17u + (u32)k);
+    vi[11] = 0xe0;
+    for (int k = 0; k < 4; k++) {
+        int r = 28 + k;
+        u32 m1, m2;
+        nv_fmac(v, NV_MUL, NV_ACC, 9, r, 0, NXYZW);
+        nv_fmac(v, NV_MADD, NV_ACC, 10, r, 1, NXYZW);
+        nv_fmac(v, NV_MADD, NV_ACC, 11, r, 2, NXYZW);
+        nv_fmac(v, NV_MADD, r, 12, 0, 3, NXYZW);
+        nv_div(v, v->vf[0][3], v->vf[r][3]);
+        nv_fmac(v, NV_MUL, r, r, NV_Q, -1, NXYZ);
+        nv_fmac(v, NV_SUB, 0, 0, r, -1, NXYZ); m1 = nv_mac(v);
+        nv_fmac(v, NV_SUB, 0, r, 6, -1, NXYZ); m2 = nv_mac(v);
+        nv_ftoi(v, r, r, 4, NXYZ);
+        vi[8] = vi[11] & m1;
+        vi[8] = vi[8] & m2;
+        if (vi[11] != vi[8]) goto L0dc;
+    }
+    nv_lq(v, 28, NW, d, 1);
+    nv_lq(v, 29, NW, d, 1);
+    v->vf[30][3] = 0x3F800000u;
+    v->vf[31][3] = 0x3F800000u;
+    nv_sq(v, 28, NXYZW, d, vi[2] + 3);
+    nv_sq(v, 29, NXYZW, d, vi[2] + 5);
+    nv_sq(v, 30, NXYZW, d, vi[2] + 7);
+    nv_sq(v, 31, NXYZW, d, vi[2] + 9);
+    nv_lq(v, 26, NXYZW, d, 55 + vi[7]);
+    nv_lq(v, 27, NXYZW, d, 6);
+    nv_fmac(v, NV_MUL, 26, 26, 27, -1, NXYZW);
+    nv_minmax(v, 1, 26, 26, 0, 0, NXYZW); v->ireg = 0x437F0000u;
+    nv_minmax(v, 0, 26, 26, NV_I, -1, NXYZW);
+    nv_ftoi(v, 26, 26, 0, NXYZW);
+    nv_sq(v, 26, NXYZW, d, vi[2] + 2);
+    for (int k = 0; k < 4; k++) nv_lq(v, 28 + k, NXYZW, d, 50 + vi[7] + (u32)k);
+    for (int k = 0; k < 4; k++) nv_fmac(v, NV_ADD, 28 + k, 0, 28 + k, 2, NX);
+    for (int k = 0; k < 4; k++) nv_fmac(v, NV_ADD, 28 + k, 0, 28 + k, 3, NY);
+    for (int k = 0; k < 4; k++) nv_fmac(v, NV_ADD, 28 + k, 0, 0, 3, NZ);
+    nv_sq(v, 28, NXYZW, d, vi[2] + 1);
+    nv_sq(v, 29, NXYZW, d, vi[2] + 4);
+    nv_sq(v, 30, NXYZW, d, vi[2] + 6);
+    nv_sq(v, 31, NXYZW, d, vi[2] + 8);
+    nv_lq(v, 31, NXY, d, 54 + vi[7]);
+    vi[8] = 0x42;
+    v->vf[31][2] = (u32)(int32_t)(int16_t)vi[8];
+    nv_sq(v, 31, NXYZW, d, vi[2]);
+    vi[2] = (vi[2] + 10) & 0xFFFFu;
+    vi[12] = (vi[7] + 6) & 0xFFFFu;
+    vi[3] = (vi[3] - 1) & 0xFFFFu;
+    if (vi[3] != 0) goto L0dc;
+    vi[3] = 0x19;                                  /* 0x17c: a full packet */
+    vi[2] = nv_ilw(d, 480, 0);
+    kick(vi[2] & 0x3FFu);
+    vi[2] = nv_ilw(d, 481, 0);
+    vi[2] = (vi[2] + 4) & 0xFFFFu;
+    vi[7] = nv_ilw(d, 480, 0);
+    vi[8] = nv_ilw(d, 481, 0);
+    nv_isw(d, 480, 0, vi[8]);
+    nv_isw(d, 481, 0, vi[7]);
+    goto L0dc;
+L18a:                                              /* the last packet */
+    vi[7] = 0x19;
+    vi[7] = (vi[7] - vi[3]) & 0xFFFFu;
+    {
+        int z = vi[7] == 0;
+        vi[8] = 0x4000;
+        if (z) return 0x19c;
+    }
+    vi[8] = (vi[8] + vi[8]) & 0xFFFFu;
+    vi[8] |= vi[7];
+    vi[2] = nv_ilw(d, 480, 0);
+    vi[3] = (vi[2] + 3) & 0xFFFFu;
+    nv_isw(d, vi[3], 0, vi[8]);
+    kick(vi[2] & 0x3FFu);
+    return 0x19c;
+}
+
+/* ================================================================== the table, the option, the check */
+typedef struct {
+    uint64_t unit;                                 /* the translated unit's id (ff12_vu1.c) */
+    int bit;                                       /* its --nfx bit */
+    int (*run)(NfxVu *v, uint8_t *d, u32 pc, NfxKick kick);   /* ran: the TPC it leaves (after the E bit's delay
+                                                                 slot); -1 = not an entry of this program */
+    const char *what;
+    int (*ref)(NfxVu *v, uint8_t *d, u32 pc, NfxKick kick);   /* (host: the reference form, FF12_NFXREF=1) */
+} NfxProg;
+#ifdef HLE_VITA
+#define REF(f) NULL
+#else
+#define REF(f) f
+#endif
+static const NfxProg progs[] = {
+    {0xb25ff809ba022e22ull, 1, b25f_run, "clipped triangles (f8ee1c56: explosion particles)", REF(b25r_run)},
+    {0xccf50b3f76ea638cull, 2, ccf5_run, "E4 soft shadow rings (68da417e, e36a7533, f658131a)", NULL},
+    {0x5f299747317033e3ull, 4, p5f2_run, "line sparks (18fc4111, 4fe8153e, 9e30e2f8 ...)", NULL},
+    {0x7429be93ae017716ull, 8, p742_run, "strip vertices (47b3544c, cec516fd, e936d597 ...)", NULL},
+    {0x0c40b5e1a08bed5cull, 16, p0c4_run, "rotated sprites, 2D clipped (6e783959, 5699d93a, 35ab53e7 ...)", NULL},
+    {0xf42fc409326647a5ull, 32, pf42_run, "particle strips (5603bad4, 541e8966, a4d07cfc ...)", NULL},
+    {0xe1149e2d206fe36full, 64, pe11_run, "rotating sprites (9c178391, e037e10a, d8791430 ...)", NULL},
+    {0x06426683d73ce055ull, 128, p064_run, "rotated 2D vertices (211b8aa9 ...)", NULL},
+    {0xa8a7a071ef72f583ull, 256, pa8a_run, "framed sprite particles (832ea4c9, a078f144 ...)", NULL},
+};
+#define NPROGS (int)(sizeof progs / sizeof progs[0])
+_Static_assert(sizeof progs / sizeof progs[0] <= 16, "the stats arrays hold 16 programs");
+
+int ff12_nfx_opt = -1;                             /* --nfx (pack_main.c) */
+static int nfx_mode = -1, nfx_chk, nfx_ref;        /* the bits; FF12_NFX=check; FF12_NFXREF=1 */
+static uint64_t st_calls[16];
+#ifndef HLE_VITA
+static uint64_t st_chk[16], st_bad_pkt, st_bad_mem, st_bad_reg, st_ns_n[16], st_ns_t[16];
+static inline uint64_t nfx_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec; }
+static uint64_t ck_t0;
+#endif
+static void nfx_init(void)
+{
+    if (nfx_mode >= 0) return;
+    nfx_ref = e4_ref = getenv("FF12_NFXREF") != NULL;
+    const char *e = getenv("FF12_NFX");
+#ifndef HLE_VITA
+    if (e && !strncmp(e, "check", 5)) { nfx_chk = 1; nfx_mode = e[5] == ':' ? atoi(e + 6) : 0xFFFF; return; }
+#endif
+    nfx_mode = ff12_nfx_opt >= 0 ? ff12_nfx_opt : e ? atoi(e) : FF12_DEF_NFX;
+    if (nfx_mode) {
+        LOG("NFX: native effect VU1 programs (--nfx %d%s):", nfx_mode, nfx_chk ? ", checked against the translation" : "");
+        for (int k = 0; k < NPROGS; k++) if (nfx_mode & progs[k].bit) LOG(" [%s]", progs[k].what);
+        LOG("\n");
+    }
+}
+
+int ff12_nfx_mode(void) { nfx_init(); return nfx_mode; }   /* (pack_main.c CONFIG) */
+static void nfx_noentry(int k, uint32_t addr)       /* an entry of a converted unit the native program does not take */
+{
+    static int n;
+    if (n++ < 16) LOG("NFX: [%s] entry 0x%x not taken natively (f%llu)\n", progs[k].what, addr, (unsigned long long)hle_frame);
+}
+static const NfxProg *find(uint64_t unit)
+{
+    for (int k = 0; k < NPROGS; k++) if (progs[k].unit == unit) return (nfx_mode & progs[k].bit) ? &progs[k] : NULL;
+    return NULL;
+}
+
+#ifndef HLE_VITA                                   /* (the check: host only - its buffers are 1.2 MB) */
+/* the check's records: the packets each run kicks (at kick time) */
+#define CK_KMAX 64
+#define CK_QW 600
+typedef struct { u32 at, n; u32 q[CK_QW][4]; } CkKick;
+static CkKick ck_n[CK_KMAX], ck_t[CK_KMAX];
+static int ck_nn, ck_nt, ck_active;
+static uint8_t *ck_data;
+static uint8_t ck_mem[16384];
+static R5900VU0 ck_regs;
+static int ck_idx;
+static uint32_t ck_pkt_len(const uint8_t *d, u32 qw)
+{
+    u32 n = 0;
+    for (int guard = 0; guard < 64 && n < CK_QW; guard++) {
+        uint64_t t;
+        memcpy(&t, d + 16 * ((qw + n) & 0x3FF), 8);
+        u32 nloop = (u32)(t & 0x7FFF), eop = (u32)(t >> 15) & 1, flg = (u32)(t >> 58) & 3, nreg = (u32)(t >> 60) & 15;
+        if (!nreg) nreg = 16;
+        u32 dn = flg == 0 ? nloop * nreg : flg == 1 ? (nloop * nreg + 1) / 2 : nloop;
+        n += 1 + dn;
+        if (eop) break;
+    }
+    return n < CK_QW ? n : CK_QW;
+}
+static void ck_rec(CkKick *k, int *nk, const uint8_t *d, u32 qw)
+{
+    if (*nk >= CK_KMAX) { (*nk)++; return; }
+    CkKick *p = &k[(*nk)++];
+    p->at = qw & 0x3FF;
+    p->n = ck_pkt_len(d, qw);
+    for (u32 i = 0; i < p->n; i++) memcpy(p->q[i], d + 16 * ((qw + i) & 0x3FF), 16);
+}
+static void ck_kick_native(uint32_t qw) { ck_rec(ck_n, &ck_nn, ck_mem, qw); }
+#endif
+
+static R5900VU0 *nfx_regs(R5900Ctx *c) { return &c->vu0; }
+static R5900Ctx *nfx_rt_ctx;                       /* (the retired units' kicks: the context they were called with) */
+static void nfx_kick_rt(uint32_t qw) { rt_vu1_xgkick(nfx_rt_ctx, qw); }
+
+void ff12_nfx_stats(void);
+#ifndef HLE_VITA
+static int klog_n;
+static uint8_t *klog_data;
+static NfxKick klog_kick;
+static void klog_k(uint32_t qw)
+{
+    if (klog_n > 0) {
+        klog_n--;
+        u32 n = 0;
+        for (int g = 0; g < 8 && n < 40; g++) {
+            const u32 *t = nv_m(klog_data, qw + n);
+            u32 nloop = t[0] & 0x7FFF, eop = (t[0] >> 15) & 1, flg = (t[1] >> 26) & 3, nreg = (t[1] >> 28) & 15;
+            if (!nreg) nreg = 16;
+            u32 dn = flg == 0 ? nloop * nreg : flg == 1 ? (nloop * nreg + 1) / 2 : nloop;
+            LOG("NFXKLOG  kick %03x+%u tag %08x %08x %08x %08x (nloop %u eop %u pre %u prim %x flg %u nreg %u)\n", qw, n, t[0], t[1],
+                t[2], t[3], nloop, eop, (t[1] >> 14) & 1, (t[1] >> 15) & 0x7FF, flg, nreg);
+            for (u32 i = 1; i <= dn && i <= 12; i++) {
+                const u32 *w = nv_m(klog_data, qw + n + i);
+                LOG("NFXKLOG    %08x %08x %08x %08x\n", w[0], w[1], w[2], w[3]);
+            }
+            n += 1 + dn;
+            if (eop) break;
+        }
+    }
+    klog_kick(qw);
+}
+#endif
+/* before a call: 1 = the native program ran (the translation does not run); 0 = run the translation (and, checked,
+   ff12_nfx_post compares) */
+FF12_HOT int ff12_nfx_run(R5900Ctx *c, uint64_t unit, uint64_t img, uint32_t addr, uint8_t *data, void (*kick)(uint32_t qw))
+{
+    if (nfx_mode < 0) nfx_init();
+#ifndef HLE_VITA
+    {   /* host debug FF12_NFXMAP=1: each (image, entry) -> translated unit, once; FF12_NFXDUMP=<image prefix>: its micro
+           memory to nfx_<image>.bin (work/vu1 has only the images that were captured untranslated) */
+        static int on = -1;
+        static const char *dump;
+        if (on < 0) { on = getenv("FF12_NFXMAP") != NULL; dump = getenv("FF12_NFXDUMP"); }
+        static struct { uint64_t img; uint32_t addr; } seen[4096];
+        static int ns;
+        if (on || dump) {
+            int k = 0;
+            while (k < ns && !(seen[k].img == img && seen[k].addr == addr)) k++;
+            if (k == ns && ns < 4096) {
+                seen[ns].img = img; seen[ns++].addr = addr;
+                if (on) LOG("NFXMAP image %016llx entry 0x%x -> unit %016llx (f%llu)\n", (unsigned long long)img, addr,
+                            (unsigned long long)unit, (unsigned long long)hle_frame);
+                char hx[17];
+                snprintf(hx, sizeof hx, "%016llx", (unsigned long long)img);
+                if (dump && !strncmp(hx, dump, strlen(dump))) {
+                    extern uint8_t *rt_vu1_micro_mem(void);
+                    char fn[64];
+                    snprintf(fn, sizeof fn, "nfx_%s.bin", hx);
+                    FILE *f = fopen(fn, "wb");
+                    if (f) { fwrite(rt_vu1_micro_mem(), 1, 16384, f); fclose(f); }
+                }
+            }
+        }
+    }
+#endif
+    if (!nfx_mode) return 0;
+    const NfxProg *p = find(unit);
+    if (!p) return 0;
+    NfxVu v;
+#ifndef HLE_VITA
+    if (nfx_chk) {
+        memcpy(ck_mem, data, sizeof ck_mem);
+        nv_load(&v, nfx_regs(c));
+        ck_nn = ck_nt = 0;
+        uint64_t t0 = nfx_ns();
+        int tpc = (nfx_ref && p->ref ? p->ref : p->run)(&v, ck_mem, addr >> 3, ck_kick_native);
+        if (tpc < 0) { nfx_noentry((int)(p - progs), addr); return 0; }
+        st_ns_n[p - progs] += nfx_ns() - t0;
+        ck_regs = *nfx_regs(c);
+        nv_store(&v, &ck_regs, (u32)tpc);
+        ck_data = data;
+        ck_idx = (int)(p - progs);
+        ck_active = 1;
+        ck_t0 = nfx_ns();
+        return 0;
+    }
+#endif
+    nv_load(&v, nfx_regs(c));
+#ifndef HLE_VITA
+    {   /* host debug FF12_NFXKLOG=<unit hex prefix>:<from frame>:<kicks>: the packets the native runs kick */
+        static int init;
+        static char pre[17];
+        static long long from;
+        if (!init) {
+            init = 1;
+            const char *e = getenv("FF12_NFXKLOG");
+            if (e && sscanf(e, "%16[0-9a-f]:%lld:%d", pre, &from, &klog_n) != 3) klog_n = 0;
+        }
+        char hx[17];
+        snprintf(hx, sizeof hx, "%016llx", (unsigned long long)unit);
+        if (klog_n > 0 && (long long)hle_frame >= from && !strncmp(hx, pre, strlen(pre))) {
+            klog_data = data;
+            klog_kick = kick;
+            LOG("NFXKLOG f%llu unit %s entry 0x%x TOP %03x\n", (unsigned long long)hle_frame, hx, addr, rt_vu1_top);
+            kick = klog_k;
+        }
+    }
+#endif
+    int tpc = (nfx_ref && p->ref ? p->ref : p->run)(&v, data, addr >> 3, kick);
+    if (tpc < 0) { nfx_noentry((int)(p - progs), addr); return 0; }
+    nv_store(&v, nfx_regs(c), (u32)tpc);
+    st_calls[p - progs]++;
+    static uint64_t last;
+    if (hle_frame >= last + 600) { last = hle_frame; ff12_nfx_stats(); }
+    return 1;
+}
+#ifndef HLE_VITA
+/* an XGKICK of the translation during a checked call */
+void ff12_nfx_kick(const uint8_t *data, uint32_t qw)
+{
+    if (ck_active) ck_rec(ck_t, &ck_nt, data, qw);
+}
+/* after the translated call (checked) */
+void ff12_nfx_post(R5900Ctx *c)
+{
+    if (!ck_active) return;
+    ck_active = 0;
+    int k = ck_idx;
+    st_ns_t[k] += nfx_ns() - ck_t0;
+    st_chk[k]++;
+    int bad = ck_nn != ck_nt, kb = -1;
+    for (int i = 0; i < ck_nn && i < ck_nt && i < CK_KMAX && !bad; i++)
+        if (ck_n[i].at != ck_t[i].at || ck_n[i].n != ck_t[i].n || memcmp(ck_n[i].q, ck_t[i].q, 16 * ck_n[i].n)) { bad = 1; kb = i; }
+    if (bad) {
+        st_bad_pkt++;
+        if (st_bad_pkt <= 10) {
+            LOG("NFX check f%llu [%s]: packets differ: native %d kicks, translation %d", (unsigned long long)hle_frame,
+                progs[k].what, ck_nn, ck_nt);
+            if (kb >= 0) {
+                LOG("; kick %d at %03x+%u / %03x+%u", kb, ck_n[kb].at, ck_n[kb].n, ck_t[kb].at, ck_t[kb].n);
+                int shown = 0;
+                for (u32 i = 0; i < ck_n[kb].n && shown < 4; i++)
+                    if (memcmp(ck_n[kb].q[i], ck_t[kb].q[i], 16)) {
+                        shown++;
+                        LOG(" [+%u t %08x %08x %08x %08x n %08x %08x %08x %08x]", i, ck_t[kb].q[i][0], ck_t[kb].q[i][1],
+                            ck_t[kb].q[i][2], ck_t[kb].q[i][3], ck_n[kb].q[i][0], ck_n[kb].q[i][1], ck_n[kb].q[i][2],
+                            ck_n[kb].q[i][3]);
+                    }
+            }
+            LOG("\n");
+        }
+    }
+    if (memcmp(ck_mem, ck_data, sizeof ck_mem)) {
+        st_bad_mem++;
+        if (st_bad_mem <= 10) {
+            LOG("NFX check f%llu [%s]: memory differs:", (unsigned long long)hle_frame, progs[k].what);
+            int shown = 0;
+            for (u32 i = 0; i < 1024 && shown < 6; i++)
+                if (memcmp(ck_mem + 16 * i, ck_data + 16 * i, 16)) {
+                    const u32 *a = (const u32 *)(ck_data + 16 * i), *b = (const u32 *)(ck_mem + 16 * i);
+                    LOG(" [%03x t %08x %08x %08x %08x n %08x %08x %08x %08x]", i, a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]);
+                    shown++;
+                }
+            LOG("\n");
+        }
+    }
+    const R5900VU0 *r = nfx_regs(c);
+    int rb = 0;
+    char what[256];
+    int wn = 0;
+    what[0] = 0;
+    for (int i = 1; i < 32; i++)
+        if (memcmp(&r->vf[i], &ck_regs.vf[i], 16)) {
+            rb = 1;
+            if (wn < 200) wn += snprintf(what + wn, sizeof what - wn, " vf%d(t %08x %08x %08x %08x n %08x %08x %08x %08x)", i,
+                                          r->vf[i].w[0], r->vf[i].w[1], r->vf[i].w[2], r->vf[i].w[3], ck_regs.vf[i].w[0],
+                                          ck_regs.vf[i].w[1], ck_regs.vf[i].w[2], ck_regs.vf[i].w[3]);
+        }
+    if (memcmp(&r->acc, &ck_regs.acc, 16)) { rb = 1; if (wn < 200) wn += snprintf(what + wn, sizeof what - wn, " acc"); }
+    static const int vis[] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 17, 18, 21, 22, 26};
+    for (unsigned j = 0; j < sizeof vis / sizeof vis[0]; j++)
+        if (r->vi[vis[j]] != ck_regs.vi[vis[j]]) {
+            rb = 1;
+            if (wn < 200) wn += snprintf(what + wn, sizeof what - wn, " vi%d(t %x n %x)", vis[j], r->vi[vis[j]], ck_regs.vi[vis[j]]);
+        }
+    if (rb) {
+        st_bad_reg++;
+        if (st_bad_reg <= 10) LOG("NFX check f%llu [%s]: registers differ:%s\n", (unsigned long long)hle_frame, progs[k].what, what);
+    }
+    static uint64_t bucket;
+    if (hle_frame / 50 != bucket) {
+        bucket = hle_frame / 50;
+        LOG("NFX check f%llu:", (unsigned long long)hle_frame);
+        for (int j = 0; j < NPROGS; j++)
+            if (st_chk[j]) LOG(" [%s] %llu calls (native %.1f us a call, translation %.1f)", progs[j].what, (unsigned long long)st_chk[j],
+                               st_ns_n[j] / 1e3 / st_chk[j], st_ns_t[j] / 1e3 / st_chk[j]);
+        LOG("; p5f particles %llu steps %llu lines %llu segments %llu", (unsigned long long)p5f_cnt[0], (unsigned long long)p5f_cnt[1],
+            (unsigned long long)p5f_cnt[2], (unsigned long long)p5f_cnt[3]);
+        LOG("; b25f vertices %llu, clipped %llu, edges %llu, crossings %llu, kicks %llu, empty %llu", (unsigned long long)b25f_cnt[0],
+            (unsigned long long)b25f_cnt[1], (unsigned long long)b25f_cnt[2], (unsigned long long)b25f_cnt[3], (unsigned long long)b25f_cnt[4], (unsigned long long)b25f_cnt[5]);
+        LOG("; packets differ %llu, memory differs %llu, registers differ %llu\n", (unsigned long long)st_bad_pkt,
+            (unsigned long long)st_bad_mem, (unsigned long long)st_bad_reg);
+    }
+}
+#else
+void ff12_nfx_kick(const uint8_t *data, uint32_t qw) { (void)data; (void)qw; }
+void ff12_nfx_post(R5900Ctx *c) { (void)c; }
+#endif
+/* the retired units (the Vita: pack.toml [build] vita_ldflags --defsym's each converted unit's symbol to its wrapper
+   here and --gc-sections drops the translated code): the unit table's entry runs the native program - the same
+   contract as a translated unit (0 ended, 1 not an entry), so the Vita has no translated path for these programs
+   whatever --nfx says */
+static int nfx_unit(R5900Ctx *c, int k, uint32_t addr)
+{
+    NfxVu v;
+    nv_load(&v, &c->vu0);
+    nfx_rt_ctx = c;
+    int tpc = progs[k].run(&v, rt_vu1_mem, addr >> 3, nfx_kick_rt);
+    if (tpc < 0) { nfx_noentry(k, addr); return 1; }
+    nv_store(&v, &c->vu0, (u32)tpc);
+    st_calls[k]++;
+    return 0;
+}
+int ff12_nfx_unit_b25f(R5900Ctx *c, uint32_t addr) { return nfx_unit(c, 0, addr); }
+int ff12_nfx_unit_ccf5(R5900Ctx *c, uint32_t addr) { return nfx_unit(c, 1, addr); }
+int ff12_nfx_unit_5f29(R5900Ctx *c, uint32_t addr) { return nfx_unit(c, 2, addr); }
+int ff12_nfx_unit_7429(R5900Ctx *c, uint32_t addr) { return nfx_unit(c, 3, addr); }
+int ff12_nfx_unit_0c40(R5900Ctx *c, uint32_t addr) { return nfx_unit(c, 4, addr); }
+int ff12_nfx_unit_f42f(R5900Ctx *c, uint32_t addr) { return nfx_unit(c, 5, addr); }
+int ff12_nfx_unit_e114(R5900Ctx *c, uint32_t addr) { return nfx_unit(c, 6, addr); }
+int ff12_nfx_unit_0642(R5900Ctx *c, uint32_t addr) { return nfx_unit(c, 7, addr); }
+int ff12_nfx_unit_a8a7(R5900Ctx *c, uint32_t addr) { return nfx_unit(c, 8, addr); }
+
+void ff12_nfx_stats(void)
+{
+    if (nfx_mode <= 0 || nfx_chk) return;
+    LOG("NFX f%llu:", (unsigned long long)hle_frame);
+    for (int j = 0; j < NPROGS; j++) if (st_calls[j]) LOG(" [%s] %llu calls", progs[j].what, (unsigned long long)st_calls[j]);
+    LOG("\n");
+}
