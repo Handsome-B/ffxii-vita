@@ -33,6 +33,7 @@
 #include "ff12_cenv.h"
 #include "ff12_texgen.h"
 #include "ff12_prod.h"
+#include "ff12_loudfb.h"
 
 #define Q_BYTES (8u << 20)                         /* a ring's bytes (the game's ring: --gfxqkb). heap 2026-11-01: was 16 MB
                                                       each (32 MB of the newlib heap); device V1MEM peaks in flight 4.1 MB
@@ -766,6 +767,7 @@ static struct { uint64_t bb, pos, rg, frame; size_t cap; uint8_t *buf; long res;
                                                       the message captures two each present, 256 x 224 and 128 x 112) */
 static int sl_pend;                                /* reads queued without a wait (each signals sem_store once) */
 static uint64_t sl_lag, sl_sync;
+FF12_FB(slsync, "storelag: synchronous capture", sl_sync)
 long ff12_gfxq_store(uint64_t bb, uint64_t pos, uint64_t rg, uint8_t *dst, size_t cap)
 {
     if (!ff12_gfxq_on || !started) return -1;

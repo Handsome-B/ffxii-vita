@@ -247,5 +247,13 @@
    run with its own uniforms (one flush, one draw per run) instead of a flush of its own; 2 also the VIF1 side keeps such
    items in one record (uniform runs after its refs: golden 6 records -70 %); exact (both platforms) */
 #define FF12_DEF_ENVSUB       2
+/* --loudfb N (loudfb, 2026-11-02; ff12_loudfb.h): fallback counters that move show on the Vita's screen in magenta for
+   ~5 s and are logged with their frame (LOUDFB lines); 2 lists every counter that is not 0. Display only (no guest
+   state). The Vita: 1 (playtesting); the host: 0 */
+#ifdef HLE_VITA
+#define FF12_DEF_LOUDFB       1
+#else
+#define FF12_DEF_LOUDFB       0
+#endif
 
 #endif

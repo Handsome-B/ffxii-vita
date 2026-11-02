@@ -23,6 +23,7 @@ extern int ff12_ncsp;                             /* --ncsp (ff12_ncull.c) */
 #include "ff12_nenv.h"
 #include "ff12_cchar.h"
 #include "ff12_cchar3.h"
+#include "ff12_loudfb.h"
 extern int ff12_nat_on;                           /* --natx (ff12_natx.c) */
 #include <time.h>
 extern int ff12_speedb_live;                       /* --gamespeed / --catchup (below) */
@@ -49,6 +50,7 @@ void hle_pack_report(void)
     { void ff12_vu0cull_report(void); ff12_vu0cull_report(); }
     { void ff12_ncull_report(void); ff12_ncull_report(); }
     ff12_cchar3_report();
+    ff12_fb_report();                              /* --loudfb: the fallback counters that moved */
 }
 
 /* the game's IOP-side services (SIF RPC servers): hle_rpc_register(server_id, handler) */
@@ -80,6 +82,10 @@ int ff12_vu0c(R5900Ctx *c, uint32_t addr) __attribute__((weak));
 int ff12_vu0c_is_code(const void *code, uint32_t nbytes) __attribute__((weak));
 int ff12_vu0d(R5900Ctx *c, uint32_t addr) __attribute__((weak));
 int ff12_vu0d_is_code(const void *code, uint32_t nbytes) __attribute__((weak));
+static uint64_t n_run, n_entry_nt, n_skip;          /* VU0: runaways, entries not translated, untranslated images skipped */
+FF12_FB(vu0run, "vu0: runaway program stopped", n_run)
+FF12_FB(vu0ent, "vu0: entry not translated", n_entry_nt)
+FF12_FB(vu0img, "vu0: untranslated image skipped", n_skip)
 void hle_pack_vcallms(R5900Ctx *c, uint32_t pc, uint32_t addr)
 {
     const uint8_t *micro = rt_vu0_mem - 0x4000;          /* VU0 micro memory (the core's VU memory at 0x11000000) */
@@ -120,7 +126,6 @@ void hle_pack_vcallms(R5900Ctx *c, uint32_t pc, uint32_t addr)
           ff12_vu0_note(run == ff12_vu0 ? 0 : run == ff12_vu0b ? 1 : run == ff12_vu0c ? 2 : 3, addr, pc == 0); }
         if (!(ff12_vu0cull_on && run == ff12_vu0b && addr == 0 && ff12_vu0cull(c, &r))) r = run(c, addr);
         if (r == 2) {                                    /* ended by the translator's runaway guard: logged, goes on */
-            static uint64_t n_run;
             n_run++;
             if (n_run <= 20 || !(n_run & (n_run - 1)))
                 LOG("VU0 runaway: VCALLMS at %08x entry 0x%x after %u back-edges (TPC 0x%x, runaway #%llu)\n", pc, addr,
@@ -132,6 +137,7 @@ void hle_pack_vcallms(R5900Ctx *c, uint32_t pc, uint32_t addr)
         }
         static uint32_t seen[8];                         /* the image is translated, this entry is not: add it */
         static int nseen;
+        n_entry_nt++;
         int k = 0;
         while (k < nseen && seen[k] != addr) k++;
         if (k == nseen && nseen < 8) {
@@ -153,7 +159,6 @@ void hle_pack_vcallms(R5900Ctx *c, uint32_t pc, uint32_t addr)
         LOG("VU0 micro image %d (fnv %016llx) not translated -> %s: %s\n", k, (unsigned long long)h, name,
             hle_plat_write_file(name, micro, 4096) == 0 ? "saved" : "NOT saved");
     }
-    static unsigned n_skip;
     if (n_skip++ < 40) LOG("VCALLMS at %08x: VU0 %04x in untranslated image %d skipped\n", pc, addr, k);
 }
 
@@ -169,6 +174,8 @@ void hle_pack_vcallms(R5900Ctx *c, uint32_t pc, uint32_t addr)
 static uint32_t mov_roll;
 static uint64_t mov_pics_seen, mov_pics_done;
 static int mov_eos;
+static uint64_t mov_black;                         /* movies started with no picture source (black): all of them so far */
+FF12_FB(movie, "movie: no player (black)", mov_black)
 static void mov_reset(void) { mov_roll = 0xFFFFFFFFu; mov_pics_seen = mov_pics_done = 0; mov_eos = 0; }
 HLE_FN(ff12_mpeg_getpicture)
 {
@@ -236,6 +243,7 @@ HLE_FN(ff12_movie_start)
     uint32_t trailer = hle_call(c, 0x003be0c0u, 2, 28u, 2u * id + 1u);
     for (int k = 0; k < 8; k++) c->r[4 + k].d[0] = save[k];
     LOG("ff12 movie: start id %u: data lsn %u, trailer lsn %u -> mov_%u.mp4\n", id, data, trailer, trailer);
+    mov_black++;                                   /* (no player for the conversion yet: the movie stays black) */
     mov_reset();
     GUEST_FN(ff12_movie_start)(c);
 }
@@ -462,20 +470,26 @@ static void shot_take(uint64_t dispfb, int W, int H)
         if (shot_at[k] < 0 || fr < shot_at[k] || W <= 0 || H <= 0) continue;   /* (the first present at or after) */
         long long asked = shot_at[k];
         shot_at[k] = -1;
-        uint8_t *rgb = malloc((size_t)W * H * 3);
-        if (!rgb) return;
-        if (ff12_gpu_display_rgb(dispfb, rgb, W, H)) {
-            char p[160];
-            snprintf(p, sizeof p, "ux0:data/ps2rc/" HLE_PACK_NAME "/shot_%s%s%06lld.ppm", shot_tag, shot_tag[0] ? "_" : "", asked);
-            FILE *f = fopen(p, "wb");
-            if (f) {
-                fprintf(f, "P6\n%d %d\n255\n", W, H);
-                fwrite(rgb, 3, (size_t)W * H, f);
-                fclose(f);
-                LOG("SHOT f%lld (asked f%lld): %s (%dx%d)\n", fr, asked, p, W, H);
+        char hdr[32];
+        int hl = snprintf(hdr, sizeof hdr, "P6\n%d %d\n255\n", W, H);
+        uint8_t *buf = malloc((size_t)hl + (size_t)W * H * 3), *rgb = buf + hl;
+        if (!buf) return;
+        if (ff12_gpu_display_rgb(dispfb, rgb, W, H)) {   /* (through hle_plat_write_file: --netlog sends it to the PC) */
+            char p[96];
+            snprintf(p, sizeof p, "shot_%s%s%06lld", shot_tag, shot_tag[0] ? "_" : "", asked);
+            memcpy(buf, hdr, (size_t)hl);
+            char pf[104];
+            snprintf(pf, sizeof pf, "%s.ppm", p);
+            if (hle_plat_write_file(pf, buf, (size_t)hl + (size_t)W * H * 3) == 0)
+                LOG("SHOT f%lld (asked f%lld): %s (%dx%d)\n", fr, asked, pf, W, H);
+            extern int hle_vita_osd_save(const char *name) __attribute__((weak));   /* (the status text with it: the
+                                                      --loudfb banner as the screen shows it) */
+            if (hle_vita_osd_save) {
+                snprintf(pf, sizeof pf, "%s_osd", p);
+                hle_vita_osd_save(pf);
             }
         }
-        free(rgb);
+        free(buf);
         return;
     }
 }
@@ -909,6 +923,12 @@ static void vif_vblank(uint64_t frame)
     { void ff12_nfast_stats(void); ff12_nfast_stats(); }
     { void ff12_c2_stats(void); ff12_c2_stats(); }
     ff12_cchar3_stats();
+#ifndef HLE_VITA
+    {   /* --loudfb on the host: the fallback counters every 60 vblanks (the Vita: the core's status block, each second) */
+        static uint64_t next_fb;
+        if (frame >= next_fb && ff12_loudfb) { next_fb = frame + 60; ff12_fb_tick(); }
+    }
+#endif
     if (ff12_gs_fwd) ff12_to_frame(prev, frame);
     else if (ff12_gsp_on) {                        /* (--gsprog on the host: the vblank block's own row) */
         ff12_gsp_switch(GSP_FRAME);
@@ -1639,6 +1659,7 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     if (!strcmp(argv[*i], "--dstencil") && *i + 1 < argc) { ff12_dstencil = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--dofrt") && *i + 1 < argc) { extern int ff12_dofrt; ff12_dofrt = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--texfilt") && *i + 1 < argc) { extern int ff12_texfilt; ff12_texfilt = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--loudfb") && *i + 1 < argc) { ff12_loudfb = atoi(argv[++*i]); return 1; }   /* (ff12_loudfb.c) */
     if (!strcmp(argv[*i], "--uifam2") && *i + 1 < argc) { extern int ff12_uifam2; ff12_uifam2 = atoi(argv[++*i]); return 1; }   /* (ff12_ui.c) */
     if (!strcmp(argv[*i], "--uicull") && *i + 1 < argc) { extern int ff12_uicull; ff12_uicull = atoi(argv[++*i]); return 1; }   /* (ff12_gpu.c) */
     if (!strcmp(argv[*i], "--direct0") && *i + 1 < argc) { extern int ff12_direct0; ff12_direct0 = atoi(argv[++*i]); return 1; }   /* (ff12_vif1.c) */

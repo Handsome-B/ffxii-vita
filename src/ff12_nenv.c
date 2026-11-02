@@ -15,6 +15,7 @@
 #include "ff12_b2.h"
 #include "ff12_nenv.h"
 #include "ff12_eep.h"
+#include "ff12_loudfb.h"
 #ifdef HLE_VITA
 #define NE(x) (ff12_eep_sub = (x))
 #else                                              /* host: the parts' time (the NENV time line) */
@@ -60,6 +61,11 @@ static void g16f(float *o, uint32_t a, int n) { for (int k = 0; k < n; k++) o[k]
 enum { S_CALLS, S_NATIVE, S_FALLBACK, S_EMPTY, S_ITEMS, S_DRAWN, S_FB_SPECIAL, S_FB_ENTRY, S_FB_MESH, S_FB_TEX,
        S_MATS, S_AGAIN, S_CHK_CALLS, S_HYBRID, S_N };
 static uint64_t st[S_N];
+FF12_FB(pass, "nenv: pass left to original", st[S_FALLBACK])
+FF12_FB(spec, "nenv: item to original (special mesh)", st[S_FB_SPECIAL])
+FF12_FB(entry, "nenv: item to original (VU1 entry)", st[S_FB_ENTRY])
+FF12_FB(mesh, "nenv: item to original (mesh)", st[S_FB_MESH])
+FF12_FB(tex, "nenv: item to original (texture)", st[S_FB_TEX])
 static uint64_t vt_sum, vt_n, be_sum, vt_items, vt_drawn;   /* --nenv 2: the original's cost */
 static void st_log(void)
 {

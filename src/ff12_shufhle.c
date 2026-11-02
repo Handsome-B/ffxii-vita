@@ -54,6 +54,7 @@
 #include "hle.h"
 #include "r5900_rt.h"
 #include "ff12_icount.h"
+#include "ff12_loudfb.h"
 
 int ff12_shufhle = -1;
 int ff12_shufhle_on(void)
@@ -62,6 +63,13 @@ int ff12_shufhle_on(void)
     return ff12_shufhle > 0;
 }
 static uint64_t st_kick, st_nat, st_ref[8], st_dev, st_batch, st_m2[4];   /* kicks seen, taken; refused by reason; deviations after the fact */
+FF12_FB(r1, "shufhle: refused (not MFIFO)", st_ref[1])
+FF12_FB(r2, "shufhle: refused (stall control)", st_ref[2])
+FF12_FB(r3, "shufhle: refused (D8 busy)", st_ref[3])
+FF12_FB(r4, "shufhle: refused (drain)", st_ref[4])
+FF12_FB(r5, "shufhle: refused (ring not empty)", st_ref[5])
+FF12_FB(r6, "shufhle: refused (ring)", st_ref[6])
+FF12_FB(m2, "shufhle 2: sweep refused", st_m2[0])
 #ifndef HLE_VITA
 static uint64_t ic_nat, n_nat, ic_orig, n_orig;   /* FF12_ICOUNT: instructions of the taken kicks / of sweep kicks left
                                                       to the original (--shufhle 0) */

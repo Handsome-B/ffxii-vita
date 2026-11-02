@@ -22,6 +22,7 @@
 #include "r5900_rt.h"
 #include "ff12_gs.h"
 #include "ff12_gpu.h"
+#include "ff12_loudfb.h"
 #if defined(__ARM_NEON) || defined(__ARM_NEON__)
 #include <arm_neon.h>
 #endif
@@ -259,6 +260,7 @@ static int run_vs(R5900VU0 *r, const uint8_t *data, uint32_t top)
     return 1;
 }
 static uint64_t run_native, run_fallback, run_clipped;
+FF12_FB(m1, "native m1: microcode ran", run_fallback)
 static Qw pkt[1024];
 
 /* render mode 1 without the microcode when no vertex needs the clipper (the same GS packet, kicked from where the

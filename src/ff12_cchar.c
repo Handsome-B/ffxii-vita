@@ -813,6 +813,7 @@ void ff12_ncut_dbg_tr(uint64_t img)
 
 /* ================================================================== --nchar 3: the character records (ff12_cchar.h) */
 #include "ff12_cchar3.h"
+#include "ff12_loudfb.h"
 uint8_t *ff12_vif1_vu1data(void);
 void ff12_vif1_nc_regs(uint32_t *o);
 void ff12_vif1_nc_set(const uint32_t *s);
@@ -833,6 +834,21 @@ extern int ff12_gfxq_put(int, const uint8_t *, const uint8_t *, uint32_t) __attr
 enum { N_BCACHE, N_HDSKIP, N_ADSKIP, N_UCACHE, N_SCACHE, N_VUIT, N_ADIT, N_ENV, N_ENVPART, N_GCULL, N_CPUONLY, N_RECS, N_BATS, N_NOMSC, N_DRAWN, N_PASSES, N_OUTP, N_CPUP, N_CPUTRI, N_LOST, N_UNKNOWN, N_DEFS, N_DECB, N_DECR,
        N_DECBAD, N_RAMBAD, N_MPG, N_MPGSKIP, N_NOB2, N_STALEPAL, N_CPUFAIL, N_WORDS, N_NN };
 static uint64_t ncs[N_NN];
+FF12_FB(unk, "ncobj: unknown image (run as VIF codes)", ncs[N_UNKNOWN])
+FF12_FB(lost, "ncobj: chunk lost", ncs[N_LOST])
+FF12_FB(decbad, "ncobj: chunk not decodable", ncs[N_DECBAD])
+FF12_FB(nob2, "ncobj: no B2 (CPU skinned)", ncs[N_NOB2])
+FF12_FB(cpup, "ncobj: pass skinned on the CPU", ncs[N_CPUP])
+FF12_FB(cpuonly, "ncobj: chunk on the CPU only", ncs[N_CPUONLY])
+FF12_FB(cpufail, "ncobj: CPU skinning failed", ncs[N_CPUFAIL])
+#ifndef FF12_NCREC_ONLY
+FF12_FB(knokey, "cchar: no chunk key (microcode)", cnt[K_FB_NOKEY])
+FF12_FB(kcull, "cchar: culling image (microcode)", cnt[K_FB_CULL])
+FF12_FB(kb2, "cchar: no B2 / shader (microcode)", cnt[K_FB_B2])
+FF12_FB(kbad, "cchar: chunk not taken (microcode)", cnt[K_FB_BAD])
+FF12_FB(kbones, "cchar: matrices changed (microcode)", cnt[K_FB_BONES])
+FF12_FB(kbound, "cchar: bound (microcode)", cnt[K_FB_BOUND])
+#endif
 static uint64_t nc_why[D_N];
 
 /* the record's palette (NI_PAL) */

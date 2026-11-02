@@ -10,6 +10,7 @@
 #include "ff12_defaults.h"
 #include "ff12_gpu.h"
 #include "ff12_cenv.h"
+#include "ff12_loudfb.h"
 #include "ff12_intake.h"
 
 int ff12_cenv_opt = -1;
@@ -74,6 +75,12 @@ static uint32_t d_nb, d_ns, d_nv, d_ni, d_flags, d_nost;
 static uint16_t d_cl, d_wl;
 static uint64_t g_why[8];                          /* why a mesh is not taken (the log) */
 enum { W_FORMAT, W_TAGS, W_DATA, W_Q, W_ROOM, W_STRIP };
+FF12_FB(wfmt, "cenv: mesh not taken (format)", g_why[W_FORMAT])
+FF12_FB(wtags, "cenv: mesh not taken (tags)", g_why[W_TAGS])
+FF12_FB(wdata, "cenv: mesh not taken (data)", g_why[W_DATA])
+FF12_FB(wq, "cenv: mesh not taken (Q)", g_why[W_Q])
+FF12_FB(wroom, "cenv: mesh not taken (room)", g_why[W_ROOM])
+FF12_FB(wstrip, "cenv: mesh not taken (strip)", g_why[W_STRIP])
 
 static uint32_t vm2[2][1024][4];                   /* VU1 data memory relative to TOPS, as the stream writes it: per
                                                       buffer (TOPS alternates at each MSCNT: batch s writes buffer s & 1) */
@@ -990,10 +997,11 @@ int ff12_cenv_gfx(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n)
 uint64_t ff12_cenv_cnt[CC_N];
 static CenvMesh vmesh[CENV_MAX_ID];
 static void *vmem[CENV_MAX_ID];
+static uint64_t cv_novert;                         /* (--loudfb) */
+FF12_FB(novert, "cenv: no vertices (mesh not drawn)", cv_novert)
 void ff12_cenv_novert(void)
 {
-    static unsigned n;
-    if (n++ < 10) LOG("CENV f%llu: a mesh drawn strip by strip (B2 refused it) has no vertices on the VIF1 side: not drawn "
+    if (cv_novert++ < 10) LOG("CENV f%llu: a mesh drawn strip by strip (B2 refused it) has no vertices on the VIF1 side: not drawn "
                       "(heap: the Vita keeps them on the GS side only)\n", (unsigned long long)hle_frame);
 }
 const CenvMesh *ff12_cenv_mesh(uint32_t id) { return id < CENV_MAX_ID && vmem[id] ? &vmesh[id] : NULL; }

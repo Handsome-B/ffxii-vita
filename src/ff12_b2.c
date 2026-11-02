@@ -28,6 +28,7 @@
 #include "ff12_v1f.h"
 #include "ff12_cenv.h"
 #include "ff12_cchar.h"
+#include "ff12_loudfb.h"
 
 int ff12_b2_opt = -1;
 int ff12_b2_live;
@@ -48,6 +49,8 @@ static const char *const br_name[BR_N] = {"PRIM write", "vertex kick", "transfer
                                           "vblank / present"};
 static uint64_t c_calls, c_tris, c_batches, c_verts, c_fallback, c_soft, c_bar[BR_N], c_end_key, c_end_uni,
                 c_end_room, c_end_kind, c_clut_pass, c_calls2, c_tris2, c_fallback2, c_chk, c_chk_bad, c_pk[2][2], c_pk_qw[2][2];
+FF12_FB(m1, "b2: render mode 1 not taken", c_fallback)
+FF12_FB(m2, "b2: render mode 2 not taken", c_fallback2)
 
 /* ------------------------------------------------------------------ the register shadow (B1's, without memory) */
 typedef struct {

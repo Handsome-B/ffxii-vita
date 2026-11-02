@@ -46,6 +46,7 @@
 #include "ff12_gs.h"
 #include "ff12_gpu.h"
 #include "ff12_gpu_be.h"
+#include "ff12_loudfb.h"
 
 typedef uint32_t u32;
 
@@ -494,6 +495,9 @@ static void mode_init(void)
                                                                      "native (the GPU's vertex shader, clipping too)");
 }
 static uint64_t n_calls, n_clip, n_other_hdr, n_bad, n_gpu, n_gpu_tris, n_gpu_drawn, n_gpu_fall, n_gpu_clip;
+FF12_FB(hdr, "native6e8: not taken (header)", n_other_hdr)
+FF12_FB(bad, "native6e8: not taken (shape)", n_bad)
+FF12_FB(fall, "native6e8: GPU form fell back to packets", n_gpu_fall)
 
 static int taken(R5900VU0 *r, uint8_t *d, u32 top)
 {

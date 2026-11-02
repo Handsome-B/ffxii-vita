@@ -33,6 +33,7 @@
 /* host FF12_ICOUNT: the back-end's own instructions (the GL driver's work on this thread: vertex shading, state,
    texture uploads), counted apart from the GS side's (the Vita's sceGxm back-end costs differently) */
 #include "ff12_icount.h"
+#include "ff12_loudfb.h"
 #ifndef HLE_VITA
 static uint64_t icb_t;
 static inline void icb_begin(void) { if (ff12_ic_on == 1) icb_t = ff12_ic_read(); if (ff12_gz_ic) ff12_gz_be(1); }
@@ -4546,6 +4547,10 @@ static int envsub_on(void)
 }
 int ff12_gpu_envsub(void) { envsub_on(); return ff12_envsub; }   /* (the VIF1 side's --envsub 2 runs, ff12_b2.c) */
 static uint64_t cnt_esub_rec, cnt_esub_recfl;     /* --envsub 2: uniform runs in records taken as runs / flushed */
+FF12_FB(esfull, "envsub: run table full (flush)", cnt_esub_full)
+FF12_FB(esrecfl, "envsub: record run drawn apart (flush)", cnt_esub_recfl)
+FF12_FB(csmiss, "cenv: kind-3 ref missing (not drawn)", cnt_cs_miss)
+FF12_FB(csfull, "cenv: arena full (not stored)", cnt_cs_full)
 static void nrange_reset(void)
 {
     na0 = 256; na1 = -1;

@@ -34,6 +34,7 @@
 /* ------------------------------------------------------------------ heaps */
 /* the buddy heap (ff12_buddy.h, shared with the host's simulation); texheap.twoend: --texheap2 (default 1) */
 #include "ff12_buddy.h"
+#include "ff12_loudfb.h"
 static Heap texheap = {"textures"}, rtheap = {"render targets"}, shheap = {"texture copies"};
 int ff12_texheap2 = 1;                             /* --texheap2 N (pack_main.c): small and large textures kept apart */
 
@@ -389,6 +390,19 @@ static int tf_mode_(const BeDraw *d, int *p8v);
    palette; 11 P8 */
 static int tf_wbe;
 static uint64_t tf_wbe_n[12], tf_wbe_i[12];
+FF12_FB(tf0, "texfilt 4-tap: forced (--texfilt 4)", tf_wbe_n[0])
+FF12_FB(tf1, "texfilt 4-tap: region repeat", tf_wbe_n[1])
+FF12_FB(tf2, "texfilt 4-tap: repeat on a target", tf_wbe_n[2])
+FF12_FB(tf3, "texfilt 4-tap: repeat in a glyph batch", tf_wbe_n[3])
+FF12_FB(tf4, "texfilt 4-tap: repeat, no texture", tf_wbe_n[4])
+FF12_FB(tf5, "texfilt 4-tap: repeat, not a power of 2", tf_wbe_n[5])
+FF12_FB(tf6, "texfilt 4-tap: repeat with an offset", tf_wbe_n[6])
+FF12_FB(tf7, "texfilt 4-tap: repeat at another size", tf_wbe_n[7])
+FF12_FB(tf8, "texfilt 4-tap: gpureint palette", tf_wbe_n[8])
+FF12_FB(tf9, "texfilt 4-tap: atlas rows", tf_wbe_n[9])
+FF12_FB(tf10, "texfilt 4-tap: other palette", tf_wbe_n[10])
+FF12_FB(tf11, "texfilt 4-tap: P8", tf_wbe_n[11])
+FF12_FB(tflost, "texfilt: point (variant failed)", cnt_tf_lost)
 static int tf_wbe_log = 20;
 static int tf_mode(const BeDraw *d, int *p8v)
 {
@@ -781,6 +795,9 @@ static const Fs *uber_for(uint64_t v)
 typedef struct { uint64_t v; int state; Fs fs; } Var;   /* state 1 compiled, -1 failed */
 static Var vars[512];
 static int nvars, nvar_fail;
+static unsigned sh_na;                             /* optional shaders NOT available at start-up (--loudfb) */
+FF12_FB(varfail, "shader: variant failed (uber shader)", nvar_fail)
+FF12_FB(shna, "shader: NOT available at start-up", sh_na)
 static const Fs *fs_for_(uint64_t v);
 static const Fs *fs_for(uint64_t v)
 {
@@ -918,7 +935,9 @@ int be_init(void)
             if (!pn_scale || !pn_m[0] || !pn_m[1] || !pn_m[2] || !pn_m[3] || !pn_cs || !pn_par || !pn_xf) vprog_n = NULL;
         }
     }
+    sh_na += !(vprog_n);
     LOG("GPU: native vertex shader %s\n", vprog_n ? "ready" : "NOT available (the native modes draw as GS)");
+    if (vprog_n && !vprog_n32) sh_na++;
     if (vprog_n && !vprog_n32) LOG("GPU: the native vertex shader indexed by 32 bits NOT available (no --cenv arena)\n");
     vsn2_prog = hle_gxm_compile(vs_native2_gxm, 0, "render mode 2");   /* optional, as the native one */
     SceGxmShaderPatcherId vsn2_id = vsn2_prog ? hle_gxm_register(vsn2_prog) : 0;
@@ -948,6 +967,7 @@ int be_init(void)
             if (!all) vprog_n2 = NULL;
         }
     }
+    sh_na += !(vprog_n2);
     LOG("GPU: render mode 2 vertex shader %s\n", vprog_n2 ? "ready" : "NOT available");
     vsc_prog = vprog_n2 ? hle_gxm_compile(vs_char_gxm, 0, "characters") : NULL;   /* --cchar: optional, as mode 2's */
     SceGxmShaderPatcherId vsc_id = vsc_prog ? hle_gxm_register(vsc_prog) : 0;
@@ -982,6 +1002,7 @@ int be_init(void)
             if (!all) vprog_c = NULL;
         }
     }
+    sh_na += !(vprog_c);
     LOG("GPU: character vertex shader (--cchar) %s\n", vprog_c ? "ready" : "NOT available");
     p_scale = param(vs_prog, "u_scale");
     p_tsize = param(fs_prog, "u_tsize"); p_toff = param(fs_prog, "u_toff"); p_mode = param(fs_prog, "u_mode"); p_clamp = param(fs_prog, "u_clamp");
@@ -1050,6 +1071,7 @@ int be_init(void)
             if (!ok) vprog_r = NULL;
             vo_r = vprog_r ? (int16_t)uf_off(vsr_prog, pr_scale, 2) : -1;
             vfast[3] = vo_r >= 0;
+            sh_na += !(ok);
             LOG("GPU: per-vertex clamp shaders (--glyphbatch) %s%s\n", ok ? "ready" : "NOT available",
                 ok && ff12_gpu_reint_on() ? (fs_uber_rv_gpal.id ? " (GPU CLUT uber too)" : " (no GPU CLUT uber)") : "");
         }
@@ -1090,6 +1112,7 @@ int be_init(void)
             }
             vo_a = vprog_a ? (int16_t)uf_off(vsa_prog, pa_scale, 2) : -1;
             vfast[4] = vo_a >= 0;
+            sh_na += !(vprog_a);
             LOG("GPU: palette atlas shaders (--clutatlas) %s\n", vprog_a ? "ready" : "NOT available");
         }
     }
@@ -1132,6 +1155,7 @@ int be_init(void)
             }
             vo_ra = vprog_ra ? (int16_t)uf_off(vsra_prog, pra_scale, 2) : -1;
             vfast[6] = vo_ra >= 0;
+            sh_na += !(vprog_ra);
             LOG("GPU: per-vertex clamp + palette atlas shaders (--glyphbatch 2) %s\n", vprog_ra ? "ready" : "NOT available");
         }
     }
@@ -1208,6 +1232,8 @@ int be_init(void)
 #define OV_MAX (24u << 20)
 static size_t ov_bytes, ov_peak;
 static uint64_t cnt_ov, cnt_ov_fail;
+FF12_FB(ov, "textures heap: no room (own block)", cnt_ov)
+FF12_FB(ovfail, "textures heap: NO MEMORY (not drawn)", cnt_ov_fail)
 static struct { SceUID uid; size_t sz; } ov_tab[64];
 static void *tex_ov(size_t sz, SceUID *uid)
 {
@@ -2615,6 +2641,7 @@ int be_dof_ok(void)                                /* --dofrt 2: both depth of f
     static int ok = -1;
     if (ok < 0) {
         ok = ff12_gpu_fsvar && !is_uber(fs_for(V_DOF(1))) && !is_uber(fs_for(V_DOF(2)));
+        sh_na += !(ok);
         LOG("GPU: depth of field shaders (--dofrt 2) %s\n", ok ? "ready" : "NOT available (--dofrt 1's drawing instead)");
     }
     return ok;
@@ -2627,6 +2654,7 @@ int be_shuffle_ok(void)
         memset(&d, 0, sizeof d);
         d.shuf = 1;
         ok = ff12_gpu_fsvar && fs_for(variant_of(&d, d.atest, 3, 0)) != &fs_uber;
+        sh_na += !(ok);
         LOG("GPU: the channel shuffle in place %s\n", ok ? "on (a fragment program reading the target)" :
                                                      "NOT available (a snapshot of the target instead)");
     }

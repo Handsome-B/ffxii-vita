@@ -24,6 +24,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "hle.h"
+#include "ff12_loudfb.h"
 #include "r5900_rt.h"
 #include "ff12_cenv.h"
 #include "ff12_cchar3.h"
@@ -169,6 +170,9 @@ int ff12_nchar_mode(void)
 enum { N_CALLS, N_NATIVE, N_FB_C8, N_FB_ANIM, N_FB_STATE, N_BATCH, N_QW, N_TEX, N_CLUT, N_HALFQW, N_KICKS,
        N_CHK, N_CHK_OK, N_CHK_CHAIN, N_CHK_SIDE, N_CHK_SKIP, N_BE, N_GBE, N_GMMIO, N_GVT, N_GKICK, N_PBE, N_EXTRA, N_EXTRAQW, N_DEFER, N_NTX, N_NTX_KEPT, N_NTX_CUTQW, N_NTX_PROBE, N_NTX_BADKEY, N_N };
 static u64 nc[N_N];
+FF12_FB(fbc8, "nchar: left to original (extra chain)", nc[N_FB_C8])
+FF12_FB(fbanim, "nchar: left to original (animated CLUT)", nc[N_FB_ANIM])
+FF12_FB(fbstate, "nchar: left to original (state)", nc[N_FB_STATE])
 
 /* ------------------------------------------------------------------ the chain being made */
 static uint8_t *vq;
@@ -927,6 +931,7 @@ static GtEnt gt[GT_N];
 static u32 gt_ep = 1, gt_vep, gt_ver;
 static u64 gst[8];                                 /* defs, uses, changed (sample), changed (whole), full checks, fallbacks,
                                                       CNT tags as items */
+FF12_FB(gst5, "ncobj: left to chain (image not in record)", gst[5])
 void ff12_ncobj_mapload(void) { gt_ep++; }
 static uint64_t gt_full(const uint8_t *p, u32 qwc)
 {
