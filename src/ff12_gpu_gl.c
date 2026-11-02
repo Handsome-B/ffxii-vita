@@ -471,15 +471,20 @@ BeRt *be_rt_new(int w, int h)
     return r;
 }
 
+static uint32_t sc_epoch = 1;                      /* (--scshare: displays so far, as the sceGxm back-end) */
+static const BeRt *sc_of;
+static uint32_t sc_ep;
+static float sc_dirty[4] = {1e9f, 1e9f, -1e9f, -1e9f};   /* (--scshare: drawn into sc_of since its copy) */
 void be_rt_free(BeRt *r)
 {
+    if (sc_of == r) sc_of = NULL;
     if (!r) return;
     glDeleteFramebuffers(1, &r->fbo);
     glDeleteTextures(1, &r->tex);
     free(r);
 }
 
-uintptr_t be_rt_handle(BeRt *r) { return r->tex; }
+uintptr_t be_rt_handle(BeRt *r) { if (++sc_epoch == 0) sc_epoch = 1; return r->tex; }
 
 static void set_attribs(const Vtx *v)
 {
@@ -544,6 +549,7 @@ void be_rt_write_begin(BeRt *r) { (void)r; wr_direct = 0; }
 
 void be_rt_write(BeRt *r, int x, int y, int w, int h, const uint32_t *px)
 {
+    if (sc_of == r) { sc_dirty[0] = sc_dirty[1] = 0.0f; sc_dirty[2] = (float)r->w; sc_dirty[3] = (float)r->h; }   /* (--scshare) */
     if (ff12_gpu_rtsync == 0) { rt_blit(r, x, y, w, h, px); return; }
     if (!wr_direct) {
         if (ff12_gpu_rtsync == 1) glFinish();      /* the GPU's drawing into it is complete */
@@ -783,6 +789,56 @@ static void draw_any(const BeDraw *d, const Vtx *v, int n, const VtxN *vn, const
         }
     }
     if (d->dof && !u && !du2 && !dvc) { dof_draw(d, v, n, idx, ni); return; }   /* (--dofrt 2) */
+    int sc_share = 0;                              /* (--scshare: this self-sampling draw takes the frame's copy) */
+    {
+        extern int ff12_gpu_scshare;
+        BeRt *r = d->rt;
+        if (ff12_gpu_scshare) {
+            int gs = !u && !du2 && !dvc && v, nv = idx ? ni : n;
+            float sb[4] = {1e9f, 1e9f, -1e9f, -1e9f}, db[4] = {1e9f, 1e9f, -1e9f, -1e9f};
+            int sok = gs && nv > 0, fst = d->mode[2] > 0.5f;
+            for (int i = 0; gs && i < nv; i++) {
+                const Vtx *q = &v[idx ? idx[i] : i];
+                float w = q->w > 0.0f ? q->w : 1.0f, x = q->x / w, y = q->y / w, sx, sy;
+                if (fst) { sx = q->s / w + d->toff[0]; sy = q->t / w + d->toff[1]; }
+                else if (q->q > 0.0f) { sx = q->s / q->q * d->tsize[0] + d->toff[0]; sy = q->t / q->q * d->tsize[1] + d->toff[1]; }
+                else { sok = 0; sx = sy = 0.0f; }
+                if (sx < sb[0]) sb[0] = sx;
+                if (sy < sb[1]) sb[1] = sy;
+                if (sx > sb[2]) sb[2] = sx;
+                if (sy > sb[3]) sb[3] = sy;
+                if (x < db[0]) db[0] = x;
+                if (y < db[1]) db[1] = y;
+                if (x > db[2]) db[2] = x;
+                if (y > db[3]) db[3] = y;
+            }
+            sb[0] -= 2.0f; sb[1] -= 2.0f; sb[2] += 2.0f; sb[3] += 2.0f;
+            if (d->tex_rt == r) {
+                sc_share = sc_of == r && sc_ep == sc_epoch && sok &&
+                           (sc_dirty[2] <= sc_dirty[0] || sb[2] <= sc_dirty[0] || sb[0] >= sc_dirty[2] ||
+                            sb[3] <= sc_dirty[1] || sb[1] >= sc_dirty[3]);
+                if (!sc_share) { sc_of = r; sc_ep = sc_epoch; sc_dirty[0] = sc_dirty[1] = 1e9f; sc_dirty[2] = sc_dirty[3] = -1e9f; }
+            }
+            if (sc_of == r && sc_ep == sc_epoch) {
+                if (!gs) { db[0] = db[1] = 0.0f; db[2] = (float)r->w; db[3] = (float)r->h; }
+                else {
+                    db[0] -= 1.0f; db[1] -= 1.0f; db[2] += 1.0f; db[3] += 1.0f;
+                    if (d->sw > 0 && d->sh > 0) {
+                        if (db[0] < (float)d->sx) db[0] = (float)d->sx;
+                        if (db[1] < (float)d->sy) db[1] = (float)d->sy;
+                        if (db[2] > (float)(d->sx + d->sw)) db[2] = (float)(d->sx + d->sw);
+                        if (db[3] > (float)(d->sy + d->sh)) db[3] = (float)(d->sy + d->sh);
+                    }
+                }
+                if (db[2] > db[0] && db[3] > db[1]) {
+                    if (db[0] < sc_dirty[0]) sc_dirty[0] = db[0];
+                    if (db[1] < sc_dirty[1]) sc_dirty[1] = db[1];
+                    if (db[2] > sc_dirty[2]) sc_dirty[2] = db[2];
+                    if (db[3] > sc_dirty[3]) sc_dirty[3] = db[3];
+                }
+            }
+        }
+    }
     use_prog(dvc ? 5 : du2 ? 2 : u ? 1 : d->rv ? (d->atl && prog_ra ? 6 : 3) : d->atl && prog_a ? 4 : 0);
     BeRt *r = d->rt;
     glBindFramebuffer(GL_FRAMEBUFFER, r->fbo);
@@ -842,7 +898,7 @@ static void draw_any(const BeDraw *d, const Vtx *v, int n, const VtxN *vn, const
                 sw = r->w; sh = r->h;
             }
             glBindTexture(GL_TEXTURE_2D, scratch);
-            glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, r->w, r->h);
+            if (!sc_share) glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, r->w, r->h);   /* (--scshare: or the copy kept) */
             tex = scratch;
         } else tex = d->tex_rt ? d->tex_rt->tex : d->tex->tex;
         if (d->palon > 0.5f && d->pal) {

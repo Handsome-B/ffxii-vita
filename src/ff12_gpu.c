@@ -370,6 +370,7 @@ int ff12_gpu_uppart = -1;
 /* --selfcopy 1 (sceGxm): a draw sampling its own target gets the target's copy drawn by the GPU into a scratch target
    in the command stream (no wait for the GPU); 0: the GPU finished, then a transfer copy (as before) */
 int ff12_gpu_selfcopy = FF12_DEF_SELFCOPY;
+int ff12_gpu_scshare = FF12_DEF_SCSHARE;           /* --scshare (sceGxm: vita/ff12_gpu_gxm.c self_copy) */
 static uint64_t sc_cnt;                            /* draws sampling their own target (all back-ends) */
 static uint32_t page_pblk[512];
 static uint8_t *page_pxm[512];

@@ -74,6 +74,7 @@
 #endif
 #define FF12_DEF_UPPART       1    /* --uppart       FF12_UPPART */
 #define FF12_DEF_SELFCOPY     1    /* --selfcopy (sceGxm) */
+#define FF12_DEF_SCSHARE      0    /* --scshare (sceGxm; fight1: the frame's self copy shared, NOT exact) */
 #define FF12_DEF_CSM2OVL      1    /* --csm2ovl      FF12_CSM2OVL */
 #define FF12_DEF_VIF1FAST     1    /* --vif1fast     FF12_VIF1FAST */
 #define FF12_DEF_VIF1FASTMASK 47   /* --vif1fastmask FF12_VIF1FAST_MASK (was V1F_ALL, 63) */

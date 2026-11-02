@@ -1555,6 +1555,13 @@ static void scene_end(void)
     szb = NULL;
 }
 
+/* (--scshare, self_copy below) */
+static float sc_dirty[4] = {1e9f, 1e9f, -1e9f, -1e9f}; /* x0 y0 x1 y1 drawn into sc_of since its copy */
+static float sc_smp[4];                            /* the draw's sampled texels (x0 y0 x1 y1, exclusive ends) */
+static int sc_smp_ok;                              /* sc_smp known (a GS draw with its own vertices) */
+static uint32_t sc_epoch = 1, sc_ep;               /* displays so far; the epoch of the scratch's copy (0: none) */
+static const BeRt *sc_of;                          /* the target the scratch holds a copy of */
+
 BeRt *be_rt_new(int w, int h)
 {
     BeRt *r = calloc(1, sizeof *r);
@@ -1575,6 +1582,7 @@ void be_rt_free(BeRt *r)
 {
     if (!r) return;
     se_why = SE_FREE;
+    if (sc_of == r) { sc_of = NULL; sc_ep = 0; }    /* (--scshare: its copy no longer names a live target) */
     if (srt == r) hle_gxm_close_scene();
     se_why = SE_PRESENT;
     heap_free(&rtheap, r->mem, r->cls, r->use);
@@ -1588,6 +1596,7 @@ static uint64_t cnt_rtblit;
 void be_rt_write_begin(BeRt *r) { if (ff12_gpu_rtsync == 2 && busy(r->use)) finish(FW_RTWRITE); }
 void be_rt_write(BeRt *r, int x, int y, int w, int h, const uint32_t *px)
 {
+    if (sc_of == r) { sc_dirty[0] = sc_dirty[1] = 0.0f; sc_dirty[2] = (float)r->w; sc_dirty[3] = (float)r->h; }   /* (--scshare) */
     void *m = ff12_gpu_rtsync != 2 && (w & 7) == 0 ? arena_get((size_t)w * h * 4) : NULL;
     if (m) {
         BeTex t;
@@ -1634,6 +1643,7 @@ void be_rt_read(BeRt *r, int x, int y, int w, int h, uint32_t *px)
 uintptr_t be_rt_handle(BeRt *r)
 {
     se_why = SE_DISPLAY;
+    if (++sc_epoch == 0) sc_epoch = 1;             /* (--scshare: a new frame) */
     if (srt == r) hle_gxm_close_scene();           /* the screen's scene samples it next */
     se_why = SE_PRESENT;
     r->use = ep_cur;
@@ -1704,12 +1714,30 @@ int be_native_ok(void) { return vprog_n != NULL; }
 /* a copy of the target, for drawing into it while sampling it */
 extern int ff12_gpu_selfcopy;                      /* ff12_gpu.c */
 static uint64_t cnt_selfgpu;                       /* --selfcopy 1: copies drawn by the GPU */
+/* --scshare 1 (fight1; NOT exact, effects only): the frame's first copy of a target serves every later draw of the same
+   frame that samples that target while drawing into it (the fight's heat haze / glow: 2-12 of them a present, each a
+   copy scene and a reopened target scene, ~1.5 ms of GPU apiece on the device). Those later draws see the target as it
+   was at the frame's first such draw: what was drawn into it in between (sparks, other haze) is missing from what they
+   sample. A new frame starts at the display of a target (be_rt_handle).
+   2026-11-02 first device/host look: shared blindly, the haze erased fire drawn between two haze draws (whole flames
+   gone). So the copy is shared only while nothing drawn into the target since the copy (sc_dirty: the boxes of the GS
+   draws' vertices; a native / character / mode-2 draw or a pixel write: all of it) overlaps the texels the draw samples
+   (sc_smp: its S T box in the target, 2 texels of margin for the bilinear taps). That is exact as far as these boxes
+   are (what is sampled is unchanged since the copy). */
+
+extern int ff12_gpu_scshare;                       /* (ff12_gpu.c) */
+static uint64_t cnt_scshare;                       /* --scshare: copies not made (the frame's copy taken) */
 static BeRt *self_copy(BeRt *r)
 {
     static BeRt *scratch;
-    if (scratch && (scratch->w != r->w || scratch->h != r->h)) { be_rt_free(scratch); scratch = NULL; }
-    if (!scratch) scratch = be_rt_new(r->w, r->h);
+    if (scratch && (scratch->w != r->w || scratch->h != r->h)) { be_rt_free(scratch); scratch = NULL; sc_ep = 0; }
+    if (!scratch) { scratch = be_rt_new(r->w, r->h); sc_ep = 0; }
     if (!scratch) return NULL;
+    if (ff12_gpu_scshare && sc_ep == sc_epoch && sc_of == r && sc_smp_ok &&
+        (sc_dirty[2] <= sc_dirty[0] || sc_smp[2] <= sc_dirty[0] || sc_smp[0] >= sc_dirty[2] || sc_smp[3] <= sc_dirty[1] ||
+         sc_smp[1] >= sc_dirty[3])) { cnt_scshare++; return scratch; }
+    sc_ep = 0;
+    sc_dirty[0] = sc_dirty[1] = 1e9f; sc_dirty[2] = sc_dirty[3] = -1e9f;   /* (the copy below: nothing drawn since) */
     if (ff12_gpu_selfcopy) {                       /* --selfcopy 1: drawn by the GPU in order, no wait */
         BeDraw d;
         memset(&d, 0, sizeof d);
@@ -1726,7 +1754,7 @@ static BeRt *self_copy(BeRt *r)
         du2 = NULL;
         be_draw(&d, q, 6);                         /* (r's scene ends: a switch) */
         du2 = u2;
-        if (srt == scratch) { cnt_selfgpu++; return scratch; }
+        if (srt == scratch) { cnt_selfgpu++; sc_ep = sc_epoch; sc_of = r; return scratch; }
     }
     finish(FW_SELF);
     int e = sceGxmTransferCopy((uint32_t)r->w, (uint32_t)r->h, 0, 0, SCE_GXM_TRANSFER_COLORKEY_NONE,
@@ -1735,6 +1763,7 @@ static BeRt *self_copy(BeRt *r)
                                r->w * 4, NULL, 0, NULL);
     if (e < 0) memcpy(scratch->mem, r->mem, (size_t)r->w * r->h * 4);
     else sceGxmTransferFinish();
+    sc_ep = sc_epoch; sc_of = r;
     return scratch;
 }
 
@@ -2110,6 +2139,54 @@ static uint32_t cs_ep;                             /* --cenv: the last epoch tha
 static uint32_t cc_ep;                             /* --cchar: the same for the character arena */
 static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint16_t *idx, int n, const BeNative *u,
                       int placed);
+/* --scshare: phase 0 the texels a self-sampling GS draw reads (sc_smp), phase 1 what a draw into the copied target
+   covers (sc_dirty; anything but a GS draw with its own vertices: the whole target) */
+static void sc_track(const BeDraw *d, const BeRt *r, const void *v, size_t vbytes, const uint16_t *idx, int n,
+                     const BeNative *u, int placed, int phase)
+{
+    if (phase == 0) sc_smp_ok = 0;
+    if (r != sc_of || sc_ep != sc_epoch) return;
+    if (phase == 0 && d->tex_rt != r) return;
+    int nv = idx ? (int)(vbytes / sizeof(Vtx)) : n;
+    int gs = !u && !du2 && (placed == 0 || placed == 1) && v && nv > 0 && (!idx || vbytes % sizeof(Vtx) == 0);
+    if (!gs) {
+        if (phase) { sc_dirty[0] = sc_dirty[1] = 0.0f; sc_dirty[2] = (float)r->w; sc_dirty[3] = (float)r->h; }
+        return;
+    }
+    const Vtx *q = (const Vtx *)v;
+    float b[4] = {1e9f, 1e9f, -1e9f, -1e9f};
+    int fst = d->mode[2] > 0.5f;
+    for (int i = 0; i < nv; i++) {
+        float w = q[i].w > 0.0f ? q[i].w : 1.0f, x, y;
+        if (phase) { x = q[i].x / w; y = q[i].y / w; }
+        else if (fst) { x = q[i].s / w + d->toff[0]; y = q[i].t / w + d->toff[1]; }
+        else {
+            if (!(q[i].q > 0.0f)) return;           /* (no box: sc_smp_ok stays 0, a copy is made) */
+            x = q[i].s / q[i].q * d->tsize[0] + d->toff[0]; y = q[i].t / q[i].q * d->tsize[1] + d->toff[1];
+        }
+        if (x < b[0]) b[0] = x;
+        if (y < b[1]) b[1] = y;
+        if (x > b[2]) b[2] = x;
+        if (y > b[3]) b[3] = y;
+    }
+    if (phase == 0) {
+        sc_smp[0] = b[0] - 2.0f; sc_smp[1] = b[1] - 2.0f; sc_smp[2] = b[2] + 2.0f; sc_smp[3] = b[3] + 2.0f;
+        sc_smp_ok = 1;
+        return;
+    }
+    b[0] -= 1.0f; b[1] -= 1.0f; b[2] += 1.0f; b[3] += 1.0f;   /* (pixel coverage of the vertex box, a margin) */
+    if (d->sw > 0 && d->sh > 0) {                  /* (inside the scissor) */
+        if (b[0] < (float)d->sx) b[0] = (float)d->sx;
+        if (b[1] < (float)d->sy) b[1] = (float)d->sy;
+        if (b[2] > (float)(d->sx + d->sw)) b[2] = (float)(d->sx + d->sw);
+        if (b[3] > (float)(d->sy + d->sh)) b[3] = (float)(d->sy + d->sh);
+    }
+    if (b[2] <= b[0] || b[3] <= b[1]) return;
+    if (b[0] < sc_dirty[0]) sc_dirty[0] = b[0];
+    if (b[1] < sc_dirty[1]) sc_dirty[1] = b[1];
+    if (b[2] > sc_dirty[2]) sc_dirty[2] = b[2];
+    if (b[3] > sc_dirty[3]) sc_dirty[3] = b[3];
+}
 static void draw_any(const BeDraw *d, const void *v, size_t vbytes, const uint16_t *idx, int n, const BeNative *u,
                      int placed)
 {
@@ -2132,7 +2209,9 @@ static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint1
     if (!u && !du2 && n > SEQ_N) n = SEQ_N;
     const SceGxmTexture *tx = &dummy_tex;
     SceGxmTexture txr;                             /* (--hrep's copy) */
+    if (ff12_gpu_scshare) sc_track(d, r, v, vbytes, idx, n, u, placed, 0);   /* (--scshare: what this draw samples) */
     BeRt *cp = d->tex_rt == r ? self_copy(r) : NULL; /* the waits first (they end the scene) */
+    if (ff12_gpu_scshare) sc_track(d, r, v, vbytes, idx, n, u, placed, 1);   /* (--scshare: what it draws) */
     int nrun = (d->pass2 || d->runu) && d->nrun > 1 ? d->nrun : 1;   /* (--envsub: runs with their own uniforms) */
     void *vd = placed ? (void *)v : arena_get(vbytes);
     void *id = NULL;
@@ -2757,7 +2836,9 @@ void be_stats(void)
         (unsigned long long)tw_kb, (unsigned long long)(tw_us / 1000), (unsigned long long)orph_kb,
         (unsigned long long)(orph_us / 1000), (unsigned long long)sh_hit, (unsigned long long)sh_new,
         (unsigned)(sh_bytes >> 10));
-    if (ff12_gpu_selfcopy) LOG("GPU --selfcopy 1: %llu self copies drawn by the GPU (no wait)\n", (unsigned long long)cnt_selfgpu);
+    if (ff12_gpu_selfcopy) LOG("GPU --selfcopy 1: %llu self copies drawn by the GPU (no wait); --scshare %d (FIGHT1): %llu not made "
+                               "(the frame's copy taken)\n", (unsigned long long)cnt_selfgpu, ff12_gpu_scshare,
+                               (unsigned long long)cnt_scshare);
     {   /* the time the CPU waited for the GPU since the last stats line, by reason */
         char line[400] = "";                       /* (empty when nothing waited) */
         int o = 0;
