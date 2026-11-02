@@ -96,6 +96,11 @@ SH uint32x2_t vand_u32(uint32x2_t a, uint32x2_t b) { uint32x2_t r = {{a.v[0] & b
 SH uint32x2_t vrev64_u32(uint32x2_t a) { uint32x2_t r = {{a.v[1], a.v[0]}}; return r; }
 SH uint32x2_t vdup_n_u32(uint32_t a) { uint32x2_t r = {{a, a}}; return r; }
 #define vget_lane_u32(a_, n_) ((a_).v[n_])
+SH uint32x4_t vextq_u32(uint32x4_t a, uint32x4_t b, int n) { uint32x4_t r; L4(r.v[i_] = i_ + n < 4 ? a.v[i_ + n] : b.v[i_ + n - 4]); return r; }
+SH uint32x2_t vext_u32(uint32x2_t a, uint32x2_t b, int n) { uint32x2_t r = {{n ? a.v[1] : a.v[0], n ? b.v[0] : a.v[1]}}; return r; }
+SH uint32x2_t vpmax_u32(uint32x2_t a, uint32x2_t b) { uint32x2_t r = {{a.v[0] > a.v[1] ? a.v[0] : a.v[1], b.v[0] > b.v[1] ? b.v[0] : b.v[1]}}; return r; }
+SH uint32x2_t vpmin_u32(uint32x2_t a, uint32x2_t b) { uint32x2_t r = {{a.v[0] < a.v[1] ? a.v[0] : a.v[1], b.v[0] < b.v[1] ? b.v[0] : b.v[1]}}; return r; }
+SH uint64x1_t vreinterpret_u64_u32(uint32x2_t a) { uint64x1_t r; memcpy(r.v, a.v, 8); return r; }
 
 #undef L4
 #undef SH

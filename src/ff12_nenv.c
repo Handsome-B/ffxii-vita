@@ -67,6 +67,7 @@ FF12_FB(entry, "nenv: item to original (VU1 entry)", st[S_FB_ENTRY])
 FF12_FB(mesh, "nenv: item to original (mesh)", st[S_FB_MESH])
 FF12_FB(tex, "nenv: item to original (texture)", st[S_FB_TEX])
 static uint64_t vt_sum, vt_n, be_sum, vt_items, vt_drawn;   /* --nenv 2: the original's cost */
+static uint64_t ent_why[3];
 static void st_log(void)
 {
     static uint64_t last;
@@ -79,6 +80,8 @@ static void st_log(void)
         (unsigned long long)st[S_ITEMS], (unsigned long long)st[S_DRAWN], (unsigned long long)st[S_MATS],
         (unsigned long long)st[S_AGAIN], (unsigned long long)st[S_FB_SPECIAL], (unsigned long long)st[S_FB_ENTRY],
         (unsigned long long)st[S_FB_MESH], (unsigned long long)st[S_FB_TEX]);
+    LOG("NENV f%llu: items left for their VU1 entry: flag bit 7 %llu, bit 8 %llu, a type-5 light (flag 0x8000) %llu\n",
+        (unsigned long long)hle_frame, (unsigned long long)ent_why[0], (unsigned long long)ent_why[1], (unsigned long long)ent_why[2]);
 #ifndef HLE_VITA
     LOG("NENV f%llu: host time (ms): begin %.1f, textures %.1f, meshes %.1f, items %.1f, record %.1f, side %.1f, nvis %.1f\n",
         (unsigned long long)hle_frame, ne_ns[EEP_S_NE_BEGIN] / 1e6, ne_ns[EEP_S_NE_TEX] / 1e6, ne_ns[EEP_S_NE_MESH] / 1e6,
@@ -419,7 +422,15 @@ int ff12_nenv_draw(R5900Ctx *c, uint32_t obj, uint32_t pass)
                 if (dyn == ~0u) fb = S_FB_SPECIAL;
                 else id = NENV_DYN;
             }
-            else if ((flags & ((1u << 7) | (1u << 8))) || (light5 && (flags & 0x8000))) fb = S_FB_ENTRY;
+            else if ((flags & ((1u << 7) | (1u << 8))) || (light5 && (flags & 0x8000))) {
+                fb = S_FB_ENTRY;
+                ent_why[(flags >> 7) & 1 ? 0 : (flags >> 8) & 1 ? 1 : 2]++;   /* (crowd4: entry 0x3c0, 0x540, the type-5 light) */
+#ifndef HLE_VITA
+                static int drop = -1;                  /* (host debug FF12_C4_DROP7=1: those items not drawn at all - what are they?) */
+                if (drop < 0) { const char *e = getenv("FF12_C4_DROP7"); drop = e && atoi(e); }
+                if (drop) { NE(EEP_S_NE_ITEM); continue; }
+#endif
+            }
             else if (dyn != ~0u) {}
             else if (ntex == ~0u) fb = S_FB_TEX;
             else {                                 /* the item's mesh id: its memo (same cache generation, looked up

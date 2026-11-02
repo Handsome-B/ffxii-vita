@@ -740,6 +740,23 @@ static void pack_gfx(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n
 #ifndef HLE_VITA
     if (ch == 1) { void ff12_texsrc_gfx(const uint8_t *, const uint8_t *, uint32_t); ff12_texsrc_gfx(tag, data, n); }   /* (host FF12_TEXSRC) */
 #endif
+#ifndef HLE_VITA
+    {   /* host FF12_C4_GFXSTAT=<frames> (crowd4): the data the Vita copies into the VIF1 ring, by producer and the tag's VIF code */
+        static int on = -1; static uint64_t f0, by[16][3], tags; static uint32_t cmd;
+        if (on < 0) { const char *e = getenv("FF12_C4_GFXSTAT"); on = e ? atoi(e) : 0; f0 = hle_frame; }
+        if (on && ch == 1) {
+            if (tag) { uint32_t w2, w3; memcpy(&w2, tag + 8, 4); memcpy(&w3, tag + 12, 4); cmd = ((w3 >> 24) & 0x7Fu) ? (w3 >> 24) & 0x7Fu : (w2 >> 24) & 0x7Fu; tags++; }
+            else by[ff12_prod_g & 15][cmd == 0x50 || cmd == 0x51 ? 0 : cmd >= 0x60 ? 1 : 2] += 16ull * n;
+            if (hle_frame - f0 >= (uint64_t)on) {
+                static const char *nm[] = FF12_PROD_NAMES;
+                char s[800]; int m = 0;
+                for (int k = 0; k < 11; k++) if (by[k][0] + by[k][1] + by[k][2]) m += snprintf(s + m, sizeof s - m, " %s %.0f/%.0f/%.0f", nm[k], by[k][0] / 1024.0 / (hle_frame - f0) * 2, by[k][1] / 1024.0 / (hle_frame - f0) * 2, by[k][2] / 1024.0 / (hle_frame - f0) * 2);
+                LOG("C4GFX f%llu: KB a present (2 vblanks) by producer, DIRECT/UNPACK/other:%s; tags %.0f\n", (unsigned long long)hle_frame, s, tags * 2.0 / (hle_frame - f0));
+                memset(by, 0, sizeof by); tags = 0; f0 = hle_frame;
+            }
+        }
+    }
+#endif
     if (ch != 0 && ff12_gfxq_on && ff12_gfxq_put) {
         int put;
         EEP_SUB(EEP_S_GFXQ);
@@ -1781,6 +1798,9 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     if (!strcmp(argv[*i], "--nenv") && *i + 1 < argc) { ff12_nenv_opt = atoi(argv[++*i]); return 1; }   /* (ff12_nenv.h) */
     if (!strcmp(argv[*i], "--nvis") && *i + 1 < argc) { extern int ff12_nvis; ff12_nvis = atoi(argv[++*i]); return 1; }   /* (ff12_ncull.c) */
     if (!strcmp(argv[*i], "--nvisbench") && *i + 1 < argc) { extern long long ff12_nvisbench; ff12_nvisbench = atoll(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--nvisalt") && *i + 1 < argc) { void ff12_nvisalt_set(const char *); ff12_nvisalt_set(argv[++*i]); return 1; }   /* (ff12_ncull.c, crowd4 debug: every second cull with --nvis B) */
+    if (!strcmp(argv[*i], "--fvs") && *i + 1 < argc) { extern int ff12_fvs; ff12_fvs = atoi(argv[++*i]); return 1; }   /* (ff12_ncull.c, crowd4: the flat test's form, 0 NEON / 1 scalar) */
+    if (!strcmp(argv[*i], "--ncprof") && *i + 1 < argc) { void ff12_ncprof_set(const char *); ff12_ncprof_set(argv[++*i]); return 1; }   /* (ff12_ncull.c, crowd4 debug: F0,F1,..: the cull's parts timed, 150 calls from each) */
     if (!strcmp(argv[*i], "--nvisprof") && *i + 1 < argc) { extern long long ff12_nvisprof; ff12_nvisprof = atoll(argv[++*i]); return 1; }   /* (ff12_nenv.c, debug) */
     /* --envdiag N (DIAGNOSTIC, default 0, changes the picture): one GPU cost removed from the env draws (ff12_gpu.c) */
     if (!strcmp(argv[*i], "--envdiag") && *i + 1 < argc) { extern int ff12_envdiag; ff12_envdiag = atoi(argv[++*i]); return 1; }

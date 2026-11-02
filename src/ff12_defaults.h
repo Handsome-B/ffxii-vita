@@ -191,7 +191,7 @@
 #define FF12_DEF_NCSP         3    /* --ncsp (with --bcext 1 in the A/B above) */
 #define FF12_DEF_NATX         1    /* --natx (device golden 4 3 rounds: crowds 41.4 -> 42.6 / 39.8 -> 41.2 %, field +1 %; golden 2 neutral; device check 1.38 M calls 0 different) */
 #define FF12_DEF_NENV         1    /* --nenv (device g4/g2 3 rounds: field 52.2 -> 58.0 %, East Gate +6.9 %, town +6.3 %, g2 bridge CS +9.9 %, fight +5.6 %) */
-#define FF12_DEF_NVIS       106    /* --nvis (native cull, ncull2: golden 4 field +8.5 %, whole +4.4 %, crowds -0.8 / -1.2 %) */
+#define FF12_DEF_NVIS      1866    /* --nvis (crowd4: 1866 = 1024 | 512 | 256 | 64 | 8 | 2, the flat visibility, item-loop shadows, nodes compared when touched; work/crowd4/CROWD4.md. Was 106: native cull, ncull2: golden 4 field +8.5 %, whole +4.4 %, crowds -0.8 / -1.2 %) */
 #define FF12_DEF_NCHAR        3    /* --nchar (2026-11-01 chars: 3, the builder's output as draw records, work/chars/CHARS.md; the only form built on the Vita. Was 1: device g4, 3 B runs vs main 4be8a20 baselines: crowds 44.4 -> 50.2 %, 42.8 -> 48.2 %; g2 opening +10 %, fight +6.6 %) */
 #define FF12_DEF_NCHARTEX     1    /* --nchartex (with --nchar 1 above) */
 #define FF12_DEF_NCHARRING    0    /* --ncharring (with --nchar 1 above) */
