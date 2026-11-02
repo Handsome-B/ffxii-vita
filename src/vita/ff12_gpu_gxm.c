@@ -269,10 +269,21 @@ static SceGxmProgram *vsn2_prog;                   /* render mode 2's vertex sha
 static SceGxmVertexProgram *vprog_n2;
 static const SceGxmProgramParameter *p2_scale, *p2_m[4], *p2_l[6], *p2_k[7], *p2_par, *p2_xf;
 static const BeNative2 *du2;                       /* draw_any's render-mode-2 uniforms (its batch) */
-static SceGxmProgram *vsc_prog;                    /* --cchar: the character vertex shader (NULL: none) */
-static SceGxmVertexProgram *vprog_c;               /* (its stream indexed by 32 bits: the character arena) */
-static const SceGxmProgramParameter *pc_scale, *pc_m[4], *pc_l[6], *pc_k[7], *pc_par, *pc_xf, *pc_skin, *pc_pal, *pc_env, *pc_clip;
-static int dr_char;                                /* draw_any's batch is a character one (be_draw_char) */
+/* --cchar: the character vertex shaders, [0] full (BE_CHAR_MAXMAT palette matrices, the drop rule: u_clip, CLP0), [1]
+   small (12 matrices, no drop rule: the uniform buffer and outputs of before - most sub-draws); NULL: none. Their
+   stream is indexed by 32 bits (the character arena). pcq: u_scale, u_m0-3, u_l0-5, u_k0-6, u_par, u_xf, u_skin,
+   u_env, u_clip (the full one's); pcpal: u_bpal */
+#define CC_SMALLMAT 12
+static SceGxmProgram *vsc_progs[2];
+static SceGxmVertexProgram *vprog_cs[2];
+static const SceGxmProgramParameter *pcq[2][23], *pcpal[2];
+#define vsc_prog vsc_progs[0]
+#define vprog_c vprog_cs[0]
+static int dr_char;                                /* draw_any's batch is a character one (be_draw_char): 1 the full
+                                                      program, 2 the small one (the one set now) */
+static int dr_cmix;                                /* a sub-draw of the batch needs the full one */
+static uint64_t cnt_cc_full;                       /* (sub-draw passes with the full program) */
+#define CC_FULL(sb) ((sb)->nmat > CC_SMALLMAT || (sb)->clip[3] > 0.5f)
 static const BeCharSub *dr_subs, *dr_sub;          /* its sub-draws, the one whose uniforms are written */
 static int dr_nsub;
 static int vp_cur;                                 /* the vertex program set in the open scene: 0 GS, 1 native, 2 mode 2,
@@ -733,8 +744,8 @@ static int uf_off(const SceGxmProgram *p, const SceGxmProgramParameter *q, int c
     return memcmp(a, b, sz) ? -1 : (int)ix;
 }
 static int16_t vo_scale = -1, vo_n[8] = {-1, -1, -1, -1, -1, -1, -1, -1}, vo_2[21];   /* the vertex programs' offsets */
-static int16_t vo_c[23], vo_cpal = -1;             /* --cchar: the character program's (u_pal: its first element) */
-static int vfast[7];                               /* GS, mode 1, mode 2, glyphs, palette atlas, characters, glyphs with atlas rows: all
+static int16_t vo_c[2][23], vo_cpal[2] = {-1, -1}; /* --cchar: the character programs' (u_bpal: its first element) */
+static int vfast[8];                               /* GS, mode 1, mode 2, glyphs, palette atlas, characters, glyphs with atlas rows: all
                                                       its offsets good */
 /* an array uniform's offset (floats), checked as uf_off for all its n floats (-1: not so) */
 static int uf_off_arr(const SceGxmProgram *p, const SceGxmProgramParameter *q, int n)
@@ -836,7 +847,7 @@ static const Fs *fs_for_(uint64_t v)
 /* op: a one-pass variant (its own blend and colour mask: none here) */
 static SceGxmFragmentProgram *fprog(const BeDraw *d, int cmask, const Fs *f, int native, int op)
 {
-    uint64_t nk = native == 7 ? 1ull << 58 : native == 6 ? 1ull << 59 : native == 5 ? 1ull << 60 : (uint64_t)(native & 1) << 63 | (uint64_t)(native >> 1) << 61;
+    uint64_t nk = native == 8 ? 1ull << 57 : native == 7 ? 1ull << 58 : native == 6 ? 1ull << 59 : native == 5 ? 1ull << 60 : (uint64_t)(native & 1) << 63 | (uint64_t)(native >> 1) << 61;
     uint64_t key = op ? (uint64_t)1 << 62 | (uint64_t)(uintptr_t)f << 16 | nk :
                    (uint64_t)(d->blend ? 1 | d->beq << 1 | d->bsrc << 2 | d->bdst << 5 : 0) | (uint64_t)cmask << 8 |
                    (uint64_t)(uintptr_t)f << 16 | nk;
@@ -861,7 +872,7 @@ static SceGxmFragmentProgram *fprog(const BeDraw *d, int cmask, const Fs *f, int
     SceGxmFragmentProgram *fp = NULL;
     int e = sceGxmShaderPatcherCreateFragmentProgram(hle_gxm_patcher, f->id, SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4,
                                                      SCE_GXM_MULTISAMPLE_NONE, op ? NULL : &bl,
-                                                     native == 7 ? vsra_prog : native == 6 ? vsc_prog : native == 5 ? vsa_prog : native == 3 ? vsr_prog :
+                                                     native == 8 ? vsc_progs[1] : native == 7 ? vsra_prog : native == 6 ? vsc_prog : native == 5 ? vsa_prog : native == 3 ? vsr_prog :
                                                      native == 2 ? vsn2_prog : native ? vsn_prog : vs_prog, &fp);
     if (e < 0) { LOG("GPU: fragment program %03llx: %08x\n", (unsigned long long)(key & 0xFFFF), (unsigned)e); return NULL; }
     if (nfps < 900 && !fps[slot].fp) { fps[slot].key = key; fps[slot].fp = fp; nfps++; }
@@ -875,6 +886,39 @@ static const SceGxmProgramParameter *param(const SceGxmProgram *p, const char *n
     const SceGxmProgramParameter *q = sceGxmProgramFindParameterByName(p, n);
     if (!q) LOG("GPU: shader parameter %s not found\n", n);
     return q;
+}
+
+/* --cchar: a character vertex program (k 0 full, 1 small) from Cg source: compiled, its attributes, its parameters */
+static void char_prog(const char *src, int k, const char *what)
+{
+    SceGxmProgram *pg = hle_gxm_compile(src, 0, what);
+    SceGxmShaderPatcherId id = pg ? hle_gxm_register(pg) : 0;
+    if (!id) return;
+    SceGxmVertexAttribute ac[6];
+    memset(ac, 0, sizeof ac);
+    const char *nn[6] = {"a_pos", "a_nrm", "a_col", "a_st", "a_bi", "a_w"};
+    uint16_t coff[6] = {0, 12, 20, 24, 32, 36};
+    uint8_t cfmt[6] = {SCE_GXM_ATTRIBUTE_FORMAT_F32, SCE_GXM_ATTRIBUTE_FORMAT_S16, SCE_GXM_ATTRIBUTE_FORMAT_U8N,
+                       SCE_GXM_ATTRIBUTE_FORMAT_F32, SCE_GXM_ATTRIBUTE_FORMAT_U8, SCE_GXM_ATTRIBUTE_FORMAT_F32};
+    uint8_t ccnt[6] = {3, 3, 4, 2, 4, 3};
+    for (int i = 0; i < 6; i++) {
+        const SceGxmProgramParameter *q = sceGxmProgramFindParameterByName(pg, nn[i]);
+        if (!q) return;
+        ac[i].offset = coff[i]; ac[i].format = cfmt[i]; ac[i].componentCount = ccnt[i];
+        ac[i].regIndex = (uint16_t)sceGxmProgramParameterGetResourceIndex(q);
+    }
+    SceGxmVertexStream cst = {sizeof(VtxC), SCE_GXM_INDEX_SOURCE_INDEX_32BIT};
+    SceGxmVertexProgram *vp = NULL;
+    if (sceGxmShaderPatcherCreateVertexProgram(hle_gxm_patcher, id, ac, 6, &cst, 1, &vp) < 0 || !vp) return;
+    static const char *const un[23] = {"u_scale", "u_m0", "u_m1", "u_m2", "u_m3", "u_l0", "u_l1", "u_l2", "u_l3", "u_l4",
+                                       "u_l5", "u_k0", "u_k1", "u_k2", "u_k3", "u_k4", "u_k5", "u_k6", "u_par", "u_xf",
+                                       "u_skin", "u_env", "u_clip"};
+    int all = 1;
+    for (int i = 0; i < (k ? 22 : 23); i++) all &= (pcq[k][i] = sceGxmProgramFindParameterByName(pg, un[i])) != NULL;
+    all &= (pcpal[k] = sceGxmProgramFindParameterByName(pg, "u_bpal")) != NULL;
+    if (!all) return;
+    vsc_progs[k] = pg;
+    vprog_cs[k] = vp;
 }
 
 int be_init(void)
@@ -969,42 +1013,20 @@ int be_init(void)
     }
     sh_na += !(vprog_n2);
     LOG("GPU: render mode 2 vertex shader %s\n", vprog_n2 ? "ready" : "NOT available");
-    vsc_prog = vprog_n2 ? hle_gxm_compile(vs_char_gxm, 0, "characters") : NULL;   /* --cchar: optional, as mode 2's */
-    SceGxmShaderPatcherId vsc_id = vsc_prog ? hle_gxm_register(vsc_prog) : 0;
-    if (vsc_id) {
-        SceGxmVertexAttribute ac[6];
-        memset(ac, 0, sizeof ac);
-        const char *nn[6] = {"a_pos", "a_nrm", "a_col", "a_st", "a_bi", "a_w"};
-        uint16_t coff[6] = {0, 12, 20, 24, 32, 36};
-        uint8_t cfmt[6] = {SCE_GXM_ATTRIBUTE_FORMAT_F32, SCE_GXM_ATTRIBUTE_FORMAT_S16, SCE_GXM_ATTRIBUTE_FORMAT_U8N,
-                           SCE_GXM_ATTRIBUTE_FORMAT_F32, SCE_GXM_ATTRIBUTE_FORMAT_U8, SCE_GXM_ATTRIBUTE_FORMAT_F32};
-        uint8_t ccnt[6] = {3, 3, 4, 2, 4, 3};
-        int okc = 1;
-        for (int i = 0; i < 6; i++) {
-            const SceGxmProgramParameter *q = sceGxmProgramFindParameterByName(vsc_prog, nn[i]);
-            if (!q) { okc = 0; break; }
-            ac[i].offset = coff[i]; ac[i].format = cfmt[i]; ac[i].componentCount = ccnt[i];
-            ac[i].regIndex = (uint16_t)sceGxmProgramParameterGetResourceIndex(q);
-        }
-        SceGxmVertexStream cst = {sizeof(VtxC), SCE_GXM_INDEX_SOURCE_INDEX_32BIT};
-        if (okc && sceGxmShaderPatcherCreateVertexProgram(hle_gxm_patcher, vsc_id, ac, 6, &cst, 1, &vprog_c) < 0) vprog_c = NULL;
-        if (vprog_c) {
-            char nm[8];
-            int all = (pc_scale = sceGxmProgramFindParameterByName(vsc_prog, "u_scale")) != NULL;
-            for (int i = 0; i < 4; i++) { snprintf(nm, sizeof nm, "u_m%d", i); all &= (pc_m[i] = sceGxmProgramFindParameterByName(vsc_prog, nm)) != NULL; }
-            for (int i = 0; i < 6; i++) { snprintf(nm, sizeof nm, "u_l%d", i); all &= (pc_l[i] = sceGxmProgramFindParameterByName(vsc_prog, nm)) != NULL; }
-            for (int i = 0; i < 7; i++) { snprintf(nm, sizeof nm, "u_k%d", i); all &= (pc_k[i] = sceGxmProgramFindParameterByName(vsc_prog, nm)) != NULL; }
-            all &= (pc_par = sceGxmProgramFindParameterByName(vsc_prog, "u_par")) != NULL;
-            all &= (pc_xf = sceGxmProgramFindParameterByName(vsc_prog, "u_xf")) != NULL;
-            all &= (pc_skin = sceGxmProgramFindParameterByName(vsc_prog, "u_skin")) != NULL;
-            all &= (pc_pal = sceGxmProgramFindParameterByName(vsc_prog, "u_bpal")) != NULL;
-            all &= (pc_env = sceGxmProgramFindParameterByName(vsc_prog, "u_env")) != NULL;
-            all &= (pc_clip = sceGxmProgramFindParameterByName(vsc_prog, "u_clip")) != NULL;   /* (the drop rule: CLP0) */
-            if (!all) vprog_c = NULL;
-        }
+    if (vprog_n2) {                                /* --cchar: optional, as mode 2's */
+        static char sm[8192], t1[8192], t2[8192], t3[8192];
+        char_prog(vs_char_gxm, 0, "characters");
+        if (rv_sub(t1, sizeof t1, vs_char_gxm, "uniform float4 u_bpal[96], uniform float4 u_clip,", "uniform float4 u_bpal[48],") &&
+            rv_sub(t2, sizeof t2, t1, ", float out v_clip : CLP0)", ")") &&
+            rv_sub(t3, sizeof t3, t2, "  float3 sv = p.xyz * (1.0 / p.w);\n", "") &&
+            rv_sub(sm, sizeof sm, t3, "  float vin = (p.w > 0.0 && sv.x > 0.0 && sv.x < u_clip.x && sv.y > 0.0 && sv.y < u_clip.y && sv.z > 0.0 && sv.z < u_clip.z) ? 1.0 : 0.0;\n", "") &&
+            rv_sub(t1, sizeof t1, sm, "  v_clip = (u_clip.w > 0.5 && vin < 0.5) ? -1.0e9 : 1.0;\n", ""))
+            char_prog(t1, 1, "characters, 12 matrices");
+        if (!vprog_cs[0]) vprog_cs[1] = NULL;      /* (the full one is the one every sub-draw can take) */
     }
     sh_na += !(vprog_c);
-    LOG("GPU: character vertex shader (--cchar) %s\n", vprog_c ? "ready" : "NOT available");
+    LOG("GPU: character vertex shader (--cchar) %s%s\n", vprog_c ? "ready" : "NOT available",
+        vprog_c && vprog_cs[1] ? " (and its 12-matrix form)" : vprog_c ? " (its 12-matrix form NOT available: the full one only)" : "");
     p_scale = param(vs_prog, "u_scale");
     p_tsize = param(fs_prog, "u_tsize"); p_toff = param(fs_prog, "u_toff"); p_mode = param(fs_prog, "u_mode"); p_clamp = param(fs_prog, "u_clamp");
     p_atest = param(fs_prog, "u_atest"); p_afix = param(fs_prog, "u_afix"); p_palon = param(fs_prog, "u_palon");
@@ -1177,20 +1199,15 @@ int be_init(void)
         vfast[2] = 1;
         for (int i = 0; i < 20; i++) { vo_2[i] = (int16_t)uf_off(vsn2_prog, q[i], i ? 4 : 2); vfast[2] &= vo_2[i] >= 0; }
     }
-    if (vsc_prog && vprog_c) {                     /* --cchar: the batch uniforms, u_skin and the palette array */
-        const SceGxmProgramParameter *q[23];
-        q[0] = pc_scale;
-        for (int i = 0; i < 4; i++) q[1 + i] = pc_m[i];
-        for (int i = 0; i < 6; i++) q[5 + i] = pc_l[i];
-        for (int i = 0; i < 7; i++) q[11 + i] = pc_k[i];
-        q[18] = pc_par; q[19] = pc_xf; q[20] = pc_skin; q[21] = pc_env; q[22] = pc_clip;
-        vfast[5] = 1;
-        for (int i = 0; i < 23; i++) { vo_c[i] = (int16_t)uf_off(vsc_prog, q[i], i ? 4 : 2); vfast[5] &= vo_c[i] >= 0; }
-        vo_cpal = (int16_t)uf_off_arr(vsc_prog, pc_pal, 16 * BE_CHAR_MAXMAT);
-        vfast[5] &= vo_cpal >= 0;
+    for (int k = 0; k < 2; k++) {                  /* --cchar: the batch uniforms, u_skin (u_clip) and the palette array */
+        if (!vprog_cs[k]) continue;
+        vfast[k ? 7 : 5] = 1;
+        for (int i = 0; i < (k ? 22 : 23); i++) { vo_c[k][i] = (int16_t)uf_off(vsc_progs[k], pcq[k][i], i ? 4 : 2); vfast[k ? 7 : 5] &= vo_c[k][i] >= 0; }
+        vo_cpal[k] = (int16_t)uf_off_arr(vsc_progs[k], pcpal[k], 16 * (k ? CC_SMALLMAT : BE_CHAR_MAXMAT));
+        vfast[k ? 7 : 5] &= vo_cpal[k] >= 0;
     }
     LOG("GPU: --gxmcache %d: direct uniform writes: GS %d, mode 1 %d, mode 2 %d, characters %d, uber fragment %d\n",
-        ff12_gpu_gxmcache, vfast[0], vfast[1], vfast[2], vfast[5], fs_uber.fast);
+        ff12_gpu_gxmcache, vfast[0], vfast[1], vfast[2], vfast[5] + vfast[7], fs_uber.fast);
 
     /* memory: the vertex arena, the heaps (smaller when the system has less) */
     SceUID uid;
@@ -1768,16 +1785,17 @@ static void set_uniforms_fast(const BeDraw *d, const float *atest, const Fs *f, 
     bx_add(2, bt);
     float sc[2] = {2.0f / (float)d->rt->w, 2.0f / (float)d->rt->h};
     if (dr_char) {                                 /* --cchar: the batch's mode-2 uniforms, the sub-draw's skin, palette */
-        UW(vb, vo_c[0], sc, 2);
-        for (int i = 0; i < 4; i++) UW(vb, vo_c[1 + i], du2->m + 4 * i, 4);
-        for (int i = 0; i < 6; i++) UW(vb, vo_c[5 + i], du2->l + 4 * i, 4);
-        for (int i = 0; i < 7; i++) UW(vb, vo_c[11 + i], du2->k + 4 * i, 4);
-        UW(vb, vo_c[18], du2->par, 4);
-        UW(vb, vo_c[19], du2->xf, 4);
-        UW(vb, vo_c[20], dr_sub->skin, 4);
-        UW(vb, vo_c[21], du2->env, 4);
-        UW(vb, vo_c[22], dr_sub->clip, 4);
-        UW(vb, vo_cpal, dr_sub->pal, 16 * dr_sub->nmat);
+        const int16_t *o = vo_c[dr_char - 1];
+        UW(vb, o[0], sc, 2);
+        for (int i = 0; i < 4; i++) UW(vb, o[1 + i], du2->m + 4 * i, 4);
+        for (int i = 0; i < 6; i++) UW(vb, o[5 + i], du2->l + 4 * i, 4);
+        for (int i = 0; i < 7; i++) UW(vb, o[11 + i], du2->k + 4 * i, 4);
+        UW(vb, o[18], du2->par, 4);
+        UW(vb, o[19], du2->xf, 4);
+        UW(vb, o[20], dr_sub->skin, 4);
+        UW(vb, o[21], du2->env, 4);
+        if (dr_char == 1) UW(vb, o[22], dr_sub->clip, 4);
+        UW(vb, vo_cpal[dr_char - 1], dr_sub->pal, 16 * dr_sub->nmat);
     } else if (du2) {
         UW(vb, vo_2[0], sc, 2);
         for (int i = 0; i < 4; i++) UW(vb, vo_2[1 + i], du2->m + 4 * i, 4);
@@ -1810,22 +1828,23 @@ static void set_uniforms_fast(const BeDraw *d, const float *atest, const Fs *f, 
 }
 static void set_uniforms(const BeDraw *d, const float *atest, const Fs *f, const BeNative *u)
 {
-    if (ff12_gpu_gxmcache && f->fast && vfast[dr_char ? 5 : du2 ? 2 : u ? 1 : dr_ra ? 6 : dr_rv ? 3 : dr_atl ? 4 : 0]) { uf_fast++; set_uniforms_fast(d, atest, f, u); return; }
+    if (ff12_gpu_gxmcache && f->fast && vfast[dr_char ? (dr_char == 2 ? 7 : 5) : du2 ? 2 : u ? 1 : dr_ra ? 6 : dr_rv ? 3 : dr_atl ? 4 : 0]) { uf_fast++; set_uniforms_fast(d, atest, f, u); return; }
     uf_slow++;
     void *vb, *fb;
     sceGxmReserveVertexDefaultUniformBuffer(CTX, &vb);
     float sc[2] = {2.0f / (float)d->rt->w, 2.0f / (float)d->rt->h};
     if (dr_char) {                                 /* --cchar */
-        sceGxmSetUniformDataF(vb, pc_scale, 0, 2, sc);
-        for (int i = 0; i < 4; i++) sceGxmSetUniformDataF(vb, pc_m[i], 0, 4, du2->m + 4 * i);
-        for (int i = 0; i < 6; i++) sceGxmSetUniformDataF(vb, pc_l[i], 0, 4, du2->l + 4 * i);
-        for (int i = 0; i < 7; i++) sceGxmSetUniformDataF(vb, pc_k[i], 0, 4, du2->k + 4 * i);
-        sceGxmSetUniformDataF(vb, pc_par, 0, 4, du2->par);
-        sceGxmSetUniformDataF(vb, pc_xf, 0, 4, du2->xf);
-        sceGxmSetUniformDataF(vb, pc_skin, 0, 4, dr_sub->skin);
-        sceGxmSetUniformDataF(vb, pc_env, 0, 4, du2->env);
-        sceGxmSetUniformDataF(vb, pc_clip, 0, 4, dr_sub->clip);
-        sceGxmSetUniformDataF(vb, pc_pal, 0, (unsigned)(16 * dr_sub->nmat), dr_sub->pal);
+        const SceGxmProgramParameter *const *q = pcq[dr_char - 1];
+        sceGxmSetUniformDataF(vb, q[0], 0, 2, sc);
+        for (int i = 0; i < 4; i++) sceGxmSetUniformDataF(vb, q[1 + i], 0, 4, du2->m + 4 * i);
+        for (int i = 0; i < 6; i++) sceGxmSetUniformDataF(vb, q[5 + i], 0, 4, du2->l + 4 * i);
+        for (int i = 0; i < 7; i++) sceGxmSetUniformDataF(vb, q[11 + i], 0, 4, du2->k + 4 * i);
+        sceGxmSetUniformDataF(vb, q[18], 0, 4, du2->par);
+        sceGxmSetUniformDataF(vb, q[19], 0, 4, du2->xf);
+        sceGxmSetUniformDataF(vb, q[20], 0, 4, dr_sub->skin);
+        sceGxmSetUniformDataF(vb, q[21], 0, 4, du2->env);
+        if (dr_char == 1) sceGxmSetUniformDataF(vb, q[22], 0, 4, dr_sub->clip);
+        sceGxmSetUniformDataF(vb, pcpal[dr_char - 1], 0, (unsigned)(16 * dr_sub->nmat), dr_sub->pal);
     } else if (du2) {
         sceGxmSetUniformDataF(vb, p2_scale, 0, 2, sc);
         for (int i = 0; i < 4; i++) sceGxmSetUniformDataF(vb, p2_m[i], 0, 4, du2->m + 4 * i);
@@ -2170,11 +2189,11 @@ static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint1
     dr_rv = !du2 && !u && d->rv && vprog_r;        /* (--glyphbatch: only when be_rv_ok said so) */
     dr_atl = !du2 && !u && !dr_rv && d->atl && vprog_a;   /* (--clutatlas: only when be_atl_ok said so) */
     dr_ra = dr_rv && d->atl && vprog_ra;           /* (--glyphbatch 2: only when be_rvatl_ok said so) */
-    int native = dr_char ? 6 : du2 ? 2 : u ? 1 : dr_ra ? 7 : dr_rv ? 3 : dr_atl ? 5 : 0;
+    int native = dr_char ? (dr_char == 2 ? 8 : 6) : du2 ? 2 : u ? 1 : dr_ra ? 7 : dr_rv ? 3 : dr_atl ? 5 : 0;
     int vpc = native == 1 && dr_i32 ? 4 : native;  /* (4: u32 indices, the native program indexed by 32 bits; 6: characters,
                                                       also u32) */
     if (vp_cur != vpc) {
-        sceGxmSetVertexProgram(CTX, vpc == 7 ? vprog_ra : vpc == 6 ? vprog_c : vpc == 4 ? vprog_n32 : native == 5 ? vprog_a : native == 3 ? vprog_r :
+        sceGxmSetVertexProgram(CTX, vpc == 8 ? vprog_cs[1] : vpc == 7 ? vprog_ra : vpc == 6 ? vprog_c : vpc == 4 ? vprog_n32 : native == 5 ? vprog_a : native == 3 ? vprog_r :
                                native == 2 ? vprog_n2 : native ? vprog_n : vprog);
         vp_cur = vpc; gc.fp = NULL;
     }
@@ -2227,6 +2246,8 @@ static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint1
         f = fn;
     }
     SceGxmFragmentProgram *fp = fprog(d, d->cmask, f, native, rd);
+    SceGxmFragmentProgram *fpf = dr_char && dr_cmix ? fprog(d, d->cmask, f, 6, rd) : NULL, *fp2f = NULL;   /* (--cchar: the full
+                                                      program's, for the sub-draws that need it) */
     const SceGxmTexture *tx0 = tx;                 /* (the texture as the uber shader samples it) */
     {   /* --texfilt: the sampler's bilinear (V_FLH) on a copy of the control words; V_FL4 point taps of level 0 */
         int p8v, fl = tf_mode(d, &p8v);
@@ -2319,6 +2340,7 @@ static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint1
         }
         if (!p2rd) f2 = fs_for(variant_of(d, at, 0, cm2));
         fp2 = fprog(d, cm2, f2, native, p2rd || (d->date && !is_uber(f2)));
+        if (dr_cmix) fp2f = fprog(d, cm2, f2, 6, p2rd || (d->date && !is_uber(f2)));   /* (--cchar: the full program's) */
         cnt_tp[p2rd ? 0 : 1]++;
     } else if (d->pass2 && !op) cnt_tp[3]++;
     if (nrun > 1) cnt_runs += (uint64_t)(nrun - 1);
@@ -2339,8 +2361,14 @@ static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint1
     if (dr_char) {                                 /* --cchar: the sub-draws, each with its palette (pass 1 of all, then
                                                       the alpha test's second pass of all) */
         const uint8_t *ixb = (const uint8_t *)id;
+        const int small = dr_char;                 /* (the batch's program: 2 small, 1 full) */
         for (int pass = 0; pass < (fp2 ? 2 : 1); pass++) {
             const Fs *ff = pass ? f2 : f;
+            if (dr_char != small) {                /* (the batch's program again after a full one) */
+                dr_char = small;
+                sceGxmSetVertexProgram(CTX, vprog_cs[small - 1]);
+                vp_cur = small == 2 ? 8 : 6;
+            }
             if (pass) {
                 gc_fp(fp2);
                 if (tp == 8) gc_depth(SCE_GXM_DEPTH_FUNC_NEVER, d->pass2 != 1 ? SCE_GXM_DEPTH_WRITE_DISABLED : zw);
@@ -2354,6 +2382,14 @@ static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint1
                 const BeCharSub *sb = &dr_subs[k];
                 if (!sb->ni || sb->nmat <= 0 || sb->nmat > BE_CHAR_MAXMAT || sb->i0 + sb->ni > (uint32_t)n) continue;
                 dr_sub = sb;
+                int want = small == 2 && !CC_FULL(sb) ? 2 : 1;
+                if (want != dr_char && (want == 2 || (pass ? fp2f : fpf))) {   /* (the full / small program for this one) */
+                    dr_char = want;
+                    sceGxmSetVertexProgram(CTX, vprog_cs[want - 1]);
+                    vp_cur = want == 2 ? 8 : 6;
+                    gc_fp(want == 2 ? (pass ? fp2 : fp) : (pass ? fp2f : fpf));
+                }
+                if (want == 1) cnt_cc_full++;
                 set_uniforms(d, pass ? at : d->atest, ff, NULL);
                 if (sb->cull) {                    /* (--nchar 3: window coordinates are GS coordinates, y down: a positive
                                                       shoelace area is clockwise on the screen; --ccull 2 the other way) */
@@ -2508,7 +2544,12 @@ void be_draw_char(const BeDraw *d, const BeNative2 *u, const VtxC *arena_v, cons
     if (!vprog_c || ni <= 0 || nsub <= 0 || !arena_v) return;
     BeDraw dd = *d;
     dd.nrun = 0; dd.run = NULL;                    /* (a character batch has no runs: no soft boundaries in it) */
-    du2 = u; dr_char = 1; dr_subs = sub; dr_nsub = nsub; dr_i32 = 1;
+    /* the small program unless a sub-draw has more than 12 matrices or the drop rule: those switch to the full one in
+       draw_any_'s sub-draw loop (the passes' order kept: pass 1 of all, then pass 2 of all) */
+    dr_cmix = 0;
+    if (vprog_cs[1])
+        for (int k = 0; k < nsub; k++) if (CC_FULL(&sub[k])) { dr_cmix = 1; break; }
+    du2 = u; dr_char = vprog_cs[1] ? 2 : 1; dr_subs = sub; dr_nsub = nsub; dr_i32 = 1;
     draw_any(&dd, arena_v, 0, (const uint16_t *)(const void *)idx, ni, NULL, 3);
     du2 = NULL; dr_char = 0; dr_subs = NULL; dr_nsub = 0; dr_i32 = 0;
     cnt_cc_draws++;
@@ -2696,8 +2737,9 @@ void be_stats(void)
     }
     if (cnt_pal_set) LOG("GPU sceGxm --hwpal: palettes written %llu (given new memory %llu)\n",
                          (unsigned long long)cnt_pal_set, (unsigned long long)cnt_pal_orphan);
-    if (cnt_cc_draws) LOG("GPU sceGxm --cchar: %llu character batches, %llu sub-draws, %llu arena waits\n",
-                          (unsigned long long)cnt_cc_draws, (unsigned long long)cnt_cc_subs, (unsigned long long)cnt_cc_waits);
+    if (cnt_cc_draws) LOG("GPU sceGxm --cchar: %llu character batches, %llu sub-draws (with the full program: %llu), %llu arena waits\n",
+                          (unsigned long long)cnt_cc_draws, (unsigned long long)cnt_cc_subs, (unsigned long long)cnt_cc_full,
+                          (unsigned long long)cnt_cc_waits);
     if (st_on > 0) LOG("GPU sceGxm --dstencil: draws without the stencil %llu, set 1 %llu, set 0 %llu, tested %llu\n",
                        (unsigned long long)cnt_sten[0], (unsigned long long)cnt_sten[1], (unsigned long long)cnt_sten[2],
                        (unsigned long long)cnt_sten[3]);
