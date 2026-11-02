@@ -48,9 +48,11 @@
 #define FF12_DEF_TEXGEN       1    /* the Vita: 1 (uiupload: the stamps replace the VIF1 byte compare of unchanged uploads;
                                      host --texgen 2 checker: 0 mismatches over golden 5 / menu; device A/B in UIUPLOAD.md) */
 #define FF12_DEF_TEXGENVERIFY 0    /* --texgenverify N: every Nth stamped skip compared anyway (a check switch: off on the Vita) */
+#define FF12_DEF_DIRECT0      1    /* --direct0 (uiupload: empty-tag DIRECTs dropped on the VIF1 side; exact; g5 hallway 82.7 -> 83.2 %) */
 #else
 #define FF12_DEF_TEXGEN       0
 #define FF12_DEF_TEXGENVERIFY 64
+#define FF12_DEF_DIRECT0      0
 #endif
 #define FF12_DEF_SHUFFLE      2    /* --shuffle      FF12_SHUFFLE */
 #define FF12_DEF_ZALWAYS      1    /* --zalways      FF12_ZALWAYS */

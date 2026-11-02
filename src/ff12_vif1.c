@@ -14,6 +14,7 @@
 #endif
 #include <stddef.h>
 #include "hle.h"
+#include "ff12_defaults.h"
 #include "ff12_hot.h"
 #include "hle_prof.h"
 #include "ff12_gs.h"
@@ -1057,7 +1058,7 @@ static int nseg;
 /* --direct0 1 (uiupload, default 0; exact): a one-quadword DIRECT holding an empty GIF tag (NLOOP 0, EOP, no PRE) while
    PATH2 is between packets is dropped on the VIF1 side - no intake scan, no hand-off, no GS-side record (golden 3
    cutscene: 250 of 838 DIRECTs a present). The GS model's state after such a tag is the state before it */
-int ff12_direct0 = 0;
+int ff12_direct0 = FF12_DEF_DIRECT0;
 uint64_t ff12_direct0_n;
 const uint8_t *ff12_direct_buf, *ff12_direct_src;      /* the DIRECT data in progress, and where it came from */
 extern ptrdiff_t ff12_gfx_src_delta;                   /* (pack_main.c) */
