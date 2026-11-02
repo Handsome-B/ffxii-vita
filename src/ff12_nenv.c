@@ -791,6 +791,7 @@ static void draw_item(const NenvItem *it, const BeNative *u)
     if (strip < 0) { const char *e = getenv("FF12_NENV_STRIP"); strip = e && atoi(e); }
     if (!strip && ff12_b2_live && ff12_b2_cenv(u, ref, nref, nv, ni, prim0, primN, ext, it->ntex)) { vs[V_B2]++; return; }
     vs[V_STRIP]++;                                 /* strip by strip through the GS model: its registers first */
+    if (!m->v) { void ff12_cenv_novert(void); ff12_cenv_novert(); return; }   /* (the Vita keeps no vertices here) */
     ad(0x1b, it->prmode); ad(0x47, it->test); ad(0x42, it->alpha); ad(0x08, it->clamp);
     if (it->ntex) ad(0x06, it->tex0);
     ad_send();

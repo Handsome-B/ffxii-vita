@@ -672,6 +672,7 @@ FF12_HOT void ff12_vif1_cenv(const CenvRec *r)
         else ff12_cenv_cnt[CC_FB_B2]++;
     }
     ff12_cenv_cnt[CC_ITEMS_STRIP]++;               /* strip by strip, as run_vs hands them on */
+    if (!m->v) { void ff12_cenv_novert(void); ff12_cenv_novert(); return; }   /* (the Vita keeps no vertices here) */
     if (r->pad && !(r->pad & CENV_NTEX_CHECK)) ff12_cenv_cnt[CC_NTEX_LOST]++;   /* (--cenvn: its upload was cut) */
     for (uint32_t k = 0; k < m->nb; k++) {
         if (!drawn[k]) continue;

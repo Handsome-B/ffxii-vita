@@ -2515,7 +2515,9 @@ static void tp_probe(void)
         {2, 1, BF_DST_ALPHA, BF_INV_DST_ALPHA, BE_ADD, 15, 7, 128, 0},
     };
     enum { W = 256 };
-    static uint32_t px[W * W], pa[W * W], pb[W * W];
+    static uint32_t *px, *pa, *pb;                 /* (heap 2026-11-01: allocated by the probe, was 768 KB static) */
+    if (!px) px = malloc(W * W * 4), pa = malloc(W * W * 4), pb = malloc(W * W * 4);
+    if (!px || !pa || !pb) { LOG("TPPROBE: no memory\n"); return; }
     BeRt *ra = be_rt_new(W, W), *rb = be_rt_new(W, W);
     for (int i = 0; i < W * W; i++) {
         uint32_t x = (uint32_t)(i % W), y = (uint32_t)(i / W);

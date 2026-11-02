@@ -980,6 +980,12 @@ int ff12_cenv_gfx(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n)
 uint64_t ff12_cenv_cnt[CC_N];
 static CenvMesh vmesh[CENV_MAX_ID];
 static void *vmem[CENV_MAX_ID];
+void ff12_cenv_novert(void)
+{
+    static unsigned n;
+    if (n++ < 10) LOG("CENV f%llu: a mesh drawn strip by strip (B2 refused it) has no vertices on the VIF1 side: not drawn "
+                      "(heap: the Vita keeps them on the GS side only)\n", (unsigned long long)hle_frame);
+}
 const CenvMesh *ff12_cenv_mesh(uint32_t id) { return id < CENV_MAX_ID && vmem[id] ? &vmesh[id] : NULL; }
 extern int ff12_gs_fwd, ff12_b2_live;
 void ff12_b2_sync(void);
@@ -1017,7 +1023,15 @@ void ff12_cenv_vif(const CenvRec *r)
     const CenvStrip *s = (const CenvStrip *)(p + r->nb * sizeof *b);
     const VtxN *v = (const VtxN *)((const uint8_t *)s + r->ns * sizeof *s);
     const uint16_t *ix = (const uint16_t *)(v + r->nv);
-    size_t keep = r->nb * sizeof *b + r->ns * sizeof *s + r->nv * sizeof *v;   /* (the VIF1 side keeps all but the indices) */
+#ifdef HLE_VITA
+    /* heap 2026-11-01: with B2 live the VIF1 side draws from ids (kind 3) and the GS side keeps the vertices (the GPU
+       arena), so the VIF1 side keeps only the batches and strips; its strip-by-strip path (B2 refused: 0 on every
+       golden, zone 2053, menu, party) then has no vertices and draws nothing ("CENV: ... no vertices" in the log) */
+    int keep_v = !ff12_b2_live || ff12_cenv_mode() == 2;
+#else
+    int keep_v = 1;
+#endif
+    size_t keep = r->nb * sizeof *b + r->ns * sizeof *s + (keep_v ? r->nv * sizeof *v : 0);   /* (not the indices) */
     free(vmem[r->id]);
     vmem[r->id] = malloc(keep);
     if (!vmem[r->id]) { LOG("CENV: no memory for a mesh (%zu bytes)\n", keep); return; }
@@ -1027,7 +1041,7 @@ void ff12_cenv_vif(const CenvRec *r)
     m->cl = r->cl; m->wl = r->wl;
     m->b = (const CenvBatch *)vmem[r->id];
     m->s = (const CenvStrip *)(m->b + r->nb);
-    m->v = (const VtxN *)(m->s + r->ns);
+    m->v = keep_v ? (const VtxN *)(m->s + r->ns) : NULL;
     if (!ff12_b2_live) return;                     /* (kind 3 is B2's: without it the GS side never draws from ids) */
     uint32_t nb = (uint32_t)((sizeof(CenvGsDef) + 8u * r->nb + r->nv * sizeof(VtxN) + 2u * r->ni + 15u) & ~15u);
     if (nb > gs_cap) { free(gs_buf); gs_cap = nb + 65536; gs_buf = malloc(gs_cap); if (!gs_buf) abort(); }
@@ -1045,7 +1059,8 @@ void ff12_cenv_vif(const CenvRec *r)
 
 /* --cenv 2: the strips predicted for the item (in order), compared with run_vs's calls */
 typedef struct { uint64_t prim; BeNative u; const VtxN *v; int nv; } ChkStrip;
-static ChkStrip chk_q[4096];
+#define CHK_N 4096
+static ChkStrip *chk_q;                            /* (heap 2026-11-01: allocated by the first check push; was 512 KB static) */
 int ff12_cenv_chk_n;
 static int chk_i;
 int ff12_cenv_chkw;                                /* 1: the REF's tag next, 2: its data (ff12_cenv.h: --vif1cut 32's guard) */
@@ -1061,7 +1076,8 @@ void ff12_cenv_chk_begin(uint32_t qwc)
 }
 void ff12_cenv_chk_push(uint64_t prim, const BeNative *u, const VtxN *v, int nv)
 {
-    if (ff12_cenv_chk_n >= (int)(sizeof chk_q / sizeof chk_q[0])) return;
+    if (!chk_q && !(chk_q = malloc(CHK_N * sizeof *chk_q))) return;
+    if (ff12_cenv_chk_n >= CHK_N) return;
     ChkStrip *c = &chk_q[ff12_cenv_chk_n++];
     c->prim = prim; c->u = *u; c->v = v; c->nv = nv;
 }

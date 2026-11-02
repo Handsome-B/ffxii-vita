@@ -308,7 +308,8 @@ static void gs_frame_dump(uint64_t frame)
     if (!logged++) LOG("GS display: PMODE %llx DISPFB %llx DISPLAY %llx FRAME_1 %llx\n", (unsigned long long)pmode,
                        (unsigned long long)ff12_dispfb, (unsigned long long)ff12_display,
                        (unsigned long long)gs_regs.frame[0]);
-    static uint8_t rgb[1024 * 1024 * 3];
+    static uint8_t *rgb;                           /* (heap 2026-11-01: allocated by the first dump, was 3 MB static) */
+    if (!rgb && !(rgb = malloc(1024 * 1024 * 3))) return;
     int w, h;
     int have = gs_display_rgb(rgb, 1024, 1024, &w, &h);
     char path[320];
@@ -509,7 +510,9 @@ int hle_pack_display(const uint8_t **rgb, int *w, int *h)
     if (ff12_b2_live && !ff12_gs_fwd) ff12_b2_sync();
     ff12_gs_ev++;
     PZ_SCOPE(disp);
-    static uint8_t buf[640 * 512 * 3];
+    static uint8_t *buf;                           /* (heap 2026-11-01: allocated by the first call, was 960 KB static: the
+                                                      Vita calls it only when the GPU has no target for DISPFB) */
+    if (!buf && !(buf = malloc(640 * 512 * 3))) return 0;
     extern uint64_t gs_fbp_pixels[512];
     extern int gs_raster;
     ff12_live_display = 1;
@@ -654,7 +657,7 @@ int ff12_storelag = 3;                             /* licboard 2026-11-01: Vita 
 int ff12_storelag = 0;
 #endif                                             /* --storelag N (licboard; vita/ff12_gfxq.c) */
 int ff12_gfxq_spin = 2000;                         /* --gfxspin N (vita/ff12_gfxq.c): the VIF1 thread's spins before it sleeps */
-int ff12_gfxq_kb = 16384;                          /* --gfxqkb N (vita/ff12_gfxq.c): the game -> VIF1 ring */
+int ff12_gfxq_kb = 8192;                            /* --gfxqkb N (vita/ff12_gfxq.c): the game -> VIF1 ring */
 int ff12_gfxq_batch = FF12_DEF_GFXBATCH;                            /* --gfxbatch (vita/ff12_gfxq.c) */
 int ff12_gq_ahead = 2;                                             /* --gqahead N (crowd2; vita/ff12_gfxq.c GQ_AHEAD: presents the game may queue) */
 int ff12_gfxq_put(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n) __attribute__((weak));
@@ -776,8 +779,9 @@ void ff12_frame_block(uint64_t prev, uint64_t frame)
     {   /* debug: FF12_DISP_TRACE=<first>: per frame, the displayed buffer and its copyright row on the GPU */
         static long long dt = -2;
         if (dt == -2) { const char *e = getenv("FF12_DISP_TRACE"); dt = e ? atoll(e) : -1; }
-        if (dt >= 0 && (long long)hle_frame >= dt && (long long)hle_frame < dt + 24 && ff12_gpu_on) {
-            static uint8_t rgb[512 * 448 * 3];
+        static uint8_t *rgb;                       /* (heap 2026-11-01: allocated here, was 672 KB static) */
+        if (dt >= 0 && (long long)hle_frame >= dt && (long long)hle_frame < dt + 24 && ff12_gpu_on &&
+            (rgb || (rgb = malloc(512 * 448 * 3)))) {
             uint64_t pm = hle_mem_read(NULL, 0x12000000u, 8);
             uint64_t d1 = hle_mem_read(NULL, 0x12000070u, 8), d2 = hle_mem_read(NULL, 0x12000090u, 8);
             long s1 = -1, s2 = -1;

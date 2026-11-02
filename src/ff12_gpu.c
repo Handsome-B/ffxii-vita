@@ -4608,7 +4608,12 @@ static CsTex *ct_use(uint32_t id, uint64_t ta)
             }
         if (t->amin > t->amax) { t->amin = 0; t->amax = 255; }
 #ifdef HLE_VITA
-        if (t->hw && !be_tex_pal(t->tex, pal)) {   /* (no palette memory: back to L8 and the shader's lookup) */
+        int pal_ok = !t->hw || be_tex_pal(t->tex, pal);
+        if (!pal_ok && !t->px) {                   /* (no copy to make an L8 from: drawn as it is) */
+            static unsigned n;
+            if (n++ < 10) LOG("CENVN f%llu: no palette memory for a native env texture: its old palette stays\n",
+                              (unsigned long long)hle_frame);
+        } else if (!pal_ok) {                      /* (no palette memory: back to L8 and the shader's lookup) */
             be_tex_free(t->tex);
             t->hw = 0;
             t->tex = ff12_envmip > 0 ? ct_tex_mip(t->tw, t->th, BE_L8, t->px) : be_tex_new(t->tw, t->th, BE_L8, t->px);
@@ -4785,6 +4790,9 @@ static void ct_def(const CenvTexDef *g)
             t->hw = be_hwpal_on();
             t->tex = ff12_envmip > 0 ? ct_tex_mip(t->tw, t->th, t->hw ? BE_P8 : BE_L8, t->px)
                                      : be_tex_new(t->tw, t->th, t->hw ? BE_P8 : BE_L8, t->px);
+            /* heap 2026-11-01: a P8 texture holds the indices itself, its palette is set by be_tex_pal: the CPU copy
+               is kept only for the diagnostics that read it (--envdiag 5, --cenvn 2) */
+            if (t->hw && be_tex_ok(t->tex) && ff12_envdiag != 5 && ff12_cenvn_mode() != 2) { free(t->px); t->px = NULL; }
 #else
             t->tex = be_tex_new(t->tw, t->th, BE_L8, t->px);
 #endif

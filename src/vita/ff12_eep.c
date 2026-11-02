@@ -92,7 +92,8 @@ static void take(void)
 
 /* ------------------------------------------------------------------ addresses -> function starts (at the window's end) */
 #define HC 16384u
-static uint32_t hc_key[HC], hc_val[HC];           /* address + 1 -> function start (0: unknown) */
+static uint32_t *hc_key, *hc_val;                  /* HC: address + 1 -> function start (0: unknown); (heap 2026-11-01:
+                                                      these and agg allocated with the samples at the first window) */
 static rc_fn lookup(uint32_t a)
 {
     if (a - rc_overlay_lo < rc_overlay_hi - rc_overlay_lo) {
@@ -111,7 +112,7 @@ static uint32_t fn_of(uint32_t a)
     uint32_t f = 0;
     for (uint32_t b = a & ~3u, n = 0; n < 0x4000u && b >= 0x00100000u; b -= 4, n++)   /* back to its start (64 KB) */
         if (lookup(b)) { f = b; break; }
-    if (hc_key[h] && hc_key[h] != k) memset(hc_key, 0, sizeof hc_key);   /* (full: start again) */
+    if (hc_key[h] && hc_key[h] != k) memset(hc_key, 0, HC * sizeof *hc_key);   /* (full: start again) */
     hc_key[h] = k;
     hc_val[h] = f;
     return f;
@@ -131,7 +132,7 @@ static const char *const in_name[NIN] = {"none", "syscall", "interrupt handler",
 static int inside_of(const Smp *s) { return s->wait ? 6 + (s->wait & 3) : s->zone; }
 typedef struct { uint32_t key, n, nra, incl, cal[4], caln[4]; uint16_t in[NIN]; } Agg;
 #define AC 8192u
-static Agg agg[AC];
+static Agg *agg;
 static Agg *agg_of(uint32_t key)
 {
     uint32_t h = (key * 2654435761u) >> 19;
@@ -149,7 +150,7 @@ static void name_of(uint32_t key, char *b, size_t n)
 
 static void report(void)
 {
-    memset(agg, 0, sizeof agg);
+    memset(agg, 0, AC * sizeof *agg);
     int nz[8] = {0}, nw[4] = {0}, nintr = 0, nloop = 0, nbyra = 0, nunk = 0, ndepth = 0, nin[NIN] = {0}, nin_g[NIN] = {0};
     int rootn[NROOT], rooti[NROOT], tidn[17] = {0};
     memset(rootn, 0, sizeof rootn); memset(rooti, 0, sizeof rooti);
@@ -395,7 +396,8 @@ void ff12_eep_open(long long from)
     if (ff12_eep_hz <= 0) return;
     if (!smp) {
         smp = (Smp *)malloc(sizeof(Smp) * EEP_MAX);
-        if (!smp) { LOG("--eeprof: no memory for %u samples\n", (unsigned)EEP_MAX); ff12_eep_hz = 0; return; }
+        hc_key = calloc(HC, 4), hc_val = calloc(HC, 4), agg = calloc(AC, sizeof *agg);
+        if (!smp || !hc_key || !hc_val || !agg) { LOG("--eeprof: no memory for %u samples\n", (unsigned)EEP_MAX); ff12_eep_hz = 0; return; }
         th = sceKernelCreateThread("ff12_eeprof", eep_main, 0x40, 0x10000, 0, SCE_KERNEL_CPU_MASK_USER_1, NULL);
         if (th < 0 || sceKernelStartThread(th, 0, NULL) < 0) {
             LOG("--eeprof: no sampler thread (%08x)\n", (unsigned)th);

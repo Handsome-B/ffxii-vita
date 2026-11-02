@@ -3807,12 +3807,18 @@ static void put_pixel(int ctxt, uint32_t prim, int x, int y, uint32_t z, int r, 
                     (unsigned long long)gs_regs.alpha[ctxt]);
     if (fwrite_) gs_fbp_pixels[fr & 511]++;
     { int ps = pst_slot(); pst[ps].drawn++; pst[ps].osum += r + g + b;
+#ifndef HLE_VITA                                   /* (heap 2026-11-01: the owner map is host debug, 448 KB) */
       if (fwrite_ && ((te >> 16) & 1) && ((fr & 511) == 0 || (fr & 511) == 0x70) && x >= 0 && x < 512 && y >= 0 && y < 448)
-          gs_owner[(fr & 511) ? 1 : 0][y * 512 + x] = (uint8_t)(ps + 1); }
+          gs_owner[(fr & 511) ? 1 : 0][y * 512 + x] = (uint8_t)(ps + 1);
+#endif
+    }
 }
 
 /* debug: the program (pst slot + 1) that last wrote each pixel of the two draw buffers, as colours; the legend is
    ff12_prog_stats_dump's order (slot k = colour k + 1) */
+#ifdef HLE_VITA
+void gs_owner_rgb(uint8_t *rgb, int buf) { (void)buf; memset(rgb, 0, 512 * 448 * 3); }
+#else
 uint8_t gs_owner[2][512 * 448];
 void gs_owner_rgb(uint8_t *rgb, int buf)
 {
@@ -3826,6 +3832,7 @@ void gs_owner_rgb(uint8_t *rgb, int buf)
     }
     memset(gs_owner[buf], 0, sizeof gs_owner[buf]);
 }
+#endif
 
 static float edge(float ax, float ay, float bx, float by, float px, float py)
 {

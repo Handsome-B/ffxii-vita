@@ -14,6 +14,7 @@
  *      Lines "NATX check fn_<addr> ..." for the first differences, and at exit "NATX (--natx 2): checked X, DIFFERENT Y".
  * Without the generated unit (no natives in pack.toml) this module is inert. */
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include "hle.h"
 #include "ff12_defaults.h"
@@ -25,12 +26,12 @@ static uint64_t n_checked, n_diff, n_unchk, n_ovf;
 
 #define UNDO_MAX 65536
 typedef struct { uint32_t a; uint8_t n; uint8_t old[16]; } Undo;
-static Undo undo[UNDO_MAX];
+static Undo *undo;                                 /* (heap 2026-11-01: allocated by the first check, was 2.5 MB static) */
 static int nundo, undo_ovf;
 
 void ff12_nat_undo(R5900Ctx *c, uint32_t a, unsigned n)
 {
-    if (nundo >= UNDO_MAX) { undo_ovf = 1; return; }
+    if (!undo || nundo >= UNDO_MAX) { undo_ovf = 1; return; }
     Undo *u = &undo[nundo++];
     u->a = a;
     u->n = (uint8_t)n;
@@ -39,7 +40,7 @@ void ff12_nat_undo(R5900Ctx *c, uint32_t a, unsigned n)
 
 static R5900Ctx c0, cn;
 static uint8_t vm0[4096], vmn[4096];
-static uint8_t newb[UNDO_MAX][16];
+static uint8_t (*newb)[16];
 
 /* the register context without the host pointers (ram, ram_mask) */
 static int ctx_diff(const R5900Ctx *a, const R5900Ctx *b, char *why, size_t wn)
@@ -66,6 +67,10 @@ static int ctx_diff(const R5900Ctx *a, const R5900Ctx *b, char *why, size_t wn)
 void ff12_nat_check(R5900Ctx *c, uint32_t addr, int leaf, void (*nat)(R5900Ctx *), void (*guest)(R5900Ctx *))
 {
     if (!leaf) { n_unchk++; guest(c); return; }
+    if (!undo) {
+        undo = malloc(UNDO_MAX * sizeof *undo), newb = malloc(UNDO_MAX * sizeof *newb);
+        if (!undo || !newb) { free(undo); free(newb); undo = NULL; newb = NULL; n_unchk++; guest(c); return; }
+    }
     c0 = *c;
     if (rt_vu0_mem) memcpy(vm0, rt_vu0_mem, 4096);
     nundo = 0;

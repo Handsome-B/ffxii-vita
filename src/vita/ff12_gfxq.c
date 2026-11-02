@@ -33,7 +33,9 @@
 #include "ff12_cenv.h"
 #include "ff12_texgen.h"
 
-#define Q_BYTES (16u << 20)                        /* a ring's bytes (the game's ring: --gfxqkb) */
+#define Q_BYTES (8u << 20)                         /* a ring's bytes (the game's ring: --gfxqkb). heap 2026-11-01: was 16 MB
+                                                      each (32 MB of the newlib heap); device V1MEM peaks in flight 4.1 MB
+                                                      (ring 1) / 4.3 MB (ring 2) on goldens 2-5 with GQ_AHEAD 2 */
 #define Q_CHUNK (256u << 10)                       /* data bytes per record at most */
 extern int ff12_gq_ahead;                          /* --gqahead N (pack_main.c; default 2) */
 #define GQ_AHEAD ff12_gq_ahead                     /* presents the game may queue before it waits */

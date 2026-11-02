@@ -207,6 +207,10 @@ static void ent_free(Ent *e)
     memset(e, 0, sizeof *e);
     e->prev = e->next = -1;
 }
+/* heap 2026-11-01: while the Vita core's low-heap guard says the heap is low (hle_vita_heap.h), the budget is a quarter
+   (the LRU evicts down to it as uploads come); weak: the host has no guard */
+extern volatile int hle_heap_low __attribute__((weak));
+static inline size_t budget_now(void) { return &hle_heap_low && hle_heap_low ? ent_budget >> 2 : ent_budget; }
 /* the entry of this upload, or a new one (NULL: not cached); *found: it holds this upload's last data */
 FF12_HOT static Ent *ent_get(int path, const uint8_t *src, uint64_t bb, uint64_t pos, uint64_t rg, size_t len, int *found)
 {
@@ -240,7 +244,8 @@ FF12_HOT static Ent *ent_get(int path, const uint8_t *src, uint64_t bb, uint64_t
         PC(path, C_EVP)++;
         t = victim;
     }
-    while (ent_bytes + len > ent_budget) {         /* over the budget: the least recently used anywhere, if idle */
+    size_t bud = budget_now();
+    while (ent_bytes + len > bud) {                /* over the budget: the least recently used anywhere, if idle */
         Ent *o = lru_tail >= 0 ? &ents[lru_tail] : NULL;
         while (o && pinned(o)) o = o->prev >= 0 ? &ents[o->prev] : NULL;
         if (!o || now - o->lastf < IDLE_F) { PC(path, C_NOCACHE)++; return NULL; }
