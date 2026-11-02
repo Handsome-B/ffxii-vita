@@ -666,11 +666,28 @@ void ff12_b2_char(uint64_t prim, const BeNative2 *u0, uint32_t id, const float *
     uint32_t attr = (br.prmodecont & 1) ? (uint32_t)prim : (((uint32_t)br.prmode & ~7u) | (uint32_t)type);
     BKey kr, kn;
     key_of(&kr, attr, ctxt);
+#ifndef HLE_VITA
+    {   /* debug FF12_B2CDBG=from:to: each kind-4 call (chars: compare --nchar 1 / 3) */
+        static long long f0 = -2, f1;
+        if (f0 == -2) { const char *e = getenv("FF12_B2CDBG"); f0 = -1; if (e) { f0 = atoll(e); const char *q = strchr(e, ':'); f1 = q ? atoll(q + 1) : f0 + 2; } }
+        if (f0 >= 0 && (long long)hle_frame >= f0 && (long long)hle_frame < f1) {
+            uint64_t hp = 0xCBF29CE484222325ull, hu = hp, hk = hp;
+            for (int i = 0; i < 16 * (nmat & 0xFF); i++) { uint32_t w; memcpy(&w, pal + i, 4); hp = (hp ^ w) * 0x100000001B3ull; }
+            for (size_t i = 0; i < sizeof *u0 / 4; i++) { uint32_t w; memcpy(&w, (const uint32_t *)u0 + i, 4); hu = (hu ^ w) * 0x100000001B3ull; }
+            for (size_t i = 0; i < sizeof kr / 4; i++) { uint32_t w; memcpy(&w, (const uint32_t *)&kr + i, 4); hk = (hk ^ w) * 0x100000001B3ull; }
+            LOG("B2CDBG f%llu prim %llx nv %u ni %u nmat %d skin %g %g %g %g ntex %u pal %016llx u %016llx key %016llx frame %llx\n",
+                (unsigned long long)hle_frame, (unsigned long long)prim, nv, ni, nmat, (double)skin[0], (double)skin[1], (double)skin[2],
+                (double)skin[3], ntex, (unsigned long long)hp, (unsigned long long)hu, (unsigned long long)hk, (unsigned long long)br.frame[ctxt]);
+        }
+    }
+#endif
     kn = kr;
     int norm = ff12_gpu_keynorm_on();
     if (norm) key_norm(&kn);
     if (b2_check && !ff12_gs_fwd) check_key(&kr, attr, ctxt);
     BeNative2 u = *u0;
+    int cull = (nmat >> 8) & 3;                    /* (--nchar 3: the sub-draw's GPU back-face cull, ff12_gpu_be.h BeCharSub) */
+    nmat &= 0xFF;
     int zpsm = (int)((kn.zbuf >> 24) & 15) | 0x30;
     u.xf[0] = (float)(br.xyoffset[ctxt] & 0xFFFF) / 16.0f;
     u.xf[1] = (float)((br.xyoffset[ctxt] >> 32) & 0xFFFF) / 16.0f;
@@ -703,7 +720,7 @@ void ff12_b2_char(uint64_t prim, const BeNative2 *u0, uint32_t id, const float *
     pb.kr = kr;
     pb.last_prim = prim;
     CcSub *sb = &psub[pnsub++];
-    sb->id = id; sb->nmat = (uint32_t)nmat; sb->pal = pnpal; sb->ni = ni;
+    sb->id = id; sb->nmat = (uint32_t)nmat | (uint32_t)cull << 8; sb->pal = pnpal; sb->ni = ni;
     memcpy(sb->skin, skin, sizeof sb->skin);
     memcpy(ppal + pnpal, pal, 64u * (uint32_t)nmat);
     pnpal += 16u * (uint32_t)nmat;

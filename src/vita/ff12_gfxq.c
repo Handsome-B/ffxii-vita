@@ -32,6 +32,7 @@
 #include "ff12_eep.h"
 #include "ff12_cenv.h"
 #include "ff12_texgen.h"
+#include "ff12_prod.h"
 
 #define Q_BYTES (8u << 20)                         /* a ring's bytes (the game's ring: --gfxqkb). heap 2026-11-01: was 16 MB
                                                       each (32 MB of the newlib heap); device V1MEM peaks in flight 4.1 MB
@@ -448,6 +449,7 @@ FF12_HOT static int vif_main(SceSize args, void *argp)
         case R_DATA: {                             /* (the data's EE address: a key for --intake 2) */
             extern ptrdiff_t ff12_gfx_src_delta;
             ff12_gfx_src_delta = (ptrdiff_t)((intptr_t)r->b - (intptr_t)(r + 1));
+            ff12_prod_v = (uint8_t)(r->a >> 16);   /* (census2: the producer, ff12_prod.h) */
             if (r->pad) ff12_chunk_cur(r->pad, (const uint8_t *)(r + 1), r->nb);   /* (--vif1fast: its content) */
             ff12_tg_rseq = r->a & TG_A_REF ? (uint32_t)r->frame + 2u : 0;   /* (--texgen: REF'd, read in that vblank) */
             ff12_gfx_do((int)(r->a & 0xFF), NULL, (const uint8_t *)(r + 1), r->nb / 16, r->frame);
@@ -457,7 +459,7 @@ FF12_HOT static int vif_main(SceSize args, void *argp)
             break;
         }
         case R_TAG: ff12_gfx_do((int)r->a, (const uint8_t *)(r + 1), NULL, 0, r->frame); break;
-        case R_CENV: ff12_cenv_do(r + 1, r->nb, r->frame); break;
+        case R_CENV: ff12_prod_v = (uint8_t)(r->a >> 16); ff12_cenv_do(r + 1, r->nb, r->frame); break;
         case R_PRESENT:
             if (ff12_v1p_act) ff12_v1p_switch(V1P_FRAME);
             if (ff12_b2_live) ff12_b2_sync();      /* --b2: the queued batch before the present */
@@ -476,10 +478,11 @@ FF12_HOT static int vif_main(SceSize args, void *argp)
                 const Item *it = (const Item *)((const uint8_t *)(r + 1) + o);
                 const uint8_t *d = (const uint8_t *)(it + 1);
                 if (it->kind == R_TAG) ff12_gfx_do((int)it->a, d, NULL, 0, it->frame);
-                else if (it->kind == R_CENV) ff12_cenv_do(d, it->nb, it->frame);
+                else if (it->kind == R_CENV) { ff12_prod_v = (uint8_t)(it->a >> 16); ff12_cenv_do(d, it->nb, it->frame); }
                 else {                             /* (the data's EE address, as R_DATA's: the --intake 2 key) */
                     extern ptrdiff_t ff12_gfx_src_delta;
                     ff12_gfx_src_delta = (ptrdiff_t)((intptr_t)it->b - (intptr_t)d);
+                    ff12_prod_v = (uint8_t)(it->a >> 16);   /* (census2) */
                     if (it->pad) ff12_chunk_cur(it->pad, d, it->nb);
                     ff12_tg_rseq = it->a & TG_A_REF ? (uint32_t)it->frame + 2u : 0;
                     ff12_gfx_do((int)(it->a & 0xFF), NULL, d, it->nb / 16, it->frame);
@@ -645,7 +648,8 @@ int ff12_gfxq_put(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n)
     }
     static int tg = -1;                            /* --texgen: REF'd data marked (their read stamp: the record's vblank) */
     if (tg < 0) tg = ff12_texgen_on() > 0;
-    uint32_t ca = (uint32_t)ch | (tg && hle_pack_gfx_ref ? TG_A_REF : 0u);
+    uint32_t ca = (uint32_t)ch | (tg && hle_pack_gfx_ref ? TG_A_REF : 0u) | (uint32_t)ff12_prod_g << 16;   /* (census2: the
+                                                      producer in bits 16-23; the consumers take a & 0xFF, a & TG_A_REF) */
     while (n) {
         uint32_t k = n < Q_CHUNK / 16 ? n : Q_CHUNK / 16;
         uint8_t *bd = bat_item(&q1, &b1, R_DATA, ca, 16 * k, (uint64_t)(uintptr_t)data, hle_frame);
@@ -677,10 +681,10 @@ int ff12_gfxq_put(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n)
 int ff12_gfxq_cenv(const void *rec, uint32_t nb)
 {
     if (!ff12_gfxq_on || !started) return 0;
-    uint8_t *bd = bat_item(&q1, &b1, R_CENV, 0, nb, 0, hle_frame);
+    uint8_t *bd = bat_item(&q1, &b1, R_CENV, (uint32_t)ff12_prod_g << 16, nb, 0, hle_frame);   /* (census2: producer) */
     if (bd) { memcpy(bd, rec, nb); return 1; }
     Rec *r = q_reserve(&q1, rec_bytes(nb));
-    r->kind = R_CENV; r->a = 0; r->nb = nb; r->frame = hle_frame; r->b = 0;
+    r->kind = R_CENV; r->a = (uint32_t)ff12_prod_g << 16; r->nb = nb; r->frame = hle_frame; r->b = 0;
     memcpy(r + 1, rec, nb);
     q_publish(&q1, rec_bytes(nb));
     return 1;

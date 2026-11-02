@@ -270,7 +270,7 @@ static const SceGxmProgramParameter *p2_scale, *p2_m[4], *p2_l[6], *p2_k[7], *p2
 static const BeNative2 *du2;                       /* draw_any's render-mode-2 uniforms (its batch) */
 static SceGxmProgram *vsc_prog;                    /* --cchar: the character vertex shader (NULL: none) */
 static SceGxmVertexProgram *vprog_c;               /* (its stream indexed by 32 bits: the character arena) */
-static const SceGxmProgramParameter *pc_scale, *pc_m[4], *pc_l[6], *pc_k[7], *pc_par, *pc_xf, *pc_skin, *pc_pal;
+static const SceGxmProgramParameter *pc_scale, *pc_m[4], *pc_l[6], *pc_k[7], *pc_par, *pc_xf, *pc_skin, *pc_pal, *pc_env;
 static int dr_char;                                /* draw_any's batch is a character one (be_draw_char) */
 static const BeCharSub *dr_subs, *dr_sub;          /* its sub-draws, the one whose uniforms are written */
 static int dr_nsub;
@@ -719,7 +719,7 @@ static int uf_off(const SceGxmProgram *p, const SceGxmProgramParameter *q, int c
     return memcmp(a, b, sz) ? -1 : (int)ix;
 }
 static int16_t vo_scale = -1, vo_n[8] = {-1, -1, -1, -1, -1, -1, -1, -1}, vo_2[21];   /* the vertex programs' offsets */
-static int16_t vo_c[21], vo_cpal = -1;             /* --cchar: the character program's (u_pal: its first element) */
+static int16_t vo_c[22], vo_cpal = -1;             /* --cchar: the character program's (u_pal: its first element) */
 static int vfast[7];                               /* GS, mode 1, mode 2, glyphs, palette atlas, characters, glyphs with atlas rows: all
                                                       its offsets good */
 /* an array uniform's offset (floats), checked as uf_off for all its n floats (-1: not so) */
@@ -978,6 +978,7 @@ int be_init(void)
             all &= (pc_xf = sceGxmProgramFindParameterByName(vsc_prog, "u_xf")) != NULL;
             all &= (pc_skin = sceGxmProgramFindParameterByName(vsc_prog, "u_skin")) != NULL;
             all &= (pc_pal = sceGxmProgramFindParameterByName(vsc_prog, "u_bpal")) != NULL;
+            all &= (pc_env = sceGxmProgramFindParameterByName(vsc_prog, "u_env")) != NULL;
             if (!all) vprog_c = NULL;
         }
     }
@@ -1152,14 +1153,14 @@ int be_init(void)
         for (int i = 0; i < 20; i++) { vo_2[i] = (int16_t)uf_off(vsn2_prog, q[i], i ? 4 : 2); vfast[2] &= vo_2[i] >= 0; }
     }
     if (vsc_prog && vprog_c) {                     /* --cchar: the batch uniforms, u_skin and the palette array */
-        const SceGxmProgramParameter *q[21];
+        const SceGxmProgramParameter *q[22];
         q[0] = pc_scale;
         for (int i = 0; i < 4; i++) q[1 + i] = pc_m[i];
         for (int i = 0; i < 6; i++) q[5 + i] = pc_l[i];
         for (int i = 0; i < 7; i++) q[11 + i] = pc_k[i];
-        q[18] = pc_par; q[19] = pc_xf; q[20] = pc_skin;
+        q[18] = pc_par; q[19] = pc_xf; q[20] = pc_skin; q[21] = pc_env;
         vfast[5] = 1;
-        for (int i = 0; i < 21; i++) { vo_c[i] = (int16_t)uf_off(vsc_prog, q[i], i ? 4 : 2); vfast[5] &= vo_c[i] >= 0; }
+        for (int i = 0; i < 22; i++) { vo_c[i] = (int16_t)uf_off(vsc_prog, q[i], i ? 4 : 2); vfast[5] &= vo_c[i] >= 0; }
         vo_cpal = (int16_t)uf_off_arr(vsc_prog, pc_pal, 16 * BE_CHAR_MAXMAT);
         vfast[5] &= vo_cpal >= 0;
     }
@@ -1747,6 +1748,7 @@ static void set_uniforms_fast(const BeDraw *d, const float *atest, const Fs *f, 
         UW(vb, vo_c[18], du2->par, 4);
         UW(vb, vo_c[19], du2->xf, 4);
         UW(vb, vo_c[20], dr_sub->skin, 4);
+        UW(vb, vo_c[21], du2->env, 4);
         UW(vb, vo_cpal, dr_sub->pal, 16 * dr_sub->nmat);
     } else if (du2) {
         UW(vb, vo_2[0], sc, 2);
@@ -1793,6 +1795,7 @@ static void set_uniforms(const BeDraw *d, const float *atest, const Fs *f, const
         sceGxmSetUniformDataF(vb, pc_par, 0, 4, du2->par);
         sceGxmSetUniformDataF(vb, pc_xf, 0, 4, du2->xf);
         sceGxmSetUniformDataF(vb, pc_skin, 0, 4, dr_sub->skin);
+        sceGxmSetUniformDataF(vb, pc_env, 0, 4, du2->env);
         sceGxmSetUniformDataF(vb, pc_pal, 0, (unsigned)(16 * dr_sub->nmat), dr_sub->pal);
     } else if (du2) {
         sceGxmSetUniformDataF(vb, p2_scale, 0, 2, sc);
@@ -2323,11 +2326,18 @@ static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint1
                 if (!sb->ni || sb->nmat <= 0 || sb->nmat > BE_CHAR_MAXMAT || sb->i0 + sb->ni > (uint32_t)n) continue;
                 dr_sub = sb;
                 set_uniforms(d, pass ? at : d->atest, ff, NULL);
+                if (sb->cull) {                    /* (--nchar 3: window coordinates are GS coordinates, y down: a positive
+                                                      shoelace area is clockwise on the screen; --ccull 2 the other way) */
+                    extern int ff12_ccull_opt;
+                    int cw = (sb->cull == 1) ^ (ff12_ccull_opt == 2);
+                    sceGxmSetCullMode(CTX, cw ? SCE_GXM_CULL_CW : SCE_GXM_CULL_CCW);
+                }
                 if (!ff12_gpu_null) {
                     uint64_t bt = bx_t0();
                     sceGxmDraw(CTX, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U32, ixb + 4 * (size_t)sb->i0, sb->ni);
                     bx_add(1, bt);
                 }
+                if (sb->cull) sceGxmSetCullMode(CTX, SCE_GXM_CULL_NONE);
                 dr_n++;
                 se_draws++;
             }

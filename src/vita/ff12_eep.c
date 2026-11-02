@@ -5,6 +5,7 @@
 #include "hle.h"
 #include "hle_prof.h"
 #include "ff12_eep.h"
+#include "ff12_prod.h"
 #include <psp2/kernel/threadmgr.h>
 #include <psp2/kernel/processmgr.h>
 
@@ -20,7 +21,7 @@ static const uint32_t ROOTS[] = {
 
 #define EEP_CH 12                                  /* [0] the loop now (0: none), [1] r31 (0: not a return address),
                                                       [2..] the guest stack's return addresses */
-typedef struct { uint32_t a[EEP_CH]; uint8_t zone, wait, tid, intr, sub; int16_t sysno; uint16_t zraw; } Smp;
+typedef struct { uint32_t a[EEP_CH]; uint8_t zone, wait, tid, intr, sub, prod; int16_t sysno; uint16_t zraw; } Smp;
 #define EEP_MAX 16384
 #define POLL_US 10u                                /* a back-edge within this: a loop runs now */
 #define STACK_SCAN 1024u                           /* words */
@@ -63,6 +64,7 @@ static void take(void)
     s->zraw = hle_pz_game;
     s->zone = (uint8_t)zone_ix(s->zraw);
     s->sub = ff12_eep_sub < EEP_NSUB ? ff12_eep_sub : 0;
+    s->prod = ff12_prod_g;                         /* (census2: the hooked builder running, ff12_prod.h) */
     volatile uint32_t *bc = (volatile uint32_t *)&hle_backedge_count;
     volatile uint64_t *bs = (volatile uint64_t *)&hle_stat_backedges;
     uint32_t c0 = *bc, s0 = (uint32_t)*bs;
@@ -283,6 +285,16 @@ static void report(void)
             m += snprintf(sb + m, sizeof sb - m, "%s%s %d (%.2f ms/frame)", k > EEP_S_NE_BEGIN ? ", " : "", sn[k], nn[k],
                           nn[k] * per);
         LOG("GSPROG f%lld EEPROF nenv: %s\n", w_from, sb);
+        {   /* (census2) the samples by producer (inclusive: the hooked builder's whole call, waits included) and of
+               those, the ones waiting (a present slot / ring 1 room / a store) */
+            int np[PR_N] = {0}, nw[PR_N] = {0};
+            for (int i = 0; i < nsmp; i++) if (smp[i].prod < PR_N) { np[smp[i].prod]++; nw[smp[i].prod] += smp[i].wait != 0; }
+            m = 0;
+            for (unsigned k = 0; k < PR_N; k++)
+                m += snprintf(sb + m, sizeof sb - m, "%s%s %d (%.2f ms/frame, waits %.2f)", k ? ", " : "", ff12_prod_name(k),
+                              np[k], np[k] * per, nw[k] * per);
+            LOG("GSPROG f%lld EEPROF producers: %s\n", w_from, sb);
+        }
     }
     static uint8_t done[AC];
     for (int pass = 0; pass < 2; pass++) {         /* 0: own samples, 1: inclusive */

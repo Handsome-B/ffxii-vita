@@ -33,6 +33,16 @@
 
 typedef uint32_t u32;
 
+#ifdef FF12_NCREC_ONLY                             /* (the Vita: characters as --nchar 3 records only; nothing here) */
+int ff12_cchar3b_opt = -1, ff12_cchar3b_depth, ff12_cchar3b_pend;
+int ff12_cchar3b_mode(void) { return 0; }
+void ff12_cchar3b_kick(void) { }
+void ff12_cchar3b_kinds_log(void) { }
+int ff12_cchar3b_gfx(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n) { (void)ch; (void)tag; (void)data; (void)n; return 0; }
+int ff12_cchar3b_rec(const void *rec, uint32_t nb, uint64_t frame) { (void)rec; (void)nb; (void)frame; return 0; }
+void ff12_cchar3b_report(void) { }
+#else
+
 #ifndef FF12_DEF_CCHAR3B
 #define FF12_DEF_CCHAR3B 0
 #endif
@@ -577,3 +587,4 @@ void ff12_cchar3b_report(void)
         LOG("CCHAR3B check f%llu: data runs compared %llu, MISMATCHES %llu\n", (unsigned long long)hle_frame,
             (unsigned long long)bc[B_CHK], (unsigned long long)bc[B_CHKBAD]);
 }
+#endif

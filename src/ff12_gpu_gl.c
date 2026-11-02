@@ -113,7 +113,7 @@ static GLuint prog_c;                              /* --cchar: render mode 2's s
 static GLuint prog_d;                              /* --dofrt 2: the depth of field's shader (BeDraw.dof) */
 static GLint ud_scale, ud_tex, ud_tsize, ud_toff, ud_mode, ud_dof, ud_dmode;
 static GLint loc[7][16], un_m[4], un_cs, un_par, un_xf, u2_m[4], u2_l[6], u2_k[7], u2_par, u2_xf;
-static GLint uc_m[4], uc_l[6], uc_k[7], uc_par, uc_xf, uc_skin, uc_pal;
+static GLint uc_m[4], uc_l[6], uc_k[7], uc_par, uc_xf, uc_skin, uc_pal, uc_env;
 static void use_prog(int native)
 {
     GLint *l = loc[native];
@@ -285,7 +285,8 @@ int be_init(void)
                 uc_xf = glGetUniformLocation(prog_c, "u_xf");
                 uc_skin = glGetUniformLocation(prog_c, "u_skin");
                 uc_pal = glGetUniformLocation(prog_c, "u_bpal");
-                if (uc_skin < 0 || uc_pal < 0) prog_c = 0;
+                uc_env = glGetUniformLocation(prog_c, "u_env");
+                if (uc_skin < 0 || uc_pal < 0 || uc_env < 0) prog_c = 0;
             }
         }
         LOG("GPU: character vertex shader (--cchar) %s\n", prog_c ? "ready" : "NOT available");
@@ -905,6 +906,7 @@ static void draw_any(const BeDraw *d, const Vtx *v, int n, const VtxN *vn, const
         for (int i = 0; i < 7; i++) glUniform4fv(uc_k[i], 1, du2->k + 4 * i);
         glUniform4fv(uc_par, 1, du2->par);
         glUniform4fv(uc_xf, 1, du2->xf);
+        if (dvc) glUniform4fv(uc_env, 1, du2->env);
     } else if (du2) {                              /* render mode 2: its vertex shader's inputs and uniforms */
         for (int i = 0; i < 4; i++) glEnableVertexAttribArray((GLuint)i);
         glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(VtxN2), &dv2[0].x);
@@ -939,7 +941,14 @@ static void draw_any(const BeDraw *d, const Vtx *v, int n, const VtxN *vn, const
                 if (!s->ni || s->nmat <= 0 || s->nmat > BE_CHAR_MAXMAT) continue;
                 glUniform4fv(uc_skin, 1, s->skin);
                 glUniform4fv(uc_pal, 4 * s->nmat, s->pal);
+                if (s->cull) {                     /* (--nchar 3: window coordinates are GS coordinates here: a positive
+                                                      shoelace area is GL's counter-clockwise, its front with GL_CCW) */
+                    glEnable(GL_CULL_FACE);
+                    glFrontFace(GL_CCW);
+                    glCullFace(s->cull == 1 ? GL_FRONT : GL_BACK);
+                }
                 glDrawElements(GL_TRIANGLES, (GLsizei)s->ni, GL_UNSIGNED_INT, ix32 + s->i0);
+                if (s->cull) glDisable(GL_CULL_FACE);
             }
         }
         for (int i = 4; i < 6; i++) glDisableVertexAttribArray((GLuint)i);

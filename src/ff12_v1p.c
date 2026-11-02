@@ -5,6 +5,7 @@
 #include <time.h>
 #include "hle.h"
 #include "ff12_v1p.h"
+#include "ff12_prod.h"
 #ifdef HLE_VITA
 #include <psp2/kernel/processmgr.h>
 #include <psp2/kernel/threadmgr.h>
@@ -82,7 +83,7 @@ static const char *const zname[V1P_NFIXED] = {
     "mode2 strip loop", "gfx_do own", "cchar3b record own", "cchar3 replay own", "cchar M1 hooks", "cenv record"};
 #define PMAX 192                                   /* programs per window (more: the rest in one slot) */
 #define ZMAX (V1P_NFIXED + PMAX + 1)
-typedef struct { uint64_t self, incl, n, nat, nat_incl, img; uint32_t addr; uint64_t ev[FF12_PMU_NEV]; } Z;
+typedef struct { uint64_t self, incl, n, nat, nat_incl, img; uint32_t addr, prod; uint64_t ev[FF12_PMU_NEV]; } Z;
 static Z z[ZMAX];
 static int nprog;
 static uint16_t ptab[1024];                        /* (img, addr) -> slot + 1 */
@@ -94,13 +95,22 @@ static volatile int cur;                           /* (volatile: --v1mem 16's sa
    counts `cur` every ~0.37 ms (sceKernelDelayThread's least sleep): the shares without the clock reads' distortion */
 static int v1p_samp;
 static volatile uint32_t samp[ZMAX], samp_n;
+static volatile uint32_t samp_p[PR_N][V1P_NFIXED + 1];   /* (census2: by producer x zone; [V1P_NFIXED] = the programs) */
+static uint64_t time_p[PR_N][V1P_NFIXED + 1];      /* (census2, timed windows: ns by producer x zone) */
 #ifdef HLE_VITA
 int ff12_v1p_samp_main(SceSize args, void *argp)
 {
     (void)args; (void)argp;
     for (;;) {
         sceKernelDelayThread(100);
-        if (ff12_v1p_act && v1p_samp) { int c = cur; if (c >= 0 && c < ZMAX) { samp[c]++; samp_n++; } }
+        if (ff12_v1p_act && v1p_samp) {
+            int c = cur;
+            if (c >= 0 && c < ZMAX) {
+                samp[c]++; samp_n++;
+                unsigned p = ff12_prod_v;
+                if (p < PR_N) samp_p[p][c < V1P_NFIXED ? c : V1P_NFIXED]++;
+            }
+        }
     }
     return 0;
 }
@@ -136,6 +146,7 @@ static inline uint64_t tick_to(int next)           /* the interval so far to the
     uint64_t t = now_ns();
     reads++;
     z[cur].self += t - t_last;
+    { unsigned p_ = FF12_PROD_V; if (p_ < PR_N && cur >= 0) time_p[p_][cur < V1P_NFIXED ? cur : V1P_NFIXED] += t - t_last; }
 #ifdef HLE_VITA
     if (v1p_pmu) {
         uint32_t e[FF12_PMU_NEV];
@@ -181,16 +192,17 @@ void ff12_v1p_switch(int zone)
 
 int ff12_v1p_prog_enter(uint64_t img, uint32_t addr)
 {
-    unsigned h = (unsigned)((img ^ (img >> 29) ^ addr * 0x9E3779B1u) & 1023);
+    const uint32_t pr = FF12_PROD_V;              /* (census2: slots by producer too) */
+    unsigned h = (unsigned)((img ^ (img >> 29) ^ (addr + 0x10000u * pr) * 0x9E3779B1u) & 1023);
     int s = -1;
     for (int j = 0; j < 1024; j++, h = (h + 1) & 1023) {
         if (!ptab[h]) {
             s = nprog < PMAX ? V1P_NFIXED + nprog++ : V1P_NFIXED + PMAX;   /* (the overflow slot: img 0) */
-            if (s < V1P_NFIXED + PMAX) { ptab[h] = (uint16_t)(s + 1); z[s].img = img; z[s].addr = addr; }
+            if (s < V1P_NFIXED + PMAX) { ptab[h] = (uint16_t)(s + 1); z[s].img = img; z[s].addr = addr; z[s].prod = pr; }
             break;
         }
         int k = ptab[h] - 1;
-        if (z[k].img == img && z[k].addr == addr) { s = k; break; }
+        if (z[k].img == img && z[k].addr == addr && z[k].prod == pr) { s = k; break; }
     }
     if (s < 0) s = V1P_NFIXED + PMAX;
     nat_flag = 0;
@@ -231,6 +243,29 @@ static void report(long long from, long long n, uint64_t frames)
                       100.0 * z[b].self / w, (unsigned long long)z[b].n);
     }
     LOG("%s\n", line);
+    if (1) {                                  /* (census2: --v1mem 16's samples by producer, ff12_prod.h) */
+        uint64_t ns = samp_n; const int sm = samp_n != 0;
+        for (unsigned p = 0; p < PR_N; p++) {
+            uint64_t tot = 0;
+            for (int i = 0; i < V1P_NFIXED + 1; i++) if (i != V1P_OUT) tot += sm ? samp_p[p][i] : time_p[p][i];
+            if (!tot) continue;
+            int q = snprintf(line, sizeof line, "VIF1PROF f%lld PRODUCER %s: %.2f ms per vblank (%.1f%% of the wall)", from,
+                             ff12_prod_name(p), (sm ? (double)tot * w / ns : (double)tot) / 1e6 / (double)n, 100.0 * (sm ? tot / (double)ns : tot / w));
+            uint8_t dz[V1P_NFIXED + 1] = {0};
+            for (int k = 0; k < V1P_NFIXED + 1 && q < (int)sizeof line - 120; k++) {
+                int b = -1;
+                for (int i = 0; i < V1P_NFIXED + 1; i++)
+                    if (!dz[i] && i != V1P_OUT && (b < 0 || (sm ? samp_p[p][i] > samp_p[p][b] : time_p[p][i] > time_p[p][b]))) b = i;
+                uint64_t vb = b < 0 ? 0 : sm ? samp_p[p][b] : time_p[p][b];
+                if (!vb) break;
+                dz[b] = 1;
+                if (vb * 200 < tot) break;   /* (zones under 0.5 % of the producer's left out) */
+                q += snprintf(line + q, sizeof line - (size_t)q, "; %s %.2f", b == V1P_NFIXED ? "VU1 programs" : zname[b],
+                              (sm ? (double)vb * w / ns : (double)vb) / 1e6 / (double)n);
+            }
+            LOG("%s\n", line);
+        }
+    }
 #ifdef HLE_VITA
     if (v1p_pmu) {                                 /* per zone (and the programs together): the events */
         uint64_t pe[FF12_PMU_NEV] = {0}, pc = 0;
@@ -261,8 +296,8 @@ static void report(long long from, long long n, uint64_t frames)
         pd[b] = 1;
         const Z *p = &z[V1P_NFIXED + b];
         if (k >= 40 && p->incl < wall / 1000) continue;   /* (the long tail under 0.1% left out after 40) */
-        LOG("VIF1PROF f%lld prog %016llx@%x %s: calls %llu native %llu incl %.1f ms (%.1f%%) self %.1f ms, %.1f us/call%s\n",
-            from, (unsigned long long)p->img, p->addr, !p->nat ? "T" : p->nat == p->n ? "N" : "NT",
+        LOG("VIF1PROF f%lld prog %016llx@%x [%s] %s: calls %llu native %llu incl %.1f ms (%.1f%%) self %.1f ms, %.1f us/call%s\n",
+            from, (unsigned long long)p->img, p->addr, ff12_prod_name(p->prod), !p->nat ? "T" : p->nat == p->n ? "N" : "NT",
             (unsigned long long)p->n, (unsigned long long)p->nat, p->incl / 1e6, 100.0 * p->incl / w, p->self / 1e6,
             p->incl / 1e3 / (double)p->n, b == PMAX ? " (other programs: table full)" : "");
     }
@@ -306,10 +341,11 @@ void ff12_v1p_tick(uint64_t frame)
             th = sceKernelCreateThread("ff12_v1samp", ff12_v1p_samp_main, 0x10000100, 0x4000, 0, SCE_KERNEL_CPU_MASK_USER_0, NULL);
             if (th >= 0) sceKernelStartThread(th, 0, NULL);
         }
-        if (th >= 0) { memset((void *)samp, 0, sizeof samp); samp_n = 0; v1p_samp = 1; }
+        if (th >= 0) { memset((void *)samp, 0, sizeof samp); memset((void *)samp_p, 0, sizeof samp_p); samp_n = 0; v1p_samp = 1; }
     }
 #endif
     memset(z, 0, sizeof z);                        /* a window opens */
+    memset(time_p, 0, sizeof time_p);
     memset(ptab, 0, sizeof ptab);
     nprog = depth = 0;
     cur = V1P_OUT;

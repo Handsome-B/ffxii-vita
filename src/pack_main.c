@@ -16,6 +16,7 @@
 #include "ff12_v1f.h"
 #include "ff12_cobs.h"
 #include "ff12_texgen.h"
+#include "ff12_prod.h"
 extern int ff12_bcext;                            /* --bcext (ff12_vu0cull.c) */
 extern int ff12_ncsp;                             /* --ncsp (ff12_ncull.c) */
 #include "ff12_cenv.h"
@@ -623,6 +624,21 @@ FF12_HOT void ff12_to_native_vs(uint64_t prim, const void *u, const void *v, int
 }
 FF12_HOT void ff12_to_native_vs2(uint64_t prim, const void *u, const void *v, int nv, const uint16_t *idx, int ni)
 {
+#ifndef HLE_VITA
+    {   /* debug FF12_B2CDBG=from:to: each render mode 2 GPU-form call (chars) */
+        static long long f0 = -2, f1;
+        if (f0 == -2) { const char *e = getenv("FF12_B2CDBG"); f0 = -1; if (e) { f0 = atoll(e); const char *q = strchr(e, ':'); f1 = q ? atoll(q + 1) : f0 + 2; } }
+        if (f0 >= 0 && (long long)hle_frame >= f0 && (long long)hle_frame < f1) {
+            uint64_t hu = 0xCBF29CE484222325ull, ht = hu;
+            for (size_t i = 0; i < sizeof(BeNative2) / 4; i++) { uint32_t w; memcpy(&w, (const uint32_t *)u + i, 4); hu = (hu ^ w) * 0x100000001B3ull; }
+            const VtxN2 *vv = (const VtxN2 *)v;
+            for (int i = 0; i < ni; i++) { const VtxN2 *x = &vv[idx[i]]; int32_t q[3] = {(int32_t)(x->x * 16), (int32_t)(x->y * 16), (int32_t)(x->z * 16)};
+                for (int l = 0; l < 3; l++) ht = (ht ^ (uint32_t)q[l]) * 0x100000001B3ull; }
+            LOG("B2VDBG f%llu prod %u prim %llx nv %d ni %d u %016llx tris %016llx\n", (unsigned long long)hle_frame, (unsigned)ff12_prod_g, (unsigned long long)prim, nv, ni,
+                (unsigned long long)hu, (unsigned long long)ht);
+        }
+    }
+#endif
     V1P_SCOPE(V1P_NATSUB);
     COBS(ff12_cobs_draw(2, prim, nv, ni));
     if (ff12_b2_live) {                            /* --b2 2: render mode 2's passes batched on this side */
@@ -650,6 +666,8 @@ void ff12_to_native_m1(uint64_t prim, const void *u, const void *v, int nv)
 }
 
 /* --gsthread 1 (Vita): VIF1 / GIF transfers go to the graphics thread (vita/ff12_gfxq.c), which calls ff12_gfx_do */
+volatile uint8_t ff12_prod_g, ff12_prod_v;           /* (census2: ff12_prod.h) */
+const char *ff12_prod_name(unsigned p) { static const char *const n[PR_N] = FF12_PROD_NAMES; return p < PR_N ? n[p] : "?"; }
 int ff12_gfxq_on = FF12_DEF_GSTHREAD;              /* --gsthread */
 #ifdef HLE_VITA
 int ff12_storelag = 3;                             /* licboard 2026-11-01: Vita default */
@@ -883,6 +901,7 @@ static void vif_vblank(uint64_t frame)
     if (ff12_b2_live) ff12_b2_sync();              /* --b2: the queued batch before the vblank block */
     if (ff12_cenv_mode()) ff12_cenv_stats();
     if (ff12_cchar_mode()) ff12_cchar_stats();
+    ff12_ncobj_stats();
     { void ff12_nchar_stats(void); ff12_nchar_stats(); }
     { void ff12_nanim_stats(void); ff12_nanim_stats(); }
     { void ff12_nfam_stats(void); ff12_nfam_stats(); }
@@ -911,6 +930,7 @@ FF12_HOT void ff12_cenv_do(const void *rec, uint32_t nb, uint64_t frame)
     if (ff12_cchar3_rec(rec, nb, frame)) return;   /* (--cchar3: the builder's stored REF data) */
     if (!gs_mem) gs_init();
     if (frame != last_frame) vif_vblank(frame);
+    if (ff12_ncobj_rec(rec, nb, frame)) return;   /* (--nchar 3: a character object's draw record) */
     ff12_vif1_cenv((const CenvRec *)rec);
 }
 
@@ -1021,6 +1041,7 @@ int ff12_shadows_off(void) { return !shadows_on(); }
 void fn_00380710__guest(R5900Ctx *c);
 HLE_FN(ff12_shadow_masks)
 {
+    PROD_SCOPE(PR_LMASK);                          /* (census2: the producer for the profilers, ff12_prod.h) */
 #ifndef HLE_VITA
     if (shadows_on() && !getenv("FF12_COBS")) {    /* (host FF12_ICOUNT: the call's instructions, ff12_shufhle.c) */
         void ff12_shufhle_masks(R5900Ctx *c, void (*guest)(R5900Ctx *));
@@ -1044,6 +1065,7 @@ HLE_FN(ff12_shadow_masks)
 void GUEST_FN(ff12_c_envdraw)(R5900Ctx *c);
 HLE_FN(ff12_c_envdraw)
 {
+    PROD_SCOPE(ARG(1) ? PR_ENV1 : PR_ENV0);        /* (census2: ff12_prod.h) */
     static int nenv_live = -1;                     /* --nenv (ff12_nenv.h): the pass drawn natively from the map object */
     if (nenv_live < 0) nenv_live = ff12_nenv_mode();
     int nr = nenv_live == 1 ? ff12_nenv_draw(c, ARG(0), ARG(1)) : 0;
@@ -1065,9 +1087,9 @@ HLE_FN(ff12_c_envdraw)
 /* 00325040 the UI stage (from fn_001808f0) and 002c9a80 an effect's draw: --uicache (ff12_cchar3.h) takes their REF'd IMAGE
    data while they run; pure pass-throughs otherwise */
 void GUEST_FN(ff12_ui_stage)(R5900Ctx *c);
-HLE_FN(ff12_ui_stage) { ff12_uicache_enter(); GUEST_FN(ff12_ui_stage)(c); ff12_uicache_leave(); }
+HLE_FN(ff12_ui_stage) { PROD_SCOPE(PR_UI); ff12_uicache_enter(); GUEST_FN(ff12_ui_stage)(c); ff12_uicache_leave(); }
 void GUEST_FN(ff12_fx_draw)(R5900Ctx *c);
-HLE_FN(ff12_fx_draw) { ff12_uicache_enter(); GUEST_FN(ff12_fx_draw)(c); ff12_uicache_leave(); }
+HLE_FN(ff12_fx_draw) { PROD_SCOPE(PR_FX); ff12_uicache_enter(); GUEST_FN(ff12_fx_draw)(c); ff12_uicache_leave(); }
 /* 0026a920: the map object's one-time set-up after a map load (fn_00266818 calls it when G+0x420 is set, then clears
    it); --cenv: every cached mesh is dropped (a new area's meshes can sit at the old ones' addresses and lengths) */
 void GUEST_FN(ff12_c_mapsetup)(R5900Ctx *c);
@@ -1086,23 +1108,27 @@ HLE_FN(ff12_c_mapsetup)
     if (cenv_live < 0) cenv_live = ff12_cenv_mode() > 0;
     if (cenv_live) ff12_cenv_mapload(obj);
     ff12_cchar3_mapload();
+    { void ff12_ncobj_mapload(void); ff12_ncobj_mapload(); }
 }
 /* 00267ad8 map object +0xfc: env cull (obj); --ncull (ff12_ncull.c): native, or checked against the original */
 void GUEST_FN(ff12_c_envcull)(R5900Ctx *c);
 HLE_FN(ff12_c_envcull)
 {
+    PROD_SCOPE(PR_ENVCULL);                        /* (census2: ff12_prod.h) */
     extern int ff12_ncull_on;
     int ff12_ncull(R5900Ctx *c, void (*guest)(R5900Ctx *));
     if (ff12_ncull_on && ff12_ncull(c, GUEST_FN(ff12_c_envcull))) return;
     FF12_COBS_GUEST(ff12_c_envcull, COBS_ENVCULL);
 }
-FF12_COBS_HOOK(ff12_c_charpass, COBS_CHARPASS)     /* 001a3d50 character pass (ctx) */
+void GUEST_FN(ff12_c_charpass)(R5900Ctx *c);       /* 001a3d50 character pass (ctx) */
+HLE_FN(ff12_c_charpass) { PROD_SCOPE(PR_CPASS); FF12_COBS_GUEST(ff12_c_charpass, COBS_CHARPASS); }
 /* 001a01d0 one render object (obj, a1, pass); --cchar3b: its kicks (the builder's and the one after it) compacted */
 void GUEST_FN(ff12_c_charobj)(R5900Ctx *c);
 int ff12_ncharx(void);
 extern int ff12_nchar_depth, ff12_ncharx_opt;
 HLE_FN(ff12_c_charobj)
 {
+    PROD_SCOPE(ff12_prod_g == PR_CASTER || ff12_prod_g == PR_LMASK ? PR_CASTER : PR_CHAR);   /* (census2) */
     if (ff12_ncharx() & 2) return;                 /* (--ncharx: measurement) */
     ff12_nchar_depth++;
     ff12_cchar3b_depth++;
@@ -1115,6 +1141,7 @@ HLE_FN(ff12_c_charobj)
 void GUEST_FN(ff12_c_charbuild)(R5900Ctx *c);
 HLE_FN(ff12_c_charbuild)
 {
+    PROD_SCOPE(ff12_prod_g == PR_CASTER || ff12_prod_g == PR_LMASK ? PR_CASTER : PR_CHAR);   /* (census2) */
     { int x = ff12_ncharx(); if (x && (x & (ff12_nchar_depth > 0 ? 1 : 4))) return; }   /* (--ncharx: measurement) */
     { int ff12_nchar_build(R5900Ctx *, void (*)(R5900Ctx *)); extern int ff12_nchar_opt;
       static int nn = -1; if (nn < 0) { int ff12_nchar_mode(void); nn = ff12_nchar_mode(); }
@@ -1175,8 +1202,10 @@ HLE_FN(ff12_c_kickroom)
     if ((ff12_cchar3b_depth > 0 || ff12_cchar3b_pend) && c->r[2].d[0] == 0) ff12_cchar3b_kick();
     { extern int ff12_nchar_capture; void ff12_nchar_kick(void); if (ff12_nchar_capture && c->r[2].d[0] == 0) ff12_nchar_kick(); }
 }
-FF12_COBS_HOOK(ff12_c_caster, COBS_CASTER)         /* 0037f5f8 one shadow caster's silhouette */
-FF12_COBS_HOOK(ff12_c_proj, COBS_PROJ)             /* 0026c510 shadow projection onto the receivers */
+void GUEST_FN(ff12_c_caster)(R5900Ctx *c);         /* 0037f5f8 one shadow caster's silhouette */
+HLE_FN(ff12_c_caster) { PROD_SCOPE(PR_CASTER); FF12_COBS_GUEST(ff12_c_caster, COBS_CASTER); }
+void GUEST_FN(ff12_c_proj)(R5900Ctx *c);           /* 0026c510 shadow projection onto the receivers */
+HLE_FN(ff12_c_proj) { PROD_SCOPE(PR_PROJ); FF12_COBS_GUEST(ff12_c_proj, COBS_PROJ); }
 
 /* 00443328 the sound driver's command RPC (a0 = command, a1 = argument, *a2 = data length, a3 = data; the reply's length
    goes back to *a2 and its data to a3): debug log of each (command, argument) whenever its reply changes */
@@ -1751,6 +1780,7 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     if (!strcmp(argv[*i], "--nanim") && *i + 1 < argc) { extern int ff12_nanim_opt; ff12_nanim_opt = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--nanimpf") && *i + 1 < argc) { extern int ff12_nanim_pf; ff12_nanim_pf = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--ncharx") && *i + 1 < argc) { ff12_ncharx_opt = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--ccull") && *i + 1 < argc) { extern int ff12_ccull_opt; ff12_ccull_opt = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--cchar") && *i + 1 < argc) { ff12_cchar_opt = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--ccharmb") && *i + 1 < argc) { ff12_cchar_mb = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--cchar3") && *i + 1 < argc) { ff12_cchar3_opt = atoi(argv[++*i]); return 1; }

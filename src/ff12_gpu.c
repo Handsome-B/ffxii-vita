@@ -9451,13 +9451,14 @@ static void gpu_b2_char(const B2Hdr *h, const uint8_t *p, const Key *k, const Ke
     kc_ctxt = -1;                                  /* the key cache: rebuilt (and compared with bkey) at the next draw */
     for (uint32_t j = 0; j < h->pad[0]; j++) {
         const CcMeshG *m = sb[j].id < CCHAR_MAX_ID ? &cc_mesh[sb[j].id] : NULL;
-        if (!m || !m->idx || m->ni != sb[j].ni || sb[j].nmat < 1 || sb[j].nmat > BE_CHAR_MAXMAT) { cnt_cc_miss++; continue; }
+        uint32_t nmat = sb[j].nmat & 0xFF;
+        if (!m || !m->idx || m->ni != sb[j].ni || nmat < 1 || nmat > BE_CHAR_MAXMAT) { cnt_cc_miss++; continue; }
         BeCharSub *c = &ccs[nccs++];
-        c->i0 = (uint32_t)nni; c->ni = m->ni; c->nmat = (int)sb[j].nmat;
+        c->i0 = (uint32_t)nni; c->ni = m->ni; c->nmat = (int)nmat; c->cull = (int)(sb[j].nmat >> 8) & 3;
         memcpy(c->skin, sb[j].skin, sizeof c->skin);
-        memcpy(ccs_pal + nccs_pal, pal + sb[j].pal, 64u * sb[j].nmat);
+        memcpy(ccs_pal + nccs_pal, pal + sb[j].pal, 64u * nmat);
         c->pal = ccs_pal + nccs_pal;
-        nccs_pal += 16 * (int)sb[j].nmat;
+        nccs_pal += 16 * (int)nmat;
         memcpy(nib32 + nni, m->idx, (size_t)m->ni * 4);
         nni += (int)m->ni;
         cnt_cc_sub++;

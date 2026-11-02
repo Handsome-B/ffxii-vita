@@ -76,6 +76,7 @@ static const struct { u32 end; uint64_t hash; } skin_mod[3] = {
    forms (--native2 1-3) and the check keep the translated program for them. */
 int ff12_n2rn_opt = -1;
 static int n2rn_state = -1;
+#ifndef FF12_NCREC_ONLY
 static int n2rn_on(void)
 {
     if (n2rn_state >= 0) return n2rn_state;
@@ -85,6 +86,7 @@ static int n2rn_on(void)
     if (n2rn_state) LOG("NATIVE2: --n2rn 1: the renormalising skinning images as render mode 2 (normals normalised by the vertex shader)\n");
     return n2rn_state;
 }
+#endif
 static const struct { u32 end; uint64_t hash; } skinr_mod[3] = {   /* the renormalising skinning modules */
     {0x16d, 0x585953646e0fefe5ull}, {0x18c, 0xa5c59f0b789aa84dull}, {0x1b6, 0x5db0bbdd49946e48ull}};
 static uint64_t rn_calls, rn_fb;                   /* --n2rn: calls taken; not taken (no GPU form) */
@@ -109,7 +111,10 @@ static int cur_rn;                                 /* the call in progress renor
 #define SKIN4R_B 0x1d7
 static const uint64_t H_SKIN4 = 0x748558697945dfeeull, H_SKIN4R = 0x44119e16cc8df372ull;
 int ff12_n2b4_opt = -1;
+#ifndef FF12_NCREC_ONLY
 static int n2b4_state = -1;
+#endif
+#ifndef FF12_NCREC_ONLY
 static uint64_t b4_calls[3];                       /* --n2b4: calls taken (4 plain, 4 renormalising, L2 renormalising) */
 static int n2b4_on(void)
 {
@@ -123,13 +128,16 @@ static int n2b4_on(void)
     return n2b4_state;
 }
 
+#endif
 /* render mode 2 in this image: the skinning module's matrices a vertex (1..3) | 16 for the culling strip loop | 32 for
    a renormalising module (--n2rn); 0 = not the mode (cached per image: every image seen, one probe a call) */
+#ifndef FF12_NCREC_ONLY
 static uint64_t img_miss;                          /* calls that hashed the modules (image not in the table) */
 static int img_tabsz(void)                         /* the image tables' size: 512, 4096 with --n2b4 bit 8 */
 {
     return n2b4_on() & 8 ? 4096 : 512;
 }
+#endif
 /* --ncut 2 (work/ncut/NCUT.md): render mode 2's images whose skinning module weighs FOUR matrices a vertex (the
    setup and strip loop are the 14 images' own; offsets in the input's 3rd quadword, weights in the 4th; module hashes:
    --n2b4's): drawn by --cchar's GPU form (4 slots a vertex, the 4th weight 1 - the others); when
@@ -138,6 +146,7 @@ static int img_tabsz(void)                         /* the image tables' size: 51
 int ff12_ncut_opt(void);
 static uint64_t b4_taken, b4_left;
 void ff12_native2_b4(uint64_t *t, uint64_t *l) { *t = b4_taken; *l = b4_left; }
+#ifndef FF12_NCREC_ONLY
 static int mode2_image(const uint8_t *micro, uint64_t img)
 {
     static struct { uint64_t img; int v; } tab[4096];
@@ -182,6 +191,29 @@ static int mode2_image(const uint8_t *micro, uint64_t img)
     return v;
 }
 
+#endif
+/* --nchar 3 (ff12_cchar.h): render mode 2's modules in a micro memory - every skinning module this file knows, in
+   mode2_image's order, whatever the switches: bones | 16 the culling strip loop | 32 renormalising; 0 not the mode */
+int ff12_native2_setup_ok(const uint8_t *micro) { return fnv(micro + 8 * SETUP_A, 8 * (SETUP_B - SETUP_A)) == H_SETUP; }
+int ff12_native2_kind(const uint8_t *micro, int setup)
+{
+    if (setup && fnv(micro + 8 * SETUP_A, 8 * (SETUP_B - SETUP_A)) != H_SETUP) return 0;
+    int lit = 0;
+    if (fnv(micro + 8 * LIT_A, 8 * (LIT_B - LIT_A)) == H_LIT) lit = 1;
+    else if (fnv(micro + 8 * LIT_A, 8 * (LIT2_B - LIT_A)) == H_LIT2) lit = 2;
+    else if (fnv(micro + 8 * LIT_A, 8 * (0x583 - LIT_A)) == 0x7a408c0f686feeecull) lit = 3;   /* the env-mapped strip loop */
+    else if (fnv(micro + 8 * LIT_A, 8 * (0x5c2 - LIT_A)) == 0x8b92263400fd8573ull) lit = 4;   /* (with the back-face test) */
+    if (!lit) return 0;
+    int c = (lit == 2 || lit == 4 ? 16 : 0) | (lit >= 3 ? 64 : 0);
+    for (int k = 0; k < 3; k++)
+        if (fnv(micro + 8 * SKIN_A, 8 * (skin_mod[k].end - SKIN_A)) == skin_mod[k].hash) return (k + 1) | c;
+    for (int k = 0; k < 3; k++)
+        if (fnv(micro + 8 * SKIN_A, 8 * (skinr_mod[k].end - SKIN_A)) == skinr_mod[k].hash) return (k + 1) | c | 32;
+    if (fnv(micro + 8 * SKIN_A, 8 * (SKIN4_B - SKIN_A)) == H_SKIN4) return 4 | c;
+    if (fnv(micro + 8 * SKIN_A, 8 * (SKIN4R_B - SKIN_A)) == H_SKIN4R) return 4 | c | 32;
+    return 0;
+}
+
 /* --silh N (host FF12_SILH; default 0; needs --cchar 1, --native2 4, --b2 2): the shadow system's caster silhouettes
    (EFFECTS_CENSUS E1b; fn_00380710 -> fn_0037f5f8 -> the character builder fn_0019e198) drawn from the --cchar arena.
    The 128 x 128 and 256 x 256 light masks re-run each caster's mesh chunks through render mode 2 images that differ
@@ -199,6 +231,7 @@ int ff12_silh_opt = -1;
 static int silh_state = -1;
 static uint64_t silh_cnt[5];                       /* calls of the variant images, drawn, not a mask target, declined
                                                       by --cchar, no GPU form */
+#ifndef FF12_NCREC_ONLY
 static int silh_on(void)
 {
     if (silh_state >= 0) return silh_state;
@@ -211,6 +244,8 @@ static int silh_on(void)
     if (ff12_cchar_mode() != 1) silh_state = 0;
     return silh_state;
 }
+#endif
+#ifndef FF12_NCREC_ONLY
 static const struct { u32 end; uint64_t hash; } skinn_mod[3] = {   /* the renormalising skinning modules */
     {0x16d, 0x585953646e0fefe5ull},                /* rigid */
     {0x18c, 0xa5c59f0b789aa84dull},                /* two weighted matrices */
@@ -229,6 +264,7 @@ static int silh_image(const uint8_t *micro, uint64_t img)   /* 1..3: the variant
     if (img && !tab[h].img && ntab < tsz * 7 / 8) { tab[h].img = img; tab[h].v = v; ntab++; }
     return v;
 }
+#endif
 void ff12_n2rn_stats(void)
 {
     if (n2rn_state > 0)
@@ -261,6 +297,7 @@ static inline float rcp_efu(float w) { return w != 0.0f ? 1.0f / w : 0.0f; }   /
 
 /* ------------------------------------------------------------------ setup (0x000-0x089) */
 static void m2_setup_hd(uint8_t *d);
+#ifndef FF12_NCREC_ONLY
 static void m2_setup(uint8_t *d)
 {
     m2_setup_hd(d);
@@ -291,6 +328,7 @@ static void m2_setup(uint8_t *d)
         un = (un - 1) & 0xFFFF;
     } while ((int16_t)un > 0);
 }
+#endif
 /* setup before its table loops: mem 0-2 (the depth offsets, the lighting flags) */
 static void m2_setup_hd(uint8_t *d)
 {
@@ -348,6 +386,7 @@ void ff12_native2_setup_head(uint8_t *d)
     qa(d, 0)[0] = ilw(d, 65, 0);
 }
 
+#ifndef FF12_NCREC_ONLY
 /* ------------------------------------------------------------------ skinning (0x100) */
 /* input vertex j at mem[75].x + 4j: position (floats), normal (integers, 1.15), matrix offsets (x [, y, z]), weights;
    output at mem[77].x + 2j: position, normal (xyz); matrices (4 columns) at mem[77].z + offset */
@@ -688,7 +727,9 @@ static Np *np_get(void)
     return &np[nnp++];
 }
 
+#endif
 /* ------------------------------------------------------------------ the strip loop (0x280-0x386) */
+#ifndef FF12_NCREC_ONLY
 #define DV_MAX 1024
 typedef struct {                                   /* the direct form: the strip as GS vertices */
     GsVertex gv[DV_MAX];
@@ -697,6 +738,7 @@ typedef struct {                                   /* the direct form: the strip
     uint64_t prim;
 } Direct;
 
+#endif
 /* the strip loop's inputs: the index table (an entry a vertex: x position / normal, y colour, z UV, w the ADC word),
    the tables, the transform (mem[57..60]), the depth offset (mem[0].w), the box (mem[28]), the light directions
    (mem[44..49]), colours and ambient (mem[50..56]), the lighting flag (mem[1].z) */
@@ -721,6 +763,7 @@ static void lit_init(uint8_t *d, Lit *c)
     c->aw = cf(qa(d, 56)[3]);
     c->keep = (int16_t)ilw(d, 1, 2) > 0;
 }
+#ifndef FF12_NCREC_ONLY
 /* a vertex's screen position (x y z, the 1/w r; efu: ERCPR's reciprocal - the group's first vertex - else DIV's);
    1 = outside the box (0, mem[28]) in x, y or z */
 static inline int lit_xyz(const Lit *c, const u32 *P, int efu, float v[3], float *rr)
@@ -892,6 +935,8 @@ static u32 m2_lit(uint8_t *d, Direct *dv, int cull)
     return t71[0];
 }
 
+#endif
+#ifndef FF12_NCREC_ONLY
 /* ------------------------------------------------------------------ the GPU form */
 /* the strip for the native vertex shader: the colours as the microcode makes them (the lighting here, exact), the
    positions (the skinned ones) and S T 1 as they are, the transform (and the depth offset) as the shader's uniforms;
@@ -1036,6 +1081,7 @@ static int m2_vs2_build(uint8_t *d, const Lit *lc, int cull, u32 sense, VtxN2 *v
     return ni;
 }
 
+#endif
 /* ------------------------------------------------------------------ --n2neon: the skinning and the strip loop
    restructured (the GPU form with render mode 2's own vertex shader, --native2 4, only)
  *   --n2neon 1 (FF12_N2NEON=1)  exact: the scalar loops' arithmetic in their order (the same bits): the matrix palette
@@ -1059,7 +1105,10 @@ static int m2_vs2_build(uint8_t *d, const Lit *lc, int cull, u32 sense, VtxN2 *v
  * --n2neon 1 or 2 also takes render mode 1's vertices for the native vertex shader (ff12_native.c run_vs, image entry
  * 0x118) by NEON: copies, the colour saturated, S T Q converted - exact (compared by --n2neonchk too). */
 int ff12_n2neon_opt = FF12_DEF_N2NEON, ff12_n2neonchk_opt = -1; /* --n2neon / --n2neonchk (pack_main.c); FF12_N2NEON(CHK) first */
-static int nn_mode = -1, nn_chk, nn_cur;           /* nn_cur: this call's mode (0: the scalar loops) */
+static int nn_mode = -1, nn_chk;
+#ifndef FF12_NCREC_ONLY
+static int nn_cur;                                 /* this call's mode (0: the scalar loops) */
+#endif
 static void nn_init(void)
 {
     if (nn_mode >= 0) return;
@@ -1077,6 +1126,7 @@ static void nn_init(void)
 
 int ff12_n2neon_mode(int *chk) { nn_init(); *chk = nn_chk; return nn_mode; }   /* (ff12_native.c: render mode 1) */
 
+#ifndef FF12_NCREC_ONLY
 #if defined(__ARM_NEON) || defined(__ARM_NEON__)
 #include <arm_neon.h>
 #define NN_NEON 1
@@ -1548,6 +1598,7 @@ static int nn_vs2_build(uint8_t *d, const Lit *lc, int cull, u32 sense, VtxN2 *v
     return ni;
 }
 
+#endif
 /* the pass's packet head (A+D TEX0_1 = mem[71].xy) to the GIF, as the strip loop kicks it first */
 void ff12_native2_pass_head(uint8_t *d)
 {
@@ -1555,9 +1606,13 @@ void ff12_native2_pass_head(uint8_t *d)
     memcpy(ad, qa(d, 30), 16);
     u32 adq[4] = {qa(d, 71)[0], qa(d, 71)[1], 6, ONE};
     memcpy(ad + 16, adq, 16);
+#ifndef FF12_NCREC_ONLY
     uint64_t g0 = np_cur ? np_ns() : 0;
     ff12_to_gif(1, ad, 2);
     if (np_cur) np_cur->ns[5] += np_ns() - g0;
+#else
+    ff12_to_gif(1, ad, 2);
+#endif
 }
 /* the mode-2 vertex shader's uniforms of the pass (the transform with the depth offset in z, the lights, the flag) */
 static void lit_uniforms(const Lit *lc, BeNative2 *u)
@@ -1569,6 +1624,7 @@ static void lit_uniforms(const Lit *lc, BeNative2 *u)
     for (int i = 0; i < 7; i++) for (int q = 0; q < 4; q++) u->k[4 * i + q] = lc->K[i][q];
     u->par[0] = lc->keep ? 1.0f : 0.0f; u->par[1] = cur_rn ? 1.0f : 0.0f; u->par[2] = u->par[3] = 0.0f;
     memset(u->xf, 0, sizeof u->xf);
+    memset(u->env, 0, sizeof u->env);
 }
 void ff12_native2_uniforms(uint8_t *d, BeNative2 *u)
 {
@@ -1576,6 +1632,7 @@ void ff12_native2_uniforms(uint8_t *d, BeNative2 *u)
     lit_init(d, &lc);
     lit_uniforms(&lc, u);
 }
+#ifndef FF12_NCREC_ONLY
 static int cc_chk;                                 /* --cchar 2: this call's passes are compared */
 static void m2_lit_vs2(uint8_t *d, int cull)
 {
@@ -1697,10 +1754,12 @@ static void m2_exec(uint8_t *d, int kind, const R5900VU0 *r, KickFn kick, Direct
     }
 }
 
+#endif
 /* ------------------------------------------------------------------ options, the check */
 int ff12_native2_opt = FF12_DEF_NATIVE2;           /* --native2 (pack_main.c); FF12_NATIVE2 first */
 static int mode = -1;                              /* 0 off, 1 packet, 2 direct, 9 check */
 static void mode_init(void);
+#ifndef FF12_NCREC_ONLY
 /* --ncharskip (ff12_cchar.c): for an MSCAL 0 on this image, the bones a vertex if it goes to --cchar's GPU form with
    no culling loop (| 32: the renormalising form), else 0 */
 int ff12_native2_cchar_image(const uint8_t *micro, uint64_t img)
@@ -1712,6 +1771,9 @@ int ff12_native2_cchar_image(const uint8_t *micro, uint64_t img)
     if ((b & 32) && !n2rn_on()) return 0;
     return b;
 }
+#else
+int ff12_native2_cchar_image(const uint8_t *micro, uint64_t img) { (void)micro; (void)img; return 0; }
+#endif
 static void mode_init(void)
 {
     if (mode >= 0) return;
@@ -1725,6 +1787,7 @@ static void mode_init(void)
                                                               "native (lit and transformed by its own vertex shader)");
 }
 
+#ifndef FF12_NCREC_ONLY
 typedef struct { u32 at, n; } Kick;
 #define KMAX 8
 #define KQW 1100
@@ -1970,3 +2033,14 @@ FF12_HOT int ff12_native2_run(R5900VU0 *r, const uint8_t *micro, uint8_t *data, 
             (unsigned long long)n2_uniq);
     return 1;
 }
+#else
+/* (the Vita: render mode 2 is drawn from the character records, ff12_cchar.c; an MSCAL of one of its images runs the
+   translated program) */
+FF12_HOT int ff12_native2_pre(const R5900VU0 *r, const uint8_t *micro, const uint8_t *data, uint64_t img, uint32_t addr)
+{ (void)r; (void)micro; (void)data; (void)img; (void)addr; mode_init(); return 0; }
+void ff12_native2_kick(const uint8_t *data, uint32_t qw) { (void)data; (void)qw; }
+void ff12_native2_post(const R5900VU0 *r, const uint8_t *data) { (void)r; (void)data; }
+FF12_HOT int ff12_native2_run(R5900VU0 *r, const uint8_t *micro, uint8_t *data, uint64_t img, uint32_t addr,
+                     void (*kick)(uint32_t qw))
+{ (void)r; (void)micro; (void)data; (void)img; (void)addr; (void)kick; return 0; }
+#endif

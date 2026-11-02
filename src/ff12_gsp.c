@@ -5,6 +5,7 @@
 #include <time.h>
 #include "hle.h"
 #include "ff12_gsp.h"
+#include "ff12_prod.h"
 #include "ff12_eep.h"
 #ifdef HLE_VITA
 #include <psp2/kernel/processmgr.h>
@@ -104,19 +105,20 @@ void ff12_gsp_init(void)
 }
 
 /* ------------------------------------------------------------------ programs (the VIF1 side) */
-static struct { uint64_t img; uint32_t addr; uint8_t nat; } prog[GSP_SLOTS];
+static struct { uint64_t img; uint32_t addr; uint8_t nat, prod; } prog[GSP_SLOTS];   /* (census2: by producer too) */
 static int nprog = 1;                              /* (slot 0: none) */
 static uint16_t ptab[8192];                        /* (img, addr) -> slot */
 
 uint16_t ff12_gsp_prog(uint64_t img, uint32_t addr)
 {
-    unsigned h = (unsigned)((img ^ (img >> 29) ^ addr * 0x9E3779B1u) & 8191);
+    const unsigned pr = FF12_PROD_V;
+    unsigned h = (unsigned)((img ^ (img >> 29) ^ (addr + 0x10000u * pr) * 0x9E3779B1u) & 8191);
     for (int j = 0; j < 8192; j++, h = (h + 1) & 8191) {
         uint16_t s = ptab[h];
         if (!s) {
             if (nprog >= (int)GSP_SLOTS - 1) return GSP_SLOTS - 1;   /* (table full: the last slot for the rest) */
             s = (uint16_t)nprog++;
-            prog[s].img = img; prog[s].addr = addr;
+            prog[s].img = img; prog[s].addr = addr; prog[s].prod = (uint8_t)pr;
             for (int k = 0; k < nsk; k++)
                 if (sk[k].img == img && sk[k].addr == addr) {
                     skip_slot[s] = 1;
@@ -126,7 +128,7 @@ uint16_t ff12_gsp_prog(uint64_t img, uint32_t addr)
             ptab[h] = s;
             return s;
         }
-        if (prog[s].img == img && prog[s].addr == addr) return s;
+        if (prog[s].img == img && prog[s].addr == addr && prog[s].prod == pr) return s;
     }
     return GSP_SLOTS - 1;
 }
@@ -218,6 +220,10 @@ static unsigned gif_walk(int path, const uint8_t *d, uint32_t nq, uint32_t *nup)
 /* the VIF1 side: a DIRECT / PATH3 transfer's tag (the last program's slot, its path, its class) */
 uint16_t ff12_gsp_gif_tag(int path, const uint8_t *d, uint32_t nq)
 {
+    if (ff12_gsp_last && prog[ff12_gsp_last].prod != FF12_PROD_V)   /* (census2: named after the last program of the
+                                                      transfer's own producer: "after <program> [producer]") */
+        ff12_gsp_last = ff12_gsp_prog(prog[ff12_gsp_last].img, prog[ff12_gsp_last].addr);
+    else if (!ff12_gsp_last && FF12_PROD_V) ff12_gsp_last = ff12_gsp_prog(0, 0);
     uint16_t t = (uint16_t)((path == 2 ? GSP_DIRECT : GSP_PATH3) | ff12_gsp_last);
     uint32_t nup = 0;
     uint32_t skip = gwt[path & 3].rem < nq ? gwt[path & 3].rem : nq;   /* (begun inside a tag's data: its tags after it) */
@@ -444,8 +450,8 @@ static const char *tag_name(uint16_t tag, char *b, size_t n)
     const char *pre = kind == GSP_DIRECT ? "DIRECT" : kind == GSP_PATH3 ? "PATH3" : "";
     if (!kind) cl = "";
     if (!s) snprintf(b, n, "%s%s%s(no program yet)", pre, cl, kind ? " after " : "");
-    else snprintf(b, n, "%s%s%s%016llx@%x%s", pre, cl, kind ? " after " : "", (unsigned long long)prog[s].img, prog[s].addr,
-                  !kind ? (prog[s].nat ? " N" : " T") : "");
+    else snprintf(b, n, "%s%s%s%016llx@%x%s [%s]", pre, cl, kind ? " after " : "", (unsigned long long)prog[s].img, prog[s].addr,
+                  !kind ? (prog[s].nat ? " N" : " T") : "", ff12_prod_name(prog[s].prod));
     return b;
 }
 const char *ff12_gsp_tag_name(uint16_t tag, char *b, size_t n) { return tag_name(tag, b, n); }   /* (debug logs) */

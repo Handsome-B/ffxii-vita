@@ -53,7 +53,7 @@ extern int ff12_cchar_opt;                         /* --cchar N (pack_main.c); -
 extern int ff12_cchar_mb;                          /* --ccharmb N */
 int ff12_cchar_mode(void);                         /* 0 off, 1 on, 2 check */
 
-#define CCHAR_MAX_ID 4096                          /* chunk ids between two resets */
+#define CCHAR_MAX_ID 2048                          /* chunk ids between two resets (golden 5: 958 at most) */
 
 /* the VIF1 side */
 void ff12_cchar_tag(const uint8_t *tag);           /* ff12_gfx_do: a VIF1 DMA tag (after its VIF codes ran) */
@@ -105,5 +105,61 @@ extern int ff12_silh_opt;                          /* --silh N (pack_main.c); -1
 int ff12_b2_char_ok(void);                         /* ff12_b2.c: kind 4 can be made (--b2 2, the GPU, the shader) */
 void ff12_b2_char(uint64_t prim, const BeNative2 *u, uint32_t id, const float *pal, int nmat, const float skin[4],
                   uint32_t nv, uint32_t ni, const float ext[4], uint32_t ntex);
+
+/* --nchar 3 (agent chars, work/chars/CHARS.md): the character builder's output as a draw record per object, no VIF
+ * replay. The native builder (ff12_nchar.c) emits CR_NCOBJ instead of the chain: the object's state as VIF words (the
+ * lights / constants packet, texture uploads not made native, the skin group and material headers: run as a stream,
+ * so VU1 and GS state stay exact) and per batch an NI_BAT - VU 75-77, the mesh chunk (EE address, quadwords, the game
+ * thread's fingerprint of its bytes), the skin / strip microcode chains, the bone matrices as indices into the record's
+ * palette (NI_PAL). The VIF1 side (ff12_cchar.c) writes VU 75-77, uploads the chains into micro memory only when it
+ * does not hold them, makes the MSCAL's VIF bookkeeping, and draws the chunk from the GPU arena (decoded once from its
+ * bytes: an NI_DEF the first time the game thread sees them) with the record's palette: no UNPACK, no MPG compare, no
+ * VIF parsing of the batch, no store replay. */
+enum { CR_NCOBJ = 74 };
+/* FF12_NCREC_ONLY (the Vita): characters go as these records only - the builder's chain (--nchar 1), --cchar3b's kick
+   compaction and record, --cchar3's store / replay for the builder, M1's chunk REF hooks and native2's render mode 2
+   CPU paths are not built; the host keeps them (the exact reference, the check modes) */
+#include "ff12_defaults.h"                          /* (FF12_NCREC_ONLY is defined there) */
+typedef struct { uint32_t kind, nb, nit, flags; } NcHdr;
+typedef struct { uint32_t t, n, a, b; } NcIt;      /* an item: then its payload, padded to 16 bytes */
+enum { NI_WORDS = 1, NI_NTEX, NI_PAL, NI_DEF, NI_BAT, NI_MPG, NI_VU, NI_AD };
+/* NI_WORDS n VIF words, a: their EE source (0: none) - run as one stream with the words around them
+   NI_NTEX  n NtPair (16 bytes: TEX0, id + 1) - the object's native textures (--nchartex)
+   NI_PAL   n matrices (64 bytes each) appended to the record's palette
+   NI_DEF   a mesh chunk's bytes: n quadwords, a its EE address, b its fingerprint
+   NI_BAT   NcBat, then n uint16 palette indices (np x nm, padded)
+   NI_MPG   a REF of static microcode (only NOP / MPG codes: the setup module the builder sends first): a its EE
+            address, n quadwords; uploaded when micro memory does not hold it already
+   NI_VU    STCYCL a (CL | WL << 8, CL == WL) + UNPACK V4-32 n quadwords to VU address b (no mask, no TOPS): the n
+            quadwords - the skin group / material headers' VU 65-66 / 70-71
+   NI_AD    DIRECT n quadwords (a PACKED A+D GIF packet: TEST, ALPHA, CLAMP, TEXFLUSH): the n quadwords to the GIF */
+typedef struct {
+    uint32_t vu[12];                               /* VU 75, 76, 77 */
+    uint32_t addr, qwc, fp, ver;                   /* the mesh chunk's REF; its fingerprint (sampled lines) and version */
+    uint32_t sk, stp, msc, kind;                   /* the skin / strip chains (8-byte DMA tags in RAM, 0: none); MSCALF
+                                                      0 sent; the game thread's render-mode-2 kind of (sk, stp) */
+} NcBat;
+/* a mesh chunk's fingerprint (both threads): four 64-byte lines spread over its bytes, and its size */
+static inline uint32_t nc_fp(const uint8_t *p, uint32_t qwc)
+{
+    uint32_t nb = 16u * qwc, step = nb > 64 ? ((nb - 64) / 3) & ~63u : 0;
+    uint64_t h = 0xCBF29CE484222325ull ^ qwc;
+    for (int k = 0; k < 4; k++) {
+        const uint8_t *l = p + (uint32_t)k * step;
+        for (int i = 0; i < 64 && (uint32_t)k * step + (uint32_t)i + 8 <= nb; i += 8) {
+            uint64_t v;
+            __builtin_memcpy(&v, l + i, 8);
+            h = (h ^ v) * 0x100000001B3ull;
+            h ^= h >> 29;
+        }
+    }
+    return (uint32_t)(h ^ (h >> 32));
+}
+int ff12_ncobj_rec(const void *rec, uint32_t nb, uint64_t frame);   /* ff12_cchar.c, the VIF1 side: 1 = one of these */
+extern volatile uint32_t ff12_ncobj_vep;           /* the VIF1 side's arena resets (the game thread's table follows) */
+int ff12_native2_kind(const uint8_t *micro, int setup);   /* ff12_native2.c: render mode 2's modules in this micro memory:
+                                                      bones | 16 culling | 32 renormalising; 0 none (setup: check the
+                                                      setup module too) */
+void ff12_ncobj_stats(void);
 
 #endif

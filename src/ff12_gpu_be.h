@@ -33,8 +33,12 @@ typedef struct {                                   /* the mode-2 vertex shader's
     float m[16];                                   /* the transform: 4 columns, GS screen x y z w (depth offset in z) */
     float l[24];                                   /* the light directions: 6 columns (two 4-light matrices of 3) */
     float k[28];                                   /* 6 light colours, the ambient (its w: the alpha factor) */
-    float par[4];                                  /* 1: no max with the vertex colour; 0, 0, 0 */
+    float par[4];                                  /* 1: no max with the vertex colour; renormalise the normal; (the
+                                                      character shader, --nchar 3's env-mapped images) z: S T from the
+                                                      UV table 0, the sphere map 1 (r.y + 1: x z) or 2 (r.z + 1: 1 - x y);
+                                                      w: the lighting pulled towards 1 by w */
     float xf[4];                                   /* XYOFFSET x, y (pixels), the pixel-centre bias, Z scale */
+    float env[4];                                  /* (character shader) the sphere map's view direction (VU 33) */
 } BeNative2;
 
 /* --cchar (ff12_cchar.h): a character mesh chunk's vertex (48 bytes), decoded once into a static arena and skinned by
@@ -48,6 +52,9 @@ typedef struct {                                   /* one chunk's pass inside a 
     float skin[4];                                 /* x: the model's x scale (1, -1: the mirrored pass), y: matrices a
                                                       vertex (1 rigid, 2, 3), z / w: 0 */
     const float *pal;
+    int cull;                                      /* --nchar 3 (render mode 2's culling strip loop on the GPU): 0 none, 1
+                                                      the triangles whose area in GS coordinates (x right, y down; the
+                                                      shoelace over the index order) is >= 0 not drawn, 2 those < 0 */
 } BeCharSub;
 
 typedef struct BeTex BeTex;                        /* a sampled texture */

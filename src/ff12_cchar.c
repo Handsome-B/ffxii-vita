@@ -42,6 +42,7 @@ FF12_HOT int ff12_cchar_mode(void)
 static inline u32 *qa(uint8_t *d, u32 qw) { return (u32 *)(d + 16 * (qw & 0x3FF)); }
 static inline float uf(u32 u) { float f; memcpy(&f, &u, 4); return f; }
 static inline float cf(u32 u) { return uf(vu0_clamp(u)); }
+static inline u32 fb_(float f) { u32 u; memcpy(&u, &f, 4); return u; }
 static inline u32 ilw(uint8_t *d, u32 qw, int lane) { return qa(d, qw)[lane] & 0xFFFFu; }
 
 static uint64_t whash(const uint8_t *p, size_t n, uint64_t h)   /* 8 bytes a step */
@@ -58,6 +59,10 @@ enum { K_CALLS, K_DRAWN, K_PASSES, K_FB_NOKEY, K_FB_CULL, K_FB_B2, K_FB_BAD, K_F
        K_HIT, K_REFS, K_CAND, K_CAND_MODE, K_CAND_SPLIT, K_FULLCHK, K_FULLBAD, K_CHK_CALLS, K_CHK_PASS, K_CHK_TRI_OK,
        K_CHK_TRI_BAD, K_CHK_TRI_SKIP, K_CHK_V, K_CHK_V_POS, K_CHK_V_NRM, K_CHK_V_COL, K_CHK_V_ST, K_CHK_MISS, K_OUT_PASS, K_OUT_CALL, K_CHK_OUT_OK, K_CHK_OUT_BAD, K_N };
 static uint64_t cnt[K_N];
+static int nc_dec;                                 /* --nchar 3's decode: up to NC_MAXSLOT palette matrices whatever --ncut
+                                                      says; more than BE_CHAR_MAXMAT or weights not convex: nc_cpuonly */
+#define NC_MAXSLOT 64
+static int nc_cpuonly;
 enum { D_COUNTS, D_INDEX, D_SLOT, D_MATS, D_WEIGHT, D_COLOUR, D_NORMAL, D_FLOAT, D_ROOM, D_NOTRI, D_N };
 static uint64_t why[D_N];
 static const char *const why_name[D_N] = {"counts", "index offsets", "bone slot", "more than 12 matrices", "weights",
@@ -68,6 +73,7 @@ extern uint64_t ff12_vu1_stats[8];                 /* ff12_vif1.c: [0] MSCALs, [
 int ff12_cchar_rp, ff12_cchar_rc;                  /* (ff12_cchar.h: the inline guards of --vif1cut 32) */
 #define r_pend ff12_cchar_rp
 #define r_cand ff12_cchar_rc
+#ifndef FF12_NCREC_ONLY
 static u32 r_addr, r_qwc;
 static uint64_t r_hash, r_full, r_st0;
 static u32 r_mask;
@@ -137,9 +143,16 @@ FF12_HOT void ff12_cchar_data_post(void)
     cnt[K_CAND]++;
 }
 
+#else
+FF12_HOT void ff12_cchar_tag(const uint8_t *tag) { (void)tag; }
+FF12_HOT void ff12_cchar_data_pre(const uint8_t *data, uint32_t n) { (void)data; (void)n; }
+FF12_HOT int ff12_cchar_data_wants(const uint8_t *data, uint32_t n) { (void)data; (void)n; return 0; }
+FF12_HOT void ff12_cchar_data_post(void) { }
+#endif
 /* ------------------------------------------------------------------ the chunks */
 typedef struct {
     u32 addr, qwc, id, voff, nv, ni, ne;
+    u32 vregs[12];                                 /* --nchar 3: the VIF1 registers the chunk's codes leave */
     uint64_t key, full;
     uint8_t st, bones, nmat, has_full;             /* st: 0 empty, 1 defined, 2 not taken */
     float ext[4];
@@ -149,7 +162,7 @@ typedef struct {
     VtxC *v;
     uint16_t *tri;
 } CEnt;
-#define CN 8192
+#define CN 4096
 static CEnt ct[CN];
 static u32 g_next_id, g_next_v, g_cap_v;
 static int g_any;
@@ -160,8 +173,10 @@ static void to_gs(const void *rec, uint32_t nb)
     else ff12_gpu_cenv_rec(rec);
 }
 static void ent_free(CEnt *e) { free(e->corner); free(e->v); free(e->tri); }
+volatile uint32_t ff12_ncobj_vep;                  /* (--nchar 3: the game thread's chunk table follows these resets) */
 static void g_reset(void)
 {
+    ff12_ncobj_vep++;
     extern int ff12_b2_live;
     void ff12_b2_sync(void);
     if (ff12_b2_live) ff12_b2_sync();              /* (a queued kind-4 batch names ids the reset drops) */
@@ -199,8 +214,10 @@ static int decode(uint8_t *d, int bones, CEnt *e)
     u32 in = ilw(d, 75, 0), cb = ilw(d, 75, 1), ub = ilw(d, 75, 2), ib = ilw(d, 75, 3);
     if (!n || n > 256 || ne < 3 || ne > MAXE) return D_COUNTS;
     u32 ncv = nc ? (nc + 3) & ~3u : 4, nuv = nu ? nu : 1;   /* the entries setup converts (its loops run once at least) */
-    float bmin[BE_CHAR_MAXMAT][3], bmax[BE_CHAR_MAXMAT][3];
-    for (int k = 0; k < BE_CHAR_MAXMAT; k++)
+    float bmin[NC_MAXSLOT][3], bmax[NC_MAXSLOT][3];
+    const u32 lim = nc_dec ? NC_MAXSLOT : BE_CHAR_MAXMAT;
+    nc_cpuonly = 0;
+    for (int k = 0; k < NC_MAXSLOT; k++)
         for (int l = 0; l < 3; l++) { bmin[k][l] = 1e30f; bmax[k][l] = -1e30f; }
     memset(e->bused, 0, sizeof e->bused);
     memset(uw_on, 0, sizeof uw_on);
@@ -238,7 +255,7 @@ static int decode(uint8_t *d, int bones, CEnt *e)
 #ifndef HLE_VITA
                 if (!(off & 3) && (off >> 2) >= BE_CHAR_MAXMAT) { static unsigned mx[2]; unsigned m = (off >> 2) + 1; if (m > mx[bones == 4]) { mx[bones == 4] = m; LOG("NCUTDBG decode: %s-matrix chunk needs %u palette matrices\n", bones == 4 ? "four" : "1-3", m); } }
 #endif
-                if (off & 3 || (off >> 2) >= BE_CHAR_MAXMAT) return (off >> 2) >= BE_CHAR_MAXMAT && !(off & 3) ? D_MATS : D_SLOT;
+                if (off & 3 || (off >> 2) >= lim) return (off >> 2) >= lim && !(off & 3) ? D_MATS : D_SLOT;
                 sl[l] = off >> 2;
                 if (bones > 1) {
                     float w = cf(W[l]);
@@ -247,14 +264,17 @@ static int decode(uint8_t *d, int bones, CEnt *e)
                     wsum += w;
                 }
             }
-            if (bones > 1 && !(fabsf(wsum - 1.0f) <= 1e-5f)) return D_WEIGHT;   /* (the bound needs a convex combination) */
+            if (bones > 1 && !(fabsf(wsum - 1.0f) <= 1e-5f)) {   /* (the bound needs a convex combination) */
+                if (!nc_dec) return D_WEIGHT;
+                nc_cpuonly = 1;
+            }
             if (bones == 1) { o->w[0] = 1.0f; sl[1] = sl[2] = sl[0]; }
             else if (bones == 2) sl[2] = sl[0];
             for (int l = 0; l < 4; l++) o->bi[l] = (uint8_t)sl[l];
             for (int l = 0; l < bones; l++) {
                 u32 k = sl[l];
                 if ((int)k + 1 > nmat) nmat = (int)k + 1;
-                e->bused[k] = 1;
+                if (k < BE_CHAR_MAXMAT) e->bused[k] = 1;
                 for (int q = 0; q < 3; q++) {
                     if (p[q] < bmin[k][q]) bmin[k][q] = p[q];
                     if (p[q] > bmax[k][q]) bmax[k][q] = p[q];
@@ -275,11 +295,12 @@ static int decode(uint8_t *d, int bones, CEnt *e)
     }
     if (!d_ni) return D_NOTRI;
     if (nmat <= 0) return D_SLOT;
-    if (nmat > 8 && !(ff12_ncut_opt() & 2)) return D_MATS;   /* (9-12 palette matrices: --ncut 2) */
+    if (nmat > 8 && !(ff12_ncut_opt() & 2) && !nc_dec) return D_MATS;   /* (9-12 palette matrices: --ncut 2) */
+    if (nmat > BE_CHAR_MAXMAT) nc_cpuonly = 1;
     e->nmat = (uint8_t)nmat;
     e->ne = ne;
     memcpy(e->ext, ext, sizeof ext);
-    for (int k = 0; k < nmat; k++)
+    for (int k = 0; k < nmat && k < BE_CHAR_MAXMAT; k++)
         for (int q = 0; q < 3; q++) {
             if (!e->bused[k]) { e->bc[k][q] = e->be[k][q] = 0.0f; continue; }
             e->bc[k][q] = 0.5f * (bmin[k][q] + bmax[k][q]);
@@ -288,6 +309,7 @@ static int decode(uint8_t *d, int bones, CEnt *e)
     return -1;
 }
 
+#ifndef FF12_NCREC_ONLY
 /* the chunk at the key as an entry: decoded and defined the first time; NULL: not taken (counted) */
 static CEnt *c_get(uint8_t *d, int bones, uint64_t key)
 {
@@ -367,6 +389,8 @@ static CEnt *c_get(uint8_t *d, int bones, uint64_t key)
     return fr;
 }
 
+#else
+#endif
 /* the pass's bound (pal: the slots' matrices, xs: the x scale, zoff: the depth offset): 1 = no vertex of the chunk can
    be outside the screen box or at w <= 0. For a linear test f(clip) > 0 and the slot's matrix C: f(T (C (xs x, y, z,
    1))_xyz) is linear in the model position, so its minimum over the slot's box is the centre's value minus the
@@ -454,6 +478,7 @@ static int bound(uint8_t *d, const CEnt *e, const float *pal, float xs, float zo
     return 1;
 }
 
+#ifndef FF12_NCREC_ONLY
 /* --cchar 2: the prediction of the call's passes */
 static const CEnt *chk_e;
 static float chk_pal[2][BE_CHAR_MAXMAT * 16];
@@ -677,6 +702,13 @@ void ff12_cchar_chk_pass(const uint8_t *d0, const VtxN2 *vv, int n, const uint16
     if (chk_pass >= chk_np) chk_e = NULL;
 }
 
+#else
+int ff12_cchar_run(uint8_t *d, int bones, int cull, void (*kick)(uint32_t qw)) { (void)d; (void)bones; (void)cull; (void)kick; return 0; }
+void ff12_cchar_skip_reset(void) { }
+int ff12_cchar_skip(const uint8_t *data, u32 addr, u32 n, u32 off) { (void)data; (void)addr; (void)n; (void)off; return 0; }
+void ff12_cchar_skip_stats(void) { }
+void ff12_cchar_chk_pass(const uint8_t *d0, const VtxN2 *vv, int n, const uint16_t *ix, int ni) { (void)d0; (void)vv; (void)n; (void)ix; (void)ni; }
+#endif
 #ifndef HLE_VITA
 uint64_t ff12_ncut_h[16];
 void ff12_ncut_dbg_tr(uint64_t img);
@@ -778,3 +810,702 @@ void ff12_ncut_dbg_tr(uint64_t img)
     for (int k = 0; k < 32; k++) { if (im[k] == img) { n[k]++; return; } if (!im[k]) { im[k] = img; n[k] = 1; return; } }
 }
 #endif
+
+/* ================================================================== --nchar 3: the character records (ff12_cchar.h) */
+#include "ff12_cchar3.h"
+uint8_t *ff12_vif1_vu1data(void);
+void ff12_vif1_nc_regs(uint32_t *o);
+void ff12_vif1_nc_set(const uint32_t *s);
+void ff12_vif1_nc_mscal(void);
+void ff12_vif1_nc_kick(uint32_t qw);
+void ff12_vif1_nc_mpg(uint32_t a, const uint8_t *d, uint32_t nb);
+const uint8_t *ff12_vif1_micro(void);
+int ff12_vif1_nc_scratch(const uint32_t *w, uint32_t n, uint8_t *scratch, uint32_t *st);
+extern uint32_t ff12_vif1_mgen;
+void ff12_to_native_vs2(uint64_t prim, const void *u, const void *v, int nv, const uint16_t *idx, int ni);
+void ff12_nchar_ntab(const void *pairs, uint32_t n);
+uint32_t ff12_nchar_ntex(uint64_t tex0);
+extern int ff12_nchar_nt_on;
+int ff12_texmgr_on(void);
+extern int ff12_gfxq_on;
+extern int ff12_gfxq_put(int, const uint8_t *, const uint8_t *, uint32_t) __attribute__((weak));
+
+enum { N_BCACHE, N_HDSKIP, N_ADSKIP, N_UCACHE, N_SCACHE, N_VUIT, N_ADIT, N_ENV, N_ENVPART, N_GCULL, N_CPUONLY, N_RECS, N_BATS, N_NOMSC, N_DRAWN, N_PASSES, N_OUTP, N_CPUP, N_CPUTRI, N_LOST, N_UNKNOWN, N_DEFS, N_DECB, N_DECR,
+       N_DECBAD, N_RAMBAD, N_MPG, N_MPGSKIP, N_NOB2, N_STALEPAL, N_CPUFAIL, N_WORDS, N_NN };
+static uint64_t ncs[N_NN];
+static uint64_t nc_why[D_N];
+
+/* the record's palette (NI_PAL) */
+static u32 nc_pal[16 * 1024], nc_paln;              /* (a continuation record keeps it) */
+/* the record's VIF words, run as one stream before each batch and at the end */
+#define NC_W (16u << 10)                           /* (a record is at most 64 KB: ff12_nchar.c's NC_OB) */
+static uint32_t nc_w[NC_W];
+static size_t nc_wn;
+static Ff12VSeg nc_sg[4096];
+static int nc_sgn, nc_cross = -1;
+static void nc_flush(void);
+static void nc_words(const uint32_t *w, u32 n, const uint8_t *src)
+{
+    if (!n) return;
+    if (nc_wn + n > NC_W || nc_sgn == 4096) nc_flush();
+    if (n > NC_W) { LOG("NCOBJ: a word run of %u words\n", n); return; }
+    nc_sg[nc_sgn].at = (uint32_t)nc_wn;
+    nc_sg[nc_sgn].src = src;
+    nc_sgn++;
+    memcpy(nc_w + nc_wn, w, 4u * n);
+    nc_wn += n;
+}
+static u32 nc_vgen = 1;                            /* VU1 data memory's state may have changed (words ran, a new record):
+                                                      the uniform / setup caches below are made again */
+static int nc_hdv;                                 /* (nc_head below: its last head is valid) */
+static u32 nc_adn[2];                              /* the last TEST / ALPHA+CLAMP packets sent (A+D), 0: none */
+static uint8_t nc_adl[2][16 * 8];
+static void nc_flush(void)
+{
+    if (!nc_wn) return;
+    nc_vgen++;
+    nc_adn[0] = nc_adn[1] = 0;                     /* (words may write any register) */
+    nc_hdv = 0;
+    if (nc_cross < 0) nc_cross = ff12_texmgr_on() || !(ff12_gfxq_on && ff12_gfxq_put);
+    ncs[N_WORDS] += nc_wn;
+    ff12_vif1_stream(nc_w, (uint32_t)nc_wn, nc_sg, nc_sgn, nc_cross);
+    nc_wn = 0;
+    nc_sgn = 0;
+}
+
+/* the skin / strip chains: their MPGs into micro memory unless it holds them (no stream's MPG since) */
+/* --ccull N (default 1; host FF12_CCULL): render mode 2's culling strip loop (L2) on the GPU - the sub-draw's
+   back-face cull (each triangle's 2D cross product against mem[0].y, as the loop tests it); 0: those passes skinned
+   on the CPU; 2: the sceGxm back-end's cull mode the other way round (a device check of the winding) */
+int ff12_ccull_opt = -1;
+static int nc_ccull(void)
+{
+    if (ff12_ccull_opt < 0) { const char *e = getenv("FF12_CCULL"); ff12_ccull_opt = e ? atoi(e) : 1; }
+    return ff12_ccull_opt;
+}
+static struct { u32 tag, gen; } nc_held[3];
+static void nc_mpgs(u32 a, u32 qwc, u32 key, int which)   /* (key: what nc_held names the upload by) */
+{
+    if (nc_held[which].tag == key && nc_held[which].gen == ff12_vif1_mgen) { ncs[N_MPGSKIP]++; return; }
+    a &= (HLE_RAM_SIZE - 1) & ~15u;
+    if (a + 16u * qwc > HLE_RAM_SIZE) return;
+    const u32 *w = (const u32 *)(hle_ram + a);
+    u32 n = 4 * qwc;
+    for (u32 i = 0; i < n;) {
+        u32 c = (w[i] >> 24) & 0x7F, num = (w[i] >> 16) & 0xFF, imm = w[i] & 0xFFFF;
+        if (c == 0x4A) {
+            u32 nb = 8u * (num ? num : 256);
+            if (i + 1 + nb / 4 > n) break;
+            ff12_vif1_nc_mpg(imm * 8u, (const uint8_t *)(w + i + 1), nb);
+            i += 1 + nb / 4;
+        } else i++;
+    }
+    nc_held[which].tag = key;
+    nc_held[which].gen = ff12_vif1_mgen;
+    ncs[N_MPG]++;
+}
+static void nc_chain(u32 tag, int which)
+{
+    if (!tag) return;
+    uint64_t t;
+    memcpy(&t, hle_ram + (tag & (HLE_RAM_SIZE - 1) & ~7u), 8);
+    nc_mpgs((u32)(t >> 32), (u32)(t & 0xFFFF), tag, which);
+}
+/* render mode 2's kind of the micro memory the chains make (cached per pair; the setup module checked when a stream's
+   MPG may have changed it) */
+static struct { u32 sk, stp; int kind; } nc_kt[64];
+static int nc_ktn;
+int ff12_native2_setup_ok(const uint8_t *micro);
+static int nc_kind(u32 sk, u32 stp)
+{
+    static u32 su_gen = ~0u;
+    static int su_ok;
+    if (su_gen != ff12_vif1_mgen) { su_gen = ff12_vif1_mgen; su_ok = ff12_native2_setup_ok(ff12_vif1_micro()); }
+    if (!su_ok) return 0;
+    for (int k = 0; k < nc_ktn; k++) if (nc_kt[k].sk == sk && nc_kt[k].stp == stp) return nc_kt[k].kind;
+    int v = ff12_native2_kind(ff12_vif1_micro(), 1);   /* (the chains are in micro memory now: nc_chain ran) */
+    if (nc_ktn < 64) { nc_kt[nc_ktn].sk = sk; nc_kt[nc_ktn].stp = stp; nc_kt[nc_ktn].kind = v; nc_ktn++; }
+    static unsigned nl;
+    if (nl++ < 32) LOG("NCOBJ: chains skin %08x strip %08x: render mode 2 kind %d (%d matrices%s%s)\n", sk, stp, v, v & 15,
+                       v & 16 ? ", culling" : "", v & 32 ? ", renormalising" : "");
+    return v;
+}
+
+/* a chunk's bytes run through its VIF codes on a scratch copy of VU1 data memory (VU 75-77 the batch's) and decoded */
+static uint8_t nc_scr[16384] __attribute__((aligned(16)));
+static int nc_unpack(const NcBat *b, const uint8_t *bytes, const uint32_t *vr, uint32_t *vout)
+{
+    memcpy(nc_scr, ff12_vif1_vu1data(), sizeof nc_scr);
+    memcpy(qa(nc_scr, 75), b->vu, 48);
+    uint32_t save[12];
+    ff12_vif1_nc_regs(save);
+    ff12_vif1_nc_set(vr);
+    int ok = ff12_vif1_nc_scratch((const uint32_t *)bytes, 4u * b->qwc, nc_scr, vout);
+    ff12_vif1_nc_set(save);
+    return ok;
+}
+static uint64_t nc_key(const NcBat *b, const uint32_t *vr, int bones)
+{
+    uint64_t k = whash((const uint8_t *)b->vu, 32, 0xCBF29CE484222325ull ^ ((uint64_t)b->fp << 20) ^ b->ver);
+    k ^= ((uint64_t)vr[2] << 17) ^ ((uint64_t)vr[3] << 50) ^ ((uint64_t)bones << 60);
+    return k ^ (uint64_t)b->addr * 0x9E3779B97F4A7C15ull ^ (uint64_t)b->qwc << 48;
+}
+/* the record's DEF items (this record only) */
+static const NcIt *nc_def[64];
+static int nc_ndef;
+static const uint8_t *nc_bytes(const NcBat *b)   /* the chunk's bytes: the record's DEF, else RAM if it still holds them */
+{
+    for (int k = 0; k < nc_ndef; k++) {
+        const NcIt *it = nc_def[k];
+        if (it->a == b->addr && it->n == b->qwc && it->b == b->fp) return (const uint8_t *)(it + 1);
+    }
+    const uint8_t *p = hle_ram + (b->addr & (HLE_RAM_SIZE - 1));
+    if ((b->addr & (HLE_RAM_SIZE - 1)) + 16u * b->qwc > HLE_RAM_SIZE || nc_fp(p, b->qwc) != b->fp) { ncs[N_RAMBAD]++; return NULL; }
+    ncs[N_DECR]++;
+    return p;
+}
+static CEnt *nc_get(const NcBat *b, const uint32_t *vr, int bones)
+{
+    uint64_t key = nc_key(b, vr, bones);
+    CEnt *fr;
+    CEnt *e = c_find(key, b->addr, b->qwc, &fr);
+    if (e) return e->st == 1 || e->st == 3 ? e : NULL;
+    if (!fr) { g_reset(); c_find(key, b->addr, b->qwc, &fr); if (!fr) return NULL; }
+    V1P_SCOPE(V1P_UNPACK);                         /* (--vif1prof: a chunk's first sight: its codes run, decoded) */
+    const uint8_t *bytes = nc_bytes(b);
+    if (!bytes) { ncs[N_LOST]++; return NULL; }
+    uint32_t vout[12];
+    CEnt n;
+    memset(&n, 0, sizeof n);
+    n.addr = b->addr; n.qwc = b->qwc; n.key = key; n.bones = (uint8_t)bones;
+    int w;
+    if (!nc_unpack(b, bytes, vr, vout)) w = D_COUNTS;
+    else {
+        nc_dec = 1;
+        w = decode(nc_scr, bones, &n);
+        nc_dec = 0;
+        if (!g_cap_v) g_cap_v = (u32)((size_t)ff12_cchar_mb * (1u << 20) / sizeof(VtxC));
+        if (w < 0 && d_nv > g_cap_v) w = D_ROOM;
+    }
+    memcpy(n.vregs, vout, sizeof n.vregs);
+    if (w < 0 && nc_cpuonly) {                     /* (more than BE_CHAR_MAXMAT matrices, weights not convex: every pass
+                                                      skinned here, the chunk decoded again each time) */
+        n.st = 3;
+        *fr = n;
+        g_any = 1;
+        ncs[N_CPUONLY]++;
+        return fr;
+    }
+    if (w >= 0) {
+        nc_why[w]++;
+        n.st = 2;
+        *fr = n;
+        g_any = 1;
+        ncs[N_DECBAD]++;
+        static unsigned nl;
+        if (nl++ < 20) LOG("NCOBJ f%llu: chunk %08x (%u qw, %d matrices a vertex) not decoded: %s\n", (unsigned long long)hle_frame,
+                           b->addr, b->qwc, bones, why_name[w]);
+        return NULL;
+    }
+    if (g_next_id >= CCHAR_MAX_ID || g_next_v + d_nv > g_cap_v) {
+        g_reset();
+        c_find(key, b->addr, b->qwc, &fr);
+        if (!fr) return NULL;
+    }
+    n.st = 1;
+    n.id = g_next_id++;
+    n.voff = g_next_v;
+    n.nv = d_nv;
+    n.ni = d_ni;
+    g_next_v += d_nv;
+    *fr = n;
+    g_any = 1;
+    static uint8_t *buf;
+    static size_t cap;
+    uint32_t nb = cc_def_bytes(d_nv, d_ni);
+    if (nb > cap) { free(buf); cap = nb + 4096; buf = malloc(cap); if (!buf) abort(); }
+    CcGsDef *r = (CcGsDef *)buf;
+    memset(r, 0, sizeof *r);
+    r->kind = CR_CDEF; r->id = n.id; r->voff = n.voff; r->nv = d_nv; r->ni = d_ni;
+    uint8_t *o = (uint8_t *)(r + 1);
+    memcpy(o, d_v, d_nv * sizeof(VtxC)); o += d_nv * sizeof(VtxC);
+    memcpy(o, d_tri, d_ni * 2u); o += d_ni * 2u;
+    memset(o, 0, (size_t)(buf + nb - o));
+    to_gs(r, nb);
+    cnt[K_DEF]++;
+    ncs[N_DECB]++;
+    return fr;
+}
+
+/* a pass the GPU arena cannot take as it is (a vertex possibly outside the screen box: native2 drops its triangles;
+   the culling strip loop): the chunk decoded again, skinned here, the triangles native2 would draw kept, drawn by
+   render mode 2's vertex shader (native2's GPU form) */
+static VtxN2 nc_vv[MAXE];
+static uint16_t nc_ix[3 * MAXE];
+static int nc_cpu(uint8_t *d, const NcBat *b, const uint32_t *vr, int bones, int kind, const float *pal, int npal, float xs,
+                  uint64_t prim)
+{
+    V1P_SCOPE(V1P_N2SKIN);                         /* (--vif1prof) */
+    const uint8_t *bytes = nc_bytes(b);
+    uint32_t vout[12];
+    CEnt t;
+    memset(&t, 0, sizeof t);
+    nc_dec = 1;
+    int w = bytes && nc_unpack(b, bytes, vr, vout) ? decode(nc_scr, bones, &t) : D_COUNTS;
+    nc_dec = 0;
+    if (w >= 0 || t.nmat > npal) {
+        ncs[N_CPUFAIL]++;
+        return 0;
+    }
+    float M[4][4], box[3];
+    for (int i = 0; i < 4; i++) for (int l = 0; l < 4; l++) M[i][l] = cf(qa(d, 57 + (u32)i)[l]);
+    for (int l = 0; l < 3; l++) box[l] = cf(qa(d, 28)[l]);
+    float zoff = cf(qa(d, 0)[3]);
+    static uint8_t out[MAXE], beh[MAXE];
+    static float sx[MAXE], sy[MAXE];
+    for (u32 v = 0; v < d_nv; v++) {
+        const VtxC *c = &d_v[v];
+        float q[3] = {c->x * xs, c->y, c->z}, nq[3] = {(float)c->nx * xs / 32768.0f, (float)c->ny / 32768.0f, (float)c->nz / 32768.0f};
+        float wt[4] = {bones == 1 ? 1.0f : c->w[0], bones >= 2 ? c->w[1] : 0.0f, bones >= 3 ? c->w[2] : 0.0f, 0.0f};
+        if (bones == 4) wt[3] = 1.0f - c->w[0] - c->w[1] - c->w[2];
+        float sp[3] = {0, 0, 0}, sn[3] = {0, 0, 0};
+        for (int k = 0; k < 4; k++) {
+            if (wt[k] == 0.0f) continue;
+            const float *C = pal + 16 * c->bi[k];
+            for (int l = 0; l < 3; l++) {
+                sp[l] += (C[l] * q[0] + C[4 + l] * q[1] + C[8 + l] * q[2] + C[12 + l]) * wt[k];
+                sn[l] += (C[l] * nq[0] + C[4 + l] * nq[1] + C[8 + l] * nq[2]) * wt[k];
+            }
+        }
+        VtxN2 *o = &nc_vv[v];
+        o->x = sp[0]; o->y = sp[1]; o->z = sp[2]; o->nx = sn[0]; o->ny = sn[1]; o->nz = sn[2];
+        for (int l = 0; l < 4; l++) o->c[l] = (float)c->c[l] * uf(0x3b808083u);
+        o->s = c->s; o->t = c->t;
+        float p[4];
+        for (int l = 0; l < 4; l++) p[l] = ((M[0][l] * sp[0] + M[1][l] * sp[1]) + M[2][l] * sp[2]) + M[3][l];
+        beh[v] = !(p[3] > 0.0f);
+        float r = p[3] != 0.0f ? 1.0f / p[3] : 0.0f, s[3] = {p[0] * r, p[1] * r, p[2] * r + zoff};
+        int o_ = 0;
+        for (int l = 0; l < 3; l++) if (!(s[l] > 0.0f && s[l] < box[l])) o_ = 1;
+        out[v] = (uint8_t)o_;
+        sx[v] = s[0]; sy[v] = s[1];
+    }
+    /* the triangles native2's GPU form draws (m2_vs2_build): per strip entry v (k its place in the loop's group of 4),
+       the ADC word - 0x8000 across a group boundary after an entry outside / culled, mem[33].w after one within the
+       group, else the index table's own -, and no vertex at w <= 0 */
+    u32 sense = ilw(d, 0, 1), adcw = qa(d, 33)[3], n = t.ne, ib = ilw(nc_scr, 75, 3);
+    int cull = (kind & 16) != 0, ni = 0;
+    static uint8_t ov[MAXE];
+    for (u32 v = 0; v < n; v++) {
+        u32 id = d_corner[v];
+        ov[v] = out[id];
+        int k = (int)((v - n) & 3);
+        int cl = 0;
+        if (cull && v >= 2) {                      /* the culling strip loop: the 2D cross product against mem[0].y */
+            u32 a = d_corner[v - 2], bb = d_corner[v - 1];
+            float t1 = sx[a] - sx[id], t2 = sy[bb] - sy[id], t3 = sy[a] - sy[id], t4 = sx[bb] - sx[id];
+            float tt = t1 * t2 - t3 * t4;
+            cl = ((fb_(tt) >> 31) ? 0x80u : 0u) != sense;
+        }
+        int cross = v >= 2 && ((k == 0 && (ov[v - 1] || ov[v - 2] || cl)) || (k == 1 && (ov[v - 2] || cl)));
+        int within = ov[v] || (k >= 1 && v >= 1 && ov[v - 1]) || (k >= 2 && v >= 2 && (ov[v - 2] || cl));
+        u32 aw = cross ? 0x8000u : within ? adcw : qa(nc_scr, ib + v)[3];
+        if (v < 2 || ((aw >> 15) & 1)) continue;
+        u32 a = d_corner[v - 2], bb = d_corner[v - 1];
+        if (beh[a] || beh[bb] || beh[id]) continue;
+        nc_ix[ni++] = (uint16_t)a; nc_ix[ni++] = (uint16_t)bb; nc_ix[ni++] = (uint16_t)id;
+    }
+    ncs[N_CPUP]++;
+    ncs[N_CPUTRI] += (uint64_t)(ni / 3);
+    if (!ni) return 1;
+    BeNative2 u;
+    ff12_native2_uniforms(d, &u);
+    u.par[1] = (kind & 32) ? 1.0f : 0.0f;
+    ff12_to_native_vs2(prim, &u, nc_vv, (int)d_nv, nc_ix, ni);
+    return 1;
+}
+
+static void nc_uniforms(uint8_t *d, BeNative2 *u);
+/* bound() for a record's pass, the same arithmetic, with the per-matrix part shared: g = h . C of each test for a
+   palette matrix depends only on the matrix, the transform / box (VU 57-60, 28) and the depth offset, so it is made
+   once per record (and depth offset) and matrix, not once per chunk slot that names that matrix */
+static float nb_h[7][4], nb_g[1024][7][4];
+static u32 nb_tag[1024], nb_gen = 1, nb_hv, nb_hz, nb_hok;
+static int nc_bound(uint8_t *d, const CEnt *e, const float *pal, const uint16_t *ixp, u32 nm, float xs, float zoff)
+{
+    u32 zb;
+    memcpy(&zb, &zoff, 4);
+    float box[3];
+    for (int l = 0; l < 3; l++) box[l] = cf(qa(d, 28)[l]);
+    const float m = 0.5f, mz = 0.5f, wmin = 1e-6f;
+    const float cmin[7] = {0, 0, 0, 0, 0, 0, wmin};
+    if (!nb_hok || nb_hv != nc_vgen || nb_hz != zb) {
+        float T[4][4];
+        for (int i = 0; i < 4; i++) for (int l = 0; l < 4; l++) T[i][l] = cf(qa(d, 57 + (u32)i)[l]);
+        static const float A[7][4] = {{1, 0, 0, 0}, {-1, 0, 0, 0}, {0, 1, 0, 0}, {0, -1, 0, 0}, {0, 0, 1, 0}, {0, 0, -1, 0}, {0, 0, 0, 1}};
+        float aw[7] = {-m, box[0] - m, -m, box[1] - m, -mz, box[2] - mz, 0.0f};
+        for (int t = 0; t < 7; t++) {
+            float a[4] = {A[t][0], A[t][1], A[t][2], A[t][3] + aw[t] + A[t][2] * zoff};
+            for (int j = 0; j < 4; j++) nb_h[t][j] = a[0] * T[j][0] + a[1] * T[j][1] + a[2] * T[j][2] + a[3] * T[j][3];
+        }
+        nb_hv = nc_vgen; nb_hz = zb; nb_hok = 1;
+        nb_gen++;
+    }
+    float gl[7][4];
+    for (int k = 0; k < e->nmat && k < BE_CHAR_MAXMAT; k++) {
+        if (!e->bused[k]) continue;
+        const float *C = pal + 16 * k;
+        float (*G)[4];
+        u32 j = (u32)k < nm ? ixp[k] : 0xFFFFu;
+        if (j < 1024 && nb_tag[j] == nb_gen) { G = nb_g[j]; ncs[N_BCACHE]++; }
+        else {
+            G = j < 1024 ? nb_g[j] : gl;
+            for (int t = 0; t < 7; t++) {
+                const float *h = nb_h[t];
+                for (int i = 0; i < 4; i++) G[t][i] = h[0] * C[4 * i] + h[1] * C[4 * i + 1] + h[2] * C[4 * i + 2];
+                G[t][3] += h[3];
+            }
+            if (j < 1024) nb_tag[j] = nb_gen;
+        }
+        float cx = e->bc[k][0] * xs;
+        for (int t = 0; t < 7; t++) {
+            const float *g = G[t], *h = nb_h[t];
+            float ab = fabsf(g[0]) * e->be[k][0] + fabsf(g[1]) * e->be[k][1] + fabsf(g[2]) * e->be[k][2];
+            float v = g[0] * cx + g[1] * e->bc[k][1] + g[2] * e->bc[k][2] + g[3] - ab;
+            float err = 1e-5f * (fabsf(g[0] * cx) + fabsf(g[1] * e->bc[k][1]) + fabsf(g[2] * e->bc[k][2]) + fabsf(g[3]) + ab +
+                                 fabsf(h[0]) + fabsf(h[1]) + fabsf(h[2]) + fabsf(h[3]));
+            if (!(v > cmin[t] + err)) {
+                if (!(ff12_ncut_opt() & 1)) return 0;
+                float T[4][4];
+                for (int i = 0; i < 4; i++) for (int l = 0; l < 4; l++) T[i][l] = cf(qa(d, 57 + (u32)i)[l]);
+                return out_all(T, box, e, pal, xs, zoff) ? 2 : 0;
+            }
+        }
+    }
+    return 1;
+}
+
+/* the env-mapped strip loop's pass (see nc_bat): its two draws from the arena */
+void ff12_to_gif(int path, const uint8_t *d, uint32_t nq);
+static void nc_env(uint8_t *d, CEnt *e, int bok, const float *pal, int p, int bones, int rn, int gcull)
+{
+    u32 *m0 = qa(d, 0), *m1 = qa(d, 1);
+    float zoff = cf(m0[3]);
+    int keep = (int16_t)(m1[2] & 0xFFFF) > 0;
+    BeNative2 u;
+    nc_uniforms(d, &u);
+    u.par[1] = rn ? 1.0f : 0.0f;
+    for (int l = 0; l < 3; l++) u.env[l] = cf(qa(d, 33)[l]);
+    u.env[3] = 0.0f;
+    const int sph = ilw(d, 70, 0) == 0;            /* (A: the sphere map when mem[70].x is 0, B the other) */
+    const float sv = ilw(d, 70, 1) ? 2.0f : 1.0f, k = cf(qa(d, 2)[0]);
+    float skin[4] = {p ? -1.0f : 1.0f, (float)bones, zoff, keep ? 1.0f : 0.0f};
+    if (bok == 0) ncs[N_ENVPART]++;                /* (a vertex possibly outside the box: drawn here all the same) */
+    if (e->st != 1) bok = 2;                       /* (more than BE_CHAR_MAXMAT matrices: not in the arena - never seen) */
+    for (int h = 0; h < 2; h++) {
+        if (h) ff12_vif1_nc_kick(0x22);
+        uint8_t ad[32];
+        memcpy(ad, qa(d, 30), 16);
+        const u32 *t71 = qa(d, 71);
+        u32 adq[4] = {t71[h ? 2 : 0], t71[h ? 3 : 1], h ? 7u : 6u, 0x3F800000u};
+        memcpy(ad + 16, adq, 16);
+        ff12_to_gif(1, ad, 2);
+        if (bok == 2) continue;
+        const u32 *tg = qa(d, h ? 32 : 31);
+        uint64_t pr = ((tg[1] >> 15) & 0x7FF & ~7u) | 3;
+        int s = h ? !sph : sph;
+        u.par[2] = s ? sv : 0.0f;
+        u.par[3] = s ? k : 0.0f;
+        uint32_t ntex = ff12_nchar_nt_on ? ff12_nchar_ntex((uint64_t)t71[h ? 2 : 0] | (uint64_t)t71[h ? 3 : 1] << 32) : 0;
+        { V1P_SCOPE(V1P_B2); ff12_b2_char(pr, &u, e->id, pal, e->nmat | ((gcull ? (p ? 2 : 1) : 0) << 8), skin, e->nv, e->ni, e->ext, ntex); }
+        ncs[N_PASSES]++;
+        ncs[N_ENV]++;
+    }
+}
+
+/* the pass's mode-2 uniforms without the depth offset and the lighting flag (they go per sub-draw): the same for every
+   pass of a record until VIF words run (only VU 44-60 are read once those two are zero) */
+static void nc_uniforms(uint8_t *d, BeNative2 *u)
+{
+    static BeNative2 c;
+    static u32 g;
+    if (g != nc_vgen) {
+        u32 *m0 = qa(d, 0), *m1 = qa(d, 1);
+        u32 zw = m0[3], kz = m1[2];
+        m0[3] = 0; m1[2] = 0;
+        ff12_native2_uniforms(d, &c);
+        m0[3] = zw; m1[2] = kz;
+        g = nc_vgen;
+    } else ncs[N_UCACHE]++;
+    *u = c;
+}
+/* setup's scalar writes (mem 0-2) from VU 65 / 66 and the context: made again only when those changed */
+static void nc_setup(uint8_t *d)
+{
+    static uint8_t key[32], out[48];
+    static u32 g;
+    if (g == nc_vgen && !memcmp(key, qa(d, 65), 32)) { memcpy(qa(d, 0), out, 48); ncs[N_SCACHE]++; return; }
+    ff12_native2_setup_head(d);
+    memcpy(key, qa(d, 65), 32);
+    memcpy(out, qa(d, 0), 48);
+    g = nc_vgen;
+}
+
+/* a batch whose (skin, strip) modules make no render mode 2 image this file draws (none seen in goldens 2-5: e.g. the
+   skin table's actor-flag modules, 0x475a50..5c): its VIF codes made from the record - the matrices' UNPACKs, the
+   chunk's bytes, MSCALF 0 and the tail - and run as a stream, so the program runs as the microcode (translated) */
+static void nc_unknown(const NcBat *b, const uint16_t *ix, u32 nix)
+{
+    static uint32_t w[18 * 512 + 16];
+    u32 n = 0;
+    for (u32 k = 0; k < nix && k < 512; k++) {
+        w[n++] = 0x01000404u;                      /* STCYCL 4/4, UNPACK V4-32 x4 -> 100 + 4k, the matrix */
+        w[n++] = 0x6c040000u | ((100 + 4 * k) & 0x3FFu);
+        const u32 *m = ix[k] < nc_paln ? nc_pal + 16u * ix[k] : nc_pal;
+        memcpy(w + n, m, 64);
+        n += 16;
+    }
+    nc_words(w, n, NULL);
+    const uint8_t *by = nc_bytes(b);
+    if (by) nc_words((const uint32_t *)by, 4u * b->qwc, by >= hle_ram && by < hle_ram + HLE_RAM_SIZE ? by : NULL);
+    static const uint32_t tail[14] = {0x15000000u, 0, 0, 0, 0x11000000u, 0x50000001u, 0x8000u, 0, 0, 0, 0x13000000u, 0, 0, 0};
+    nc_words(tail, 14, NULL);                      /* (MSCALF 0, NOP; the tail's FLUSH, DIRECT 1 + EOP tag, MSKPATH3 0) */
+    nc_flush();
+    ncs[N_UNKNOWN]++;
+}
+
+/* the pass's packet head (A+D TEX0_1 = mem[71].xy behind the tag at mem[30]): not sent again when the same as the last
+   head of this record and no CLUT load (CLD 0) - nothing else in a record writes TEX0_1 (headers: TEST / ALPHA /
+   CLAMP; the 0x22 packet: PRIM); words, an env-mapped draw or a new record forget it */
+static uint8_t nc_hd[32];
+static void nc_head(uint8_t *d)
+{
+    uint8_t h[32];
+    memcpy(h, qa(d, 30), 16);
+    memcpy(h + 16, qa(d, 71), 8);
+    memset(h + 24, 0, 8);
+    if (nc_hdv && !((qa(d, 71)[1] >> 29) & 7) && !memcmp(h, nc_hd, 32)) { ncs[N_HDSKIP]++; return; }
+    ff12_native2_pass_head(d);
+    memcpy(nc_hd, h, 32);
+    nc_hdv = 1;
+}
+
+static void nc_bat(const NcBat *b, const uint16_t *ix, u32 nix)
+{
+    ncs[N_BATS]++;
+    uint8_t *d = ff12_vif1_vu1data();
+    memcpy(qa(d, 75), b->vu, 48);
+    nc_chain(b->sk, 0);
+    nc_chain(b->stp, 1);
+    uint32_t vr[12];
+    ff12_vif1_nc_regs(vr);
+    vr[0] = 4; vr[1] = 4;                          /* (the matrices' STCYCL 4/4: the chunk's codes run from it) */
+    int kind = b->msc ? nc_kind(b->sk, b->stp) : 0;
+#ifndef HLE_VITA
+    { static int dbg = -1; if (dbg < 0) dbg = getenv("FF12_NCDBG") ? atoi(getenv("FF12_NCDBG")) : 0;
+      if ((dbg & 4) && kind == 1) kind = 0; }      /* (debug: rigid batches as an image the record does not know) */
+#endif
+    if (b->msc && !kind) { nc_unknown(b, ix, nix); return; }
+    int bones = kind & 15;
+    CEnt *e = bones ? nc_get(b, vr, bones) : NULL;
+    if (e) ff12_vif1_nc_set(e->vregs);
+    else {                                         /* (no decode: the registers from a scratch run, or 4/4) */
+        const uint8_t *by = bones ? NULL : nc_bytes(b);
+        uint32_t vo[12];
+        if (by && nc_unpack(b, by, vr, vo)) ff12_vif1_nc_set(vo);
+        else ff12_vif1_nc_set(vr);
+    }
+    if (!b->msc) { ncs[N_NOMSC]++; return; }
+    ff12_vif1_nc_mscal();
+    if (!kind) return;
+    if (!e) { ncs[N_LOST]++; return; }
+    int cull = (kind & 16) != 0, rn = (kind & 32) != 0, gpu = ff12_b2_char_ok() && e->st == 1;
+    int gcull = cull && nc_ccull() && (qa(d, 33)[3] & 0x8000u);   /* (adcw without bit 15: the loop culls only across
+                                                      its groups' boundaries - the CPU path) */
+    if (!gpu) ncs[N_NOB2]++;
+    V1P_SCOPE(V1P_N2SETUP);                        /* (--vif1prof: setup, palette, bound; the B2 sends, kicks and CPU
+                                                      passes switch to their own zones) */
+    nc_setup(d);
+    int np = (int16_t)ilw(d, 65, 0) > 0 ? 2 : 1;
+    u32 nm = b->vu[11] & 0xFFFF, mb0 = ilw(d, 77, 2), step = 4 * ilw(d, 77, 3);
+    static float pal[2][NC_MAXSLOT * 16];
+    int bok[2] = {1, 1};
+    for (int p = 0; p < np; p++) {
+        u32 mb = (mb0 + (u32)p * step) & 0xFFFF;
+        for (int k = 0; k < e->nmat; k++) {
+            u32 j = (u32)p * nm + (u32)k;
+            if ((u32)k < nm && j < nix && ix[j] < nc_paln) {
+                const u32 *m = nc_pal + 16u * ix[j];
+                for (int q = 0; q < 16; q++) pal[p][16 * k + q] = cf(m[q]);
+            } else {                               /* (a slot past the batch's matrices: what VU memory holds) */
+                ncs[N_STALEPAL]++;
+                for (int c = 0; c < 4; c++)
+                    for (int l = 0; l < 4; l++) pal[p][16 * k + 4 * c + l] = cf(qa(d, mb + 4 * (u32)k + (u32)c)[l]);
+            }
+        }
+        bok[p] = (cull && !gcull) || !gpu ? 0 : nc_bound(d, e, pal[p], ix + (size_t)p * nm, (u32)p * nm + nm <= nix ? nm : 0,
+                                                         p ? -1.0f : 1.0f, cf(qa(d, 0)[p ? 2 : 3]));
+        if ((kind & 64) && !gpu) bok[p] = 0;
+#ifndef HLE_VITA
+        { static int dbg = -1; if (dbg < 0) dbg = getenv("FF12_NCDBG") ? atoi(getenv("FF12_NCDBG")) : 0;   /* (debug: 1 all-out passes, 2 every pass skinned here) */
+          if ((dbg & 1) && bok[p] == 2) bok[p] = 0;
+          if (dbg & 2) bok[p] = 0; }
+#endif
+    }
+    const u32 *tag = qa(d, 31);
+    uint64_t prim = ((tag[1] >> 15) & 0x7FF & ~7u) | 3;
+    const int env = (kind & 64) != 0;              /* the env-mapped strip loop: each pass drawn twice, A with TEX0_1 =
+                                                      mem[71].xy and the tag at mem[31], then (after the packet at 0x22) B
+                                                      with TEX0_2 = mem[71].zw and the tag at mem[32]; one of them S T from
+                                                      the UV table, the other from the sphere map (mem[70].x: which) */
+    for (int p = 0; p < np; p++) {
+        if (p) {                                   /* the second pass's state, as native2's m2_exec leaves it */
+            u32 *m0 = qa(d, 0), *m1 = qa(d, 1), *m77 = qa(d, 77);
+            u32 v1x = qa(d, 71)[0];
+            if (cull) m0[1] = 0;
+            m0[0] = 0;
+            float z = cf(m0[2]);
+            memcpy(&m0[3], &z, 4);
+            u32 w = m1[3];
+            m1[2] = w;
+            m1[3] = v1x;
+            m77[2] = (ilw(d, 77, 2) + 4 * ilw(d, 77, 3)) & 0xFFFF;
+            float mone = -1.0f;
+            memcpy(&m1[0], &mone, 4);
+            ff12_vif1_nc_kick(0x22);
+        }
+        if (env) { nc_hdv = 0; nc_env(d, e, bok[p], pal[p], p, bones, rn, gcull); continue; }
+        nc_head(d);
+        if (bok[p] == 2) { ncs[N_OUTP]++; continue; }
+        if (!bok[p] && (nc_cpu(d, b, vr, bones, kind, pal[p], e->nmat, p ? -1.0f : 1.0f, prim) || e->st != 1)) continue;
+        /* (the CPU pass could not read the chunk's bytes - RAM changed under a record in flight, the object being let go:
+           drawn from the arena all the same, a triangle the box test would drop drawn clipped instead) */
+        BeNative2 u;
+        u32 *m0 = qa(d, 0), *m1 = qa(d, 1);
+        float zoff = cf(m0[3]);
+        int keep = (int16_t)(m1[2] & 0xFFFF) > 0;
+        nc_uniforms(d, &u);
+        u.par[1] = rn ? 1.0f : 0.0f;
+        float skin[4] = {p ? -1.0f : 1.0f, (float)bones, zoff, keep ? 1.0f : 0.0f};
+        uint32_t ntex = ff12_nchar_nt_on ? ff12_nchar_ntex((uint64_t)qa(d, 71)[0] | (uint64_t)qa(d, 71)[1] << 32) : 0;
+        { V1P_SCOPE(V1P_B2); ff12_b2_char(prim, &u, e->id, pal[p], e->nmat | ((gcull ? (p ? 2 : 1) : 0) << 8), skin, e->nv, e->ni, e->ext, ntex); }
+        ncs[N_PASSES]++;
+        if (gcull) ncs[N_GCULL]++;
+    }
+    ncs[N_DRAWN]++;
+}
+
+int ff12_ncobj_rec(const void *rec, uint32_t nb, uint64_t frame)
+{
+    const NcHdr *h = (const NcHdr *)rec;
+    if (h->kind != CR_NCOBJ) return 0;
+    (void)frame;
+    V1P_SCOPE(V1P_C3B);                            /* (--vif1prof) */
+    ncs[N_RECS]++;
+    nc_vgen++;                                     /* (other producers ran since the last record) */
+    nc_adn[0] = nc_adn[1] = 0;
+    nc_hdv = 0;
+    if (c_state <= 0) ff12_cchar_mode();
+    if (!(h->flags & 1)) nc_paln = 0;
+    nc_ndef = 0;
+    nc_wn = 0;
+    nc_sgn = 0;
+    const uint8_t *p = (const uint8_t *)(h + 1), *end = (const uint8_t *)rec + nb;
+    while (p + sizeof(NcIt) <= end) {
+        const NcIt *it = (const NcIt *)p;
+        const uint8_t *q = (const uint8_t *)(it + 1);
+        size_t len;
+        switch (it->t) {
+        case NI_WORDS:
+            len = 4u * (size_t)it->n;
+            nc_words((const uint32_t *)q, it->n, it->a ? hle_ram + (it->a & (HLE_RAM_SIZE - 1)) : NULL);
+            break;
+        case NI_NTEX: len = 16u * (size_t)it->n; ff12_nchar_ntab(q, it->n); break;
+        case NI_PAL:
+            len = 64u * (size_t)it->n;
+            if (nc_paln + it->n <= 1024) { memcpy(nc_pal + 16u * nc_paln, q, len); nc_paln += it->n; }
+            break;
+        case NI_VU: {                              /* STCYCL + UNPACK V4-32 (CL = WL): VU memory written as the codes would */
+            len = 16u * (size_t)it->n;
+            nc_flush();
+            uint32_t r[12];
+            ff12_vif1_nc_regs(r);
+            r[0] = it->a & 0xFF; r[1] = it->a >> 8;
+            ff12_vif1_nc_set(r);
+            uint8_t *vd = ff12_vif1_vu1data();
+            for (u32 k = 0; k < it->n; k++) memcpy(vd + 16u * ((it->b + k) & 0x3FF), q + 16u * k, 16);
+            ff12_vu1_stats[4] += it->n;
+            ncs[N_VUIT]++;
+            break;
+        }
+        case NI_AD: {                              /* DIRECT: the A+D packet to the GIF as vif1_cmd hands it on */
+            len = 16u * (size_t)it->n;
+            nc_flush();
+            /* the skin group's TEST pair and the material's ALPHA / CLAMP pairs again with the same values (sent after
+               every batch when root+0x200 bit 32): nothing between them in a record writes those registers (the packet
+               heads write TEX0, the 0x22 packet PRIM), so the GS's state is already these values - not sent */
+            int sl = -1;
+            if (it->n >= 2 && it->n <= 8) {
+                u32 r = q[16 + 8];
+                sl = r == 0x47 || r == 0x48 ? 0 : r == 0x42 || r == 0x43 || r == 0x08 || r == 0x09 ? 1 : -1;
+            }
+            if (sl >= 0 && nc_adn[sl] == it->n && !memcmp(nc_adl[sl], q, len)) { ncs[N_ADSKIP]++; break; }
+            if (sl >= 0) { nc_adn[sl] = it->n; memcpy(nc_adl[sl], q, len); }
+            extern const uint8_t *ff12_direct_buf, *ff12_direct_src;
+            ff12_direct_buf = q; ff12_direct_src = q;
+            ff12_to_gif(2, q, it->n);
+            ff12_direct_buf = ff12_direct_src = NULL;
+            ncs[N_ADIT]++;
+            break;
+        }
+        case NI_MPG:
+            len = 0;
+            nc_flush();                            /* (in order with the words before it) */
+            nc_mpgs(it->a, it->n, it->a, 2);
+            break;
+        case NI_DEF:
+            len = 16u * (size_t)it->n;
+            if (nc_ndef < 64) nc_def[nc_ndef++] = it;
+            ncs[N_DEFS]++;
+            break;
+        case NI_BAT:
+            len = sizeof(NcBat) + 2u * (size_t)it->n;
+            nc_flush();
+            nc_bat((const NcBat *)q, (const uint16_t *)(q + sizeof(NcBat)), it->n);
+            break;
+        default:
+            LOG("NCOBJ: unknown item %u\n", it->t);
+            return 1;
+        }
+        p = q + ((len + 15u) & ~(size_t)15u);
+    }
+    nc_flush();
+    ff12_nchar_ntab(NULL, 0);
+    return 1;
+}
+
+void ff12_ncobj_stats(void)
+{
+    static uint64_t last;
+    if (!ncs[N_RECS] || hle_frame < last + 600) return;
+    last = hle_frame;
+    LOG("NCOBJ f%llu: records %llu, batches %llu (no MSCAL %llu), drawn %llu: GPU passes %llu, all-out passes %llu, CPU-skinned "
+        "passes %llu (%llu triangles, failed %llu); unknown image (run as VIF codes) %llu, chunk lost %llu (RAM changed %llu); chunks: DEFs sent %llu, "
+        "decoded from DEF %llu / RAM %llu, not decodable %llu; chain MPGs %llu (held %llu); stale palette slots %llu; no B2 %llu; "
+        "VIF words %llu; chunks drawn on the CPU only %llu; GPU-culled passes %llu; env-mapped draws %llu (a vertex maybe "
+        "outside: %llu); header items: VU %llu, A+D %llu (the same again, not sent %llu); cached: uniforms %llu, setup %llu; "
+        "packet heads the same again, not sent %llu; bound: matrix terms reused %llu\n",
+        (unsigned long long)hle_frame, (unsigned long long)ncs[N_RECS], (unsigned long long)ncs[N_BATS],
+        (unsigned long long)ncs[N_NOMSC], (unsigned long long)ncs[N_DRAWN], (unsigned long long)ncs[N_PASSES],
+        (unsigned long long)ncs[N_OUTP], (unsigned long long)ncs[N_CPUP], (unsigned long long)ncs[N_CPUTRI],
+        (unsigned long long)ncs[N_CPUFAIL], (unsigned long long)ncs[N_UNKNOWN], (unsigned long long)ncs[N_LOST],
+        (unsigned long long)ncs[N_RAMBAD], (unsigned long long)ncs[N_DEFS], (unsigned long long)ncs[N_DECB],
+        (unsigned long long)ncs[N_DECR], (unsigned long long)ncs[N_DECBAD], (unsigned long long)ncs[N_MPG],
+        (unsigned long long)ncs[N_MPGSKIP], (unsigned long long)ncs[N_STALEPAL], (unsigned long long)ncs[N_NOB2],
+        (unsigned long long)ncs[N_WORDS], (unsigned long long)ncs[N_CPUONLY], (unsigned long long)ncs[N_GCULL],
+        (unsigned long long)ncs[N_ENV], (unsigned long long)ncs[N_ENVPART], (unsigned long long)ncs[N_VUIT], (unsigned long long)ncs[N_ADIT], (unsigned long long)ncs[N_ADSKIP],
+        (unsigned long long)ncs[N_UCACHE], (unsigned long long)ncs[N_SCACHE], (unsigned long long)ncs[N_HDSKIP], (unsigned long long)ncs[N_BCACHE]);
+    LOG("NCOBJ f%llu: chunks not decodable by reason:", (unsigned long long)hle_frame);
+    for (int k = 0; k < D_N; k++) if (nc_why[k]) LOG(" %s %llu", why_name[k], (unsigned long long)nc_why[k]);
+    LOG("; ids %u, arena vertices %u of %u\n", g_next_id, g_next_v, g_cap_v);
+}

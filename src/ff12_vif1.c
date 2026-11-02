@@ -53,6 +53,7 @@ static uint32_t cl = 1, wl = 1, mode, mask, row[4], col[4], base, ofst, tops, to
 
 static uint32_t *fifo;
 static size_t fifo_n, fifo_cap;
+extern uint32_t ff12_vif1_mgen;                    /* (--nchar 3: ff12_vif1_nc_*) */
 
 static int cap_kick3c;                             /* debug (FF12_VU1CAP): this call kicked a PRIM 0x3c packet */
 /* debug: FF12_KICKPROF=<first frame>:<frames>: per VU1 program (image hash, MSCAL address) the calls, XGKICKs, GIF
@@ -1117,6 +1118,7 @@ FF12_HOT static void vif1_cmd(uint32_t w, const uint32_t *d, const uint8_t *dsrc
         case 0x4A: {
             PZ_SCOPE(vifmpg);
             V1P_SCOPE(V1P_MPG);
+            ff12_vif1_mgen++;                    /* (--nchar 3: micro memory written by a stream's MPG) */
             uint32_t a = (imm * 8u) & 0x3FFF, nb = 8u * (num ? num : 256);
             if (ff12_v1mem) ff12_v1mem_b[4] += nb;   /* (debug --v1mem) */
             if (a + nb <= 0x4000) {                              /* the same program again: nothing to hash */
@@ -1412,6 +1414,71 @@ static void vif1_stream_(const uint32_t *w, uint32_t n, const Ff12VSeg *sg, int 
         i += (uint32_t)need;
     }
     if (i < n) stream_items(w, i, n, sg, ns);
+}
+
+/* --nchar 3 (ff12_cchar.c, the character records): a batch's VIF codes are not run; what they would have left in the
+   VIF1 / VU1 state is made here. mgen: bumped by every MPG of a stream (micro memory changed under the records' uploads) */
+uint32_t ff12_vif1_mgen;
+void ff12_vif1_nc_regs(uint32_t *o)            /* cl wl mask mode row[4] col[4] */
+{
+    o[0] = cl; o[1] = wl; o[2] = mask; o[3] = mode;
+    memcpy(o + 4, row, 16); memcpy(o + 8, col, 16);
+}
+void ff12_vif1_nc_set(const uint32_t *s)
+{
+    cl = s[0]; wl = s[1]; mask = s[2]; mode = s[3];
+    memcpy(row, s + 4, 16); memcpy(col, s + 8, 16);
+}
+/* an MSCAL's double-buffer and counter bookkeeping, the program itself made by the caller */
+void ff12_vif1_nc_mscal(void)
+{
+    if (!micro) vu1_init();
+    top = tops;
+    itop = itops;
+    dbf ^= 1;
+    tops = base + (dbf ? ofst : 0);
+    rt_vu1_top = top;
+    rt_vu1_itop = itop;
+    ff12_vu1_stats[0]++;
+    ff12_vu1_stats[1]++;
+}
+void ff12_vif1_nc_kick(uint32_t qw) { native_kick(qw); }
+/* an MPG of a static microcode chain (the builder's skin / strip modules) into micro memory, as vif1_cmd's 0x4A */
+void ff12_vif1_nc_mpg(uint32_t a, const uint8_t *d, uint32_t nb)
+{
+    if (!micro) vu1_init();
+    a &= 0x3FFF;
+    if (a + nb > 0x4000) return;
+    if (memcmp(micro + a, d, nb)) { memcpy(micro + a, d, nb); mpg_note(a, d, nb, 1); }
+    mpgn_set(a, nb, 0, 0);
+    ff12_vu1_stats[5]++;
+}
+const uint8_t *ff12_vif1_micro(void) { if (!micro) vu1_init(); return micro; }
+/* a chunk's VIF codes run on a scratch copy of VU1 data memory (the registers as now; nothing else changes): only
+   NOP / STCYCL / STMOD / MSKPATH3 / MARK / FLUSH* / STMASK / STROW / STCOL / UNPACK without FLG are taken. st: the
+   registers they leave (ff12_vif1_nc_regs' layout). 1 = done; 0 = a code it does not take (st unchanged) */
+int ff12_vif1_nc_scratch(const uint32_t *w, uint32_t n, uint8_t *scratch, uint32_t *st)
+{
+    if (!micro) vu1_init();
+    uint32_t save[12];
+    ff12_vif1_nc_regs(save);
+    uint8_t *was = data;
+    int ok = 1;
+    data = scratch;
+    for (uint32_t i = 0; i < n;) {
+        uint32_t c = (w[i] >> 24) & 0x7F;
+        int take = c == 0x00 || c == 0x01 || c == 0x05 || c == 0x06 || c == 0x07 || c == 0x10 || c == 0x11 || c == 0x13 ||
+                   c == 0x20 || c == 0x30 || c == 0x31 || (c >= 0x60 && !((w[i] >> 15) & 1));
+        if (!take) { ok = 0; break; }
+        size_t need = cmd_need(w[i]);
+        if (i + need > n) { ok = 0; break; }
+        vif1_cmd(w[i], w + i + 1, (const uint8_t *)(w + i + 1));
+        i += (uint32_t)need;
+    }
+    data = was;
+    if (ok) ff12_vif1_nc_regs(st);
+    ff12_vif1_nc_set(save);
+    return ok;
 }
 
 /* --ncharskip (ff12_cchar.c): VU1 data memory, micro memory and the image hash as an MSCAL now would see them */

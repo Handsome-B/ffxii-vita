@@ -70,6 +70,7 @@ int ff12_nchar_nt_on;
    records of a key keep their uploads (a probe); a record in which a VU1 program ran translated (an image native2 does
    not take: its packets read GS memory) marks the key bad for good. The VIF1 side writes, the game thread reads (a
    stale read only keeps the uploads once more). */
+#ifndef FF12_NCREC_ONLY                            /* (the Vita: records draw every model natively; no probes) */
 #define KS_N 8192
 static volatile uint32_t ks_key[KS_N];
 static volatile uint8_t ks_st[KS_N];               /* 0 free, 1 good, 2 bad */
@@ -89,6 +90,9 @@ static void ks_set(uint32_t key, int st)
         if (ks_key[s] == key) { if (ks_st[s] != 2) ks_st[s] = (uint8_t)st; return; }
     }
 }
+#else
+static void ks_set(uint32_t key, int st) { (void)key; (void)st; }
+#endif
 static uint32_t nt_key, nt_keyon, nt_bad;
 uint64_t ff12_nchar_vst[4];                        /* VIF1 side: keys good, bad, records with a table */
 void ff12_nchar_ntab(const void *pairs, uint32_t n)
@@ -139,20 +143,25 @@ int ff12_ncharx(void)
     return v;
 }
 static int n_state = -1;
+static int nc_mark;                                /* (--nchar 3: below) */
 int ff12_nchar_mode(void)
 {
     if (n_state >= 0) return n_state;
     const char *e = getenv("FF12_NCHAR");
     int m = ff12_nchar_opt >= 0 ? ff12_nchar_opt : e ? atoi(e) : FF12_DEF_NCHAR;
-    n_state = m <= 0 ? 0 : m >= 2 ? 2 : 1;
+    n_state = m <= 0 ? 0 : m >= 3 ? 3 : m;
     { const char *j = getenv("FF12_NCHARJOIN"); ff12_nchar_k4join = n_state == 1 && (ff12_ncharjoin_opt >= 0 ? ff12_ncharjoin_opt : j ? atoi(j) : 1); }
-#ifdef HLE_VITA
-    if (n_state == 2) n_state = 1;
+#ifdef FF12_NCREC_ONLY                             /* (the Vita: records only; 0 the original builder, measurement) */
+    if (n_state) n_state = 3;
 #endif
+    { const char *j = getenv("FF12_NCHARJOIN"); ff12_nchar_k4join = n_state != 2 && (ff12_ncharjoin_opt >= 0 ? ff12_ncharjoin_opt : j ? atoi(j) : 1); }
+    nc_mark = n_state == 3;
     if (n_state)
         LOG("NCHAR: --nchar %d: the character builder fn_0019e198 %s\n", n_state,
             n_state == 2 ? "predicted natively and checked against the original (check, nothing changes)"
-                         : "run natively: no packets, no kicks; its chain goes to the VIF1 side as one record");
+                         : n_state == 3 ? "run natively: no packets, no kicks; each object goes to the VIF1 side as a draw "
+                                          "record (no VIF replay)"
+                                        : "run natively: no packets, no kicks; its chain goes to the VIF1 side as one record");
     return n_state;
 }
 
@@ -183,6 +192,11 @@ static void room(u32 need)
     if (h_cur + need >= h_end) { h_kicks++; h_cur = h_end - h_cap; }
 }
 static inline void adv(u32 bytes) { h_cur += bytes; }
+
+/* --nchar 3: the batch sections of the chain (ff12_ncobj_emit makes them NI_BAT items) */
+typedef struct { u32 q0, q1, sk, stp, msc, m0, nm, addr, qwc; } BMark;
+static BMark *bmk;
+static u32 nbm, bmk_cap, *bmat, nbmat, bmat_cap;   /* (nc_mark, at the top: 1 = nb_run notes the sections) */
 
 /* ------------------------------------------------------------------ guest state */
 static R5900Ctx *C;
@@ -359,7 +373,7 @@ static void nb_extra(u32 obj, u32 writer)
 /* ------------------------------------------------------------------ fn_0019e198 */
 typedef struct { u32 obj, obj2, root, rec, bones, t1, pass; } NbArgs;
 uint32_t ff12_cenv_tex_char(uint32_t pix, uint32_t clut, int psm, int w, int h, int tw, int th, uint32_t call, int dpsm,
-                            int dbw, int tbw);   /* ff12_cenv.c */
+                            int dbw, int tbw, uint32_t cbytes);   /* ff12_cenv.c */
 static u32 tx_pix[256], tx_r0[256], tx_r1[256], cl_src[256], cl_bytes[256], cl_r0[256], cl_r1[256];
 static uint16_t tx_w[256], tx_h[256];
 static uint8_t tx_dpsm[256], tx_on[256], tx_keep[256], tx_nat[256], cl_on[256], cl_keep[256], cl_nat[256];
@@ -375,6 +389,8 @@ static int nb_run(const NbArgs *A, u32 spb)
     vn = 0;
     ndc = 0;
     h_kicks = 0;
+    nbm = 0;
+    nbmat = 0;
     const u32 T0 = spb + 0, SLOT = spb + 304, CLA = spb + 432, NIB = spb + 560, PAIR = spb + 576, TL = spb + 592,
               CL = spb + 624, ARR = spb + 256;
     int32_t act_i = shv(rec + 0xa8);
@@ -411,6 +427,7 @@ static int nb_run(const NbArgs *A, u32 spb)
             }
         }
     }
+#ifndef FF12_NCREC_ONLY
     if (ntx) {                                     /* (--nchartex: the model's key; its state learnt on the VIF1 side) */
         uint32_t ab = actor ? (uint32_t)((gd(actor + 0x488) >> 27) & 1) : (uint32_t)((gd(0x488) >> 27) & 1);
         uint32_t k = c1d0 * 0x9E3779B1u ^ (vsel & 0xff) * 0x85EBCA77u ^ ((u32)lod & 0xff) * 0xC2B2AE3Du ^ t1 * 0x27D4EB2Fu ^
@@ -419,6 +436,7 @@ static int nb_run(const NbArgs *A, u32 spb)
         int st = ks_get(nt_cur_key);
         if (st != 1) { ntx = 0; nc[st == 2 ? N_NTX_BADKEY : N_NTX_PROBE]++; }
     }
+#endif
     /* ---- from here the original's effects */
     u32 set = (gd(rec + 0xa0) & (0xfull << 56)) ? bones + 64 : bones;
     sw_(bones + 0x284, set);
@@ -584,10 +602,11 @@ static int nb_run(const NbArgs *A, u32 spb)
                     if (ntx) {                         /* (--nchartex: (pixels, CLUT) as a native texture) */
                         u32 id = 0;
                         int clutted = psm == 0x13 || psm == 0x14;
-                        if (tx_on[tx] && (!clutted || (cl_on[cl] && cl_bytes[cl] == (psm == 0x13 ? 1024u : 64u))))
+                        if (tx_on[tx] && (!clutted || (cl_on[cl] && (cl_bytes[cl] == (psm == 0x13 ? 1024u : 64u) ||
+                                                                       (psm == 0x13 && cl_bytes[cl] == 512u)))))
                             { uint64_t q0 = TNS(); id = ff12_cenv_tex_char(tx_pix[tx], clutted ? cl_src[cl] : 0, (int)psm, tx_w[tx], tx_h[tx],
                                                     1 << (tw & 15), 1 << (th & 15), (u32)(hle_frame >> 6), tx_dpsm[tx],
-                                                    tx_w[tx] >> 6 ? tx_w[tx] >> 6 : 1, tbw < 2 ? 2 : (int)tbw);
+                                                    tx_w[tx] >> 6 ? tx_w[tx] >> 6 : 1, tbw < 2 ? 2 : (int)tbw, clutted ? cl_bytes[cl] : 0);
 #ifndef HLE_VITA
                               t_tex += TNS() - q0;
 #else
@@ -697,6 +716,7 @@ static int nb_run(const NbArgs *A, u32 spb)
             for (u32 s8 = 0; s8 < nbat; s8++) {
                 u32 sp724 = 1;
                 u32 b = gh(bl + 2 * s8) + FDM;
+                u32 bq0 = vn, bm0 = nbmat;
                 room(80);
                 q4(0x10000003u, 0, 0x01000404u, 0x6c03004bu); adv(16);
                 u32 bc = gw(b + 0xc), b10 = gw(b + 0x10);
@@ -719,6 +739,10 @@ static int nb_run(const NbArgs *A, u32 spb)
                         bt += 2;
                         u32 addr = sp768 + (u32)(656 * (int32_t)idx);
                         q4(0x30000004u, addr, 0x01000404u, (vo + 100) | 0x6c040000u); adv(16);
+                        if (nc_mark) {
+                            if (nbmat == bmat_cap) { bmat_cap = bmat_cap * 2 + 256; bmat = realloc(bmat, 4u * bmat_cap); if (!bmat) abort(); }
+                            bmat[nbmat++] = addr;
+                        }
                         vo += 4;
                         if (j + 1 < nm) BE(0x19fd20);
                     }
@@ -730,6 +754,12 @@ static int nb_run(const NbArgs *A, u32 spb)
                 q4(0, 0, 0x11000000u, 0x50000001u); adv(16);
                 q4(0x8000, 0, 0, 0); adv(16);
                 q4(0x13000000u, 0, 0, 0); adv(16);
+                if (nc_mark) {
+                    if (nbm == bmk_cap) { bmk_cap = bmk_cap * 2 + 64; bmk = realloc(bmk, sizeof *bmk * bmk_cap); if (!bmk) abort(); }
+                    BMark *m = &bmk[nbm++];
+                    m->q0 = bq0; m->q1 = vn; m->sk = sk; m->stp = stp; m->msc = sp724; m->m0 = bm0; m->nm = nbmat - bm0;
+                    m->addr = gw(b) + FDM; m->qwc = gw(b + 8) & 0xFFFF;
+                }
                 if (gd(root + 0x200) & (1ull << 32)) {
                     nb_d868(obj, sg, PAIR, pass);
                     nb_dc40(mat, NIB, T0, pass);
@@ -797,6 +827,352 @@ void ff12_nchar_kick(void) { }
 
 void ff12_cchar3b_emit_chain(const uint8_t *q, uint32_t nq, uint32_t ea);   /* ff12_cchar3b.c */
 
+/* ------------------------------------------------------------------ --nchar 3: the draw record (ff12_cchar.h) */
+#include "ff12_cchar.h"
+/* fixed buffers (not the newlib heap): a record over NC_OB bytes goes as several, each after the first a continuation
+   (NcHdr.flags 1: the VIF1 side keeps the palette; the texture table is sent again) */
+#define NC_OB (64u << 10)
+#define NC_OW (8u << 10)
+static uint8_t ob[NC_OB] __attribute__((aligned(16)));
+static size_t obn;
+static u32 onit;
+static const NtPair *ob_em;
+static u32 ob_en;
+static u64 ob_cont;
+static uint8_t ad_last[2][16 * 8];
+static u32 ad_n[2];
+static u64 ad_skip;
+static void ob_item(u32 t, u32 n, u32 a, u32 b, const void *p1, size_t l1, const void *p2, size_t l2);
+static void ob_start(u32 flags)
+{
+    if (!flags) ad_n[0] = ad_n[1] = 0;             /* (a new object: other producers ran since) */
+    NcHdr h0 = {CR_NCOBJ, 0, 0, flags};
+    memcpy(ob, &h0, 16);
+    obn = 16;
+    onit = 0;
+    if (ob_en) ob_item(NI_NTEX, ob_en, 0, 0, ob_em, 16u * ob_en, NULL, 0);
+}
+static uint64_t ob_bytes;                          /* (host: the records' bytes, for the log) */
+#ifndef HLE_VITA
+static uint64_t ob_tsend;                          /* (host: the time in ff12_cenv_emit - the VIF1 side's, on the host) */
+#endif
+static void ob_send(void)
+{
+    NcHdr *h = (NcHdr *)ob;
+    h->nb = (u32)obn;
+    h->nit = onit;
+#ifndef HLE_VITA
+    uint64_t t0 = TNS();
+    ff12_cenv_emit(ob, (uint32_t)obn);
+    ob_tsend += TNS() - t0;
+    ob_bytes += obn;
+#else
+    ff12_cenv_emit(ob, (uint32_t)obn);
+#endif
+}
+static void ob_room(size_t k)                      /* k more bytes: else the record so far goes, a continuation starts */
+{
+    if (obn + k <= NC_OB) return;
+    ob_send();
+    ob_cont++;
+    ob_start(1);
+    if (obn + k > NC_OB) { LOG("NCOBJ: an item of %u bytes is larger than a record\n", (unsigned)k); abort(); }
+}
+/* the skin group's TEST pair / the material's ALPHA + CLAMP packets: not sent again when the same as the last sent in
+   this record (root+0x200 bit 32 sends the headers after every batch; nothing between writes those registers - words
+   items forget it); the VIF1 side checks the same again (ff12_cchar.c NI_AD) */
+static void ob_item(u32 t, u32 n, u32 a, u32 b, const void *p1, size_t l1, const void *p2, size_t l2)
+{
+    size_t len = (l1 + l2 + 15u) & ~(size_t)15u;
+    if (t == NI_WORDS) ad_n[0] = ad_n[1] = 0;
+    else if (t == NI_AD && n >= 2 && n <= 8 && !l2) {
+        u32 r = ((const uint8_t *)p1)[16 + 8];
+        int sl = r == 0x47 || r == 0x48 ? 0 : r == 0x42 || r == 0x43 || r == 0x08 || r == 0x09 ? 1 : -1;
+        if (sl >= 0) {
+            if (ad_n[sl] == n && !memcmp(ad_last[sl], p1, 16u * n)) { ad_skip++; return; }
+            ad_n[sl] = n; memcpy(ad_last[sl], p1, 16u * n);
+        }
+    }
+    ob_room(16 + len);
+    NcIt h = {t, n, a, b};
+    memcpy(ob + obn, &h, 16);
+    if (l1) memcpy(ob + obn + 16, p1, l1);
+    if (l2) memcpy(ob + obn + 16 + l1, p2, l2);
+    memset(ob + obn + 16 + l1 + l2, 0, len - l1 - l2);
+    obn += 16 + len;
+    onit++;
+}
+static u32 ow[NC_OW];                              /* VIF words not yet an item */
+static size_t own;
+static void ow_flush(void)
+{
+    if (own) ob_item(NI_WORDS, (u32)own, 0, 0, ow, 4 * own, NULL, 0);
+    own = 0;
+}
+static void ow_add(const void *w, size_t n)
+{
+    const u32 *s = (const u32 *)w;
+    while (n) {
+        if (own == NC_OW) ow_flush();
+        size_t k = NC_OW - own < n ? NC_OW - own : n;
+        memcpy(ow + own, s, 4 * k);
+        own += k; s += k; n -= k;
+    }
+}
+/* the game thread's mesh chunks: (EE address, quadwords) -> fingerprint, version; DEF'd in the current epoch */
+#define GT_N 4096
+typedef struct { u32 addr, qwc, fp, ver, ep, uses, vb; uint64_t full; } GtEnt;   /* (vb: the vblank + 1 it was last
+                                                      checked in: not read again in that vblank, as --cchar3's entries) */
+static GtEnt gt[GT_N];
+static u32 gt_ep = 1, gt_vep, gt_ver;
+static u64 gst[8];                                 /* defs, uses, changed (sample), changed (whole), full checks, fallbacks,
+                                                      CNT tags as items */
+void ff12_ncobj_mapload(void) { gt_ep++; }
+static uint64_t gt_full(const uint8_t *p, u32 qwc)
+{
+    uint64_t h = 0x84222325CBF29CE4ull ^ qwc, v;
+    for (u32 k = 0; k < 16u * qwc; k += 8) { memcpy(&v, p + k, 8); h = (h ^ v) * 0x100000001B3ull; h ^= h >> 29; }
+    return h;
+}
+static GtEnt *gt_get(u32 addr, u32 qwc, int *def)
+{
+    *def = 0;
+    if (gt_vep != ff12_ncobj_vep) { gt_vep = ff12_ncobj_vep; gt_ep++; }
+    u32 a = addr & (HLE_RAM_SIZE - 1);
+    if (a + 16u * qwc > HLE_RAM_SIZE || !qwc) return NULL;
+    const uint8_t *p = hle_ram + a;
+    gst[1]++;
+    GtEnt *e = NULL;
+    for (u32 k = 0, s = ((a >> 4) * 0x9E3779B1u ^ qwc) & (GT_N - 1); k < 64; k++, s = (s + 1) & (GT_N - 1)) {
+        if (gt[s].addr == a && gt[s].qwc == qwc) { e = &gt[s]; break; }
+        if (!gt[s].qwc || gt[s].ep != gt_ep) { if (!e) e = &gt[s]; if (!gt[s].qwc) break; }
+    }
+    if (!e) { e = &gt[((a >> 4) * 0x9E3779B1u ^ qwc) & (GT_N - 1)]; }
+    if (e->addr == a && e->qwc == qwc && e->ep == gt_ep && e->vb == (u32)hle_frame + 1u) { gst[7]++; return e; }
+    u32 fp = nc_fp(p, qwc);
+    if (e->addr == a && e->qwc == qwc && e->ep == gt_ep) {
+        int chg = e->fp != fp;
+        if (chg) gst[2]++;
+        else if ((++e->uses & 15) == 0) {          /* (a write the sample missed: the whole bytes every 16th use) */
+            gst[4]++;
+            if (gt_full(p, qwc) != e->full) { chg = 1; gst[3]++; }
+        }
+        if (!chg) { e->vb = (u32)hle_frame + 1u; return e; }
+    }
+    e->addr = a; e->qwc = qwc; e->fp = fp; e->ver = ++gt_ver; e->ep = gt_ep; e->uses = 0; e->full = gt_full(p, qwc);
+    e->vb = (u32)hle_frame + 1u;
+    *def = 1;
+    gst[0]++;
+    return e;
+}
+/* render mode 2's kind of the micro memory the chains make (no setup check: VIF1's) */
+static int nc_gkind(u32 sk, u32 stp)
+{
+    static struct { u32 sk, stp; int kind; } kt[64];
+    static int ktn;
+    for (int k = 0; k < ktn; k++) if (kt[k].sk == sk && kt[k].stp == stp) return kt[k].kind;
+    static uint8_t m[16384];
+    memset(m, 0, sizeof m);
+    for (int c = 0; c < 2; c++) {
+        u32 tag = c ? stp : sk;
+        if (!tag) continue;
+        u64 t = gd(tag & ~7u);
+        u32 qwc = (u32)(t & 0xFFFF), a = (u32)(t >> 32) & (HLE_RAM_SIZE - 1) & ~15u;
+        const u32 *w = (const u32 *)(hle_ram + a);
+        for (u32 i = 0, n = 4 * qwc; i < n;) {
+            u32 cmd = (w[i] >> 24) & 0x7F, num = (w[i] >> 16) & 0xFF, imm = w[i] & 0xFFFF;
+            if (cmd == 0x4A) {
+                u32 nb = 8u * (num ? num : 256), at = (imm * 8u) & 0x3FFF;
+                if (i + 1 + nb / 4 > n || at + nb > sizeof m) break;
+                memcpy(m + at, w + i + 1, nb);
+                i += 1 + nb / 4;
+            } else i++;
+        }
+    }
+    int v = ff12_native2_kind(m, 0);
+    if (ktn < 64) { kt[ktn].sk = sk; kt[ktn].stp = stp; kt[ktn].kind = v; ktn++; }
+    return v;
+}
+/* a CNT tag's VIF codes and data (tq: the tag, n quadwords after it) as NI_VU / NI_AD items when they are only NOP,
+   STCYCL (CL = WL), unmasked UNPACK V4-32 without TOPS and DIRECT of a PACKED A+D packet, each piece inside the data;
+   1 = made (the tag's two words already went to ow: NOPs or one of those codes, made again as an item here) */
+static int nc_semantic(const uint8_t *tq, u32 n)
+{
+    const u32 *w2 = (const u32 *)(tq + 8), *d = (const u32 *)(tq + 16);
+    u32 cmds[2 + 64], nw = 2 + 4 * n;
+    if (n > 15 || own < 2) return 0;
+    for (u32 i = 0; i < nw; i++) cmds[i] = i < 2 ? w2[i] : d[i - 2];
+    /* first pass: check */
+    u32 cl = 0, wl = 0;
+    for (u32 i = 0; i < nw;) {
+        u32 c = cmds[i], cmd = (c >> 24) & 0x7F, num = (c >> 16) & 0xFF, imm = c & 0xFFFF;
+        if (cmd == 0) { i++; continue; }
+        if (cmd == 1) { cl = imm & 0xFF; wl = imm >> 8; i++; continue; }
+        if (cmd == 0x6C && !((imm >> 15) & 1) && cl && cl == wl) {
+            u32 nq = num ? num : 256;
+            if (((i + 1) & 3) != 2 || i + 1 + 4 * nq > nw) return 0;   /* (its data whole quadwords of the tag's data) */
+            i += 1 + 4 * nq;
+            continue;
+        }
+        if (cmd == 0x50 && imm) {
+            if (((i + 1) & 3) != 2 || i + 1 + 4 * imm > nw) return 0;
+            const u32 *g = cmds + i + 1;           /* PACKED, A+D only (REGS 0xE, NREG 1), EOP, NLOOP = the rest */
+            if (((g[1] >> 26) & 3) || ((g[1] >> 28) & 15) != 1 || (g[2] & 0xF) != 0xE || (g[0] & 0x7FFF) != imm - 1) return 0;
+            i += 1 + 4 * imm;
+            continue;
+        }
+        return 0;
+    }
+    own -= 2;                                      /* (the tag's words: made below) */
+    cl = wl = 0;
+    for (u32 i = 0; i < nw;) {
+        u32 c = cmds[i], cmd = (c >> 24) & 0x7F, num = (c >> 16) & 0xFF, imm = c & 0xFFFF;
+        if (cmd == 0) { i++; continue; }
+        if (cmd == 1) { cl = imm & 0xFF; wl = imm >> 8; i++; continue; }
+        if (cmd == 0x6C) {
+            u32 nq = num ? num : 256;
+            ow_flush();
+            ob_item(NI_VU, nq, cl | wl << 8, imm & 0x3FF, cmds + i + 1, 16u * nq, NULL, 0);
+            i += 1 + 4 * nq;
+            continue;
+        }
+        ow_flush();
+        ob_item(NI_AD, imm, 0, 0, cmds + i + 1, 16u * imm, NULL, 0);
+        i += 1 + 4 * imm;
+    }
+    gst[6]++;
+    return 1;
+}
+
+/* the chain (vq: the half's packets first, `shift` quadwords; nb_run's batch marks after them) as a CR_NCOBJ record;
+   0 = not made (a batch of an image the record does not draw: the chain goes as before) */
+static int ncobj_emit_(u32 shift, const NtPair *em, u32 en);
+static int ncobj_emit(u32 shift, const NtPair *em, u32 en)
+{
+#ifndef HLE_VITA
+    uint64_t t0 = TNS(), s0 = ob_tsend;
+    int r = ncobj_emit_(shift, em, en);
+    ff12_nchar_tbuild += TNS() - t0 - (ob_tsend - s0);   /* (the game thread's part, as --nchar 1's build time) */
+    return r;
+#else
+    return ncobj_emit_(shift, em, en);
+#endif
+}
+static int ncobj_emit_(u32 shift, const NtPair *em, u32 en)
+{
+    for (u32 i = 0; i < nbm; i++)
+        if (bmk[i].msc && !nc_gkind(bmk[i].sk, bmk[i].stp)) {
+            gst[5]++;
+#ifndef FF12_NCREC_ONLY
+            return 0;                              /* (the host: the chain goes as before) */
+#else
+            static unsigned nl;                    /* (the Vita: the record all the same; the VIF1 side counts it) */
+            if (nl++ < 8) LOG("NCOBJ: chains skin %08x strip %08x: no render mode 2 image this record draws\n", bmk[i].sk, bmk[i].stp);
+            break;
+#endif
+        }
+    own = 0;
+    ob_em = em; ob_en = en;
+    ob_start(0);
+    static u32 pa[1024], pgen[2048], pgn;          /* the record's palette: matrix EE address -> index */
+    static uint16_t pix[2048];
+    static uint8_t newm[64 * 256];
+    static uint16_t bix[512];
+    u32 pn = 0;
+    pgn++;
+    u32 bi = 0;
+    for (u32 p = 0; p < vn;) {
+        if (bi < nbm && p == bmk[bi].q0 + shift) {   /* a batch section */
+            const BMark *m = &bmk[bi++];
+            ow_flush();
+            NcBat b;
+            memcpy(b.vu, vq + 16u * (m->q0 + shift + 1), 48);
+            b.addr = m->addr; b.qwc = m->qwc; b.sk = m->sk; b.stp = m->stp; b.msc = m->msc;
+            b.kind = m->msc ? (u32)nc_gkind(m->sk, m->stp) : 0;
+            int def = 0;
+            GtEnt *g = gt_get(m->addr, m->qwc, &def);
+            b.fp = g ? g->fp : 0; b.ver = g ? g->ver : 0;
+            if (def && 16u * m->qwc + 1024u > NC_OB / 2) def = 0;   /* (never seen: a chunk too large for a record - the
+                                                      VIF1 side reads its bytes from RAM, checked by the fingerprint) */
+            ob_room((def ? 16u + 16u * m->qwc : 0u) + 16u + 64u * (m->nm < 256 ? m->nm : 256) + 16u + sizeof b + 2u * m->nm + 16u);   /* (DEF, PAL, BAT in one record) */
+            if (def) ob_item(NI_DEF, m->qwc, g->addr, g->fp, hle_ram + g->addr, 16u * m->qwc, NULL, 0);
+            u32 nn = 0, nm = m->nm < 512 ? m->nm : 512;
+            for (u32 k = 0; k < nm; k++) {
+                u32 a = bmat[m->m0 + k] & (HLE_RAM_SIZE - 1) & ~15u, ix = ~0u, hs = ((a >> 4) * 0x9E3779B1u) >> 21;
+                for (u32 j = 0; j < 2048; j++, hs = (hs + 1) & 2047) {
+                    if (pgen[hs] != pgn) break;
+                    if (pa[pix[hs]] == a) { ix = pix[hs]; break; }
+                }
+                if (ix == ~0u) {
+                    if (pn >= 1024 || nn >= 256) { if (nn) { ob_item(NI_PAL, nn, 0, 0, newm, 64u * nn, NULL, 0); nn = 0; } }
+                    if (pn >= 1024) { ix = 0; }
+                    else {
+                        ix = pn; pa[pn++] = a;
+                        pgen[hs] = pgn; pix[hs] = (uint16_t)ix;
+                        memcpy(newm + 64u * nn, hle_ram + a, 64); nn++;
+                    }
+                }
+                bix[k] = (uint16_t)ix;
+            }
+            if (nn) ob_item(NI_PAL, nn, 0, 0, newm, 64u * nn, NULL, 0);
+            ob_item(NI_BAT, nm, 0, 0, &b, sizeof b, bix, 2u * nm);
+            p = m->q1 + shift;
+            continue;
+        }
+        const uint8_t *tq = vq + 16u * p;
+        u64 t;
+        memcpy(&t, tq, 8);
+        u32 id = (u32)(t >> 28) & 7, n = (u32)(t & 0xFFFF);
+#ifndef HLE_VITA
+        { static int dbg = -1; static long long cnt; if (dbg < 0) dbg = getenv("FF12_NCWDBG") ? atoi(getenv("FF12_NCWDBG")) : 0;
+          if (dbg && hle_frame >= (u64)dbg && cnt < 400) { cnt++; const u32 *wq = (const u32 *)(tq + 8);
+            LOG("NCWDBG f%llu p %u/%u (shift %u) id %u n %u vif %08x %08x addr %08x\n", (unsigned long long)hle_frame, p, vn, shift, id, n, wq[0], wq[1], (u32)(t >> 32)); } }
+#endif
+        ow_add(tq + 8, 2);
+        if (id == 1 && p + 1 + n <= vn && nc_semantic(tq, n)) { p += 1 + n; continue; }   /* (headers as items) */
+        if (id == 1 || id == 7 || id == 2) {       /* CNT (END / NEXT: never seen; their data follow too) */
+            u32 nd = p + 1 + n > vn ? vn - p - 1 : n;
+            ow_add(tq + 16, 4 * (size_t)nd);
+            p += 1 + nd;
+            if (id != 1) { static unsigned nl; if (nl++ < 8) LOG("NCOBJ: chain tag id %u in an object's chain\n", id); }
+        } else {                                   /* REF / REFS / REFE: their data from RAM, read now */
+            u32 a = (u32)(t >> 32) & (HLE_RAM_SIZE - 1) & ~15u;
+            if (id == 3 && n >= 8 && !((const u32 *)tq)[2] && !((const u32 *)tq)[3] && a < 0x00600000u && a + 16u * n <= HLE_RAM_SIZE) {
+                const u32 *w = (const u32 *)(hle_ram + a);   /* (static microcode in the ELF: only NOP / MPG) */
+                int code = 1;
+                for (u32 i = 0; i < 4 * n && code;) {
+                    u32 c = (w[i] >> 24) & 0x7F, num = (w[i] >> 16) & 0xFF;
+                    if (c == 0x4A) i += 1 + 2 * (num ? num : 256); else if (c == 0) i++; else code = 0;
+                }
+                if (code) { ow_flush(); ob_item(NI_MPG, n, a, 0, NULL, 0, NULL, 0); p += 1; continue; }
+            }
+            if (n && a + 16u * n <= HLE_RAM_SIZE) {
+                if (n >= 8) {                      /* (with its EE source; a large one in 8 KB pieces) */
+                    ow_flush();
+                    for (u32 o = 0; o < n;) {
+                        u32 k = n - o < 512u ? n - o : 512u;
+                        ob_item(NI_WORDS, 4 * k, a + 16u * o, 0, hle_ram + a + 16u * o, 16u * k, NULL, 0);
+                        o += k;
+                    }
+                } else ow_add(hle_ram + a, 4 * (size_t)n);
+            }
+            p += 1;
+        }
+    }
+    ow_flush();
+    ob_send();
+    return 1;
+}
+void ff12_ncobj_gstats(void)
+{
+    if (n_state != 3) return;
+    LOG("NCOBJ f%llu: game thread: chunk uses %llu, DEFs %llu (changed: sample %llu, whole %llu; whole checks %llu); calls "
+        "left to the chain (an image the record does not draw) %llu; continuation records %llu; header tags as items %llu; "
+        "chunk checks skipped (checked in this vblank) %llu; record bytes %llu; header A+D packets the same again %llu\n", (unsigned long long)hle_frame,
+        (unsigned long long)gst[1], (unsigned long long)gst[0], (unsigned long long)gst[2], (unsigned long long)gst[3],
+        (unsigned long long)gst[4], (unsigned long long)gst[5], (unsigned long long)ob_cont, (unsigned long long)gst[6], (unsigned long long)gst[7], (unsigned long long)ob_bytes, (unsigned long long)ad_skip);
+}
+
 /* the hook (pack_main.c, fn_0019e198): 1 = done here (the original must not run) */
 static uint8_t *pre;
 static u32 pre_cap;
@@ -821,7 +1197,7 @@ int ff12_nchar_build(R5900Ctx *c, void (*guest)(R5900Ctx *))
     NbArgs A = {ARG(0), ARG(1), ARG(2), ARG(3), ARG(4), ARG(5), ARG(6)};
     u32 sp0 = (u32)c->r[29].d[0], spb = sp0 - 960;
     dc_loc = spb - 80;
-    if (mode == 1) {
+    if (mode == 1 || mode == 3) {
         u64 sp_save = c->r[29].d[0];
         c->r[29].d[0] = (u64)(int64_t)(int32_t)spb;   /* (the helpers' frames below the builder's) */
         count_be = 1;
@@ -842,7 +1218,9 @@ int ff12_nchar_build(R5900Ctx *c, void (*guest)(R5900Ctx *))
         if (cost) hle_safe_point(c, cost);
         u32 half = 0x4a7ba0u + 16u * gw(0x4a7bc0u), hs = gw(half), hc = gw(half + 4);
         u32 np = hc > hs ? (hc - hs) / 16u : 0;
+        u32 shift = 0;
         if (np && vn) {                            /* the half's packets (fn_0019ce60's) lead; the half is emptied */
+            shift = np;
             if (np > pre_cap) { pre_cap = np + 256; pre = realloc(pre, 16u * (size_t)pre_cap); }
             memcpy(pre, hle_ram + (hs & (HLE_RAM_SIZE - 1)), 16u * np);
             u32 keep = vn;
@@ -876,7 +1254,13 @@ int ff12_nchar_build(R5900Ctx *c, void (*guest)(R5900Ctx *))
             if (nt_cur_key) { em[0].tex0 = nt_cur_key; em[0].id = 0xFFFFFFFFu; en = 1; }
             memcpy(em + en, nt_bld, nt_bn * sizeof(NtPair)); en += nt_bn;
             ff12_nchar_emit_nt = em; ff12_nchar_emit_ntn = en;
-            { EEP_SUB(EEP_S_NCH_REC); ff12_cchar3b_emit_chain(vq, vn, 0x00100000u); EEP_SUB_END(); }
+            int done = 0;
+            if (mode == 3) { EEP_SUB(EEP_S_NCH_REC); done = ncobj_emit(shift, em, en); EEP_SUB_END(); }
+#ifndef FF12_NCREC_ONLY
+            if (!done) { EEP_SUB(EEP_S_NCH_REC); ff12_cchar3b_emit_chain(vq, vn, 0x00100000u); EEP_SUB_END(); }
+#else
+            (void)done;
+#endif
             ff12_nchar_emit_ntn = 0;
             if (on3) ff12_cchar3_leave();
         }
@@ -1003,7 +1387,7 @@ int ff12_nchar_build(R5900Ctx *c, void (*guest)(R5900Ctx *))
    run natively the half goes as before (the builder's own kicks or fn_001a01d0's). 1 = the kick is left out */
 int ff12_nchar_defer(R5900Ctx *c)
 {
-    if (n_state != 1 || (u32)c->r[31].d[0] != 0x0019d830u) return 0;
+    if ((n_state != 1 && n_state != 3) || (u32)c->r[31].d[0] != 0x0019d830u) return 0;
     nc[N_DEFER]++;
     if (vt_a < 0) vt_init();
     if (vt_b > 0) hle_safe_point(c, (u64)vt_b);
@@ -1016,6 +1400,7 @@ void ff12_nchar_stats(void)
     if (n_state <= 0 || hle_frame < last + 600) return;
     last = hle_frame;
     { void ff12_b2_c4e_log(void); ff12_b2_c4e_log(); }
+    { void ff12_ncobj_gstats(void); ff12_ncobj_gstats(); }
     { void ff12_cchar3b_kinds_log(void); ff12_cchar3b_kinds_log(); }
     LOG("NCHAR f%llu: builder calls %llu, native %llu (left to the original: extra chain %llu, animated CLUT %llu, "
         "state %llu); batches %llu, textures %llu, CLUTs %llu, chain qw %llu (+%llu from the half), kicks saved %llu, "

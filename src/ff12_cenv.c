@@ -598,9 +598,17 @@ static const uint8_t *convert(const uint8_t *src, int dpsm, int dbw, int dw, int
     *nbytes = n;
     return cv_lin;
 }
-uint32_t ff12_cenv_tex_char(uint32_t pix, uint32_t clut, int psm, int w, int h, int tw, int th, uint32_t call,
-                            int dpsm, int dbw, int tbw)
+/* (cbytes: the CLUT bytes the builder uploads: 1024 / 64, or 512 for a T8 whose upload is the CLUT's first 128 entries -
+   native only when no texel names an entry past them; its CLUT then goes as 1024 bytes, the last 512 never sampled) */
+static int t8_below128(const uint8_t *p, uint32_t n)
 {
+    for (uint32_t k = 0; k < n; k++) if (p[k] & 0x80) return 0;
+    return 1;
+}
+uint32_t ff12_cenv_tex_char(uint32_t pix, uint32_t clut, int psm, int w, int h, int tw, int th, uint32_t call,
+                            int dpsm, int dbw, int tbw, uint32_t cbytes)
+{
+    int half = psm == PSM_T8 && cbytes == 512u;
     if (!ff12_cenvn_mode()) return 0;
     { static int dbg = -1; if (dbg < 0) { const char *e = getenv("FF12_NCHARTEX_ONLY"); dbg = e ? atoi(e) : 0; }   /* (debug: one PSM only) */
       if (dbg && dbg != psm) return 0; }
@@ -628,6 +636,7 @@ uint32_t ff12_cenv_tex_char(uint32_t pix, uint32_t clut, int psm, int w, int h, 
         n.pbytes = sp == PSM_CT32 ? 4 * px : sp == PSM_CT24 ? 3 * px : sp == PSM_CT16 ? 2 * px : sp == PSM_T8 ? px : (px + 1) / 2;
         if (clutted) { n.clut = clut; n.cbytes = psm == PSM_T8 ? 1024u : 64u; }
         ok = ram_ok(n.pix, n.pbytes) && (!clutted || ram_ok(n.clut, n.cbytes)) && n.pbytes <= (1u << 20);
+        if (ok && half && !conv) ok = t8_below128(hle_ram + (n.pix & (HLE_RAM_SIZE - 1)), n.pbytes);
     }
     if (!ok) {
         ff12_cenv_tex_char_st[3]++;
@@ -653,6 +662,7 @@ uint32_t ff12_cenv_tex_char(uint32_t pix, uint32_t clut, int psm, int w, int h, 
       if (dbg) LOG("NCHARTEX def id %u pix %08x clut %08x psm %x dpsm %x %dx%d dbw %d -> %dx%d tbw %d\n", t_next_id, pix, clut, psm, dpsm, w, h, dbw, tw, th, tbw); }
     if (conv) {
         cvd = convert(hle_ram + (n.pix & (HLE_RAM_SIZE - 1)), dpsm, dbw, w, h, psm, tbw, tw, th, &cvn);
+        if (cvd && half && !t8_below128(cvd, cvn)) cvd = NULL;
         if (!cvd) {
             ff12_cenv_tex_char_st[3]++;
             n.st = 2;

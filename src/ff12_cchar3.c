@@ -27,6 +27,9 @@ int ff12_uicache_depth;
 static int m_state = -1, u_state = -1;
 int ff12_cchar3_mode(void)
 {
+#ifdef FF12_NCREC_ONLY                             /* (the Vita: characters as --nchar 3 records: no store for the builder) */
+    return 0;
+#endif
     if (m_state >= 0) return m_state;
     const char *e = getenv("FF12_CCHAR3");
     int m = ff12_cchar3_opt >= 0 ? ff12_cchar3_opt : e ? atoi(e) : FF12_DEF_CCHAR3;
@@ -97,15 +100,22 @@ typedef struct { u32 addr, n, off, st; uint64_t h; u32 vb, cidx, crot, nch, vchk
                                                       vblank + 1 it was last checked in; its chunks' hashes ch[cidx ..
                                                       + nch), the next to check crot */
 typedef struct {                                   /* one instance: 0 the characters (--cchar3), 1 the UI (--uicache) */
-    Ent tab[C3_TN];
+    Ent *tab;                                      /* (C3_TN entries) */
     u32 t_used, s_next, s_cap, c_next, c_cap, r_addr, r_qwc, kind0;
     uint32_t *ch;                                  /* the entries' chunk hashes (game's thread) */
     int r_pend, r_direct, *mb, *state;
     uint64_t gc[G_N];
     uint64_t ic, icn, ict, ictn, ics, icsn;                   /* (host FF12_ICOUNT: instructions of the calls with data; of take) */
 } Cache;
-static Cache cc[2] = {{.kind0 = CR_C3DEF, .mb = &ff12_cchar3_mb, .state = &m_state},
-                      {.kind0 = CR_UCDEF, .mb = &ff12_uicache_mb, .state = &u_state}};
+static Ent tab_ui[C3_TN];
+#ifndef FF12_NCREC_ONLY
+static Ent tab_ch[C3_TN];
+#define TAB_CH tab_ch
+#else
+#define TAB_CH NULL                                /* (the Vita: no builder instance - ff12_cchar3_mode() is 0) */
+#endif
+static Cache cc[2] = {{.tab = TAB_CH, .kind0 = CR_C3DEF, .mb = &ff12_cchar3_mb, .state = &m_state},
+                      {.tab = tab_ui, .kind0 = CR_UCDEF, .mb = &ff12_uicache_mb, .state = &u_state}};
 static uint64_t gc_ui_notdirect;                   /* (--uicache: REF data without DIRECT left alone) */
 static u32 rng_lo[2], rng_hi[2], rng_cg[2];
 static int nrng;
@@ -139,7 +149,7 @@ static void emit(const void *rec, uint32_t nb)
 }
 static void emit_reset(Cache *K)
 {
-    memset(K->tab, 0, sizeof K->tab);
+    if (K->tab) memset(K->tab, 0, sizeof(Ent) * C3_TN);
     K->t_used = 0;
     K->s_next = 0;
     K->c_next = 0;
@@ -152,6 +162,7 @@ void ff12_cchar3_mapload(void)
     if (ff12_cchar3_mode() > 0) { cc[0].gc[G_MAPLOAD]++; emit_reset(&cc[0]); }
     if (ff12_uicache_mode() > 0) { cc[1].gc[G_MAPLOAD]++; emit_reset(&cc[1]); }
 }
+#ifndef FF12_NCREC_ONLY
 static void add_range(u32 obj)
 {
     u32 base = gw(obj + 0x1d0);
@@ -178,6 +189,10 @@ void ff12_cchar3_leave(void)
 {
     if (ff12_cchar3_depth > 0 && --ff12_cchar3_depth == 0) { nrng = 0; cc[0].r_pend = 0; }
 }
+#else
+void ff12_cchar3_enter(uint32_t obj, uint32_t obj2) { (void)obj; (void)obj2; }
+void ff12_cchar3_leave(void) { }
+#endif
 void ff12_uicache_enter(void)
 {
     if (ff12_uicache_mode() > 0 && ff12_uicache_depth++ == 0) cc[1].r_pend = 0;
@@ -321,6 +336,7 @@ static int ref_data(Cache *K, const uint8_t *tag, const uint8_t *data, uint32_t 
     }
     return 1;
 }
+#ifndef FF12_NCREC_ONLY
 static int cchar3_gfx(const uint8_t *tag, const uint8_t *data, uint32_t n)
 {
     Cache *K = &cc[0];
@@ -352,6 +368,8 @@ static int cchar3_gfx(const uint8_t *tag, const uint8_t *data, uint32_t n)
     ICW(K->ict, K->ictn, r = take(K, data, n));
     return r;
 }
+#else
+#endif
 /* --uicache: a REF whose tag carries DIRECT / DIRECTHL: the GS IMAGE data of an upload from guest RAM */
 static int uicache_gfx(const uint8_t *tag, const uint8_t *data, uint32_t n)
 {
@@ -363,6 +381,7 @@ static int uicache_gfx(const uint8_t *tag, const uint8_t *data, uint32_t n)
     return r;
 }
 
+#ifndef FF12_NCREC_ONLY
 /* --nchar (ff12_cchar3b_emit_chain): a REF whose entry was found unchanged in this vblank already - its REF record
    sent at once, without the tag / range / key steps (the same record take() would send); 0: go the usual way */
 int ff12_cchar3_take_quick(uint32_t addr, uint32_t n)
@@ -383,6 +402,10 @@ int ff12_cchar3_gfx(const uint8_t *tag, const uint8_t *data, uint32_t n)
     ICW(cc[0].ic, cc[0].icn, r = cchar3_gfx(tag, data, n));
     return r;
 }
+#else
+int ff12_cchar3_take_quick(uint32_t addr, uint32_t n) { (void)addr; (void)n; return 0; }
+int ff12_cchar3_gfx(const uint8_t *tag, const uint8_t *data, uint32_t n) { (void)tag; (void)data; (void)n; return 0; }
+#endif
 int ff12_uicache_gfx(const uint8_t *tag, const uint8_t *data, uint32_t n)
 {
     int r;

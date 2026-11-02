@@ -9,6 +9,12 @@
 #ifndef FF12_DEFAULTS_H
 #define FF12_DEFAULTS_H
 
+/* the Vita: characters go as --nchar 3 draw records only (ff12_cchar.h, work/chars/CHARS.md): the builder's chain,
+   --cchar3b, --cchar3's builder store, M1's chunk hooks and native2's render mode 2 CPU paths are not built */
+#ifdef HLE_VITA
+#define FF12_NCREC_ONLY 1
+#endif
+
 #define FF12_DEF_RTSYNC       1    /* --rtsync (was 1 already) */
 #define FF12_DEF_NATIVEVS     1    /* --nativevs     FF12_NATIVE_VS */
 #define FF12_DEF_NATIVE2      4    /* --native2      FF12_NATIVE2 */
@@ -157,7 +163,7 @@
 /* 2026-10-27, the user's OK (golden 2 windows -2.8 % / -1.5 %; device dialog shots clean - --uicache, not these, made
    the dialog flicker): */
 #define FF12_DEF_DMAOFF       1    /* --dmaoff  (the cenv sample hash cheaper) */
-#define FF12_DEF_CCHAR3       1    /* --cchar3    FF12_CCHAR3 */
+#define FF12_DEF_CCHAR3       0    /* --cchar3 (2026-11-01 chars: the builder's output goes as --nchar 3 records; this store is not built on the Vita) */
 /* 2026-10-27 night, device A/Bs (bridge fight f12915-15515 2 rounds; cutscene / golden 3 windows neutral): */
 #define FF12_DEF_GLYPHBATCH   2    /* --glyphbatch (HUD glyph runs one batch; fight -0.8 %, 8 shots identical) */
 #define FF12_DEF_LAZYUP       2    /* --lazyup  (direct updates by layout index; fight -6.8 %, 3 rounds; exact) */
@@ -166,7 +172,7 @@
 #define FF12_DEF_UINATIVE     1    /* --uinative (UI expander packets in one go; menu 59.3 -> 64.2 %, license board 40.1 -> 43.4 %; 6 shots identical) */
 #define FF12_DEF_TWOPASS2     3    /* --twopass2 (2026-10-28 device: GPU busy -5..-9 %, hall -4 %, opening -2 %; 4 fight shots identical; user watched) */
 #define FF12_DEF_SHUFHLE      2    /* --shufhle (light-mask sweep native; needs core safept; device bridge CS 48.7 -> 50.6 %, exact) */
-#define FF12_DEF_CCHAR3B      1    /* --cchar3b (C4 M3b: character DMA chunks compacted at kick time; exact; device golden 2 3 rounds: opening 50.5 -> 51.0 %, bridge CS 51.7 -> 52.3, fight 41.4 -> 41.7; crowds expected more) */
+#define FF12_DEF_CCHAR3B      0    /* --cchar3b (2026-11-01 chars: not built on the Vita - records only; was 1: C4 M3b: character DMA chunks compacted at kick time; exact; device golden 2 3 rounds: opening 50.5 -> 51.0 %, bridge CS 51.7 -> 52.3, fight 41.4 -> 41.7; crowds expected more) */
 #define FF12_DEF_TEXSNAP      1    /* --texsnap (font-cache pages kept by their pending sequence; exact; device golden 2 3 rounds: fight 41.6 -> 42.1 %, others neutral) */
 #define FF12_DEF_VIF1CUT     31    /* --vif1cut (VIF1-thread cuts, exact; device 3 rounds: g2 opening 43.6 -> 45.7 %, f8600 57.1 -> 58.4, g3 f2700 41.4 -> 44.4, hall 34.8 -> 35.9; zone change 2053 shots identical) */
 #define FF12_DEF_BCEXT        1    /* --bcext (env cull box codes by the clip forms' extents, exact; device golden 4 3 rounds: Estersand f4600-7300 46.7 -> 50.7 %, East Gate 50.5 -> 51.5, town crowd 39.7 -> 40.2; golden 2 opening 51.6 -> 52.7, f8600 57.0 -> 59.5, bridge CS 52.4 -> 54.2, fight 42.5 -> 42.7; device checks g4/g2 0 mismatches) */
@@ -174,7 +180,7 @@
 #define FF12_DEF_NATX         1    /* --natx (device golden 4 3 rounds: crowds 41.4 -> 42.6 / 39.8 -> 41.2 %, field +1 %; golden 2 neutral; device check 1.38 M calls 0 different) */
 #define FF12_DEF_NENV         1    /* --nenv (device g4/g2 3 rounds: field 52.2 -> 58.0 %, East Gate +6.9 %, town +6.3 %, g2 bridge CS +9.9 %, fight +5.6 %) */
 #define FF12_DEF_NVIS       106    /* --nvis (native cull, ncull2: golden 4 field +8.5 %, whole +4.4 %, crowds -0.8 / -1.2 %) */
-#define FF12_DEF_NCHAR        1    /* --nchar (device g4, 3 B runs vs main 4be8a20 baselines: crowds 44.4 -> 50.2 %, 42.8 -> 48.2 %; g2 opening +10 %, fight +6.6 %) */
+#define FF12_DEF_NCHAR        3    /* --nchar (2026-11-01 chars: 3, the builder's output as draw records, work/chars/CHARS.md; the only form built on the Vita. Was 1: device g4, 3 B runs vs main 4be8a20 baselines: crowds 44.4 -> 50.2 %, 42.8 -> 48.2 %; g2 opening +10 %, fight +6.6 %) */
 #define FF12_DEF_NCHARTEX     1    /* --nchartex (with --nchar 1 above) */
 #define FF12_DEF_NCHARRING    0    /* --ncharring (with --nchar 1 above) */
 #define FF12_DEF_NFAM       767    /* --nfam (with --nfast 29: device golden 4 B vs bases, crowds +9.0 / +9.3 %, field +2 %) */
