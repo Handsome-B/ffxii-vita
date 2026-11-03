@@ -1676,8 +1676,8 @@ static void ff12_config(void)
 }
 #ifdef HLE_VITA
 /* the core's Vita options this game defaults (defaults reset 2026-10-23; args.txt overrides them: --paced 0,
-   --aspect 4:3); the core logs them as CONFIG core */
-const char *hle_pack_default_args(void) { return "--paced 1 --aspect 16:9"; }
+   --aspect 4:3, --snd 0); the core logs them as CONFIG core; --snd 1 (audio2 2026-11-03): game sound, core hle_snd.c */
+const char *hle_pack_default_args(void) { return "--paced 1 --aspect 16:9 --snd 1"; }
 #endif
 const char *ff12_kickprof_arg, *ff12_n2prof_arg;   /* --kickprof / --n2prof: FF12_KICKPROF / FF12_N2PROF's values */
 int hle_pack_host_arg(int argc, char **argv, int *i)
