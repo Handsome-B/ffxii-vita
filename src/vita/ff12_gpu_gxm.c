@@ -2285,7 +2285,7 @@ static int sq_take(const BeDraw *d, BeRt *r, const void *v, size_t vbytes, const
         if (d->tex_rt == sq_rt && d->rt != sq_rt) sq_flush();
         else if (r == sq_rt && !sq_fx(d) && !(d->tex_rt == r)) sq_flush();
     }
-    if (ff12_gpu_scshare < 2 || d->tex_rt != r || u || du2 || placed || !v || d->tex || d->pal || d->pidx || d->pal_rt ||
+    if (ff12_gpu_scshare < 2 || d->tex_rt != r || u || du2 || (placed != 0 && placed != 1) || !v || d->tex || d->pal || d->pidx || d->pal_rt ||
         d->run || d->runu || d->nrun > 1 || !d->blend || d->zwrite || d->pass2 || d->date || d->shuf || d->dof || d->rv ||
         d->atl) {
         if (sq_n && r == sq_rt) sq_flush();       /* (a draw into it that cannot wait) */
@@ -2299,6 +2299,7 @@ static int sq_take(const BeDraw *d, BeRt *r, const void *v, size_t vbytes, const
              sc_smp[3] <= sc_dirty[1] || sc_smp[1] >= sc_dirty[3])) return 0;
         if (!(sc_ep == sc_epoch && sc_of == r)) return 0;   /* (the frame's first copy: made as before) */
     }
+    if (idx && vbytes % sizeof(Vtx)) return 0;
     size_t ib = idx ? (size_t)n * 2 : 0;
     size_t need = ((vbytes + 15) & ~(size_t)15) + ((ib + 15) & ~(size_t)15);
     if (sq_n == SQ_MAX || sq_top + need > SQ_VB) { sq_flush(); if (need > SQ_VB) return 0; }
