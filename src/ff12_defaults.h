@@ -74,7 +74,7 @@
 #endif
 #define FF12_DEF_UPPART       1    /* --uppart       FF12_UPPART */
 #define FF12_DEF_SELFCOPY     1    /* --selfcopy (sceGxm) */
-#define FF12_DEF_SCSHARE      0    /* --scshare (sceGxm; fight1: the frame's self copy shared, NOT exact) */
+#define FF12_DEF_SCSHARE      1    /* --scshare (sceGxm; fight1: 1 the frame's self copy reused while nothing drawn since overlaps what is sampled; 2 haze queue, NOT exact) */
 #define FF12_DEF_CSM2OVL      1    /* --csm2ovl      FF12_CSM2OVL */
 #define FF12_DEF_VIF1FAST     1    /* --vif1fast     FF12_VIF1FAST */
 #define FF12_DEF_VIF1FASTMASK 47   /* --vif1fastmask FF12_VIF1FAST_MASK (was V1F_ALL, 63) */
@@ -188,7 +188,7 @@
 #define FF12_DEF_C3L          3    /* --c3l     (the 256 light mask in the atlas; fight 30.8 -> 33.6 %; shadow edges <= 6 levels) */
 #define FF12_DEF_N2RN         1    /* --n2rn    (renormalising skins on mode 2; golden 3 f7500 27.1 -> 29.6 %, f2700 +3 %; user QA OK) */
 #define FF12_DEF_UINATIVE     1    /* --uinative (UI expander packets in one go; menu 59.3 -> 64.2 %, license board 40.1 -> 43.4 %; 6 shots identical) */
-#define FF12_DEF_TWOPASS2     3    /* --twopass2 (2026-10-28 device: GPU busy -5..-9 %, hall -4 %, opening -2 %; 4 fight shots identical; user watched) */
+#define FF12_DEF_TWOPASS2     7    /* --twopass2 (2026-10-28 device: GPU busy -5..-9 %, hall -4 %, opening -2 %; 4 fight shots identical; user watched; fight1 2026-11-03: + bit 4, the strict second pass plain: shots identical, g5 crash-and-burn +2 %) */
 #define FF12_DEF_SHUFHLE      2    /* --shufhle (light-mask sweep native; needs core safept; device bridge CS 48.7 -> 50.6 %, exact) */
 #define FF12_DEF_CCHAR3B      0    /* --cchar3b (2026-11-01 chars: not built on the Vita - records only; was 1: C4 M3b: character DMA chunks compacted at kick time; exact; device golden 2 3 rounds: opening 50.5 -> 51.0 %, bridge CS 51.7 -> 52.3, fight 41.4 -> 41.7; crowds expected more) */
 #define FF12_DEF_TEXSNAP      1    /* --texsnap (font-cache pages kept by their pending sequence; exact; device golden 2 3 rounds: fight 41.6 -> 42.1 %, others neutral) */
