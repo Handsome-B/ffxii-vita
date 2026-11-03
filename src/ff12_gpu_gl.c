@@ -788,6 +788,28 @@ static void draw_any(const BeDraw *d, const Vtx *v, int n, const VtxN *vn, const
                 v0 ? *(const uint32_t *)&v0->q : 0, v0 ? *(const uint32_t *)&v0->w : 0);
         }
     }
+    {   /* debug (fight1, host): FF12_F1DRAW=f0:f1 - every draw's class and screen box (GS vertices) or none (native) */
+        static int on = -1;
+        static long long f0, f1;
+        if (on < 0) { const char *e = getenv("FF12_F1DRAW"); on = e && sscanf(e, "%lld:%lld", &f0, &f1) == 2; }
+        if (on && (long long)hle_frame >= f0 && (long long)hle_frame <= f1) {
+            float b[4] = {1e9f, 1e9f, -1e9f, -1e9f};
+            int nv = idx ? ni : n;
+            for (int i = 0; v && !u && !du2 && !dvc && i < nv; i++) {
+                const Vtx *q = &v[idx ? idx[i] : i];
+                float w = q->w > 0.0f ? q->w : 1.0f, x = q->x / w, y = q->y / w;
+                if (x < b[0]) b[0] = x;
+                if (y < b[1]) b[1] = y;
+                if (x > b[2]) b[2] = x;
+                if (y > b[3]) b[3] = y;
+            }
+            LOG("F1D f%llu rt%dx%d %s%s tex%s%dx%d fmt%d pal%.0f wrap%.0f p2 %d bl%d z%d zw%d n%d nat%d box %.0f %.0f %.0f %.0f\n",
+                (unsigned long long)hle_frame, d->rt->w, d->rt->h, d->tex_rt ? "RT" : "", d->tex_rt == d->rt ? "SELF" : "",
+                d->tex ? "T" : "-", d->tex ? d->tex->w : d->tex_rt ? d->tex_rt->w : 0, d->tex ? d->tex->h : d->tex_rt ? d->tex_rt->h : 0,
+                d->tex ? d->tex->fmt : -1, d->palon, d->mode[3], d->pass2, d->blend, d->zb != NULL, d->zwrite, nv,
+                u ? 1 : du2 ? 2 : dvc ? 3 : 0, b[0], b[1], b[2], b[3]);
+        }
+    }
     if (d->dof && !u && !du2 && !dvc) { dof_draw(d, v, n, idx, ni); return; }   /* (--dofrt 2) */
     int sc_share = 0;                              /* (--scshare: this self-sampling draw takes the frame's copy) */
     {
