@@ -226,6 +226,15 @@
 #define FF12_DEF_B2SWAP       0    /* --b2swap   FF12_B2SWAP (gsfight: B2's fast flush across a named env texture change) */
 #endif
 #define FF12_DEF_E4RINGS      0    /* --e4rings  FF12_E4RINGS (gsfight, effects: E4 soft shadows with at most N rings) */
+/* --e4rec N FF12_E4REC (e4rec 2026-11-02, ff12_e4rec.h): the E4 soft shadows from the native program (unit ccf5) to
+   the GS side as a record (no GIF packets, no GS-model vertex kicks, no flush per pass); 2 also on the stencil without
+   clears; 3 as 2 with two kinds of pass a draw (two-sided stencil); 9 diagnostic: no shadows. 0 off */
+#ifdef HLE_VITA                    /* (the Vita: the record only - 0 is taken as the default there. 1 (exact) - 3 differs on the
+                                      device (two-sided stencil), 2 / 3 measured no wall gain over 1) */
+#define FF12_DEF_E4REC        1
+#else
+#define FF12_DEF_E4REC        0
+#endif
 #ifdef HLE_VITA                    /* gsfight 2026-11-01: device g2 fight 52.5 -> 56.4 %, g5 Remora +6 % */
 #define FF12_DEF_E3SKIP 1
 #else

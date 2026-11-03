@@ -685,17 +685,27 @@ static void gc_reset(void) { memset(&gc, 0, sizeof gc); if (gc_st) gc_st = -1; }
 static int st_on = -1;
 int be_stencil_ok(void)
 {
-    if (st_on < 0) { st_on = ff12_gpu_dstencil_on(); if (st_on) gc_st = -1; }
+    if (st_on < 0) { extern int ff12_e4rec_on(void); st_on = ff12_gpu_dstencil_on() || ff12_e4rec_on() == 2 || ff12_e4rec_on() == 3; if (st_on) gc_st = -1; }   /* (--e4rec 2) */
     return st_on;
 }
 static uint64_t cnt_sten[4];                       /* --dstencil: draws by BeDraw.sten */
-static void gc_stencil(int s)                      /* (a draw on a depth buffer with a stencil, or none: off) */
+static void gc_stencil(int s)                      /* (a draw on a depth buffer with a stencil, or none: off); bits 0-1 the
+                                                      front faces' (or all faces') code, 2-3 the back faces' (two-sided) */
 {
     static const SceGxmStencilOp dp[4] = {SCE_GXM_STENCIL_OP_KEEP, SCE_GXM_STENCIL_OP_REPLACE, SCE_GXM_STENCIL_OP_ZERO,
                                           SCE_GXM_STENCIL_OP_KEEP};
-    sceGxmSetFrontStencilFunc(CTX, s == 3 ? SCE_GXM_STENCIL_FUNC_EQUAL : SCE_GXM_STENCIL_FUNC_ALWAYS, SCE_GXM_STENCIL_OP_KEEP,
-                              SCE_GXM_STENCIL_OP_KEEP, dp[s & 3], 0xFF, s == 3 || !s ? 0x00 : 0xFF);
-    if (s) sceGxmSetFrontStencilRef(CTX, 1);
+    int f = s & 3, b = (s >> 2) & 3;
+    sceGxmSetFrontStencilFunc(CTX, f == 3 ? SCE_GXM_STENCIL_FUNC_EQUAL : SCE_GXM_STENCIL_FUNC_ALWAYS, SCE_GXM_STENCIL_OP_KEEP,
+                              SCE_GXM_STENCIL_OP_KEEP, dp[f], 0xFF, f == 3 || !f ? 0x00 : 0xFF);
+    if (f) sceGxmSetFrontStencilRef(CTX, 1);
+    if (b || gc_st < 0 || (gc_st >> 2)) {          /* (--e4rec 3: two-sided while a back code is given) */
+        sceGxmSetTwoSidedEnable(CTX, b ? SCE_GXM_TWO_SIDED_ENABLED : SCE_GXM_TWO_SIDED_DISABLED);
+        if (b) {
+            sceGxmSetBackStencilFunc(CTX, b == 3 ? SCE_GXM_STENCIL_FUNC_EQUAL : SCE_GXM_STENCIL_FUNC_ALWAYS, SCE_GXM_STENCIL_OP_KEEP,
+                                     SCE_GXM_STENCIL_OP_KEEP, dp[b], 0xFF, b == 3 ? 0x00 : 0xFF);
+            sceGxmSetBackStencilRef(CTX, 1);
+        }
+    }
     gc_st = s;
 }
 static void gc_depth(SceGxmDepthFunc f, SceGxmDepthWriteMode w)
@@ -2302,9 +2312,9 @@ static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint1
     SceGxmDepthWriteMode zw = szb && d->zb && d->zwrite ? SCE_GXM_DEPTH_WRITE_ENABLED : SCE_GXM_DEPTH_WRITE_DISABLED;
     gc_depth(zon ? dfunc[d->depth] : SCE_GXM_DEPTH_FUNC_ALWAYS, zw);
     if (st_on > 0) {                               /* --dstencil */
-        int s = szb && d->zb && szb->smem ? d->sten & 3 : 0;
+        int s = szb && d->zb && szb->smem ? (d->sten & 3) | (d->sten2 & 3) << 2 : 0;
         if (s != gc_st) gc_stencil(s);
-        cnt_sten[s]++;
+        cnt_sten[s & 3]++;
     }
     int op = d->shuf ? 3 : d->pass2 && d->onepass;   /* the second pass in this one (a reading fragment program) */
     const Fs *f = fs_for(variant_of(d, d->atest, op, d->cmask));

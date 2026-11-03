@@ -34,6 +34,7 @@
 #include "ff12_texgen.h"
 #include "ff12_prod.h"
 #include "ff12_loudfb.h"
+#include "ff12_e4rec.h"
 
 #define Q_BYTES (8u << 20)                         /* a ring's bytes (the game's ring: --gfxqkb). heap 2026-11-01: was 16 MB
                                                       each (32 MB of the newlib heap); device V1MEM peaks in flight 4.1 MB
@@ -42,7 +43,8 @@
 extern int ff12_gq_ahead;                          /* --gqahead N (pack_main.c; default 2) */
 #define GQ_AHEAD ff12_gq_ahead                     /* presents the game may queue before it waits */
 enum { R_WRAP, R_DATA, R_TAG, R_PRESENT, R_GIF, R_PATH1, R_NVS, R_FRAME, R_NVS2, R_BATCH, R_GIFREF, R_B2, R_STORE, R_CENV,
-       R_CENV2 };
+       R_CENV2, R_E4 };
+/* R_E4 (ring 2, --e4rec): an E4 record (ff12_e4rec.h) for the GS side */
 /* R_CENV (ring 1, --cenv): a CenvRec from the game's thread (ff12_cenv.h), for the VIF1 side in DMA order;
    R_CENV2 (ring 2): a CenvGsDef (a cached mesh defined, or all dropped) for the GS side */
 /* R_STORE: sceGsExecStoreImage (StoreReq): GS memory -> EE memory on the thread that does the GS work, after all the
@@ -253,6 +255,7 @@ static int slot(const Rec *r)
     case R_NVS: case R_NVS2: return S_NVS;
     case R_BATCH: return S_BATCH;
     case R_B2: return S_B2;
+    case R_E4: return S_PATH1;
     default: return S_FRAME;
     }
 }
@@ -520,7 +523,7 @@ static void gs_do(uint32_t kind, uint32_t a, uint32_t nb, uint64_t b, uint64_t f
         else { GZ_SCOPE(rec_path3); gs_gif_ref((int)a, tb, x.off, x.nq); }
         return;
     }
-    if (ff12_gsnull_opt && (kind == R_GIF || kind == R_PATH1 || kind == R_NVS || kind == R_NVS2 || kind == R_B2)) return;
+    if (ff12_gsnull_opt && (kind == R_GIF || kind == R_PATH1 || kind == R_NVS || kind == R_NVS2 || kind == R_B2 || kind == R_E4)) return;
     switch (kind) {
     case R_GIF: {
         if (a == 2) { GZ_SCOPE(rec_direct); gs_gif(2, d, nb / 16); }
@@ -538,6 +541,7 @@ static void gs_do(uint32_t kind, uint32_t a, uint32_t nb, uint64_t b, uint64_t f
     }
     case R_FRAME: { GZ_SCOPE(rec_vblank); ff12_frame_block(b, frame); break; }
     case R_B2: { GZ_SCOPE(rec_b2); gs_b2_native(d); break; }
+    case R_E4: { GZ_SCOPE(rec_path1); gs_e4_rec(d); break; }
     }
     if (kind == R_CENV2) ff12_gpu_cenv_rec(d);     /* (--cenv: also under --gsnull - the arena is memory) */
 }
@@ -996,6 +1000,17 @@ FF12_HOT void ff12_gsq_b2(const void *rec, uint32_t nb)
     if (bd) { memcpy(bd, rec, nb); return; }
     Rec *r = q_reserve(&q2, rec_bytes(nb));
     r->kind = R_B2; r->a = 0; r->nb = nb; r->b = 0; r->pad = ff12_gsp_src;
+    memcpy(r + 1, rec, nb);
+    q_publish(&q2, rec_bytes(nb));
+}
+
+/* --e4rec: an E4 record (ff12_e4rec.h): in the open batch when small, else alone */
+FF12_HOT void ff12_gsq_e4(const void *rec, uint32_t nb)
+{
+    uint8_t *bd = bat_item(&q2, &b2, R_E4, 0, nb, 0, 0);
+    if (bd) { memcpy(bd, rec, nb); return; }
+    Rec *r = q_reserve(&q2, rec_bytes(nb));
+    r->kind = R_E4; r->a = 0; r->nb = nb; r->b = 0; r->pad = ff12_gsp_src;
     memcpy(r + 1, rec, nb);
     q_publish(&q2, rec_bytes(nb));
 }

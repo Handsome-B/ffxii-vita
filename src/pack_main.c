@@ -666,6 +666,15 @@ FF12_HOT void ff12_to_native_vs2(uint64_t prim, const void *u, const void *v, in
     else GSW(gs_native_vs2(prim, u, v, nv, idx, ni));
     B1(ff12_b1_native_done());
 }
+/* --e4rec (ff12_e4rec.h): an E4 record to the GS side, in order with everything handed on */
+void ff12_gsq_e4(const void *rec, uint32_t nb) __attribute__((weak));
+void gs_e4_rec(const void *rec);
+FF12_HOT void ff12_to_e4(const void *rec, uint32_t nb)
+{
+    V1P_SCOPE(V1P_PATH1);
+    if (ff12_gs_fwd && ff12_gsq_e4) ff12_gsq_e4(rec, nb);
+    else GSW(gs_e4_rec(rec));
+}
 void ff12_to_frame(uint64_t prev, uint64_t frame) { ff12_gsq_frame(prev, frame); }
 /* render mode 1's strips (ff12_native.c): --b2 batches them on this side (B2), else as any native call */
 void ff12_to_native_m1(uint64_t prim, const void *u, const void *v, int nv)
@@ -1606,11 +1615,11 @@ static void ff12_config(void)
         ff12_nat_on = 0;
     }
 #endif
-    int ff12_nfx_mode(void);
+    int ff12_nfx_mode(void), ff12_e4rec_on(void);
     LOG("CONFIG: rtsync=%d nativevs=%d native2=%d gpubusy=%d gsthread=%d lazywt=%d texpool=%d gsmem=%d clutrun=%d "
         "keynorm=%d%s gpureint=%d intake=%d intakemb=%d shuffle=%d zalways=%d native6e8=%d gfxbatch=%d onepass=%d "
         "texmgr=%d twopass=%d b2=%d fontcache=%d glyphbatch=%d uppart=%d selfcopy=%d csm2ovl=%d vif1fast=%d "
-        "vif1fastmask=%d n2neon=%d lmask=%d shufsweep=%d cenv=%d cenvn=%d c3=%d postn=%d clutatlas=%d dmaoff=%d cchar=%d cchar3=%d cchar3b=%d vif1cut=%d clutfast=%d fxmemo=%d rbdefer=%d dofrt=%d c3l=%d dstencil=%d clutbox=%d lazyup=%d silh=%d n2rn=%d uinative=%d twopass2=%d shufhle=%d texsnap=%d texgen=%d bcext=%d ncsp=%d natx=%d gamespeed=%d@%lld catchup=%d texfilt=%d nfx=%d\n",
+        "vif1fastmask=%d n2neon=%d lmask=%d shufsweep=%d cenv=%d cenvn=%d c3=%d postn=%d clutatlas=%d dmaoff=%d cchar=%d cchar3=%d cchar3b=%d vif1cut=%d clutfast=%d fxmemo=%d rbdefer=%d dofrt=%d c3l=%d dstencil=%d clutbox=%d lazyup=%d silh=%d n2rn=%d uinative=%d twopass2=%d shufhle=%d texsnap=%d texgen=%d bcext=%d ncsp=%d natx=%d gamespeed=%d@%lld catchup=%d texfilt=%d nfx=%d e4rec=%d\n",
         ff12_gpu_rtsync, nvs, cfg_e(ff12_native2_opt, "FF12_NATIVE2"), ff12_gpu_busy_opt, ff12_gfxq_on,
         cfg_b(ff12_gpu_lazywt, "FF12_LAZYWT", FF12_DEF_LAZYWT), cfg_o(ff12_texpool, "FF12_TEXPOOL", FF12_DEF_TEXPOOL),
         cfg_o(ff12_gsmem, "FF12_GSMEM", FF12_DEF_GSMEM), cfg_b(ff12_gpu_clutrun, "FF12_CLUTRUN", FF12_DEF_CLUTRUN),
@@ -1635,7 +1644,7 @@ static void ff12_config(void)
         (ff12_gpu_lazyup_on(), ff12_lazyup), cfg_o(ff12_silh_opt, "FF12_SILH", FF12_DEF_SILH), cfg_o(ff12_n2rn_opt, "FF12_N2RN", FF12_DEF_N2RN),
         cfg_o(ff12_uinative, "FF12_UINATIVE", FF12_DEF_UINATIVE), (ff12_gpu_twopass2_on(), ff12_twopass2), (ff12_shufhle_on(), ff12_shufhle),
         cfg_o(ff12_texsnap, "FF12_TEXSNAP", FF12_DEF_TEXSNAP), ff12_texgen_on(), ff12_bcext, ff12_ncsp, ff12_nat_on, gs_eff, gs_from, cu_eff,
-        (ff12_gpu_texfilt_on(), ff12_texfilt), ff12_nfx_mode());
+        (ff12_gpu_texfilt_on(), ff12_texfilt), ff12_nfx_mode(), ff12_e4rec_on());
 }
 #ifdef HLE_VITA
 /* the core's Vita options this game defaults (defaults reset 2026-10-23; args.txt overrides them: --paced 0,
@@ -1666,6 +1675,7 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     if (!strcmp(argv[*i], "--e4rings") && *i + 1 < argc) { extern int ff12_e4rings; ff12_e4rings = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--e3skip") && *i + 1 < argc) { extern int ff12_e3skip; ff12_e3skip = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--n2b4") && *i + 1 < argc) { extern int ff12_n2b4_opt; ff12_n2b4_opt = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--e4rec") && *i + 1 < argc) { extern int ff12_e4rec; ff12_e4rec = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--nfx") && *i + 1 < argc) { extern int ff12_nfx_opt; ff12_nfx_opt = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--silh") && *i + 1 < argc) { ff12_silh_opt = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--clutbox") && *i + 1 < argc) { extern int ff12_clutbox; ff12_clutbox = atoi(argv[++*i]); return 1; }

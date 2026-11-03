@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "ff12_e4rec.h"
 #include "ff12_gs.h"
 #include "ff12_hot.h"
 #include "hle.h"
@@ -3961,6 +3962,127 @@ void gs_b2_native(const void *rec)
     const uint16_t *idx = (const uint16_t *)(v + h->nv * b2_vtx_bytes(h->kind));
     ff12_gpu_b2_native(h, s, v, idx);
     gs_stats[0] += h->ntri;
+}
+
+/* --e4rec (ff12_e4rec.h): a record of E4's packets from the VIF1 side - the registers and the vertex queue as
+   path1_walk / gif_fast_any / gs_native_tris leave them, the strips drawn by ff12_gpu_e4: consecutive strips of one
+   PRIM and one state (A+D writes between them that change nothing in between) at once */
+#define E4G_V 4096
+#define E4G_S 64
+static GsVertex e4g_v[E4G_V];
+static uint8_t e4g_adc[E4G_V];
+static const GsVertex *e4g_sv[E4G_S];
+static const uint8_t *e4g_sa[E4G_S];
+static int e4g_snv[E4G_S], e4g_ns, e4g_nv, e4g_ctxt;
+static uint32_t e4g_prim;
+static void e4g_draw(void)
+{
+    if (!e4g_ns) return;
+    if (ff12_gpu_on) {
+        PZ_SCOPE(gsdraw);
+        ff12_gpu_e4(e4g_prim, e4g_ctxt, e4g_ns, e4g_sv, e4g_snv, e4g_sa);
+    } else {
+        uint32_t type = e4g_prim & 7;
+        for (int s = 0; s < e4g_ns; s++) {
+            const GsVertex *v = e4g_sv[s];
+            int nv = e4g_snv[s], ntri = type == 3 ? nv / 3 : nv - 2;
+            for (int t = 0; t < ntri; t++) {
+                int e = type == 3 ? 3 * t + 2 : t + 2;
+                if (e4g_sa[s] && e4g_sa[s][e]) continue;
+                GsVertex tv[3] = {type == 3 ? v[e - 2] : type == 5 ? v[0] : v[e - 2], v[e - 1], v[e]};
+                gs_draw(e4g_prim, tv, 3);
+            }
+        }
+    }
+    e4g_ns = 0;
+    e4g_nv = 0;
+}
+static int e4g_same(uint64_t r, uint64_t v)        /* an A+D write that changes nothing the queued strips draw with */
+{
+    switch (r) {
+    case 0x42: case 0x43: return gs_regs.alpha[r - 0x42] == v;
+    case 0x47: case 0x48: return gs_regs.test[r - 0x47] == v;
+    default: return 0;
+    }
+}
+void gs_e4_rec(const void *rec)
+{
+    GS_UI_SETTLE();
+    const E4RHdr *h = (const E4RHdr *)rec;
+    const uint8_t *p = (const uint8_t *)rec + sizeof *h, *end = (const uint8_t *)rec + h->nb;
+    for (uint32_t it = 0; it < h->nitem && p + sizeof(E4RItem) <= end; it++) {
+        const E4RItem *x = (const E4RItem *)p;
+        p += sizeof *x;
+        if (x->type == E4R_AD) {
+            const uint64_t *pr = (const uint64_t *)p;
+            p += 16u * x->n;
+            int same = 1;
+            for (int j = 0; j < x->n && same; j++) same = e4g_same(pr[2 * j], pr[2 * j + 1]);
+            if (!same) e4g_draw();
+            for (int j = 0; j < x->n; j++) reg_write((int)pr[2 * j], pr[2 * j + 1]);
+            continue;
+        }
+        const E4RVtx *vx = (const E4RVtx *)p;
+        int nv = x->n;
+        p += sizeof(E4RVtx) * (size_t)nv;
+        uint64_t prim = x->prim;                   /* (PRE: the tag's PRIM) */
+        int ctxt = (gs_regs.prmodecont & 1) ? (int)((prim >> 9) & 1) : (int)((gs_regs.prmode >> 9) & 1);
+        uint32_t type = (uint32_t)prim & 7;
+        uint32_t attr = (gs_regs.prmodecont & 1) ? (uint32_t)prim : (((uint32_t)gs_regs.prmode & ~7u) | type);
+        if (e4g_ns && ((attr | type) != e4g_prim || ctxt != e4g_ctxt || e4g_ns == E4G_S || e4g_nv + nv > E4G_V)) e4g_draw();
+        gs_regs.prim = prim;
+        vn = 0;
+        if (nv <= 0) continue;
+        if (nv > E4G_V) nv = E4G_V;
+        int32_t ox = (int32_t)(gs_regs.xyoffset[ctxt] & 0xFFFF), oy = (int32_t)((gs_regs.xyoffset[ctxt] >> 32) & 0xFFFF);
+        uint32_t s0 = (uint32_t)gs_regs.st, t0 = (uint32_t)(gs_regs.st >> 32), qr;
+        memcpy(&qr, &gs_regs.q, 4);
+        uint16_t uu = (uint16_t)(gs_regs.uv & 0x3FFF), uv = (uint16_t)((gs_regs.uv >> 16) & 0x3FFF);
+        uint64_t fog = gs_regs.fog;
+        GsVertex *g = &e4g_v[e4g_nv];
+        uint8_t *ad = &e4g_adc[e4g_nv];
+        for (int i = 0; i < nv; i++) {
+            const E4RVtx *w = &vx[i];
+            GsVertex *o = &g[i];
+            memcpy(&o->s, &s0, 4); memcpy(&o->t, &t0, 4); memcpy(&o->q, &qr, 4);
+            o->r = (uint8_t)w->rgba; o->g = (uint8_t)(w->rgba >> 8); o->b = (uint8_t)(w->rgba >> 16); o->a = (uint8_t)(w->rgba >> 24);
+            o->u = uu; o->v = uv;
+            if (w->fl & 2) fog = (w->fl >> 8) & 0xFF;
+            o->f = (uint8_t)fog;
+            o->x = (int32_t)(w->xy & 0xFFFF) - ox;
+            o->y = (int32_t)(w->xy >> 16) - oy;
+            o->z = w->z;
+            ad[i] = (uint8_t)(w->fl & 1);
+        }
+        gs_stats[1]++;
+        int ntri = type == 3 ? nv / 3 : nv - 2;
+        if (ntri > 0) {
+            dl_draw(attr | type, ctxt, g, nv, ntri);
+            e4g_sv[e4g_ns] = g; e4g_snv[e4g_ns] = nv; e4g_sa[e4g_ns] = x->adc ? ad : NULL;
+            e4g_ns++;
+            e4g_nv += nv;
+            e4g_prim = attr | type; e4g_ctxt = ctxt;
+            for (int t = 0; t < ntri; t++) gs_stats[0] += !(x->adc && ad[type == 3 ? 3 * t + 2 : t + 2]);
+        }
+        if (type == 3) {                           /* the queue and the registers as gs_native_tris / gif_fast_any leave them */
+            vn = nv % 3;
+            for (int i = 0; i < vn; i++) vq[i] = g[nv - vn + i];
+        } else if (nv < 3) {
+            vn = nv;
+            for (int i = 0; i < vn; i++) vq[i] = g[i];
+        } else {
+            vq[0] = type == 5 ? g[0] : g[nv - 2];
+            vq[1] = g[nv - 1];
+            vn = 2;
+        }
+        const E4RVtx *l = &vx[nv - 1];
+        gs_regs.rgbaq = (uint64_t)x->pad | ((uint64_t)qr << 32);   /* (the packet's last RGBAQ) */
+        gs_regs.fog = fog;
+        gs_xyz_cur = l->xy;
+        gs_z_cur = l->z;
+    }
+    e4g_draw();
+    if (ff12_gpu_on) ff12_gpu_e4_end();
 }
 
 /* PATH1 fast path, any packed layout of ST / RGBAQ / UV / XYZF2 / XYZ2 (one or more XYZ a loop) for triangles: the

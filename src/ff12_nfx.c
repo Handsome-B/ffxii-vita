@@ -25,6 +25,9 @@
 #include "ff12_defaults.h"
 #include "r5900_rt.h"
 #include "ff12_nfx_vu.h"
+#include "ff12_e4rec.h"
+#include "ff12_b2.h"
+#include "ff12_loudfb.h"
 
 typedef void (*NfxKick)(uint32_t qw);
 
@@ -4039,6 +4042,7 @@ static void klog_k(uint32_t qw)
 #endif
 /* before a call: 1 = the native program ran (the translation does not run); 0 = run the translation (and, checked,
    ff12_nfx_post compares) */
+static int e4r_run(const NfxProg *p, NfxVu *v, uint8_t *d, u32 pc, NfxKick kick);   /* (--e4rec, below) */
 FF12_HOT int ff12_nfx_run(R5900Ctx *c, uint64_t unit, uint64_t img, uint32_t addr, uint8_t *data, void (*kick)(uint32_t qw))
 {
     if (nfx_mode < 0) nfx_init();
@@ -4113,7 +4117,8 @@ FF12_HOT int ff12_nfx_run(R5900Ctx *c, uint64_t unit, uint64_t img, uint32_t add
         }
     }
 #endif
-    int tpc = (nfx_ref && p->ref ? p->ref : p->run)(&v, data, addr >> 3, kick);
+    int tpc = p->bit == 2 && ff12_e4rec_on() && !nfx_ref ? e4r_run(p, &v, data, addr >> 3, kick)   /* (--e4rec) */
+                                                       : (nfx_ref && p->ref ? p->ref : p->run)(&v, data, addr >> 3, kick);
     if (tpc < 0) { nfx_noentry((int)(p - progs), addr); return 0; }
     nv_store(&v, nfx_regs(c), (u32)tpc);
     st_calls[p - progs]++;
@@ -4213,6 +4218,168 @@ void ff12_nfx_post(R5900Ctx *c)
 void ff12_nfx_kick(const uint8_t *data, uint32_t qw) { (void)data; (void)qw; }
 void ff12_nfx_post(R5900Ctx *c) { (void)c; }
 #endif
+/* ================================================================== --e4rec (ff12_e4rec.h): unit ccf5's kicks as a
+   record for the GS side. The packets are read where they lie in VU1 memory (wrapping at 1024 quadwords, as the GS
+   side's PATH1 walk reads them), each one checked whole before any of it is taken. */
+void ff12_b2_reg(int r, uint64_t v);               /* (ff12_b2.c: B2's register shadow written as by an A+D write) */
+extern uint16_t ff12_gsp_src;
+void ff12_to_e4(const void *rec, uint32_t nb);     /* pack_main.c: the GS side, in the order of everything handed on */
+int ff12_e4rec = -1;
+int ff12_e4rec_on(void)
+{
+    if (ff12_e4rec < 0) { const char *e = getenv("FF12_E4REC"); ff12_e4rec = e ? atoi(e) : FF12_DEF_E4REC; }
+#ifdef HLE_VITA                                    /* (cut the cord: the Vita has no GIF path for E4's kicks) */
+    if (ff12_e4rec != 1 && ff12_e4rec != 2 && ff12_e4rec != 3 && ff12_e4rec != 9) {
+        LOG("E4REC: --e4rec %d: the Vita draws E4 from its record only (--e4rec %d)\n", ff12_e4rec, FF12_DEF_E4REC);
+        ff12_e4rec = FF12_DEF_E4REC;
+    }
+#endif
+    return ff12_e4rec;
+}
+#define E4R_CAP (32u << 10)
+static uint8_t e4r_buf[E4R_CAP] __attribute__((aligned(16)));
+static uint32_t e4r_n = sizeof(E4RHdr), e4r_items;
+static const uint8_t *e4r_data;                    /* VU1 data memory of the call */
+static NfxKick e4r_kick0;                          /* the call's own kick (the host: packets not taken go there) */
+static uint64_t e4r_st[8];                         /* records, AD items, strips, vertices, packets not taken, bytes,
+                                                      strips dropped (--e4rec 9), calls */
+FF12_FB(e4rnt, "e4rec: packet not taken", e4r_st[4])
+static void e4r_flush(void)
+{
+    if (!e4r_items) return;
+    E4RHdr *h = (E4RHdr *)e4r_buf;
+    h->nb = e4r_n; h->nitem = e4r_items; h->gsp = ff12_gsp_src; h->pad = 0;
+    e4r_st[0]++; e4r_st[5] += e4r_n;
+    ff12_to_e4(e4r_buf, e4r_n);
+    e4r_n = sizeof(E4RHdr); e4r_items = 0;
+}
+static inline const uint32_t *e4r_q(uint32_t qw) { return (const uint32_t *)(e4r_data + 16 * (qw & 0x3FF)); }
+static int e4r_reg_ok(uint32_t r)                  /* an A+D register the record may carry: no kick, transfer or CLUT load */
+{
+    switch (r) {
+    case 0x00: case 0x04: case 0x05: case 0x0c: case 0x0d: case 0x06: case 0x07: case 0x16: case 0x17: case 0x1c:
+    case 0x53: case 0x54: case 0x60: case 0x61: case 0x62: return 0;
+    default: return r < 0x63;
+    }
+}
+/* a packet's shape: 1 every tag is A+D or a PACKED triangle tag with PRE whose registers are RGBAQ / XYZF2 / XYZ2;
+   *nq its quadwords */
+static int e4r_shape(uint32_t qw, uint32_t *nq)
+{
+    uint32_t n = 0;
+    for (int guard = 0; guard < 64; guard++) {
+        const uint32_t *t = e4r_q(qw + n);
+        uint32_t nloop = t[0] & 0x7FFF, eop = (t[0] >> 15) & 1, pre = (t[1] >> 14) & 1, prim = (t[1] >> 15) & 0x7FF;
+        uint32_t flg = (t[1] >> 26) & 3, nreg = (t[1] >> 28) & 15;
+        uint64_t regs = (uint64_t)t[2] | ((uint64_t)t[3] << 32);
+        if (!nreg) nreg = 16;
+        if (flg != 0) return 0;
+        if (nreg == 1 && (regs & 15) == 0xE) {
+            for (uint32_t i = 0; i < nloop; i++) if (!e4r_reg_ok(e4r_q(qw + n + 1 + i)[2] & 0xFF)) return 0;
+        } else {
+            uint32_t nxyz = 0, type = prim & 7;
+            if (!pre || type < 3 || type > 5 || nloop * nreg > 1000) return 0;
+            for (uint32_t j = 0; j < nreg; j++) {
+                uint32_t r = (uint32_t)(regs >> (4 * j)) & 15;
+                if (r != 1 && r != 4 && r != 5) return 0;
+                nxyz += r != 1;
+            }
+            if (!nxyz) return 0;
+        }
+        n += 1 + nloop * nreg;
+        if (n > 1024) return 0;
+        if (eop) { *nq = n; return 1; }
+    }
+    return 0;
+}
+static FF12_HOT void e4r_kick(uint32_t qw)
+{
+    uint32_t nq;
+    if (!e4r_shape(qw, &nq)) {
+        e4r_flush();
+        if (e4r_st[4]++ < 8) {
+            const uint32_t *t = e4r_q(qw);
+            LOG("E4REC f%llu: packet not taken (tag %08x %08x %08x %08x)%s\n", (unsigned long long)hle_frame, t[0], t[1],
+                t[2], t[3],
+#ifdef HLE_VITA
+                ": dropped"
+#else
+                ": sent as before"
+#endif
+            );
+        }
+#ifndef HLE_VITA
+        e4r_kick0(qw);
+#endif
+        return;
+    }
+    if (e4r_n + 16 * nq + 16 * 64 > E4R_CAP) e4r_flush();   /* (the items: at most the quadwords plus a header a tag) */
+    int drop = ff12_e4rec == 9;
+    for (uint32_t n = 0; n < nq;) {
+        const uint32_t *t = e4r_q(qw + n);
+        uint32_t nloop = t[0] & 0x7FFF, nreg = (t[1] >> 28) & 15, prim = (t[1] >> 15) & 0x7FF;
+        uint64_t regs = (uint64_t)t[2] | ((uint64_t)t[3] << 32);
+        if (!nreg) nreg = 16;
+        E4RItem *it = (E4RItem *)(e4r_buf + e4r_n);
+        if (nreg == 1 && (regs & 15) == 0xE) {     /* A+D: the passes' state */
+            if (!nloop) { n++; continue; }
+            uint64_t *o = (uint64_t *)(it + 1);
+            for (uint32_t i = 0; i < nloop; i++) {
+                const uint32_t *q = e4r_q(qw + n + 1 + i);
+                uint64_t v = (uint64_t)q[0] | ((uint64_t)q[1] << 32), r = q[2] & 0xFF;
+                o[2 * i] = r; o[2 * i + 1] = v;
+                if (ff12_b2_live) ff12_b2_reg((int)r, v);   /* (B2's shadow: as its PATH1 walk would write them) */
+            }
+            it->type = E4R_AD; it->n = (uint16_t)nloop; it->prim = 0; it->adc = 0; it->pad = 0;
+            e4r_n += (uint32_t)sizeof *it + 16 * nloop;
+            e4r_items++;
+            e4r_st[1]++;
+        } else if (drop) {
+            e4r_st[6]++;
+        } else {                                   /* a strip: RGBAQ / XYZF2 / XYZ2 loops */
+            if (ff12_b2_live) ff12_b2_native_other(prim);   /* (B2: the PRIM write and the vertex kicks: a barrier) */
+            E4RVtx *o = (E4RVtx *)(it + 1);
+            uint32_t nv = 0, rgba = 0, any = 0, base = qw + n + 1;
+            for (uint32_t i = 0; i < nloop; i++)
+                for (uint32_t j = 0; j < nreg; j++, base++) {
+                    const uint32_t *w = e4r_q(base);
+                    uint32_t r = (uint32_t)(regs >> (4 * j)) & 15;
+                    if (r == 1) { rgba = (w[0] & 255) | (w[1] & 255) << 8 | (w[2] & 255) << 16 | (w[3] & 255) << 24; continue; }
+                    E4RVtx *x = &o[nv++];
+                    x->xy = (w[0] & 0xFFFF) | (w[1] & 0xFFFF) << 16;
+                    x->rgba = rgba;
+                    uint32_t adc = (w[3] >> 15) & 1;
+                    any |= adc;
+                    if (r == 4) { x->z = (w[2] >> 4) & 0xFFFFFF; x->fl = adc | 2 | ((w[3] >> 4) & 0xFF) << 8; }
+                    else { x->z = w[2]; x->fl = adc; }
+                }
+            it->type = E4R_STRIP; it->n = (uint16_t)nv; it->prim = prim; it->adc = any; it->pad = rgba;   /* (pad: the last RGBAQ) */
+            e4r_n += (uint32_t)sizeof *it + (uint32_t)sizeof(E4RVtx) * nv;
+            e4r_items++;
+            e4r_st[2]++; e4r_st[3] += nv;
+        }
+        n += 1 + nloop * nreg;
+    }
+}
+/* the program's call with its kicks taken here (ff12_nfx_run, nfx_unit) */
+static int e4r_run(const NfxProg *p, NfxVu *v, uint8_t *d, u32 pc, NfxKick kick)
+{
+    e4r_data = d;
+    e4r_kick0 = kick;
+    e4r_st[7]++;
+    int tpc = p->run(v, d, pc, e4r_kick);
+    e4r_flush();
+    return tpc;
+}
+void ff12_e4rec_stats(void)
+{
+    if (!e4r_st[7]) return;
+    LOG("E4REC f%llu (--e4rec %d): calls %llu, records %llu (%.1f KB), state items %llu, strips %llu, vertices %llu, "
+        "strips dropped %llu, packets not taken %llu\n", (unsigned long long)hle_frame, ff12_e4rec,
+        (unsigned long long)e4r_st[7], (unsigned long long)e4r_st[0], e4r_st[5] / 1024.0, (unsigned long long)e4r_st[1],
+        (unsigned long long)e4r_st[2], (unsigned long long)e4r_st[3], (unsigned long long)e4r_st[6], (unsigned long long)e4r_st[4]);
+}
+
 /* the retired units (the Vita: pack.toml [build] vita_ldflags --defsym's each converted unit's symbol to its wrapper
    here and --gc-sections drops the translated code): the unit table's entry runs the native program - the same
    contract as a translated unit (0 ended, 1 not an entry), so the Vita has no translated path for these programs
@@ -4222,7 +4389,8 @@ static int nfx_unit(R5900Ctx *c, int k, uint32_t addr)
     NfxVu v;
     nv_load(&v, &c->vu0);
     nfx_rt_ctx = c;
-    int tpc = progs[k].run(&v, rt_vu1_mem, addr >> 3, nfx_kick_rt);
+    int tpc = progs[k].bit == 2 && ff12_e4rec_on() ? e4r_run(&progs[k], &v, rt_vu1_mem, addr >> 3, nfx_kick_rt)   /* (--e4rec) */
+                                                  : progs[k].run(&v, rt_vu1_mem, addr >> 3, nfx_kick_rt);
     if (tpc < 0) { nfx_noentry(k, addr); return 1; }
     nv_store(&v, &c->vu0, (u32)tpc);
     st_calls[k]++;
@@ -4240,6 +4408,7 @@ int ff12_nfx_unit_a8a7(R5900Ctx *c, uint32_t addr) { return nfx_unit(c, 8, addr)
 
 void ff12_nfx_stats(void)
 {
+    ff12_e4rec_stats();
     if (nfx_mode <= 0 || nfx_chk) return;
     LOG("NFX f%llu:", (unsigned long long)hle_frame);
     for (int j = 0; j < NPROGS; j++) if (st_calls[j]) LOG(" [%s] %llu calls", progs[j].what, (unsigned long long)st_calls[j]);

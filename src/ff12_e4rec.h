@@ -1,0 +1,45 @@
+/* ff12_e4rec.h - --e4rec N: the E4 soft shadows (EFFECTS_CENSUS E4, the native VU1 program of unit ccf5 in
+ * ff12_nfx.c) handed to the GS side as a compact record instead of GIF packets.
+ *
+ * VIF1 side (ff12_nfx.c): the native program's XGKICKs of unit ccf5 are not sent as PATH1 packets. Each kicked packet is
+ * read once where it lies in VU1 memory: an A+D packet (the passes' state: ALPHA_1 / TEST_1) becomes an AD item, a
+ * PACKED packet of RGBAQ / XYZF2 / XYZ2 loops with PRE (the strips: one colour, the ring points as FTOI4, ADC for the
+ * triangles the facing test drops) a STRIP item; one record per program call (more if large), sent to the GS side in
+ * the place the packets had (the GS ring, R_E4; the host: at once). B2's register shadow gets the same register writes
+ * and barriers the packets gave it.
+ * GS side (ff12_gs.c gs_e4_rec, ff12_gpu.c ff12_gpu_e4): the registers set as the packets would set them (A+D writes,
+ * PRIM, the vertex queue, RGBAQ / XYZ / FOG as the last vertex leaves them); consecutive strips of one state drawn at
+ * once. A pass in one of E4's three states (mark / unmark / darken, e4_class) is drawn with the BeDraw the last full
+ * flush of that state made (kept per state while no GS-side work came between: ff12_gs_ev unchanged, as B2's fast
+ * flush) - no GIF parse, no GS-model vertex kicks, no key building or flush per pass; the first pass of a run and
+ * any other state go through the generic GPU batch path (ff12_gpu_tris) once.
+ * --e4rec 0: off (the GIF path). 1: the record. 2: the record, and the passes on the depth buffer's stencil (mark: 1,
+ * unmark: 0, darken: stencil == 1) without clears (each object's mark covers every pixel its darkens can reach, so the
+ * stencil's earlier contents never show). 3: as 2, two kinds of pass a draw (two-sided stencil: one kind's triangles
+ * turned to the front, the other's to the back; ff12_gpu.c e4p_*). 9 (diagnostic): E4's kicks dropped (no shadows: the ceiling).
+ * Any packet of another shape: LOUDFB "e4rec: packet not taken" (the host: sent as before; the Vita: dropped). */
+#ifndef FF12_E4REC_H
+#define FF12_E4REC_H
+#include <stdint.h>
+#include "ff12_gs.h"
+
+extern int ff12_e4rec;                             /* --e4rec N (pack_main.c; -1: FF12_E4REC / FF12_DEF_E4REC) */
+int ff12_e4rec_on(void);                           /* the mode (0 off) */
+
+enum { E4R_AD = 1, E4R_STRIP = 2 };
+typedef struct { uint32_t nb, nitem, gsp, pad; } E4RHdr;                 /* nb: the whole record, 16-byte aligned */
+typedef struct { uint16_t type, n; uint32_t prim, adc, pad; } E4RItem;   /* AD: n (reg, value) pairs of 8 + 8 bytes;
+                                                                            STRIP: n vertices (E4RVtx); prim the
+                                                                            tag's PRIM (PRE), adc 1 if any vertex has it,
+                                                                            pad the last RGBA RGBAQ wrote */
+typedef struct { uint32_t xy, z, rgba, fl; } E4RVtx;   /* X | Y << 16 (12.4, before XYOFFSET), Z, RGBA as RGBAQ wrote it,
+                                                          fl: bit 0 ADC, bit 1 XYZF2 (Z 24 bits, FOG in bits 8..15) */
+
+/* the GS side */
+void gs_e4_rec(const void *rec);                   /* ff12_gs.c */
+void ff12_gpu_e4(uint32_t prim, int ctxt, int ns, const GsVertex *const *sv, const int *snv, const uint8_t *const *sadc);   /* ff12_gpu.c */
+void ff12_gsq_e4(const void *rec, uint32_t nb) __attribute__((weak));   /* vita/ff12_gfxq.c (--gsthread 2) */
+void ff12_gpu_e4_end(void);                        /* ff12_gpu.c: the record's end (--e4rec 3: its pending draw) */
+void ff12_gpu_e4_report(void);                     /* ff12_gpu.c: the stats line */
+
+#endif

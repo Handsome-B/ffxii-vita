@@ -127,6 +127,8 @@ typedef struct {
     int sten;                                      /* --dstencil: the depth buffer's stencil (zb set, be_stencil_ok):
                                                       0 untouched, no test; 1 := 1 where the depth test passes; 2 := 0
                                                       there; 3 drawn only where it is 1 (not written) */
+    int sten2;                                     /* --e4rec 3: two-sided - sten for the back-end's front faces, sten2
+                                                      (the same codes) for its back faces (0: one-sided, sten for all) */
     /* --dofrt 2 (be_dof_ok; ff12_gpu.c dof2_*): the depth of field's own fragment shader, the texture (tex_rt) sampled
        BILINEAR. 1 the downsample: the GS's S / Q T / Q mapping (tsize, toff, mode[2] FST) clamped to dofu[0] (u0 v0 u1
        v1, texel units), the texel written as it is. 2 the composite, one quad for the GS's 4 tap layers: Vtx.s / .t =

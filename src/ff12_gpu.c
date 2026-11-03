@@ -34,6 +34,7 @@
    texture uploads), counted apart from the GS side's (the Vita's sceGxm back-end costs differently) */
 #include "ff12_icount.h"
 #include "ff12_loudfb.h"
+#include "ff12_e4rec.h"
 #ifndef HLE_VITA
 static uint64_t icb_t;
 static inline void icb_begin(void) { if (ff12_ic_on == 1) icb_t = ff12_ic_read(); if (ff12_gz_ic) ff12_gz_be(1); }
@@ -5765,6 +5766,18 @@ int ff12_gpu_dstencil_on(void)
     if (ff12_dstencil < 0) { const char *e = getenv("FF12_DSTENCIL"); ff12_dstencil = e ? atoi(e) : FF12_DEF_DSTENCIL; }
     return ff12_dstencil > 0;
 }
+/* --e4rec (ff12_e4rec.h, ff12_gpu_e4 below): per E4 state (1 mark, 2 unmark, 3 darken) the BeDraw a full flush of a
+   batch of that state made, its key, target and the GS-side event count then (valid while ff12_gs_ev is unchanged:
+   no GS-side work since but B2 / E4 records, as B2's fast flush) */
+typedef struct { int ok; uint32_t ev; Key key; BeDraw d; Rt *r; } E4C;
+static E4C e4c[4];
+static int e4_cap;                                 /* the next flush is E4's of this state: keep its BeDraw */
+static Key e4_capk;                                /* (its key, as ff12_gpu_e4 made it) */
+static uint64_t e4r_gst[12];                         /* groups drawn fast, groups by the full path, groups in another state,
+                                                      triangles fast, BeDraws kept, refused (why: 5 no target / guard /
+                                                      DOF / runs ..., 6 key), stencil passes (--e4rec 2), fast refusals: 8
+                                                      GS work since, 9 key, 10 guard / c3 / copies */
+FF12_FB(e4oth, "e4rec: pass in another state", e4r_gst[2])
 static int dst_run;                                /* the last flush was one of these (a run goes on) */
 static uint64_t dst_st[6];                         /* marks, unmarks, darkens (on the stencil), runs (clears), darkens
                                                       outside a run (DATE), look-alikes refused (colours) */
@@ -7274,7 +7287,11 @@ void ff12_gpu_flush(void)
     /* the destination alpha test: the back-end reads the target's alpha MSB (the light masks: a silhouette drawn
        only where no other was (DATM 0), then a sprite only over the silhouettes (DATM 1)) */
     if (((k->test >> 14) & 1) && fpsm != CT24) d.date = 1 + (int)((k->test >> 15) & 1);
-    if (r && d.zb && !native && !c3x_rt && ff12_dstencil != 0 && ff12_gpu_dstencil_on() && be_stencil_ok()) {
+    if (e4_cap && (ff12_e4rec == 2 || ff12_e4rec == 3) && r && d.zb && !native && !c3x_rt && be_stencil_ok()) {
+        if (e4_cap == 3) { d.date = 0; d.sten = 3; }   /* --e4rec 2: E4's passes on the stencil, no clears (ff12_e4rec.h) */
+        else { d.sten = e4_cap; d.cmask = 0; d.blend = 0; }
+        e4r_gst[7]++;
+    } else if (r && d.zb && !native && !c3x_rt && ff12_dstencil != 0 && ff12_gpu_dstencil_on() && be_stencil_ok()) {
         int dc = dst_class(k, fpsm, bv, n);        /* --dstencil (above) */
         if (dc == 3 && !dst_was) dst_st[4]++;      /* (a darken outside a run: DATE as before) */
         else if (dc) {
@@ -7320,6 +7337,16 @@ void ff12_gpu_flush(void)
         sct_key(k);
     }
 #endif
+    if (e4_cap) {                                  /* --e4rec: this BeDraw for E4's passes of this state (ff12_gpu_e4) */
+        E4C *c = &e4c[e4_cap & 3];
+        c->ok = r && !native && !gcl_hit && !d.tex_rt && !dofx && !c3x_rt && !c3_ov && !nrun && !dof_valid && d.zb &&
+                d.depth != DT_ALWAYS && !(k->prim_bits & 16) && !(gs_dofchk > 0 && gs_dofchk_live);
+        if (c->ok && memcmp(k, &e4_capk, sizeof *k)) { c->ok = 0; e4r_gst[6]++; }
+        else if (!c->ok) e4r_gst[5]++;
+        else e4r_gst[4]++;
+        c->ev = ff12_gs_ev; c->key = *k; c->d = d; c->r = r;
+        e4_cap = 0;
+    }
     if (b2q && native) {                           /* B2's fast flush: this BeDraw for the next B2 batch with this key */
         b2c.ok = r && !gcl_hit && !d.tex_rt && d.palon != 2.0f && (!ncpy_live || b2cpy_on());
 #ifndef HLE_VITA
@@ -9569,6 +9596,269 @@ void ff12_gpu_b2_native(const B2Hdr *h, const B2Soft *s, const void *vv, const u
     gpu_b2_native_(h, s, vv, idx);
     if (ff12_gsp_act) { ff12_gsp_nat(h->prim_bits | 3, h->ntri, h->frame, h->tex0, h->alpha, h->test); gsp_bnote(); }
 }
+/* --e4rec 3: E4's passes on the stencil (as 2), two kinds a back-end draw: two-sided stencil, the first kind's
+   triangles turned to face the back-end's front, the second's its back (each kind's own test and write: mark := 1,
+   unmark := 0, darken where 1); a mark / unmark triangle in a draw with darkens is drawn with alpha 0 (the darken's
+   blend then leaves the colour as it is). The same pixels in the same order as one draw a pass: per object
+   [mark unmark] [darken unmark] ... [darken] instead of mark, unmark, darken, unmark, ... e4_ts_probe finds once which
+   winding the back-end's front faces have (an 8 x 8 target: a triangle that sets the stencil on its front only, then a
+   quad drawn where it is 1); unusable: 2's draws */
+static int e4_tsmap = -1;                          /* 1: a positive area in GS window coordinates (x right, y down) is
+                                                      the back-end's front face; 0: its back; -2: two-sided unusable */
+static uint64_t e4p_st[4];                         /* merged draws, passes in them, probes */
+static int e4_ts_try(BeRt *t, BeZb *z, int positive)
+{
+    BeDraw d;
+    memset(&d, 0, sizeof d);
+    d.rt = t; d.zb = z; d.depth = DT_ALWAYS; d.zwrite = 0; d.sx = 0; d.sy = 0; d.sw = 8; d.sh = 8; d.afix = -1.0f;
+    Vtx q[6];
+    memset(q, 0, sizeof q);
+    static const float xy[6][2] = {{0, 0}, {8, 0}, {0, 8}, {8, 0}, {8, 8}, {0, 8}};
+    for (int k = 0; k < 6; k++) { q[k].x = xy[k][0]; q[k].y = xy[k][1]; q[k].q = 1.0f; q[k].w = 1.0f; q[k].z = 0.5f; q[k].c[3] = 128; }
+    d.cmask = 15; d.sten = 2;                      /* black, stencil 0 */
+    be_draw(&d, q, 6);
+    Vtx tr[3];
+    memcpy(tr, q, sizeof tr);
+    tr[1].x = 16.0f; tr[1].y = 0.0f; tr[2].x = 0.0f; tr[2].y = 16.0f;   /* (0,0) (16,0) (0,16): a positive area */
+    if (!positive) { Vtx x = tr[1]; tr[1] = tr[2]; tr[2] = x; }
+    d.cmask = 0; d.sten = 1; d.sten2 = 2;          /* front := 1, back := 0 */
+    be_draw(&d, tr, 3);
+    for (int k = 0; k < 6; k++) q[k].c[0] = q[k].c[1] = q[k].c[2] = 255;
+    d.cmask = 15; d.sten = 3; d.sten2 = 0;         /* white where 1 */
+    be_draw(&d, q, 6);
+    uint32_t px = 0;
+    be_rt_read(t, 2, 2, 1, 1, &px);
+    return (px & 0xFF) > 0x80;
+}
+static void e4_ts_probe(void)
+{
+    e4p_st[2]++;
+    e4_tsmap = -2;
+    BeRt *t = be_rt_new(8, 8);
+    BeZb *z = t ? be_zb_new(8, 8) : NULL;
+    if (!t || !z) { LOG("E4REC --e4rec 3: no probe target: one kind a draw\n"); if (t) be_rt_free(t); return; }
+    int a = e4_ts_try(t, z, 1), b = e4_ts_try(t, z, 0);
+    if (a != b) e4_tsmap = a;
+    LOG("E4REC --e4rec 3: two-sided stencil probe: positive area %s, negative %s -> %s\n", a ? "front" : "back",
+        b ? "front" : "back", e4_tsmap == 1 ? "positive = front" : e4_tsmap == 0 ? "negative = front" : "unusable (one kind a draw)");
+    be_rt_free(t);                                 /* (the 8 x 8 depth buffer stays: there is no be_zb_free) */
+}
+static int e4_ts_ok(void)
+{
+    if (e4_tsmap == -1) { if (nbv || nnv) { fr_cur = FR_OTHER; ff12_gpu_flush(); } e4_ts_probe(); }
+    return e4_tsmap >= 0;
+}
+static struct { int n, ncls, cls[2]; Rt *r; float box[4]; Key key; } e4p;
+static Vtx e4p_v[3 * 4096];
+static void e4p_draw(void)
+{
+    if (!e4p.n) return;
+    int dk = e4p.cls[0] == 3 || (e4p.ncls > 1 && e4p.cls[1] == 3);
+    BeDraw d = e4c[dk ? 3 : e4p.cls[0]].d;        /* (the darken's colour, blend, depth; else the mark / unmark's: none) */
+    d.sten = e4p.cls[0]; d.sten2 = e4p.ncls > 1 ? e4p.cls[1] : 0;
+    if (!d.sten2) d = e4c[e4p.cls[0]].d;
+    Rt *r = e4p.r;
+    PZ_SCOPE(gpu);
+    lz_pre(&d);
+    if (ff12_gsp_act) ff12_gsp_dtag = gsp_btag_now();
+    be_draw(&d, e4p_v, e4p.n);
+    ff12_gsp_dtag = 0xFFFFu;
+    fr_draws++;
+    if (ff12_gsp_on) gsp_flushed(FR_KEY, 1, (uint64_t)e4p.n);
+    rt_serial++;
+    cur_rt_for_pages = r;
+    uint64_t sc = e4p.key.scissor;
+    int sx0 = (int)(sc & 2047), sx1 = (int)((sc >> 16) & 2047), sy0 = (int)((sc >> 32) & 2047), sy1 = (int)((sc >> 48) & 2047);
+    int mx0 = (int)ceilf(e4p.box[0] - 0.5f), my0 = (int)ceilf(e4p.box[1] - 0.5f);
+    int mx1 = (int)ceilf(e4p.box[2] - 0.5f) - 1, my1 = (int)ceilf(e4p.box[3] - 0.5f) - 1;
+    if (mx0 < sx0) mx0 = sx0;
+    if (my0 < sy0) my0 = sy0;
+    if (mx0 < 0) mx0 = 0;
+    if (my0 < 0) my0 = 0;
+    if (mx1 > sx1) mx1 = sx1;
+    if (my1 > sy1) my1 = sy1;
+    if (mx1 > r->w - 1) mx1 = r->w - 1;
+    if (my1 > r->h - 1) my1 = r->h - 1;
+    uint32_t fbp = (uint32_t)(e4p.key.frame & 511), fbw = (uint32_t)((e4p.key.frame >> 16) & 63);
+    int fpsm = (int)((e4p.key.frame >> 24) & 63);
+    if (mx1 >= mx0 && my1 >= my0) mark_gpu_rect(fbp * 32, fbw, fpsm, mx0, my0, mx1 - mx0 + 1, my1 - my0 + 1);
+    stat_batches++;
+    e4p_st[0]++;
+    e4p.n = 0; e4p.ncls = 0;
+}
+static void e4p_draw_if(int cls)                   /* the pending draw first unless a pass of this kind could join it */
+{
+    if (e4p.n && !(cls && (e4p.cls[0] == cls || e4p.ncls < 2 || e4p.cls[1] == cls))) e4p_draw();
+}
+void ff12_gpu_e4_end(void) { e4p_draw(); }         /* (gs_e4_rec: the record's end) */
+/* a fast pass's triangles into the pending draw (0: not taken - drawn alone) */
+static int e4p_add(int cls, const Key *k, Vtx *tv, int n, float x0, float y0, float x1, float y1)
+{
+    const E4C *c = &e4c[cls];
+    if (e4p.n) {
+        int j = e4p.cls[0] == cls ? 0 : e4p.ncls > 1 && e4p.cls[1] == cls ? 1 : e4p.ncls < 2 ? 1 : -1;
+        const E4C *o = &e4c[e4p.cls[0]];
+        if (j < 0 || e4p.n + n > 3 * 4096 || c->r != e4p.r || c->d.zb != o->d.zb || c->d.rt != o->d.rt ||
+            memcmp(k, &e4p.key, sizeof *k) && (k->frame != e4p.key.frame || k->zbuf != e4p.key.zbuf || k->scissor != e4p.key.scissor))
+            e4p_draw();
+    }
+    if (!e4p.n) {
+        e4p.ncls = 0; e4p.r = c->r; e4p.key = *k;
+        e4p.box[0] = e4p.box[1] = 1e9f; e4p.box[2] = e4p.box[3] = -1e9f;
+    }
+    int j = e4p.ncls > 0 && e4p.cls[0] == cls ? 0 : e4p.ncls > 1 && e4p.cls[1] == cls ? 1 : e4p.ncls;
+    if (j == e4p.ncls) e4p.cls[e4p.ncls++] = cls;
+    int want_pos = (j == 0) == (e4_tsmap == 1);    /* (this kind's triangles: a positive area when it is the front's) */
+    Vtx *o = &e4p_v[e4p.n];
+    for (int t = 0; t < n; t += 3) {
+        Vtx a = tv[t], b = tv[t + 1], cc = tv[t + 2];
+        float ar = (b.x - a.x) * (cc.y - a.y) - (cc.x - a.x) * (b.y - a.y);
+        if ((ar > 0.0f) != want_pos) { Vtx x = b; b = cc; cc = x; }
+        if (cls != 3) { a.c[0] = a.c[1] = a.c[2] = a.c[3] = 0; memcpy(b.c, a.c, 4); memcpy(cc.c, a.c, 4); }
+        o[t] = a; o[t + 1] = b; o[t + 2] = cc;
+    }
+    e4p.n += n;
+    if (x0 < e4p.box[0]) e4p.box[0] = x0;
+    if (y0 < e4p.box[1]) e4p.box[1] = y0;
+    if (x1 > e4p.box[2]) e4p.box[2] = x1;
+    if (y1 > e4p.box[3]) e4p.box[3] = y1;
+    e4p_st[1]++;
+    e4r_gst[0]++;
+    e4r_gst[3] += (uint64_t)(n / 3);
+    stat_draws += (uint64_t)(n / 3);
+    stat_tris += (uint64_t)(n / 3);
+    return 1;
+}
+
+/* --e4rec (ff12_e4rec.h): strips of one PRIM and one state from an E4 record (gs_e4_rec). In one of E4's three states
+   (e4_class) with a kept BeDraw for it (e4c: the same key, no GS-side work since, as B2's fast flush) the triangles are
+   drawn here at once: the queued batch first (it is older), then one back-end draw of the strips' triangles with the
+   kept BeDraw, the target's pages under them marked - what a full flush of the same batch does, without the GS model's
+   intake, the key's lookups or the target / depth buffer / blend / test set-up. Otherwise (the first pass of a state
+   after other GS work, another state) the strips go through ff12_gpu_tris as any GS-model run, and for an E4 state the
+   batch is flushed at once with its BeDraw kept (e4_cap). */
+void ff12_gpu_e4(uint32_t prim, int ctxt, int ns, const GsVertex *const *sv, const int *snv, const uint8_t *const *sadc)
+{
+    if (ns <= 0 || ff12_gsp_skipped(prim, gs_regs.tex0[ctxt])) return;   /* (--gspskip) */
+    if (ff12_e4rings < 0) { const char *e = getenv("FF12_E4RINGS"); ff12_e4rings = e ? atoi(e) : FF12_DEF_E4RINGS; }
+    int cls = ff12_e4rings == 0 && !(prim & 16) ? e4_class(prim, ctxt, sv[0], snv[0]) : 0;
+    for (int s = 1; s < ns && cls; s++) if (e4_class(prim, ctxt, sv[s], snv[s]) != cls) cls = 0;
+    e4p_draw_if(cls);                              /* (--e4rec 3: the pending draw first unless this joins it) */
+    if (!cls) {                                    /* (another state: as any GS-model run) */
+        e4r_gst[2]++;
+        for (int s = 0; s < ns; s++) ff12_gpu_tris(prim, ctxt, sv[s], snv[s], sadc[s]);
+        return;
+    }
+    Key k;
+    key_of(&k, prim, ctxt);
+    if (keynorm_on()) key_norm(&k);
+    if (c3_nseg && !c3_in) c3_before(gs_regs.frame[ctxt], 0);   /* (as key_cur) */
+    if (ff12_c3 == 2) c3b_note(gs_regs.frame[ctxt]);
+    E4C *c = &e4c[cls];
+    int why = !c->ok ? 8 : c->ev != ff12_gs_ev ? 8 : memcmp(&k, &c->key, sizeof k) ? 9 :
+              (gcl_n && gcl_rt == c->r) || c3_nseg || (ncpy_live && !b2cpy_on()) || dof_valid ||
+              (gs_dofchk > 0 && gs_dofchk_live) ? 10 : 0;
+    if (why) {                                     /* the full path, its BeDraw kept */
+        e4p_draw();
+        e4r_gst[1]++;
+        e4r_gst[why]++;
+        uint32_t ev0 = ff12_gs_ev;
+        for (int s = 0; s < ns; s++) ff12_gpu_tris(prim, ctxt, sv[s], snv[s], sadc[s]);
+        if (nbv && !nnv && bkey_ok && !memcmp(&bkey, &k, sizeof k)) {
+            e4_cap = cls; e4_capk = k;
+            fr_cur = FR_KEY;
+            ff12_gpu_flush();
+            e4_cap = 0;
+            /* (this run was E4's own draw, as a fast one would be: the other states' kept BeDraws stay valid) */
+            for (int j = 1; j < 4; j++) if (j != cls && e4c[j].ev == ev0) e4c[j].ev = ff12_gs_ev;
+        }
+        return;
+    }
+    if (nbv || nnv) { fr_cur = FR_KEY; ff12_gpu_flush(); }   /* (the queued batch: before these) */
+    /* the triangles as gpu_tris_ puts them into a batch: each vertex converted once, a flat triangle's colour its
+       last vertex's, ADC's triangles left out; the box of the vertices drawn */
+    static Vtx tv[3 * 4096];
+    int zpsm = (int)((k.zbuf >> 24) & 15) | 0x30, iip = (prim & 8) != 0, type = (int)(prim & 7), n = 0;
+    float x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f;
+    for (int s = 0; s < ns; s++) {
+        const GsVertex *v = sv[s];
+        const uint8_t *adc = sadc[s];
+        int nv = snv[s], ntri = type == 3 ? nv / 3 : nv - 2;
+        if (ntri <= 0 || nv > 1024) continue;
+        static Vtx cv[1024];
+        for (int i = 0; i < nv; i++) {
+            const GsVertex *x = &v[i];
+            Vtx *o = &cv[i];
+            o->x = x->x / 16.0f + (0.5f - 1.0f / 64.0f);
+            o->y = x->y / 16.0f + (0.5f - 1.0f / 64.0f);
+            o->z = zf(x->z, zpsm);
+            o->c[0] = x->r; o->c[1] = x->g; o->c[2] = x->b; o->c[3] = x->a;
+            o->s = x->s; o->t = x->t; o->q = x->q;
+            o->w = 1.0f;
+        }
+        for (int t = 0; t < ntri && n + 3 <= 3 * 4096; t++) {
+            int ia = type == 3 ? 3 * t : type == 5 ? 0 : t, ib = type == 3 ? 3 * t + 1 : t + 1, ic = ib + 1;
+            if (adc && adc[ic]) continue;
+            Vtx *o = &tv[n];
+            o[0] = cv[ia]; o[1] = cv[ib]; o[2] = cv[ic];
+            if (!iip) { memcpy(o[0].c, cv[ic].c, 4); memcpy(o[1].c, cv[ic].c, 4); }
+            for (int j = 0; j < 3; j++) {
+                if (o[j].x < x0) x0 = o[j].x;
+                if (o[j].x > x1) x1 = o[j].x;
+                if (o[j].y < y0) y0 = o[j].y;
+                if (o[j].y > y1) y1 = o[j].y;
+            }
+            n += 3;
+        }
+    }
+    if (!n) return;                                /* (nothing drawn: nothing to do, as gpu_tris_) */
+    if (ff12_e4rec == 3 && c->d.sten && e4_ts_ok() && e4p_add(cls, &k, tv, n, x0, y0, x1, y1)) return;   /* (--e4rec 3) */
+    e4p_draw();
+    PZ_SCOPE(gpu);
+    Rt *r = c->r;
+    BeDraw d = c->d;
+    lz_pre(&d);
+    if (ff12_gsp_act) ff12_gsp_dtag = gsp_btag_now();
+    be_draw(&d, tv, n);
+    ff12_gsp_dtag = 0xFFFFu;
+    fr_draws++;
+    if (ff12_gsp_on) gsp_flushed(FR_KEY, 1, (uint64_t)n);
+    rt_serial++;
+    cur_rt_for_pages = r;                          /* the pages under the triangles, inside the scissor (as the flush) */
+    uint64_t sc = k.scissor;
+    int sx0 = (int)(sc & 2047), sx1 = (int)((sc >> 16) & 2047), sy0 = (int)((sc >> 32) & 2047), sy1 = (int)((sc >> 48) & 2047);
+    int mx0 = (int)ceilf(x0 - 0.5f), my0 = (int)ceilf(y0 - 0.5f), mx1 = (int)ceilf(x1 - 0.5f) - 1, my1 = (int)ceilf(y1 - 0.5f) - 1;
+    if (mx0 < sx0) mx0 = sx0;
+    if (my0 < sy0) my0 = sy0;
+    if (mx0 < 0) mx0 = 0;
+    if (my0 < 0) my0 = 0;
+    if (mx1 > sx1) mx1 = sx1;
+    if (my1 > sy1) my1 = sy1;
+    if (mx1 > r->w - 1) mx1 = r->w - 1;
+    if (my1 > r->h - 1) my1 = r->h - 1;
+    uint32_t fbp = (uint32_t)(k.frame & 511), fbw = (uint32_t)((k.frame >> 16) & 63);
+    int fpsm = (int)((k.frame >> 24) & 63);
+    if (mx1 >= mx0 && my1 >= my0) mark_gpu_rect(fbp * 32, fbw, fpsm, mx0, my0, mx1 - mx0 + 1, my1 - my0 + 1);
+    stat_batches++;
+    stat_draws += (uint64_t)(n / 3);
+    stat_tris += (uint64_t)(n / 3);
+    e4r_gst[0]++;
+    e4r_gst[3] += (uint64_t)(n / 3);
+}
+void ff12_gpu_e4_report(void)
+{
+    if (!e4r_gst[0] && !e4r_gst[1] && !e4r_gst[2]) return;
+    LOG("GPU --e4rec %d: passes drawn fast %llu (%llu triangles), by the full path %llu (GS work since %llu, key %llu, "
+        "guard / c3 / copies %llu), in another state %llu; BeDraws kept %llu, refused %llu (key %llu); on the stencil %llu\n",
+        ff12_e4rec, (unsigned long long)e4r_gst[0], (unsigned long long)e4r_gst[3], (unsigned long long)e4r_gst[1],
+        (unsigned long long)e4r_gst[8], (unsigned long long)e4r_gst[9], (unsigned long long)e4r_gst[10],
+        (unsigned long long)e4r_gst[2], (unsigned long long)e4r_gst[4], (unsigned long long)e4r_gst[5],
+        (unsigned long long)e4r_gst[6], (unsigned long long)e4r_gst[7]);
+    if (e4p_st[2])
+        LOG("GPU --e4rec 3: two-sided draws %llu (%llu passes in them); probe: %s\n", (unsigned long long)e4p_st[0],
+            (unsigned long long)e4p_st[1], e4_tsmap == 1 ? "positive area = front" : e4_tsmap == 0 ? "negative area = front" : "unusable");
+}
+
 static uint64_t c3j[11];                          /* kind-3 joins: joined, after GS draws, no key, kind, room, key+uniforms, key, uniforms (m, cs/par, xf) */
 static void gpu_b2_native_(const B2Hdr *h, const B2Soft *s, const void *vv, const uint16_t *idx)
 {
@@ -10168,6 +10458,7 @@ void ff12_gpu_stats(void)
             "outside a run (DATE) %llu; look-alikes refused %llu\n", ff12_dstencil, (unsigned long long)dst_st[0],
             (unsigned long long)dst_st[1], (unsigned long long)dst_st[2], (unsigned long long)dst_st[3],
             (unsigned long long)dst_st[4], (unsigned long long)dst_st[5]);
+    ff12_gpu_e4_report();
     if (cnt_date || cnt_fba)
         LOG("GPU destination alpha: draws with DATE %llu, with FBA %llu (MSB not set %llu)\n", (unsigned long long)cnt_date,
             (unsigned long long)cnt_fba, (unsigned long long)cnt_fba_skip);

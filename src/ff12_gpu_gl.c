@@ -579,7 +579,7 @@ void be_rt_read(BeRt *r, int x, int y, int w, int h, uint32_t *px)
 int be_stencil_ok(void)
 {
 #if defined(GL_DEPTH24_STENCIL8_OES) || defined(GL_DEPTH24_STENCIL8)
-    if (st_on < 0) st_on = ff12_gpu_dstencil_on();
+    if (st_on < 0) { extern int ff12_e4rec_on(void); st_on = ff12_gpu_dstencil_on() || ff12_e4rec_on() == 2 || ff12_e4rec_on() == 3; }   /* (--e4rec 2) */
     return st_on;
 #else
     return 0;
@@ -864,9 +864,13 @@ static void draw_any(const BeDraw *d, const Vtx *v, int n, const VtxN *vn, const
         glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_STENCIL_ATTACHMENT, GL_RENDERBUFFER, d->zb ? d->zb->rb : 0);
         if (d->sten && d->zb) {
             glEnable(GL_STENCIL_TEST);
-            glStencilFunc(d->sten == 3 ? GL_EQUAL : GL_ALWAYS, 1, 0xFF);
-            glStencilOp(GL_KEEP, GL_KEEP, d->sten == 1 ? GL_REPLACE : d->sten == 2 ? GL_ZERO : GL_KEEP);
-            glStencilMask(d->sten == 3 ? 0x00 : 0xFF);
+            for (int f = 0; f < 2; f++) {          /* (--e4rec 3: sten2 for the back faces) */
+                int c = f && d->sten2 ? d->sten2 : d->sten;
+                GLenum face = f ? GL_BACK : GL_FRONT;
+                glStencilFuncSeparate(face, c == 3 ? GL_EQUAL : GL_ALWAYS, 1, 0xFF);
+                glStencilOpSeparate(face, GL_KEEP, GL_KEEP, c == 1 ? GL_REPLACE : c == 2 ? GL_ZERO : GL_KEEP);
+                glStencilMaskSeparate(face, c == 3 ? 0x00 : 0xFF);
+            }
         } else glDisable(GL_STENCIL_TEST);
     }
     glViewport(0, 0, r->w, r->h);
