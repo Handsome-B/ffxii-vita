@@ -10,20 +10,21 @@
  * stream ends it, and the game goes on exactly as before - nothing here touches guest state or virtual time, so
  * replays stay in step. Those hooks (the game's thread) only post what happened: ff12_fmv_start (a movie began),
  * ff12_fmv_picture (a picture was asked for, or the stream ended).
- * The GS thread (display_tex, once per present) owns the player: it opens the posted movie's mp4, takes the decoder's
- * newest frame (sceAvPlayerGetVideoData: YUV 4:2:0, two planes, in GPU-mapped memory given by fm_tex_alloc) and draws
- * it with the sceGxm back-end into a 512 x 448 render target of its own (the GS display's size: 448-line movies fill
- * it, 352-line ones sit centred 1:1 with black above and below), which the core's present then shows in place of the
- * game's picture (black: the IPU is not modelled). The player stops when the game's movie ends: the end of its
+ * The GS thread (display_tex, once per present) owns the player: it opens the posted movie's mp4 and takes the
+ * decoder's newest frame (sceAvPlayerGetVideoData: YUV 4:2:0, two planes, in GPU-mapped memory given by fm_tex_alloc)
+ * as a texture (be_tex_yuv). The game's own movie draw samples it (ff12_gpu.c, mov_tex_for: the draw whose CT32
+ * texture holds the rectangle the picture's macroblocks were uploaded to), so the game's layering (the title menu over
+ * its movie, fades), position and scaling stay (fmvui, 2026-11-03; before: a target of its own replaced the whole
+ * display, and the UI over the movie was lost). The player stops when the game's movie ends: the end of its
  * stream, or no picture asked for FMV_IDLE game frames (skipped with START), or another movie starting.
  * Audio: sceAvPlayer's decoded audio on a BGM port of sceAudioOut, written by a thread of its own (fmv_aud).
  * Timing: the player runs on its own clock (real time), the game's movie in game time. At full speed they match; when
  * the game runs slower, the mp4 ends first and its last frame stays up until the game's movie ends.
- * Fallbacks (loud): no mp4, or the player did not start: the counter "movie: no player (black)" (pack_main.c) moves,
+ * Fallbacks (loud): no mp4, the player did not start, no frame decoded, or no draw took the picture: the counter "movie: no player (black)" (pack_main.c) moves,
  * the log says why, and the game's own (black) picture is shown.
  * Memory: the player's general allocations - the newlib heap below 64 KB, memory blocks of their own (USER_RW, outside
  * the newlib heap) from 64 KB; its frames - GPU-mapped blocks aligned as asked (1 MB): CDRAM, else phycont, else
- * main memory; 2 output buffers. Each frame block and the peaks logged as
+ * main memory; 3 output buffers. Each frame block and the peaks logged as
  * "FMV mem" when a movie stops and at the end.
  */
 #include <stdlib.h>
@@ -47,13 +48,14 @@ int ff12_fmv_fmt;                                  /* --fmvfmt K (debug): the fr
 extern uint64_t ff12_mov_black;                    /* "movie: no player (black)" (pack_main.c) */
 extern uint64_t ff12_present_frame;                /* the game frame of the present being drawn (vita/ff12_gfxq.c) */
 BeTex *be_tex_yuv(BeTex *t, void *mem, int w, int h, int sel);
+extern int ff12_mov_live;                          /* (ff12_gpu.c: the game's movie draws take ff12_mov_src's picture) */
+extern uint64_t ff12_mov_draws;
+extern BeTex *(*ff12_mov_src)(int *w, int *h);
 void be_tex_idle(const BeTex *t);
 
 #define FMV_DIR "ux0:data/ps2rc/" HLE_PACK_NAME "/movie/"
 #define FMV_IDLE 8                                 /* game frames with no picture asked: the movie was stopped */
 #define FMV_FIRST 120                              /* game frames from the start to the first picture asked, at most */
-#define RT_W 512
-#define RT_H 448
 #define BIG (64u << 10)                            /* general allocations from here: a memory block of their own */
 
 /* ---------------------------------------------------------------- posted by the game's thread */
@@ -264,60 +266,47 @@ static int pl_ok(SceAvPlayerHandle h)
 static SceAvPlayerHandle pl;                      /* 0: none (a handle is a user address, 0x8xxxxxxx: test != 0) */
 static uint32_t cur_gen, cur_trailer;
 static int cur_on;                                 /* a game movie is being followed (cur_gen's) */
-static BeTex *ytex;                                /* the decoder's newest frame, as a texture */
-static BeRt *rt;                                   /* the picture shown (RT_W x RT_H) */
-static int rt_ok;                                  /* rt holds a frame of the movie being played */
-static int rt_clear;                               /* the next frame first blacks rt (a movie of another height) */
-static int rt_free_in;                             /* presents until rt is freed (after a movie) */
-static uint64_t fr_shown, fr_movie, n_played, n_missing, us_open;
+static BeTex *ytex;                                /* the decoder's newest frame, as a texture (NULL: none yet) */
+static int yw, yh;                                 /* its size */
+static uint64_t fr_shown, fr_movie, n_played, n_missing, us_open, draws0;
 static int diag_said;                              /* (the no-frame diagnostic, once a movie) */
 
-static void draw_quad(float x0, float y0, float x1, float y1, BeTex *t, float s1, float t1)
+/* ff12_gpu.c's source of the decoded picture (ff12_mov_src): the newest frame */
+static BeTex *fmv_src(int *w, int *h)
 {
-    static const int cx[6] = {0, 1, 0, 1, 1, 0}, cy[6] = {0, 0, 1, 0, 1, 1};
-    Vtx q[6];
-    for (int k = 0; k < 6; k++) {
-        memset(&q[k], 0, sizeof q[k]);
-        q[k].x = cx[k] ? x1 : x0; q[k].y = cy[k] ? y1 : y0;
-        q[k].c[0] = q[k].c[1] = q[k].c[2] = t ? 128 : 0; q[k].c[3] = 128;
-        q[k].s = cx[k] ? s1 : 0.0f; q[k].t = cy[k] ? t1 : 0.0f; q[k].q = 1.0f; q[k].w = 1.0f;
-    }
-    BeDraw d;
-    memset(&d, 0, sizeof d);
-    d.rt = rt; d.cmask = 15; d.sw = RT_W; d.sh = RT_H; d.depth = DT_OFF; d.afix = -1.0f;
-    if (t) {                                       /* (as the back-end's --tfbench draws: DECAL, texel coordinates,
-                                                      CLAMP) */
-        d.tex = t;
-        d.tsize[0] = d.tsize[2] = s1; d.tsize[1] = d.tsize[3] = t1;   /* (s1 t1: the frame's size, 1:1) */
-        d.toff[2] = 255.0f; d.toff[3] = 1.0f;
-        d.mode[0] = 1.0f; d.mode[1] = 1.0f; d.mode[2] = 1.0f; d.mode[3] = 5.0f;
-    }
-    be_draw(&d, q, 6);
+    if (!pl || !ytex) return NULL;
+    *w = yw; *h = yh;
+    return ytex;
 }
 
 static void fmv_close(const char *why)
 {
+    ff12_mov_live = 0;                             /* (the game's draws sample its own upload again) */
     if (pl) {
         aud_set(0);                               /* (the audio thread no longer reads the player) */
         if (ytex) be_tex_idle(ytex);               /* (the GPU done with the decoder's frames before they go) */
         sceAvPlayerClose(pl);
         pl = 0;
+        uint64_t dr = ff12_mov_draws - draws0;
         if (!fr_movie) {                           /* (opened, but not one frame decoded: it was black - loud) */
             ff12_mov_black++;
             LOG("FMV: mov_%u: NO FRAME decoded - the movie was black\n", (unsigned)cur_trailer);
+        } else if (!dr) {                          /* (decoded, but no draw of the game's took it: black - loud) */
+            ff12_mov_black++;
+            LOG("FMV: mov_%u: %llu frames decoded but NO DRAW of the game's took them (picture uploads not found)\n",
+                (unsigned)cur_trailer, (unsigned long long)fr_movie);
         }
-        LOG("FMV f%llu: mov_%u stopped (%s) after %llu game frames: %llu frames shown, audio frames %llu; FMV mem: "
-            "general heap %u KB (peak %u), blocks %u KB (peak %u), frames %u KB (peak %u); allocations %u + %u frames, "
-            "failed %u\n", (unsigned long long)ff12_present_frame, (unsigned)cur_trailer, why,
-            (unsigned long long)(ff12_present_frame - req_frame), (unsigned long long)fr_movie,
+        LOG("FMV f%llu: mov_%u stopped (%s) after %llu game frames: %llu frames decoded, %llu draws, audio frames %llu; "
+            "FMV mem: general heap %u KB (peak %u), blocks %u KB (peak %u), frames %u KB (peak %u); allocations %u + %u "
+            "frames, failed %u\n", (unsigned long long)ff12_present_frame, (unsigned)cur_trailer, why,
+            (unsigned long long)(ff12_present_frame - req_frame), (unsigned long long)fr_movie, (unsigned long long)dr,
             (unsigned long long)aud_frames, (unsigned)(m_heap >> 10), (unsigned)(pk_heap >> 10),
             (unsigned)(m_blk >> 10), (unsigned)(pk_blk >> 10), (unsigned)(m_frame >> 10), (unsigned)(pk_frame >> 10),
             n_gen, n_frame, n_fail);
         hle_vita_mem_log("FMV player closed");
     }
+    ytex = NULL;                                   /* (the BeTex itself is kept: be_tex_yuv points it anew) */
     cur_on = 0;
-    rt_ok = 0;
-    if (rt) rt_free_in = 8;                        /* (the screen may still show it: freed a few presents later) */
 }
 
 static int fmv_open(uint32_t trailer)
@@ -347,7 +336,8 @@ static int fmv_open(uint32_t trailer)
     d.memoryReplacement.allocateTexture = fm_tex_alloc;
     d.memoryReplacement.deallocateTexture = fm_tex_free;
     d.basePriority = 0xA0;
-    d.numOutputVideoFrameBuffers = 2;             /* (a frame is drawn into rt at once: 2 are enough; CDRAM) */
+    d.numOutputVideoFrameBuffers = 3;             /* (the newest is sampled by the game's draws of the next frame: one
+                                                      more than the decoder writes into; 344 KB each at 512 x 448) */
     d.autoStart = 1;
     uint64_t t0 = sceKernelGetProcessTimeWide();
     SceAvPlayerHandle h = sceAvPlayerInit(&d);
@@ -364,6 +354,7 @@ static int fmv_open(uint32_t trailer)
     us_open += sceKernelGetProcessTimeWide() - t0;
     n_played++;
     fr_movie = 0;
+    draws0 = ff12_mov_draws;
     diag_said = 0;
     if (m_frame) LOG("FMV: %u KB of frame blocks still held from the last player\n", (unsigned)(m_frame >> 10));
     LOG("FMV f%llu: playing %s (%lld KB; opened in %llu us)\n", (unsigned long long)ff12_present_frame, path,
@@ -371,29 +362,26 @@ static int fmv_open(uint32_t trailer)
     return 1;
 }
 
-/* GS thread, every present (display_tex): 1 = the movie's picture is *tex (a BeRt's texture: the whole of it) */
-int ff12_fmv_display(uintptr_t *tex)
+/* GS thread, every present (display_tex): the player follows the game's movie; the decoder's newest frame becomes the
+   picture the game's next draws of its movie sample (ff12_gpu.c, mov_tex_for) */
+void ff12_fmv_present(void)
 {
-    if (ff12_fmv_opt <= 0) return 0;
+    static BeTex *yt;                              /* (the one BeTex pointed at each new frame) */
+    if (ff12_fmv_opt <= 0) return;
     uint32_t g = req_gen;
     if (g != cur_gen) {                            /* a movie started (another one may still be playing) */
         if (cur_on) fmv_close("another movie");
         cur_gen = g;
         cur_trailer = req_trailer;
         cur_on = 1;
-        rt_clear = 1;
-        fmv_open(cur_trailer);
+        if (fmv_open(cur_trailer)) { ff12_mov_src = fmv_src; ff12_mov_live = 1; }
     }
     if (cur_on) {
         uint64_t now = ff12_present_frame, last = pic_frame, first = req_frame + FMV_FIRST;
         if (eos_gen == cur_gen) fmv_close("end of the stream");
         else if (now > (last > first ? last : first) + FMV_IDLE) fmv_close(last > req_frame ? "no picture asked: skipped" : "never started");
     }
-    if (!cur_on) {
-        if (rt && rt_free_in && !--rt_free_in) { be_rt_free(rt); rt = NULL; }
-        return 0;
-    }
-    if (!pl) return 0;                          /* (missing: the game's black picture) */
+    if (!cur_on || !pl) return;                    /* (missing: the game's black picture) */
     if (!fr_movie && ff12_present_frame >= req_frame + 90 && !diag_said) {   /* (no frame yet: why) */
         diag_said = 1;
         SceAvPlayerStreamInfo si[2];
@@ -407,50 +395,23 @@ int ff12_fmv_display(uintptr_t *tex)
     SceAvPlayerFrameInfo fi;
     if (sceAvPlayerGetVideoData(pl, &fi) && fi.pData) {
         int w = (int)fi.details.video.width, h = (int)fi.details.video.height;
-        if (w > 0 && h > 0 && w <= 1024 && h <= 1024) {
-            if (!rt) { rt = be_rt_new(RT_W, RT_H); rt_clear = 0; }   /* (a new target is black) */
-            rt_free_in = 0;
-            BeTex *t = rt ? be_tex_yuv(ytex, fi.pData, w, h, ff12_fmv_fmt) : NULL;
-            if (t) {
-                ytex = t;
-                float sc = (float)RT_W / (float)w, dh = (float)h * sc, y0 = ((float)RT_H - dh) * 0.5f;
-                if (y0 < 0) y0 = 0, dh = RT_H;
-                if (rt_clear) { draw_quad(0, 0, RT_W, RT_H, NULL, 0, 0); rt_clear = 0; }
-                draw_quad(0, y0, RT_W, y0 + dh, ytex, (float)w, (float)h);
-                if (!fr_movie) LOG("FMV f%llu: first frame %dx%d (aspect %.3f) at +%llu frames\n",
-                                   (unsigned long long)ff12_present_frame, w, h, fi.details.video.aspectRatio,
-                                   (unsigned long long)(ff12_present_frame - req_frame));
-                rt_ok = 1;
-                fr_movie++;
-                fr_shown++;
-            }
+        BeTex *t = w > 0 && h > 0 && w <= 1024 && h <= 1024 ? be_tex_yuv(yt, fi.pData, w, h, ff12_fmv_fmt) : NULL;
+        if (t) {
+            yt = ytex = t; yw = w; yh = h;
+            if (!fr_movie) LOG("FMV f%llu: first frame %dx%d (aspect %.3f) at +%llu frames\n",
+                               (unsigned long long)ff12_present_frame, w, h, fi.details.video.aspectRatio,
+                               (unsigned long long)(ff12_present_frame - req_frame));
+            fr_movie++;
+            fr_shown++;
         }
     }
-    if (!rt_ok) return 0;
-    *tex = be_rt_handle(rt);
-    return 1;
-}
-
-/* --shot while a movie is shown: its picture as RGB (W x H, nearest), 0 = not now */
-int ff12_fmv_rgb(uint8_t *rgb, int W, int H)
-{
-    if (!cur_on || !rt_ok || !rt || W <= 0 || H <= 0) return 0;
-    uint32_t *px = malloc((size_t)RT_W * RT_H * 4);
-    if (!px) return 0;
-    be_rt_read(rt, 0, 0, RT_W, RT_H, px);
-    for (int y = 0; y < H; y++)
-        for (int x = 0; x < W; x++) {
-            uint32_t c = px[(y * RT_H / H) * RT_W + x * RT_W / W];
-            uint8_t *o = rgb + 3 * ((size_t)y * W + x);
-            o[0] = (uint8_t)c; o[1] = (uint8_t)(c >> 8); o[2] = (uint8_t)(c >> 16);
-        }
-    free(px);
-    return 1;
 }
 
 void ff12_fmv_report(void)
 {
-    LOG("FMV: --fmv %d (fmt %d): %llu movies played, %llu missing, %llu frames shown, open %llu us in all; FMV mem peak: "
+    void ff12_gpu_mov_report(void);
+    ff12_gpu_mov_report();
+    LOG("FMV: --fmv %d (fmt %d): %llu movies played, %llu missing, %llu frames decoded, open %llu us in all; FMV mem peak: "
         "general heap %u KB, blocks %u KB, frames %u KB; audio frames %llu\n", ff12_fmv_opt, ff12_fmv_fmt,
         (unsigned long long)n_played, (unsigned long long)n_missing, (unsigned long long)fr_shown,
         (unsigned long long)us_open, (unsigned)(pk_heap >> 10), (unsigned)(pk_blk >> 10), (unsigned)(pk_frame >> 10),

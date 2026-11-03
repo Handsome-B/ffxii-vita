@@ -53,6 +53,8 @@ void hle_pack_report(void)
     ff12_fb_report();                              /* --loudfb: the fallback counters that moved */
 #ifdef HLE_VITA
     { void ff12_fmv_report(void); ff12_fmv_report(); }
+#else
+    { void ff12_gpu_mov_report(void); ff12_gpu_mov_report(); }   /* (FF12_FMVTEST) */
 #endif
 }
 
@@ -478,8 +480,7 @@ static void fm_take(uint64_t dispfb, int W, int H)
     fm_prev = rgb;
 }
 static char shot_tag[32];                         /* --shottag T: shot_<T>_<frame>.ppm (runs of one queue keep apart) */
-int ff12_fmv_display(uintptr_t *tex);             /* (vita/ff12_fmv.c) */
-int ff12_fmv_rgb(uint8_t *rgb, int W, int H);
+void ff12_fmv_present(void);                      /* (vita/ff12_fmv.c) */
 int ff12_gpu_display_rgb(uint64_t dispfb, uint8_t *rgb, int w, int h);
 static void shot_take(uint64_t dispfb, int W, int H)
 {
@@ -493,8 +494,7 @@ static void shot_take(uint64_t dispfb, int W, int H)
         int hl = snprintf(hdr, sizeof hdr, "P6\n%d %d\n255\n", W, H);
         uint8_t *buf = malloc((size_t)hl + (size_t)W * H * 3), *rgb = buf + hl;
         if (!buf) return;
-        if (ff12_fmv_rgb(rgb, W, H) || ff12_gpu_display_rgb(dispfb, rgb, W, H)) {   /* (through hle_plat_write_file:
-                                                      --netlog sends it to the PC; a movie's own picture while shown) */
+        if (ff12_gpu_display_rgb(dispfb, rgb, W, H)) {   /* (through hle_plat_write_file: --netlog sends it to the PC) */
             char p[96];
             snprintf(p, sizeof p, "shot_%s%s%06lld", shot_tag, shot_tag[0] ? "_" : "", asked);
             memcpy(buf, hdr, (size_t)hl);
@@ -532,11 +532,9 @@ static int display_tex(uintptr_t *tex, float uv[4])
     }
     int r = W > 0 && ff12_gpu_display_tex(dispfb, W, H, tex, uv);
 #ifdef HLE_VITA
-    uintptr_t mtex = 0;                            /* --fmv: a movie's picture (vita/ff12_fmv.c) instead of the game's */
-    int fmv = ff12_fmv_opt > 0 && ff12_fmv_display(&mtex);
-    if (shot_n) shot_take(dispfb, W, H);           /* (--shot; a movie's picture while one is shown) */
+    if (ff12_fmv_opt > 0) ff12_fmv_present();      /* --fmv: the player; the game's movie draws take its newest frame */
+    if (shot_n) shot_take(dispfb, W, H);           /* (--shot) */
     if (fm_f0 >= 0) fm_take(dispfb, W, H);         /* (--flickmon) */
-    if (fmv) { *tex = mtex; uv[0] = uv[1] = 0.0f; uv[2] = uv[3] = 1.0f; return 1; }
 #endif
     return r;
 }
@@ -828,6 +826,7 @@ void ff12_frame_block(uint64_t prev, uint64_t frame)
 #endif
     GS_UI_SETTLE();                                /* (--uinative: owed CLUT loads done before the vblank's work) */
     ff12_gs_ev++;                                  /* (B2: GS-side work) */
+    { void ff12_gpu_mov_vblank(void); ff12_gpu_mov_vblank(); }   /* (--fmv: the movie picture's uploads) */
     { void ff12_shufhle_tick(void); ff12_shufhle_tick(); }   /* (--shufhle: its counters, host RAM hashes) */
     if (ff12_gsp_on) ff12_gsp_tick(frame);         /* (--gsprog: windows of the GS side's vblanks) */
     if (hle_frame % 50 == 0) ff12_intake_log();

@@ -2542,6 +2542,11 @@ static void trx_start(void)
     if (dw_on) { gs_gsmem_stats[6]++; dw_on = 0; }   /* (--gsmem) the last write at once never completed */
     uint32_t dir = (uint32_t)gs_regs.trxdir & 3;
     src_pending = dir == 0;
+    {   /* --fmv: where the game's movie picture is uploaded (ff12_gpu.c: its macroblocks' rectangle) */
+        extern int ff12_mov_live;
+        void ff12_gpu_mov_upload(uint64_t bb, int x, int y, uint64_t rg);
+        if (ff12_mov_live && dir == 0) ff12_gpu_mov_upload(gs_regs.bitbltbuf, trx_x, trx_y, gs_regs.trxreg);
+    }
     {   /* debug: FF12_TRXLOG=<frame>[:<dbp hex>]: transfers from that frame on (to that base only) */
         static long long from = -2;
         static uint32_t only = ~0u;

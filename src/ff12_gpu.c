@@ -6731,6 +6731,111 @@ static int e3_skip(const Key *k, uint32_t fbp, uint32_t fbw, int fpsm, int n)
     cnt_e3skip++;
     return 1;
 }
+/* ---- --fmv: the game's movie picture from its decoded source, in the game's own draw (fmvui, 2026-11-03).
+   The movie code (003b3598) uploads each picture sceMpegGetPicture made as 16 x 16 CT32 macroblocks (PATH3 IMAGE; golden
+   5's title movie: base 0, width 512, rows 1378..1729) and draws it with a sprite sampling a CT32 texture over that area
+   (TEX0 2a00, its rows 34..385), before the frame's other draws (the title menu, fades). So: the GS side collects each
+   frame's macroblock uploads into one rectangle (ff12_gpu_mov_upload, from trx_start; published at the display), and a
+   draw whose CT32 texture holds that rectangle samples the decoded picture instead (BeDraw.toff: the rectangle's place
+   in the texture; alpha fixed at 0x80, as uploaded). Layering, position, scaling and filtering stay the game's.
+   The source: vita/ff12_fmv.c (sceAvPlayer's newest frame, a YUV texture); host debug FF12_FMVTEST=1: a test pattern.
+   ff12_mov_live: a source is up (uploads are collected only then). Display only: nothing of the guest changes. */
+int ff12_mov_live;
+uint64_t ff12_mov_draws;                           /* draws given the decoded picture */
+BeTex *(*ff12_mov_src)(int *w, int *h);            /* the source's newest picture (NULL: none yet) */
+static struct { uint32_t dbp, dbw; int x0, y0, x1, y1, n; } mvu;   /* this frame's macroblock uploads */
+static struct { int ok; uint32_t dbp, dbw; int x, y, w, h; } mvr; /* the last whole picture's rectangle */
+static uint64_t cnt_mov_pub, cnt_mov_nomatch;
+void ff12_gpu_mov_upload(uint64_t bb, int x, int y, uint64_t rg)
+{
+    int w = (int)(rg & 4095), h = (int)((rg >> 32) & 4095);
+    uint32_t dbp = (uint32_t)((bb >> 32) & 0x3FFF), dbw = (uint32_t)((bb >> 48) & 63);
+    if (((bb >> 56) & 63) != 0 || w != 16 || h != 16 || (x & 15)) return;   /* (CT32 macroblocks only) */
+    if (mvu.n && (mvu.dbp != dbp || mvu.dbw != dbw)) mvu.n = 0;
+    if (!mvu.n) { mvu.dbp = dbp; mvu.dbw = dbw; mvu.x0 = x; mvu.y0 = y; mvu.x1 = x + 16; mvu.y1 = y + 16; }
+    if (x < mvu.x0) mvu.x0 = x;
+    if (y < mvu.y0) mvu.y0 = y;
+    if (x + 16 > mvu.x1) mvu.x1 = x + 16;
+    if (y + 16 > mvu.y1) mvu.y1 = y + 16;
+    mvu.n++;
+}
+static void mov_promote(void)                      /* this frame's uploads, if a whole picture's: its rectangle */
+{
+    if (mvu.n >= 64 && mvu.n * 256 == (mvu.x1 - mvu.x0) * (mvu.y1 - mvu.y0)) {   /* (a full grid of macroblocks) */
+        if (!mvr.ok || mvr.dbp != mvu.dbp || mvr.x != mvu.x0 || mvr.y != mvu.y0 || mvr.w != mvu.x1 - mvu.x0 ||
+            mvr.h != mvu.y1 - mvu.y0)
+            LOG("FMV: picture uploads at base %04x width %u: %dx%d at (%d,%d), %d macroblocks (f%llu)\n",
+                (unsigned)mvu.dbp, (unsigned)mvu.dbw * 64, mvu.x1 - mvu.x0, mvu.y1 - mvu.y0, mvu.x0, mvu.y0, mvu.n,
+                (unsigned long long)hle_frame);
+        mvr.ok = 1; mvr.dbp = mvu.dbp; mvr.dbw = mvu.dbw;
+        mvr.x = mvu.x0; mvr.y = mvu.y0; mvr.w = mvu.x1 - mvu.x0; mvr.h = mvu.y1 - mvu.y0;
+        cnt_mov_pub++;
+    }
+}
+void ff12_gpu_mov_vblank(void)                     /* (each vblank, GS side: ff12_frame_block) */
+{
+    if (!ff12_mov_live) { mvr.ok = 0; mvu.n = 0; return; }
+    mov_promote();
+    mvu.n = 0;
+}
+/* the decoded picture for a draw sampling tex0, if that CT32 texture holds the picture's rectangle: *x *y its place in
+   the texture, *w *h the picture's size */
+static BeTex *mov_tex_for(uint64_t tex0, int *x, int *y, int *w, int *h)
+{
+    if (mvu.n >= 64) mov_promote();                /* (the picture uploaded in this vblank, before its draw) */
+    if (!mvr.ok || !ff12_mov_src || ((tex0 >> 20) & 63) != 0) return NULL;
+    uint32_t tbp = (uint32_t)(tex0 & 0x3FFF), tbw = (uint32_t)((tex0 >> 14) & 63);
+    if (tbw != mvr.dbw || tbw == 0 || tbp < mvr.dbp || ((tbp - mvr.dbp) & 31)) return NULL;
+    uint32_t pages = (tbp - mvr.dbp) >> 5;         /* (CT32: a page is 64 x 32 pixels, 32 blocks) */
+    int tx = (int)(pages % tbw) * 64, ty = (int)(pages / tbw) * 32;
+    int mx = mvr.x - tx, my = mvr.y - ty, tw = 1 << ((tex0 >> 26) & 15), th = 1 << ((tex0 >> 30) & 15);
+    if (mx < 0 || my < 0 || mx + mvr.w > tw || my + mvr.h > th) return NULL;
+    int sw = 0, sh = 0;
+    BeTex *t = ff12_mov_src(&sw, &sh);
+    if (!t) return NULL;
+    if (sw != mvr.w || sh != mvr.h) {              /* (a conversion of another size: not placed - loud in ff12_fmv.c) */
+        if (cnt_mov_nomatch++ < 4)
+            LOG("FMV: decoded picture %dx%d is not the uploaded %dx%d: the game's picture stays\n", sw, sh, mvr.w, mvr.h);
+        return NULL;
+    }
+    *x = mx; *y = my; *w = sw; *h = sh;
+    return t;
+}
+#ifndef HLE_VITA
+/* host debug FF12_FMVTEST=1: a test pattern (gradient, a 32-pixel grid, a white border) as the decoded picture, to check
+   the place, scaling and layering on the host's frames */
+static BeTex *mov_test_src(int *w, int *h)
+{
+    static BeTex *t;
+    static int tw_, th_;
+    if (!mvr.ok) return NULL;
+    if (!t || tw_ != mvr.w || th_ != mvr.h) {
+        uint32_t *px = malloc((size_t)mvr.w * mvr.h * 4);
+        if (!px) return NULL;
+        for (int yy = 0; yy < mvr.h; yy++)
+            for (int xx = 0; xx < mvr.w; xx++) {
+                int edge = xx < 2 || yy < 2 || xx >= mvr.w - 2 || yy >= mvr.h - 2, grid = !(xx & 31) || !(yy & 31);
+                uint32_t r = (uint32_t)(xx * 255 / mvr.w), g = (uint32_t)(yy * 255 / mvr.h), b = 160;
+                px[(size_t)yy * mvr.w + xx] = edge ? 0xFFFFFFFFu : grid ? 0xFF000000u : (0xFFu << 24 | b << 16 | g << 8 | r);
+            }
+        if (t) be_tex_free(t);
+        t = be_tex_new(mvr.w, mvr.h, BE_RGBA8, px);
+        free(px);
+        tw_ = mvr.w; th_ = mvr.h;
+    }
+    *w = tw_; *h = th_;
+    return t;
+}
+static void __attribute__((constructor)) mov_test_init(void)
+{
+    if (getenv("FF12_FMVTEST")) { ff12_mov_live = 1; ff12_mov_src = mov_test_src; }
+}
+#endif
+void ff12_gpu_mov_report(void)
+{
+    LOG("FMV GPU: pictures placed %llu, draws given the decoded picture %llu, size mismatches %llu\n",
+        (unsigned long long)cnt_mov_pub, (unsigned long long)ff12_mov_draws, (unsigned long long)cnt_mov_nomatch);
+}
 typedef struct { int prev, on; } Fz;
 static inline void fz_done(Fz *z) { if (z->on) { ff12_gz_end(&z->prev); z->on = 0; } }
 #define FZ_NEXT(z, id)                                                                                               \
@@ -7048,9 +7153,16 @@ void ff12_gpu_flush(void)
             if (nt && !nt->tex) nt = NULL;
             if (nt) cnt_ct_draw++; else cnt_ct_miss++;
         }
-        Rt *tr = (c3_ov || nt) ? NULL : tex_from_rt(k->tex0, &ox, &oy);
+        int mvw = 0, mvh = 0, mvx = 0, mvy = 0;    /* --fmv: the movie's decoded picture instead of its upload */
+        BeTex *mvt = ff12_mov_live && !c3_ov && !nt ? mov_tex_for(k->tex0, &mvx, &mvy, &mvw, &mvh) : NULL;
+        Rt *tr = (c3_ov || nt || mvt) ? NULL : tex_from_rt(k->tex0, &ox, &oy);
         float bw, bh, ascale;
-        if (c3_ov) {                               /* --c3: a light mask's snapshot (--c3 2: an atlas) */
+        if (mvt) {                                 /* the game's own sprite, layering and scaling: the picture's texels
+                                                      at (mvx, mvy) of the GS texture; alpha 0x80 as uploaded */
+            d.tex = mvt; tw = 1 << ((k->tex0 >> 26) & 15); th = 1 << ((k->tex0 >> 30) & 15);
+            bw = (float)mvw; bh = (float)mvh; ascale = -129.0f; ox = -mvx; oy = -mvy;
+            ff12_mov_draws++;
+        } else if (c3_ov) {                               /* --c3: a light mask's snapshot (--c3 2: an atlas) */
             d.tex_rt = c3_ov; bw = (float)c3_ovw; bh = (float)c3_ovh; ascale = 128.0f;
             tw = 1 << ((k->tex0 >> 26) & 15); th = 1 << ((k->tex0 >> 30) & 15);
             if (c3_ovfull) { tw = c3_ovw; th = c3_ovh; }
