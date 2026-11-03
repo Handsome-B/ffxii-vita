@@ -1609,7 +1609,7 @@ static void scene_end(void)
 }
 
 /* (--scshare, self_copy below) */
-static int sq_flushing;                            /* (--scshare 2: the queue, before draw_any) */
+static int sq_flushing, sq_why;                    /* (--scshare 2: the queue, before draw_any) */
 static BeRt *sq_rt;
 static void sq_flush(void);
 static float sc_dirty[4] = {1e9f, 1e9f, -1e9f, -1e9f}; /* x0 y0 x1 y1 drawn into sc_of since its copy */
@@ -1637,7 +1637,7 @@ BeRt *be_rt_new(int w, int h)
 void be_rt_free(BeRt *r)
 {
     if (!r) return;
-    if (sq_rt == r) sq_flush();
+    if (sq_rt == r) { sq_why = 1; sq_flush(); }
     se_why = SE_FREE;
     if (sc_of == r) { sc_of = NULL; sc_ep = 0; }    /* (--scshare: its copy no longer names a live target) */
     if (srt == r) hle_gxm_close_scene();
@@ -1653,7 +1653,7 @@ static uint64_t cnt_rtblit;
 void be_rt_write_begin(BeRt *r) { if (ff12_gpu_rtsync == 2 && busy(r->use)) finish(FW_RTWRITE); }
 void be_rt_write(BeRt *r, int x, int y, int w, int h, const uint32_t *px)
 {
-    if (sq_rt == r) sq_flush();                    /* (--scshare 2) */
+    if (sq_rt == r) { sq_why = 2; sq_flush(); }    /* (--scshare 2) */
     if (sc_of == r) { sc_dirty[0] = sc_dirty[1] = 0.0f; sc_dirty[2] = (float)r->w; sc_dirty[3] = (float)r->h; }   /* (--scshare) */
     void *m = ff12_gpu_rtsync != 2 && (w & 7) == 0 ? arena_get((size_t)w * h * 4) : NULL;
     if (m) {
@@ -1689,7 +1689,7 @@ static uint64_t dr_us[2], dr_n;                    /* draws since the last stats
 int be_rt_busy(BeRt *r) { return r && busy(r->use); }
 void be_rt_read(BeRt *r, int x, int y, int w, int h, uint32_t *px)
 {
-    if (sq_rt == r) sq_flush();                    /* (--scshare 2) */
+    if (sq_rt == r) { sq_why = 3; sq_flush(); }    /* (--scshare 2) */
     if (busy(r->use)) finish(FW_RTREAD);
     SceInt64 t0 = sceKernelGetProcessTimeWide();
     const uint32_t *s = (const uint32_t *)r->mem + (size_t)y * r->w + x;
@@ -2315,11 +2315,14 @@ static uint8_t sq_v[SQ_VB];
 static int sq_n;
 static uint32_t sq_top;
 static uint64_t cnt_sq_q, cnt_sq_fl;               /* draws queued, queue flushes (= copies made for them) */
+static uint64_t cnt_sq_why[8];                     /* flushes by why: 0 display, 1 free, 2 pixel write, 3 read, 4 sampled elsewhere, 5 non-effect draw, 6 a draw that cannot wait, 7 full / other target */
 static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint16_t *idx, int n, const BeNative *u,
                       int placed);
 static void sq_flush(void)
 {
     if (!sq_n || sq_flushing) return;
+    cnt_sq_why[sq_why & 7]++;
+    sq_why = 0;
     sq_flushing = 1;
     sc_ep = 0;                                     /* (a fresh copy for the first, shared by the rest) */
     cnt_sq_fl++;
@@ -2339,16 +2342,22 @@ static int sq_take(const BeDraw *d, BeRt *r, const void *v, size_t vbytes, const
 {
     if (sq_flushing) return 0;
     if (sq_n) {                                    /* the queue's flush points */
-        if (d->tex_rt == sq_rt && d->rt != sq_rt) sq_flush();
-        else if (r == sq_rt && !sq_fx(d) && !(d->tex_rt == r)) sq_flush();
+        if (d->tex_rt == sq_rt && d->rt != sq_rt) { sq_why = 4; sq_flush(); }
+        else if (r == sq_rt && !sq_fx(d) && !(d->tex_rt == r)) {
+            sq_why = 5; sq_flush();
+            static int nlog;
+            if (nlog++ < 12) LOG("SCSHARE2 flush by draw: blend %d zwrite %d zb %d pass2 %d native %d tex %d n %d\n", d->blend, d->zwrite,
+                                 d->zb != NULL, d->pass2, u != NULL || du2 != NULL, d->tex != NULL, n);
+        }
     }
     if (ff12_gpu_scshare < 2 || d->tex_rt != r || u || du2 || (placed != 0 && placed != 1) || !v || d->tex || d->pal || d->pidx || d->pal_rt ||
         d->run || d->runu || d->nrun > 1 || !d->blend || d->zwrite || d->pass2 || d->date || d->shuf || d->dof || d->rv ||
         d->atl) {
-        if (sq_n && r == sq_rt) sq_flush();       /* (a draw into it that cannot wait) */
+        if (sq_n && r == sq_rt && d->tex_rt == r) { sq_why = 6; sq_flush(); }   /* (a self-sampling draw that cannot
+                                                      wait; an effect draw that samples something else goes first) */
         return 0;
     }
-    if (sq_n && sq_rt != r) sq_flush();
+    if (sq_n && sq_rt != r) { sq_why = 7; sq_flush(); }
     if (!sq_n) {                                   /* the first: only when the frame's copy cannot serve it */
         sc_track(d, r, v, vbytes, idx, n, u, placed, 0);
         if (sc_ep == sc_epoch && sc_of == r && sc_smp_ok &&
@@ -2359,7 +2368,7 @@ static int sq_take(const BeDraw *d, BeRt *r, const void *v, size_t vbytes, const
     if (idx && vbytes % sizeof(Vtx)) return 0;
     size_t ib = idx ? (size_t)n * 2 : 0;
     size_t need = ((vbytes + 15) & ~(size_t)15) + ((ib + 15) & ~(size_t)15);
-    if (sq_n == SQ_MAX || sq_top + need > SQ_VB) { sq_flush(); if (need > SQ_VB) return 0; }
+    if (sq_n == SQ_MAX || sq_top + need > SQ_VB) { sq_why = 7; sq_flush(); if (need > SQ_VB) return 0; }
     sq[sq_n].d = *d;
     sq[sq_n].vo = sq_top; sq[sq_n].vb = (uint32_t)vbytes;
     memcpy(sq_v + sq_top, v, vbytes);
@@ -3066,8 +3075,11 @@ void be_stats(void)
         (unsigned long long)(orph_us / 1000), (unsigned long long)sh_hit, (unsigned long long)sh_new,
         (unsigned)(sh_bytes >> 10));
     if (ff12_gpu_selfcopy) LOG("GPU --selfcopy 1: %llu self copies drawn by the GPU (no wait); --scshare %d (FIGHT1): %llu not made "
-                               "(the frame's copy taken); queued %llu, queue flushes %llu\n", (unsigned long long)cnt_selfgpu, ff12_gpu_scshare,
-                               (unsigned long long)cnt_scshare, (unsigned long long)cnt_sq_q, (unsigned long long)cnt_sq_fl);
+                               "(the frame's copy taken); queued %llu, queue flushes %llu (by why %llu %llu %llu %llu %llu %llu %llu %llu)\n", (unsigned long long)cnt_selfgpu,
+                               ff12_gpu_scshare, (unsigned long long)cnt_scshare, (unsigned long long)cnt_sq_q, (unsigned long long)cnt_sq_fl,
+                               (unsigned long long)cnt_sq_why[0], (unsigned long long)cnt_sq_why[1], (unsigned long long)cnt_sq_why[2],
+                               (unsigned long long)cnt_sq_why[3], (unsigned long long)cnt_sq_why[4], (unsigned long long)cnt_sq_why[5],
+                               (unsigned long long)cnt_sq_why[6], (unsigned long long)cnt_sq_why[7]);
     {   /* the time the CPU waited for the GPU since the last stats line, by reason */
         char line[400] = "";                       /* (empty when nothing waited) */
         int o = 0;
