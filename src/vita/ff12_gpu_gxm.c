@@ -2041,6 +2041,13 @@ extern int ff12_gpu_twopass;
 extern int ff12_twopass2;
 int ff12_gpu_twopass2_on(void);
 static uint64_t cnt_tp2[2];                        /* --twopass2 1: second passes with the strict test, left as they were */
+/* --twopass2 bit 4 (with bit 1; fight1, NOT exact as bit 1): a second pass whose depth test is the strict one (the
+   first pass wrote depth) is drawn by the draw's plain program - no alpha test, no read of the target, the blend
+   unit's blending - instead of the program that reads the target (--twopass 1) or discards: the strict test already
+   rejects the pixels the first pass drew (the same triangles' depth), so the pixels left are the ones that failed the
+   alpha test, as before. The fight's smoke / fire grids (stage fx, AFAIL FB_ONLY with depth writes) paid a
+   framebuffer-fetch layer for each of these second passes. */
+static uint64_t cnt_tp2plain;
 static SceGxmDepthFunc tp2_func(SceGxmDepthFunc f)
 {
     if (f == SCE_GXM_DEPTH_FUNC_GREATER_EQUAL) return SCE_GXM_DEPTH_FUNC_GREATER;
@@ -2420,14 +2427,25 @@ static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint1
     const Fs *f2 = NULL;                           /* the second pass's */
     SceGxmFragmentProgram *fp2 = NULL;
     float at[4] = {d->atest[0], d->atest[1], d->atest[2], 1.0f};
+    int tp2plain = 0;                              /* --twopass2 bit 4 (fight1): the plain second pass */
+    if (d->pass2 && !op && tp != 9 && tp != 8 && d->pass2 != 1) {
+        if (ff12_twopass2 < 0) ff12_gpu_twopass2_on();
+        tp2plain = (ff12_twopass2 & 5) == 5 && zon && zw == SCE_GXM_DEPTH_WRITE_ENABLED && ff12_gpu_fsvar;
+    }
     if (d->pass2 && !op && tp != 9) {
         int cm2 = d->pass2 == 1 ? 0 : d->pass2 == 3 ? d->cmask & 7 : d->cmask;
-        int p2rd = (tp == 1 || tp == 3) && d->pass2 != 1 && ff12_gpu_fsvar;   /* --twopass 1: no discard */
+        int p2rd = (tp == 1 || tp == 3) && d->pass2 != 1 && ff12_gpu_fsvar && !tp2plain;   /* --twopass 1: no discard */
+        if (tp2plain) {                            /* (the strict depth test keeps the first pass's pixels: no test, no
+                                                      read of the target - the blend unit's own blending) */
+            float no[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            f2 = fs_for(variant_of(d, no, 0, cm2));
+            if (is_uber(f2)) tp2plain = 0; else cnt_tp2plain++;
+        }
         if (p2rd) {
             f2 = fs_for(variant_of(d, d->atest, 4, cm2));
             if (is_uber(f2)) { p2rd = 0; cnt_tp[2]++; }
         }
-        if (!p2rd) f2 = fs_for(variant_of(d, at, 0, cm2));
+        if (!p2rd && !tp2plain) f2 = fs_for(variant_of(d, at, 0, cm2));
         fp2 = fprog(d, cm2, f2, native, p2rd || (d->date && !is_uber(f2)));
         if (dr_cmix) fp2f = fprog(d, cm2, f2, 6, p2rd || (d->date && !is_uber(f2)));   /* (--cchar: the full program's) */
         cnt_tp[p2rd ? 0 : 1]++;
@@ -2910,8 +2928,9 @@ void be_stats(void)
                 "not drawn (diagnostic) %llu\n", ff12_gpu_twopass, (unsigned long long)cnt_tp[0],
                 (unsigned long long)cnt_tp[1], (unsigned long long)cnt_tp[2], (unsigned long long)cnt_tp[3]);
         if (ff12_twopass2 > 0)
-            LOG("GPU --twopass2 %d (NOT exact): second passes with the strict depth test %llu, as they were %llu\n",
-                ff12_twopass2, (unsigned long long)cnt_tp2[0], (unsigned long long)cnt_tp2[1]);
+            LOG("GPU --twopass2 %d (NOT exact): second passes with the strict depth test %llu, as they were %llu; plain "
+                "(bit 4) %llu\n", ff12_twopass2, (unsigned long long)cnt_tp2[0], (unsigned long long)cnt_tp2[1],
+                (unsigned long long)cnt_tp2plain);
         if (ff12_gpu_gxmcache)
             LOG("GPU --gxmcache: state sets skipped / made: depth %llu / %llu, fragment program %llu / %llu, textures %llu / "
                 "%llu; uniforms written directly %llu, by call %llu\n", (unsigned long long)gc_skip[0], (unsigned long long)gc_set[0],

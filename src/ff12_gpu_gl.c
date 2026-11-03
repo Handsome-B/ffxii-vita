@@ -844,6 +844,7 @@ static void draw_any(const BeDraw *d, const Vtx *v, int n, const VtxN *vn, const
     glBindFramebuffer(GL_FRAMEBUFFER, r->fbo);
     glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, d->zb ? d->zb->rb : 0);
     GLenum df1 = GL_ALWAYS, df2 = GL_ALWAYS;      /* (--twopass2 1: the second pass's depth function) */
+    int tp2plain = 0;
     if (d->zb && d->depth != DT_OFF) {
         glEnable(GL_DEPTH_TEST);
         df1 = d->depth == DT_NEVER ? GL_NEVER : d->depth == DT_GEQUAL ? GL_GEQUAL : d->depth == DT_GREATER ? GL_GREATER
@@ -854,6 +855,7 @@ static void draw_any(const BeDraw *d, const Vtx *v, int n, const VtxN *vn, const
     if (d->pass2 && d->zb && d->depth != DT_OFF && d->zwrite) {   /* --twopass2 1 (ff12_gpu.c; NOT exact): strict */
         if (ff12_twopass2 < 0) ff12_gpu_twopass2_on();
         if (ff12_twopass2 & 1) df2 = df1 == GL_GEQUAL ? GL_GREATER : df1 == GL_ALWAYS ? GL_NOTEQUAL : df1;
+        tp2plain = (ff12_twopass2 & 5) == 5 && d->pass2 != 1;   /* (--twopass2 bit 4: the plain second pass) */
         static int never = -1;                     /* (debug FF12_TWOPASS2_NEVER=1: those second passes not drawn, to
                                                       see that the path is taken) */
         if (never < 0) { const char *e = getenv("FF12_TWOPASS2_NEVER"); never = e && *e == '1'; }
@@ -999,7 +1001,8 @@ static void draw_any(const BeDraw *d, const Vtx *v, int n, const VtxN *vn, const
                 else glDepthMask(GL_FALSE);
                 if (d->pass2 == 3) glColorMask((d->cmask & 1) != 0, (d->cmask & 2) != 0, (d->cmask & 4) != 0, GL_FALSE);
                 if (df2 != df1) glDepthFunc(df2);
-                glUniform4f(u_atest, d->atest[0], d->atest[1], d->atest[2], 1.0f);
+                if (tp2plain) glUniform4f(u_atest, 0.0f, 0.0f, 0.0f, 0.0f);   /* (--twopass2 bit 4) */
+                else glUniform4f(u_atest, d->atest[0], d->atest[1], d->atest[2], 1.0f);
             } else glUniform4fv(u_atest, 1, d->atest);
             for (int k = 0; k < dnsub; k++) {
                 const BeCharSub *s = &dsub[k];
@@ -1043,7 +1046,8 @@ static void draw_any(const BeDraw *d, const Vtx *v, int n, const VtxN *vn, const
             else glDepthMask(GL_FALSE);
             if (d->pass2 == 3) glColorMask((d->cmask & 1) != 0, (d->cmask & 2) != 0, (d->cmask & 4) != 0, GL_FALSE);
             if (df2 != df1) glDepthFunc(df2);
-            glUniform4f(u_atest, d->atest[0], d->atest[1], d->atest[2], 1.0f);
+            if (tp2plain) glUniform4f(u_atest, 0.0f, 0.0f, 0.0f, 0.0f);   /* (--twopass2 bit 4: no test, the strict depth) */
+            else glUniform4f(u_atest, d->atest[0], d->atest[1], d->atest[2], 1.0f);
             if (idx) glDrawElements(GL_TRIANGLES, i1 - i0, GL_UNSIGNED_SHORT, idx + i0);
             else glDrawArrays(GL_TRIANGLES, i0, i1 - i0);
         }
