@@ -1566,6 +1566,9 @@ static void scene_end(void)
 }
 
 /* (--scshare, self_copy below) */
+static int sq_flushing;                            /* (--scshare 2: the queue, before draw_any) */
+static BeRt *sq_rt;
+static void sq_flush(void);
 static float sc_dirty[4] = {1e9f, 1e9f, -1e9f, -1e9f}; /* x0 y0 x1 y1 drawn into sc_of since its copy */
 static float sc_smp[4];                            /* the draw's sampled texels (x0 y0 x1 y1, exclusive ends) */
 static int sc_smp_ok;                              /* sc_smp known (a GS draw with its own vertices) */
@@ -1591,6 +1594,7 @@ BeRt *be_rt_new(int w, int h)
 void be_rt_free(BeRt *r)
 {
     if (!r) return;
+    if (sq_rt == r) sq_flush();
     se_why = SE_FREE;
     if (sc_of == r) { sc_of = NULL; sc_ep = 0; }    /* (--scshare: its copy no longer names a live target) */
     if (srt == r) hle_gxm_close_scene();
@@ -1606,6 +1610,7 @@ static uint64_t cnt_rtblit;
 void be_rt_write_begin(BeRt *r) { if (ff12_gpu_rtsync == 2 && busy(r->use)) finish(FW_RTWRITE); }
 void be_rt_write(BeRt *r, int x, int y, int w, int h, const uint32_t *px)
 {
+    if (sq_rt == r) sq_flush();                    /* (--scshare 2) */
     if (sc_of == r) { sc_dirty[0] = sc_dirty[1] = 0.0f; sc_dirty[2] = (float)r->w; sc_dirty[3] = (float)r->h; }   /* (--scshare) */
     void *m = ff12_gpu_rtsync != 2 && (w & 7) == 0 ? arena_get((size_t)w * h * 4) : NULL;
     if (m) {
@@ -1641,6 +1646,7 @@ static uint64_t dr_us[2], dr_n;                    /* draws since the last stats
 int be_rt_busy(BeRt *r) { return r && busy(r->use); }
 void be_rt_read(BeRt *r, int x, int y, int w, int h, uint32_t *px)
 {
+    if (sq_rt == r) sq_flush();                    /* (--scshare 2) */
     if (busy(r->use)) finish(FW_RTREAD);
     SceInt64 t0 = sceKernelGetProcessTimeWide();
     const uint32_t *s = (const uint32_t *)r->mem + (size_t)y * r->w + x;
@@ -1652,6 +1658,7 @@ void be_rt_read(BeRt *r, int x, int y, int w, int h, uint32_t *px)
 
 uintptr_t be_rt_handle(BeRt *r)
 {
+    sq_flush();                                    /* (--scshare 2: before the display) */
     se_why = SE_DISPLAY;
     if (++sc_epoch == 0) sc_epoch = 1;             /* (--scshare: a new frame) */
     if (srt == r) hle_gxm_close_scene();           /* the screen's scene samples it next */
@@ -1743,6 +1750,7 @@ static BeRt *self_copy(BeRt *r)
     if (scratch && (scratch->w != r->w || scratch->h != r->h)) { be_rt_free(scratch); scratch = NULL; sc_ep = 0; }
     if (!scratch) { scratch = be_rt_new(r->w, r->h); sc_ep = 0; }
     if (!scratch) return NULL;
+    if (sq_flushing && sc_ep == sc_epoch && sc_of == r) { cnt_scshare++; return scratch; }   /* (--scshare 2's queue) */
     if (ff12_gpu_scshare && sc_ep == sc_epoch && sc_of == r && sc_smp_ok &&
         (sc_dirty[2] <= sc_dirty[0] || sc_smp[2] <= sc_dirty[0] || sc_smp[0] >= sc_dirty[2] || sc_smp[3] <= sc_dirty[1] ||
          sc_smp[1] >= sc_dirty[3])) { cnt_scshare++; return scratch; }
@@ -2204,6 +2212,77 @@ static void sc_track(const BeDraw *d, const BeRt *r, const void *v, size_t vbyte
     if (b[2] > sc_dirty[2]) sc_dirty[2] = b[2];
     if (b[3] > sc_dirty[3]) sc_dirty[3] = b[3];
 }
+/* --scshare 2 (fight1; NOT exact, effects only): a blended GS draw that samples its own target and would need a new
+   copy (something drawn since the frame's copy overlaps what it samples: the fight's heat haze between its fire and
+   sparks) is queued instead of drawn, with the next ones like it; the queue is drawn - one fresh copy of the target,
+   then the queued draws in their order, all sampling it - before the target's next draw that is not an effect
+   (depth writes, no blending, or no depth buffer: the HUD), before any other draw sampling it, a read or write of its
+   pixels, its display or its free. So the haze is drawn after the effects that were drawn between its pieces (they
+   are distorted with the scene instead of erased by an older copy), and each burst costs one copy (two scenes) instead
+   of one per haze piece. */
+#define SQ_MAX 96
+#define SQ_VB (256 * 1024)
+static struct { BeDraw d; uint32_t vo, vb, io; int n, idx; } sq[SQ_MAX];
+static uint8_t sq_v[SQ_VB];
+static int sq_n;
+static uint32_t sq_top;
+static uint64_t cnt_sq_q, cnt_sq_fl;               /* draws queued, queue flushes (= copies made for them) */
+static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint16_t *idx, int n, const BeNative *u,
+                      int placed);
+static void sq_flush(void)
+{
+    if (!sq_n || sq_flushing) return;
+    sq_flushing = 1;
+    sc_ep = 0;                                     /* (a fresh copy for the first, shared by the rest) */
+    cnt_sq_fl++;
+    for (int k = 0; k < sq_n; k++)
+        draw_any_(&sq[k].d, sq_v + sq[k].vo, sq[k].vb, sq[k].idx ? (const uint16_t *)(const void *)(sq_v + sq[k].io) : NULL,
+                  sq[k].n, NULL, 0);
+    sq_n = 0; sq_top = 0; sq_rt = NULL;
+    sq_flushing = 0;
+}
+static int sq_fx(const BeDraw *d)                  /* an effect draw that may be reordered against the queue */
+{
+    return d->blend && !d->zwrite && d->zb && !d->pass2;
+}
+/* 1: the draw is queued (not drawn now) */
+static int sq_take(const BeDraw *d, BeRt *r, const void *v, size_t vbytes, const uint16_t *idx, int n,
+                   const BeNative *u, int placed)
+{
+    if (sq_flushing) return 0;
+    if (sq_n) {                                    /* the queue's flush points */
+        if (d->tex_rt == sq_rt && d->rt != sq_rt) sq_flush();
+        else if (r == sq_rt && !sq_fx(d) && !(d->tex_rt == r)) sq_flush();
+    }
+    if (ff12_gpu_scshare < 2 || d->tex_rt != r || u || du2 || placed || !v || d->tex || d->pal || d->pidx || d->pal_rt ||
+        d->run || d->runu || d->nrun > 1 || !d->blend || d->zwrite || d->pass2 || d->date || d->shuf || d->dof || d->rv ||
+        d->atl) {
+        if (sq_n && r == sq_rt) sq_flush();       /* (a draw into it that cannot wait) */
+        return 0;
+    }
+    if (sq_n && sq_rt != r) sq_flush();
+    if (!sq_n) {                                   /* the first: only when the frame's copy cannot serve it */
+        sc_track(d, r, v, vbytes, idx, n, u, placed, 0);
+        if (sc_ep == sc_epoch && sc_of == r && sc_smp_ok &&
+            (sc_dirty[2] <= sc_dirty[0] || sc_smp[2] <= sc_dirty[0] || sc_smp[0] >= sc_dirty[2] ||
+             sc_smp[3] <= sc_dirty[1] || sc_smp[1] >= sc_dirty[3])) return 0;
+        if (!(sc_ep == sc_epoch && sc_of == r)) return 0;   /* (the frame's first copy: made as before) */
+    }
+    size_t ib = idx ? (size_t)n * 2 : 0;
+    size_t need = ((vbytes + 15) & ~(size_t)15) + ((ib + 15) & ~(size_t)15);
+    if (sq_n == SQ_MAX || sq_top + need > SQ_VB) { sq_flush(); if (need > SQ_VB) return 0; }
+    sq[sq_n].d = *d;
+    sq[sq_n].vo = sq_top; sq[sq_n].vb = (uint32_t)vbytes;
+    memcpy(sq_v + sq_top, v, vbytes);
+    sq_top += (uint32_t)((vbytes + 15) & ~(size_t)15);
+    sq[sq_n].idx = idx != NULL;
+    if (idx) { sq[sq_n].io = sq_top; memcpy(sq_v + sq_top, idx, ib); sq_top += (uint32_t)((ib + 15) & ~(size_t)15); }
+    sq[sq_n].n = n;
+    sq_n++;
+    sq_rt = r;
+    cnt_sq_q++;
+    return 1;
+}
 static void draw_any(const BeDraw *d, const void *v, size_t vbytes, const uint16_t *idx, int n, const BeNative *u,
                      int placed)
 {
@@ -2226,6 +2305,7 @@ static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint1
     if (!u && !du2 && n > SEQ_N) n = SEQ_N;
     const SceGxmTexture *tx = &dummy_tex;
     SceGxmTexture txr;                             /* (--hrep's copy) */
+    if (ff12_gpu_scshare >= 2 && sq_take(d, r, v, vbytes, idx, n, u, placed)) return;   /* (--scshare 2: queued) */
     if (ff12_gpu_scshare) sc_track(d, r, v, vbytes, idx, n, u, placed, 0);   /* (--scshare: what this draw samples) */
     BeRt *cp = d->tex_rt == r ? self_copy(r) : NULL; /* the waits first (they end the scene) */
     if (ff12_gpu_scshare) sc_track(d, r, v, vbytes, idx, n, u, placed, 1);   /* (--scshare: what it draws) */
@@ -2865,8 +2945,8 @@ void be_stats(void)
         (unsigned long long)(orph_us / 1000), (unsigned long long)sh_hit, (unsigned long long)sh_new,
         (unsigned)(sh_bytes >> 10));
     if (ff12_gpu_selfcopy) LOG("GPU --selfcopy 1: %llu self copies drawn by the GPU (no wait); --scshare %d (FIGHT1): %llu not made "
-                               "(the frame's copy taken)\n", (unsigned long long)cnt_selfgpu, ff12_gpu_scshare,
-                               (unsigned long long)cnt_scshare);
+                               "(the frame's copy taken); queued %llu, queue flushes %llu\n", (unsigned long long)cnt_selfgpu, ff12_gpu_scshare,
+                               (unsigned long long)cnt_scshare, (unsigned long long)cnt_sq_q, (unsigned long long)cnt_sq_fl);
     {   /* the time the CPU waited for the GPU since the last stats line, by reason */
         char line[400] = "";                       /* (empty when nothing waited) */
         int o = 0;
