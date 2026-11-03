@@ -26,6 +26,7 @@
 #include "ff12_cenv.h"
 #include "ff12_nenv.h"
 #include "ff12_cchar3.h"
+#include "ff12_loudfb.h"
 
 extern int ff12_split_on, ff12_split_src;          /* debug: FF12_VIF1SPLIT (pack_main.c) */
 extern uint64_t ff12_split_mscal[2], ff12_split_unpack_qw[2];
@@ -605,12 +606,12 @@ FF12_HOT void ff12_vif1_cenv(const CenvRec *r)
     int chk = ff12_cenv_mode() == 2;
     const CenvMesh *m = ff12_cenv_mesh(r->id);
     ff12_cenv_cnt[CC_DRAW]++;
-    if (!m || m->addr != r->addr || m->qwc != r->qwc) { ff12_cenv_cnt[CC_NOMESH]++; if (!chk) cenv_replay(r); return; }
+    if (!m || m->addr != r->addr || m->qwc != r->qwc) { ff12_cenv_cnt[CC_NOMESH]++; FF12_PINK_NOW(); if (!chk) cenv_replay(r); return; }
     img_rehash();
     uint32_t addr = vu1.vu0.vi[26] * 8u;           /* where each MSCNT starts the program (TPC) */
-    if (fifo_n) { ff12_cenv_cnt[CC_FB_MODE]++; if (!chk) cenv_replay(r); return; }   /* (an unfinished command: never) */
-    if (mode) { ff12_cenv_cnt[CC_FB_MODE]++; if (!chk) cenv_replay(r); return; }
-    if (!ff12_native_m1_vs_ok(&vu1.vu0, micro, img_hash, addr)) { ff12_cenv_cnt[CC_FB_NATIVE]++; if (!chk) cenv_replay(r); return; }
+    if (fifo_n) { ff12_cenv_cnt[CC_FB_MODE]++; FF12_PINK_NOW(); if (!chk) cenv_replay(r); return; }   /* (an unfinished command: never) */
+    if (mode) { ff12_cenv_cnt[CC_FB_MODE]++; FF12_PINK_NOW(); if (!chk) cenv_replay(r); return; }
+    if (!ff12_native_m1_vs_ok(&vu1.vu0, micro, img_hash, addr)) { ff12_cenv_cnt[CC_FB_NATIVE]++; FF12_PINK_NOW(); if (!chk) cenv_replay(r); return; }
     BeNative u;
     ff12_native_m1_uniforms(&vu1.vu0, &u);
     if (ff12_nenv_chk_n) ff12_nenv_chk_draw(r, &u);   /* (--nenv 2) */
@@ -670,13 +671,13 @@ FF12_HOT void ff12_vif1_cenv(const CenvRec *r)
     }
     if (!nref) return;
     if (ff12_b2_live) {
-        if ((ff12_b2_prmodecont() & 1) && !(m->flags & CF_ATTR_SAME)) ff12_cenv_cnt[CC_FB_ATTR]++;
+        if ((ff12_b2_prmodecont() & 1) && !(m->flags & CF_ATTR_SAME)) { ff12_cenv_cnt[CC_FB_ATTR]++; FF12_PINK_NOW(); }
         else if (ff12_b2_cenv(&u, ref, nref, nv, ni, prim0, primN, ext, r->pad)) {
             ff12_cenv_cnt[CC_ITEMS_B2]++;
             if (r->pad) ff12_cenv_cnt[CC_NTEX_B2]++;
             return;
         }
-        else ff12_cenv_cnt[CC_FB_B2]++;
+        else { ff12_cenv_cnt[CC_FB_B2]++; FF12_PINK_NOW(); }
     }
     ff12_cenv_cnt[CC_ITEMS_STRIP]++;               /* strip by strip, as run_vs hands them on */
     if (!m->v) { void ff12_cenv_novert(void); ff12_cenv_novert(); return; }   /* (the Vita keeps no vertices here) */

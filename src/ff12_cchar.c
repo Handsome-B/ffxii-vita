@@ -14,6 +14,7 @@
 #include "ff12_cenv.h"
 #include "ff12_v1p.h"
 #include "ff12_cchar.h"
+#include "ff12_loudfb.h"
 
 typedef uint32_t u32;
 
@@ -352,7 +353,7 @@ static CEnt *c_get(uint8_t *d, int bones, uint64_t key)
             }
         }
         if (e) {
-            if (e->st == 2) { cnt[K_FB_BAD]++; return NULL; }
+            if (e->st == 2) { cnt[K_FB_BAD]++; FF12_PINK_NOW(); return NULL; }
             cnt[K_HIT]++;
             return e;
         }
@@ -373,6 +374,7 @@ static CEnt *c_get(uint8_t *d, int bones, uint64_t key)
         *fr = n;
         g_any = 1;
         cnt[K_FB_BAD]++;
+        FF12_PINK_NOW();
         return NULL;
     }
     if (g_next_id >= CCHAR_MAX_ID || g_next_v + d_nv > g_cap_v || nb_next + n.nmat > NB_POOL) {
@@ -515,16 +517,16 @@ int ff12_cchar_run(uint8_t *d, int bones, int cull, void (*kick)(uint32_t qw))
     if (!mode) return 0;
     chk_e = NULL;
     cnt[K_CALLS]++;
-    if (!c_ok || ff12_vu1_stats[4] != c_unpk || ff12_vu1_stats[0] != c_mscal + 1) { c_ok = 0; cnt[K_FB_NOKEY]++; return 0; }
+    if (!c_ok || ff12_vu1_stats[4] != c_unpk || ff12_vu1_stats[0] != c_mscal + 1) { c_ok = 0; cnt[K_FB_NOKEY]++; FF12_PINK_NOW(); return 0; }
     c_ok = 0;
-    if (cull) { cnt[K_FB_CULL]++; return 0; }
-    if (mode == 1 && !ff12_b2_char_ok()) { cnt[K_FB_B2]++; return 0; }
+    if (cull) { cnt[K_FB_CULL]++; FF12_PINK_NOW(); return 0; }
+    if (mode == 1 && !ff12_b2_char_ok()) { cnt[K_FB_B2]++; FF12_PINK_NOW(); return 0; }
     uint64_t key = c_hash ^ ((uint64_t)c_mask << 17);
     key = whash((const uint8_t *)qa(d, 75), 32, key);  /* (75 / 76: the tables' bases and counts) */
     key ^= (uint64_t)c_addr * 0x9E3779B97F4A7C15ull ^ (uint64_t)c_qwc << 48;
     CEnt *e = c_get(d, bones, key);
     if (!e) return 0;
-    if (e->bones != bones) { cnt[K_FB_BONES]++; return 0; }
+    if (e->bones != bones) { cnt[K_FB_BONES]++; FF12_PINK_NOW(); return 0; }
 #ifndef HLE_VITA
     { extern uint64_t ff12_ncut_h[16]; ff12_ncut_h[bones & 3]++; ff12_ncut_h[4 + ((e->nmat > 8 ? 8 : e->nmat) & 7)]++; ff12_ncut_h[12] += e->nv; ff12_ncut_h[13] += e->ni / 3; }
 #endif
@@ -548,7 +550,7 @@ int ff12_cchar_run(uint8_t *d, int bones, int cull, void (*kick)(uint32_t qw))
         if (!bok[0] || (np > 1 && !bok[1])) cnt[K_FB_BOUND]++;
         return 0;
     }
-    if (!bok[0] || (np > 1 && !bok[1])) { cnt[K_FB_BOUND]++; return 0; }
+    if (!bok[0] || (np > 1 && !bok[1])) { cnt[K_FB_BOUND]++; FF12_PINK_NOW(); return 0; }
     if (bok[0] == 2 && (np < 2 || bok[1] == 2)) cnt[K_OUT_CALL]++;
     const u32 *tag = qa(d, 31);
     uint64_t prim = ((tag[1] >> 15) & 0x7FF & ~7u) | 3;
@@ -1200,6 +1202,7 @@ static void nc_setup(uint8_t *d)
    chunk's bytes, MSCALF 0 and the tail - and run as a stream, so the program runs as the microcode (translated) */
 static void nc_unknown(const NcBat *b, const uint16_t *ix, u32 nix)
 {
+    FF12_PINK_NOW();                               /* (--pinkfb) */
     static uint32_t w[18 * 512 + 16];
     u32 n = 0;
     for (u32 k = 0; k < nix && k < 512; k++) {

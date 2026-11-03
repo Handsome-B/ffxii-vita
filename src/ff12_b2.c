@@ -516,6 +516,7 @@ int ff12_b2_m2(uint64_t prim, const BeNative2 *u0, const VtxN2 *v, int nv, const
     if (!ff12_gpu_on || !ff12_gpu_native2_ok() || nv <= 0 || ni < 3 || nv > BATCH_V || ni > 3 * BATCH_V) {
         barrier(1u << BR_NATIVE);
         c_fallback2++;
+        FF12_PINK_NOW();
         return 0;
     }
     int type = (int)(prim & 7);
@@ -776,6 +777,7 @@ int ff12_b2_m1(uint64_t prim, const BeNative *u0, const VtxN *v, int nv)
     if (!ff12_gpu_on || !ff12_gpu_native_ok() || nv < 3 || ntri <= 0 || nv > BATCH_V) {
         barrier(1u << BR_NATIVE);                  /* as before (the GS model sets PRIM, draws nothing or all) */
         c_fallback++;
+        FF12_PINK_NOW();
         return 0;
     }
     int ctxt = (br.prmodecont & 1) ? (int)((prim >> 9) & 1) : (int)((br.prmode >> 9) & 1);

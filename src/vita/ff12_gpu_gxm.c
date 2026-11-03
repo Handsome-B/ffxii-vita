@@ -376,6 +376,9 @@ static int hrep_ok(const BeDraw *d)
 /* --tfrows (BeDraw.nprow 2..4): a bilinear atlas batch of several rows through a P8 view of each (u_tex, u_tex1..3);
    the vertex's row (v_pr.x, its slot after draw_any's remap: 0..n-1) chooses. x = n - 1 */
 #define V_P8M(x) ((uint64_t)(x) << 46)
+#define V_PINK (1ull << 48)                        /* --pinkfb: the draw went through a fallback - tinted magenta at the end
+                                                      of the fragment shader (BeDraw.pink, or this back-end's own: a texfilt
+                                                      4-tap draw). Never set with --pinkfb 0: the variants are as before */
 static SceGxmTexture p8m_tx[4];                    /* the draw's views (draw_any) */
 static int p8m_n;
 #define V_FLV (1ull << 45)                         /* (BeDraw.filt 2, glyph batches: point or bilinear per vertex, by
@@ -415,6 +418,7 @@ FF12_FB(tf10, "texfilt 4-tap: other palette", tf_wbe_n[10])
 FF12_FB(tf11, "texfilt 4-tap: P8", tf_wbe_n[11])
 FF12_FB(tflost, "texfilt: point (variant failed)", cnt_tf_lost)
 static int tf_wbe_log = 20;
+static uint64_t cnt_pink_d;                        /* --pinkfb: draws marked by the front end (BeDraw.pink) */
 static int tf_mode(const BeDraw *d, int *p8v)
 {
     int r = tf_mode_(d, p8v);
@@ -468,6 +472,7 @@ static int rclip_ok(const BeDraw *d)
 static uint64_t variant_of(const BeDraw *d, const float *atest, int op, int cmask)
 {
     uint64_t v = 0;
+    int pk = ff12_pinkfb && d->pink;               /* (--pinkfb: a mark from the front end) */
     if (d->shuf) return V_OP(3);                   /* the channel shuffle in place (nothing else of the state) */
     if (d->dof) return V_DOF((uint64_t)(d->dof & 3));   /* (--dofrt 2: its shader; no scissor test, no alpha test) */
     if (d->env && ff12_envdiag == 3) return V_MIN; /* (diagnostic) */
@@ -481,6 +486,7 @@ static uint64_t variant_of(const BeDraw *d, const float *atest, int op, int cmas
         v |= V_WS((uint32_t)(m & 3)) | V_WT((uint32_t)((m >> 2) & 3));
         int p8v, fl = tf_mode(d, &p8v);           /* (--texfilt) */
         if (fl) v |= fl == 1 ? V_FLH : V_FL4;
+        pk |= (ff12_pinkfb & PK_BE) && fl == 2;    /* (--pinkfb: the 4 taps are a fallback - tf_wbe says why) */
         if (fl == 1 && p8v && d->atl && !d->prow && d->nprow >= 2) v |= V_P8M((uint64_t)(d->nprow - 1));   /* (--tfrows) */
         if (d->filt == 2 && d->rv) v |= V_FLV;    /* (a glyph batch: its vertices carry the flag, point or not) */
         if (d->palon > 0.5f && !p8v) v |= V_PAL;
@@ -504,6 +510,7 @@ static uint64_t variant_of(const BeDraw *d, const float *atest, int op, int cmas
     else if (d->afix < -1.5f) v |= V_AFIX(1u);
     else if (d->afix >= 0.0f) v |= V_AFIX(2u);
     if (d->date) v |= V_DATE((uint64_t)(d->date & 3));
+    if (pk) v |= V_PINK;
     if (op || d->date) {
         if (op == 4) v |= V_P2;
         else if (op) v |= V_OP(d->pass2 == 1 ? 1 : 2);
@@ -645,6 +652,7 @@ static void variant_src(char *buf, uint64_t v)
     if (af == 1) cat(&o, "  { float k = u_afix < -999.0 ? -u_afix - 1000.0 : c.a; c.rgb = float3(min(k * 255.0 / 128.0, 255.0)); }\n");
     else if (af == 2) cat(&o, "  c.a = u_afix;\n");
     else if (af == 3) cat(&o, "  c.b = c.r; c.a = c.g;\n");
+    if (v & V_PINK) cat(&o, "  c.rgb = c.rgb * 0.35 + float3(255.0, 0.0, 255.0) * 0.65;\n");   /* --pinkfb */
     if (!rd) {
         cat(&o, "  return float4(c.rgb / 255.0, min(c.a / 128.0, 1.0));\n}\n");
         return;
@@ -1470,6 +1478,29 @@ void be_tex_free(BeTex *t)
     tex_mem_free(t->mem, t->cls, t->ouid, t->use);
     if (t->sh) { heap_put(&shheap, t->sh, t->shcls); sh_bytes -= (size_t)1 << t->shcls; }
     free(t);
+}
+
+/* --fmv (vita/ff12_fmv.c): a decoded movie frame as a texture - sceAvPlayer's YUV 4:2:0, two planes (Y, then the
+   interleaved chroma), w x h in GPU-mapped memory it owns - sampled as RGB (GXM's colour space conversion in the
+   sampler; sel: 0 YVU CSC1, 1 YUV CSC1, 2 YVU CSC0, 3 YUV CSC0). t NULL: a new BeTex; else t is pointed at this frame.
+   The memory is not the back-end's: never be_tex_free such a texture (free() it); be_tex_idle before its memory goes */
+BeTex *be_tex_yuv(BeTex *t, void *mem, int w, int h, int sel)
+{
+    static const SceGxmTextureFormat f[4] = {SCE_GXM_TEXTURE_FORMAT_YVU420P2_CSC1, SCE_GXM_TEXTURE_FORMAT_YUV420P2_CSC1,
+                                             SCE_GXM_TEXTURE_FORMAT_YVU420P2_CSC0, SCE_GXM_TEXTURE_FORMAT_YUV420P2_CSC0};
+    if (!t && !(t = calloc(1, sizeof *t))) return NULL;
+    t->w = w; t->h = h; t->fmt = BE_RGBA8; t->stride = w; t->mem = mem;
+    if (sceGxmTextureInitLinear(&t->tex, mem, f[sel & 3], (unsigned)w, (unsigned)h, 0) < 0) return NULL;
+    sceGxmTextureSetMinFilter(&t->tex, SCE_GXM_TEXTURE_FILTER_LINEAR);
+    sceGxmTextureSetMagFilter(&t->tex, SCE_GXM_TEXTURE_FILTER_LINEAR);
+    sceGxmTextureSetUAddrMode(&t->tex, SCE_GXM_TEXTURE_ADDR_CLAMP);
+    sceGxmTextureSetVAddrMode(&t->tex, SCE_GXM_TEXTURE_ADDR_CLAMP);
+    return t;
+}
+/* the GPU is done with t's memory (waits if a scene not finished yet samples it) */
+void be_tex_idle(const BeTex *t)
+{
+    if (t && busy(t->use)) finish(FW_TEXMEM);
 }
 
 /* ------------------------------------------------------------------ GPU busy time (--gpubusy 1)
@@ -2427,6 +2458,7 @@ static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint1
     const SceGxmTexture *tx0 = tx;                 /* (the texture as the uber shader samples it) */
     {   /* --texfilt: the sampler's bilinear (V_FLH) on a copy of the control words; V_FL4 point taps of level 0 */
         int p8v, fl = tf_mode(d, &p8v);
+        if (ff12_pinkfb && d->pink) cnt_pink_d++;
         if (fl && is_uber(f)) { cnt_tf_lost++; fl = 0; }   /* (the variant did not compile: point, as before) */
         if (fl) cnt_tf[fl]++;
         if (fl == 2) {                             /* (the taps' census) */
@@ -2909,6 +2941,9 @@ void be_stats(void)
         LOG("GPU sceGxm textures in blocks of their own (the heap had no room): %llu made, %u KB now, peak %u KB, refused "
             "%llu\n", (unsigned long long)cnt_ov, (unsigned)(ov_bytes >> 10), (unsigned)(ov_peak >> 10),
             (unsigned long long)cnt_ov_fail);
+    if (ff12_pinkfb)
+        LOG("GPU sceGxm --pinkfb %d: draws marked by the front end %llu; texfilt 4-tap draws %llu (all tinted)\n", ff12_pinkfb,
+            (unsigned long long)cnt_pink_d, (unsigned long long)(cnt_tf[2]));
     if (ff12_texfilt > 0)
         LOG("GPU sceGxm --texfilt %d: filtered draws by the sampler %llu (P8 views of CLUT textures %llu), by 4 shader taps "
             "%llu, left point (no variant) %llu; P8 filters after the palette: %s\n", ff12_texfilt,

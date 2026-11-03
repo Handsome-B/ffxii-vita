@@ -93,6 +93,7 @@ static const char *const fs_src __attribute__((unused)) =
     /* (afix -0.5: an exact copy between targets, --fxmemo: llvmpipe's float -> unorm8 conversion rounds k / 255 down
        for some k, a copy then loses 1; the bias keeps k under either rounding) */
     "  float eb = (u_afix > -0.75 && u_afix < -0.25) ? 0.25 : 0.0;\n"
+    "  if (u_date.w > 0.5) c.rgb = c.rgb * 0.35 + vec3(255.0, 0.0, 255.0) * 0.65;\n"   /* --pinkfb: BeDraw.pink (u_date.w) */
     "  gl_FragColor = vec4((c.rgb + eb) / 255.0, min(c.a / 128.0, 1.0));\n"
     "}\n";
 

@@ -52,6 +52,8 @@ enum { R_WRAP, R_DATA, R_TAG, R_PRESENT, R_GIF, R_PATH1, R_NVS, R_FRAME, R_NVS2,
 /* R_GIFREF (--texmgr 2): GIF data of PATH a by reference - a TmBuf *, the offset and quadwords (GifRef), the
    reference passed on with the record (the GS side drops it) */
 typedef struct { uint64_t buf; uint32_t off, nq; } GifRef;
+#define PINK_A 0x200u                              /* (--pinkfb) a ring-1 data / tag record's `a`: in a marked DMA chain */
+#define GSRC() ((uint32_t)ff12_gsp_src | (ff12_pink_v ? 0x80000000u : 0u))   /* ring 2's pad: --gsprog's tag, --pinkfb's bit 31 */
 typedef struct { uint32_t kind, a, nb, pad; uint64_t frame, b; uint8_t fill[32]; } Rec;   /* 64 bytes */
 
 extern int ff12_gfxq_on;                           /* --gsthread (pack_main.c) */
@@ -173,7 +175,7 @@ FF12_HOT static uint8_t *bat_item(Q *q, Bat *bt, uint32_t kind, uint32_t a, uint
     if (!bt->r) { bt->r = q_reserve(q, rec_bytes(B_CAP)); bt->used = 0; }
     Item *it = (Item *)((uint8_t *)(bt->r + 1) + bt->used);
     it->kind = kind; it->a = a; it->nb = nb; it->b = b; it->frame = frame;
-    it->pad = q == &q2 ? ff12_gsp_src : 0;         /* (ring 2: --gsprog's source tag; ring 1: --vif1fast's note) */
+    it->pad = q == &q2 ? GSRC() : 0;         /* (ring 2: --gsprog's source tag; ring 1: --vif1fast's note) */
     bt->used += ib;
     bat_items++;
     return (uint8_t *)(it + 1);
@@ -449,6 +451,7 @@ FF12_HOT static int vif_main(SceSize args, void *argp)
         st_vif.idle += t1 - t0;
         if (ff12_v1mem) vm_rec(r);
         if (ff12_gsnull_opt >= 2 && (r->kind == R_DATA || r->kind == R_TAG || r->kind == R_BATCH)) goto done1;
+        if (ff12_pinkfb) ff12_pink_set_v((r->kind == R_DATA || r->kind == R_TAG) && (r->a & PINK_A));   /* (--pinkfb) */
         switch (r->kind) {
         case R_DATA: {                             /* (the data's EE address: a key for --intake 2) */
             extern ptrdiff_t ff12_gfx_src_delta;
@@ -462,7 +465,7 @@ FF12_HOT static int vif_main(SceSize args, void *argp)
             ff12_gfx_src_delta = 0;
             break;
         }
-        case R_TAG: ff12_gfx_do((int)r->a, (const uint8_t *)(r + 1), NULL, 0, r->frame); break;
+        case R_TAG: ff12_gfx_do((int)(r->a & 0xFF), (const uint8_t *)(r + 1), NULL, 0, r->frame); break;
         case R_CENV: ff12_prod_v = (uint8_t)(r->a >> 16); ff12_cenv_do(r + 1, r->nb, r->frame); break;
         case R_PRESENT:
             if (ff12_v1p_act) ff12_v1p_switch(V1P_FRAME);
@@ -481,7 +484,8 @@ FF12_HOT static int vif_main(SceSize args, void *argp)
             for (uint32_t o = 0; o < r->nb;) {
                 const Item *it = (const Item *)((const uint8_t *)(r + 1) + o);
                 const uint8_t *d = (const uint8_t *)(it + 1);
-                if (it->kind == R_TAG) ff12_gfx_do((int)it->a, d, NULL, 0, it->frame);
+                if (ff12_pinkfb) ff12_pink_set_v((it->kind == R_DATA || it->kind == R_TAG) && (it->a & PINK_A));
+                if (it->kind == R_TAG) ff12_gfx_do((int)(it->a & 0xFF), d, NULL, 0, it->frame);
                 else if (it->kind == R_CENV) { ff12_prod_v = (uint8_t)(it->a >> 16); ff12_cenv_do(d, it->nb, it->frame); }
                 else {                             /* (the data's EE address, as R_DATA's: the --intake 2 key) */
                     extern ptrdiff_t ff12_gfx_src_delta;
@@ -563,6 +567,8 @@ static int gs_main(SceSize args, void *argp)
         if (ff12_gsp_on)                           /* --gsprog: the record's source (batch items: each its own) */
             ff12_gsp_switch(r->kind == R_PRESENT ? GSP_PRESENT : r->kind == R_STORE || r->kind == R_FRAME ? GSP_FRAME
                             : r->kind == R_BATCH ? ff12_gsp_tag : (uint16_t)r->pad);
+        if (ff12_pinkfb) ff12_pink_cur = (r->kind == R_GIF || r->kind == R_GIFREF || r->kind == R_PATH1 || r->kind == R_NVS || r->kind == R_NVS2 ||
+                                         r->kind == R_B2) && (r->pad >> 31);   /* (--pinkfb) */
         if (r->kind == R_PRESENT || r->kind == R_STORE) GS_UI_SETTLE();   /* (--uinative: owed CLUT loads done first) */
         switch (r->kind) {
         case R_PRESENT: {
@@ -577,6 +583,8 @@ static int gs_main(SceSize args, void *argp)
             for (uint32_t o = 0; o < r->nb;) {
                 const Item *it = (const Item *)(d + o);
                 if (ff12_gsp_on) ff12_gsp_switch(it->kind == R_FRAME ? GSP_FRAME : (uint16_t)it->pad);
+                if (ff12_pinkfb) ff12_pink_cur = (it->kind == R_GIF || it->kind == R_GIFREF || it->kind == R_PATH1 || it->kind == R_NVS || it->kind == R_NVS2 ||
+                                     it->kind == R_B2) && (it->pad >> 31);   /* (--pinkfb) */
                 gs_do(it->kind, it->a, it->nb, it->b, it->frame, (const uint8_t *)(it + 1));
                 o += item_bytes(it->nb);
                 if (ff12_v1mem) vm_items++;
@@ -637,10 +645,11 @@ int ff12_gfxq_put(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n)
         uint32_t w2, w3;                           /* (stats) the tag's VIF codes: the second, else the first */
         memcpy(&w2, tag + 8, 4); memcpy(&w3, tag + 12, 4);
         put_tagcmd = ((w3 >> 24) & 0x7Fu) ? (w3 >> 24) & 0x7Fu : (w2 >> 24) & 0x7Fu;
-        uint8_t *bd = bat_item(&q1, &b1, R_TAG, (uint32_t)ch, 16, 0, hle_frame);
+        uint32_t pa = (uint32_t)ch | (ff12_pinkfb && ff12_pink_this ? PINK_A : 0u);   /* (--pinkfb: bit 9) */
+        uint8_t *bd = bat_item(&q1, &b1, R_TAG, pa, 16, 0, hle_frame);
         if (bd) { memcpy(bd, tag, 16); return 1; }
         Rec *r = q_reserve(&q1, rec_bytes(16));
-        r->kind = R_TAG; r->a = (uint32_t)ch; r->nb = 16; r->frame = hle_frame;
+        r->kind = R_TAG; r->a = pa; r->nb = 16; r->frame = hle_frame;
         memcpy(r + 1, tag, 16);
         q_publish(&q1, rec_bytes(16));
         return 1;
@@ -653,7 +662,7 @@ int ff12_gfxq_put(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n)
     }
     static int tg = -1;                            /* --texgen: REF'd data marked (their read stamp: the record's vblank) */
     if (tg < 0) tg = ff12_texgen_on() > 0;
-    uint32_t ca = (uint32_t)ch | (tg && hle_pack_gfx_ref ? TG_A_REF : 0u) | (uint32_t)ff12_prod_g << 16;   /* (census2: the
+    uint32_t ca = (uint32_t)ch | (tg && hle_pack_gfx_ref ? TG_A_REF : 0u) | (uint32_t)ff12_prod_g << 16 | (ff12_pinkfb && ff12_pink_this ? PINK_A : 0u);   /* (--pinkfb: bit 9) (census2: the
                                                       producer in bits 16-23; the consumers take a & 0xFF, a & TG_A_REF) */
     while (n) {
         uint32_t k = n < Q_CHUNK / 16 ? n : Q_CHUNK / 16;
@@ -875,7 +884,7 @@ FF12_HOT void ff12_gsq_gif(int path, const uint8_t *d, uint32_t nq)
         uint8_t *bd = bat_item(&q2, &b2, R_GIF, (uint32_t)path, 16 * k, 0, 0);
         if (bd) { memcpy(bd, d, 16 * (size_t)k); d += 16 * (size_t)k; nq -= k; continue; }
         Rec *r = q_reserve(&q2, rec_bytes(16 * k));
-        r->kind = R_GIF; r->a = (uint32_t)path; r->nb = 16 * k; r->pad = ff12_gsp_src;
+        r->kind = R_GIF; r->a = (uint32_t)path; r->nb = 16 * k; r->pad = GSRC();
         memcpy(r + 1, d, 16 * (size_t)k);
         q_publish(&q2, rec_bytes(16 * k));
         d += 16 * (size_t)k;
@@ -890,7 +899,7 @@ FF12_HOT void ff12_gsq_gifref(int path, TmBuf *b, uint32_t off, uint32_t nq)
     uint8_t *bd = bat_item(&q2, &b2, R_GIFREF, (uint32_t)path, sizeof x, 0, 0);
     if (bd) { memcpy(bd, &x, sizeof x); return; }
     Rec *r = q_reserve(&q2, rec_bytes(sizeof x));
-    r->kind = R_GIFREF; r->a = (uint32_t)path; r->nb = sizeof x; r->pad = ff12_gsp_src;
+    r->kind = R_GIFREF; r->a = (uint32_t)path; r->nb = sizeof x; r->pad = GSRC();
     memcpy(r + 1, &x, sizeof x);
     q_publish(&q2, rec_bytes(sizeof x));
 }
@@ -920,7 +929,7 @@ FF12_HOT void ff12_gsq_path1(const uint8_t *vu1mem, uint32_t qw)
         return;
     }
     Rec *r = q_reserve(&q2, rec_bytes(16 * 1024));
-    r->kind = R_PATH1; r->a = (uint32_t)ff12_vif1_ui_kick; r->nb = 16 * n; r->pad = ff12_gsp_src;
+    r->kind = R_PATH1; r->a = (uint32_t)ff12_vif1_ui_kick; r->nb = 16 * n; r->pad = GSRC();
     o = (uint8_t *)(r + 1);
     memcpy(o, vu1mem + 16 * s, 16 * (size_t)first);
     if (first < n) memcpy(o + 16 * first, vu1mem, 16 * (size_t)(n - first));
@@ -933,7 +942,7 @@ FF12_HOT void ff12_gsq_native_vs(uint64_t prim, const void *u, const void *v, in
     uint8_t *bd = bat_item(&q2, &b2, R_NVS, (uint32_t)nv, nb, prim, 0);
     if (bd) { memcpy(bd, u, sizeof(BeNative)); memcpy(bd + sizeof(BeNative), v, (size_t)nv * sizeof(VtxN)); return; }
     Rec *r = q_reserve(&q2, rec_bytes(nb));
-    r->kind = R_NVS; r->a = (uint32_t)nv; r->nb = nb; r->b = prim; r->pad = ff12_gsp_src;
+    r->kind = R_NVS; r->a = (uint32_t)nv; r->nb = nb; r->b = prim; r->pad = GSRC();
     memcpy(r + 1, u, sizeof(BeNative));
     memcpy((uint8_t *)(r + 1) + sizeof(BeNative), v, (size_t)nv * sizeof(VtxN));
     q_publish(&q2, rec_bytes(nb));
@@ -946,7 +955,7 @@ FF12_HOT void ff12_gsq_native_vs2(uint64_t prim, const void *u, const void *v, i
     Rec *r = NULL;
     if (!p) {
         r = q_reserve(&q2, rec_bytes(nb));
-        r->kind = R_NVS2; r->a = (uint32_t)nv; r->nb = nb; r->b = prim; r->pad = ff12_gsp_src;
+        r->kind = R_NVS2; r->a = (uint32_t)nv; r->nb = nb; r->b = prim; r->pad = GSRC();
         p = (uint8_t *)(r + 1);
     }
     memcpy(p, u, sizeof(BeNative2));
@@ -971,7 +980,7 @@ FF12_HOT void *ff12_gsq_b2_begin(uint32_t nb)
     b2_lone = NULL;
     if (bd) return bd;
     Rec *r = q_reserve(&q2, rec_bytes(nb));
-    r->kind = R_B2; r->a = 0; r->nb = nb; r->b = 0; r->pad = ff12_gsp_src;
+    r->kind = R_B2; r->a = 0; r->nb = nb; r->b = 0; r->pad = GSRC();
     b2_lone = r;
     return r + 1;
 }
@@ -988,7 +997,7 @@ void ff12_gsq_cenv(const void *rec, uint32_t nb)
     uint8_t *bd = bat_item(&q2, &b2, R_CENV2, 0, nb, 0, 0);
     if (bd) { memcpy(bd, rec, nb); return; }
     Rec *r = q_reserve(&q2, rec_bytes(nb));
-    r->kind = R_CENV2; r->a = 0; r->nb = nb; r->b = 0; r->pad = ff12_gsp_src;
+    r->kind = R_CENV2; r->a = 0; r->nb = nb; r->b = 0; r->pad = GSRC();
     memcpy(r + 1, rec, nb);
     q_publish(&q2, rec_bytes(nb));
 }
@@ -999,7 +1008,7 @@ FF12_HOT void ff12_gsq_b2(const void *rec, uint32_t nb)
     uint8_t *bd = bat_item(&q2, &b2, R_B2, 0, nb, 0, 0);
     if (bd) { memcpy(bd, rec, nb); return; }
     Rec *r = q_reserve(&q2, rec_bytes(nb));
-    r->kind = R_B2; r->a = 0; r->nb = nb; r->b = 0; r->pad = ff12_gsp_src;
+    r->kind = R_B2; r->a = 0; r->nb = nb; r->b = 0; r->pad = GSRC();
     memcpy(r + 1, rec, nb);
     q_publish(&q2, rec_bytes(nb));
 }

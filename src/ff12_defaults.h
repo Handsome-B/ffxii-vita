@@ -263,6 +263,9 @@
    run with its own uniforms (one flush, one draw per run) instead of a flush of its own; 2 also the VIF1 side keeps such
    items in one record (uniform runs after its refs: golden 6 records -70 %); exact (both platforms) */
 #define FF12_DEF_ENVSUB       2
+/* --nglow FF12_NGLOW (glow1 2026-11-02): env items with flag bit 7 (VU1 entry 0x300, the lit plain loop: Rabanastre's lamp
+   glows) drawn natively by --nenv 1 (lit on the game thread, VU-exact) instead of the original env pass; 0 = as before */
+#define FF12_DEF_NGLOW        1
 /* --loudfb N (loudfb, 2026-11-02; ff12_loudfb.h): fallback counters that move show on the Vita's screen in magenta for
    ~5 s and are logged with their frame (LOUDFB lines); 2 lists every counter that is not 0. Display only (no guest
    state). The Vita: 1 (playtesting); the host: 0 */
@@ -271,5 +274,15 @@
 #else
 #define FF12_DEF_LOUDFB       0
 #endif
+
+/* --fmv N (fmv, 2026-11-02; vita/ff12_fmv.c, work/fmv/FMV.md): the Vita plays the game's movies from their port-time
+   conversion (ux0:data/ps2rc/<pack>/movie/mov_<trailer>.mp4) with sceAvPlayer, picture and sound; 0 the game's black
+   picture as before. Display / sound only (no guest state, no virtual time). The host has no player (always black) */
+#define FF12_DEF_FMV          1
+
+/* --pinkfb N (pinkfb, 2026-11-02; ff12_loudfb.h): draws that went through a fallback are tinted magenta on screen (a
+   bit mask: 1 decided in the GPU layer / back-end, 2 decided upstream - the original ran). 0 everywhere by default: the
+   picture and the cost are exactly as without it */
+#define FF12_DEF_PINKFB       0
 
 #endif

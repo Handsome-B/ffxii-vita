@@ -68,6 +68,10 @@ FF12_FB(mesh, "nenv: item to original (mesh)", st[S_FB_MESH])
 FF12_FB(tex, "nenv: item to original (texture)", st[S_FB_TEX])
 static uint64_t vt_sum, vt_n, be_sum, vt_items, vt_drawn;   /* --nenv 2: the original's cost */
 static uint64_t ent_why[3];
+enum { G_ITEMS, G_DEFS, G_VERTS, G_STRIPS, G_FB_FORMAT, G_FB_ROOM, G_N };
+static uint64_t gst[G_N];
+FF12_FB(gfmt, "nenv: lit item to original (format)", gst[G_FB_FORMAT])
+FF12_FB(groom, "nenv: lit item to original (room)", gst[G_FB_ROOM])
 static void st_log(void)
 {
     static uint64_t last;
@@ -82,6 +86,10 @@ static void st_log(void)
         (unsigned long long)st[S_FB_MESH], (unsigned long long)st[S_FB_TEX]);
     LOG("NENV f%llu: items left for their VU1 entry: flag bit 7 %llu, bit 8 %llu, a type-5 light (flag 0x8000) %llu\n",
         (unsigned long long)hle_frame, (unsigned long long)ent_why[0], (unsigned long long)ent_why[1], (unsigned long long)ent_why[2]);
+    if (gst[G_ITEMS] || gst[G_FB_FORMAT] || gst[G_FB_ROOM])
+        LOG("NENV f%llu: lit (flag bit 7) items drawn natively %llu (meshes defined %llu: %llu vertices, %llu strips), left to the original: format %llu, room %llu\n",
+            (unsigned long long)hle_frame, (unsigned long long)gst[G_ITEMS], (unsigned long long)gst[G_DEFS], (unsigned long long)gst[G_VERTS], (unsigned long long)gst[G_STRIPS],
+            (unsigned long long)gst[G_FB_FORMAT], (unsigned long long)gst[G_FB_ROOM]);
 #ifndef HLE_VITA
     LOG("NENV f%llu: host time (ms): begin %.1f, textures %.1f, meshes %.1f, items %.1f, record %.1f, side %.1f, nvis %.1f\n",
         (unsigned long long)hle_frame, ne_ns[EEP_S_NE_BEGIN] / 1e6, ne_ns[EEP_S_NE_TEX] / 1e6, ne_ns[EEP_S_NE_MESH] / 1e6,
@@ -266,6 +274,221 @@ static uint32_t morph_dyn(uint32_t mesh, uint32_t ctrl)
     return off;
 }
 
+/* --- glow1: items with flag bit 7 (and not 8; VU1 entry 0x300 = f66ab's module 0x21b, then the clipper 0x4d1): the
+   plain loop with a lit colour instead of VF11 x the vertex colour. Per vertex (the module's own order and operations):
+     n'   = VF05..07 x itof15(normal.xyz) (MULAx, MADDAy, MADDz), n'.w = itof15(normal.w)     (normal at T+72+j, V4-16)
+     l    = max(n', 0); l.w = (l.w * |n'.x|)^2
+     c    = VF08 l.x + VF09 l.y + VF10 l.z + VF11 l.w                                         (VF08..11 = VU 0..3)
+     RGBA = ftoi0(min(max(c * itof0(vertex colour), 0), I))
+   VF05..07 = the header 0x3438's VU 56..58 x the world rows (VU 48..50); VU 56..58 = matrix 0x004d06c0 with column 0
+   the camera's row 2 (0x004a7a50 + 32, the pass's copy); VU 0..2 = 0x004d06c0's rows 0, 1 and row 2 or the type-5
+   light (its +0x20 xyz times its +0x1c squared, w 0); VU 3 = the item's colour (NenvItem.cs). The positions, S T, fog,
+   the strips and the clipping are the plain loop's (module 0x114): the item is drawn as a per-draw mesh (NenvDyn, as the
+   morph meshes) whose vertex colours are the lit ones and whose colour scale is 1 (c x 1.0 = c exactly).
+   --nglow 0: those items left to the original pass (as before glow1). */
+int ff12_nglow_opt = -1;
+static int nglow_on(void)
+{
+    static int s = -1;
+    if (s < 0) {
+#ifdef HLE_VITA
+        extern const char ff12_nenv_pad[];         /* (the text pad at the end of this file kept by --gc-sections) */
+        static const char *volatile keep;
+        keep = ff12_nenv_pad;
+#endif
+        const char *e = getenv("FF12_NGLOW");
+        s = ff12_nglow_opt >= 0 ? ff12_nglow_opt : e ? atoi(e) : FF12_DEF_NGLOW;
+        LOG("NENV: --nglow %d: flag bit 7 items (VU1 entry 0x300, the lit plain loop) %s\n", s, s ? "drawn natively (lit on the game thread)" : "left to the original pass");
+    }
+    return s;
+}
+static uint32_t lv2[2][1024][4], lw2[2][1024];    /* VU1 data memory relative to TOPS per buffer, the batch that wrote it */
+#define LV_OK(x) (lw2[b1][x] != 0 && lw2[b1][x] <= ser)
+#define LMAXV 4096
+static uint32_t l_nb, l_ns, l_nv;
+static CenvBatch l_b[64];
+static CenvStrip l_s[64 * 16];
+static uint32_t l_pos[LMAXV][4], l_nrm[LMAXV][4], l_col[LMAXV][4], l_st[LMAXV][3];
+static uint32_t g_l[3][4], g_c56[3][4];           /* VU 0..2; VU 56..58 (the pass's) */
+static int l_batch(uint32_t ser, int st_opt)
+{
+    const uint32_t T = 2, b1 = (ser - 1) & 1;
+    if (!LV_OK(T)) return 0;
+    const uint32_t n = lv2[b1][T][3] & 0xFFFF;
+    if (!n || l_nb >= 64 || l_nv + n > LMAXV) return 0;
+    CenvBatch *b = &l_b[l_nb];
+    b->v0 = (uint16_t)l_nv; b->nv = (uint16_t)n; b->s0 = (uint16_t)l_ns;
+    uint32_t jj = 0;
+    for (uint32_t kk = 0; jj < n; kk++) {          /* the strip tags (as cenv's dec_batch / run_vs) */
+        if (T + kk >= 1024 || !LV_OK(T + kk) || l_ns >= 64 * 16) return 0;
+        const uint32_t *tag = lv2[b1][T + kk];
+        uint32_t nloop = tag[0] & 0x7FFF, prim = (tag[1] >> 15) & 0x7FF, ty = prim & 7;
+        if (!nloop || nloop > 1000 || !((tag[1] >> 14) & 1) || ((tag[1] >> 26) & 3) != 0 || (tag[1] >> 28) != 3 ||
+            (tag[2] & 0xFFF) != 0x412 || nloop < 3 || ty < 3 || ty > 5) return 0;
+        l_s[l_ns].nloop = (uint16_t)nloop; l_s[l_ns].prim = (uint16_t)prim; l_ns++;
+        jj += nloop;
+    }
+    if (jj != n || T + 104 + n > 1024) return 0;
+    b->ns = (uint16_t)(l_ns - b->s0);
+    b->ext[0] = b->ext[2] = 1e30f; b->ext[1] = b->ext[3] = -1e30f;
+    for (uint32_t j = 0; j < n; j++) {
+        if (!LV_OK(T + 8 + j) || !LV_OK(T + 40 + j) || !LV_OK(T + 72 + j)) return 0;
+        uint32_t *o = l_st[l_nv + j];
+        if (LV_OK(T + 104 + j)) memcpy(o, lv2[b1][T + 104 + j], 12);
+        else if (st_opt) { o[0] = o[1] = 0; o[2] = 4096; }   /* (no S T: an untextured item's) */
+        else return 0;
+        memcpy(l_col[l_nv + j], lv2[b1][T + 8 + j], 16);
+        for (int q = 0; q < 4; q++)                /* (they travel as int16: a stream whose values do not fit is not this path's) */
+            if ((int32_t)lv2[b1][T + 8 + j][q] != (int16_t)lv2[b1][T + 8 + j][q] || (int32_t)lv2[b1][T + 72 + j][q] != (int16_t)lv2[b1][T + 72 + j][q]) return 0;
+        memcpy(l_pos[l_nv + j], lv2[b1][T + 40 + j], 16);
+        memcpy(l_nrm[l_nv + j], lv2[b1][T + 72 + j], 16);
+        float s = (float)(int32_t)o[0] / 4096.0f, t = (float)(int32_t)o[1] / 4096.0f;
+        if (s < b->ext[0]) b->ext[0] = s;
+        if (s > b->ext[1]) b->ext[1] = s;
+        if (t < b->ext[2]) b->ext[2] = t;
+        if (t > b->ext[3]) b->ext[3] = t;
+    }
+    const uint32_t pk[3] = {0, n / 2, n - 1};
+    for (int q = 0; q < 3; q++) memcpy(b->pick[q], l_pos[l_nv + pk[q]], 16);
+    l_nv += n;
+    l_nb++;
+    return 1;
+}
+/* the mesh's VIF stream (STCYCL, UNPACK V4-32 / V4-16 / V4-8 to TOPS, an MSCNT a batch): 0 = not this path's */
+static int l_decode(uint32_t addr, uint32_t qwc, int untex)
+{
+    if (!ram_ok2(addr, 16 * qwc)) return 0;
+    const uint32_t *w = (const uint32_t *)(hle_ram + (addr & (HLE_RAM_SIZE - 1)));
+    uint32_t nw = 4 * qwc, i = 0, ser = 1, cl = 0, wl = 0, cyc = 0;
+    l_nb = l_ns = l_nv = 0;
+    memset(lw2, 0, sizeof lw2);
+    while (i < nw) {
+        uint32_t c = w[i], cmd = (c >> 24) & 0xFF, num = (c >> 16) & 0xFF, imm = c & 0xFFFF;
+        if (cmd == 0x00 || cmd == 0x10 || cmd == 0x11 || cmd == 0x13) { i++; continue; }
+        if (cmd == 0x01) { cl = imm & 0xFF; wl = (imm >> 8) & 0xFF; cyc = 1; i++; continue; }
+        if (cmd == 0x17) { if (!l_batch(ser, untex)) return 0; ser++; i++; continue; }
+        uint32_t f = cmd & 0x6F;
+        if (cmd < 0x60 || cmd > 0x7F || (cmd & 0x10) || (f != 0x6C && f != 0x6D && f != 0x6E) || !cyc || cl != wl || !cl ||
+            !(imm & 0x8000)) return 0;
+        uint32_t n = num ? num : 256, usn = (imm >> 14) & 1, a = imm & 0x3FF, b1 = (ser - 1) & 1;
+        uint32_t vb = f == 0x6C ? 16 : f == 0x6D ? 8 : 4, words = (n * vb + 3) / 4;
+        if (i + 1 + words > nw || a + n > 1024) return 0;
+        const uint8_t *src = (const uint8_t *)(w + i + 1);
+        for (uint32_t k = 0; k < n; k++) {
+            uint32_t *q = lv2[b1][a + k];
+            if (f == 0x6C) memcpy(q, src + 16 * k, 16);
+            else if (f == 0x6D) { int16_t h[4]; memcpy(h, src + 8 * k, 8); for (int e = 0; e < 4; e++) q[e] = usn ? (uint16_t)h[e] : (uint32_t)(int32_t)h[e]; }
+            else { const uint8_t *bb = src + 4 * k; for (int e = 0; e < 4; e++) q[e] = usn ? bb[e] : (uint32_t)(int32_t)(int8_t)bb[e]; }
+            lw2[b1][a + k] = ser;
+        }
+        i += 1 + words;
+    }
+    return l_nb != 0;
+}
+static uint32_t l_bytes(void)                      /* (a define's) */
+{
+    return (uint32_t)((sizeof(NenvLit) + l_nb * sizeof(CenvBatch) + l_ns * sizeof(CenvStrip) + 15u) & ~15u) +
+           l_nv * (uint32_t)sizeof(NenvLitV);
+}
+/* the lit meshes the VIF1 side keeps (by id; a define rides in the pass record of its first draw): the game thread's
+   table, dropped at a --cenv cache reset (map loads, changed data) and checked by a sample of each stream per draw */
+typedef struct { uint32_t addr, qwc, gen, st; uint64_t h; } LtEnt;   /* st: 0 free, 1 defined in this pass's record, 2 kept */
+static LtEnt lt[NENV_LIT_IDS];
+static uint32_t lt_n, lt_pend[NENV_LIT_IDS], lt_np, lt_reset, lt_rsent;
+static uint64_t lt_gen = ~0ull;
+static uint64_t lt_hash(uint32_t addr, uint32_t qwc)
+{
+    const uint8_t *p = hle_ram + (addr & (HLE_RAM_SIZE - 1));
+    uint64_t h = 1469598103934665603ull ^ qwc;
+    const uint32_t step = qwc > 16 ? qwc / 16 : 1;
+    for (uint32_t k = 0; k < qwc; k += step) { uint64_t w[2]; memcpy(w, p + 16u * k, 16); h = (h ^ w[0]) * 1099511628211ull; h = (h ^ w[1]) * 1099511628211ull; }
+    uint64_t w[2]; memcpy(w, p + 16u * (qwc - 1), 16);
+    return ((h ^ w[0]) * 1099511628211ull) ^ w[1];
+}
+static void lt_attempt(void)                       /* (a pass's item loop starts again: its defines are not sent) */
+{
+    for (uint32_t k = 0; k < lt_np; k++) lt[lt_pend[k]].st = 0;
+    lt_np = 0;
+    lt_rsent = 0;
+}
+static void lt_commit(void) { for (uint32_t k = 0; k < lt_np; k++) lt[lt_pend[k]].st = 2; lt_np = 0; if (lt_rsent) lt_reset = 0; lt_rsent = 0; }
+/* the item's mesh: its id (*def 1: to be defined - l_decode ran), ~0u: not this path's */
+static uint32_t lt_get(uint32_t addr, uint32_t qwc, int untex, int *def)
+{
+    uint64_t gen = ff12_cenv_resets();
+    if (gen != lt_gen) { memset(lt, 0, sizeof lt); lt_n = 0; lt_np = 0; lt_gen = gen; lt_reset = 1; }
+    if (!ram_ok2(addr, 16 * qwc) || !qwc) return ~0u;
+    uint64_t h = lt_hash(addr, qwc);
+    for (uint32_t k = 0; k < lt_n; k++)
+        if (lt[k].st && lt[k].addr == addr && lt[k].qwc == qwc && lt[k].gen == (uint32_t)untex) {
+            if (lt[k].h == h) { *def = 0; return k; }
+            if (lt[k].st == 1) return ~0u;         /* (changed within the pass: left to the original) */
+            if (!l_decode(addr, qwc, untex)) { lt[k].st = 0; return ~0u; }
+            lt[k].h = h; lt[k].st = 1; lt_pend[lt_np++] = k; *def = 1;   /* (the same id defined again) */
+            return k;
+        }
+    uint32_t k = 0;
+    while (k < lt_n && lt[k].st) k++;              /* (a free slot, else a new one) */
+    if (k >= NENV_LIT_IDS || !l_decode(addr, qwc, untex)) return ~0u;
+    if (k == lt_n) lt_n++;
+    lt[k].addr = addr; lt[k].qwc = qwc; lt[k].gen = (uint32_t)untex; lt[k].h = h; lt[k].st = 1;
+    lt_pend[lt_np++] = k;
+    *def = 1;
+    return k;
+}
+#define VMUL(a, b) vu0_fmac1(VU0_MUL, 0, (a), (b), 0, 0)
+#define VMADD(acc, a, b) vu0_fmac1(VU0_MADD, (acc), (a), (b), 0, 0)
+/* the decoded mesh with the item's lighting constants (its colour = VU 3, its world rows w = VU 48..50): a NenvLit in
+   dyn_buf (its offset). The vertices are lit on the VIF1 side (draw_lit): the game thread binds Rabanastre. */
+static uint32_t l_emit(const float cs[4], const float *wm, uint32_t id, int def)
+{
+    NenvLit *d = (NenvLit *)(dyn_buf + dyn_n);
+    const uint32_t off = dyn_n;
+    memset(d, 0, sizeof *d);
+    d->id = id;
+    d->flags = def ? LF_DEFINE : 0;
+    if (lt_reset && !lt_rsent) { d->flags |= LF_RESET; lt_rsent = 1; }   /* (the pass's first lit item) */
+    for (int r = 0; r < 3; r++)                    /* VF05..07: MULAx / MADDAy / MADDz of VU 56..58 by world row r */
+        for (int q = 0; q < 4; q++)
+            d->n[r][q] = f32(VMADD(VMADD(VMUL(g_c56[0][q], u32f(wm[4 * r])), g_c56[1][q], u32f(wm[4 * r + 1])), g_c56[2][q], u32f(wm[4 * r + 2])));
+    for (int r = 0; r < 3; r++) for (int q = 0; q < 4; q++) d->l[r][q] = f32(g_l[r][q]);
+    memcpy(d->l[3], cs, 16);
+    gst[G_ITEMS]++;
+    if (!def) { dyn_n += (uint32_t)sizeof *d; return off; }
+    d->nb = l_nb; d->ns = l_ns; d->nv = l_nv;
+    uint8_t *o = (uint8_t *)(d + 1);
+    memcpy(o, l_b, l_nb * sizeof(CenvBatch)); o += l_nb * sizeof(CenvBatch);
+    memcpy(o, l_s, l_ns * sizeof(CenvStrip)); o += l_ns * sizeof(CenvStrip);
+    o = dyn_buf + ((o - dyn_buf + 15) & ~(ptrdiff_t)15);
+    NenvLitV *v = (NenvLitV *)o;
+    for (uint32_t j = 0; j < l_nv; j++) {
+        NenvLitV *x = &v[j];
+        memcpy(&x->x, l_pos[j], 16);
+        for (int q = 0; q < 4; q++) { x->n[q] = (int16_t)l_nrm[j][q]; x->c[q] = (int16_t)l_col[j][q]; }
+        x->s = (float)(int32_t)l_st[j][0] / 4096.0f; x->t = (float)(int32_t)l_st[j][1] / 4096.0f; x->q = (float)(int32_t)l_st[j][2] / 4096.0f;
+        x->pad = 0.0f;
+    }
+    dyn_n += l_bytes();
+    gst[G_DEFS]++;
+    gst[G_VERTS] += l_nv;
+    gst[G_STRIPS] += l_ns;
+    return off;
+}
+/* the pass's constants of the lit loop (0x00269648-0x002697c4) */
+static void l_pass(uint32_t light)
+{
+    for (int r = 0; r < 3; r++)
+        for (int q = 0; q < 4; q++) {
+            g_l[r][q] = gw(0x004d06c0u + 16u * (uint32_t)r + 4u * (uint32_t)q);
+            g_c56[r][q] = q ? g_l[r][q] : gw(0x004a7a50u + 32u + 4u * (uint32_t)r);
+        }
+    if (light) {                                   /* fn_0039ad48's entry + 0x10: VU 0 row 2 = (+0x20) xyz * (+0x1c)^2, w 0 */
+        uint32_t f2 = fpu_mul(gw(light + 0x1c), gw(light + 0x1c));
+        for (int q = 0; q < 3; q++) g_l[2][q] = VMUL(gw(light + 0x20 + 4u * (uint32_t)q), f2);
+        g_l[2][3] = 0;
+    }
+}
+
 /* the pass: 1 = drawn here (--nenv 1), 0 = the original runs (a fallback, or --nenv 2) */
 extern int ff12_nvis;
 void ff12_nvis_begin(R5900Ctx *c, uint32_t obj);
@@ -326,9 +549,11 @@ int ff12_nenv_draw(R5900Ctx *c, uint32_t obj, uint32_t pass)
     const uint32_t prbase = w0 < f32(0x3f7fbe76u) ? 72u : 8u;
     const float fscale = w0;
     const uint32_t fogen = gw(0x004a7decu);
-    uint32_t light5 = 0;                           /* fn_0039ad48: a type-5 entry in the list at [0x00581d88] */
+    uint32_t light5 = 0, lightp = 0;               /* fn_0039ad48: a type-5 entry in the list at [0x00581d88] */
     for (uint32_t e = gw(0x00581d88u), k = 0; e && k < 4096; e = gw(e + 0x0c), k++)
-        if (gb(e + 0x13) == 5) { light5 = 1; break; }
+        if (gb(e + 0x13) == 5) { light5 = 1; lightp = e + 0x10; break; }
+    const int glow = nglow_on() && mode == 1;
+    if (glow) l_pass(lightp);
     uint64_t gmask = 0;                            /* fn_00266730 */
     {
         const uint32_t G = 0x004a7e00u;
@@ -363,6 +588,7 @@ int ff12_nenv_draw(R5900Ctx *c, uint32_t obj, uint32_t pass)
     }
     for (int again = 0; again < 2; again++) {
         uint64_t resets = ff12_cenv_resets();
+        lt_attempt();
         r_n = r_nm = r_nl = 0;
         dyn_n = 0;
         f_n = 0;
@@ -417,14 +643,25 @@ int ff12_nenv_draw(R5900Ctx *c, uint32_t obj, uint32_t pass)
             uint32_t fb = 0, desc, ntex = ff12_cenv_item_tex(obj, item, inst, &desc), id = ~0u;
             NE(EEP_S_NE_MESH);
             uint32_t dyn = ~0u;
+            int lit = 0, ldef = 0;
+            uint32_t lid = ~0u;
             if (gw(mesh + 0x30)) {                 /* a morph mesh: entry 0x228 only (bits 7 / 8: 0x3c0 / 0x540) */
                 if (!(flags & ((1u << 7) | (1u << 8))) && ntex != ~0u) dyn = morph_dyn(mesh, gw(inst + 0x50));
                 if (dyn == ~0u) fb = S_FB_SPECIAL;
                 else id = NENV_DYN;
             }
+            else if (glow && (flags & (1u << 7)) && !(flags & (1u << 8)) && !(light5 && (flags & 0x8000)) && ntex != ~0u) {
+                lid = lt_get(mesh + 0x40, qwc, ntex == 0, &ldef);   /* (glow1: entry 0x300) */
+                if (lid == ~0u) { fb = S_FB_ENTRY; gst[G_FB_FORMAT]++; }
+                else if (r_n >= MAXI || dyn_n + (ldef ? l_bytes() : (uint32_t)sizeof(NenvLit)) > DYN_CAP) {
+                    fb = S_FB_ENTRY; gst[G_FB_ROOM]++;
+                    if (ldef) { lt[lid].st = 0; lt_np--; }   /* (not sent: its define with it) */
+                }
+                else { lit = 1; id = NENV_LIT; }
+            }
             else if ((flags & ((1u << 7) | (1u << 8))) || (light5 && (flags & 0x8000))) {
                 fb = S_FB_ENTRY;
-                ent_why[(flags >> 7) & 1 ? 0 : (flags >> 8) & 1 ? 1 : 2]++;   /* (crowd4: entry 0x3c0, 0x540, the type-5 light) */
+                ent_why[(flags >> 7) & 1 ? 0 : (flags >> 8) & 1 ? 1 : 2]++;   /* (bit 7: entry 0x300 - glow1 draws those unless --nglow 0 -, bit 8: 0x480 / 0x600, the type-5 light: 0x798) */
 #ifndef HLE_VITA
                 static int drop = -1;                  /* (host debug FF12_C4_DROP7=1: those items not drawn at all - what are they?) */
                 if (drop < 0) { const char *e = getenv("FF12_C4_DROP7"); drop = e && atoi(e); }
@@ -569,12 +806,16 @@ int ff12_nenv_draw(R5900Ctx *c, uint32_t obj, uint32_t pass)
                 if (hidden) col[3] = col[3] * f32(gw(0x004a82d8u + 4 * grp));
                 memcpy(it->cs, col, 16);
             } else memcpy(it->cs, tw, 16);
+            if (lit) {                             /* glow1: the lit colours made here, the colour scale 1 */
+                it->addr = l_emit(it->cs, r_mat[it->mat].w, lid, ldef);
+                for (int q = 0; q < 4; q++) it->cs[q] = 1.0f;
+            }
         }
         if (why != ~0u || ff12_cenv_resets() == resets) break;
         st[S_AGAIN]++;                             /* (a cache reset on the way dropped ids named above: again) */
     }
     NE(EEP_S_NE_EMIT);
-    if (why != ~0u || (!r_n && f_n)) { NE0(eep0); st[S_FALLBACK]++; if (why != ~0u) st[why]++; return 0; }
+    if (why != ~0u || (!r_n && f_n)) { lt_attempt(); NE0(eep0); st[S_FALLBACK]++; if (why != ~0u) st[why]++; return 0; }
     st[S_ITEMS] += count;
     last_count = count; last_drawn = drawn; last_pass = pass;
     memcpy(lfx, fx, sizeof fx);
@@ -595,6 +836,7 @@ int ff12_nenv_draw(R5900Ctx *c, uint32_t obj, uint32_t pass)
     h->ndyn = dyn_n;
     memcpy(o, dyn_buf, dyn_n); o += dyn_n;
     ff12_cenv_emit(rb, (uint32_t)(o - rb));
+    lt_commit();
     NE(EEP_S_NE_SIDE);
     if (mode == 2) { NE0(eep0); st[S_CHK_CALLS]++; return 0; }
     if (f_n) goto hybrid;                          /* (the original runs: it makes its own set-up) */
@@ -776,6 +1018,67 @@ static void draw_dyn(const NenvItem *it, const BeNative *u, const uint8_t *dynse
     }
     ff12_b2_m1_ntex = 0;
 }
+/* glow1: a lit item (NENV_LIT): module 0x21b's colour per vertex, in plain floats (an effect: the VU's clamping and
+   rounding are not reproduced - host frames within a few levels of the original's), then drawn as a per-draw mesh */
+typedef struct { uint32_t nb, ns, nv; CenvBatch *b; CenvStrip *s; NenvLitV *v; } LtDef;
+static LtDef ltd[NENV_LIT_IDS];                    /* (the VIF1 side's kept lit meshes) */
+static void draw_lit(const NenvItem *it, const BeNative *u, const uint8_t *dynsec)
+{
+    const NenvLit *d = (const NenvLit *)(dynsec + it->addr);
+    if (d->flags & LF_RESET)
+        for (int k = 0; k < NENV_LIT_IDS; k++) { free(ltd[k].b); memset(&ltd[k], 0, sizeof ltd[k]); }
+    if (d->id >= NENV_LIT_IDS) return;
+    LtDef *m = &ltd[d->id];
+    if (d->flags & LF_DEFINE) {
+        const CenvBatch *b0 = (const CenvBatch *)(d + 1);
+        const CenvStrip *s0 = (const CenvStrip *)(b0 + d->nb);
+        const NenvLitV *v0 = (const NenvLitV *)(dynsec + ((it->addr + sizeof *d + d->nb * sizeof(CenvBatch) + d->ns * sizeof(CenvStrip) + 15u) & ~15u));
+        free(m->b);
+        size_t bb = d->nb * sizeof(CenvBatch), sb = (d->ns * sizeof(CenvStrip) + 15u) & ~(size_t)15, vb = d->nv * sizeof(NenvLitV);
+        uint8_t *mem = malloc(bb + sb + vb);
+        memset(m, 0, sizeof *m);
+        if (!mem) return;
+        m->b = (CenvBatch *)mem; m->s = (CenvStrip *)(mem + bb); m->v = (NenvLitV *)(mem + bb + sb);
+        memcpy(m->b, b0, bb); memcpy(m->s, s0, d->ns * sizeof(CenvStrip)); memcpy(m->v, v0, vb);
+        m->nb = d->nb; m->ns = d->ns; m->nv = d->nv;
+    }
+    if (!m->b || m->nv > LMAXV) { vs[V_NOMESH]++; return; }
+    const CenvBatch *b = m->b;
+    const CenvStrip *s = m->s;
+    const NenvLitV *in = m->v;
+    static VtxN v[LMAXV] __attribute__((aligned(16)));
+    const float (*L)[4] = d->l, (*N)[4] = d->n;
+    for (uint32_t j = 0; j < m->nv; j++) {
+        const NenvLitV *p = &in[j];
+        const float nx = p->n[0] * (1.0f / 32768.0f), ny = p->n[1] * (1.0f / 32768.0f), nz = p->n[2] * (1.0f / 32768.0f);
+        const float n0 = N[0][0] * nx + N[1][0] * ny + N[2][0] * nz;
+        const float n1 = N[0][1] * nx + N[1][1] * ny + N[2][1] * nz;
+        const float n2 = N[0][2] * nx + N[1][2] * ny + N[2][2] * nz;
+        const float l0 = n0 > 0.0f ? n0 : 0.0f, l1 = n1 > 0.0f ? n1 : 0.0f, l2 = n2 > 0.0f ? n2 : 0.0f;
+        float lw = p->n[3] > 0 ? p->n[3] * (1.0f / 32768.0f) * fabsf(n0) : 0.0f;
+        lw = lw * lw;
+        VtxN *o = &v[j];
+        memcpy(&o->x, &p->x, 16);
+        for (int q = 0; q < 4; q++) {
+            float c = (L[0][q] * l0 + L[1][q] * l1 + L[2][q] * l2 + L[3][q] * lw) * (float)p->c[q];
+            o->c[q] = (uint8_t)(c > 255.0f ? 255 : c > 0.0f ? (int)c : 0);   /* MAX 0, MINI I, FTOI0 */
+        }
+        o->s = p->s; o->t = p->t; o->q = p->q;
+    }
+    extern uint32_t ff12_b2_m1_ntex;
+    ff12_b2_m1_ntex = it->ntex;
+    if (ff12_gsp_on) { ff12_gsp_mscal(0xf66ab18b703c7c57ull, 0x118); ff12_gsp_prog_native(ff12_gsp_last); }
+    vs[V_DYN]++;
+    for (uint32_t k = 0; k < m->nb; k++) {
+        if (degenerate(u->m, b[k].pick, b[k].nv)) { vs[V_DEGEN]++; continue; }
+        uint32_t v0 = b[k].v0;
+        for (uint32_t j = b[k].s0; j < (uint32_t)b[k].s0 + b[k].ns; j++) {
+            ff12_to_native_m1(s[j].prim, u, v + v0, s[j].nloop);
+            v0 += s[j].nloop;
+        }
+    }
+    ff12_b2_m1_ntex = 0;
+}
 static void draw_item(const NenvItem *it, const BeNative *u)
 {
     const CenvMesh *m = ff12_cenv_mesh(it->id);
@@ -894,6 +1197,7 @@ FF12_HOT void ff12_nenv_vif(const NenvHdr *h)
         ff12_b2_reg(0x08, it->clamp);
         if (it->ntex) { ff12_b2_reg(0x06, it->tex0); lastt = it; }
         if (it->id == NENV_DYN) draw_dyn(it, &u, dynsec);
+        else if (it->id == NENV_LIT) draw_lit(it, &u, dynsec);
         else draw_item(it, &u);
         last = it;
     }
@@ -944,5 +1248,7 @@ void ff12_nenv_chk_draw(const CenvRec *r, const BeNative *u)
 #ifdef HLE_VITA
 /* (build workaround: mk/Makefile.vita's text/data gap check uses gawk's strtonum, absent with mawk on the build box,
    so its 8 KB relink pad never comes; this pad moves the text end away from the data segment's boundary instead) */
-__asm__(".section .text.zz_nenv_pad,\"ax\"\n\t.space 8192\n\t.text\n");
+__asm__(".section .text.zz_nenv_pad,\"ax\"\n\t.global ff12_nenv_pad\nff12_nenv_pad:\n\t.space 8192\n\t.text\n");
+/* (glow1: --gc-sections dropped the unreferenced pad - and mk/Makefile.vita's own relink pad - so they never moved
+   anything; nglow_on references this one, which keeps it) */
 #endif

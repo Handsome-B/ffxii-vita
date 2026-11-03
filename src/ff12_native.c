@@ -304,7 +304,7 @@ FF12_HOT int ff12_native_run(R5900VU0 *r, const uint8_t *micro, uint8_t *data, u
             return 1;
         }
     }
-    if (ff12_gs_fwd) { run_fallback++; return 0; }   /* (--gsthread 2: GS state is the GS thread's) */
+    if (ff12_gs_fwd) { run_fallback++; FF12_PINK_NOW(); return 0; }   /* (--gsthread 2: GS state is the GS thread's) */
     uint32_t T = top + 2, n = vq(data, T)[3] & 0xFFFF, k = 0, j = 0;
     int np = 0, ns = 0, any_out = 0;
     static uint8_t sout[256];                      /* per strip: a vertex outside the guard band */
@@ -316,9 +316,10 @@ FF12_HOT int ff12_native_run(R5900VU0 *r, const uint8_t *micro, uint8_t *data, u
         if (!nloop || np + 1 + 3 * (int)nloop > 1000 || !((tag[1] >> 14) & 1) || ((tag[1] >> 26) & 3) != 0 ||
             (tag[1] >> 28) != 3 || (tag[2] & 0xFFF) != 0x412) {
             run_fallback++;
+            FF12_PINK_NOW();
             return 0;
         }
-        if (ns == 256) { run_fallback++; return 0; }
+        if (ns == 256) { run_fallback++; FF12_PINK_NOW(); return 0; }
         sout[ns] = 0;
         sfirst[ns] = j;
         memcpy(&pkt[np++], tag, 16);
@@ -329,7 +330,7 @@ FF12_HOT int ff12_native_run(R5900VU0 *r, const uint8_t *micro, uint8_t *data, u
         k++;
     }
     /* a strip that crosses the guard band: the PS2's clipper (the microcode) or, natively, the GPU in clip space */
-    if (any_out && (!direct || !clip_on || !ff12_gpu_on)) { run_fallback++; return 0; }
+    if (any_out && (!direct || !clip_on || !ff12_gpu_on)) { run_fallback++; FF12_PINK_NOW(); return 0; }
     if (direct) {                                  /* each strip straight to the GS's primitive intake */
         static GsVertex gv[1024];
         static GsHVertex hv[1024];

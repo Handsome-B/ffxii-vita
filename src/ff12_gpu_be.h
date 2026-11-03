@@ -147,6 +147,7 @@ typedef struct {
     int filt;
     int prow;                                      /* --texfilt with --clutatlas: the batch's one atlas row + 1 (0: not
                                                       one row) - sampled through a P8 view of that row, not the taps */
+    int pink;                                      /* --pinkfb: the draw went through a fallback - tinted magenta (0: not) */
     int nprow, prows[4];                           /* --tfrows: 2..4 atlas rows (prow 0) - a P8 view each, the vertex's row
                                                       choosing (the GL back-end ignores it: the taps, exact) */
 } BeDraw;

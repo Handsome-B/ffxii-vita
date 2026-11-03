@@ -46,6 +46,18 @@ typedef struct {
     uint32_t idx, pad;                             /* the item index (logs) */
 } NenvItem;                                        /* 96 bytes */
 #define NENV_DYN 0xFFFFFFFEu                       /* NenvItem.id: per-draw vertices (a morph mesh), NenvDyn at addr */
+#define NENV_LIT 0xFFFFFFFDu                       /* NenvItem.id: a lit (flag bit 7, VU1 entry 0x300) item, NenvLit at addr:
+                                                      lit by the VIF1 side (glow1) */
+typedef struct {                                   /* LF_DEFINE: then CenvBatch[nb], CenvStrip[ns], NenvLitV[nv]
+                                                      (16-aligned), kept by the VIF1 side as mesh id until redefined */
+    uint32_t nb, ns, nv, id, flags, pad[3];         /* (nb ns nv: LF_DEFINE only) */
+    float l[4][4];                                 /* VF08..VF11: VU 0..2 and the item's colour (VU 3) */
+    float n[3][4];                                 /* VF05..VF07 (the header 0x3438's VU 56..58 x world rows) */
+} NenvLit;
+enum { LF_DEFINE = 1, LF_RESET = 2 };              /* LF_RESET: every kept mesh dropped first (a cache reset / map load) */
+#define NENV_LIT_IDS 256
+typedef struct { float x, y, z, w; int16_t n[4], c[4]; float s, t, q, pad; } NenvLitV;   /* 48 bytes: the module's
+                                                      inputs (normal 1.15, vertex colour as unpacked, S T Q / 4096) */
 typedef struct { uint32_t nb, ns, nv, pad; } NenvDyn;   /* then CenvBatch[nb], CenvStrip[ns], VtxN[nv] (16-aligned) */
 typedef struct { float w[16]; uint32_t mtl, pad[3]; } NenvMat;   /* VU 48..51 (the world matrix) and its NenvMtl */
 typedef struct { float m44[16], m60[16]; } NenvMtl;   /* VU 44..47 (row 3 z adjusted by the item's product), 60..63 */

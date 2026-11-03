@@ -964,8 +964,8 @@ static void draw_any(const BeDraw *d, const Vtx *v, int n, const VtxN *vn, const
         if (x1 > x0 && y1 > y0) glCopyTexSubImage2D(GL_TEXTURE_2D, 0, x0, y0, x0, y0, x1 - x0, y1 - y0);
         glActiveTexture(GL_TEXTURE0);
         glUniform1i(u_dtex, 4);
-        glUniform4f(u_date, (float)d->date, (float)r->w, (float)r->h, 0.0f);
-    } else glUniform4f(u_date, 0, 0, 0, 0);
+        glUniform4f(u_date, (float)d->date, (float)r->w, (float)r->h, d->pink ? 1.0f : 0.0f);
+    } else glUniform4f(u_date, 0, 0, 0, d->pink ? 1.0f : 0.0f);   /* (.w: --pinkfb) */
     glUniform4fv(u_tsize, 1, d->tsize);
     glUniform4fv(u_toff, 1, d->toff);
     glUniform4fv(u_mode, 1, d->mode);

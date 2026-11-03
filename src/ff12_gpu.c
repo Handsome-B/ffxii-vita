@@ -4477,6 +4477,20 @@ typedef struct {                                   /* everything a draw's look d
                                                       kpad: --texfilt's TEX1 class (ff12_tf_class; 0 when off) */
 } Key;
 #define BATCH_V 6144
+/* --pinkfb (ff12_loudfb.h): the batch's marked state. The draws now arriving (ff12_pink_cur: set by the VIF1 / GS thread
+   for the record being handled) end the batch when they differ from it, so one batch is all marked or all not; the
+   flush gives the BeDraw's pink. FF12_PINK_BATCH marks the next flush alone. Off: PK_SYNC is a load and a branch */
+static uint8_t pk_bat;
+static void pk_sync_(void) { uint8_t c = ff12_pink_cur; if (c != pk_bat) { ff12_gpu_flush(); pk_bat = c; } }
+#define PK_SYNC() do { if (ff12_pinkfb) pk_sync_(); } while (0)
+static uint64_t pk_cnt[2];                         /* batches marked: by FF12_PINK_BATCH, by the record's mark (pk_bat) */
+static void pk_note(const BeDraw *d, int fl, int bat)
+{
+    pk_cnt[0] += (uint64_t)fl; pk_cnt[1] += (uint64_t)bat;
+    static int lim = 40;
+    if (d->pink && lim > 0) { lim--; LOG("PINKFB f%llu: a batch drawn marked (%s)\n", (unsigned long long)hle_frame, fl ? "GPU layer: FF12_PINK_BATCH" : "VIF1 side / transfer mark"); }
+}
+#define PK_D(d) do { if (ff12_pinkfb) { int fl_ = ff12_pink_fl, bat_ = (ff12_pinkfb & (PK_ORIG | PK_TEST)) ? pk_bat : 0; (d).pink = bat_ | fl_; ff12_pink_fl = 0; pk_note(&(d), fl_, bat_); } } while (0)
 /* the batch's vertices: in the back-end's memory (be_batch_mem: written in place, drawn without a copy), or here
    (bv_own, nvb_own: the back-end copies them; debug FF12_BATCHMEM=0). Written only: read back as little as possible
    (on the Vita it is uncached memory) */
@@ -6723,7 +6737,7 @@ void ff12_gpu_flush(void)
     int why = fr_cur;
     fr_cur = FR_OTHER;
     SHUF_SYNC();
-    if (!nbv && !nnv) return;
+    if (!nbv && !nnv) { if (ff12_pinkfb) ff12_pink_fl = 0; return; }
 #ifndef HLE_VITA
     {   /* debug (host): FF12_HUDTRACE=<from frame>:<n>: each flush - why, the batch's source, key, size, box */
         static long long tf = -2; static int tn;
@@ -6828,6 +6842,7 @@ void ff12_gpu_flush(void)
     }
     BeDraw d;
     memset(&d, 0, sizeof d);
+    PK_D(d);
     d.env = native && nkind == 3;                  /* (--cenv's env batch: the back-end's census, --envdiag) */
     d.hrep = ff12_hrep == 2 || (ff12_hrep == 1 && d.env);
     const int atl = !native && k->clut_ver == CA_MARK;   /* --clutatlas: Vtx.w is the palette's row (W = 1) */
@@ -8002,6 +8017,7 @@ static int rva_upgrade(const Key *k)
 }
 static void gpu_draw_(uint32_t prim, int ctxt, const GsVertex *v, int nv)
 {
+    PK_SYNC();
     Key k;
     key_cur(&k, prim, ctxt);
     int eq = kc_eq;
@@ -8378,6 +8394,7 @@ void ff12_gpu_tris(uint32_t prim, int ctxt, const GsVertex *v, int nv, const uin
 }
 static void gpu_tris_(uint32_t prim, int ctxt, const GsVertex *v, int nv, const uint8_t *adc)
 {
+    PK_SYNC();
     ff12_gs_ev++;                                  /* (B2: GS-side work) */
     Key k;
     key_cur(&k, prim, ctxt);
@@ -8630,6 +8647,7 @@ void ff12_gpu_tris_h(uint32_t prim, int ctxt, const GsHVertex *v, int nv)
 }
 static void gpu_tris_h_(uint32_t prim, int ctxt, const GsHVertex *v, int nv)
 {
+    PK_SYNC();
     ff12_gs_ev++;                                  /* (B2: GS-side work) */
     Key k;
     key_cur(&k, prim, ctxt);
@@ -9294,6 +9312,7 @@ void ff12_gpu_native_tris(uint32_t prim, int ctxt, const BeNative *u0, const Vtx
 }
 static void gpu_native_tris_(uint32_t prim, int ctxt, const BeNative *u0, const VtxN *v, int nv)
 {
+    PK_SYNC();
     ff12_gs_ev++;                                  /* (B2: GS-side work) */
     int type = (int)(prim & 7), ntri = type == 3 ? nv / 3 : nv - 2;
     if (ntri <= 0 || nv > BATCH_V) return;
@@ -9483,6 +9502,8 @@ static int b2_fast(int why)
     nrange_reset();
     Rt *r = b2c.r;
     BeDraw d = b2c.d;
+    d.pink = 0;
+    PK_D(d);
     if (swt) {                                     /* --b2swap: the texture's part as the full flush makes it (nt) */
         b2_swap_apply(&d, k, swt);
         b2c.key = *k; b2c.d = d;                   /* (the next batch's state: this one's, before env_proofs) */
@@ -9862,6 +9883,7 @@ void ff12_gpu_e4_report(void)
 static uint64_t c3j[11];                          /* kind-3 joins: joined, after GS draws, no key, kind, room, key+uniforms, key, uniforms (m, cs/par, xf) */
 static void gpu_b2_native_(const B2Hdr *h, const B2Soft *s, const void *vv, const uint16_t *idx)
 {
+    PK_SYNC();
     c3_other = 1;
     if (c3_nseg) {                                 /* (--c3: the waiting projections first if it draws on them) */
         c3_before(h->frame, (h->prim_bits & 16) ? h->tex0 : 0);
@@ -9898,7 +9920,7 @@ static void gpu_b2_native_(const B2Hdr *h, const B2Soft *s, const void *vv, cons
         nni + (int)h->ni <= 3 * BATCH_V && !memcmp(&k, &bkey, sizeof k)) {   /* --envsub: the uniforms alone differ */
         if (nni == sg_nbi) { nun = h->u; sg_u[sg_n] = h->u; sg_ue |= sg_n > 0; go_on = 1; cnt_esub++; }   /* (empty run) */
         else if (sg_n < MAX_RUN - 1) { env_run_cut(); nun = h->u; sg_u[sg_n] = h->u; sg_ue = 1; go_on = 1; cnt_esub++; }
-        else cnt_esub_full++;
+        else { cnt_esub_full++; FF12_PINK_BATCH(); }
     }
     int tp = norm && two_pass_ord(&k);
     if (kind == 3) {                               /* (census: why a kind-3 record does not join the queued batch) */
@@ -9937,6 +9959,7 @@ static void gpu_b2_native_(const B2Hdr *h, const B2Soft *s, const void *vv, cons
                 else if (envsub_on() && sg_n < MAX_RUN - 1) {
                     env_run_cut(); nun = rr[ri].u; sg_u[sg_n] = rr[ri].u; sg_ue = 1; cnt_esub_rec++;
                 } else {                           /* (the run table full: the batch drawn, a new one with these) */
+                    FF12_PINK_BATCH();             /* (--pinkfb) */
                     if (nbv || nnv) { fr_cur = FR_B2; cnt_b2_pre++; ff12_gpu_flush(); }
                     fr_newkey();
                     bkey = k; bkr = k0; bkr_gen = kc_gen;
@@ -10138,6 +10161,7 @@ void ff12_gpu_native2_tris(uint32_t prim, int ctxt, const BeNative2 *u0, const V
 }
 static void gpu_native2_tris_(uint32_t prim, int ctxt, const BeNative2 *u0, const VtxN2 *v, int nv, const uint16_t *idx, int ni)
 {
+    PK_SYNC();
     ff12_gs_ev++;                                  /* (B2: GS-side work) */
     if (nv <= 0 || ni < 3 || nv > BATCH_V || ni > 3 * BATCH_V) return;
     Key k;
@@ -10204,6 +10228,9 @@ void ff12_gpu_stats(void)
     static uint64_t last;
     if (hle_frame - last < 300) return;
     last = hle_frame;
+    if (ff12_pinkfb)
+        LOG("GPU --pinkfb %d: batches marked: by FF12_PINK_BATCH %llu, by the record's mark %llu\n", ff12_pinkfb,
+            (unsigned long long)pk_cnt[0], (unsigned long long)pk_cnt[1]);
     b2t_stats();
     if (ff12_e3skip > 0) LOG("GPU --e3skip: post copies not drawn %llu\n", (unsigned long long)cnt_e3skip);
     if (ff12_e4rings > 0)

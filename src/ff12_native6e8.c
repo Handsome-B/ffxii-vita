@@ -502,10 +502,10 @@ FF12_FB(fall, "native6e8: GPU form fell back to packets", n_gpu_fall)
 static int taken(R5900VU0 *r, uint8_t *d, u32 top)
 {
     u32 hdr = r->vi[1] & 0xFFFF;
-    if (hdr != 0x110 && hdr != 0x112) { n_other_hdr++; return 0; }
+    if (hdr != 0x110 && hdr != 0x112) { n_other_hdr++; FF12_PINK_NOW(); return 0; }
     /* (the clipper's save area 0xf7..0xff away from the batch: the scan here reads the batch before those writes) */
     u32 t1 = (top & 0x3FF) + 1;
-    if ((t1 <= 0xFF && t1 + 0x88 >= 0xF7) || !loop_ends(d, top)) { n_bad++; return 0; }
+    if ((t1 <= 0xFF && t1 + 0x88 >= 0xF7) || !loop_ends(d, top)) { n_bad++; FF12_PINK_NOW(); return 0; }
     return 1;
 }
 
@@ -575,6 +575,7 @@ static int x6_gpu(R5900Ctx *c, uint8_t *d, u32 top, void (*kick)(uint32_t qw), i
     }
     if (need) {
         n_gpu_fall++;
+        FF12_PINK_NOW();
         x6_tail(c, d, top, &s, h, kick, prog);
         return 1;
     }

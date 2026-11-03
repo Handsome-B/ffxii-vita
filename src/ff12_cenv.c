@@ -97,36 +97,36 @@ static float f32(uint32_t u) { float f; memcpy(&f, &u, 4); return f; }
 static int dec_batch(uint32_t ser)
 {
     const uint32_t T = 2;
-    if (!VW_OK(T)) { g_why[W_DATA]++; return 0; }
+    if (!VW_OK(T)) { g_why[W_DATA]++; FF12_PINK_XFER(); return 0; }
     uint32_t n = vm[T][3] & 0xFFFF;
-    if (!n || d_nb >= CENV_MAX_BATCH) { g_why[W_ROOM]++; return 0; }
+    if (!n || d_nb >= CENV_MAX_BATCH) { g_why[W_ROOM]++; FF12_PINK_XFER(); return 0; }
     uint32_t jj = 0, kk = 0, s0 = d_ns;
     for (; jj < n; kk++) {                         /* the strip tags (run_vs's test, and they add up to n exactly) */
-        if (T + kk >= 1024 || !VW_OK(T + kk)) { g_why[W_DATA]++; return 0; }
+        if (T + kk >= 1024 || !VW_OK(T + kk)) { g_why[W_DATA]++; FF12_PINK_XFER(); return 0; }
         const uint32_t *tag = vm[T + kk];
         uint32_t nloop = tag[0] & 0x7FFF;
         if (!nloop || nloop > 1000 || kk > 255 || !((tag[1] >> 14) & 1) || ((tag[1] >> 26) & 3) != 0 ||
-            (tag[1] >> 28) != 3 || (tag[2] & 0xFFF) != 0x412) { g_why[W_TAGS]++; return 0; }
+            (tag[1] >> 28) != 3 || (tag[2] & 0xFFF) != 0x412) { g_why[W_TAGS]++; FF12_PINK_XFER(); return 0; }
         uint32_t prim = (tag[1] >> 15) & 0x7FF, type = prim & 7;
-        if (nloop < 3 || type < 3 || type > 5) { g_why[W_STRIP]++; return 0; }
-        if (d_ns >= sizeof d_s / sizeof d_s[0]) { g_why[W_ROOM]++; return 0; }
+        if (nloop < 3 || type < 3 || type > 5) { g_why[W_STRIP]++; FF12_PINK_XFER(); return 0; }
+        if (d_ns >= sizeof d_s / sizeof d_s[0]) { g_why[W_ROOM]++; FF12_PINK_XFER(); return 0; }
         d_s[d_ns].nloop = (uint16_t)nloop;
         d_s[d_ns].prim = (uint16_t)prim;
         d_ns++;
         jj += nloop;
     }
-    if (jj != n) { g_why[W_TAGS]++; return 0; }   /* (run_vs hands on nloop vertices of the last strip as they are) */
-    if (d_nv + n > sizeof d_v / sizeof d_v[0] || d_nv + n > MAXV) { g_why[W_ROOM]++; return 0; }
+    if (jj != n) { g_why[W_TAGS]++; FF12_PINK_XFER(); return 0; }   /* (run_vs hands on nloop vertices of the last strip as they are) */
+    if (d_nv + n > sizeof d_v / sizeof d_v[0] || d_nv + n > MAXV) { g_why[W_ROOM]++; FF12_PINK_XFER(); return 0; }
     CenvBatch *b = &d_b[d_nb];
     b->v0 = (uint16_t)d_nv; b->nv = (uint16_t)n; b->s0 = (uint16_t)s0; b->ns = (uint16_t)(d_ns - s0);
     b->ext[0] = b->ext[2] = 1e30f; b->ext[1] = b->ext[3] = -1e30f;
     for (uint32_t j = 0; j < n; j++) {
         uint32_t ac = T + 8 + j, ap = T + 40 + j, as = T + 104 + j;
-        if (as >= 1024 || !VW_OK(ac) || !VW_OK(ap)) { g_why[W_DATA]++; return 0; }
+        if (as >= 1024 || !VW_OK(ac) || !VW_OK(ap)) { g_why[W_DATA]++; FF12_PINK_XFER(); return 0; }
         static const uint32_t st0[4] = {0, 0, 4096, 0};   /* (no ST unpacked: an untextured mesh's - the item must be
                                                       untextured to be drawn from it, d_nost) */
         const uint32_t *pc = vm[ac], *pp = vm[ap], *ps = VW_OK(as) ? vm[as] : (d_nost = 1, st0);
-        if ((int32_t)ps[2] != 4096) { g_why[W_Q]++; return 0; }   /* Q = 1: the S / T extents need no division */
+        if ((int32_t)ps[2] != 4096) { g_why[W_Q]++; FF12_PINK_XFER(); return 0; }   /* Q = 1: the S / T extents need no division */
         VtxN *o = &d_v[d_nv + j];                  /* as run_vs (its scalar form) */
         o->x = f32(pp[0]); o->y = f32(pp[1]); o->z = f32(pp[2]); o->w = f32(pp[3]);
         for (int q = 0; q < 4; q++) {
@@ -147,7 +147,7 @@ static int dec_batch(uint32_t ser)
     uint32_t base = d_nv;
     for (uint32_t s = s0; s < d_ns; s++) {         /* the triangles as B2 (m1_add) makes them, mesh-local */
         uint32_t nl = d_s[s].nloop, type = d_s[s].prim & 7, ntri = type == 3 ? nl / 3 : nl - 2;
-        if (d_ni + 3 * ntri > sizeof d_i / sizeof d_i[0]) { g_why[W_ROOM]++; return 0; }
+        if (d_ni + 3 * ntri > sizeof d_i / sizeof d_i[0]) { g_why[W_ROOM]++; FF12_PINK_XFER(); return 0; }
         uint16_t *o = d_i + d_ni;
         for (uint32_t t = 0; t < ntri; t++, o += 3) {
             if (type == 3) { o[0] = (uint16_t)(base + 3 * t); o[1] = (uint16_t)(base + 3 * t + 1); o[2] = (uint16_t)(base + 3 * t + 2); }
@@ -182,10 +182,10 @@ static int dec_mesh(const uint8_t *p, uint32_t qwc)
         }
         uint32_t f = cmd & 0x6F;                   /* (bit 4 is the mask: not taken) */
         if (cmd < 0x60 || cmd > 0x7F || (cmd & 0x10) || (f != 0x6C && f != 0x6D && f != 0x6E) || !cyc || cl != wl || !cl ||
-            !(imm & 0x8000)) { g_why[W_FORMAT]++; return 0; }
+            !(imm & 0x8000)) { g_why[W_FORMAT]++; FF12_PINK_XFER(); return 0; }
         uint32_t n = num ? num : 256, usn = (imm >> 14) & 1, a = imm & 0x3FF;
         uint32_t vb = f == 0x6C ? 16 : f == 0x6D ? 8 : 4, words = (n * vb + 3) / 4;
-        if (i + 1 + words > nw || a + n > 1024) { g_why[W_FORMAT]++; return 0; }
+        if (i + 1 + words > nw || a + n > 1024) { g_why[W_FORMAT]++; FF12_PINK_XFER(); return 0; }
         const uint8_t *src = (const uint8_t *)(w + i + 1);
         for (uint32_t k = 0; k < n; k++) {         /* as ff12_vif1.c's UNPACK (MODE 0: checked on the VIF1 side) */
             uint32_t *q = vm[a + k];
@@ -202,7 +202,7 @@ static int dec_mesh(const uint8_t *p, uint32_t qwc)
         }
         i += 1 + words;
     }
-    if (!d_nb) { g_why[W_FORMAT]++; return 0; }
+    if (!d_nb) { g_why[W_FORMAT]++; FF12_PINK_XFER(); return 0; }
     d_cl = (uint16_t)cl; d_wl = (uint16_t)wl;
     d_flags = CF_ATTR_SAME;
     for (uint32_t s = 1; s < d_ns; s++)

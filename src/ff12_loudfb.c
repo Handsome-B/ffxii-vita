@@ -9,6 +9,24 @@
 #include "ff12_loudfb.h"
 
 int ff12_loudfb = -1;
+int ff12_pinkfb = FF12_DEF_PINKFB;
+volatile uint8_t ff12_pink_pend, ff12_pink_v, ff12_pink_cur;
+uint8_t ff12_pink_fl, ff12_pink_this;
+
+/* --pinkfb, the game's thread: a VIF1 transfer is about to be queued. A decision made while it was being handled
+   (FF12_PINK_XFER: ff12_pink_pend) marks that transfer alone: 1. A decision made before it is no use: the game builds
+   its lists ahead of the kick, so "the next transfer" is not the draws of the item that fell back (tried: it tinted
+   the minimap and the post-effect pass) - pack_gfx clears the flag at each transfer's start */
+int ff12_pink_xfer(int ch, const uint8_t *tag)
+{
+    (void)tag;
+    if (ch != 1) return 0;
+    int r = ff12_pink_pend;
+    ff12_pink_pend = 0;
+    static unsigned seq;
+    if ((ff12_pinkfb & PK_TEST) && !tag && ++seq % 40 == 0) r = 1;   /* (--pinkfb 4: a test of the path to the back-end) */
+    return r;
+}
 #define FB_MAX 128
 #define FB_WIN 5                                   /* a sighting lasts until the counter has been still this many ticks */
 #define FB_LINES 3                                 /* --loudfb 1: banner lines */

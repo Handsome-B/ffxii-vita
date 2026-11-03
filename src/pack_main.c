@@ -51,6 +51,9 @@ void hle_pack_report(void)
     { void ff12_ncull_report(void); ff12_ncull_report(); }
     ff12_cchar3_report();
     ff12_fb_report();                              /* --loudfb: the fallback counters that moved */
+#ifdef HLE_VITA
+    { void ff12_fmv_report(void); ff12_fmv_report(); }
+#endif
 }
 
 /* the game's IOP-side services (SIF RPC servers): hle_rpc_register(server_id, handler) */
@@ -174,8 +177,15 @@ void hle_pack_vcallms(R5900Ctx *c, uint32_t pc, uint32_t addr)
 static uint32_t mov_roll;
 static uint64_t mov_pics_seen, mov_pics_done;
 static int mov_eos;
-static uint64_t mov_black;                         /* movies started with no picture source (black): all of them so far */
-FF12_FB(movie, "movie: no player (black)", mov_black)
+uint64_t ff12_mov_black;                           /* movies started with no picture source (black): the host's all, the
+                                                      Vita's when the mp4 is missing or the player did not start, or
+                                                      --fmv 0 (vita/ff12_fmv.c) */
+FF12_FB(movie, "movie: no player (black)", ff12_mov_black)
+#ifdef HLE_VITA
+extern int ff12_fmv_opt;                           /* --fmv N (vita/ff12_fmv.c) */
+void ff12_fmv_start(uint32_t trailer);
+void ff12_fmv_picture(int eos);
+#endif
 static void mov_reset(void) { mov_roll = 0xFFFFFFFFu; mov_pics_seen = mov_pics_done = 0; mov_eos = 0; }
 HLE_FN(ff12_mpeg_getpicture)
 {
@@ -199,7 +209,7 @@ HLE_FN(ff12_mpeg_getpicture)
         if (dbg++ < 60)
             LOG("ff12 movie: nodata cb %08x(%08x, 0, %08x) -> %u: rp %08x len %u avail %d ring %08x+%x (pics %llu/%llu)\n",
                 cb, mp, cbdata, r, rp, len, (int)hle_mem_read(c, FF12_MOV_RING + 20, 4),
-                hle_mem_read(c, FF12_MOV_RING + 0, 4), hle_mem_read(c, FF12_MOV_RING + 16, 4),
+                (unsigned)hle_mem_read(c, FF12_MOV_RING + 0, 4), (unsigned)hle_mem_read(c, FF12_MOV_RING + 16, 4),
                 (unsigned long long)mov_pics_seen, (unsigned long long)mov_pics_done);
         if (r == 0) { mov_eos = 1; break; }
         for (uint32_t k = 0; k < len; k++) {
@@ -210,6 +220,9 @@ HLE_FN(ff12_mpeg_getpicture)
         fed++;
     }
     for (int k = 0; k < 8; k++) c->r[4 + k].d[0] = save[k];
+#ifdef HLE_VITA
+    if (ff12_fmv_opt > 0) ff12_fmv_picture(mov_eos);   /* (--fmv: the player follows the game's movie) */
+#endif
     {   /* host: the decoded picture (RGBA32, 16x16 per macroblock) is opaque black, not the buffer's old contents */
         uint32_t out = ARG(1), bytes_out = ARG(2) * 16u * 16u * 4u;
         if (out && bytes_out && out + bytes_out <= hle_ram_end)
@@ -243,7 +256,11 @@ HLE_FN(ff12_movie_start)
     uint32_t trailer = hle_call(c, 0x003be0c0u, 2, 28u, 2u * id + 1u);
     for (int k = 0; k < 8; k++) c->r[4 + k].d[0] = save[k];
     LOG("ff12 movie: start id %u: data lsn %u, trailer lsn %u -> mov_%u.mp4\n", id, data, trailer, trailer);
-    mov_black++;                                   /* (no player for the conversion yet: the movie stays black) */
+#ifdef HLE_VITA
+    if (ff12_fmv_opt > 0) ff12_fmv_start(trailer); /* (--fmv: the GS thread plays mov_<trailer>.mp4; a missing one counts) */
+    else
+#endif
+    ff12_mov_black++;                              /* (no player: the movie stays black) */
     mov_reset();
     GUEST_FN(ff12_movie_start)(c);
 }
@@ -461,6 +478,8 @@ static void fm_take(uint64_t dispfb, int W, int H)
     fm_prev = rgb;
 }
 static char shot_tag[32];                         /* --shottag T: shot_<T>_<frame>.ppm (runs of one queue keep apart) */
+int ff12_fmv_display(uintptr_t *tex);             /* (vita/ff12_fmv.c) */
+int ff12_fmv_rgb(uint8_t *rgb, int W, int H);
 int ff12_gpu_display_rgb(uint64_t dispfb, uint8_t *rgb, int w, int h);
 static void shot_take(uint64_t dispfb, int W, int H)
 {
@@ -474,7 +493,8 @@ static void shot_take(uint64_t dispfb, int W, int H)
         int hl = snprintf(hdr, sizeof hdr, "P6\n%d %d\n255\n", W, H);
         uint8_t *buf = malloc((size_t)hl + (size_t)W * H * 3), *rgb = buf + hl;
         if (!buf) return;
-        if (ff12_gpu_display_rgb(dispfb, rgb, W, H)) {   /* (through hle_plat_write_file: --netlog sends it to the PC) */
+        if (ff12_fmv_rgb(rgb, W, H) || ff12_gpu_display_rgb(dispfb, rgb, W, H)) {   /* (through hle_plat_write_file:
+                                                      --netlog sends it to the PC; a movie's own picture while shown) */
             char p[96];
             snprintf(p, sizeof p, "shot_%s%s%06lld", shot_tag, shot_tag[0] ? "_" : "", asked);
             memcpy(buf, hdr, (size_t)hl);
@@ -510,11 +530,15 @@ static int display_tex(uintptr_t *tex, float uv[4])
         W = dw / magh;
         H = dh > 600 ? dh / 2 : dh;
     }
+    int r = W > 0 && ff12_gpu_display_tex(dispfb, W, H, tex, uv);
 #ifdef HLE_VITA
-    if (shot_n) shot_take(dispfb, W, H);           /* (--shot) */
+    uintptr_t mtex = 0;                            /* --fmv: a movie's picture (vita/ff12_fmv.c) instead of the game's */
+    int fmv = ff12_fmv_opt > 0 && ff12_fmv_display(&mtex);
+    if (shot_n) shot_take(dispfb, W, H);           /* (--shot; a movie's picture while one is shown) */
     if (fm_f0 >= 0) fm_take(dispfb, W, H);         /* (--flickmon) */
+    if (fmv) { *tex = mtex; uv[0] = uv[1] = 0.0f; uv[2] = uv[3] = 1.0f; return 1; }
 #endif
-    return W > 0 && ff12_gpu_display_tex(dispfb, W, H, tex, uv);
+    return r;
 }
 
 /* the picture the GS shows now, RGB (the Vita platform puts it on the screen); 0 = none yet. The first call turns
@@ -718,6 +742,7 @@ void hle_pack_gfx(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n)
 }
 static void pack_gfx(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n)
 {
+    if (ff12_pinkfb) ff12_pink_pend = 0;           /* (--pinkfb: a mark is for this transfer alone) */
     if (ff12_cchar3b_pend) {                       /* (--cchar3b: a compacted chunk's marker; its record's put) */
         int took;
         EEP_SUB(EEP_S_GFXQ);
@@ -766,6 +791,7 @@ static void pack_gfx(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n
         }
     }
 #endif
+    if (ff12_pinkfb) ff12_pink_this = (uint8_t)ff12_pink_xfer(ch, tag);   /* (--pinkfb: this transfer is in a marked chain) */
     if (ch != 0 && ff12_gfxq_on && ff12_gfxq_put) {
         int put;
         EEP_SUB(EEP_S_GFXQ);
@@ -779,10 +805,12 @@ static void pack_gfx(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n
     if (ser) ff12_chunk_cur(ser, data, 16 * n);
     ff12_eep_sub = EEP_S_GFXDO;
     if (ch != 0 && !tag && hle_pack_gfx_ref && ff12_texgen_on()) ff12_tg_rseq = ff12_tg_now();   /* (--texgen: REF'd, read now) */
+    if (ff12_pinkfb && ch == 1) ff12_pink_set_v(ff12_pink_this);
     if (ch != 0) ICW(ff12_ic_all, ff12_ic_n_all, ff12_gfx_do(ch, tag, data, n, hle_frame));   /* (host FF12_ICOUNT) */
     else ICW(ff12_ic_vif0, ff12_ic_n_vif0, ff12_gfx_do(ch, tag, data, n, hle_frame));   /* (VIF0: the game's thread) */
     ff12_tg_rseq = 0;
     if (ser) ff12_chunk_cur(0, NULL, 0);
+    if (ff12_pinkfb && ch == 1) ff12_pink_set_v(0);
     EEP_SUB_END();
 }
 
@@ -1689,6 +1717,11 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     if (!strcmp(argv[*i], "--dofrt") && *i + 1 < argc) { extern int ff12_dofrt; ff12_dofrt = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--texfilt") && *i + 1 < argc) { extern int ff12_texfilt; ff12_texfilt = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--loudfb") && *i + 1 < argc) { ff12_loudfb = atoi(argv[++*i]); return 1; }   /* (ff12_loudfb.c) */
+#ifdef HLE_VITA
+    if (!strcmp(argv[*i], "--fmv") && *i + 1 < argc) { ff12_fmv_opt = atoi(argv[++*i]); return 1; }   /* (vita/ff12_fmv.c) */
+    if (!strcmp(argv[*i], "--fmvfmt") && *i + 1 < argc) { extern int ff12_fmv_fmt; ff12_fmv_fmt = atoi(argv[++*i]); return 1; }
+#endif
+    if (!strcmp(argv[*i], "--pinkfb") && *i + 1 < argc) { ff12_pinkfb = atoi(argv[++*i]); return 1; }   /* (ff12_loudfb.h: 1 GPU layer, 2 original ran) */
     if (!strcmp(argv[*i], "--uifam2") && *i + 1 < argc) { extern int ff12_uifam2; ff12_uifam2 = atoi(argv[++*i]); return 1; }   /* (ff12_ui.c) */
     if (!strcmp(argv[*i], "--uicull") && *i + 1 < argc) { extern int ff12_uicull; ff12_uicull = atoi(argv[++*i]); return 1; }   /* (ff12_gpu.c) */
     if (!strcmp(argv[*i], "--direct0") && *i + 1 < argc) { extern int ff12_direct0; ff12_direct0 = atoi(argv[++*i]); return 1; }   /* (ff12_vif1.c) */
@@ -1821,6 +1854,7 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
        batches inside the scissor left out; REPEAT by the sampler (ff12_gpu.c) */
     if (!strcmp(argv[*i], "--envate") && *i + 1 < argc) { extern int ff12_envate; ff12_envate = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--envsc") && *i + 1 < argc) { extern int ff12_envsc; ff12_envsc = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--nglow") && *i + 1 < argc) { extern int ff12_nglow_opt; ff12_nglow_opt = atoi(argv[++*i]); return 1; }   /* (glow1, ff12_nenv.c) */
     if (!strcmp(argv[*i], "--envsub") && *i + 1 < argc) { extern int ff12_envsub; ff12_envsub = atoi(argv[++*i]); return 1; }   /* (crowd3, ff12_gpu.c) */
     if (!strcmp(argv[*i], "--hrep") && *i + 1 < argc) { extern int ff12_hrep; ff12_hrep = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--nchar") && *i + 1 < argc) { extern int ff12_nchar_opt; ff12_nchar_opt = atoi(argv[++*i]); return 1; }
