@@ -8331,6 +8331,9 @@ int ff12_gpu_pending_overlaps_box(uint32_t page, int npages, int *why)
     if (po_hit) *why = 3;
     return po_hit;
 }
+/* (--texloop, ff12_gs.c gif_fast_tex) a batch is queued; ff12_gpu_soft_boundary would leave everything as it is */
+int ff12_gpu_pending_any(void) { return nbv || nnv; }
+int ff12_gpu_soft_noop(void) { return (!nbv && !nnv) || !two_pass_ord(&bkey); }
 /* the queued batch stays queued over a CLUT load that changed nothing (after ff12_gpu_pending_overlaps said 0) */
 void ff12_gpu_soft_boundary(void)
 {
@@ -10719,6 +10722,7 @@ void ff12_gpu_stats(void)
             (unsigned long long)dst_st[1], (unsigned long long)dst_st[2], (unsigned long long)dst_st[3],
             (unsigned long long)dst_st[4], (unsigned long long)dst_st[5]);
     ff12_gpu_e4_report();
+    { extern void gs_texloop_report(void); gs_texloop_report(); }
     if (cnt_date || cnt_fba)
         LOG("GPU destination alpha: draws with DATE %llu, with FBA %llu (MSB not set %llu)\n", (unsigned long long)cnt_date,
             (unsigned long long)cnt_fba, (unsigned long long)cnt_fba_skip);

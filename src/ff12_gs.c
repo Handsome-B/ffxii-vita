@@ -2868,6 +2868,11 @@ uint64_t gs_ui_st[16];                             /* packets taken, tags taken,
                                                       (format, a queued batch, no name), runs settled for their target,
                                                       loads owed by page epochs */
 static void clut_load(uint64_t tex0);
+/* --texloop (dissolve 2026-11-03; ff12_defaults.h): the last CLUT load's TEX0, whether loading it again changes
+   nothing while GS memory at its CBP is unchanged (tl_ok), and the CLUT buffer's version it left (tl_ver) */
+static uint64_t tl_tex0;
+static int tl_ok;
+static uint32_t tl_ver;
 static int ui_clut_defer(uint64_t tex0)
 {
     uint32_t cbp = (uint32_t)(tex0 >> 37) & 0x3FFF;
@@ -3010,9 +3015,11 @@ static void clut_load(uint64_t tex0)
     uint32_t cld = (uint32_t)(tex0 >> 61) & 7, cbp = (uint32_t)(tex0 >> 37) & 0x3FFF;
     int psm = (int)((tex0 >> 20) & 63), cpsm = (int)((tex0 >> 51) & 15), csm = (int)((tex0 >> 55) & 1);
     int csa = (int)((tex0 >> 56) & 31);
+    tl_tex0 = tex0;                                /* (--texloop: this load's outcome, below) */
+    tl_ok = 0;
     if (!ui_force) {                               /* (--uinative: an owed load done now - it was due then) */
-        if (cld == 0) return;
-        if ((cld == 4 || cld == 5) && clut_tex0_cbp == cbp) return;
+        if (cld == 0) { tl_ok = 1; tl_ver = gs_clut_ver; return; }
+        if ((cld == 4 || cld == 5) && clut_tex0_cbp == cbp) { tl_ok = 1; tl_ver = gs_clut_ver; return; }
     }
     clut_tex0_cbp = cbp;
     if (ui_defer && ui_clut_defer(tex0)) return;   /* --uinative: owed (its palette by name), else after the owed ones */
@@ -3268,6 +3275,10 @@ have:;
         clf_key[k] = ckey;
         clf_ver[k] = gs_clut_ver;
     }
+    /* (--texloop: the same load again, with GS memory there unchanged, leaves everything as this one did - when this
+       one read plain memory: CSM1, no GPU-held entries, no --uinative owed loads, not the debug checks) */
+    tl_ok = !csm && !gpu && !gold && !noread && !ui_defer && !gs_ui_nowe && gs_dofchk <= 0 && ff12_gpu_on;
+    tl_ver = gs_clut_ver;
 }
 
 /* ------------------------------------------------------------------ vertices and primitives */
@@ -4090,9 +4101,49 @@ void gs_e4_rec(const void *rec)
     if (ff12_gpu_on) ff12_gpu_e4_end();
 }
 
+static int gif_fast_tex(const uint8_t *mem, uint32_t *qw, uint32_t nloop, uint32_t nreg, const uint8_t *rl, uint32_t pre,
+                        uint64_t prim);
+/* --texloop N (host FF12_TEXLOOP; default ff12_defaults.h; dissolve 2026-11-03): a packed tag whose loops also write
+   TEX0_1 / TEX0_2 (a sprite per loop, each with its own TEX0 and CLUT load: the title / new-game dissolve's 1,200
+   smoke sprites a frame, program 91fd67ac, wrote the same TEX0 with CLD 1 before every sprite) goes through the fast
+   path too. Each TEX0 is written in order (the vertices before it drawn first, the strip carried over); a TEX0 equal
+   to the register, after a load in this packet whose outcome was plain (tl_ok), is the same load again: GS memory at
+   its CBP is unchanged when the queued batch cannot draw on those pages (the load's own flush rule,
+   ff12_gpu_pending_overlaps) and its soft boundary does nothing (ff12_gpu_soft_noop) - then the write changes nothing
+   and is left out, so the packet's sprites become one run. 0: such tags take the general path (a register at a time,
+   a GPU draw per triangle, a CLUT load per sprite). Exact. */
+int ff12_texloop = -1;
+uint64_t gs_tl[6];                                 /* packets, TEX0 writes done, left out (the same load), decided no:
+                                                      the batch may draw on the CLUT's pages / soft boundary, no batch */
+static int texloop_on(void)
+{
+    if (ff12_texloop < 0) { const char *e = getenv("FF12_TEXLOOP"); ff12_texloop = e ? atoi(e) : FF12_DEF_TEXLOOP; }
+#ifdef HLE_VITA
+    if (ff12_texloop <= 0) ff12_texloop = 1;       /* (the Vita: the fast path only - no per-register path for these tags) */
+#endif
+    return ff12_texloop > 0;
+}
+#ifndef HLE_VITA
+static struct { uint64_t prog, pk, left; } tl_by[16];   /* (host: by VU1 program, the report) */
+#endif
+void gs_texloop_report(void)
+{
+    if (!gs_tl[0]) return;
+    LOG("TEXLOOP (--texloop %d): packets %llu, TEX0 writes done %llu, left out as the same load %llu; kept: the batch may "
+        "draw on the CLUT's pages %llu, soft boundary %llu, no batch %llu\n", ff12_texloop, (unsigned long long)gs_tl[0],
+        (unsigned long long)gs_tl[1], (unsigned long long)gs_tl[2], (unsigned long long)gs_tl[3],
+        (unsigned long long)gs_tl[4], (unsigned long long)gs_tl[5]);
+#ifndef HLE_VITA
+    for (int i = 0; i < 16 && tl_by[i].pk; i++)
+        LOG("TEXLOOP   program %016llx: packets %llu, loads left out %llu\n", (unsigned long long)tl_by[i].prog,
+            (unsigned long long)tl_by[i].pk, (unsigned long long)tl_by[i].left);
+#endif
+}
+
 /* PATH1 fast path, any packed layout of ST / RGBAQ / UV / XYZF2 / XYZ2 (one or more XYZ a loop) for triangles: the
    registers as gif_qword would set them, a vertex at each XYZ (as vertex_kick builds it), drawn as one run; the GS
-   registers are left as the general path leaves them. 0 = not such a tag (FF12_GIFFAST=1: only ST RGBAQ XYZF2). */
+   registers are left as the general path leaves them. 0 = not such a tag (FF12_GIFFAST=1: only ST RGBAQ XYZF2).
+   --texloop: TEX0_1 / TEX0_2 in the loops as well (above). */
 static int gif_fast_any(const uint8_t *mem, uint32_t *qw, uint64_t lo, uint64_t hi)
 {
     static int lvl = -1;
@@ -4101,9 +4152,10 @@ static int gif_fast_any(const uint8_t *mem, uint32_t *qw, uint64_t lo, uint64_t 
     uint32_t nloop = (uint32_t)(lo & 0x7FFF), pre = (uint32_t)(lo >> 46) & 1, nreg = (uint32_t)(lo >> 60) & 15;
     if (!nreg) nreg = 16;
     uint8_t rl[16];
-    uint32_t nxyz = 0;
+    uint32_t nxyz = 0, ntex = 0;
     for (uint32_t j = 0; j < nreg; j++) {
         rl[j] = (uint8_t)((hi >> (4 * j)) & 15);
+        if ((rl[j] == 6 || rl[j] == 7) && texloop_on()) { ntex++; continue; }
         if (rl[j] < 1 || rl[j] > 5) return 0;
         nxyz += rl[j] >= 4;
     }
@@ -4111,6 +4163,7 @@ static int gif_fast_any(const uint8_t *mem, uint32_t *qw, uint64_t lo, uint64_t 
     uint64_t prim = pre ? (lo >> 47) & 0x7FF : gs_regs.prim;
     uint32_t type = (uint32_t)prim & 7;
     if (type < 3 || type > 5 || (!pre && vn != 0)) return 0;
+    if (ntex) return gif_fast_tex(mem, qw, nloop, nreg, rl, pre, prim);
     int ctxt = (gs_regs.prmodecont & 1) ? (int)((prim >> 9) & 1) : (int)((gs_regs.prmode >> 9) & 1);
     int32_t ox = (int32_t)(gs_regs.xyoffset[ctxt] & 0xFFFF), oy = (int32_t)((gs_regs.xyoffset[ctxt] >> 32) & 0xFFFF);
     static GsVertex gv[1024];
@@ -4155,6 +4208,122 @@ static int gif_fast_any(const uint8_t *mem, uint32_t *qw, uint64_t lo, uint64_t 
         }
     gs_stats[1]++;
     gs_native_tris(prim, (int)pre, gv, nv, any_adc ? adc : NULL);
+    gs_regs.st = (uint64_t)s0 | ((uint64_t)t0 << 32);              /* the registers as the general path leaves them */
+    memcpy(&gs_regs.q, &qr, 4);
+    gs_regs.rgbaq = rgbaq;
+    gs_regs.uv = uv;
+    gs_regs.fog = fog;
+    gs_xyz_cur = xyz;
+    gs_z_cur = z;
+    *qw += 1 + nloop * nreg;
+    return 1;
+}
+
+/* --texloop: gif_fast_any's loop with TEX0 writes among the registers (the tag checked there: triangles, PRE or an
+   empty queue). The vertices since the last TEX0 written go to gs_native_tris as a part, the GS queue's vertices
+   (gs_native_tris leaves them in vq) carried in front of the next part with their triangles already drawn, so the
+   strip / fan / list goes on as the kicks would continue it. */
+static int gif_fast_tex(const uint8_t *mem, uint32_t *qw, uint32_t nloop, uint32_t nreg, const uint8_t *rl, uint32_t pre,
+                        uint64_t prim)
+{
+    extern int ff12_gpu_pending_overlaps(uint32_t page, int npages);
+    extern int ff12_gpu_soft_noop(void);
+    extern int ff12_gpu_pending_any(void);
+    if (pre) { gs_regs.prim = prim; vn = 0; }     /* (the tag's PRE, as gif_qword writes it) */
+    int ctxt = (gs_regs.prmodecont & 1) ? (int)((prim >> 9) & 1) : (int)((gs_regs.prmode >> 9) & 1);
+    int32_t ox = (int32_t)(gs_regs.xyoffset[ctxt] & 0xFFFF), oy = (int32_t)((gs_regs.xyoffset[ctxt] >> 32) & 0xFFFF);
+    static GsVertex gv[1024 + 4];
+    static uint8_t adc[1024 + 4];
+    int nv = 0, any_adc = 0, ndone = 0, dec = -1; /* dec: the same load again may be left out (-1: not decided) */
+    uint32_t s0 = (uint32_t)gs_regs.st, t0 = (uint32_t)(gs_regs.st >> 32), qr;
+    memcpy(&qr, &gs_regs.q, 4);
+    uint64_t rgbaq = gs_regs.rgbaq, uv = gs_regs.uv, fog = gs_regs.fog, xyz = gs_xyz_cur;
+    uint32_t z = gs_z_cur;
+    uint32_t base = *qw + 1;
+    gs_tl[0]++;
+#ifndef HLE_VITA
+    int bi = 0;
+    while (bi < 15 && tl_by[bi].pk && tl_by[bi].prog != ff12_cur_prog) bi++;
+    tl_by[bi].prog = ff12_cur_prog;
+    tl_by[bi].pk++;
+#endif
+    /* the part since the last TEX0 (gv[0 .. nv), its first ncar vertices the queue carried in) to the GS model */
+    int ncar = 0;
+#define TL_PART()                                                                                                    \
+    do {                                                                                                             \
+        if (nv > ncar) {                                                                                             \
+            gs_native_tris(prim, 0, gv, nv, any_adc ? adc : NULL);                                                   \
+            for (int c_ = 0; c_ < vn; c_++) { gv[c_] = vq[c_]; adc[c_] = 0; }                                         \
+            nv = ncar = vn;                                                                                          \
+            any_adc = 0;                                                                                             \
+        }                                                                                                            \
+    } while (0)
+    for (int c_ = 0; c_ < vn; c_++) { gv[c_] = vq[c_]; adc[c_] = 0; }   /* (the queue as the tag found it: none if PRE) */
+    nv = ncar = vn;
+    for (uint32_t i = 0; i < nloop; i++)
+        for (uint32_t j = 0; j < nreg; j++, base++) {
+            uint32_t w[4];
+            memcpy(w, mem + 16 * (base & 0x3FF), 16);
+            switch (rl[j]) {
+            case 1:
+                rgbaq = (uint64_t)(w[0] & 255) | ((uint64_t)(w[1] & 255) << 8) | ((uint64_t)(w[2] & 255) << 16) |
+                        ((uint64_t)(w[3] & 255) << 24) | ((uint64_t)qr << 32);
+                break;
+            case 2: s0 = w[0]; t0 = w[1]; qr = w[2]; rgbaq = (rgbaq & 0xFFFFFFFFull) | ((uint64_t)w[2] << 32); break;
+            case 3: uv = (uint64_t)(w[0] & 0x3FFF) | ((uint64_t)(w[1] & 0x3FFF) << 16); break;
+            case 6: case 7: {
+                uint64_t t;
+                memcpy(&t, w, 8);
+                int k = rl[j] - 6;
+                if (ndone && t == gs_regs.tex0[k] && t == tl_tex0 && tl_ok && tl_ver == gs_clut_ver && dec != 0) {
+                    if (dec < 0) {                 /* (once a packet: the batch in this state is queued now) */
+                        TL_PART();
+                        uint32_t cld = (uint32_t)(t >> 61) & 7, cbp = (uint32_t)(t >> 37) & 0x3FFF;
+                        if (cld == 0 || ((cld == 4 || cld == 5) && clut_tex0_cbp == cbp)) dec = 1;
+                        else if (!ff12_gpu_pending_any()) { dec = 0; gs_tl[5]++; }
+                        else if (ff12_gpu_pending_overlaps(cbp >> 5, 2)) { dec = 0; gs_tl[3]++; }
+                        else if (!ff12_gpu_soft_noop()) { dec = 0; gs_tl[4]++; }
+                        else dec = 1;
+                    }
+                    if (dec > 0) {
+                        gs_tl[2]++;
+#ifndef HLE_VITA
+                        tl_by[bi].left++;
+#endif
+                        break;
+                    }
+                }
+                TL_PART();                         /* the write itself, in order (a CLUT load when CLD asks) */
+                reg_write(6 + k, t);
+                ndone++;
+                gs_tl[1]++;
+                if (dec == 0) dec = -1;            /* (the next equal one decided again) */
+                break;
+            }
+            default: {
+                xyz = (uint64_t)(w[0] & 0xFFFF) | ((uint64_t)(w[1] & 0xFFFF) << 16);
+                if (rl[j] == 4) { z = (w[2] >> 4) & 0xFFFFFF; fog = (w[3] >> 4) & 0xFF; }
+                else z = w[2];
+                GsVertex *g = &gv[nv];
+                uint32_t qq = (uint32_t)(rgbaq >> 32);
+                memcpy(&g->s, &s0, 4);
+                memcpy(&g->t, &t0, 4);
+                memcpy(&g->q, &qq, 4);
+                g->r = (uint8_t)rgbaq; g->g = (uint8_t)(rgbaq >> 8); g->b = (uint8_t)(rgbaq >> 16); g->a = (uint8_t)(rgbaq >> 24);
+                g->u = (uint16_t)(uv & 0x3FFF); g->v = (uint16_t)((uv >> 16) & 0x3FFF);
+                g->f = (uint8_t)fog;
+                g->x = (int32_t)(w[0] & 0xFFFF) - ox;
+                g->y = (int32_t)(w[1] & 0xFFFF) - oy;
+                g->z = z;
+                adc[nv] = (uint8_t)((w[3] >> 15) & 1);
+                any_adc |= adc[nv];
+                nv++;
+            }
+            }
+        }
+    gs_stats[1]++;
+    if (nv > ncar) gs_native_tris(prim, 0, gv, nv, any_adc ? adc : NULL);
+#undef TL_PART
     gs_regs.st = (uint64_t)s0 | ((uint64_t)t0 << 32);              /* the registers as the general path leaves them */
     memcpy(&gs_regs.q, &qr, 4);
     gs_regs.rgbaq = rgbaq;

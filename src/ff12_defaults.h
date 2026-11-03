@@ -293,5 +293,15 @@
    bit mask: 1 decided in the GPU layer / back-end, 2 decided upstream - the original ran). 0 everywhere by default: the
    picture and the cost are exactly as without it */
 #define FF12_DEF_PINKFB       0
+/* --texloop N FF12_TEXLOOP (dissolve 2026-11-03, ff12_gs.c gif_fast_tex): PATH1 packed tags that write TEX0 in their
+   loops (a sprite per loop) take the fast path, a TEX0 equal to the last that would load the same CLUT again left out
+   (exact): the title / new-game dissolve's smoke sprites become one run a packet instead of a register at a time, a
+   draw per triangle and a CLUT load per sprite. 0: the general path (host only; the Vita takes 0 as 1). Device g5
+   f2000-2400 (the dissolve): 49.9 -> 81.9 % (3 + 3 runs, same eboot) */
+#ifdef HLE_VITA
+#define FF12_DEF_TEXLOOP      1
+#else
+#define FF12_DEF_TEXLOOP      0
+#endif
 
 #endif
