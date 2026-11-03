@@ -1072,7 +1072,7 @@ static void draw_any(const BeDraw *d, const Vtx *v, int n, const VtxN *vn, const
             } else glUniform4fv(u_atest, 1, d->atest);
             for (int k = 0; k < dnsub; k++) {
                 const BeCharSub *s = &dsub[k];
-                if (!s->ni || s->nmat <= 0 || s->nmat > BE_CHAR_MAXMAT) continue;
+                if (!s->ni || s->nmat <= 0 || s->nmat > BE_CHAR_MAXMAT || (!s->gi && !ix32)) continue;
                 glUniform4fv(uc_skin, 1, s->skin);
                 glUniform4fv(uc_clip, 1, s->clip);
                 glUniform4fv(uc_pal, 4 * s->nmat, s->pal);
@@ -1082,7 +1082,7 @@ static void draw_any(const BeDraw *d, const Vtx *v, int n, const VtxN *vn, const
                     glFrontFace(GL_CCW);
                     glCullFace(s->cull == 1 ? GL_FRONT : GL_BACK);
                 }
-                glDrawElements(GL_TRIANGLES, (GLsizei)s->ni, GL_UNSIGNED_INT, ix32 + s->i0);
+                glDrawElements(GL_TRIANGLES, (GLsizei)s->ni, GL_UNSIGNED_INT, s->gi ? s->gi : ix32 + s->i0);
                 if (s->cull) glDisable(GL_CULL_FACE);
             }
         }

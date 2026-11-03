@@ -62,6 +62,9 @@ typedef struct {                                   /* one chunk's pass inside a 
                                                       (0, x) (0, y) (0, z) in GS screen coordinates (x / w, y / w, z / w + the
                                                       depth offset) is not drawn (the GPU clips it to nothing: Vita CLP0,
                                                       OpenGL ES a discard); w 0 = all drawn */
+    const uint32_t *gi;                            /* --charbatch 1: the chunk's indices (absolute arena vertex numbers, ni
+                                                      of them) in the character memory (be_char_mem: the GPU reads them
+                                                      there, no copy; i0 unused); NULL: in the batch's index list at i0 */
 } BeCharSub;
 
 typedef struct BeTex BeTex;                        /* a sampled texture */
@@ -211,7 +214,8 @@ void be_static_reset(void);
 void be_draw_native_s(const BeDraw *d, const BeNative *u, const VtxN *v, int nv, const uint32_t *idx, int ni);
 /* --cchar (ff12_cchar.h): the character arena (as the static one: be_char_mem once, be_char_reset before writing over
    vertices drawn before) and its draws: the batch's BeDraw and render mode 2 uniforms for all sub-draws, each with its
-   palette and skin parameters; idx: ni absolute arena vertex numbers (u32), the sub-draws' ranges in it */
+   palette and skin parameters; idx: absolute arena vertex numbers (u32), the sub-draws' ranges in it (a sub-draw with
+   gi: its own indices in the character memory, none in idx); ni: the sub-draws' indices in all */
 void *be_char_mem(size_t bytes);
 void be_char_reset(void);
 void be_draw_char(const BeDraw *d, const BeNative2 *u, const VtxC *arena, const uint32_t *idx, int ni, const BeCharSub *sub,

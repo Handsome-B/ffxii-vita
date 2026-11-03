@@ -4524,14 +4524,22 @@ static int nkind = 1;                              /* the native batch's shader:
                                                       characters from --cchar's arena (nib32, sub-draws ccs) */
 /* --cchar (ff12_cchar.h): the character arena (be_char_mem), each chunk's triangles as absolute arena vertex numbers;
    a kind-4 batch: its indices in nib32, its sub-draws (a chunk's pass each: index range, palette, skin) */
-typedef struct { uint32_t ni; uint32_t *idx; } CcMeshG;
+typedef struct { uint32_t ni; uint32_t *idx, *gi; } CcMeshG;   /* gi: --charbatch 1, the same indices in the character
+                                                      memory's index part (NULL: no room there) */
 static CcMeshG cc_mesh[CCHAR_MAX_ID];
 static uint8_t *cc_base;
 static size_t cc_bytes;
+/* --charbatch N (agent charbatch; ff12_gpu_be.h BeCharSub.gi, the sceGxm back-end's own uniform blocks): 1 each chunk's
+   indices also written once into the character memory after the vertices (cc_ibytes, filled from the bottom, emptied
+   at the arena's reset as the vertices are), and the sub-draws drawn from there - no copy of a batch's indices into
+   nib32 and then into the GPU's ring each draw; 0 the copies (the A/B switch) */
+int ff12_charbatch = FF12_DEF_CHARBATCH;
+static size_t cc_ibytes, cc_itop;
+static uint64_t cnt_cc_gi, cnt_cc_noroom;
 #define CC_SUB 256
 static BeCharSub ccs[CC_SUB];
 static float ccs_pal[CC_SUB * BE_CHAR_PALAVG * 16];   /* (room checked per record) */
-static int nccs, nccs_pal;
+static int nccs, nccs_pal, nbi_char;                /* (nbi_char: the batch's sub-draw indices, nib32's or not) */
 static uint64_t cnt_cc_def, cnt_cc_reset, cnt_cc_rec, cnt_cc_sub, cnt_cc_miss, cnt_cc_full, cnt_cc_flush;
 /* --cenv (ff12_cenv.h): the environment's cached meshes - their vertices in the back-end's static arena (be_static_mem),
    their triangles' indices here (absolute arena vertex numbers, per batch); a kind-3 batch's indices go to nib32 */
@@ -6924,6 +6932,7 @@ void ff12_gpu_flush(void)
     memcpy(rv_pm, rvb_pm, sizeof rv_pm);
     rvb_reset();
     int native = nnv > 0, nn_v = nnv, nn_i = nni;  /* a native batch instead (never both) */
+    int nn_c = nbi_char;                           /* (--cchar: a kind-4 batch's sub-draw indices, nib32's or not) */
     float es0 = ns0, es1 = ns1, et0 = nt0, et1 = nt1;
     int ea0 = na0, ea1 = na1, eta0 = -1, eta1 = -1;   /* (--envate: the vertex and texture alpha ranges, --envsc: the box) */
     float ebox[8];
@@ -6931,7 +6940,7 @@ void ff12_gpu_flush(void)
     nrange_reset();
     int n_ccs = nccs;                              /* (--cchar: a kind-4 batch's sub-draws) */
     nnv = nni = 0;
-    nccs = nccs_pal = 0;
+    nccs = nccs_pal = 0; nbi_char = 0;
     ns0 = nt0 = 1e30f; ns1 = nt1 = -1e30f;
     const Key *k = &bkey;
     {   /* --texfilt census: this batch's key is the last one's but for TEX1's class (the class alone split them) */
@@ -7529,7 +7538,7 @@ void ff12_gpu_flush(void)
     if (native) {                                  /* clip space: drawn within the scissor */
         if (nkind == 2) be_draw_native2(&d, pun2, nvb2, nn_v, nib, nn_i);
         else if (nkind == 3) be_draw_native_s(&d, pun, (const VtxN *)cs_base, nn_v, nib32, nn_i);
-        else if (nkind == 4) { be_draw_char(&d, pun2, (const VtxC *)cc_base, nib32, nn_i, ccs, n_ccs); cnt_cc_flush++; }
+        else if (nkind == 4) { be_draw_char(&d, pun2, (const VtxC *)cc_base, nib32, nn_c, ccs, n_ccs); cnt_cc_flush++; }
         else if (bv_placed) be_draw_batch(&d, nvb, nn_v, nib, nn_i, pun);
         else be_draw_native(&d, pun, nvb, nn_v, nib, nn_i);
         bb_x0 = bb_y0 = -1e9f;
@@ -8992,7 +9001,7 @@ static void c3b_reset_batch(void)                  /* the batch dropped (as a fl
     ex_s0 = ex_t0 = INFINITY; ex_s1 = ex_t1 = -INFINITY;
     rvb_reset();
     nnv = nni = 0;
-    nccs = nccs_pal = 0;
+    nccs = nccs_pal = 0; nbi_char = 0;
     ns0 = nt0 = 1e30f; ns1 = nt1 = -1e30f;
     bb_x0 = bb_y0 = 1e9f; bb_x1 = bb_y1 = -1e9f;
     sb_on = 0;
@@ -9621,9 +9630,9 @@ static int b2_fast(int why)
     if (nrun) { memcpy(run_end, sg_end, (size_t)nrun * sizeof *run_end); run_end[nrun] = nni; }
     sg_n = 0; sg_nbi = 0;
     int ue = nkind == 3 ? env_runs_take(nrun) : (sg_ue = 0);   /* (--envsub: the runs' own uniforms) */
-    int nn_v = nnv, nn_i = nni, n_ccs = nccs;
+    int nn_v = nnv, nn_i = nni, n_ccs = nccs, nn_c = nbi_char;
     nnv = nni = 0;
-    nccs = nccs_pal = 0;
+    nccs = nccs_pal = 0; nbi_char = 0;
     ns0 = nt0 = 1e30f; ns1 = nt1 = -1e30f;
     int ea0 = na0, ea1 = na1;
     float ebox[8];
@@ -9661,7 +9670,7 @@ static int b2_fast(int why)
     lz_pre(&d);
     if (nkind == 2) be_draw_native2(&d, &nun2, nvb2, nn_v, nib, nn_i);
     else if (nkind == 3) be_draw_native_s(&d, &nun, (const VtxN *)cs_base, nn_v, nib32, nn_i);
-    else if (nkind == 4) { be_draw_char(&d, &nun2, (const VtxC *)cc_base, nib32, nn_i, ccs, n_ccs); cnt_cc_flush++; }
+    else if (nkind == 4) { be_draw_char(&d, &nun2, (const VtxC *)cc_base, nib32, nn_c, ccs, n_ccs); cnt_cc_flush++; }
     else if (bv_placed) be_draw_batch(&d, nvb, nn_v, nib, nn_i, &nun);
     else be_draw_native(&d, &nun, nvb, nn_v, nib, nn_i);
     if (bv_placed) batch_mem();
@@ -9689,21 +9698,94 @@ static int b2_fast(int why)
     return 1;
 }
 static void gpu_b2_native_(const B2Hdr *h, const B2Soft *s, const void *vv, const uint16_t *idx);
+/* --cbdiag 1 (diagnostic, counts only): why character records do not join the queued kind-4 batch, and how many
+   sub-draws have the same uniforms (palette, skin, cull, clip) as the one before them in the batch */
+int ff12_cbdiag = -1;                              /* (-1: host FF12_CBDIAG; Vita --cbdiag) */
+static uint64_t cbd_n[16], cbd_kf[16], cbd_uf[8];
+static void cb_diag(const B2Hdr *h, const CcSub *sb, const float *pal, const Key *k, int go_on, int room)
+{
+    enum { D_REC, D_JOIN, D_NOTQ, D_ROOM, D_KEY, D_KEYONLY, D_U2, D_U2ONLY, D_SUB, D_SAMEPREV, D_SAMEPAL, D_SAMESKIN,
+           D_KEYTEX, D_PASS2 };
+    cbd_n[D_REC]++;
+    if (go_on) cbd_n[D_JOIN]++;
+    else if (nbv || !bkey_ok || nkind != 4) cbd_n[D_NOTQ]++;
+    else {
+        int kd = memcmp(k, &bkey, sizeof *k) != 0, ud = memcmp(&h->u2, &nun2, sizeof nun2) != 0;
+        if (room) cbd_n[D_ROOM]++;
+        if (kd) {
+            cbd_n[D_KEY]++;
+            if (!ud) cbd_n[D_KEYONLY]++;
+            const uint64_t *a = &k->frame, *b = &bkey.frame;
+            int only_tex = 1;
+            for (int f = 0; f < 11; f++) if (a[f] != b[f]) { cbd_kf[f]++; if (f != 4 && f != 5) only_tex = 0; }
+            if (k->prim_bits != bkey.prim_bits) { cbd_kf[11]++; only_tex = 0; }
+            if (k->clut_ver != bkey.clut_ver) cbd_kf[12]++;
+            if (k->ntex != bkey.ntex) cbd_kf[13]++;
+            if (k->kpad != bkey.kpad) { cbd_kf[14]++; only_tex = 0; }
+            if (only_tex && !ud) cbd_n[D_KEYTEX]++;
+        }
+        if (ud) {
+            cbd_n[D_U2]++;
+            if (!kd) cbd_n[D_U2ONLY]++;
+            const BeNative2 *x = &h->u2, *y = &nun2;
+            if (memcmp(x->m, y->m, sizeof x->m)) cbd_uf[0]++;
+            if (memcmp(x->l, y->l, sizeof x->l)) cbd_uf[1]++;
+            if (memcmp(x->k, y->k, sizeof x->k)) cbd_uf[2]++;
+            if (memcmp(x->par, y->par, sizeof x->par)) cbd_uf[3]++;
+            if (memcmp(x->xf, y->xf, sizeof x->xf)) cbd_uf[4]++;
+            if (memcmp(x->env, y->env, sizeof x->env)) cbd_uf[5]++;
+        }
+    }
+    if ((k->test & 1) && ((k->test >> 12) & 3) != 0) cbd_n[D_PASS2]++;
+    for (uint32_t j = 0; j < h->pad[0]; j++) {
+        cbd_n[D_SUB]++;
+        if (!j) continue;
+        const CcSub *a = &sb[j], *b = &sb[j - 1];
+        int sp = (a->nmat & 0xFF) == (b->nmat & 0xFF) && !memcmp(pal + a->pal, pal + b->pal, 64u * (a->nmat & 0xFF));
+        int ss = !memcmp(a->skin, b->skin, sizeof a->skin) && (a->nmat >> 8) == (b->nmat >> 8) &&
+                 !memcmp(a->clip, b->clip, sizeof a->clip);
+        cbd_n[D_SAMEPAL] += (uint64_t)sp;
+        cbd_n[D_SAMESKIN] += (uint64_t)ss;
+        cbd_n[D_SAMEPREV] += (uint64_t)(sp && ss);
+    }
+    if ((cbd_n[D_REC] & 16383) == 0) {
+        LOG("CBDIAG f%llu: records %llu joined %llu, not after a kind-4 batch %llu; refused: room %llu, key %llu (key only %llu, "
+            "TEX0/CLAMP only with the same uniforms %llu), uniforms %llu (uniforms only %llu); alpha test with AFAIL %llu; "
+            "sub-draws %llu: same palette as the one before %llu, same skin/cull/clip %llu, both %llu\n",
+            (unsigned long long)hle_frame, (unsigned long long)cbd_n[D_REC], (unsigned long long)cbd_n[D_JOIN],
+            (unsigned long long)cbd_n[D_NOTQ], (unsigned long long)cbd_n[D_ROOM], (unsigned long long)cbd_n[D_KEY],
+            (unsigned long long)cbd_n[D_KEYONLY], (unsigned long long)cbd_n[D_KEYTEX], (unsigned long long)cbd_n[D_U2],
+            (unsigned long long)cbd_n[D_U2ONLY], (unsigned long long)cbd_n[D_PASS2], (unsigned long long)cbd_n[D_SUB],
+            (unsigned long long)cbd_n[D_SAMEPAL], (unsigned long long)cbd_n[D_SAMESKIN], (unsigned long long)cbd_n[D_SAMEPREV]);
+        static const char *const kn[15] = {"frame", "zbuf", "test", "alpha", "tex0", "clamp", "scissor", "texa", "fba",
+                                           "pabe", "colclamp", "prim", "clut_ver", "ntex", "kpad"};
+        char b[600]; int o = 0;
+        for (int f = 0; f < 15; f++) o += snprintf(b + o, sizeof b - (size_t)o, " %s %llu", kn[f], (unsigned long long)cbd_kf[f]);
+        o += snprintf(b + o, sizeof b - (size_t)o, " | uniforms: m %llu l %llu k %llu par %llu xf %llu env %llu",
+                      (unsigned long long)cbd_uf[0], (unsigned long long)cbd_uf[1], (unsigned long long)cbd_uf[2],
+                      (unsigned long long)cbd_uf[3], (unsigned long long)cbd_uf[4], (unsigned long long)cbd_uf[5]);
+        LOG("CBDIAG   key fields differing:%s\n", b);
+    }
+}
 /* --cchar: a B2 record of kind 4 (ff12_cchar.h): its sub-draws joined to the queued kind-4 batch when the key (raw and
    normalised: no soft boundary inside a character batch), the uniforms and room allow, else that batch drawn first;
    each sub-draw's chunk indices (absolute arena numbers) appended to nib32, its palette kept */
 static void gpu_b2_char(const B2Hdr *h, const uint8_t *p, const Key *k, const Key *kr, const Key *k0)
 {
+    GZ_SCOPE(cb_rec);
     const CcSub *sb = (const CcSub *)p;
     const float *pal = (const float *)(p + h->pad[0] * sizeof(CcSub));
     uint32_t ni = 0;
     for (uint32_t j = 0; j < h->pad[0]; j++) ni += sb[j].ni;
-    int go_on = !(nbv || !bkey_ok || nkind != 4 || nni + (int)ni > 3 * BATCH_V || nccs + (int)h->pad[0] > CC_SUB ||
+    int go_on = !(nbv || !bkey_ok || nkind != 4 || nbi_char + (int)ni > 3 * BATCH_V || nccs + (int)h->pad[0] > CC_SUB ||
                   nccs_pal + (int)h->pad[1] > CC_SUB * BE_CHAR_PALAVG * 16 || memcmp(k, &bkey, sizeof *k) ||
                   memcmp(k0, &bkr, sizeof *k0) || memcmp(&h->u2, &nun2, sizeof nun2));
+    if (ff12_cbdiag < 0) { const char *e = getenv("FF12_CBDIAG"); ff12_cbdiag = e ? atoi(e) : 0; }
+    if (ff12_cbdiag) cb_diag(h, sb, pal, k, go_on, nbi_char + (int)ni > 3 * BATCH_V || nccs + (int)h->pad[0] > CC_SUB ||
+                                                       nccs_pal + (int)h->pad[1] > CC_SUB * BE_CHAR_PALAVG * 16);
     if (!go_on) {
         if ((nbv || nnv) && nkind == 4) tf_split_note(k);   /* (--texfilt's census) */
-        if (nbv || nnv) { fr_cur = FR_B2; cnt_b2_pre++; ff12_gpu_flush(); }
+        if (nbv || nnv) { GZ_SCOPE(cb_fl); fr_cur = FR_B2; cnt_b2_pre++; ff12_gpu_flush(); }
         fr_newkey();
         bkey = *k; bkr = *k0; bkr_gen = kc_gen;
         bkey_ok = 1;
@@ -9716,14 +9798,19 @@ static void gpu_b2_char(const B2Hdr *h, const uint8_t *p, const Key *k, const Ke
         uint32_t nmat = sb[j].nmat & 0xFF;
         if (!m || !m->idx || m->ni != sb[j].ni || nmat < 1 || nmat > BE_CHAR_MAXMAT) { cnt_cc_miss++; continue; }
         BeCharSub *c = &ccs[nccs++];
-        c->i0 = (uint32_t)nni; c->ni = m->ni; c->nmat = (int)nmat; c->cull = (int)(sb[j].nmat >> 8) & 3;
+        c->ni = m->ni; c->nmat = (int)nmat; c->cull = (int)(sb[j].nmat >> 8) & 3;
         memcpy(c->skin, sb[j].skin, sizeof c->skin);
         memcpy(c->clip, sb[j].clip, sizeof c->clip);
         memcpy(ccs_pal + nccs_pal, pal + sb[j].pal, 64u * nmat);
         c->pal = ccs_pal + nccs_pal;
         nccs_pal += 16 * (int)nmat;
-        memcpy(nib32 + nni, m->idx, (size_t)m->ni * 4);
-        nni += (int)m->ni;
+        if (m->gi && ff12_charbatch > 0) { c->gi = m->gi; c->i0 = 0; }   /* (--charbatch: drawn from the character memory) */
+        else {
+            c->gi = NULL; c->i0 = (uint32_t)nni;
+            memcpy(nib32 + nni, m->idx, (size_t)m->ni * 4);
+            nni += (int)m->ni;
+        }
+        nbi_char += m->ni;
         cnt_cc_sub++;
     }
     nnv++;                                         /* (a native batch: nnv > 0; the vertices are the arena's) */
@@ -10176,15 +10263,19 @@ void ff12_gpu_cchar_rec(const void *rec)
         if (nnv && nkind == 4) { fr_cur = FR_OTHER; ff12_gpu_flush(); }
         ff12_gs_ev++;
         if (cc_base) be_char_reset();
-        for (uint32_t k = 0; k < CCHAR_MAX_ID; k++) { free(cc_mesh[k].idx); cc_mesh[k].idx = NULL; cc_mesh[k].ni = 0; }
+        for (uint32_t k = 0; k < CCHAR_MAX_ID; k++) { free(cc_mesh[k].idx); cc_mesh[k].idx = NULL; cc_mesh[k].gi = NULL; cc_mesh[k].ni = 0; }
+        cc_itop = 0;                               /* (--charbatch: the index part emptied with the vertices) */
         cnt_cc_reset++;
         return;
     }
     if (g->kind != CR_CDEF || g->id >= CCHAR_MAX_ID || !ff12_gpu_on) return;
     if (!cc_base) {
         cc_bytes = (size_t)ff12_cchar_mb << 20;
-        cc_base = be_char_mem(cc_bytes);
-        LOG("GPU: --cchar: the character arena %s (%zu MB)\n", cc_base ? "allocated" : "NOT allocated", cc_bytes >> 20);
+        cc_ibytes = ff12_charbatch > 0 ? cc_bytes / 2 : 0;   /* (--charbatch: the chunks' indices after the vertices) */
+        cc_base = be_char_mem(cc_bytes + cc_ibytes);
+        if (!cc_base && cc_ibytes) { cc_ibytes = 0; cc_base = be_char_mem(cc_bytes); }
+        LOG("GPU: --cchar: the character arena %s (%zu MB, indices %zu KB)\n", cc_base ? "allocated" : "NOT allocated",
+            cc_bytes >> 20, cc_ibytes >> 10);
         if (!cc_base) { cc_bytes = 0; cc_dead = 1; }
     }
     if (!cc_base || ((size_t)g->voff + g->nv) * sizeof(VtxC) > cc_bytes) { cnt_cc_full++; return; }
@@ -10197,6 +10288,16 @@ void ff12_gpu_cchar_rec(const void *rec)
     if (!m->idx) { cnt_cc_full++; return; }
     memcpy(cc_base + (size_t)g->voff * sizeof(VtxC), v, (size_t)g->nv * sizeof(VtxC));
     for (uint32_t k = 0; k < g->ni; k++) m->idx[k] = g->voff + ix[k];
+    m->gi = NULL;
+    if (cc_ibytes && g->ni) {                      /* --charbatch: a copy in the character memory, drawn from there */
+        size_t nb = ((size_t)g->ni * 4 + 15) & ~(size_t)15;
+        if (cc_itop + nb <= cc_ibytes) {
+            m->gi = (uint32_t *)(cc_base + cc_bytes + cc_itop);
+            memcpy(m->gi, m->idx, (size_t)g->ni * 4);
+            cc_itop += nb;
+            cnt_cc_gi++;
+        } else cnt_cc_noroom++;
+    }
     cnt_cc_def++;
 }
 
@@ -10376,6 +10477,9 @@ void ff12_gpu_stats(void)
             "%llu, arena full %llu\n", (unsigned long long)cnt_cc_def, (unsigned long long)cnt_cc_reset,
             (unsigned long long)cnt_cc_rec, (unsigned long long)cnt_cc_sub, (unsigned long long)cnt_cc_miss,
             (unsigned long long)cnt_cc_flush, (unsigned long long)cnt_cc_full);
+    if (cnt_cc_gi || cnt_cc_noroom)
+        LOG("GPU --charbatch %d: chunks with their indices in the character memory %llu, no room there %llu (%zu of %zu KB used)\n",
+            ff12_charbatch, (unsigned long long)cnt_cc_gi, (unsigned long long)cnt_cc_noroom, cc_itop >> 10, cc_ibytes >> 10);
     if (cnt_cs_def || cnt_cs_rec)
         LOG("GPU --cenv: meshes defined %llu, resets %llu, kind-3 records %llu, refs missing %llu, arena full %llu\n",
             (unsigned long long)cnt_cs_def, (unsigned long long)cnt_cs_reset, (unsigned long long)cnt_cs_rec,

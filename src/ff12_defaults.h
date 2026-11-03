@@ -271,6 +271,10 @@
 /* --nglow FF12_NGLOW (glow1 2026-11-02): env items with flag bit 7 (VU1 entry 0x300, the lit plain loop: Rabanastre's lamp
    glows) drawn natively by --nenv 1 (lit on the game thread, VU-exact) instead of the original env pass; 0 = as before */
 #define FF12_DEF_NGLOW        1
+/* --charbatch N (charbatch 2026-11-03): the characters' sub-draws drawn from their chunks' indices in the character
+   memory (no copies a batch) and, on sceGxm, from uniform blocks of our own (a sub-draw's vertex block written once for
+   both alpha-test passes, no reserves); 0 = as before (the A/B switch). Exact */
+#define FF12_DEF_CHARBATCH    1
 /* --loudfb N (loudfb, 2026-11-02; ff12_loudfb.h): fallback counters that move show on the Vita's screen in magenta for
    ~5 s and are logged with their frame (LOUDFB lines); 2 lists every counter that is not 0. Display only (no guest
    state). The Vita: 1 (playtesting); the host: 0 */

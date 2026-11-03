@@ -2381,11 +2381,175 @@ static int sq_take(const BeDraw *d, BeRt *r, const void *v, size_t vbytes, const
     cnt_sq_q++;
     return 1;
 }
+/* --charbatch 1 (agent charbatch): a character batch's sub-draws drawn from uniform blocks of our own in the vertex
+   arena instead of the default uniform buffers GXM reserves per draw. A sub-draw's vertex block (the batch's mode-2
+   uniforms from a template made once per batch, its skin / clip and palette) is written once and bound with
+   sceGxmSetVertexDefaultUniformBuffer for both alpha-test passes; the fragment block is written once a pass; neighbours
+   with the same uniforms, cull and program whose indices follow on are one sceGxmDraw; the cull mode is set only when it
+   changes. The same draws, in the same order, with the same uniform values: exact. --charbatch 0: set_uniforms per
+   sub-draw and pass (the A/B switch) */
+extern int ff12_charbatch;                         /* (ff12_gpu.c) */
+static uint64_t cnt_cb[6];                         /* batches, sub-draws, groups (vertex blocks), sceGxmDraws, fragment
+                                                      blocks, batches left to the old path */
+static float cb_tmpl[2][1024];                     /* the batch's vertex block per program form (0 full, 1 small) */
+static int cb_tsz[2] = {-1, -1};                   /* their sizes (bytes; -1: not known yet) */
+static int cb_fsz(const Fs *f)                     /* a fragment program's default block: its last uniform's end (bytes) */
+{
+    const int16_t o[8] = {f->o_tsize, f->o_toff, f->o_mode, f->o_clamp, f->o_atest, f->o_afix, f->o_palon, f->o_sc};
+    static const int nc[8] = {4, 4, 4, 4, 4, 1, 1, 4};
+    int e = 0;
+    for (int i = 0; i < 8; i++) if (o[i] >= 0 && o[i] + nc[i] > e) e = o[i] + nc[i];
+    return e * 4;
+}
+static int cb_ok(const Fs *f, const Fs *f2)
+{
+    if (ff12_charbatch <= 0 || !ff12_gpu_gxmcache || !vfast[5] || (vprog_cs[1] && !vfast[7]) || !f->fast ||
+        (f2 && !f2->fast)) { cnt_cb[5]++; return 0; }
+    if (cb_tsz[0] < 0)
+        for (int k = 0; k < 2; k++) {
+            unsigned s = vsc_progs[k] ? sceGxmProgramGetDefaultUniformBufferSize(vsc_progs[k]) : 0;
+            cb_tsz[k] = s <= sizeof cb_tmpl[k] ? (int)s : 0;
+        }
+    if (!cb_tsz[0] || (vprog_cs[1] && !cb_tsz[1])) { cnt_cb[5]++; return 0; }
+    return 1;
+}
+static void cb_frag(float *fb, const BeDraw *d, const float *atest, const Fs *f)
+{
+    if (f->o_tsize >= 0) UW(fb, f->o_tsize, d->tsize, 4);
+    if (f->o_toff >= 0) UW(fb, f->o_toff, d->toff, 4);
+    if (f->o_mode >= 0) UW(fb, f->o_mode, d->mode, 4);
+    if (f->o_clamp >= 0) UW(fb, f->o_clamp, d->clampr, 4);
+    if (f->o_atest >= 0) UW(fb, f->o_atest, atest, 4);
+    if (f->o_afix >= 0) UW(fb, f->o_afix, &d->afix, 1);
+    if (f->o_palon >= 0) UW(fb, f->o_palon, &d->palon, 1);
+    if (f->o_sc >= 0) {
+        float s[4] = {(float)d->sx, (float)d->sy, (float)(d->sx + d->sw), (float)(d->sy + d->sh)};
+        if (d->sx <= 0 && d->sy <= 0 && d->sx + d->sw >= d->rt->w && d->sy + d->sh >= d->rt->h) s[0] = -1.0f;   /* all */
+        UW(fb, f->o_sc, s, 4);
+    }
+}
+static void cb_vtmpl(int k, const BeDraw *d)       /* form k's template: everything but u_skin, u_clip, u_bpal */
+{
+    float *t = cb_tmpl[k];
+    const int16_t *o = vo_c[k];
+    float sc[2] = {2.0f / (float)d->rt->w, 2.0f / (float)d->rt->h};
+    UW(t, o[0], sc, 2);
+    for (int i = 0; i < 4; i++) UW(t, o[1 + i], du2->m + 4 * i, 4);
+    for (int i = 0; i < 6; i++) UW(t, o[5 + i], du2->l + 4 * i, 4);
+    for (int i = 0; i < 7; i++) UW(t, o[11 + i], du2->k + 4 * i, 4);
+    UW(t, o[18], du2->par, 4);
+    UW(t, o[19], du2->xf, 4);
+    UW(t, o[21], du2->env, 4);
+}
+static int cb_same(const BeCharSub *a, const BeCharSub *b, int wa, int wb)   /* b drawn in a's draw */
+{
+    return wa == wb && a->nmat == b->nmat && a->cull == b->cull &&
+           !memcmp(a->skin, b->skin, sizeof a->skin) && !memcmp(a->clip, b->clip, sizeof a->clip) &&
+           (a->pal == b->pal || !memcmp(a->pal, b->pal, 64u * (unsigned)a->nmat));
+}
+static void cb_draw(const BeDraw *d, const Fs *f, const Fs *f2, SceGxmFragmentProgram *fp, SceGxmFragmentProgram *fp2,
+                    SceGxmFragmentProgram *fpf, SceGxmFragmentProgram *fp2f, const SceGxmTexture *tx,
+                    const SceGxmTexture *tx0, const float *at, int tp, SceGxmDepthFunc df1, SceGxmDepthFunc df2,
+                    SceGxmDepthWriteMode zw, const uint8_t *ixb, int n)
+{
+    static void *gub[256];                         /* a group's vertex block */
+    static const uint8_t *gix[256];                /* its first index */
+    static uint32_t gni[256];
+    static uint8_t gw[256], gcull[256];
+    extern int ff12_ccull_opt;
+    const int small = dr_char;                     /* (the batch's program: 2 small, 1 full) */
+    int ng = 0, tm[2] = {0, 0};
+    const BeCharSub *last = NULL;
+    cnt_cb[0]++;
+    for (int k = 0; k < dr_nsub && ng < 256; k++) {   /* the groups and their vertex blocks */
+        const BeCharSub *sb = &dr_subs[k];
+        if (!sb->ni || sb->nmat <= 0 || sb->nmat > BE_CHAR_MAXMAT || (!sb->gi && (!ixb || sb->i0 + sb->ni > (uint32_t)n))) continue;
+        const uint8_t *sx = sb->gi ? (const uint8_t *)sb->gi : ixb + 4 * (size_t)sb->i0;
+        cnt_cb[1]++;
+        int want = small == 2 && !CC_FULL(sb) ? 2 : 1;
+        if (want == 1 && small == 2 && !fpf) want = 2;   /* (no full fragment program: as the old loop, the small one) */
+        if (ng && cb_same(last, sb, gw[ng - 1], want) && gix[ng - 1] + 4 * (size_t)gni[ng - 1] == sx) {
+            gni[ng - 1] += sb->ni;
+            last = sb;
+            continue;
+        }
+        last = sb;
+        int fk = want - 1;                         /* (the form: 0 full, 1 small) */
+        if (!tm[fk]) { cb_vtmpl(fk, d); tm[fk] = 1; }
+        float *t = cb_tmpl[fk];
+        const int16_t *o = vo_c[fk];
+        UW(t, o[20], sb->skin, 4);
+        if (!fk) UW(t, o[22], sb->clip, 4);
+        int po = vo_cpal[fk], pn = 16 * (fk ? CC_SMALLMAT : BE_CHAR_MAXMAT), tot = cb_tsz[fk] / 4;
+        float *ub = arena_get((size_t)cb_tsz[fk]);
+        if (!ub) break;
+        memcpy(ub, t, (size_t)po * 4);
+        memcpy(ub + po, sb->pal, 64u * (unsigned)sb->nmat);
+        if (po + pn < tot) memcpy(ub + po + pn, t + po + pn, (size_t)(tot - po - pn) * 4);
+        gub[ng] = ub; gix[ng] = sx; gni[ng] = sb->ni; gw[ng] = (uint8_t)want; gcull[ng] = (uint8_t)sb->cull;
+        ng++;
+        cnt_cb[2]++;
+    }
+    int cull = 0;
+    for (int pass = 0; pass < (fp2 ? 2 : 1); pass++) {
+        const Fs *ff = pass ? f2 : f;
+        if (dr_char != small) {                    /* (the batch's program again after a full one) */
+            dr_char = small;
+            sceGxmSetVertexProgram(CTX, vprog_cs[small - 1]);
+            vp_cur = small == 2 ? 8 : 6;
+        }
+        if (pass) {
+            gc_fp(fp2);
+            if (tp == 8) gc_depth(SCE_GXM_DEPTH_FUNC_NEVER, d->pass2 != 1 ? SCE_GXM_DEPTH_WRITE_DISABLED : zw);
+            else if (df2 != df1) gc_depth(df2, d->pass2 != 1 ? SCE_GXM_DEPTH_WRITE_DISABLED : zw);   /* (--twopass2 1) */
+            else if (d->pass2 != 1) gc_dwrite(SCE_GXM_DEPTH_WRITE_DISABLED);
+        } else gc_fp(fp);
+        if (ff->s_tex >= 0) gc_tex((unsigned)ff->s_tex, is_uber(ff) ? tx0 : tx);
+        if (ff->s_pal >= 0) gc_tex((unsigned)ff->s_pal, d->pal ? &d->pal->tex : &dummy_tex);
+        gpal_bind(d, ff);
+        int fsz = cb_fsz(ff);
+        float *fb = fsz ? arena_get((size_t)fsz) : NULL;
+        if (fsz && !fb) break;
+        if (fb) { cb_frag(fb, d, pass ? at : d->atest, ff); cnt_cb[4]++; }
+        for (int g = 0; g < ng; g++) {
+            int want = gw[g];
+            if (want != dr_char) {                 /* (the full / small program for this one) */
+                dr_char = want;
+                sceGxmSetVertexProgram(CTX, vprog_cs[want - 1]);
+                vp_cur = want == 2 ? 8 : 6;
+                gc_fp(want == 2 ? (pass ? fp2 : fp) : (pass ? fp2f : fpf));
+            }
+            if (want == 1) cnt_cc_full++;
+            if (gcull[g] != cull) {                /* (--nchar 3: window coordinates are GS coordinates, y down: a positive
+                                                      shoelace area is clockwise on the screen; --ccull 2 the other way) */
+                cull = gcull[g];
+                int cw = (cull == 1) ^ (ff12_ccull_opt == 2);
+                sceGxmSetCullMode(CTX, !cull ? SCE_GXM_CULL_NONE : cw ? SCE_GXM_CULL_CW : SCE_GXM_CULL_CCW);
+            }
+            sceGxmSetVertexDefaultUniformBuffer(CTX, gub[g]);
+            if (fb) sceGxmSetFragmentDefaultUniformBuffer(CTX, fb);
+            if (!ff12_gpu_null) {
+                uint64_t bt = bx_t0();
+                sceGxmDraw(CTX, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U32, gix[g], gni[g]);
+                bx_add(1, bt);
+            }
+            cnt_cb[3]++;
+            dr_n++;
+            se_draws++;
+        }
+    }
+    if (cull) sceGxmSetCullMode(CTX, SCE_GXM_CULL_NONE);
+}
+/* (--gsprof 1, debug: a character batch's setup in draw_any_ as zones cb_s0..3) */
+static int cbz_slot[4] = {-1, -1, -1, -1}, cbz_prev = -1;
+#define CBZ(i, name) do { if (dr_char && ff12_gz_on) { if (cbz_prev >= 0) ff12_gz_end(&cbz_prev); cbz_prev = ff12_gz_enter(&cbz_slot[i], name); } } while (0)
+#define CBZ_END() do { if (cbz_prev >= 0) { ff12_gz_end(&cbz_prev); cbz_prev = -1; } } while (0)
 static void draw_any(const BeDraw *d, const void *v, size_t vbytes, const uint16_t *idx, int n, const BeNative *u,
                      int placed)
 {
     uint64_t bt = bx_t0();
     draw_any_(d, v, vbytes, idx, n, u, placed);
+    CBZ_END();
     bx_add(0, bt);
 }
 static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint16_t *idx, int n, const BeNative *u,
@@ -2400,6 +2564,7 @@ static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint1
     }
     BeRt *r = d->rt;
     if (!r || n <= 0) return;
+    CBZ(0, "cb_s0");
     if (!u && !du2 && n > SEQ_N) n = SEQ_N;
     BeDraw tf4d;                                   /* --tf4: REPEAT axes proven not to wrap, clamped (the sampler's) */
     if (d->filt && ff12_tf4_on()) {                /* --tf4: only draws that would take the 4 taps (the proof and the row
@@ -2446,6 +2611,7 @@ static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint1
     if (idx && nrun == 1) memcpy(id, idx, (size_t)n * esz);
     scene_begin(r, d->zb);
     if (srt != r) return;
+    CBZ(1, "cb_s1");
     if (ff12_rclip > 0) {                          /* --rclip: the scissor as the region clip, or the whole target */
         int c[4] = {0, 0, r->w, r->h};
         if (rclip_ok(d)) {
@@ -2529,6 +2695,7 @@ static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint1
         f = fn;
     }
     SceGxmFragmentProgram *fp = fprog(d, d->cmask, f, native, rd);
+    CBZ(2, "cb_s2");
     SceGxmFragmentProgram *fpf = dr_char && dr_cmix ? fprog(d, d->cmask, f, 6, rd) : NULL, *fp2f = NULL;   /* (--cchar: the full
                                                       program's, for the sub-draws that need it) */
     const SceGxmTexture *tx0 = tx;                 /* (the texture as the uber shader samples it) */
@@ -2604,6 +2771,7 @@ static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint1
             }
         }
     }
+    CBZ(3, "cb_s3");
     {   /* --drawlog F0:F1 (debug, flick): the draws sampling a 1024 x 1024 texture, presents F0..F1 */
         extern long long ff12_dl_f0, ff12_dl_f1;
         extern uint64_t ff12_present_frame;
@@ -2665,7 +2833,12 @@ static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint1
     if (d->pal) d->pal->use = ep_cur;
     if (d->pidx) d->pidx->use = ep_cur;
     if (d->pal_rt) d->pal_rt->use = ep_cur;
+    CBZ_END();
     PZ_SCOPE(gpudraw);
+    if (dr_char && cb_ok(f, f2)) {                 /* --charbatch 1: the sub-draws from uniform blocks of our own */
+        cb_draw(d, f, f2, fp, fp2, fpf, fp2f, tx, tx0, at, tp, df1, df2, zw, (const uint8_t *)id, n);
+        return;
+    }
     if (dr_char) {                                 /* --cchar: the sub-draws, each with its palette (pass 1 of all, then
                                                       the alpha test's second pass of all) */
         const uint8_t *ixb = (const uint8_t *)id;
@@ -2688,7 +2861,7 @@ static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint1
             gpal_bind(d, ff);
             for (int k = 0; k < dr_nsub; k++) {
                 const BeCharSub *sb = &dr_subs[k];
-                if (!sb->ni || sb->nmat <= 0 || sb->nmat > BE_CHAR_MAXMAT || sb->i0 + sb->ni > (uint32_t)n) continue;
+                if (!sb->ni || sb->nmat <= 0 || sb->nmat > BE_CHAR_MAXMAT || (!sb->gi && (!ixb || sb->i0 + sb->ni > (uint32_t)n))) continue;
                 dr_sub = sb;
                 int want = small == 2 && !CC_FULL(sb) ? 2 : 1;
                 if (want != dr_char && (want == 2 || (pass ? fp2f : fpf))) {   /* (the full / small program for this one) */
@@ -2707,7 +2880,8 @@ static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint1
                 }
                 if (!ff12_gpu_null) {
                     uint64_t bt = bx_t0();
-                    sceGxmDraw(CTX, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U32, ixb + 4 * (size_t)sb->i0, sb->ni);
+                    sceGxmDraw(CTX, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U32,
+                               sb->gi ? (const void *)sb->gi : ixb + 4 * (size_t)sb->i0, sb->ni);
                     bx_add(1, bt);
                 }
                 if (sb->cull) sceGxmSetCullMode(CTX, SCE_GXM_CULL_NONE);
@@ -2849,7 +3023,14 @@ void be_char_reset(void)
 void be_draw_char(const BeDraw *d, const BeNative2 *u, const VtxC *arena_v, const uint32_t *idx, int ni, const BeCharSub *sub,
                   int nsub)
 {
-    if (!vprog_c || ni <= 0 || nsub <= 0 || !arena_v) return;
+    if (!vprog_c || nsub <= 0 || !arena_v) return;
+    GZ_SCOPE(cb_be);
+    {   /* (--charbatch: sub-draws with their indices in the character memory have none in idx: copied are only the
+           others') */
+        uint32_t nc = 0;
+        for (int k = 0; k < nsub; k++) if (!sub[k].gi && sub[k].i0 + sub[k].ni > nc) nc = sub[k].i0 + sub[k].ni;
+        if (!nc) { idx = NULL; ni = 1; } else ni = (int)nc;
+    }
     BeDraw dd = *d;
     dd.nrun = 0; dd.run = NULL;                    /* (a character batch has no runs: no soft boundaries in it) */
     /* the small program unless a sub-draw has more than 12 matrices or the drop rule: those switch to the full one in
@@ -3057,6 +3238,11 @@ void be_stats(void)
     if (cnt_cc_draws) LOG("GPU sceGxm --cchar: %llu character batches, %llu sub-draws (with the full program: %llu), %llu arena waits\n",
                           (unsigned long long)cnt_cc_draws, (unsigned long long)cnt_cc_subs, (unsigned long long)cnt_cc_full,
                           (unsigned long long)cnt_cc_waits);
+    if (cnt_cb[0] || cnt_cb[5])
+        LOG("GPU sceGxm --charbatch %d: batches %llu (left to set_uniforms %llu), sub-draws %llu in %llu vertex blocks, "
+            "sceGxmDraws %llu, fragment blocks %llu\n", ff12_charbatch, (unsigned long long)cnt_cb[0],
+            (unsigned long long)cnt_cb[5], (unsigned long long)cnt_cb[1], (unsigned long long)cnt_cb[2],
+            (unsigned long long)cnt_cb[3], (unsigned long long)cnt_cb[4]);
     if (st_on > 0) LOG("GPU sceGxm --dstencil: draws without the stencil %llu, set 1 %llu, set 0 %llu, tested %llu\n",
                        (unsigned long long)cnt_sten[0], (unsigned long long)cnt_sten[1], (unsigned long long)cnt_sten[2],
                        (unsigned long long)cnt_sten[3]);

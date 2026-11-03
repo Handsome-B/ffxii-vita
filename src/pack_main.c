@@ -1835,6 +1835,11 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     if (!strcmp(argv[*i], "--shottag") && *i + 1 < argc) { snprintf(shot_tag, sizeof shot_tag, "%s", argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--rclip") && *i + 1 < argc) { extern int ff12_rclip; ff12_rclip = atoi(argv[++*i]); return 1; }
 #endif
+    /* --cbdiag 1 (diagnostic): why character records do not join a batch, sub-draws with the same uniforms (ff12_gpu.c) */
+    if (!strcmp(argv[*i], "--cbdiag") && *i + 1 < argc) { extern int ff12_cbdiag; ff12_cbdiag = atoi(argv[++*i]); return 1; }
+    /* --charbatch N: 1 the characters' chunk indices from the character memory and (sceGxm) their sub-draws from uniform blocks of our own, merged where their uniforms are the
+       same, and the chunks' indices from the character memory; 0 as before (the A/B switch; ff12_gpu.c) */
+    if (!strcmp(argv[*i], "--charbatch") && *i + 1 < argc) { extern int ff12_charbatch; ff12_charbatch = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--b2") && *i + 1 < argc) { ff12_b2_opt = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--cenv") && *i + 1 < argc) { ff12_cenv_opt = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--cenvmb") && *i + 1 < argc) { ff12_cenv_mb = atoi(argv[++*i]); return 1; }
