@@ -35,6 +35,12 @@
 /* the buddy heap (ff12_buddy.h, shared with the host's simulation); texheap.twoend: --texheap2 (default 1) */
 #include "ff12_buddy.h"
 #include "ff12_loudfb.h"
+#include "ff12_tf4.h"
+/* (tf4tap 2026-11-02, link workaround: 4 KB of text in this object's own .text - kept by --gc-sections - so the text
+   no longer ends 2,536 bytes short of the 64 KB-aligned data segment, where vita-elf-create needs 2,628 for its SCE
+   data ("segment 1 overlaps"). The core's relink pad (mk/Makefile.vita, .text.zz_vita_pad) did not change the gap.
+   Drop it once the core's pad works; any later text change may need it again or not) */
+__asm__(".text\n.balign 4\n.space 4096\n");
 static Heap texheap = {"textures"}, rtheap = {"render targets"}, shheap = {"texture copies"};
 int ff12_texheap2 = 1;                             /* --texheap2 N (pack_main.c): small and large textures kept apart */
 
@@ -391,6 +397,12 @@ static uint64_t cnt_tf[4], cnt_tf_p8v, cnt_tf_lost, cnt_tf_p8m;   /* filtered dr
 static int tf_rep_ok(const BeDraw *d)              /* a REPEAT axis can be the sampler's (as hrep_ok, any palette) */
 {
     const BeTex *t = d->tex;
+    if (d->tex_rt && !d->rv && (ff12_tf4_on() & 1)) {   /* (tf4tap: a target sampled at its own power-of-two size, no
+                                                      offset: its texture wraps in the sampler as the GS wraps it) */
+        int w = d->tex_rt->w, h = d->tex_rt->h;
+        return !(w & (w - 1)) && !(h & (h - 1)) && d->tsize[0] == (float)w && d->tsize[1] == (float)h &&
+               d->tsize[2] == (float)w && d->tsize[3] == (float)h && d->toff[0] == 0.0f && d->toff[1] == 0.0f;
+    }
     if (!t || d->tex_rt || d->rv) return 0;
     if (d->mip && t->mips > 1) return 1;           /* (--envmip: the mip chain repeats already) */
     if ((t->w & (t->w - 1)) || (t->h & (t->h - 1))) return 0;
@@ -2191,6 +2203,51 @@ static void env_census_log(void)
     memset(ec_fmt, 0, sizeof ec_fmt);
     memset(ec_sz, 0, sizeof ec_sz);
 }
+/* --tf4 bit 2 (tf4tap): a filtered draw whose two axes are REGION_REPEAT (the GS's (u & MSK) | FIX; the shader's
+   wrap(u, MSK + 1) + FIX) and that tf4_fold could not prove inside one period (a tile repeated or scrolled across):
+   the tile (MSK + 1 x MSK + 1 texels at FIX, texel offset included) copied into ring memory as a texture of its own,
+   sampled with REPEAT on both axes - its size a power of two: the sampler wraps it exactly as the GS (texel FIX +
+   (u mod P)), then bilinear as any other V_FLH draw (P8 views of CLUT textures included). Copied at the draw (the
+   texture's content then is the one the draw reads; 1 KB for the 32 x 32 L8 tiles golden 5 has) */
+static BeTex tf4_st;
+static uint64_t cnt_tf4_sub, cnt_tf4_subno;
+FF12_FB(tf4sub, "texfilt: region repeat tile not copied (4-tap)", cnt_tf4_subno)
+static const BeDraw *tf4_sub(const BeDraw *d, BeDraw *o)
+{
+    if (!(ff12_tf4_on() & 2) || !d->filt || d->rv || !d->tex || d->tex_rt || d->toff[3] < 0.5f || d->dof || d->shuf) return d;
+    int m = (int)d->mode[3];
+    if ((m & 3) != 3 || ((m >> 2) & 3) != 3) return d;
+    const BeTex *t = d->tex;
+    int pw = (int)d->clampr[0] + 1, ph = (int)d->clampr[2] + 1;
+    int x0 = (int)d->clampr[1] + (int)d->toff[0], y0 = (int)d->clampr[3] + (int)d->toff[1];
+    int bpp = t->fmt == BE_RGBA8 ? 4 : 1;
+    if ((pw & (pw - 1)) || (ph & (ph - 1)) || pw < 8 || ph < 1 || pw > 256 || ph > 256 || x0 < 0 || y0 < 0 ||
+        x0 + pw > t->w || y0 + ph > t->h || !t->mem || t->mips > 1 ||
+        (float)(int)d->toff[0] != d->toff[0] || (float)(int)d->toff[1] != d->toff[1]) { cnt_tf4_subno++; return d; }
+    uint8_t *mem = arena_get((size_t)pw * ph * bpp);
+    if (!mem) { cnt_tf4_subno++; return d; }
+    for (int y = 0; y < ph; y++)
+        memcpy(mem + (size_t)y * pw * bpp, (const uint8_t *)t->mem + ((size_t)(y0 + y) * t->stride + x0) * bpp, (size_t)pw * bpp);
+    arena_use(mem);
+    tf4_st = *t;
+    tf4_st.mem = mem; tf4_st.w = pw; tf4_st.h = ph; tf4_st.stride = pw; tf4_st.mips = 0; tf4_st.ouid = 0;
+    tex_setup(&tf4_st.tex, mem, t->fmt, pw, ph);
+    if (t->fmt == BE_P8 && t->pal) sceGxmTextureSetPalette(&tf4_st.tex, t->pal);
+    *o = *d;
+    o->tex = &tf4_st;
+    o->tsize[0] = o->tsize[2] = (float)pw; o->tsize[1] = o->tsize[3] = (float)ph;
+    o->toff[0] = o->toff[1] = 0.0f;
+    o->mode[3] = 0.0f;                             /* (REPEAT both: the sampler's, tf_rep_ok) */
+    o->hrep = 0; o->mip = 0;
+    cnt_tf4_sub++;
+    {
+        static int lg = 30;
+        extern uint64_t ff12_present_frame;
+        if (lg > 0) { lg--; LOG("TF4SUB pf%llu tex %dx%d fmt %d tile %dx%d at %d,%d atl %d prow %d nprow %d\n",
+                                (unsigned long long)ff12_present_frame, t->w, t->h, t->fmt, pw, ph, x0, y0, d->atl, d->prow, d->nprow); }
+    }
+    return o;
+}
 static uint32_t cs_ep;                             /* --cenv: the last epoch that drew from the static arena */
 static uint32_t cc_ep;                             /* --cchar: the same for the character arena */
 static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint16_t *idx, int n, const BeNative *u,
@@ -2335,6 +2392,15 @@ static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint1
     BeRt *r = d->rt;
     if (!r || n <= 0) return;
     if (!u && !du2 && n > SEQ_N) n = SEQ_N;
+    BeDraw tf4d;                                   /* --tf4: REPEAT axes proven not to wrap, clamped (the sampler's) */
+    if (d->filt && ff12_tf4_on()) {                /* --tf4: only draws that would take the 4 taps (the proof and the row
+                                                      scan read the vertices: CPU on the GS thread) */
+        int p8x, why = tf_mode_(d, &p8x) == 2 ? tf_wbe : -1;
+        int gs = !u && !du2 && !dr_char && !dr_i32 && (placed == 0 || placed == 1);
+        if (gs && (why == 1 || why == 2 || (why >= 5 && why <= 7))) d = tf4_fold(d, r->w, r->h, (const Vtx *)v, idx, n, &tf4d);
+        if (why == 1 && d != &tf4d) d = tf4_sub(d, &tf4d);   /* (--tf4 2: a REGION_REPEAT tile as a texture the sampler wraps) */
+        if (gs && why == 9) d = tf4_glyph(d, (const Vtx *)v, idx, n, &tf4d);
+    }
     const SceGxmTexture *tx = &dummy_tex;
     SceGxmTexture txr;                             /* (--hrep's copy) */
     if (ff12_gpu_scshare >= 2 && sq_take(d, r, v, vbytes, idx, n, u, placed)) return;   /* (--scshare 2: queued) */
@@ -2464,6 +2530,19 @@ static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint1
         if (fl) cnt_tf[fl]++;
         if (fl == 2) {                             /* (the taps' census) */
             tf_wbe_n[tf_wbe]++; tf_wbe_i[tf_wbe] += (uint64_t)n;
+            {   /* (tf4tap: the first REGION_REPEAT / target-repeat taps left, with what they sample) */
+                static int lg1 = 60;
+                extern uint64_t ff12_present_frame;
+                if ((tf_wbe == 1 || tf_wbe == 2 || tf_wbe == 9) && lg1 > 0) {
+                    lg1--;
+                    LOG("TF4LEFT pf%llu why %d %s %dx%d fmt %d atl %d rv %d prow %d nprow %d tsize %.0f %.0f toff %.0f %.0f mode %.0f "
+                        "clamp %.0f %.0f %.0f %.0f native %d char %d n %d placed\n", (unsigned long long)ff12_present_frame, tf_wbe,
+                        d->tex_rt ? "rt" : "tex", d->tex_rt ? d->tex_rt->w : d->tex ? d->tex->w : 0,
+                        d->tex_rt ? d->tex_rt->h : d->tex ? d->tex->h : 0, d->tex ? d->tex->fmt : -1, d->atl, d->rv, d->prow,
+                        d->nprow, d->tsize[0], d->tsize[1], d->toff[0], d->toff[1], d->mode[3], d->clampr[0], d->clampr[1],
+                        d->clampr[2], d->clampr[3], native, dr_char, n);
+                }
+            }
             if (tf_wbe >= 5 && tf_wbe <= 7 && tf_wbe_log > 0) {
                 tf_wbe_log--;
                 LOG("GPU --texfilt taps: why %d tex %dx%d fmt %d tsize %.0f %.0f %.0f %.0f toff %.0f %.0f mode %.0f env %d mip %d native %d n %d\n",
@@ -2958,6 +3037,12 @@ void be_stats(void)
                                                 (unsigned long long)tf_wbe_i[i]);
         LOG("GPU sceGxm --texfilt taps by why (draws (indices)):%s\n", b);
     }
+    if (tf4_n[0]) LOG("GPU sceGxm --tf4 %d: filtered draws with a wrapping axis %llu: clamped (no wrap proven) %llu, range unknown %llu, two periods %llu\n",
+                      ff12_tf4_on(), (unsigned long long)tf4_n[0], (unsigned long long)tf4_n[1], (unsigned long long)tf4_n[2],
+                      (unsigned long long)tf4_n[3]);
+    if (tf4_gpt) LOG("GPU sceGxm --tf4: atlas batches given a P8 view per row (2..4 rows from the vertices) %llu\n", (unsigned long long)tf4_gpt);
+    if (cnt_tf4_sub || cnt_tf4_subno) LOG("GPU sceGxm --tf4: REGION_REPEAT tiles copied to a texture of their own %llu, not %llu\n",
+                                          (unsigned long long)cnt_tf4_sub, (unsigned long long)cnt_tf4_subno);
     if (cnt_pal_set) LOG("GPU sceGxm --hwpal: palettes written %llu (given new memory %llu)\n",
                          (unsigned long long)cnt_pal_set, (unsigned long long)cnt_pal_orphan);
     if (cnt_cc_draws) LOG("GPU sceGxm --cchar: %llu character batches, %llu sub-draws (with the full program: %llu), %llu arena waits\n",

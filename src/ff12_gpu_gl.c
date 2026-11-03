@@ -15,6 +15,7 @@
 #include "ff12_gpu.h"
 #include "ff12_gpu_be.h"
 #include "ff12_gpu_shaders.h"
+#include "ff12_tf4.h"
 static int st_on = -1;                             /* --dstencil: depth buffers have a stencil (be_stencil_ok) */
 
 struct BeTex { GLuint tex; int w, h, fmt; void *sim; int scls; uint64_t suse; };
@@ -620,7 +621,13 @@ static GLenum bf(int f)
     }
 }
 
-void be_stats(void) {}
+void be_stats(void)
+{
+    if (tf4_n[0]) LOG("GPU GL --tf4 %d: filtered draws with a wrapping axis %llu: clamped (no wrap proven) %llu, range unknown %llu, two periods %llu\n",
+                      ff12_tf4_on(), (unsigned long long)tf4_n[0], (unsigned long long)tf4_n[1], (unsigned long long)tf4_n[2],
+                      (unsigned long long)tf4_n[3]);
+    if (tf4_gpt) LOG("GPU GL --tf4: atlas batches given a P8 view per row (2..4 rows from the vertices) %llu\n", (unsigned long long)tf4_gpt);
+}
 
 static void draw_any(const BeDraw *d, const Vtx *v, int n, const VtxN *vn, const uint16_t *idx, int ni, const BeNative *u);
 static const VtxN2 *dv2;                           /* draw_any's render-mode-2 batch (with du2) */
@@ -810,6 +817,43 @@ static void draw_any(const BeDraw *d, const Vtx *v, int n, const VtxN *vn, const
                 u ? 1 : du2 ? 2 : dvc ? 3 : 0, b[0], b[1], b[2], b[3]);
         }
     }
+    {   /* debug (tf4tap): FF12_TF4LOG=f0 - filtered draws with a REPEAT / REGION_REPEAT axis: what they sample */
+        static long long f0 = -2;
+        static int lim = 200000;
+        if (f0 == -2) { const char *e = getenv("FF12_TF4LOG"); f0 = e ? atoll(e) : -1; }
+        int m = (int)d->mode[3], ws = m & 3, wt = (m >> 2) & 3;
+        if (f0 >= 0 && (long long)hle_frame >= f0 && lim > 0 && (d->filt || getenv("FF12_TF4ALL")) && d->toff[3] > 0.5f && !d->dof && !d->shuf &&
+            (ws == 0 || wt == 0 || ws == 3 || wt == 3)) {
+            lim--;
+            float s0 = 1e9f, s1 = -1e9f, t0 = 1e9f, t1 = -1e9f;
+            int nv = idx ? ni : n;
+            for (int i = 0; i < nv; i++) {
+                int k = idx ? idx[i] : i;
+                float s, t;
+                if (vn) { s = vn[k].s + u->par[1]; t = vn[k].t + u->par[2];
+                          if (d->mode[2] < 0.5f) { s = s / vn[k].q * d->tsize[0]; t = t / vn[k].q * d->tsize[1]; } }
+                else if (v) { float w = d->atl ? 1.0f : v[k].w; s = v[k].s / w; t = v[k].t / w;
+                              if (d->mode[2] < 0.5f) { s = v[k].s / v[k].q * d->tsize[0]; t = v[k].t / v[k].q * d->tsize[1]; } }
+                else break;
+                if (s < s0) s0 = s;
+                if (s > s1) s1 = s;
+                if (t < t0) t0 = t;
+                if (t > t1) t1 = t;
+            }
+            float rr[4] = {0, 0, 0, 0};
+            int rk = v && !u && !du2 && !dvc ? tf4_range(d, d->rt->w, d->rt->h, v, idx, nv, rr) : -1;
+            LOG("TF4R %d %.2f..%.2f %.2f..%.2f\n", rk, rr[0], rr[1], rr[2], rr[3]);
+            LOG("TF4 self%d rt%dx%d bl%d/%d/%d filt%d f%llu nat%d n%d %s %dx%d fmt%d pal%.0f atl%d rv%d tsz %.0f,%.0f,%.0f,%.0f toff %.0f,%.0f mode %d,%d clamp %.0f,%.0f,%.0f,%.0f "
+                "fst%d s %.2f..%.2f t %.2f..%.2f sc %d,%d,%d,%d\n", d->tex_rt == d->rt, d->rt->w, d->rt->h, d->blend, d->bsrc, d->bdst, d->filt, (unsigned long long)hle_frame, u ? 1 : du2 ? 2 : dvc ? 3 : 0, nv,
+                d->tex_rt ? "rt" : "tex", d->tex_rt ? d->tex_rt->w : d->tex ? d->tex->w : 0, d->tex_rt ? d->tex_rt->h : d->tex ? d->tex->h : 0,
+                d->tex ? d->tex->fmt : -1, d->palon, d->atl, d->rv, d->tsize[0], d->tsize[1], d->tsize[2], d->tsize[3], d->toff[0],
+                d->toff[1], ws, wt, d->clampr[0], d->clampr[1], d->clampr[2], d->clampr[3], d->mode[2] > 0.5f, s0, s1, t0, t1,
+                d->sx, d->sy, d->sw, d->sh);
+        }
+    }
+    BeDraw tf4d;                                   /* --tf4: REPEAT axes proven not to wrap, clamped (the same taps) */
+    if (v && !u && !du2 && !dvc) d = tf4_fold(d, d->rt->w, d->rt->h, v, idx, idx ? ni : n, &tf4d);
+    if (v && !u && !du2 && !dvc) d = tf4_glyph(d, v, idx, idx ? ni : n, &tf4d);
     if (d->dof && !u && !du2 && !dvc) { dof_draw(d, v, n, idx, ni); return; }   /* (--dofrt 2) */
     int sc_share = 0;                              /* (--scshare: this self-sampling draw takes the frame's copy) */
     {

@@ -142,6 +142,11 @@
 #define FF12_DEF_TFROWS      0    /* --tfrows       FF12_TFROWS (licboard: a bilinear CLUT-atlas batch holds up to N rows, 2..4,
                                      the sceGxm back-end's P8 view per row; 0: one row a batch) */
 #endif
+#ifdef HLE_VITA                    /* --tf4          FF12_TF4 (tf4tap 2026-11-03: the texfilt 4-tap cases by the sampler) */
+#define FF12_DEF_TF4         7    /* bits: ff12_tf4.h. Device g5 Remora f14100-15900 58.0 -> 63.6 %, 4-tap draws 11.4k -> ~0 */
+#else                             /* host frames byte-identical, qc 26/26 exact with 7 */
+#define FF12_DEF_TF4         0
+#endif
 #define FF12_DEF_DSTENCIL    0    /* --dstencil     FF12_DSTENCIL (the dest-alpha soft shadows on the GPU's stencil buffer; stagefx 2026-11-02:
                                        stays 0 - device golden 2 fight 64.3 % with 0, 63.7 % with 1 (3 runs each, the run's stencil
                                        clears); host frames identical either way) */

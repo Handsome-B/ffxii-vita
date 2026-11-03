@@ -6457,6 +6457,14 @@ int ff12_gpu_texfilt_on(void)
     if (ff12_texfilt < 0) { const char *e = getenv("FF12_TEXFILT"); ff12_texfilt = e ? atoi(e) : FF12_DEF_TEXFILT; }
     return ff12_texfilt > 0;
 }
+/* --tf4 N (host FF12_TF4=N; tf4tap): bits in ff12_tf4.h (1: REPEAT / REGION_REPEAT axes proven not to wrap clamped,
+   the sampler's bilinear instead of the 4 taps); both back-ends apply it (GL: the same taps, exact) */
+int ff12_tf4 = -1;
+int ff12_tf4_on(void)
+{
+    if (ff12_tf4 < 0) { const char *e = getenv("FF12_TF4"); ff12_tf4 = e ? atoi(e) : FF12_DEF_TF4; }
+    return ff12_tf4 > 0 ? ff12_tf4 : 0;
+}
 uint32_t ff12_tf_class(uint64_t tex1)
 {
     int lcm = (int)(tex1 & 1), mxl = (int)((tex1 >> 2) & 7), mag = (int)((tex1 >> 5) & 1), mmin = (int)((tex1 >> 6) & 7);
@@ -7236,7 +7244,15 @@ void ff12_gpu_flush(void)
             if (d.filt && atl && ca_one >= 0) d.prow = ca_one + 1;   /* (one atlas row: the back-end's P8 view) */
             else if (d.filt && atl && tfrows_on() && tr_bn >= 2) {   /* (--tfrows: a P8 view per row) */
                 if (tr_bn <= ff12_tfrows) { d.nprow = tr_bn; memcpy(d.prows, tr_brows, sizeof d.prows); cnt_tr_multi++; }
-                else cnt_tr_over++;
+                else {
+                    cnt_tr_over++;
+#ifndef HLE_VITA
+                    static int lg = -1;
+                    if (lg < 0) lg = getenv("FF12_TROVLOG") ? 400 : 0;
+                    if (lg > 0) { lg--; LOG("TROV f%llu rv %d kpad %x rows %d native %d n %d\n", (unsigned long long)hle_frame, d.rv,
+                                            (unsigned)k->kpad, tr_bn, native, native ? nn_i : seq ? n : ni); }
+#endif
+                }
             }
             if (d.filt && tf_clampx && !d.rv && !nt && !d.tex_rt) {   /* (not widened: the taps kept to the point extent) */
                 int m = (int)d.mode[3], ms = m & 3, mt = (m >> 2) & 3;
@@ -7252,11 +7268,12 @@ void ff12_gpu_flush(void)
                                    d.tsize[1] != d.tsize[3]);
                 {   /* (debug: host FF12_TFTAPLOG=<frame>: the batches that need the taps, from that frame) */
                     static long long tl = -2;
-                    static int lim = 60;
-                    if (tl == -2) { const char *e = getenv("FF12_TFTAPLOG"); tl = e ? atoll(e) : -1; }
+                    static int lim = 60, lall;
+                    if (tl == -2) { const char *e = getenv("FF12_TFTAPLOG"); tl = e ? atoll(e) : -1;
+                                    e = getenv("FF12_TFTAPLIM"); if (e) { lim = atoi(e); lall = 1; } }
                     int why = d.atl ? (d.prow ? 6 : 0) : d.palon > 1.5f ? 1 : (ws == 3 || wt == 3) ? 2 : rown ? 3 : 9;
                     float area = native ? 1e9f : (bb_x1 - bb_x0) * (bb_y1 - bb_y0);
-                    if (tl >= 0 && (long long)hle_frame >= tl && why <= 3 && lim > 0 && area > 4000.0f) {
+                    if (tl >= 0 && (long long)hle_frame >= tl && why <= 3 && lim > 0 && (area > 4000.0f || lall)) {
                         lim--;
                         LOG("TFTAP f%llu why %d native %d kind %d TEX0 %016llx CLAMP %llx prim %x tw %.0f th %.0f box %.1f,%.1f-%.1f,%.1f "
                             "st %.3f..%.3f %.3f..%.3f n %d\n", (unsigned long long)hle_frame, why, native, nkind,
