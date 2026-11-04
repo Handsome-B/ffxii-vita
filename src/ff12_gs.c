@@ -3541,8 +3541,34 @@ static int shs_fast(void)
     }
     return on;
 }
+static int shs_took;                               /* the last shs_packet's copy: taken by --c3 2's atlas (--shuffast) */
+/* --shufrun (ff12_gpu.c ff12_gpu_shuf_again): after a taken copy p0, the run's next m packets that are the same copy
+   but for the block (BITBLTBUF's SBP = DBP, TRXPOS) are taken as shs_packet + ff12_gpu_shuf_fast would take them
+   (the GIF path's tag state, the transfer registers, the path's transfer order, the counters); returns how many */
+static uint32_t shs_again(const uint8_t *p0, const uint8_t *d, uint32_t m)
+{
+    extern int ff12_gpu_shuf_again(uint32_t bp);
+    uint32_t k = 0;
+    for (; k < m; k++, d += 112) {
+        uint64_t b2, p3;
+        if (memcmp(d, p0, 32) || memcmp(d + 40, p0 + 40, 8) || memcmp(d + 56, p0 + 56, 56)) break;
+        memcpy(&b2, d + 32, 8); memcpy(&p3, d + 48, 8);
+        if ((uint32_t)b2 != (uint32_t)(b2 >> 32) || (int)((b2 >> 24) & 63) != CT16) break;
+        if (!ff12_gpu_shuf_again((uint32_t)(b2 & 0x3FFF))) break;
+        gs_stats[1]++;
+        gs_regs.bitbltbuf = b2;
+        gs_regs.trxpos = p3;
+        ++trx_ord[2];
+        trx_x = (int)((p3 >> 32) & 2047);
+        trx_y = (int)((p3 >> 48) & 2047);
+        gs_stats[3]++;
+        gs_shs_st[0]++;
+    }
+    return k;
+}
 static int shs_packet(const uint8_t *d)
 {
+    shs_took = 0;
     uint64_t lo[7], hi[7];
     for (int i = 0; i < 7; i++) { memcpy(&lo[i], d + 16 * i, 8); memcpy(&hi[i], d + 16 * i + 8, 8); }
     if ((hi[5] & 0xFF) != 0x53) return 0;
@@ -3585,6 +3611,7 @@ static int shs_packet(const uint8_t *d)
                 trx_active = 0;
                 gs_stats[3]++;
                 gs_shs_st[0]++;
+                shs_took = 1;
                 return 1;
             }
             --trx_ord[2];                          /* (not taken: trx_start makes all of it again) */
@@ -3605,7 +3632,10 @@ void gs_gif(int path, const uint8_t *data, uint32_t n)
     ff12_in_gif[path & 3] += 16 * (uint64_t)n;
     if (path == 2 && n >= 7 && n % 7 == 0 && !g->active && shs_fast()) {
         uint32_t i = 0;                              /* (--shufrec: a run of copy packets in one DIRECT, each taken so) */
-        while (i < n && shs_packet(data + 16 * (size_t)i)) i += 7;
+        while (i < n && shs_packet(data + 16 * (size_t)i)) {
+            i += 7;
+            if (shs_took && i < n) i += 7 * shs_again(data + 16 * (size_t)(i - 7), data + 16 * (size_t)i, (n - i) / 7);
+        }
         if (i == n) {
             gif_cur_path = 0;
             ff12_cur_prog = prog;

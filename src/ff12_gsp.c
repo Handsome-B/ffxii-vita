@@ -133,6 +133,7 @@ uint16_t ff12_gsp_prog(uint64_t img, uint32_t addr)
     return GSP_SLOTS - 1;
 }
 void ff12_gsp_prog_native(uint16_t slot) { if (slot < GSP_SLOTS) prog[slot].nat = 1; }
+uint32_t ff12_gsp_slot_addr(uint16_t slot) { return slot && slot < nprog ? prog[slot].addr : 0; }
 
 /* a DIRECT / PATH3 transfer draws when one of its GIF tags is PACKED with PRE or packs a vertex / PRIM register, or an
    A+D one (its first loop) writes PRIM or a vertex register (its tags read from the transfer's start) */

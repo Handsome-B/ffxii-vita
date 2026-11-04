@@ -65,6 +65,20 @@ static unsigned bar;                               /* barrier events in the pack
 static uint32_t br_ver;                            /* bumped by every write of a register a call's key or uniforms read
                                                       (all of br but PRIM): --vif1fast key reuse (m1_same) */
 
+/* --k4clut 1 (shadow, default 1): an untextured kind-4 batch (the light masks' caster silhouettes: the character path
+   in caster mode loads each material's CLUT though the silhouette samples nothing) is not ended by a CLUT load unless
+   the CLUT comes from the batch's target pages: the GS side then makes the load before the batch's earlier draws -
+   the same pixels (they read no texture or CLUT; the load reads no page they write). The packet's CLUT loads' pages
+   (CBP) are noted here (k4c_lo / k4c_hi: the lowest and the highest + 1; a CLUT is at most 1 KB, within its page). */
+int ff12_k4clut = FF12_DEF_K4CLUT;
+static uint32_t k4c_lo = 0xFFFFFFFFu, k4c_hi;
+static uint64_t k4c_n[2];                          /* CLUT loads a batch went on over, ended by one (its target) */
+static inline void clut_note(uint64_t tex0)
+{
+    uint32_t pg = (uint32_t)((tex0 >> 37) & 0x3FFF) >> 5;
+    if (pg < k4c_lo) k4c_lo = pg;
+    if (pg + 1 > k4c_hi) k4c_hi = pg + 1;
+}
 static int nreg_pkt, prim_tag0;                    /* the packet's register writes; a PRIM written by an empty tag's PRE */
 static void reg(int r, uint64_t v)
 {
@@ -77,7 +91,7 @@ static void reg(int r, uint64_t v)
     }
     br_ver++;
     switch (r) {
-    case 0x06: case 0x07: br.tex0[r - 6] = v; if ((v >> 61) & 7) bar |= 1u << BR_CLUT; break;
+    case 0x06: case 0x07: br.tex0[r - 6] = v; if ((v >> 61) & 7) { bar |= 1u << BR_CLUT; clut_note(v); } break;
     case 0x08: case 0x09: br.clamp[r - 8] = v; break;
     case 0x14: case 0x15:                          /* TEX1: in the key with --texfilt only */
         br.tex1[r - 0x14] = v;
@@ -86,7 +100,7 @@ static void reg(int r, uint64_t v)
     case 0x16: case 0x17: {                        /* TEX2: TEX0's PSM, CBP, CPSM, CSM, CSA, CLD */
         uint64_t m = (63ull << 20) | (0x3FFFull << 37) | (15ull << 51) | (1ull << 55) | (31ull << 56) | (7ull << 61);
         br.tex0[r - 0x16] = (br.tex0[r - 0x16] & ~m) | (v & m);
-        if ((v >> 61) & 7) bar |= 1u << BR_CLUT;
+        if ((v >> 61) & 7) { bar |= 1u << BR_CLUT; clut_note(v); }
         break;
     }
     case 0x18: case 0x19: br.xyoffset[r - 0x18] = v; break;
@@ -359,8 +373,18 @@ static void barrier(unsigned bits)
         c4b[7]++;
         return;
     }
-    /* (a CLUT load is always one: the GS model decides at the load whether the queued batch is drawn first - it may draw
-       where the CLUT is read - and it must have the batch queued then) */
+    if (bits == (1u << BR_CLUT) && ff12_k4clut > 0 && pb.kind == 4 && !(pb.kr.bits & 16) && k4c_lo <= k4c_hi) {
+        uint32_t fbp = (uint32_t)(pb.kr.frame & 511), fbw = (uint32_t)((pb.kr.frame >> 16) & 63);
+        uint32_t f0 = fbp, f1 = fbp + (fbw ? fbw : 1) * 8u;   /* (the target's pages, 256 rows of 32-bit pixels) */
+        if (k4c_hi <= f0 || k4c_lo >= f1) {        /* (--k4clut: the batch goes on) */
+            k4c_n[0]++;
+            k4c_lo = 0xFFFFFFFFu; k4c_hi = 0;
+            return;
+        }
+        k4c_n[1]++;
+    }
+    /* (a CLUT load is otherwise always one: the GS model decides at the load whether the queued batch is drawn first -
+       it may draw where the CLUT is read - and it must have the batch queued then) */
     for (int k = 0; k < BR_N; k++) if (bits & (1u << k)) { c_bar[k]++; if (pb.kind == 4) c4b[k]++; break; }
     send();
 }
@@ -397,6 +421,7 @@ FF12_HOT void ff12_b2_gif(int path, const uint8_t *d, uint32_t nq)
     BGif *g = &bg[path];
     bar = 0;
     nreg_pkt = prim_tag0 = 0;
+    k4c_lo = 0xFFFFFFFFu; k4c_hi = 0;
     if (ff12_v1f(V1F_B2W)) {                       /* --vif1fast: by tags */
         for (uint32_t i = 0; i < nq;) {
             uint32_t m = loop_pass(g, nq - i);
@@ -431,6 +456,7 @@ FF12_HOT void ff12_b2_path1(const uint8_t *vu1mem, uint32_t qw)
     g->active = 0;
     bar = 0;
     nreg_pkt = prim_tag0 = 0;
+    k4c_lo = 0xFFFFFFFFu; k4c_hi = 0;
     if (ff12_v1f(V1F_B2W)) {                       /* --vif1fast: by tags (the same 1024-quadword guard) */
         for (uint32_t n = 0; n < 1024;) {
             uint32_t m = loop_pass(g, 1024 - n);
@@ -672,6 +698,16 @@ int ff12_ncdrop_opt;
 /* --silh (ff12_native2.c): the call's target from the register shadow is a light mask's silhouette scratch - FRAME
    1fc / 1f0 / 1c0 (the 64 / 128 / 256 masks), the destination alpha test on with DATM 0, FBA 1, untextured: a draw
    whose colour the mask's DATE sprite overwrites (only the coverage, the alpha MSB, is kept) */
+/* --x6cull (ff12_native6e8.c): the attributes (PRIM or PRMODE) and TEX0 a native call with this PRIM draws with, from
+   the register shadow; 0: no shadow (B2 off) */
+int ff12_b2_attr_tex0(uint64_t prim, uint64_t *attr, uint64_t *tex0)
+{
+    if (b2_state < 2) return 0;
+    int ctxt = (br.prmodecont & 1) ? (int)((prim >> 9) & 1) : (int)((br.prmode >> 9) & 1);
+    *attr = (br.prmodecont & 1) ? prim : br.prmode;
+    *tex0 = br.tex0[ctxt];
+    return 1;
+}
 int ff12_b2_silh_target(uint64_t prim)
 {
     if (b2_state < 2) return 0;
@@ -684,7 +720,7 @@ int ff12_b2_silh_target(uint64_t prim)
     return (int)(br.fba[ctxt] & 1);
 }
 static uint64_t c4e[8];                            /* kind 4 joins: none queued, kind, texture, key, raw key, room, uniforms, joined */
-void ff12_b2_c4e_log(void) { LOG("B2 f%llu: kind-4 batches ended by barriers: PRIM %llu, kick %llu, transfer %llu, CLUT %llu, native %llu, sync %llu; PRIM-only tags passed %llu\n", (unsigned long long)hle_frame, (unsigned long long)c4b[0], (unsigned long long)c4b[1], (unsigned long long)c4b[2], (unsigned long long)c4b[3], (unsigned long long)c4b[4], (unsigned long long)c4b[5], (unsigned long long)c4b[7]); LOG("B2 f%llu: kind 4 calls: nothing queued %llu; ended by kind %llu, texture %llu, key %llu, raw key %llu, room %llu, uniforms %llu; joined %llu\n", (unsigned long long)hle_frame, (unsigned long long)c4e[0], (unsigned long long)c4e[1], (unsigned long long)c4e[2], (unsigned long long)c4e[3], (unsigned long long)c4e[4], (unsigned long long)c4e[5], (unsigned long long)c4e[6], (unsigned long long)c4e[7]); }
+void ff12_b2_c4e_log(void) { if (ff12_k4clut > 0) LOG("B2 f%llu: --k4clut: untextured kind-4 batches went on over %llu CLUT loads (ended by %llu: the CLUT in their target)\n", (unsigned long long)hle_frame, (unsigned long long)k4c_n[0], (unsigned long long)k4c_n[1]); LOG("B2 f%llu: kind-4 batches ended by barriers: PRIM %llu, kick %llu, transfer %llu, CLUT %llu, native %llu, sync %llu; PRIM-only tags passed %llu\n", (unsigned long long)hle_frame, (unsigned long long)c4b[0], (unsigned long long)c4b[1], (unsigned long long)c4b[2], (unsigned long long)c4b[3], (unsigned long long)c4b[4], (unsigned long long)c4b[5], (unsigned long long)c4b[7]); LOG("B2 f%llu: kind 4 calls: nothing queued %llu; ended by kind %llu, texture %llu, key %llu, raw key %llu, room %llu, uniforms %llu; joined %llu\n", (unsigned long long)hle_frame, (unsigned long long)c4e[0], (unsigned long long)c4e[1], (unsigned long long)c4e[2], (unsigned long long)c4e[3], (unsigned long long)c4e[4], (unsigned long long)c4e[5], (unsigned long long)c4e[6], (unsigned long long)c4e[7]); }
 void ff12_b2_char(uint64_t prim, const BeNative2 *u0, uint32_t id, const float *pal, int nmat, const float skin[4],
                   uint32_t nv, uint32_t ni, const float ext[4], uint32_t ntex, const float clip[4])
 {
@@ -762,7 +798,9 @@ void ff12_b2_char(uint64_t prim, const BeNative2 *u0, uint32_t id, const float *
     if (ext[1] > pb.ext[1]) pb.ext[1] = ext[1];
     if (ext[2] < pb.ext[2]) pb.ext[2] = ext[2];
     if (ext[3] > pb.ext[3]) pb.ext[3] = ext[3];
-    if (!pb.n) pb_gsp = ff12_gsp_src;
+    if (!pb.n) pb_gsp = ff12_gsp_on ? ff12_gsp_prog(0x434841525334ull, 4) : ff12_gsp_src;   /* (--gsprog: kind-4 records
+                                                      named CHARS4@4 with their producer - [char], [caster] - not after
+                                                      the last VU1 program) */
     pb.n++;
     c_calls4++;
     c_tris4 += ni / 3;

@@ -1769,6 +1769,12 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     if (!strcmp(argv[*i], "--uppart") && *i + 1 < argc) { extern int ff12_gpu_uppart; ff12_gpu_uppart = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--selfcopy") && *i + 1 < argc) { extern int ff12_gpu_selfcopy; ff12_gpu_selfcopy = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--scshare") && *i + 1 < argc) { extern int ff12_gpu_scshare; ff12_gpu_scshare = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--k4clut") && *i + 1 < argc) { extern int ff12_k4clut; ff12_k4clut = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--c3clip") && *i + 1 < argc) { extern int ff12_c3clip; ff12_c3clip = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--x6kick") && *i + 1 < argc) { extern int ff12_x6kick_opt; ff12_x6kick_opt = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--x6cull") && *i + 1 < argc) { extern int ff12_x6cull_opt; ff12_x6cull_opt = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--shufrun") && *i + 1 < argc) { extern int ff12_shufrun; ff12_shufrun = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--c3half") && *i + 1 < argc) { extern int ff12_c3half; ff12_c3half = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--intake") && *i + 1 < argc) { ff12_intake = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--intakemb") && *i + 1 < argc) { ff12_intake_mb = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--intakemin") && *i + 1 < argc) { ff12_intake_min = atoi(argv[++*i]); return 1; }

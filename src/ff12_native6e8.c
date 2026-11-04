@@ -47,6 +47,13 @@
 #include "ff12_gpu.h"
 #include "ff12_gpu_be.h"
 #include "ff12_loudfb.h"
+#include "ff12_gsp.h"
+#ifdef HLE_VITA
+/* (shadow 2026-11-03, link workaround as vita/ff12_gpu_gxm.c's: 4 KB more text in this object's live .text - the
+   merged branch's text ended 808 bytes short of the 64 KB-aligned data segment, where vita-elf-create needs ~2.9 KB
+   ("segment 1 overlaps"). Drop with that one once the core's relink pad works) */
+__asm__(".text\n.balign 4\n.space 4096\n");
+#endif
 
 typedef uint32_t u32;
 
@@ -540,6 +547,71 @@ static int x6_call(R5900Ctx *c, uint8_t *d, u32 top, void (*kick)(uint32_t qw), 
     return 1;
 }
 
+/* --x6kick 0 (shadow, default 0 = skip; 1 = as before): the GPU form's end-of-call kick - the clipper's second packet,
+   an EOP GIF tag with NLOOP 0 and no PRE when nothing needed clipping - is not handed to the GS side: it draws and
+   writes nothing there (a ring record and a GIF parse per call saved, ~80 calls a presented frame in the boss fight).
+   Any other packet at that address (PRE set, NLOOP > 0) is kicked as before. */
+int ff12_x6kick_opt = FF12_DEF_X6KICK;
+static uint64_t n_kick_skip;
+static uint8_t *x6_d;
+static void (*x6_kick_fwd)(uint32_t qw);
+static void x6_kick_gpu(uint32_t qw)
+{
+    const u32 *t = qa(x6_d, qw);
+    if ((t[0] & 0x7FFFu) == 0 && (t[0] & 0x8000u) && !(t[1] & (1u << 14))) { n_kick_skip++; return; }
+    x6_kick_fwd(qw);
+}
+/* --x6cull 1 (shadow, default 1; with --c3 2): a projection call whose vertices all lie beyond one edge of the light
+   mask's square in light space (S/Q < -m, > 1 + m, T/Q likewise; Q > 0; m = 1/1024) draws nothing --c3 keeps (it drops
+   every triangle with its three vertices beyond one edge), so the call is not run: no transform loop, no triangles to
+   the GS side. The light coordinates are VF08..11 times the position (VU memory, TOP + 2 + 40 + k), as the loop makes
+   them. The VU1 state is then the clipper's end (as --native6e8 3 leaves it: VI01 = 0x112, VF01..08 / VF24 saved and
+   restored, VF18 / VF28 / VF29 from memory, the end tag) without the loop's in-place writes and with its registers
+   as they were (nothing reads them: the next call's header and loop set what they use; the game never reads VU1). */
+int ff12_x6cull_opt = FF12_DEF_X6CULL;
+static uint64_t n_x6cull;
+static uint64_t n_x6tri;                           /* triangles not handed on (each beyond one edge of the square) */
+/* 1: the call's strips (one PRIM) sample a light mask --c3 2 takes, with S T Q (not FST): its footprint rule applies */
+static int x6_c3mask(uint8_t *d, u32 T, int ntag)
+{
+    int ff12_b2_attr_tex0(uint64_t prim, uint64_t *attr, uint64_t *tex0);
+    int ff12_gpu_c3_masktex(uint64_t tex0);
+    uint64_t sp = ((uint64_t)qa(d, T)[1] >> 15) & 0x7FF, attr, tex0;
+    for (int k = 1; k < ntag; k++) if ((((uint64_t)qa(d, T + (u32)k)[1] >> 15) & 0x7FF) != sp) return 0;
+    return ff12_b2_attr_tex0(sp, &attr, &tex0) && (attr & 16) && !(attr & 256) && ff12_gpu_c3_masktex(tex0);
+}
+/* (as c3_add, ff12_gpu.c: the same arithmetic on the same values) 1: the triangle lies beyond one edge of the square */
+static inline int x6_out(const VtxN *a, const VtxN *b, const VtxN *c)
+{
+    const VtxN *tv[3] = {a, b, c};
+    int lo_s = 0, hi_s = 0, lo_t = 0, hi_t = 0;
+    for (int i = 0; i < 3; i++) {
+        float q = tv[i]->q;
+        if (!(q > 0.0f)) return 0;
+        float s = (tv[i]->s + 0.0f) / q, t = (tv[i]->t + 0.0f) / q;
+        lo_s += s < 0.0f; hi_s += s > 1.0f; lo_t += t < 0.0f; hi_t += t > 1.0f;
+    }
+    return lo_s == 3 || hi_s == 3 || lo_t == 3 || hi_t == 3;
+}
+static int x6_reject(R5900VU0 *r, uint8_t *d, u32 T, u32 n, int ntag)
+{
+    if (!x6_c3mask(d, T, ntag)) return 0;
+    float L[4][3];
+    for (int c = 0; c < 4; c++) for (int l = 0; l < 3; l++) L[c][l] = cf(r->vf[8 + c].w[l]);
+    const float m = 1.0f / 1024.0f;
+    int ls = 1, hs = 1, lt = 1, ht = 1;
+    for (u32 k = 0; k < n; k++) {
+        const u32 *q = qa(d, T + 40 + k);
+        float x = cf(q[0]), y = cf(q[1]), z = cf(q[2]);
+        float S = L[0][0] * x + L[1][0] * y + L[2][0] * z + L[3][0];
+        float Tt = L[0][1] * x + L[1][1] * y + L[2][1] * z + L[3][1];
+        float Q = L[0][2] * x + L[1][2] * y + L[2][2] * z + L[3][2];
+        if (!(Q > 0.0f)) return 0;
+        ls &= S < -m * Q; hs &= S > (1.0f + m) * Q; lt &= Tt < -m * Q; ht &= Tt > (1.0f + m) * Q;
+        if (!(ls | hs | lt | ht)) return 0;
+    }
+    return 1;
+}
 /* the GPU form: 1 = done; 0 = not taken (nothing changed) */
 static int x6_gpu(R5900Ctx *c, uint8_t *d, u32 top, void (*kick)(uint32_t qw), int (*prog)(R5900Ctx *, uint32_t))
 {
@@ -559,6 +631,18 @@ static int x6_gpu(R5900Ctx *c, uint8_t *d, u32 top, void (*kick)(uint32_t qw), i
         }
         if (sum != n) return 0;
         ntag = (int)k;
+    }
+    if (ff12_x6cull_opt > 0 && x6_reject(r, d, T, n, ntag)) {   /* (--x6cull: nothing of it would be kept) */
+        St s0;
+        memset(&s0, 0, sizeof s0);
+        s0.vi12 = (T + 0x88) & 0xFFFF;             /* (the loop's packet start: vi7 + 0x80 with vi7 = TOP + 2 + 8) */
+        Scan sc0;
+        memset(&sc0, 0, sizeof sc0);
+        n_x6cull++;
+        n_gpu++;
+        if (ff12_x6kick_opt == 0) { x6_d = d; x6_kick_fwd = kick; clip_none(r, d, top, &s0, &sc0, x6_kick_gpu); }
+        else clip_none(r, d, top, &s0, &sc0, kick);
+        return 1;
     }
     static Gpu6 g;
     g.n = 0; g.ns = 0;
@@ -586,9 +670,15 @@ static int x6_gpu(R5900Ctx *c, uint8_t *d, u32 top, void (*kick)(uint32_t qw), i
     for (int q = 0; q < 4; q++) u.cs[q] = 1.0f;
     u.par[0] = 255.0f; u.par[1] = 0.0f; u.par[2] = 0.0f;
     u.par[3] = ff12_gpu_c3_on() ? 3.0f : 0.0f;     /* --c3 1: a light-mask projection, deferred by the GS side (ff12_gpu.c) */
+    if (ff12_gsp_on && u.par[3] == 3.0f) {        /* (--gsprog: the GS side's deferred projections get a source of their own) */
+        extern uint16_t ff12_gsp_c3slot;
+        if (!ff12_gsp_c3slot) ff12_gsp_c3slot = ff12_gsp_prog(0x433350524f4aull, 3);
+    }
     memset(u.xf, 0, sizeof u.xf);
     static VtxN tl[3 * XV_MAX];
     int nt = 0;
+    const int c3m = ff12_x6cull_opt > 0 && u.par[3] == 3.0f && x6_c3mask(d, T, ntag);   /* (--x6cull: c3_add's footprint rule
+                                                      here: the triangles it would drop are not handed on) */
     uint64_t prim = 0;
     for (int k = 0; k < g.ns; k++) {               /* each strip's triangles that are not culled, in order */
         uint64_t sp = ((uint64_t)g.tag[k][1] >> 15) & 0x7FF;
@@ -602,12 +692,14 @@ static int x6_gpu(R5900Ctx *c, uint8_t *d, u32 top, void (*kick)(uint32_t qw), i
             tl[3 * nt] = (sp & 7) == 5 ? g.v[f] : g.v[v - 2];
             tl[3 * nt + 1] = g.v[v - 1];
             tl[3 * nt + 2] = g.v[v];
+            if (c3m && x6_out(&tl[3 * nt], &tl[3 * nt + 1], &tl[3 * nt + 2])) { n_x6tri++; continue; }   /* (--x6cull) */
             nt++;
         }
     }
     n_gpu_drawn += (uint64_t)nt;
     if (nt) ff12_to_native_vs((prim & ~7ull) | 3, &u, tl, 3 * nt);
-    clip_none(r, d, top, &s, &sc, kick);
+    if (ff12_x6kick_opt == 0) { x6_d = d; x6_kick_fwd = kick; clip_none(r, d, top, &s, &sc, x6_kick_gpu); }
+    else clip_none(r, d, top, &s, &sc, kick);
     n_gpu++;
     return 1;
 }
@@ -800,8 +892,8 @@ FF12_HOT int ff12_native6e8_run(R5900Ctx *c, const uint8_t *micro, uint8_t *data
     n_calls++;
     if (n_calls % 50000 == 0)
         LOG("NATIVE6E8: %llu calls (%llu with the clipper; GPU form %llu calls (%llu clipped by the GPU), %llu triangles, "
-            "%llu drawn, %llu as packets); not taken: header %llu, shape %llu\n", (unsigned long long)n_calls,
+            "%llu drawn, %llu as packets); not taken: header %llu, shape %llu; empty end kicks not sent %llu; calls outside the mask %llu, triangles %llu\n", (unsigned long long)n_calls,
             (unsigned long long)n_clip, (unsigned long long)n_gpu, (unsigned long long)n_gpu_clip, (unsigned long long)n_gpu_tris, (unsigned long long)n_gpu_drawn,
-            (unsigned long long)n_gpu_fall, (unsigned long long)n_other_hdr, (unsigned long long)n_bad);
+            (unsigned long long)n_gpu_fall, (unsigned long long)n_other_hdr, (unsigned long long)n_bad, (unsigned long long)n_kick_skip, (unsigned long long)n_x6cull, (unsigned long long)n_x6tri);
     return 1;
 }

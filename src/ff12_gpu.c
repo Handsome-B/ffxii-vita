@@ -8865,6 +8865,7 @@ static void gpu_tris_h_(uint32_t prim, int ctxt, const GsHVertex *v, int nv)
    leaves it), and the projection goes through the GPU form (as --native6e8 3: float-level differences). The GS model
    sees the frame's pages drawn later (before anything reads or draws them). Default 0, host FF12_C3=1. */
 int ff12_c3 = -1;
+uint16_t ff12_gsp_c3slot;                         /* (--gsprog: C3PROJ@3, made by the VIF1 side's first projection call) */
 int ff12_gpu_c3_on(void)
 {
     if (ff12_c3 < 0) { const char *e = getenv("FF12_C3"); ff12_c3 = e ? atoi(e) : FF12_DEF_C3; }
@@ -8887,6 +8888,8 @@ static int c3_page_in(uint32_t page)               /* a page of the waiting proj
     return ((page - c3_fbp) & 511) < w * (RT_H / 32);
 }
 static void c3_draw(void);
+static int c3clip_on(void);
+static uint64_t c3c_st[4];
 /* ------------------------------------------------------------------ --c3 2: the light masks in one atlas
    As --c3 1 (the projection deferred, footprint-culled), and the masks themselves batched (ENGINE_MAP section 7.3:
    per caster a clear, the silhouettes and a DATE sprite into the scratch 1fc; a clear, the blur sprites and a border
@@ -8941,6 +8944,15 @@ static inline uint64_t c3b_mtex(int sz)
              fbw = (uint64_t)sz / 64;
     return fbp * 32 | fbw << 14 | l << 26 | l << 30;
 }
+/* --x6cull (ff12_native6e8.c, the VIF1 side): 1 if a projection sampling tex0 is one --c3 2 takes (a light mask of the
+   atlas: the 64 x 64 one, the 128 / 256 ones with their --c3l) - its triangles outside the mask's square are dropped */
+int ff12_gpu_c3_masktex(uint64_t tex0)
+{
+    if (!ff12_gpu_c3_on() || ff12_c3 != 2) return 0;
+    uint64_t t = tex0 & 0x3FFFFFFFFull;
+    int l = ff12_gpu_c3l_on();
+    return t == 0x198007fc0ull || ((l == 1 || l == 2) && t == c3b_mtex(128)) || (l >= 2 && t == c3b_mtex(256));
+}
 #define C3B_REC 8                                  /* 1fe draws a slot */
 #define C3B_V 384                                  /* their vertices */
 typedef struct { Key k, kr; int post, v0, nv; } C3bRec;
@@ -8966,9 +8978,28 @@ static BeRt *c3b_new(void)                         /* a cleared atlas */
     free(z);
     return t;
 }
+/* --c3half N (shadow; host FF12_C3HALF; default 0 = off; NOT exact): with --c3 2 each light mask is drawn every Nth
+   presented frame only. In the others the frame's k-th chain of a size (the casters come in the same order) keeps the
+   atlas slot the previous frame's k-th chain had, mask and all: its draws (silhouettes, clears, DATE / blur / border
+   sprites, tint) are dropped as they come and the slot is not rebuilt; its projections - this frame's, with this
+   frame's light matrices - sample that mask. The shadow's place is exact; its shape is one frame late in those frames
+   (a caster's pose; a caster set that changes between two frames gives the later casters a neighbour's mask for one
+   frame). A slot that was not built, failed or had another size is drawn as before. */
+int ff12_c3half = -1;
+static int c3h_n = -1, c3h_reuse, c3h_drop, c3h_prev[C3B_RING], c3h_cur[C3B_RING], c3h_nprev, c3h_ncur;
+static uint64_t c3h_pf = ~0ull, c3h_fr, c3h_st[4];   /* (masks kept, drawn; draws dropped, B2 records dropped) */
+static inline int c3h_dropping(uint64_t frame)    /* 1: a draw into a kept chain's target: dropped */
+{
+    return c3h_drop && c3b_cur >= 0 && c3b_kind(frame) != 0;
+}
 static inline void c3b_note(uint64_t frame)       /* a draw's FRAME (key_cur) */
 {
     if (c3b_rep) return;
+    if (c3h_n < 0) {
+        if (ff12_c3half < 0) { const char *e = getenv("FF12_C3HALF"); ff12_c3half = e ? atoi(e) : FF12_DEF_C3HALF; }
+        c3h_n = ff12_c3half;
+        if (c3h_n > 1) LOG("C3: --c3half %d: each light mask drawn every %d presented frames (the others keep it)\n", c3h_n, c3h_n);
+    }
     int kind = c3b_kind(frame);
     if (kind < 0) { c3b_open = 0; return; }
     if (!kind || (c3b_open && (c3b_cur < 0 || c3b_s[c3b_cur].sz == kind))) return;
@@ -8984,6 +9015,31 @@ static inline void c3b_note(uint64_t frame)       /* a draw's FRAME (key_cur) */
     }
     if (c3b_fail) return;
     static int next;
+    if (c3h_n > 1) {                               /* --c3half: the frame's k-th chain of this size; reuse its mask? */
+        extern uint64_t ff12_present_frame __attribute__((weak));   /* (vita/ff12_gfxq.c: the GS thread's present) */
+        uint64_t pf = &ff12_present_frame && ff12_present_frame ? ff12_present_frame : hle_frame / 2;
+        if (pf != c3h_pf) {                        /* (a new presented frame) */
+            c3h_pf = pf;
+            memcpy(c3h_prev, c3h_cur, sizeof c3h_prev); c3h_nprev = c3h_ncur; c3h_ncur = 0;
+            c3h_reuse = ++c3h_fr % (uint64_t)c3h_n != 0;
+        }
+        int k = c3h_ncur, r = -1;
+        if (kind == 256) r = c3h_reuse && c3b_s[C3B_BIG].built && c3b_s[C3B_BIG].ok && c3b_s[C3B_BIG].sz == 256 ? C3B_BIG : -1;
+        else if (c3h_reuse && k < c3h_nprev) {
+            int p = c3h_prev[k];
+            if (p >= 0 && c3b_s[p].built && c3b_s[p].ok && c3b_s[p].sz == kind) r = p;
+        }
+        if (kind != 256 && c3h_ncur < C3B_RING) c3h_cur[c3h_ncur++] = r >= 0 ? r : next;
+        if (r >= 0) {                              /* (the mask kept: this chain's draws into it dropped) */
+            c3b_s[r].live = 1;
+            c3b_cur = r;
+            c3h_drop = 1;
+            c3h_st[0]++;
+            return;
+        }
+        c3h_st[1]++;
+    }
+    c3h_drop = 0;
     int s = next;
     if (kind == 256) s = C3B_BIG;
     else next = (next + 1) % C3B_RING;
@@ -9062,6 +9118,7 @@ static int c3b_take(void)
     int kind = c3b_kind(bkey.frame), sz = c3b_s[c3b_cur].sz;
     if (!kind) { c3b_s[c3b_cur].live = 0; return 0; }   /* (another target: the chain is over) */
     if (kind == -256 && (sz != 256 || !c3b_s[c3b_cur].live)) { c3b_st[13]++; return 0; }   /* (a post copy: drawn) */
+    if (c3h_drop && (kind == sz || -kind == sz)) { c3h_st[2]++; c3b_reset_batch(); return 1; }   /* (--c3half: kept mask) */
     if (kind > 0) {                                /* into the slot */
         if (kind != sz) return 0;                  /* (c3b_note opened a slot of this size: not reached) */
         int x, y;
@@ -9116,6 +9173,26 @@ int ff12_gpu_shuf_fast(uint32_t sbp, uint32_t dbp)
     c3_before_page(sbp); c3_before_page(dbp);     /* (--c3) */
     if (!c3b_shuf_copy(dbp)) return 0;             /* (the same test again: c3_before_page draws no light mask here) */
     ff12_shuffast_n++;
+    return 1;
+}
+/* --shufrun 1 (shadow, default 1): after ff12_gpu_shuf_fast took a copy, the run's next copies of the same sweep
+   (ff12_gs.c gs_gif: the same packet but for its block) are taken here without the per-copy walk when nothing could
+   act between them: 1 = this block's copy taken as ff12_gpu_shuf_fast would (the slot's mask pages, no waiting
+   projection a page check could draw, no batch queued, no DOF target a transfer check could hit); 0 = the caller
+   goes the usual way */
+int ff12_shufrun = FF12_DEF_SHUFRUN;
+uint64_t ff12_shufrun_n;
+int ff12_gpu_shuf_again(uint32_t bp)
+{
+    if (ff12_shufrun <= 0 || c3b_cur < 0 || c3_nseg || nbv || nnv || dof_valid) return 0;
+    uint32_t pg = (bp >> 5) & 511;
+    int sz = c3b_s[c3b_cur].sz;
+    if (sz == 256 ? pg - 0x1e0u >= 32u || !c3b_s[c3b_cur].live : sz == 128 ? pg - 0x1f8u >= 4u : pg - 0x1feu >= 2u) return 0;
+    if (!c3b_s[c3b_cur].shuf) return 0;            /* (the first copy noted it) */
+    ff12_gs_ev++;
+    c3b_st[3]++;
+    ff12_shuffast_n++;
+    ff12_shufrun_n++;
     return 1;
 }
 static void c3b_miss(const void *kp)               /* a draw sampling 1fe as a target (it holds no mask now) */
@@ -9250,6 +9327,8 @@ static void c3_draw_k(int keep)
         c3_in = 1;
         fr_cur = FR_OTHER;
         ff12_gpu_flush();                          /* (the queued batch: another target's) */
+        uint16_t gsp_was = ff12_gsp_tag;           /* (--gsprog: the resolve and the projections are C3PROJ@3's) */
+        if (ff12_gsp_on && ff12_gsp_c3slot) ff12_gsp_switch(ff12_gsp_c3slot);
         c3_st[5]++;
         if (ff12_c3 == 2) c3b_resolve();           /* (--c3 2: the waiting masks into atlas B) */
         for (int s = 0; s < c3_nseg; s++) {
@@ -9284,6 +9363,7 @@ static void c3_draw_k(int keep)
             c3_ov = NULL; c3_ox = c3_oy = 0;
         }
         bkey_ok = 0; kc_eq = 0; kc_ctxt = -1;     /* (the next draw: a key of its own) */
+        if (ff12_gsp_on && ff12_gsp_c3slot) ff12_gsp_switch(gsp_was);
         c3_in = 0;
         if (ff12_c3 == 2) for (int s = 0; s < C3B_NS; s++) c3b_s[s].pend = 0;
     }
@@ -9312,9 +9392,17 @@ static void c3_draw_k(int keep)
                 (unsigned long long)c3b_st[5], (unsigned long long)c3b_st[6], (unsigned long long)c3b_st[4],
                 (unsigned long long)c3b_st[7], (unsigned long long)c3b_st[8], c3l_c, (unsigned long long)c3b_st[11],
                 (unsigned long long)c3b_st[10], (unsigned long long)c3b_st[12], (unsigned long long)c3b_st[13]);
+        if (c3h_n > 1)
+            LOG("C3 f%llu: --c3half %d: masks kept %llu, drawn %llu; draws dropped %llu, silhouette records dropped %llu\n",
+                (unsigned long long)hle_frame, c3h_n, (unsigned long long)c3h_st[0], (unsigned long long)c3h_st[1],
+                (unsigned long long)c3h_st[2], (unsigned long long)c3h_st[3]);
+        if (c3clip_on())
+            LOG("C3 f%llu: --c3clip: triangles cut to the mask's square %llu (into %llu; nothing left %llu)\n",
+                (unsigned long long)hle_frame, (unsigned long long)c3c_st[0], (unsigned long long)c3c_st[1],
+                (unsigned long long)c3c_st[2]);
         if (ff12_c3 == 2 && ff12_shuffast > 0)
-            LOG("C3 f%llu: --shuffast: sweep copies taken before the transfer %llu\n", (unsigned long long)hle_frame,
-                (unsigned long long)ff12_shuffast_n);
+            LOG("C3 f%llu: --shuffast: sweep copies taken before the transfer %llu (--shufrun: in runs %llu)\n", (unsigned long long)hle_frame,
+                (unsigned long long)ff12_shuffast_n, (unsigned long long)ff12_shufrun_n);
     }
 }
 static void c3_draw(void) { c3_draw_k(-1); }
@@ -9327,6 +9415,56 @@ static inline void c3_before(uint64_t frame, uint64_t tex0)
 }
 static inline void c3_before_page(uint32_t bp) { if (c3_nseg && !c3_in && c3_page_in(bp >> 5)) c3_draw(); }
 static inline void c3_before_all(void) { if (c3_nseg && !c3_in) c3_draw(); }
+/* --c3clip 1 (shadow; host FF12_C3CLIP): a kept projection triangle that leaves the mask's square is clipped to it in
+   light space before it waits - the planes S/Q = -e, S/Q = l + e, T/Q = -e, T/Q = l + e (homogeneous: linear in the
+   vertex, so the cut is exact in the receiver's own space; e one texel), the polygon drawn as a fan. Outside the
+   square the projection samples only the mask's clamped border, which --c3 already takes as 0 (no change to the
+   ground), so the picture stays as before while the GPU no longer rasterises the rest of large receiver triangles (an
+   arena floor's triangles cover most of the screen, once per caster). Position, S T Q and the colour are interpolated
+   linearly along the cut edges (S T Q and the position exactly; the colour - the darkness, nearly constant - as the
+   receiver's space has it, not the screen's). Default 1 where --c3 is on. */
+int ff12_c3clip = -1;
+static int c3clip_on(void)
+{
+    if (ff12_c3clip < 0) { const char *e = getenv("FF12_C3CLIP"); ff12_c3clip = e ? atoi(e) : FF12_DEF_C3CLIP; }
+    return ff12_c3clip > 0;
+}
+static int c3_clip(const VtxN *const tv[3], float ls, float lt, float p1, float p2, VtxN out[][3])
+{
+    VtxN a[10], b[10];
+    int n = 3;
+    for (int i = 0; i < 3; i++) a[i] = *tv[i];
+    const float es = ls / 64.0f, et = lt / 64.0f;  /* (a texel of a 64-wide mask; more than one of a larger one) */
+    for (int pl = 0; pl < 4; pl++) {
+        float d[10];
+        for (int i = 0; i < n; i++) {
+            float S = a[i].s + p1 * a[i].q, T = a[i].t + p2 * a[i].q, Q = a[i].q;   /* (S + par1) / Q ... as homogeneous */
+            d[i] = pl == 0 ? S + es * Q : pl == 1 ? (ls + es) * Q - S : pl == 2 ? T + et * Q : (lt + et) * Q - T;
+        }
+        int m = 0;
+        for (int i = 0; i < n; i++) {
+            int j = i + 1 == n ? 0 : i + 1;
+            if (d[i] >= 0.0f) b[m++] = a[i];
+            if ((d[i] >= 0.0f) != (d[j] >= 0.0f) && m < 10) {
+                float f = d[i] / (d[i] - d[j]);
+                VtxN *o = &b[m++];
+                o->x = a[i].x + f * (a[j].x - a[i].x); o->y = a[i].y + f * (a[j].y - a[i].y);
+                o->z = a[i].z + f * (a[j].z - a[i].z); o->w = a[i].w + f * (a[j].w - a[i].w);
+                o->s = a[i].s + f * (a[j].s - a[i].s); o->t = a[i].t + f * (a[j].t - a[i].t);
+                o->q = a[i].q + f * (a[j].q - a[i].q);
+                for (int l = 0; l < 4; l++) {
+                    float c = (float)a[i].c[l] + f * ((float)a[j].c[l] - (float)a[i].c[l]);
+                    o->c[l] = (uint8_t)(c < 0.0f ? 0 : c > 255.0f ? 255 : (int)(c + 0.5f));
+                }
+            }
+        }
+        n = m;
+        if (n < 3) return 0;
+        memcpy(a, b, (size_t)n * sizeof *a);
+    }
+    for (int i = 0; i + 2 < n; i++) { out[i][0] = a[0]; out[i][1] = a[i + 1]; out[i][2] = a[i + 2]; }
+    return n - 2;
+}
 /* a marked projection call's triangles: 1 taken (waiting or dropped), 0 drawn as any native call */
 static int c3_add(uint32_t prim, int ctxt, const BeNative *u0, const VtxN *v, int nv)
 {
@@ -9405,6 +9543,15 @@ static int c3_add(uint32_t prim, int ctxt, const BeNative *u0, const VtxN *v, in
             c3_snapped[ci] = 1;
             c3_st[4]++;
         }
+        VtxN cl[8][3];                             /* (--c3clip: the triangle cut to the mask's square) */
+        int ncl = 1;
+        if (!bad && (lo_s || hi_s || lo_t || hi_t) && c3clip_on()) {
+            ncl = c3_clip(tv, ls, lt, u.par[1], u.par[2], cl);
+            c3c_st[0]++; c3c_st[1] += (uint64_t)ncl;
+            if (!ncl) { c3c_st[2]++; continue; }
+        } else for (int i = 0; i < 3; i++) cl[0][i] = *tv[i];
+        for (int ct = 0; ct < ncl; ct++) {
+        tv[0] = &cl[ct][0]; tv[1] = &cl[ct][1]; tv[2] = &cl[ct][2];
         C3Seg *g = c3_nseg ? &c3s[c3_nseg - 1] : NULL;
         int same = g && g->cast == ci && g->prim == (prim & ~7u) && !memcmp(&g->k, &k, sizeof k) &&
                    !memcmp(&g->u, &u, sizeof u);
@@ -9436,6 +9583,7 @@ static int c3_add(uint32_t prim, int ctxt, const BeNative *u0, const VtxN *v, in
         g->nv += 3;
         c3_st[2]++;
         if (ff12_c3 == 2) c3b_s[ci].pend = 1;
+        }
     }
     return 1;
 }
@@ -10103,6 +10251,10 @@ static uint64_t c3j[11];                          /* kind-3 joins: joined, after
 static void gpu_b2_native_(const B2Hdr *h, const B2Soft *s, const void *vv, const uint16_t *idx)
 {
     PK_SYNC();
+    if (ff12_c3 == 2 && c3h_n > 1 && c3b_kind(h->frame) > 0) {   /* (--c3half: a kept mask's silhouettes) */
+        c3b_note(h->frame);
+        if (c3h_dropping(h->frame) && c3b_kind(h->frame) == c3b_s[c3b_cur].sz) { c3h_st[3]++; return; }
+    }
     c3_other = 1;
     if (c3_nseg) {                                 /* (--c3: the waiting projections first if it draws on them) */
         c3_before(h->frame, (h->prim_bits & 16) ? h->tex0 : 0);
