@@ -11,6 +11,7 @@
 #include "ff12_hot.h"
 #include "ff12_defaults.h"
 #include "ff12_eep.h"
+#include "ff12_dmaimg.h"
 #include "ff12_b2.h"
 #include "ff12_icount.h"
 #include "ff12_v1f.h"
@@ -227,6 +228,7 @@ HLE_FN(ff12_mpeg_getpicture)
 #endif
     {   /* host: the decoded picture (RGBA32, 16x16 per macroblock) is opaque black, not the buffer's old contents */
         uint32_t out = ARG(1), bytes_out = ARG(2) * 16u * 16u * 4u;
+        if (out && bytes_out && out + bytes_out <= hle_ram_end && ff12_dmaimg_on()) ff12_di_writing(out, bytes_out);   /* (--dmaimg) */
         if (out && bytes_out && out + bytes_out <= hle_ram_end)
             for (uint32_t k = 0; k < bytes_out; k += 4) hle_ram[out + k + 3] = 0x80, hle_ram[out + k] = hle_ram[out + k + 1] = hle_ram[out + k + 2] = 0;
         if (out && bytes_out && out + bytes_out <= hle_ram_end && ff12_texgen_on()) ff12_tg_wrote(out, bytes_out);
@@ -776,9 +778,18 @@ void hle_pack_gfx(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n)
     if (ff12_speedb_live) ff12_speedb_update(1);   /* (--gamespeed / --catchup: the game thread, every DMA start) */
     ICW(ff12_ic_pg, ff12_ic_n_pg, pack_gfx(ch, tag, data, n));   /* (host FF12_ICOUNT: the DMA model's calls here) */
 }
+static int di = -1;                                /* --dmaimg's mode (pack_gfx) */
+static uint64_t di_next_log;
 static void pack_gfx(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n)
 {
     if (ff12_pinkfb) ff12_pink_pend = 0;           /* (--pinkfb: a mark is for this transfer alone) */
+    if (di < 0) di = ff12_dmaimg_on();
+    if (di && ch == 1 && tag) {                    /* (--dmaimg: the tag's VIF code, the last one if not a NOP) */
+        uint32_t w2, w3, cv;
+        memcpy(&w2, tag + 8, 4); memcpy(&w3, tag + 12, 4);
+        cv = ((w3 >> 24) & 0x7Fu) ? (w3 >> 24) & 0x7Fu : (w2 >> 24) & 0x7Fu;
+        ff12_di_tagdirect = cv == 0x50 || cv == 0x51;
+    }
     if (ff12_cchar3b_pend) {                       /* (--cchar3b: a compacted chunk's marker; its record's put) */
         int took;
         EEP_SUB(EEP_S_GFXQ);
@@ -828,13 +839,21 @@ static void pack_gfx(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n
     }
 #endif
     if (ff12_pinkfb) ff12_pink_this = (uint8_t)ff12_pink_xfer(ch, tag);   /* (--pinkfb: this transfer is in a marked chain) */
+    int di_ok = di && ch == 1 && !tag && hle_pack_gfx_ref && ff12_di_tagdirect && 16u * n >= (uint32_t)ff12_dmaimg_min &&
+                data >= hle_ram && (size_t)(data - hle_ram) + 16u * (size_t)n <= hle_ram_end;   /* (--dmaimg) */
+    if (di && hle_frame >= di_next_log) { di_next_log = hle_frame + 600; ff12_di_log(); }
     if (ch != 0 && ff12_gfxq_on && ff12_gfxq_put) {
         int put;
         EEP_SUB(EEP_S_GFXQ);
+        ff12_di_cur = di_ok;
         put = ff12_gfxq_put(ch, tag, data, n);
+        ff12_di_cur = 0;
         EEP_SUB_END();
         if (put) return;
     }
+#ifndef HLE_VITA
+    if (di_ok) ff12_di_host_put(data, 16u * n);    /* (--dmaimg: the host checker) */
+#endif
     EEP_SUB(EEP_S_NOTE);
     uint32_t ser = 0;                              /* --vif1fast: the chunk's content */
     if (ch != 0 && !tag) ICW(ff12_ic_note, ff12_ic_n_note, ser = ff12_chunk_note(data, data, 16 * n));
@@ -1462,6 +1481,7 @@ void ff12_speedb_update(int where)
         }
     }
     if (b != want) {
+        if (ff12_dmaimg_on()) ff12_di_writing(SB_ADDR, 4);
         memcpy(hle_ram + SB_ADDR, &want, 4);
         if (ff12_texgen_on()) ff12_tg_wrote(SB_ADDR, 4);
         if (ff12_catchup <= 0 && sb.n_log++ < 8)
@@ -1797,6 +1817,16 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     if (!strcmp(argv[*i], "--natx") && *i + 1 < argc) { extern int ff12_nat_on; ff12_nat_on = atoi(argv[++*i]); return 1; }   /* (ff12_natx.c) */
     if (!strcmp(argv[*i], "--texgenmin") && *i + 1 < argc) { ff12_texgen_min = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--texgenverify") && *i + 1 < argc) { ff12_texgen_verify = atoi(argv[++*i]); return 1; }
+    /* --dmaimg N (host FF12_DMAIMG; default FF12_DEF_DMAIMG): REF'd DIRECT data handed to the VIF1 thread by reference
+       (ff12_dmaimg.h); 2: check (copied and compared; host: the simulated-lag checker); --dmaimgmin N bytes (1040);
+       --dmaimgverify N (64); --dmaimgage N (2); --dmaimgq N: by reference only while ring 1 holds at most N KB not yet
+       taken (256; 0: no limit) */
+    if (!strcmp(argv[*i], "--dmaimg") && *i + 1 < argc) { ff12_dmaimg = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--dmaimgmin") && *i + 1 < argc) { ff12_dmaimg_min = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--dmaimgverify") && *i + 1 < argc) { ff12_dmaimg_verify = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--dmaimgage") && *i + 1 < argc) { ff12_dmaimg_age = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--dmaimgq") && *i + 1 < argc) { ff12_dmaimg_q = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--dmaimgcool") && *i + 1 < argc) { const char *v = argv[++*i], *k = strchr(v, ','); ff12_dmaimg_cool = atoi(v); if (k) ff12_dmaimg_coolus = atoi(k + 1); return 1; }
     if (!strcmp(argv[*i], "--glyphbatch") && *i + 1 < argc) { extern int ff12_gpu_glyphbatch; ff12_gpu_glyphbatch = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--clutatlas") && *i + 1 < argc) { extern int ff12_gpu_clutatlas; ff12_gpu_clutatlas = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--upskip") && *i + 1 < argc) { extern int ff12_upskip; ff12_upskip = atoi(argv[++*i]); return 1; }
@@ -1833,6 +1863,10 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     if (!strcmp(argv[*i], "--gpuprof") && *i + 1 < argc) { ff12_gsp_gpuprof = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--eeprof") && *i + 1 < argc) { ff12_eep_hz = atoi(argv[++*i]); return 1; }   /* (Vita, ff12_eep.h) */
     if (!strcmp(argv[*i], "--eeproftop") && *i + 1 < argc) { ff12_eep_top = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--statthread") && *i + 1 < argc) { extern int hle_x_set(const char *, int); hle_x_set("statthread", atoi(argv[++*i])); return 1; }   /* (core x_statthread: the Vita status update off the emulator thread) */
+    if (!strcmp(argv[*i], "--heapchk") && *i + 1 < argc) { extern int hle_x_set(const char *, int); hle_x_set("heapchk", atoi(argv[++*i])); return 1; }   /* (core x_heapchk: the Vita low-heap guard every Nth vblank) */
+    if (!strcmp(argv[*i], "--eeprofguest") && *i + 1 < argc) { ff12_eep_guest = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--eeprofguestloops") && *i + 1 < argc) { ff12_eep_guest_loops = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--eeprofloops") && *i + 1 < argc) { ff12_eep_loops = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--spufast") && *i + 1 < argc) { extern int hle_x_set(const char *, int); hle_x_set("spufast", atoi(argv[++*i])); return 1; }   /* (core hle_spu2.c: x_spufast) */
     if (!strcmp(argv[*i], "--storelag") && *i + 1 < argc) { ff12_storelag = atoi(argv[++*i]); LOG("GS: --storelag %d\n", ff12_storelag); return 1; }   /* (vita/ff12_gfxq.c) */

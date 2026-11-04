@@ -1066,7 +1066,7 @@ static int ncobj_emit(u32 shift, const NtPair *em, u32 en)
     return ncobj_emit_(shift, em, en);
 #endif
 }
-int ff12_ncpf = 0;                                      /* --ff12_ncpf N (raba): 1 prefetch the next batch section's chunk
+int ff12_ncpf = FF12_DEF_NCPF;                                      /* --ff12_ncpf N (raba): 1 prefetch the next batch section's chunk
                                                       samples, its chunk's table slot and its bone matrices (no effect on
                                                       what is read or made: exact) */
 static void nc_prefetch(const BMark *m)

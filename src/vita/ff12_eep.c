@@ -21,7 +21,7 @@ static const uint32_t ROOTS[] = {
 
 #define EEP_CH 12                                  /* [0] the loop now (0: none), [1] r31 (0: not a return address),
                                                       [2..] the guest stack's return addresses */
-typedef struct { uint32_t a[EEP_CH]; uint8_t zone, wait, tid, intr, sub, prod; int16_t sysno; uint16_t zraw; } Smp;
+typedef struct { uint32_t a[EEP_CH]; uint8_t zone, wait, tid, intr, sub, prod; int16_t sysno; uint16_t zraw; uint32_t key; } Smp;
 #define EEP_MAX 16384
 #define POLL_US 10u                                /* a back-edge within this: a loop runs now */
 #define STACK_SCAN 1024u                           /* words */
@@ -34,6 +34,29 @@ static uint64_t w_presents;
 static SceUID th = -1;
 /* the window's sampler numbers */
 static uint64_t w_t0, w_t1, w_busy_us, w_ticks;
+/* (bazaar) the run clock of the thread that opens / closes the window (the GS thread: ff12_gsp_tick) and each core's
+   idle clock over the window; the listed threads' (core hle_vita_thr_note: "emu" is the game thread) */
+static uint64_t w_run[2], w_idle[2][4], w_wall[2], w_trun[2][16];
+extern SceUID hle_vita_thr_id[16] __attribute__((weak));
+extern int hle_vita_thr_n __attribute__((weak));
+extern const char *hle_vita_thr_name[16] __attribute__((weak));
+static void cpu_mark(int k)
+{
+    SceKernelThreadInfo ti;
+    memset(&ti, 0, sizeof ti);
+    ti.size = sizeof ti;
+    w_run[k] = sceKernelGetThreadInfo(sceKernelGetThreadId(), &ti) >= 0 ? (uint64_t)ti.runClocks : 0;
+    SceKernelSystemInfo si;
+    memset(&si, 0, sizeof si);
+    si.size = sizeof si;
+    if (sceKernelGetSystemInfo(&si) >= 0) for (int c = 0; c < 4; c++) w_idle[k][c] = si.cpuInfo[c].idleClock;
+    w_wall[k] = sceKernelGetProcessTimeWide();
+    for (int i = 0; &hle_vita_thr_n && i < hle_vita_thr_n && i < 16; i++) {
+        memset(&ti, 0, sizeof ti);
+        ti.size = sizeof ti;
+        w_trun[k][i] = sceKernelGetThreadInfo(hle_vita_thr_id[i], &ti) >= 0 ? (uint64_t)ti.runClocks : 0;
+    }
+}
 static uint32_t w_maxgap, w_last;
 
 /* ------------------------------------------------------------------ one sample (the sampler thread) */
@@ -186,6 +209,7 @@ static void report(void)
             key = s->zone == 1 ? K_SYSCALL : s->zone == 3 ? K_PACE : s->zone == 4 ? K_RPC : s->zone == 5 ? K_DISC : K_DMA;
         else { key = K_UNKNOWN; nunk++; }
         if (key >= K_NAMES) nin_g[in]++;
+        s->key = key;
         Agg *g = agg_of(key);
         if (!g) continue;
         g->n++;
@@ -369,6 +393,42 @@ static void report(void)
             LOG("GSPROG f%lld EEPROF excl (rest): %u (%.1f%%) %.2f ms/frame\n", w_from, (unsigned)(nsmp - shown),
                 100.0 * (nsmp - shown) / nsmp, (nsmp - shown) * per);
     }
+    if (ff12_eep_guest > 0) {                      /* (bazaar) --eeprofguest N: plain guest code (no HLE zone, no wait)
+                                                      by the pack's stage: sub 0 (producer "other" apart), the c2
+                                                      wrappers; the top N functions of each (own samples) */
+        static const struct { int sub, prod; const char *nm; } G[] = {
+            {0, PR_NONE, "guest (other)"}, {0, -1, "guest (a producer)"}, {EEP_S_C2_REC, -1, "c2 bonerec"},
+            {EEP_S_C2_AI, -1, "c2 npcai"}, {EEP_S_C2_OBJ, -1, "c2 objupd"}, {EEP_S_C2_APASS, -1, "c2 animpass"},
+            {EEP_S_NA_GUEST, -1, "nanim guest"}, {EEP_S_NCH_HELP, -1, "nchar helpers"}};
+        static uint32_t gk[2048], gn[2048];
+        for (unsigned g = 0; g < sizeof G / sizeof G[0]; g++) {
+            memset(gk, 0, sizeof gk); memset(gn, 0, sizeof gn);
+            int tot = 0, noloop = 0;
+            for (int i = 0; i < nsmp; i++) {
+                Smp *s = &smp[i];
+                if (s->zone || s->wait || s->sub != G[g].sub) continue;
+                if (G[g].sub == 0 && ((G[g].prod == PR_NONE) != (s->prod == PR_NONE))) continue;
+                tot++;
+                if (!s->a[0]) { noloop++; continue; }     /* (v4: r31 is a C local, so only the loop now is reliable) */
+                uint32_t key = ff12_eep_guest_loops ? s->a[0] : s->key;
+                uint32_t h = (key * 2654435761u) >> 21;
+                for (int q = 0; q < 2048; q++, h = (h + 1) & 2047u)
+                    if (gk[h] == key || !gk[h]) { gk[h] = key; gn[h]++; break; }
+            }
+            LOG("GSPROG f%lld EEPROF guest %s: %d (%.2f ms/frame), no loop now %d (%.2f ms/frame)\n", w_from, G[g].nm, tot,
+                tot * per, noloop, noloop * per);
+            for (int k = 0; k < ff12_eep_guest; k++) {
+                int b = -1;
+                for (int q = 0; q < 2048; q++) if (gn[q] && (b < 0 || gn[q] > gn[b])) b = q;
+                if (b < 0 || gn[b] * per < 0.02) break;
+                char nm[40];
+                if (ff12_eep_guest_loops) snprintf(nm, sizeof nm, "loop %08x fn_%08x", (unsigned)gk[b], (unsigned)fn_of(gk[b]));
+                else name_of(gk[b], nm, sizeof nm);
+                LOG("GSPROG f%lld EEPROF guest %s %s: %u (%.2f ms/frame)\n", w_from, G[g].nm, nm, (unsigned)gn[b], gn[b] * per);
+                gn[b] = 0;
+            }
+        }
+    }
     if (ff12_eep_loops > 0) {                      /* --eeprofloops N: the loop now (a back-edge's position), top N */
         static uint32_t lk[4096], ln[4096];
         memset(lk, 0, sizeof lk); memset(ln, 0, sizeof ln);
@@ -396,6 +456,27 @@ static void report(void)
     for (int k = 0; k < 17 && m < (int)sizeof tb - 24; k++)
         if (tidn[k]) m += snprintf(tb + m, sizeof tb - m, " %s%d %d", k < 16 ? "t" : "t>=", k < 16 ? k : 16, tidn[k]);
     LOG("GSPROG f%lld EEPROF threads:%s\n", w_from, m ? tb : " none");
+    {
+        double ww = (double)(w_wall[1] - w_wall[0]);
+        if (ww > 0)
+            LOG("GSPROG f%lld EEPROF cpu: the window's thread (the GS thread: it opens / closes the window) ran %.1f %% of it (%.2f ms a present not running); core idle "
+                "0/1/2/3 %.1f / %.1f / %.1f / %.1f %%\n", w_from, 100.0 * (w_run[1] - w_run[0]) / ww,
+                (ww - (double)(w_run[1] - w_run[0])) / 1000.0 / pres, 100.0 * (w_idle[1][0] - w_idle[0][0]) / ww,
+                100.0 * (w_idle[1][1] - w_idle[0][1]) / ww, 100.0 * (w_idle[1][2] - w_idle[0][2]) / ww,
+                100.0 * (w_idle[1][3] - w_idle[0][3]) / ww);
+        char tb2[400];
+        int m2 = 0;
+        double sum = 0;
+        for (int i = 0; &hle_vita_thr_n && i < hle_vita_thr_n && i < 16 && m2 < (int)sizeof tb2 - 40; i++) {
+            double pc = 100.0 * (double)(w_trun[1][i] - w_trun[0][i]) / ww;
+            sum += pc;
+            m2 += snprintf(tb2 + m2, sizeof tb2 - (size_t)m2, " %s %.1f", hle_vita_thr_name[i], pc);
+        }
+        double busy = 0;
+        for (int c4 = 0; c4 < 3; c4++) busy += 100.0 - 100.0 * (double)(w_idle[1][c4] - w_idle[0][c4]) / ww;
+        LOG("GSPROG f%lld EEPROF cpu threads (%% of one core):%s; sum %.1f, cores 0-2 busy %.1f (the rest: other threads, the kernel)\n",
+            w_from, m2 ? tb2 : " none", sum, busy);
+    }
 }
 
 /* ------------------------------------------------------------------ the thread */
@@ -436,6 +517,7 @@ void ff12_eep_open(long long from)
         hc_key = calloc(HC, 4), hc_val = calloc(HC, 4), agg = calloc(AC, sizeof *agg);
         if (!smp || !hc_key || !hc_val || !agg) { LOG("--eeprof: no memory for %u samples\n", (unsigned)EEP_MAX); ff12_eep_hz = 0; return; }
         th = sceKernelCreateThread("ff12_eeprof", eep_main, 0x40, 0x10000, 0, SCE_KERNEL_CPU_MASK_USER_1, NULL);
+        { extern void hle_vita_thr_note(const char *, SceUID) __attribute__((weak)); if (hle_vita_thr_note) hle_vita_thr_note("eeprof", th); }
         if (th < 0 || sceKernelStartThread(th, 0, NULL) < 0) {
             LOG("--eeprof: no sampler thread (%08x)\n", (unsigned)th);
             ff12_eep_hz = 0;
@@ -445,6 +527,7 @@ void ff12_eep_open(long long from)
     }
     if (st != 0) { LOG("GSPROG f%lld EEPROF: the last window's report not done: not sampled\n", from); return; }
     w_from = from;
+    cpu_mark(0);
     nsmp = ndrop = 0;
     w_t0 = w_t1 = w_busy_us = w_ticks = 0;
     w_maxgap = w_last = 0;
@@ -456,6 +539,7 @@ void ff12_eep_close(uint64_t presents)
 {
     if (ff12_eep_hz <= 0 || st != 1) return;
     w_presents = presents;
+    cpu_mark(1);
     __sync_synchronize();
     st = 2;
 }

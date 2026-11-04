@@ -319,5 +319,24 @@
 #else
 #define FF12_DEF_TEXLOOP      0
 #endif
+/* --dmaimg N FF12_DMAIMG (bazaar 2026-11-04, ff12_dmaimg.h): REF'd DIRECT payloads (the UI / font / effects textures'
+   GS IMAGE uploads) handed to the VIF1 thread by reference instead of copied into ring 1 by the game thread; core
+   writers of guest RAM wait for the VIF1 thread, every reference 2 vblanks old has run by the next vblank's start, a
+   reference only while the VIF1 thread keeps up. Exact (device --dmaimg 2: 65 k transfers compared, 0 mismatches; host
+   checker: no range changed before vblank +2 in g6 / g8 / g2 / menu / replay 2053). The host keeps 0 (its DMA is
+   synchronous) */
+/* --ncpf N (raba, bazaar 2026-11-04): --nchar 3's record prefetches the next batch section's chunk samples and bone
+   matrices (cache hints only: exact). Device g6 3+3 same eboot: bazaar f11200-12800 77.0 -> 77.6 %, f11500-12500
+   74.2 -> 74.8, East End 80.5 -> 81.0, every B above every A there; plaza flat */
+#ifdef HLE_VITA
+#define FF12_DEF_NCPF         1
+#else
+#define FF12_DEF_NCPF         0
+#endif
+#ifdef HLE_VITA
+#define FF12_DEF_DMAIMG       1
+#else
+#define FF12_DEF_DMAIMG       0
+#endif
 
 #endif

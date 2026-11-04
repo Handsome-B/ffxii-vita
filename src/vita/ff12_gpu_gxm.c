@@ -1598,6 +1598,7 @@ static void scene_end(void)
         gb_submit[ep_cur % GB_RING] = (uint64_t)sceKernelGetProcessTimeWide();
         if (gb_thread < 0) {
             gb_thread = sceKernelCreateThread("ff12_gpubusy", gb_main, 0x40, 0x1000, 0, SCE_KERNEL_CPU_MASK_USER_2, NULL);
+            { extern void hle_vita_thr_note(const char *, SceUID) __attribute__((weak)); if (hle_vita_thr_note) hle_vita_thr_note("gpubusy", gb_thread); }
             if (gb_thread >= 0) sceKernelStartThread(gb_thread, 0, NULL);
             LOG("GPU busy monitor: %s\n", gb_thread >= 0 ? "started on core 2" : "NOT started");
         }

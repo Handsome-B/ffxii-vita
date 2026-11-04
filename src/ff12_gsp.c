@@ -18,6 +18,8 @@ uint16_t ff12_gsp_src, ff12_gsp_last, ff12_gsp_tag = GSP_OUT, ff12_gsp_dtag = 0x
 uint64_t ff12_gsp_nsplit;
 int ff12_eep_hz;                                   /* --eeprof N (ff12_eep.h) */
 int ff12_eep_loops = 0;                         /* --eeprofloops N (ff12_eep.h) */
+int ff12_eep_guest = 0;                        /* --eeprofguest N (ff12_eep.h) */
+int ff12_eep_guest_loops = 0;                  /* --eeprofguestloops 1 (ff12_eep.h) */
 int ff12_eep_top = 40;                           /* --eeproftop N (ff12_eep.h) */
 volatile uint8_t ff12_eep_wait;
 volatile uint8_t ff12_eep_sub;

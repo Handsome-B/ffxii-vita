@@ -25,6 +25,8 @@
 #include <stdint.h>
 
 extern int ff12_eep_loops;                         /* --eeprofloops N: the top N loop addresses (the back-edge position now) */
+extern int ff12_eep_guest;                       /* (bazaar) --eeprofguest N: plain guest code's top N functions by stage */
+extern int ff12_eep_guest_loops;                 /* (bazaar) --eeprofguestloops 1: that table by loop address */
 extern int ff12_eep_top;                           /* --eeproftop N: own-time functions listed (default 40) */
 extern int ff12_eep_hz;                            /* --eeprof N (0: off) */
 extern volatile uint8_t ff12_eep_wait;             /* the game thread waits: 1 a present slot, 2 ring 1 room, 3 a store */

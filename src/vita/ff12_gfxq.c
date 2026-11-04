@@ -32,6 +32,7 @@
 #include "ff12_eep.h"
 #include "ff12_cenv.h"
 #include "ff12_texgen.h"
+#include "ff12_dmaimg.h"
 #include "ff12_prod.h"
 #include "ff12_loudfb.h"
 #include "ff12_e4rec.h"
@@ -44,7 +45,10 @@
 extern int ff12_gq_ahead;                          /* --gqahead N (pack_main.c; default 2) */
 #define GQ_AHEAD ff12_gq_ahead                     /* presents the game may queue before it waits */
 enum { R_WRAP, R_DATA, R_TAG, R_PRESENT, R_GIF, R_PATH1, R_NVS, R_FRAME, R_NVS2, R_BATCH, R_GIFREF, R_B2, R_STORE, R_CENV,
-       R_CENV2, R_E4, R_SWEEP, R_SWEEP1 };
+       R_CENV2, R_E4, R_SWEEP, R_SWEEP1, R_DREF, R_DCHK };
+/* R_DREF (ring 1, --dmaimg): a data transfer by reference - b the data's EE address, then 16 bytes {bytes, serial};
+   R_DCHK: the same with the copy after those 16 bytes (--dmaimg 2 / --dmaimgverify: compared with EE memory, the copy
+   run) */
 /* R_SWEEP1 (ring 1, --sweepfast 4): a light-mask sweep run from the game's thread, compact (ff12_gfxq_sweep1) */
 /* R_SWEEP (ring 2, --sweepq): a DIRECT run of light-mask sweep copies, compact - the first packet (112 bytes), then each
    copy's BITBLTBUF and TRXPOS (16 bytes; ff12_gs.c gs_gif_sweep) */
@@ -234,6 +238,30 @@ FF12_HOT static void q_done(Q *q, const Rec *r)
     if (q->prod_sleep) { q->prod_sleep = 0; sceKernelSignalSema(q->sem_space, 1); }
 }
 
+/* --dmaimg: a transfer by reference (R_DREF) or by reference and copy (R_DCHK) run on the VIF1 thread; its serial
+   published as done after it */
+static void run_dref(uint32_t kind, uint32_t a, uint64_t b, uint64_t frame, const uint8_t *d)
+{
+    uint32_t hdr[4];
+    memcpy(hdr, d, 16);
+    const uint8_t *ee = (const uint8_t *)(uintptr_t)b, *src = ee;
+    if (kind == R_DCHK) { src = d + 16; ff12_di_check(src, ee, hdr[0], (uint32_t)frame); }
+    {   /* (stats: how many vblanks behind the game this runs) */
+        uint32_t lag = (uint32_t)hle_frame - (uint32_t)frame;
+        ff12_di_st[lag == 0 ? 10 : lag == 1 ? 11 : lag == 2 ? 12 : lag <= 4 ? 13 : lag <= 8 ? 14 : lag <= 16 ? 15 : 16]++;
+        if (lag < 100000 && lag > ff12_di_st[17]) ff12_di_st[17] = lag;
+    }
+    extern ptrdiff_t ff12_gfx_src_delta;
+    ff12_gfx_src_delta = (ptrdiff_t)((intptr_t)ee - (intptr_t)src);
+    ff12_prod_v = (uint8_t)(a >> 16);              /* (census2: the producer) */
+    ff12_tg_rseq = a & TG_A_REF ? (uint32_t)frame + 2u : 0;
+    ff12_gfx_do((int)(a & 0xFF), NULL, src, hdr[0] / 16, frame);
+    ff12_tg_rseq = 0;
+    ff12_gfx_src_delta = 0;
+    mb();                                          /* (the reads before the serial) */
+    ff12_di_done = hdr[1];
+}
+
 /* ------------------------------------------------------------------ the threads */
 static SceUID th_vif = -1, th_gs = -1;
 static volatile int gq_presents;                   /* presents queued, not yet done */
@@ -264,7 +292,7 @@ static int started, failed;
 static int slot(const Rec *r)
 {
     switch (r->kind) {
-    case R_DATA: return S_CH0 + (int)(r->a & 3) % 3;
+    case R_DATA: case R_DREF: case R_DCHK: return S_CH0 + (int)(r->a & 3) % 3;
     case R_SWEEP1: return S_CH0 + 1;
     case R_TAG: return S_TAG;
     case R_PRESENT: return S_PRESENT;
@@ -468,8 +496,13 @@ FF12_HOT static int vif_main(SceSize args, void *argp)
         }
         st_vif.idle += t1 - t0;
         if (ff12_v1mem) vm_rec(r);
-        if (ff12_gsnull_opt >= 2 && (r->kind == R_DATA || r->kind == R_SWEEP1 || r->kind == R_TAG || r->kind == R_BATCH)) goto done1;
-        if (ff12_pinkfb) ff12_pink_set_v((r->kind == R_DATA || r->kind == R_SWEEP1 || r->kind == R_TAG) && (r->a & PINK_A));   /* (--pinkfb) */
+        if (ff12_gsnull_opt >= 2 && (r->kind == R_DATA || r->kind == R_SWEEP1 || r->kind == R_TAG || r->kind == R_BATCH ||
+                                     r->kind == R_DREF || r->kind == R_DCHK)) {
+            ff12_di_done = ff12_di_ser;            /* (--gsnull 2, a measurement: nothing reads the data) */
+            goto done1;
+        }
+        if (ff12_pinkfb) ff12_pink_set_v((r->kind == R_DATA || r->kind == R_SWEEP1 || r->kind == R_TAG || r->kind == R_DREF ||
+                                          r->kind == R_DCHK) && (r->a & PINK_A));   /* (--pinkfb) */
         switch (r->kind) {
         case R_DATA: {                             /* (the data's EE address: a key for --intake 2) */
             extern ptrdiff_t ff12_gfx_src_delta;
@@ -485,6 +518,7 @@ FF12_HOT static int vif_main(SceSize args, void *argp)
         }
         case R_TAG: ff12_gfx_do((int)(r->a & 0xFF), (const uint8_t *)(r + 1), NULL, 0, r->frame); break;
         case R_SWEEP1: sweep1_do(r->a, (const uint8_t *)(r + 1), r->nb, r->frame); break;
+        case R_DREF: case R_DCHK: run_dref(r->kind, r->a, r->b, r->frame, (const uint8_t *)(r + 1)); break;
         case R_CENV: ff12_prod_v = (uint8_t)(r->a >> 16); ff12_cenv_do(r + 1, r->nb, r->frame); break;
         case R_PRESENT:
             if (ff12_v1p_act) ff12_v1p_switch(V1P_FRAME);
@@ -503,9 +537,11 @@ FF12_HOT static int vif_main(SceSize args, void *argp)
             for (uint32_t o = 0; o < r->nb;) {
                 const Item *it = (const Item *)((const uint8_t *)(r + 1) + o);
                 const uint8_t *d = (const uint8_t *)(it + 1);
-                if (ff12_pinkfb) ff12_pink_set_v((it->kind == R_DATA || it->kind == R_SWEEP1 || it->kind == R_TAG) && (it->a & PINK_A));
+                if (ff12_pinkfb) ff12_pink_set_v((it->kind == R_DATA || it->kind == R_SWEEP1 || it->kind == R_TAG ||
+                                                  it->kind == R_DREF || it->kind == R_DCHK) && (it->a & PINK_A));
                 if (it->kind == R_TAG) ff12_gfx_do((int)(it->a & 0xFF), d, NULL, 0, it->frame);
                 else if (it->kind == R_SWEEP1) sweep1_do(it->a, d, it->nb, it->frame);
+                else if (it->kind == R_DREF || it->kind == R_DCHK) run_dref(it->kind, it->a, it->b, it->frame, d);
                 else if (it->kind == R_CENV) { ff12_prod_v = (uint8_t)(it->a >> 16); ff12_cenv_do(d, it->nb, it->frame); }
                 else {                             /* (the data's EE address, as R_DATA's: the --intake 2 key) */
                     extern ptrdiff_t ff12_gfx_src_delta;
@@ -752,6 +788,10 @@ static int gq_start(void)
         if (ok) ff12_gs_fwd = 1;                   /* before either thread runs */
     }
     if (ok) th_vif = sceKernelCreateThread("ff12_vif", vif_main, ff12_gfxprio, 4 << 20, 0, SCE_KERNEL_CPU_MASK_USER_1, NULL);
+    {   /* (the core's thread list: --eeprof's cpu line) */
+        extern void hle_vita_thr_note(const char *, SceUID) __attribute__((weak));
+        if (hle_vita_thr_note) { hle_vita_thr_note("gs", th_gs); hle_vita_thr_note("vif1", th_vif); }
+    }
     ok = ok && th_vif >= 0 && sem_present >= 0;
     if (ok && split) ok = sceKernelStartThread(th_gs, 0, NULL) >= 0;
     if (ok) ok = sceKernelStartThread(th_vif, 0, NULL) >= 0;
@@ -772,6 +812,16 @@ static unsigned put_id;
 static uint64_t put_ref_kind[3];
 static uint32_t put_tagcmd;
 static uint64_t put_ref_cmd[128][3];               /* (stats) by the first VIF code, then UNPACK / DIRECT / other next */
+/* --dmaimgq N: the VIF1 thread keeps up - ring 1 holds at most N KB it has not taken (published + the open batch);
+   else --dmaimg copies (a reference read later only adds waits when the VIF1 thread is the limit) */
+static int di_room(void)
+{
+    if (ff12_dmaimg_q <= 0) return 1;
+    uint32_t held = q1.head - q1.tail + b1.used;
+    if (held <= (uint32_t)ff12_dmaimg_q << 10) return 1;
+    ff12_di_st[24]++;
+    return 0;
+}
 int ff12_gfxq_put(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n)
 {
     if (!ff12_gfxq_on || !gq_start()) return 0;
@@ -799,6 +849,34 @@ int ff12_gfxq_put(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n)
     if (tg < 0) tg = ff12_texgen_on() > 0;
     uint32_t ca = (uint32_t)ch | (tg && hle_pack_gfx_ref ? TG_A_REF : 0u) | (uint32_t)ff12_prod_g << 16 | (ff12_pinkfb && ff12_pink_this ? PINK_A : 0u);   /* (--pinkfb: bit 9) (census2: the
                                                       producer in bits 16-23; the consumers take a & 0xFF, a & TG_A_REF) */
+    if (ff12_di_cur && !ff12_di_behind() && di_room()) {   /* --dmaimg: by reference (the same pieces as the copies below) */
+        static uint32_t vcnt;
+        const int chk = ff12_dmaimg_on() == 2;
+        while (n) {
+            uint32_t k = n < Q_CHUNK / 16 ? n : Q_CHUNK / 16, nb = 16 * k;
+            uint32_t hdr[4] = {nb, ff12_di_mark((uint32_t)(data - hle_ram), nb), 0, 0};
+            int cp = chk || (ff12_dmaimg_verify > 0 && ++vcnt % (uint32_t)ff12_dmaimg_verify == 0);
+            uint32_t kind = cp ? R_DCHK : R_DREF, pb = cp ? 16 + nb : 16;
+            uint8_t *bd = bat_item(&q1, &b1, kind, ca, pb, (uint64_t)(uintptr_t)data, hle_frame);
+            Rec *r = NULL;
+            if (!bd) {
+                r = q_reserve(&q1, rec_bytes(pb));
+                r->kind = kind; r->a = ca; r->nb = pb; r->frame = hle_frame; r->b = (uint64_t)(uintptr_t)data; r->pad = 0;
+                bd = (uint8_t *)(r + 1);
+            }
+            memcpy(bd, hdr, 16);
+            if (cp) {
+                uint8_t es = ff12_eep_sub;
+                ff12_eep_sub = EEP_S_COPY;
+                memcpy(bd + 16, data, nb);
+                ff12_eep_sub = es;
+            }
+            if (r) q_publish(&q1, rec_bytes(pb));
+            data += nb;
+            n -= k;
+        }
+        return 1;
+    }
     while (n) {
         uint32_t k = n < Q_CHUNK / 16 ? n : Q_CHUNK / 16;
         uint8_t *bd = bat_item(&q1, &b1, R_DATA, ca, 16 * k, (uint64_t)(uintptr_t)data, hle_frame);
@@ -824,6 +902,19 @@ int ff12_gfxq_put(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n)
         n -= k;
     }
     return 1;
+}
+
+/* --dmaimg: a writer of guest RAM waits until the VIF1 thread has run serial ser (the game thread) */
+void ff12_gfxq_di_wait(uint32_t ser)
+{
+    uint8_t s = ff12_eep_sub;
+    ff12_eep_sub = EEP_S_QWAIT;                    /* (--eeprof: "ring wait / wake") */
+    bat_flush(&q1, &b1);                           /* (the record may sit in the open batch) */
+    for (unsigned spin = 0; (int32_t)(ser - ff12_di_done) > 0; spin++) {
+        if (spin < 4000) cpu_yield();
+        else sceKernelDelayThread(50);
+    }
+    ff12_eep_sub = s;
 }
 
 /* --sweepfast 4 (ff12_shufhle.c): a sweep run's data - the VIF codes' quadword, then n copy packets equal to tmpl but for
