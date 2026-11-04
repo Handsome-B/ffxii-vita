@@ -48,12 +48,6 @@
 #include "ff12_gpu_be.h"
 #include "ff12_loudfb.h"
 #include "ff12_gsp.h"
-#ifdef HLE_VITA
-/* (shadow 2026-11-03, link workaround as vita/ff12_gpu_gxm.c's: 4 KB more text in this object's live .text - the
-   merged branch's text ended 808 bytes short of the 64 KB-aligned data segment, where vita-elf-create needs ~2.9 KB
-   ("segment 1 overlaps"). Drop with that one once the core's relink pad works) */
-__asm__(".text\n.balign 4\n.space 4096\n");
-#endif
 
 typedef uint32_t u32;
 
