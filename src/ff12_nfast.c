@@ -18,6 +18,9 @@
  *      with --nanim 4096): no copy of the original's stack frame, plain float interpolation and Euler rows, the rows
  *      stored at once, the micro program's leftover VU0 registers not written. NOT exact (work/crowd2/CROWD2.md)
  *   64: (crowd2, with 32) object flag 0x10's pose blend (cross-fade) in anim_fast natively instead of the original
+ *   128: (crowd2) the object update fn_00259998 natively (ff12_c2.c)
+ *   256: (nanim2, with 32) fn_001a4be8's path A (the animation's first sample, time 0; with 64 also flag 0x10's blends)
+ *      in anim_fast instead of the original: RAM exact (host check --nanim 8192 with FF12_NANIM_CHKA=1)
  *
  * Host check: FF12_NFAST_POS=N logs every N vblanks the camera and the party's instance positions (records 0xa54d80,
  * tag 'c'); work/nfast/poscmp.py compares two runs. */
@@ -39,10 +42,11 @@ int ff12_nfast_mode(void)
     const char *e = getenv("FF12_NFAST");
     int m = ff12_nfast_opt >= 0 ? ff12_nfast_opt : e ? atoi(e) : FF12_DEF_NFAST;
     n_state = m < 0 ? 0 : m;
-    if (n_state) LOG("NFAST: --nfast %d:%s%s%s%s%s%s (fast, not exact)\n", n_state, (n_state & 1) ? " NEON bone loop" : "",
+    if (n_state) LOG("NFAST: --nfast %d:%s%s%s%s%s%s%s (fast, not exact)\n", n_state, (n_state & 1) ? " NEON bone loop" : "",
                      (n_state & 2) ? "" : "", (n_state & 4) ? ", native key decoders" : "",
                      (n_state & 8) ? ", family without register bookkeeping" : "",
-                     (n_state & 16) ? ", libvu0 helpers native" : "", (n_state & 32) ? (n_state & 64) ? ", fast pose sampling and blends" : ", fast pose sampling" : "");
+                     (n_state & 16) ? ", libvu0 helpers native" : "", (n_state & 32) ? (n_state & 64) ? ", fast pose sampling and blends" : ", fast pose sampling" : "",
+                     (n_state & 288) == 288 ? ", time 0 too" : "");
     return n_state;
 }
 
