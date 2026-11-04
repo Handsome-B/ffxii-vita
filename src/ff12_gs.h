@@ -42,6 +42,8 @@ extern int gs_raster;                              /* 0: draws are counted only 
 void gs_init(void);
 /* a GIF stream of `n` quadwords on PATH `path` (1, 2, 3); packets may continue across calls of the same path */
 void gs_gif(int path, const uint8_t *data, uint32_t n);
+/* --sweepq: gs_gif(2, ...) on n light-mask sweep copy packets sent compact (ff12_gs.c) */
+void gs_gif_sweep(const uint8_t *tmpl, const uint64_t *pr, uint32_t n);
 /* a primitive is complete: the back-end draws it (prim = PRIM or PRMODE fields in effect, ctxt 0 / 1) */
 void gs_draw(uint32_t prim, const GsVertex *v, int nv);
 void gs_native_tris(uint64_t prim, int set_prim, const GsVertex *v, int nv, const uint8_t *adc);

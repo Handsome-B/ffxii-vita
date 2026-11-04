@@ -8960,6 +8960,12 @@ int ff12_gpu_c3_masktex(uint64_t tex0)
 typedef struct { Key k, kr; int post, v0, nv; } C3bRec;
 typedef struct { int nrec, nv, shuf, pend, built, ok, sz, hok, live; uint64_t h; C3bRec r[C3B_REC]; Vtx v[C3B_V]; } C3bSlot;
 static C3bSlot c3b_s[C3B_NS];
+/* --c3diag N (shadow2; DIAGNOSTIC, default 0, every value changes the picture): the sceGxm back-end leaves one part of
+   --c3 2's atlas work out, to find its GPU cost on the device (SCENES 384x480): 1 atlas A's character (silhouette)
+   draws, 2 atlas A's other draws, 4 every atlas B draw, 8 the atlases' draws without DATE, 16 the atlases' draws
+   without the alpha test, 32 the in-place shuffle */
+int ff12_c3diag;
+struct BeRt *ff12_c3b_atl[2];
 static BeRt *c3b_a, *c3b_b, *c3b_snap;
 static int c3b_cur = -1, c3b_open, c3b_rep, c3b_fail;
 static uint64_t c3b_st[16];                        /* slots, 1fe draws kept, dropped, shuffle copies, replay flushes,
@@ -9013,6 +9019,7 @@ static inline void c3b_note(uint64_t frame)       /* a draw's FRAME (key_cur) */
         if (C3L_128) { c3b_cell = 128 + C3B_GAP; C3B_W = 4 * c3b_cell; C3B_H = 2 * c3b_cell; }
         if (C3L_256) { C3B_H += 256 + C3B_GAP; if (C3B_W < 256 + C3B_GAP) C3B_W = 256 + C3B_GAP; }   /* (the big slot) */
         c3b_a = c3b_new(); c3b_b = c3b_new();
+        ff12_c3b_atl[0] = c3b_a; ff12_c3b_atl[1] = c3b_b;   /* (--c3diag: the back-end knows the atlases) */
         if (!c3b_a || !c3b_b) { c3b_fail = 1; LOG("C3: --c3 2: no mask atlas (%d x %d): the masks drawn as before\n", C3B_W, C3B_H); }
     }
     if (c3b_fail) return;
@@ -9405,6 +9412,13 @@ static void c3_draw_k(int keep)
         if (ff12_c3 == 2 && ff12_shuffast > 0)
             LOG("C3 f%llu: --shuffast: sweep copies taken before the transfer %llu (--shufrun: in runs %llu)\n", (unsigned long long)hle_frame,
                 (unsigned long long)ff12_shuffast_n, (unsigned long long)ff12_shufrun_n);
+        {
+            extern int ff12_sweepq;
+            extern uint64_t ff12_sweepq_st[2];
+            if (ff12_sweepq > 0)
+                LOG("C3 f%llu: --sweepq: sweep runs sent compact %llu, copies in them %llu\n", (unsigned long long)hle_frame,
+                    (unsigned long long)ff12_sweepq_st[0], (unsigned long long)ff12_sweepq_st[1]);
+        }
     }
 }
 static void c3_draw(void) { c3_draw_k(-1); }
@@ -9950,7 +9964,22 @@ static void gpu_b2_char(const B2Hdr *h, const uint8_t *p, const Key *k, const Ke
         nkind = 4;
     }
     kc_ctxt = -1;                                  /* the key cache: rebuilt (and compared with bkey) at the next draw */
+#ifdef HLE_VITA
+    extern int ff12_gspf;                          /* (--gspf 2: the palettes read ahead - the record is in the ring,
+                                                      written by another core long before: memory reads) */
+    if (ff12_gspf > 1) {
+        const char *pp = (const char *)pal;
+        uint32_t pb = 4u * (uint32_t)h->pad[1];
+        for (uint32_t o = 0; o < pb && o < 1024u; o += 32) __builtin_prefetch(pp + o);
+    }
+#endif
     for (uint32_t j = 0; j < h->pad[0]; j++) {
+#ifdef HLE_VITA
+        if (ff12_gspf > 1 && j + 2 < h->pad[0]) {  /* (the palette two sub-draws on) */
+            const char *pp = (const char *)(pal + sb[j + 2].pal);
+            for (uint32_t o = 0; o < 64u * (sb[j + 2].nmat & 0xFF); o += 32) __builtin_prefetch(pp + o);
+        }
+#endif
         const CcMeshG *m = sb[j].id < CCHAR_MAX_ID ? &cc_mesh[sb[j].id] : NULL;
         uint32_t nmat = sb[j].nmat & 0xFF;
         if (!m || !m->idx || m->ni != sb[j].ni || nmat < 1 || nmat > BE_CHAR_MAXMAT) { cnt_cc_miss++; continue; }

@@ -285,6 +285,8 @@ static SceGxmVertexProgram *vprog_cs[2];
 static const SceGxmProgramParameter *pcq[2][23], *pcpal[2];
 #define vsc_prog vsc_progs[0]
 #define vprog_c vprog_cs[0]
+extern int ff12_c3diag;                           /* (ff12_gpu.c, diagnostic) */
+extern BeRt *ff12_c3b_atl[2];
 static int dr_char;                                /* draw_any's batch is a character one (be_draw_char): 1 the full
                                                       program, 2 the small one (the one set now) */
 static int dr_cmix;                                /* a sub-draw of the batch needs the full one */
@@ -2654,6 +2656,20 @@ static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint1
     }
     BeRt *r = d->rt;
     if (!r || n <= 0) return;
+    BeDraw c3dd;                                   /* --c3diag (diagnostic): a part of the atlas work left out */
+    if (ff12_c3diag && (r == ff12_c3b_atl[0] || r == ff12_c3b_atl[1])) {
+        const int ia = r == ff12_c3b_atl[0];
+        if (ia && (ff12_c3diag & 1) && dr_char) return;
+        if (ia && (ff12_c3diag & 2) && !dr_char) return;
+        if (!ia && (ff12_c3diag & 4)) return;
+        if ((ff12_c3diag & 32) && d->shuf) return;
+        if (ff12_c3diag & (8 | 16)) {
+            c3dd = *d;
+            if (ff12_c3diag & 8) c3dd.date = 0;
+            if (ff12_c3diag & 16) { c3dd.atest[0] = 0.0f; c3dd.pass2 = 0; }
+            d = &c3dd;
+        }
+    }
     CBZ(0, "cb_s0");
     if (!u && !du2 && n > SEQ_N) n = SEQ_N;
     BeDraw tf4d;                                   /* --tf4: REPEAT axes proven not to wrap, clamped (the sampler's) */

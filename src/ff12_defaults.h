@@ -82,6 +82,9 @@
 #define FF12_DEF_SHUFRUN      1    /* --shufrun (shadow: a light-mask sweep run's copies after the first taken by --c3 2's atlas in one go; exact) */
 #define FF12_DEF_C3HALF       0    /* --c3half N (shadow: with --c3 2 light masks drawn every Nth presented frame, kept in between; NOT exact; off) */
 #define FF12_DEF_CSM2OVL      1    /* --csm2ovl      FF12_CSM2OVL */
+#define FF12_DEF_SWEEPQ       1    /* --sweepq (shadow2: light-mask sweep copies to the GS side compact, 16 bytes a copy; exact) */
+#define FF12_DEF_GSPF         1    /* --gspf (shadow2, the Vita: the GS thread prefetches the next ring record; no output change) */
+#define FF12_DEF_SWEEPFAST    4    /* --sweepfast (shadow2: 1 the native sweep loop writes ring and copy packet from its chunk, 3 and quiet copies in batches, 4 and runs to the VIF1 side compact; exact) */
 #define FF12_DEF_VIF1FAST     1    /* --vif1fast     FF12_VIF1FAST */
 #define FF12_DEF_VIF1FASTMASK 47   /* --vif1fastmask FF12_VIF1FAST_MASK (was V1F_ALL, 63) */
 #ifdef HLE_VITA                    /* --n2neon       FF12_N2NEON: the Vita only (the host has no NEON: its model of */

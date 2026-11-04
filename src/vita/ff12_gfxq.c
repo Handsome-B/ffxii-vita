@@ -35,6 +35,7 @@
 #include "ff12_prod.h"
 #include "ff12_loudfb.h"
 #include "ff12_e4rec.h"
+#include "ff12_defaults.h"
 
 #define Q_BYTES (8u << 20)                         /* a ring's bytes (the game's ring: --gfxqkb). heap 2026-11-01: was 16 MB
                                                       each (32 MB of the newlib heap); device V1MEM peaks in flight 4.1 MB
@@ -43,7 +44,10 @@
 extern int ff12_gq_ahead;                          /* --gqahead N (pack_main.c; default 2) */
 #define GQ_AHEAD ff12_gq_ahead                     /* presents the game may queue before it waits */
 enum { R_WRAP, R_DATA, R_TAG, R_PRESENT, R_GIF, R_PATH1, R_NVS, R_FRAME, R_NVS2, R_BATCH, R_GIFREF, R_B2, R_STORE, R_CENV,
-       R_CENV2, R_E4 };
+       R_CENV2, R_E4, R_SWEEP, R_SWEEP1 };
+/* R_SWEEP1 (ring 1, --sweepfast 4): a light-mask sweep run from the game's thread, compact (ff12_gfxq_sweep1) */
+/* R_SWEEP (ring 2, --sweepq): a DIRECT run of light-mask sweep copies, compact - the first packet (112 bytes), then each
+   copy's BITBLTBUF and TRXPOS (16 bytes; ff12_gs.c gs_gif_sweep) */
 /* R_E4 (ring 2, --e4rec): an E4 record (ff12_e4rec.h) for the GS side */
 /* R_CENV (ring 1, --cenv): a CenvRec from the game's thread (ff12_cenv.h), for the VIF1 side in DMA order;
    R_CENV2 (ring 2): a CenvGsDef (a cached mesh defined, or all dropped) for the GS side */
@@ -152,6 +156,17 @@ static Bat b1, b2;                                 /* the game's (ring 1), the V
 extern int ff12_gfxq_batch;                        /* --gfxbatch (pack_main.c) */
 static uint64_t bat_recs, bat_items;               /* (ring 1 and 2 together, for the log) */
 static uint32_t item_bytes(uint32_t nb) { return (uint32_t)((sizeof(Item) + nb + 15) & ~15u); }
+/* --gspf 1 (shadow2; default 1; changes no output): the GS thread asks for the next record / batch item's first bytes
+   (n, at most 256: PLD, 32-byte lines) before it works on the current one - the ring is written by the VIF1 thread on
+   another core, usually more than the caches hold ahead of the GS thread, so each record's first touch was a memory
+   read the thread waited for */
+int ff12_gspf = FF12_DEF_GSPF;
+static inline void pf_ahead(const void *p, uint32_t n)
+{
+    const char *c = (const char *)p;
+    if (n > 256u) n = 256u;
+    for (uint32_t o = 0; o < n; o += 32) __builtin_prefetch(c + o);
+}
 static void bat_flush(Q *q, Bat *bt)
 {
     if (!bt->r) return;
@@ -250,9 +265,11 @@ static int slot(const Rec *r)
 {
     switch (r->kind) {
     case R_DATA: return S_CH0 + (int)(r->a & 3) % 3;
+    case R_SWEEP1: return S_CH0 + 1;
     case R_TAG: return S_TAG;
     case R_PRESENT: return S_PRESENT;
     case R_GIF: case R_GIFREF: return S_GIF0 + (int)(r->a & 3);
+    case R_SWEEP: return S_GIF0 + 2;
     case R_PATH1: return S_PATH1;
     case R_NVS: case R_NVS2: return S_NVS;
     case R_BATCH: return S_BATCH;
@@ -426,6 +443,7 @@ static void vm_done(void)
     for (int k = 0; k < FF12_PMU_NEV; k++) vm.pmu[k] += (uint32_t)(e[k] - vm.e0[k]);
 }
 
+static void sweep1_do(uint32_t a, const uint8_t *d, uint32_t nb, uint64_t frame);   /* (--sweepfast 4, below) */
 FF12_HOT static int vif_main(SceSize args, void *argp)
 {
     (void)args; (void)argp;
@@ -450,8 +468,8 @@ FF12_HOT static int vif_main(SceSize args, void *argp)
         }
         st_vif.idle += t1 - t0;
         if (ff12_v1mem) vm_rec(r);
-        if (ff12_gsnull_opt >= 2 && (r->kind == R_DATA || r->kind == R_TAG || r->kind == R_BATCH)) goto done1;
-        if (ff12_pinkfb) ff12_pink_set_v((r->kind == R_DATA || r->kind == R_TAG) && (r->a & PINK_A));   /* (--pinkfb) */
+        if (ff12_gsnull_opt >= 2 && (r->kind == R_DATA || r->kind == R_SWEEP1 || r->kind == R_TAG || r->kind == R_BATCH)) goto done1;
+        if (ff12_pinkfb) ff12_pink_set_v((r->kind == R_DATA || r->kind == R_SWEEP1 || r->kind == R_TAG) && (r->a & PINK_A));   /* (--pinkfb) */
         switch (r->kind) {
         case R_DATA: {                             /* (the data's EE address: a key for --intake 2) */
             extern ptrdiff_t ff12_gfx_src_delta;
@@ -466,6 +484,7 @@ FF12_HOT static int vif_main(SceSize args, void *argp)
             break;
         }
         case R_TAG: ff12_gfx_do((int)(r->a & 0xFF), (const uint8_t *)(r + 1), NULL, 0, r->frame); break;
+        case R_SWEEP1: sweep1_do(r->a, (const uint8_t *)(r + 1), r->nb, r->frame); break;
         case R_CENV: ff12_prod_v = (uint8_t)(r->a >> 16); ff12_cenv_do(r + 1, r->nb, r->frame); break;
         case R_PRESENT:
             if (ff12_v1p_act) ff12_v1p_switch(V1P_FRAME);
@@ -484,8 +503,9 @@ FF12_HOT static int vif_main(SceSize args, void *argp)
             for (uint32_t o = 0; o < r->nb;) {
                 const Item *it = (const Item *)((const uint8_t *)(r + 1) + o);
                 const uint8_t *d = (const uint8_t *)(it + 1);
-                if (ff12_pinkfb) ff12_pink_set_v((it->kind == R_DATA || it->kind == R_TAG) && (it->a & PINK_A));
+                if (ff12_pinkfb) ff12_pink_set_v((it->kind == R_DATA || it->kind == R_SWEEP1 || it->kind == R_TAG) && (it->a & PINK_A));
                 if (it->kind == R_TAG) ff12_gfx_do((int)(it->a & 0xFF), d, NULL, 0, it->frame);
+                else if (it->kind == R_SWEEP1) sweep1_do(it->a, d, it->nb, it->frame);
                 else if (it->kind == R_CENV) { ff12_prod_v = (uint8_t)(it->a >> 16); ff12_cenv_do(d, it->nb, it->frame); }
                 else {                             /* (the data's EE address, as R_DATA's: the --intake 2 key) */
                     extern ptrdiff_t ff12_gfx_src_delta;
@@ -527,13 +547,14 @@ static void gs_do(uint32_t kind, uint32_t a, uint32_t nb, uint64_t b, uint64_t f
         else { GZ_SCOPE(rec_path3); gs_gif_ref((int)a, tb, x.off, x.nq); }
         return;
     }
-    if (ff12_gsnull_opt && (kind == R_GIF || kind == R_PATH1 || kind == R_NVS || kind == R_NVS2 || kind == R_B2 || kind == R_E4)) return;
+    if (ff12_gsnull_opt && (kind == R_GIF || kind == R_SWEEP || kind == R_PATH1 || kind == R_NVS || kind == R_NVS2 || kind == R_B2 || kind == R_E4)) return;
     switch (kind) {
     case R_GIF: {
         if (a == 2) { GZ_SCOPE(rec_direct); gs_gif(2, d, nb / 16); }
         else { GZ_SCOPE(rec_path3); gs_gif((int)a, d, nb / 16); }
         break;
     }
+    case R_SWEEP: { GZ_SCOPE(rec_direct); gs_gif_sweep(d, (const uint64_t *)(const void *)(d + 112), (nb - 112) / 16); break; }
     case R_PATH1: { GZ_SCOPE(rec_path1); extern int gs_ui_kick; gs_ui_kick = (int)a; gs_path1_kick(d, 0); gs_ui_kick = 0; break; }
     case R_NVS: { GZ_SCOPE(rec_native); gs_native_vs(b, d, d + sizeof(BeNative), (int)a); break; }
     case R_NVS2: {                                 /* BeNative2, a vertices, then the indices (the rest) */
@@ -564,10 +585,14 @@ static int gs_main(SceSize args, void *argp)
         uint64_t t1 = now_us();
         st_gs.idle += t1 - t0;
         const uint8_t *d = (const uint8_t *)(r + 1);
+        if (ff12_gspf > 0) {                       /* (--gspf: the next record's header; this one's first data) */
+            pf_ahead((const uint8_t *)r + rec_bytes(r->nb), 64);
+            pf_ahead(d, r->nb);
+        }
         if (ff12_gsp_on)                           /* --gsprog: the record's source (batch items: each its own) */
             ff12_gsp_switch(r->kind == R_PRESENT ? GSP_PRESENT : r->kind == R_STORE || r->kind == R_FRAME ? GSP_FRAME
                             : r->kind == R_BATCH ? ff12_gsp_tag : (uint16_t)r->pad);
-        if (ff12_pinkfb) ff12_pink_cur = (r->kind == R_GIF || r->kind == R_GIFREF || r->kind == R_PATH1 || r->kind == R_NVS || r->kind == R_NVS2 ||
+        if (ff12_pinkfb) ff12_pink_cur = (r->kind == R_GIF || r->kind == R_GIFREF || r->kind == R_SWEEP || r->kind == R_PATH1 || r->kind == R_NVS || r->kind == R_NVS2 ||
                                          r->kind == R_B2) && (r->pad >> 31);   /* (--pinkfb) */
         if (r->kind == R_PRESENT || r->kind == R_STORE) GS_UI_SETTLE();   /* (--uinative: owed CLUT loads done first) */
         switch (r->kind) {
@@ -582,8 +607,13 @@ static int gs_main(SceSize args, void *argp)
         case R_BATCH:
             for (uint32_t o = 0; o < r->nb;) {
                 const Item *it = (const Item *)(d + o);
+                if (ff12_gspf > 0) {               /* (--gspf: the next item, the first lines of this one's data) */
+                    const uint32_t ib = item_bytes(it->nb);
+                    if (o + ib < r->nb) pf_ahead(d + o + ib, 256);
+                    if (it->nb > 32u) pf_ahead((const uint8_t *)(it + 1) + 32, it->nb - 32u);
+                }
                 if (ff12_gsp_on) ff12_gsp_switch(it->kind == R_FRAME ? GSP_FRAME : (uint16_t)it->pad);
-                if (ff12_pinkfb) ff12_pink_cur = (it->kind == R_GIF || it->kind == R_GIFREF || it->kind == R_PATH1 || it->kind == R_NVS || it->kind == R_NVS2 ||
+                if (ff12_pinkfb) ff12_pink_cur = (it->kind == R_GIF || it->kind == R_GIFREF || it->kind == R_SWEEP || it->kind == R_PATH1 || it->kind == R_NVS || it->kind == R_NVS2 ||
                                      it->kind == R_B2) && (it->pad >> 31);   /* (--pinkfb) */
                 gs_do(it->kind, it->a, it->nb, it->b, it->frame, (const uint8_t *)(it + 1));
                 o += item_bytes(it->nb);
@@ -689,6 +719,46 @@ int ff12_gfxq_put(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n)
         n -= k;
     }
     return 1;
+}
+
+/* --sweepfast 4 (ff12_shufhle.c): a sweep run's data - the VIF codes' quadword, then n copy packets equal to tmpl but for
+   BITBLTBUF and TRXPOS (pr) - as one ring-1 record of 16 + 112 + 16 n bytes; the VIF1 side makes the data again
+   (sweep1_do) and handles it as the R_DATA record it was. 1 = queued */
+int ff12_gfxq_sweep1(const uint8_t *codes, const uint8_t *tmpl, const uint64_t *pr, uint32_t n)
+{
+    if (!ff12_gfxq_on || !gq_start() || !n || n > 256u) return 0;
+    const uint32_t nb = 128u + 16u * n;
+    const uint32_t ca = 1u | (uint32_t)ff12_prod_g << 16 | (ff12_pinkfb && ff12_pink_this ? PINK_A : 0u);
+    uint8_t *o = bat_item(&q1, &b1, R_SWEEP1, ca, nb, 0, hle_frame);
+    Rec *r = NULL;
+    if (!o) {
+        r = q_reserve(&q1, rec_bytes(nb));
+        r->kind = R_SWEEP1; r->a = ca; r->nb = nb; r->frame = hle_frame; r->b = 0; r->pad = 0;
+        o = (uint8_t *)(r + 1);
+    }
+    memcpy(o, codes, 16);
+    memcpy(o + 16, tmpl, 112);
+    memcpy(o + 128, pr, 16u * n);
+    if (r) q_publish(&q1, rec_bytes(nb));
+    put_by_id[put_id] += 16ull * (1u + 7u * n);
+    return 1;
+}
+/* (the VIF1 thread) an R_SWEEP1 record's data made again and handled as its R_DATA record */
+static void sweep1_do(uint32_t a, const uint8_t *d, uint32_t nb, uint64_t frame)
+{
+    static uint8_t buf[16 + 112 * 256] __attribute__((aligned(16)));
+    const uint32_t n = (nb - 128u) / 16u;
+    const uint64_t *pr = (const uint64_t *)(const void *)(d + 128);
+    memcpy(buf, d, 16);
+    for (uint32_t i = 0; i < n; i++) {
+        uint8_t *o = buf + 16 + 112 * (size_t)i;
+        memcpy(o, d + 16, 112);
+        memcpy(o + 32, &pr[2 * i], 8); memcpy(o + 48, &pr[2 * i + 1], 8);
+    }
+    extern ptrdiff_t ff12_gfx_src_delta;
+    ff12_gfx_src_delta = 0;
+    ff12_prod_v = (uint8_t)(a >> 16);
+    ff12_gfx_do((int)(a & 0xFF), NULL, buf, 1u + 7u * n, frame);
 }
 
 /* --cenv: a record of the game's thread for the VIF1 side, behind the transfers before it; 1 = queued */
@@ -889,6 +959,33 @@ FF12_HOT void ff12_gsq_gif(int path, const uint8_t *d, uint32_t nq)
         q_publish(&q2, rec_bytes(16 * k));
         d += 16 * (size_t)k;
         nq -= k;
+    }
+}
+
+/* --sweepq: n light-mask sweep copy packets (pack_main.c to_gif_copy: d's packets equal but for BITBLTBUF and TRXPOS) as
+   one compact record: the first packet, then 16 bytes a copy */
+void ff12_gsq_sweep(const uint8_t *d, uint32_t n)
+{
+    while (n) {
+        uint32_t k = n < (Q_CHUNK - 112) / 16 ? n : (Q_CHUNK - 112) / 16;
+        uint32_t nb = 112 + 16 * k;
+        uint8_t *o = bat_item(&q2, &b2, R_SWEEP, 2, nb, 0, 0);
+        Rec *r = NULL;
+        if (!o) {
+            r = q_reserve(&q2, rec_bytes(nb));
+            r->kind = R_SWEEP; r->a = 2; r->nb = nb; r->pad = GSRC();
+            o = (uint8_t *)(r + 1);
+        }
+        memcpy(o, d, 112);
+        uint8_t *p = o + 112;
+        for (uint32_t i = 0; i < k; i++, p += 16) {
+            const uint8_t *s = d + 112 * (size_t)i;
+            memcpy(p, s + 32, 8);
+            memcpy(p + 8, s + 48, 8);
+        }
+        if (r) q_publish(&q2, rec_bytes(nb));
+        d += 112 * (size_t)k;
+        n -= k;
     }
 }
 

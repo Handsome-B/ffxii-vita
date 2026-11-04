@@ -134,6 +134,7 @@ static int kick_regs(uint32_t *madr0, uint32_t *d1c, uint32_t *tadr0, uint32_t *
     else if (*tadr0 != *madr0 || ring(*madr0, *rbsr, *rbor) != *madr0) why = 5;   /* the ring empty, MADR inside it */
     else if ((*rbor | (*rbsr + 16u)) >= hle_ram_end || (*rbor & 0xF000000Fu) || (*rbor & *rbsr)) why = 6;   /* a RAM ring */
     if (why) { st_ref[why]++; return 0; }
+    { static int once; if (!once++) LOG("SHUFHLE: MFIFO ring RBOR %08x RBSR %08x (%u bytes), MADR %08x\n", *rbor, *rbsr, *rbsr + 16u, *madr0); }
     return 1;
 }
 
@@ -275,9 +276,37 @@ static int sr_on(void)
     }
     return ff12_shufrec > 0;
 }
+/* --sweepfast N (shadow2; default 4, exact; 0 as before). The native sweep loop
+   was the game thread's biggest function in golden 5's fights (6.6 ms a presented frame, ~4.5 us a copy on the device:
+   memory reads more than work). 1: its quiet kicks write the ring's 8 quadwords from the chunk it just made (the
+   scratchpad's copy, the same bytes) in one piece where they do not wrap, and --shufrec's copy packet from it too (not
+   read back from the ring): 3.2-3.5 us a copy. 3: and up to 64 quiet copies in a batch (below, sweep_rest): 1.74 us.
+   4: and the run to the VIF1 side compact (R_SWEEP1): 1.33 us. (2, a PLDW prefetch of the next ring slot, was slower:
+   3.82 us; gone.) Host: guest RAM, scratchpad, vtime, DMA registers hashed equal at 6 vblanks of golden 5, frames and
+   GS memory identical, HLE_SAFEPTS_CHECK clean. --sweepdbg 1 (debug): the loop's time a copy (SHUFHLE lines; 2: by part,
+   1 copy in 8 - the clock reads dominate on the Vita) */
+int ff12_sweepfast = FF12_DEF_SWEEPFAST, ff12_sweepdbg;
+static uint64_t sd_us, sd_copies, sd_calls, sd_part[6], sd_pn, sb_st[3];   /* (sb_st: --sweepfast 3's batches, copies) */
 #define SR_MAX 256
 static uint32_t sr_buf[4 + 28 * SR_MAX] __attribute__((aligned(16)));
 static uint32_t sr_n, sr_flush_w2;
+/* --sweepfast 4: the run kept compact - its first packet and each copy's BITBLTBUF and TRXPOS words (the copies differ in
+   nothing else: every chunk is chunk_of of the same words but SBP = DBP) - and handed to the VIF1 side as one
+   R_SWEEP1 record (vita/ff12_gfxq.c ff12_gfxq_sweep1, which makes the same data there); elsewhere (no graphics
+   thread) the packets are made again here, the same bytes hle_pack_gfx got before */
+static void sr_flush(void);
+static int sr_cm;                                  /* the run is compact */
+static uint8_t sr_tm[112] __attribute__((aligned(16)));
+static uint64_t sr_pr[2 * SR_MAX];
+int ff12_gfxq_sweep1(const uint8_t *codes, const uint8_t *tmpl, const uint64_t *pr, uint32_t n) __attribute__((weak));
+static inline void sr_add(const uint64_t *pk)      /* a copy packet (7 quadwords) to the run */
+{
+    if (sr_cm) {
+        if (!sr_n) memcpy(sr_tm, pk, 112);
+        sr_pr[2 * sr_n] = pk[4]; sr_pr[2 * sr_n + 1] = pk[6];
+    } else memcpy(sr_buf + 4 + 28 * sr_n, pk, 112);
+    if (++sr_n == SR_MAX) sr_flush();
+}
 static uint64_t sr_st[2];                          /* runs handed on, copies in them */
 static void sr_flush(void)
 {
@@ -285,6 +314,18 @@ static void sr_flush(void)
     sr_buf[0] = 0; sr_buf[1] = 0;                  /* (NOP NOP, the chunk's flush code, DIRECT 7 n) */
     sr_buf[2] = sr_flush_w2;
     sr_buf[3] = 0x50000000u | (7u * sr_n);
+    if (sr_cm) {
+        if (ff12_gfxq_sweep1 && ff12_gfxq_sweep1((const uint8_t *)sr_buf, sr_tm, sr_pr, sr_n)) {
+            sr_st[0]++; sr_st[1] += sr_n; sb_st[2]++;
+            sr_n = 0;
+            return;
+        }
+        for (uint32_t i = 0; i < sr_n; i++) {      /* (the packets made here: the same bytes) */
+            uint32_t *o = sr_buf + 4 + 28 * i;
+            memcpy(o, sr_tm, 112);
+            memcpy(o + 8, &sr_pr[2 * i], 8); memcpy(o + 12, &sr_pr[2 * i + 1], 8);
+        }
+    }
     if (hle_pack_gfx) hle_pack_gfx(1, NULL, (const uint8_t *)sr_buf, 1 + 7 * sr_n);
     sr_st[0]++;
     sr_st[1] += sr_n;
@@ -330,7 +371,126 @@ static void sweep_rest(R5900Ctx *c, void (*guest)(R5900Ctx *))
                                     reg_set_(D1_MADR, dr.d1madr); dr.on = 0; } } while (0)
     const int sp_ram = sp >= 64u && sp + 128u < hle_ram_end;
     int sr = sr_on() && hle_pack_gfx;              /* --shufrec */
+    const int sfast = ff12_sweepfast;              /* --sweepfast */
+    sr_flush();                                    /* (an earlier sweep's run: none is left over) */
+    sr_cm = sfast >= 4;
+    extern uint64_t hle_plat_pace_now_us(void);
+    uint64_t T_[8];
+    int tk = 0;                                    /* (--sweepdbg 2: this copy's parts timed; 1 copy in 8) */
+#define TS(i) do { if (tk) T_[i] = hle_plat_pace_now_us(); } while (0)
     for (;;) {
+        if (tk) { for (int i_ = 0; i_ < 6; i_++) sd_part[i_] += T_[i_ + 1] - T_[i_]; sd_pn++; }
+        tk = (ff12_sweepdbg & 2) && !(st_m2[2] & 7);
+        /* --sweepfast 3: up to 64 quiet copies in one go. Every copy's guest effects as the per-copy path below makes
+           them where they last (the ring's 8 quadwords, the put pointers and the buffer index, the outer counter, the
+           copy packet for the run); what the next copy overwrites only once, for the last copy (the stack's words and
+           frame, the scratchpad chunks, the registers); the DMA registers kept as before. Time and safe points as the
+           per-copy path's: its first back-edge for real (the slow path the last D8 completion asked for), the others'
+           slow paths (one 8-cycle safe point each: the completion before each made it one), the poll's and the kick's
+           eight 50-cycle ones, all quiet over the batch (hle_safe_points_quiet), then the last completion (D_STAT, the
+           next back-edge slow) - the same virtual time, interrupt state and limit counts at the batch's end */
+        if (sfast >= 3 && dr.on && sr && sp_ram && !hle_in_intr && !(hle_dmac_stat & (1u << 24)) &&
+            hle_backedge_count == RC_BACKEDGE_PERIOD - 1 && hle_safe_points_quiet(8u * 1024u + 50u * 8u, 1)) {
+            const uint32_t st0 = gw(CTX), st1 = gw(CTX + 16u);
+            const int spr2 = (st0 & 0xF0000000u) == 0x70000000u && ((st0 & 0x3FF0u) + 128u) <= 0x4000u &&
+                             (st1 & 0xF0000000u) == 0x70000000u && ((st1 & 0x3FF0u) + 128u) <= 0x4000u && gw(CTX + 32) <= 1u;
+            uint32_t K = 64;
+            while (K >= 2 && !hle_safe_points_quiet(46u + (9200u + 9u * K - 1u) / (9u * K), 9u * K)) K >>= 1;   /* (9 safe
+                                                      points a copy, 408 cycles; the first back-edge's up to 8 x 1024
+                                                      cycles inside the same span) */
+            if (spr2 && K >= 2) {
+                static uint64_t tq[16];            /* (the chunk with SBP = DBP = 0: only BITBLTBUF's word changes) */
+                if (!tq[0]) { uint32_t w0[12] = {0, 1, 2, 0, 0, 0, 1, 2, 8, 0, 8, 8}; chunk_of(w0, tq); }
+                const uint32_t rbsr = dr.rbsr, rbor = dr.rbor;
+                uint32_t s3b = (uint32_t)c->r[19].d[0], s1b = (uint32_t)c->r[17].d[0], sp68 = gw(sp + 68), madr = dr.madr;
+                uint32_t k = 0, outer = 0, L_s0 = 0, L_start = 0, L_s1 = 0, L_madr0 = 0, P_start = 0, P_s1 = 0, L_put = 0,
+                         L_enew = 0, L_snew = 0;
+                if (sr_n && sr_flush_w2 != 0x11000000u) sr_flush();
+                for (; k < K; k++) {
+                    const uint32_t s3 = s3b;
+                    uint32_t where = 0x0037ff58u;
+                    if (s3 >= s8) {
+                        const uint32_t v1 = sp68 + 8u;
+                        if (v1 >= s8) break;       /* (the sweep's end: the per-copy path ends it) */
+                        sp68 = v1; outer = 1; where = 0x0037ff30u;
+                    }
+                    if (k == 0) RC_BACKEDGE_AT(c, where);
+                    else hle_where = where;
+                    const uint32_t idx = gw(CTX + 32), s0 = CTX + 16u * idx, start = gw(s0), ni = 1u - idx;
+                    const uint32_t put = gw(s0 + 4) + 128u;
+                    sw_(s0 + 4, put);
+                    sw_(CTX + 32, ni);
+                    const uint64_t q6 = (uint64_t)s1b | 1ull << 16 | 2ull << 24 | (uint64_t)s1b << 32 | 1ull << 48 | 2ull << 56;
+                    const uint32_t r0 = ring(madr, rbsr, rbor) & 0x1FFFFFF0u;
+                    if ((ring(madr + 112u, rbsr, rbor) & 0x1FFFFFF0u) == r0 + 112u) {
+                        uint8_t *o = hle_ram + r0;
+                        memcpy(o, tq, 48); memcpy(o + 48, &q6, 8); memcpy(o + 56, tq + 7, 72);
+                        hle_ram_wrote(o, 128);
+                    } else {
+                        uint64_t qq[16];
+                        memcpy(qq, tq, 128); qq[6] = q6;
+                        for (uint32_t i = 0; i < 8; i++) {
+                            uint8_t *q_ = hle_ram + (ring(madr + 16 * i, rbsr, rbor) & 0x1FFFFFF0u);
+                            memcpy(q_, qq + 2 * i, 16);
+                            hle_ram_wrote(q_, 16);
+                        }
+                    }
+                    if (!sr_n) sr_flush_w2 = 0x11000000u;
+                    if (sr_cm) {
+                        if (!sr_n) { memcpy(sr_tm, tq + 2, 112); memcpy(sr_tm + 32, &q6, 8); }
+                        sr_pr[2 * sr_n] = q6; sr_pr[2 * sr_n + 1] = tq[8];
+                        if (++sr_n == SR_MAX) sr_flush();
+                    } else {
+                        uint32_t *o = sr_buf + 4 + 28 * sr_n;
+                        memcpy(o, tq + 2, 32); memcpy(o + 8, &q6, 8); memcpy(o + 10, tq + 7, 72);
+                        if (++sr_n == SR_MAX) sr_flush();
+                    }
+                    const uint32_t enew = CTX + 16u * ni, snew = gw(enew);
+                    sw_(enew + 4, snew);
+                    P_start = L_start; P_s1 = L_s1;
+                    L_s0 = s0; L_start = start; L_s1 = s1b; L_madr0 = madr; L_put = put; L_enew = enew; L_snew = snew;
+                    madr = ring(madr + 128u, rbsr, rbor);
+                    s3b = s3 < s8 ? s3 + 8u : 8u;
+                    s1b++;
+                }
+                if (k) {                           /* the last copy's (and the one before's chunk) state */
+                    if (outer) sw_(sp + 68, sp68);
+                    const uint32_t w[12] = {L_s1, 1, 2, 0, 0, L_s1, 1, 2, 8, 0, 8, 8};
+                    memcpy(hle_ram + sp, w, sizeof w);
+                    uint64_t q[16];
+                    if (k >= 2) {
+                        const uint32_t wp[12] = {P_s1, 1, 2, 0, 0, P_s1, 1, 2, 8, 0, 8, 8};
+                        chunk_of(wp, q);
+                        memcpy(spr_q(P_start), q, 128);
+                    }
+                    chunk_of(w, q);
+                    memcpy(spr_q(L_start), q, 128);
+                    setr(c, 19, sx(s3b)); setr(c, 16, sx(L_s0)); setr(c, 17, sx(L_s1 + 1u));
+                    chunk_regs(c, w, L_start);
+                    {
+                        uint64_t f[3] = {0x0025d560ull, c->r[16].d[0], c->r[31].d[0]};
+                        memcpy(hle_ram + sp - 32, &f[0], 8);
+                        memcpy(hle_ram + sp - 16, &f[1], 16);
+                    }
+                    (void)L_put;
+                    setr(c, 2, sx(L_enew)); setr(c, 3, sx(L_snew)); setr(c, 4, sx(L_madr0)); setr(c, 5, 128);
+                    setr(c, 6, sx(L_madr0)); setr(c, 7, 1); setr(c, 8, 0);
+                    dr.madr = madr; dr.sadr = (L_start & 0x3FF0u) + 128u; dr.d1madr = L_madr0 + 128u;
+                    hle_stat_mmio += 8ull * k;
+                    st_nat += k; st_m2[2] += k; st_m2[3] += k; sb_st[0]++; sb_st[1] += k;
+                    {
+                        extern uint64_t hle_stat_backedges;
+                        hle_stat_backedges += k - 1u;
+                    }
+                    hle_safe_points(c, 50, 8u * k);
+                    if (k > 1) hle_safe_points(c, 8, k - 1u);
+                    hle_dmac_raise(8);
+                    tk = 0;
+                    continue;
+                }
+            }
+        }
+        TS(0);
         uint32_t s3 = (uint32_t)c->r[19].d[0];
         /* quiet for the whole copy: the back-edge's safe point (8 cycles a back-edge, 1024 at most), the poll's and the
            kick's eight */
@@ -351,6 +511,7 @@ static void sweep_rest(R5900Ctx *c, void (*guest)(R5900Ctx *))
         hle_stat_mmio++;
         if (!quiet && !hle_in_intr) hle_safe_point(c, 50);
         if (!quiet && (reg(D8_CHCR) & 0x100)) st_dev++;            /* (never: every DMA ends in its kick) */
+        TS(1);
         uint32_t idx = gw(CTX + 32), s0 = CTX + 16u * idx, start = gw(s0), s1 = (uint32_t)c->r[17].d[0];
         uint32_t w[12] = {s1, 1, 2, 0, 0, s1, 1, 2, 8, 0, 8, 8};
         if (sp_ram) memcpy(hle_ram + sp, w, sizeof w);
@@ -370,6 +531,7 @@ static void sweep_rest(R5900Ctx *c, void (*guest)(R5900Ctx *))
         sw_(s0 + 4, put);
         setr(c, 3, sx(put));
         st_m2[2]++;
+        TS(2);
         if (quiet && spr) {   /* the kick, its registers kept here (kick_native's effects, its safe points at once) */
             if (!dr.on) {
                 uint32_t madr0, d1c, tadr0, rbsr, rbor;
@@ -386,23 +548,34 @@ static void sweep_rest(R5900Ctx *c, void (*guest)(R5900Ctx *))
             hle_stat_mmio += 6;
             hle_safe_points(c, 50, 7);                             /* (the poll's and the kick's first six: quiet) */
             hle_stat_mmio++;
-            for (uint32_t i = 0; i < 8; i++) {
-                uint8_t *q_ = hle_ram + (ring(madr0 + 16 * i, rbsr, rbor) & 0x1FFFFFF0u);
-                memcpy(q_, spr_q(sadr0 + 16 * i), 16);
-                hle_ram_wrote(q_, 16);
-            }
+            TS(3);
+            const uint32_t r0 = ring(madr0, rbsr, rbor) & 0x1FFFFFF0u;
+            if (sfast && (ring(madr0 + 112u, rbsr, rbor) & 0x1FFFFFF0u) == r0 + 112u) {   /* (--sweepfast: q is the chunk
+                                                      the scratchpad holds; the ring's 8 quadwords in one piece) */
+                memcpy(hle_ram + r0, q, 128);
+                hle_ram_wrote(hle_ram + r0, 128);
+            } else
+                for (uint32_t i = 0; i < 8; i++) {
+                    uint8_t *q_ = hle_ram + (ring(madr0 + 16 * i, rbsr, rbor) & 0x1FFFFFF0u);
+                    memcpy(q_, spr_q(sadr0 + 16 * i), 16);
+                    hle_ram_wrote(q_, 16);
+                }
             const uint32_t tag_at = madr0, dmadr = tag_at + 128u;   /* (the ring empty: D1_TADR = D8_MADR) */
             dr.madr = ring(madr0 + 128u, rbsr, rbor); dr.sadr = sadr0 + 128u; dr.d1madr = dmadr;
             hle_dmac_raise(8);
+            TS(4);
             if (hle_pack_gfx && sr) {                              /* --shufrec: the copy packet to the run */
-                const uint32_t *tw = (const uint32_t *)(hle_ram + tag_at);
+                const uint32_t *tw = sfast ? (const uint32_t *)(const void *)q : (const uint32_t *)(hle_ram + tag_at);   /* (--sweepfast: the same words) */
                 const uint32_t fc = tw[2] >> 24;          /* (the first code: NOP or a FLUSH, no IRQ bit) */
                 if (sr_n && tw[2] != sr_flush_w2) sr_flush();
                 if (!sr_n) sr_flush_w2 = tw[2];
                 if (tw[3] == 0x50000007u && (fc == 0 || fc == 0x10 || fc == 0x11 || fc == 0x13)) {
-                    uint32_t *o = sr_buf + 4 + 28 * sr_n;
-                    for (uint32_t i = 1; i <= 7; i++) memcpy(o + 4 * (i - 1), hle_ram + (ring(tag_at + 16 * i, rbsr, rbor) & 0x1FFFFFF0u), 16);
-                    if (++sr_n == SR_MAX) sr_flush();
+                    if (sfast) sr_add(q + 2);
+                    else {
+                        uint32_t *o = sr_buf + 4 + 28 * sr_n;
+                        for (uint32_t i = 1; i <= 7; i++) memcpy(o + 4 * (i - 1), hle_ram + (ring(tag_at + 16 * i, rbsr, rbor) & 0x1FFFFFF0u), 16);
+                        if (++sr_n == SR_MAX) sr_flush();
+                    }
                 } else {                                           /* (not the chunk's codes: as before, in order) */
                     sr_flush();
                     sr = 0;
@@ -421,13 +594,16 @@ static void sweep_rest(R5900Ctx *c, void (*guest)(R5900Ctx *))
                     n -= k;
                 }
             }
+            TS(5);
             hle_safe_points(c, 50, 1);                             /* (after the CHCR write: quiet) */
             uint32_t snew = gw(enew);
             sw_(enew + 4, snew);
             setr(c, 2, sx(enew)); setr(c, 3, sx(snew)); setr(c, 4, sx(madr0)); setr(c, 5, 128);
             setr(c, 6, sx(madr0)); setr(c, 7, 1); setr(c, 8, 0);
+            TS(6);
             continue;
         }
+        tk = 0;
     slow:
         sr_flush();
         DR_FLUSH();
@@ -456,7 +632,14 @@ int ff12_shufhle_kick(R5900Ctx *c, void (*guest)(R5900Ctx *))
         if (dbg < 0) { const char *e = getenv("FF12_SHUFHLE_DBG"); dbg = e ? atoi(e) : 0; }
         if (dbg > 0) { dbg--; LOG("SHUFHLE dbg: kick ra %llx sp %llx\n", (unsigned long long)c->r[31].d[0], (unsigned long long)c->r[29].d[0]); }
     }
-    if (m2 && (uint32_t)c->r[31].d[0] == 0x0037ffd0u) sweep_rest(c, guest);
+    if (m2 && (uint32_t)c->r[31].d[0] == 0x0037ffd0u) {
+        if (ff12_sweepdbg & 1) {                   /* (--sweepdbg: the loop's time a copy) */
+            extern uint64_t hle_plat_pace_now_us(void);
+            uint64_t n0 = st_m2[2], t0 = hle_plat_pace_now_us();
+            sweep_rest(c, guest);
+            sd_us += hle_plat_pace_now_us() - t0; sd_copies += st_m2[2] - n0; sd_calls++;
+        } else sweep_rest(c, guest);
+    }
     return 1;
 }
 
@@ -495,6 +678,19 @@ void ff12_shufhle_tick(void)
         if (ff12_shufrec > 0)
             LOG("SHUFHLE f%llu: --shufrec: runs handed to the VIF1 side %llu, copies in them %llu\n", (unsigned long long)hle_frame,
                 (unsigned long long)sr_st[0], (unsigned long long)sr_st[1]);
+        if (ff12_sweepfast >= 3)
+            LOG("SHUFHLE f%llu: --sweepfast %d: batches %llu, copies in them %llu; compact runs to the VIF1 side %llu\n",
+                (unsigned long long)hle_frame, ff12_sweepfast, (unsigned long long)sb_st[0], (unsigned long long)sb_st[1],
+                (unsigned long long)sb_st[2]);
+        if ((ff12_sweepdbg & 2) && sd_pn)
+            LOG("SHUFHLE f%llu: --sweepdbg 2: %llu copies timed, us each: loop / regs %.2f, chunk %.2f, kick head + safe points %.2f, "
+                "ring + raise %.2f, run %.2f, tail %.2f\n", (unsigned long long)hle_frame, (unsigned long long)sd_pn,
+                (double)sd_part[0] / sd_pn, (double)sd_part[1] / sd_pn, (double)sd_part[2] / sd_pn, (double)sd_part[3] / sd_pn,
+                (double)sd_part[4] / sd_pn, (double)sd_part[5] / sd_pn);
+        if (ff12_sweepdbg & 1)
+            LOG("SHUFHLE f%llu: --sweepdbg: native loops %llu, copies %llu, %llu us (%.2f us a copy; --sweepfast %d)\n",
+                (unsigned long long)hle_frame, (unsigned long long)sd_calls, (unsigned long long)sd_copies,
+                (unsigned long long)sd_us, sd_copies ? (double)sd_us / (double)sd_copies : 0.0, ff12_sweepfast);
 #ifndef HLE_VITA
         if (n_nat || n_orig)
             LOG("SHUFHLE f%llu: FF12_ICOUNT instructions per sweep kick: native %.0f (%llu), original %.0f (%llu)\n",

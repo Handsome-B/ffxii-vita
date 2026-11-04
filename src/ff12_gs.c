@@ -3545,24 +3545,29 @@ static int shs_took;                               /* the last shs_packet's copy
 /* --shufrun (ff12_gpu.c ff12_gpu_shuf_again): after a taken copy p0, the run's next m packets that are the same copy
    but for the block (BITBLTBUF's SBP = DBP, TRXPOS) are taken as shs_packet + ff12_gpu_shuf_fast would take them
    (the GIF path's tag state, the transfer registers, the path's transfer order, the counters); returns how many */
-static uint32_t shs_again(const uint8_t *p0, const uint8_t *d, uint32_t m)
+static inline int shs_again1(uint64_t b2, uint64_t p3)   /* one such copy (its BITBLTBUF, TRXPOS): 1 taken */
 {
     extern int ff12_gpu_shuf_again(uint32_t bp);
+    if ((uint32_t)b2 != (uint32_t)(b2 >> 32) || (int)((b2 >> 24) & 63) != CT16) return 0;
+    if (!ff12_gpu_shuf_again((uint32_t)(b2 & 0x3FFF))) return 0;
+    gs_stats[1]++;
+    gs_regs.bitbltbuf = b2;
+    gs_regs.trxpos = p3;
+    ++trx_ord[2];
+    trx_x = (int)((p3 >> 32) & 2047);
+    trx_y = (int)((p3 >> 48) & 2047);
+    gs_stats[3]++;
+    gs_shs_st[0]++;
+    return 1;
+}
+static uint32_t shs_again(const uint8_t *p0, const uint8_t *d, uint32_t m)
+{
     uint32_t k = 0;
     for (; k < m; k++, d += 112) {
         uint64_t b2, p3;
         if (memcmp(d, p0, 32) || memcmp(d + 40, p0 + 40, 8) || memcmp(d + 56, p0 + 56, 56)) break;
         memcpy(&b2, d + 32, 8); memcpy(&p3, d + 48, 8);
-        if ((uint32_t)b2 != (uint32_t)(b2 >> 32) || (int)((b2 >> 24) & 63) != CT16) break;
-        if (!ff12_gpu_shuf_again((uint32_t)(b2 & 0x3FFF))) break;
-        gs_stats[1]++;
-        gs_regs.bitbltbuf = b2;
-        gs_regs.trxpos = p3;
-        ++trx_ord[2];
-        trx_x = (int)((p3 >> 32) & 2047);
-        trx_y = (int)((p3 >> 48) & 2047);
-        gs_stats[3]++;
-        gs_shs_st[0]++;
+        if (!shs_again1(b2, p3)) break;
     }
     return k;
 }
@@ -3622,6 +3627,33 @@ static int shs_packet(const uint8_t *d)
     return 1;
 }
 
+#ifdef HLE_VITA
+extern int ff12_gspf;                              /* (vita/ff12_gfxq.c: --gspf) */
+#endif
+/* gs_gif's general walk: the GIF quadwords one by one, IMAGE runs in one transfer call */
+static void gif_walk(int path, GifPath *g, const uint8_t *data, uint32_t n)
+{
+    for (uint32_t i = 0; i < n;) {
+#ifdef HLE_VITA
+        if (!(i & 1) && ff12_gspf > 0) __builtin_prefetch(data + 16 * (size_t)i + 256);   /* (--gspf: the walk's next lines) */
+#endif
+        if (g->active && g->flg >= 2) {              /* IMAGE data: the whole run in one transfer call */
+            uint32_t m = n - i < g->nloop ? n - i : g->nloop;
+            if (src_pending) { src_path = path & 3; src_log(data + 16 * i); }
+            gif_cur_path = trx_feed = path & 3;
+            ff12_in_img[path & 3] += 16 * (uint64_t)m;
+            GSP_ADD(img_bytes, 16 * (uint64_t)m);
+            trx_data(data + 16 * i, 16 * m);
+            g->nloop -= m;
+            if (!g->nloop) g->active = 0;
+            i += m;
+            continue;
+        }
+        gif_qword(path & 3, data + 16 * i);
+        i++;
+    }
+}
+
 void gs_gif(int path, const uint8_t *data, uint32_t n)
 {
     GS_UI_SETTLE();
@@ -3644,21 +3676,47 @@ void gs_gif(int path, const uint8_t *data, uint32_t n)
         data += 16 * (size_t)i;                      /* (the rest: the general walk) */
         n -= i;
     }
-    for (uint32_t i = 0; i < n;) {
-        if (g->active && g->flg >= 2) {              /* IMAGE data: the whole run in one transfer call */
-            uint32_t m = n - i < g->nloop ? n - i : g->nloop;
-            if (src_pending) { src_path = path & 3; src_log(data + 16 * i); }
-            gif_cur_path = trx_feed = path & 3;
-            ff12_in_img[path & 3] += 16 * (uint64_t)m;
-            GSP_ADD(img_bytes, 16 * (uint64_t)m);
-            trx_data(data + 16 * i, 16 * m);
-            g->nloop -= m;
-            if (!g->nloop) g->active = 0;
-            i += m;
-            continue;
+    gif_walk(path, g, data, n);
+    gif_cur_path = 0;
+    ff12_cur_prog = prog;
+}
+
+/* --sweepq 1 (shadow2; host FF12_SWEEPQ; default 1, exact): gs_gif(2, ...) on n light-mask sweep copy packets that came
+   compact (pack_main.c to_gif_copy, the Vita's ring 2: R_SWEEP) - the first packet's 7 quadwords (tmpl) and per copy
+   its BITBLTBUF and TRXPOS (pr[2 i], pr[2 i + 1]: the low halves of its quadwords 2 and 3); every other byte of every
+   packet is tmpl's. The same work in the same order as gs_gif on the packets in a row: the sweep fast path (shs_packet,
+   then shs_again's per-copy part), and where it stops the general walk on the packets made again (64 at a time). The
+   GS thread reads 16 bytes a copy instead of 112 (golden 5's fights: ~1100 copies a frame, read from memory the VIF1
+   thread wrote: ~1.9 ms a presented frame on the device's GS thread) */
+void gs_gif_sweep(const uint8_t *tmpl, const uint64_t *pr, uint32_t n)
+{
+    GS_UI_SETTLE();
+    PZ_SCOPE(gs);
+    uint64_t prog = ff12_cur_prog;
+    ff12_cur_prog = 2;
+    GifPath *g = &gp[2];
+    ff12_in_gif[2] += 112 * (uint64_t)n;
+    static uint8_t pk[64 * 112] __attribute__((aligned(16)));   /* (the GS side's thread only) */
+    memcpy(pk, tmpl, 112);
+    uint32_t i = 0;
+    if (!g->active && shs_fast()) {
+        while (i < n) {
+            memcpy(pk + 32, &pr[2 * i], 8); memcpy(pk + 48, &pr[2 * i + 1], 8);
+            if (!shs_packet(pk)) break;
+            i++;
+            if (shs_took)                          /* (shs_again: the next packets equal pk but for those two words) */
+                while (i < n && shs_again1(pr[2 * i], pr[2 * i + 1])) i++;
         }
-        gif_qword(path & 3, data + 16 * i);
-        i++;
+    }
+    while (i < n) {                                /* (the rest: the general walk, as gs_gif goes on with it) */
+        uint32_t k = n - i < 64 ? n - i : 64;
+        for (uint32_t j = 0; j < k; j++) {
+            uint8_t *o = pk + 112 * (size_t)j;
+            memcpy(o, tmpl, 112);
+            memcpy(o + 32, &pr[2 * (i + j)], 8); memcpy(o + 48, &pr[2 * (i + j) + 1], 8);
+        }
+        gif_walk(2, g, pk, 7 * k);
+        i += k;
     }
     gif_cur_path = 0;
     ff12_cur_prog = prog;
@@ -4396,6 +4454,12 @@ static int gif_fast_tris(const uint8_t *mem, uint32_t *qw)
     uint16_t u = (uint16_t)(gs_regs.uv & 0x3FFF), vv = (uint16_t)((gs_regs.uv >> 16) & 0x3FFF);
     for (uint32_t i = 0; i < nloop; i++) {
         uint32_t st[4], c[4], xyz[4], base = *qw + 1 + 3 * i;
+#ifdef HLE_VITA
+        if (ff12_gspf > 1) {                       /* (--gspf 2: 6 vertices ahead) */
+            __builtin_prefetch(mem + 16 * ((base + 18) & 0x3FF));
+            __builtin_prefetch(mem + 16 * ((base + 20) & 0x3FF));
+        }
+#endif
         memcpy(st, mem + 16 * (base & 0x3FF), 16);
         memcpy(c, mem + 16 * ((base + 1) & 0x3FF), 16);
         memcpy(xyz, mem + 16 * ((base + 2) & 0x3FF), 16);
@@ -4809,6 +4873,12 @@ static void path1_walk(const uint8_t *vu1mem, uint32_t qw)
     GifPath *g = &gp[1];
     g->active = 0;
     for (int guard = 0; guard < 1024; guard++) {
+#ifdef HLE_VITA
+        if (ff12_gspf > 1) {                       /* (--gspf 2: the packet's next lines) */
+            __builtin_prefetch(vu1mem + 16 * ((qw + 16) & 0x3FF));
+            __builtin_prefetch(vu1mem + 16 * ((qw + 18) & 0x3FF));
+        }
+#endif
         if (!g->active) {                          /* the common triangle tags in one go */
             uint64_t tlo;
             memcpy(&tlo, vu1mem + 16 * (qw & 0x3FF), 8);

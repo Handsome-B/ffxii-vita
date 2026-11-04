@@ -590,9 +590,47 @@ extern const uint8_t *ff12_direct_src;
 #define GSW(x) do { if (ff12_gsp_on) { ff12_gsp_switch(ff12_gsp_src); GSW_(x); ff12_gsp_switch(GSP_OUT); } else GSW_(x); } \
                while (0)
 void ff12_gsq_gifref(int path, TmBuf *b, uint32_t off, uint32_t nq) __attribute__((weak));
+/* --sweepq 1 (shadow2; host FF12_SWEEPQ; default 1, exact; ff12_gs.c gs_gif_sweep): a DIRECT run of light-mask sweep
+   copies (7-quadword A+D packets ending in TRXDIR, equal but for BITBLTBUF and TRXPOS) goes to the GS side compact - the
+   first packet and 16 bytes a copy (the Vita: one R_SWEEP record, ff12_gfxq.c); the rest of the DIRECT as before */
+int ff12_sweepq = -1;
+uint64_t ff12_sweepq_st[2];                        /* runs sent compact, copies in them */
+void ff12_gsq_sweep(const uint8_t *d, uint32_t n) __attribute__((weak));
+static uint32_t sweep_run(const uint8_t *d, uint32_t m)   /* how many packets from d on are sweep copies like d's */
+{
+    uint64_t lo0, hi0, hi5;
+    memcpy(&lo0, d, 8); memcpy(&hi0, d + 8, 8); memcpy(&hi5, d + 88, 8);
+    if (lo0 != 0x1000000000008006ull || hi0 != 0xE || (hi5 & 0xFF) != 0x53) return 0;   /* (A+D x 6, EOP; TRXDIR) */
+    uint32_t k = 1;
+    for (const uint8_t *p = d + 112; k < m; k++, p += 112)
+        if (memcmp(p, d, 32) || memcmp(p + 40, d + 40, 8) || memcmp(p + 56, d + 56, 56)) break;
+    return k;
+}
 FF12_HOT static void to_gif_copy(int path, const uint8_t *d, uint32_t nq)
 {
     if (!nq) return;
+    if (path == 2 && nq >= 14 && nq % 7 == 0) {
+        if (ff12_sweepq < 0) { const char *e = getenv("FF12_SWEEPQ"); ff12_sweepq = e ? atoi(e) : FF12_DEF_SWEEPQ; }
+        uint32_t k = ff12_sweepq > 0 && (!ff12_gs_fwd || ff12_gsq_sweep) ? sweep_run(d, nq / 7) : 0;
+        if (k >= 2) {
+            ff12_sweepq_st[0]++; ff12_sweepq_st[1] += k;
+            if (ff12_gs_fwd) ff12_gsq_sweep(d, k);
+            else {
+                static uint64_t pr[2 * 4096];
+                for (uint32_t i = 0; i < k;) {
+                    uint32_t c = k - i < 4096 ? k - i : 4096;
+                    for (uint32_t j = 0; j < c; j++) {
+                        memcpy(&pr[2 * j], d + 112 * (size_t)(i + j) + 32, 8);
+                        memcpy(&pr[2 * j + 1], d + 112 * (size_t)(i + j) + 48, 8);
+                    }
+                    GSW(gs_gif_sweep(d, pr, c));
+                    i += c;
+                }
+            }
+            to_gif_copy(path, d + 112 * (size_t)k, nq - 7 * k);
+            return;
+        }
+    }
     if (ff12_gs_fwd) ff12_gsq_gif(path, d, nq);
     else GSW(gs_gif(path, d, nq));
 }
@@ -1867,6 +1905,11 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     if (!strcmp(argv[*i], "--nvisprof") && *i + 1 < argc) { extern long long ff12_nvisprof; ff12_nvisprof = atoll(argv[++*i]); return 1; }   /* (ff12_nenv.c, debug) */
     /* --envdiag N (DIAGNOSTIC, default 0, changes the picture): one GPU cost removed from the env draws (ff12_gpu.c) */
     if (!strcmp(argv[*i], "--envdiag") && *i + 1 < argc) { extern int ff12_envdiag; ff12_envdiag = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--sweepfast") && *i + 1 < argc) { extern int ff12_sweepfast; ff12_sweepfast = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--sweepdbg") && *i + 1 < argc) { extern int ff12_sweepdbg; ff12_sweepdbg = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--gspf") && *i + 1 < argc) { extern int ff12_gspf __attribute__((weak)); if (&ff12_gspf) ff12_gspf = atoi(argv[++*i]); else ++*i; return 1; }
+    if (!strcmp(argv[*i], "--sweepq") && *i + 1 < argc) { ff12_sweepq = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--c3diag") && *i + 1 < argc) { extern int ff12_c3diag; ff12_c3diag = atoi(argv[++*i]); return 1; }
     /* --envmip N (default 0): the env's native textures with mip chains (1 point levels, 2 RGBA8 averaged; ff12_gpu.c) */
     if (!strcmp(argv[*i], "--envmip") && *i + 1 < argc) { extern int ff12_envmip; ff12_envmip = atoi(argv[++*i]); return 1; }
     /* --envate 1 / --envsc 1 / --hrep N (default 0, exact): env alpha tests that cannot fail and scissor tests of env
