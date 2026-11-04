@@ -35,6 +35,7 @@
 #include <psp2/audioout.h>
 #include <psp2/sysmodule.h>
 #include <psp2/io/stat.h>
+#include <psp2/io/fcntl.h>
 #include <psp2/kernel/threadmgr.h>
 #include <psp2/kernel/sysmem.h>
 #include <psp2/kernel/processmgr.h>
@@ -45,6 +46,16 @@
 
 int ff12_fmv_opt = FF12_DEF_FMV;                  /* --fmv N: 1 play the converted movies, 0 the game's black picture */
 int ff12_fmv_fmt;                                  /* --fmvfmt K (debug): the frame's GXM format, be_tex_yuv's sel */
+int ff12_fmv_rd;                                   /* --fmvrd N: 1 the player reads the mp4 through fr_read (ours, with
+                                                      read counts in the status line), 0 through its own reader */
+int ff12_fmv_wd = 1;                               /* --fmvwd N: 1 a stalled or dead player is reopened at its last
+                                                      frame's time, 0 it is only logged */
+int ff12_fmv_alloc = 1;                            /* --fmvalloc N: 1 every general allocation of the player gets a
+                                                      memory block of its own (no cache line shared with the game's
+                                                      heap data), 0 those under 64 KB from the newlib heap (before) */
+int ff12_fmv_kill;                                 /* --fmvkill N (test): at the N-th video frame of a movie the
+                                                      watchdog takes the player for dead once (the reopen path) */
+int ff12_fmv_prio = 0xA0;                          /* --fmvprio P: the player's base priority (its threads ran at 185) */
 extern uint64_t ff12_mov_black;                    /* "movie: no player (black)" (pack_main.c) */
 extern uint64_t ff12_present_frame;                /* the game frame of the present being drawn (vita/ff12_gfxq.c) */
 BeTex *be_tex_yuv(BeTex *t, void *mem, int w, int h, int sel);
@@ -57,6 +68,10 @@ void be_tex_idle(const BeTex *t);
 #define FMV_IDLE 8                                 /* game frames with no picture asked: the movie was stopped */
 #define FMV_FIRST 120                              /* game frames from the start to the first picture asked, at most */
 #define BIG (64u << 10)                            /* general allocations from here: a memory block of their own */
+#define FMV_STALL 90                               /* game frames with no new video frame while playing: a stall */
+#define FMV_DEAD 6                                 /* game frames with no new video frame and the player not active,
+                                                      before the end: it died (the intro, ~1 run in 8-10 at 6.4 s: it
+                                                      went inactive with no event, its reads healthy - fmvfreeze 1103) */
 
 /* ---------------------------------------------------------------- posted by the game's thread */
 static volatile uint32_t req_gen, req_trailer, eos_gen;
@@ -80,11 +95,12 @@ typedef struct { void *p; SceUID uid; uint32_t sz; uint8_t kind; } Blk;   /* kin
 #define NBLK 128
 static Blk blk[NBLK];
 static size_t m_heap, m_blk, m_frame, pk_heap, pk_blk, pk_frame;
-static unsigned n_gen, n_frame, n_fail;
+static unsigned n_gen, n_frame, n_fail, pl_gen;   /* pl_gen: this player's general allocations (the first are logged) */
 #define PEAK(a, p) do { if ((a) > (p)) (p) = (a); } while (0)
-static Blk *blk_slot(void)
+static Blk *blk_slot(void)                         /* (claimed atomically: the player may allocate from its threads) */
 {
-    for (int i = 0; i < NBLK; i++) if (!blk[i].p) return &blk[i];
+    for (int i = 0; i < NBLK; i++)
+        if (!blk[i].p && __sync_bool_compare_and_swap(&blk[i].p, (void *)0, (void *)1)) return &blk[i];
     return NULL;
 }
 static void *fm_alloc(void *arg, uint32_t al, uint32_t sz)
@@ -92,7 +108,7 @@ static void *fm_alloc(void *arg, uint32_t al, uint32_t sz)
     (void)arg;
     if (al < 16) al = 16;
     n_gen++;
-    Blk *b = sz >= BIG ? blk_slot() : NULL;
+    Blk *b = sz >= BIG || ff12_fmv_alloc > 0 ? blk_slot() : NULL;
     if (b) {
         uint32_t bsz = (sz + (al > 4096 ? al : 0) + 4095) & ~4095u;
         SceUID u = sceKernelAllocMemBlock("ff12_fmv", SCE_KERNEL_MEMBLOCK_TYPE_USER_RW, bsz, NULL);
@@ -102,15 +118,18 @@ static void *fm_alloc(void *arg, uint32_t al, uint32_t sz)
             b->uid = u; b->sz = bsz; b->kind = 1;
             m_blk += bsz;
             PEAK(m_blk, pk_blk);
+            if (pl_gen++ < 24) LOG("FMV alloc %u: %u bytes (align %u) -> %p (own block)\n", pl_gen, (unsigned)sz, (unsigned)al, b->p);
             return b->p;
         }
         if (u >= 0) sceKernelFreeMemBlock(u);
+        b->p = NULL;
         LOG("FMV mem: no block of %u KB (%08x): from the newlib heap\n", (unsigned)(bsz >> 10), (unsigned)u);
     }
     void *p = memalign(al, sz);
     if (!p) { n_fail++; LOG("FMV mem: ALLOCATION FAILED: %u bytes (align %u)\n", (unsigned)sz, (unsigned)al); return NULL; }
     m_heap += malloc_usable_size(p);
     PEAK(m_heap, pk_heap);
+    if (pl_gen++ < 24) LOG("FMV alloc %u: %u bytes (align %u) -> %p (newlib heap)\n", pl_gen, (unsigned)sz, (unsigned)al, p);
     return p;
 }
 static void fm_free(void *arg, void *p)
@@ -171,6 +190,7 @@ static void *fm_tex_alloc(void *arg, uint32_t al, uint32_t sz)
                 ((uintptr_t)p & (al - 1)) ? " NOT ALIGNED" : "", (unsigned)(m_frame >> 10));
         return p;
     }
+    b->p = NULL;
     n_fail++;
     LOG("FMV mem: ALLOCATION FAILED: frame block of %u bytes (align %u)\n", (unsigned)sz, (unsigned)al);
     hle_vita_mem_log("FMV frame block failed");
@@ -188,6 +208,83 @@ static void fm_tex_free(void *arg, void *p)
         }
 }
 
+/* ---------------------------------------------------------------- the mp4 reader (the player's threads; --fmvrd 1)
+   Ours reads what is asked with sceIoPread, whole, and keeps counts for the status line. (It was written for the
+   intro freeze, taken then for a reader stall at the file's 512 KB mark; device 1103-1959: the freeze came with our
+   reader too, its reads healthy and ~6.5 s of the movie ahead - not the cause. Off by default.) */
+static SceUID rd_fd = -1;
+static uint64_t rd_size;
+static volatile uint32_t rd_n, rd_err, rd_short, rd_busy;
+static volatile uint64_t rd_bytes, rd_end, rd_us_max, rd_t0;   /* rd_end: where the last read ended; rd_t0: the start
+                                                                  of the one in progress */
+static int fr_open(void *o, const char *fn)
+{
+    (void)o;
+    rd_fd = sceIoOpen(fn, SCE_O_RDONLY, 0);
+    if (rd_fd < 0) { LOG("FMV read: sceIoOpen(%s): %08x\n", fn, (unsigned)rd_fd); rd_fd = -1; return -1; }
+    SceOff sz = sceIoLseek(rd_fd, 0, SCE_SEEK_END);
+    rd_size = sz > 0 ? (uint64_t)sz : 0;
+    rd_n = rd_err = rd_short = rd_busy = 0;
+    rd_bytes = rd_end = rd_us_max = 0;
+    return 0;
+}
+static int fr_close(void *o)
+{
+    (void)o;
+    if (rd_fd >= 0) sceIoClose(rd_fd);
+    rd_fd = -1;
+    return 0;
+}
+static int fr_read(void *o, uint8_t *buf, uint64_t pos, uint32_t len)
+{
+    (void)o;
+    if (rd_fd < 0) return -1;
+    if (pos >= rd_size) return 0;
+    if (len > rd_size - pos) len = (uint32_t)(rd_size - pos);
+    uint64_t t0 = sceKernelGetProcessTimeWide();
+    rd_t0 = t0;
+    rd_busy = 1;
+    uint32_t got = 0;
+    while (got < len) {
+        int r = sceIoPread(rd_fd, buf + got, len - got, (SceOff)(pos + got));
+        if (r <= 0) {
+            if (rd_err++ < 8) LOG("FMV read: %u bytes at %llu: %08x\n", len - got, (unsigned long long)(pos + got), (unsigned)r);
+            break;
+        }
+        if ((uint32_t)r < len - got) rd_short++;
+        got += (uint32_t)r;
+    }
+    uint64_t us = sceKernelGetProcessTimeWide() - t0;
+    rd_busy = 0;
+    if (us > rd_us_max) rd_us_max = us;
+    rd_bytes += got;
+    rd_end = pos + got;
+    if (rd_n++ == 0) LOG("FMV read: first read %u bytes at %llu in %llu us (thread priority %d, cores %x)\n", len,
+                         (unsigned long long)pos, (unsigned long long)us, sceKernelGetThreadCurrentPriority(),
+                         (unsigned)sceKernelGetThreadCpuAffinityMask(0));
+    return got ? (int)got : -1;
+}
+static uint64_t fr_size(void *o)
+{
+    (void)o;
+    return rd_size;
+}
+
+/* the player's events (its threads): logged, the first few of each player */
+static volatile uint32_t ev_n;
+static volatile int32_t ev_last;
+static void fmv_event(void *o, int32_t id, int32_t src, void *data)
+{
+    (void)o;
+    ev_last = id;
+    if (ev_n++ >= 16) return;
+    const char *nm = id == 1 ? "stop" : id == 2 ? "ready" : id == 3 ? "play" : id == 4 ? "pause" : id == 5 ? "buffering"
+                   : id == 0x10 ? "timed text" : id == 0x20 ? "WARNING" : id == 0x30 ? "encryption" : id == 0x40 ? "DRM ERROR"
+                   : "?";
+    LOG("FMV event f%llu: %d (%s), source %d, data %08x%s\n", (unsigned long long)ff12_present_frame, (int)id, nm,
+        (int)src, id == 0x20 && data ? (unsigned)*(volatile int32_t *)data : 0u, id == 0x20 && data ? " (warning id)" : "");
+}
+
 /* ---------------------------------------------------------------- audio (thread fmv_aud) */
 #define AUD_MAX (16u << 10)
 static SceUID aud_mtx = -1;
@@ -195,6 +292,9 @@ static volatile SceAvPlayerHandle aud_pl;          /* the player the audio threa
 static int aud_port = -1, aud_grain, aud_rate, aud_ch;
 static uint8_t aud_buf[AUD_MAX] __attribute__((aligned(64)));
 static uint64_t aud_frames, aud_bad;
+static volatile uint64_t aud_t_last;               /* when the player last gave an audio frame (status line) */
+static volatile uint32_t aud_calls, aud_empty, aud_out_max;   /* (status line, per second: GetAudioData calls, empty
+                                                                  ones, the longest sceAudioOutOutput in us) */
 static int aud_main(SceSize n, void *p)
 {
     (void)n; (void)p;
@@ -204,14 +304,17 @@ static int aud_main(SceSize n, void *p)
         int ch = 2, rate = 48000;
         sceKernelLockMutex(aud_mtx, 1, NULL);
         int live = aud_pl != 0;
+        if (live) aud_calls++;
         if (live && sceAvPlayerGetAudioData(aud_pl, &fi) && fi.pData && fi.details.audio.size) {
             sz = fi.details.audio.size < AUD_MAX ? fi.details.audio.size : AUD_MAX;
             ch = fi.details.audio.channelCount ? fi.details.audio.channelCount : 2;
             rate = fi.details.audio.sampleRate ? (int)fi.details.audio.sampleRate : 48000;
             memcpy(aud_buf, fi.pData, sz);
+            aud_t_last = sceKernelGetProcessTimeWide();
         }
         sceKernelUnlockMutex(aud_mtx, 1);
         if (!sz) {
+            if (live) aud_empty++;
             if (!live && aud_port >= 0) { sceAudioOutReleasePort(aud_port); aud_port = -1; }
             sceKernelDelayThread(live ? 2000 : 8000);
             continue;
@@ -230,7 +333,10 @@ static int aud_main(SceSize n, void *p)
             static int said;
             if (said++ < 2) LOG("FMV audio: BGM port %d, %d samples x %d channels at %d Hz\n", aud_port, grain, ch, rate);
         }
+        uint64_t t0 = sceKernelGetProcessTimeWide();
         sceAudioOutOutput(aud_port, aud_buf);        /* (blocks until the port takes it: the thread's pace) */
+        uint32_t us = (uint32_t)(sceKernelGetProcessTimeWide() - t0);
+        if (us > aud_out_max) aud_out_max = us;
         aud_frames++;
     }
     return 0;
@@ -270,6 +376,13 @@ static BeTex *ytex;                                /* the decoder's newest frame
 static int yw, yh;                                 /* its size */
 static uint64_t fr_shown, fr_movie, n_played, n_missing, us_open, draws0;
 static int diag_said;                              /* (the no-frame diagnostic, once a movie) */
+static char cur_path[128];
+static uint64_t last_ts, dur_ms;                   /* the newest frame's time; the video stream's length (ms; 0 unknown) */
+static uint64_t st_frame, wd_vf, wd_since;         /* the status line's last frame; the watchdog's frame count and since */
+static uint64_t jump_ms;                           /* a reopened player is sent here (jump_try > 0: not yet taken) */
+static int jump_try;
+static unsigned n_stall, n_reopen, mv_stall, n_dead;
+static int reopen_said;                            /* (the reopened player's first frame: logged once) */
 
 /* ff12_gpu.c's source of the decoded picture (ff12_mov_src): the newest frame */
 static BeTex *fmv_src(int *w, int *h)
@@ -296,11 +409,12 @@ static void fmv_close(const char *why)
             LOG("FMV: mov_%u: %llu frames decoded but NO DRAW of the game's took them (picture uploads not found)\n",
                 (unsigned)cur_trailer, (unsigned long long)fr_movie);
         }
-        LOG("FMV f%llu: mov_%u stopped (%s) after %llu game frames: %llu frames decoded, %llu draws, audio frames %llu; "
+        LOG("FMV f%llu: mov_%u stopped (%s) after %llu game frames: %llu frames decoded, %llu draws, audio frames %llu, "
+            "stalls %u; "
             "FMV mem: general heap %u KB (peak %u), blocks %u KB (peak %u), frames %u KB (peak %u); allocations %u + %u "
             "frames, failed %u\n", (unsigned long long)ff12_present_frame, (unsigned)cur_trailer, why,
             (unsigned long long)(ff12_present_frame - req_frame), (unsigned long long)fr_movie, (unsigned long long)dr,
-            (unsigned long long)aud_frames, (unsigned)(m_heap >> 10), (unsigned)(pk_heap >> 10),
+            (unsigned long long)aud_frames, mv_stall, (unsigned)(m_heap >> 10), (unsigned)(pk_heap >> 10),
             (unsigned)(m_blk >> 10), (unsigned)(pk_blk >> 10), (unsigned)(m_frame >> 10), (unsigned)(pk_frame >> 10),
             n_gen, n_frame, n_fail);
         hle_vita_mem_log("FMV player closed");
@@ -309,6 +423,7 @@ static void fmv_close(const char *why)
     cur_on = 0;
 }
 
+static SceAvPlayerHandle pl_new(const char *path);
 static int fmv_open(uint32_t trailer)
 {
     char path[128];
@@ -329,26 +444,10 @@ static int fmv_open(uint32_t trailer)
     }
     if (sysmod < 0) { ff12_mov_black++; return 0; }
     aud_init();
-    SceAvPlayerInitData d;
-    memset(&d, 0, sizeof d);
-    d.memoryReplacement.allocate = fm_alloc;
-    d.memoryReplacement.deallocate = fm_free;
-    d.memoryReplacement.allocateTexture = fm_tex_alloc;
-    d.memoryReplacement.deallocateTexture = fm_tex_free;
-    d.basePriority = 0xA0;
-    d.numOutputVideoFrameBuffers = 3;             /* (the newest is sampled by the game's draws of the next frame: one
-                                                      more than the decoder writes into; 344 KB each at 512 x 448) */
-    d.autoStart = 1;
+    snprintf(cur_path, sizeof cur_path, "%s", path);
     uint64_t t0 = sceKernelGetProcessTimeWide();
-    SceAvPlayerHandle h = sceAvPlayerInit(&d);
-    if (!pl_ok(h)) { ff12_mov_black++; LOG("FMV: sceAvPlayerInit: %08x - black\n", (unsigned)h); return 0; }
-    int e = sceAvPlayerAddSource(h, path);
-    if (e < 0) {
-        sceAvPlayerClose(h);
-        ff12_mov_black++;
-        LOG("FMV: sceAvPlayerAddSource(%s): %08x - black\n", path, (unsigned)e);
-        return 0;
-    }
+    SceAvPlayerHandle h = pl_new(path);
+    if (!h) { ff12_mov_black++; return 0; }
     pl = h;
     aud_set(h);
     us_open += sceKernelGetProcessTimeWide() - t0;
@@ -356,12 +455,86 @@ static int fmv_open(uint32_t trailer)
     fr_movie = 0;
     draws0 = ff12_mov_draws;
     diag_said = 0;
+    last_ts = dur_ms = 0;
+    st_frame = wd_since = ff12_present_frame;
+    wd_vf = 0;
+    jump_try = 0;
+    mv_stall = 0;
+    reopen_said = 0;
     if (m_frame) LOG("FMV: %u KB of frame blocks still held from the last player\n", (unsigned)(m_frame >> 10));
-    LOG("FMV f%llu: playing %s (%lld KB; opened in %llu us)\n", (unsigned long long)ff12_present_frame, path,
-        (long long)(s.st_size >> 10), (unsigned long long)(sceKernelGetProcessTimeWide() - t0));
+    LOG("FMV f%llu: playing %s (%lld KB; opened in %llu us; reader: %s)\n", (unsigned long long)ff12_present_frame, path,
+        (long long)(s.st_size >> 10), (unsigned long long)(sceKernelGetProcessTimeWide() - t0),
+        ff12_fmv_rd > 0 ? "ours" : "the player's");
     return 1;
 }
 
+/* a player on path (0: none, logged) */
+static SceAvPlayerHandle pl_new(const char *path)
+{
+    SceAvPlayerInitData d;
+    memset(&d, 0, sizeof d);
+    d.memoryReplacement.allocate = fm_alloc;
+    d.memoryReplacement.deallocate = fm_free;
+    d.memoryReplacement.allocateTexture = fm_tex_alloc;
+    d.memoryReplacement.deallocateTexture = fm_tex_free;
+    if (ff12_fmv_rd > 0) {
+        d.fileReplacement.open = fr_open;
+        d.fileReplacement.close = fr_close;
+        d.fileReplacement.readOffset = fr_read;
+        d.fileReplacement.size = fr_size;
+    }
+    d.eventReplacement.eventCallback = fmv_event;
+    ev_n = 0;
+    pl_gen = 0;
+    d.basePriority = (uint32_t)ff12_fmv_prio;
+    d.numOutputVideoFrameBuffers = 3;             /* (the newest is sampled by the game's draws of the next frame: one
+                                                      more than the decoder writes into; 344 KB each at 512 x 448) */
+    d.autoStart = 1;
+    SceAvPlayerHandle h = sceAvPlayerInit(&d);
+    if (!pl_ok(h)) { LOG("FMV: sceAvPlayerInit: %08x - black\n", (unsigned)h); return 0; }
+    int e = sceAvPlayerAddSource(h, path);
+    if (e < 0) {
+        sceAvPlayerClose(h);
+        LOG("FMV: sceAvPlayerAddSource(%s): %08x - black\n", path, (unsigned)e);
+        return 0;
+    }
+    return h;
+}
+
+/* the status line (once a second of game frames while a player plays, and at a stall) */
+static void fmv_status(const char *what)
+{
+    uint64_t now = sceKernelGetProcessTimeWide();
+    LOG("FMV %s f%llu: mov_%u t %llu ms (frame %llu of %llu), active %d; video %llu, audio %llu (last %llu ms ago; pulls %u, "
+        "empty %u, output max %u us); "
+        "reads %u, %llu KB, up to %llu KB of %llu, max %llu us, read in progress %llu us, errors %u, short %u; events %u (last %d)\n", what,
+        (unsigned long long)ff12_present_frame, (unsigned)cur_trailer, (unsigned long long)sceAvPlayerCurrentTime(pl),
+        (unsigned long long)last_ts, (unsigned long long)dur_ms, (int)sceAvPlayerIsActive(pl),
+        (unsigned long long)fr_movie, (unsigned long long)aud_frames,
+        (unsigned long long)(aud_t_last ? (now - aud_t_last) / 1000u : 0), aud_calls, aud_empty, aud_out_max, rd_n, (unsigned long long)(rd_bytes >> 10),
+        (unsigned long long)(rd_end >> 10), (unsigned long long)(rd_size >> 10), (unsigned long long)rd_us_max,
+        (unsigned long long)(rd_busy ? now - rd_t0 : 0), rd_err, rd_short,
+        ev_n, (int)ev_last);
+    aud_calls = aud_empty = aud_out_max = 0;
+}
+
+/* the watchdog's way out of a stall: a new player on the same mp4, sent to the last frame's time */
+static void fmv_reopen(void)
+{
+    aud_set(0);
+    if (ytex) be_tex_idle(ytex);
+    sceAvPlayerClose(pl);
+    pl = 0;
+    ytex = NULL;                                   /* (the game's own picture until the new player's first frame) */
+    SceAvPlayerHandle h = pl_new(cur_path);
+    n_reopen++;
+    if (!h) { LOG("FMV: mov_%u: no new player - black until it ends\n", (unsigned)cur_trailer); return; }
+    pl = h;
+    aud_set(h);
+    jump_ms = last_ts;
+    jump_try = 1;
+    reopen_said = 0;
+}
 /* GS thread, every present (display_tex): the player follows the game's movie; the decoder's newest frame becomes the
    picture the game's next draws of its movie sample (ff12_gpu.c, mov_tex_for) */
 void ff12_fmv_present(void)
@@ -392,6 +565,36 @@ void ff12_fmv_present(void)
             (unsigned)e0, si[0].type, si[0].details.video.width, si[0].details.video.height,
             (unsigned long long)si[0].duration, (unsigned)e1, si[1].type, (unsigned)(m_frame >> 10), n_frame);
     }
+    if (jump_try) {                                /* (a reopened player: to the stalled one's time first) */
+        int e = sceAvPlayerJumpToTime(pl, jump_ms);
+        if (e >= 0 || jump_try++ >= 60) {
+            LOG("FMV f%llu: mov_%u reopened player to %llu ms: %08x after %d tries\n", (unsigned long long)ff12_present_frame,
+                (unsigned)cur_trailer, (unsigned long long)jump_ms, (unsigned)e, jump_try);
+            jump_try = 0;
+        }
+        return;
+    }
+    if (ff12_present_frame >= st_frame + 60) { st_frame = ff12_present_frame; fmv_status("st"); }
+    /* the watchdog: no new video frame and the player not active though the movie is not near its end (it died), or
+       no new frame for FMV_STALL game frames while active (stalled) */
+    int act = sceAvPlayerIsActive(pl), early = !dur_ms || last_ts + 1000 < dur_ms;
+    int kill = ff12_fmv_kill > 0 && fr_movie >= (uint64_t)ff12_fmv_kill && !mv_stall;
+    if (kill) act = 0, wd_since = ff12_present_frame - FMV_DEAD;
+    else if (fr_movie != wd_vf) { wd_vf = fr_movie; wd_since = ff12_present_frame; }
+    if (fr_movie && (kill || fr_movie == wd_vf) && early
+        && ff12_present_frame >= wd_since + (act || (mv_stall && !reopen_said) ? FMV_STALL : FMV_DEAD)) {
+        /* (a reopened player gets FMV_STALL to show its first frame: not active while it starts) */
+        n_stall++, mv_stall++;
+        if (!act) n_dead++;
+        fmv_status("STALL");
+        LOG("FMV STALL f%llu: mov_%u: %s, no new video frame for %llu game frames at %llu ms of %llu: %s\n",
+            (unsigned long long)ff12_present_frame, (unsigned)cur_trailer,
+            kill ? "--fmvkill (test)" : act ? "player active" : "PLAYER NOT ACTIVE before the end",
+            (unsigned long long)(ff12_present_frame - wd_since), (unsigned long long)last_ts,
+            (unsigned long long)dur_ms, ff12_fmv_wd > 0 ? "a new player, sent there" : "left (--fmvwd 0)");
+        wd_since = ff12_present_frame;
+        if (ff12_fmv_wd > 0) { fmv_reopen(); return; }
+    }
     SceAvPlayerFrameInfo fi;
     if (sceAvPlayerGetVideoData(pl, &fi) && fi.pData) {
         int w = (int)fi.details.video.width, h = (int)fi.details.video.height;
@@ -403,6 +606,18 @@ void ff12_fmv_present(void)
                                (unsigned long long)(ff12_present_frame - req_frame));
             fr_movie++;
             fr_shown++;
+            if (n_reopen && !reopen_said) {
+                reopen_said = 1;
+                LOG("FMV f%llu: mov_%u reopened player's first frame: %llu ms (stalled at %llu)\n",
+                    (unsigned long long)ff12_present_frame, (unsigned)cur_trailer, (unsigned long long)fi.timeStamp,
+                    (unsigned long long)last_ts);
+            }
+            last_ts = fi.timeStamp;
+            if (!dur_ms)
+                for (uint32_t k = 0; k < 2; k++) {
+                    SceAvPlayerStreamInfo si;
+                    if (sceAvPlayerGetStreamInfo(pl, k, &si) >= 0 && si.type == SCE_AVPLAYER_VIDEO) dur_ms = si.duration;
+                }
         }
     }
 }
@@ -411,9 +626,10 @@ void ff12_fmv_report(void)
 {
     void ff12_gpu_mov_report(void);
     ff12_gpu_mov_report();
-    LOG("FMV: --fmv %d (fmt %d): %llu movies played, %llu missing, %llu frames decoded, open %llu us in all; FMV mem peak: "
-        "general heap %u KB, blocks %u KB, frames %u KB; audio frames %llu\n", ff12_fmv_opt, ff12_fmv_fmt,
-        (unsigned long long)n_played, (unsigned long long)n_missing, (unsigned long long)fr_shown,
+    LOG("FMV: --fmv %d (fmt %d, --fmvrd %d, --fmvwd %d, --fmvprio %d, --fmvalloc %d): %llu movies played, %llu missing, %llu frames decoded, stalls %u "
+        "(not active %u; players reopened %u), open %llu us in all; FMV mem peak: general heap %u KB, blocks %u KB, frames %u KB; audio "
+        "frames %llu\n", ff12_fmv_opt, ff12_fmv_fmt, ff12_fmv_rd, ff12_fmv_wd, ff12_fmv_prio, ff12_fmv_alloc,
+        (unsigned long long)n_played, (unsigned long long)n_missing, (unsigned long long)fr_shown, n_stall, n_dead, n_reopen,
         (unsigned long long)us_open, (unsigned)(pk_heap >> 10), (unsigned)(pk_blk >> 10), (unsigned)(pk_frame >> 10),
         (unsigned long long)aud_frames);
 }

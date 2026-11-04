@@ -1720,6 +1720,11 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
 #ifdef HLE_VITA
     if (!strcmp(argv[*i], "--fmv") && *i + 1 < argc) { ff12_fmv_opt = atoi(argv[++*i]); return 1; }   /* (vita/ff12_fmv.c) */
     if (!strcmp(argv[*i], "--fmvfmt") && *i + 1 < argc) { extern int ff12_fmv_fmt; ff12_fmv_fmt = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--fmvrd") && *i + 1 < argc) { extern int ff12_fmv_rd; ff12_fmv_rd = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--fmvwd") && *i + 1 < argc) { extern int ff12_fmv_wd; ff12_fmv_wd = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--fmvprio") && *i + 1 < argc) { extern int ff12_fmv_prio; ff12_fmv_prio = (int)strtol(argv[++*i], NULL, 0); return 1; }
+    if (!strcmp(argv[*i], "--fmvkill") && *i + 1 < argc) { extern int ff12_fmv_kill; ff12_fmv_kill = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--fmvalloc") && *i + 1 < argc) { extern int ff12_fmv_alloc; ff12_fmv_alloc = atoi(argv[++*i]); return 1; }
 #endif
     if (!strcmp(argv[*i], "--pinkfb") && *i + 1 < argc) { ff12_pinkfb = atoi(argv[++*i]); return 1; }   /* (ff12_loudfb.h: 1 GPU layer, 2 original ran) */
     if (!strcmp(argv[*i], "--uifam2") && *i + 1 < argc) { extern int ff12_uifam2; ff12_uifam2 = atoi(argv[++*i]); return 1; }   /* (ff12_ui.c) */
