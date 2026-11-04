@@ -1714,7 +1714,7 @@ static void ff12_config(void)
 #ifdef HLE_VITA
 /* the core's Vita options this game defaults (defaults reset 2026-10-23; args.txt overrides them: --paced 0,
    --aspect 4:3, --snd 0); the core logs them as CONFIG core; --snd 1 (audio2 2026-11-03): game sound, core hle_snd.c; the core defaults --sndmask 0x70000 since core e424032 (the mixer may run on cores 0-2; device g5 n=3: dissolve f2000-2400 71.2 -> 81.2 %, Remora 70.8 -> 72.5 %) */
-const char *hle_pack_default_args(void) { return "--paced 1 --aspect 16:9 --snd 1"; }
+const char *hle_pack_default_args(void) { return "--paced 1 --aspect 16:9 --snd 1 --sndboost 0x10000104"; }   /* (raba: the boosted mixer between the game thread and the VIF1 / GS threads, --gfxprio) */
 #endif
 const char *ff12_kickprof_arg, *ff12_n2prof_arg;   /* --kickprof / --n2prof: FF12_KICKPROF / FF12_N2PROF's values */
 int hle_pack_host_arg(int argc, char **argv, int *i)
@@ -1836,6 +1836,12 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     if (!strcmp(argv[*i], "--eeprofloops") && *i + 1 < argc) { ff12_eep_loops = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--spufast") && *i + 1 < argc) { extern int hle_x_set(const char *, int); hle_x_set("spufast", atoi(argv[++*i])); return 1; }   /* (core hle_spu2.c: x_spufast) */
     if (!strcmp(argv[*i], "--storelag") && *i + 1 < argc) { ff12_storelag = atoi(argv[++*i]); LOG("GS: --storelag %d\n", ff12_storelag); return 1; }   /* (vita/ff12_gfxq.c) */
+    if (!strcmp(argv[*i], "--ncpf") && *i + 1 < argc) { extern int ff12_ncpf; ff12_ncpf = atoi(argv[++*i]); return 1; }   /* (raba: ff12_nchar.c) */
+#ifdef HLE_VITA
+    if (!strcmp(argv[*i], "--gfxprio") && *i + 1 < argc) { extern int ff12_gfxprio; ff12_gfxprio = (int)strtol(argv[++*i], NULL, 0); return 1; }   /* (raba: vita/ff12_gfxq.c) */
+    if (!strcmp(argv[*i], "--ringcpy") && *i + 1 < argc) { extern int ff12_ringcpy; ff12_ringcpy = atoi(argv[++*i]); return 1; }   /* (raba: vita/ff12_gfxq.c) */
+    if (!strcmp(argv[*i], "--membench") && *i + 1 < argc) { extern int ff12_membench; ff12_membench = atoi(argv[++*i]); return 1; }   /* (raba: vita/ff12_gfxq.c, debug) */
+#endif
     if (!strcmp(argv[*i], "--gfxspin") && *i + 1 < argc) { ff12_gfxq_spin = atoi(argv[++*i]); return 1; }   /* (vita/ff12_gfxq.c) */
     if (!strcmp(argv[*i], "--gfxqkb") && *i + 1 < argc) { ff12_gfxq_kb = atoi(argv[++*i]); return 1; }   /* (vita/ff12_gfxq.c) */
     if (!strcmp(argv[*i], "--ncsp") && *i + 1 < argc) { extern int ff12_ncsp; ff12_ncsp = atoi(argv[++*i]); return 1; }   /* (ff12_ncull.c) */

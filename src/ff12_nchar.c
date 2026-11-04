@@ -933,8 +933,10 @@ static u64 gst[8];                                 /* defs, uses, changed (sampl
                                                       CNT tags as items */
 FF12_FB(gst5, "ncobj: left to chain (image not in record)", gst[5])
 void ff12_ncobj_mapload(void) { gt_ep++; }
+static uint64_t gt_fullq, gt_probe;                 /* (raba stats: quadwords hashed whole, probe steps) */
 static uint64_t gt_full(const uint8_t *p, u32 qwc)
 {
+    gt_fullq += qwc;
     uint64_t h = 0x84222325CBF29CE4ull ^ qwc, v;
     for (u32 k = 0; k < 16u * qwc; k += 8) { memcpy(&v, p + k, 8); h = (h ^ v) * 0x100000001B3ull; h ^= h >> 29; }
     return h;
@@ -949,6 +951,7 @@ static GtEnt *gt_get(u32 addr, u32 qwc, int *def)
     gst[1]++;
     GtEnt *e = NULL;
     for (u32 k = 0, s = ((a >> 4) * 0x9E3779B1u ^ qwc) & (GT_N - 1); k < 64; k++, s = (s + 1) & (GT_N - 1)) {
+        gt_probe++;
         if (gt[s].addr == a && gt[s].qwc == qwc) { e = &gt[s]; break; }
         if (!gt[s].qwc || gt[s].ep != gt_ep) { if (!e) e = &gt[s]; if (!gt[s].qwc) break; }
     }
@@ -1063,6 +1066,26 @@ static int ncobj_emit(u32 shift, const NtPair *em, u32 en)
     return ncobj_emit_(shift, em, en);
 #endif
 }
+int ff12_ncpf = 0;                                      /* --ff12_ncpf N (raba): 1 prefetch the next batch section's chunk
+                                                      samples, its chunk's table slot and its bone matrices (no effect on
+                                                      what is read or made: exact) */
+static void nc_prefetch(const BMark *m)
+{
+    u32 a = m->addr & (HLE_RAM_SIZE - 1), nb = 16u * m->qwc;
+    if (m->qwc && a + nb <= HLE_RAM_SIZE) {        /* (nc_fp's four 64-byte samples) */
+        u32 step = nb > 64 ? ((nb - 64) / 3) & ~63u : 0;
+        for (u32 k = 0; k < 4; k++) {
+            const uint8_t *l = hle_ram + a + k * step;
+            __builtin_prefetch(l); __builtin_prefetch(l + 32);
+        }
+        __builtin_prefetch(&gt[((a >> 4) * 0x9E3779B1u ^ m->qwc) & (GT_N - 1)]);
+    }
+    u32 nm = m->nm < 24 ? m->nm : 24;
+    for (u32 k = 0; k < nm; k++) {
+        const uint8_t *q = hle_ram + (bmat[m->m0 + k] & (HLE_RAM_SIZE - 1) & ~15u);
+        __builtin_prefetch(q); __builtin_prefetch(q + 32);
+    }
+}
 static int ncobj_emit_(u32 shift, const NtPair *em, u32 en)
 {
     for (u32 i = 0; i < nbm; i++)
@@ -1078,6 +1101,7 @@ static int ncobj_emit_(u32 shift, const NtPair *em, u32 en)
         }
     own = 0;
     ob_em = em; ob_en = en;
+    if (ff12_ncpf && nbm) nc_prefetch(&bmk[0]);
     ob_start(0);
     static u32 pa[1024], pgen[2048], pgn;          /* the record's palette: matrix EE address -> index */
     static uint16_t pix[2048];
@@ -1089,13 +1113,16 @@ static int ncobj_emit_(u32 shift, const NtPair *em, u32 en)
     for (u32 p = 0; p < vn;) {
         if (bi < nbm && p == bmk[bi].q0 + shift) {   /* a batch section */
             const BMark *m = &bmk[bi++];
+            if (ff12_ncpf && bi < nbm) nc_prefetch(&bmk[bi]);   /* (--ff12_ncpf 1: the next section's reads on their way) */
             ow_flush();
             NcBat b;
             memcpy(b.vu, vq + 16u * (m->q0 + shift + 1), 48);
             b.addr = m->addr; b.qwc = m->qwc; b.sk = m->sk; b.stp = m->stp; b.msc = m->msc;
             b.kind = m->msc ? (u32)nc_gkind(m->sk, m->stp) : 0;
             int def = 0;
+            ff12_eep_sub = EEP_S_NCH_GT;               /* (raba: --eeprof stages of the record) */
             GtEnt *g = gt_get(m->addr, m->qwc, &def);
+            ff12_eep_sub = EEP_S_NCH_PAL;
             b.fp = g ? g->fp : 0; b.ver = g ? g->ver : 0;
             if (def && 16u * m->qwc + 1024u > NC_OB / 2) def = 0;   /* (never seen: a chunk too large for a record - the
                                                       VIF1 side reads its bytes from RAM, checked by the fingerprint) */
@@ -1121,6 +1148,7 @@ static int ncobj_emit_(u32 shift, const NtPair *em, u32 en)
             }
             if (nn) ob_item(NI_PAL, nn, 0, 0, newm, 64u * nn, NULL, 0);
             ob_item(NI_BAT, nm, 0, 0, &b, sizeof b, bix, 2u * nm);
+            ff12_eep_sub = EEP_S_NCH_REC;
             p = m->q1 + shift;
             continue;
         }
@@ -1165,7 +1193,9 @@ static int ncobj_emit_(u32 shift, const NtPair *em, u32 en)
         }
     }
     ow_flush();
+    ff12_eep_sub = EEP_S_NCH_SEND;
     ob_send();
+    ff12_eep_sub = EEP_S_NCH_REC;
     return 1;
 }
 void ff12_ncobj_gstats(void)
@@ -1173,9 +1203,9 @@ void ff12_ncobj_gstats(void)
     if (n_state != 3) return;
     LOG("NCOBJ f%llu: game thread: chunk uses %llu, DEFs %llu (changed: sample %llu, whole %llu; whole checks %llu); calls "
         "left to the chain (an image the record does not draw) %llu; continuation records %llu; header tags as items %llu; "
-        "chunk checks skipped (checked in this vblank) %llu; record bytes %llu; header A+D packets the same again %llu\n", (unsigned long long)hle_frame,
+        "chunk checks skipped (checked in this vblank) %llu; record bytes %llu; header A+D packets the same again %llu; whole-hash quadwords %llu, probe steps %llu\n", (unsigned long long)hle_frame,
         (unsigned long long)gst[1], (unsigned long long)gst[0], (unsigned long long)gst[2], (unsigned long long)gst[3],
-        (unsigned long long)gst[4], (unsigned long long)gst[5], (unsigned long long)ob_cont, (unsigned long long)gst[6], (unsigned long long)gst[7], (unsigned long long)ob_bytes, (unsigned long long)ad_skip);
+        (unsigned long long)gst[4], (unsigned long long)gst[5], (unsigned long long)ob_cont, (unsigned long long)gst[6], (unsigned long long)gst[7], (unsigned long long)ob_bytes, (unsigned long long)ad_skip, (unsigned long long)gt_fullq, (unsigned long long)gt_probe);
 }
 
 /* the hook (pack_main.c, fn_0019e198): 1 = done here (the original must not run) */

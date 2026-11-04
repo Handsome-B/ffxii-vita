@@ -84,7 +84,9 @@ extern volatile uint8_t ff12_eep_sub;
 #define EEP_S_NCH_BAT 46                           /* its batches */
 #define EEP_S_NCH_PAL 47                           /* the record: the bone matrix palette */
 #define EEP_S_NCH_WORDS 48                         /* the record: CNTs and small REFs as VIF words */
-#define EEP_NSUB 49
+#define EEP_S_NCH_GT 49                            /* (raba) --nchar 3 record: the chunk checks (gt_get) */
+#define EEP_S_NCH_SEND 50                          /* (raba) --nchar 3 record: its send (ob_send) */
+#define EEP_NSUB 51
 #define EEP_SUB(x) uint8_t eep_sub_prev_ = ff12_eep_sub; ff12_eep_sub = (x)
 #define EEP_SUB_END() (ff12_eep_sub = eep_sub_prev_)
 void ff12_eep_open(long long from);                /* (Vita) a --gsprog window opens / closes (ff12_gsp_tick) */

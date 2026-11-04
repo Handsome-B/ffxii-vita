@@ -631,9 +631,114 @@ static int gs_main(SceSize args, void *argp)
     return 0;
 }
 
+/* (raba) --membench 1: at the graphics threads' start, the ring copy's memcpy against other copies, from guest RAM
+   (cached, beyond L2) into an 8 MB cached buffer, in pieces of 2 / 16 / 64 KB; MEMBENCH lines (MB/s). Debug only. */
+#include <psp2/kernel/clib.h>
+int ff12_membench;
+static void cpy_neon(void *d, const void *s, size_t n, int far)
+{
+    uint8_t *dd = (uint8_t *)d;
+    const uint8_t *ss = (const uint8_t *)s;
+    size_t i = 0;
+    if (far)
+        for (; i + 64 <= n; i += 64, ss += 64, dd += 64)
+            __asm__ volatile("pld [%1, #448]\n\tvld1.64 {d0-d3}, [%1]\n\tadd r12, %1, #32\n\tvld1.64 {d4-d7}, [r12]\n\t"
+                             "vst1.64 {d0-d3}, [%0]\n\tadd r12, %0, #32\n\tvst1.64 {d4-d7}, [r12]"
+                             :: "r"(dd), "r"(ss) : "r12", "d0", "d1", "d2", "d3", "d4", "d5", "d6", "d7", "memory");
+    else
+        for (; i + 64 <= n; i += 64, ss += 64, dd += 64)
+            __asm__ volatile("pld [%1, #192]\n\tvld1.64 {d0-d3}, [%1]\n\tadd r12, %1, #32\n\tvld1.64 {d4-d7}, [r12]\n\t"
+                             "vst1.64 {d0-d3}, [%0]\n\tadd r12, %0, #32\n\tvst1.64 {d4-d7}, [r12]"
+                             :: "r"(dd), "r"(ss) : "r12", "d0", "d1", "d2", "d3", "d4", "d5", "d6", "d7", "memory");
+    if (i < n) memcpy(dd, ss, n - i);
+}
+/* (raba) --ringcpy N: the copy of the game's DMA data into ring 1 (the "ring copy"): 0 newlib memcpy, 1 sceClibMemcpy,
+   2 NEON with pld 192 bytes ahead, 3 NEON with pld 448 ahead. The same bytes whichever (exact). */
+int ff12_ringcpy = 0;
+static uint64_t rc_us[4], rc_b[4], rc_n[4];
+static void ring_cpy_v(int v, void *d, const void *s, size_t n)
+{
+    switch (v) {
+    case 1: sceClibMemcpy(d, s, n); break;
+    case 2: cpy_neon(d, s, n, 0); break;
+    case 3: cpy_neon(d, s, n, 1); break;
+    default: memcpy(d, s, n); break;
+    }
+}
+static FF12_HOT void ring_cpy(void *d, const void *s, size_t n)
+{
+    if (ff12_ringcpy == 9) {                       /* --ringcpy 9 (debug): the four copies by turns (a present
+                                                      each), each one's time and bytes; RINGCPY lines */
+        int v = (int)((hle_frame >> 1) & 3);
+        SceUInt32 t0 = sceKernelGetProcessTimeLow();
+        ring_cpy_v(v, d, s, n);
+        rc_us[v] += sceKernelGetProcessTimeLow() - t0;
+        rc_b[v] += n;
+        rc_n[v]++;
+        static uint64_t last;
+        if (hle_frame >= last + 1200) {
+            last = hle_frame;
+            LOG("RINGCPY f%llu: memcpy %.1f MB/s (%llu KB, %llu), sceClibMemcpy %.1f (%llu KB), NEON 192 %.1f (%llu KB), "
+                "NEON 448 %.1f (%llu KB)\n", (unsigned long long)hle_frame,
+                rc_us[0] ? (double)rc_b[0] / rc_us[0] : 0.0, (unsigned long long)(rc_b[0] >> 10), (unsigned long long)rc_n[0],
+                rc_us[1] ? (double)rc_b[1] / rc_us[1] : 0.0, (unsigned long long)(rc_b[1] >> 10),
+                rc_us[2] ? (double)rc_b[2] / rc_us[2] : 0.0, (unsigned long long)(rc_b[2] >> 10),
+                rc_us[3] ? (double)rc_b[3] / rc_us[3] : 0.0, (unsigned long long)(rc_b[3] >> 10));
+            memset(rc_us, 0, sizeof rc_us); memset(rc_b, 0, sizeof rc_b); memset(rc_n, 0, sizeof rc_n);
+        }
+        return;
+    }
+    switch (ff12_ringcpy) {
+    case 1: sceClibMemcpy(d, s, n); break;
+    case 2: cpy_neon(d, s, n, 0); break;
+    case 3: cpy_neon(d, s, n, 1); break;
+    default: memcpy(d, s, n); break;
+    }
+}
+static void membench(void)
+{
+    const uint32_t DB = 8u << 20, TOT = 24u << 20;
+    uint8_t *dst = (uint8_t *)memalign(64, DB);
+    if (!dst) { LOG("MEMBENCH: no memory\n"); return; }
+    static const char *nm[5] = {"newlib memcpy", "sceClibMemcpy", "NEON pld 192", "NEON pld 448", "check"};
+    static const uint32_t pc[3] = {2048, 16384, 65536};
+    for (int rep = 0; rep < 2; rep++)
+        for (int pi = 0; pi < 3; pi++)
+            for (int v = 0; v < 4; v++) {
+                uint32_t so = (uint32_t)(v * 5 + pi * 3 + rep) << 20, dofs = 0;   /* (a source not just read) */
+                SceUInt64 t0 = sceKernelGetProcessTimeWide();
+                for (uint32_t done = 0; done < TOT; done += pc[pi]) {
+                    const uint8_t *src = hle_ram + ((so + done) & ((24u << 20) - 1)) + (1u << 20);
+                    uint8_t *d = dst + dofs;
+                    if (v == 0) memcpy(d, src, pc[pi]);
+                    else if (v == 1) sceClibMemcpy(d, src, pc[pi]);
+                    else cpy_neon(d, src, pc[pi], v == 3);
+                    dofs = (dofs + pc[pi]) & (DB - 1);
+                }
+                SceUInt64 dt = sceKernelGetProcessTimeWide() - t0;
+                LOG("MEMBENCH rep %d piece %u %s: %.1f MB/s (%llu us for %u MB)\n", rep, pc[pi], nm[v],
+                    dt ? (double)TOT / (double)dt : 0.0, (unsigned long long)dt, TOT >> 20);
+            }
+    {   /* the NEON copies give the same bytes */
+        cpy_neon(dst, hle_ram + (1u << 20), 65536 + 48, 1);
+        LOG("MEMBENCH check: %s\n", memcmp(dst, hle_ram + (1u << 20), 65536 + 48) ? "DIFFERENT" : "same bytes");
+    }
+    free(dst);
+}
+
+/* (raba) --gfxprio N: the VIF1 and GS threads' priority (was 0x10000100, the game thread's). Below the game's
+   (e.g. 0x10000108), a sound mixer boosted between the two (--sndboost 0x10000104) takes an idle core or VIF1's / the
+   GS thread's time, never the game thread's (cores 0-2, --sndmask 0x70000) */
+int ff12_gfxprio = 0x10000108;                     /* (raba 2026-11-04: Vita default, with --sndboost 0x10000104 in
+                                                      the pack's default options; device g6 whole 82.8 -> 84.3 %, bazaar
+                                                      72.9 -> 74.3, g2 / g5 not slower) */
 static int gq_start(void)
 {
     if (started) return 1;
+    if (ff12_membench) { ff12_membench = 0; membench(); }
+    LOG("GS threads: --gfxprio 0x%x (the VIF1 and GS threads)\n", (unsigned)ff12_gfxprio);
+    LOG("GS threads: --ringcpy %d (the ring copy: %s)\n", ff12_ringcpy, ff12_ringcpy == 1 ? "sceClibMemcpy" :
+        ff12_ringcpy == 2 ? "NEON, pld 192" : ff12_ringcpy == 3 ? "NEON, pld 448" : "memcpy");
     if (failed) return 0;
     int split = ff12_gfxq_on == 2;
     extern int ff12_gfxq_kb;                       /* --gfxqkb: the game's ring (a power of two, 1 MB at least) */
@@ -642,11 +747,11 @@ static int gq_start(void)
     int ok = q_init(&q1, "ff12_q1", q1b) && (!split || q_init(&q2, "ff12_q2", Q_BYTES));
     sem_present = sceKernelCreateSema("ff12_present", 0, 0, 1, NULL);
     if (ok && split) {
-        th_gs = sceKernelCreateThread("ff12_gs", gs_main, 0x10000100, 4 << 20, 0, SCE_KERNEL_CPU_MASK_USER_2, NULL);
+        th_gs = sceKernelCreateThread("ff12_gs", gs_main, ff12_gfxprio, 4 << 20, 0, SCE_KERNEL_CPU_MASK_USER_2, NULL);
         ok = th_gs >= 0;
         if (ok) ff12_gs_fwd = 1;                   /* before either thread runs */
     }
-    if (ok) th_vif = sceKernelCreateThread("ff12_vif", vif_main, 0x10000100, 4 << 20, 0, SCE_KERNEL_CPU_MASK_USER_1, NULL);
+    if (ok) th_vif = sceKernelCreateThread("ff12_vif", vif_main, ff12_gfxprio, 4 << 20, 0, SCE_KERNEL_CPU_MASK_USER_1, NULL);
     ok = ok && th_vif >= 0 && sem_present >= 0;
     if (ok && split) ok = sceKernelStartThread(th_gs, 0, NULL) >= 0;
     if (ok) ok = sceKernelStartThread(th_vif, 0, NULL) >= 0;
@@ -700,7 +805,7 @@ int ff12_gfxq_put(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n)
         if (bd) {                                  /* (--vif1fast: the copy's content named, in the item's pad) */
             uint8_t es = ff12_eep_sub;
             ff12_eep_sub = EEP_S_COPY;
-            memcpy(bd, data, 16 * (size_t)k);
+            ring_cpy(bd, data, 16 * (size_t)k);
             ff12_eep_sub = es;
             if (k == n) { EEP_SUB(EEP_S_NOTE); ((Item *)bd - 1)->pad = ff12_chunk_note(data, bd, 16 * k); EEP_SUB_END(); }
             data += 16 * (size_t)k;
@@ -711,7 +816,7 @@ int ff12_gfxq_put(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n)
         r->kind = R_DATA; r->a = ca; r->nb = 16 * k; r->frame = hle_frame; r->b = (uint64_t)(uintptr_t)data;
         uint8_t es = ff12_eep_sub;
         ff12_eep_sub = EEP_S_COPY;
-        memcpy(r + 1, data, 16 * (size_t)k);
+        ring_cpy(r + 1, data, 16 * (size_t)k);
         ff12_eep_sub = es;
         { EEP_SUB(EEP_S_NOTE); r->pad = k == n ? ff12_chunk_note(data, (const uint8_t *)(r + 1), 16 * k) : 0; EEP_SUB_END(); }
         q_publish(&q1, rec_bytes(16 * k));

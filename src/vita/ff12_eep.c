@@ -259,14 +259,14 @@ static void report(void)
                                             "box codes", "sends", "last group", "begin", "textures", "meshes", "items", "record", "side effects",
                                             "nchar build", "nchar helpers", "nchar record", "nchar put",
                                             "nanim head", "nanim load", "nanim math", "nanim anim",
-                                            "nanim guest", "nanim euler", "nvis", "nanim original", "c2 objupd 259998", "c2 bonepass 1b0f48", "c2 bonerec 1af1a8", "c2 npcai 1f9ff0", "c2 3da670", "c2 animpass 2633d0", "nchar textures", "nchar batches", "nchar rec palette", "nchar rec words"};
+                                            "nanim guest", "nanim euler", "nvis", "nanim original", "c2 objupd 259998", "c2 bonepass 1b0f48", "c2 bonerec 1af1a8", "c2 npcai 1f9ff0", "c2 3da670", "c2 animpass 2633d0", "nchar textures", "nchar batches", "nchar rec palette", "nchar rec words", "nchar chunk check", "nchar send"};
         int ns[EEP_NSUB] = {0}, nn[EEP_NSUB] = {0}, no[EEP_NSUB] = {0};
         for (int i = 0; i < nsmp; i++) {
             if (smp[i].zone == 6 && smp[i].sub < EEP_S_NC_SETUP) ns[smp[i].sub]++;
             else if (smp[i].sub && smp[i].sub < EEP_S_NC_SETUP) no[smp[i].sub]++;   /* (crowd2: the DMA-model parts used outside it, e.g. --nchar's record takes the REF cache) */
             if (smp[i].sub >= EEP_S_NC_SETUP) nn[smp[i].sub]++;   /* (--ncull's parts: in any zone) */
         }
-        char sb[1200];
+        char sb[2400];
         int m = 0;
         for (int k = 0; k < EEP_S_NC_SETUP; k++)
             m += snprintf(sb + m, sizeof sb - m, "%s%s %d (%.2f ms/frame)", k ? ", " : "", sn[k], ns[k], ns[k] * per);
@@ -294,6 +294,31 @@ static void report(void)
                 m += snprintf(sb + m, sizeof sb - m, "%s%s %d (%.2f ms/frame, waits %.2f)", k ? ", " : "", ff12_prod_name(k),
                               np[k], np[k] * per, nw[k] * per);
             LOG("GSPROG f%lld EEPROF producers: %s\n", w_from, sb);
+            /* (raba) each producer's samples by the pack's stage (sub zone; sub 0 by zone: guest code / hle / DMA
+               core): the top 8 a producer */
+            static int px[PR_N][EEP_NSUB + 8];
+            memset(px, 0, sizeof px);
+            for (int i = 0; i < nsmp; i++) {
+                if (smp[i].prod >= PR_N) continue;
+                int k = smp[i].sub ? smp[i].sub : EEP_NSUB + (smp[i].zone < 7 ? smp[i].zone : 7);
+                px[smp[i].prod][k]++;
+            }
+            static const char *zn[8] = {"guest", "syscall", "intr", "pace", "rpc", "disc", "dma core", "?"};
+            for (unsigned p = 0; p < PR_N; p++) {
+                if (np[p] * per < 0.3) continue;
+                m = 0;
+                static uint8_t dn[EEP_NSUB + 8];
+                memset(dn, 0, sizeof dn);
+                for (int t = 0; t < 8; t++) {
+                    int b = -1;
+                    for (int k = 0; k < EEP_NSUB + 8; k++) if (!dn[k] && px[p][k] && (b < 0 || px[p][k] > px[p][b])) b = k;
+                    if (b < 0) break;
+                    dn[b] = 1;
+                    m += snprintf(sb + m, sizeof sb - m, "%s%s %.2f", t ? ", " : "", b >= EEP_NSUB ? zn[b - EEP_NSUB] : sn[b],
+                                  px[p][b] * per);
+                }
+                LOG("GSPROG f%lld EEPROF producer %s by stage (ms/frame): %s\n", w_from, ff12_prod_name(p), sb);
+            }
         }
     }
     static uint8_t done[AC];
