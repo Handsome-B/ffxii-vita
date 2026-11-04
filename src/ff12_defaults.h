@@ -281,6 +281,9 @@
    memory (no copies a batch) and, on sceGxm, from uniform blocks of our own (a sub-draw's vertex block written once for
    both alpha-test passes, no reserves); 0 = as before (the A/B switch). Exact */
 #define FF12_DEF_CHARBATCH    1
+/* --envbatch N (envbatch 2026-11-03): the environment items' (--cenv, render mode 1) sub-draws on sceGxm drawn from uniform blocks of
+   our own, as --charbatch does for the characters; 0 = as before (the A/B switch). Exact */
+#define FF12_DEF_ENVBATCH     0
 /* --loudfb N (loudfb, 2026-11-02; ff12_loudfb.h): fallback counters that move show on the Vita's screen in magenta for
    ~5 s and are logged with their frame (LOUDFB lines); 2 lists every counter that is not 0. Display only (no guest
    state). The Vita: 1 (playtesting); the host: 0 */

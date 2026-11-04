@@ -4534,6 +4534,7 @@ static size_t cc_bytes;
    at the arena's reset as the vertices are), and the sub-draws drawn from there - no copy of a batch's indices into
    nib32 and then into the GPU's ring each draw; 0 the copies (the A/B switch) */
 int ff12_charbatch = FF12_DEF_CHARBATCH;
+int ff12_envbatch = FF12_DEF_ENVBATCH;
 static size_t cc_ibytes, cc_itop;
 static uint64_t cnt_cc_gi, cnt_cc_noroom;
 #define CC_SUB 256
@@ -4544,7 +4545,8 @@ static uint64_t cnt_cc_def, cnt_cc_reset, cnt_cc_rec, cnt_cc_sub, cnt_cc_miss, c
 /* --cenv (ff12_cenv.h): the environment's cached meshes - their vertices in the back-end's static arena (be_static_mem),
    their triangles' indices here (absolute arena vertex numbers, per batch); a kind-3 batch's indices go to nib32 */
 static uint32_t nib32[3 * BATCH_V];
-typedef struct { uint32_t nb; uint32_t (*rng)[2]; uint32_t *idx; uint8_t (*arng)[2]; float (*box)[8]; } CsMesh;
+typedef struct { uint32_t nb; uint32_t (*rng)[2]; uint32_t *idx; uint8_t (*arng)[2]; float (*box)[8];
+                 int wok; uint8_t wa[2]; float wbox[8]; } CsMesh;   /* (wok: wa / wbox = the aggregate over all batches, made at the first whole-mesh ref) */
 /* (arng: per mesh batch its vertices' alpha min, max; box: their x y z w minima, then maxima - --envate / --envsc) */
 static CsMesh cs_mesh[CENV_MAX_ID];
 static uint8_t *cs_base;
@@ -9803,8 +9805,11 @@ static int b2_fast(int why)
     }
     d.nrun = 0; d.run = NULL; d.runu = NULL;
     d.env = nkind == 3;
+    {
+    GZ_SCOPE(ev_proof);
     if (d.env && ue) env_proofs_runs(&d, k, nrun + 1, b2c.eta[0], b2c.eta[1]);   /* (--envsub: each run's ranges) */
     else if (d.env) env_proofs(&d, k, &nun, b2c.eta[0], b2c.eta[1], ea0, ea1, ebox);   /* (this batch's ranges) */
+    }
     cnt_date += d.date != 0;
     uint64_t sc = k->scissor;
     int sx0 = (int)(sc & 2047), sx1 = (int)((sc >> 16) & 2047), sy0 = (int)((sc >> 32) & 2047), sy1 = (int)((sc >> 48) & 2047);
@@ -9837,6 +9842,7 @@ static int b2_fast(int why)
     int fpsm = (int)((k->frame >> 24) & 63);
     int mx0 = sx0 < 0 ? 0 : sx0, my0 = sy0 < 0 ? 0 : sy0, mx1 = sx1 > r->w - 1 ? r->w - 1 : sx1, my1 = sy1 > r->h - 1 ? r->h - 1 : sy1;
     if (mx1 >= mx0 && my1 >= my0) {                /* (the same box for each run: its pages set once, mk_end) */
+        GZ_SCOPE(ev_mark);
         mk_begin();
         for_pages(fbp * 32, fbw, fpsm, mx0, my0, mx1 - mx0 + 1, my1 - my0 + 1, mk_note);
         mk_end((uint32_t)nrun + 1);
@@ -10250,6 +10256,8 @@ void ff12_gpu_e4_report(void)
 static uint64_t c3j[11];                          /* kind-3 joins: joined, after GS draws, no key, kind, room, key+uniforms, key, uniforms (m, cs/par, xf) */
 static void gpu_b2_native_(const B2Hdr *h, const B2Soft *s, const void *vv, const uint16_t *idx)
 {
+    static int evz_s1 = -1;
+    int evz_p __attribute__((cleanup(ff12_gz_end))) = ff12_gz_enter(&evz_s1, "ev_rk");
     PK_SYNC();
     if (ff12_c3 == 2 && c3h_n > 1 && c3b_kind(h->frame) > 0) {   /* (--c3half: a kept mask's silhouettes) */
         c3b_note(h->frame);
@@ -10320,7 +10328,9 @@ static void gpu_b2_native_(const B2Hdr *h, const B2Soft *s, const void *vv, cons
         if (kind == 3) { sg_u[sg_n] = h->u; sg_ue = 0; }   /* (--envsub: the first run's uniforms) */
     }
     kc_ctxt = -1;                                  /* the key cache: rebuilt (and compared with bkey) at the next draw */
+    ff12_gz_end(&evz_p); evz_p = -1;
     if (kind == 3) {                               /* --cenv: the named batches' indices (their vertices are the arena's) */
+        GZ_SCOPE(ev_rl);
         const CenvRef *ref = (const CenvRef *)vv;
         const CenvRun *rr = (const CenvRun *)(ref + h->pad[0]);   /* (--envsub 2: the record's uniform runs) */
         uint32_t nrr = h->pad[2], ri = 0;
@@ -10348,7 +10358,32 @@ static void gpu_b2_native_(const B2Hdr *h, const B2Soft *s, const void *vv, cons
             if (nni + (int)(i1 - i0) > 3 * BATCH_V) { cnt_cs_miss++; continue; }
             memcpy(nib32 + nni, m->idx + i0, (size_t)(i1 - i0) * 4);
             nni += (int)(i1 - i0);
-            if (m->arng && m->box)                 /* (--envate / --envsc: the batch's ranges) */
+            if (m->arng && m->box && ff12_envbatch > 0 && ref[j].b0 == 0 && ref[j].nb == m->nb && m->nb > 1) {   /* the whole mesh: its aggregate (the same minima and maxima) */
+                CsMesh *wm = &cs_mesh[ref[j].id];
+                if (!wm->wok) {
+                    wm->wa[0] = 255; wm->wa[1] = 0;
+                    for (int q = 0; q < 4; q++) { wm->wbox[q] = INFINITY; wm->wbox[4 + q] = -INFINITY; }
+                    for (uint32_t b = 0; b < wm->nb; b++) {
+                        if (wm->arng[b][0] < wm->wa[0]) wm->wa[0] = wm->arng[b][0];
+                        if (wm->arng[b][1] > wm->wa[1]) wm->wa[1] = wm->arng[b][1];
+                        for (int q = 0; q < 4; q++) {
+                            if (wm->box[b][q] < wm->wbox[q]) wm->wbox[q] = wm->box[b][q];
+                            if (wm->box[b][4 + q] > wm->wbox[4 + q]) wm->wbox[4 + q] = wm->box[b][4 + q];
+                        }
+                    }
+                    wm->wok = 1;
+                }
+                if (wm->wa[0] < na0) na0 = wm->wa[0];
+                if (wm->wa[1] > na1) na1 = wm->wa[1];
+                if (wm->wa[0] < rna0) rna0 = wm->wa[0];
+                if (wm->wa[1] > rna1) rna1 = wm->wa[1];
+                for (int q = 0; q < 4; q++) {
+                    if (wm->wbox[q] < nbox[q]) nbox[q] = wm->wbox[q];
+                    if (wm->wbox[4 + q] > nbox[4 + q]) nbox[4 + q] = wm->wbox[4 + q];
+                    if (wm->wbox[q] < rnbox[q]) rnbox[q] = wm->wbox[q];
+                    if (wm->wbox[4 + q] > rnbox[4 + q]) rnbox[4 + q] = wm->wbox[4 + q];
+                }
+            } else if (m->arng && m->box)          /* (--envate / --envsc: the batch's ranges) */
                 for (uint32_t b = ref[j].b0; b < (uint32_t)ref[j].b0 + ref[j].nb; b++) {
                     if (m->arng[b][0] < na0) na0 = m->arng[b][0];
                     if (m->arng[b][1] > na1) na1 = m->arng[b][1];
@@ -10499,7 +10534,7 @@ void ff12_gpu_cenv_rec(const void *rec)
     free(m->rng);
     free(m->arng);
     free(m->box);
-    m->arng = NULL; m->box = NULL;
+    m->arng = NULL; m->box = NULL; m->wok = 0;
     m->idx = malloc((size_t)g->ni * 4 + 4);
     m->rng = malloc((size_t)g->nb * 8 + 8);
     if (!m->idx || !m->rng) { free(m->idx); free(m->rng); memset(m, 0, sizeof *m); cnt_cs_full++; return; }

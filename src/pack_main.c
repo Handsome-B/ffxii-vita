@@ -1852,6 +1852,8 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     /* --charbatch N: 1 the characters' chunk indices from the character memory and (sceGxm) their sub-draws from uniform blocks of our own, merged where their uniforms are the
        same, and the chunks' indices from the character memory; 0 as before (the A/B switch; ff12_gpu.c) */
     if (!strcmp(argv[*i], "--charbatch") && *i + 1 < argc) { extern int ff12_charbatch; ff12_charbatch = atoi(argv[++*i]); return 1; }
+    /* --envbatch N: 1 the environment items' sub-draws from uniform blocks of our own (sceGxm), the fragment block written once a pass; 0 as before (the A/B switch; ff12_gpu.c) */
+    if (!strcmp(argv[*i], "--envbatch") && *i + 1 < argc) { extern int ff12_envbatch; ff12_envbatch = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--b2") && *i + 1 < argc) { ff12_b2_opt = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--cenv") && *i + 1 < argc) { ff12_cenv_opt = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--cenvmb") && *i + 1 < argc) { ff12_cenv_mb = atoi(argv[++*i]); return 1; }
