@@ -80,7 +80,11 @@
 #define FF12_DEF_X6KICK       0    /* --x6kick (shadow: 0 the 6e8 GPU form's empty EOP end kick not sent to the GS side; 1 sent as before) */
 #define FF12_DEF_X6CULL       1    /* --x6cull (shadow: with --c3 2 a 6e8 call wholly outside the light mask's square is not run) */
 #define FF12_DEF_SHUFRUN      1    /* --shufrun (shadow: a light-mask sweep run's copies after the first taken by --c3 2's atlas in one go; exact) */
-#define FF12_DEF_C3HALF       0    /* --c3half N (shadow: with --c3 2 light masks drawn every Nth presented frame, kept in between; NOT exact; off) */
+#ifdef HLE_VITA                    /* --c3half N (shadow: with --c3 2 light masks drawn every Nth presented frame, kept in between; NOT exact) */
+#define FF12_DEF_C3HALF       2    /* the Vita: 2 since 2026-11-04 (the user's visual QA: "indistinguishable"; device crash and burn ~74 -> 79.5 %, Remora 77 -> 80.6 %) */
+#else
+#define FF12_DEF_C3HALF       0    /* the host: off, so qc stays exact */
+#endif
 #define FF12_DEF_CSM2OVL      1    /* --csm2ovl      FF12_CSM2OVL */
 #define FF12_DEF_SWEEPQ       1    /* --sweepq (shadow2: light-mask sweep copies to the GS side compact, 16 bytes a copy; exact) */
 #define FF12_DEF_GSPF         1    /* --gspf (shadow2, the Vita: the GS thread prefetches the next ring record; no output change) */
