@@ -1871,7 +1871,9 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
         return 1;
     }
     if (!strcmp(argv[*i], "--gpuprof") && *i + 1 < argc) { ff12_gsp_gpuprof = atoi(argv[++*i]); return 1; }
+#ifdef HLE_VITA                                    /* (--fxfb: the GXM back-end only; the host GL one has none) */
     if (!strcmp(argv[*i], "--fxfb") && *i + 1 < argc) { extern int ff12_gpu_fxfb; ff12_gpu_fxfb = atoi(argv[++*i]); return 1; }
+#endif
     if (!strcmp(argv[*i], "--gspcls") && *i + 1 < argc) { ff12_gsp_cls = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--eeprof") && *i + 1 < argc) { ff12_eep_hz = atoi(argv[++*i]); return 1; }   /* (Vita, ff12_eep.h) */
     if (!strcmp(argv[*i], "--eeproftop") && *i + 1 < argc) { ff12_eep_top = atoi(argv[++*i]); return 1; }
