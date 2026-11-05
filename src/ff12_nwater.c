@@ -38,7 +38,7 @@ static int wdirect(void)
     return s;
 }
 static uint64_t wd_st[3];
-uint64_t hle_plat_pace_now_us(void);
+uint64_t ff12_mono_us(void);   /* (pack_main.c; was the pacing clock) */
 static uint64_t wt_us[3], wt_n, wt_v;                  /* (timing: compute, kicks, calls, vertices) */                          /* strips, triangles drawn, triangles left out (ADC) */
 /* a strip in the buffer at qw (its tag first: NLOOP x 2 vertices of ST, RGBA, XYZ2) as one triangle list */
 static void w_emit(const uint8_t *d, u32 qw)
@@ -185,7 +185,7 @@ int ff12_nwater_run(NfxVu *v, uint8_t *d, u32 pc, void (*kick)(u32))
         if (nl++ < 8) LOG("NWATER f%llu: a grid of %u rows x %u columns left to the translation\n", (unsigned long long)hle_frame, rows, cols);
         return -2;
     }
-    uint64_t t0 = hle_plat_pace_now_us(), k0 = wt_us[1];
+    uint64_t t0 = ff12_mono_us(), k0 = wt_us[1];
     kick(0xb);
     const int direct = wdirect();
     WK k;
@@ -275,9 +275,9 @@ int ff12_nwater_run(NfxVu *v, uint8_t *d, u32 pc, void (*kick)(u32))
         nv_m(d, v01 + 6)[3] = adc16;
         u32 *t = nv_m(d, v01);                     /* the tag: NLOOP | EOP (ISW.x), the rest VU 0 y z w */
         t[0] = (n03 + 0x8000u) & 0xFFFF; t[1] = vu[1]; t[2] = vu[2]; t[3] = vu[3];
-        uint64_t tk = hle_plat_pace_now_us();
+        uint64_t tk = ff12_mono_us();
         if (direct == 9) {} else if (direct) w_emit(d, v01); else kick(v01);   /* (9: DIAGNOSTIC, the strips dropped: the ceiling) */
-        wt_us[1] += hle_plat_pace_now_us() - tk;
+        wt_us[1] += ff12_mono_us() - tk;
         v01 = v01 == 0x25e ? 0x2ee : 0x25e;
     }
     if (direct == 1) { extern int ff12_b2_live; extern void ff12_b2_sync(void); if (ff12_b2_live) ff12_b2_sync(); }   /* (the batch out
@@ -308,7 +308,7 @@ int ff12_nwater_run(NfxVu *v, uint8_t *d, u32 pc, void (*kick)(u32))
     v->vi[1] = v01; v->vi[2] = v01 + 1; v->vi[3] = 0; v->vi[4] = l04; v->vi[5] = i5; v->vi[6] = 0; v->vi[7] = cols & 1;
     v->vi[8] = vu[16] & 0xFFFF; v->vi[9] = vu[17] & 1; v->vi[10] = k.adcv; v->vi[11] = l11 & 0xFFFF;
     v->vi[12] = lv12 & 0xFFFF; v->vi[13] = l13 & 0xFFFF; v->vi[14] = 6 * ((cols + 1) / 2); v->vi[15] = 0x12;
-    wt_n++; wt_v += (uint64_t)rows * cols; wt_us[0] += hle_plat_pace_now_us() - t0 - (wt_us[1] - k0);
+    wt_n++; wt_v += (uint64_t)rows * cols; wt_us[0] += ff12_mono_us() - t0 - (wt_us[1] - k0);
     {
         static uint64_t lf;
         if (hle_frame >= lf + 600) { lf = hle_frame; LOG("NWATER f%llu: %llu calls, %llu vertices: compute %llu us, kicks %llu us\n", (unsigned long long)hle_frame,

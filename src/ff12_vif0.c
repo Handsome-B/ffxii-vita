@@ -12,7 +12,7 @@
 extern uint8_t *rt_vu0_mem;                        /* VU0 data memory; the micro memory is the 4 KB below it */
 uint64_t ff12_vif0_stats[4];                       /* MPG, UNPACK vectors, MSCAL, other commands */
 uint64_t ff12_vif0_mscal_us, ff12_vif0_data_us;   /* (debug) wall time in MSCALs / in ff12_vif0_data */
-uint64_t hle_plat_pace_now_us(void);
+uint64_t ff12_mono_us(void);   /* (pack_main.c; was the pacing clock) */
 uint32_t ff12_vu0_mpg_gen;                         /* MPGs done (pack_main.c: the loaded micro image is re-checked) */
 
 static uint32_t cl = 1, wl = 1, mode, mask, row[4], col[4], itops;
@@ -110,9 +110,9 @@ static size_t vif0_exec(const uint32_t *buf, size_t n)
             uint32_t a = cmd == 0x17 ? c->vu0.vi[26] * 8u : imm * 8u;
             rt_vu0_itop = itops;
             EEP_SUB(EEP_S_VU0);
-            uint64_t t0 = hle_plat_pace_now_us();
+            uint64_t t0 = ff12_mono_us();
             hle_pack_vcallms(c, 0, a);
-            ff12_vif0_mscal_us += hle_plat_pace_now_us() - t0;
+            ff12_vif0_mscal_us += ff12_mono_us() - t0;
             EEP_SUB_END();
             ff12_vif0_stats[2]++;
             break;
@@ -183,12 +183,12 @@ void ff12_vif0_data(const uint8_t *p, uint32_t nwords)
         return;
     }
     EEP_SUB(EEP_S_VIF0);
-    uint64_t t0 = hle_plat_pace_now_us();
+    uint64_t t0 = ff12_mono_us();
     if (!fifo_n && !((uintptr_t)p & 3)) {
         size_t used = vif0_exec((const uint32_t *)p, nwords);
         p += 4 * used;
         nwords -= (uint32_t)used;
-        if (!nwords) { ff12_vif0_data_us += hle_plat_pace_now_us() - t0; EEP_SUB_END(); return; }
+        if (!nwords) { ff12_vif0_data_us += ff12_mono_us() - t0; EEP_SUB_END(); return; }
     }
     if (fifo_n + nwords > fifo_cap) {
         fifo_cap = (fifo_n + nwords) * 2 + 1024;
@@ -199,6 +199,6 @@ void ff12_vif0_data(const uint8_t *p, uint32_t nwords)
     size_t i = vif0_exec(fifo, fifo_n);
     memmove(fifo, fifo + i, (fifo_n - i) * 4);
     fifo_n -= i;
-    ff12_vif0_data_us += hle_plat_pace_now_us() - t0;
+    ff12_vif0_data_us += ff12_mono_us() - t0;
     EEP_SUB_END();
 }

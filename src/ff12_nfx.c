@@ -3967,6 +3967,17 @@ static void nfx_init(void)
 }
 
 int ff12_nfx_mode(void) { nfx_init(); return nfx_mode; }   /* (pack_main.c CONFIG) */
+/* --v1bench (ff12_v1bench.c): a unit's --nfx bit (0: none); its native run whatever --nfx is (-1: none / not its entry) */
+int ff12_nfx_unit_bit(uint64_t unit)
+{
+    for (int k = 0; k < NPROGS; k++) if (progs[k].unit == unit) return progs[k].bit;
+    return 0;
+}
+int ff12_nfx_bench_native(uint64_t unit, NfxVu *v, uint8_t *d, u32 pc, NfxKick kick)
+{
+    for (int k = 0; k < NPROGS; k++) if (progs[k].unit == unit) return progs[k].run(v, d, pc, kick);
+    return -1;
+}
 static void nfx_noentry(int k, uint32_t addr)       /* an entry of a converted unit the native program does not take */
 {
     static int n;

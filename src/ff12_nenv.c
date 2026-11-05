@@ -545,7 +545,7 @@ extern int ff12_nvis;
 void ff12_nvis_begin(R5900Ctx *c, uint32_t obj);
 int ff12_nvis_fast(uint32_t ix, uint32_t item, uint32_t inst, uint32_t mtab, uint32_t mats);
 long long ff12_nvisprof;
-uint64_t hle_plat_pace_now_us(void);
+uint64_t ff12_mono_us(void);   /* (pack_main.c; was the pacing clock) */
 uint32_t ff12_nvis_cs(void);
 int ff12_nenv_draw(R5900Ctx *c, uint32_t obj, uint32_t pass)
 {
@@ -631,7 +631,7 @@ int ff12_nenv_draw(R5900Ctx *c, uint32_t obj, uint32_t pass)
         ff12_nvisprof = 0;
         uint64_t t[4]; uint32_t nl = 0, cul = 0;
         for (int r = 0; r < 3; r++) {
-            t[r] = hle_plat_pace_now_us();
+            t[r] = ff12_mono_us();
             for (uint32_t i = 0; i < count; i++) {
                 if (((gh(codes + 2 * (i >> 3)) >> (2 * (i & 7))) & 3) >= 2) continue;
                 const uint32_t ix = gh(items + 2 * i);
@@ -639,7 +639,7 @@ int ff12_nenv_draw(R5900Ctx *c, uint32_t obj, uint32_t pass)
                 if (!r) { nl++; cul += !v; }
             }
         }
-        t[3] = hle_plat_pace_now_us();
+        t[3] = ff12_mono_us();
         LOG("NVISPROF2 f%llu: pass of %u listed (%u culled): run 1 (cold) %.3f us a call, run 2 %.3f, run 3 %.3f\n",
             (unsigned long long)hle_frame, nl, cul, (double)(t[1] - t[0]) / nl, (double)(t[2] - t[1]) / nl, (double)(t[3] - t[2]) / nl);
     }
@@ -668,10 +668,10 @@ int ff12_nenv_draw(R5900Ctx *c, uint32_t obj, uint32_t pass)
                 if (ff12_nvisprof > 0 && (long long)hle_frame >= ff12_nvisprof) {   /* --nvisprof F (debug): 200 passes' calls timed */
                     static uint64_t pus, pn, pz, pcul, pass0;
                     static uint32_t lastser;
-                    uint64_t t0 = hle_plat_pace_now_us();
+                    uint64_t t0 = ff12_mono_us();
                     int v = ff12_nvis_fast(idx, item, inst, mtab, mats);
-                    uint64_t t1 = hle_plat_pace_now_us();
-                    uint64_t t2 = hle_plat_pace_now_us();
+                    uint64_t t1 = ff12_mono_us();
+                    uint64_t t2 = ff12_mono_us();
                     pus += t1 - t0; pz += t2 - t1; pn++; pcul += !v;
                     if (serial != lastser) { lastser = serial; if (++pass0 > 100) {
                         LOG("NVISPROF f%llu: %llu calls (culled %llu) in 100 passes: %.3f us a call (timer pair %.3f us)\n",

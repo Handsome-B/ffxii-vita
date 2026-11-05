@@ -680,6 +680,10 @@ FF12_HOT static void to_gif_(int path, const uint8_t *d, uint32_t nq)
     }
     to_gif_copy(path, d + 16 * (size_t)i, nq - i);
 }
+/* ff12_mono_us (vu1split 2026-11-05): a monotonic clock for intervals (Vita: the process time; host: hle_host_seconds).
+   NOT hle_plat_pace_now_us: the pacing clock is moved back by the lag forgiveness (hle_plat_pace_adjust, any thread),
+   so an interval across an adjustment is wrong (it can wrap negative) */
+uint64_t ff12_mono_us(void) { return (uint64_t)(hle_host_seconds() * 1e6); }
 FF12_HOT void ff12_to_path1(const uint8_t *vu1mem, uint32_t qw)
 {
     if (ff12_gsp_on) ff12_gsp_kicklog(vu1mem, qw);   /* (debug, host FF12_GSPKICK) */
@@ -1764,6 +1768,10 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     if (!strcmp(argv[*i], "--e4rec") && *i + 1 < argc) { extern int ff12_e4rec; ff12_e4rec = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--texloop") && *i + 1 < argc) { extern int ff12_texloop; ff12_texloop = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--nfx") && *i + 1 < argc) { extern int ff12_nfx_opt; ff12_nfx_opt = atoi(argv[++*i]); return 1; }
+    /* --v1bench N / --v1benchmask M / --v1benchfrom F (debug, vu1split): VU1 program forms timed in game (ff12_v1bench.c) */
+    if (!strcmp(argv[*i], "--v1bench") && *i + 1 < argc) { extern int ff12_v1bench_opt; ff12_v1bench_opt = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--v1benchmask") && *i + 1 < argc) { extern int ff12_v1benchmask_opt; ff12_v1benchmask_opt = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--v1benchfrom") && *i + 1 < argc) { extern int ff12_v1benchfrom_opt; ff12_v1benchfrom_opt = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--silh") && *i + 1 < argc) { ff12_silh_opt = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--clutbox") && *i + 1 < argc) { extern int ff12_clutbox; ff12_clutbox = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--gamespeed") && *i + 1 < argc) { gamespeed_parse(argv[++*i]); return 1; }

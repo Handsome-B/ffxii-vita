@@ -374,10 +374,10 @@ static void sweep_rest(R5900Ctx *c, void (*guest)(R5900Ctx *))
     const int sfast = ff12_sweepfast;              /* --sweepfast */
     sr_flush();                                    /* (an earlier sweep's run: none is left over) */
     sr_cm = sfast >= 4;
-    extern uint64_t hle_plat_pace_now_us(void);
+    extern uint64_t ff12_mono_us(void);   /* (pack_main.c; was the pacing clock) */
     uint64_t T_[8];
     int tk = 0;                                    /* (--sweepdbg 2: this copy's parts timed; 1 copy in 8) */
-#define TS(i) do { if (tk) T_[i] = hle_plat_pace_now_us(); } while (0)
+#define TS(i) do { if (tk) T_[i] = ff12_mono_us(); } while (0)
     for (;;) {
         if (tk) { for (int i_ = 0; i_ < 6; i_++) sd_part[i_] += T_[i_ + 1] - T_[i_]; sd_pn++; }
         tk = (ff12_sweepdbg & 2) && !(st_m2[2] & 7);
@@ -634,10 +634,10 @@ int ff12_shufhle_kick(R5900Ctx *c, void (*guest)(R5900Ctx *))
     }
     if (m2 && (uint32_t)c->r[31].d[0] == 0x0037ffd0u) {
         if (ff12_sweepdbg & 1) {                   /* (--sweepdbg: the loop's time a copy) */
-            extern uint64_t hle_plat_pace_now_us(void);
-            uint64_t n0 = st_m2[2], t0 = hle_plat_pace_now_us();
+            extern uint64_t ff12_mono_us(void);   /* (pack_main.c; was the pacing clock) */
+            uint64_t n0 = st_m2[2], t0 = ff12_mono_us();
             sweep_rest(c, guest);
-            sd_us += hle_plat_pace_now_us() - t0; sd_copies += st_m2[2] - n0; sd_calls++;
+            sd_us += ff12_mono_us() - t0; sd_copies += st_m2[2] - n0; sd_calls++;
         } else sweep_rest(c, guest);
     }
     return 1;

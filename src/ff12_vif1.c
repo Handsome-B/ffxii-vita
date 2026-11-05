@@ -492,7 +492,10 @@ FF12_HOT static void mscal_body(uint32_t addr)
         PZ_SCOPE(native);
         extern int ff12_nfx_run(R5900Ctx *c, uint64_t unit, uint64_t img, uint32_t addr, uint8_t *data, void (*kick)(uint32_t qw));
         v1rec_cur = lp && ff12_v1rec_unit(lp->id);   /* (--v1rec: a native run's kicks too) */
-        nat = lp && ff12_nfx_run(&vu1, lp->id, img_hash, addr, data, native_kick);   /* --nfx: by the translated unit */
+        extern int ff12_v1bench_call(R5900Ctx *c, uint64_t unit, int (*run)(R5900Ctx *, uint32_t), uint32_t addr, uint8_t *data,
+                                     void (*kick)(uint32_t qw));
+        nat = lp && ff12_v1bench_call(&vu1, lp->id, lp->run, addr, data, native_kick);   /* (--v1bench: debug timing) */
+        if (!nat) nat = lp && ff12_nfx_run(&vu1, lp->id, img_hash, addr, data, native_kick);   /* --nfx: by the translated unit */
         if (v1rec_cur && nat) { v1rec_cur = 0; ff12_v1rec_end(); }
         if (!nat) nat = ff12_native_run(&vu1.vu0, micro, data, img_hash, addr, top, native_kick);
         if (!nat) nat = ff12_native2_run(&vu1.vu0, micro, data, img_hash, addr, native_kick);   /* --native2 */

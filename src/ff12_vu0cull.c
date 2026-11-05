@@ -24,7 +24,7 @@ int ff12_bcext = FF12_DEF_BCEXT;                   /* --bcext: 0 off, 1 the clip
 static uint64_t st_bx_dec, st_bx_rest, st_bx_chk, st_bx_bad, st_bx_noallc;
 int ff12_vu0b(R5900Ctx *c, uint32_t addr) __attribute__((weak));
 static uint64_t st_calls, st_boxes, st_check, st_bad, st_c_us, st_vu_us;
-uint64_t hle_plat_pace_now_us(void);
+uint64_t ff12_mono_us(void);   /* (pack_main.c; was the pacing clock) */
 
 static inline float CL(uint32_t x) { uint32_t v = vu0_clamp(x); float f; memcpy(&f, &v, 4); return f; }
 static inline uint32_t BI(float f) { uint32_t u; memcpy(&u, &f, 4); return u; }
@@ -738,7 +738,7 @@ int ff12_vu0cull(R5900Ctx *c, int *r)
     for (int k = 0; k < 8; k++)
         for (int l = 0; l < 3; l++) { uint32_t v; memcpy(&v, vm + 16 * k + 4 * l, 4); s[k][l] = CL(v); }
     uint32_t codes = 0, nn = ff12_vu0cull_on == 2 ? n : n - 1;
-    uint64_t t0 = hle_plat_pace_now_us();
+    uint64_t t0 = ff12_mono_us();
 #if defined(__ARM_NEON)
     int sel01 = 1;                                 /* the selectors 0 / 1: a corner is min or max exactly */
     uint32_t sm[3][8];
@@ -753,18 +753,18 @@ int ff12_vu0cull(R5900Ctx *c, int *r)
         if (++nb == 1000 && sel01) {
             uint8_t box[160];
             uint32_t cd = 0, acc = 0;
-            uint64_t a0 = hle_plat_pace_now_us();
+            uint64_t a0 = ff12_mono_us();
             for (int k = 0; k < 1000; k++) { box_code_neon(vm + 128, sm, &cd); acc += cd; }
-            uint64_t a1 = hle_plat_pace_now_us();
+            uint64_t a1 = ff12_mono_us();
             for (int k = 0; k < 1000; k++) acc += box_code(vm + 128, s);
-            uint64_t a2 = hle_plat_pace_now_us();
+            uint64_t a2 = ff12_mono_us();
             for (int k = 0; k < 1000; k++) { memcpy(box, vm + 128, 160); acc += box[k & 127]; }
-            uint64_t a3 = hle_plat_pace_now_us();
+            uint64_t a3 = ff12_mono_us();
             for (int k = 0; k < 1000; k++) { box_code_neon(box, sm, &cd); acc += cd; }
-            uint64_t a4 = hle_plat_pace_now_us();
+            uint64_t a4 = ff12_mono_us();
             uint32_t x = 0;                        /* calibration: 1M dependent adds (~1 cycle each: 2.3 ms at 444 MHz) */
             for (int k = 0; k < 1000000; k++) __asm__ volatile("add %0, %0, #1" : "+r"(x));
-            uint64_t a5 = hle_plat_pace_now_us();
+            uint64_t a5 = ff12_mono_us();
             LOG("VU0CULL bench: 1M dependent adds %llu us (%u)\n", (unsigned long long)(a5 - a4), (unsigned)x);
             LOG("VU0CULL bench (1000 each): NEON %llu us, scalar %llu us, copy from VU memory %llu us, NEON from a stack copy %llu us (%u; VU memory at %p)\n",
                 (unsigned long long)(a1 - a0), (unsigned long long)(a2 - a1), (unsigned long long)(a3 - a2),
@@ -784,7 +784,7 @@ int ff12_vu0cull(R5900Ctx *c, int *r)
 #else
     for (uint32_t i = 0; i < nn; i++) codes |= box_code(vm + 16 * (8 + 10 * i), s) << (2 * i);
 #endif
-    uint64_t t1 = hle_plat_pace_now_us();
+    uint64_t t1 = ff12_mono_us();
     st_c_us += t1 - t0;
     st_calls++;
     st_boxes += n;
@@ -803,7 +803,7 @@ int ff12_vu0cull(R5900Ctx *c, int *r)
     rt_vu0_itop = 1;
     *r = ff12_vu0b(c, 0);
     rt_vu0_itop = n;
-    st_vu_us += hle_plat_pace_now_us() - t1;
+    st_vu_us += ff12_mono_us() - t1;
     memcpy(vm + 16 * 8, keep, 160);
     uint32_t one = c->vu0.vi[1] & 3u;
     c->vu0.vi[1] = (codes | one << (2 * (n - 1)) | 0xFFFFu << (2 * n)) & 0xFFFFu;
@@ -827,34 +827,34 @@ void ff12_bcbench_run(const uint8_t *boxes, uint32_t n)
     if (done || !ff12_bcbench || hle_frame < (uint64_t)ff12_bcbench || n < 4) return;
     done = 1;
     volatile uint64_t acc = 0;
-    uint64_t t0 = hle_plat_pace_now_us();
+    uint64_t t0 = ff12_mono_us();
     for (int k = 0; k < 1000; k++) acc += bx4p(boxes, boxes + 160, boxes + 320, boxes + 480);
-    uint64_t t1 = hle_plat_pace_now_us();
+    uint64_t t1 = ff12_mono_us();
     for (int k = 0; k < 1000; k++) acc += bx4a(boxes, boxes + 160, boxes + 320, boxes + 480);
-    uint64_t t1a = hle_plat_pace_now_us(), us_b = t1 - t0, us_a = t1a - t1;
+    uint64_t t1a = ff12_mono_us(), us_b = t1 - t0, us_a = t1a - t1;
     t1 = t1a;
     float s[8][3];
     for (int k = 0; k < 8; k++)
         for (int l = 0; l < 3; l++) { uint32_t v; memcpy(&v, rt_vu0_mem + 16 * k + 4 * l, 4); s[k][l] = CL(v); }
     for (int k = 0; k < 1000; k++) acc += box_code(boxes, s);
-    uint64_t t2 = hle_plat_pace_now_us();
+    uint64_t t2 = ff12_mono_us();
     for (int k = 0; k < 1000; k++) acc += ff12_vu0cull_vi01(boxes, n, 0, 0);
-    uint64_t t3 = hle_plat_pace_now_us();
+    uint64_t t3 = ff12_mono_us();
     uint64_t t4 = t3, t5 = t3;
 #if defined(__ARM_NEON)
     {
         uint32_t cd = 0, sm[3][8];
         for (int k = 0; k < 8; k++) for (int l = 0; l < 3; l++) sm[l][k] = BI(s[k][l]) == 0x3F800000u ? ~0u : 0u;
         for (int k = 0; k < 1000; k++) { box_code_neon4(boxes, &cd); acc += cd; }
-        t4 = hle_plat_pace_now_us();
+        t4 = ff12_mono_us();
         NMat M;
         for (int k = 0; k < 1000; k++) { neon_mat(boxes, &M); box_code_neon2(boxes, &M, sm, &cd); acc += cd; }
-        t5 = hle_plat_pace_now_us();
+        t5 = ff12_mono_us();
     }
 #endif
     uint32_t x = 0;
     for (int k = 0; k < 1000000; k++) { __asm__ volatile("" : "+r"(x) : : "memory"); x++; }
-    uint64_t t6 = hle_plat_pace_now_us();
+    uint64_t t6 = ff12_mono_us();
     LOG("BCBENCH f%llu (%u boxes in the group; 1000 runs each, us): bx4p (4 boxes, --bcext 4) %llu, bx4a (4 boxes, --bcext 1) %llu, scalar box_code (1 box) %llu, vi01 "
         "(the group, --bcext %d) %llu, neon4 (1 box) %llu, neon_mat + corners (1 box) %llu; 1M loop %llu (%llu)\n",
         (unsigned long long)hle_frame, (unsigned)n, (unsigned long long)us_b, (unsigned long long)us_a, (unsigned long long)(t2 - t1), ff12_bcext,

@@ -71,7 +71,7 @@ static uint64_t st_items, st_listed, st_groups, st_check, st_bad, st_badcalls, s
 static uint64_t st_fuzz;
 static int ncp_on;                                 /* (--ncprof: this call timed) */
 static uint64_t ncp_walk;
-uint64_t hle_plat_pace_now_us(void);                            /* --ncull 4: calls checked on perturbed inputs */
+uint64_t ff12_mono_us(void);   /* (pack_main.c; was the pacing clock) */                            /* --ncull 4: calls checked on perturbed inputs */
 static uint64_t cv_dirty, cv_fade, cv_ty3, cv_anim, cv_lod, cv_kind[5];   /* paths taken (coverage of the check) */
 
 /* the guest functions it calls (the generated code's symbols: a hooked one is its hook, as for the original) */
@@ -414,16 +414,16 @@ static void bc_mats(R5900Ctx *c, uint32_t obj)     /* the box phase's start: whi
 }
 void ff12_bcbench_run(const uint8_t *boxes, uint32_t n);
 extern int ff12_bcbench;
-uint64_t hle_plat_pace_now_us(void);
+uint64_t ff12_mono_us(void);   /* (pack_main.c; was the pacing clock) */
 static uint64_t bb_inv, bb_all_us, bb_groups;
 static uint32_t box_codes2(const uint8_t *bx, uint32_t n, const uint32_t *ix, const uint32_t *mt);
 static uint32_t box_codes(const uint8_t *bx, uint32_t n, const uint32_t *ix, const uint32_t *mt)
 {
     if (!ff12_bcbench) return box_codes2(bx, n, ix, mt);
     ff12_bcbench_run(bx, n);
-    uint64_t t0 = hle_plat_pace_now_us();
+    uint64_t t0 = ff12_mono_us();
     uint32_t v = box_codes2(bx, n, ix, mt);
-    bb_all_us += hle_plat_pace_now_us() - t0;
+    bb_all_us += ff12_mono_us() - t0;
     bb_groups++;
     if ((bb_groups & 0xFFFFu) == 0)
         LOG("BCBENCH f%llu: %llu groups, box codes %.1f us per group (timer included), table invalidations %llu\n",
@@ -1077,9 +1077,9 @@ static int cl_judge(uint32_t ix, uint32_t wm, uint32_t box, uint32_t mat, const 
             for (s = 0; s < CL_K && lk_call[s] == om_call; s++) {}
             if (s == CL_K) s = (int)(lk_rr++ % CL_K);
             leafv = leafk[s];
-            const uint64_t tw = ncp_on ? hle_plat_pace_now_us() : 0;
+            const uint64_t tw = ncp_on ? ff12_mono_us() : 0;
             for (uint32_t q = 0; q < cl_cnt[CL_LV - 1]; q++) cl_walk1(m, CL_LV - 1, q);
-            if (ncp_on) ncp_walk += hle_plat_pace_now_us() - tw;
+            if (ncp_on) ncp_walk += ff12_mono_us() - tw;
             lk_call[s] = om_call; lk_sk[s] = m->sk;
             st_cl_walks++;
         }
@@ -1210,15 +1210,15 @@ static int vis_core(uint32_t ix, uint32_t kind, uint32_t mat, uint32_t wm, uint3
         if (ff12_nvisbench && (long long)hle_frame >= ff12_nvisbench) {   /* --nvisbench F with --nvis 16 (debug) */
             ff12_nvisbench = 0;
             volatile int sink = 0;
-            uint64_t t0 = hle_plat_pace_now_us();
+            uint64_t t0 = ff12_mono_us();
             for (int r = 0; r < 2000; r++) sink += (int)ff12_vu0cull_code1(b, nv_sel);
-            uint64_t t1 = hle_plat_pace_now_us();
+            uint64_t t1 = ff12_mono_us();
             for (int r = 0; r < 20000; r++) { float P2_[3], H2_[9]; sink += sc_get(ix, wm, box, P2_, H2_); }
-            uint64_t t2 = hle_plat_pace_now_us();
+            uint64_t t2 = ff12_mono_us();
             for (int r = 0; r < 20000; r++) sink += m ? obb_test4(m, P, H) : 0;
-            uint64_t t3 = hle_plat_pace_now_us();
+            uint64_t t3 = ff12_mono_us();
             for (int r = 0; r < 20000; r++) sink += ff12_nvis_vis(ix, 0, mat, wm, mats, box);
-            uint64_t t4 = hle_plat_pace_now_us();
+            uint64_t t4 = ff12_mono_us();
             LOG("NVISBENCH16 f%llu: exact code (1 box) %.3f us, sc_get %.3f us, obb_test4 %.3f us, visible (undecided item, whole) %.3f us (%d)\n",
                 (unsigned long long)hle_frame, (t1 - t0) / 2000.0, (t2 - t1) / 20000.0, (t3 - t2) / 20000.0, (t4 - t3) / 20000.0, sink);
         }
@@ -1812,7 +1812,7 @@ void ff12_ncprof_set(const char *s)
     ncp_nat = 0;
     while (*s && ncp_nat < 8) { ncp_at[ncp_nat++] = atoll(s); while (*s && *s != ',') s++; if (*s == ',') s++; }
 }
-static inline void ncp_mark(int k) { if (ncp_on) { uint64_t t = hle_plat_pace_now_us(); ncp_t[ncp_m][k] += t - ncp_last; ncp_last = t; } }
+static inline void ncp_mark(int k) { if (ncp_on) { uint64_t t = ff12_mono_us(); ncp_t[ncp_m][k] += t - ncp_last; ncp_last = t; } }
 static void ncp_begin(int m)
 {
     ncp_on = 0;
@@ -1820,7 +1820,7 @@ static void ncp_begin(int m)
     for (int k = 0; k < ncp_nat; k++)
         if (ncp_at[k] >= 0 && (long long)hle_frame >= ncp_at[k]) { ncp_on = 1; break; }
     ncp_walk = 0;
-    if (ncp_on) ncp_last = hle_plat_pace_now_us();
+    if (ncp_on) ncp_last = ff12_mono_us();
 }
 static void ncp_end(uint32_t n, uint32_t listed, uint32_t groups)
 {
@@ -2144,7 +2144,7 @@ static void ncull_run_(R5900Ctx *c)
     NSUB(EEP_S_NC_ITEM);
     extern long long ff12_nvisprof;
     const int prof = (ff12_nvis & 64) && ff12_nvisprof > 0 && (long long)hle_frame >= ff12_nvisprof;
-    uint64_t tp0 = prof ? hle_plat_pace_now_us() : 0, tp1 = 0;
+    uint64_t tp0 = prof ? ff12_mono_us() : 0, tp1 = 0;
     if (n > 0) {
         const uint32_t mats = LW(obj + 344), nodes308 = LW(obj + 308);
         const uint32_t t3 = 0x3dccccccu;           /* 0.1 */
@@ -2460,7 +2460,7 @@ static void ncull_run_(R5900Ctx *c)
     lz_flush(c);
     s5flush(c, s5);
 
-    if (prof) tp1 = hle_plat_pace_now_us();
+    if (prof) tp1 = ff12_mono_us();
     ncp_mark(1);
     NSUB(EEP_S_NC_PACK);
     /* the box tests: per pass list, groups of 8 through VIF0 / VU0 (skip mode: all but the call's last group with
@@ -2539,7 +2539,7 @@ static void ncull_run_(R5900Ctx *c)
                         const int lsel = s3 == obj + 352 ? 0 : 1;
                         const LRec *lrp = (ff12_nvis & 256) && lr_n[lsel] == (uint32_t)cnt && lbase == LW(obj + 352 + 16 * lsel) ?
                                           &lr[lsel][(list - lbase) >> 1] : NULL;
-                        const uint64_t tv0 = ncp_on ? hle_plat_pace_now_us() : 0;
+                        const uint64_t tv0 = ncp_on ? ff12_mono_us() : 0;
                         for (int32_t k = 0; k < s0; k++) {
                             uint32_t ix, kind, mat, wm, box;
                             if (lrp) {
@@ -2594,7 +2594,7 @@ static void ncull_run_(R5900Ctx *c)
                             }
                         }
                         NSUB(EEP_S_NC_PACK);
-                        if (ncp_on) ncp_walk += hle_plat_pace_now_us() - tv0;   /* (--ncprof: the visibility part, "vis") */
+                        if (ncp_on) ncp_walk += ff12_mono_us() - tv0;   /* (--ncprof: the visibility part, "vis") */
                         list += 2u * (uint32_t)s0;
                         for (int32_t k = s0; k < 8; k++) v |= 3u << (2 * k);
                         p2cur ^= 1u; p2put[p2cur] = p2base[p2cur];    /* fn_0025d6a0 */
@@ -2656,15 +2656,15 @@ static void ncull_run_(R5900Ctx *c)
                             if (ff12_nvisbench && om_m && (long long)hle_frame >= ff12_nvisbench) {   /* --nvisbench F (debug) */
                                 ff12_nvisbench = 0;
                                 volatile int sink = 0;
-                                uint64_t t0 = hle_plat_pace_now_us();
+                                uint64_t t0 = ff12_mono_us();
                                 for (int r = 0; r < 20000; r++) sink += obb_test4(om_m, P, H);
-                                uint64_t t1 = hle_plat_pace_now_us();
+                                uint64_t t1 = ff12_mono_us();
                                 for (int r = 0; r < 20000; r++) { float P2_[3], H2_[9]; sink += sc_get(ix, wm, box, P2_, H2_); }
-                                uint64_t t2 = hle_plat_pace_now_us();
+                                uint64_t t2 = ff12_mono_us();
                                 for (int r = 0; r < 20000; r++) sink += om_get(mat, aq) != NULL;
-                                uint64_t t3 = hle_plat_pace_now_us();
+                                uint64_t t3 = ff12_mono_us();
                                 for (int r = 0; r < 2000; r++) sink += (int)ff12_vu0cull_vi01(nv_buf, 1, 0, 0);
-                                uint64_t t4 = hle_plat_pace_now_us();
+                                uint64_t t4 = ff12_mono_us();
                                 LOG("NVISBENCH f%llu: obb_test4 %.3f us, sc_get %.3f us, om_get %.3f us, exact test (1 box) %.3f us (%d)\n",
                                     (unsigned long long)hle_frame, (t1 - t0) / 20000.0, (t2 - t1) / 20000.0, (t3 - t2) / 20000.0,
                                     (t4 - t3) / 2000.0, sink);
@@ -2884,16 +2884,16 @@ static void ncull_run_(R5900Ctx *c)
         uint64_t tb[6], tbs = 0, tvs = 0, tbe = 0;
         volatile uint32_t sink = 0;
         uint32_t nl = 0;
-        tb[0] = hle_plat_pace_now_us();
-        for (int r = 0; r < 1000; r++) sink += (uint32_t)hle_plat_pace_now_us();
-        tb[1] = hle_plat_pace_now_us();
+        tb[0] = ff12_mono_us();
+        for (int r = 0; r < 1000; r++) sink += (uint32_t)ff12_mono_us();
+        tb[1] = ff12_mono_us();
         for (int r = 0; r < 3; r++)
             for (int sl = 0; sl < 2; sl++)
                 for (uint32_t k = 0; k < lr_n[sl] && lr_n[sl] != ~0u; k++) {
                     const LRec *q = &lr[sl][k];
                     if (q->kind <= 4) { sink += (uint32_t)fv_vis(q->ix, q->mat, q->wm, q->box, mats); if (!r) nl++; }
                 }
-        tb[2] = hle_plat_pace_now_us();
+        tb[2] = ff12_mono_us();
         for (int r = 0; r < 3; r++)                /* (the records alone: the lines touched, no test) */
             for (int sl = 0; sl < 2; sl++)
                 for (uint32_t k = 0; k < lr_n[sl] && lr_n[sl] != ~0u; k++) {
@@ -2901,40 +2901,40 @@ static void ncull_run_(R5900Ctx *c)
                     const uint32_t nd = (q->wm - sc_sig[3]) >> 6;
                     if (q->ix < fvb_cap && nd < SC_NODES) sink += fvb[q->ix].gen + sc_ns[nd].gen;
                 }
-        tb[3] = hle_plat_pace_now_us();
+        tb[3] = ff12_mono_us();
         {
             float P[3] = {1, 2, 3}, E[3] = {1, 1, 1};
             const FvMat *m = fv_mat(lr_n[0] && lr_n[0] != ~0u ? lr[0][0].mat : 0, mats);
-            tb[4] = hle_plat_pace_now_us();
+            tb[4] = ff12_mono_us();
             if (m) for (int r = 0; r < 10000; r++) { P[0] += 0.001f; sink += (uint32_t)fv_test(m, P, E); }
-            tb[5] = hle_plat_pace_now_us();
+            tb[5] = ff12_mono_us();
             if (m) for (int r = 0; r < 10000; r++) { P[0] += 0.001f; sink += (uint32_t)fv_test_s(m, P, E); }
-            tbs = hle_plat_pace_now_us() - tb[5];
-            { uint8_t hh = 0; const uint64_t t0 = hle_plat_pace_now_us(); for (int r = 0; r < 10000; r++) { P[0] += 0.001f; sink += (uint32_t)fv_test_e(m, P, E, &hh); } tbe = hle_plat_pace_now_us() - t0; }
+            tbs = ff12_mono_us() - tb[5];
+            { uint8_t hh = 0; const uint64_t t0 = ff12_mono_us(); for (int r = 0; r < 10000; r++) { P[0] += 0.001f; sink += (uint32_t)fv_test_e(m, P, E, &hh); } tbe = ff12_mono_us() - t0; }
             const int keep = ff12_fvs;
             ff12_fvs = 1;
-            const uint64_t t0 = hle_plat_pace_now_us();
+            const uint64_t t0 = ff12_mono_us();
             for (int sl = 0; sl < 2; sl++)
                 for (uint32_t k = 0; k < lr_n[sl] && lr_n[sl] != ~0u; k++) {
                     const LRec *q = &lr[sl][k];
                     if (q->kind <= 4) sink += (uint32_t)fv_vis(q->ix, q->mat, q->wm, q->box, mats);
                 }
-            tvs = hle_plat_pace_now_us() - t0;
+            tvs = ff12_mono_us() - t0;
             ff12_fvs = keep;
         }
         LOG("NCPROF bench f%llu: timer %.3f us a call; fv_vis warm %.3f us an item (%u items, 3 runs); the records alone %.3f us; fv_test alone %.3f us, scalar %.3f us, early %.3f us; fv_vis with the scalar form %.3f us (%u)\n",
             (unsigned long long)hle_frame, (tb[1] - tb[0]) / 1000.0, nl ? (tb[2] - tb[1]) / 3.0 / nl : 0.0, nl, nl ? (tb[3] - tb[2]) / 3.0 / nl : 0.0,
             (tb[5] - tb[4]) / 10000.0, tbs / 10000.0, tbe / 10000.0, nl ? (double)tvs / nl : 0.0, (unsigned)sink);
-        ncp_last = hle_plat_pace_now_us();
+        ncp_last = ff12_mono_us();
     }
     if (prof) {                                    /* --nvisprof F with --nvis 64 (debug): device times of the parts */
         static uint64_t a_it, a_pk, a_b0, a_b1[3], a_b2, a_n, a_l, a_calls;
-        uint64_t tp2 = hle_plat_pace_now_us();
+        uint64_t tp2 = ff12_mono_us();
         a_it += tp1 - tp0; a_pk += tp2 - tp1; a_n += (uint64_t)n; a_calls++;
         const uint32_t mats = LW(obj + 344);
         volatile uint32_t sink = 0;
         for (int b = 0; b < 5; b++) {
-            uint64_t t0 = hle_plat_pace_now_us();
+            uint64_t t0 = ff12_mono_us();
             uint32_t nl = 0;
             for (int ps = 0; ps < 2; ps++) {
                 const uint32_t cnt = LW(obj + 360 + 16 * ps), la = LW(obj + 352 + 16 * ps);
@@ -2950,7 +2950,7 @@ static void ncull_run_(R5900Ctx *c)
                     else if (r->hmat < OM_N && om && om[r->hmat].call == om_call) sink += cl_judge(ix, r->hwm, 0, r->hmat, &om[r->hmat]);
                 }
             }
-            uint64_t dt = hle_plat_pace_now_us() - t0;
+            uint64_t dt = ff12_mono_us() - t0;
             if (b == 0) { a_b0 += dt; a_l += nl; } else if (b <= 3) a_b1[b - 1] += dt; else a_b2 += dt;
         }
         if (a_calls >= 60) {
