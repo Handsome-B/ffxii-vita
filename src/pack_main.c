@@ -1970,6 +1970,10 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
        batches inside the scissor left out; REPEAT by the sampler (ff12_gpu.c) */
     if (!strcmp(argv[*i], "--envate") && *i + 1 < argc) { extern int ff12_envate; ff12_envate = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--envsc") && *i + 1 < argc) { extern int ff12_envsc; ff12_envsc = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--m1list") && *i + 1 < argc) { extern int ff12_m1list_opt; ff12_m1list_opt = atoi(argv[++*i]); return 1; }   /* (water, ff12_nenv.c) */
+    if (!strcmp(argv[*i], "--wdirect") && *i + 1 < argc) { extern int ff12_wdirect_opt; ff12_wdirect_opt = atoi(argv[++*i]); return 1; }   /* (water, ff12_nwater.c) */
+    if (!strcmp(argv[*i], "--v1rec") && *i + 1 < argc) { extern int ff12_v1rec_opt; ff12_v1rec_opt = atoi(argv[++*i]); return 1; }   /* (water, ff12_nfx.c) */
+    if (!strcmp(argv[*i], "--nenvtex1") && *i + 1 < argc) { extern int ff12_nenvtex1_opt; ff12_nenvtex1_opt = atoi(argv[++*i]); return 1; }   /* (water, ff12_nenv.c) */
     if (!strcmp(argv[*i], "--nglow") && *i + 1 < argc) { extern int ff12_nglow_opt; ff12_nglow_opt = atoi(argv[++*i]); return 1; }   /* (glow1, ff12_nenv.c) */
     if (!strcmp(argv[*i], "--envsub") && *i + 1 < argc) { extern int ff12_envsub; ff12_envsub = atoi(argv[++*i]); return 1; }   /* (crowd3, ff12_gpu.c) */
     if (!strcmp(argv[*i], "--hrep") && *i + 1 < argc) { extern int ff12_hrep; ff12_hrep = atoi(argv[++*i]); return 1; }

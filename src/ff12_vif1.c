@@ -115,6 +115,10 @@ static void kp_kick(uint32_t qw)
     }
 }
 void (*ff12_vu1_kick_hook)(uint32_t qw);           /* set: kicks recorded there instead of sent (FF12_NATIVE6E8=check) */
+static int v1rec_cur;                              /* (--v1rec: this translated call's kicks go to E4 records) */
+int ff12_v1rec_kick(const uint8_t *data, uint32_t qw);
+void ff12_v1rec_end(void);
+int ff12_v1rec_unit(uint64_t unit);
 int ff12_vif1_ui_kick;                             /* the kick being handed on is a UI expander's (--uinative) */
 FF12_HOT void rt_vu1_xgkick(R5900Ctx *c, uint32_t qw)
 {
@@ -158,6 +162,7 @@ FF12_HOT void rt_vu1_xgkick(R5900Ctx *c, uint32_t qw)
     ff12_native6e8_kick(data, qw);                 /* FF12_NATIVE6E8=check */
     PZ_SCOPE(path1);                               /* the GS's intake of the packet (apart from the VU1 code) */
     V1P_SCOPE(V1P_PATH1);
+    if (v1rec_cur && ff12_v1rec_kick(data, qw)) return;   /* (--v1rec: the packet in an E4 record) */
     {   /* --uinative: the UI expander family's kicks are marked for the GS side (ff12_ui.c) */
         static uint64_t ui_img = ~0ull;
         static int ui_fam;
@@ -444,6 +449,26 @@ FF12_HOT static void mscal_body(uint32_t addr)
     static R5900VU0 cap_regs;
     if (capturing) { memcpy(cap_data, data, sizeof cap_data); cap_regs = vu1.vu0; cap_kick3c = 0; }
     const Ff12Vu1Unit *lp = vu1_find(addr);        /* the translation of this entry on this micro memory */
+#ifndef HLE_VITA
+    {   /* host debug FF12_V1DUMP=<img hex>@<entry hex>:<calls>[:<from frame>]: VU 0..23 and VF01..31 at those calls (water) */
+        static uint64_t dimg; static uint32_t dent, dn; static long long df; static int di;
+        if (!di) { const char *e = getenv("FF12_V1DUMP"); di = 1; df = 0;
+            if (!e || sscanf(e, "%llx@%x:%u:%lld", (unsigned long long *)&dimg, &dent, &dn, &df) < 3) dn = 0; }
+        if (dn == 0 && getenv("FF12_V1LIST") && hle_frame >= 4500) { static uint64_t sh[64]; static uint32_t sa[64]; static int sn; int k;
+            for (k = 0; k < sn && !(sh[k] == (lp ? lp->id : 0) && sa[k] == addr); k++) {}
+            if (k == sn && sn < 64) { sh[sn] = lp ? lp->id : 0; sa[sn++] = addr; LOG("V1LIST f%llu unit %016llx img %016llx @%x\n", (unsigned long long)hle_frame, (unsigned long long)(lp ? lp->id : 0), (unsigned long long)img_hash, addr); } }
+        if (dn && ((lp && lp->id == dimg) || img_hash == dimg) && addr == dent && (long long)hle_frame >= df) {
+            dn--;
+            LOG("V1DUMP f%llu %016llx@%x top %u\n", (unsigned long long)hle_frame, (unsigned long long)img_hash, addr, top);
+            for (int q = 0; q < 64; q += (q == 23 ? 21 : 1)) { const uint32_t *w = (const uint32_t *)(data + 16 * q); float f[4]; memcpy(f, w, 16);
+                LOG("V1DUMP  VU %2d: %08x %08x %08x %08x | %g %g %g %g\n", q, w[0], w[1], w[2], w[3], f[0], f[1], f[2], f[3]); }
+            for (int r = 1; r < 32; r++) { float f[4]; memcpy(f, &vu1.vu0.vf[r], 16);
+                LOG("V1DUMP  VF%02d: %g %g %g %g\n", r, f[0], f[1], f[2], f[3]); }
+            for (int q = 0; q < 8; q++) { const uint32_t *w = (const uint32_t *)(data + 16 * (top + q)); LOG("V1DUMP  T+%d: %08x %08x %08x %08x\n", q, w[0], w[1], w[2], w[3]); }
+        }
+    }
+#endif
+
     extern int ff12_native_pre(const R5900VU0 *r, const uint8_t *micro, const uint8_t *data, uint64_t img,
                                uint32_t addr, uint32_t top);
     extern void ff12_native_post(const uint8_t *data);
@@ -466,7 +491,9 @@ FF12_HOT static void mscal_body(uint32_t addr)
     {
         PZ_SCOPE(native);
         extern int ff12_nfx_run(R5900Ctx *c, uint64_t unit, uint64_t img, uint32_t addr, uint8_t *data, void (*kick)(uint32_t qw));
+        v1rec_cur = lp && ff12_v1rec_unit(lp->id);   /* (--v1rec: a native run's kicks too) */
         nat = lp && ff12_nfx_run(&vu1, lp->id, img_hash, addr, data, native_kick);   /* --nfx: by the translated unit */
+        if (v1rec_cur && nat) { v1rec_cur = 0; ff12_v1rec_end(); }
         if (!nat) nat = ff12_native_run(&vu1.vu0, micro, data, img_hash, addr, top, native_kick);
         if (!nat) nat = ff12_native2_run(&vu1.vu0, micro, data, img_hash, addr, native_kick);   /* --native2 */
         if (!nat) nat = ff12_native6e8_run(&vu1, micro, data, img_hash, addr, top, native_kick, lp ? lp->run : NULL);
@@ -504,9 +531,11 @@ FF12_HOT static void mscal_body(uint32_t addr)
     }
     int skip = 0;
     for (int k = 0; k < nskip; k++) if (skip_img[k] == img_hash && skip_addr[k] == addr) skip = 1;
+    if (v1rec_cur && skip) { v1rec_cur = 0; ff12_v1rec_end(); }   /* (v1rec_cur: set above for this unit) */
     if (lp && !skip)
         for (const Ff12Vu1Unit *p = lp; p == lp; p++)
             if (vu1_ran(vprof ? vu1_prof_run(p, addr, &vt0) : p->run(&vu1, addr), addr)) {
+                if (v1rec_cur) { v1rec_cur = 0; ff12_v1rec_end(); }
                 ff12_vu1_stats[1]++;
                 if (nchk) ff12_native_post(data);
                 if (n2chk) ff12_native2_post(&vu1.vu0, data);
@@ -530,6 +559,7 @@ FF12_HOT static void mscal_body(uint32_t addr)
                 }
                 return;
             }
+    if (v1rec_cur) { v1rec_cur = 0; ff12_v1rec_end(); }
     ff12_vu1_stats[2]++;
     static uint64_t seen[256][2];
     static int nseen;

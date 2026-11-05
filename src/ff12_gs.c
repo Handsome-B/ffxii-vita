@@ -4135,8 +4135,9 @@ void gs_e4_rec(const void *rec)
             continue;
         }
         const E4RVtx *vx = (const E4RVtx *)p;
+        const E4RVtxT *vt = x->type == E4R_STRIPT ? (const E4RVtxT *)p : NULL;   /* (--v1rec: S T Q a vertex) */
         int nv = x->n;
-        p += sizeof(E4RVtx) * (size_t)nv;
+        p += (vt ? sizeof(E4RVtxT) : sizeof(E4RVtx)) * (size_t)nv;
         uint64_t prim = x->prim;                   /* (PRE: the tag's PRIM) */
         int ctxt = (gs_regs.prmodecont & 1) ? (int)((prim >> 9) & 1) : (int)((gs_regs.prmode >> 9) & 1);
         uint32_t type = (uint32_t)prim & 7;
@@ -4154,9 +4155,15 @@ void gs_e4_rec(const void *rec)
         GsVertex *g = &e4g_v[e4g_nv];
         uint8_t *ad = &e4g_adc[e4g_nv];
         for (int i = 0; i < nv; i++) {
+            E4RVtx wt;
             const E4RVtx *w = &vx[i];
             GsVertex *o = &g[i];
+            if (vt) {
+                wt.xy = vt[i].xy; wt.z = vt[i].z; wt.rgba = vt[i].rgba; wt.fl = vt[i].fl; w = &wt;
+                o->s = vt[i].s; o->t = vt[i].t; o->q = vt[i].q;
+            } else {
             memcpy(&o->s, &s0, 4); memcpy(&o->t, &t0, 4); memcpy(&o->q, &qr, 4);
+            }
             o->r = (uint8_t)w->rgba; o->g = (uint8_t)(w->rgba >> 8); o->b = (uint8_t)(w->rgba >> 16); o->a = (uint8_t)(w->rgba >> 24);
             o->u = uu; o->v = uv;
             if (w->fl & 2) fog = (w->fl >> 8) & 0xFF;
@@ -4187,7 +4194,15 @@ void gs_e4_rec(const void *rec)
             vq[1] = g[nv - 1];
             vn = 2;
         }
+        E4RVtx lt;
         const E4RVtx *l = &vx[nv - 1];
+        if (vt) {                                  /* (STRIPT: ST and Q as the last vertex's) */
+            const E4RVtxT *e = &vt[nv - 1];
+            lt.xy = e->xy; lt.z = e->z; l = &lt;
+            uint32_t su, tu; memcpy(&su, &e->s, 4); memcpy(&tu, &e->t, 4); memcpy(&qr, &e->q, 4);
+            gs_regs.st = (uint64_t)su | ((uint64_t)tu << 32);
+            memcpy(&gs_regs.q, &e->q, 4);
+        }
         gs_regs.rgbaq = (uint64_t)x->pad | ((uint64_t)qr << 32);   /* (the packet's last RGBAQ) */
         gs_regs.fog = fog;
         gs_xyz_cur = l->xy;

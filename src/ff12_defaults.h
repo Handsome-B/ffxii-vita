@@ -254,6 +254,10 @@
 #else
 #define FF12_DEF_E4REC        0
 #endif
+/* --v1rec N (water 2026-11-04; ff12_e4rec.h): the water's translated programs' kicks as E4 records (GS side: no GIF walk);
+   bits 1 surface, 2 ripples; exact */
+#define FF12_DEF_V1REC        0
+#define FF12_DEF_WDIRECT      0   /* --wdirect (water, ff12_nwater.c; EXPERIMENTAL, host frames wrong: effects after the water missing): the native water surface's strips as render mode 1 native calls */
 #ifdef HLE_VITA                    /* gsfight 2026-11-01: device g2 fight 52.5 -> 56.4 %, g5 Remora +6 % */
 #define FF12_DEF_E3SKIP 1
 #else
@@ -274,7 +278,7 @@
 #else
 #define FF12_DEF_N2B4         0    /* --n2b4     FF12_N2B4 (vu1fx: render mode 2's four-matrix skinning images natively; bits 1 plain, 2 renormalising, 4 culling renormalising) */
 #endif
-#define FF12_DEF_NFX          19   /* --nfx      FF12_NFX (stagefx: the effect VU1 programs natively, by translated unit; bits: ff12_nfx.c. 19 = f8ee1c56's
+#define FF12_DEF_NFX          531  /* (water 2026-11-04: + 512 the water surface) --nfx      FF12_NFX (stagefx: the effect VU1 programs natively, by translated unit; bits: ff12_nfx.c. 19 = f8ee1c56's
                                        clipped triangles 1 + E4 2 + 0c40b5e1's sprites 16: the ones faster than the translation on the Vita (device
                                        VIF1PROF); their translations are not linked on the Vita (pack.toml vita_ldflags). 4 8 32 64 128 256 are exact
                                        but slower on the Vita (registers kept in memory a step): a choice, the translation stays */
@@ -284,7 +288,9 @@
 #define FF12_DEF_ENVSUB       2
 /* --nglow FF12_NGLOW (glow1 2026-11-02): env items with flag bit 7 (VU1 entry 0x300, the lit plain loop: Rabanastre's lamp
    glows) drawn natively by --nenv 1 (lit on the game thread, VU-exact) instead of the original env pass; 0 = as before */
-#define FF12_DEF_NGLOW        1
+#define FF12_DEF_NENVTEX1     1   /* --nenvtex1 (water 2026-11-04): the native env pass sets TEX1 bilinear (ff12_nenv.c) */
+#define FF12_DEF_M1LIST       0   /* --m1list (water 2026-11-04, ff12_nenv.c): lit env items' strips to B2 as triangle lists; device g9 2+2: 37.6 off vs 36.9 on -> off */
+#define FF12_DEF_NGLOW        3   /* bits: 1 the bit-7 glows, 2 (water 2026-11-04) the items lit by a type-5 point light (entry 0x798) */
 /* --charbatch N (charbatch 2026-11-03): the characters' sub-draws drawn from their chunks' indices in the character
    memory (no copies a batch) and, on sceGxm, from uniform blocks of our own (a sub-draw's vertex block written once for
    both alpha-test passes, no reserves); 0 = as before (the A/B switch). Exact */

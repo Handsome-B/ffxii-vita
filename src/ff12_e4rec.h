@@ -26,7 +26,7 @@
 extern int ff12_e4rec;                             /* --e4rec N (pack_main.c; -1: FF12_E4REC / FF12_DEF_E4REC) */
 int ff12_e4rec_on(void);                           /* the mode (0 off) */
 
-enum { E4R_AD = 1, E4R_STRIP = 2 };
+enum { E4R_AD = 1, E4R_STRIP = 2, E4R_STRIPT = 3 };   /* STRIPT (water 2026-11-04, --v1rec): a strip with ST per vertex */
 typedef struct { uint32_t nb, nitem, gsp, pad; } E4RHdr;                 /* nb: the whole record, 16-byte aligned */
 typedef struct { uint16_t type, n; uint32_t prim, adc, pad; } E4RItem;   /* AD: n (reg, value) pairs of 8 + 8 bytes;
                                                                             STRIP: n vertices (E4RVtx); prim the
@@ -34,6 +34,18 @@ typedef struct { uint16_t type, n; uint32_t prim, adc, pad; } E4RItem;   /* AD: 
                                                                             pad the last RGBA RGBAQ wrote */
 typedef struct { uint32_t xy, z, rgba, fl; } E4RVtx;   /* X | Y << 16 (12.4, before XYOFFSET), Z, RGBA as RGBAQ wrote it,
                                                           fl: bit 0 ADC, bit 1 XYZF2 (Z 24 bits, FOG in bits 8..15) */
+typedef struct { uint32_t xy, z, rgba, fl; float s, t, q; uint32_t pad; } E4RVtxT;   /* STRIPT: as E4RVtx, and S T Q as the
+                                                          vertex's last PACKED ST wrote them (Q: its third word) */
+
+/* --v1rec N (water 2026-11-04; FF12_DEF_V1REC, host FF12_V1REC): the XGKICKs of chosen translated VU1 programs taken as
+   E4 records (above) instead of GIF packets when they have the record's shape (A+D state without kicks / transfers /
+   CLUT loads; PACKED strips with PRE of ST / RGBAQ / XYZ2 / XYZF2): the GS side draws the strips without the GIF walk
+   or the GS model's vertex queue. Exact (the same register writes and vertices). Bits: 1 the water surface (unit
+   76c395f2: a height grid sampling the frame copy), 2 the water's ripple ribbons (unit bda66cf8); 0 off. */
+extern int ff12_v1rec_opt;
+int ff12_v1rec_unit(uint64_t unit);                /* the VIF1 side: 1 = this unit's kicks go to ff12_v1rec_kick */
+int ff12_v1rec_kick(const uint8_t *data, uint32_t qw);   /* 1 = taken into the open record */
+void ff12_v1rec_end(void);                         /* the program's call ended: the open record to the GS side */
 
 /* the GS side */
 void gs_e4_rec(const void *rec);                   /* ff12_gs.c */

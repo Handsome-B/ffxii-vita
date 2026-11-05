@@ -30,6 +30,9 @@
 #include "ff12_loudfb.h"
 
 typedef void (*NfxKick)(uint32_t qw);
+int ff12_nwater_run(NfxVu *v, uint8_t *d, u32 pc, NfxKick kick);   /* ff12_nwater.c (--nfx 512) */
+int ff12_nrib_run(NfxVu *v, uint8_t *d, u32 pc, NfxKick kick);    /* ff12_nrib.c (--nfx 1024) */
+int ff12_nribd_run(NfxVu *v, uint8_t *d, u32 pc, NfxKick kick);   /* ff12_nrib.c (--nfx 2048) */
 
 /* ================================================================== unit b25ff809ba022e22 (image f8ee1c56 ...)
  * Triangles (ST, RGBA, XYZ a vertex) with a per-vertex ADC flag in XYZ.w: each vertex transformed to the screen
@@ -3932,6 +3935,9 @@ static const NfxProg progs[] = {
     {0xe1149e2d206fe36full, 64, pe11_run, "rotating sprites (9c178391, e037e10a, d8791430 ...)", NULL},
     {0x06426683d73ce055ull, 128, p064_run, "rotated 2D vertices (211b8aa9 ...)", NULL},
     {0xa8a7a071ef72f583ull, 256, pa8a_run, "framed sprite particles (832ea4c9, a078f144 ...)", NULL},
+    {0x76c395f2f1bf784bull, 512, ff12_nwater_run, "water surface grid (5025a86f, f6f53240, 25ae8ed4 ...)", NULL},
+    {0x50d371ec11eb1310ull, 1024, ff12_nrib_run, "fire ribbon set-up (44041f49, 87d36fad, f02bd08b ...)", NULL},
+    {0x7332513262b3e432ull, 2048, ff12_nribd_run, "fire ribbon strips (44041f49, 87d36fad, f02bd08b ... @628)", NULL},
 };
 #define NPROGS (int)(sizeof progs / sizeof progs[0])
 _Static_assert(sizeof progs / sizeof progs[0] <= 16, "the stats arrays hold 16 programs");
@@ -4262,6 +4268,12 @@ static int e4r_reg_ok(uint32_t r)                  /* an A+D register the record
     default: return r < 0x63;
     }
 }
+static int e4r_st_ok;                              /* (--v1rec: ST too, the strips then STRIPT items) */
+static int e4r_has_st(uint64_t regs, uint32_t nreg)
+{
+    for (uint32_t j = 0; j < nreg; j++) if (((regs >> (4 * j)) & 15) == 2) return 1;
+    return 0;
+}
 /* a packet's shape: 1 every tag is A+D or a PACKED triangle tag with PRE whose registers are RGBAQ / XYZF2 / XYZ2;
    *nq its quadwords */
 static int e4r_shape(uint32_t qw, uint32_t *nq)
@@ -4279,10 +4291,19 @@ static int e4r_shape(uint32_t qw, uint32_t *nq)
         } else {
             uint32_t nxyz = 0, type = prim & 7;
             if (!pre || type < 3 || type > 5 || nloop * nreg > 1000) return 0;
+            if (e4r_st_ok) {                       /* (--v1rec: ST and RGBAQ before the first XYZ: no vertex takes
+                                                      a register value from before the record) */
+                int st = 0, rg = 0;
+                for (uint32_t j = 0; j < nreg; j++) {
+                    uint32_t r = (uint32_t)(regs >> (4 * j)) & 15;
+                    if (r == 4 || r == 5) { if (!rg || (!st && e4r_has_st(regs, nreg))) return 0; break; }
+                    st |= r == 2; rg |= r == 1;
+                }
+            }
             for (uint32_t j = 0; j < nreg; j++) {
                 uint32_t r = (uint32_t)(regs >> (4 * j)) & 15;
-                if (r != 1 && r != 4 && r != 5) return 0;
-                nxyz += r != 1;
+                if (r != 1 && r != 4 && r != 5 && !(r == 2 && e4r_st_ok)) return 0;
+                nxyz += r == 4 || r == 5;
             }
             if (!nxyz) return 0;
         }
@@ -4292,6 +4313,8 @@ static int e4r_shape(uint32_t qw, uint32_t *nq)
     }
     return 0;
 }
+static uint32_t e4r_rgba;                           /* (--v1rec: RGBAQ / ST as the record's earlier strips left them) */
+static float e4r_s, e4r_t, e4r_q0 = 1.0f;
 static FF12_HOT void e4r_kick(uint32_t qw)
 {
     uint32_t nq;
@@ -4313,7 +4336,8 @@ static FF12_HOT void e4r_kick(uint32_t qw)
 #endif
         return;
     }
-    if (e4r_n + 16 * nq + 16 * 64 > E4R_CAP) e4r_flush();   /* (the items: at most the quadwords plus a header a tag) */
+    if (e4r_n + 32 * nq + 16 * 64 > E4R_CAP) e4r_flush();   /* (the items: at most twice the quadwords - STRIPT's 32-byte
+                                                      vertices - plus a header a tag) */
     int drop = ff12_e4rec == 9;
     for (uint32_t n = 0; n < nq;) {
         const uint32_t *t = e4r_q(qw + n);
@@ -4336,6 +4360,30 @@ static FF12_HOT void e4r_kick(uint32_t qw)
             e4r_st[1]++;
         } else if (drop) {
             e4r_st[6]++;
+        } else if (e4r_st_ok && e4r_has_st(regs, nreg)) {   /* (--v1rec) */
+            if (ff12_b2_live) ff12_b2_native_other(prim);
+            E4RVtxT *o = (E4RVtxT *)(it + 1);
+            uint32_t nv = 0, rgba = e4r_rgba, any = 0, base = qw + n + 1;
+            float cs = e4r_s, ct = e4r_t, cq = e4r_q0;
+            for (uint32_t i = 0; i < nloop; i++)
+                for (uint32_t j = 0; j < nreg; j++, base++) {
+                    const uint32_t *w = e4r_q(base);
+                    uint32_t r = (uint32_t)(regs >> (4 * j)) & 15;
+                    if (r == 1) { rgba = (w[0] & 255) | (w[1] & 255) << 8 | (w[2] & 255) << 16 | (w[3] & 255) << 24; continue; }
+                    if (r == 2) { memcpy(&cs, &w[0], 4); memcpy(&ct, &w[1], 4); memcpy(&cq, &w[2], 4); continue; }
+                    E4RVtxT *x = &o[nv++];
+                    x->xy = (w[0] & 0xFFFF) | (w[1] & 0xFFFF) << 16;
+                    x->rgba = rgba; x->s = cs; x->t = ct; x->q = cq; x->pad = 0;
+                    uint32_t adc = (w[3] >> 15) & 1;
+                    any |= adc;
+                    if (r == 4) { x->z = (w[2] >> 4) & 0xFFFFFF; x->fl = adc | 2 | ((w[3] >> 4) & 0xFF) << 8; }
+                    else { x->z = w[2]; x->fl = adc; }
+                }
+            e4r_rgba = rgba; e4r_s = cs; e4r_t = ct; e4r_q0 = cq;
+            it->type = E4R_STRIPT; it->n = (uint16_t)nv; it->prim = prim; it->adc = any; it->pad = rgba;
+            e4r_n += (uint32_t)sizeof *it + (uint32_t)sizeof(E4RVtxT) * nv;
+            e4r_items++;
+            e4r_st[2]++; e4r_st[3] += nv;
         } else {                                   /* a strip: RGBAQ / XYZF2 / XYZ2 loops */
             if (ff12_b2_live) ff12_b2_native_other(prim);   /* (B2: the PRIM write and the vertex kicks: a barrier) */
             E4RVtx *o = (E4RVtx *)(it + 1);
@@ -4370,6 +4418,56 @@ static int e4r_run(const NfxProg *p, NfxVu *v, uint8_t *d, u32 pc, NfxKick kick)
     int tpc = p->run(v, d, pc, e4r_kick);
     e4r_flush();
     return tpc;
+}
+/* --v1rec (ff12_e4rec.h): translated programs' kicks as E4 records */
+int ff12_v1rec_opt = -1;
+static int v1rec_mode = -1;
+static uint64_t v1rec_st[4];                       /* kicks taken, not taken, records, calls */
+FF12_FB(v1rnt, "v1rec: packet not taken", v1rec_st[1])
+static const struct { uint64_t unit; int bit; } v1rec_units[] = {
+    {0x76c395f2f1bf784bull, 1},                    /* the water surface (height grid, samples the frame copy) */
+    {0xbda66cf833a25987ull, 2},                    /* the water's ripple ribbons */
+};
+int ff12_v1rec_unit(uint64_t unit)
+{
+    if (v1rec_mode < 0) {
+        const char *e = getenv("FF12_V1REC");
+        v1rec_mode = ff12_v1rec_opt >= 0 ? ff12_v1rec_opt : e ? atoi(e) : FF12_DEF_V1REC;
+        LOG("V1REC: --v1rec %d: kicks of translated programs as E4 records (bits: 1 water surface, 2 water ripples)\n", v1rec_mode);
+    }
+    if (!v1rec_mode) return 0;
+    for (unsigned k = 0; k < sizeof v1rec_units / sizeof v1rec_units[0]; k++)
+        if (v1rec_units[k].unit == unit) { if (!(v1rec_mode & v1rec_units[k].bit)) return 0; v1rec_st[3]++; return 1; }
+    return 0;
+}
+FF12_HOT int ff12_v1rec_kick(const uint8_t *data, uint32_t qw)
+{
+    e4r_data = data;
+    e4r_st_ok = 1;
+    uint32_t nq;
+    if (!e4r_shape(qw, &nq)) {                     /* (another shape: sent as a packet, after the record so far) */
+        e4r_st_ok = 0;
+        e4r_flush();
+        v1rec_st[1]++;
+        return 0;
+    }
+    /* (A+D packets: only when the shape check took them - TEX0, CLUT loads and transfers make it refuse) */
+    e4r_kick(qw);
+    e4r_st_ok = 0;
+    v1rec_st[0]++;
+    return 1;
+}
+void ff12_v1rec_end(void)
+{
+    if (e4r_items) v1rec_st[2]++;
+    e4r_flush();
+    e4r_rgba = 0; e4r_s = e4r_t = 0.0f; e4r_q0 = 1.0f;
+    static uint64_t last;
+    if (v1rec_st[3] && hle_frame >= last + 600) {
+        last = hle_frame;
+        LOG("V1REC f%llu: calls %llu, kicks taken %llu, not taken %llu, records %llu\n", (unsigned long long)hle_frame,
+            (unsigned long long)v1rec_st[3], (unsigned long long)v1rec_st[0], (unsigned long long)v1rec_st[1], (unsigned long long)v1rec_st[2]);
+    }
 }
 void ff12_e4rec_stats(void)
 {

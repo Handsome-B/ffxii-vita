@@ -96,6 +96,10 @@ static void reg(int r, uint64_t v)
     case 0x08: case 0x09: br.clamp[r - 8] = v; break;
     case 0x14: case 0x15:                          /* TEX1: in the key with --texfilt only */
         br.tex1[r - 0x14] = v;
+#ifndef HLE_VITA
+        { extern uint64_t ff12_cur_prog; static int on = -1; static uint64_t seen[64]; static int ns; if (on < 0) on = getenv("FF12_TEX1LOG") != NULL;   /* (water debug) */
+          if (on) { int k; for (k = 0; k < ns && seen[k] != v; k++) {} if (k == ns && ns < 64) { seen[ns++] = v; LOG("TEX1LOG f%llu new TEX1 %016llx (prog %016llx)\n", (unsigned long long)hle_frame, (unsigned long long)v, (unsigned long long)ff12_cur_prog); } } }
+#endif
         if (ff12_texfilt <= 0) br_ver--;
         break;
     case 0x16: case 0x17: {                        /* TEX2: TEX0's PSM, CBP, CPSM, CSM, CSA, CLD */
