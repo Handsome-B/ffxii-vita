@@ -75,6 +75,7 @@
 #define FF12_DEF_UPPART       1    /* --uppart       FF12_UPPART */
 #define FF12_DEF_SELFCOPY     1    /* --selfcopy (sceGxm) */
 #define FF12_DEF_SCSHARE      1    /* --scshare (sceGxm; fight1: 1 the frame's self copy reused while nothing drawn since overlaps what is sampled; 2 haze queue, NOT exact) */
+#define FF12_DEF_FOG          1    /* --fog (farclip: GS fogging, PRIM.FGE - render mode 1's per-vertex F, render mode 2's FOG register, FOGCOL; 0 none, as before) */
 #define FF12_DEF_K4CLUT       1    /* --k4clut (shadow: an untextured kind-4 batch - caster silhouettes - goes on over CLUT loads that cannot touch it; exact) */
 #define FF12_DEF_C3CLIP       1    /* --c3clip (shadow: --c3's projection triangles cut to the mask's square in light space; the GPU rasterises only the footprint) */
 #define FF12_DEF_X6KICK       0    /* --x6kick (shadow: 0 the 6e8 GPU form's empty EOP end kick not sent to the GS side; 1 sent as before) */

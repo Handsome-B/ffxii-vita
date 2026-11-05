@@ -34,7 +34,8 @@ typedef struct {
     uint64_t zbuf, fogcol;                         /* ZBUF as the pass restores it; FOGCOL (NF_FOG) */
     uint32_t pass, serial, tbp, nmtl;              /* the env pass; the call's serial; TEX0's TBP / CBP stand-in; materials */
     uint32_t ndyn, pad2[3];                        /* the dynamic section's bytes */
-} NenvHdr;                                         /* 64 bytes; then NenvItem[n], NenvMat[nmat], NenvMtl[nmtl], ndyn bytes of
+    float fog[4];                                  /* --fog: the pass's VU VF13 as fn_0025ea68 makes it (BeNative.fog) */
+} NenvHdr;                                         /* 80 bytes; then NenvItem[n], NenvMat[nmat], NenvMtl[nmtl], ndyn bytes of
                                                       NenvDyn (each item's with id NENV_DYN at offset addr) */
 enum { NF_CHECK = 1, NF_ZMSK = 2, NF_FOG = 4 };
 typedef struct {

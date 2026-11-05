@@ -663,6 +663,7 @@ static int x6_gpu(R5900Ctx *c, uint8_t *d, u32 top, void (*kick)(uint32_t qw), i
         for (int q = 0; q < 4; q++) u.m[4 * i + q] = cf(r->vf[i + 1].w[q]);
     for (int q = 0; q < 4; q++) u.cs[q] = 1.0f;
     u.par[0] = 255.0f; u.par[1] = 0.0f; u.par[2] = 0.0f;
+    memset(u.fog, 0, sizeof u.fog);                /* (--fog: not render mode 1's) */
     u.par[3] = ff12_gpu_c3_on() ? 3.0f : 0.0f;     /* --c3 1: a light-mask projection, deferred by the GS side (ff12_gpu.c) */
     if (ff12_gsp_on && u.par[3] == 3.0f) {        /* (--gsprog: the GS side's deferred projections get a source of their own) */
         extern uint16_t ff12_gsp_c3slot;

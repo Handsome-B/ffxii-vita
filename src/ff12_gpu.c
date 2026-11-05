@@ -4475,6 +4475,7 @@ typedef struct {                                   /* everything a draw's look d
     uint32_t prim_bits, clut_ver;                  /* TME FST ABE (+ IIP handled per vertex) */
     uint32_t ntex, kpad;                           /* --cenvn (kind 3): the native texture (id + 1; | CENV_NTEX_CHECK);
                                                       kpad: --texfilt's TEX1 class (ff12_tf_class; 0 when off) */
+    uint32_t fogc, fogf;                           /* --fog, a draw with FGE (prim_bits 32): FOGCOL's RGB, the FOG register */
 } Key;
 #define BATCH_V 6144
 /* --pinkfb (ff12_loudfb.h): the batch's marked state. The draws now arriving (ff12_pink_cur: set by the VIF1 / GS thread
@@ -5874,10 +5875,12 @@ static int ca_pre(const Key *k)                    /* ca_key's conditions before
     if (two_pass(k)) return 0;
     return 1;
 }
+static int gf_ok(void);                           /* (--fog 3, below) */
 static int ca_key(Key *k)
 {
     ca_cur = 0;
     ca_last_row = -1;
+    if ((k->prim_bits & 32) && ff12_gpu_ui_row < 0 && gf_ok()) return 0;   /* (--fog: an FGE draw's Vtx.w carries its F, not a row) */
     if (!ca_pre(k)) { if (ff12_gpu_ui_row >= 0) cnt_ui_bad++; return 0; }
     int psm = (int)((k->tex0 >> 20) & 63);
     int ppsm = (psm == T4 || psm == T4HL || psm == T4HH) ? T4 : T8;
@@ -6855,6 +6858,25 @@ static inline void fz_done(Fz *z) { if (z->on) { ff12_gz_end(&z->prev); z->on = 
         (z).prev = ff12_gz_enter(&fz_s_##id, #id);                                                                   \
         (z).on = (z).prev >= 0;                                                                                      \
     } while (0)
+/* --fog: an FGE batch's fogging (BeDraw.fog). Render mode 1's batches (native kinds 1 and 3) take F per vertex from
+   their uniforms (BeNative.fog, when known), render mode 2's (kinds 2 and 4: XYZ2 vertices) the FOG register's F for
+   the whole batch, the GS path's (gpu_draw_ / gpu_tris_: the translated VU1 programs' XYZF2, e.g. the waterway's
+   point-lit env items) F per vertex in Vtx.w (gf_cur; fog 3); anything else with FGE is drawn without (counted) */
+static uint64_t cnt_fog[4], cnt_fog_h;             /* batches: per vertex (native), constant, left without, per vertex (GS) */
+FF12_FB(fog, "fog: FGE batch drawn without fog", cnt_fog[2])
+FF12_FB(fogh, "fog: FGE clip-space strips drawn without fog", cnt_fog_h)
+static void fog_setup(BeDraw *d, const Key *k, int native)
+{
+    d->fogc[0] = (float)(k->fogc & 0xFF);
+    d->fogc[1] = (float)((k->fogc >> 8) & 0xFF);
+    d->fogc[2] = (float)((k->fogc >> 16) & 0xFF);
+    d->fogc[3] = (float)(k->fogf & 0xFF);
+    if (native && (nkind == 1 || nkind == 3) && nun.fog[1] > 0.5f) { d->fog = 1; cnt_fog[0]++; }
+    else if (native && (nkind == 2 || nkind == 4)) { d->fog = 2; cnt_fog[1]++; }
+    else if (!native && !(k->clamp & CLAMP_RV) && k->clut_ver != CA_MARK && gf_ok()) { d->fog = 3; cnt_fog[3]++; }   /* (gf_cur's) */
+    else cnt_fog[2]++;
+}
+
 void ff12_gpu_flush(void)
 {
     int why = fr_cur;
@@ -7062,6 +7084,7 @@ void ff12_gpu_flush(void)
     FZ_NEXT(fz, fl_tex);
     d.afix = -1.0f;
     if (k->prim_bits & 64) blend_setup(&d, k->alpha);
+    if (k->prim_bits & 32) fog_setup(&d, k, native);   /* (--fog) */
     if (k->prim_bits & 16) {
         int tw, th, ox = 0, oy = 0;
         {   /* debug: FF12_TBPLOG=<tbp hex>: the first batches that sample a texture based there */
@@ -7531,7 +7554,7 @@ void ff12_gpu_flush(void)
             unx.xf[0] -= (float)c3x_dx; unx.xf[1] -= (float)c3x_dy; pun = &unx;
             un2x.xf[0] -= (float)c3x_dx; un2x.xf[1] -= (float)c3x_dy; pun2 = &un2x;
         } else for (int i = 0; i < n; i++) {
-            float w = atl ? 1.0f : bv[i].w;        /* (--clutatlas: w is the row, W 1) */
+            float w = atl || d.fog == 3 ? 1.0f : bv[i].w;   /* (--clutatlas: w is the row, W 1; --fog 3: F) */
             bv[i].x += (float)c3x_dx * w; bv[i].y += (float)c3x_dy * w;
         }
     }
@@ -7669,6 +7692,10 @@ static void key_of(Key *k, uint32_t prim, int ctxt)
     k->pabe = gs_regs.pabe;
     k->colclamp = gs_regs.colclamp;
     k->prim_bits = prim & (16 | 64 | 256);
+    if ((prim & 32) && ff12_fog > 0) {             /* --fog: FGE and FOGCOL */
+        k->prim_bits |= 32;
+        k->fogc = (uint32_t)gs_regs.fogcol & 0xFFFFFF;   /* (F: the GS path's per vertex - gf_cur; B2 records' fogf) */
+    }
     if (prim & 16) {
         k->tex0 = gs_regs.tex0[ctxt];
         k->clamp = gs_regs.clamp[ctxt];
@@ -7865,7 +7892,7 @@ static void key_cur(Key *k, uint32_t prim, int ctxt)
     if (ff12_c3 == 2) c3b_note(gs_regs.frame[ctxt]);   /* (--c3 2: a light mask's caster into its atlas slot) */
     static int off = -1;
     if (off < 0) { const char *e = getenv("FF12_KEYCACHE"); off = e && !strcmp(e, "0"); }
-    uint32_t bits = prim & (16 | 64 | 256);
+    uint32_t bits = prim & (ff12_fog > 0 ? 16 | 32 | 64 | 256 : 16 | 64 | 256);
     if (off || kc_ctxt != ctxt || kc_ver != gs_key_ver || kc_bits != bits || kc_cv != gs_clut_ver) {
         key_of(&kc, prim, ctxt);
         if (keynorm_on()) { kcr = kc; kc_gen++; key_norm(&kc); }
@@ -7888,6 +7915,11 @@ static float zf(uint32_t z, int zpsm)
    kept (TME). The batch's memory is only written here (on the Vita it is uncached): box and extents from the values */
 static float pb_x0, pb_y0, pb_x1, pb_y1;
 static int pb_tme;
+/* --fog: the GS path's FGE draws (gpu_draw_, gpu_tris_; not a glyph or palette-atlas batch) carry each vertex's F
+   (GsVertex.f: XYZF2's, or the FOG register's for XYZ2) in Vtx.w instead of W = 1 - their batches are drawn with
+   BeDraw.fog 3 (the back-end's GS vertex shader with W 1 and F from a_w) */
+static int gf_cur;
+static int gf_ok(void) { static int ok = -1; if (ok < 0) ok = be_fogw_ok(); return ok; }
 static void put(const GsVertex *g, float x, float y, float z, const GsVertex *col, float s, float t, float q, int fst)
 {
     bi[nbi++] = (uint16_t)nbv;
@@ -7911,7 +7943,7 @@ static void put(const GsVertex *g, float x, float y, float z, const GsVertex *co
     else {
         if (fst) { o->s = s; o->t = t; o->q = 1.0f; }
         else { o->s = s; o->t = t; o->q = q; }
-        o->w = ca_cur ? ca_w : 1.0f;              /* (--clutatlas: the palette's row) */
+        o->w = ca_cur ? ca_w : gf_cur ? (float)col->f : 1.0f;   /* (--clutatlas: the palette's row; --fog: F, as the colour) */
     }
     if (pb_tme) {                                  /* as ext_add */
         if (!fst) { float qq = q != 0.0f ? q : 1.0f; s = s / qq; t = t / qq; }
@@ -8169,6 +8201,7 @@ static void gpu_draw_(uint32_t prim, int ctxt, const GsVertex *v, int nv)
     if ((prim & 7) >= 3 && gb_on() && rv_key(&k, rawc, v, nv, (prim & 7) == 6)) eq = bkey_ok && !memcmp(&k, &bkey, sizeof k);
     if (ca_key(&k)) eq = bkey_ok && !memcmp(&k, &bkey, sizeof k);   /* (--clutatlas) */
     if (!eq && rva_upgrade(&k)) eq = 1;            /* (--glyphbatch 2) */
+    gf_cur = (k.prim_bits & 32) && !ca_cur && !rv_cur && gf_ok();   /* (--fog: F in Vtx.w) */
     if (eq && bkey_ok && nbv && !nnv && keynorm_on()) key_soft();
     if (!bkey_ok || nnv || !eq || nbi - sg_nbi + 6 > BATCH_V) {
         rc_log("draw", &k, prim, v, nv);
@@ -8551,6 +8584,7 @@ static void gpu_tris_(uint32_t prim, int ctxt, const GsVertex *v, int nv, const 
     if (type >= 3 && gb_on() && rv_key(&k, rawc, v, nv, 0)) keq = bkey_ok && !memcmp(&k, &bkey, sizeof k);
     if (ca_key(&k)) keq = bkey_ok && !memcmp(&k, &bkey, sizeof k);   /* (--clutatlas) */
     if (!keq && rva_upgrade(&k)) keq = 1;          /* (--glyphbatch 2) */
+    gf_cur = (k.prim_bits & 32) && !ca_cur && !rv_cur && gf_ok();   /* (--fog: F in Vtx.w) */
     if (keq && bkey_ok && nbv && !nnv && keynorm_on()) key_soft();
     if (!keq) rc_log("tris", &k, prim, v, nv);
     int zpsm = (int)((k.zbuf >> 24) & 15) | 0x30;
@@ -8569,7 +8603,7 @@ static void gpu_tris_(uint32_t prim, int ctxt, const GsVertex *v, int nv, const 
             o->c[0] = x->r; o->c[1] = x->g; o->c[2] = x->b; o->c[3] = x->a;
             if (fst) { o->s = x->u / 16.0f; o->t = x->v / 16.0f; o->q = 1.0f; }
             else { o->s = x->s; o->t = x->t; o->q = x->q; }
-            o->w = ca_cur ? ca_w : 1.0f;          /* (--clutatlas: the palette's row) */
+            o->w = ca_cur ? ca_w : gf_cur ? (float)x->f : 1.0f;   /* (--clutatlas: the palette's row; --fog: F) */
             if (rv_cur) memcpy(&o->q, rv_pk, 8);   /* (--glyphbatch: the rectangle) */
         }
         float x0 = bb_x0, y0 = bb_y0, x1 = bb_x1, y1 = bb_y1;
@@ -8690,6 +8724,7 @@ static void gpu_tris_(uint32_t prim, int ctxt, const GsVertex *v, int nv, const 
                     if (adc && adc[ic]) continue;
                     Vtx tri[3] = {cv[ia], cv[ib], cv[ic]};
                     if (!iip) { memcpy(tri[0].c, cv[ic].c, 4); memcpy(tri[1].c, cv[ic].c, 4); }
+                    if (!iip && gf_cur) tri[0].w = tri[1].w = cv[ic].w;   /* (--fog: F flat as the colour) */
                     memcpy(o + 3 * w++, tri, sizeof tri);
                 }
             for (int i = 0; i < 3 * ndraw; i++) ix[i] = (uint16_t)(nbv + i);
@@ -8734,6 +8769,7 @@ static void gpu_tris_(uint32_t prim, int ctxt, const GsVertex *v, int nv, const 
             }
             Vtx o[3] = {cv[ia], cv[ib], cv[ic]};
             if (!iip) { memcpy(o[0].c, cv[ic].c, 4); memcpy(o[1].c, cv[ic].c, 4); }
+            if (!iip && gf_cur) o[0].w = o[1].w = cv[ic].w;   /* (--fog: F flat as the colour) */
             memcpy(bv + nbv, o, sizeof o);
             for (int i = 0; i < 3; i++) {          /* the batch's bounding box, as put() keeps it */
                 if (o[i].x < x0) x0 = o[i].x;
@@ -8792,6 +8828,7 @@ static void gpu_tris_h_(uint32_t prim, int ctxt, const GsHVertex *v, int nv)
 {
     PK_SYNC();
     ff12_gs_ev++;                                  /* (B2: GS-side work) */
+    if ((prim & 32) && ff12_fog > 0) { prim &= ~32u; cnt_fog_h++; }   /* (--fog: clip space - W is the position's: no fog) */
     Key k;
     key_cur(&k, prim, ctxt);
     int type = (int)(prim & 7), iip = (prim & 8) != 0;
@@ -10303,6 +10340,7 @@ static void gpu_b2_native_(const B2Hdr *h, const B2Soft *s, const void *vv, cons
     kr.fba = h->fba; kr.pabe = h->pabe; kr.colclamp = h->colclamp;
     kr.prim_bits = h->prim_bits;
     if (h->prim_bits & 16) { kr.tex0 = h->tex0; kr.clamp = h->clamp; kr.texa = h->texa; kr.clut_ver = gs_clut_ver; }
+    if (h->prim_bits & 32) { kr.fogc = h->tpad[0]; kr.fogf = h->tpad[1]; }   /* (--fog) */
     k0 = kr;
     k0.frame = h->r0[0]; k0.zbuf = h->r0[1]; k0.test = h->r0[2]; k0.alpha = h->r0[3]; k0.scissor = h->r0[4];
     k0.fba = h->r0[5]; k0.pabe = h->r0[6]; k0.colclamp = h->r0[7];
@@ -10681,6 +10719,10 @@ void ff12_gpu_stats(void)
         LOG("GPU --pinkfb %d: batches marked: by FF12_PINK_BATCH %llu, by the record's mark %llu\n", ff12_pinkfb,
             (unsigned long long)pk_cnt[0], (unsigned long long)pk_cnt[1]);
     b2t_stats();
+    if (cnt_fog[0] || cnt_fog[1] || cnt_fog[2] || cnt_fog[3] || cnt_fog_h)
+        LOG("GPU --fog %d: FGE batches fogged per vertex %llu (GS vertices %llu), with the FOG register %llu, left without %llu (clip-space strips %llu)\n",
+            ff12_fog, (unsigned long long)cnt_fog[0], (unsigned long long)cnt_fog[3], (unsigned long long)cnt_fog[1],
+            (unsigned long long)cnt_fog[2], (unsigned long long)cnt_fog_h);
     if (ff12_e3skip > 0) LOG("GPU --e3skip: post copies not drawn %llu\n", (unsigned long long)cnt_e3skip);
     if (ff12_e4rings > 0)
         LOG("GPU --e4rings %d: shadowed objects %llu, ring pairs drawn %llu, dropped %llu, darkens compensated %llu (rings an "

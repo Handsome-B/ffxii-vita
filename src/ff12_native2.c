@@ -974,6 +974,7 @@ static void m2_lit_vs(uint8_t *d, int cull)
     for (int q = 0; q < 4; q++) u.cs[q] = 1.0f;
     u.par[0] = 255.0f; u.par[1] = 0.0f; u.par[2] = 0.0f; u.par[3] = 0.0f;
     memset(u.xf, 0, sizeof u.xf);
+    memset(u.fog, 0, sizeof u.fog);                /* (--fog: F is the FOG register's here, not per vertex) */
     for (u32 v = 0; v < n; v++) {
         const u32 *e = qa(d, lc.ib + v);
         u32 pa = (lc.pb + (e[0] & 0xFFFF)) & 0xFFFF;

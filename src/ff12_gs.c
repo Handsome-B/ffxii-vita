@@ -3370,7 +3370,7 @@ static void reg_write(int reg, uint64_t v)
                             (unsigned long long)ff12_cur_prog);
         r->tex0[reg - 6] = v; dl_clut(v); clut_load(v); break;
     case 0x08: case 0x09: r->clamp[reg - 8] = v; break;
-    case 0x0a: r->fog = v >> 56; break;
+    case 0x0a: r->fog = v >> 56; if (ff12_fog > 0) gs_key_ver++; break;   /* (--fog: FOG, FOGCOL in an FGE draw's key) */
     case 0x14: case 0x15: r->tex1[reg - 0x14] = v; if (ff12_texfilt > 0) gs_key_ver++; break;   /* (--texfilt: in the key) */
     case 0x16: case 0x17: {                          /* TEX2: the TEX0 fields PSM, CBP, CPSM, CSM, CSA, CLD */
         uint64_t m = 0xFFFFFFE0000FFFFFull & ~(63ull << 14);
@@ -3387,7 +3387,7 @@ static void reg_write(int reg, uint64_t v)
     case 0x34: case 0x35: r->miptbp1[reg - 0x34] = v; break;
     case 0x36: case 0x37: r->miptbp2[reg - 0x36] = v; break;
     case 0x3b: r->texa = v; break;
-    case 0x3d: r->fogcol = v; break;
+    case 0x3d: r->fogcol = v; if (ff12_fog > 0) gs_key_ver++; break;
     case 0x40: case 0x41: r->scissor[reg - 0x40] = v; break;
     case 0x42: case 0x43: r->alpha[reg - 0x42] = v; break;
     case 0x44: r->dimx = v; break;
@@ -3495,7 +3495,7 @@ static void gif_qword(int path, const uint8_t *q)
             reg_write((hi >> 47) & 1 ? 0x0d : 0x05, v);
             break;
         }
-        case 0xa: gs_regs.fog = (w[3] >> 4) & 0xFF; break;
+        case 0xa: gs_regs.fog = (w[3] >> 4) & 0xFF; if (ff12_fog > 0) gs_key_ver++; break;
         case 0xc: case 0xd: reg_write(r, lo); break;
         case 0xe: reg_write((int)(hi & 0xFF), lo); break;                  /* A+D */
         case 0xf: break;

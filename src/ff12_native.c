@@ -160,6 +160,16 @@ static int degenerate(const R5900VU0 *r, const uint8_t *data, uint32_t T, uint32
     return 1;
 }
 
+/* --fog: render mode 1's fog parameters (BeNative.fog): VF13 x, z, w as the loop reads them (its init loads VF13 from
+   VU1 qw 8; vertex() above has the per-vertex formula); y 1 = known */
+void ff12_native_m1_fog(const R5900VU0 *r, float *fog)
+{
+    fog[0] = flt(r->vf[13].w[0]);
+    fog[1] = 1.0f;
+    fog[2] = flt(r->vf[13].w[2]);
+    fog[3] = flt(r->vf[13].w[3]);
+}
+
 /* render mode 1 for the native vertex shader: the inputs as they are, the maths on the GPU (and its clipping) */
 static int run_vs(R5900VU0 *r, const uint8_t *data, uint32_t top)
 {
@@ -187,6 +197,7 @@ static int run_vs(R5900VU0 *r, const uint8_t *data, uint32_t top)
     u.par[2] = flt(r->vf[24].w[1]);
     u.par[3] = 0.0f;
     memset(u.xf, 0, sizeof u.xf);
+    ff12_native_m1_fog(r, u.fog);
     static VtxN vv[1024] __attribute__((aligned(16)));
     extern int ff12_n2neon_mode(int *chk);         /* --n2neon (ff12_native2.c): the vertices by NEON (exact) */
     static int nn = -1, nnchk;
@@ -465,6 +476,7 @@ void ff12_native_m1_uniforms(const R5900VU0 *r, BeNative *u)
     u->par[2] = flt(r->vf[24].w[1]);
     u->par[3] = 0.0f;
     memset(u->xf, 0, sizeof u->xf);
+    ff12_native_m1_fog(r, u->fog);
 }
 
 /* before the call: the native result (when the call is render mode 1); 1 = checking this call */

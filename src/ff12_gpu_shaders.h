@@ -3,18 +3,40 @@
 #ifndef FF12_GPU_SHADERS_H
 #define FF12_GPU_SHADERS_H
 
+/* --fog (BeDraw.fog): the GS's fogging after the texture function, before the alpha test - RGB = FOGCOL + ((RGB - FOGCOL)
+   * F >> 8), alpha untouched (the GS manual's / PCSX2's software renderer's arithmetic; F 255 is not quite identity: it
+   is exact hardware rounding, Unknown, beyond that). Render mode 1's F per vertex is the transform loop's (ff12_native.c
+   vertex(): min(max((VF13.w - w) * VF13.z, VF13.x), I), truncated by FTOI4), interpolated linearly in screen space as the
+   GS does: the vertex shader writes (F w, w), the perspective-correct interpolation of both divides back to the
+   screen-linear F (the 1/32 keeps an integer F from rounding below itself, as v_col's) */
+#define VS_FOG_GL \
+    "  v_fog = vec2((floor(min(max((u_fog.w - p.w) * u_fog.z, u_fog.x), u_par.x)) + 1.0 / 32.0) * p.w, p.w);\n"
+#define FS_FOG_GL \
+    "  if (u_fogon > 0.5) {\n" \
+    "    float fo = u_fogon > 1.5 ? u_fogc.w : floor(v_fog.x / v_fog.y);\n" \
+    "    c.rgb = u_fogc.rgb + floor((c.rgb - u_fogc.rgb) * fo / 256.0);\n" \
+    "  }\n"
+#define VS_FOG_CG \
+    "  v_fog = (floor(min(max((u_fog.w - p.w) * u_fog.z, u_fog.x), u_par.x)) + 1.0 / 32.0) * p.w;\n"
+#define FS_FOG_CG(f) \
+    "  c.rgb = u_fogc.rgb + floor((c.rgb - u_fogc.rgb) * (" f ") / 256.0);\n"
+
 static const char *const vs_src __attribute__((unused)) =
     "attribute vec3 a_pos;\n"
     "attribute vec4 a_col;\n"
     "attribute vec3 a_stq;\n"
     "attribute float a_w;\n"
     "uniform vec2 u_scale;\n"
+    "uniform float u_fogw;\n"      /* --fog 3 (BeDraw.fog): a_w is the vertex's F, W 1 */
     "varying vec4 v_col;\n"
     "varying vec3 v_stq;\n"
+    "varying vec2 v_fog;\n"
     "void main() {\n"
     "  v_col = a_col * 255.0;\n"
     "  v_stq = a_stq;\n"
-    "  gl_Position = vec4(a_pos.x * u_scale.x - a_w, a_pos.y * u_scale.y - a_w, a_pos.z * 2.0 - a_w, a_w);\n"
+    "  float w = u_fogw > 0.5 ? 1.0 : a_w;\n"
+    "  v_fog = vec2(u_fogw > 0.5 ? a_w + 1.0 / 32.0 : 255.0, 1.0);\n"
+    "  gl_Position = vec4(a_pos.x * u_scale.x - w, a_pos.y * u_scale.y - w, a_pos.z * 2.0 - w, w);\n"
     "}\n";
 static const char *const fs_src __attribute__((unused)) =
     "#ifdef GL_ES\nprecision highp float;\n#endif\n"
@@ -37,8 +59,11 @@ static const char *const fs_src __attribute__((unused)) =
     "uniform float u_filt;\n"     /* --texfilt (BeDraw.filt): 1 bilinear - 4 taps, each wrapped and looked up as the GS
                                       does a tap, weighted; 0 the one point tap (the same maths as before); 2 (glyph
                                       batches) per vertex: MINV's bit 15 (RV_LOCAL_GL's rvf) */
+    "uniform vec4 u_fogc;\n"     /* --fog (BeDraw.fog, fogc): FOGCOL R G B, the FOG register's F */
+    "uniform float u_fogon;\n"   /* 0 none, 1 F per vertex (v_fog: F w, w - screen-linear), 2 F = u_fogc.w */
     "varying vec4 v_col;\n"
     "varying vec3 v_stq;\n"
+    "varying vec2 v_fog;\n"
     "void main() {\n"
     "  if (u_date.x > 0.5 && (texture2D(u_dtex, gl_FragCoord.xy / u_date.yz).a > 254.5 / 255.0) != (u_date.x > 1.5))\n"
     "    discard;\n"
@@ -80,6 +105,7 @@ static const char *const fs_src __attribute__((unused)) =
     "    else { c.rgb = floor(t.rgb * c.rgb / 128.0) + c.a; if (u_mode.y > 0.5) c.a = u_mode.x < 2.5 ? t.a + c.a : t.a; }\n"
     "    c = clamp(c, 0.0, 255.0);\n"
     "  }\n"
+    FS_FOG_GL
     "  if (u_atest.x > 0.5) {\n"
     "    float a = c.a, r = u_atest.z, m = u_atest.y; bool pass;\n"
     "    if (m < 0.5) pass = false; else if (m < 1.5) pass = true; else if (m < 2.5) pass = a < r;\n"
@@ -108,27 +134,31 @@ static const char *const vs_native_src __attribute__((unused)) =
     "attribute vec4 a_col;\n"
     "attribute vec3 a_st;\n"
     "uniform vec2 u_scale;\n"
-    "uniform vec4 u_m0, u_m1, u_m2, u_m3, u_cs, u_par, u_xf;\n"
+    "uniform vec4 u_m0, u_m1, u_m2, u_m3, u_cs, u_par, u_xf, u_fog;\n"
     "varying vec4 v_col;\n"
     "varying vec3 v_stq;\n"
+    "varying vec2 v_fog;\n"
     "void main() {\n"
     "  vec4 p = u_m0 * a_pos.x + u_m1 * a_pos.y + u_m2 * a_pos.z + u_m3 * a_pos.w;\n"
     "  v_col = floor(clamp(u_cs * a_col, 0.0, u_par.x)) + 1.0 / 32.0;\n"   /* (see below) */
     "  v_stq = vec3(a_st.x + u_par.y, a_st.y + u_par.z, a_st.z);\n"
+    VS_FOG_GL
     "  float xh = p.x + (u_xf.z - u_xf.x) * p.w, yh = p.y + (u_xf.z - u_xf.y) * p.w;\n"
     "  gl_Position = vec4(xh * u_scale.x - p.w, yh * u_scale.y - p.w, p.z * u_xf.w * 2.0 - p.w, p.w);\n"
     "}\n";
 static const char *const vs_native_gxm __attribute__((unused)) =
     "void main(float4 a_pos, float4 a_col, float3 a_st, uniform float2 u_scale, uniform float4 u_m0, uniform float4 u_m1,\n"
     "          uniform float4 u_m2, uniform float4 u_m3, uniform float4 u_cs, uniform float4 u_par, uniform float4 u_xf,\n"
+    "          uniform float4 u_fog,\n"
     "          float4 out v_position : POSITION, float4 out v_col : TEXCOORD0, float3 out v_stq : TEXCOORD1,\n"
-    "          float3 out v_pix : TEXCOORD2) {\n"
+    "          float3 out v_pix : TEXCOORD2, float out v_fog : TEXCOORD5) {\n"
     "  float4 p = u_m0 * a_pos.x + u_m1 * a_pos.y + u_m2 * a_pos.z + u_m3 * a_pos.w;\n"
     "  v_col = floor(clamp(u_cs * a_col, 0.0, u_par.x)) + 1.0 / 32.0;\n"
     "  v_stq = float3(a_st.x + u_par.y, a_st.y + u_par.z, a_st.z);\n"
     "  float xh = p.x + (u_xf.z - u_xf.x) * p.w;\n"
     "  float yh = p.y + (u_xf.z - u_xf.y) * p.w;\n"
     "  v_pix = float3(xh, yh, p.w);\n"
+    VS_FOG_CG
     "  v_position = float4(xh * u_scale.x - p.w, yh * u_scale.y - p.w, p.z * u_xf.w * 2.0 - p.w, p.w);\n"
     "}\n";
 
@@ -145,7 +175,9 @@ static const char *const vs_native2_src __attribute__((unused)) =
     "uniform vec4 u_par, u_xf;\n"
     "varying vec4 v_col;\n"
     "varying vec3 v_stq;\n"
+    "varying vec2 v_fog;\n"
     "void main() {\n"
+    "  v_fog = vec2(255.0, 1.0);\n"
     "  vec4 p = u_m0 * a_pos.x + u_m1 * a_pos.y + u_m2 * a_pos.z + u_m3;\n"
     "  vec3 nr = a_nrm;\n"
     "  if (u_par.y > 0.5) { float nd = dot(nr, nr); if (nd > 0.0) nr = nr * inversesqrt(nd); }\n"
@@ -222,7 +254,9 @@ static const char *const vs_char_src __attribute__((unused)) =
     "varying vec4 v_col;\n"
     "varying vec3 v_stq;\n"
     "varying highp float v_clip;\n"
+    "varying vec2 v_fog;\n"
     "void main() {\n"
+    "  v_fog = vec2(255.0, 1.0);\n"
     VS_CHAR_SKIN_GL
     "  if (u_par.y > 0.5) { float nd = dot(sn, sn); if (nd > 0.0) sn = sn * inversesqrt(nd); }\n"
     "  vec4 p = u_m0 * sp.x + u_m1 * sp.y + u_m2 * sp.z + u_m3;\n"
@@ -357,6 +391,18 @@ static const char *const vs_gxm __attribute__((unused)) =
     "  v_pix = float3(a_pos.xy, a_w);\n"             /* x / w, y / w per pixel: the window position */
     "  v_position = float4(a_pos.x * u_scale.x - a_w, a_pos.y * u_scale.y - a_w, a_pos.z * 2.0 - a_w, a_w);\n"
     "}\n";
+/* --fog 3 (BeDraw.fog): the GS vertex shader for an FGE batch of GS vertices - W 1 (window coordinates), Vtx.w (a_w)
+   the vertex's F, out as v_fog over v_pix.z = 1 (the native shader's form: V_FOGV's fragment shaders take both) */
+static const char *const vs_gfog_gxm __attribute__((unused)) =
+    "void main(float3 a_pos, float4 a_col, float3 a_stq, float a_w, uniform float2 u_scale,\n"
+    "          float4 out v_position : POSITION, float4 out v_col : TEXCOORD0, float3 out v_stq : TEXCOORD1,\n"
+    "          float3 out v_pix : TEXCOORD2, float out v_fog : TEXCOORD5) {\n"
+    "  v_col = a_col * 255.0;\n"
+    "  v_stq = a_stq;\n"
+    "  v_pix = float3(a_pos.xy, 1.0);\n"
+    "  v_fog = a_w + 1.0 / 32.0;\n"
+    "  v_position = float4(a_pos.x * u_scale.x - 1.0, a_pos.y * u_scale.y - 1.0, a_pos.z * 2.0 - 1.0, 1.0);\n"
+    "}\n";
 /* --gpureint 1 (u_palon 2): the palette entry from the target texel u_pidx names, else from u_pal (Cg; t holds the
    index in its red channel before, the entry after) */
 #define GPAL_CG                                                                                                        \
@@ -430,7 +476,9 @@ static const char *const vs_rv_src __attribute__((unused)) =
     "varying vec4 v_col;\n"
     "varying vec3 v_stq;\n"
     "varying vec4 v_rc;\n"
+    "varying vec2 v_fog;\n"
     "void main() {\n"
+    "  v_fog = vec2(255.0, 1.0);\n"
     "  v_col = a_col * 255.0;\n"
     "  v_stq = vec3(a_st, 1.0);\n"
     "  v_rc = a_rc;\n"
@@ -463,7 +511,9 @@ static const char *const vs_atl_src __attribute__((unused)) =
     "varying vec4 v_col;\n"
     "varying vec3 v_stq;\n"
     "varying float v_pr;\n"
+    "varying vec2 v_fog;\n"
     "void main() {\n"
+    "  v_fog = vec2(255.0, 1.0);\n"
     "  v_col = a_col * 255.0;\n"
     "  v_stq = a_stq;\n"
     "  v_pr = a_w;\n"
@@ -500,7 +550,9 @@ static const char *const vs_rvatl_src __attribute__((unused)) =
     "varying vec3 v_stq;\n"
     "varying vec4 v_rc;\n"
     "varying float v_pr;\n"
+    "varying vec2 v_fog;\n"
     "void main() {\n"
+    "  v_fog = vec2(255.0, 1.0);\n"
     "  v_col = a_col * 255.0;\n"
     "  v_stq = vec3(a_st, 1.0);\n"
     "  vec2 hi = floor(a_rc.xy / 1024.0);\n"

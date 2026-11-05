@@ -24,6 +24,10 @@ typedef struct {                                   /* the native vertex shader's
     float cs[4];                                   /* colour scale (VF11) */
     float par[4];                                  /* colour maximum (I), S offset, T offset, 0 */
     float xf[4];                                   /* XYOFFSET x, y (pixels), the pixel-centre bias, Z scale */
+    float fog[4];                                  /* --fog: render mode 1's fog (VU VF13, loaded from VU1 qw 8): the
+                                                      vertex's F = min(max((fog.w - w) * fog.z, fog.x), I) (the loop's
+                                                      XYZF2 F, w its transform's w); fog.y 1 = these are set (VF13.y
+                                                      itself is unused by the loop), 0 = not known (no fog drawn) */
 } BeNative;
 
 /* render mode 2's vertex (48 bytes): the skinned position and normal, the vertex colour (the colour table's 0..1
@@ -153,6 +157,12 @@ typedef struct {
     int pink;                                      /* --pinkfb: the draw went through a fallback - tinted magenta (0: not) */
     int nprow, prows[4];                           /* --tfrows: 2..4 atlas rows (prow 0) - a P8 view each, the vertex's row
                                                       choosing (the GL back-end ignores it: the taps, exact) */
+    /* --fog (GS fogging, PRIM.FGE): after the texture function and before the alpha test, RGB = FOGCOL + ((RGB - FOGCOL)
+       * F >> 8) (alpha untouched). 0 none; 1 F per vertex (the native vertex shader's, from BeNative.fog; screen-linear
+       as the GS interpolates it); 2 F = fogc[3] for the whole draw (the FOG register: render mode 2's XYZ2 vertices).
+       fogc: FOGCOL's R G B (0..255) */
+    int fog;
+    float fogc[4];
 } BeDraw;
 extern int ff12_envdiag;                           /* --envdiag N (DIAGNOSTIC, default 0; changes the picture): one cost
                                                       removed from the env draws only (ff12_gpu.c) */
@@ -161,6 +171,7 @@ extern int ff12_envdiag;                           /* --envdiag N (DIAGNOSTIC, d
 
 int be_init(void);                                 /* 0: no back-end (the software rasteriser stays) */
 const char *be_name(void);                         /* for the log */
+int be_fogw_ok(void);                              /* --fog 3: the back-end can draw GS vertices with F in Vtx.w (BeDraw.fog 3) */
 
 BeTex *be_tex_new(int w, int h, int fmt, const void *px);   /* px NULL: undefined contents */
 void be_tex_write(BeTex *t, int x, int y, int w, int h, const void *px);

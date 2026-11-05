@@ -1730,6 +1730,7 @@ static void ff12_config(void)
         cfg_o(ff12_uinative, "FF12_UINATIVE", FF12_DEF_UINATIVE), (ff12_gpu_twopass2_on(), ff12_twopass2), (ff12_shufhle_on(), ff12_shufhle),
         cfg_o(ff12_texsnap, "FF12_TEXSNAP", FF12_DEF_TEXSNAP), ff12_texgen_on(), ff12_bcext, ff12_ncsp, ff12_nat_on, gs_eff, gs_from, cu_eff,
         (ff12_gpu_texfilt_on(), ff12_texfilt), ff12_nfx_mode(), ff12_e4rec_on(), ff12_tf4_on());
+    { extern int ff12_fog; LOG("CONFIG: fog=%d\n", ff12_fog); }
 }
 #ifdef HLE_VITA
 /* the core's Vita options this game defaults (defaults reset 2026-10-23; args.txt overrides them: --paced 0,
@@ -1837,6 +1838,7 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     if (!strcmp(argv[*i], "--uppart") && *i + 1 < argc) { extern int ff12_gpu_uppart; ff12_gpu_uppart = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--selfcopy") && *i + 1 < argc) { extern int ff12_gpu_selfcopy; ff12_gpu_selfcopy = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--scshare") && *i + 1 < argc) { extern int ff12_gpu_scshare; ff12_gpu_scshare = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--fog") && *i + 1 < argc) { extern int ff12_fog; ff12_fog = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--k4clut") && *i + 1 < argc) { extern int ff12_k4clut; ff12_k4clut = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--c3clip") && *i + 1 < argc) { extern int ff12_c3clip; ff12_c3clip = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--x6kick") && *i + 1 < argc) { extern int ff12_x6kick_opt; ff12_x6kick_opt = atoi(argv[++*i]); return 1; }

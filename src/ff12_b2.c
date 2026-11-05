@@ -31,6 +31,7 @@
 #include "ff12_loudfb.h"
 
 int ff12_b2_opt = -1;
+int ff12_fog = FF12_DEF_FOG;                       /* --fog (ff12_defaults.h; the GS side: ff12_gpu.c) */
 int ff12_b2_live;
 uint32_t ff12_b2_m1_ntex;                          /* --nenv: the native texture (id + 1) of the next kind-1 calls; 0 none */
 static int b2_state = -1;                          /* -1 not read, else the mode (0 off, 1 render mode 1) */
@@ -55,7 +56,7 @@ FF12_FB(m2, "b2: render mode 2 not taken", c_fallback2)
 /* ------------------------------------------------------------------ the register shadow (B1's, without memory) */
 typedef struct {
     uint64_t prim, prmodecont, prmode, tex0[2], clamp[2], xyoffset[2], texa, scissor[2], alpha[2], colclamp, test[2],
-             pabe, fba[2], frame[2], zbuf[2], tex1[2];
+             pabe, fba[2], frame[2], zbuf[2], tex1[2], fog, fogcol;
 } B2Regs;
 static B2Regs br;
 typedef struct { int active; uint32_t nloop, nreg, flg, regi, eop; uint64_t regs; uint32_t skp, kck; } BGif;   /* skp, kck:
@@ -115,6 +116,8 @@ static void reg(int r, uint64_t v)
     case 0x4a: case 0x4b: br.fba[r - 0x4a] = v; break;
     case 0x4c: case 0x4d: br.frame[r - 0x4c] = v; break;
     case 0x4e: case 0x4f: br.zbuf[r - 0x4e] = v; break;
+    case 0x0a: br.fog = (v >> 56) & 0xFF; if (ff12_fog <= 0) br_ver--; break;   /* (--fog: FOG, FOGCOL in the key */
+    case 0x3d: br.fogcol = v & 0xFFFFFF; if (ff12_fog <= 0) br_ver--; break;     /* of an FGE call) */
     default: br_ver--; break;                      /* (the GS model's other registers: plain stores, or none) */
     }
 }
@@ -149,7 +152,8 @@ static void qword(int path, const uint8_t *q)
         int r = (int)((g->regs >> (4 * g->regi)) & 15);
         switch (r) {
         case 0x0: reg(0x00, lo & 0x7FF); break;
-        case 0x1: case 0x2: case 0x3: case 0xa: case 0xf: break;
+        case 0xa: br.fog = (hi >> 36) & 0xFF; if (ff12_fog > 0) br_ver++; break;   /* (PACKED FOG: --fog) */
+        case 0x1: case 0x2: case 0x3: case 0xf: break;
         case 0x4: reg((hi >> 47) & 1 ? 0x0c : 0x04, 0); break;
         case 0x5: reg((hi >> 47) & 1 ? 0x0d : 0x05, 0); break;
         case 0xe: reg((int)(hi & 0xFF), lo); break;
@@ -173,8 +177,8 @@ static void qword(int path, const uint8_t *q)
    nothing; XYZF2 / XYZ2 / XYZF3 / XYZ3 (4, 5, 0xc, 0xd) are kicks (with or without ADC); REGLIST: the same, and A+D /
    NOP are skipped by qword() itself. A loop whose registers are all of these leaves the shadow as it was and sets the
    kick event when it holds a kick register - per whole loop iteration, so the walk passes over whole iterations only. */
-#define SKIP_PACKED ((1u << 1) | (1u << 2) | (1u << 3) | (1u << 4) | (1u << 5) | (1u << 0xa) | (1u << 0xb) | (1u << 0xc) | \
-                     (1u << 0xd) | (1u << 0xf))
+#define SKIP_PACKED ((1u << 1) | (1u << 2) | (1u << 3) | (1u << 4) | (1u << 5) | (ff12_fog > 0 ? 0u : 1u << 0xa) | (1u << 0xb) | \
+                     (1u << 0xc) | (1u << 0xd) | (1u << 0xf))   /* (--fog: PACKED FOG kept in the shadow) */
 #define SKIP_REGLIST (SKIP_PACKED | (1u << 0xe))
 #define KICK_REGS ((1u << 4) | (1u << 5) | (1u << 0xc) | (1u << 0xd))
 static void tag_skip(BGif *g)                      /* after a tag was read: may its loop be passed over? */
@@ -222,13 +226,18 @@ static inline uint32_t loop_pass(BGif *g, uint32_t room)
 }
 
 /* ------------------------------------------------------------------ the batch key (ff12_gpu.c's key_of / key_norm) */
-typedef struct { uint64_t frame, zbuf, test, alpha, scissor, fba, pabe, colclamp, tex0, clamp, texa; uint32_t bits, pad; } BKey;
+typedef struct { uint64_t frame, zbuf, test, alpha, scissor, fba, pabe, colclamp, tex0, clamp, texa; uint32_t bits, pad, fogc, fogf; } BKey;
 static void key_of(BKey *k, uint32_t attr, int c)
 {
     memset(k, 0, sizeof *k);
     k->frame = br.frame[c]; k->zbuf = br.zbuf[c]; k->test = br.test[c]; k->alpha = br.alpha[c];
     k->scissor = br.scissor[c]; k->fba = br.fba[c]; k->pabe = br.pabe; k->colclamp = br.colclamp;
     k->bits = attr & (16 | 64 | 256);
+    if ((attr & 32) && ff12_fog > 0) {             /* --fog: FGE, FOGCOL and the FOG register (render mode 2's F) */
+        k->bits |= 32;
+        k->fogc = (uint32_t)br.fogcol;
+        k->fogf = (uint32_t)br.fog;
+    }
     if (attr & 16) { k->tex0 = br.tex0[c]; k->clamp = br.clamp[c]; k->texa = br.texa; }
     if ((attr & 16) && ff12_texfilt > 0) k->pad = ff12_tf_class(br.tex1[c]);   /* (--texfilt: as ff12_gpu.c's Key.kpad) */
 }
@@ -317,6 +326,7 @@ static void send(void)
     }
     h->last_prim = pb.last_prim;
     h->prim_bits = pb.kr.bits;
+    h->tpad[0] = pb.kr.fogc; h->tpad[1] = pb.kr.fogf;   /* (--fog: FOGCOL, the FOG register; prim_bits 32 = FGE) */
     h->nv = pb.nv; h->ni = pb.ni; h->ntri = pb.ntri; h->nsoft = pb.nsoft; h->ncalls = (uint32_t)pb.n;
     memcpy(h->ext, pb.ext, sizeof h->ext);
     h->kind = (uint32_t)pb.kind;

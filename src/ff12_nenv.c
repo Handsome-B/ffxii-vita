@@ -827,6 +827,15 @@ int ff12_nenv_draw(R5900Ctx *c, uint32_t obj, uint32_t pass)
     h->flags = (mode == 2 ? NF_CHECK : 0) | (gw(obj + 0xe0) == 1 ? NF_ZMSK : 0) | (fogen ? NF_FOG : 0);
     h->zbuf = gd(0x004a7b78u);
     h->fogcol = gw(0x004a7dd4u);
+    {   /* --fog: render mode 1's VF13 (VU1 qw 8) as fn_0025ea68 makes it from the fog block at 0x004a7dc8: x = 255 - FOGCOL's
+           top byte, y 0, z = 255 / (far - near), w = far (far, near: the block's words +8, +4); BeNative.fog's y 1 = set */
+        int32_t fa = (int32_t)gw(0x004a7dd0u), ne = (int32_t)gw(0x004a7dccu);
+        h->fog[0] = (float)(255 - (int32_t)gb(0x004a7dd7u));
+        h->fog[1] = 1.0f;
+        h->fog[2] = fa != ne ? 255.0f / (float)(fa - ne) : 3.40282347e38f;   /* (the EE's division by 0: the largest float -
+                                                      host check against the VU's VF13: exact, 256586 calls) */
+        h->fog[3] = (float)fa;
+    }
     h->tbp = gw(0x004a84d4u) & 0x3FFF;
     for (uint32_t k = 0; k < r_n; k++) r_it[k].tex0 |= (uint64_t)h->tbp | (uint64_t)h->tbp << 37;
     uint8_t *o = rb + sizeof *h;
@@ -1183,6 +1192,7 @@ FF12_HOT void ff12_nenv_vif(const NenvHdr *h)
     BeNative u;
     memset(&u, 0, sizeof u);
     u.par[0] = 255.0f;
+    memcpy(u.fog, h->fog, sizeof u.fog);           /* (--fog) */
     const NenvItem *last = NULL, *lastt = NULL;
     for (uint32_t k = 0; k < h->n; k++) {
         const NenvItem *it = &items[k];

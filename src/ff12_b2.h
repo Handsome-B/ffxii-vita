@@ -20,6 +20,7 @@
 #include "ff12_gpu_be.h"
 
 extern int ff12_b2_opt;                            /* --b2 N (pack_main.c); -1: host FF12_B2 */
+extern int ff12_fog;                               /* --fog N (ff12_b2.c; FF12_DEF_FOG): GS fogging (PRIM.FGE) drawn */
 extern int ff12_b2_live;                           /* 1: the hooks below are on (the VIF1 side) */
 int ff12_b2_init(void);                            /* reads the option once; 1: on */
 
@@ -40,11 +41,12 @@ typedef struct {
     uint64_t r0[11];                               /* the first call's (the same fields; differs only across soft
                                                       boundaries: raw key changes under an equal normalised key) */
     uint64_t last_prim;                            /* PRIM as the last call wrote it (gs_regs.prim after the batch) */
-    uint32_t prim_bits;                            /* the calls' TME / ABE / FST (attr & (16 | 64 | 256)) */
+    uint32_t prim_bits;                            /* the calls' TME / ABE / FST (attr & (16 | 64 | 256)); FGE (32) with --fog */
     uint32_t nv, ni, ntri, nsoft, ncalls;
     float ext[4];                                  /* the last segment's S/Q T/Q extents (s0 s1 t0 t1; TME only) */
     uint32_t kind, pad[3];                         /* 1 render mode 1 (u, VtxN), 2 render mode 2 (u2, VtxN2) */
-    uint32_t tf, tf0, tpad[2];                     /* --texfilt: the last / first call's TEX1 class (ff12_tf_class) */
+    uint32_t tf, tf0, tpad[2];                     /* --texfilt: the last / first call's TEX1 class (ff12_tf_class);
+                                                      tpad: --fog's FOGCOL (RGB) and FOG register (F) when prim_bits has FGE */
     BeNative u;                                    /* the uniforms, XYOFFSET / Z scale filled */
     BeNative2 u2;
 } B2Hdr;

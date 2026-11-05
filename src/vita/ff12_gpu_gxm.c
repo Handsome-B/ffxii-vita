@@ -228,12 +228,12 @@ static SceGxmShaderPatcherId fs_id;
 /* a fragment shader and its parameters (NULL: the shader does not use it) */
 typedef struct {
     SceGxmShaderPatcherId id;
-    const SceGxmProgramParameter *tsize, *toff, *mode, *clamp, *atest, *afix, *palon, *sc, *prtsz;
+    const SceGxmProgramParameter *tsize, *toff, *mode, *clamp, *atest, *afix, *palon, *sc, *prtsz, *fogc;
     const SceGxmProgramParameter *dof;             /* (--dofrt 2's u_dof[9]) */
     int s_tex, s_pal, s_pidx, s_prt;               /* sampler resource indices (-1: unused) */
     int s_tx[3];                                   /* (--tfrows: u_tex1..3, the P8 views of rows 2..4) */
     int fast;                                      /* --gxmcache 1: the uniforms written directly (offsets checked) */
-    int16_t o_tsize, o_toff, o_mode, o_clamp, o_atest, o_afix, o_palon, o_sc;   /* their offsets (floats; -1: unused) */
+    int16_t o_tsize, o_toff, o_mode, o_clamp, o_atest, o_afix, o_palon, o_sc, o_fogc;   /* their offsets (floats; -1: unused) */
 } Fs;
 static Fs fs_uber, fs_uber_gpal;                  /* (fs_uber_gpal: --gpureint 1, id 0 when not compiled) */
 /* --glyphbatch (BeDraw.rv): the GS vertex shader with the clamp rectangle per vertex and the uber shaders made over for
@@ -260,6 +260,12 @@ static const SceGxmProgramParameter *pra_scale;
 static Fs fs_uber_rvatl;
 static int16_t vo_ra = -1;
 static int dr_ra;                                  /* draw_any's batch has both */
+/* --fog 3 (BeDraw.fog): the GS vertex shader with W 1 and the vertex's F in a_w (vs_gfog_gxm); NULL: none (fog lost) */
+static SceGxmProgram *vsf_prog;
+static SceGxmVertexProgram *vprog_gf;
+static const SceGxmProgramParameter *pgf_scale;
+static int16_t vo_gf = -1;
+static int dr_gf;                                  /* draw_any's batch is such a one */
 static int is_uber(const Fs *f)
 {
     return f == &fs_uber || f == &fs_uber_gpal || f == &fs_uber_rv || f == &fs_uber_rv_gpal || f == &fs_uber_atl ||
@@ -270,7 +276,7 @@ static SceGxmProgram *vsn_prog;                    /* the native render modes' v
 static SceGxmVertexProgram *vprog_n;
 static SceGxmVertexProgram *vprog_n32;             /* the same, its stream indexed by 32 bits (--cenv's static arena:
                                                       with INDEX_16BIT the GPU keeps only an index's low 16 bits) */
-static const SceGxmProgramParameter *pn_scale, *pn_m[4], *pn_cs, *pn_par, *pn_xf;
+static const SceGxmProgramParameter *pn_scale, *pn_m[4], *pn_cs, *pn_par, *pn_xf, *pn_fog;
 static SceGxmProgram *vsn2_prog;                   /* render mode 2's vertex shader (NULL: none) */
 static SceGxmVertexProgram *vprog_n2;
 static const SceGxmProgramParameter *p2_scale, *p2_m[4], *p2_l[6], *p2_k[7], *p2_par, *p2_xf;
@@ -387,6 +393,13 @@ static int hrep_ok(const BeDraw *d)
 #define V_PINK (1ull << 48)                        /* --pinkfb: the draw went through a fallback - tinted magenta at the end
                                                       of the fragment shader (BeDraw.pink, or this back-end's own: a texfilt
                                                       4-tap draw). Never set with --pinkfb 0: the variants are as before */
+/* --fog (BeDraw.fog): the GS's fogging after the texture function (ff12_gpu_shaders.h FS_FOG_CG): V_FOG with u_fogc
+   (FOGCOL R G B, F); V_FOGV F per vertex instead - v_fog (F w) from the native vertex shader (TEXCOORD5), over v_pix.z
+   (w): screen-linear. The uber shaders have no fog: a variant that does not compile loses it (counted) */
+#define V_FOG (1ull << 49)
+#define V_FOGV (1ull << 50)
+static uint64_t cnt_fog_lost;
+FF12_FB(foglost, "fog: variant failed (no fog)", cnt_fog_lost)
 static SceGxmTexture p8m_tx[4];                    /* the draw's views (draw_any) */
 static int p8m_n;
 #define V_FLV (1ull << 45)                         /* (BeDraw.filt 2, glyph batches: point or bilinear per vertex, by
@@ -525,6 +538,7 @@ static uint64_t variant_of(const BeDraw *d, const float *atest, int op, int cmas
     else if (d->afix >= 0.0f) v |= V_AFIX(2u);
     if (d->date) v |= V_DATE((uint64_t)(d->date & 3));
     if (pk) v |= V_PINK;
+    if (d->fog) v |= V_FOG | (d->fog != 2 ? V_FOGV : 0);   /* (--fog: 1 and 3 per vertex, 2 the FOG register) */
     if (op || d->date) {
         if (op == 4) v |= V_P2;
         else if (op) v |= V_OP(d->pass2 == 1 ? 1 : 2);
@@ -557,6 +571,7 @@ static void variant_src(char *buf, uint64_t v)
     cat(&o, "float wrapc(float x, float n) { return x - n * floor(x / n); }\n");
     cat(&o, rd ? "__nativecolor __regformat unsigned char4 main(" : "float4 main(");
     cat(&o, "float4 v_col : TEXCOORD0, float3 v_stq : TEXCOORD1, float3 v_pix : TEXCOORD2,\n");
+    if (v & V_FOGV) cat(&o, "            float v_fog : TEXCOORD5,\n");   /* (--fog: the native vertex shader's) */
     if (v & V_RV) cat(&o, "            float4 v_rc : TEXCOORD3,\n");
     if ((v & V_RV) && (v & V_ATL)) cat(&o, "            float4 v_pr : TEXCOORD4,\n");   /* (--glyphbatch 2) */
     else if (v & V_ATL) cat(&o, "            float4 v_pr : TEXCOORD3,\n");
@@ -566,6 +581,7 @@ static void variant_src(char *buf, uint64_t v)
     cat(&o, (v & V_RV) ? "            uniform sampler2D u_tex, uniform float4 u_tsize, uniform float4 u_toff,\n"
                        : "            uniform sampler2D u_tex, uniform float4 u_tsize, uniform float4 u_toff, uniform float4 u_clamp,\n");
     cat(&o, "            uniform float4 u_atest, uniform float u_afix, uniform sampler2D u_pal, uniform float4 u_sc");
+    if (v & V_FOG) cat(&o, ", uniform float4 u_fogc");
     if (p8m >= 1) cat(&o, ", uniform sampler2D u_tex1");
     if (p8m >= 2) cat(&o, ", uniform sampler2D u_tex2");
     if (p8m >= 3) cat(&o, ", uniform sampler2D u_tex3");
@@ -645,6 +661,8 @@ static void variant_src(char *buf, uint64_t v)
                                      : "  c.rgb = floor(t.rgb * c.rgb / 128.0) + c.a; c.a = t.a;\n");
         cat(&o, "  c = clamp(c, 0.0, 255.0);\n");
     }
+    if (v & V_FOGV) cat(&o, FS_FOG_CG("floor(v_fog / v_pix.z)"));   /* (--fog) */
+    else if (v & V_FOG) cat(&o, FS_FOG_CG("u_fogc.w"));
     if (v & V_ATE) {                               /* pass when ok; the second pass (AINV) draws those that fail */
         /* NEVER as "c.a < -1.0" (never true: c is 0..255), not "false": the device's compiler failed a --gpureint
            palette variant whose test was a constant discard ("fatal internal error", 1019-2258 / 1020-0758:
@@ -775,9 +793,9 @@ static int uf_off(const SceGxmProgram *p, const SceGxmProgramParameter *q, int c
     memcpy(b + ix, pat, (size_t)comps * 4);
     return memcmp(a, b, sz) ? -1 : (int)ix;
 }
-static int16_t vo_scale = -1, vo_n[8] = {-1, -1, -1, -1, -1, -1, -1, -1}, vo_2[21];   /* the vertex programs' offsets */
+static int16_t vo_scale = -1, vo_n[9] = {-1, -1, -1, -1, -1, -1, -1, -1, -1}, vo_2[21];   /* the vertex programs' offsets */
 static int16_t vo_c[2][23], vo_cpal[2] = {-1, -1}; /* --cchar: the character programs' (u_bpal: its first element) */
-static int vfast[8];                               /* GS, mode 1, mode 2, glyphs, palette atlas, characters, glyphs with atlas rows: all
+static int vfast[9];                               /* GS, mode 1, mode 2, glyphs, palette atlas, characters, glyphs with atlas rows: all
                                                       its offsets good */
 /* an array uniform's offset (floats), checked as uf_off for all its n floats (-1: not so) */
 static int uf_off_arr(const SceGxmProgram *p, const SceGxmProgramParameter *q, int n)
@@ -803,6 +821,7 @@ static void fs_params(Fs *f, const SceGxmProgram *p)
     f->tsize = param_opt(p, "u_tsize"); f->toff = param_opt(p, "u_toff"); f->mode = param_opt(p, "u_mode");
     f->clamp = param_opt(p, "u_clamp"); f->atest = param_opt(p, "u_atest"); f->afix = param_opt(p, "u_afix");
     f->palon = param_opt(p, "u_palon"); f->sc = param_opt(p, "u_sc");
+    f->fogc = param_opt(p, "u_fogc");              /* (--fog: V_FOG variants) */
     const SceGxmProgramParameter *pt = param_opt(p, "u_tex"), *pp = param_opt(p, "u_pal");
     f->s_tex = pt ? (int)sceGxmProgramParameterGetResourceIndex(pt) : -1;
     f->s_pal = pp ? (int)sceGxmProgramParameterGetResourceIndex(pp) : -1;
@@ -815,11 +834,13 @@ static void fs_params(Fs *f, const SceGxmProgram *p)
         const SceGxmProgramParameter *px = param_opt(p, nm[i]);
         f->s_tx[i] = px ? (int)sceGxmProgramParameterGetResourceIndex(px) : -1;
     }
-    const SceGxmProgramParameter *const qs[8] = {f->tsize, f->toff, f->mode, f->clamp, f->atest, f->afix, f->palon, f->sc};
-    static const int nc[8] = {4, 4, 4, 4, 4, 1, 1, 4};
-    int16_t *os[8] = {&f->o_tsize, &f->o_toff, &f->o_mode, &f->o_clamp, &f->o_atest, &f->o_afix, &f->o_palon, &f->o_sc};
+    const SceGxmProgramParameter *const qs[9] = {f->tsize, f->toff, f->mode, f->clamp, f->atest, f->afix, f->palon, f->sc,
+                                                 f->fogc};
+    static const int nc[9] = {4, 4, 4, 4, 4, 1, 1, 4, 4};
+    int16_t *os[9] = {&f->o_tsize, &f->o_toff, &f->o_mode, &f->o_clamp, &f->o_atest, &f->o_afix, &f->o_palon, &f->o_sc,
+                      &f->o_fogc};
     f->fast = 1;
-    for (int i = 0; i < 8; i++) {
+    for (int i = 0; i < 9; i++) {
         *os[i] = (int16_t)(qs[i] ? uf_off(p, qs[i], nc[i]) : -1);
         if (qs[i] && *os[i] < 0) f->fast = 0;
     }
@@ -868,6 +889,7 @@ static const Fs *fs_for_(uint64_t v)
         SceGxmShaderPatcherId id = hle_gxm_register(p);
         if (id) { x->fs.id = id; fs_params(&x->fs, p); x->state = 1; }
     }
+    if (x->state < 0 && (v & V_FOG)) cnt_fog_lost++;   /* (--fog: counted once per variant) */
     if (x->state < 0 && nvar_fail++ < 4)
         LOG("GPU: shader variant %09llx did not compile; the uber shader instead\n", (unsigned long long)v);
     if (nvars <= 64 || (nvars & 15) == 0)
@@ -879,7 +901,7 @@ static const Fs *fs_for_(uint64_t v)
 /* op: a one-pass variant (its own blend and colour mask: none here) */
 static SceGxmFragmentProgram *fprog(const BeDraw *d, int cmask, const Fs *f, int native, int op)
 {
-    uint64_t nk = native == 8 ? 1ull << 57 : native == 7 ? 1ull << 58 : native == 6 ? 1ull << 59 : native == 5 ? 1ull << 60 : (uint64_t)(native & 1) << 63 | (uint64_t)(native >> 1) << 61;
+    uint64_t nk = native == 9 ? 1ull << 56 : native == 8 ? 1ull << 57 : native == 7 ? 1ull << 58 : native == 6 ? 1ull << 59 : native == 5 ? 1ull << 60 : (uint64_t)(native & 1) << 63 | (uint64_t)(native >> 1) << 61;
     uint64_t key = op ? (uint64_t)1 << 62 | (uint64_t)(uintptr_t)f << 16 | nk :
                    (uint64_t)(d->blend ? 1 | d->beq << 1 | d->bsrc << 2 | d->bdst << 5 : 0) | (uint64_t)cmask << 8 |
                    (uint64_t)(uintptr_t)f << 16 | nk;
@@ -904,7 +926,7 @@ static SceGxmFragmentProgram *fprog(const BeDraw *d, int cmask, const Fs *f, int
     SceGxmFragmentProgram *fp = NULL;
     int e = sceGxmShaderPatcherCreateFragmentProgram(hle_gxm_patcher, f->id, SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4,
                                                      SCE_GXM_MULTISAMPLE_NONE, op ? NULL : &bl,
-                                                     native == 8 ? vsc_progs[1] : native == 7 ? vsra_prog : native == 6 ? vsc_prog : native == 5 ? vsa_prog : native == 3 ? vsr_prog :
+                                                     native == 9 ? vsf_prog : native == 8 ? vsc_progs[1] : native == 7 ? vsra_prog : native == 6 ? vsc_prog : native == 5 ? vsa_prog : native == 3 ? vsr_prog :
                                                      native == 2 ? vsn2_prog : native ? vsn_prog : vs_prog, &fp);
     if (e < 0) { LOG("GPU: fragment program %03llx: %08x\n", (unsigned long long)(key & 0xFFFF), (unsigned)e); return NULL; }
     if (nfps < 900 && !fps[slot].fp) { fps[slot].key = key; fps[slot].fp = fp; nfps++; }
@@ -912,6 +934,7 @@ static SceGxmFragmentProgram *fprog(const BeDraw *d, int cmask, const Fs *f, int
 }
 
 const char *be_name(void) { return "sceGxm"; }
+int be_fogw_ok(void) { return vprog_gf != NULL; }   /* (--fog 3: ff12_gpu_be.h) */
 
 static const SceGxmProgramParameter *param(const SceGxmProgram *p, const char *n)
 {
@@ -980,6 +1003,24 @@ int be_init(void)
     SceGxmVertexStream st = {sizeof(Vtx), SCE_GXM_INDEX_SOURCE_INDEX_16BIT};
     int e = sceGxmShaderPatcherCreateVertexProgram(hle_gxm_patcher, vs_id, at, 4, &st, 1, &vprog);
     if (e < 0) { LOG("GPU: vertex program: %08x\n", (unsigned)e); return 0; }
+    vsf_prog = hle_gxm_compile(vs_gfog_gxm, 0, "GS fog");   /* --fog 3: optional (the GS vertices' fog lost without) */
+    SceGxmShaderPatcherId vsf_id = vsf_prog ? hle_gxm_register(vsf_prog) : 0;
+    if (vsf_id) {
+        SceGxmVertexAttribute af[4];
+        memset(af, 0, sizeof af);
+        int okf = 1;
+        for (int i = 0; i < 4; i++) {
+            const SceGxmProgramParameter *q = sceGxmProgramFindParameterByName(vsf_prog, an[i]);
+            if (!q) { okf = 0; break; }
+            af[i].offset = off[i]; af[i].format = fmt[i]; af[i].componentCount = cnt[i];
+            af[i].regIndex = (uint16_t)sceGxmProgramParameterGetResourceIndex(q);
+        }
+        if (!okf || sceGxmShaderPatcherCreateVertexProgram(hle_gxm_patcher, vsf_id, af, 4, &st, 1, &vprog_gf) < 0) vprog_gf = NULL;
+        pgf_scale = vprog_gf ? sceGxmProgramFindParameterByName(vsf_prog, "u_scale") : NULL;
+        if (!pgf_scale) vprog_gf = NULL;
+    }
+    sh_na += !(vprog_gf);
+    LOG("GPU: GS fog vertex shader (--fog) %s\n", vprog_gf ? "ready" : "NOT available");
     vsn_prog = hle_gxm_compile(vs_native_gxm, 0, "GS native");   /* optional: without it the native modes draw as GS */
     SceGxmShaderPatcherId vsn_id = vsn_prog ? hle_gxm_register(vsn_prog) : 0;
     if (vsn_id) {
@@ -1008,7 +1049,8 @@ int be_init(void)
             pn_cs = sceGxmProgramFindParameterByName(vsn_prog, "u_cs");
             pn_par = sceGxmProgramFindParameterByName(vsn_prog, "u_par");
             pn_xf = sceGxmProgramFindParameterByName(vsn_prog, "u_xf");
-            if (!pn_scale || !pn_m[0] || !pn_m[1] || !pn_m[2] || !pn_m[3] || !pn_cs || !pn_par || !pn_xf) vprog_n = NULL;
+            pn_fog = sceGxmProgramFindParameterByName(vsn_prog, "u_fog");   /* (--fog) */
+            if (!pn_scale || !pn_m[0] || !pn_m[1] || !pn_m[2] || !pn_m[3] || !pn_cs || !pn_par || !pn_xf || !pn_fog) vprog_n = NULL;
         }
     }
     sh_na += !(vprog_n);
@@ -1216,10 +1258,12 @@ int be_init(void)
     }
     vo_scale = (int16_t)uf_off(vs_prog, p_scale, 2);
     vfast[0] = vo_scale >= 0;
+    vo_gf = vprog_gf ? (int16_t)uf_off(vsf_prog, pgf_scale, 2) : -1;
+    vfast[8] = vo_gf >= 0;
     if (vsn_prog && pn_scale) {
-        const SceGxmProgramParameter *q[8] = {pn_scale, pn_m[0], pn_m[1], pn_m[2], pn_m[3], pn_cs, pn_par, pn_xf};
+        const SceGxmProgramParameter *q[9] = {pn_scale, pn_m[0], pn_m[1], pn_m[2], pn_m[3], pn_cs, pn_par, pn_xf, pn_fog};
         vfast[1] = 1;
-        for (int i = 0; i < 8; i++) { vo_n[i] = (int16_t)uf_off(vsn_prog, q[i], i ? 4 : 2); vfast[1] &= vo_n[i] >= 0; }
+        for (int i = 0; i < 9; i++) { vo_n[i] = (int16_t)uf_off(vsn_prog, q[i], i ? 4 : 2); vfast[1] &= vo_n[i] >= 0; }
     }
     if (vsn2_prog && p2_scale) {
         const SceGxmProgramParameter *q[21];
@@ -1902,7 +1946,8 @@ static void set_uniforms_fast(const BeDraw *d, const float *atest, const Fs *f, 
         UW(vb, vo_n[5], u->cs, 4);
         UW(vb, vo_n[6], u->par, 4);
         UW(vb, vo_n[7], u->xf, 4);
-    } else UW(vb, dr_ra ? vo_ra : dr_rv ? vo_r : dr_atl ? vo_a : vo_scale, sc, 2);
+        UW(vb, vo_n[8], u->fog, 4);
+    } else UW(vb, dr_gf ? vo_gf : dr_ra ? vo_ra : dr_rv ? vo_r : dr_atl ? vo_a : vo_scale, sc, 2);
     bt = bx_t0();
     sceGxmReserveFragmentDefaultUniformBuffer(CTX, &fb);
     bx_add(2, bt);
@@ -1913,6 +1958,7 @@ static void set_uniforms_fast(const BeDraw *d, const float *atest, const Fs *f, 
     if (f->o_atest >= 0) UW(fb, f->o_atest, atest, 4);
     if (f->o_afix >= 0) UW(fb, f->o_afix, &d->afix, 1);
     if (f->o_palon >= 0) UW(fb, f->o_palon, &d->palon, 1);
+    if (f->o_fogc >= 0) UW(fb, f->o_fogc, d->fogc, 4);   /* (--fog) */
     if (f->o_sc >= 0) {
         float s[4] = {(float)d->sx, (float)d->sy, (float)(d->sx + d->sw), (float)(d->sy + d->sh)};
         if (d->sx <= 0 && d->sy <= 0 && d->sx + d->sw >= d->rt->w && d->sy + d->sh >= d->rt->h) s[0] = -1.0f;   /* all */
@@ -1921,7 +1967,7 @@ static void set_uniforms_fast(const BeDraw *d, const float *atest, const Fs *f, 
 }
 static void set_uniforms(const BeDraw *d, const float *atest, const Fs *f, const BeNative *u)
 {
-    if (ff12_gpu_gxmcache && f->fast && vfast[dr_char ? (dr_char == 2 ? 7 : 5) : du2 ? 2 : u ? 1 : dr_ra ? 6 : dr_rv ? 3 : dr_atl ? 4 : 0]) { uf_fast++; set_uniforms_fast(d, atest, f, u); return; }
+    if (ff12_gpu_gxmcache && f->fast && vfast[dr_char ? (dr_char == 2 ? 7 : 5) : du2 ? 2 : u ? 1 : dr_ra ? 6 : dr_rv ? 3 : dr_atl ? 4 : dr_gf ? 8 : 0]) { uf_fast++; set_uniforms_fast(d, atest, f, u); return; }
     uf_slow++;
     void *vb, *fb;
     sceGxmReserveVertexDefaultUniformBuffer(CTX, &vb);
@@ -1951,7 +1997,8 @@ static void set_uniforms(const BeDraw *d, const float *atest, const Fs *f, const
         sceGxmSetUniformDataF(vb, pn_cs, 0, 4, u->cs);
         sceGxmSetUniformDataF(vb, pn_par, 0, 4, u->par);
         sceGxmSetUniformDataF(vb, pn_xf, 0, 4, u->xf);
-    } else sceGxmSetUniformDataF(vb, dr_ra ? pra_scale : dr_rv ? pr_scale : dr_atl ? pa_scale : p_scale, 0, 2, sc);
+        sceGxmSetUniformDataF(vb, pn_fog, 0, 4, u->fog);
+    } else sceGxmSetUniformDataF(vb, dr_gf ? pgf_scale : dr_ra ? pra_scale : dr_rv ? pr_scale : dr_atl ? pa_scale : p_scale, 0, 2, sc);
     sceGxmReserveFragmentDefaultUniformBuffer(CTX, &fb);
     if (f->tsize) sceGxmSetUniformDataF(fb, f->tsize, 0, 4, d->tsize);
     if (f->toff) sceGxmSetUniformDataF(fb, f->toff, 0, 4, d->toff);
@@ -1960,6 +2007,7 @@ static void set_uniforms(const BeDraw *d, const float *atest, const Fs *f, const
     if (f->atest) sceGxmSetUniformDataF(fb, f->atest, 0, 4, atest);
     if (f->afix) sceGxmSetUniformDataF(fb, f->afix, 0, 1, &d->afix);
     if (f->palon) sceGxmSetUniformDataF(fb, f->palon, 0, 1, &d->palon);
+    if (f->fogc) sceGxmSetUniformDataF(fb, f->fogc, 0, 4, d->fogc);   /* (--fog) */
     if (f->prtsz) sceGxmSetUniformDataF(fb, f->prtsz, 0, 4, d->prtsz);
     if (f->dof && d->dofu) sceGxmSetUniformDataF(fb, f->dof, 0, 36, d->dofu);
     if (f->sc) {
@@ -2273,7 +2321,7 @@ static void sc_track(const BeDraw *d, const BeRt *r, const void *v, size_t vbyte
     float b[4] = {1e9f, 1e9f, -1e9f, -1e9f};
     int fst = d->mode[2] > 0.5f;
     for (int i = 0; i < nv; i++) {
-        float w = q[i].w > 0.0f ? q[i].w : 1.0f, x, y;
+        float w = d->fog != 3 && q[i].w > 0.0f ? q[i].w : 1.0f, x, y;   /* (--fog 3: w is F, W 1) */
         if (phase) { x = q[i].x / w; y = q[i].y / w; }
         else if (fst) { x = q[i].s / w + d->toff[0]; y = q[i].t / w + d->toff[1]; }
         else {
@@ -2399,10 +2447,10 @@ static float cb_tmpl[2][1024];                     /* the batch's vertex block p
 static int cb_tsz[2] = {-1, -1};                   /* their sizes (bytes; -1: not known yet) */
 static int cb_fsz(const Fs *f)                     /* a fragment program's default block: its last uniform's end (bytes) */
 {
-    const int16_t o[8] = {f->o_tsize, f->o_toff, f->o_mode, f->o_clamp, f->o_atest, f->o_afix, f->o_palon, f->o_sc};
-    static const int nc[8] = {4, 4, 4, 4, 4, 1, 1, 4};
+    const int16_t o[9] = {f->o_tsize, f->o_toff, f->o_mode, f->o_clamp, f->o_atest, f->o_afix, f->o_palon, f->o_sc, f->o_fogc};
+    static const int nc[9] = {4, 4, 4, 4, 4, 1, 1, 4, 4};
     int e = 0;
-    for (int i = 0; i < 8; i++) if (o[i] >= 0 && o[i] + nc[i] > e) e = o[i] + nc[i];
+    for (int i = 0; i < 9; i++) if (o[i] >= 0 && o[i] + nc[i] > e) e = o[i] + nc[i];
     return e * 4;
 }
 static int cb_ok(const Fs *f, const Fs *f2)
@@ -2426,6 +2474,7 @@ static void cb_frag(float *fb, const BeDraw *d, const float *atest, const Fs *f)
     if (f->o_atest >= 0) UW(fb, f->o_atest, atest, 4);
     if (f->o_afix >= 0) UW(fb, f->o_afix, &d->afix, 1);
     if (f->o_palon >= 0) UW(fb, f->o_palon, &d->palon, 1);
+    if (f->o_fogc >= 0) UW(fb, f->o_fogc, d->fogc, 4);   /* (--fog) */
     if (f->o_sc >= 0) {
         float s[4] = {(float)d->sx, (float)d->sy, (float)(d->sx + d->sw), (float)(d->sy + d->sh)};
         if (d->sx <= 0 && d->sy <= 0 && d->sx + d->sw >= d->rt->w && d->sy + d->sh >= d->rt->h) s[0] = -1.0f;   /* all */
@@ -2595,6 +2644,7 @@ static void eb_draw(const BeDraw *d, const Fs *f, const Fs *f2, SceGxmFragmentPr
             UW(t, vo_n[5], uk->cs, 4);
             UW(t, vo_n[6], uk->par, 4);
             UW(t, vo_n[7], uk->xf, 4);
+            UW(t, vo_n[8], uk->fog, 4);
             vb = arena_get((size_t)eb_tsz);
             if (!vb) return;
             memcpy(vb, t, (size_t)eb_tsz);
@@ -2745,11 +2795,12 @@ static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint1
     dr_rv = !du2 && !u && d->rv && vprog_r;        /* (--glyphbatch: only when be_rv_ok said so) */
     dr_atl = !du2 && !u && !dr_rv && d->atl && vprog_a;   /* (--clutatlas: only when be_atl_ok said so) */
     dr_ra = dr_rv && d->atl && vprog_ra;           /* (--glyphbatch 2: only when be_rvatl_ok said so) */
-    int native = dr_char ? (dr_char == 2 ? 8 : 6) : du2 ? 2 : u ? 1 : dr_ra ? 7 : dr_rv ? 3 : dr_atl ? 5 : 0;
+    dr_gf = !du2 && !u && !dr_rv && !dr_atl && d->fog == 3 && vprog_gf;   /* (--fog 3) */
+    int native = dr_char ? (dr_char == 2 ? 8 : 6) : du2 ? 2 : u ? 1 : dr_ra ? 7 : dr_rv ? 3 : dr_atl ? 5 : dr_gf ? 9 : 0;
     int vpc = native == 1 && dr_i32 ? 4 : native;  /* (4: u32 indices, the native program indexed by 32 bits; 6: characters,
                                                       also u32) */
     if (vp_cur != vpc) {
-        sceGxmSetVertexProgram(CTX, vpc == 8 ? vprog_cs[1] : vpc == 7 ? vprog_ra : vpc == 6 ? vprog_c : vpc == 4 ? vprog_n32 : native == 5 ? vprog_a : native == 3 ? vprog_r :
+        sceGxmSetVertexProgram(CTX, vpc == 9 ? vprog_gf : vpc == 8 ? vprog_cs[1] : vpc == 7 ? vprog_ra : vpc == 6 ? vprog_c : vpc == 4 ? vprog_n32 : native == 5 ? vprog_a : native == 3 ? vprog_r :
                                native == 2 ? vprog_n2 : native ? vprog_n : vprog);
         vp_cur = vpc; gc.fp = NULL;
     }

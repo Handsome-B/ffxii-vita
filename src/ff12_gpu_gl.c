@@ -105,15 +105,16 @@ struct BeZb { GLuint rb; };
 #endif
 static GLuint prog;
 static GLint u_scale, u_tsize, u_toff, u_mode, u_clamp, u_atest, u_afix, u_tex, u_pal, u_palon, u_pidx, u_prt, u_prtsz,
-    u_date, u_dtex, u_filt;
+    u_date, u_dtex, u_filt, u_fogc, u_fogon;
 /* the native render modes' program (the same fragment shader): its uniform locations, swapped in by use_prog */
 static GLuint prog_g, prog_n, prog_n2, prog_r;   /* (prog_r: --glyphbatch, the clamp rectangle per vertex) */
 static GLuint prog_a;                              /* --clutatlas: the palette atlas row per vertex */
 static GLuint prog_ra;                             /* --glyphbatch 2: both (the row in the rectangle's high bits) */
 static GLuint prog_c;                              /* --cchar: render mode 2's shader with the skinning in front */
 static GLuint prog_d;                              /* --dofrt 2: the depth of field's shader (BeDraw.dof) */
+static GLint ug_fogw;                              /* (--fog 3: prog_g's u_fogw) */
 static GLint ud_scale, ud_tex, ud_tsize, ud_toff, ud_mode, ud_dof, ud_dmode;
-static GLint loc[7][16], un_m[4], un_cs, un_par, un_xf, u2_m[4], u2_l[6], u2_k[7], u2_par, u2_xf;
+static GLint loc[7][18], un_m[4], un_cs, un_par, un_xf, un_fog, u2_m[4], u2_l[6], u2_k[7], u2_par, u2_xf;
 static GLint uc_m[4], uc_l[6], uc_k[7], uc_par, uc_xf, uc_skin, uc_pal, uc_env, uc_clip;
 static void use_prog(int native)
 {
@@ -121,13 +122,14 @@ static void use_prog(int native)
     prog = native == 6 ? prog_ra : native == 5 ? prog_c : native == 4 ? prog_a : native == 3 ? prog_r : native == 2 ? prog_n2 : native ? prog_n : prog_g;
     u_scale = l[0]; u_tsize = l[1]; u_toff = l[2]; u_mode = l[3]; u_clamp = l[4]; u_atest = l[5]; u_afix = l[6];
     u_tex = l[7]; u_pal = l[8]; u_palon = l[9]; u_pidx = l[10]; u_prt = l[11]; u_prtsz = l[12];
-    u_date = l[13]; u_dtex = l[14]; u_filt = l[15];
+    u_date = l[13]; u_dtex = l[14]; u_filt = l[15]; u_fogc = l[16]; u_fogon = l[17];
 }
 static void get_locs(GLuint p, GLint *l)
 {
-    static const char *const nm[16] = {"u_scale", "u_tsize", "u_toff", "u_mode", "u_clamp", "u_atest", "u_afix", "u_tex",
-                                       "u_pal", "u_palon", "u_pidx", "u_prt", "u_prtsz", "u_date", "u_dtex", "u_filt"};
-    for (int i = 0; i < 16; i++) l[i] = glGetUniformLocation(p, nm[i]);
+    static const char *const nm[18] = {"u_scale", "u_tsize", "u_toff", "u_mode", "u_clamp", "u_atest", "u_afix", "u_tex",
+                                       "u_pal", "u_palon", "u_pidx", "u_prt", "u_prtsz", "u_date", "u_dtex", "u_filt",
+                                       "u_fogc", "u_fogon"};
+    for (int i = 0; i < 18; i++) l[i] = glGetUniformLocation(p, nm[i]);
 }
 enum { a_pos, a_col, a_stq, a_w };
 
@@ -157,6 +159,7 @@ static void tex_params(void)
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
 }
 
+int be_fogw_ok(void) { return ug_fogw >= 0; }   /* (--fog 3: ff12_gpu_be.h) */
 const char *be_name(void)
 {
     static char n[128];
@@ -210,6 +213,7 @@ int be_init(void)
     }
     prog_g = prog;
     get_locs(prog_g, loc[0]);
+    ug_fogw = glGetUniformLocation(prog_g, "u_fogw");
     {   /* the native render modes' vertex shader with the same fragment shader (optional) */
         GLuint vn = compile(VS_TYPE, vs_native_src);
         if (vn) {
@@ -230,6 +234,7 @@ int be_init(void)
                 un_cs = glGetUniformLocation(prog_n, "u_cs");
                 un_par = glGetUniformLocation(prog_n, "u_par");
                 un_xf = glGetUniformLocation(prog_n, "u_xf");
+                un_fog = glGetUniformLocation(prog_n, "u_fog");
             }
         }
         LOG("GPU: native vertex shader %s\n", prog_n ? "ready" : "NOT available");
@@ -411,6 +416,8 @@ int be_init(void)
     u_date = glGetUniformLocation(prog, "u_date");
     u_dtex = glGetUniformLocation(prog, "u_dtex");
     u_filt = glGetUniformLocation(prog, "u_filt");
+    u_fogc = glGetUniformLocation(prog, "u_fogc");
+    u_fogon = glGetUniformLocation(prog, "u_fogon");
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
     return 1;
 }
@@ -537,6 +544,8 @@ static void rt_blit(BeRt *r, int x0, int y0, int w, int h, const uint32_t *px)
     glUniform1f(u_palon, 0.0f);
     glUniform4f(u_date, 0, 0, 0, 0);
     glUniform1f(u_filt, 0.0f);
+    glUniform1f(u_fogon, 0.0f);
+    if (prog == prog_g) glUniform1f(ug_fogw, 0.0f);
     float X0 = (float)x0, Y0 = (float)y0, X1 = (float)(x0 + w), Y1 = (float)(y0 + h), W = (float)w, H = (float)h;
     Vtx q[6] = {{X0, Y0, 0, {255, 255, 255, 128}, 0, 0, 1, 1.0f}, {X1, Y0, 0, {255, 255, 255, 128}, W, 0, 1, 1.0f},
                 {X0, Y1, 0, {255, 255, 255, 128}, 0, H, 1, 1.0f}, {X1, Y0, 0, {255, 255, 255, 128}, W, 0, 1, 1.0f},
@@ -991,6 +1000,9 @@ static void draw_any(const BeDraw *d, const Vtx *v, int n, const VtxN *vn, const
     }
     glUniform1f(u_palon, d->palon);
     glUniform1f(u_filt, (float)d->filt);          /* (--texfilt: the shader's 4 taps, as the GS filters; 2 per vertex) */
+    glUniform1f(u_fogon, d->fog == 2 ? 2.0f : d->fog ? 1.0f : 0.0f);   /* (--fog: 1 per vertex, 2 the FOG register) */
+    glUniform4fv(u_fogc, 1, d->fogc);
+    if (prog == prog_g) glUniform1f(ug_fogw, d->fog == 3 ? 1.0f : 0.0f);   /* (3: the GS vertices' F in W) */
     if (d->date) {                                 /* DATE: the target's alpha before the draw, from a copy */
         static GLuint dcopy;
         static int dw, dh;
@@ -1026,6 +1038,7 @@ static void draw_any(const BeDraw *d, const Vtx *v, int n, const VtxN *vn, const
         glUniform4fv(un_cs, 1, u->cs);
         glUniform4fv(un_par, 1, u->par);
         glUniform4fv(un_xf, 1, u->xf);
+        glUniform4fv(un_fog, 1, u->fog);
     } else if (dvc) {                              /* --cchar: the character shader's inputs and batch uniforms */
         for (int i = 0; i < 6; i++) glEnableVertexAttribArray((GLuint)i);
         glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(VtxC), &dvc[0].x);
@@ -1098,6 +1111,7 @@ static void draw_any(const BeDraw *d, const Vtx *v, int n, const VtxN *vn, const
             glUniform4fv(un_cs, 1, uk->cs);
             glUniform4fv(un_par, 1, uk->par);
             glUniform4fv(un_xf, 1, uk->xf);
+            glUniform4fv(un_fog, 1, uk->fog);
         }
         if (k) {                                   /* the first pass's state again */
             glColorMask(cm[0], cm[1], cm[2], cm[3]);
