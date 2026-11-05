@@ -206,6 +206,8 @@ def convert(iso, m, outdir, ffmpeg="ffmpeg", crf=20):
     if audio:
         cmd += ["-i", audio, "-map", "0:v", "-map", "1:a", "-c:a", "aac", "-b:a", "160k", "-ar", "48000"]
     cmd += ["-c:v", "libx264", "-profile:v", "main", "-level", "3.1", "-preset", "slow", "-crf", str(crf),
+            "-g", "30",  # (a keyframe each second at most: sceAvPlayerJumpToTime lands on the nearest one - the
+            # FMV watchdog's reopen of a dead player came back 3.3 s late on mov_1151512, keyframes 8.3 s apart)
             "-pix_fmt", "yuv420p", "-aspect", aspect, "-movflags", "+faststart", out]
     subprocess.run(cmd, check=True)
     for ext in (".m2v", ".wav", ".at3"):

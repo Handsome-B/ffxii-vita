@@ -2542,10 +2542,18 @@ static void trx_start(void)
     if (dw_on) { gs_gsmem_stats[6]++; dw_on = 0; }   /* (--gsmem) the last write at once never completed */
     uint32_t dir = (uint32_t)gs_regs.trxdir & 3;
     src_pending = dir == 0;
-    {   /* --fmv: where the game's movie picture is uploaded (ff12_gpu.c: its macroblocks' rectangle) */
+    {   /* --fmv: where the game's movie picture is uploaded (ff12_gpu.c: its macroblocks' rectangle). --fmvskipup: a
+           macroblock the decoded picture stands in for is not written (its data goes nowhere): the in-game movies
+           left the GS thread 100 % busy on them (device 1104: game 50-73 %, 11-16 fps) */
         extern int ff12_mov_live;
-        void ff12_gpu_mov_upload(uint64_t bb, int x, int y, uint64_t rg);
-        if (ff12_mov_live && dir == 0) ff12_gpu_mov_upload(gs_regs.bitbltbuf, trx_x, trx_y, gs_regs.trxreg);
+        int ff12_gpu_mov_upload(uint64_t bb, int x, int y, uint64_t rg);
+        if (ff12_mov_live && dir == 0 && ff12_gpu_mov_upload(gs_regs.bitbltbuf, trx_x, trx_y, gs_regs.trxreg)) {
+            trx_active = 0;
+            src_pending = 0;
+            cap_len = 0;
+            cap_defer = 0;
+            return;
+        }
     }
     {   /* debug: FF12_TRXLOG=<frame>[:<dbp hex>]: transfers from that frame on (to that base only) */
         static long long from = -2;

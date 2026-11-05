@@ -1784,6 +1784,14 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     if (!strcmp(argv[*i], "--fmvprio") && *i + 1 < argc) { extern int ff12_fmv_prio; ff12_fmv_prio = (int)strtol(argv[++*i], NULL, 0); return 1; }
     if (!strcmp(argv[*i], "--fmvkill") && *i + 1 < argc) { extern int ff12_fmv_kill; ff12_fmv_kill = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--fmvalloc") && *i + 1 < argc) { extern int ff12_fmv_alloc; ff12_fmv_alloc = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--fmvaudwait") && *i + 1 < argc) { extern int ff12_fmv_audwait; ff12_fmv_audwait = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--fmvaudq") && *i + 1 < argc) { extern int ff12_fmv_audq; ff12_fmv_audq = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--fmvtest") && *i + 1 < argc) { extern int ff12_fmv_test[4]; sscanf(argv[++*i], "%d,%d,%d,%d", &ff12_fmv_test[0], &ff12_fmv_test[1], &ff12_fmv_test[2], &ff12_fmv_test[3]); return 1; }
+    if (!strcmp(argv[*i], "--fmvaud") && *i + 1 < argc) { extern int ff12_fmv_aud; ff12_fmv_aud = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--fmvas") && *i + 1 < argc) { extern int ff12_fmv_as; ff12_fmv_as = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--fmvgo") && *i + 1 < argc) { extern int ff12_fmv_go; ff12_fmv_go = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--fmvthr") && *i + 1 < argc) { extern int ff12_fmv_thr; ff12_fmv_thr = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--fmvskipup") && *i + 1 < argc) { extern int ff12_fmv_skipup; ff12_fmv_skipup = atoi(argv[++*i]); return 1; }
 #endif
     if (!strcmp(argv[*i], "--pinkfb") && *i + 1 < argc) { ff12_pinkfb = atoi(argv[++*i]); return 1; }   /* (ff12_loudfb.h: 1 GPU layer, 2 original ran) */
     if (!strcmp(argv[*i], "--uifam2") && *i + 1 < argc) { extern int ff12_uifam2; ff12_uifam2 = atoi(argv[++*i]); return 1; }   /* (ff12_ui.c) */

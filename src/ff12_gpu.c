@@ -6759,11 +6759,16 @@ BeTex *(*ff12_mov_src)(int *w, int *h);            /* the source's newest pictur
 static struct { uint32_t dbp, dbw; int x0, y0, x1, y1, n; } mvu;   /* this frame's macroblock uploads */
 static struct { int ok; uint32_t dbp, dbw; int x, y, w, h; } mvr; /* the last whole picture's rectangle */
 static uint64_t cnt_mov_pub, cnt_mov_nomatch;
-void ff12_gpu_mov_upload(uint64_t bb, int x, int y, uint64_t rg)
+int ff12_fmv_skipup = 1;                           /* --fmvskipup N: 1 the movie's macroblock uploads are not written to GS
+                                                      memory while a decoded picture stands in for them (ff12_gs.c) */
+uint64_t ff12_mov_skipped;                         /* (macroblock uploads not written) */
+/* returns 1: a macroblock of the last whole picture's rectangle, and a decoded picture is there to stand in for it: the
+   upload need not reach GS memory (--fmvskipup; the draws sample the decoded picture) */
+int ff12_gpu_mov_upload(uint64_t bb, int x, int y, uint64_t rg)
 {
     int w = (int)(rg & 4095), h = (int)((rg >> 32) & 4095);
     uint32_t dbp = (uint32_t)((bb >> 32) & 0x3FFF), dbw = (uint32_t)((bb >> 48) & 63);
-    if (((bb >> 56) & 63) != 0 || w != 16 || h != 16 || (x & 15)) return;   /* (CT32 macroblocks only) */
+    if (((bb >> 56) & 63) != 0 || w != 16 || h != 16 || (x & 15)) return 0;   /* (CT32 macroblocks only) */
     if (mvu.n && (mvu.dbp != dbp || mvu.dbw != dbw)) mvu.n = 0;
     if (!mvu.n) { mvu.dbp = dbp; mvu.dbw = dbw; mvu.x0 = x; mvu.y0 = y; mvu.x1 = x + 16; mvu.y1 = y + 16; }
     if (x < mvu.x0) mvu.x0 = x;
@@ -6771,6 +6776,14 @@ void ff12_gpu_mov_upload(uint64_t bb, int x, int y, uint64_t rg)
     if (x + 16 > mvu.x1) mvu.x1 = x + 16;
     if (y + 16 > mvu.y1) mvu.y1 = y + 16;
     mvu.n++;
+    int sw, sh;
+    if (ff12_fmv_skipup > 0 && mvr.ok && dbp == mvr.dbp && dbw == mvr.dbw && x >= mvr.x && y >= mvr.y &&
+        x + 16 <= mvr.x + mvr.w && y + 16 <= mvr.y + mvr.h && ff12_mov_src && ff12_mov_src(&sw, &sh) &&
+        sw == mvr.w && sh == mvr.h) {
+        ff12_mov_skipped++;
+        return 1;
+    }
+    return 0;
 }
 static void mov_promote(void)                      /* this frame's uploads, if a whole picture's: its rectangle */
 {
@@ -6846,8 +6859,9 @@ static void __attribute__((constructor)) mov_test_init(void)
 #endif
 void ff12_gpu_mov_report(void)
 {
-    LOG("FMV GPU: pictures placed %llu, draws given the decoded picture %llu, size mismatches %llu\n",
-        (unsigned long long)cnt_mov_pub, (unsigned long long)ff12_mov_draws, (unsigned long long)cnt_mov_nomatch);
+    LOG("FMV GPU: pictures placed %llu, draws given the decoded picture %llu, size mismatches %llu; --fmvskipup %d: "
+        "macroblock uploads not written %llu\n", (unsigned long long)cnt_mov_pub, (unsigned long long)ff12_mov_draws,
+        (unsigned long long)cnt_mov_nomatch, ff12_fmv_skipup, (unsigned long long)ff12_mov_skipped);
 }
 typedef struct { int prev, on; } Fz;
 static inline void fz_done(Fz *z) { if (z->on) { ff12_gz_end(&z->prev); z->on = 0; } }
