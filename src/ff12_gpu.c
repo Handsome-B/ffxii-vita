@@ -8039,8 +8039,34 @@ static void gsp_scissor(int ctxt, float *sc)
     sc[0] = (float)(s & 2047); sc[2] = (float)((s >> 16) & 2047) + 1.0f;
     sc[1] = (float)((s >> 32) & 2047); sc[3] = (float)((s >> 48) & 2047) + 1.0f;
 }
+/* effects classes from the GS state alone (--gspcls; the effects paths): a draw that samples a frame-sized target (a
+   page owned by a target 256 or more wide: the frame buffer or a copy of it); on a frame-sized target (FBW >= 8, CT32
+   / CT24): no depth test (ZTE 0 or ZTST ALWAYS): a full-screen layer when one primitive covers 80 % of 512 x 448, else
+   UI-like; depth-tested (GEQUAL / GREATER) and no depth write (ZMSK, or the alpha test NEVER with AFAIL FB_ONLY): a
+   full-screen layer as above, else blended: a particle (textured or not); the rest: other */
+enum { FXC_OTHER, FXC_FB, FXC_PART, FXC_PARTU, FXC_FULL, FXC_UI };
+static int fxc_class(uint32_t prim, int ctxt, double px_prim)
+{
+    uint64_t fr = gs_regs.frame[ctxt], te = gs_regs.test[ctxt], zb = gs_regs.zbuf[ctxt], t0 = gs_regs.tex0[ctxt];
+    if (prim & 16) {
+        int psm = (int)((t0 >> 20) & 63);
+        uint32_t tbp = (uint32_t)(t0 & 0x3FFF);
+        if ((psm == CT32 || psm == CT24) && !(tbp & 31) && page_rt[(tbp >> 5) & 511] && rts[page_rt[(tbp >> 5) & 511] - 1].w >= 256)
+            return FXC_FB;
+    }
+    uint32_t fbw = (uint32_t)(fr >> 16) & 63, fpsm = (uint32_t)(fr >> 24) & 63;
+    if (fbw < 8 || (fpsm != CT32 && fpsm != CT24)) return FXC_OTHER;
+    int full = px_prim >= 0.8 * 512.0 * 448.0;
+    uint32_t zte = (uint32_t)(te >> 16) & 1, ztst = (uint32_t)(te >> 17) & 3;
+    if (!zte || ztst == 1) return full ? FXC_FULL : FXC_UI;
+    int nozw = ((zb >> 32) & 1) || ((te & 1) && ((te >> 1) & 7) == 0 && ((te >> 12) & 3) == 1);
+    if (!nozw || ztst < 2) return FXC_OTHER;
+    if (full) return FXC_FULL;
+    return (prim & 64) ? ((prim & 16) ? FXC_PART : FXC_PARTU) : FXC_OTHER;
+}
 static void gsp_note(uint32_t prim, int ctxt, uint64_t np, uint64_t nv, double px, const float *box)
 {
+    if (ff12_gsp_cls) ff12_gsp_setcls(fxc_class(prim, ctxt, np ? px / (double)np : 0.0));
     ff12_gsp_draw(prim, np, nv, px, gs_regs.frame[ctxt], gs_regs.tex0[ctxt], gs_regs.alpha[ctxt], gs_regs.test[ctxt], box);
     gsp_bnote();
 }
@@ -8106,6 +8132,7 @@ static void gsp_h(uint32_t prim, int ctxt, const GsHVertex *v, int nv)   /* clip
 }
 static void gsp_nat(uint32_t prim, int ctxt, uint64_t ntri)
 {
+    if (ff12_gsp_cls) ff12_gsp_setcls(fxc_class(prim, ctxt, 0.0));
     ff12_gsp_nat(prim, ntri, gs_regs.frame[ctxt], gs_regs.tex0[ctxt], gs_regs.alpha[ctxt], gs_regs.test[ctxt]);
     gsp_bnote();
 }
@@ -10068,7 +10095,7 @@ void ff12_gpu_b2_native(const B2Hdr *h, const B2Soft *s, const void *vv, const u
 {
     if (ff12_gsp_skipped(h->prim_bits, h->tex0)) return;   /* (--gspskip) */
     gpu_b2_native_(h, s, vv, idx);
-    if (ff12_gsp_act) { ff12_gsp_nat(h->prim_bits | 3, h->ntri, h->frame, h->tex0, h->alpha, h->test); gsp_bnote(); }
+    if (ff12_gsp_act) { if (ff12_gsp_cls) ff12_gsp_setcls(FXC_OTHER); ff12_gsp_nat(h->prim_bits | 3, h->ntri, h->frame, h->tex0, h->alpha, h->test); gsp_bnote(); }
 }
 /* --e4rec 3: E4's passes on the stencil (as 2), two kinds a back-end draw: two-sided stencil, the first kind's
    triangles turned to face the back-end's front, the second's its back (each kind's own test and write: mark := 1,

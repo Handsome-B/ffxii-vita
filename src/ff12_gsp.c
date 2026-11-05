@@ -16,6 +16,8 @@ int ff12_gspbe;                                    /* --gspbe (ff12_gsp.h) */
 int ff12_gsp_on, ff12_gsp_act, ff12_gsp_skipany, ff12_gsp_gpuprof, ff12_gsp_split;
 uint16_t ff12_gsp_src, ff12_gsp_last, ff12_gsp_tag = GSP_OUT, ff12_gsp_dtag = 0xFFFFu;
 uint64_t ff12_gsp_nsplit;
+int ff12_gsp_cls;                                  /* --gspcls (ff12_gsp.h) */
+static uint16_t cls_cur = GSP_CLASS + 7;          /* (the last draw's class; 7: none yet) */
 int ff12_eep_hz;                                   /* --eeprof N (ff12_eep.h) */
 int ff12_eep_loops = 0;                         /* --eeprofloops N (ff12_eep.h) */
 int ff12_eep_guest = 0;                        /* --eeprofguest N (ff12_eep.h) */
@@ -311,8 +313,17 @@ static void run_add(GspRow *g)
     g->run_us += v[0] - run_last[0]; g->pre_thr += v[1] - run_last[1]; g->pre_intr += v[2] - run_last[2];
     memcpy(run_last, v, sizeof v);
 }
+void ff12_gsp_setcls(int c)
+{
+    cls_cur = (uint16_t)(GSP_CLASS + (unsigned)c);
+    if (cls_cur != ff12_gsp_tag) ff12_gsp_switch_(cls_cur);
+}
 void ff12_gsp_switch_(uint16_t tag)
 {
+    if (ff12_gsp_cls && (tag & 0x3000u) != 0x3000u) {   /* --gspcls: a record's source tag -> the class */
+        tag = GSP_CLS(tag) == GSP_IMAGE && (tag & 0x3000u) ? (uint16_t)(GSP_CLASS + 6) : cls_cur;
+        if (tag == ff12_gsp_tag) return;
+    }
     if (ff12_gsp_act) {
         uint64_t t = now_ns();
         reads++;
@@ -448,6 +459,12 @@ static const char *tag_name(uint16_t tag, char *b, size_t n)
     if (tag == GSP_OUT) return "(not GS work: idle / the rest)";
     if (tag == GSP_PRESENT) return "(present)";
     if (tag == GSP_FRAME) return "(vblank block / store)";
+    if (tag >= GSP_CLASS && tag < GSP_CLASS + 8) {
+        static const char *const cn[8] = {"class other", "class feedback (samples a frame-sized target)",
+            "class particle (textured)", "class particle (untextured)", "class full-screen layer", "class UI-like (no z test)",
+            "class upload (IMAGE)", "class none yet"};
+        return cn[tag - GSP_CLASS];
+    }
     unsigned c = GSP_CLS(tag);
     const char *cl = c == GSP_DRAWS ? " draws" : c == GSP_IMAGE ? " IMAGE" : c == GSP_OTHER ? " other" : " regs";
     const char *pre = kind == GSP_DIRECT ? "DIRECT" : kind == GSP_PATH3 ? "PATH3" : "";

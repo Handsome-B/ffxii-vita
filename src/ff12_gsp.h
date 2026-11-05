@@ -45,6 +45,12 @@
                                                       GS copies / read-backs, vertex writes past a tag's first loop */
 #define GSP_CLS(t) ((t) & 0x4800u)
 #define GSP_NTAG 0x8000u
+/* --gspcls 1 (effects; debug, with --gsprog): the GS side's work and GPU time by the draws' class from their GS state
+   (ff12_fxc.h) instead of by source: rows "class ..." (tags GSP_CLASS + class); a record's own tag is replaced by the
+   class of the last draw (an IMAGE upload: the upload row) */
+#define GSP_CLASS 0x3010u
+extern int ff12_gsp_cls;
+void ff12_gsp_setcls(int c);                       /* the GS side: the next work is a draw of class c (FXC_*) */
 
 extern int ff12_gspbe;                             /* --gspbe bits (host FF12_GSPBE): 1 back-end parts (Vita), 2 zones
                                                       by source (needs --gsprof 1 / FF12_GSPROF_AT), 4 thread run time (Vita) */

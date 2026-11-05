@@ -1664,6 +1664,10 @@ static float sc_smp[4];                            /* the draw's sampled texels 
 static int sc_smp_ok;                              /* sc_smp known (a GS draw with its own vertices) */
 static uint32_t sc_epoch = 1, sc_ep;               /* displays so far; the epoch of the scratch's copy (0: none) */
 static const BeRt *sc_of;                          /* the target the scratch holds a copy of */
+static BeRt *fxfb_cur, *fxfb_prev;                 /* (--fxfb) the 3D frame targets: the one drawn now, the one before */
+static BeRt *fxs_snap;                             /* (--fxfb 3) the frame target before its HUD */
+static uint32_t fxs_ep, fxs_haze_ep = 0x80000000u; /* (--fxfb 3) the snapshot's frame epoch; the last frame with the class */
+static int fxs_z;                                  /* (--fxfb 3) the frame target's last draw had a depth buffer */
 
 BeRt *be_rt_new(int w, int h)
 {
@@ -1687,6 +1691,9 @@ void be_rt_free(BeRt *r)
     if (sq_rt == r) { sq_why = 1; sq_flush(); }
     se_why = SE_FREE;
     if (sc_of == r) { sc_of = NULL; sc_ep = 0; }    /* (--scshare: its copy no longer names a live target) */
+    if (fxfb_cur == r) fxfb_cur = NULL;            /* (--fxfb) */
+    if (fxfb_prev == r) fxfb_prev = NULL;
+    if (fxs_snap == r) fxs_snap = NULL;
     if (srt == r) hle_gxm_close_scene();
     se_why = SE_PRESENT;
     heap_free(&rtheap, r->mem, r->cls, r->use);
@@ -1805,6 +1812,10 @@ static void scene_begin(BeRt *r, BeZb *z)
     else if (same_rt) GSP_ADD(scene_depth, 1);     /* (--gsprog: the scenes its draws opened) */
     else GSP_ADD(scenes, 1);
     se_open_tag = ff12_gsp_draw_tag();
+    if (z && r->w >= 256 && r != fxfb_cur) {       /* (--fxfb: the 3D frame targets; the one before of the same size) */
+        if (fxfb_cur && fxfb_cur->w == r->w && fxfb_cur->h == r->h) fxfb_prev = fxfb_cur;
+        fxfb_cur = r;
+    }
     srt = r; szb = z;
     cnt_scenes++;
     sceGxmSetDefaultRegionClipAndViewport(CTX, (unsigned)r->w, (unsigned)r->h);
@@ -1831,6 +1842,114 @@ static uint64_t cnt_selfgpu;                       /* --selfcopy 1: copies drawn
    draws' vertices; a native / character / mode-2 draw or a pixel write: all of it) overlaps the texels the draw samples
    (sc_smp: its S T box in the target, 2 texels of margin for the bilinear taps). That is exact as far as these boxes
    are (what is sampled is unchanged since the copy). */
+
+/* --fxfb N (effects; NOT exact, effects only; default 0): the screen-feedback class - a localised blended draw that
+   samples the target it draws into (heat haze, warps around effect sprites) - without a copy of the target per draw.
+   1: it samples the previous frame's target (the game double-buffers: the target of the same size that 3D - scenes with
+   a depth buffer - was drawn into before this one; that frame is complete in memory, so nothing is copied and no scene
+   ends); 2: it is not drawn; 3: it samples the frame target as it was before its last HUD (fxs_take below: no previous
+   frame's HUD seen through it). The class is strict, from the draw's state and
+   geometry alone: a GS draw with its own vertices into its own sampled target, blended, no depth writes, not a second
+   pass / shuffle / DOF / DATE / atlas / palette draw, covering under a quarter of the target, sampling only inside its
+   own box (48 px of margin: a warp, not a copy from elsewhere), into the current 3D frame target, with a previous one of
+   the same size (so the light masks, the shuffle and every off-screen render-to-texture stay on the exact path, as do
+   full-screen self-sampling passes). What it catches and refuses: the "GPU --fxfb" stats line. */
+int ff12_gpu_fxfb = 1;                             /* (pack_main.c --fxfb; Vita default 1: g7 3+3 and user QA 2026-11-05) */
+static uint64_t cnt_fxfb[10];                       /* 0 caught, 1 not a candidate state, 2 no shown target / same / size,
+                                                      3 too large, 4 samples outside its box, 5 no vertex box, 6 dropped (2) */
+static int fxfb_box(const BeDraw *d, const void *v, size_t vbytes, const uint16_t *idx, int n, float *db, float *sb)
+{
+    int nv = idx ? (int)(vbytes / sizeof(Vtx)) : n;
+    if (!v || nv <= 0 || (idx && vbytes % sizeof(Vtx))) return 0;
+    const Vtx *q = (const Vtx *)v;
+    int fst = d->mode[2] > 0.5f;
+    db[0] = db[1] = sb[0] = sb[1] = 1e9f; db[2] = db[3] = sb[2] = sb[3] = -1e9f;
+    for (int i = 0; i < nv; i++) {
+        float w = d->fog == 3 || !(q[i].w > 0.0f) ? 1.0f : q[i].w, x = q[i].x / w, y = q[i].y / w, sx, sy;   /* (--fog 3: F in w, W 1) */
+        if (fst) { sx = q[i].s / w + d->toff[0]; sy = q[i].t / w + d->toff[1]; }
+        else {
+            if (!(q[i].q > 0.0f)) return 0;
+            sx = q[i].s / q[i].q * d->tsize[0] + d->toff[0]; sy = q[i].t / q[i].q * d->tsize[1] + d->toff[1];
+        }
+        if (x < db[0]) db[0] = x;
+        if (y < db[1]) db[1] = y;
+        if (x > db[2]) db[2] = x;
+        if (y > db[3]) db[3] = y;
+        if (sx < sb[0]) sb[0] = sx;
+        if (sy < sb[1]) sb[1] = sy;
+        if (sx > sb[2]) sb[2] = sx;
+        if (sy > sb[3]) sb[3] = sy;
+    }
+    return 1;
+}
+/* the source for a self-sampling draw under --fxfb (NULL: the exact path, a copy); *drop: not drawn */
+static BeRt *fxfb_src(const BeDraw *d, const BeRt *r, const void *v, size_t vbytes, const uint16_t *idx, int n,
+                      const BeNative *u, int placed, int *drop)
+{
+    *drop = 0;
+    if (ff12_gpu_fxfb <= 0) return NULL;
+    if (u || du2 || (placed != 0 && placed != 1) || !v || d->tex || d->pal || d->pidx || d->pal_rt || d->run || d->runu ||
+        d->nrun > 1 || !d->blend || d->zwrite || d->pass2 || d->date || d->shuf || d->dof || d->rv || d->atl) {
+        cnt_fxfb[1]++; return NULL;
+    }
+    if ((ff12_gpu_fxfb != 2 && r != fxfb_cur) || (ff12_gpu_fxfb == 1 && (!fxfb_prev || fxfb_prev == r ||
+                                                                          fxfb_prev->w != r->w || fxfb_prev->h != r->h))) {
+        cnt_fxfb[2]++; return NULL;
+    }
+    float db[4], sb[4];
+    if (!fxfb_box(d, v, vbytes, idx, n, db, sb)) { cnt_fxfb[5]++; return NULL; }
+    if ((db[2] - db[0]) * (db[3] - db[1]) > 0.25f * (float)r->w * (float)r->h) {
+        cnt_fxfb[3]++;
+        static int nlog;                           /* (what the large ones are: the first 24 a run) */
+        if (nlog++ < 24) {
+            LOG("FXFB large f%llu: target %dx%d, drawn %.0f,%.0f-%.0f,%.0f, sampled %.0f,%.0f-%.0f,%.0f, blend %d zb %d n %d "
+                "filt %d fst %d\n", (unsigned long long)hle_frame, r->w, r->h, (double)db[0], (double)db[1], (double)db[2],
+                (double)db[3], (double)sb[0], (double)sb[1], (double)sb[2], (double)sb[3], d->blend, d->zb != NULL, n, d->filt,
+                d->mode[2] > 0.5f);
+        }
+        return NULL;
+    }
+    if (sb[0] < db[0] - 48.0f || sb[1] < db[1] - 48.0f || sb[2] > db[2] + 48.0f || sb[3] > db[3] + 48.0f) {
+        cnt_fxfb[4]++; return NULL;
+    }
+    cnt_fxfb[0]++;
+    if (ff12_gpu_fxfb == 2) { cnt_fxfb[6]++; *drop = 1; return NULL; }
+    if (ff12_gpu_fxfb == 3) {                      /* the latest pre-HUD snapshot, if fresh and of this size */
+        fxs_haze_ep = sc_epoch;
+        if (!fxs_snap || fxs_snap->w != r->w || fxs_snap->h != r->h || sc_epoch - fxs_ep > 2u) { cnt_fxfb[7]++; return NULL; }
+        return fxs_snap;
+    }
+    return fxfb_prev;
+}
+/* --fxfb 3: while the class was drawn in the last 8 frames, the frame target is copied into fxs_snap where its 3D gives
+   way to a draw with no depth buffer (the HUD, damage numbers): the last such copy before the HUD holds the frame's 3D,
+   effects included, without its HUD - what the next self-sampling draws sample (one copy a 3D -> HUD change instead of
+   one a draw) */
+static void fxs_take(BeRt *r)
+{
+    if (!fxs_snap || fxs_snap->w != r->w || fxs_snap->h != r->h) {
+        if (fxs_snap) be_rt_free(fxs_snap);
+        fxs_snap = be_rt_new(r->w, r->h);
+        if (!fxs_snap) return;
+    }
+    BeDraw d;
+    memset(&d, 0, sizeof d);
+    d.rt = fxs_snap; d.tex_rt = r; d.cmask = 15; d.sw = r->w; d.sh = r->h;
+    d.tsize[0] = d.tsize[2] = (float)r->w; d.tsize[1] = d.tsize[3] = (float)r->h;
+    d.toff[2] = 128.0f; d.toff[3] = 1.0f;          /* (as self_copy's GPU copy: the stored alpha kept) */
+    d.mode[0] = 1.0f; d.mode[1] = 1.0f; d.mode[2] = 1.0f; d.mode[3] = 5.0f;
+    d.afix = -1.0f;
+    float W = (float)r->w, H = (float)r->h;
+    Vtx q[6] = {{0, 0, 0, {255, 255, 255, 128}, 0, 0, 1, 1.0f}, {W, 0, 0, {255, 255, 255, 128}, W, 0, 1, 1.0f},
+                {0, H, 0, {255, 255, 255, 128}, 0, H, 1, 1.0f}, {W, 0, 0, {255, 255, 255, 128}, W, 0, 1, 1.0f},
+                {W, H, 0, {255, 255, 255, 128}, W, H, 1, 1.0f}, {0, H, 0, {255, 255, 255, 128}, 0, H, 1, 1.0f}};
+    const BeNative2 *u2 = du2;
+    du2 = NULL;
+    be_draw(&d, q, 6);
+    du2 = u2;
+    fxs_ep = sc_epoch;
+    cnt_fxfb[8]++;
+}
 
 extern int ff12_gpu_scshare;                       /* (ff12_gpu.c) */
 static uint64_t cnt_scshare;                       /* --scshare: copies not made (the frame's copy taken) */
@@ -2707,6 +2826,13 @@ static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint1
     }
     BeRt *r = d->rt;
     if (!r || n <= 0) return;
+    if (ff12_gpu_fxfb == 3 && r == fxfb_cur) {     /* --fxfb 3: the frame's 3D gives way to a draw with no depth buffer */
+        if (d->zb) fxs_z = 1;
+        else {
+            if (fxs_z && sc_epoch - fxs_haze_ep <= 8u) fxs_take(r);
+            fxs_z = 0;
+        }
+    }
     BeDraw c3dd;                                   /* --c3diag (diagnostic): a part of the atlas work left out */
     if (ff12_c3diag && (r == ff12_c3b_atl[0] || r == ff12_c3b_atl[1])) {
         const int ia = r == ff12_c3b_atl[0];
@@ -2736,7 +2862,13 @@ static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint1
     SceGxmTexture txr;                             /* (--hrep's copy) */
     if (ff12_gpu_scshare >= 2 && sq_take(d, r, v, vbytes, idx, n, u, placed)) return;   /* (--scshare 2: queued) */
     if (ff12_gpu_scshare) sc_track(d, r, v, vbytes, idx, n, u, placed, 0);   /* (--scshare: what this draw samples) */
-    BeRt *cp = d->tex_rt == r ? self_copy(r) : NULL; /* the waits first (they end the scene) */
+    BeRt *cp = NULL;
+    if (d->tex_rt == r && ff12_gpu_fxfb > 0) {     /* --fxfb: the screen-feedback class, no copy */
+        int drop;
+        cp = fxfb_src(d, r, v, vbytes, idx, n, u, placed, &drop);
+        if (drop) return;
+    }
+    if (!cp && d->tex_rt == r) cp = self_copy(r);  /* the waits first (they end the scene) */
     if (ff12_gpu_scshare) sc_track(d, r, v, vbytes, idx, n, u, placed, 1);   /* (--scshare: what it draws) */
     int nrun = (d->pass2 || d->runu) && d->nrun > 1 ? d->nrun : 1;   /* (--envsub: runs with their own uniforms) */
     void *vd = placed ? (void *)v : arena_get(vbytes);
@@ -3425,6 +3557,12 @@ void be_stats(void)
         (unsigned long long)tw_kb, (unsigned long long)(tw_us / 1000), (unsigned long long)orph_kb,
         (unsigned long long)(orph_us / 1000), (unsigned long long)sh_hit, (unsigned long long)sh_new,
         (unsigned)(sh_bytes >> 10));
+    if (ff12_gpu_fxfb) LOG("GPU --fxfb %d: self-sampling draws caught %llu (dropped %llu); refused: state %llu, no previous "
+                           "frame target %llu, over a quarter %llu, samples outside its box %llu, no box %llu; (3) no fresh snapshot "
+                           "%llu, snapshots %llu\n", ff12_gpu_fxfb,
+                           (unsigned long long)cnt_fxfb[0], (unsigned long long)cnt_fxfb[6], (unsigned long long)cnt_fxfb[1],
+                           (unsigned long long)cnt_fxfb[2], (unsigned long long)cnt_fxfb[3], (unsigned long long)cnt_fxfb[4],
+                           (unsigned long long)cnt_fxfb[5], (unsigned long long)cnt_fxfb[7], (unsigned long long)cnt_fxfb[8]);
     if (ff12_gpu_selfcopy) LOG("GPU --selfcopy 1: %llu self copies drawn by the GPU (no wait); --scshare %d (FIGHT1): %llu not made "
                                "(the frame's copy taken); queued %llu, queue flushes %llu (by why %llu %llu %llu %llu %llu %llu %llu %llu)\n", (unsigned long long)cnt_selfgpu,
                                ff12_gpu_scshare, (unsigned long long)cnt_scshare, (unsigned long long)cnt_sq_q, (unsigned long long)cnt_sq_fl,
