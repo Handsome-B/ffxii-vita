@@ -7916,14 +7916,8 @@ static void key_cur(Key *k, uint32_t prim, int ctxt)
     *k = kc;
 }
 
-static float zf(uint32_t z, int zpsm)
-{
-    switch (zpsm) {
-    case Z24: return (float)(z > 0xFFFFFFu ? 0xFFFFFFu : z) / 16777216.0f;
-    case Z16: case Z16S: return (float)(z > 0xFFFFu ? 0xFFFFu : z) / 65536.0f;
-    default: return (float)((double)z / 4294967296.0);
-    }
-}
+_Static_assert(Z24 == 49 && Z16 == 50 && Z16S == 58, "ff12_gpu_zf's formats");
+static float zf(uint32_t z, int zpsm) { return ff12_gpu_zf(z, zpsm); }
 
 /* the primitive put() makes (put_begin .. put_end): its box (a soft boundary's test), whether the texture extents are
    kept (TME). The batch's memory is only written here (on the Vita it is uncached): box and extents from the values */
@@ -8105,6 +8099,30 @@ static void gsp_gs(uint32_t prim, int ctxt, const GsVertex *v, int nv, const uin
             float x0 = fminf(GX(i), GX(i + 1)), x1 = fmaxf(GX(i), GX(i + 1)) + 1.0f, y0 = fminf(GY(i), GY(i + 1)), y1 = fmaxf(GY(i), GY(i + 1)) + 1.0f;
             px += (double)fmaxf(x1 - x0, y1 - y0) * gsp_clip_part(x0, y0, x1, y1, sc, box);
         }
+    }
+#undef GX
+#undef GY
+    gsp_note(prim, ctxt, np, (uint64_t)nv, px, box);
+}
+/* (--gspath) gsp_gs's triangle runs from their Vtx: x, y less put()'s 1/2 - 1/64 (exact: GS x / 16 + 31/64 in a float) */
+static void gsp_vtx(uint32_t prim, int ctxt, const Vtx *v, int nv, const uint8_t *adc)
+{
+    float sc[4], box[4] = {1e9f, 1e9f, -1e9f, -1e9f};
+    gsp_scissor(ctxt, sc);
+    int type = (int)(prim & 7);
+    double px = 0.0;
+    uint64_t np = 0;
+#define GX(i) (v[i].x - (0.5f - 1.0f / 64.0f))
+#define GY(i) (v[i].y - (0.5f - 1.0f / 64.0f))
+    int ntri = type == 3 ? nv / 3 : nv - 2;
+    for (int t = 0; t < ntri; t++) {
+        int ia = type == 3 ? 3 * t : type == 5 ? 0 : t, ib = type == 3 ? 3 * t + 1 : t + 1, ic = ib + 1;
+        if (adc && adc[ic]) continue;
+        np++;
+        float ax = GX(ia), ay = GY(ia), bx = GX(ib), by = GY(ib), cx = GX(ic), cy = GY(ic);
+        float x0 = fminf(ax, fminf(bx, cx)), x1 = fmaxf(ax, fmaxf(bx, cx)), y0 = fminf(ay, fminf(by, cy)), y1 = fmaxf(ay, fmaxf(by, cy));
+        double a = 0.5 * fabs((double)(bx - ax) * (cy - ay) - (double)(cx - ax) * (by - ay));
+        px += a * gsp_clip_part(x0, y0, x1, y1, sc, box);
     }
 #undef GX
 #undef GY
@@ -8609,7 +8627,12 @@ void ff12_gpu_tris(uint32_t prim, int ctxt, const GsVertex *v, int nv, const uin
     ca_done();                                     /* (--clutatlas) */
     if (ff12_gsp_act) gsp_gs(prim, ctxt, v, nv, adc);
 }
-static void gpu_tris_(uint32_t prim, int ctxt, const GsVertex *v, int nv, const uint8_t *adc)
+/* a GS-model triangle run's state (gpu_tris_ in parts: tris_key, the vertices converted, tris_bulk; --gspath's
+   PACKED tags convert their vertices themselves between tris_key and tris_bulk) */
+typedef struct { Key k; uint32_t prim; int type, fst, iip, keq, zpsm, ntri; } TrisRun;
+static Vtx cv[1024];                               /* each vertex converted once (as put() makes it), then copied */
+/* the run's key (v: its vertices - only a TME + FST run's key and the debug logs read them; NULL for --gspath) */
+static void tris_key(TrisRun *r, uint32_t prim, int ctxt, const GsVertex *v, int nv)
 {
     PK_SYNC();
     ff12_gs_ev++;                                  /* (B2: GS-side work) */
@@ -8628,12 +8651,204 @@ static void gpu_tris_(uint32_t prim, int ctxt, const GsVertex *v, int nv, const 
     gf_cur = (k.prim_bits & 32) && !ca_cur && !rv_cur && gf_ok();   /* (--fog: F in Vtx.w) */
     if (keq && bkey_ok && nbv && !nnv && keynorm_on()) key_soft();
     if (!keq) rc_log("tris", &k, prim, v, nv);
-    int zpsm = (int)((k.zbuf >> 24) & 15) | 0x30;
-    int ntri = type == 3 ? nv / 3 : nv - 2;
-    int keyed = 0;
+    r->k = k; r->prim = prim; r->type = type; r->fst = fst; r->iip = iip; r->keq = keq;
+    r->zpsm = (int)((k.zbuf >> 24) & 15) | 0x30;
+    r->ntri = type == 3 ? nv / 3 : nv - 2;
+}
+/* the run's converted vertices (cv[0 .. nv), nv <= 1024, ntri > 0) into the batch */
+static void tris_bulk(TrisRun *r, int nv, const uint8_t *adc)
+{
+    Key k = r->k;
+    uint32_t prim = r->prim;
+    int type = r->type, fst = r->fst, iip = r->iip, keq = r->keq, ntri = r->ntri, keyed = 0;
+    float x0 = bb_x0, y0 = bb_y0, x1 = bb_x1, y1 = bb_y1;
+    {   /* debug: FF12_TRISHIST=<from frame>: why runs take the per-triangle loop (every 300 frames) */
+        static long long from = -2;
+        static uint64_t h[8], last;
+        if (from == -2) { const char *e = getenv("FF12_TRISHIST"); from = e ? atoll(e) : -1; }
+        if (from >= 0 && (long long)hle_frame >= from) {
+            h[adc ? 1 : sb_on ? 2 : !bkey_ok || !keq || nnv ? 3 : nbi - sg_nbi + 3 * ntri > BATCH_V ? 4 : 0] += (uint64_t)ntri;
+            if (adc) { h[5 + (type == 3 ? 0 : iip ? 1 : 2)] += (uint64_t)ntri; }
+            static uint64_t hv, hr, hd;
+            if (adc) { hv += (uint64_t)nv; hr++; for (int i = 0; i < nv; i++) hd += adc[i]; }
+            if (hle_frame >= last + 300 && hr) LOG("TRISHIST ADC runs %llu, vertices %llu, ADC vertices %llu; list %llu strip/fan iip %llu flat %llu\n",
+                (unsigned long long)hr, (unsigned long long)hv, (unsigned long long)hd, (unsigned long long)h[5], (unsigned long long)h[6], (unsigned long long)h[7]);
+            if (hle_frame >= last + 300) {
+                last = hle_frame;
+                LOG("TRISHIST f%llu: triangles: fast %llu, ADC %llu, soft boundary %llu, key %llu, full %llu\n",
+                    (unsigned long long)hle_frame, (unsigned long long)h[0], (unsigned long long)h[1],
+                    (unsigned long long)h[2], (unsigned long long)h[3], (unsigned long long)h[4]);
+                memset(h, 0, sizeof h);
+            }
+        }
+    }
+    /* the triangles drawn (ADC: a triangle whose last vertex has it is not) and the vertices they use */
+    static uint8_t used_v[1024];
+    int ndraw = ntri;
+    if (adc) {
+        ndraw = 0;
+        memset(used_v, 0, (size_t)nv);
+        for (int t = 0; t < ntri; t++) {
+            int ia = type == 3 ? 3 * t : type == 5 ? 0 : t, ib = type == 3 ? 3 * t + 1 : t + 1, ic = ib + 1;
+            if (adc[ic]) continue;
+            ndraw++;
+            used_v[ia] = used_v[ib] = used_v[ic] = 1;
+        }
+        if (!ndraw) return;                    /* (nothing drawn: no flush either) */
+    }
+    if (!sb_on && (!bkey_ok || nnv || !keq)) {   /* the batch changes at the first triangle: first, then */
+        fr_gs(&k, 0);
+        ff12_gpu_flush();
+        x0 = bb_x0; y0 = bb_y0; x1 = bb_x1; y1 = bb_y1;
+        fr_newkey();
+        bkey = k; bk_raw();
+        kc_eq = !memcmp(&kc, &bkey, sizeof kc); keq = 1;
+        bkey_ok = 1;
+    }
+    if (rv_cur) rv_note();
+    if (!sb_on && nbi - sg_nbi + 3 * ndraw <= BATCH_V) {
+        /* no flush inside the run: the triangles copied in blocks, the box from the vertices they use (all of a
+           strip's or fan's, a list's but its leftover; with ADC those of the triangles drawn) */
+        int used = type == 3 ? 3 * ntri : nv;
+        if (!adc) {
+            for (int i = 0; i < used; i++) {
+                if (cv[i].x < x0) x0 = cv[i].x;
+                if (cv[i].x > x1) x1 = cv[i].x;
+                if (cv[i].y < y0) y0 = cv[i].y;
+                if (cv[i].y > y1) y1 = cv[i].y;
+            }
+            if (prim & 16) ext_add(cv, used, fst);
+        } else {                               /* the box and (TME) extents of the vertices used, as ext_add */
+            int tme = (prim & 16) != 0;
+            float s0 = ex_s0, s1 = ex_s1, t0 = ex_t0, t1 = ex_t1;
+            for (int i = 0; i < used; i++) {
+                if (!used_v[i]) continue;
+                const Vtx *c = &cv[i];
+                if (c->x < x0) x0 = c->x;
+                if (c->x > x1) x1 = c->x;
+                if (c->y < y0) y0 = c->y;
+                if (c->y > y1) y1 = c->y;
+                if (!tme) continue;
+                float es = c->s, et = c->t;
+                if (!fst) { float q = c->q != 0.0f ? c->q : 1.0f; es = es / q; et = et / q; }
+                if (es < s0) s0 = es;
+                if (et < t0) t0 = et;
+                if (es > s1) s1 = es;
+                if (et > t1) t1 = et;
+            }
+            ex_s0 = s0; ex_s1 = s1; ex_t0 = t0; ex_t1 = t1;
+        }
+        Vtx *o = &bv[nbv];
+        uint16_t *ix = &bi[nbi];
+        static int shared = -1;                /* debug: FF12_GPUIDX=0: strips and fans as separate triangles */
+        if (shared < 0) { const char *e = getenv("FF12_GPUIDX"); shared = !(e && !strcmp(e, "0")); }
+        if (iip && type != 3 && shared) {      /* a strip / fan: its vertices once, the triangles as indices */
+            uint16_t b = (uint16_t)nbv;
+            if (!adc) {
+                memcpy(o, cv, (size_t)nv * sizeof *o);
+                for (int t = 0; t < ntri; t++) {
+                    ix[3 * t] = type == 5 ? b : (uint16_t)(b + t);
+                    ix[3 * t + 1] = (uint16_t)(b + t + 1);
+                    ix[3 * t + 2] = (uint16_t)(b + t + 2);
+                }
+                nbv += nv;
+            } else {                           /* the vertices used only (no more vertices than indices) */
+                static uint16_t re[1024];
+                int nu = 0;
+                for (int i = 0; i < nv; i++)
+                    if (used_v[i]) { re[i] = (uint16_t)(b + nu); memcpy(o + nu, cv + i, sizeof *o); nu++; }
+                for (int t = 0, w = 0; t < ntri; t++) {
+                    if (adc[t + 2]) continue;
+                    ix[w++] = re[type == 5 ? 0 : t];
+                    ix[w++] = re[t + 1];
+                    ix[w++] = re[t + 2];
+                }
+                nbv += nu;
+            }
+            nbi += 3 * ndraw;
+            bseq = 0;
+            stat_draws += (uint64_t)ndraw;
+            bb_x0 = x0; bb_y0 = y0; bb_x1 = x1; bb_y1 = y1;
+            return;
+        }
+        if (type == 3 && iip && !adc) memcpy(o, cv, (size_t)used * sizeof *o);
+        else if (type == 4 && iip && !adc) for (int t = 0; t < ntri; t++) memcpy(o + 3 * t, cv + t, 3 * sizeof *o);
+        else
+            for (int t = 0, w = 0; t < ntri; t++) {   /* (built here: the batch's memory is written, not read) */
+                int ia = type == 3 ? 3 * t : type == 5 ? 0 : t, ib = type == 3 ? 3 * t + 1 : t + 1, ic = ib + 1;
+                if (adc && adc[ic]) continue;
+                Vtx tri[3] = {cv[ia], cv[ib], cv[ic]};
+                if (!iip) { memcpy(tri[0].c, cv[ic].c, 4); memcpy(tri[1].c, cv[ic].c, 4); }
+                if (!iip && gf_cur) tri[0].w = tri[1].w = cv[ic].w;   /* (--fog: F flat as the colour) */
+                memcpy(o + 3 * w++, tri, sizeof tri);
+            }
+        for (int i = 0; i < 3 * ndraw; i++) ix[i] = (uint16_t)(nbv + i);
+        nbi += 3 * ndraw;
+        nbv += 3 * ndraw;
+        stat_draws += (uint64_t)ndraw;
+        bb_x0 = x0; bb_y0 = y0; bb_x1 = x1; bb_y1 = y1;
+        return;
+    }
+    for (int t = 0; t < ntri; t++) {
+        int ia, ib, ic;
+        if (type == 3) { ia = 3 * t; ib = 3 * t + 1; ic = 3 * t + 2; }
+        else if (type == 5) { ia = 0; ib = t + 1; ic = t + 2; }
+        else { ia = t; ib = t + 1; ic = t + 2; }
+        if (adc && adc[ic]) continue;          /* its last vertex has ADC: not drawn */
+        if (!bkey_ok || nnv || nbi - sg_nbi + 3 > BATCH_V || (!keyed && !keq)) {
+            bb_x0 = x0; bb_y0 = y0; bb_x1 = x1; bb_y1 = y1;
+            fr_gs(&k, 1);
+            ff12_gpu_flush();
+            x0 = bb_x0; y0 = bb_y0; x1 = bb_x1; y1 = bb_y1;
+            fr_newkey();
+            bkey = k; bk_raw();
+    kc_eq = !memcmp(&kc, &bkey, sizeof kc); keq = 1;
+            bkey_ok = 1;
+        }
+        if (rv_cur) rv_note();
+        keyed = 1;
+        if (sb_on) {                           /* across a soft boundary: apart from the primitives before it */
+            float tx0 = cv[ia].x, tx1 = tx0, ty0 = cv[ia].y, ty1 = ty0;
+            const Vtx *cc[2] = {&cv[ib], &cv[ic]};
+            for (int i = 0; i < 2; i++) {
+                if (cc[i]->x < tx0) tx0 = cc[i]->x;
+                if (cc[i]->x > tx1) tx1 = cc[i]->x;
+                if (cc[i]->y < ty0) ty0 = cc[i]->y;
+                if (cc[i]->y > ty1) ty1 = cc[i]->y;
+            }
+            if (!(tx0 > sb_x1 || tx1 < sb_x0 || ty0 > sb_y1 || ty1 < sb_y0)) {
+                bb_x0 = x0; bb_y0 = y0; bb_x1 = x1; bb_y1 = y1;
+                sb_split();
+                x0 = bb_x0; y0 = bb_y0; x1 = bb_x1; y1 = bb_y1;
+            }
+        }
+        Vtx o[3] = {cv[ia], cv[ib], cv[ic]};
+        if (!iip) { memcpy(o[0].c, cv[ic].c, 4); memcpy(o[1].c, cv[ic].c, 4); }
+        if (!iip && gf_cur) o[0].w = o[1].w = cv[ic].w;   /* (--fog: F flat as the colour) */
+        memcpy(bv + nbv, o, sizeof o);
+        for (int i = 0; i < 3; i++) {          /* the batch's bounding box, as put() keeps it */
+            if (o[i].x < x0) x0 = o[i].x;
+            if (o[i].x > x1) x1 = o[i].x;
+            if (o[i].y < y0) y0 = o[i].y;
+            if (o[i].y > y1) y1 = o[i].y;
+        }
+        if (prim & 16) ext_add(o, 3, fst);
+        bi[nbi] = (uint16_t)nbv; bi[nbi + 1] = (uint16_t)(nbv + 1); bi[nbi + 2] = (uint16_t)(nbv + 2);
+        nbi += 3;
+        nbv += 3;
+        stat_draws++;
+    }
+    bb_x0 = x0; bb_y0 = y0; bb_x1 = x1; bb_y1 = y1;
+    return;
+}
+static void gpu_tris_(uint32_t prim, int ctxt, const GsVertex *v, int nv, const uint8_t *adc)
+{
+    TrisRun r;
+    tris_key(&r, prim, ctxt, v, nv);
+    Key k = r.k;
+    int type = r.type, fst = r.fst, iip = r.iip, keq = r.keq, zpsm = r.zpsm, ntri = r.ntri, keyed = 0;
     static int bulk = -1;                          /* debug: FF12_GPUBULK=0: one put() per triangle corner (as before) */
     if (bulk < 0) { const char *e = getenv("FF12_GPUBULK"); bulk = !(e && !strcmp(e, "0")); }
-    static Vtx cv[1024];                           /* each vertex converted once (as put() makes it), then copied */
     if (bulk && nv <= 1024 && ntri > 0) {
         for (int i = 0; i < nv; i++) {
             const GsVertex *x = &v[i];
@@ -8647,184 +8862,7 @@ static void gpu_tris_(uint32_t prim, int ctxt, const GsVertex *v, int nv, const 
             o->w = ca_cur ? ca_w : gf_cur ? (float)x->f : 1.0f;   /* (--clutatlas: the palette's row; --fog: F) */
             if (rv_cur) memcpy(&o->q, rv_pk, 8);   /* (--glyphbatch: the rectangle) */
         }
-        float x0 = bb_x0, y0 = bb_y0, x1 = bb_x1, y1 = bb_y1;
-        {   /* debug: FF12_TRISHIST=<from frame>: why runs take the per-triangle loop (every 300 frames) */
-            static long long from = -2;
-            static uint64_t h[8], last;
-            if (from == -2) { const char *e = getenv("FF12_TRISHIST"); from = e ? atoll(e) : -1; }
-            if (from >= 0 && (long long)hle_frame >= from) {
-                h[adc ? 1 : sb_on ? 2 : !bkey_ok || !keq || nnv ? 3 : nbi - sg_nbi + 3 * ntri > BATCH_V ? 4 : 0] += (uint64_t)ntri;
-                if (adc) { h[5 + (type == 3 ? 0 : iip ? 1 : 2)] += (uint64_t)ntri; }
-                static uint64_t hv, hr, hd;
-                if (adc) { hv += (uint64_t)nv; hr++; for (int i = 0; i < nv; i++) hd += adc[i]; }
-                if (hle_frame >= last + 300 && hr) LOG("TRISHIST ADC runs %llu, vertices %llu, ADC vertices %llu; list %llu strip/fan iip %llu flat %llu\n",
-                    (unsigned long long)hr, (unsigned long long)hv, (unsigned long long)hd, (unsigned long long)h[5], (unsigned long long)h[6], (unsigned long long)h[7]);
-                if (hle_frame >= last + 300) {
-                    last = hle_frame;
-                    LOG("TRISHIST f%llu: triangles: fast %llu, ADC %llu, soft boundary %llu, key %llu, full %llu\n",
-                        (unsigned long long)hle_frame, (unsigned long long)h[0], (unsigned long long)h[1],
-                        (unsigned long long)h[2], (unsigned long long)h[3], (unsigned long long)h[4]);
-                    memset(h, 0, sizeof h);
-                }
-            }
-        }
-        /* the triangles drawn (ADC: a triangle whose last vertex has it is not) and the vertices they use */
-        static uint8_t used_v[1024];
-        int ndraw = ntri;
-        if (adc) {
-            ndraw = 0;
-            memset(used_v, 0, (size_t)nv);
-            for (int t = 0; t < ntri; t++) {
-                int ia = type == 3 ? 3 * t : type == 5 ? 0 : t, ib = type == 3 ? 3 * t + 1 : t + 1, ic = ib + 1;
-                if (adc[ic]) continue;
-                ndraw++;
-                used_v[ia] = used_v[ib] = used_v[ic] = 1;
-            }
-            if (!ndraw) return;                    /* (nothing drawn: no flush either) */
-        }
-        if (!sb_on && (!bkey_ok || nnv || !keq)) {   /* the batch changes at the first triangle: first, then */
-            fr_gs(&k, 0);
-            ff12_gpu_flush();
-            x0 = bb_x0; y0 = bb_y0; x1 = bb_x1; y1 = bb_y1;
-            fr_newkey();
-            bkey = k; bk_raw();
-            kc_eq = !memcmp(&kc, &bkey, sizeof kc); keq = 1;
-            bkey_ok = 1;
-        }
-        if (rv_cur) rv_note();
-        if (!sb_on && nbi - sg_nbi + 3 * ndraw <= BATCH_V) {
-            /* no flush inside the run: the triangles copied in blocks, the box from the vertices they use (all of a
-               strip's or fan's, a list's but its leftover; with ADC those of the triangles drawn) */
-            int used = type == 3 ? 3 * ntri : nv;
-            if (!adc) {
-                for (int i = 0; i < used; i++) {
-                    if (cv[i].x < x0) x0 = cv[i].x;
-                    if (cv[i].x > x1) x1 = cv[i].x;
-                    if (cv[i].y < y0) y0 = cv[i].y;
-                    if (cv[i].y > y1) y1 = cv[i].y;
-                }
-                if (prim & 16) ext_add(cv, used, fst);
-            } else {                               /* the box and (TME) extents of the vertices used, as ext_add */
-                int tme = (prim & 16) != 0;
-                float s0 = ex_s0, s1 = ex_s1, t0 = ex_t0, t1 = ex_t1;
-                for (int i = 0; i < used; i++) {
-                    if (!used_v[i]) continue;
-                    const Vtx *c = &cv[i];
-                    if (c->x < x0) x0 = c->x;
-                    if (c->x > x1) x1 = c->x;
-                    if (c->y < y0) y0 = c->y;
-                    if (c->y > y1) y1 = c->y;
-                    if (!tme) continue;
-                    float es = c->s, et = c->t;
-                    if (!fst) { float q = c->q != 0.0f ? c->q : 1.0f; es = es / q; et = et / q; }
-                    if (es < s0) s0 = es;
-                    if (et < t0) t0 = et;
-                    if (es > s1) s1 = es;
-                    if (et > t1) t1 = et;
-                }
-                ex_s0 = s0; ex_s1 = s1; ex_t0 = t0; ex_t1 = t1;
-            }
-            Vtx *o = &bv[nbv];
-            uint16_t *ix = &bi[nbi];
-            static int shared = -1;                /* debug: FF12_GPUIDX=0: strips and fans as separate triangles */
-            if (shared < 0) { const char *e = getenv("FF12_GPUIDX"); shared = !(e && !strcmp(e, "0")); }
-            if (iip && type != 3 && shared) {      /* a strip / fan: its vertices once, the triangles as indices */
-                uint16_t b = (uint16_t)nbv;
-                if (!adc) {
-                    memcpy(o, cv, (size_t)nv * sizeof *o);
-                    for (int t = 0; t < ntri; t++) {
-                        ix[3 * t] = type == 5 ? b : (uint16_t)(b + t);
-                        ix[3 * t + 1] = (uint16_t)(b + t + 1);
-                        ix[3 * t + 2] = (uint16_t)(b + t + 2);
-                    }
-                    nbv += nv;
-                } else {                           /* the vertices used only (no more vertices than indices) */
-                    static uint16_t re[1024];
-                    int nu = 0;
-                    for (int i = 0; i < nv; i++)
-                        if (used_v[i]) { re[i] = (uint16_t)(b + nu); memcpy(o + nu, cv + i, sizeof *o); nu++; }
-                    for (int t = 0, w = 0; t < ntri; t++) {
-                        if (adc[t + 2]) continue;
-                        ix[w++] = re[type == 5 ? 0 : t];
-                        ix[w++] = re[t + 1];
-                        ix[w++] = re[t + 2];
-                    }
-                    nbv += nu;
-                }
-                nbi += 3 * ndraw;
-                bseq = 0;
-                stat_draws += (uint64_t)ndraw;
-                bb_x0 = x0; bb_y0 = y0; bb_x1 = x1; bb_y1 = y1;
-                return;
-            }
-            if (type == 3 && iip && !adc) memcpy(o, cv, (size_t)used * sizeof *o);
-            else if (type == 4 && iip && !adc) for (int t = 0; t < ntri; t++) memcpy(o + 3 * t, cv + t, 3 * sizeof *o);
-            else
-                for (int t = 0, w = 0; t < ntri; t++) {   /* (built here: the batch's memory is written, not read) */
-                    int ia = type == 3 ? 3 * t : type == 5 ? 0 : t, ib = type == 3 ? 3 * t + 1 : t + 1, ic = ib + 1;
-                    if (adc && adc[ic]) continue;
-                    Vtx tri[3] = {cv[ia], cv[ib], cv[ic]};
-                    if (!iip) { memcpy(tri[0].c, cv[ic].c, 4); memcpy(tri[1].c, cv[ic].c, 4); }
-                    if (!iip && gf_cur) tri[0].w = tri[1].w = cv[ic].w;   /* (--fog: F flat as the colour) */
-                    memcpy(o + 3 * w++, tri, sizeof tri);
-                }
-            for (int i = 0; i < 3 * ndraw; i++) ix[i] = (uint16_t)(nbv + i);
-            nbi += 3 * ndraw;
-            nbv += 3 * ndraw;
-            stat_draws += (uint64_t)ndraw;
-            bb_x0 = x0; bb_y0 = y0; bb_x1 = x1; bb_y1 = y1;
-            return;
-        }
-        for (int t = 0; t < ntri; t++) {
-            int ia, ib, ic;
-            if (type == 3) { ia = 3 * t; ib = 3 * t + 1; ic = 3 * t + 2; }
-            else if (type == 5) { ia = 0; ib = t + 1; ic = t + 2; }
-            else { ia = t; ib = t + 1; ic = t + 2; }
-            if (adc && adc[ic]) continue;          /* its last vertex has ADC: not drawn */
-            if (!bkey_ok || nnv || nbi - sg_nbi + 3 > BATCH_V || (!keyed && !keq)) {
-                bb_x0 = x0; bb_y0 = y0; bb_x1 = x1; bb_y1 = y1;
-                fr_gs(&k, 1);
-                ff12_gpu_flush();
-                x0 = bb_x0; y0 = bb_y0; x1 = bb_x1; y1 = bb_y1;
-                fr_newkey();
-                bkey = k; bk_raw();
-        kc_eq = !memcmp(&kc, &bkey, sizeof kc); keq = 1;
-                bkey_ok = 1;
-            }
-            if (rv_cur) rv_note();
-            keyed = 1;
-            if (sb_on) {                           /* across a soft boundary: apart from the primitives before it */
-                float tx0 = cv[ia].x, tx1 = tx0, ty0 = cv[ia].y, ty1 = ty0;
-                const Vtx *cc[2] = {&cv[ib], &cv[ic]};
-                for (int i = 0; i < 2; i++) {
-                    if (cc[i]->x < tx0) tx0 = cc[i]->x;
-                    if (cc[i]->x > tx1) tx1 = cc[i]->x;
-                    if (cc[i]->y < ty0) ty0 = cc[i]->y;
-                    if (cc[i]->y > ty1) ty1 = cc[i]->y;
-                }
-                if (!(tx0 > sb_x1 || tx1 < sb_x0 || ty0 > sb_y1 || ty1 < sb_y0)) {
-                    bb_x0 = x0; bb_y0 = y0; bb_x1 = x1; bb_y1 = y1;
-                    sb_split();
-                    x0 = bb_x0; y0 = bb_y0; x1 = bb_x1; y1 = bb_y1;
-                }
-            }
-            Vtx o[3] = {cv[ia], cv[ib], cv[ic]};
-            if (!iip) { memcpy(o[0].c, cv[ic].c, 4); memcpy(o[1].c, cv[ic].c, 4); }
-            if (!iip && gf_cur) o[0].w = o[1].w = cv[ic].w;   /* (--fog: F flat as the colour) */
-            memcpy(bv + nbv, o, sizeof o);
-            for (int i = 0; i < 3; i++) {          /* the batch's bounding box, as put() keeps it */
-                if (o[i].x < x0) x0 = o[i].x;
-                if (o[i].x > x1) x1 = o[i].x;
-                if (o[i].y < y0) y0 = o[i].y;
-                if (o[i].y > y1) y1 = o[i].y;
-            }
-            if (prim & 16) ext_add(o, 3, fst);
-            bi[nbi] = (uint16_t)nbv; bi[nbi + 1] = (uint16_t)(nbv + 1); bi[nbi + 2] = (uint16_t)(nbv + 2);
-            nbi += 3;
-            nbv += 3;
-            stat_draws++;
-        }
-        bb_x0 = x0; bb_y0 = y0; bb_x1 = x1; bb_y1 = y1;
+        tris_bulk(&r, nv, adc);
         return;
     }
     for (int t = 0; t < ntri; t++) {
@@ -8852,6 +8890,170 @@ static void gpu_tris_(uint32_t prim, int ctxt, const GsVertex *v, int nv, const 
         put_end();
         stat_draws++;
     }
+}
+
+/* --gspath (ff12_gpu.h): the run ff12_gpu_tris would make, its vertices read from the GIF data */
+int ff12_gspath = -1;
+static void gsp_vtx(uint32_t prim, int ctxt, const Vtx *v, int nv, const uint8_t *adc);
+#define PK_QW(in, q) ((in)->mem + 16 * ((q) & 0x3FF))
+static inline void pk_vtx(const FF12PkIn *in, uint32_t b, int zpsm, int fst, int wf, float w, Vtx *o)
+{   /* one vertex as gpu_tris_ converts the GsVertex gif_fast_tris / gif_fast_any build (o: cached or batch memory) */
+    uint32_t st[4], cl[4], xyz[4];
+    memcpy(st, PK_QW(in, b), 16);
+    memcpy(cl, PK_QW(in, b + 1), 16);
+    memcpy(xyz, PK_QW(in, b + 2), 16);
+    Vtx v;
+    v.x = (float)((int32_t)(xyz[0] & 0xFFFF) - in->ox) / 16.0f + (0.5f - 1.0f / 64.0f);
+    v.y = (float)((int32_t)(xyz[1] & 0xFFFF) - in->oy) / 16.0f + (0.5f - 1.0f / 64.0f);
+    v.z = ff12_gpu_zf(in->xyz2 ? xyz[2] : (xyz[2] >> 4) & 0xFFFFFF, zpsm);
+    v.c[0] = (uint8_t)cl[0]; v.c[1] = (uint8_t)cl[1]; v.c[2] = (uint8_t)cl[2]; v.c[3] = (uint8_t)cl[3];
+    if (fst) { v.s = in->fs; v.t = in->ft; v.q = 1.0f; }
+    else { memcpy(&v.s, &st[0], 4); memcpy(&v.t, &st[1], 4); memcpy(&v.q, &st[2], 4); }
+    v.w = !wf ? w : in->xyz2 ? in->ff : (float)(uint8_t)(xyz[3] >> 4);
+    memcpy(o, &v, sizeof v);
+}
+int ff12_gpu_pk_run(uint32_t prim, int ctxt, const FF12PkIn *in, int *ndraw_out)
+{
+    static int dbg = -1;                           /* (the debug logs that read GsVertex: FF12_RCLOG, FF12_TRISDUMP;
+                                                      FF12_GPUBULK=0; FF12_TRISHIST and FF12_GPUIDX=0: no direct path) */
+    static int nodirect;
+    if (dbg < 0) {
+        const char *e = getenv("FF12_GPUBULK"), *x = getenv("FF12_GPUIDX");
+        dbg = (getenv("FF12_RCLOG") && atoi(getenv("FF12_RCLOG")) > 0) || (e && !strcmp(e, "0"));
+#ifndef HLE_VITA
+        dbg |= getenv("FF12_TRISDUMP") != NULL;
+#endif
+        nodirect = getenv("FF12_TRISHIST") != NULL || (x && !strcmp(x, "0"));
+    }
+    int nv = in->nv, type = (int)(prim & 7), ntri = type == 3 ? nv / 3 : nv - 2;
+    if (dbg || ntri <= 0 || nv > 1024 || type < 3 || type > 5 || (prim & (16 | 256)) == (16 | 256)) return 0;
+    if (ff12_e4rings != 0 || (ff12_uicull && gs_ui_kick) || ff12_gsp_skipped(prim, gs_regs.tex0[ctxt])) return 0;
+    int gp = ff12_gspath, pf = (gp & 4) != 0, pf2 = (gp & 8) != 0;
+    if (pf2) {                                     /* (bit 8: the first vertices' lines fetched during the key's work,
+                                                      the next tag's first lines too) */
+        uint32_t e = in->base + 3 * (uint32_t)(nv < 6 ? nv : 6);
+        for (uint32_t q = in->base; q < e; q += 2) __builtin_prefetch(PK_QW(in, q));
+        uint32_t nx = in->base + 3 * (uint32_t)nv;
+        __builtin_prefetch(PK_QW(in, nx));
+        __builtin_prefetch(PK_QW(in, nx + 2));
+    }
+    TrisRun r;
+    tris_key(&r, prim, ctxt, NULL, nv);            /* (rv_key, clamp_inside: TME + FST only; rv_cur stays 0) */
+    int zpsm = r.zpsm, fst = r.fst, wf = !ca_cur && gf_cur;
+    float w = ca_cur ? ca_w : 1.0f;
+    static uint8_t adc[1024];
+    int ndraw = ntri, any_adc = 0, scanned = 0;
+    /* --gspath bit 32: an IIP strip or list straight into the batch's memory - the ADC bits first (what is drawn, which
+       vertices it uses), then the vertices used converted into the batch with the box and extents as tris_bulk keeps
+       them (the same vertices, order, indices); else (a flat or fan run, a soft boundary, no room, the profile's
+       pixels) the vertices into cv and tris_bulk */
+    int direct = (gp & 32) && !nodirect && r.iip && (type == 3 || type == 4) && !sb_on;
+    if (direct) {
+        ndraw = 0;
+        scanned = 1;
+        for (int i = 0; i < nv; i++) {
+            uint32_t w3, b = in->base + 3 * (uint32_t)i;
+            if (pf2) { __builtin_prefetch(PK_QW(in, b + 24)); __builtin_prefetch(PK_QW(in, b + 26)); }
+            else if (pf) __builtin_prefetch(PK_QW(in, b + 12));
+            memcpy(&w3, PK_QW(in, b + 2) + 12, 4);
+            adc[i] = (uint8_t)((w3 >> 15) & 1);
+            any_adc |= adc[i];
+        }
+        for (int t = 0; t < ntri; t++) ndraw += !adc[type == 3 ? 3 * t + 2 : t + 2];
+        if (!ndraw) {                              /* (nothing drawn: no flush either - tris_bulk's return) */
+            *ndraw_out = 0;
+            ca_done();
+            if (ff12_gsp_act) {                    /* (its vertices counted: their x, y) */
+                for (int i = 0; i < nv; i++) pk_vtx(in, in->base + 3 * (uint32_t)i, zpsm, fst, wf, w, &cv[i]);
+                gsp_vtx(r.prim, ctxt, cv, nv, adc);
+            }
+            return 1;
+        }
+        int fl = !bkey_ok || nnv || !r.keq;
+        if (fl) {                                  /* (as tris_bulk: the batch changes at the first triangle) */
+            fr_gs(&r.k, 0);
+            ff12_gpu_flush();
+            fr_newkey();
+            bkey = r.k; bk_raw();
+            kc_eq = !memcmp(&kc, &bkey, sizeof kc);
+            r.keq = 1;
+            bkey_ok = 1;
+        }
+        if (nbi - sg_nbi + 3 * ndraw > BATCH_V) direct = 0;   /* (no room: tris_bulk, its flush made) */
+    }
+    if (!direct) {
+        Vtx *o = cv;
+        uint32_t b = in->base;
+        for (int i = 0; i < nv; i++, o++, b += 3) {
+            if (pf) __builtin_prefetch(PK_QW(in, b + 12));   /* (bit 4: 4 vertices ahead) */
+            if (pf2) { __builtin_prefetch(PK_QW(in, b + 24)); __builtin_prefetch(PK_QW(in, b + 26)); }   /* (bit 8) */
+            pk_vtx(in, b, zpsm, fst, wf, w, o);
+            if (!scanned) {
+                uint32_t w3;
+                memcpy(&w3, PK_QW(in, b + 2) + 12, 4);
+                adc[i] = (uint8_t)((w3 >> 15) & 1);
+                any_adc |= adc[i];
+            }
+        }
+        tris_bulk(&r, nv, any_adc ? adc : NULL);
+        if (any_adc) { ndraw = 0; for (int t = 0; t < ntri; t++) ndraw += !adc[type == 3 ? 3 * t + 2 : t + 2]; }
+        *ndraw_out = ndraw;
+        ca_done();
+        if (ff12_gsp_act) gsp_vtx(r.prim, ctxt, cv, nv, any_adc ? adc : NULL);
+        return 1;
+    }
+    /* direct: the used vertices (a strip's: of a triangle drawn; a list's: of its triangles drawn) */
+    float x0 = bb_x0, y0 = bb_y0, x1 = bb_x1, y1 = bb_y1;
+    float s0 = ex_s0, s1 = ex_s1, t0 = ex_t0, t1 = ex_t1;
+    int tme = (prim & 16) != 0, gsp = ff12_gsp_act, nu = 0;
+    Vtx *o = &bv[nbv];
+    uint16_t *ix = &bi[nbi];
+    uint16_t base = (uint16_t)nbv;
+    static uint16_t re[1024];
+    int lim = type == 3 ? 3 * ntri : nv;
+    for (int i = 0; i < lim; i++) {
+        uint32_t b = in->base + 3 * (uint32_t)i;   /* (its lines fetched by the ADC pass) */
+        int used = type == 3 ? !adc[3 * (i / 3) + 2]
+                             : (i >= 2 && !adc[i]) || (i + 1 >= 2 && i + 1 < nv && !adc[i + 1]) || (i + 2 < nv && !adc[i + 2]);
+        if (!used) continue;
+        Vtx v;
+        pk_vtx(in, b, zpsm, fst, wf, w, &v);
+        if (v.x < x0) x0 = v.x;
+        if (v.x > x1) x1 = v.x;
+        if (v.y < y0) y0 = v.y;
+        if (v.y > y1) y1 = v.y;
+        if (tme) {
+            float es = v.s, et = v.t;
+            if (!fst) { float q = v.q != 0.0f ? v.q : 1.0f; es = es / q; et = et / q; }
+            if (es < s0) s0 = es;
+            if (et < t0) t0 = et;
+            if (es > s1) s1 = es;
+            if (et > t1) t1 = et;
+        }
+        if (gsp) { cv[i].x = v.x; cv[i].y = v.y; }   /* (the profile's pixels) */
+        memcpy(o + nu, &v, sizeof v);
+        re[i] = (uint16_t)(base + nu);
+        nu++;
+    }
+    if (tme) { ex_s0 = s0; ex_s1 = s1; ex_t0 = t0; ex_t1 = t1; }
+    if (type == 4)
+        for (int t = 0, k = 0; t < ntri; t++) {
+            if (adc[t + 2]) continue;
+            ix[k++] = re[t];
+            ix[k++] = re[t + 1];
+            ix[k++] = re[t + 2];
+        }
+    else
+        for (int i = 0; i < 3 * ndraw; i++) ix[i] = (uint16_t)(nbv + i);   /* (a list: its triangles' vertices in turn) */
+    nbi += 3 * ndraw;
+    nbv += nu;
+    if (type == 4) bseq = 0;                       /* (tris_bulk: a strip's shared indices; a list keeps bseq) */
+    stat_draws += (uint64_t)ndraw;
+    bb_x0 = x0; bb_y0 = y0; bb_x1 = x1; bb_y1 = y1;
+    *ndraw_out = ndraw;
+    ca_done();
+    if (gsp) gsp_vtx(r.prim, ctxt, cv, nv, any_adc ? adc : NULL);
+    return 1;
 }
 
 /* triangles in clip space, for the GPU to clip (a native render mode's triangles that cross the guard band: the PS2

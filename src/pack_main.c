@@ -1735,6 +1735,7 @@ static void ff12_config(void)
         cfg_o(ff12_texsnap, "FF12_TEXSNAP", FF12_DEF_TEXSNAP), ff12_texgen_on(), ff12_bcext, ff12_ncsp, ff12_nat_on, gs_eff, gs_from, cu_eff,
         (ff12_gpu_texfilt_on(), ff12_texfilt), ff12_nfx_mode(), ff12_e4rec_on(), ff12_tf4_on());
     { extern int ff12_fog; LOG("CONFIG: fog=%d\n", ff12_fog); }
+    { extern int ff12_gspath; extern int ff12_gspath_on(void); ff12_gspath_on(); LOG("CONFIG: gspath=%d (PACKED vertex triples straight into the GPU batch)\n", ff12_gspath); }
 }
 #ifdef HLE_VITA
 /* the core's Vita options this game defaults (defaults reset 2026-10-23; args.txt overrides them: --paced 0,
@@ -1767,6 +1768,7 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     if (!strcmp(argv[*i], "--n2b4") && *i + 1 < argc) { extern int ff12_n2b4_opt; ff12_n2b4_opt = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--e4rec") && *i + 1 < argc) { extern int ff12_e4rec; ff12_e4rec = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--texloop") && *i + 1 < argc) { extern int ff12_texloop; ff12_texloop = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--gspath") && *i + 1 < argc) { extern int ff12_gspath; ff12_gspath = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--nfx") && *i + 1 < argc) { extern int ff12_nfx_opt; ff12_nfx_opt = atoi(argv[++*i]); return 1; }
     /* --v1bench N / --v1benchmask M / --v1benchfrom F (debug, vu1split): VU1 program forms timed in game (ff12_v1bench.c) */
     if (!strcmp(argv[*i], "--v1bench") && *i + 1 < argc) { extern int ff12_v1bench_opt; ff12_v1bench_opt = atoi(argv[++*i]); return 1; }

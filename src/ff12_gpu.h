@@ -33,6 +33,23 @@ int ff12_gpu_copy(uint32_t sbp, uint32_t sbw, int spsm, int sx, int sy, uint32_t
                   int dy, int w, int h);
 void ff12_gpu_trx_done(void);
 void ff12_gpu_tris(uint32_t prim, int ctxt, const GsVertex *v, int nv, const uint8_t *adc);
+/* --gspath N (gspath 2026-11-05; ff12_gs.c gif_pk_triples): a PACKED tag's vertex triples (ST RGBAQ XYZF2 / XYZ2, nv
+   of them from quadword base of mem, wrapping at 1024) go straight into the GPU run - no GsVertex between: the same Vtx,
+   key, batch and profile as ff12_gpu_tris over the GsVertex run gs_native_tris would make (bits: ff12_gs.c). 1 = taken
+   (*ndraw: its triangles drawn); 0 = not (before anything is done: its key would read its vertices (TME + FST), or
+   --e4rings, --uicull's UI kicks, --gspskip, a debug log wants GsVertex): the caller's GsVertex path */
+extern int ff12_gspath;
+typedef struct { const uint8_t *mem; uint32_t base; int nv, xyz2; int32_t ox, oy; float fs, ft, ff; } FF12PkIn;
+int ff12_gpu_pk_run(uint32_t prim, int ctxt, const FF12PkIn *in, int *ndraw);
+/* a GS Z as the GPU's depth (zpsm: ZBUF's PSM | 0x30: 49 Z24, 50 Z16, 58 Z16S, else Z32) */
+static inline float ff12_gpu_zf(uint32_t z, int zpsm)
+{
+    switch (zpsm) {
+    case 49: return (float)(z > 0xFFFFFFu ? 0xFFFFFFu : z) / 16777216.0f;
+    case 50: case 58: return (float)(z > 0xFFFFu ? 0xFFFFu : z) / 65536.0f;
+    default: return (float)((double)z / 4294967296.0);
+    }
+}
 void ff12_gpu_tris_h(uint32_t prim, int ctxt, const GsHVertex *v, int nv);
 void ff12_gpu_native_tris(uint32_t prim, int ctxt, const BeNative *u, const VtxN *v, int nv);
 int ff12_gpu_native_ok(void);

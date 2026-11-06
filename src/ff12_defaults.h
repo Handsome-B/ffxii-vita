@@ -345,5 +345,10 @@
 #else
 #define FF12_DEF_DMAIMG       0
 #endif
+/* --gspath N FF12_GSPATH (gspath 2026-11-05, ff12_gs.c gif_pk_triples, ff12_gpu.c ff12_gpu_pk_run): PATH1 PACKED
+   tags of ST RGBAQ XYZF2 / XYZ2 triples read straight into the GPU batch's vertices (no GsVertex between), the ring's
+   data prefetched. Bits 1 on, 4 + 8 prefetch, 32 straight into the batch memory (16: debug timing). Exact (qc). 0: as
+   before */
+#define FF12_DEF_GSPATH       0
 
 #endif

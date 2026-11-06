@@ -210,6 +210,7 @@ static void dl_trx(void)
 }
 #else
 #define dl_draw(p, c, v, n, np) ((void)0)
+#define dl_on() 0
 #define dl_trx() ((void)0)
 #define dl_clut(v) ((void)0)
 #define dl_poke() ((void)0)
@@ -4251,6 +4252,101 @@ void gs_texloop_report(void)
 #endif
 }
 
+/* --gspath N (gspath 2026-11-05; default ff12_defaults.h): a PACKED tag of vertex triples - ST RGBAQ XYZF2 (or ST
+   RGBAQ XYZ2), the same in every loop (one or more a loop: nv vertices from quadword base) - for triangles goes straight
+   into the GPU run (ff12_gpu_pk_run reads the quadwords) instead of GsVertex that ff12_gpu_tris then converts: the same
+   Vtx (converted as gpu_tris_ converts the GsVertex gif_fast_tris / gif_fast_any build), key, batch, counts and
+   profile; the GS queue and registers left as gs_native_tris leaves them (setxyz: gif_fast_any's XYZ too). 0: not
+   taken (no GPU, a debug log on, the GPU side's own conditions): the caller's GsVertex path. Bits: 1 on; 4 prefetch 4
+   vertices ahead; 8 prefetch the first vertices during the key's work, 8 vertices ahead and the next tag (the ring's
+   data come from DRAM: device g9 water, read + convert 654 -> 385 (4) -> 304 ns a vertex (4 + 8)); 32 IIP strips and
+   lists written straight into the batch's memory with their box and extents, no cv copy; 16 (debug) the GS-thread time
+   per vertex (GSPATH split lines). Exact by construction; qc. */
+uint64_t ff12_split_now(void);                     /* (pack_main.c: CLOCK_MONOTONIC ns) */
+int ff12_gspath_on(void)
+{
+    if (ff12_gspath < 0) { const char *e = getenv("FF12_GSPATH"); ff12_gspath = e ? atoi(e) : FF12_DEF_GSPATH; }
+    return ff12_gspath & 1;
+}
+static void pk_gsv(const uint8_t *mem, uint32_t b, int xyz2, int32_t ox, int32_t oy, GsVertex *g)   /* one as GsVertex */
+{
+    uint32_t st[4], c[4], xyz[4];
+    memcpy(st, mem + 16 * (b & 0x3FF), 16);
+    memcpy(c, mem + 16 * ((b + 1) & 0x3FF), 16);
+    memcpy(xyz, mem + 16 * ((b + 2) & 0x3FF), 16);
+    memcpy(&g->s, &st[0], 4);
+    memcpy(&g->t, &st[1], 4);
+    memcpy(&g->q, &st[2], 4);
+    g->r = (uint8_t)c[0]; g->g = (uint8_t)c[1]; g->b = (uint8_t)c[2]; g->a = (uint8_t)c[3];
+    g->x = (int32_t)(xyz[0] & 0xFFFF) - ox;
+    g->y = (int32_t)(xyz[1] & 0xFFFF) - oy;
+    if (xyz2) { g->z = xyz[2]; g->f = (uint8_t)gs_regs.fog; }
+    else { g->z = (xyz[2] >> 4) & 0xFFFFFF; g->f = (uint8_t)(xyz[3] >> 4); }
+    g->u = (uint16_t)(gs_regs.uv & 0x3FFF); g->v = (uint16_t)((gs_regs.uv >> 16) & 0x3FFF);
+}
+static int gif_pk_triples(const uint8_t *mem, uint32_t base, int nv, int xyz2, uint64_t prim, int pre, int setxyz)
+{
+    if (!ff12_gpu_on || nv <= 0 || nv > 1024 || dl_on()) return 0;
+    GS_UI_SETTLE();                                /* (as gs_native_tris: first) */
+    uint64_t p = pre ? prim : gs_regs.prim;        /* (gs_native_tris: PRIM written first; the queue is empty) */
+    int ctxt = (gs_regs.prmodecont & 1) ? (int)((p >> 9) & 1) : (int)((gs_regs.prmode >> 9) & 1);
+    uint32_t type = (uint32_t)p & 7;
+    uint32_t attr = (gs_regs.prmodecont & 1) ? (uint32_t)p : (((uint32_t)gs_regs.prmode & ~7u) | type);
+    int ntri = type == 3 ? nv / 3 : nv - 2;
+    if (ntri <= 0) return 0;
+    if (pre) gs_regs.prim = prim;
+    vn = 0;
+    int32_t ox = (int32_t)(gs_regs.xyoffset[ctxt] & 0xFFFF), oy = (int32_t)((gs_regs.xyoffset[ctxt] >> 32) & 0xFFFF);
+    int spl = (ff12_gspath & 16) != 0, ndraw = 0;
+    uint64_t t0 = spl ? ff12_split_now() : 0, t1 = 0;
+    {
+        PZ_SCOPE(gsdraw);
+        FF12PkIn in = {mem, base, nv, xyz2, ox, oy, (float)(uint16_t)(gs_regs.uv & 0x3FFF) / 16.0f,
+                       (float)(uint16_t)((gs_regs.uv >> 16) & 0x3FFF) / 16.0f, (float)(uint8_t)gs_regs.fog};
+        if (!ff12_gpu_pk_run(attr | type, ctxt, &in, &ndraw)) return 0;
+        dl_draw(attr | type, ctxt, NULL, nv, ntri);   /* (no log: its pending record flushed) */
+        if (spl) t1 = ff12_split_now();
+    }
+    gs_stats[0] += (uint64_t)ndraw;
+    GsVertex l;                                    /* the queue and registers as gs_native_tris leaves them */
+    if (type == 3) {
+        vn = nv % 3;
+        for (int i = 0; i < vn; i++) pk_gsv(mem, base + 3 * (uint32_t)(nv - vn + i), xyz2, ox, oy, &vq[i]);
+    } else {
+        pk_gsv(mem, base + 3 * (uint32_t)(type == 5 ? 0 : nv - 2), xyz2, ox, oy, &vq[0]);
+        pk_gsv(mem, base + 3 * (uint32_t)(nv - 1), xyz2, ox, oy, &vq[1]);
+        vn = 2;
+    }
+    pk_gsv(mem, base + 3 * (uint32_t)(nv - 1), xyz2, ox, oy, &l);
+    union { float f; uint32_t u; } fs_, ft_, fq_;
+    fs_.f = l.s; ft_.f = l.t; fq_.f = l.q;
+    gs_regs.st = fs_.u | (uint64_t)ft_.u << 32;
+    gs_regs.rgbaq = l.r | (uint64_t)l.g << 8 | (uint64_t)l.b << 16 | (uint64_t)l.a << 24 | (uint64_t)fq_.u << 32;
+    gs_regs.fog = l.f;
+    memcpy(&gs_regs.q, &fq_.f, 4);
+    if (setxyz) {                                  /* (gif_fast_any: XYZ as the last vertex's) */
+        uint32_t xyz[4];
+        memcpy(xyz, mem + 16 * ((base + 3 * (uint32_t)(nv - 1) + 2) & 0x3FF), 16);
+        gs_xyz_cur = (uint64_t)(xyz[0] & 0xFFFF) | ((uint64_t)(xyz[1] & 0xFFFF) << 16);
+        gs_z_cur = l.z;
+    }
+    gs_stats[1]++;
+    if (spl) {                                     /* (--gspath bit 16, debug: the run's time by stage) */
+        static uint64_t sp[4], spf;
+        uint64_t t2 = ff12_split_now();
+        sp[0]++; sp[1] += (uint64_t)nv; sp[2] += t1 - t0; sp[3] += t2 - t1;
+        if (hle_frame >= spf + 600) {
+            spf = hle_frame;
+            LOG("GSPATH split f%llu: runs %llu, vertices %llu, ns per vertex: the GPU run %.1f, queue + registers %.1f "
+                "(ns per run %.0f %.0f)\n", (unsigned long long)hle_frame, (unsigned long long)sp[0],
+                (unsigned long long)sp[1], (double)sp[2] / (double)sp[1], (double)sp[3] / (double)sp[1],
+                (double)sp[2] / (double)sp[0], (double)sp[3] / (double)sp[0]);
+            memset(sp, 0, sizeof sp);
+        }
+    }
+    return 1;
+}
+
 /* PATH1 fast path, any packed layout of ST / RGBAQ / UV / XYZF2 / XYZ2 (one or more XYZ a loop) for triangles: the
    registers as gif_qword would set them, a vertex at each XYZ (as vertex_kick builds it), drawn as one run; the GS
    registers are left as the general path leaves them. 0 = not such a tag (FF12_GIFFAST=1: only ST RGBAQ XYZF2).
@@ -4275,6 +4371,14 @@ static int gif_fast_any(const uint8_t *mem, uint32_t *qw, uint64_t lo, uint64_t 
     uint32_t type = (uint32_t)prim & 7;
     if (type < 3 || type > 5 || (!pre && vn != 0)) return 0;
     if (ntex) return gif_fast_tex(mem, qw, nloop, nreg, rl, pre, prim);
+    if (nreg % 3 == 0 && ff12_gspath_on()) {       /* (--gspath: vertex triples) */
+        int ok = 1, x2 = rl[2] == 5;
+        for (uint32_t j = 0; j < nreg && ok; j += 3) ok = rl[j] == 2 && rl[j + 1] == 1 && rl[j + 2] == (x2 ? 5 : 4);
+        if (ok && gif_pk_triples(mem, *qw + 1, (int)(nloop * nreg / 3), x2, prim, (int)pre, 1)) {
+            *qw += 1 + nloop * nreg;
+            return 1;
+        }
+    }
     int ctxt = (gs_regs.prmodecont & 1) ? (int)((prim >> 9) & 1) : (int)((gs_regs.prmode >> 9) & 1);
     int32_t ox = (int32_t)(gs_regs.xyoffset[ctxt] & 0xFFFF), oy = (int32_t)((gs_regs.xyoffset[ctxt] >> 32) & 0xFFFF);
     static GsVertex gv[1024];
@@ -4469,6 +4573,10 @@ static int gif_fast_tris(const uint8_t *mem, uint32_t *qw)
     uint64_t prim = pre ? (lo >> 47) & 0x7FF : gs_regs.prim;
     uint32_t type = (uint32_t)prim & 7;
     if (type < 3 || type > 5 || (!pre && vn != 0)) return 0;
+    if (ff12_gspath_on() && gif_pk_triples(mem, *qw + 1, (int)nloop, xyz2, prim, (int)pre, 0)) {   /* (--gspath) */
+        *qw += 1 + 3 * nloop;
+        return 1;
+    }
     int ctxt = (gs_regs.prmodecont & 1) ? (int)((prim >> 9) & 1) : (int)((gs_regs.prmode >> 9) & 1);
     int32_t ox = (int32_t)(gs_regs.xyoffset[ctxt] & 0xFFFF), oy = (int32_t)((gs_regs.xyoffset[ctxt] >> 32) & 0xFFFF);
     static GsVertex gv[1024];
