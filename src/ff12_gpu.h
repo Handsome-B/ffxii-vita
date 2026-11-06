@@ -39,7 +39,9 @@ void ff12_gpu_tris(uint32_t prim, int ctxt, const GsVertex *v, int nv, const uin
    (*ndraw: its triangles drawn); 0 = not (before anything is done: its key would read its vertices (TME + FST), or
    --e4rings, --uicull's UI kicks, --gspskip, a debug log wants GsVertex): the caller's GsVertex path */
 extern int ff12_gspath;
-typedef struct { const uint8_t *mem; uint32_t base; int nv, xyz2; int32_t ox, oy; float fs, ft, ff; } FF12PkIn;
+/* --ring2 (ring2 2026-11-06): cv set - the tag's vertices compact (ff12_gs.c gs_p1c_pack: 24 bytes each - S T Q floats,
+   R G B A bytes, X | Y << 16, Z (XYZ2) or Z24 | F << 24 (XYZF2)), cadc their ADC bits (a byte each); mem / base unused */
+typedef struct { const uint8_t *mem; uint32_t base; int nv, xyz2; int32_t ox, oy; float fs, ft, ff; const uint8_t *cv, *cadc; } FF12PkIn;
 int ff12_gpu_pk_run(uint32_t prim, int ctxt, const FF12PkIn *in, int *ndraw);
 /* a GS Z as the GPU's depth (zpsm: ZBUF's PSM | 0x30: 49 Z24, 50 Z16, 58 Z16S, else Z32) */
 static inline float ff12_gpu_zf(uint32_t z, int zpsm)

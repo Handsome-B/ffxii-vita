@@ -4268,6 +4268,150 @@ int ff12_gspath_on(void)
     if (ff12_gspath < 0) { const char *e = getenv("FF12_GSPATH"); ff12_gspath = e ? atoi(e) : FF12_DEF_GSPATH; }
     return ff12_gspath & 1;
 }
+/* --ring2 N (ring2 2026-11-06; default ff12_defaults.h): PATH1 packets travel from the VIF1 thread to the GS thread with
+   their vertex-triple tags compact (gs_p1c_pack: 24 bytes + an ADC byte a vertex instead of 48; the bits the GS reads,
+   no others), gs_path1_kick_c takes them. A compact tag goes to gif_fast_tris as the original would, with p1c set: the
+   --gspath run reads the compact vertices; any other way (a decline, the GsVertex paths, gif_qword) has the tag's data
+   expanded back first (p1c_need: quadwords whose every bit the GS model reads are the original's, the bits it ignores
+   zero). Bit 1 on; 8 (Vita) packed in a cached buffer, then copied into the ring; 2 / 4 (Vita) ring 2 of 1 / 2 MB.
+   Exact: qc. */
+int ff12_ring2 = -1;
+int ff12_ring2_on(void)
+{
+    if (ff12_ring2 < 0) { const char *e = getenv("FF12_RING2"); ff12_ring2 = e ? atoi(e) : FF12_DEF_RING2; }
+    return ff12_ring2 & 1;
+}
+static uint8_t p1c_scr[16 * 1024] __attribute__((aligned(64)));   /* a compact tag as GIF data: its tag at quadword 0 */
+static struct { const uint8_t *v, *adc; uint32_t nq; int x2, on, exp; } p1c;
+uint64_t gs_p1c_st[6];                             /* tags compact, expanded; vertices compact; bytes before; packets
+                                                      packed; bytes after (the producer's counts read as they are) */
+static void p1c_need(void)
+{
+    if (!p1c.on || p1c.exp) return;
+    p1c.exp = 1;
+    gs_p1c_st[1]++;
+    uint32_t nv = p1c.nq / 3;
+    for (uint32_t k = 0; k < nv; k++) {
+        uint32_t c[6], q[12];
+        memcpy(c, p1c.v + 24 * k, 24);
+        uint32_t a = (uint32_t)p1c.adc[k] << 15;
+        q[0] = c[0]; q[1] = c[1]; q[2] = c[2]; q[3] = 0;
+        q[4] = c[3] & 255; q[5] = (c[3] >> 8) & 255; q[6] = (c[3] >> 16) & 255; q[7] = c[3] >> 24;
+        q[8] = c[4] & 0xFFFF; q[9] = c[4] >> 16;
+        if (p1c.x2) { q[10] = c[5]; q[11] = a; }
+        else { q[10] = (c[5] & 0xFFFFFF) << 4; q[11] = (c[5] >> 24) << 4 | a; }
+        memcpy(p1c_scr + 16 * (1 + 3 * k), q, 48);
+    }
+}
+#define P1C_PAD(n) (((n) + 15u) & ~15u)
+/* the GIF tag at t: a vertex-triple tag gs_p1c_pack makes compact (PACKED, all ST RGBAQ XYZF2 or all ST RGBAQ XYZ2, its
+   data in one packet) */
+static int p1c_tag_ok(uint64_t lo, uint64_t hi)
+{
+    uint32_t nloop = (uint32_t)(lo & 0x7FFF), nreg = (uint32_t)(lo >> 60) & 15;
+    if (!nreg) nreg = 16;
+    if (!nloop || ((lo >> 58) & 3) || nreg % 3 || nloop * nreg > 1023) return 0;
+    uint32_t x = (uint32_t)(hi >> 8) & 15;
+    if (x != 4 && x != 5) return 0;
+    for (uint32_t j = 0; j < nreg; j += 3)
+        if (((hi >> (4 * j)) & 0xFFF) != (0x012u | x << 8)) return 0;
+    return 1;
+}
+/* the PATH1 packet at quadword qw of VU1 memory (as ff12_gsq_path1 walks it): its quadwords (*n), 1: it has tags to
+   make compact (none with bit 16 set - the compact mark - and within 1024 quadwords) */
+int gs_p1c_scan(const uint8_t *vu1mem, uint32_t qw, uint32_t *n_out)
+{
+    uint32_t n = 0;
+    int cand = 0, bad = 0;
+    for (int guard = 0; guard < 1024 && n < 1024; guard++) {
+        uint64_t t, h;
+        memcpy(&t, vu1mem + 16 * ((qw + n) & 0x3FF), 8);
+        memcpy(&h, vu1mem + 16 * ((qw + n) & 0x3FF) + 8, 8);
+        uint32_t nloop = (uint32_t)(t & 0x7FFF), eop = (uint32_t)(t >> 15) & 1, flg = (uint32_t)(t >> 58) & 3;
+        uint32_t nreg = (uint32_t)(t >> 60) & 15;
+        if (!nreg) nreg = 16;
+        uint32_t data = flg == 0 ? nloop * nreg : flg == 1 ? (nloop * nreg + 1) / 2 : nloop;
+        bad |= (int)((t >> 16) & 1);
+        cand |= p1c_tag_ok(t, h);
+        n += 1 + data;
+        if (eop) break;
+    }
+    if (n > 1024) { n = 1024; bad = 1; }
+    *n_out = n;
+    return cand && !bad;
+}
+/* the packet (n quadwords from qw, gs_p1c_scan) into o, its vertex-triple tags compact - the tag (bit 16 set), the ADC
+   bytes (padded to 16), the vertices (24 bytes each, padded to 16); other tags as they are. The bytes written (at most
+   16 n) */
+uint32_t gs_p1c_pack(const uint8_t *vu1mem, uint32_t qw, uint32_t n, uint8_t *o)
+{
+    uint8_t *o0 = o;
+    uint32_t i = 0;
+    gs_p1c_st[4]++;
+    while (i < n) {
+        uint64_t t, h;
+        const uint8_t *tq = vu1mem + 16 * ((qw + i) & 0x3FF);
+        memcpy(&t, tq, 8);
+        memcpy(&h, tq + 8, 8);
+        uint32_t nloop = (uint32_t)(t & 0x7FFF), eop = (uint32_t)(t >> 15) & 1, flg = (uint32_t)(t >> 58) & 3;
+        uint32_t nreg = (uint32_t)(t >> 60) & 15;
+        if (!nreg) nreg = 16;
+        uint32_t data = flg == 0 ? nloop * nreg : flg == 1 ? (nloop * nreg + 1) / 2 : nloop;
+        if (i + 1 + data <= n && p1c_tag_ok(t, h)) {
+            uint32_t nv = nloop * nreg / 3, x2 = ((h >> 8) & 15) == 5;
+            uint64_t tm = t | 1ull << 16;
+            memcpy(o, &tm, 8);
+            memcpy(o + 8, &h, 8);
+            uint8_t *ad = o + 16, *cv = ad + P1C_PAD(nv);
+            uint32_t b = qw + i + 1;
+            if ((b & 0x3FF) + 3 * nv <= 1024) {    /* (no wrap: straight through VU1 memory) */
+                const uint8_t *p = vu1mem + 16 * (b & 0x3FF);
+                uint8_t *d = cv;
+#define P1C_LD(o) ({ uint32_t v_; memcpy(&v_, p + (o), 4); v_; })   /* (word loads and stores, no stack copies) */
+#define P1C_ST(o, v) do { uint32_t v_ = (v); memcpy(d + (o), &v_, 4); } while (0)
+                for (uint32_t k = 0; k < nv; k++, p += 48, d += 24) {
+                    uint32_t z = P1C_LD(40), f = P1C_LD(44);
+                    P1C_ST(0, P1C_LD(0));
+                    P1C_ST(4, P1C_LD(4));
+                    P1C_ST(8, P1C_LD(8));
+                    P1C_ST(12, (P1C_LD(16) & 255) | (P1C_LD(20) & 255) << 8 | (P1C_LD(24) & 255) << 16 | P1C_LD(28) << 24);
+                    P1C_ST(16, (P1C_LD(32) & 0xFFFF) | P1C_LD(36) << 16);
+                    P1C_ST(20, x2 ? z : ((z >> 4) & 0xFFFFFF) | ((f >> 4) & 0xFF) << 24);
+                    ad[k] = (uint8_t)((f >> 15) & 1);
+                }
+#undef P1C_LD
+#undef P1C_ST
+                b = ~0u;                           /* (the general loop below skipped) */
+            }
+            for (uint32_t k = 0; b != ~0u && k < nv; k++, b += 3) {
+                uint32_t st[4], c[4], xyz[4], w[6];
+                memcpy(st, vu1mem + 16 * (b & 0x3FF), 16);
+                memcpy(c, vu1mem + 16 * ((b + 1) & 0x3FF), 16);
+                memcpy(xyz, vu1mem + 16 * ((b + 2) & 0x3FF), 16);
+                w[0] = st[0]; w[1] = st[1]; w[2] = st[2];
+                w[3] = (c[0] & 255) | (c[1] & 255) << 8 | (c[2] & 255) << 16 | c[3] << 24;
+                w[4] = (xyz[0] & 0xFFFF) | xyz[1] << 16;
+                w[5] = x2 ? xyz[2] : ((xyz[2] >> 4) & 0xFFFFFF) | ((xyz[3] >> 4) & 0xFF) << 24;
+                ad[k] = (uint8_t)((xyz[3] >> 15) & 1);
+                memcpy(cv + 24 * k, w, 24);
+            }
+            for (uint32_t k = nv; k < P1C_PAD(nv); k++) ad[k] = 0;
+            o = cv + P1C_PAD(24 * nv);
+            gs_p1c_st[0]++;
+            gs_p1c_st[2] += nv;
+        } else {
+            uint32_t m = 1 + data, s = (qw + i) & 0x3FF, first = 1024 - s < m ? 1024 - s : m;
+            memcpy(o, vu1mem + 16 * s, 16 * (size_t)first);
+            if (first < m) memcpy(o + 16 * first, vu1mem, 16 * (size_t)(m - first));
+            o += 16 * m;
+        }
+        i += 1 + data;
+        if (eop) break;
+    }
+    gs_p1c_st[3] += 16 * (uint64_t)n;
+    gs_p1c_st[5] += (uint64_t)(o - o0);
+    return (uint32_t)(o - o0);
+}
 static void pk_gsv(const uint8_t *mem, uint32_t b, int xyz2, int32_t ox, int32_t oy, GsVertex *g)   /* one as GsVertex */
 {
     uint32_t st[4], c[4], xyz[4];
@@ -4282,6 +4426,22 @@ static void pk_gsv(const uint8_t *mem, uint32_t b, int xyz2, int32_t ox, int32_t
     g->y = (int32_t)(xyz[1] & 0xFFFF) - oy;
     if (xyz2) { g->z = xyz[2]; g->f = (uint8_t)gs_regs.fog; }
     else { g->z = (xyz[2] >> 4) & 0xFFFFFF; g->f = (uint8_t)(xyz[3] >> 4); }
+    g->u = (uint16_t)(gs_regs.uv & 0x3FFF); g->v = (uint16_t)((gs_regs.uv >> 16) & 0x3FFF);
+}
+/* vertex i of the tag as GsVertex (from quadword base, or --ring2's compact vertices) */
+static void pk_gsvi(const uint8_t *mem, uint32_t base, int i, int xyz2, int32_t ox, int32_t oy, GsVertex *g)
+{
+    if (!p1c.on) { pk_gsv(mem, base + 3 * (uint32_t)i, xyz2, ox, oy, g); return; }
+    uint32_t c[6];
+    memcpy(c, p1c.v + 24 * (uint32_t)i, 24);
+    memcpy(&g->s, &c[0], 4);
+    memcpy(&g->t, &c[1], 4);
+    memcpy(&g->q, &c[2], 4);
+    g->r = (uint8_t)c[3]; g->g = (uint8_t)(c[3] >> 8); g->b = (uint8_t)(c[3] >> 16); g->a = (uint8_t)(c[3] >> 24);
+    g->x = (int32_t)(c[4] & 0xFFFF) - ox;
+    g->y = (int32_t)(c[4] >> 16) - oy;
+    if (xyz2) { g->z = c[5]; g->f = (uint8_t)gs_regs.fog; }
+    else { g->z = c[5] & 0xFFFFFF; g->f = (uint8_t)(c[5] >> 24); }
     g->u = (uint16_t)(gs_regs.uv & 0x3FFF); g->v = (uint16_t)((gs_regs.uv >> 16) & 0x3FFF);
 }
 static int gif_pk_triples(const uint8_t *mem, uint32_t base, int nv, int xyz2, uint64_t prim, int pre, int setxyz)
@@ -4302,7 +4462,8 @@ static int gif_pk_triples(const uint8_t *mem, uint32_t base, int nv, int xyz2, u
     {
         PZ_SCOPE(gsdraw);
         FF12PkIn in = {mem, base, nv, xyz2, ox, oy, (float)(uint16_t)(gs_regs.uv & 0x3FFF) / 16.0f,
-                       (float)(uint16_t)((gs_regs.uv >> 16) & 0x3FFF) / 16.0f, (float)(uint8_t)gs_regs.fog};
+                       (float)(uint16_t)((gs_regs.uv >> 16) & 0x3FFF) / 16.0f, (float)(uint8_t)gs_regs.fog,
+                       p1c.on ? p1c.v : NULL, p1c.on ? p1c.adc : NULL};
         if (!ff12_gpu_pk_run(attr | type, ctxt, &in, &ndraw)) return 0;
         dl_draw(attr | type, ctxt, NULL, nv, ntri);   /* (no log: its pending record flushed) */
         if (spl) t1 = ff12_split_now();
@@ -4311,13 +4472,13 @@ static int gif_pk_triples(const uint8_t *mem, uint32_t base, int nv, int xyz2, u
     GsVertex l;                                    /* the queue and registers as gs_native_tris leaves them */
     if (type == 3) {
         vn = nv % 3;
-        for (int i = 0; i < vn; i++) pk_gsv(mem, base + 3 * (uint32_t)(nv - vn + i), xyz2, ox, oy, &vq[i]);
+        for (int i = 0; i < vn; i++) pk_gsvi(mem, base, nv - vn + i, xyz2, ox, oy, &vq[i]);
     } else {
-        pk_gsv(mem, base + 3 * (uint32_t)(type == 5 ? 0 : nv - 2), xyz2, ox, oy, &vq[0]);
-        pk_gsv(mem, base + 3 * (uint32_t)(nv - 1), xyz2, ox, oy, &vq[1]);
+        pk_gsvi(mem, base, type == 5 ? 0 : nv - 2, xyz2, ox, oy, &vq[0]);
+        pk_gsvi(mem, base, nv - 1, xyz2, ox, oy, &vq[1]);
         vn = 2;
     }
-    pk_gsv(mem, base + 3 * (uint32_t)(nv - 1), xyz2, ox, oy, &l);
+    pk_gsvi(mem, base, nv - 1, xyz2, ox, oy, &l);
     union { float f; uint32_t u; } fs_, ft_, fq_;
     fs_.f = l.s; ft_.f = l.t; fq_.f = l.q;
     gs_regs.st = fs_.u | (uint64_t)ft_.u << 32;
@@ -4326,7 +4487,8 @@ static int gif_pk_triples(const uint8_t *mem, uint32_t base, int nv, int xyz2, u
     memcpy(&gs_regs.q, &fq_.f, 4);
     if (setxyz) {                                  /* (gif_fast_any: XYZ as the last vertex's) */
         uint32_t xyz[4];
-        memcpy(xyz, mem + 16 * ((base + 3 * (uint32_t)(nv - 1) + 2) & 0x3FF), 16);
+        if (p1c.on) { uint32_t xy; memcpy(&xy, p1c.v + 24 * (uint32_t)(nv - 1) + 16, 4); xyz[0] = xy & 0xFFFF; xyz[1] = xy >> 16; }
+        else memcpy(xyz, mem + 16 * ((base + 3 * (uint32_t)(nv - 1) + 2) & 0x3FF), 16);
         gs_xyz_cur = (uint64_t)(xyz[0] & 0xFFFF) | ((uint64_t)(xyz[1] & 0xFFFF) << 16);
         gs_z_cur = l.z;
     }
@@ -4379,6 +4541,7 @@ static int gif_fast_any(const uint8_t *mem, uint32_t *qw, uint64_t lo, uint64_t 
             return 1;
         }
     }
+    p1c_need();                                    /* (--ring2: a compact tag's data as GIF data from here) */
     int ctxt = (gs_regs.prmodecont & 1) ? (int)((prim >> 9) & 1) : (int)((gs_regs.prmode >> 9) & 1);
     int32_t ox = (int32_t)(gs_regs.xyoffset[ctxt] & 0xFFFF), oy = (int32_t)((gs_regs.xyoffset[ctxt] >> 32) & 0xFFFF);
     static GsVertex gv[1024];
@@ -4577,6 +4740,7 @@ static int gif_fast_tris(const uint8_t *mem, uint32_t *qw)
         *qw += 1 + 3 * nloop;
         return 1;
     }
+    p1c_need();                                    /* (--ring2: a compact tag's data as GIF data from here) */
     int ctxt = (gs_regs.prmodecont & 1) ? (int)((prim >> 9) & 1) : (int)((gs_regs.prmode >> 9) & 1);
     int32_t ox = (int32_t)(gs_regs.xyoffset[ctxt] & 0xFFFF), oy = (int32_t)((gs_regs.xyoffset[ctxt] >> 32) & 0xFFFF);
     static GsVertex gv[1024];
@@ -5024,6 +5188,59 @@ static void path1_walk(const uint8_t *vu1mem, uint32_t qw)
         qw++;
         if (was_tag && !g->active && g->eop) break;          /* an EOP tag with no data */
         if (!was_tag && !g->active && g->eop) break;         /* the EOP tag's data done */
+    }
+}
+
+/* --ring2: a PATH1 packet gs_p1c_pack made (nb bytes), as path1_walk would walk the original: each tag tried by
+   gif_fast_tris first, else its quadwords through gif_qword; a compact tag through p1c (above) */
+void gs_path1_kick_c(const uint8_t *s, uint32_t nb)
+{
+    GS_UI_SETTLE();
+    GifPath *g = &gp[1];
+    g->active = 0;
+    uint32_t off = 0;
+    while (off + 16 <= nb) {
+        const uint8_t *t = s + off;
+        uint64_t lo, hi;
+        memcpy(&lo, t, 8);
+        memcpy(&hi, t + 8, 8);
+        uint32_t nloop = (uint32_t)(lo & 0x7FFF), eop = (uint32_t)(lo >> 15) & 1, flg = (uint32_t)(lo >> 58) & 3;
+        uint32_t nreg = (uint32_t)(lo >> 60) & 15;
+        if (!nreg) nreg = 16;
+        uint32_t q = 0;
+        if ((lo >> 16) & 1) {                      /* compact */
+            uint32_t nq = nloop * nreg, nv = nq / 3;
+            uint64_t l0 = lo & ~(1ull << 16);
+            memcpy(p1c_scr, &l0, 8);
+            memcpy(p1c_scr + 8, &hi, 8);
+            p1c.adc = t + 16;
+            p1c.v = t + 16 + P1C_PAD(nv);
+            p1c.nq = nq;
+            p1c.x2 = ((hi >> 8) & 15) == 5;
+            p1c.on = 1;
+            p1c.exp = 0;
+            if (g->active || !gif_fast_tris(p1c_scr, &q)) {
+                p1c_need();
+                for (uint32_t k = 0; k <= nq; k++) gif_qword(1, p1c_scr + 16 * k);
+            }
+            p1c.on = 0;
+            off += 16 + P1C_PAD(nv) + P1C_PAD(24 * nv);
+            static uint64_t said;
+            if (hle_frame >= said + 600) {
+                said = hle_frame;
+                LOG("RING2 f%llu: tags compact %llu (expanded again %llu), vertices %llu, packets %llu, bytes %llu -> %llu "
+                    "(%.1f %%)\n", (unsigned long long)hle_frame, (unsigned long long)gs_p1c_st[0],
+                    (unsigned long long)gs_p1c_st[1], (unsigned long long)gs_p1c_st[2], (unsigned long long)gs_p1c_st[4],
+                    (unsigned long long)gs_p1c_st[3], (unsigned long long)gs_p1c_st[5],
+                    gs_p1c_st[3] ? 100.0 * (double)gs_p1c_st[5] / (double)gs_p1c_st[3] : 0.0);
+            }
+        } else {
+            uint32_t data = flg == 0 ? nloop * nreg : flg == 1 ? (nloop * nreg + 1) / 2 : nloop;
+            if (g->active || !gif_fast_tris(t, &q))
+                for (uint32_t k = 0; k <= data; k++) gif_qword(1, t + 16 * k);
+            off += 16 * (1 + data);
+        }
+        if (eop) break;
     }
 }
 

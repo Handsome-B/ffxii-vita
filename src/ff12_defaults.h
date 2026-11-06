@@ -354,5 +354,8 @@
 #else
 #define FF12_DEF_GSPATH       0
 #endif
+/* --ring2 N FF12_RING2 (ring2 2026-11-06, ff12_gs.c gs_p1c_pack / gs_path1_kick_c, vita/ff12_gfxq.c ff12_gsq_path1): PATH1
+   vertex-triple tags travel to the GS thread compact (24 bytes + an ADC byte a vertex instead of 48). Bit 1 on. Exact (qc) */
+#define FF12_DEF_RING2        0
 
 #endif

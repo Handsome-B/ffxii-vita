@@ -690,7 +690,15 @@ FF12_HOT void ff12_to_path1(const uint8_t *vu1mem, uint32_t qw)
     B1(ff12_b1_path1(vu1mem, qw));
     if (ff12_b2_live) ff12_b2_path1(vu1mem, qw);
     if (ff12_gs_fwd) ff12_gsq_path1(vu1mem, qw);
-    else { extern int gs_ui_kick, ff12_vif1_ui_kick; GSW({ gs_ui_kick = ff12_vif1_ui_kick; gs_path1_kick(vu1mem, qw); gs_ui_kick = 0; }); }
+    else {
+        extern int gs_ui_kick, ff12_vif1_ui_kick;
+        uint32_t n;                                /* (--ring2 on the host: the packet compact, as ring 2 carries it) */
+        if (!ff12_vif1_ui_kick && ff12_ring2_on() && gs_p1c_scan(vu1mem, qw, &n)) {
+            static uint8_t pk[16 * 1024] __attribute__((aligned(64)));
+            uint32_t nb = gs_p1c_pack(vu1mem, qw, n, pk);
+            GSW(gs_path1_kick_c(pk, nb));
+        } else GSW({ gs_ui_kick = ff12_vif1_ui_kick; gs_path1_kick(vu1mem, qw); gs_ui_kick = 0; });
+    }
 }
 FF12_HOT void ff12_to_native_vs(uint64_t prim, const void *u, const void *v, int nv)
 {
@@ -1736,6 +1744,7 @@ static void ff12_config(void)
         (ff12_gpu_texfilt_on(), ff12_texfilt), ff12_nfx_mode(), ff12_e4rec_on(), ff12_tf4_on());
     { extern int ff12_fog; LOG("CONFIG: fog=%d\n", ff12_fog); }
     { extern int ff12_gspath; extern int ff12_gspath_on(void); ff12_gspath_on(); LOG("CONFIG: gspath=%d (PACKED vertex triples straight into the GPU batch)\n", ff12_gspath); }
+    { ff12_ring2_on(); LOG("CONFIG: ring2=%d (PATH1 vertex triples compact VIF1 -> GS)\n", ff12_ring2); }
 }
 #ifdef HLE_VITA
 /* the core's Vita options this game defaults (defaults reset 2026-10-23; args.txt overrides them: --paced 0,
@@ -1769,6 +1778,7 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     if (!strcmp(argv[*i], "--e4rec") && *i + 1 < argc) { extern int ff12_e4rec; ff12_e4rec = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--texloop") && *i + 1 < argc) { extern int ff12_texloop; ff12_texloop = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--gspath") && *i + 1 < argc) { extern int ff12_gspath; ff12_gspath = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--ring2") && *i + 1 < argc) { ff12_ring2 = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--nfx") && *i + 1 < argc) { extern int ff12_nfx_opt; ff12_nfx_opt = atoi(argv[++*i]); return 1; }
     /* --v1bench N / --v1benchmask M / --v1benchfrom F (debug, vu1split): VU1 program forms timed in game (ff12_v1bench.c) */
     if (!strcmp(argv[*i], "--v1bench") && *i + 1 < argc) { extern int ff12_v1bench_opt; ff12_v1bench_opt = atoi(argv[++*i]); return 1; }

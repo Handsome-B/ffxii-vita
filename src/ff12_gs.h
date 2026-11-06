@@ -68,6 +68,13 @@ void ff12_frame_block(uint64_t prev, uint64_t frame);
 /* host debug view: the display buffer (DISPFB2, else FRAME_1) as 24-bit RGB, w x h; returns 0 when none */
 int gs_display_rgb(uint8_t *rgb, int maxw, int maxh, int *w, int *h);
 void gs_path1_kick(const uint8_t *vu1mem, uint32_t qw);   /* XGKICK: one GIF packet from VU1 memory */
+/* --ring2 (ff12_gs.c): PATH1 packets with their vertex-triple tags compact - scan (1: worth packing; *n its quadwords),
+   pack (VIF1 side: bytes written, at most 16 n), kick (GS side) */
+extern int ff12_ring2;
+int ff12_ring2_on(void);
+int gs_p1c_scan(const uint8_t *vu1mem, uint32_t qw, uint32_t *n);
+uint32_t gs_p1c_pack(const uint8_t *vu1mem, uint32_t qw, uint32_t n, uint8_t *o);
+void gs_path1_kick_c(const uint8_t *s, uint32_t nb);
 /* --uinative (ff12_gs.c): CLUT loads of the UI expanders' packets owed by name; GS-side work other than those packets
    settles them first (every GS-side entry: GIF, PATH1, native draws, B2 / cenv records, the vblank block, stores, CPU
    reads of GS memory) */

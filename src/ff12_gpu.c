@@ -8912,6 +8912,23 @@ static inline void pk_vtx(const FF12PkIn *in, uint32_t b, int zpsm, int fst, int
     v.w = !wf ? w : in->xyz2 ? in->ff : (float)(uint8_t)(xyz[3] >> 4);
     memcpy(o, &v, sizeof v);
 }
+/* --ring2 (ring2 2026-11-06): vertex i of a compact tag (FF12PkIn cv: 24 bytes a vertex, ff12_gpu.h) - the same Vtx */
+static inline void pk_vtxc(const FF12PkIn *in, uint32_t i, int zpsm, int fst, int wf, float w, Vtx *o)
+{
+    const uint8_t *p = in->cv + 24 * i;            /* (word loads: no copy through the stack) */
+    uint32_t xy, zf;
+    memcpy(&xy, p + 16, 4);
+    memcpy(&zf, p + 20, 4);
+    Vtx v;
+    v.x = (float)((int32_t)(xy & 0xFFFF) - in->ox) / 16.0f + (0.5f - 1.0f / 64.0f);
+    v.y = (float)((int32_t)(xy >> 16) - in->oy) / 16.0f + (0.5f - 1.0f / 64.0f);
+    v.z = ff12_gpu_zf(in->xyz2 ? zf : zf & 0xFFFFFF, zpsm);
+    memcpy(v.c, p + 12, 4);
+    if (fst) { v.s = in->fs; v.t = in->ft; v.q = 1.0f; }
+    else { memcpy(&v.s, p, 4); memcpy(&v.t, p + 4, 4); memcpy(&v.q, p + 8, 4); }
+    v.w = !wf ? w : in->xyz2 ? in->ff : (float)(zf >> 24);
+    memcpy(o, &v, sizeof v);
+}
 int ff12_gpu_pk_run(uint32_t prim, int ctxt, const FF12PkIn *in, int *ndraw_out)
 {
     static int dbg = -1;                           /* (the debug logs that read GsVertex: FF12_RCLOG, FF12_TRISDUMP;
@@ -8929,7 +8946,17 @@ int ff12_gpu_pk_run(uint32_t prim, int ctxt, const FF12PkIn *in, int *ndraw_out)
     if (dbg || ntri <= 0 || nv > 1024 || type < 3 || type > 5 || (prim & (16 | 256)) == (16 | 256)) return 0;
     if (ff12_e4rings != 0 || (ff12_uicull && gs_ui_kick) || ff12_gsp_skipped(prim, gs_regs.tex0[ctxt])) return 0;
     int gp = ff12_gspath, pf = (gp & 4) != 0, pf2 = (gp & 8) != 0;
-    if (pf2) {                                     /* (bit 8: the first vertices' lines fetched during the key's work,
+    const uint8_t *cvp = in->cv;                   /* (--ring2: a compact tag's vertices, 24 bytes each) */
+#define PKV(i, o) (cvp ? pk_vtxc(in, (uint32_t)(i), zpsm, fst, wf, w, (o)) \
+                       : pk_vtx(in, in->base + 3 * (uint32_t)(i), zpsm, fst, wf, w, (o)))
+    if (cvp) {                                     /* (the first vertices, the next tag's first lines) */
+        if (pf | pf2) {
+            uint32_t e = 24u * (uint32_t)(nv < 8 ? nv : 8), nx = (24u * (uint32_t)nv + 15u) & ~15u;
+            for (uint32_t q = 0; q < e; q += 32) __builtin_prefetch(cvp + q);
+            __builtin_prefetch(cvp + nx);
+            __builtin_prefetch(cvp + nx + 32);
+        }
+    } else if (pf2) {                                     /* (bit 8: the first vertices' lines fetched during the key's work,
                                                       the next tag's first lines too) */
         uint32_t e = in->base + 3 * (uint32_t)(nv < 6 ? nv : 6);
         for (uint32_t q = in->base; q < e; q += 2) __builtin_prefetch(PK_QW(in, q));
@@ -8951,6 +8978,9 @@ int ff12_gpu_pk_run(uint32_t prim, int ctxt, const FF12PkIn *in, int *ndraw_out)
     if (direct) {
         ndraw = 0;
         scanned = 1;
+        if (cvp)                                   /* (--ring2: the ADC bits apart, a byte each) */
+            for (int i = 0; i < nv; i++) { adc[i] = in->cadc[i]; any_adc |= adc[i]; }
+        else
         for (int i = 0; i < nv; i++) {
             uint32_t w3, b = in->base + 3 * (uint32_t)i;
             if (pf2) { __builtin_prefetch(PK_QW(in, b + 24)); __builtin_prefetch(PK_QW(in, b + 26)); }
@@ -8964,7 +8994,7 @@ int ff12_gpu_pk_run(uint32_t prim, int ctxt, const FF12PkIn *in, int *ndraw_out)
             *ndraw_out = 0;
             ca_done();
             if (ff12_gsp_act) {                    /* (its vertices counted: their x, y) */
-                for (int i = 0; i < nv; i++) pk_vtx(in, in->base + 3 * (uint32_t)i, zpsm, fst, wf, w, &cv[i]);
+                for (int i = 0; i < nv; i++) PKV(i, &cv[i]);
                 gsp_vtx(r.prim, ctxt, cv, nv, adc);
             }
             return 1;
@@ -8981,7 +9011,13 @@ int ff12_gpu_pk_run(uint32_t prim, int ctxt, const FF12PkIn *in, int *ndraw_out)
         }
         if (nbi - sg_nbi + 3 * ndraw > BATCH_V) direct = 0;   /* (no room: tris_bulk, its flush made) */
     }
-    if (!direct) {
+    if (!direct && cvp) {                          /* (--ring2: compact vertices) */
+        for (int i = 0; i < nv; i++) {
+            if (pf | pf2) __builtin_prefetch(cvp + 24 * (i + 8));
+            pk_vtxc(in, (uint32_t)i, zpsm, fst, wf, w, &cv[i]);
+            if (!scanned) { adc[i] = in->cadc[i]; any_adc |= adc[i]; }
+        }
+    } else if (!direct) {
         Vtx *o = cv;
         uint32_t b = in->base;
         for (int i = 0; i < nv; i++, o++, b += 3) {
@@ -8995,6 +9031,8 @@ int ff12_gpu_pk_run(uint32_t prim, int ctxt, const FF12PkIn *in, int *ndraw_out)
                 any_adc |= adc[i];
             }
         }
+    }
+    if (!direct) {
         tris_bulk(&r, nv, any_adc ? adc : NULL);
         if (any_adc) { ndraw = 0; for (int t = 0; t < ntri; t++) ndraw += !adc[type == 3 ? 3 * t + 2 : t + 2]; }
         *ndraw_out = ndraw;
@@ -9017,7 +9055,10 @@ int ff12_gpu_pk_run(uint32_t prim, int ctxt, const FF12PkIn *in, int *ndraw_out)
                              : (i >= 2 && !adc[i]) || (i + 1 >= 2 && i + 1 < nv && !adc[i + 1]) || (i + 2 < nv && !adc[i + 2]);
         if (!used) continue;
         Vtx v;
-        pk_vtx(in, b, zpsm, fst, wf, w, &v);
+        if (cvp) {
+            if (pf | pf2) __builtin_prefetch(cvp + 24 * (i + 8));
+            pk_vtxc(in, (uint32_t)i, zpsm, fst, wf, w, &v);
+        } else pk_vtx(in, b, zpsm, fst, wf, w, &v);
         if (v.x < x0) x0 = v.x;
         if (v.x > x1) x1 = v.x;
         if (v.y < y0) y0 = v.y;
@@ -9054,6 +9095,7 @@ int ff12_gpu_pk_run(uint32_t prim, int ctxt, const FF12PkIn *in, int *ndraw_out)
     ca_done();
     if (gsp) gsp_vtx(r.prim, ctxt, cv, nv, any_adc ? adc : NULL);
     return 1;
+#undef PKV
 }
 
 /* triangles in clip space, for the GPU to clip (a native render mode's triangles that cross the guard band: the PS2
