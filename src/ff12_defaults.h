@@ -349,6 +349,10 @@
    tags of ST RGBAQ XYZF2 / XYZ2 triples read straight into the GPU batch's vertices (no GsVertex between), the ring's
    data prefetched. Bits 1 on, 4 + 8 prefetch, 32 straight into the batch memory (16: debug timing). Exact (qc). 0: as
    before */
+#ifdef HLE_VITA
+#define FF12_DEF_GSPATH       45   /* (gspath 2026-11-06: device g9 fight 3+3 35.4 -> 38.1 %, g2/g7 flat; exact) */
+#else
 #define FF12_DEF_GSPATH       0
+#endif
 
 #endif
