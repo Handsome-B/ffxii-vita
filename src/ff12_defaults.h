@@ -361,5 +361,9 @@
 #else
 #define FF12_DEF_RING2        0
 #endif
+/* --ncunk N FF12_NCUNK (ncunk 2026-11-06, ff12_cchar.c nc_xpass): 1 the root-flag strip loop (golden 9's Firemane) drawn
+   as render mode 2 plus its extra screen-texture pass on the GPU instead of its VIF codes through the translated
+   microcode. 0: as before */
+#define FF12_DEF_NCUNK        0
 
 #endif

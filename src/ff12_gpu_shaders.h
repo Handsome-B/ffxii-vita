@@ -239,6 +239,13 @@ static const char *const vs_native2_gxm __attribute__((unused)) =
     "          + (u_bpal[b1].xyz * nq.x + u_bpal[b1 + 1].xyz * nq.y + u_bpal[b1 + 2].xyz * nq.z) * w.y\n" \
     "          + (u_bpal[b2].xyz * nq.x + u_bpal[b2 + 1].xyz * nq.y + u_bpal[b2 + 2].xyz * nq.z) * w.z\n" \
     "          + (u_bpal[b3].xyz * nq.x + u_bpal[b3 + 1].xyz * nq.y + u_bpal[b3 + 2].xyz * nq.z) * w3;\n"
+/* --ncunk 1 (ff12_cchar.c nc_xpass, u_par.z 3): the root-flag strip loop's extra pass - S T from the screen position and
+   the view-space normal: ((x, y) / w - VU 29.xy) / 512 + VU 64.x * (R n).xy with y negated (R: VU 24-26 as u_l0-2, the
+   rest of u_env: VU 29.xy, VU 64.x, the alpha), the colour (128, 128, 128, alpha) */
+#define VS_CHAR_SCREEN_GL \
+    "    vec2 rn = (u_l0.xy * sn.x + u_l1.xy * sn.y + u_l2.xy * sn.z) * u_env.z;\n" \
+    "    st = (p.xy * (1.0 / p.w) - u_env.xy) * (1.0 / 512.0) + vec2(rn.x, -rn.y);\n" \
+    "    v_col = vec4(128.0, 128.0, 128.0, u_env.w);\n"
 static const char *const vs_char_src __attribute__((unused)) =
     "attribute vec3 a_pos;\n"
     "attribute vec3 a_nrm;\n"
@@ -270,7 +277,9 @@ static const char *const vs_char_src __attribute__((unused)) =
     "  if (u_skin.w < 0.5) c.rgb = max(c.rgb, a_col.rgb);\n"
     "  v_col = floor(c * 255.0);\n"
     "  vec2 st = a_st;\n"
-    "  if (u_par.z > 0.5) {\n"
+    "  if (u_par.z > 2.5) {\n"
+    VS_CHAR_SCREEN_GL
+    "  } else if (u_par.z > 0.5) {\n"
     "    vec3 r = sn * (2.0 * dot(sn, u_env.xyz)) - u_env.xyz;\n"
     "    if (u_par.z < 1.5) { r.y += 1.0; r = r * (0.5 * inversesqrt(dot(r, r))) + 0.5; st = r.xz; }\n"
     "    else { r.z += 1.0; r = 0.5 - r * (0.5 * inversesqrt(dot(r, r))); st = r.xy; }\n"
@@ -320,7 +329,11 @@ static const char *const vs_char_gxm __attribute__((unused)) =
     "  if (u_skin.w < 0.5) c.xyz = max(c.xyz, a_col.xyz);\n"
     "  v_col = floor(c * 255.0);\n"
     "  float2 st = a_st;\n"
-    "  if (u_par.z > 0.5) {\n"
+    "  if (u_par.z > 2.5) {\n"
+    "    float2 rn = (u_l0.xy * sn.x + u_l1.xy * sn.y + u_l2.xy * sn.z) * u_env.z;\n"
+    "    st = (p.xy * (1.0 / p.w) - u_env.xy) * (1.0 / 512.0) + float2(rn.x, -rn.y);\n"
+    "    v_col = float4(128.0, 128.0, 128.0, u_env.w);\n"
+    "  } else if (u_par.z > 0.5) {\n"
     "    float3 r = sn * (2.0 * dot(sn, u_env.xyz)) - u_env.xyz;\n"
     "    if (u_par.z < 1.5) { r.y = r.y + 1.0; r = r * (0.5 * rsqrt(dot(r, r))) + 0.5; st = r.xz; }\n"
     "    else { r.z = r.z + 1.0; r = 0.5 - r * (0.5 * rsqrt(dot(r, r))); st = r.xy; }\n"

@@ -857,7 +857,7 @@ extern int ff12_gfxq_on;
 extern int ff12_gfxq_put(int, const uint8_t *, const uint8_t *, uint32_t) __attribute__((weak));
 
 enum { N_BCACHE, N_HDSKIP, N_ADSKIP, N_UCACHE, N_SCACHE, N_VUIT, N_ADIT, N_ENV, N_ENVPART, N_GCULL, N_NCVX, N_RECS, N_BATS, N_NOMSC, N_DRAWN, N_PASSES, N_OUTP, N_DROPP, N_ADCX, N_LOST, N_UNKNOWN, N_DEFS, N_DECB, N_DECR,
-       N_DECBAD, N_RAMBAD, N_MPG, N_MPGSKIP, N_NOB2, N_STALEPAL, N_MATS, N_WORDS, N_NN };
+       N_DECBAD, N_RAMBAD, N_MPG, N_MPGSKIP, N_NOB2, N_STALEPAL, N_MATS, N_WORDS, N_XPASS, N_XDRAWN, N_NN };
 static uint64_t ncs[N_NN];
 FF12_FB(unk, "ncobj: unknown image (run as VIF codes)", ncs[N_UNKNOWN])
 FF12_FB(lost, "ncobj: chunk lost", ncs[N_LOST])
@@ -1203,6 +1203,25 @@ static void nc_setup(uint8_t *d)
 static void nc_unknown(const NcBat *b, const uint16_t *ix, u32 nix)
 {
     FF12_PINK_NOW();                               /* (--pinkfb) */
+#ifndef HLE_VITA
+    {   /* host debug FF12_NCUNKDBG=N: the first N batches' VU state (the root-flag strip loop's inputs) */
+        static long dbg = -2;
+        if (dbg == -2) { const char *e = getenv("FF12_NCUNKDBG"); dbg = e ? atol(e) : 0; }
+        if (dbg > 0) {
+            dbg--;
+            uint8_t *d = ff12_vif1_vu1data();
+            char s[1600]; int o = 0;
+            static const u32 qs[] = {0, 1, 2, 28, 29, 30, 31, 32, 33, 62, 63, 64, 65, 66, 70, 71, 75, 76, 77, 0x22, 0x23, 0x24, 0x25};
+            for (unsigned i = 0; i < sizeof qs / sizeof *qs; i++) {
+                const u32 *q = qa(d, qs[i]);
+                o += snprintf(s + o, sizeof s - o, " [%x] %08x %08x %08x %08x", qs[i], q[0], q[1], q[2], q[3]);
+            }
+            LOG("NCUNK f%llu sk %08x stp %08x addr %08x qwc %u nix %u vu %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x:%s\n",
+                (unsigned long long)hle_frame, b->sk, b->stp, b->addr, b->qwc, nix, b->vu[0], b->vu[1], b->vu[2], b->vu[3],
+                b->vu[4], b->vu[5], b->vu[6], b->vu[7], b->vu[8], b->vu[9], b->vu[10], b->vu[11], s);
+        }
+    }
+#endif
     static uint32_t w[18 * 512 + 16];
     u32 n = 0;
     for (u32 k = 0; k < nix && k < 512; k++) {
@@ -1219,6 +1238,56 @@ static void nc_unknown(const NcBat *b, const uint16_t *ix, u32 nix)
     nc_words(tail, 14, NULL);                      /* (MSCALF 0, NOP; the tail's FLUSH, DIRECT 1 + EOP tag, MSKPATH3 0) */
     nc_flush();
     ncs[N_UNKNOWN]++;
+}
+
+/* --ncunk N (default 0; host FF12_NCUNK): 1 = the root-flag strip loop (the strip table's second half, picked by
+   root+0x200 bit 32: 0x4f7e40, code [0x280, 0x3fa) = render mode 2's plain strip loop with one more pass after each
+   pass's kick) taken as render mode 2 (ff12_native2_kind: kind | 128) - the batch drawn as the plain loop's passes, each
+   followed by its extra pass (nc_xpass) - instead of running its VIF codes through the translated microcode. Golden 9:
+   the Firemane fight's boss (21 batches an object, every other vblank). The culling (0x4f8a40) and env-mapped culling
+   (0x4fb6a0) root-flag loops stay on the unknown-image path (not seen). */
+int ff12_ncunk_opt = -1;
+int ff12_ncunk_on(void)
+{
+    if (ff12_ncunk_opt < 0) { const char *e = getenv("FF12_NCUNK"); ff12_ncunk_opt = e ? atoi(e) : FF12_DEF_NCUNK; }
+    return ff12_ncunk_opt;
+}
+/* the extra pass, after the pass's kick: the 0x22 packet; an A+D packet made from the tag at mem[30] (NLOOP mem[33].w
+   + 4) with TEX0_2 = mem[62].xy, CLAMP_2 = mem[62].zw, ALPHA_2 = mem[63].xy, TEST_2 = mem[63].zw; the 0x22 packet
+   again; then the pass's strip again (its XYZ2 - the same triangles dropped - behind the tag at mem[32]) with each
+   vertex's ST RGBA made again: S T Q = (((x, y) / w - mem[29].xy) / 512 + mem[64].x * (R n).xy, y negated) / w, 1 / w
+   (R: mem[24-26], n the skinned normal), RGBA = (128, 128, 128, mem[64].w * 128 clamped to 0..255, truncated). Drawn
+   by the character shader's screen mode (u_par.z 3); the texture (golden 9: the other frame buffer, 512 x 512 CT24,
+   region clamp) is the GS model's */
+static void nc_xpass(uint8_t *d, const CEnt *e, int bok, const float *pal, int p, int bones, int rn, const float *clip)
+{
+    ff12_vif1_nc_kick(0x22);
+    u32 ad[20];
+    memcpy(ad, qa(d, 30), 16);
+    ad[0] = (ilw(d, 33, 3) + 4u) & 0xFFFFu;        /* (ISW: the 16-bit sum, the word's upper half 0) */
+    const u32 *m62 = qa(d, 62), *m63 = qa(d, 63);
+    const u32 q[16] = {m62[0], m62[1], 7, 0, m62[2], m62[3], 9, 0, m63[0], m63[1], 0x43, 0, m63[2], m63[3], 0x48, 0};
+    memcpy(ad + 4, q, sizeof q);
+    ff12_to_gif(1, (const uint8_t *)ad, 5);
+    ff12_vif1_nc_kick(0x22);
+    ncs[N_XPASS]++;
+    if (bok == 2) return;                          /* (every vertex outside / no character shader: nothing drawn) */
+    BeNative2 u;
+    nc_uniforms(d, &u);
+    u.par[1] = rn ? 1.0f : 0.0f;
+    u.par[2] = 3.0f;
+    for (int l = 0; l < 4; l++) { u.l[l] = cf(qa(d, 24)[l]); u.l[4 + l] = cf(qa(d, 25)[l]); u.l[8 + l] = cf(qa(d, 26)[l]); }
+    const u32 *m64 = qa(d, 64);
+    float a = cf(m64[3]) * 128.0f;                 /* (MULi by 128, MINIi 255, MAX 0, FTOI0) */
+    a = a < 255.0f ? a : 255.0f;
+    a = a > 0.0f ? a : 0.0f;
+    u.env[0] = cf(qa(d, 29)[0]); u.env[1] = cf(qa(d, 29)[1]); u.env[2] = cf(m64[0]); u.env[3] = (float)(int)a;
+    float skin[4] = {p ? -1.0f : 1.0f, (float)bones, cf(qa(d, 0)[3]), 1.0f};
+    const u32 *tg = qa(d, 32);
+    uint64_t prim = ((tg[1] >> 15) & 0x7FF & ~7u) | 3;
+    static const float ext[4] = {0.0f, 1.0f, 0.0f, 1.0f};   /* (the texture's whole size: S T are screen positions) */
+    { V1P_SCOPE(V1P_B2); ff12_b2_char(prim, &u, e->id, pal, e->nmat, skin, e->nv, e->ni, ext, 0, clip); }
+    ncs[N_XDRAWN]++;
 }
 
 /* the pass's packet head (A+D TEX0_1 = mem[71].xy behind the tag at mem[30]): not sent again when the same as the last
@@ -1306,6 +1375,8 @@ static void nc_bat(const NcBat *b, const uint16_t *ix, u32 nix)
     }
     const u32 *tag = qa(d, 31);
     uint64_t prim = ((tag[1] >> 15) & 0x7FF & ~7u) | 3;
+    const int xp = (kind & 128) != 0;              /* --ncunk: the root-flag strip loop, each pass followed by its extra
+                                                      pass (nc_xpass) */
     const int env = (kind & 64) != 0;              /* the env-mapped strip loop: each pass drawn twice, A with TEX0_1 =
                                                       mem[71].xy and the tag at mem[31], then (after the packet at 0x22) B
                                                       with TEX0_2 = mem[71].zw and the tag at mem[32]; one of them S T from
@@ -1330,20 +1401,22 @@ static void nc_bat(const NcBat *b, const uint16_t *ix, u32 nix)
         if (!gpu) ncs[N_NOB2]++;                   /* (no character shader: the GS state as drawn, nothing drawn) */
         if (env) { nc_hdv = 0; nc_env(d, e, gpu ? bok[p] : 2, pal[p], p, bones, rn, gcull, clip); continue; }
         nc_head(d);
-        if (!gpu) continue;
-        if (bok[p] == 2) { ncs[N_OUTP]++; continue; }
-        if (!bok[p]) ncs[N_DROPP]++;
-        BeNative2 u;
-        u32 *m0 = qa(d, 0), *m1 = qa(d, 1);
-        float zoff = cf(m0[3]);
-        int keep = (int16_t)(m1[2] & 0xFFFF) > 0;
-        nc_uniforms(d, &u);
-        u.par[1] = rn ? 1.0f : 0.0f;
-        float skin[4] = {p ? -1.0f : 1.0f, (float)bones, zoff, keep ? 1.0f : 0.0f};
-        uint32_t ntex = ff12_nchar_nt_on ? ff12_nchar_ntex((uint64_t)qa(d, 71)[0] | (uint64_t)qa(d, 71)[1] << 32) : 0;
-        { V1P_SCOPE(V1P_B2); ff12_b2_char(prim, &u, e->id, pal[p], e->nmat | ((gcull ? (p ? 2 : 1) : 0) << 8), skin, e->nv, e->ni, e->ext, ntex, clip); }
-        ncs[N_PASSES]++;
-        if (gcull) ncs[N_GCULL]++;
+        if (gpu && bok[p] == 2) ncs[N_OUTP]++;
+        else if (gpu) {
+            if (!bok[p]) ncs[N_DROPP]++;
+            BeNative2 u;
+            u32 *m0 = qa(d, 0), *m1 = qa(d, 1);
+            float zoff = cf(m0[3]);
+            int keep = (int16_t)(m1[2] & 0xFFFF) > 0;
+            nc_uniforms(d, &u);
+            u.par[1] = rn ? 1.0f : 0.0f;
+            float skin[4] = {p ? -1.0f : 1.0f, (float)bones, zoff, keep ? 1.0f : 0.0f};
+            uint32_t ntex = ff12_nchar_nt_on ? ff12_nchar_ntex((uint64_t)qa(d, 71)[0] | (uint64_t)qa(d, 71)[1] << 32) : 0;
+            { V1P_SCOPE(V1P_B2); ff12_b2_char(prim, &u, e->id, pal[p], e->nmat | ((gcull ? (p ? 2 : 1) : 0) << 8), skin, e->nv, e->ni, e->ext, ntex, clip); }
+            ncs[N_PASSES]++;
+            if (gcull) ncs[N_GCULL]++;
+        }
+        if (xp) nc_xpass(d, e, gpu ? bok[p] : 2, pal[p], p, bones, rn, clip);
     }
     ncs[N_DRAWN]++;
 }
@@ -1458,6 +1531,8 @@ void ff12_ncobj_stats(void)
         (unsigned long long)ncs[N_WORDS], (unsigned long long)ncs[N_NCVX], (unsigned long long)ncs[N_GCULL],
         (unsigned long long)ncs[N_ENV], (unsigned long long)ncs[N_ENVPART], (unsigned long long)ncs[N_VUIT], (unsigned long long)ncs[N_ADIT], (unsigned long long)ncs[N_ADSKIP],
         (unsigned long long)ncs[N_UCACHE], (unsigned long long)ncs[N_SCACHE], (unsigned long long)ncs[N_HDSKIP], (unsigned long long)ncs[N_BCACHE]);
+    if (ncs[N_XPASS]) LOG("NCOBJ f%llu: --ncunk: root-flag extra passes %llu, drawn %llu\n", (unsigned long long)hle_frame,
+                          (unsigned long long)ncs[N_XPASS], (unsigned long long)ncs[N_XDRAWN]);
     LOG("NCOBJ f%llu: chunks not decodable by reason:", (unsigned long long)hle_frame);
     for (int k = 0; k < D_N; k++) if (nc_why[k]) LOG(" %s %llu", why_name[k], (unsigned long long)nc_why[k]);
     LOG("; ids %u, arena vertices %u of %u, slot boxes %u of %u (most %u)\n", g_next_id, g_next_v, g_cap_v, nb_next, NB_POOL, nb_high);

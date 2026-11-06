@@ -72,6 +72,9 @@ int ff12_nchar_nt_on;
    not take: its packets read GS memory) marks the key bad for good. The VIF1 side writes, the game thread reads (a
    stale read only keeps the uploads once more). */
 #ifndef FF12_NCREC_ONLY                            /* (the Vita: records draw every model natively; no probes) */
+/* host debug FF12_NCVITA=1: the records as the Vita makes them - a record with a batch of an image the records do not
+   draw is made all the same (the VIF1 side runs that batch as VIF codes), no texture probes */
+static int ncvita(void) { static int v = -1; if (v < 0) { const char *e = getenv("FF12_NCVITA"); v = e ? atoi(e) : 0; } return v; }
 #define KS_N 8192
 static volatile uint32_t ks_key[KS_N];
 static volatile uint8_t ks_st[KS_N];               /* 0 free, 1 good, 2 bad */
@@ -432,7 +435,7 @@ static int nb_run(const NbArgs *A, u32 spb)
         }
     }
 #ifndef FF12_NCREC_ONLY
-    if (ntx) {                                     /* (--nchartex: the model's key; its state learnt on the VIF1 side) */
+    if (ntx && !ncvita()) {                        /* (--nchartex: the model's key; its state learnt on the VIF1 side) */
         uint32_t ab = actor ? (uint32_t)((gd(actor + 0x488) >> 27) & 1) : (uint32_t)((gd(0x488) >> 27) & 1);
         uint32_t k = c1d0 * 0x9E3779B1u ^ (vsel & 0xff) * 0x85EBCA77u ^ ((u32)lod & 0xff) * 0xC2B2AE3Du ^ t1 * 0x27D4EB2Fu ^
                      ab * 0x165667B1u ^ (u32)((gd(root + 0x200) >> 32) & 1) * 0xD3A2646Cu ^ rec_a6 * 0xFD7046C5u ^ obj2;
@@ -1092,12 +1095,11 @@ static int ncobj_emit_(u32 shift, const NtPair *em, u32 en)
         if (bmk[i].msc && !nc_gkind(bmk[i].sk, bmk[i].stp)) {
             gst[5]++;
 #ifndef FF12_NCREC_ONLY
-            return 0;                              /* (the host: the chain goes as before) */
-#else
+            if (!ncvita()) return 0;               /* (the host: the chain goes as before; FF12_NCVITA=1: as the Vita) */
+#endif
             static unsigned nl;                    /* (the Vita: the record all the same; the VIF1 side counts it) */
             if (nl++ < 8) LOG("NCOBJ: chains skin %08x strip %08x: no render mode 2 image this record draws\n", bmk[i].sk, bmk[i].stp);
             break;
-#endif
         }
     own = 0;
     ob_em = em; ob_en = en;

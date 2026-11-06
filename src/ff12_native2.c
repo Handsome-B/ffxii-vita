@@ -195,6 +195,7 @@ static int mode2_image(const uint8_t *micro, uint64_t img)
 /* --nchar 3 (ff12_cchar.h): render mode 2's modules in a micro memory - every skinning module this file knows, in
    mode2_image's order, whatever the switches: bones | 16 the culling strip loop | 32 renormalising; 0 not the mode */
 int ff12_native2_setup_ok(const uint8_t *micro) { return fnv(micro + 8 * SETUP_A, 8 * (SETUP_B - SETUP_A)) == H_SETUP; }
+int ff12_ncunk_on(void);                           /* ff12_cchar.c (--ncunk) */
 int ff12_native2_kind(const uint8_t *micro, int setup)
 {
     if (setup && fnv(micro + 8 * SETUP_A, 8 * (SETUP_B - SETUP_A)) != H_SETUP) return 0;
@@ -203,8 +204,10 @@ int ff12_native2_kind(const uint8_t *micro, int setup)
     else if (fnv(micro + 8 * LIT_A, 8 * (LIT2_B - LIT_A)) == H_LIT2) lit = 2;
     else if (fnv(micro + 8 * LIT_A, 8 * (0x583 - LIT_A)) == 0x7a408c0f686feeecull) lit = 3;   /* the env-mapped strip loop */
     else if (fnv(micro + 8 * LIT_A, 8 * (0x5c2 - LIT_A)) == 0x8b92263400fd8573ull) lit = 4;   /* (with the back-face test) */
+    else if (ff12_ncunk_on() && fnv(micro + 8 * LIT_A, 8 * (0x3fa - LIT_A)) == 0xc6631424e35abc40ull) lit = 5;   /* --ncunk:
+                                                      the root-flag strip loop (the plain loop and an extra pass) */
     if (!lit) return 0;
-    int c = (lit == 2 || lit == 4 ? 16 : 0) | (lit >= 3 ? 64 : 0);
+    int c = (lit == 2 || lit == 4 ? 16 : 0) | (lit == 3 || lit == 4 ? 64 : 0) | (lit == 5 ? 128 : 0);
     for (int k = 0; k < 3; k++)
         if (fnv(micro + 8 * SKIN_A, 8 * (skin_mod[k].end - SKIN_A)) == skin_mod[k].hash) return (k + 1) | c;
     for (int k = 0; k < 3; k++)
