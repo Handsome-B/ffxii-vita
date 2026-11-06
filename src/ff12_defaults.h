@@ -278,7 +278,7 @@
 #else
 #define FF12_DEF_N2B4         0    /* --n2b4     FF12_N2B4 (vu1fx: render mode 2's four-matrix skinning images natively; bits 1 plain, 2 renormalising, 4 culling renormalising) */
 #endif
-#define FF12_DEF_NFX          531  /* (water 2026-11-04: + 512 the water surface) --nfx      FF12_NFX (stagefx: the effect VU1 programs natively, by translated unit; bits: ff12_nfx.c. 19 = f8ee1c56's
+#define FF12_DEF_NFX          19   /* (vu1split 2026-11-05: 512 the water surface off again: its translation is faster, g9 3+3 35.9 vs 35.7 %) --nfx      FF12_NFX (stagefx: the effect VU1 programs natively, by translated unit; bits: ff12_nfx.c. 19 = f8ee1c56's
                                        clipped triangles 1 + E4 2 + 0c40b5e1's sprites 16: the ones faster than the translation on the Vita (device
                                        VIF1PROF); their translations are not linked on the Vita (pack.toml vita_ldflags). 4 8 32 64 128 256 are exact
                                        but slower on the Vita (registers kept in memory a step): a choice, the translation stays */
