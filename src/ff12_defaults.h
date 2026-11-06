@@ -258,6 +258,7 @@
    bits 1 surface, 2 ripples; exact */
 #define FF12_DEF_V1REC        0
 #define FF12_DEF_WDIRECT      0   /* --wdirect (water, ff12_nwater.c; EXPERIMENTAL, host frames wrong: effects after the water missing): the native water surface's strips as render mode 1 native calls */
+#define FF12_DEF_WFLAT        0   /* --wflat N (wflat 2026-11-06; ff12_nwater.c; NOT exact by design): the water surface flat (no waves) and drawn as blocks of N cells (1 = 8); 0 the program */
 #ifdef HLE_VITA                    /* gsfight 2026-11-01: device g2 fight 52.5 -> 56.4 %, g5 Remora +6 % */
 #define FF12_DEF_E3SKIP 1
 #else

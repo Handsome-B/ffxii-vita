@@ -321,3 +321,197 @@ int ff12_nwater_run(NfxVu *v, uint8_t *d, u32 pc, void (*kick)(u32))
     }
     return 0x17a;                                  /* (the TPC after the E bit's delay slot) */
 }
+
+/* --wflat N (wflat 2026-11-06; FF12_DEF_WFLAT, host FF12_WFLAT; NOT exact by design): the water surface drawn flat - the
+   per-vertex wave data (height, brightness, texture offsets: VU 30 + i) taken as 0 - and coarse: the program is not run;
+   only the vertices on a block grid (N cells a side; 1 = 8) are computed, each block whose four corners are inside the
+   clip box (and in front) drawn as one quad of the call's strip, the others (the screen edges, behind the camera) cell
+   by cell with the program's rule (a triangle touching an outside vertex is left out, ADC). The same state packets,
+   tag (PRIM, registers), texture, colour, blending and depth formulas as the program: a flat plane's screen-space ST
+   (the frame copy), Z and colour are affine on the screen, so the coarse quads draw what the fine grid of a flat
+   surface draws, but for the distance fade's alpha (linear between block corners). Only calls that look like the
+   water (see wf_is_water) are flattened; the rest run the program as before. 0: off (the program). */
+int ff12_wflat_opt = -1;
+static int wflat_mode = -1;
+int ff12_wflat_on(void)
+{
+    if (wflat_mode < 0) {
+        const char *e = getenv("FF12_WFLAT");
+        wflat_mode = ff12_wflat_opt >= 0 ? ff12_wflat_opt : e ? atoi(e) : FF12_DEF_WFLAT;
+        if (wflat_mode) LOG("NWATER: --wflat %d: the water surface flat, blocks of %d cells (not exact)\n", wflat_mode,
+                            wflat_mode == 1 ? 8 : wflat_mode);
+    }
+    return wflat_mode;
+}
+typedef void (*NfxKick)(uint32_t qw);
+static uint64_t wf_st[6];                          /* calls flattened, not (another use), blocks whole, blocks by cell, vertices kicked, calls */
+
+#define WF_MAXV 43                                 /* (cols <= 42: rows / columns of the grid, +1) */
+/* one grid vertex (row r, column c) of the flat surface */
+static void wf_vert(const WK *k, u32 gx, u32 gz, u32 gu, u32 gv, WV *o)
+{
+    static const u32 zero[4] = {0, 0, 0, 0};
+    u32 st[4] = {0, 0, 0x3F800000u, 0x3F800000u}, uv[2] = {gu, gv};
+    w_vert(k, gx, gz, zero, st, uv, o, NULL);
+}
+static inline int wf_bad(const WV *o) { return o->out || (o->q & 0x80000000u) || !(o->q & 0x7FFFFFFFu); }
+
+typedef struct {
+    uint8_t *d;
+    NfxKick kick;
+    u32 buf, tag[4], adc;
+    u32 n;                                         /* columns so far in the strip */
+    int any;                                       /* a triangle drawn in it */
+} WfStrip;
+static void wf_flush(WfStrip *s)
+{
+    if (s->n >= 2 && s->any) {
+        u32 *t = nv_m(s->d, s->buf);
+        t[0] = (s->n | 0x8000u) & 0xFFFF; t[1] = s->tag[1]; t[2] = s->tag[2]; t[3] = s->tag[3];
+        s->kick(s->buf);
+        wf_st[4] += 2 * s->n;
+        s->buf = s->buf == 0x25e ? 0x2ee : 0x25e;
+    }
+    s->n = 0; s->any = 0;
+}
+/* a column of the strip: top vertex (the old row), bottom (the new row); skipa / skipb: the triangle ending at the top /
+   bottom vertex left out */
+static void wf_col(WfStrip *s, const WV *a, const WV *b, int skipa, int skipb)
+{
+    if (s->n >= 22) {                              /* (a buffer holds 0x90 qw: a new strip from the last column) */
+        u32 *p = nv_m(s->d, s->buf + 1 + 6 * (s->n - 1));
+        u32 last[6][4];
+        memcpy(last, p, sizeof last);
+        wf_flush(s);
+        memcpy(nv_m(s->d, s->buf + 1), last, sizeof last);
+        s->n = 1; s->any = 0;
+    }
+    u32 q = s->buf + 1 + 6 * s->n;
+    w_put(s->d, q + 0, a->st); w_put(s->d, q + 1, a->col); w_put(s->d, q + 2, a->xyz);
+    w_put(s->d, q + 3, b->st); w_put(s->d, q + 4, b->col); w_put(s->d, q + 5, b->xyz);
+    const int first = s->n == 0;
+    nv_m(s->d, q + 2)[3] = first || skipa ? s->adc : 0u;
+    nv_m(s->d, q + 5)[3] = first || skipb ? s->adc : 0u;
+    if (!first && (!skipa || !skipb)) s->any = 1;
+    s->n++;
+}
+
+/* is this call the water? The same program draws the opening's swirling smoke (the "Begin Game" dissolve, image
+   d91b0ccd...: a distortion mesh, heights up to ~3.4 with VU 20 w = 1, the distance fade on: VU 4 y bit 0) - kept as it
+   is. The Firemane water (images 355e83fd, 5025a86f, 7d78d868, f6f53240, bb429600, 25ae8ed4, e9221510: host survey g9
+   f3160-4800) has no fade, VU 20 w = 0.1, heights within +-0.01: the waves are its texture offsets (the refraction). */
+static int wf_is_water(const WK *k, const u32 *vu, uint64_t img)
+{
+    (void)vu; (void)img;
+    return !k->fade && nv_uf(k->h19) < 0.5f;
+}
+
+int ff12_nwater_flat(NfxVu *v, uint8_t *d, u32 pc, NfxKick kick, uint64_t img)
+{
+    if (pc != 0) return -1;
+    const u32 *vu = (const u32 *)d;
+    const u32 rows = nv_ilw(d, 20, 0), cols = nv_ilw(d, 20, 1);
+    wf_st[5]++;
+    if (cols < 2 || rows < 2 || cols >= WF_MAXV || rows >= WF_MAXV) { wf_st[1]++; return -1; }
+    WK k;
+    for (int r = 0; r < 4; r++) for (int l = 0; l < 4; l++) k.m[r][l] = wc(vu + 4 * (7 + r), l);
+    memcpy(k.b1, vu + 4, 16);
+    for (int l = 0; l < 4; l++) { k.c10b[l] = nv_fb((float)(int32_t)vu[24 + l]); k.c10[l] = nv_uf(k.c10b[l]); }
+    memcpy(k.c11, vu + 20, 16); memcpy(k.c14, vu + 16, 16);
+    k.k11x = wc(k.c11, 0); k.k11y = wc(k.c11, 1);
+    k.y16 = nv_fb(0.0f + wc(k.b1, 3));
+    k.h19 = nv_fb(0.0f + wc(vu + 80, 3));
+    k.scr = (vu[16] & 0xFFFF) != 0;
+    k.fade = (vu[17] & 1) != 0;
+    k.adcv = vu[3] & 0xFFFF;
+    for (int l = 0; l < 4; l++) { k.f17[l] = wc(vu + 64, l); k.f18[l] = wc(vu + 68, l); }
+    if (k.fade) {
+        k.f18[0] = 1.0f / k.f17[3];
+        k.f18[1] = 1.0f / (1.0f - k.f17[3]);
+    }
+    k.uvo[0] = wc(vu + 8, 0) - wc(vu + 8, 2); k.uvo[1] = wc(vu + 8, 1) - wc(vu + 8, 3);
+    k.uvs[0] = wc(vu + 12, 0) * wc(vu + 12, 2); k.uvs[1] = wc(vu + 12, 1) * wc(vu + 12, 3);
+#ifndef HLE_VITA
+    {   /* (survey: the distinct shapes of the calls) */
+        static struct { uint64_t img; u32 t1, t2, t3, rows, cols, scr, fade; } seen[32];
+        static int ns;
+        int j = 0;
+        while (j < ns && !(seen[j].img == img && seen[j].t1 == vu[1] && seen[j].t2 == vu[2] && seen[j].rows == rows && seen[j].cols == cols
+                          && seen[j].scr == (u32)k.scr && seen[j].fade == (u32)k.fade)) j++;
+        if (j == ns && ns < 32) {
+            seen[ns].img = img; seen[ns].t1 = vu[1]; seen[ns].t2 = vu[2]; seen[ns].t3 = vu[3]; seen[ns].rows = rows; seen[ns].cols = cols;
+            seen[ns].scr = (u32)k.scr; seen[ns].fade = (u32)k.fade; ns++;
+            float h0 = nv_uf(vu[4 * 30]), hmin = h0, hmax = h0, hs = 0;
+            for (u32 i = 0; i < rows * cols && 30 + i < 600; i++) { float h = nv_uf(vu[4 * (30 + i)]); if (h < hmin) hmin = h; if (h > hmax) hmax = h; hs += h; }
+            LOG("WFLAT survey f%llu img %016llx tag %08x %08x %08x rows %u cols %u scr %d fade %d h19 %g heights %g .. %g mean %g "
+                "VU4 %08x %08x %08x %08x VU5 %08x %08x %08x %08x\n", (unsigned long long)hle_frame, (unsigned long long)img, vu[1], vu[2], vu[3],
+                rows, cols, k.scr, k.fade, nv_uf(k.h19), hmin, hmax, hs / (float)(rows * cols), vu[16], vu[17], vu[18], vu[19], vu[20], vu[21], vu[22], vu[23]);
+        }
+    }
+#endif
+    if (!wf_is_water(&k, vu, img)) { wf_st[1]++; return -1; }
+    wf_st[0]++;
+    kick(0xb);
+    /* the grid's lines as the program steps them (x a row, z a column; the grid's own UV likewise) */
+    u32 gx[WF_MAXV], gz[WF_MAXV], gu[WF_MAXV], gv[WF_MAXV];
+    gx[0] = vu[84]; gu[0] = vu[88];
+    for (u32 r = 1; r < rows; r++) { gx[r] = nv_fb(nv_c(gx[r - 1]) + nv_c(vu[85])); gu[r] = nv_fb(nv_c(gu[r - 1]) + nv_c(vu[90])); }
+    gz[0] = vu[86]; gv[0] = vu[89];
+    for (u32 c = 1; c < cols; c++) { gz[c] = nv_fb(nv_c(gz[c - 1]) + nv_c(vu[87])); gv[c] = k.scr ? vu[89] : nv_fb(nv_c(gv[c - 1]) + nv_c(vu[91])); }
+    const u32 B = wflat_mode == 1 ? 8u : wflat_mode < 2 ? 2u : (u32)wflat_mode;
+    /* the block grid's lines: 0, B, 2B ... and the last */
+    u32 br[WF_MAXV], bc[WF_MAXV], nbr = 0, nbc = 0;
+    for (u32 r = 0; r < rows - 1; r += B) br[nbr++] = r;
+    br[nbr] = rows - 1;
+    for (u32 c = 0; c < cols - 1; c += B) bc[nbc++] = c;
+    bc[nbc] = cols - 1;
+    static WV cv[WF_MAXV / 2 + 1][WF_MAXV / 2 + 1];                /* the block corners (VIF1 thread only) */
+    for (u32 i = 0; i <= nbr; i++)
+        for (u32 j = 0; j <= nbc; j++) wf_vert(&k, gx[br[i]], gz[bc[j]], gu[br[i]], gv[bc[j]], &cv[i][j]);
+    WfStrip s = {d, kick, 0x25e, {0, vu[1], vu[2], vu[3]}, k.adcv & 0xFFFF, 0, 0};
+    uint8_t part[WF_MAXV / 2 + 1][WF_MAXV / 2 + 1];
+    u32 npart = 0;
+    for (u32 i = 0; i < nbr; i++) {                /* the whole blocks: one strip a block row */
+        for (u32 j = 0; j <= nbc; j++) {
+            int skip = 0;
+            if (j) {
+                skip = wf_bad(&cv[i][j - 1]) || wf_bad(&cv[i][j]) || wf_bad(&cv[i + 1][j - 1]) || wf_bad(&cv[i + 1][j]);
+                part[i][j - 1] = (uint8_t)skip;
+                npart += (u32)skip;
+            }
+            wf_col(&s, &cv[i][j], &cv[i + 1][j], skip, skip);
+        }
+        wf_flush(&s);
+    }
+    wf_st[2] += (uint64_t)(nbr * nbc - npart);
+    wf_st[3] += npart;
+    if (npart) {                                   /* the blocks with a corner outside: cell by cell */
+        static WV fv[2][WF_MAXV];
+        for (u32 i = 0; i < nbr; i++)
+            for (u32 j = 0; j < nbc; j++) {
+                if (!part[i][j]) continue;
+                const u32 c0 = bc[j], c1 = bc[j + 1];
+                for (u32 c = c0; c <= c1; c++) wf_vert(&k, gx[br[i]], gz[c], gu[br[i]], gv[c], &fv[0][c - c0]);
+                for (u32 r = br[i]; r < br[i + 1]; r++) {
+                    WV *a = fv[(r - br[i]) & 1], *b = fv[(r - br[i] + 1) & 1];
+                    for (u32 c = c0; c <= c1; c++) wf_vert(&k, gx[r + 1], gz[c], gu[r + 1], gv[c], &b[c - c0]);
+                    for (u32 c = c0; c <= c1; c++) {
+                        const u32 x = c - c0;   /* (triangles: top-ending a[x-1] b[x-1] a[x], bottom-ending b[x-1] a[x] b[x]) */
+                        int sa = x && (wf_bad(&a[x - 1]) || wf_bad(&b[x - 1]) || wf_bad(&a[x]));
+                        int sb = x && (wf_bad(&b[x - 1]) || wf_bad(&a[x]) || wf_bad(&b[x]));
+                        wf_col(&s, &a[x], &b[x], sa, sb);
+                    }
+                    wf_flush(&s);
+                }
+            }
+    }
+    kick(0x12);
+    v->vi[1] = s.buf; v->vi[15] = 0x12;
+    if (hle_frame % 600 == 0) {
+        static uint64_t lf;
+        if (hle_frame != lf) { lf = hle_frame; LOG("WFLAT f%llu: calls %llu flattened %llu (other %llu), blocks whole %llu by cell %llu, vertices kicked %llu\n",
+            (unsigned long long)hle_frame, (unsigned long long)wf_st[5], (unsigned long long)wf_st[0], (unsigned long long)wf_st[1],
+            (unsigned long long)wf_st[2], (unsigned long long)wf_st[3], (unsigned long long)wf_st[4]); }
+    }
+    return 0x17a;
+}
