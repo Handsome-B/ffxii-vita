@@ -80,7 +80,8 @@ static const char *const zname[V1P_NFIXED] = {
     "VIF code parsing", "UNPACK", "MPG upload", "MSCAL setup (hash, lookup, native checks)",
     "DIRECT to GS side", "PATH3 to GS side", "intake scan", "PATH1 kick to GS side", "native batch submit",
     "B2 record building", "GS ring full: waiting", "vblank / present / store", "mode2 setup", "mode2 skinning",
-    "mode2 strip loop", "gfx_do own", "cchar3b record own", "cchar3 replay own", "cchar M1 hooks", "cenv record"};
+    "mode2 strip loop", "gfx_do own", "cchar3b record own", "cchar3 replay own", "cchar M1 hooks", "cenv record",
+    "nenv lit lighting", "nenv degenerate tests", "nenv emit", "nenv defines"};
 #define PMAX 192                                   /* programs per window (more: the rest in one slot) */
 #define ZMAX (V1P_NFIXED + PMAX + 1)
 typedef struct { uint64_t self, incl, n, nat, nat_incl, img; uint32_t addr, prod; uint64_t ev[FF12_PMU_NEV]; } Z;

@@ -31,6 +31,7 @@ void ff12_b2_native_other(uint64_t prim);          /* a native call that is not 
 void ff12_b2_sync(void);                           /* the queued batch to the GS side now (vblank, present, ...) */
 /* render mode 1's strip (ff12_native.c run_vs): 1 = taken (batched here), 0 = the caller hands it on as before */
 int ff12_b2_m1(uint64_t prim, const BeNative *u, const VtxN *v, int nv);
+int ff12_b2_m1_ix(uint64_t prim, const BeNative *u, const VtxN *v, int nv, const uint16_t *ix, int ni, const float ext[4]);   /* (--litfast 2) */
 /* render mode 2's pass (ff12_native2.c's vertex shader form, --native2 4; --b2 2): 1 = taken, 0 = hand it on */
 int ff12_b2_m2(uint64_t prim, const BeNative2 *u, const VtxN2 *v, int nv, const uint16_t *idx, int ni);
 void ff12_b2_report(void);

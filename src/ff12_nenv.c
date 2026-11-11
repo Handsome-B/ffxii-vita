@@ -16,6 +16,11 @@
 #include "ff12_nenv.h"
 #include "ff12_eep.h"
 #include "ff12_loudfb.h"
+#include "ff12_v1p.h"
+#if defined(HLE_VITA) && (defined(__ARM_NEON) || defined(__ARM_NEON__))
+#include <arm_neon.h>
+#define LIT_NEON 1
+#endif
 #ifdef HLE_VITA
 #define NE(x) (ff12_eep_sub = (x))
 #else                                              /* host: the parts' time (the NENV time line) */
@@ -1150,6 +1155,39 @@ enum { V_PASSES, V_ITEMS, V_B2, V_STRIP, V_DYN, V_DEGEN, V_NOMESH, V_CHK_OK, V_C
 static uint64_t vs[V_N];
 int ff12_nenv_chk_n;
 
+/* debug --nenvt N (envrec 2026-11-11): the VIF1 side's env pass timed by part, clock reads at the parts' edges only (a
+   few an item), NENVT lines every N frames; with --vif1prof the same parts are V1P zones (V1P_NE_*: switched in place
+   of the pass's V1P_CENV, so that zone's entry count includes the switches) */
+long long ff12_nenvt;
+uint64_t ff12_mono_us(void);
+enum { NT_OWN, NT_LIGHT, NT_DEGEN, NT_EMIT, NT_DEF, NT_N };
+enum { NC_PASS, NC_ITEM, NC_LIT, NC_LITV, NC_DYN, NC_PLAIN, NC_BATCH, NC_DRAWNV, NC_N };
+static uint64_t nt_us[NT_N], nt_t, nt_c[NC_N], nt_f0;
+static int nt_cur;
+static const int nt_zone[NT_N] = {V1P_CENV, V1P_NE_LIGHT, V1P_NE_DEGEN, V1P_NE_EMIT, V1P_NE_DEF};
+static inline void nt_sw(int part)
+{
+    if (ff12_v1p_act) ff12_v1p_switch(nt_zone[part]);
+    if (ff12_nenvt) { uint64_t t = ff12_mono_us(); nt_us[nt_cur] += t - nt_t; nt_t = t; nt_cur = part; }
+}
+static void nt_log(void)
+{
+    if (!nt_f0) { nt_f0 = hle_frame ? hle_frame : 1; return; }
+    if (hle_frame < nt_f0 + (uint64_t)ff12_nenvt) return;
+    const double f = (double)(hle_frame - nt_f0), k = 1.0 / (1000.0 * f);
+    uint64_t all = 0;
+    for (int i = 0; i < NT_N; i++) all += nt_us[i];
+    LOG("NENVT f%llu-%llu: per vblank %.2f ms (own %.2f, lighting %.2f, degenerate tests %.2f, emit %.2f, defines %.2f); "
+        "passes %.2f, items %.1f (lit %.1f with %.0f verts, morph %.1f, plain %.1f), batches tested %.0f, lit verts "
+        "drawn %.0f\n", (unsigned long long)nt_f0, (unsigned long long)hle_frame, all * k, nt_us[NT_OWN] * k,
+        nt_us[NT_LIGHT] * k, nt_us[NT_DEGEN] * k, nt_us[NT_EMIT] * k, nt_us[NT_DEF] * k, nt_c[NC_PASS] / f,
+        nt_c[NC_ITEM] / f, nt_c[NC_LIT] / f, nt_c[NC_LITV] / f, nt_c[NC_DYN] / f, nt_c[NC_PLAIN] / f,
+        nt_c[NC_BATCH] / f, nt_c[NC_DRAWNV] / f);
+    memset(nt_us, 0, sizeof nt_us);
+    memset(nt_c, 0, sizeof nt_c);
+    nt_f0 = hle_frame;
+}
+
 /* A+D writes to the GS model (and B2's shadow), as a PATH2 DIRECT */
 static uint64_t ad_buf[2 * 16 + 2];
 static int ad_n;
@@ -1212,6 +1250,8 @@ static void draw_dyn(const NenvItem *it, const BeNative *u, const uint8_t *dynse
     const NenvDyn *d = (const NenvDyn *)(dynsec + it->addr);
     if (d->flags & MF_RESET)
         for (int k = 0; k < NENV_MORPH_IDS; k++) { free(mkd[k].p); mkd[k].p = NULL; mkd[k].cap = 0; }
+    nt_c[NC_DYN]++;
+    nt_sw(NT_DEF);
     if (!(d->flags & MF_DIRECT)) {
         if (d->id >= NENV_MORPH_IDS) { vs[V_NOMESH]++; return; }
         MkDef *m = &mkd[d->id];
@@ -1235,6 +1275,8 @@ static void draw_dyn(const NenvItem *it, const BeNative *u, const uint8_t *dynse
     ff12_b2_m1_ntex = it->ntex;
     if (ff12_gsp_on) { ff12_gsp_mscal(0xf66ab18b703c7c57ull, 0x118); ff12_gsp_prog_native(ff12_gsp_last); }
     vs[V_DYN]++;
+    nt_sw(NT_EMIT);                                /* (morph: tests and strips together) */
+    nt_c[NC_BATCH] += d->nb;
     for (uint32_t k = 0; k < d->nb; k++) {
         if (degenerate(u->m, b[k].pick, b[k].nv)) { vs[V_DEGEN]++; continue; }
         uint32_t v0 = b[k].v0;
@@ -1280,7 +1322,177 @@ static void ml_add(uint32_t prim, const BeNative *u, const VtxN *v, uint32_t nv)
 }
 /* glow1: a lit item (NENV_LIT): module 0x21b's colour per vertex, in plain floats (an effect: the VU's clamping and
    rounding are not reproduced - host frames within a few levels of the original's), then drawn as a per-draw mesh */
-typedef struct { uint32_t nb, ns, nv; CenvBatch *b; CenvStrip *s; NenvLitV *v; } LtDef;
+typedef struct { uint32_t nb, ns, nv; CenvBatch *b; CenvStrip *s; NenvLitV *v;
+                 float (*sext)[4], sp1, sp2; int sok; } LtDef;   /* sext: --litfast 2's texel extents a strip, for UV
+                                                      scroll (sp1, sp2) */
+/* --litfast N (envrec 2026-11-11; default FF12_DEF_LITFAST, host FF12_LITFAST): the lit env items' VIF1 work.
+   8: (with 4) the kept mesh's vertices prefetched ahead (PLD);
+   4: (Vita) the whole per-vertex lighting four vertices at a time (lit4: NEON, the point light's 1 / |d| by VRSQRTE + two
+      Newton steps);
+   1: the colour of each vertex (VF08..11 x l, x the vertex colour, clamped, FTOI0) as one 4-lane NEON chain (Vita; the
+      same products and sums in the same order, round to nearest instead of the VFP's round toward zero: within a level);
+   2: the strips handed to B2 as runs (consecutive strips with the same PRIM, triangle types, contiguous vertices): one
+      call a run with its triangles' indices and the texels' extents kept per strip of the kept mesh (made again when
+      the UV scroll changes): the same vertices, triangles, order, keys and registers as a call a strip (exact) */
+int ff12_litfast_opt = -1;
+static int litfast_on(void)
+{
+    static int s = -1;
+    if (s < 0) { const char *e = getenv("FF12_LITFAST"); s = ff12_litfast_opt >= 0 ? ff12_litfast_opt : e ? atoi(e) : FF12_DEF_LITFAST;
+                 LOG("NENV: --litfast %d\n", s); }
+    return s;
+}
+static inline void lit_col(VtxN *o, const float (*L)[4], float l0, float l1, float l2, float lw, const int16_t *pc, int neon)
+{
+#ifdef LIT_NEON
+    if (neon) {
+        float32x4_t c = vmulq_n_f32(vld1q_f32(L[0]), l0);
+        c = vmlaq_n_f32(c, vld1q_f32(L[1]), l1);   /* (VMLA: not fused, the product rounded first, as the scalar sum) */
+        c = vmlaq_n_f32(c, vld1q_f32(L[2]), l2);
+        c = vmlaq_n_f32(c, vld1q_f32(L[3]), lw);
+        c = vmulq_f32(c, vcvtq_f32_s32(vmovl_s16(vld1_s16(pc))));
+        c = vmaxq_f32(vminq_f32(c, vdupq_n_f32(255.0f)), vdupq_n_f32(0.0f));
+        uint16x4_t h = vmovn_u32(vcvtq_u32_f32(c));
+        uint8x8_t b = vmovn_u16(vcombine_u16(h, h));
+        vst1_lane_u32((uint32_t *)(void *)o->c, vreinterpret_u32_u8(b), 0);
+        return;
+    }
+#else
+    (void)neon;
+#endif
+    for (int q = 0; q < 4; q++) {
+        float c = (L[0][q] * l0 + L[1][q] * l1 + L[2][q] * l2 + L[3][q] * lw) * (float)pc[q];
+        o->c[q] = (uint8_t)(c > 255.0f ? 255 : c > 0.0f ? (int)c : 0);   /* MAX 0, MINI I, FTOI0 */
+    }
+}
+#ifdef LIT_NEON
+/* --litfast 4 (Vita): four vertices a step - the module's normal products, the point light's 1 / |d| (VRSQRTE and two
+   Newton steps: within a few ulps of 1 / sqrtf) and the colours, per channel across the four (stored RGBA by VST4) */
+static inline float32x4_t lit4_ld(const NenvLitV *p, int off)
+{
+    float32x4_t r = vdupq_n_f32(0.0f);
+    r = vsetq_lane_f32(*(const float *)((const uint8_t *)&p[0] + off), r, 0);
+    r = vsetq_lane_f32(*(const float *)((const uint8_t *)&p[1] + off), r, 1);
+    r = vsetq_lane_f32(*(const float *)((const uint8_t *)&p[2] + off), r, 2);
+    r = vsetq_lane_f32(*(const float *)((const uint8_t *)&p[3] + off), r, 3);
+    return r;
+}
+static inline float32x4_t lit4_i16(const NenvLitV *p, int k, int c)   /* n[k] (c 0) or c[k] (c 1) of the four, as floats */
+{
+    int16x4_t r = vdup_n_s16(0);
+    r = vset_lane_s16(c ? p[0].c[k] : p[0].n[k], r, 0);
+    r = vset_lane_s16(c ? p[1].c[k] : p[1].n[k], r, 1);
+    r = vset_lane_s16(c ? p[2].c[k] : p[2].n[k], r, 2);
+    r = vset_lane_s16(c ? p[3].c[k] : p[3].n[k], r, 3);
+    return vcvtq_f32_s32(vmovl_s16(r));
+}
+static void lit4(VtxN *o, const NenvLitV *p, const float (*L)[4], const float (*N)[4], const float *lp, int mode)
+{
+    const float32x4_t k15 = vdupq_n_f32(1.0f / 32768.0f), z = vdupq_n_f32(0.0f);
+    const float32x4_t nx = vmulq_f32(lit4_i16(p, 0, 0), k15), ny = vmulq_f32(lit4_i16(p, 1, 0), k15), nz = vmulq_f32(lit4_i16(p, 2, 0), k15);
+    const float32x4_t nw = vmulq_f32(lit4_i16(p, 3, 0), k15);
+    float32x4_t n0 = vmlaq_n_f32(vmlaq_n_f32(vmulq_n_f32(nx, N[0][0]), ny, N[1][0]), nz, N[2][0]);
+    float32x4_t n1 = vmlaq_n_f32(vmlaq_n_f32(vmulq_n_f32(nx, N[0][1]), ny, N[1][1]), nz, N[2][1]);
+    float32x4_t n2, lw;
+    if (mode == 1) {
+        const float32x4_t dx = vsubq_f32(lit4_ld(p, 0), vdupq_n_f32(lp[0]));
+        const float32x4_t dy = vsubq_f32(lit4_ld(p, 4), vdupq_n_f32(lp[1]));
+        const float32x4_t dz = vsubq_f32(lit4_ld(p, 8), vdupq_n_f32(lp[2]));
+        const float32x4_t dd = vmlaq_f32(vmlaq_f32(vmulq_f32(dx, dx), dy, dy), dz, dz);
+        float32x4_t r = vrsqrteq_f32(dd);
+        r = vmulq_f32(r, vrsqrtsq_f32(vmulq_f32(dd, r), r));
+        r = vmulq_f32(r, vrsqrtsq_f32(vmulq_f32(dd, r), r));
+        r = vbslq_f32(vcgtq_f32(dd, z), r, z);    /* (dd > 0, else 0) */
+        const float32x4_t p3 = vmulq_f32(vmulq_f32(r, r), r);
+        n2 = vmulq_f32(vnegq_f32(vmlaq_f32(vmlaq_f32(vmulq_f32(dx, nx), dy, ny), dz, nz)), p3);
+        lw = nw;
+    } else {
+        n2 = vmlaq_n_f32(vmlaq_n_f32(vmulq_n_f32(nx, N[0][2]), ny, N[1][2]), nz, N[2][2]);
+        lw = vbslq_f32(vcgtq_f32(nw, z), vmulq_f32(nw, vabsq_f32(n0)), z);
+        lw = vmulq_f32(lw, lw);
+    }
+    const float32x4_t l0 = vmaxq_f32(n0, z), l1 = vmaxq_f32(n1, z), l2 = vmaxq_f32(n2, z);
+    uint8x8x4_t rgba;
+    for (int q = 0; q < 4; q++) {
+        float32x4_t c = vmlaq_n_f32(vmlaq_n_f32(vmlaq_n_f32(vmulq_n_f32(l0, L[0][q]), l1, L[1][q]), l2, L[2][q]), lw, L[3][q]);
+        c = vmulq_f32(c, lit4_i16(p, q, 1));
+        c = vmaxq_f32(vminq_f32(c, vdupq_n_f32(255.0f)), z);
+        uint16x4_t h = vmovn_u32(vcvtq_u32_f32(c));
+        rgba.val[q] = vmovn_u16(vcombine_u16(h, h));
+    }
+    for (int i = 0; i < 4; i++) memcpy(&o[i].x, &p[i].x, 16);
+    vst4_lane_u8(o[0].c, rgba, 0);
+    vst4_lane_u8(o[1].c, rgba, 1);
+    vst4_lane_u8(o[2].c, rgba, 2);
+    vst4_lane_u8(o[3].c, rgba, 3);
+    for (int i = 0; i < 4; i++) { o[i].s = p[i].s; o[i].t = p[i].t; o[i].q = p[i].q; }
+}
+#endif
+/* --litfast 2: a strip's texels (S/Q, T/Q with the UV scroll), as m1_add makes them per vertex (ff12_b2.c) */
+static void lit_sext(LtDef *m, float p1, float p2)
+{
+    if (m->sok && m->sp1 == p1 && m->sp2 == p2) return;
+    for (uint32_t k = 0; k < m->nb; k++) {
+        uint32_t v0 = m->b[k].v0;
+        for (uint32_t j = m->b[k].s0; j < (uint32_t)m->b[k].s0 + m->b[k].ns; j++) {
+            float *e = m->sext[j];
+            e[0] = e[2] = 1e30f; e[1] = e[3] = -1e30f;
+            for (uint32_t i = v0; i < v0 + m->s[j].nloop; i++) {
+                const NenvLitV *x = &m->v[i];
+                float q = x->q != 0.0f ? x->q : 1.0f, ss = (x->s + p1) / q, tt = (x->t + p2) / q;
+                if (ss < e[0]) e[0] = ss;
+                if (ss > e[1]) e[1] = ss;
+                if (tt < e[2]) e[2] = tt;
+                if (tt > e[3]) e[3] = tt;
+            }
+            v0 += m->s[j].nloop;
+        }
+    }
+    m->sp1 = p1; m->sp2 = p2; m->sok = 1;
+}
+#define LR_MAXI (3 * 6144)
+static uint16_t lr_ix[LR_MAXI];
+/* --litfast 2: the drawn batches' strips as runs (see above); strips that cannot join one go as before */
+static void lit_runs(const LtDef *m, const uint8_t *drawn, const VtxN *v, const BeNative *u)
+{
+    const CenvStrip *s = m->s;
+    uint32_t r0 = 0, rv = 0, rn = 0, ri = 0;     /* the run: first vertex, vertices, strips; indices */
+    uint32_t rprim = 0;
+    float re[4] = {1e30f, -1e30f, 1e30f, -1e30f};
+    static uint16_t rnl[LMAXB * 16];              /* (the run's strips' lengths: B2 refusing it, they go one by one) */
+#define LR_FLUSH() do { if (rn && !ff12_b2_m1_ix(rprim, u, v + r0, (int)rv, lr_ix, (int)ri, re)) \
+                            for (uint32_t q_ = 0, w_ = r0; q_ < rn; w_ += rnl[q_++]) ff12_to_native_m1(rprim, u, v + w_, (int)rnl[q_]); \
+                        rn = rv = ri = 0; re[0] = re[2] = 1e30f; re[1] = re[3] = -1e30f; } while (0)
+    for (uint32_t k = 0; k < m->nb; k++) {
+        if (!drawn[k]) continue;
+        uint32_t v0 = m->b[k].v0;
+        for (uint32_t j = m->b[k].s0; j < (uint32_t)m->b[k].s0 + m->b[k].ns; j++) {
+            const uint32_t prim = s[j].prim, type = prim & 7, nl = s[j].nloop;
+            const uint32_t ntri = type == 3 ? nl / 3 : nl - 2;
+            if (type < 3 || type > 5 || nl < 3 || ntri == 0 || nl > 6144) { LR_FLUSH(); ff12_to_native_m1(prim, u, v + v0, (int)nl); v0 += nl; continue; }
+            if (rn && (prim != rprim || r0 + rv != v0 || rv + nl > 6144 || ri + 3 * ntri > LR_MAXI)) LR_FLUSH();
+            if (!rn) { r0 = v0; rprim = prim; }
+            uint16_t *o = lr_ix + ri;
+            const uint32_t b = rv;
+            for (uint32_t t = 0; t < ntri; t++, o += 3) {
+                if (type == 3) { o[0] = (uint16_t)(b + 3 * t); o[1] = (uint16_t)(b + 3 * t + 1); o[2] = (uint16_t)(b + 3 * t + 2); }
+                else if (type == 5) { o[0] = (uint16_t)b; o[1] = (uint16_t)(b + t + 1); o[2] = (uint16_t)(b + t + 2); }
+                else { o[0] = (uint16_t)(b + t); o[1] = (uint16_t)(b + t + 1); o[2] = (uint16_t)(b + t + 2); }
+            }
+            ri += 3 * ntri;
+            rv += nl;
+            rnl[rn++] = (uint16_t)nl;
+            const float *e = m->sext[j];
+            if (e[0] < re[0]) re[0] = e[0];
+            if (e[1] > re[1]) re[1] = e[1];
+            if (e[2] < re[2]) re[2] = e[2];
+            if (e[3] > re[3]) re[3] = e[3];
+            v0 += nl;
+        }
+    }
+    LR_FLUSH();
+#undef LR_FLUSH
+}
 static LtDef ltd[NENV_LIT_IDS];                    /* (the VIF1 side's kept lit meshes) */
 static void draw_lit(const NenvItem *it, const BeNative *u, const uint8_t *dynsec)
 {
@@ -1289,16 +1501,20 @@ static void draw_lit(const NenvItem *it, const BeNative *u, const uint8_t *dynse
         for (int k = 0; k < NENV_LIT_IDS; k++) { free(ltd[k].b); memset(&ltd[k], 0, sizeof ltd[k]); }
     if (d->id >= NENV_LIT_IDS) return;
     LtDef *m = &ltd[d->id];
+    nt_c[NC_LIT]++;
     if (d->flags & LF_DEFINE) {
+        nt_sw(NT_DEF);
         const CenvBatch *b0 = (const CenvBatch *)(d + 1);
         const CenvStrip *s0 = (const CenvStrip *)(b0 + d->nb);
         const NenvLitV *v0 = (const NenvLitV *)(dynsec + ((it->addr + sizeof *d + d->nb * sizeof(CenvBatch) + d->ns * sizeof(CenvStrip) + 15u) & ~15u));
         free(m->b);
         size_t bb = d->nb * sizeof(CenvBatch), sb = (d->ns * sizeof(CenvStrip) + 15u) & ~(size_t)15, vb = d->nv * sizeof(NenvLitV);
-        uint8_t *mem = malloc(bb + sb + vb);
+        size_t eb = d->ns * 16u;                   /* (--litfast 2: the strips' extents) */
+        uint8_t *mem = malloc(bb + sb + vb + eb);
         memset(m, 0, sizeof *m);
         if (!mem) return;
         m->b = (CenvBatch *)mem; m->s = (CenvStrip *)(mem + bb); m->v = (NenvLitV *)(mem + bb + sb);
+        m->sext = (float (*)[4])(void *)(mem + bb + sb + vb);
         memcpy(m->b, b0, bb); memcpy(m->s, s0, d->ns * sizeof(CenvStrip)); memcpy(m->v, v0, vb);
         m->nb = d->nb; m->ns = d->ns; m->nv = d->nv;
     }
@@ -1308,9 +1524,20 @@ static void draw_lit(const NenvItem *it, const BeNative *u, const uint8_t *dynse
     const NenvLitV *in = m->v;
     static VtxN v[LMAXV] __attribute__((aligned(16)));
     const float (*L)[4] = d->l, (*N)[4] = d->n;
+    nt_sw(NT_LIGHT);
+    nt_c[NC_LITV] += m->nv;
+    const int lf = litfast_on(), lneon = lf & 1;
+    uint32_t j4 = 0;                               /* (--litfast 4: the vertices lit four at a time; the rest below) */
+#ifdef LIT_NEON
+    if (lf & 4) for (; j4 + 4 <= m->nv; j4 += 4) {
+        if (lf & 8)                                /* (--litfast 8: the kept mesh's vertices 16 ahead, PLD a 32-byte line) */
+            for (uint32_t o = 0; o < 4u * sizeof(NenvLitV); o += 32) __builtin_prefetch((const uint8_t *)&in[j4 + 16] + o);
+        lit4(&v[j4], &in[j4], L, N, d->lp, d->mode == 1);
+    }
+#endif
     if (d->mode == 1) {                            /* water: module 0x443, a point light (see the comment at --nglow) */
         const float lx = d->lp[0], ly = d->lp[1], lz = d->lp[2];
-        for (uint32_t j = 0; j < m->nv; j++) {
+        for (uint32_t j = j4; j < m->nv; j++) {
             const NenvLitV *p = &in[j];
             const float nx = p->n[0] * (1.0f / 32768.0f), ny = p->n[1] * (1.0f / 32768.0f), nz = p->n[2] * (1.0f / 32768.0f);
             const float dx = p->x - lx, dy = p->y - ly, dz = p->z - lz, dd = dx * dx + dy * dy + dz * dz;
@@ -1322,14 +1549,11 @@ static void draw_lit(const NenvItem *it, const BeNative *u, const uint8_t *dynse
             const float lw = p->n[3] * (1.0f / 32768.0f);
             VtxN *o = &v[j];
             memcpy(&o->x, &p->x, 16);
-            for (int q = 0; q < 4; q++) {
-                float c = (L[0][q] * l0 + L[1][q] * l1 + L[2][q] * l2 + L[3][q] * lw) * (float)p->c[q];
-                o->c[q] = (uint8_t)(c > 255.0f ? 255 : c > 0.0f ? (int)c : 0);
-            }
+            lit_col(o, L, l0, l1, l2, lw, p->c, lneon);
             o->s = p->s; o->t = p->t; o->q = p->q;
         }
     } else
-    for (uint32_t j = 0; j < m->nv; j++) {
+    for (uint32_t j = j4; j < m->nv; j++) {
         const NenvLitV *p = &in[j];
         const float nx = p->n[0] * (1.0f / 32768.0f), ny = p->n[1] * (1.0f / 32768.0f), nz = p->n[2] * (1.0f / 32768.0f);
         const float n0 = N[0][0] * nx + N[1][0] * ny + N[2][0] * nz;
@@ -1340,19 +1564,29 @@ static void draw_lit(const NenvItem *it, const BeNative *u, const uint8_t *dynse
         lw = lw * lw;
         VtxN *o = &v[j];
         memcpy(&o->x, &p->x, 16);
-        for (int q = 0; q < 4; q++) {
-            float c = (L[0][q] * l0 + L[1][q] * l1 + L[2][q] * l2 + L[3][q] * lw) * (float)p->c[q];
-            o->c[q] = (uint8_t)(c > 255.0f ? 255 : c > 0.0f ? (int)c : 0);   /* MAX 0, MINI I, FTOI0 */
-        }
+        lit_col(o, L, l0, l1, l2, lw, p->c, lneon);
         o->s = p->s; o->t = p->t; o->q = p->q;
     }
     extern uint32_t ff12_b2_m1_ntex;
     ff12_b2_m1_ntex = it->ntex;
     if (ff12_gsp_on) { ff12_gsp_mscal(0xf66ab18b703c7c57ull, 0x118); ff12_gsp_prog_native(ff12_gsp_last); }
     vs[V_DYN]++;
+    nt_sw(NT_DEGEN);                               /* (envrec: the tests first, then the strips: same results) */
+    static uint8_t ldr[LMAXB];
+    nt_c[NC_BATCH] += m->nb;
+    for (uint32_t k = 0; k < m->nb; k++) {
+        ldr[k] = !degenerate(u->m, b[k].pick, b[k].nv);
+        if (!ldr[k]) vs[V_DEGEN]++;
+        else nt_c[NC_DRAWNV] += b[k].nv;
+    }
+    nt_sw(NT_EMIT);
+    if ((lf & 2) && ff12_b2_live && !ff12_cenv_chk_n && m->sext) {   /* (--litfast 2; not with --cenv 2's checks) */
+        lit_sext(m, u->par[1], u->par[2]);
+        lit_runs(m, ldr, v, u);
+    } else
     if (m1list_on()) {                             /* (water: one triangle list a run of strips, not a call a strip) */
         for (uint32_t k = 0; k < m->nb; k++) {
-            if (degenerate(u->m, b[k].pick, b[k].nv)) { vs[V_DEGEN]++; continue; }
+            if (!ldr[k]) continue;
             uint32_t v0 = b[k].v0;
             for (uint32_t j = b[k].s0; j < (uint32_t)b[k].s0 + b[k].ns; j++) {
                 ml_add(s[j].prim, u, v + v0, s[j].nloop);
@@ -1362,7 +1596,7 @@ static void draw_lit(const NenvItem *it, const BeNative *u, const uint8_t *dynse
         ml_flush(u);
     } else
     for (uint32_t k = 0; k < m->nb; k++) {
-        if (degenerate(u->m, b[k].pick, b[k].nv)) { vs[V_DEGEN]++; continue; }
+        if (!ldr[k]) continue;
         uint32_t v0 = b[k].v0;
         for (uint32_t j = b[k].s0; j < (uint32_t)b[k].s0 + b[k].ns; j++) {
             ff12_to_native_m1(s[j].prim, u, v + v0, s[j].nloop);
@@ -1381,6 +1615,9 @@ static void draw_item(const NenvItem *it, const BeNative *u)
     uint64_t prim0 = 0, primN = 0;
     float ext[4] = {1e30f, -1e30f, 1e30f, -1e30f};
     static uint8_t dr[CENV_MAX_BATCH];
+    nt_c[NC_PLAIN]++;
+    nt_c[NC_BATCH] += m->nb;
+    nt_sw(NT_DEGEN);
     for (uint32_t k = 0; k < m->nb; k++) {
         const CenvBatch *b = &m->b[k];
         dr[k] = !degenerate(u->m, b->pick, b->nv);
@@ -1397,6 +1634,7 @@ static void draw_item(const NenvItem *it, const BeNative *u)
         if (b->ext[3] > ext[3]) ext[3] = b->ext[3];
     }
     prim0 &= 0x7FF;
+    nt_sw(NT_EMIT);
     if (!nref) return;
     if (ff12_gsp_on) { ff12_gsp_mscal(0xf66ab18b703c7c57ull, 0x118); ff12_gsp_prog_native(ff12_gsp_last); }
     static int strip = -1;                         /* (host debug FF12_NENV_STRIP=1: every item strip by strip) */
@@ -1440,14 +1678,17 @@ FF12_HOT void ff12_nenv_vif(const NenvHdr *h)
 {
     vlog();
     vs[V_PASSES]++;
+    if (ff12_nenvt) { nt_log(); nt_t = ff12_mono_us(); nt_cur = NT_OWN; nt_c[NC_PASS]++; }
     const NenvItem *items = (const NenvItem *)(h + 1);
     const NenvMat *mats = (const NenvMat *)(items + h->n);
     const NenvMtl *mtls = (const NenvMtl *)(mats + h->nmat);
     const uint8_t *dynsec = (const uint8_t *)(mtls + h->nmtl);
     if (!(h->flags & NF_CHECK)) {                  /* barheim2: the kept morph meshes the game side dropped by age (mk_sweep) */
+        nt_sw(NT_DEF);
         mk_vser = h->serial;
         for (uint32_t k = 0; k < NENV_MORPH_IDS; k++)
             if (mkd[k].p && mk_vser - mkd[k].last > NENV_MORPH_AGE) { free(mkd[k].p); mkd[k].p = NULL; mkd[k].cap = 0; }
+        nt_sw(NT_OWN);
     }
     if (h->flags & NF_CHECK) {                     /* --nenv 2: queued for the DRAWs of the original's pass */
         if (cq_i < ff12_nenv_chk_n) vs[V_CHK_LEFT] += (uint64_t)(ff12_nenv_chk_n - cq_i);
@@ -1468,6 +1709,7 @@ FF12_HOT void ff12_nenv_vif(const NenvHdr *h)
         ff12_nenv_chk_n = (int)h->n;
         cq_i = 0;
         cq_serial = h->serial;
+        nt_sw(NT_OWN);
         return;
     }
     /* the pass's set-up as the original sends it: ZBUF without Z writes, FOGCOL, COLCLAMP, PRMODECONT 0 */
@@ -1491,6 +1733,7 @@ FF12_HOT void ff12_nenv_vif(const NenvHdr *h)
     for (uint32_t k = 0; k < h->n; k++) {
         const NenvItem *it = &items[k];
         vs[V_ITEMS]++;
+        nt_c[NC_ITEM]++;
         if ((int32_t)it->mat != lm) { lm = (int32_t)it->mat; header(u.m, &mats[lm], mtls); }
         memcpy(u.cs, it->cs, 16);
         u.par[1] = it->uv[0];
@@ -1503,6 +1746,7 @@ FF12_HOT void ff12_nenv_vif(const NenvHdr *h)
         if (it->id == NENV_DYN) draw_dyn(it, &u, dynsec);
         else if (it->id == NENV_LIT) draw_lit(it, &u, dynsec);
         else draw_item(it, &u);
+        nt_sw(NT_OWN);
         last = it;
     }
     /* what the pass leaves in the GS (its last item's state; TEST_1, PRMODECONT and ZBUF as the original's end) */
@@ -1512,6 +1756,7 @@ FF12_HOT void ff12_nenv_vif(const NenvHdr *h)
     ad(0x1a, 1);
     if (h->flags & NF_ZMSK) ad(0x4e, h->zbuf);
     ad_send();
+    nt_sw(NT_OWN);                                 /* (--nenvt: the pass's last part counted) */
 }
 
 /* --nenv 2: a --cenv DRAW of the original's pass (u: the uniforms from the VU1 registers) against the prediction */

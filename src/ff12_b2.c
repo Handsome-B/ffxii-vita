@@ -822,10 +822,22 @@ void ff12_b2_char(uint64_t prim, const BeNative2 *u0, uint32_t id, const float *
 
 static void m1_add(const VtxN *v, int nv, int type, int ntri, uint32_t attr, const BeNative *up);
 static int m1_same(uint64_t prim, const BeNative *u0, const VtxN *v, int nv, int type, int ntri, uint32_t attr, int ctxt);
+/* --litfast 2 (envrec, ff12_nenv.c draw_lit): a run of strips as one call - its vertices once, its triangles' indices
+   (relative to v) and the texels' extents given, so m1_add copies them instead of making them; else as ff12_b2_m1 */
+static const uint16_t *m1_ix;
+static int m1_ixn;
+static const float *m1_ext;
+int ff12_b2_m1_ix(uint64_t prim, const BeNative *u0, const VtxN *v, int nv, const uint16_t *ix, int ni, const float ext[4])
+{
+    m1_ix = ix; m1_ixn = ni; m1_ext = ext;
+    int r = ff12_b2_m1(prim, u0, v, nv);
+    m1_ix = NULL;
+    return r;
+}
 int ff12_b2_m1(uint64_t prim, const BeNative *u0, const VtxN *v, int nv)
 {
     br.prim = prim;                                /* (gs_native_vs writes PRIM first) */
-    int type = (int)(prim & 7), ntri = type == 3 ? nv / 3 : nv - 2;
+    int type = (int)(prim & 7), ntri = m1_ix ? m1_ixn / 3 : type == 3 ? nv / 3 : nv - 2;
     if (!ff12_gpu_on || !ff12_gpu_native_ok() || nv < 3 || ntri <= 0 || nv > BATCH_V) {
         barrier(1u << BR_NATIVE);                  /* as before (the GS model sets PRIM, draws nothing or all) */
         c_fallback++;
@@ -893,6 +905,22 @@ static void m1_add(const VtxN *v, int nv, int type, int ntri, uint32_t attr, con
     memcpy((VtxN *)pv + pb.nv, v, (size_t)nv * sizeof *v);
     pb.nv += (uint32_t)nv;
     uint16_t *o = pidx + pb.ni;
+    if (m1_ix) {                                   /* (--litfast 2: the indices and extents given) */
+        for (int i = 0; i < 3 * ntri; i++) o[i] = (uint16_t)(base + m1_ix[i]);
+        pb.ni += 3u * (uint32_t)ntri;
+        if (attr & 16) {
+            if (m1_ext[0] < pb.ext[0]) pb.ext[0] = m1_ext[0];
+            if (m1_ext[1] > pb.ext[1]) pb.ext[1] = m1_ext[1];
+            if (m1_ext[2] < pb.ext[2]) pb.ext[2] = m1_ext[2];
+            if (m1_ext[3] > pb.ext[3]) pb.ext[3] = m1_ext[3];
+        }
+        pb.ntri += (uint32_t)ntri;
+        if (!pb.n) pb_gsp = ff12_gsp_src;
+        pb.n++;
+        c_calls++;
+        c_tris += (uint64_t)ntri;
+        return;
+    }
     for (int t = 0; t < ntri; t++, o += 3) {
         if (type == 3) { o[0] = (uint16_t)(base + 3 * t); o[1] = (uint16_t)(base + 3 * t + 1); o[2] = (uint16_t)(base + 3 * t + 2); }
         else if (type == 5) { o[0] = base; o[1] = (uint16_t)(base + t + 1); o[2] = (uint16_t)(base + t + 2); }

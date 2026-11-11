@@ -296,6 +296,7 @@
    glows) drawn natively by --nenv 1 (lit on the game thread, VU-exact) instead of the original env pass; 0 = as before */
 #define FF12_DEF_NENVTEX1     1   /* --nenvtex1 (water 2026-11-04): the native env pass sets TEX1 bilinear (ff12_nenv.c) */
 #define FF12_DEF_M1LIST       0   /* --m1list (water 2026-11-04, ff12_nenv.c): lit env items' strips to B2 as triangle lists; device g9 2+2: 37.6 off vs 36.9 on -> off */
+#define FF12_DEF_LITFAST      0   /* --litfast (envrec 2026-11-11, ff12_nenv.c): lit env items: 1 NEON colour, 2 strip runs to B2 */
 #define FF12_DEF_NGLOW        3   /* bits: 1 the bit-7 glows, 2 (water 2026-11-04) the items lit by a type-5 point light (entry 0x798) */
 /* --charbatch N (charbatch 2026-11-03): the characters' sub-draws drawn from their chunks' indices in the character
    memory (no copies a batch) and, on sceGxm, from uniform blocks of our own (a sub-draw's vertex block written once for

@@ -33,6 +33,10 @@ enum {
     V1P_C3REP,      /* --cchar3: a stored payload's record, its own part (the store copy at a DEF) */
     V1P_CCHAR,      /* --cchar (M1): the chunk hooks (unused: a zone per hook call cost more than the hooks) */
     V1P_CENV,       /* --cenv: an env mesh's record (draw: batches tested, B2 / strips handed on) */
+    V1P_NE_LIGHT,   /* --nenv (envrec): a lit item's per-vertex lighting (draw_lit) */
+    V1P_NE_DEGEN,   /*   the batches' degenerate tests (and draw_item's ref building) */
+    V1P_NE_EMIT,    /*   the strips / refs handed on (to_native_m1, m1list, B2 kind 3; its B2 / NATSUB nested) */
+    V1P_NE_DEF,     /*   kept-mesh defines (lit / morph copies), the morph sweep */
     V1P_NFIXED      /* then the programs' slots */
 };
 
