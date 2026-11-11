@@ -68,6 +68,8 @@ typedef struct { uint32_t nb, ns, nv, id, flags, bytes, pad[2]; } NenvDyn;   /* 
 enum { MF_DEFINE = 1, MF_RESET = 2, MF_DIRECT = 4 };   /* MF_RESET: every kept morph mesh dropped first (a cache reset) */
 #define NENV_MORPH_SETS 512                        /* the kept morph meshes: 4-way sets by (mesh, keyframe, weights) */
 #define NENV_MORPH_IDS (4 * NENV_MORPH_SETS)
+#define NENV_MORPH_AGE 300u                        /* (passes a kept morph mesh may go undrawn before both sides drop it) */
+#define NENV_MORPH_BUDGET (4u << 20)               /* (bytes of kept morph meshes; past it new ones are sent whole each draw) */
 typedef struct { float w[16]; uint32_t mtl, pad[3]; } NenvMat;   /* VU 48..51 (the world matrix) and its NenvMtl */
 typedef struct { float m44[16], m60[16]; } NenvMtl;   /* VU 44..47 (row 3 z adjusted by the item's product), 60..63 */
 

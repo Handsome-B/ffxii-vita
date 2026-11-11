@@ -71,7 +71,8 @@ static uint64_t ent_why[3];
 static uint64_t sp_why[9];                         /* morph items: 0 drawn (type 0 / 1), left: 1 type, 2 decode, 3 a part
                                                       missing, 4 room, 5 flag bit 7 / 8, 6 no texture; 7 / 8 drawn type 2 / 3 */
 static uint32_t dyn_peak;
-static uint64_t mst[4];                            /* morph draws: kept, defined, direct; define bytes */
+static uint64_t mst[4];
+static uint32_t mk_bytes, mk_peak;                  /* (kept morph meshes: bytes now, the peak) */                            /* morph draws: kept, defined, direct; define bytes */
 enum { G_ITEMS, G_DEFS, G_VERTS, G_STRIPS, G_FB_FORMAT, G_FB_ROOM, G_POINT, G_N };
 static uint64_t gst[G_N];
 FF12_FB(gfmt, "nenv: lit item to original (format)", gst[G_FB_FORMAT])
@@ -89,11 +90,11 @@ static void st_log(void)
         (unsigned long long)st[S_AGAIN], (unsigned long long)st[S_FB_SPECIAL], (unsigned long long)st[S_FB_ENTRY],
         (unsigned long long)st[S_FB_MESH], (unsigned long long)st[S_FB_TEX]);
     LOG("NENV f%llu: morph items drawn: type 0/1 %llu, type 2 %llu, type 3 %llu; left: type %llu, decode %llu, part missing %llu, "
-        "room %llu, flag bit 7/8 %llu, texture %llu; dynamic section peak %u bytes; drawn kept %llu, defined %llu, direct %llu (%llu KB sent)\n", (unsigned long long)hle_frame,
+        "room %llu, flag bit 7/8 %llu, texture %llu; dynamic section peak %u bytes; drawn kept %llu, defined %llu, direct %llu (%llu KB sent); kept now %u KB (peak %u KB)\n", (unsigned long long)hle_frame,
         (unsigned long long)sp_why[0], (unsigned long long)sp_why[7], (unsigned long long)sp_why[8], (unsigned long long)sp_why[1],
         (unsigned long long)sp_why[2], (unsigned long long)sp_why[3], (unsigned long long)sp_why[4], (unsigned long long)sp_why[5],
         (unsigned long long)sp_why[6], dyn_peak, (unsigned long long)mst[0], (unsigned long long)mst[1], (unsigned long long)mst[2],
-        (unsigned long long)(mst[3] >> 10));
+        (unsigned long long)(mst[3] >> 10), mk_bytes >> 10, mk_peak >> 10);
     LOG("NENV f%llu: items left for their VU1 entry: flag bit 7 %llu, bit 8 %llu, a type-5 light (flag 0x8000) %llu\n",
         (unsigned long long)hle_frame, (unsigned long long)ent_why[0], (unsigned long long)ent_why[1], (unsigned long long)ent_why[2]);
     if (gst[G_ITEMS] || gst[G_FB_FORMAT] || gst[G_FB_ROOM])
@@ -186,6 +187,7 @@ static uint32_t serial, last_count, last_drawn, last_pass;
 static uint32_t mv[1024][4], mw[1024];             /* VU1 data memory relative to TOPS, the stamp of the part that wrote it */
 static uint32_t m_gen;                             /* (the last stamp given) */
 static int m_why;                                  /* (the last morph refusal: 1 type, 2 decode, 3 a part missing, 4 room) */
+#define MK_SUBS 256                                /* (sub-chunks a morph mesh: golden 12's Barheim walls have up to 183) */
 static int m_unpack(const uint8_t *p, uint32_t qwc, uint32_t ser)
 {
     const uint32_t *w = (const uint32_t *)p;
@@ -215,12 +217,32 @@ static int m_unpack(const uint8_t *p, uint32_t qwc, uint32_t ser)
 /* the morph meshes the VIF1 side keeps (barheim 2026-11-10: Barheim Passage's ~300 type-2 items a frame, whose weights
    stay put for long stretches): by (mesh, keyframe pair, weights) in 4-way sets, a define riding in the pass record of its
    first draw (as the lit meshes'), checked by a sample of the mesh's data per draw, dropped at a --cenv cache reset */
-typedef struct { uint32_t mesh, s5, w1, w3, st, last; uint64_t h; } MkEnt;   /* st: 0 free, 1 defined in this pass's record, 2 kept */
+typedef struct { uint32_t mesh, s5, w1, w3, st, last, clast, bytes; uint64_t h; } MkEnt;   /* st: 0 free, 1 defined in this
+                                                      pass's record, 2 kept; last: drawn (this pass included), clast: the last
+                                                      sent pass that drew it (the VIF1 side's MkDef.last) */
 static MkEnt mk[NENV_MORPH_IDS];
-static uint32_t mk_pend[NENV_MORPH_IDS], mk_np, mk_reset, mk_rsent;
+static uint32_t mk_pend[NENV_MORPH_IDS], mk_np, mk_reset, mk_rsent, mk_hit[4096], mk_nh;
 static uint64_t mk_gen = ~0ull;
-static void mk_attempt(void) { for (uint32_t k = 0; k < mk_np; k++) mk[mk_pend[k]].st = 0; mk_np = 0; mk_rsent = 0; }
-static void mk_commit(void) { for (uint32_t k = 0; k < mk_np; k++) mk[mk_pend[k]].st = 2; mk_np = 0; if (mk_rsent) mk_reset = 0; mk_rsent = 0; }
+static void mk_attempt(void)
+{
+    for (uint32_t k = 0; k < mk_np; k++) { MkEnt *e = &mk[mk_pend[k]]; if (e->st) mk_bytes -= e->bytes; e->st = 0; }
+    mk_np = mk_nh = 0; mk_rsent = 0;
+}
+static void mk_commit(void)
+{
+    for (uint32_t k = 0; k < mk_np; k++) { mk[mk_pend[k]].st = 2; mk[mk_pend[k]].clast = serial; }
+    for (uint32_t k = 0; k < mk_nh; k++) mk[mk_hit[k]].clast = serial;
+    mk_np = mk_nh = 0; if (mk_rsent) mk_reset = 0; mk_rsent = 0;
+    if (mk_bytes > mk_peak) mk_peak = mk_bytes;
+}
+/* barheim2: kept meshes not drawn by a sent pass for NENV_MORPH_AGE passes are dropped here and (the same rule on the same
+   serials) on the VIF1 side, which frees them; new defines past NENV_MORPH_BUDGET bytes kept go direct (golden 12: the
+   kept set without either filled the Vita's heap) */
+static void mk_sweep(void)
+{
+    for (uint32_t k = 0; k < NENV_MORPH_IDS; k++)
+        if (mk[k].st == 2 && serial - mk[k].clast > NENV_MORPH_AGE) { mk[k].st = 0; mk_bytes -= mk[k].bytes; }
+}
 static uint64_t lt_hash(uint32_t addr, uint32_t qwc);
 /* the NenvDyn of a morph item into dyn_buf (its offset; ~0u: not this path's); keep 0: never kept (--nenv 2) */
 static uint32_t morph_dyn(uint32_t mesh, uint32_t ctrl, uint32_t qwc, int keep)
@@ -242,7 +264,7 @@ static uint32_t morph_dyn(uint32_t mesh, uint32_t ctrl, uint32_t qwc, int keep)
     const int cplain = wq[0] == 0x3F800000u && wq[1] == 0, pplain = wq[2] == 0x3F800000u && wq[3] == 0;
     {
         const uint64_t gen = ff12_cenv_resets();
-        if (gen != mk_gen) { memset(mk, 0, sizeof mk); mk_gen = gen; mk_reset = 1; mk_np = 0; }
+        if (gen != mk_gen) { memset(mk, 0, sizeof mk); mk_gen = gen; mk_reset = 1; mk_np = mk_nh = 0; mk_bytes = 0; }
     }
     uint32_t id = ~0u, flags = MF_DIRECT;
     MkEnt *e = NULL;
@@ -260,6 +282,7 @@ static uint32_t morph_dyn(uint32_t mesh, uint32_t ctrl, uint32_t qwc, int keep)
                     memset(d, 0, sizeof *d);
                     d->id = 4 * set + (uint32_t)w; d->bytes = (uint32_t)sizeof *d;
                     x->last = serial;
+                    if (mk_nh < 4096) mk_hit[mk_nh++] = 4 * set + (uint32_t)w;
                     mst[0]++;
                     const uint32_t off = dyn_n;
                     dyn_n += (uint32_t)sizeof *d;
@@ -274,13 +297,22 @@ static uint32_t morph_dyn(uint32_t mesh, uint32_t ctrl, uint32_t qwc, int keep)
         for (int w = 0; wy < 0 && w < 4; w++) if (!w4[w].st) wy = w;
         for (int w = 0; !matched && w < 4; w++)    /* (else the least recently drawn kept one not drawn in this pass) */
             if (w4[w].st == 2 && w4[w].last != serial && (wy < 0 || (w4[wy].st && w4[w].last < w4[wy].last))) wy = w;
-        if (wy >= 0) { id = 4 * set + (uint32_t)wy; flags = MF_DEFINE; e = &w4[wy]; }
+        /* (a new key is kept only once it was drawn a few frames before too: a fade's weights change every frame, and
+           keeping each step filled the budget with meshes drawn once - golden 12's lights: 16 MB) */
+        typedef struct { uint32_t mesh, s5, w1, w3, ser; } MkCand;
+        static MkCand cand[4096];
+        MkCand *c = &cand[((mesh >> 4) * 0x2545F491u ^ wq[1] * 0x9E3779B1u ^ wq[3] * 0x7FEB352Du ^ (uint32_t)s5 * 0x846CA68Bu) >> 20];
+        int stable = matched;
+        if (c->mesh == mesh && c->s5 == (uint32_t)s5 && c->w1 == wq[1] && c->w3 == wq[3]) stable |= (uint32_t)hle_frame - c->ser <= 4u;   /* (by game frames: a frame has several env passes) */
+        else { c->mesh = mesh; c->s5 = (uint32_t)s5; c->w1 = wq[1]; c->w3 = wq[3]; }
+        c->ser = (uint32_t)hle_frame;
+        if (wy >= 0 && stable) { id = 4 * set + (uint32_t)wy; flags = MF_DEFINE; e = &w4[wy]; }
     }
     const uint32_t a2 = mesh + 0x40, cnt = gw(a2);
-    if (!cnt || cnt > 64 || !dyn_buf) { m_why = 2; return ~0u; }
+    if (!cnt || cnt > MK_SUBS || !dyn_buf) { m_why = 2; return ~0u; }
     NenvDyn *d = (NenvDyn *)(dyn_buf + dyn_n);
     uint32_t off = dyn_n, nb = 0, ns = 0, nv = 0;
-    static CenvBatch mb[64]; static CenvStrip ms[64 * 16]; static VtxN mvx[64 * 64];
+    static CenvBatch mb[MK_SUBS]; static CenvStrip ms[MK_SUBS * 16]; static VtxN mvx[MK_SUBS * 64];
     for (uint32_t k = 0; k < cnt; k++) {
         const uint32_t sub = a2 + 16 * (gw(a2 + 4 + 4 * k) & 0xFFFFFF), s4 = gw(sub), s2 = gw(sub + 4), s3 = gw(sub + 12);
         if (s2 <= s4 || !s3 || s3 > 1024) { m_why = 2; return ~0u; }
@@ -292,12 +324,12 @@ static uint32_t morph_dyn(uint32_t mesh, uint32_t ctrl, uint32_t qwc, int keep)
         if (!m_unpack(hle_ram + fa, 2 * s3, g0) || !m_unpack(hle_ram + ca, s2 - s4, g0 + 1)) { m_why = 2; return ~0u; }
 #define MW(x) (mw[x] >= g0)
         const uint32_t T = 2, n = mv[T][3] & 0xFFFF;
-        if (!MW(T) || !n || n > 64 || nb >= 64) { m_why = 2; return ~0u; }
+        if (!MW(T) || !n || n > 64 || nb >= MK_SUBS) { m_why = 2; return ~0u; }
         CenvBatch *b = &mb[nb];
         b->v0 = (uint16_t)nv; b->nv = (uint16_t)n; b->s0 = (uint16_t)ns;
         uint32_t jj = 0;
         for (uint32_t kk = 0; jj < n; kk++) {      /* the strip tags (as cenv's dec_batch) */
-            if (T + kk >= 1024 || !MW(T + kk) || ns >= 64 * 16) { m_why = 2; return ~0u; }
+            if (T + kk >= 1024 || !MW(T + kk) || ns >= MK_SUBS * 16) { m_why = 2; return ~0u; }
             const uint32_t *tag = mv[T + kk];
             uint32_t nloop = tag[0] & 0x7FFF, prim = (tag[1] >> 15) & 0x7FF, ty = prim & 7;
             if (!nloop || nloop > 1000 || !((tag[1] >> 14) & 1) || ((tag[1] >> 26) & 3) != 0 || (tag[1] >> 28) != 3 ||
@@ -305,7 +337,7 @@ static uint32_t morph_dyn(uint32_t mesh, uint32_t ctrl, uint32_t qwc, int keep)
             ms[ns].nloop = (uint16_t)nloop; ms[ns].prim = (uint16_t)prim; ns++;
             jj += nloop;
         }
-        if (jj != n || nv + n > 64 * 64 || T + 104 + n > 1024) { m_why = 2; return ~0u; }
+        if (jj != n || nv + n > MK_SUBS * 64 || T + 104 + n > 1024) { m_why = 2; return ~0u; }
         b->ns = (uint16_t)(ns - b->s0);
         b->ext[0] = b->ext[2] = 1e30f; b->ext[1] = b->ext[3] = -1e30f;
         for (uint32_t j = 0; j < n; j++) {         /* module 0x3a5 (colour ftoi0(cA w.x + cB w.y), position posA w.z +
@@ -349,8 +381,14 @@ static uint32_t morph_dyn(uint32_t mesh, uint32_t ctrl, uint32_t qwc, int keep)
     if (dyn_n + bytes > DYN_CAP) { m_why = 4; return ~0u; }
     memset(d, 0, sizeof *d);
     d->nb = nb; d->ns = ns; d->nv = nv; d->id = id; d->flags = flags; d->bytes = bytes;
+    if (e && mk_bytes - (e->st ? e->bytes : 0) + bytes > NENV_MORPH_BUDGET) {   /* (over the budget: sent whole, not kept) */
+        if (e->st == 2) { mk_bytes -= e->bytes; e->st = 0; }   /* (a changed or evicted entry is gone either way) */
+        e = NULL; d->flags = MF_DIRECT; d->id = ~0u;
+    }
     if (mk_reset && !mk_rsent) { d->flags |= MF_RESET; mk_rsent = 1; }   /* (the pass's first morph define) */
     if (e) {
+        if (e->st) mk_bytes -= e->bytes;
+        e->bytes = bytes; mk_bytes += bytes;
         e->mesh = mesh; e->s5 = (uint32_t)s5; e->w1 = wq[1]; e->w3 = wq[3]; e->h = h; e->st = 1; e->last = serial;
         mk_pend[mk_np++] = id;
     }
@@ -669,6 +707,7 @@ int ff12_nenv_draw(R5900Ctx *c, uint32_t obj, uint32_t pass)
     r_init();
     st[S_CALLS]++;
     serial++;
+    mk_sweep();
     const uint32_t list = obj + 0x160 + 16 * pass;
     uint32_t count = gw(list + 8);
     if (!gw(obj + 0x114) || !gw(obj + 0x19c) || !count) {   /* (the original returns at once) */
@@ -1165,7 +1204,8 @@ static float (*cq_m)[16];
 static int cq_cap, cq_i;
 static uint32_t cq_serial;
 
-typedef struct { NenvDyn *p; uint32_t cap; } MkDef;
+typedef struct { NenvDyn *p; uint32_t cap, last; } MkDef;   /* last: the serial of the last pass that drew it */
+static uint32_t mk_vser;                           /* (the pass being drawn) */
 static MkDef mkd[NENV_MORPH_IDS];                  /* (the VIF1 side's kept morph meshes: header and data as defined) */
 static void draw_dyn(const NenvItem *it, const BeNative *u, const uint8_t *dynsec)
 {
@@ -1185,6 +1225,7 @@ static void draw_dyn(const NenvItem *it, const BeNative *u, const uint8_t *dynse
             memcpy(m->p, d, d->bytes);
         }
         if (!m->p) { vs[V_NOMESH]++; return; }
+        m->last = mk_vser;
         d = m->p;
     }
     const CenvBatch *b = (const CenvBatch *)(d + 1);
@@ -1403,6 +1444,11 @@ FF12_HOT void ff12_nenv_vif(const NenvHdr *h)
     const NenvMat *mats = (const NenvMat *)(items + h->n);
     const NenvMtl *mtls = (const NenvMtl *)(mats + h->nmat);
     const uint8_t *dynsec = (const uint8_t *)(mtls + h->nmtl);
+    if (!(h->flags & NF_CHECK)) {                  /* barheim2: the kept morph meshes the game side dropped by age (mk_sweep) */
+        mk_vser = h->serial;
+        for (uint32_t k = 0; k < NENV_MORPH_IDS; k++)
+            if (mkd[k].p && mk_vser - mkd[k].last > NENV_MORPH_AGE) { free(mkd[k].p); mkd[k].p = NULL; mkd[k].cap = 0; }
+    }
     if (h->flags & NF_CHECK) {                     /* --nenv 2: queued for the DRAWs of the original's pass */
         if (cq_i < ff12_nenv_chk_n) vs[V_CHK_LEFT] += (uint64_t)(ff12_nenv_chk_n - cq_i);
         if ((int)h->n > cq_cap) {
