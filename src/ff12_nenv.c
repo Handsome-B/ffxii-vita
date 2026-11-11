@@ -68,6 +68,10 @@ FF12_FB(mesh, "nenv: item to original (mesh)", st[S_FB_MESH])
 FF12_FB(tex, "nenv: item to original (texture)", st[S_FB_TEX])
 static uint64_t vt_sum, vt_n, be_sum, vt_items, vt_drawn;   /* --nenv 2: the original's cost */
 static uint64_t ent_why[3];
+static uint64_t sp_why[9];                         /* morph items: 0 drawn (type 0 / 1), left: 1 type, 2 decode, 3 a part
+                                                      missing, 4 room, 5 flag bit 7 / 8, 6 no texture; 7 / 8 drawn type 2 / 3 */
+static uint32_t dyn_peak;
+static uint64_t mst[4];                            /* morph draws: kept, defined, direct; define bytes */
 enum { G_ITEMS, G_DEFS, G_VERTS, G_STRIPS, G_FB_FORMAT, G_FB_ROOM, G_POINT, G_N };
 static uint64_t gst[G_N];
 FF12_FB(gfmt, "nenv: lit item to original (format)", gst[G_FB_FORMAT])
@@ -84,6 +88,12 @@ static void st_log(void)
         (unsigned long long)st[S_ITEMS], (unsigned long long)st[S_DRAWN], (unsigned long long)st[S_MATS],
         (unsigned long long)st[S_AGAIN], (unsigned long long)st[S_FB_SPECIAL], (unsigned long long)st[S_FB_ENTRY],
         (unsigned long long)st[S_FB_MESH], (unsigned long long)st[S_FB_TEX]);
+    LOG("NENV f%llu: morph items drawn: type 0/1 %llu, type 2 %llu, type 3 %llu; left: type %llu, decode %llu, part missing %llu, "
+        "room %llu, flag bit 7/8 %llu, texture %llu; dynamic section peak %u bytes; drawn kept %llu, defined %llu, direct %llu (%llu KB sent)\n", (unsigned long long)hle_frame,
+        (unsigned long long)sp_why[0], (unsigned long long)sp_why[7], (unsigned long long)sp_why[8], (unsigned long long)sp_why[1],
+        (unsigned long long)sp_why[2], (unsigned long long)sp_why[3], (unsigned long long)sp_why[4], (unsigned long long)sp_why[5],
+        (unsigned long long)sp_why[6], dyn_peak, (unsigned long long)mst[0], (unsigned long long)mst[1], (unsigned long long)mst[2],
+        (unsigned long long)(mst[3] >> 10));
     LOG("NENV f%llu: items left for their VU1 entry: flag bit 7 %llu, bit 8 %llu, a type-5 light (flag 0x8000) %llu\n",
         (unsigned long long)hle_frame, (unsigned long long)ent_why[0], (unsigned long long)ent_why[1], (unsigned long long)ent_why[2]);
     if (gst[G_ITEMS] || gst[G_FB_FORMAT] || gst[G_FB_ROOM])
@@ -106,7 +116,7 @@ static uint8_t *rb;
 static size_t rcap;
 static uint32_t r_n, r_nm;
 static NenvItem *r_it;
-#define DYN_CAP (256u << 10)
+#define DYN_CAP (1024u << 10)
 static uint8_t *dyn_buf;                           /* (the record's dynamic section: morph meshes' vertices) */
 static uint32_t dyn_n;
 static NenvMat *r_mat;
@@ -169,10 +179,13 @@ typedef struct { uint64_t gen; uint32_t addr, qwc, id, call; uint8_t tex; } IMem
 static IMemo imemo[IM_N];
 static uint32_t serial, last_count, last_drawn, last_pass;
 
-/* --- morph (special) meshes, type 0 / 1 (VU1 entry 0x228: fn_002692b8, NENV.md 2.5): the item's vertices for this
-   frame, made here (each draw's: two keyframe blocks blended by the controller's time) - a NenvDyn in the record's
-   dynamic section, drawn strip by strip (B2 kind 1 with the native texture) */
-static uint32_t mv[1024][4], mw[1024];             /* VU1 data memory relative to TOPS, the sub-chunk that wrote it */
+/* --- morph (special) meshes, types 0 - 3 (VU1 entry 0x228: fn_002692b8, NENV.md 2.5): the item's vertices for this
+   frame, made here (two keyframe blocks blended by the controller's time: type 1 positions, type 2 colours - Barheim
+   Passage's lit walls -, type 3 both) - a NenvDyn in the record's dynamic section, kept by the VIF1 side while its
+   (mesh, keyframe, weights) hold, drawn strip by strip (B2 kind 1 with the native texture) */
+static uint32_t mv[1024][4], mw[1024];             /* VU1 data memory relative to TOPS, the stamp of the part that wrote it */
+static uint32_t m_gen;                             /* (the last stamp given) */
+static int m_why;                                  /* (the last morph refusal: 1 type, 2 decode, 3 a part missing, 4 room) */
 static int m_unpack(const uint8_t *p, uint32_t qwc, uint32_t ser)
 {
     const uint32_t *w = (const uint32_t *)p;
@@ -199,11 +212,21 @@ static int m_unpack(const uint8_t *p, uint32_t qwc, uint32_t ser)
     }
     return 1;
 }
-/* the NenvDyn of a morph item into dyn_buf (its offset; ~0u: not this path's) */
-static uint32_t morph_dyn(uint32_t mesh, uint32_t ctrl)
+/* the morph meshes the VIF1 side keeps (barheim 2026-11-10: Barheim Passage's ~300 type-2 items a frame, whose weights
+   stay put for long stretches): by (mesh, keyframe pair, weights) in 4-way sets, a define riding in the pass record of its
+   first draw (as the lit meshes'), checked by a sample of the mesh's data per draw, dropped at a --cenv cache reset */
+typedef struct { uint32_t mesh, s5, w1, w3, st, last; uint64_t h; } MkEnt;   /* st: 0 free, 1 defined in this pass's record, 2 kept */
+static MkEnt mk[NENV_MORPH_IDS];
+static uint32_t mk_pend[NENV_MORPH_IDS], mk_np, mk_reset, mk_rsent;
+static uint64_t mk_gen = ~0ull;
+static void mk_attempt(void) { for (uint32_t k = 0; k < mk_np; k++) mk[mk_pend[k]].st = 0; mk_np = 0; mk_rsent = 0; }
+static void mk_commit(void) { for (uint32_t k = 0; k < mk_np; k++) mk[mk_pend[k]].st = 2; mk_np = 0; if (mk_rsent) mk_reset = 0; mk_rsent = 0; }
+static uint64_t lt_hash(uint32_t addr, uint32_t qwc);
+/* the NenvDyn of a morph item into dyn_buf (its offset; ~0u: not this path's); keep 0: never kept (--nenv 2) */
+static uint32_t morph_dyn(uint32_t mesh, uint32_t ctrl, uint32_t qwc, int keep)
 {
     const uint32_t type = gw(mesh + 0x30), nfr = gw(mesh + 0x34);
-    if (type > 1 || !nfr) return ~0u;              /* (types 2 / 3 blend colours never unpacked: left to the original) */
+    if (type > 3 || !nfr) { m_why = 1; return ~0u; }
     float f12 = 0.0f;
     if (ctrl) { uint32_t p = gw(ctrl + 0x9c); f12 = p ? f32(gw(p)) : 0.0f; f12 = f12 * f32(0x3c23d70au); }
     int32_t s5 = f12 != f12 ? 0 : f12 >= 2147483520.0f ? 0x7FFFFFFF : f12 <= -2147483648.0f ? (int32_t)0x80000000 : (int32_t)f12;
@@ -211,61 +234,128 @@ static uint32_t morph_dyn(uint32_t mesh, uint32_t ctrl)
     if (!((uint32_t)s5 < nfr)) s5 = (int32_t)nfr - 1;
     f12 = f12 - (float)s5;
     if (s5 & 1) f12 = 1.0f - f12;
-    const float f20 = type == 1 ? f12 : 0.0f, f22 = 0.0f;
+    /* fn_002692b8: type 1 f20 = t (positions), type 2 f22 = t (colours), type 3 both; the weights (1 - f22, f22, 1 - f20,
+       f20) at TOPS+0. Type 2's keyframe blocks are colours (V4-8 to T+8 / T+24, block b at T+8 + 16 (b & 1)), its common
+       stream has the positions (T+40) and no T+56: posB's weight is 0 */
+    const float f20 = (type == 1 || type == 3) ? f12 : 0.0f, f22 = (type == 2 || type == 3) ? f12 : 0.0f;
     const uint32_t wq[4] = {u32f(1.0f - f22), u32f(f22), u32f(1.0f - f20), u32f(f20)};
+    const int cplain = wq[0] == 0x3F800000u && wq[1] == 0, pplain = wq[2] == 0x3F800000u && wq[3] == 0;
+    {
+        const uint64_t gen = ff12_cenv_resets();
+        if (gen != mk_gen) { memset(mk, 0, sizeof mk); mk_gen = gen; mk_reset = 1; mk_np = 0; }
+    }
+    uint32_t id = ~0u, flags = MF_DIRECT;
+    MkEnt *e = NULL;
+    const uint64_t h = keep && qwc && ram_ok2(mesh + 0x40, 16 * qwc) ? lt_hash(mesh + 0x40, qwc) : 0;
+    if (h) {
+        const uint32_t set = ((mesh >> 4) * 0x9E3779B1u ^ wq[1] * 0x85EBCA6Bu ^ wq[3] * 0xC2B2AE35u ^ (uint32_t)s5 * 0x27D4EB2Fu) >> 23;   /* (NENV_MORPH_SETS 512) */
+        MkEnt *w4 = &mk[4 * set];
+        int wy = -1;
+        for (int w = 0; w < 4; w++) {
+            MkEnt *x = &w4[w];
+            if (x->st && x->mesh == mesh && x->s5 == (uint32_t)s5 && x->w1 == wq[1] && x->w3 == wq[3]) {
+                if (x->h == h) {                   /* kept: the header alone */
+                    if (dyn_n + sizeof(NenvDyn) > DYN_CAP) { m_why = 4; return ~0u; }
+                    NenvDyn *d = (NenvDyn *)(dyn_buf + dyn_n);
+                    memset(d, 0, sizeof *d);
+                    d->id = 4 * set + (uint32_t)w; d->bytes = (uint32_t)sizeof *d;
+                    x->last = serial;
+                    mst[0]++;
+                    const uint32_t off = dyn_n;
+                    dyn_n += (uint32_t)sizeof *d;
+                    return off;
+                }
+                if (x->st == 1) { m_why = 2; return ~0u; }   /* (changed within the pass: left to the original) */
+                wy = w;                            /* (changed data: the same id defined again) */
+                break;
+            }
+        }
+        const int matched = wy >= 0;
+        for (int w = 0; wy < 0 && w < 4; w++) if (!w4[w].st) wy = w;
+        for (int w = 0; !matched && w < 4; w++)    /* (else the least recently drawn kept one not drawn in this pass) */
+            if (w4[w].st == 2 && w4[w].last != serial && (wy < 0 || (w4[wy].st && w4[w].last < w4[wy].last))) wy = w;
+        if (wy >= 0) { id = 4 * set + (uint32_t)wy; flags = MF_DEFINE; e = &w4[wy]; }
+    }
     const uint32_t a2 = mesh + 0x40, cnt = gw(a2);
-    if (!cnt || cnt > 64 || !dyn_buf) return ~0u;
+    if (!cnt || cnt > 64 || !dyn_buf) { m_why = 2; return ~0u; }
     NenvDyn *d = (NenvDyn *)(dyn_buf + dyn_n);
     uint32_t off = dyn_n, nb = 0, ns = 0, nv = 0;
     static CenvBatch mb[64]; static CenvStrip ms[64 * 16]; static VtxN mvx[64 * 64];
     for (uint32_t k = 0; k < cnt; k++) {
         const uint32_t sub = a2 + 16 * (gw(a2 + 4 + 4 * k) & 0xFFFFFF), s4 = gw(sub), s2 = gw(sub + 4), s3 = gw(sub + 12);
-        if (s2 <= s4 || !s3 || s3 > 1024) return ~0u;
+        if (s2 <= s4 || !s3 || s3 > 1024) { m_why = 2; return ~0u; }
         const uint32_t fa = sub + 16 * (s3 * (uint32_t)s5 + s2), ca = sub + 16 * s4;
-        if (!ram_ok2(fa, 32 * s3) || !ram_ok2(ca, 16 * (s2 - s4))) return ~0u;
-        memset(mw, 0, sizeof mw);
-        if (!m_unpack(hle_ram + fa, 2 * s3, 1) || !m_unpack(hle_ram + ca, s2 - s4, 2)) return ~0u;
+        if (!ram_ok2(fa, 32 * s3) || !ram_ok2(ca, 16 * (s2 - s4))) { m_why = 2; return ~0u; }
+        if (m_gen >= 0xFFFFFFF0u) { memset(mw, 0, sizeof mw); m_gen = 0; }
+        const uint32_t g0 = m_gen + 1;             /* (this sub-chunk's stamps: blocks g0, common g0 + 1) */
+        m_gen += 2;
+        if (!m_unpack(hle_ram + fa, 2 * s3, g0) || !m_unpack(hle_ram + ca, s2 - s4, g0 + 1)) { m_why = 2; return ~0u; }
+#define MW(x) (mw[x] >= g0)
         const uint32_t T = 2, n = mv[T][3] & 0xFFFF;
-        if (!mw[T] || !n || n > 64 || nb >= 64) return ~0u;
+        if (!MW(T) || !n || n > 64 || nb >= 64) { m_why = 2; return ~0u; }
         CenvBatch *b = &mb[nb];
         b->v0 = (uint16_t)nv; b->nv = (uint16_t)n; b->s0 = (uint16_t)ns;
         uint32_t jj = 0;
         for (uint32_t kk = 0; jj < n; kk++) {      /* the strip tags (as cenv's dec_batch) */
-            if (T + kk >= 1024 || !mw[T + kk] || ns >= 64 * 16) return ~0u;
+            if (T + kk >= 1024 || !MW(T + kk) || ns >= 64 * 16) { m_why = 2; return ~0u; }
             const uint32_t *tag = mv[T + kk];
             uint32_t nloop = tag[0] & 0x7FFF, prim = (tag[1] >> 15) & 0x7FF, ty = prim & 7;
             if (!nloop || nloop > 1000 || !((tag[1] >> 14) & 1) || ((tag[1] >> 26) & 3) != 0 || (tag[1] >> 28) != 3 ||
-                (tag[2] & 0xFFF) != 0x412 || nloop < 3 || ty < 3 || ty > 5) return ~0u;
+                (tag[2] & 0xFFF) != 0x412 || nloop < 3 || ty < 3 || ty > 5) { m_why = 2; return ~0u; }
             ms[ns].nloop = (uint16_t)nloop; ms[ns].prim = (uint16_t)prim; ns++;
             jj += nloop;
         }
-        if (jj != n || nv + n > 64 * 64) return ~0u;
+        if (jj != n || nv + n > 64 * 64 || T + 104 + n > 1024) { m_why = 2; return ~0u; }
         b->ns = (uint16_t)(ns - b->s0);
         b->ext[0] = b->ext[2] = 1e30f; b->ext[1] = b->ext[3] = -1e30f;
-        for (uint32_t j = 0; j < n; j++) {         /* module 0x3a5 (posA w.z + posB w.w; colour cA w.x + cB w.y = cA), then
-                                                      the loop's inputs as run_vs reads them */
-            const uint32_t *pc = mv[T + 8 + j], *pa = mv[T + 40 + j], *pb = mv[T + 56 + j], *ps = mv[T + 104 + j];
-            if (!mw[T + 8 + j] || !mw[T + 40 + j] || !mw[T + 56 + j] || !mw[T + 104 + j] || (int32_t)ps[2] != 4096) return ~0u;
+        for (uint32_t j = 0; j < n; j++) {         /* module 0x3a5 (colour ftoi0(cA w.x + cB w.y), position posA w.z +
+                                                      posB w.w; a part not unpacked must have weight 0), then the loop's
+                                                      inputs as run_vs reads them */
+            const uint32_t *pc = mv[T + 8 + j], *pcb = mv[T + 24 + j], *pa = mv[T + 40 + j], *pb = mv[T + 56 + j], *ps = mv[T + 104 + j];
+            if (!MW(T + 8 + j) || !MW(T + 40 + j) || !MW(T + 104 + j) || (int32_t)ps[2] != 4096) { m_why = 3; return ~0u; }
+            const int hb = MW(T + 56 + j), hcb = MW(T + 24 + j);
+            if ((!hb && wq[3]) || (!hcb && wq[1])) { m_why = 3; return ~0u; }
             VtxN *o = &mvx[nv + j];
-            float pos[4];
-            for (int q = 0; q < 4; q++)
-                pos[q] = f32(vu0_fmac1(VU0_MADD, vu0_fmac1(VU0_MUL, 0, pa[q], wq[2], 0, 0), pb[q], wq[3], 0, 0));
-            o->x = pos[0]; o->y = pos[1]; o->z = pos[2]; o->w = pos[3];
-            for (int q = 0; q < 4; q++) { int32_t cc = (int32_t)pc[q]; o->c[q] = (uint8_t)(cc < 0 ? 0 : cc > 255 ? 255 : cc); }
+            if (pplain) { o->x = f32(pa[0]); o->y = f32(pa[1]); o->z = f32(pa[2]); o->w = f32(pa[3]); }
+            else {
+                float pos[4];
+                for (int q = 0; q < 4; q++) {
+                    uint32_t acc = vu0_fmac1(VU0_MUL, 0, pa[q], wq[2], 0, 0);
+                    pos[q] = f32(hb ? vu0_fmac1(VU0_MADD, acc, pb[q], wq[3], 0, 0) : acc);
+                }
+                o->x = pos[0]; o->y = pos[1]; o->z = pos[2]; o->w = pos[3];
+            }
+            if (cplain) for (int q = 0; q < 4; q++) { int32_t cc = (int32_t)pc[q]; o->c[q] = (uint8_t)(cc < 0 ? 0 : cc > 255 ? 255 : cc); }
+            else
+                for (int q = 0; q < 4; q++) {      /* (itof0, MULAx, MADDy, ftoi0: truncation) */
+                    uint32_t acc = vu0_fmac1(VU0_MUL, 0, u32f((float)(int32_t)pc[q]), wq[0], 0, 0);
+                    float cf = f32(hcb ? vu0_fmac1(VU0_MADD, acc, u32f((float)(int32_t)pcb[q]), wq[1], 0, 0) : acc);
+                    int32_t cc = cf >= 2147483520.0f ? 0x7FFFFFFF : cf <= -2147483648.0f ? (int32_t)0x80000000 : (int32_t)cf;
+                    o->c[q] = (uint8_t)(cc < 0 ? 0 : cc > 255 ? 255 : cc);
+                }
             o->s = (float)(int32_t)ps[0] / 4096.0f; o->t = (float)(int32_t)ps[1] / 4096.0f; o->q = (float)(int32_t)ps[2] / 4096.0f;
             if (o->s < b->ext[0]) b->ext[0] = o->s;
             if (o->s > b->ext[1]) b->ext[1] = o->s;
             if (o->t < b->ext[2]) b->ext[2] = o->t;
             if (o->t > b->ext[3]) b->ext[3] = o->t;
         }
+#undef MW
         const uint32_t pk[3] = {0, n / 2, n - 1};
         for (int q = 0; q < 3; q++) memcpy(b->pick[q], &mvx[nv + pk[q]].x, 16);
         nv += n;
         nb++;
     }
     uint32_t bytes = (uint32_t)((sizeof(NenvDyn) + nb * sizeof(CenvBatch) + ns * sizeof(CenvStrip) + nv * sizeof(VtxN) + 15u) & ~15u);
-    if (dyn_n + bytes > DYN_CAP) return ~0u;
-    d->nb = nb; d->ns = ns; d->nv = nv; d->pad = 0;
+    if (dyn_n + bytes > DYN_CAP) { m_why = 4; return ~0u; }
+    memset(d, 0, sizeof *d);
+    d->nb = nb; d->ns = ns; d->nv = nv; d->id = id; d->flags = flags; d->bytes = bytes;
+    if (mk_reset && !mk_rsent) { d->flags |= MF_RESET; mk_rsent = 1; }   /* (the pass's first morph define) */
+    if (e) {
+        e->mesh = mesh; e->s5 = (uint32_t)s5; e->w1 = wq[1]; e->w3 = wq[3]; e->h = h; e->st = 1; e->last = serial;
+        mk_pend[mk_np++] = id;
+    }
+    mst[e ? 1 : 2]++;
+    mst[3] += bytes;
     uint8_t *o = (uint8_t *)(d + 1);
     memcpy(o, mb, nb * sizeof(CenvBatch)); o += nb * sizeof(CenvBatch);
     memcpy(o, ms, ns * sizeof(CenvStrip)); o += ns * sizeof(CenvStrip);
@@ -646,6 +736,7 @@ int ff12_nenv_draw(R5900Ctx *c, uint32_t obj, uint32_t pass)
     for (int again = 0; again < 2; again++) {
         uint64_t resets = ff12_cenv_resets();
         lt_attempt();
+        mk_attempt();
         r_n = r_nm = r_nl = 0;
         dyn_n = 0;
         f_n = 0;
@@ -704,9 +795,13 @@ int ff12_nenv_draw(R5900Ctx *c, uint32_t obj, uint32_t pass)
             uint32_t lmode = 0;
             uint32_t lid = ~0u;
             if (gw(mesh + 0x30)) {                 /* a morph mesh: entry 0x228 only (bits 7 / 8: 0x3c0 / 0x540) */
-                if (!(flags & ((1u << 7) | (1u << 8))) && ntex != ~0u) dyn = morph_dyn(mesh, gw(inst + 0x50));
-                if (dyn == ~0u) fb = S_FB_SPECIAL;
-                else id = NENV_DYN;
+                m_why = (flags & ((1u << 7) | (1u << 8))) ? 5 : 6;
+                if (!(flags & ((1u << 7) | (1u << 8))) && ntex != ~0u) {
+                    if (r_n < MAXI) dyn = morph_dyn(mesh, gw(inst + 0x50), qwc, mode == 1);
+                    else m_why = 4;
+                }
+                if (dyn == ~0u) { fb = S_FB_SPECIAL; sp_why[m_why]++; }
+                else { sp_why[gw(mesh + 0x30) == 2 ? 7 : gw(mesh + 0x30) == 3 ? 8 : 0]++; id = NENV_DYN; }
             }
             else if (((glow & 1) && (flags & (1u << 7)) && !(flags & (1u << 8)) && !(light5 && (flags & 0x8000)) && ntex != ~0u) ||
                      ((glow & 2) && light5 && (flags & 0x8000) && ntex != ~0u)) {
@@ -876,7 +971,7 @@ int ff12_nenv_draw(R5900Ctx *c, uint32_t obj, uint32_t pass)
         st[S_AGAIN]++;                             /* (a cache reset on the way dropped ids named above: again) */
     }
     NE(EEP_S_NE_EMIT);
-    if (why != ~0u || (!r_n && f_n)) { lt_attempt(); NE0(eep0); st[S_FALLBACK]++; if (why != ~0u) st[why]++; return 0; }
+    if (why != ~0u || (!r_n && f_n)) { lt_attempt(); mk_attempt(); NE0(eep0); st[S_FALLBACK]++; if (why != ~0u) st[why]++; return 0; }
     st[S_ITEMS] += count;
     last_count = count; last_drawn = drawn; last_pass = pass;
     memcpy(lfx, fx, sizeof fx);
@@ -904,9 +999,11 @@ int ff12_nenv_draw(R5900Ctx *c, uint32_t obj, uint32_t pass)
     memcpy(o, r_mat, r_nm * sizeof(NenvMat)); o += r_nm * sizeof(NenvMat);
     memcpy(o, r_mtl, r_nl * sizeof(NenvMtl)); o += r_nl * sizeof(NenvMtl);
     h->ndyn = dyn_n;
+    if (dyn_n > dyn_peak) dyn_peak = dyn_n;
     memcpy(o, dyn_buf, dyn_n); o += dyn_n;
     ff12_cenv_emit(rb, (uint32_t)(o - rb));
     lt_commit();
+    mk_commit();
     NE(EEP_S_NE_SIDE);
     if (mode == 2) { NE0(eep0); st[S_CHK_CALLS]++; return 0; }
     if (f_n) goto hybrid;                          /* (the original runs: it makes its own set-up) */
@@ -1068,9 +1165,28 @@ static float (*cq_m)[16];
 static int cq_cap, cq_i;
 static uint32_t cq_serial;
 
+typedef struct { NenvDyn *p; uint32_t cap; } MkDef;
+static MkDef mkd[NENV_MORPH_IDS];                  /* (the VIF1 side's kept morph meshes: header and data as defined) */
 static void draw_dyn(const NenvItem *it, const BeNative *u, const uint8_t *dynsec)
 {
     const NenvDyn *d = (const NenvDyn *)(dynsec + it->addr);
+    if (d->flags & MF_RESET)
+        for (int k = 0; k < NENV_MORPH_IDS; k++) { free(mkd[k].p); mkd[k].p = NULL; mkd[k].cap = 0; }
+    if (!(d->flags & MF_DIRECT)) {
+        if (d->id >= NENV_MORPH_IDS) { vs[V_NOMESH]++; return; }
+        MkDef *m = &mkd[d->id];
+        if (d->flags & MF_DEFINE) {
+            if (m->cap < d->bytes) {               /* (grown only: no churn while ids are redefined) */
+                free(m->p);
+                m->cap = (d->bytes + 1023u) & ~1023u;
+                m->p = malloc(m->cap);
+                if (!m->p) { m->cap = 0; vs[V_NOMESH]++; return; }
+            }
+            memcpy(m->p, d, d->bytes);
+        }
+        if (!m->p) { vs[V_NOMESH]++; return; }
+        d = m->p;
+    }
     const CenvBatch *b = (const CenvBatch *)(d + 1);
     const CenvStrip *s = (const CenvStrip *)(b + d->nb);
     const VtxN *v = (const VtxN *)(s + d->ns);

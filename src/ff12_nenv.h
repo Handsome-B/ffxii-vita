@@ -61,7 +61,13 @@ enum { LF_DEFINE = 1, LF_RESET = 2 };              /* LF_RESET: every kept mesh 
 #define NENV_LIT_IDS 1024                         /* (water: golden 9's fight room lights ~400 meshes; 256 filled) */
 typedef struct { float x, y, z, w; int16_t n[4], c[4]; float s, t, q, pad; } NenvLitV;   /* 48 bytes: the module's
                                                       inputs (normal 1.15, vertex colour as unpacked, S T Q / 4096) */
-typedef struct { uint32_t nb, ns, nv, pad; } NenvDyn;   /* then CenvBatch[nb], CenvStrip[ns], VtxN[nv] (16-aligned) */
+typedef struct { uint32_t nb, ns, nv, id, flags, bytes, pad[2]; } NenvDyn;   /* MF_DEFINE / MF_DIRECT: then CenvBatch[nb],
+                                                      CenvStrip[ns], VtxN[nv] (bytes: all of it, this header too, 16-aligned);
+                                                      MF_DEFINE: kept by the VIF1 side as morph id `id` until redefined; no
+                                                      flag: the kept id `id` drawn (barheim, 2026-11-10) */
+enum { MF_DEFINE = 1, MF_RESET = 2, MF_DIRECT = 4 };   /* MF_RESET: every kept morph mesh dropped first (a cache reset) */
+#define NENV_MORPH_SETS 512                        /* the kept morph meshes: 4-way sets by (mesh, keyframe, weights) */
+#define NENV_MORPH_IDS (4 * NENV_MORPH_SETS)
 typedef struct { float w[16]; uint32_t mtl, pad[3]; } NenvMat;   /* VU 48..51 (the world matrix) and its NenvMtl */
 typedef struct { float m44[16], m60[16]; } NenvMtl;   /* VU 44..47 (row 3 z adjusted by the item's product), 60..63 */
 
