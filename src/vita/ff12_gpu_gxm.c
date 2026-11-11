@@ -620,10 +620,14 @@ static void variant_src(char *buf, uint64_t v)
             cat(&o, ht[b < 3 ? b : 0]);
             if (v & V_FLV) cat(&o, "  uv = rvf > 0.5 ? uv : up;\n");
             if (p8m) {                             /* (--tfrows: the vertex's view) */
-                cat(&o, "  float2 tc = (uv + u_toff.xy) / u_tsize.zw;\n  float4 t = tex2D(u_tex, tc);\n");
-                cat(&o, "  float4 t1 = tex2D(u_tex1, tc); t = v_pr.x > 0.5 ? t1 : t;\n");
-                if (p8m >= 2) cat(&o, "  float4 t2 = tex2D(u_tex2, tc); t = v_pr.x > 1.5 ? t2 : t;\n");
-                if (p8m >= 3) cat(&o, "  float4 t3 = tex2D(u_tex3, tc); t = v_pr.x > 2.5 ? t3 : t;\n");
+                /* (the view chosen by weights 1 / 0, not a chain of selects: with 4 views the device's compiled
+                   select gave one right pixel per 2 x 2 quad - the load screen's large font dotted, tf4glyph
+                   2026-11-10; the weights are exact: v_pr.x is the slot, an integer) */
+                cat(&o, "  float2 tc = (uv + u_toff.xy) / u_tsize.zw;\n  float sl = floor(v_pr.x + 0.5);\n"
+                        "  float4 t = tex2D(u_tex, tc) * saturate(1.0 - abs(sl));\n"
+                        "  t += tex2D(u_tex1, tc) * saturate(1.0 - abs(sl - 1.0));\n");
+                if (p8m >= 2) cat(&o, "  t += tex2D(u_tex2, tc) * saturate(1.0 - abs(sl - 2.0));\n");
+                if (p8m >= 3) cat(&o, "  t += tex2D(u_tex3, tc) * saturate(1.0 - abs(sl - 3.0));\n");
             } else cat(&o, "  float4 t = tex2D(u_tex, (uv + u_toff.xy) / u_tsize.zw);\n");
         } else {
             int taps = (v & V_FL4) ? 4 : 1;
@@ -3038,7 +3042,8 @@ static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint1
                     if (vc) {
                         memcpy(vc, vd, vbytes);    /* (a copy: the batch's own may be in place and kept, --fxmemo) */
                         Vtx *vv = (Vtx *)vc;
-                        for (int i = 0; i < n; i++) {
+                        int nv = (int)(vbytes / sizeof(Vtx));   /* (every vertex: with indices n counts those) */
+                        for (int i = 0; i < nv; i++) {
                             int row;
                             uint16_t q[2];
                             if (dr_ra) { memcpy(q, &vv[i].q, 4); row = (q[0] >> 10) | (q[1] >> 10) << 6; }
