@@ -258,7 +258,12 @@
    bits 1 surface, 2 ripples; exact */
 #define FF12_DEF_V1REC        0
 #define FF12_DEF_WDIRECT      0   /* --wdirect (water, ff12_nwater.c; EXPERIMENTAL, host frames wrong: effects after the water missing): the native water surface's strips as render mode 1 native calls */
-#define FF12_DEF_WFLAT        0   /* --wflat N (wflat 2026-11-06; ff12_nwater.c; NOT exact by design): the water surface flat (no waves) and drawn as blocks of N cells (1 = 8); 0 the program */
+#ifdef HLE_VITA                    /* user QA 2026-11-10: looks more correct; device g9 fight (with --ncunk 1) 42.6 -> 45.5 % */
+#define FF12_DEF_WFLAT        1
+#else
+#define FF12_DEF_WFLAT        0
+#endif
+/* (FF12_DEF_WFLAT) --wflat N (wflat 2026-11-06; ff12_nwater.c; NOT exact by design): the water surface flat (no waves) and drawn as blocks of N cells (1 = 8); 0 the program */
 #ifdef HLE_VITA                    /* gsfight 2026-11-01: device g2 fight 52.5 -> 56.4 %, g5 Remora +6 % */
 #define FF12_DEF_E3SKIP 1
 #else
@@ -365,6 +370,10 @@
 /* --ncunk N FF12_NCUNK (ncunk 2026-11-06, ff12_cchar.c nc_xpass): 1 the root-flag strip loop (golden 9's Firemane) drawn
    as render mode 2 plus its extra screen-texture pass on the GPU instead of its VIF codes through the translated
    microcode. 0: as before */
+#ifdef HLE_VITA                    /* user QA 2026-11-10: looks more correct; device g9 fight 39.3 -> 42.6 % (3+3) */
+#define FF12_DEF_NCUNK        1
+#else
 #define FF12_DEF_NCUNK        0
+#endif
 
 #endif
