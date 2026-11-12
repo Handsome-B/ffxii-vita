@@ -30,6 +30,17 @@ typedef struct {                                   /* the native vertex shader's
                                                       itself is unused by the loop), 0 = not known (no fog drawn) */
 } BeNative;
 
+/* --envgpu (ff12_nenv.c, envgpu2 2026-11-12): a lit env item's vertex (48 bytes, NenvLitV): the lit modules' inputs -
+   position, normal (1.15 fixed as unpacked; w the module's fourth lane), the vertex colour as unpacked (int16), S T Q
+   (/ 4096) - kept in the back-end's lit arena and lit and transformed by the lit vertex shader (BeNative and BeLit) */
+typedef struct { float x, y, z, w; int16_t n[4], c[4]; float s, t, q, pad; } VtxL;
+typedef struct {                                   /* the lit vertex shader's light (with BeNative's uniforms) */
+    float n[3][4];                                 /* VF05..VF07: the normal's products (n_q = sum_r n[r][q] normal_r) */
+    float l[4][4];                                 /* VF08..VF11: the colour rows (c_q = sum_r l[r][q] light_r) */
+    float lp[4];                                   /* the point light's position (mode 1); w the mode: 0 module 0x21b (the
+                                                      bit-7 glows), 1 module 0x443 (a type-5 point light) */
+} BeLit;
+
 /* render mode 2's vertex (48 bytes): the skinned position and normal, the vertex colour (the colour table's 0..1
    floats), S T - lit and transformed by the mode-2 vertex shader (BeNative2) */
 typedef struct { float x, y, z, nx, ny, nz, c[4], s, t; } VtxN2;
@@ -109,6 +120,7 @@ typedef struct {
     const int *run;
     const BeNative *runu;                          /* --envsub: run k's native uniforms (nrun of them, drawn as runs even
                                                       in one pass); NULL: u for every run */
+    const BeLit *runl;                             /* --envgpu: run k's light (with runu; NULL: the draw's own) */
     int date;                                      /* the destination alpha test (TEST.DATE): 0 off, 1 drawn only where
                                                       the target's alpha MSB is 0 (DATM 0), 2 only where it is 1 (DATM
                                                       1); MSB 1 = the target's alpha >= 0x80, stored as 255 */
@@ -223,6 +235,13 @@ int be_native2_ok(void);                           /* the mode-2 vertex shader i
 void *be_static_mem(size_t bytes);
 void be_static_reset(void);
 void be_draw_native_s(const BeDraw *d, const BeNative *u, const VtxN *v, int nv, const uint32_t *idx, int ni);
+/* --envgpu: the lit arena (as the static one: be_lit_mem once, be_lit_reset before writing over vertices drawn before)
+   and its draws: v the arena, idx ni absolute vertex numbers (u32); u / l the first run's uniforms (BeDraw.runu / runl
+   per run with nrun); 0 from be_lit_ok: no lit vertex shader */
+int be_lit_ok(void);
+void *be_lit_mem(size_t bytes);
+void be_lit_reset(void);
+void be_draw_lit_s(const BeDraw *d, const BeNative *u, const BeLit *l, const VtxL *v, int nv, const uint32_t *idx, int ni);
 /* --cchar (ff12_cchar.h): the character arena (as the static one: be_char_mem once, be_char_reset before writing over
    vertices drawn before) and its draws: the batch's BeDraw and render mode 2 uniforms for all sub-draws, each with its
    palette and skin parameters; idx: absolute arena vertex numbers (u32), the sub-draws' ranges in it (a sub-draw with

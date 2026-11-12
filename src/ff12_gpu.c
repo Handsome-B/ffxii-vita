@@ -4578,6 +4578,20 @@ FF12_FB(esfull, "envsub: run table full (flush)", cnt_esub_full)
 FF12_FB(esrecfl, "envsub: record run drawn apart (flush)", cnt_esub_recfl)
 FF12_FB(csmiss, "cenv: kind-3 ref missing (not drawn)", cnt_cs_miss)
 FF12_FB(csfull, "cenv: arena full (not stored)", cnt_cs_full)
+/* --envgpu (ff12_cenv.h, envgpu2 2026-11-12): the lit env items' kept meshes - their vertices (VtxL) in the back-end's
+   lit arena, each batch's triangles here (absolute arena vertex numbers); a kind-5 batch's indices go to nib32 as kind
+   3's, its runs' uniforms to sg_u and their lights to sg_l (the current run's: nun, nlit) */
+typedef struct { uint32_t nb; uint32_t (*rng)[2]; uint32_t *idx; } LmMesh;
+static LmMesh lm_mesh[CENV_LIT_IDS];
+static uint8_t *lm_base;
+static size_t lm_bytes;
+static volatile int lm_dead;                       /* the arena could not be made: the VIF1 side stops naming lit meshes */
+static uint64_t cnt_lm_def, cnt_lm_reset, cnt_lm_rec, cnt_lm_miss, cnt_lm_full;
+static BeLit nlit, sg_l[MAX_RUN], fl_rl[MAX_RUN];
+FF12_FB(lmmiss, "envgpu: kind-5 ref missing (not drawn)", cnt_lm_miss)
+FF12_FB(lmfull, "envgpu: lit arena full or not made (not stored)", cnt_lm_full)
+int ff12_envgpu_mb = FF12_DEF_ENVGPUMB;
+int ff12_gpu_lit_ok(void) { return ff12_gpu_on && be_lit_ok() && !lm_dead; }
 static void nrange_reset(void)
 {
     na0 = 256; na1 = -1;
@@ -4597,6 +4611,7 @@ static void env_run_cut(void)
     sg_nbi = nni;
     cnt_nrun++;
     sg_u[sg_n] = nun;
+    sg_l[sg_n] = nlit;                             /* (--envgpu: kind 5's runs keep their light too) */
     rna0 = 256; rna1 = -1;
     for (int i = 0; i < 4; i++) { rnbox[i] = INFINITY; rnbox[4 + i] = -INFINITY; }
 }
@@ -4610,6 +4625,7 @@ static int env_runs_take(int nrun)                 /* 1: the batch has runs with
     sg_ue = 0;
     if (!ue) return 0;
     memcpy(fl_ru, sg_u, (size_t)(nrun + 1) * sizeof *fl_ru);
+    if (nkind == 5) memcpy(fl_rl, sg_l, (size_t)(nrun + 1) * sizeof *fl_rl);   /* (--envgpu) */
     memcpy(fl_ea, sg_ea, (size_t)nrun * sizeof *fl_ea);
     memcpy(fl_eb, sg_eb, (size_t)nrun * sizeof *fl_eb);
     fl_ea[nrun][0] = rna0; fl_ea[nrun][1] = rna1;
@@ -6922,7 +6938,7 @@ static void fog_setup(BeDraw *d, const Key *k, int native)
     d->fogc[1] = (float)((k->fogc >> 8) & 0xFF);
     d->fogc[2] = (float)((k->fogc >> 16) & 0xFF);
     d->fogc[3] = (float)(k->fogf & 0xFF);
-    if (native && (nkind == 1 || nkind == 3) && nun.fog[1] > 0.5f) { d->fog = 1; cnt_fog[0]++; }
+    if (native && (nkind == 1 || nkind == 3 || nkind == 5) && nun.fog[1] > 0.5f) { d->fog = 1; cnt_fog[0]++; }
     else if (native && (nkind == 2 || nkind == 4)) { d->fog = 2; cnt_fog[1]++; }
     else if (!native && !(k->clamp & CLAMP_RV) && k->clut_ver != CA_MARK && gf_ok()) { d->fog = 3; cnt_fog[3]++; }   /* (gf_cur's) */
     else cnt_fog[2]++;
@@ -6997,7 +7013,7 @@ void ff12_gpu_flush(void)
         run_end[nrun] = nnv ? nni : ni;
     }
     sg_n = 0; sg_nbi = 0;
-    int ue = nnv && nkind == 3 ? env_runs_take(nrun) : (sg_ue = 0);   /* (--envsub: the runs' own uniforms) */
+    int ue = nnv && (nkind == 3 || nkind == 5) ? env_runs_take(nrun) : (sg_ue = 0);   /* (--envsub: the runs' own uniforms) */
     cnt_bv += (uint64_t)n; cnt_bi += (uint64_t)ni;
     float ex_keep[4] = {ex_s0, ex_s1, ex_t0, ex_t1};
     ex_s0 = ex_t0 = INFINITY; ex_s1 = ex_t1 = -INFINITY;
@@ -7608,7 +7624,7 @@ void ff12_gpu_flush(void)
 #endif
     }
     if (nrun) { d.nrun = nrun + 1; d.run = run_end; }
-    if (ue) d.runu = fl_ru;
+    if (ue) { d.runu = fl_ru; if (nkind == 5) d.runl = fl_rl; }
 #ifndef HLE_VITA
     if (ff12_b1_on > 0) ff12_b1_flush(native, d.tex_rt != NULL, (int)d.palon, d.pass2, nrun, d.onepass);
 #endif
@@ -7630,6 +7646,7 @@ void ff12_gpu_flush(void)
     if (native) {                                  /* clip space: drawn within the scissor */
         if (nkind == 2) be_draw_native2(&d, pun2, nvb2, nn_v, nib, nn_i);
         else if (nkind == 3) be_draw_native_s(&d, pun, (const VtxN *)cs_base, nn_v, nib32, nn_i);
+        else if (nkind == 5) be_draw_lit_s(&d, pun, &nlit, (const VtxL *)lm_base, nn_v, nib32, nn_i);   /* (--envgpu) */
         else if (nkind == 4) { if (ff12_charrec <= 0 || !(ff12_charrec & 8)) be_draw_char(&d, pun2, (const VtxC *)cc_base, nib32, nn_c, ccs, n_ccs); cnt_cc_flush++; }
         else if (bv_placed) be_draw_batch(&d, nvb, nn_v, nib, nn_i, pun);
         else be_draw_native(&d, pun, nvb, nn_v, nib, nn_i);
@@ -8486,7 +8503,7 @@ void ff12_gpu_soft_boundary(void)
 {
     if (!nbv && nnv && (clutrun_on() || keynorm_on()) && two_pass_ord(&bkey)) {   /* --clutrun 1: a native batch, no box: a new run */
         if (sg_n < MAX_RUN - 1 && nni > sg_nbi) {
-            if (nkind == 3) { env_run_cut(); return; }   /* (--envsub: the runs keep their uniforms and ranges) */
+            if (nkind == 3 || nkind == 5) { env_run_cut(); return; }   /* (--envsub: the runs keep their uniforms and ranges) */
             sg_end[sg_n] = nni;
             sg_box[sg_n][0] = sg_box[sg_n][1] = -1e9f; /* (marked within the scissor, as the native batch) */
             sg_box[sg_n][2] = sg_box[sg_n][3] = 1e9f;
@@ -10184,7 +10201,7 @@ static int b2_fast(int why)
     int nrun = sg_n, run_end[MAX_RUN];
     if (nrun) { memcpy(run_end, sg_end, (size_t)nrun * sizeof *run_end); run_end[nrun] = nni; }
     sg_n = 0; sg_nbi = 0;
-    int ue = nkind == 3 ? env_runs_take(nrun) : (sg_ue = 0);   /* (--envsub: the runs' own uniforms) */
+    int ue = nkind == 3 || nkind == 5 ? env_runs_take(nrun) : (sg_ue = 0);   /* (--envsub: the runs' own uniforms) */
     int nn_v = nnv, nn_i = nni, n_ccs = nccs, nn_c = nbi_char;
     nnv = nni = 0;
     nccs = nccs_pal = 0; nbi_char = 0;
@@ -10205,7 +10222,7 @@ static int b2_fast(int why)
         cnt_b2_swap++;
         cnt_ct_draw++;
     }
-    d.nrun = 0; d.run = NULL; d.runu = NULL;
+    d.nrun = 0; d.run = NULL; d.runu = NULL; d.runl = NULL;
     d.env = nkind == 3;
     {
     GZ_SCOPE(ev_proof);
@@ -10221,13 +10238,14 @@ static int b2_fast(int why)
     sct_key(k);
 #endif
     if (nrun) { d.nrun = nrun + 1; d.run = run_end; }
-    if (ue) d.runu = fl_ru;
+    if (ue) { d.runu = fl_ru; if (nkind == 5) d.runl = fl_rl; }
 #ifndef HLE_VITA
     if (ff12_b1_on > 0) ff12_b1_flush(1, 0, (int)d.palon, d.pass2, nrun, d.onepass);
 #endif
     lz_pre(&d);
     if (nkind == 2) be_draw_native2(&d, &nun2, nvb2, nn_v, nib, nn_i);
     else if (nkind == 3) be_draw_native_s(&d, &nun, (const VtxN *)cs_base, nn_v, nib32, nn_i);
+    else if (nkind == 5) be_draw_lit_s(&d, &nun, &nlit, (const VtxL *)lm_base, nn_v, nib32, nn_i);   /* (--envgpu) */
     else if (nkind == 4) { if (ff12_charrec <= 0 || !(ff12_charrec & 8)) be_draw_char(&d, &nun2, (const VtxC *)cc_base, nib32, nn_c, ccs, n_ccs); cnt_cc_flush++; }
     else if (bv_placed) be_draw_batch(&d, nvb, nn_v, nib, nn_i, &nun);
     else be_draw_native(&d, &nun, nvb, nn_v, nib, nn_i);
@@ -10671,6 +10689,114 @@ void ff12_gpu_e4_report(void)
 }
 
 static uint64_t c3j[11];                          /* kind-3 joins: joined, after GS draws, no key, kind, room, key+uniforms, key, uniforms (m, cs/par, xf) */
+/* --envgpu (ff12_cenv.h): a lit env record (kind 5) - its refs' triangles into nib32, its items as runs with their own
+   uniforms and light (as --envsub's runs; the table full: the batch drawn, a new one), joined to a queued kind-5 batch
+   with the same key. The vertex alpha range and box are not known (lit on the GPU): no --envate / --envsc proofs */
+static void lit_run(const CenvRunL *r, const Key *k, const Key *k0)
+{
+    if (nni == sg_nbi) { sg_ue |= sg_n > 0; }      /* (an empty run: its uniforms replaced) */
+    else if (sg_n < MAX_RUN - 1) { env_run_cut(); sg_ue = 1; }
+    else {                                         /* (the run table full: the batch drawn, a new one with these) */
+        FF12_PINK_BATCH();
+        if (nbv || nnv) { fr_cur = FR_B2; cnt_b2_pre++; ff12_gpu_flush(); }
+        fr_newkey();
+        bkey = *k; bkr = *k0; bkr_gen = kc_gen;
+        bkey_ok = 1;
+        nkind = 5;
+        sg_ue = 0;
+        kc_ctxt = -1;
+        cnt_esub_recfl++;
+    }
+    nun = r->u; nlit = r->l;
+    sg_u[sg_n] = nun; sg_l[sg_n] = nlit;
+}
+static void gpu_b2_lit(const B2Hdr *h, const uint8_t *p, const Key *kp, const Key *krp, const Key *k0p)
+{
+    const Key k = *kp, kr = *krp, k0 = *k0p;
+    const CenvRef *ref = (const CenvRef *)p;
+    const CenvRunL *rr = (const CenvRunL *)(ref + h->pad[0]);
+    const uint32_t nrr = h->pad[2];
+    if (!nrr) return;
+    int norm = keynorm_on();
+    int tp = norm && two_pass_ord(&k);
+    int go_on = !(nbv || !bkey_ok || nkind != 5 || nnv + (int)h->nv > BATCH_V || nni + (int)h->ni > 3 * BATCH_V ||
+                  memcmp(&k, &bkey, sizeof k));
+    if (go_on && nnv && norm && memcmp(&k0, &bkr, sizeof k0)) {   /* key_soft */
+        bkr = k0;
+        if (tp) { cnt_ksoft++; ff12_gpu_soft_boundary(); }
+    }
+    if (!go_on) {
+        if ((nbv || nnv) && nkind == 5) tf_split_note(&k);
+        if (nbv || nnv) { fr_cur = FR_B2; cnt_b2_pre++; ff12_gpu_flush(); }
+        fr_newkey();
+        bkey = k; bkr = k0; bkr_gen = kc_gen;
+        bkey_ok = 1;
+        nkind = 5;
+        nun = rr[0].u; nlit = rr[0].l;
+        sg_u[sg_n] = nun; sg_l[sg_n] = nlit; sg_ue = 0;
+    }
+    kc_ctxt = -1;
+    uint32_t ri = 0;
+    for (uint32_t j = 0; j < h->pad[0]; j++) {
+        for (; ri < nrr && rr[ri].ref0 <= j; ri++) lit_run(&rr[ri], &k, &k0);
+        const LmMesh *m = ref[j].id < CENV_LIT_IDS ? &lm_mesh[ref[j].id] : NULL;
+        if (!m || !m->idx || (uint32_t)ref[j].b0 + ref[j].nb > m->nb) { cnt_lm_miss++; continue; }
+        uint32_t i0 = m->rng[ref[j].b0][0], i1 = m->rng[ref[j].b0 + ref[j].nb - 1][0] + m->rng[ref[j].b0 + ref[j].nb - 1][1];
+        if (nni + (int)(i1 - i0) > 3 * BATCH_V) { cnt_lm_miss++; continue; }
+        memcpy(nib32 + nni, m->idx + i0, (size_t)(i1 - i0) * 4);
+        nni += (int)(i1 - i0);
+    }
+    na0 = 0; na1 = 255; nbox[0] = -INFINITY; nbox[4] = INFINITY;   /* (unknown: no proofs) */
+    rna0 = 0; rna1 = 255; rnbox[0] = -INFINITY; rnbox[4] = INFINITY;
+    nnv += (int)h->nv;
+    if (h->prim_bits & 16) {
+        if (h->ext[0] < ns0) ns0 = h->ext[0];
+        if (h->ext[1] > ns1) ns1 = h->ext[1];
+        if (h->ext[2] < nt0) nt0 = h->ext[2];
+        if (h->ext[3] > nt1) nt1 = h->ext[3];
+    }
+    bkr = kr;
+    b2_q = 1;
+    stat_draws += h->ntri;
+    cnt_b2_rec++;
+    cnt_b2_calls += h->ncalls;
+    cnt_lm_rec++;
+}
+/* --envgpu: a lit mesh defined (its vertices into the lit arena at voff, its triangles kept absolute) or every one
+   dropped (the queued kind-5 batch drawn first; the arena's memory waited for) */
+static void gpu_lit_rec(const CenvGsDef *g)
+{
+    if (g->kind == CR_LRESET) {
+        if (nnv && nkind == 5) { fr_cur = FR_OTHER; ff12_gpu_flush(); }
+        ff12_gs_ev++;
+        if (lm_base) be_lit_reset();
+        for (uint32_t k = 0; k < CENV_LIT_IDS; k++) { free(lm_mesh[k].idx); free(lm_mesh[k].rng); memset(&lm_mesh[k], 0, sizeof lm_mesh[k]); }
+        cnt_lm_reset++;
+        return;
+    }
+    if (g->id >= CENV_LIT_IDS || !ff12_gpu_on) return;
+    if (!lm_base && !lm_dead) {
+        lm_bytes = (size_t)ff12_envgpu_mb << 20;
+        lm_base = be_lit_mem(lm_bytes);
+        LOG("GPU: --envgpu: the lit env arena %s (%zu MB)\n", lm_base ? "allocated" : "NOT allocated: lit env items go back to the CPU", lm_bytes >> 20);
+        if (!lm_base) { lm_bytes = 0; lm_dead = 1; }
+    }
+    if (!lm_base || ((size_t)g->voff + g->nv) * sizeof(VtxL) > lm_bytes) { cnt_lm_full++; return; }
+    const uint32_t *rg = (const uint32_t *)(g + 1);
+    const VtxL *v = (const VtxL *)(rg + 2 * g->nb);
+    const uint16_t *ix = (const uint16_t *)(v + g->nv);
+    LmMesh *m = &lm_mesh[g->id];
+    free(m->idx);
+    free(m->rng);
+    m->idx = malloc((size_t)g->ni * 4 + 4);
+    m->rng = malloc((size_t)g->nb * 8 + 8);
+    if (!m->idx || !m->rng) { free(m->idx); free(m->rng); memset(m, 0, sizeof *m); cnt_lm_full++; return; }
+    memcpy(lm_base + (size_t)g->voff * sizeof(VtxL), v, (size_t)g->nv * sizeof(VtxL));
+    for (uint32_t k = 0; k < g->ni; k++) m->idx[k] = g->voff + ix[k];
+    memcpy(m->rng, rg, (size_t)g->nb * 8);
+    m->nb = g->nb;
+    cnt_lm_def++;
+}
 static void gpu_b2_native_(const B2Hdr *h, const B2Soft *s, const void *vv, const uint16_t *idx)
 {
     static int evz_s1 = -1;
@@ -10701,12 +10827,13 @@ static void gpu_b2_native_(const B2Hdr *h, const B2Soft *s, const void *vv, cons
         uint32_t g0 = ff12_tf_class(gs_regs.tex1[0]), g1 = ff12_tf_class(gs_regs.tex1[1]);
         if (h->tf != g0 && h->tf != g1) tf_b2diff++;
     }
-    if ((h->kind == 3 || h->kind == 1) && (h->prim_bits & 16)) kr.ntex = k0.ntex = h->pad[1];   /* (--cenvn; kind 1: --nenv) */
+    if ((h->kind == 3 || h->kind == 1 || h->kind == 5) && (h->prim_bits & 16)) kr.ntex = k0.ntex = h->pad[1];   /* (--cenvn; kinds 1 / 5: --nenv) */
     if ((h->kind == 2 || h->kind == 4) && (h->prim_bits & 16)) kr.ntex = k0.ntex = h->pad[2];   /* (--nchartex) */
     Key k = kr;
     int norm = keynorm_on();
     if (norm) key_norm(&k);
     if (h->kind == 4) { gpu_b2_char(h, (const uint8_t *)vv, &k, &kr, &k0); return; }   /* (--cchar) */
+    if (h->kind == 5) { gpu_b2_lit(h, (const uint8_t *)vv, &k, &kr, &k0); return; }   /* (--envgpu) */
     int k2 = h->kind == 2, kind = k2 ? 2 : h->kind == 3 ? 3 : 1;
     const void *u = k2 ? (const void *)&h->u2 : (const void *)&h->u;
     size_t usz = k2 ? sizeof h->u2 : sizeof h->u;
@@ -10913,16 +11040,17 @@ void ff12_gpu_cenv_rec(const void *rec)
 {
     GS_UI_SETTLE();                                /* (--uinative) */
     const CenvGsDef *g = (const CenvGsDef *)rec;
+    if (g->kind == CR_LDEF || g->kind == CR_LRESET) { gpu_lit_rec(g); return; }   /* (--envgpu's) */
     if (g->kind >= CR_CDEF) { ff12_gpu_cchar_rec(rec); return; }   /* (--cchar's records, by the same road) */
     c3_before_all();                               /* (--c3) */
     if (g->kind == CR_TEXDEF) {                    /* --cenvn: a texture (or its CLUT) defined */
-        if (nnv && nkind == 3 && bkey.ntex == ((const CenvTexDef *)rec)->id + 1) { fr_cur = FR_OTHER; ff12_gpu_flush(); }
+        if (nnv && (nkind == 3 || nkind == 5) && bkey.ntex == ((const CenvTexDef *)rec)->id + 1) { fr_cur = FR_OTHER; ff12_gpu_flush(); }
         ff12_gs_ev++;                              /* (B2's fast flush: its BeDraw may name the old one) */
         if (ff12_gpu_on) ct_def((const CenvTexDef *)rec);
         return;
     }
     if (g->kind == CR_RESET) {
-        if (nnv && nkind == 3) { fr_cur = FR_OTHER; ff12_gpu_flush(); }
+        if (nnv && (nkind == 3 || nkind == 5)) { fr_cur = FR_OTHER; ff12_gpu_flush(); }
         ff12_gs_ev++;
         ct_free_all();
         if (cs_base) be_static_reset();

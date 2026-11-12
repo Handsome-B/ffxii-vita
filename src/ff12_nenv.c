@@ -1323,7 +1323,10 @@ static void ml_add(uint32_t prim, const BeNative *u, const VtxN *v, uint32_t nv)
 /* glow1: a lit item (NENV_LIT): module 0x21b's colour per vertex, in plain floats (an effect: the VU's clamping and
    rounding are not reproduced - host frames within a few levels of the original's), then drawn as a per-draw mesh */
 typedef struct { uint32_t nb, ns, nv; CenvBatch *b; CenvStrip *s; NenvLitV *v;
-                 float (*sext)[4], sp1, sp2; int sok; } LtDef;   /* sext: --litfast 2's texel extents a strip, for UV
+                 float (*sext)[4], sp1, sp2; int sok;
+                 uint32_t gser, gvoff, *gni; int gok; } LtDef;   /* (--envgpu: the lit arena's generation it was sent in (0:
+                                                      not there), its first vertex there, each batch's index count; gok 1 its
+                                                      strips' attributes are the same (kind 5 can take it), -1 not, 0 unknown) */   /* sext: --litfast 2's texel extents a strip, for UV
                                                       scroll (sp1, sp2) */
 /* --litfast N (envrec 2026-11-11; default FF12_DEF_LITFAST, host FF12_LITFAST): the lit env items' VIF1 work.
    8: (with 4) the kept mesh's vertices prefetched ahead (PLD);
@@ -1493,12 +1496,186 @@ static void lit_runs(const LtDef *m, const uint8_t *drawn, const VtxN *v, const 
     LR_FLUSH();
 #undef LR_FLUSH
 }
+/* --envgpu N (envgpu2 2026-11-12; default FF12_DEF_ENVGPU, host FF12_ENVGPU): 1 the lit env items drawn from meshes kept
+   in the GPU's lit arena and lit in the vertex shader (vs_nlit: the lighting below in plain floats, the light's position
+   and colour matrix as uniforms): no per-vertex lighting on the VIF1 side, no vertices in the B2 records (kind 5 names
+   the mesh's drawn batches, as --cenv's kind 3), none copied on the GS side. A mesh goes to the GS side (CR_LDEF: its
+   vertices as kept here, its batches' triangles) at its first draw in each arena generation, at the arena's next free
+   vertex; the arena full (--envgpumb, default FF12_DEF_ENVGPUMB MB) or a --cenv cache reset (LF_RESET: a map load, changed
+   data) starts a new generation (CR_LRESET: every lit mesh dropped there, the GPU's reads of the old ones waited for):
+   the meshes still drawn are sent again as they are drawn, the rest expire. Items the path cannot take go as before (a
+   counted fallback, the first ones logged): strips whose B2 key attributes differ, a mesh larger than the arena, B2 or
+   the GS side refusing, --cenv 2's checks. The same vertices, triangles, order, keys and registers as --litfast 2's runs;
+   the colours within float rounding of the CPU's (a GPU float path; its 1 / sqrt is the GPU's) */
+_Static_assert(sizeof(VtxL) == sizeof(NenvLitV), "VtxL is NenvLitV");
+int ff12_envgpu_opt = -1;
+static int envgpu_on(void)
+{
+    static int s = -1;
+    if (s < 0) {
+        const char *e = getenv("FF12_ENVGPU");
+        s = ff12_envgpu_opt >= 0 ? ff12_envgpu_opt : e ? atoi(e) : FF12_DEF_ENVGPU;
+        LOG("NENV: --envgpu %d: lit env items %s\n", s, (s & 1) ? "drawn from kept GPU meshes, lit in the vertex shader"
+                                                                 : "lit on the VIF1 side");
+    }
+    return s;
+}
+static uint32_t eg_gen = 1, eg_top;                /* the lit arena's generation, its next free vertex */
+enum { EG_ITEMS, EG_SENT, EG_SENTV, EG_RESET_FULL, EG_RESET_CACHE, EG_FB_ATTR, EG_FB_BIG, EG_FB_B2, EG_FB_GS, EG_N };
+static uint64_t egs[EG_N];
+FF12_FB(egattr, "envgpu: lit item lit on the CPU (strip attributes differ)", egs[EG_FB_ATTR])
+FF12_FB(egbig, "envgpu: lit item lit on the CPU (mesh larger than the arena)", egs[EG_FB_BIG])
+FF12_FB(egb2, "envgpu: lit item lit on the CPU (B2 refused it)", egs[EG_FB_B2])
+FF12_FB(eggs, "envgpu: lit item lit on the CPU (GS side cannot draw it)", egs[EG_FB_GS])
+static void eg_fb(int why, uint32_t id)            /* (a fallback: counted, the first ones logged) */
+{
+    static int n;
+    egs[why]++;
+    if (n < 16) {
+        n++;
+        static const char *const w[EG_N] = {"", "", "", "", "", "strip attributes differ", "mesh larger than the arena",
+                                            "B2 refused it", "GS side cannot draw it"};
+        LOG("NENV f%llu: --envgpu: lit mesh %u lit on the CPU instead (%s)\n", (unsigned long long)hle_frame, id, w[why]);
+    }
+}
+static void eg_log(void)
+{
+    static uint64_t last;
+    if (!(envgpu_on() & 1) || hle_frame < last + 600) return;
+    last = hle_frame;
+    LOG("NENV f%llu: --envgpu: lit items from the GPU %llu; meshes sent %llu (%llu vertices), arena %u of %u vertices in "
+        "generation %u (new generations: arena full %llu, cache reset %llu); lit on the CPU: attributes %llu, too big %llu, "
+        "B2 %llu, GS side %llu\n", (unsigned long long)hle_frame, (unsigned long long)egs[EG_ITEMS],
+        (unsigned long long)egs[EG_SENT], (unsigned long long)egs[EG_SENTV], eg_top,
+        (unsigned)(((uint64_t)ff12_envgpu_mb << 20) / sizeof(VtxL)), eg_gen, (unsigned long long)egs[EG_RESET_FULL],
+        (unsigned long long)egs[EG_RESET_CACHE], (unsigned long long)egs[EG_FB_ATTR], (unsigned long long)egs[EG_FB_BIG],
+        (unsigned long long)egs[EG_FB_B2], (unsigned long long)egs[EG_FB_GS]);
+}
+extern int ff12_gs_fwd;
+void ff12_b2_sync(void);
+static void eg_to_gs(const void *rec, uint32_t nb)
+{
+    if (ff12_gs_fwd && ff12_gsq_cenv) ff12_gsq_cenv(rec, nb);
+    else ff12_gpu_cenv_rec(rec);
+}
+static void eg_reset(int why)                      /* a new generation: every lit mesh dropped on the GS side */
+{
+    ff12_b2_sync();                                /* (a queued kind-5 batch names meshes of the old one) */
+    CenvGsDef g;
+    memset(&g, 0, sizeof g);
+    g.kind = CR_LRESET;
+    eg_to_gs(&g, sizeof g);
+    eg_gen++;
+    eg_top = 0;
+    egs[why]++;
+}
+static uint8_t *eg_buf;
+static size_t eg_cap;
+static int eg_send(uint32_t id, LtDef *m)          /* the mesh to the GS side (1: there now) */
+{
+    const uint32_t cap = (uint32_t)(((uint64_t)ff12_envgpu_mb << 20) / sizeof(VtxL));
+    if (m->nv > cap) { eg_fb(EG_FB_BIG, id); return 0; }
+    if (!m->gni && !(m->gni = malloc((size_t)m->nb * 4 + 4))) return 0;
+    uint32_t ni = 0;
+    for (uint32_t k = 0; k < m->nb; k++) {
+        uint32_t bi = 0;
+        for (uint32_t j = m->b[k].s0; j < (uint32_t)m->b[k].s0 + m->b[k].ns; j++) {
+            const uint32_t type = m->s[j].prim & 7, nl = m->s[j].nloop;
+            bi += 3u * (type == 3 ? nl / 3 : nl - 2);
+        }
+        m->gni[k] = bi;
+        ni += bi;
+    }
+    if (eg_top + m->nv > cap) eg_reset(EG_RESET_FULL);
+    const size_t nb = (sizeof(CenvGsDef) + 8u * m->nb + m->nv * sizeof(VtxL) + 2u * ni + 15u) & ~(size_t)15;
+    if (nb > eg_cap) { free(eg_buf); eg_cap = nb + 65536; eg_buf = malloc(eg_cap); if (!eg_buf) { eg_cap = 0; return 0; } }
+    ff12_b2_sync();                                /* (a queued kind-5 batch may name this id's old definition) */
+    CenvGsDef *g = (CenvGsDef *)eg_buf;
+    memset(g, 0, sizeof *g);
+    g->kind = CR_LDEF; g->id = id; g->voff = eg_top; g->nv = m->nv; g->ni = ni; g->nb = m->nb;
+    uint32_t *rg = (uint32_t *)(g + 1);
+    uint8_t *o = (uint8_t *)(rg + 2 * m->nb);
+    memcpy(o, m->v, m->nv * sizeof(VtxL)); o += m->nv * sizeof(VtxL);
+    uint16_t *ix = (uint16_t *)o;
+    uint32_t i = 0;
+    for (uint32_t k = 0; k < m->nb; k++) {         /* each batch's strips as triangles (lit_runs' order), mesh-local */
+        rg[2 * k] = i; rg[2 * k + 1] = m->gni[k];
+        uint32_t v0 = m->b[k].v0;
+        for (uint32_t j = m->b[k].s0; j < (uint32_t)m->b[k].s0 + m->b[k].ns; j++) {
+            const uint32_t type = m->s[j].prim & 7, nl = m->s[j].nloop, ntri = type == 3 ? nl / 3 : nl - 2;
+            for (uint32_t t = 0; t < ntri; t++, i += 3) {
+                if (type == 3) { ix[i] = (uint16_t)(v0 + 3 * t); ix[i + 1] = (uint16_t)(v0 + 3 * t + 1); ix[i + 2] = (uint16_t)(v0 + 3 * t + 2); }
+                else if (type == 5) { ix[i] = (uint16_t)v0; ix[i + 1] = (uint16_t)(v0 + t + 1); ix[i + 2] = (uint16_t)(v0 + t + 2); }
+                else { ix[i] = (uint16_t)(v0 + t); ix[i + 1] = (uint16_t)(v0 + t + 1); ix[i + 2] = (uint16_t)(v0 + t + 2); }
+            }
+            v0 += nl;
+        }
+    }
+    o += 2u * ni;
+    memset(o, 0, (size_t)(eg_buf + nb - o));
+    eg_to_gs(g, (uint32_t)nb);
+    m->gser = eg_gen;
+    m->gvoff = eg_top;
+    eg_top += m->nv;
+    egs[EG_SENT]++;
+    egs[EG_SENTV] += m->nv;
+    return 1;
+}
+/* the item from the lit arena (1: drawn so; 0: the caller lights it on the CPU) */
+static int eg_draw(const NenvItem *it, const BeNative *u, const NenvLit *d, LtDef *m, const uint8_t *drawn)
+{
+    if (!m->gok) {                                 /* (once a definition: the strips' B2 key attributes the same) */
+        m->gok = 1;
+        for (uint32_t j = 1; j < m->ns; j++)
+            if ((m->s[j].prim ^ m->s[0].prim) & (16 | 32 | 64 | 256 | 512)) m->gok = -1;
+        for (uint32_t j = 0; j < m->ns; j++) {
+            const uint32_t type = m->s[j].prim & 7, nl = m->s[j].nloop;
+            if (type < 3 || type > 5 || nl < 3) m->gok = -1;
+        }
+    }
+    if (m->gok < 0) { eg_fb(EG_FB_ATTR, d->id); return 0; }
+    if (!ff12_gpu_lit_ok()) { eg_fb(EG_FB_GS, d->id); return 0; }
+    if (m->gser != eg_gen && !eg_send(d->id, m)) return 0;
+    static CenvRef ref[LMAXB];
+    int nref = 0;
+    uint32_t nv = 0, ni = 0, prim0 = ~0u, primN = 0;
+    float ext[4] = {1e30f, -1e30f, 1e30f, -1e30f};
+    lit_sext(m, u->par[1], u->par[2]);
+    for (uint32_t k = 0; k < m->nb; k++) {
+        if (!drawn[k]) continue;
+        if (nref && ref[nref - 1].b0 + ref[nref - 1].nb == k) ref[nref - 1].nb++;
+        else { ref[nref].id = (uint16_t)d->id; ref[nref].b0 = (uint16_t)k; ref[nref].nb = 1; ref[nref].pad = 0; nref++; }
+        nv += m->b[k].nv;
+        ni += m->gni[k];
+        if (prim0 == ~0u) prim0 = m->s[m->b[k].s0].prim;
+        primN = m->s[m->b[k].s0 + m->b[k].ns - 1].prim;
+        for (uint32_t j = m->b[k].s0; j < (uint32_t)m->b[k].s0 + m->b[k].ns; j++) {
+            const float *e = m->sext[j];
+            if (e[0] < ext[0]) ext[0] = e[0];
+            if (e[1] > ext[1]) ext[1] = e[1];
+            if (e[2] < ext[2]) ext[2] = e[2];
+            if (e[3] > ext[3]) ext[3] = e[3];
+        }
+    }
+    if (!nref) return 1;                           /* (every batch degenerate: nothing drawn, as the CPU path) */
+    BeLit l;
+    memcpy(l.n, d->n, sizeof l.n);
+    memcpy(l.l, d->l, sizeof l.l);
+    memcpy(l.lp, d->lp, sizeof l.lp);
+    l.lp[3] = d->mode == 1 ? 1.0f : 0.0f;
+    for (int q = 0; q < nref; q++) ref[q].pad = 0;
+    if (!ff12_b2_lit(u, &l, ref, nref, nv, ni, prim0, primN, ext, it->ntex)) { eg_fb(EG_FB_B2, d->id); return 0; }
+    egs[EG_ITEMS]++;
+    return 1;
+}
 static LtDef ltd[NENV_LIT_IDS];                    /* (the VIF1 side's kept lit meshes) */
 static void draw_lit(const NenvItem *it, const BeNative *u, const uint8_t *dynsec)
 {
     const NenvLit *d = (const NenvLit *)(dynsec + it->addr);
-    if (d->flags & LF_RESET)
-        for (int k = 0; k < NENV_LIT_IDS; k++) { free(ltd[k].b); memset(&ltd[k], 0, sizeof ltd[k]); }
+    if (d->flags & LF_RESET) {
+        for (int k = 0; k < NENV_LIT_IDS; k++) { free(ltd[k].b); free(ltd[k].gni); memset(&ltd[k], 0, sizeof ltd[k]); }
+        if (eg_top) eg_reset(EG_RESET_CACHE);      /* (--envgpu: the GS side's copies too; a map load reuses the ids) */
+    }
     if (d->id >= NENV_LIT_IDS) return;
     LtDef *m = &ltd[d->id];
     nt_c[NC_LIT]++;
@@ -1508,6 +1685,7 @@ static void draw_lit(const NenvItem *it, const BeNative *u, const uint8_t *dynse
         const CenvStrip *s0 = (const CenvStrip *)(b0 + d->nb);
         const NenvLitV *v0 = (const NenvLitV *)(dynsec + ((it->addr + sizeof *d + d->nb * sizeof(CenvBatch) + d->ns * sizeof(CenvStrip) + 15u) & ~15u));
         free(m->b);
+        free(m->gni);                              /* (--envgpu: sent again at its next draw) */
         size_t bb = d->nb * sizeof(CenvBatch), sb = (d->ns * sizeof(CenvStrip) + 15u) & ~(size_t)15, vb = d->nv * sizeof(NenvLitV);
         size_t eb = d->ns * 16u;                   /* (--litfast 2: the strips' extents) */
         uint8_t *mem = malloc(bb + sb + vb + eb);
@@ -1519,6 +1697,22 @@ static void draw_lit(const NenvItem *it, const BeNative *u, const uint8_t *dynse
         m->nb = d->nb; m->ns = d->ns; m->nv = d->nv;
     }
     if (!m->b || m->nv > LMAXV) { vs[V_NOMESH]++; return; }
+    if ((envgpu_on() & 1) && ff12_b2_live && !ff12_cenv_chk_n && m->sext) {   /* --envgpu: the tests, then the lit arena */
+        static uint8_t gdr[LMAXB];
+        if (ff12_gsp_on) { ff12_gsp_mscal(NENV_LIT_GSP, 0x798); ff12_gsp_prog_native(ff12_gsp_last); }
+        vs[V_DYN]++;
+        nt_sw(NT_DEGEN);
+        nt_c[NC_BATCH] += m->nb;
+        for (uint32_t k = 0; k < m->nb; k++) {
+            gdr[k] = !degenerate(u->m, m->b[k].pick, m->b[k].nv);
+            if (!gdr[k]) vs[V_DEGEN]++;
+            else nt_c[NC_DRAWNV] += m->b[k].nv;
+        }
+        nt_sw(NT_EMIT);
+        if (eg_draw(it, u, d, m, gdr)) return;
+        vs[V_DYN]--;                               /* (lit on the CPU below: counted there again) */
+        nt_c[NC_BATCH] -= m->nb;
+    }
     const CenvBatch *b = m->b;
     const CenvStrip *s = m->s;
     const NenvLitV *in = m->v;
@@ -1569,7 +1763,7 @@ static void draw_lit(const NenvItem *it, const BeNative *u, const uint8_t *dynse
     }
     extern uint32_t ff12_b2_m1_ntex;
     ff12_b2_m1_ntex = it->ntex;
-    if (ff12_gsp_on) { ff12_gsp_mscal(0xf66ab18b703c7c57ull, 0x118); ff12_gsp_prog_native(ff12_gsp_last); }
+    if (ff12_gsp_on) { ff12_gsp_mscal(NENV_LIT_GSP, 0x798); ff12_gsp_prog_native(ff12_gsp_last); }
     vs[V_DYN]++;
     nt_sw(NT_DEGEN);                               /* (envrec: the tests first, then the strips: same results) */
     static uint8_t ldr[LMAXB];
@@ -1677,6 +1871,7 @@ static void vlog(void)
 FF12_HOT void ff12_nenv_vif(const NenvHdr *h)
 {
     vlog();
+    eg_log();
     vs[V_PASSES]++;
     if (ff12_nenvt) { nt_log(); nt_t = ff12_mono_us(); nt_cur = NT_OWN; nt_c[NC_PASS]++; }
     const NenvItem *items = (const NenvItem *)(h + 1);

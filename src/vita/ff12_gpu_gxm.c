@@ -277,6 +277,11 @@ static SceGxmVertexProgram *vprog_n;
 static SceGxmVertexProgram *vprog_n32;             /* the same, its stream indexed by 32 bits (--cenv's static arena:
                                                       with INDEX_16BIT the GPU keeps only an index's low 16 bits) */
 static const SceGxmProgramParameter *pn_scale, *pn_m[4], *pn_cs, *pn_par, *pn_xf, *pn_fog;
+static SceGxmProgram *vsnl_prog;                   /* --envgpu: the lit env vertex shader (NULL: none) */
+static SceGxmVertexProgram *vprog_nl;              /* (its stream indexed by 32 bits: the lit arena) */
+static const SceGxmProgramParameter *pl_q[17];     /* u_scale, u_m0-3, u_cs, u_par, u_xf, u_fog, u_n0-2, u_l0-3, u_lp */
+static int dr_lit;                                 /* draw_any's batch is a lit one (be_draw_lit_s) */
+static const BeLit *dr_l0, *dr_lk;                 /* its light: the draw's own, the run's being drawn */
 static SceGxmProgram *vsn2_prog;                   /* render mode 2's vertex shader (NULL: none) */
 static SceGxmVertexProgram *vprog_n2;
 static const SceGxmProgramParameter *p2_scale, *p2_m[4], *p2_l[6], *p2_k[7], *p2_par, *p2_xf;
@@ -799,6 +804,8 @@ static int uf_off(const SceGxmProgram *p, const SceGxmProgramParameter *q, int c
 }
 static int16_t vo_scale = -1, vo_n[9] = {-1, -1, -1, -1, -1, -1, -1, -1, -1}, vo_2[21];   /* the vertex programs' offsets */
 static int16_t vo_c[2][23], vo_cpal[2] = {-1, -1}; /* --cchar: the character programs' (u_bpal: its first element) */
+static int16_t vo_l[17];                           /* --envgpu: the lit program's offsets */
+static int vfast_l;
 static int vfast[9];                               /* GS, mode 1, mode 2, glyphs, palette atlas, characters, glyphs with atlas rows: all
                                                       its offsets good */
 /* an array uniform's offset (floats), checked as uf_off for all its n floats (-1: not so) */
@@ -1061,6 +1068,34 @@ int be_init(void)
     LOG("GPU: native vertex shader %s\n", vprog_n ? "ready" : "NOT available (the native modes draw as GS)");
     if (vprog_n && !vprog_n32) sh_na++;
     if (vprog_n && !vprog_n32) LOG("GPU: the native vertex shader indexed by 32 bits NOT available (no --cenv arena)\n");
+    if (vprog_n32) {                               /* --envgpu: optional (without it the lit env items stay on the CPU) */
+        vsnl_prog = hle_gxm_compile(vs_nlit_gxm, 0, "lit env");
+        SceGxmShaderPatcherId vsnl_id = vsnl_prog ? hle_gxm_register(vsnl_prog) : 0;
+        if (vsnl_id) {
+            SceGxmVertexAttribute al[4];
+            memset(al, 0, sizeof al);
+            const char *nn[4] = {"a_pos", "a_nrm", "a_col", "a_st"};
+            uint16_t loff[4] = {0, 16, 24, 32};
+            uint8_t lfmt[4] = {SCE_GXM_ATTRIBUTE_FORMAT_F32, SCE_GXM_ATTRIBUTE_FORMAT_S16, SCE_GXM_ATTRIBUTE_FORMAT_S16,
+                               SCE_GXM_ATTRIBUTE_FORMAT_F32};
+            uint8_t lcnt[4] = {4, 4, 4, 3};
+            int okl = 1;
+            for (int i = 0; i < 4; i++) {
+                const SceGxmProgramParameter *q = sceGxmProgramFindParameterByName(vsnl_prog, nn[i]);
+                if (!q) { okl = 0; break; }
+                al[i].offset = loff[i]; al[i].format = lfmt[i]; al[i].componentCount = lcnt[i];
+                al[i].regIndex = (uint16_t)sceGxmProgramParameterGetResourceIndex(q);
+            }
+            SceGxmVertexStream lst = {sizeof(VtxL), SCE_GXM_INDEX_SOURCE_INDEX_32BIT};
+            if (okl && sceGxmShaderPatcherCreateVertexProgram(hle_gxm_patcher, vsnl_id, al, 4, &lst, 1, &vprog_nl) < 0) vprog_nl = NULL;
+            if (!okl) vprog_nl = NULL;
+            static const char *const ln[17] = {"u_scale", "u_m0", "u_m1", "u_m2", "u_m3", "u_cs", "u_par", "u_xf", "u_fog",
+                                               "u_n0", "u_n1", "u_n2", "u_l0", "u_l1", "u_l2", "u_l3", "u_lp"};
+            for (int i = 0; vprog_nl && i < 17; i++)
+                if (!(pl_q[i] = sceGxmProgramFindParameterByName(vsnl_prog, ln[i]))) vprog_nl = NULL;
+        }
+        LOG("GPU: lit env vertex shader (--envgpu) %s\n", vprog_nl ? "ready" : "NOT available (lit env items lit on the CPU)");
+    }
     vsn2_prog = hle_gxm_compile(vs_native2_gxm, 0, "render mode 2");   /* optional, as the native one */
     SceGxmShaderPatcherId vsn2_id = vsn2_prog ? hle_gxm_register(vsn2_prog) : 0;
     if (vsn2_id) {
@@ -1268,6 +1303,10 @@ int be_init(void)
         const SceGxmProgramParameter *q[9] = {pn_scale, pn_m[0], pn_m[1], pn_m[2], pn_m[3], pn_cs, pn_par, pn_xf, pn_fog};
         vfast[1] = 1;
         for (int i = 0; i < 9; i++) { vo_n[i] = (int16_t)uf_off(vsn_prog, q[i], i ? 4 : 2); vfast[1] &= vo_n[i] >= 0; }
+    }
+    if (vprog_nl) {                                /* --envgpu */
+        vfast_l = 1;
+        for (int i = 0; i < 17; i++) { vo_l[i] = (int16_t)uf_off(vsnl_prog, pl_q[i], i ? 4 : 2); vfast_l &= vo_l[i] >= 0; }
     }
     if (vsn2_prog && p2_scale) {
         const SceGxmProgramParameter *q[21];
@@ -2037,6 +2076,32 @@ static void arena_use(const void *p)
 }
 
 #define UW(buf, o, src, n) memcpy((float *)(buf) + (o), (src), (size_t)(n) * 4)
+static void lit_uw(void *vb, const float *sc, const BeNative *u)   /* --envgpu: the lit program's uniforms (offsets) */
+{
+    const BeLit *l = dr_lk;
+    UW(vb, vo_l[0], sc, 2);
+    for (int i = 0; i < 4; i++) UW(vb, vo_l[1 + i], u->m + 4 * i, 4);
+    UW(vb, vo_l[5], u->cs, 4);
+    UW(vb, vo_l[6], u->par, 4);
+    UW(vb, vo_l[7], u->xf, 4);
+    UW(vb, vo_l[8], u->fog, 4);
+    for (int i = 0; i < 3; i++) UW(vb, vo_l[9 + i], l->n[i], 4);
+    for (int i = 0; i < 4; i++) UW(vb, vo_l[12 + i], l->l[i], 4);
+    UW(vb, vo_l[16], l->lp, 4);
+}
+static void lit_us(void *vb, const float *sc, const BeNative *u)   /* (the same by name) */
+{
+    const BeLit *l = dr_lk;
+    sceGxmSetUniformDataF(vb, pl_q[0], 0, 2, sc);
+    for (int i = 0; i < 4; i++) sceGxmSetUniformDataF(vb, pl_q[1 + i], 0, 4, u->m + 4 * i);
+    sceGxmSetUniformDataF(vb, pl_q[5], 0, 4, u->cs);
+    sceGxmSetUniformDataF(vb, pl_q[6], 0, 4, u->par);
+    sceGxmSetUniformDataF(vb, pl_q[7], 0, 4, u->xf);
+    sceGxmSetUniformDataF(vb, pl_q[8], 0, 4, u->fog);
+    for (int i = 0; i < 3; i++) sceGxmSetUniformDataF(vb, pl_q[9 + i], 0, 4, l->n[i]);
+    for (int i = 0; i < 4; i++) sceGxmSetUniformDataF(vb, pl_q[12 + i], 0, 4, l->l[i]);
+    sceGxmSetUniformDataF(vb, pl_q[16], 0, 4, l->lp);
+}
 static void set_uniforms_fast(const BeDraw *d, const float *atest, const Fs *f, const BeNative *u)
 {
     void *vb, *fb;
@@ -2044,7 +2109,8 @@ static void set_uniforms_fast(const BeDraw *d, const float *atest, const Fs *f, 
     sceGxmReserveVertexDefaultUniformBuffer(CTX, &vb);
     bx_add(2, bt);
     float sc[2] = {2.0f / (float)d->rt->w, 2.0f / (float)d->rt->h};
-    if (dr_char) {                                 /* --cchar: the batch's mode-2 uniforms, the sub-draw's skin, palette */
+    if (dr_lit && u) lit_uw(vb, sc, u);            /* (--envgpu) */
+    else if (dr_char) {                            /* --cchar: the batch's mode-2 uniforms, the sub-draw's skin, palette */
         const int16_t *o = vo_c[dr_char - 1];
         UW(vb, o[0], sc, 2);
         for (int i = 0; i < 4; i++) UW(vb, o[1 + i], du2->m + 4 * i, 4);
@@ -2090,12 +2156,13 @@ static void set_uniforms_fast(const BeDraw *d, const float *atest, const Fs *f, 
 }
 static void set_uniforms(const BeDraw *d, const float *atest, const Fs *f, const BeNative *u)
 {
-    if (ff12_gpu_gxmcache && f->fast && vfast[dr_char ? (dr_char == 2 ? 7 : 5) : du2 ? 2 : u ? 1 : dr_ra ? 6 : dr_rv ? 3 : dr_atl ? 4 : dr_gf ? 8 : 0]) { uf_fast++; set_uniforms_fast(d, atest, f, u); return; }
+    if (ff12_gpu_gxmcache && f->fast && (dr_lit ? vfast_l : vfast[dr_char ? (dr_char == 2 ? 7 : 5) : du2 ? 2 : u ? 1 : dr_ra ? 6 : dr_rv ? 3 : dr_atl ? 4 : dr_gf ? 8 : 0])) { uf_fast++; set_uniforms_fast(d, atest, f, u); return; }
     uf_slow++;
     void *vb, *fb;
     sceGxmReserveVertexDefaultUniformBuffer(CTX, &vb);
     float sc[2] = {2.0f / (float)d->rt->w, 2.0f / (float)d->rt->h};
-    if (dr_char) {                                 /* --cchar */
+    if (dr_lit && u) lit_us(vb, sc, u);            /* (--envgpu) */
+    else if (dr_char) {                            /* --cchar */
         const SceGxmProgramParameter *const *q = pcq[dr_char - 1];
         sceGxmSetUniformDataF(vb, q[0], 0, 2, sc);
         for (int i = 0; i < 4; i++) sceGxmSetUniformDataF(vb, q[1 + i], 0, 4, du2->m + 4 * i);
@@ -2424,6 +2491,7 @@ static const BeDraw *tf4_sub(const BeDraw *d, BeDraw *o)
 }
 static uint32_t cs_ep;                             /* --cenv: the last epoch that drew from the static arena */
 static uint32_t cc_ep;                             /* --cchar: the same for the character arena */
+static uint32_t cl_ep;                             /* --envgpu: the same for the lit arena */
 static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint16_t *idx, int n, const BeNative *u,
                       int placed);
 /* --scshare: phase 0 the texels a self-sampling GS draw reads (sc_smp), phase 1 what a draw into the copied target
@@ -2925,6 +2993,7 @@ static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint1
     }
     if (placed == 2) cs_ep = ep_cur;               /* (the static arena: in use by this scene's epoch) */
     if (placed == 3) cc_ep = ep_cur;               /* (--cchar: the character arena) */
+    if (placed == 4) cl_ep = ep_cur;               /* (--envgpu: the lit arena) */
     /* in use by this scene's epoch (scene_begin may have begun a new one) */
     arena_use(vd);
     if (id) arena_use(id);
@@ -2933,10 +3002,10 @@ static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint1
     dr_ra = dr_rv && d->atl && vprog_ra;           /* (--glyphbatch 2: only when be_rvatl_ok said so) */
     dr_gf = !du2 && !u && !dr_rv && !dr_atl && d->fog == 3 && vprog_gf;   /* (--fog 3) */
     int native = dr_char ? (dr_char == 2 ? 8 : 6) : du2 ? 2 : u ? 1 : dr_ra ? 7 : dr_rv ? 3 : dr_atl ? 5 : dr_gf ? 9 : 0;
-    int vpc = native == 1 && dr_i32 ? 4 : native;  /* (4: u32 indices, the native program indexed by 32 bits; 6: characters,
+    int vpc = dr_lit && native == 1 ? 10 : native == 1 && dr_i32 ? 4 : native;   /* (10: --envgpu's lit program) */  /* (4: u32 indices, the native program indexed by 32 bits; 6: characters,
                                                       also u32) */
     if (vp_cur != vpc) {
-        sceGxmSetVertexProgram(CTX, vpc == 9 ? vprog_gf : vpc == 8 ? vprog_cs[1] : vpc == 7 ? vprog_ra : vpc == 6 ? vprog_c : vpc == 4 ? vprog_n32 : native == 5 ? vprog_a : native == 3 ? vprog_r :
+        sceGxmSetVertexProgram(CTX, vpc == 10 ? vprog_nl : vpc == 9 ? vprog_gf : vpc == 8 ? vprog_cs[1] : vpc == 7 ? vprog_ra : vpc == 6 ? vprog_c : vpc == 4 ? vprog_n32 : native == 5 ? vprog_a : native == 3 ? vprog_r :
                                native == 2 ? vprog_n2 : native ? vprog_n : vprog);
         vp_cur = vpc; gc.fp = NULL;
     }
@@ -3187,7 +3256,7 @@ static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint1
         dr_sub = NULL;
         return;
     }
-    if (u && dr_i32 && !dr_char && !du2 && eb_ok(f, f2)) {   /* --envbatch 1: uniform blocks of our own */
+    if (u && dr_i32 && !dr_char && !du2 && !dr_lit && eb_ok(f, f2)) {   /* --envbatch 1: uniform blocks of our own */
         eb_draw(d, f, f2, fp, fp2, tx, tx0, at, tp, df1, df2, zw, nrun, rid, id, n, u);
         return;
     }
@@ -3196,6 +3265,7 @@ static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint1
         const void *ix = nrun > 1 ? (const void *)rid[k] : id ? id : seq_idx;
         if (i1 <= i0) continue;
         const BeNative *uk = d->runu && nrun > 1 ? &d->runu[k] : u;   /* (--envsub: the run's own uniforms) */
+        if (dr_lit) dr_lk = d->runl && nrun > 1 ? &d->runl[k] : dr_l0;   /* (--envgpu: its light) */
         if (k && (tp == 8 || df2 != df1)) gc_depth(df1, zw);   /* (--twopass2 1: its function too) */
         else if (k) gc_dwrite(zw);                 /* the first pass's state again */
         gc_fp(fp);
@@ -3296,6 +3366,40 @@ void be_draw_native_s(const BeDraw *d, const BeNative *u, const VtxN *v, int nv,
     dr_vp1 = dr_vp_set = 0;
     dr_i32 = 0;
     cnt_cs_draws++;
+}
+
+/* --envgpu: the lit arena (one memory block, kept; its own epoch of last use) and its draws */
+static uint8_t *cl_mem;
+static size_t cl_size;
+static uint64_t cnt_cl_draws, cnt_cl_waits;
+int be_lit_ok(void) { return vprog_nl != NULL; }
+void *be_lit_mem(size_t bytes)
+{
+    if (!vprog_nl) return NULL;
+    if (cl_mem) return bytes <= cl_size ? cl_mem : NULL;
+    SceUID uid;
+    size_t sz = ALIGN(bytes, 1u << 20);
+    int in_cdram = (cl_mem = hle_gxm_mem_alloc_named(SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW, sz, &uid, "ff12_litenv")) != NULL;
+    if (!cl_mem) cl_mem = hle_gxm_mem_alloc_named(SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_NC_RW, sz, &uid, "ff12_litenv");
+    cl_size = cl_mem ? sz : 0;
+    hle_vita_mem_log(!cl_mem ? "lit env arena NOT made (envgpu off)" : in_cdram ? "lit env arena made (CDRAM)" : "lit env arena made (main)");
+    return cl_mem;
+}
+void be_lit_reset(void)
+{
+    if (cl_ep && busy(cl_ep)) { cnt_cl_waits++; finish(FW_ARENA); }
+}
+void be_draw_lit_s(const BeDraw *d, const BeNative *u, const BeLit *l, const VtxL *v, int nv, const uint32_t *idx, int ni)
+{
+    if (!vprog_nl || nv <= 0 || ni <= 0 || !v || !u || !l) return;
+    dr_i32 = 1;
+    dr_lit = 1;
+    dr_l0 = dr_lk = l;
+    draw_any(d, v, 0, (const uint16_t *)(const void *)idx, ni, u, 4);
+    dr_lit = 0;
+    dr_l0 = dr_lk = NULL;
+    dr_i32 = 0;
+    cnt_cl_draws++;
 }
 
 /* --cchar: the character arena (one memory block, kept; its own epoch of last use) and its draws */

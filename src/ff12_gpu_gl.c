@@ -114,12 +114,14 @@ static GLuint prog_c;                              /* --cchar: render mode 2's s
 static GLuint prog_d;                              /* --dofrt 2: the depth of field's shader (BeDraw.dof) */
 static GLint ug_fogw;                              /* (--fog 3: prog_g's u_fogw) */
 static GLint ud_scale, ud_tex, ud_tsize, ud_toff, ud_mode, ud_dof, ud_dmode;
-static GLint loc[7][18], un_m[4], un_cs, un_par, un_xf, un_fog, u2_m[4], u2_l[6], u2_k[7], u2_par, u2_xf;
+static GLint loc[8][18], un_m[4], un_cs, un_par, un_xf, un_fog, u2_m[4], u2_l[6], u2_k[7], u2_par, u2_xf;
+static GLuint prog_nl;                             /* --envgpu: the lit env vertex shader's program */
+static GLint ul_m[4], ul_cs, ul_par, ul_xf, ul_fog, ul_n[3], ul_l[4], ul_lp;
 static GLint uc_m[4], uc_l[6], uc_k[7], uc_par, uc_xf, uc_skin, uc_pal, uc_env, uc_clip;
 static void use_prog(int native)
 {
     GLint *l = loc[native];
-    prog = native == 6 ? prog_ra : native == 5 ? prog_c : native == 4 ? prog_a : native == 3 ? prog_r : native == 2 ? prog_n2 : native ? prog_n : prog_g;
+    prog = native == 7 ? prog_nl : native == 6 ? prog_ra : native == 5 ? prog_c : native == 4 ? prog_a : native == 3 ? prog_r : native == 2 ? prog_n2 : native ? prog_n : prog_g;
     u_scale = l[0]; u_tsize = l[1]; u_toff = l[2]; u_mode = l[3]; u_clamp = l[4]; u_atest = l[5]; u_afix = l[6];
     u_tex = l[7]; u_pal = l[8]; u_palon = l[9]; u_pidx = l[10]; u_prt = l[11]; u_prtsz = l[12];
     u_date = l[13]; u_dtex = l[14]; u_filt = l[15]; u_fogc = l[16]; u_fogon = l[17];
@@ -238,6 +240,35 @@ int be_init(void)
             }
         }
         LOG("GPU: native vertex shader %s\n", prog_n ? "ready" : "NOT available");
+    }
+    {   /* --envgpu: the lit env vertex shader with the same fragment shader (optional) */
+        GLuint vl = prog_n ? compile(VS_TYPE, vs_nlit_src) : 0;
+        if (vl) {
+            prog_nl = glCreateProgram();
+            glAttachShader(prog_nl, vl);
+            glAttachShader(prog_nl, fs);
+            glBindAttribLocation(prog_nl, 0, "a_pos");
+            glBindAttribLocation(prog_nl, 1, "a_nrm");
+            glBindAttribLocation(prog_nl, 2, "a_col");
+            glBindAttribLocation(prog_nl, 3, "a_st");
+            glLinkProgram(prog_nl);
+            GLint okl = 0;
+            glGetProgramiv(prog_nl, GL_LINK_STATUS, &okl);
+            if (!okl) prog_nl = 0;
+            else {
+                get_locs(prog_nl, loc[7]);
+                char nm[8];
+                for (int i = 0; i < 4; i++) { snprintf(nm, sizeof nm, "u_m%d", i); ul_m[i] = glGetUniformLocation(prog_nl, nm); }
+                for (int i = 0; i < 3; i++) { snprintf(nm, sizeof nm, "u_n%d", i); ul_n[i] = glGetUniformLocation(prog_nl, nm); }
+                for (int i = 0; i < 4; i++) { snprintf(nm, sizeof nm, "u_l%d", i); ul_l[i] = glGetUniformLocation(prog_nl, nm); }
+                ul_cs = glGetUniformLocation(prog_nl, "u_cs");
+                ul_par = glGetUniformLocation(prog_nl, "u_par");
+                ul_xf = glGetUniformLocation(prog_nl, "u_xf");
+                ul_fog = glGetUniformLocation(prog_nl, "u_fog");
+                ul_lp = glGetUniformLocation(prog_nl, "u_lp");
+            }
+        }
+        LOG("GPU: lit env vertex shader (--envgpu) %s\n", prog_nl ? "ready" : "NOT available");
     }
     {   /* render mode 2's vertex shader with the same fragment shader (optional) */
         GLuint vn = compile(VS_TYPE, vs_native2_src);
@@ -641,6 +672,8 @@ void be_stats(void)
 static void draw_any(const BeDraw *d, const Vtx *v, int n, const VtxN *vn, const uint16_t *idx, int ni, const BeNative *u);
 static const VtxN2 *dv2;                           /* draw_any's render-mode-2 batch (with du2) */
 static const BeNative2 *du2;
+static const VtxL *dvl;                            /* --envgpu: draw_any's lit batch (with u, dlit): its vertices */
+static const BeLit *dlit;
 static const VtxC *dvc;                            /* --cchar: draw_any's character batch (with du2): the arena, */
 static const BeCharSub *dsub;                      /* its sub-draws */
 static int dnsub;
@@ -698,6 +731,40 @@ void be_draw_native_s(const BeDraw *d, const BeNative *u, const VtxN *v, int nv,
         ci[i] = at[k];
     }
     be_draw_native(d, u, cv, n, ci, ni);
+}
+/* --envgpu: the lit arena (host memory); a draw from it: the vertices it names copied out with u16 indices (as
+   be_draw_native_s) */
+static size_t cl_nv;
+int be_lit_ok(void) { return prog_nl != 0; }
+void *be_lit_mem(size_t bytes)
+{
+    static void *m;
+    static size_t have;
+    if (!m) { m = calloc(1, bytes); have = m ? bytes : 0; cl_nv = have / sizeof(VtxL); }
+    return bytes <= have ? m : NULL;
+}
+void be_lit_reset(void) {}
+void be_draw_lit_s(const BeDraw *d, const BeNative *u, const BeLit *l, const VtxL *v, int nv, const uint32_t *idx, int ni)
+{
+    static uint32_t *gen;
+    static uint16_t *at;
+    static uint32_t g;
+    static VtxL cv[65536];
+    static uint16_t ci[3 * 6144 + 16];
+    (void)nv;
+    if (!prog_nl || !v || !u || !l || ni <= 0 || ni > (int)(sizeof ci / sizeof ci[0]) || !cl_nv) return;
+    if (!gen) { gen = calloc(cl_nv, 4); at = calloc(cl_nv, 2); if (!gen || !at) return; }
+    if (++g == 0) { memset(gen, 0, cl_nv * 4); g = 1; }
+    int n = 0;
+    for (int i = 0; i < ni; i++) {
+        uint32_t k = idx[i];
+        if (k >= cl_nv) return;
+        if (gen[k] != g) { if (n == 65536) return; gen[k] = g; at[k] = (uint16_t)n; cv[n++] = v[k]; }
+        ci[i] = at[k];
+    }
+    dvl = cv; dlit = l;
+    draw_any(d, NULL, 0, NULL, ci, ni, u);
+    dvl = NULL; dlit = NULL;
 }
 int be_onepass_ok(int pass2, int zwrite, int cmask) { (void)pass2; (void)zwrite; (void)cmask; return 0; }   /* no fetch */
 int be_native2_ok(void) { return prog_n2 != 0; }
@@ -914,7 +981,7 @@ static void draw_any(const BeDraw *d, const Vtx *v, int n, const VtxN *vn, const
             }
         }
     }
-    use_prog(dvc ? 5 : du2 ? 2 : u ? 1 : d->rv ? (d->atl && prog_ra ? 6 : 3) : d->atl && prog_a ? 4 : 0);
+    use_prog(dvl ? 7 : dvc ? 5 : du2 ? 2 : u ? 1 : d->rv ? (d->atl && prog_ra ? 6 : 3) : d->atl && prog_a ? 4 : 0);
     BeRt *r = d->rt;
     glBindFramebuffer(GL_FRAMEBUFFER, r->fbo);
     glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, d->zb ? d->zb->rb : 0);
@@ -1026,7 +1093,21 @@ static void draw_any(const BeDraw *d, const Vtx *v, int n, const VtxN *vn, const
     glUniform4fv(u_toff, 1, d->toff);
     glUniform4fv(u_mode, 1, d->mode);
     glUniform4fv(u_clamp, 1, d->clampr);
-    if (u) {                                       /* native: the vertex shader's inputs and uniforms */
+    if (dvl && u) {                                /* --envgpu: the lit shader's inputs and uniforms */
+        for (int i = 0; i < 4; i++) glEnableVertexAttribArray((GLuint)i);
+        glVertexAttribPointer(0, 4, GL_FLOAT, GL_FALSE, sizeof(VtxL), &dvl[0].x);
+        glVertexAttribPointer(1, 4, GL_SHORT, GL_FALSE, sizeof(VtxL), &dvl[0].n[0]);
+        glVertexAttribPointer(2, 4, GL_SHORT, GL_FALSE, sizeof(VtxL), &dvl[0].c[0]);
+        glVertexAttribPointer(3, 3, GL_FLOAT, GL_FALSE, sizeof(VtxL), &dvl[0].s);
+        for (int i = 0; i < 4; i++) glUniform4fv(ul_m[i], 1, u->m + 4 * i);
+        glUniform4fv(ul_cs, 1, u->cs);
+        glUniform4fv(ul_par, 1, u->par);
+        glUniform4fv(ul_xf, 1, u->xf);
+        glUniform4fv(ul_fog, 1, u->fog);
+        for (int i = 0; i < 3; i++) glUniform4fv(ul_n[i], 1, dlit->n[i]);
+        for (int i = 0; i < 4; i++) glUniform4fv(ul_l[i], 1, dlit->l[i]);
+        glUniform4fv(ul_lp, 1, dlit->lp);
+    } else if (u) {                                /* native: the vertex shader's inputs and uniforms */
         glEnableVertexAttribArray(0);
         glEnableVertexAttribArray(1);
         glEnableVertexAttribArray(2);
@@ -1105,7 +1186,18 @@ static void draw_any(const BeDraw *d, const Vtx *v, int n, const VtxN *vn, const
     int cnt = idx ? ni : n, nrun = (d->pass2 || d->runu) && d->nrun > 1 ? d->nrun : 1;
     for (int k = 0; k < nrun; k++) {               /* runs: each with both passes before the next */
         int i0 = k ? d->run[k - 1] : 0, i1 = k < nrun - 1 ? d->run[k] : cnt;
-        if (u && d->runu && nrun > 1) {            /* (--envsub: the run's own uniforms) */
+        if (dvl && u && d->runu && nrun > 1) {     /* (--envgpu: the run's own uniforms and light) */
+            const BeNative *uk = &d->runu[k];
+            const BeLit *lk = d->runl ? &d->runl[k] : dlit;
+            for (int i = 0; i < 4; i++) glUniform4fv(ul_m[i], 1, uk->m + 4 * i);
+            glUniform4fv(ul_cs, 1, uk->cs);
+            glUniform4fv(ul_par, 1, uk->par);
+            glUniform4fv(ul_xf, 1, uk->xf);
+            glUniform4fv(ul_fog, 1, uk->fog);
+            for (int i = 0; i < 3; i++) glUniform4fv(ul_n[i], 1, lk->n[i]);
+            for (int i = 0; i < 4; i++) glUniform4fv(ul_l[i], 1, lk->l[i]);
+            glUniform4fv(ul_lp, 1, lk->lp);
+        } else if (u && d->runu && nrun > 1) {     /* (--envsub: the run's own uniforms) */
             const BeNative *uk = &d->runu[k];
             for (int i = 0; i < 4; i++) glUniform4fv(un_m[i], 1, uk->m + 4 * i);
             glUniform4fv(un_cs, 1, uk->cs);

@@ -59,6 +59,7 @@ typedef struct {                                   /* LF_DEFINE: then CenvBatch[
 } NenvLit;
 enum { LF_DEFINE = 1, LF_RESET = 2 };              /* LF_RESET: every kept mesh dropped first (a cache reset / map load) */
 #define NENV_LIT_IDS 1024                         /* (water: golden 9's fight room lights ~400 meshes; 256 filled) */
+#define NENV_LIT_GSP 0x00004c49544e5631ull          /* (--gsprog / --gspskip: the lit items' records, tag "LITNV1"@798) */
 typedef struct { float x, y, z, w; int16_t n[4], c[4]; float s, t, q, pad; } NenvLitV;   /* 48 bytes: the module's
                                                       inputs (normal 1.15, vertex colour as unpacked, S T Q / 4096) */
 typedef struct { uint32_t nb, ns, nv, id, flags, bytes, pad[2]; } NenvDyn;   /* MF_DEFINE / MF_DIRECT: then CenvBatch[nb],

@@ -1999,6 +1999,8 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     if (!strcmp(argv[*i], "--wflat") && *i + 1 < argc) { extern int ff12_wflat_opt; ff12_wflat_opt = atoi(argv[++*i]); return 1; }   /* (wflat: the water surface flat, ff12_nwater.c) */
     if (!strcmp(argv[*i], "--wdirect") && *i + 1 < argc) { extern int ff12_wdirect_opt; ff12_wdirect_opt = atoi(argv[++*i]); return 1; }   /* (water, ff12_nwater.c) */
     if (!strcmp(argv[*i], "--v1rec") && *i + 1 < argc) { extern int ff12_v1rec_opt; ff12_v1rec_opt = atoi(argv[++*i]); return 1; }   /* (water, ff12_nfx.c) */
+    if (!strcmp(argv[*i], "--envgpu") && *i + 1 < argc) { extern int ff12_envgpu_opt; ff12_envgpu_opt = atoi(argv[++*i]); return 1; }   /* (envgpu2, ff12_nenv.c) */
+    if (!strcmp(argv[*i], "--envgpumb") && *i + 1 < argc) { extern int ff12_envgpu_mb; ff12_envgpu_mb = atoi(argv[++*i]); if (ff12_envgpu_mb < 1) ff12_envgpu_mb = 1; return 1; }
     if (!strcmp(argv[*i], "--litfast") && *i + 1 < argc) { extern int ff12_litfast_opt; ff12_litfast_opt = atoi(argv[++*i]); return 1; }   /* (envrec, ff12_nenv.c) */
     if (!strcmp(argv[*i], "--nenvt") && *i + 1 < argc) { extern long long ff12_nenvt; ff12_nenvt = atoll(argv[++*i]); return 1; }   /* (envrec, debug: ff12_nenv.c) */
     if (!strcmp(argv[*i], "--nenvtex1") && *i + 1 < argc) { extern int ff12_nenvtex1_opt; ff12_nenvtex1_opt = atoi(argv[++*i]); return 1; }   /* (water, ff12_nenv.c) */

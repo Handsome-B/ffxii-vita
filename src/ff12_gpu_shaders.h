@@ -162,6 +162,82 @@ static const char *const vs_native_gxm __attribute__((unused)) =
     "  v_position = float4(xh * u_scale.x - p.w, yh * u_scale.y - p.w, p.z * u_xf.w * 2.0 - p.w, p.w);\n"
     "}\n";
 
+/* --envgpu (envgpu2 2026-11-12): the lit env items' vertex shader - ff12_nenv.c draw_lit's per-vertex lighting (the lit
+   modules 0x21b / 0x443 in plain floats: the normal's products, the point light's 1 / |d|^3, the colour rows, times the
+   vertex colour, clamped, truncated) in front of the native vertex shader's (BeNative: the colour scale, the transform,
+   fog). VtxL: a_nrm / a_col int16 as unpacked. The same outputs as vs_native (its fragment programs are used) */
+#define VS_LIT_GL \
+    "  vec3 nr = a_nrm.xyz * (1.0 / 32768.0);\n" \
+    "  float nw = a_nrm.w * (1.0 / 32768.0);\n" \
+    "  vec3 nl = u_n0.xyz * nr.x + u_n1.xyz * nr.y + u_n2.xyz * nr.z;\n" \
+    "  float lw;\n" \
+    "  if (u_lp.w > 0.5) {\n" \
+    "    vec3 dl = a_pos.xyz - u_lp.xyz;\n" \
+    "    float dd = dot(dl, dl);\n" \
+    "    float pr = dd > 0.0 ? inversesqrt(dd) : 0.0;\n" \
+    "    nl.z = -dot(dl, nr) * (pr * pr * pr);\n" \
+    "    lw = nw;\n" \
+    "  } else {\n" \
+    "    lw = nw > 0.0 ? nw * abs(nl.x) : 0.0;\n" \
+    "    lw = lw * lw;\n" \
+    "  }\n" \
+    "  vec3 lt = max(nl, 0.0);\n" \
+    "  vec4 lc = floor(clamp((u_l0 * lt.x + u_l1 * lt.y + u_l2 * lt.z + u_l3 * lw) * a_col, 0.0, 255.0));\n"
+#define VS_LIT_CG \
+    "  float3 nr = a_nrm.xyz * (1.0 / 32768.0);\n" \
+    "  float nw = a_nrm.w * (1.0 / 32768.0);\n" \
+    "  float3 nl = u_n0.xyz * nr.x + u_n1.xyz * nr.y + u_n2.xyz * nr.z;\n" \
+    "  float lw;\n" \
+    "  if (u_lp.w > 0.5) {\n" \
+    "    float3 dl = a_pos.xyz - u_lp.xyz;\n" \
+    "    float dd = dot(dl, dl);\n" \
+    "    float pr = dd > 0.0 ? rsqrt(dd) : 0.0;\n" \
+    "    nl.z = -dot(dl, nr) * (pr * pr * pr);\n" \
+    "    lw = nw;\n" \
+    "  } else {\n" \
+    "    lw = nw > 0.0 ? nw * abs(nl.x) : 0.0;\n" \
+    "    lw = lw * lw;\n" \
+    "  }\n" \
+    "  float3 lt = max(nl, 0.0);\n" \
+    "  float4 lc = floor(clamp((u_l0 * lt.x + u_l1 * lt.y + u_l2 * lt.z + u_l3 * lw) * a_col, 0.0, 255.0));\n"
+static const char *const vs_nlit_src __attribute__((unused)) =
+    "attribute vec4 a_pos;\n"
+    "attribute vec4 a_nrm;\n"
+    "attribute vec4 a_col;\n"
+    "attribute vec3 a_st;\n"
+    "uniform vec2 u_scale;\n"
+    "uniform vec4 u_m0, u_m1, u_m2, u_m3, u_cs, u_par, u_xf, u_fog;\n"
+    "uniform vec4 u_n0, u_n1, u_n2, u_l0, u_l1, u_l2, u_l3, u_lp;\n"
+    "varying vec4 v_col;\n"
+    "varying vec3 v_stq;\n"
+    "varying vec2 v_fog;\n"
+    "void main() {\n"
+    "  vec4 p = u_m0 * a_pos.x + u_m1 * a_pos.y + u_m2 * a_pos.z + u_m3 * a_pos.w;\n"
+    VS_LIT_GL
+    "  v_col = floor(clamp(u_cs * lc, 0.0, u_par.x)) + 1.0 / 32.0;\n"
+    "  v_stq = vec3(a_st.x + u_par.y, a_st.y + u_par.z, a_st.z);\n"
+    VS_FOG_GL
+    "  float xh = p.x + (u_xf.z - u_xf.x) * p.w, yh = p.y + (u_xf.z - u_xf.y) * p.w;\n"
+    "  gl_Position = vec4(xh * u_scale.x - p.w, yh * u_scale.y - p.w, p.z * u_xf.w * 2.0 - p.w, p.w);\n"
+    "}\n";
+static const char *const vs_nlit_gxm __attribute__((unused)) =
+    "void main(float4 a_pos, float4 a_nrm, float4 a_col, float3 a_st, uniform float2 u_scale, uniform float4 u_m0, uniform float4 u_m1,\n"
+    "          uniform float4 u_m2, uniform float4 u_m3, uniform float4 u_cs, uniform float4 u_par, uniform float4 u_xf,\n"
+    "          uniform float4 u_fog, uniform float4 u_n0, uniform float4 u_n1, uniform float4 u_n2, uniform float4 u_l0,\n"
+    "          uniform float4 u_l1, uniform float4 u_l2, uniform float4 u_l3, uniform float4 u_lp,\n"
+    "          float4 out v_position : POSITION, float4 out v_col : TEXCOORD0, float3 out v_stq : TEXCOORD1,\n"
+    "          float3 out v_pix : TEXCOORD2, float out v_fog : TEXCOORD5) {\n"
+    "  float4 p = u_m0 * a_pos.x + u_m1 * a_pos.y + u_m2 * a_pos.z + u_m3 * a_pos.w;\n"
+    VS_LIT_CG
+    "  v_col = floor(clamp(u_cs * lc, 0.0, u_par.x)) + 1.0 / 32.0;\n"
+    "  v_stq = float3(a_st.x + u_par.y, a_st.y + u_par.z, a_st.z);\n"
+    "  float xh = p.x + (u_xf.z - u_xf.x) * p.w;\n"
+    "  float yh = p.y + (u_xf.z - u_xf.y) * p.w;\n"
+    "  v_pix = float3(xh, yh, p.w);\n"
+    VS_FOG_CG
+    "  v_position = float4(xh * u_scale.x - p.w, yh * u_scale.y - p.w, p.z * u_xf.w * 2.0 - p.w, p.w);\n"
+    "}\n";
+
 /* render mode 2's vertex shader (BeNative2): the transform, the lighting (two 4-direction light matrices, 6 light
    colours and an ambient, times the vertex colour, clamped, by a flag at least the vertex colour) - the strip loop's
    maths in float; S T 1 (the GS's S / Q, T / Q with Q = 1 / w) */

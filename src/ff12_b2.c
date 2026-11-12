@@ -289,6 +289,10 @@ static uint64_t c_calls3, c_tris3, c_rec3, c_run3;
 static CenvRun prun[CENV_MAX_RUN];                 /* --envsub 2: the record's uniform runs */
 static uint32_t pnrun;
 static BeNative pu0;                               /* (kind 3: the record's first uniforms; pb.u the current run's) */
+/* --envgpu (kind 5, ff12_cenv.h): a lit env item's batches named as kind 3's, each item a run with its uniforms and light */
+static CenvRunL prunl[CENV_MAX_RUN];
+static BeLit pl_last;                              /* (the current run's light) */
+static uint64_t c_calls5, c_tris5, c_rec5, c_run5;
 /* --cchar (kind 4, ff12_cchar.h): the batch's sub-draws (a chunk's pass each) and their palettes */
 #define MAX_CSUB 64
 #define MAX_CPAL (MAX_CSUB * BE_CHAR_PALAVG * 16)   /* (room checked per call) */
@@ -306,6 +310,7 @@ static void send(void)
     uint16_t gsp_was = ff12_gsp_src;               /* (--gsprog: the record is its batch's source's) */
     ff12_gsp_src = pb_gsp;
     uint32_t nb = pb.kind == 3 ? (uint32_t)((sizeof(B2Hdr) + pnref * sizeof(CenvRef) + pnrun * sizeof(CenvRun) + 15u) & ~15u)
+                : pb.kind == 5 ? (uint32_t)((sizeof(B2Hdr) + pnref * sizeof(CenvRef) + pnrun * sizeof(CenvRunL) + 15u) & ~15u)
                 : pb.kind == 4 ? (uint32_t)((sizeof(B2Hdr) + pnsub * sizeof(CcSub) + pnpal * 4u + 15u) & ~15u)
                                : b2_rec_bytes((uint32_t)pb.kind, pb.nsoft, pb.nv, pb.ni);
     uint8_t *rb = NULL;                            /* --vif1fast (V1F_B2R): the record made in the GS ring itself */
@@ -338,7 +343,18 @@ static void send(void)
     if (pb.kind == 2 || pb.kind == 4) { h->u2 = pb.u2; h->pad[2] = pb.ntex; }   /* (--nchartex: kinds 2 / 4) */
     else h->u = pb.u;
     uint8_t *p = rb + sizeof *h;
-    if (pb.kind == 3) {                            /* (kind 3: the refs; nsoft 0) */
+    if (pb.kind == 5) {                            /* (--envgpu, kind 5: the refs, the runs; nsoft 0) */
+        h->pad[0] = pnref;
+        h->pad[1] = pb.ntex;
+        h->pad[2] = pnrun;
+        h->u = pu0;
+        memcpy(p, pref, pnref * sizeof(CenvRef)); p += pnref * sizeof(CenvRef);
+        memcpy(p, prunl, pnrun * sizeof(CenvRunL)); p += pnrun * sizeof(CenvRunL);
+        memset(p, 0, (size_t)(rb + nb - p));
+        pnref = 0;
+        pnrun = 0;
+        c_rec5++;
+    } else if (pb.kind == 3) {                     /* (kind 3: the refs; nsoft 0) */
         h->pad[0] = pnref;
         h->pad[1] = pb.ntex;
         h->pad[2] = pnrun;                         /* (--envsub 2: the uniform runs after the refs) */
@@ -700,6 +716,87 @@ int ff12_b2_cenv(const BeNative *u0, const CenvRef *ref, int nref, uint32_t nv, 
     return 1;
 }
 
+/* --envgpu (ff12_cenv.h, envgpu2 2026-11-12): a lit env item's drawn batches from the lit arena, as one call of kind 5 -
+   the key and XYOFFSET / Z scale as ff12_b2_cenv makes them for its first strip (prim; the caller checked that its strips'
+   attributes are the same), joined to the queued kind-5 record when the raw key and room allow, the item a run with its
+   uniforms and light (l); ext: the drawn strips' texels (S/Q, T/Q with the UV scroll, as m1_add makes them). 0 = not
+   taken (the caller lights and hands on the strips as before) */
+int ff12_b2_lit(const BeNative *u0, const BeLit *l, const CenvRef *ref, int nref, uint32_t nv, uint32_t ni, uint64_t prim,
+                uint64_t last_prim, const float ext[4], uint32_t ntex)
+{
+    if (b2_state < 1 || !ff12_gpu_on || !ff12_gpu_native_ok() || nv > BATCH_V || ni > 3u * BATCH_V || nref > MAX_REF ||
+        nref <= 0)
+        return 0;
+    br.prim = prim;
+    int type = (int)(prim & 7);
+    int ctxt = (br.prmodecont & 1) ? (int)((prim >> 9) & 1) : (int)((br.prmode >> 9) & 1);
+    uint32_t attr = (br.prmodecont & 1) ? (uint32_t)prim : (((uint32_t)br.prmode & ~7u) | (uint32_t)type);
+    if (!(attr & 16)) ntex = 0;
+    BKey kr, kn;
+    key_of(&kr, attr, ctxt);
+    kn = kr;
+    int norm = ff12_gpu_keynorm_on();
+    if (norm) key_norm(&kn);
+    if (b2_check && !ff12_gs_fwd) check_key(&kr, attr, ctxt);
+    BeNative u = *u0;
+    int zpsm = (int)((kn.zbuf >> 24) & 15) | 0x30;
+    u.xf[0] = (float)(br.xyoffset[ctxt] & 0xFFFF) / 16.0f;
+    u.xf[1] = (float)((br.xyoffset[ctxt] >> 32) & 0xFFFF) / 16.0f;
+    u.xf[2] = 0.5f - 1.0f / 64.0f;
+    u.xf[3] = zpsm == Z24 ? 1.0f / 16777216.0f : (zpsm == Z16 || zpsm == Z16S) ? 1.0f / 65536.0f : 1.0f / 4294967296.0f;
+    int go_on = pb.n > 0;
+    if (go_on && pb.kind != 5) { go_on = 0; c_end_kind++; }
+    else if (go_on && pb.ntex != ntex) { go_on = 0; c_end_key++; }
+    else if (go_on && memcmp(&kn, &pb.kn, sizeof kn)) { go_on = 0; c_end_key++; }
+    else if (go_on && (pb.nv + nv > BATCH_V || pb.ni + ni > 3u * BATCH_V || pnref + (uint32_t)nref > MAX_REF ||
+                       pnrun >= CENV_MAX_RUN)) { go_on = 0; c_end_room++; }
+    else if (go_on && memcmp(&kr, &pb.kr, sizeof kr)) go_on = 0;   /* (a raw key change: a record of its own, as kind 3) */
+    if (!go_on) {
+        send();
+        pb.kind = 5;
+        pb.ntex = ntex;
+        pb.kn = kn;
+        pb.kr0 = kr;
+        pb.u = u;
+        pu0 = u;
+        pb.nv = pb.ni = pb.ntri = pb.nsoft = 0;
+        pnref = 0;
+        pnrun = 0;
+        pb.keynorm = norm;
+        ext_reset(pb.ext);
+    }
+    if (!pnrun || memcmp(&u, &pb.u, sizeof u) || memcmp(l, &pl_last, sizeof *l)) {   /* the item's run */
+        CenvRunL *r = &prunl[pnrun++];
+        memset(r, 0, sizeof *r);
+        r->ref0 = pnref;
+        r->u = u;
+        r->l = *l;
+        pb.u = u;
+        pl_last = *l;
+        c_run5++;
+    }
+    pb.kr = kr;
+    pb.last_prim = last_prim;
+    pb.kver = br_ver;
+    br.prim = last_prim;
+    memcpy(pref + pnref, ref, (size_t)nref * sizeof *ref);
+    pnref += (uint32_t)nref;
+    pb.nv += nv;
+    pb.ni += ni;
+    pb.ntri += ni / 3;
+    if (attr & 16) {
+        if (ext[0] < pb.ext[0]) pb.ext[0] = ext[0];
+        if (ext[1] > pb.ext[1]) pb.ext[1] = ext[1];
+        if (ext[2] < pb.ext[2]) pb.ext[2] = ext[2];
+        if (ext[3] > pb.ext[3]) pb.ext[3] = ext[3];
+    }
+    if (!pb.n) pb_gsp = ff12_gsp_src;
+    pb.n++;
+    c_calls5++;
+    c_tris5 += ni / 3;
+    return 1;
+}
+
 /* --cchar (ff12_cchar.h): a chunk's pass drawn from the character arena, as one call of kind 4 - the key and XYOFFSET /
    Z scale as ff12_b2_m2 makes them; joined to the queued kind-4 batch when the raw key (no soft boundary inside one),
    the uniforms and room allow; the sub-draw carries the chunk id, its palette and skin parameters; ext: the chunk's S/T
@@ -983,6 +1080,9 @@ void ff12_b2_report(void)
     if (c_calls3)
         LOG("B2 f%llu: --cenv (kind 3): %llu items, %llu triangles in %llu records (uniform runs inside them %llu)\n", (unsigned long long)hle_frame,
             (unsigned long long)c_calls3, (unsigned long long)c_tris3, (unsigned long long)c_rec3, (unsigned long long)c_run3);
+    if (c_calls5)
+        LOG("B2 f%llu: --envgpu (kind 5): %llu lit items, %llu triangles in %llu records (%llu runs)\n", (unsigned long long)hle_frame,
+            (unsigned long long)c_calls5, (unsigned long long)c_tris5, (unsigned long long)c_rec5, (unsigned long long)c_run5);
     if (c_calls4)
         LOG("B2 f%llu: --cchar (kind 4): %llu chunk passes, %llu triangles in %llu records\n", (unsigned long long)hle_frame,
             (unsigned long long)c_calls4, (unsigned long long)c_tris4, (unsigned long long)c_rec4);

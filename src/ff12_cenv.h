@@ -142,6 +142,18 @@ typedef struct {
     uint32_t kind, id, voff, nv, ni, nb, pad[2];   /* CR_DEFINE: then uint32_t range[nb][2] (i0, ni), VtxN[nv],
                                                       uint16_t idx[ni] (mesh-local), padded to 16 */
 } CenvGsDef;
+/* --envgpu (ff12_nenv.c draw_lit, envgpu2 2026-11-12): the lit env items' kept meshes on the GS side, by the same road:
+   CR_LDEF (a CenvGsDef: then uint32_t range[nb][2] (i0, ni), VtxL[nv], uint16_t idx[ni] mesh-local, padded to 16; voff in
+   VtxL units of the lit arena) and CR_LRESET (every lit mesh dropped, the arena's memory waited for). A lit item is a B2
+   record of kind 5: B2Hdr, CenvRef[pad[0]] (the mesh's drawn batches), CenvRunL[pad[2]] (its items' uniforms and light:
+   from ref ref0 on); pad[1] the native texture */
+enum { CR_LDEF = 80, CR_LRESET = 81 };
+#define CENV_LIT_IDS 1024                          /* (= NENV_LIT_IDS) */
+typedef struct { uint32_t ref0, pad[3]; BeNative u; BeLit l; } CenvRunL;
+int ff12_b2_lit(const BeNative *u, const BeLit *l, const CenvRef *ref, int nref, uint32_t nv, uint32_t ni, uint64_t prim,
+                uint64_t last_prim, const float ext[4], uint32_t ntex);   /* ff12_b2.c: 1 = batched (kind 5) */
+int ff12_gpu_lit_ok(void);                         /* ff12_gpu.c: the GS side can draw kind 5 (the lit shader, its arena) */
+extern int ff12_envgpu_mb;                         /* --envgpumb N: the lit arena (MB) */
 void ff12_gpu_cenv_rec(const void *rec);
 void ff12_gsq_cenv(const void *rec, uint32_t nb) __attribute__((weak));   /* vita/ff12_gfxq.c: ring 2 */
 

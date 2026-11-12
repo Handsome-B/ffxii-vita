@@ -301,6 +301,8 @@
 #else
 #define FF12_DEF_LITFAST      0
 #endif
+#define FF12_DEF_ENVGPU       0   /* --envgpu (envgpu2 2026-11-12, ff12_nenv.c): lit env items drawn from kept GPU meshes, lit in the vertex shader */
+#define FF12_DEF_ENVGPUMB     4   /* --envgpumb: the lit arena (MB; full: every lit mesh dropped and sent again as drawn) */
 #ifdef HLE_VITA                    /* device g9 3+3: 45.3 -> 45.5 % (f9000-13000 44.7 -> 45.1), B ahead in every pair; shots pixel-identical */
 #define FF12_DEF_CHARREC      1   /* --charrec (charrec 2026-11-11, ff12_gpu.c): character batches drawn with the last full flushes' kept states */
 #else
