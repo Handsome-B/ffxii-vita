@@ -5221,7 +5221,44 @@ extern uint64_t po_why[6];
    drawn with that flush's BeDraw: the same target, depth buffer, blend, texture and palette (its sampled texels
    inside the last flush's), without their lookups; the page marking and the lazy writes as the flush does them */
 uint32_t ff12_gs_ev;
-static struct { int ok; uint32_t ev; Key key; BeDraw d; Rt *r; int tfr[4]; int eta[2]; } b2c;
+typedef struct { int ok; uint32_t ev; Key key; BeDraw d; Rt *r; int tfr[4]; int eta[2]; } B2C;
+static B2C b2c;
+/* --charrec 1 (charrec 2026-11-11; host FF12_CHARREC; default 0): B2's fast flush for character (kind 4) batches from the
+   last K4C_N full flushes' states instead of the last one only, also for a batch that samples a render target. Golden
+   9's Firemane draws its chunks as pairs - a pass on its texture, then a pass sampling the frame (tex_rt) - so the
+   single kept state never matched (the last flush was always the pair's other half, or sampled a target: refused):
+   ~13 % of kind-4 flushes went fast, with a 2-entry cache ~85 % would (host K4SIM, f5500-13000). The states are the
+   full flush's for the same key with no GS-side work since (ff12_gs_ev, as b2c) and only kind-4 flushes since (any
+   other flush, fast or full, empties the cache: it could draw into a target an entry samples); a target sampled is
+   the back-end's to copy (self copies decided per draw from the BeDraw), the GS side keeps nothing else for it.
+   Exact: the same BeDraw the full flush makes (host FF12_CHARREC_CHECK=1: each hit compared with the full flush's).
+   Bit 8 (debug, a bound): kind-4 batches taken and flushed but not drawn by the back-end (be_draw_char skipped) */
+int ff12_charrec = -1;
+#define K4C_N 4
+static B2C k4c[K4C_N];                             /* most recent first */
+static int k4c_n;
+static const B2C *k4c_chk;                         /* (FF12_CHARREC_CHECK: the hit to compare with the full flush) */
+static uint64_t cnt_k4c[7];                        /* hits, hits sampling a target, misses, cache emptied, checked, check mismatches,
+                                                      checked with another texel range */
+static int charrec_on(void)
+{
+    if (ff12_charrec < 0) { const char *e = getenv("FF12_CHARREC"); ff12_charrec = e ? atoi(e) : 0; }
+    return ff12_charrec > 0;
+}
+#ifndef HLE_VITA
+static int k4c_check(void) { static int c = -1; if (c < 0) { const char *e = getenv("FF12_CHARREC_CHECK"); c = e && atoi(e) > 0; } return c; }
+#else
+static inline int k4c_check(void) { return 0; }
+#endif
+static void k4c_put(const B2C *c)
+{
+    int i = 0;
+    while (i < k4c_n && memcmp(&k4c[i].key, &c->key, sizeof c->key)) i++;
+    if (i == k4c_n) i = k4c_n < K4C_N ? k4c_n++ : K4C_N - 1;
+    if (i) memmove(&k4c[1], &k4c[0], (size_t)i * sizeof k4c[0]);
+    k4c[0] = *c;
+}
+static void k4c_clear(void) { if (k4c_n) { k4c_n = 0; cnt_k4c[3]++; } }
 /* --b2cpy 1 (gsfight; host FF12_B2CPY; default 0): B2's fast flush also while lazy GPU copies are live (golden 2's
    fight: the post copies B -> 1e0 / 1b8 stay live all frame, so ~80 % of the env's batches took the full flush). Exact:
    a copy is made only by a GS-side transfer, which bumps ff12_gs_ev, and the fast flush needs ff12_gs_ev unchanged since
@@ -7548,7 +7585,23 @@ void ff12_gpu_flush(void)
         b2c.d.atest[0] = e_at0; b2c.d.pass2 = e_p2; b2c.d.onepass = e_op; b2c.d.scin = 0;   /* (env_proofs again there) */
         b2c.eta[0] = eta0; b2c.eta[1] = eta1;
         memcpy(b2c.tfr, b2_tfr, sizeof b2c.tfr);
+        if (nkind == 4 && charrec_on()) {          /* --charrec: kept among the last kind-4 states, a target sampled too */
+            B2C c = b2c;
+            c.ok = r && !gcl_hit && d.palon != 2.0f && (!ncpy_live || b2cpy_on());
+            if (k4c_chk) {                         /* (FF12_CHARREC_CHECK: the hit's state against this one) */
+                cnt_k4c[4]++;
+                cnt_k4c[6] += memcmp(c.tfr, k4c_chk->tfr, sizeof c.tfr) != 0;   /* (another texel range: b2_fast's own test kept it inside) */
+                if (!c.ok || c.r != k4c_chk->r || memcmp(&c.d, &k4c_chk->d, sizeof c.d)) {
+                    if (cnt_k4c[5]++ < 10)
+                        LOG("CHARREC check f%llu: the kept state differs from the full flush's (ok %d, same target %d)\n",
+                            (unsigned long long)hle_frame, c.ok, c.r == k4c_chk->r);
+                }
+                k4c_chk = NULL;
+            }
+            if (c.ok) k4c_put(&c);
+        } else k4c_clear();
     } else {
+        k4c_clear();
         b2c.ok = 0;
 #ifndef HLE_VITA
         b2c_nok = native ? 7 : 6;                  /* (6: a GS-model batch, 7: a native one not from B2) */
@@ -7577,7 +7630,7 @@ void ff12_gpu_flush(void)
     if (native) {                                  /* clip space: drawn within the scissor */
         if (nkind == 2) be_draw_native2(&d, pun2, nvb2, nn_v, nib, nn_i);
         else if (nkind == 3) be_draw_native_s(&d, pun, (const VtxN *)cs_base, nn_v, nib32, nn_i);
-        else if (nkind == 4) { be_draw_char(&d, pun2, (const VtxC *)cc_base, nib32, nn_c, ccs, n_ccs); cnt_cc_flush++; }
+        else if (nkind == 4) { if (ff12_charrec <= 0 || !(ff12_charrec & 8)) be_draw_char(&d, pun2, (const VtxC *)cc_base, nib32, nn_c, ccs, n_ccs); cnt_cc_flush++; }
         else if (bv_placed) be_draw_batch(&d, nvb, nn_v, nib, nn_i, pun);
         else be_draw_native(&d, pun, nvb, nn_v, nib, nn_i);
         bb_x0 = bb_y0 = -1e9f;
@@ -10076,14 +10129,22 @@ static int b2_fast(int why)
     static int on = -1;
     if (on < 0) { const char *e = getenv("FF12_B2FAST"); on = !(e && *e == '0'); }
     if (!on || !nnv || nbv) return 0;
-    if (!b2c.ok) { b2_why(1); return 0; }
-    if (b2c.ev != ff12_gs_ev) { b2_why(2); return 0; }
+    B2C *c = &b2c;
+    k4c_chk = NULL;
+    if (nkind == 4 && charrec_on()) {              /* --charrec: the kept kind-4 state with this key */
+        int i = 0;
+        while (i < k4c_n && memcmp(&k4c[i].key, &bkey, sizeof bkey)) i++;
+        if (i == k4c_n || k4c[i].ev != ff12_gs_ev) { cnt_k4c[2]++; return 0; }
+        c = &k4c[i];
+    } else k4c_clear();                            /* (another kind's batch: it may draw where a kept state samples) */
+    if (!c->ok) { b2_why(1); return 0; }
+    if (c->ev != ff12_gs_ev) { b2_why(2); return 0; }
     if (ncpy_live && !b2cpy_on()) { b2_why(3); return 0; }
     CsTex *swt = NULL;                             /* --b2swap: the new batch's named texture */
-    if (memcmp(&b2c.key, &bkey, sizeof bkey)) {
-        if (!(swt = b2_swap_tex(&b2c.key, &bkey))) { b2_why(4); return 0; }
+    if (memcmp(&c->key, &bkey, sizeof bkey)) {
+        if (!(swt = b2_swap_tex(&c->key, &bkey))) { b2_why(4); return 0; }
     }
-    if (gcl_n && gcl_rt == b2c.r) { b2_why(5); return 0; }
+    if (gcl_n && gcl_rt == c->r) { b2_why(5); return 0; }
     const Key *k = &bkey;
     if ((k->prim_bits & 16) && !swt) {             /* the texels sampled (as the flush's tfr_*): inside the last flush's */
         int wms = (int)(k->clamp & 3), wmt = (int)((k->clamp >> 2) & 3);
@@ -10106,9 +10167,14 @@ static int b2_fast(int why)
         static int all = -1;
         if (all < 0) all = getenv("FF12_TFR_ALL") != NULL;
         if (all) cols = rows = 0;
-        const int *p = b2c.tfr;                    /* [c0, cols) x [r0, rows), 0: the declared size */
+        const int *p = c->tfr;                    /* [c0, cols) x [r0, rows), 0: the declared size */
         if (p[1] && (!cols || c0 < p[0] || cols > p[1])) { b2_why(6); return 0; }
         if (p[3] && (!rows || r0 < p[2] || rows > p[3])) { b2_why(6); return 0; }
+    }
+    if (c != &b2c) {                               /* (--charrec: a kept kind-4 state) */
+        if (k4c_check()) { k4c_chk = c; return 0; }   /* (FF12_CHARREC_CHECK: the full flush, compared) */
+        cnt_k4c[0]++;
+        cnt_k4c[1] += c->d.tex_rt != NULL;
     }
     b2_why(0);
     PZ_SCOPE(gpu);
@@ -10127,15 +10193,15 @@ static int b2_fast(int why)
     float ebox[8];
     memcpy(ebox, nbox, sizeof ebox);
     nrange_reset();
-    Rt *r = b2c.r;
-    BeDraw d = b2c.d;
+    Rt *r = c->r;
+    BeDraw d = c->d;
     d.pink = 0;
     PK_D(d);
     if (swt) {                                     /* --b2swap: the texture's part as the full flush makes it (nt) */
         b2_swap_apply(&d, k, swt);
-        b2c.key = *k; b2c.d = d;                   /* (the next batch's state: this one's, before env_proofs) */
-        b2c.eta[0] = swt->amin; b2c.eta[1] = swt->amax;
-        memset(b2c.tfr, 0, sizeof b2c.tfr);        /* (a named texture: no texel range to keep inside) */
+        c->key = *k; c->d = d;                   /* (the next batch's state: this one's, before env_proofs) */
+        c->eta[0] = swt->amin; c->eta[1] = swt->amax;
+        memset(c->tfr, 0, sizeof c->tfr);        /* (a named texture: no texel range to keep inside) */
         cnt_b2_swap++;
         cnt_ct_draw++;
     }
@@ -10143,8 +10209,8 @@ static int b2_fast(int why)
     d.env = nkind == 3;
     {
     GZ_SCOPE(ev_proof);
-    if (d.env && ue) env_proofs_runs(&d, k, nrun + 1, b2c.eta[0], b2c.eta[1]);   /* (--envsub: each run's ranges) */
-    else if (d.env) env_proofs(&d, k, &nun, b2c.eta[0], b2c.eta[1], ea0, ea1, ebox);   /* (this batch's ranges) */
+    if (d.env && ue) env_proofs_runs(&d, k, nrun + 1, c->eta[0], c->eta[1]);   /* (--envsub: each run's ranges) */
+    else if (d.env) env_proofs(&d, k, &nun, c->eta[0], c->eta[1], ea0, ea1, ebox);   /* (this batch's ranges) */
     }
     cnt_date += d.date != 0;
     uint64_t sc = k->scissor;
@@ -10162,7 +10228,7 @@ static int b2_fast(int why)
     lz_pre(&d);
     if (nkind == 2) be_draw_native2(&d, &nun2, nvb2, nn_v, nib, nn_i);
     else if (nkind == 3) be_draw_native_s(&d, &nun, (const VtxN *)cs_base, nn_v, nib32, nn_i);
-    else if (nkind == 4) { be_draw_char(&d, &nun2, (const VtxC *)cc_base, nib32, nn_c, ccs, n_ccs); cnt_cc_flush++; }
+    else if (nkind == 4) { if (ff12_charrec <= 0 || !(ff12_charrec & 8)) be_draw_char(&d, &nun2, (const VtxC *)cc_base, nib32, nn_c, ccs, n_ccs); cnt_cc_flush++; }
     else if (bv_placed) be_draw_batch(&d, nvb, nn_v, nib, nn_i, &nun);
     else be_draw_native(&d, &nun, nvb, nn_v, nib, nn_i);
     if (bv_placed) batch_mem();
@@ -11018,6 +11084,11 @@ void ff12_gpu_stats(void)
             "drawn with the last B2 batch's state (fast flush; %llu of them --b2swap's, another named texture)\n",
             (unsigned long long)cnt_b2_rec, (unsigned long long)cnt_b2_calls, (unsigned long long)cnt_b2_pre,
             (unsigned long long)cnt_b2_fast, (unsigned long long)cnt_b2_swap);
+    if (ff12_charrec > 0)
+        LOG("GPU --charrec %d: kind-4 batches drawn with a kept state %llu (sampling a target %llu), no kept state %llu, "
+            "kept states dropped %llu times; checked %llu, differing %llu (texel range only %llu)\n", ff12_charrec, (unsigned long long)cnt_k4c[0],
+            (unsigned long long)cnt_k4c[1], (unsigned long long)cnt_k4c[2], (unsigned long long)cnt_k4c[3],
+            (unsigned long long)cnt_k4c[4], (unsigned long long)cnt_k4c[5], (unsigned long long)cnt_k4c[6]);
     if (cnt_cc_def || cnt_cc_rec)
         LOG("GPU --cchar: chunks defined %llu, resets %llu, kind-4 records %llu, sub-draws %llu (missing %llu), batches drawn "
             "%llu, arena full %llu\n", (unsigned long long)cnt_cc_def, (unsigned long long)cnt_cc_reset,
