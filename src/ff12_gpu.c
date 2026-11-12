@@ -5242,7 +5242,7 @@ static uint64_t cnt_k4c[7];                        /* hits, hits sampling a targ
                                                       checked with another texel range */
 static int charrec_on(void)
 {
-    if (ff12_charrec < 0) { const char *e = getenv("FF12_CHARREC"); ff12_charrec = e ? atoi(e) : 0; }
+    if (ff12_charrec < 0) { const char *e = getenv("FF12_CHARREC"); ff12_charrec = e ? atoi(e) : FF12_DEF_CHARREC; }
     return ff12_charrec > 0;
 }
 #ifndef HLE_VITA

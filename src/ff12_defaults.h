@@ -301,6 +301,11 @@
 #else
 #define FF12_DEF_LITFAST      0
 #endif
+#ifdef HLE_VITA                    /* device g9 3+3: 45.3 -> 45.5 % (f9000-13000 44.7 -> 45.1), B ahead in every pair; shots pixel-identical */
+#define FF12_DEF_CHARREC      1   /* --charrec (charrec 2026-11-11, ff12_gpu.c): character batches drawn with the last full flushes' kept states */
+#else
+#define FF12_DEF_CHARREC      0
+#endif
 #define FF12_DEF_NGLOW        3   /* bits: 1 the bit-7 glows, 2 (water 2026-11-04) the items lit by a type-5 point light (entry 0x798) */
 /* --charbatch N (charbatch 2026-11-03): the characters' sub-draws drawn from their chunks' indices in the character
    memory (no copies a batch) and, on sceGxm, from uniform blocks of our own (a sub-draw's vertex block written once for
