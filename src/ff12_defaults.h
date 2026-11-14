@@ -312,6 +312,11 @@
 #else
 #define FF12_DEF_CHARREC      0
 #endif
+#ifdef HLE_VITA                    /* device g9 3+3: f9000-13000 46.4 -> 49.2 %, f13000-17000 44.6 -> 48.0 %; g12 74.7 -> 77.3 %; shots pixel-identical, host check 0 BAD */
+#define FF12_DEF_FCNAME       1   /* --fcname (fontx 2026-11-13, ff12_gpu.c): fontcache pages kept by their texpool content name */
+#else
+#define FF12_DEF_FCNAME       0
+#endif
 #define FF12_DEF_NGLOW        3   /* bits: 1 the bit-7 glows, 2 (water 2026-11-04) the items lit by a type-5 point light (entry 0x798) */
 /* --charbatch N (charbatch 2026-11-03): the characters' sub-draws drawn from their chunks' indices in the character
    memory (no copies a batch) and, on sceGxm, from uniform blocks of our own (a sub-draw's vertex block written once for

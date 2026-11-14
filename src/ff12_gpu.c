@@ -596,7 +596,7 @@ static uint64_t cnt_fcn[6];                        /* [0] skipped (1) / would sk
 static int texpool_on(void);
 static int fcn_on(void)
 {
-    if (ff12_fcname < 0) { const char *e = getenv("FF12_FCNAME"); ff12_fcname = e ? atoi(e) : 0; }
+    if (ff12_fcname < 0) { const char *e = getenv("FF12_FCNAME"); ff12_fcname = e ? atoi(e) : FF12_DEF_FCNAME; }
     return ff12_fcname > 0 && texpool_on();
 }
 static uint64_t pg_name(int p);
