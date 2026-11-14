@@ -315,6 +315,10 @@ static unsigned s_tex, s_pal;
 typedef struct { uint64_t key; SceGxmFragmentProgram *fp; } Fp;
 static Fp fps[1024];                               /* by blend, colour mask and shader variant (open addressing) */
 static int nfps;
+#define FP_FAILED ((SceGxmFragmentProgram *)1)     /* (a key whose program the patcher refused: not asked again) */
+static unsigned nfp_fail, nfp_full;                /* fragment programs refused (by key) / made past the table's end */
+FF12_FB(fpfail, "shader: fragment program refused (draw lost)", nfp_fail)
+FF12_FB(fpfull, "shader: fragment program table full", nfp_full)
 
 static const SceGxmBlendFactor bfac[] = {
     SCE_GXM_BLEND_FACTOR_ZERO, SCE_GXM_BLEND_FACTOR_ONE, SCE_GXM_BLEND_FACTOR_SRC_ALPHA,
@@ -889,7 +893,13 @@ static const Fs *fs_for_(uint64_t v)
 {
     if (!ff12_gpu_fsvar) return uber_for(v);
     for (int i = 0; i < nvars; i++) if (vars[i].v == v) return vars[i].state > 0 ? &vars[i].fs : uber_for(v);
-    if (nvars == (int)(sizeof vars / sizeof vars[0])) return uber_for(v);
+    if (nvars == (int)(sizeof vars / sizeof vars[0])) {
+        static unsigned full;
+        if (full++ < 4 || (full & 4095) == 0)
+            LOG("GPU: SHADER VARIANT TABLE FULL (%d): variant %09llx drawn with the uber shader (%u times)\n", nvars,
+                (unsigned long long)v, full);
+        return uber_for(v);
+    }
     Var *x = &vars[nvars++];
     x->v = v;
     x->state = -1;
@@ -920,7 +930,7 @@ static SceGxmFragmentProgram *fprog(const BeDraw *d, int cmask, const Fs *f, int
     uint32_t hsh = (uint32_t)((key * 0x9E3779B97F4A7C15ull) >> 54), slot = hsh;
     for (;;) {
         if (!fps[slot].fp) break;
-        if (fps[slot].key == key) return fps[slot].fp;
+        if (fps[slot].key == key) return fps[slot].fp == FP_FAILED ? NULL : fps[slot].fp;
         slot = (slot + 1) & 1023;
         if (slot == hsh) break;
     }
@@ -940,8 +950,24 @@ static SceGxmFragmentProgram *fprog(const BeDraw *d, int cmask, const Fs *f, int
                                                      SCE_GXM_MULTISAMPLE_NONE, op ? NULL : &bl,
                                                      native == 9 ? vsf_prog : native == 8 ? vsc_progs[1] : native == 7 ? vsra_prog : native == 6 ? vsc_prog : native == 5 ? vsa_prog : native == 3 ? vsr_prog :
                                                      native == 2 ? vsn2_prog : native ? vsn_prog : vs_prog, &fp);
-    if (e < 0) { LOG("GPU: fragment program %03llx: %08x\n", (unsigned long long)(key & 0xFFFF), (unsigned)e); return NULL; }
+    if (e < 0 || !fp) {   /* loud: the draws of this key are lost (the patcher's heaps full: hle_gxm_patcher_usage) */
+        nfp_fail++;
+        if (nfp_fail <= 8 || (nfp_fail & 63) == 0) {
+            char u[200];
+            hle_gxm_patcher_usage(u, sizeof u);
+            LOG("GPU: FRAGMENT PROGRAM REFUSED %03llx (key %016llx): %08x; its draws are lost; %d programs kept, %u refused; %s\n",
+                (unsigned long long)(key & 0xFFFF), (unsigned long long)key, (unsigned)e, nfps, nfp_fail, u);
+        }
+        if (nfps < 900 && !fps[slot].fp) { fps[slot].key = key; fps[slot].fp = FP_FAILED; nfps++; }
+        return NULL;
+    }
     if (nfps < 900 && !fps[slot].fp) { fps[slot].key = key; fps[slot].fp = fp; nfps++; }
+    else if (nfp_full++ < 4 || (nfp_full & 1023) == 0) {   /* (not kept: made again on every use; the patcher refcounts it) */
+        char u[200];
+        hle_gxm_patcher_usage(u, sizeof u);
+        LOG("GPU: FRAGMENT PROGRAM TABLE FULL (%d kept): program %016llx not kept (%u times); %s\n", nfps,
+            (unsigned long long)key, nfp_full, u);
+    }
     return fp;
 }
 
@@ -3676,6 +3702,11 @@ void be_stats(void)
         (unsigned long long)fw_cnt[FW_ARENA], (unsigned long long)fw_cnt[FW_SELF], (unsigned long long)cnt_orphan,
         (unsigned)(texheap.used >> 10), (unsigned)(texheap.size >> 10), (unsigned)(rtheap.used >> 10),
         (unsigned)(rtheap.size >> 10), nlater, (unsigned)ep_cur, (unsigned)(busy(ep_cur), ep_done), nfps, nvars);
+    {
+        char u[200];
+        int pc = hle_gxm_patcher_usage(u, sizeof u);
+        LOG("GPU sceGxm: %s (fullest %d %%); fragment programs refused %u, not kept (table full) %u\n", u, pc, nfp_fail, nfp_full);
+    }
     LOG("GPU texture writes: %llu KB in %llu ms; busy textures given new memory: %llu KB of the old contents copied in %llu ms (from a copy in main memory "
         "%llu times; copies made %llu, %u KB now)\n",
         (unsigned long long)tw_kb, (unsigned long long)(tw_us / 1000), (unsigned long long)orph_kb,
