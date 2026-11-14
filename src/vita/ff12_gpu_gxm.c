@@ -21,6 +21,7 @@
 #include "hle.h"
 #include "ff12_defaults.h"
 #include "hle_prof.h"
+#include "ff12_bt.h"
 #include "ff12_gz.h"
 #include "hle_vita_gxm.h"
 #include "ff12_gpu.h"
@@ -2889,6 +2890,8 @@ static void draw_any(const BeDraw *d, const void *v, size_t vbytes, const uint16
 static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint16_t *idx, int n, const BeNative *u,
                       int placed)
 {
+    ff12_bt_mark(BT_F_BE);                         /* (--bt: the flush's back-end call up to here) */
+    int bt_dlast __attribute__((cleanup(ff12_bt_tail))) = BT_D_TAIL;
     {   /* --fbprobe 1: once, before the first draw */
         static int probed;
         if (ff12_gpu_fbprobe == 2 && !probed) { probed = 1; depth_probe(); }
@@ -2920,6 +2923,7 @@ static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint1
         }
     }
     CBZ(0, "cb_s0");
+    ff12_bt_mark(BT_D_ENTRY);
     if (!u && !du2 && n > SEQ_N) n = SEQ_N;
     BeDraw tf4d;                                   /* --tf4: REPEAT axes proven not to wrap, clamped (the sampler's) */
     if (d->filt && ff12_tf4_on()) {                /* --tf4: only draws that would take the 4 taps (the proof and the row
@@ -2934,6 +2938,7 @@ static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint1
     SceGxmTexture txr;                             /* (--hrep's copy) */
     if (ff12_gpu_scshare >= 2 && sq_take(d, r, v, vbytes, idx, n, u, placed)) return;   /* (--scshare 2: queued) */
     if (ff12_gpu_scshare) sc_track(d, r, v, vbytes, idx, n, u, placed, 0);   /* (--scshare: what this draw samples) */
+    ff12_bt_mark(BT_D_SC1);
     BeRt *cp = NULL;
     if (d->tex_rt == r && ff12_gpu_fxfb > 0) {     /* --fxfb: the screen-feedback class, no copy */
         int drop;
@@ -2942,6 +2947,7 @@ static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint1
     }
     if (!cp && d->tex_rt == r) cp = self_copy(r);  /* the waits first (they end the scene) */
     if (ff12_gpu_scshare) sc_track(d, r, v, vbytes, idx, n, u, placed, 1);   /* (--scshare: what it draws) */
+    ff12_bt_mark(BT_D_SC2);
     int nrun = (d->pass2 || d->runu) && d->nrun > 1 ? d->nrun : 1;   /* (--envsub: runs with their own uniforms) */
     void *vd = placed ? (void *)v : arena_get(vbytes);
     void *id = NULL;
@@ -2970,9 +2976,11 @@ static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint1
     if (!vd || (idx && !id)) return;
     if (!placed) memcpy(vd, v, vbytes);
     if (idx && nrun == 1) memcpy(id, idx, (size_t)n * esz);
+    ff12_bt_mark(BT_D_ARENA);
     scene_begin(r, d->zb);
     if (srt != r) return;
     CBZ(1, "cb_s1");
+    ff12_bt_mark(BT_D_SCENE);
     if (ff12_rclip > 0) {                          /* --rclip: the scissor as the region clip, or the whole target */
         int c[4] = {0, 0, r->w, r->h};
         if (rclip_ok(d)) {
@@ -3059,6 +3067,7 @@ static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint1
     }
     SceGxmFragmentProgram *fp = fprog(d, d->cmask, f, native, rd);
     CBZ(2, "cb_s2");
+    ff12_bt_mark(BT_D_PROG);
     SceGxmFragmentProgram *fpf = dr_char && dr_cmix ? fprog(d, d->cmask, f, 6, rd) : NULL, *fp2f = NULL;   /* (--cchar: the full
                                                       program's, for the sub-draws that need it) */
     const SceGxmTexture *tx0 = tx;                 /* (the texture as the uber shader samples it) */
@@ -3136,6 +3145,7 @@ static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint1
         }
     }
     CBZ(3, "cb_s3");
+    ff12_bt_mark(BT_D_TEXF);
     {   /* --drawlog F0:F1 (debug, flick): the draws sampling a 1024 x 1024 texture, presents F0..F1 */
         extern long long ff12_dl_f0, ff12_dl_f1;
         extern uint64_t ff12_present_frame;
@@ -3198,6 +3208,7 @@ static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint1
     if (d->pidx) d->pidx->use = ep_cur;
     if (d->pal_rt) d->pal_rt->use = ep_cur;
     CBZ_END();
+    ff12_bt_mark(BT_D_SETUP);
     PZ_SCOPE(gpudraw);
     if (dr_char && cb_ok(f, f2)) {                 /* --charbatch 1: the sub-draws from uniform blocks of our own */
         cb_draw(d, f, f2, fp, fp2, fpf, fp2f, tx, tx0, at, tp, df1, df2, zw, (const uint8_t *)id, n);
@@ -3273,10 +3284,13 @@ static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint1
         if (f->s_pal >= 0) gc_tex((unsigned)f->s_pal, d->pal ? &d->pal->tex : &dummy_tex);
         gpal_bind(d, f);
         if (ff12_gpu_gxmcache) {                   /* (no timing) */
+            ff12_bt_mark(BT_D_SETUP);
             { GZ_SCOPE(ev_un); set_uniforms(d, d->atest, f, uk); }
+            ff12_bt_mark(BT_D_UNI);
             uint64_t bt = bx_t0();
             { GZ_SCOPE(ev_dr); if (!ff12_gpu_null) sceGxmDraw(CTX, SCE_GXM_PRIMITIVE_TRIANGLES, ixf, ix, (unsigned)(i1 - i0)); }
             bx_add(1, bt);
+            ff12_bt_mark(BT_D_DRAW);
         } else {
             SceInt64 t0 = sceKernelGetProcessTimeWide();
             set_uniforms(d, d->atest, f, uk);
@@ -3299,6 +3313,7 @@ static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint1
             uint64_t bt = bx_t0();
             if (!ff12_gpu_null) sceGxmDraw(CTX, SCE_GXM_PRIMITIVE_TRIANGLES, ixf, ix, (unsigned)(i1 - i0));
             bx_add(1, bt);
+            ff12_bt_mark(BT_D_P2);
         }
     }
 }

@@ -87,9 +87,10 @@ static inline void ff12_gsp_mscal(uint64_t img, uint32_t addr)
 }
 /* a draw dropped (--gspskip): by its source, or by its texture (TME draws: TEX0) */
 int ff12_gsp_skip_draw(uint32_t prim, uint64_t tex0);
+extern int gs_hud, ff12_hudcut;                    /* (--hudcut 1: H's draws dropped here; ff12_ui.c) */
 static inline int ff12_gsp_skipped(uint32_t prim, uint64_t tex0)
 {
-    return ff12_gsp_skipany && ff12_gsp_skip_draw(prim, tex0);
+    return (ff12_gsp_skipany && ff12_gsp_skip_draw(prim, tex0)) || (gs_hud && ff12_hudcut == 1);
 }
 
 typedef struct {

@@ -120,6 +120,11 @@ int ff12_v1rec_kick(const uint8_t *data, uint32_t qw);
 void ff12_v1rec_end(void);
 int ff12_v1rec_unit(uint64_t unit);
 int ff12_vif1_ui_kick;                             /* the kick being handed on is a UI expander's (--uinative) */
+int ff12_vif1_hud;                                 /* ... and of the battle HUD's sheets (--hudcut: ff12_ui.c) */
+extern int ff12_hudcut;
+int ff12_hud_prog(uint64_t img, uint32_t addr);
+static int vif_hud;                                /* (--hudcut) the call in progress is H's */
+static uint64_t hud_st[2];                         /* (--hudcut) H's calls, kicks */
 FF12_HOT void rt_vu1_xgkick(R5900Ctx *c, uint32_t qw)
 {
     (void)c;
@@ -169,8 +174,12 @@ FF12_HOT void rt_vu1_xgkick(R5900Ctx *c, uint32_t qw)
         if (img_hash != ui_img) { extern int ff12_ui_family(uint64_t img); ui_img = img_hash; ui_fam = ff12_ui_family(img_hash) != 0; }
         ff12_vif1_ui_kick = ui_fam;
     }
+    hud_st[1] += (uint64_t)vif_hud;
+    if (vif_hud && ff12_hudcut == 6) { ff12_vif1_ui_kick = 0; return; }   /* (--hudcut 6: no record) */
+    ff12_vif1_hud = vif_hud;
     ff12_to_path1(data, qw);
     ff12_vif1_ui_kick = 0;
+    ff12_vif1_hud = 0;
 }
 
 static void vu1_init(void)
@@ -426,6 +435,18 @@ FF12_HOT static void mscal_body(uint32_t addr)
     img_rehash();
     kp_addr = addr;
     if (kp_state) { Kp *k = kp_cur(); if (k) k->calls++; }
+    extern int ff12_bt;
+    if (ff12_hudcut > 0 || ff12_bt > 0) {          /* (--hudcut / --bt: ff12_ui.c) */
+        vif_hud = ff12_hud_prog(img_hash, addr);
+        hud_st[0] += (uint64_t)vif_hud;
+        static uint64_t said;
+        if (hle_frame / 1200 != said) {
+            said = hle_frame / 1200;
+            LOG("HUDCUT f%llu: --hudcut %d, H calls %llu, kicks %llu\n", (unsigned long long)hle_frame, ff12_hudcut,
+                (unsigned long long)hud_st[0], (unsigned long long)hud_st[1]);
+        }
+        if (vif_hud && ff12_hudcut == 7) { vif_hud = 0; return; }   /* (--hudcut 7: the program not run) */
+    }
     extern uint64_t ff12_cur_prog;                   /* debug: the GS counts pixels by program */
     ff12_cur_prog = img_hash;
     COBS(ff12_cobs_mscal(img_hash, addr));         /* (host FF12_COBS: the call, with its builder) */

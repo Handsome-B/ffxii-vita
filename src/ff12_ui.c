@@ -31,9 +31,30 @@ int ff12_uifam2 = 1;                           /* licboard 2026-11-01: Vita defa
 int ff12_uifam2 = 0;
 #endif
 static const uint64_t ui_imgs2[] = { 0x21a536f5b946d525ull, 0xeef70ba7f51c1bb6ull, 0x22fe38efc443aa70ull };
+/* --hudfam 1 (hudnat 2026-11-12, default 0): the battle loads of the expanders join the family - c6c487a7 (the HUD's
+   image in golden 9's fight on the device and the host: the image hash covers all 16 KB of VU1 micro memory, whose
+   other programs differ from the menu's), 9f428089, 4c948917 (the hud branch's hashes). Without it the battle HUD's
+   packets take the general GIF walk (device g9: no UINATIVE packets after f1801) */
+int ff12_hudfam;
+static const uint64_t ui_imgs3[] = { 0xc6c487a7b4dcf4cfull, 0x9f428089b18ae702ull, 0x4c94891701722e12ull };
+/* --hudcut N (hudnat 2026-11-12; debug census, default 0): the battle HUD's sheets (H: the expander image c6c487a7 or
+   8983eb83 at entries a10 / d50 / 800 - TBP 3550..3700, the census's tbp:3400-3900; not @0's text) cut at one stage,
+   for a bound per stage: 1 the GPU entry (draws dropped as --gspskip drops them), 3 the flush (H's batches keyed and
+   queued, then dropped at the flush before its target / texture work and the back-end), 4 the back-end (the flush's
+   work done, the back-end's draw call not made), 5 the GS parse (the GS thread drops H's PATH1 records unread),
+   6 the ring (the VIF1 side sends no record for H's kicks), 7 the VU1 program (H's MSCALs not run). A visual check
+   only: the HUD is missing. */
+int ff12_hudcut;
+int ff12_hud_prog(uint64_t img, uint32_t addr)
+{
+    if (addr != 0xa10 && addr != 0xd50 && addr != 0x800) return 0;
+    return img == 0xc6c487a7b4dcf4cfull || img == 0x8983eb83972d05c9ull;
+}
 int ff12_ui_family(uint64_t img)                   /* 1 + its index, 0: not of the family */
 {
     for (unsigned i = 0; i < sizeof ui_imgs / sizeof ui_imgs[0]; i++) if (ui_imgs[i] == img) return (int)i + 1;
+    if (ff12_hudfam > 0)
+        for (unsigned i = 0; i < sizeof ui_imgs3 / sizeof ui_imgs3[0]; i++) if (ui_imgs3[i] == img) return (int)(i + 20);
     if (ff12_uifam2 > 0)
         for (unsigned i = 0; i < sizeof ui_imgs2 / sizeof ui_imgs2[0]; i++) if (ui_imgs2[i] == img) return (int)(i + 1 + sizeof ui_imgs / sizeof ui_imgs[0]);
     return 0;
@@ -84,4 +105,75 @@ void ff12_ui_dump(uint64_t img, uint32_t entry, const uint8_t *data, uint32_t qw
         }
         if (eop) break;
     }
+}
+
+/* --bt 1 (ff12_bt.h): the per-batch timers' sums and their report */
+#include "ff12_bt.h"
+int ff12_bt, ff12_bt_in, ff12_bt_cls;
+uint64_t ff12_bt_t, ff12_bt_acc[BT_NCLS][BT_N], ff12_bt_nb[BT_NCLS];
+uint64_t ff12_bt_now(void)
+{
+#ifdef HLE_VITA
+    extern long long sceKernelGetProcessTimeWide(void);
+    return (uint64_t)sceKernelGetProcessTimeWide();
+#else
+    extern uint64_t ff12_mono_us(void);
+    return ff12_mono_us();
+#endif
+}
+static struct { uint64_t tex0, n, us; const char *how; } bt_sl[16];
+static uint64_t bt_sl_n, bt_sl_us;
+void ff12_bt_slow(uint64_t tex0, uint64_t us, const char *how)   /* (--bt: a texture lookup >= 50 us) */
+{
+    bt_sl_n++; bt_sl_us += us;
+    int k = 0;
+    while (k < 16 && bt_sl[k].n && (bt_sl[k].tex0 != (tex0 & 0x3FFFFFFFFull) || bt_sl[k].how != how)) k++;
+    if (k == 16) return;
+    bt_sl[k].tex0 = tex0 & 0x3FFFFFFFFull; bt_sl[k].how = how; bt_sl[k].n++; bt_sl[k].us += us;
+}
+static uint64_t bt_tgp[8], bt_tgn[8];
+void ff12_bt_tgpart(int k, uint64_t us) { bt_tgp[k] += us; bt_tgn[k]++; }
+void ff12_bt_report(void)
+{
+    if (bt_tgn[0]) {                               /* (slow tex_get calls: up to checkpoint k from the one before) */
+        static const char *tn[8] = {"after cp7 (page loop / decode)", "b2tex", "dirty scan", "mem read", "versions",
+                                    "lookup / hit", "ctag..pool / setup", "pending transfers (gs_mem_need / fc2)"};
+        char line[700]; int o2 = 0;
+        o2 += snprintf(line, sizeof line, "BT f%llu slow tex_get parts (us):", (unsigned long long)hle_frame);
+        for (int k = 1; k < 8; k++) o2 += snprintf(line + o2, sizeof line - o2, " %s %llu/%llu;", tn[k], (unsigned long long)bt_tgp[k], (unsigned long long)bt_tgn[k]);
+        snprintf(line + o2, sizeof line - o2, " %s %llu/%llu", tn[0], (unsigned long long)bt_tgp[0], (unsigned long long)bt_tgn[0]);
+        LOG("%s\n", line);
+        memset(bt_tgp, 0, sizeof bt_tgp); memset(bt_tgn, 0, sizeof bt_tgn);
+        extern uint64_t tg_sub[4], tg_subn[4];    /* (fontx: the pending-transfer step's parts) */
+        LOG("BT f%llu pending-transfer step parts (us): fc2 signatures %llu; texsnap %llu; gs_mem_need %llu (%llu bytes "
+            "swizzled); --fcname names %llu\n", (unsigned long long)hle_frame, (unsigned long long)tg_sub[0],
+            (unsigned long long)tg_sub[1], (unsigned long long)tg_sub[2], (unsigned long long)tg_subn[2],
+            (unsigned long long)tg_sub[3]);
+        memset(tg_sub, 0, sizeof tg_sub); memset(tg_subn, 0, sizeof tg_subn);
+    }
+    if (bt_sl_n) {
+        LOG("BT f%llu slow texture lookups (>= 50 us): %llu, %llu us\n", (unsigned long long)hle_frame,
+            (unsigned long long)bt_sl_n, (unsigned long long)bt_sl_us);
+        for (int k = 0; k < 16 && bt_sl[k].n; k++)
+            LOG("BT   TEX0 %09llx %s: %llu, %llu us\n", (unsigned long long)bt_sl[k].tex0, bt_sl[k].how ? bt_sl[k].how : "?",
+                (unsigned long long)bt_sl[k].n, (unsigned long long)bt_sl[k].us);
+        memset(bt_sl, 0, sizeof bt_sl); bt_sl_n = bt_sl_us = 0;
+    }
+    static const char *nm[BT_N] = {"head", "rt", "zb", "tex", "state", "be", "mark", "b2fast", "d_entry", "d_scene",
+                                   "d_prog", "d_texf", "d_setup", "d_uni", "d_draw", "d_p2", "d_tail", "cal", "texa", "texrt", "texget", "texp", "d_sc1", "d_sc2", "d_arena"};
+    static const char *cn[BT_NCLS] = {"gs", "hud", "char", "nat", "gs/b2", "hud/b2", "char/b2", "nat/b2"};
+    if (ff12_bt <= 0) return;
+    for (int c = 0; c < BT_NCLS; c++) {
+        if (!ff12_bt_nb[c]) continue;
+        char line[900]; int o = 0; uint64_t tot = 0;
+        for (int s = 0; s < BT_N; s++) if (s != BT_CAL) tot += ff12_bt_acc[c][s];
+        o += snprintf(line + o, sizeof line - o, "BT f%llu %s: batches %llu, us %llu (%.2f a batch):",
+                      (unsigned long long)hle_frame, cn[c], (unsigned long long)ff12_bt_nb[c], (unsigned long long)tot,
+                      (double)tot / (double)ff12_bt_nb[c]);
+        for (int s = 0; s < BT_N && o < 850; s++)
+            if (ff12_bt_acc[c][s]) o += snprintf(line + o, sizeof line - o, " %s %.2f", nm[s], (double)ff12_bt_acc[c][s] / (double)ff12_bt_nb[c]);
+        LOG("%s\n", line);
+    }
+    memset(ff12_bt_acc, 0, sizeof ff12_bt_acc);
+    memset(ff12_bt_nb, 0, sizeof ff12_bt_nb);
 }

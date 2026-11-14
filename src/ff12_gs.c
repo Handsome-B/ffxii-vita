@@ -2865,6 +2865,8 @@ uint64_t ff12_csm2ovl_kept, ff12_csm2ovl_why[5];
    FF12_UIDUMP (ff12_ui.c) the packets. */
 int ff12_uinative = -1;
 int gs_ui_kick;                                    /* the PATH1 packet being taken is a UI-family program's */
+int gs_hud;                                        /* ... is the battle HUD's sheets' (--hudcut, ff12_ui.c) */
+extern int ff12_hudcut;
 static int ui_defer, ui_force;                     /* in ui_kick: loads may be owed; settling: CLD / CBP0 not tested */
 typedef struct { uint64_t tex0, nm; uint32_t seq; } UiOwe;
 static UiOwe ui_ow8, ui_ow4[16];                   /* an owed 256-entry load; owed 16-entry loads by slice (tex0 0: none) */
@@ -5159,6 +5161,7 @@ static void ui_kick(const uint8_t *mem, uint32_t qw)
 /* PATH1 (XGKICK): the GIF packet at quadword qw of VU1 memory (16 KB, wrapping), up to the end of its EOP tag */
 void gs_path1_kick(const uint8_t *vu1mem, uint32_t qw)
 {
+    if (gs_hud && ff12_hudcut == 5) return;        /* (--hudcut 5: H's records dropped unread) */
     if (gs_ui_kick && ui_on()) { ui_kick(vu1mem, qw); return; }
     path1_walk(vu1mem, qw);
 }
@@ -5195,6 +5198,7 @@ static void path1_walk(const uint8_t *vu1mem, uint32_t qw)
    gif_fast_tris first, else its quadwords through gif_qword; a compact tag through p1c (above) */
 void gs_path1_kick_c(const uint8_t *s, uint32_t nb)
 {
+    if (gs_hud && ff12_hudcut == 5) return;        /* (--hudcut 5) */
     GS_UI_SETTLE();
     GifPath *g = &gp[1];
     g->active = 0;

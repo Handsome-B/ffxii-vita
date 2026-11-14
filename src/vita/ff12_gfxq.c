@@ -592,8 +592,9 @@ static void gs_do(uint32_t kind, uint32_t a, uint32_t nb, uint64_t b, uint64_t f
         break;
     }
     case R_SWEEP: { GZ_SCOPE(rec_direct); gs_gif_sweep(d, (const uint64_t *)(const void *)(d + 112), (nb - 112) / 16); break; }
-    case R_PATH1: { GZ_SCOPE(rec_path1); extern int gs_ui_kick; gs_ui_kick = (int)a; gs_path1_kick(d, 0); gs_ui_kick = 0; break; }
-    case R_P1C: { GZ_SCOPE(rec_path1); gs_path1_kick_c(d, nb); break; }
+    case R_PATH1: { GZ_SCOPE(rec_path1); extern int gs_ui_kick, gs_hud; gs_ui_kick = (int)(a & 1); gs_hud = (int)(a >> 1) & 1;
+                    gs_path1_kick(d, 0); gs_ui_kick = 0; gs_hud = 0; break; }   /* (a: bit 0 --uinative, 1 --hudcut's H) */
+    case R_P1C: { GZ_SCOPE(rec_path1); extern int gs_hud; gs_hud = (int)(a >> 1) & 1; gs_path1_kick_c(d, nb); gs_hud = 0; break; }
     case R_NVS: { GZ_SCOPE(rec_native); gs_native_vs(b, d, d + sizeof(BeNative), (int)a); break; }
     case R_NVS2: {                                 /* BeNative2, a vertices, then the indices (the rest) */
         GZ_SCOPE(rec_native);
@@ -1208,10 +1209,10 @@ FF12_HOT void ff12_gsq_gifref(int path, TmBuf *b, uint32_t off, uint32_t nq)
    it), copied out from quadword 0 */
 FF12_HOT void ff12_gsq_path1(const uint8_t *vu1mem, uint32_t qw)
 {
-    extern int ff12_vif1_ui_kick;                  /* (--uinative: a UI expander's kick) */
-    uint32_t n = 0;
+    extern int ff12_vif1_ui_kick, ff12_vif1_hud;   /* (--uinative: a UI expander's kick; --hudcut: H's) */
+    uint32_t n = 0, ra = (uint32_t)ff12_vif1_ui_kick | (uint32_t)ff12_vif1_hud << 1;
     if (!ff12_vif1_ui_kick && ff12_ring2_on() && gs_p1c_scan(vu1mem, qw, &n)) {   /* (--ring2: compact) */
-        uint8_t *o = bat_item(&q2, &b2, R_P1C, 0, 16 * n, 0, 0);
+        uint8_t *o = bat_item(&q2, &b2, R_P1C, ra, 16 * n, 0, 0);
         if (o) {
             uint32_t nb;
             if (ff12_ring2 & 8) {                  /* (bit 8: packed in a cached buffer, then one copy into the ring -
@@ -1227,7 +1228,7 @@ FF12_HOT void ff12_gsq_path1(const uint8_t *vu1mem, uint32_t qw)
             return;
         }
         Rec *r = q_reserve(&q2, rec_bytes(16 * 1024));
-        r->kind = R_P1C; r->a = 0; r->pad = GSRC();
+        r->kind = R_P1C; r->a = ra; r->pad = GSRC();
         r->nb = gs_p1c_pack(vu1mem, qw, n, (uint8_t *)(r + 1));
         q_publish(&q2, rec_bytes(r->nb));
         return;
@@ -1245,14 +1246,14 @@ FF12_HOT void ff12_gsq_path1(const uint8_t *vu1mem, uint32_t qw)
     }
     if (n > 1024) n = 1024;
     uint32_t s = qw & 0x3FF, first = 1024 - s < n ? 1024 - s : n;
-    uint8_t *o = bat_item(&q2, &b2, R_PATH1, (uint32_t)ff12_vif1_ui_kick, 16 * n, 0, 0);
+    uint8_t *o = bat_item(&q2, &b2, R_PATH1, ra, 16 * n, 0, 0);
     if (o) {
         memcpy(o, vu1mem + 16 * s, 16 * (size_t)first);
         if (first < n) memcpy(o + 16 * first, vu1mem, 16 * (size_t)(n - first));
         return;
     }
     Rec *r = q_reserve(&q2, rec_bytes(16 * 1024));
-    r->kind = R_PATH1; r->a = (uint32_t)ff12_vif1_ui_kick; r->nb = 16 * n; r->pad = GSRC();
+    r->kind = R_PATH1; r->a = ra; r->nb = 16 * n; r->pad = GSRC();
     o = (uint8_t *)(r + 1);
     memcpy(o, vu1mem + 16 * s, 16 * (size_t)first);
     if (first < n) memcpy(o + 16 * first, vu1mem, 16 * (size_t)(n - first));

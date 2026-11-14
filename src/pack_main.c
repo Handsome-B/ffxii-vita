@@ -691,13 +691,13 @@ FF12_HOT void ff12_to_path1(const uint8_t *vu1mem, uint32_t qw)
     if (ff12_b2_live) ff12_b2_path1(vu1mem, qw);
     if (ff12_gs_fwd) ff12_gsq_path1(vu1mem, qw);
     else {
-        extern int gs_ui_kick, ff12_vif1_ui_kick;
+        extern int gs_ui_kick, ff12_vif1_ui_kick, gs_hud, ff12_vif1_hud;
         uint32_t n;                                /* (--ring2 on the host: the packet compact, as ring 2 carries it) */
         if (!ff12_vif1_ui_kick && ff12_ring2_on() && gs_p1c_scan(vu1mem, qw, &n)) {
             static uint8_t pk[16 * 1024] __attribute__((aligned(64)));
             uint32_t nb = gs_p1c_pack(vu1mem, qw, n, pk);
-            GSW(gs_path1_kick_c(pk, nb));
-        } else GSW({ gs_ui_kick = ff12_vif1_ui_kick; gs_path1_kick(vu1mem, qw); gs_ui_kick = 0; });
+            GSW({ gs_hud = ff12_vif1_hud; gs_path1_kick_c(pk, nb); gs_hud = 0; });
+        } else GSW({ gs_ui_kick = ff12_vif1_ui_kick; gs_hud = ff12_vif1_hud; gs_path1_kick(vu1mem, qw); gs_ui_kick = 0; gs_hud = 0; });
     }
 }
 FF12_HOT void ff12_to_native_vs(uint64_t prim, const void *u, const void *v, int nv)
@@ -1790,6 +1790,13 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     if (!strcmp(argv[*i], "--clutbox") && *i + 1 < argc) { extern int ff12_clutbox; ff12_clutbox = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--gamespeed") && *i + 1 < argc) { gamespeed_parse(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--catchup") && *i + 1 < argc) { ff12_catchup = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--hudcut") && *i + 1 < argc) { extern int ff12_hudcut; ff12_hudcut = atoi(argv[++*i]); return 1; }   /* (ff12_ui.c) */
+    if (!strcmp(argv[*i], "--btlist") && *i + 1 < argc) { extern int ff12_btlist; ff12_btlist = atoi(argv[++*i]); return 1; }   /* (ff12_gpu.c) */
+    if (!strcmp(argv[*i], "--fcname") && *i + 1 < argc) { extern int ff12_fcname; ff12_fcname = atoi(argv[++*i]); return 1; }   /* (ff12_gpu.c) */
+    if (!strcmp(argv[*i], "--tgskip") && *i + 1 < argc) { extern uint64_t ff12_tgskip; ff12_tgskip = strtoull(argv[++*i], NULL, 16); return 1; }   /* (ff12_gpu.c) */
+    if (!strcmp(argv[*i], "--hudrv") && *i + 1 < argc) { extern int ff12_hudrv; ff12_hudrv = atoi(argv[++*i]); return 1; }   /* (ff12_gpu.c) */
+    if (!strcmp(argv[*i], "--bt") && *i + 1 < argc) { extern int ff12_bt; ff12_bt = atoi(argv[++*i]); return 1; }   /* (ff12_bt.h) */
+    if (!strcmp(argv[*i], "--hudfam") && *i + 1 < argc) { extern int ff12_hudfam; ff12_hudfam = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--uinative") && *i + 1 < argc) { extern int ff12_uinative; ff12_uinative = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--twopass2") && *i + 1 < argc) { extern int ff12_twopass2; ff12_twopass2 = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--shufhle") && *i + 1 < argc) { extern int ff12_shufhle; ff12_shufhle = atoi(argv[++*i]); return 1; }

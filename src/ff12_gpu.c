@@ -26,6 +26,7 @@
 #include "ff12_cenv.h"
 #include "ff12_cchar.h"
 #include "ff12_gsp.h"
+#include "ff12_bt.h"
 #ifndef HLE_VITA
 #include "ff12_b1.h"                               /* host debug: path B's checker (FF12_B1CHECK) */
 #endif
@@ -576,6 +577,38 @@ static uint32_t fc_take(int p)
     if (!++fc_serctr) ++fc_serctr;
     return fc_ser[p] = fc_serctr;
 }
+/* --fcname N (fontx 2026-11-13; host FF12_FCNAME=N; default 0): a --fontcache 2 texture page whose version moved keeps
+   its snapshot's decode when GS page p's content name now (pg_name: the --texpool names of its 32 blocks, which name
+   what memory holds there with the pending transfers in, the same name the same bytes) is the name it had when that
+   snapshot was taken or found equal (fc_pnm[p], for serial fc_pns[p]): then the page holds the snapshot's bytes and
+   is neither signed, put into memory, compared nor decoded (its pending transfers stay pending). FF12's battle text
+   atlas (T4 2a00, TBW 10) shares its pages with ~30 CT32 HUD images sent there each frame before the atlas is sent
+   again in five parts that leave gaps: the --fontcache 2 signature refuses those pages (others under the gaps, a
+   block written since) and --texsnap's sequences differ (the HUD images' draws put some of them into memory first).
+   1: on; 2 (host check): the decision only - the page goes the old way and must come out the same (FCNAME line: BAD
+   must stay 0). Needs --texpool (the names). */
+int ff12_fcname = -1;
+static uint64_t fc_pnm[512];
+static uint32_t fc_pns[512];
+static uint64_t cnt_fcn[6];                        /* [0] skipped (1) / would skip (2), [1] check agreed, [2] check BAD,
+                                                      [3] refused: name differs, [4] refused: no name for the serial,
+                                                      [5] names recorded */
+static int texpool_on(void);
+static int fcn_on(void)
+{
+    if (ff12_fcname < 0) { const char *e = getenv("FF12_FCNAME"); ff12_fcname = e ? atoi(e) : 0; }
+    return ff12_fcname > 0 && texpool_on();
+}
+static uint64_t pg_name(int p);
+static void fcn_note(int p)                        /* page p's memory (with its pending transfers) is snapshot fc_ser[p] */
+{
+    if (!fc_ser[p]) return;
+    fc_pnm[p] = pg_name(p); fc_pns[p] = fc_ser[p]; cnt_fcn[5]++;
+#ifndef HLE_VITA
+    extern uint64_t fcn_dbg_names[512][32]; extern uint64_t bt_eff_ext(uint32_t a);
+    for (int b = 0; b < 32; b++) fcn_dbg_names[p][b] = bt_eff_ext((uint32_t)p * 32 + (uint32_t)b);
+#endif
+}
 /* ------------------------------------------------------------------ --texsnap (hudgs)
    --texsnap 1 (host FF12_TEXSNAP=1; default 0; exact): a --fontcache 2 texture page whose pending transfers do not make
    all of it (fc2's signature refused: FF12's UI sheets are re-uploaded each frame in parts and in other formats) keeps
@@ -700,6 +733,71 @@ static inline uint64_t bt_eff(uint32_t a)
     uint32_t e = pg_ep[a >> 5];
     return bt_ep[a] == e ? bt_tag[a] : tag_mix(0xB10C0000ull + ((uint64_t)e << 16), a) | 1ull << 63;   /* bit 63: no name */
 }
+#ifndef HLE_VITA
+uint64_t fcn_dbg_names[512][32];
+uint64_t bt_eff_ext(uint32_t a);
+#endif
+/* --btlist 1 (fontx 2026-11-13; host FF12_BTLIST=1; default 0): a block a transfer writes in part is named by the list of
+   such writes since its last other name (bl_base: a whole write's, a fresh one, ...), in order: a write the list holds
+   already, with no later one in it overlapping its rectangle, leaves the block's bytes as they are (it writes the same
+   values where it wrote them, nothing wrote them since) - the name stays; a listed write whose rectangle the new one
+   covers no longer shows (its pixels all rewritten) and leaves the list. One format a list (the rectangles are pixels
+   of the block; the formats that keep bits of a pixel stay with the plain rule). The plain rule (one write's memo)
+   cannot see two writes in part that alternate: FF12 sends its text atlas in parts that meet inside blocks (rows
+   224..255 of the field's atlas: three writes there each frame), so those blocks got a new name every frame. */
+#define BTL_K 4
+typedef struct { uint64_t base, res, nm[BTL_K]; uint8_t r[BTL_K][4]; uint8_t n, psm; } BtList;
+static BtList *btl;
+int ff12_btlist = -1;
+static uint64_t cnt_btl[4];                        /* [0] writes in part named by a list, [1] of them no change, [2]
+                                                      lists begun, [3] full lists begun again */
+static int btl_on(void)
+{
+    if (ff12_btlist < 0) { const char *e = getenv("FF12_BTLIST"); ff12_btlist = e ? atoi(e) : 0; }
+    if (ff12_btlist > 0 && !btl && !(btl = calloc(16384, sizeof *btl))) ff12_btlist = 0;
+    return ff12_btlist > 0;
+}
+static uint64_t btl_name(const BtList *l)
+{
+    uint64_t h = tag_mix(l->base, 0xB71157ull + l->n);
+    for (int i = 0; i < l->n; i++) h = tag_mix(h, l->nm[i]);
+    return (h & ~(1ull << 63)) | (l->base & 1ull << 63);   /* (bit 63 from the base: no name of a transfer under it) */
+}
+static uint64_t btl_write(uint32_t a, uint64_t prev, uint64_t nm, int psm, int x0, int y0, int x1, int y1)
+{
+    BtList *l = &btl[a & 16383];
+    cnt_btl[0]++;
+    if (!l->n || l->res != prev || l->psm != (uint8_t)psm) {   /* (another name since: a new list from it) */
+        l->base = prev; l->n = 0; l->psm = (uint8_t)psm; cnt_btl[2]++;
+    } else {
+        for (int i = l->n - 1; i >= 0; i--) {
+            const uint8_t *q = l->r[i];
+            if (l->nm[i] == nm) { cnt_btl[1]++; return prev; }   /* (the same write, nothing over it since: no change) */
+            if (q[0] < x1 && x0 < q[2] && q[1] < y1 && y0 < q[3]) break;   /* (a later write over it) */
+        }
+        int k = 0;                                 /* (writes all of whose pixels this one rewrites: gone) */
+        for (int i = 0; i < l->n; i++) {
+            const uint8_t *q = l->r[i];
+            if (x0 <= q[0] && y0 <= q[1] && q[2] <= x1 && q[3] <= y1) continue;
+            if (k != i) { l->nm[k] = l->nm[i]; memcpy(l->r[k], l->r[i], 4); }
+            k++;
+        }
+        l->n = (uint8_t)k;
+        if (l->n == BTL_K) { l->base = btl_name(l); l->n = 0; cnt_btl[3]++; }
+    }
+    l->nm[l->n] = nm; l->r[l->n][0] = (uint8_t)x0; l->r[l->n][1] = (uint8_t)y0; l->r[l->n][2] = (uint8_t)x1; l->r[l->n][3] = (uint8_t)y1;
+    l->n++;
+    return l->res = btl_name(l);
+}
+static uint64_t pg_name(int p)                     /* --fcname: GS page p's content name (its blocks' names) */
+{
+    uint64_t h = 0x50A6E000ull + (uint64_t)(p & 511);
+    for (uint32_t a = (uint32_t)(p & 511) * 32; a < (uint32_t)(p & 511) * 32 + 32; a++) h = tag_mix(h, bt_eff(a));
+    return h;
+}
+#ifndef HLE_VITA
+uint64_t bt_eff_ext(uint32_t a) { return bt_eff(a); }
+#endif
 static inline void bt_set(uint32_t a, uint64_t v)
 {
     a &= 16383;
@@ -3529,6 +3627,11 @@ static void texpool_image(uint32_t bp, uint32_t bw, int psm, int x, int y, int w
                 int whole = !keeps && x <= bx * bwid && x + w >= (bx + 1) * bwid && y <= by * bhgt && y + h >= (by + 1) * bhgt;
                 uint64_t nm = tag_mix(hb, (a - bp) & 16383);
                 if (whole) bt_set(a, nm & ~(1ull << 63));
+                else if (!keeps && btl_on()) {     /* --btlist: by the block's list of writes in part */
+                    int X0 = x > bx * bwid ? x - bx * bwid : 0, Y0 = y > by * bhgt ? y - by * bhgt : 0;
+                    int X1 = x + w < (bx + 1) * bwid ? x + w - bx * bwid : bwid, Y1 = y + h < (by + 1) * bhgt ? y + h - by * bhgt : bhgt;
+                    bt_set(a, btl_write(a, bt_prev[a], nm, psm, X0, Y0, X1, Y1));
+                }
                 else if (bt_psig[a] == nm && bt_pres[a] == bt_prev[a]) bt_set(a, bt_prev[a]);   /* no change */
                 else {
                     uint64_t r = (tag_mix(bt_prev[a], nm) & ~(1ull << 63)) | (bt_prev[a] & 1ull << 63);
@@ -3989,7 +4092,33 @@ static void b2t_stats(void)
 #define TEX_NONE (~0ull)                           /* an entry's key when it has no texture: found by nothing */
 static const char *tl_how = "-";                   /* debug (FF12_TEXLOG): how tex_get found the texture */
 static int tl_npg;
+static BeTex *tex_get_(uint64_t t0, uint64_t texa, int *tw_out, int *th_out);
+/* --tgskip <TEX0 hex> (hudnat 2026-11-13; debug bound, default off): that texture's lookups after the first return the
+   copy the first one returned, unchecked (stale pages possible: a visual check / speed bound only) */
+uint64_t ff12_tgskip;
+static uint64_t tg_cp[8];                          /* (--bt: tex_get's checkpoints, this call) */
+uint64_t tg_sub[4], tg_subn[4];                    /* (--bt, fontx: in the pending-transfer step: fc2 signatures, texsnap,
+                                                      gs_mem_need (us; n: its bytes swizzled), --fcname names) */
+#define TG_CP(k) do { if (ff12_bt_in) tg_cp[k] = ff12_bt_now(); } while (0)
 static BeTex *tex_get(uint64_t t0, uint64_t texa, int *tw_out, int *th_out)
+{
+    static BeTex *last; static int lw, lh;
+    if (ff12_tgskip && (t0 & 0x3FFFFFFFFull) == ff12_tgskip && last) { *tw_out = lw; *th_out = lh; tl_how = "tgskip"; return last; }
+    if (ff12_bt_in) { memset(tg_cp, 0, sizeof tg_cp); tg_cp[0] = ff12_bt_now(); }
+    BeTex *r = tex_get_(t0, texa, tw_out, th_out);
+    if (ff12_bt_in) {                              /* (--bt: a slow call's parts) */
+        uint64_t t1 = ff12_bt_now();
+        if (t1 - tg_cp[0] >= 50) {
+            extern void ff12_bt_tgpart(int k, uint64_t us);
+            uint64_t prev = tg_cp[0];
+            for (int k = 1; k < 8; k++) if (tg_cp[k]) { ff12_bt_tgpart(k, tg_cp[k] - prev); prev = tg_cp[k]; }
+            ff12_bt_tgpart(0, t1 - prev);
+        }
+    }
+    if (ff12_tgskip && (t0 & 0x3FFFFFFFFull) == ff12_tgskip) { last = r; lw = *tw_out; lh = *th_out; }
+    return r;
+}
+static BeTex *tex_get_(uint64_t t0, uint64_t texa, int *tw_out, int *th_out)
 {
     tl_how = "?"; tl_npg = 0;
     PZ_SCOPE(gputex);
@@ -4015,6 +4144,7 @@ static BeTex *tex_get(uint64_t t0, uint64_t texa, int *tw_out, int *th_out)
     uint64_t key = t0 & 0x3FFFFFFFFull;          /* TBP TBW PSM TW TH; a CLUT format's palette is a texture of its own */
     uint64_t kta = (psm == CT24 || psm == CT16 || psm == CT16S) ? texa : 0;
     uint32_t cv = 0;
+    TG_CP(1);
     rb_why = "texture";
     rb_key = t0 & 0x3FFFFFFFFull;
     {   /* debug: the textures that make read-backs (first 24 distinct TEX0 values) */
@@ -4036,13 +4166,16 @@ static BeTex *tex_get(uint64_t t0, uint64_t texa, int *tw_out, int *th_out)
     }
     /* the GPU drew there: memory first, where the batch samples (the rest stays the target's: a later batch that
        samples it reads it back then, and the texture is decoded again) */
+    TG_CP(2);
     { GZ_SCOPE(tg_memrd);
     ff12_gpu_mem_read(tbp, tbw, psm, 0, 0, tfr_cols > 0 && tfr_cols < tw ? tfr_cols : tw,
                       tfr_rows > 0 && tfr_rows < th ? tfr_rows : th); }
+    TG_CP(3);
     rb_why = "?";
     max_ver_acc = 0;
     { GZ_SCOPE(tg_ver); for_pages(tbp, tbw, psm, 0, 0, tw, th, acc_max_ver); }
     /* page-aligned: the pages the batch samples (a copy is good when those are up to date) */
+    TG_CP(4);
     int ppw, pph;
     psm_page(psm, &ppw, &pph);
     int pgx = (tw + ppw - 1) / ppw, pgy = (th + pph - 1) / pph;
@@ -4078,6 +4211,7 @@ static BeTex *tex_get(uint64_t t0, uint64_t texa, int *tw_out, int *th_out)
         ndup++;
         if (!e || c->used > e->used) e = c;        /* the most recent copy */
     }
+    TG_CP(5);
     uint64_t ct;
     { GZ_SCOPE(tg_ctag); ct = tex_ctag(tbp, tbw, psm, tw, th); }
     for (int j = 0; j < ncand; j++) {              /* a copy decoded from what memory holds now */
@@ -4181,6 +4315,7 @@ static BeTex *tex_get(uint64_t t0, uint64_t texa, int *tw_out, int *th_out)
         if (!e->tex) { e->tex0 = TEX_NONE; tix_set(e); }
         return e->tex;
     }
+    TG_CP(6);
     gs_need_why = 1;
     const int need_part = e && part;               /* (only the page-wise decode below may stop at the sampled part) */
     /* --fontcache 2: the sampled pages whose version moved, before anything is put into memory: their pending
@@ -4189,6 +4324,8 @@ static BeTex *tex_get(uint64_t t0, uint64_t texa, int *tw_out, int *th_out)
        By the texture's page (i), not GS page: a texture wider than its buffer has a GS page at two places */
     static GsSig fc2_sig[512];
     static uint8_t fc2_ok[512], fc2_skip[512];
+    static uint8_t fcn_skip[512], fcn_would[512];  /* --fcname: kept by the page's name / (2) would be */
+    const int fcn = fcn_on();
     const int fc2 = need_part && fc2_on() && aligned && e->tex && tex_owned(e) && e->pst && e->npst == pgx * pgy &&
                     pgx * pgy <= 512;
     /* --texsnap: each changed page's whole pending sequence (before it goes into memory), by texture page */
@@ -4207,12 +4344,44 @@ static BeTex *tex_get(uint64_t t0, uint64_t texa, int *tw_out, int *th_out)
                 int p = (int)(((tbp >> 5) + (uint32_t)py * pbwp + (uint32_t)qx) & 511), i = py * pgx + qx;
                 fc2_ok[i] = fc2_skip[i] = 0;
                 ts_skip[i] = ts_would[i] = 0;
+                fcn_skip[i] = fcn_would[i] = 0;
                 if (!tfr_pg(i)) continue;              /* (--glyphbatch: a page no draw samples) */
+                if (fcn && page_ver[p] > e->pst[i] && ser[i] && ser[i] == fc_ser[p]) {   /* --fcname */
+                    uint64_t tn0 = ff12_bt_in ? ff12_bt_now() : 0;
+                    if (fc_pns[p] != fc_ser[p]) cnt_fcn[4]++;
+                    else if (pg_name(p) != fc_pnm[p]) {
+                        cnt_fcn[3]++;
+#ifndef HLE_VITA
+                        static long long lf = -2, lt; static int lim = 60;   /* debug (host): FF12_FCNLOG=<from>:<frames> */
+                        if (lf == -2) { const char *ev = getenv("FF12_FCNLOG"); lf = ev ? atoll(ev) : -1; lt = ev && strchr(ev, ':') ? atoll(strchr(ev, ':') + 1) : 1; }
+                        if (lf >= 0 && (long long)hle_frame >= lf && (long long)hle_frame < lf + lt && lim > 0) {
+                            lim--;
+                            extern uint64_t fcn_dbg_names[512][32];
+                            char bl[200]; int o = 0; bl[0] = 0;
+                            for (int b = 0; b < 32 && o < 180; b++) {
+                                uint64_t t = bt_eff((uint32_t)p * 32 + (uint32_t)b);
+                                if (t != fcn_dbg_names[p][b]) o += snprintf(bl + o, sizeof bl - o, " %d%s", b, t >> 63 ? "u" : "");
+                            }
+                            LOG("FCNLOG f%llu TEX0 %09llx page %d,%d = %03x: name differs; blocks changed:%s\n", (unsigned long long)hle_frame,
+                                (unsigned long long)key, i % pgx, i / pgx, p, bl);
+                        }
+#endif
+                    }
+                    else {
+                        cnt_fcn[0]++;
+                        if (ff12_fcname == 2) fcn_would[i] = 1;
+                        else { fc2_skip[i] = 1; fcn_skip[i] = 1; }
+                    }
+                    if (ff12_bt_in) tg_sub[3] += ff12_bt_now() - tn0;
+                    if (fcn_skip[i]) continue;
+                }
+                uint64_t ts0 = ff12_bt_in ? ff12_bt_now() : 0;
                 if (page_ver[p] > e->pst[i]) {
                     GZ_SCOPE(tg_sig);
                     fc2_ok[i] = (uint8_t)gs_page_sig(tbp, tbw, psm, p, &fc2_sig[i]);
                     fc2_skip[i] = fc2_ok[i] && ser[i] && ser[i] == fc_ser[p] && fc_sig_eq(&fc2_sig[i], &fc_sig[p]);
                 }
+                if (ff12_bt_in) { uint64_t t = ff12_bt_now(); tg_sub[0] += t - ts0; ts0 = t; }
                 if (tson && page_ver[p] > e->pst[i] && !fc2_skip[i] && ts_nslot < 64) {   /* --texsnap */
                     GZ_SCOPE(tg_ts);
                     GsTs *c = &ts_cur[ts_nslot];
@@ -4250,8 +4419,13 @@ static BeTex *tex_get(uint64_t t0, uint64_t texa, int *tw_out, int *th_out)
                         }
                     }
                 }
-                if (!fc2_skip[i])                  /* (all of the GS page: fc_sig_set needs all of it current) */
+                if (ff12_bt_in) { uint64_t t = ff12_bt_now(); tg_sub[1] += t - ts0; ts0 = t; }
+                if (!fc2_skip[i]) {                /* (all of the GS page: fc_sig_set needs all of it current) */
+                    extern uint64_t gs_need_bytes[10];
+                    uint64_t nb0 = gs_need_bytes[1];
                     gs_mem_need(tbp, tbw, psm, qx * ppw, py * pph, ppw, pph);
+                    if (ff12_bt_in) { tg_sub[2] += ff12_bt_now() - ts0; tg_subn[2] += gs_need_bytes[1] - nb0; }
+                }
             }
     } else if (need_part && tfr_pm_on) {           /* (--glyphbatch: the sampled pages, one by one) */
         for (int py = sy0; py <= sy1; py++)
@@ -4260,6 +4434,7 @@ static BeTex *tex_get(uint64_t t0, uint64_t texa, int *tw_out, int *th_out)
     } else if (need_part)                          /* pending transfers there go into memory now (the sampled part) */
         gs_mem_need(tbp, tbw, psm, sx0 * ppw, sy0 * pph, (sx1 + 1 - sx0) * ppw, (sy1 + 1 - sy0) * pph);
     else gs_mem_need(tbp, tbw, psm, 0, 0, tw, th);
+    TG_CP(7);
     gs_need_why = 0;
     if (e && aligned && e->tex && tex_owned(e)) {   /* known texture, page-aligned: only the (sampled) pages that changed */
         int pw = ppw, ph = pph;
@@ -4289,7 +4464,10 @@ static BeTex *tex_get(uint64_t t0, uint64_t texa, int *tw_out, int *th_out)
                     }
                     /* --fontcache 2: the pending transfers make the snapshot's page again (not put into memory) */
                     if (fc2 && fc2_skip[py * pgx + qx]) {
-                        if (!ts_skip[py * pgx + qx]) cnt_fc_sig++;
+                        if (fcn_skip[py * pgx + qx]) {}
+                        else if (!ts_skip[py * pgx + qx]) cnt_fc_sig++;
+                        if (fcn && !fcn_skip[py * pgx + qx]) fcn_note(p);   /* (--fcname: proved the snapshot) */
+                        if (fcn_would[py * pgx + qx]) cnt_fcn[1]++;
                         px_fc_sig += (uint64_t)(pw < tw - qx * pw ? pw : tw - qx * pw) * (ph < th - py * ph ? ph : th - py * ph);
                         e->ndw = 0;
                         continue;
@@ -4311,6 +4489,7 @@ static BeTex *tex_get(uint64_t t0, uint64_t texa, int *tw_out, int *th_out)
                         px_fc_same += (uint64_t)(pw < tw - qx * pw ? pw : tw - qx * pw) * (ph < th - py * ph ? ph : th - py * ph);
                         e->ndw = 0;
                         if (fc2 && fc2_ok[py * pgx + qx]) fc_sig_set(p, &fc2_sig[py * pgx + qx]);   /* (memory = the snapshot = their page) */
+                        if (fc2 && fcn) { fcn_note(p); if (fcn_would[py * pgx + qx]) cnt_fcn[1]++; }   /* (--fcname) */
                         continue;
                     }
                     GZ_SCOPE(tg_dec);
@@ -4326,7 +4505,11 @@ static BeTex *tex_get(uint64_t t0, uint64_t texa, int *tw_out, int *th_out)
                     if (ff12_gspbe & 2) { GSP_ADD(pgdec_n, 1); GSP_ADD(pgdec_px, (uint64_t)rw * rh); }   /* (--gspbe 2) */
                     GSP_ADD(texdec, 1); GSP_ADD(texdec_px, (uint64_t)rw * rh);
                     hist_add(hdec, (t0 & 0x3FFFFFFFFull) | (1ull << 63), (uint64_t)rw * rh);
+                    if (fc2 && fcn_would[py * pgx + qx] && cnt_fcn[2]++ < 20)   /* --fcname 2: the name said the same */
+                        LOG("FCNAME f%llu BAD: TEX0 %09llx page %d,%d = %03x kept by its name but decoded anew\n",
+                            (unsigned long long)hle_frame, (unsigned long long)key, qx, py, p);
                     if (ser) ser[py * pgx + qx] = fc_take(p);
+                    if (fc2 && fcn && ser && ser[py * pgx + qx]) fcn_note(p);   /* (--fcname: memory = the new snapshot) */
                     if (tson) {                    /* --texsnap: the new snapshot = memory after this sequence */
                         int sl = ts_slot[py * pgx + qx];
                         if (ts_would[py * pgx + qx]) {
@@ -4498,6 +4681,7 @@ static void pk_note(const BeDraw *d, int fl, int bat)
 #define BATCH_ROOM (2 * BATCH_V)                   /* a batch's room: runs (sb_split) of up to BATCH_V indices each */
 static Vtx bv_own[BATCH_ROOM], *bv = bv_own;
 static int nbv, bv_placed;
+static int bk_hud;                                 /* (--hudcut 3 / 4) the batch began with an H draw (ff12_ui.c) */
 /* the batch's triangles as indices into bv (BATCH_V of them at most: as many triangles a batch as before); bseq: they
    are 0, 1, 2, ... (each triangle its own three vertices), else strips and fans share vertices */
 static uint16_t bi[BATCH_ROOM];
@@ -6917,9 +7101,12 @@ void ff12_gpu_mov_report(void)
         (unsigned long long)cnt_mov_nomatch, ff12_fmv_skipup, (unsigned long long)ff12_mov_skipped);
 }
 typedef struct { int prev, on; } Fz;
+enum { bt_prev_fl_head = BT_F_HEAD, bt_prev_fl_rt = BT_F_HEAD, bt_prev_fl_zb = BT_F_RT, bt_prev_fl_tex = BT_F_ZB,
+       bt_prev_fl_state = BT_F_TEX, bt_prev_fl_be = BT_F_STATE, bt_prev_fl_mark = BT_F_BE };   /* (--bt) */
 static inline void fz_done(Fz *z) { if (z->on) { ff12_gz_end(&z->prev); z->on = 0; } }
 #define FZ_NEXT(z, id)                                                                                               \
     do {                                                                                                             \
+        ff12_bt_mark(bt_prev_##id);                /* (--bt: the part before this one) */                           \
         fz_done(&(z));                                                                                               \
         static int fz_s_##id = -1;                                                                                   \
         (z).prev = ff12_gz_enter(&fz_s_##id, #id);                                                                   \
@@ -6980,6 +7167,9 @@ void ff12_gpu_flush(void)
     if (b2q && !nbv && b2_fast(why)) return;     /* B2: the last B2 flush's state still holds */
     if (ff12_c3 == 2 && c3b_take()) return;        /* (--c3 2: a light mask's 1fe draw, kept for the atlas) */
     PZ_SCOPE(gpu);
+    if (ff12_bt > 0) { static uint64_t said; if (hle_frame / 600 != said) { said = hle_frame / 600; ff12_bt_report(); } }
+    ff12_bt_begin(nnv ? (nkind == 4 ? 2 : 3) : bk_hud ? 1 : 0);   /* (--bt) */
+    int bt_last __attribute__((cleanup(ff12_bt_end))) = BT_F_MARK;
     Fz fz __attribute__((cleanup(fz_done))) = {-1, 0};
     FZ_NEXT(fz, fl_head);
     cnt_flush++;
@@ -7074,7 +7264,10 @@ void ff12_gpu_flush(void)
         }
     }
     FZ_NEXT(fz, fl_rt);
-    if (!native && !dofx && !c3x_rt && !c3_ov && e3_skip(k, fbp, fbw, fpsm, n)) {   /* --e3skip */
+    int fl_hud = bk_hud && !native;                /* (--hudcut 3 / 4) */
+    bk_hud = 0;
+    if ((fl_hud && ff12_hudcut == 3) ||
+        (!native && !dofx && !c3x_rt && !c3_ov && e3_skip(k, fbp, fbw, fpsm, n))) {   /* --e3skip; --hudcut 3 */
         bb_x0 = bb_y0 = 1e9f;
         bb_x1 = bb_y1 = -1e9f;
         sb_on = 0;
@@ -7248,6 +7441,7 @@ void ff12_gpu_flush(void)
             if (all < 0) all = getenv("FF12_TFR_ALL") != NULL;
             if (all) tfr_cols = tfr_rows = 0;
         }
+        ff12_bt_mark(BT_F_TEXA);
         CsTex *nt = NULL;                          /* --cenvn: the env texture from its descriptor */
         if (k->ntex && !(k->ntex & CENV_NTEX_CHECK) && !c3_ov) {
             nt = ct_use(k->ntex - 1, k->texa);
@@ -7307,13 +7501,21 @@ void ff12_gpu_flush(void)
                     from = -1;
                 }
             }
+            ff12_bt_mark(BT_F_TEXRT);
             d.tex = NULL;
             int b2ox = 0, b2oy = 0, b2bw = 0, b2bh = 0;
             if (gs_b2t_ndef) {                     /* --b2tex: a T8 / T4 texture of deferred transfers' data */
                 int tps = (int)((k->tex0 >> 20) & 63);
                 if (tps == T8 || tps == T4) d.tex = b2t_tex(k->tex0, &tw, &th, &b2ox, &b2oy, &b2bw, &b2bh);
             }
+            uint64_t bt_tg0 = ff12_bt_in ? ff12_bt_now() : 0;
             if (!d.tex) d.tex = tex_get(k->tex0, k->texa, &tw, &th);
+            if (ff12_bt_in) {                      /* (--bt: the slow lookups, by how they went) */
+                uint64_t dt = ff12_bt_now() - bt_tg0;
+                extern void ff12_bt_slow(uint64_t tex0, uint64_t us, const char *how);
+                if (dt >= 50) ff12_bt_slow(k->tex0, dt, tl_how);
+            }
+            ff12_bt_mark(BT_F_TEXGET);
             {   /* debug: FF12_TEXLOG=<frame>[:<n frames>]: every CLUT-texture batch and how its texture was found */
                 static long long tlf = -2, tln = 1;
                 if (tlf == -2) { const char *ev = getenv("FF12_TEXLOG"); tlf = -1; if (ev) { tlf = atoll(ev); const char *c = strchr(ev, ':'); if (c) tln = atoll(c + 1); } }
@@ -7394,6 +7596,7 @@ void ff12_gpu_flush(void)
         tfr_cols = tfr_rows = 0;
         tfr_c0 = tfr_r0 = 0;
         tfr_pm_on = 0;
+        ff12_bt_mark(BT_F_TEXP);
         int tpsm = (int)((k->tex0 >> 20) & 63);
         int palon = !tr && !nt && (tpsm == T8 || tpsm == T8H || tpsm == T4 || tpsm == T4HL || tpsm == T4HH);
         if (nt && nt->pal) { d.pal = nt->pal; palon = 1; }   /* (--cenvn: its own palette) */
@@ -7659,6 +7862,7 @@ void ff12_gpu_flush(void)
                                                  r ? r->w : 0, r ? r->h : 0))
             fxm = 1;                               /* --dofrt 2: the composite drawn as one quad */
         if (fxm == 1) ;                            /* --fxmemo: drawn back from the kept copy */
+        else if (fl_hud && ff12_hudcut == 4) ;     /* (--hudcut 4: no back-end draw; the placed room kept) */
         else if (bv_placed) be_draw_batch(&d, bv, n, seq ? NULL : bi, seq ? n : ni, NULL);
         else if (seq) be_draw(&d, bv, n);
         else be_draw_i(&d, bv, n, bi, ni);
@@ -7666,7 +7870,7 @@ void ff12_gpu_flush(void)
     }
     ff12_gsp_dtag = 0xFFFFu;
     FZ_NEXT(fz, fl_mark);
-    if (bv_placed) batch_mem();                    /* the back-end has that room now: the next batch's */
+    if (bv_placed && !(fl_hud && ff12_hudcut == 4)) batch_mem();   /* the back-end has that room now: the next batch's */
     {
         int nr = 1;
         if ((d.pass2 || d.runu) && nrun) { nr = 0; for (int q = 0; q <= nrun; q++) nr += run_end[q] > (q ? run_end[q - 1] : 0); }
@@ -7864,6 +8068,12 @@ static int clamp_inside(Key *k, const GsVertex *v, int nv, int sprite)
    it, so the clamp changes nothing either way) its MIN .. MAX; a CLAMP axis 0 .. size - 1 (the shader's CLAMP), its
    texels for tex_get as the flush measures a CLAMP batch's (the coordinates' extent). Sets rv_cur, rv_pk, rv_ur. */
 static int rv_key_(Key *k, uint64_t rawc, const GsVertex *v, int nv, int sprite, int lin);
+/* --hudrv 1 (hudnat 2026-11-12, default 0; exact): a UI-family draw (gs_ui_kick: --uinative's packets, with --hudfam the
+   battle HUD's) with CLAMP / CLAMP takes the per-vertex rectangle key (0 .. size - 1, the shader's CLAMP; a bilinear
+   draw its decoded texels, as a CLAMP draw joining a rectangle batch does) even with no rectangle batch queued, so the
+   REGION_CLAMP elements after it join its batch instead of ending it */
+int ff12_hudrv;
+extern int gs_ui_kick;
 /* --texfilt: a glyph batch's key carries no filter class (TF_ON alone): each draw's class rides in its vertices
    (MINV's bit 15, the rectangle's values being 10-bit), so text the game samples nearest and icons it samples
    bilinear on the same page stay one batch (device g5: the class in these keys made +2 % flushes). A bilinear draw's
@@ -7884,7 +8094,8 @@ static int rv_key_(Key *k, uint64_t rawc, const GsVertex *v, int nv, int sprite,
     if (ws == 0 || ws == 3 || wt == 0 || wt == 3) return 0;
     int lw = (int)((k->tex0 >> 26) & 15), lh = (int)((k->tex0 >> 30) & 15);
     if (lw > 10 || lh > 10) return 0;
-    if (ws != 2 && wt != 2) {                      /* CLAMP / CLAMP: only into a queued per-vertex batch */
+    if (ws != 2 && wt != 2 && !(ff12_hudrv > 0 && gs_ui_kick)) {   /* CLAMP / CLAMP: only into a queued per-vertex batch
+                                                      (--hudrv 1: a UI expander's draw begins one too) */
         if (!bkey_ok || !(bkey.clamp & CLAMP_RV) || !nbv || nnv) return 0;
         Key a = *k;
         a.clamp = bkey.clamp;
@@ -7943,7 +8154,7 @@ static int kc_ctxt = -1, kc_eq;
 /* --keynorm 1: kc is normalised; kcr the raw key (kc_gen: its rebuilds), bkr the batch's raw key (of its latest draw) */
 static Key kcr, bkr;
 static uint32_t kc_gen, bkr_gen;
-static void bk_raw(void) { bkr = kcr; bkr_gen = kc_gen; }   /* (with bkey = the draw's key) */
+static void bk_raw(void) { bkr = kcr; bkr_gen = kc_gen; bk_hud = gs_hud; }   /* (with bkey = the draw's key) */
 /* a draw whose normalised key equals the batch's: where its raw key changed, a two-pass batch gets a soft boundary
    (its later primitives in a new run where they overlap the earlier ones: the order the flush there gave) */
 void ff12_gpu_soft_boundary(void);
@@ -10195,6 +10406,8 @@ static int b2_fast(int why)
     }
     b2_why(0);
     PZ_SCOPE(gpu);
+    ff12_bt_begin(4 + (nkind == 4 ? 2 : 3));      /* (--bt: B2's fast flush) */
+    int bt_last __attribute__((cleanup(ff12_bt_end))) = BT_F_B2;
     cnt_flush++;
     fr_cnt[why]++;
     cnt_b2_fast++;
@@ -11555,6 +11768,16 @@ void ff12_gpu_stats(void)
             (unsigned long long)gs_sig_why[4], (unsigned long long)gs_sig_why[5], (unsigned long long)gs_sig_why[6],
             (unsigned long long)gs_sig_why[7], (unsigned long long)gs_sig_why[8], (unsigned long long)gs_sig_why[9],
             (unsigned long long)gs_sig_why[10], (unsigned long long)gs_sig_why[11], (unsigned long long)gs_sig_cmp_bytes);
+    if (ff12_btlist > 0)
+        LOG("GPU --btlist %d @frame %llu: writes in part named by a list %llu, no change %llu, lists begun %llu, full %llu\n",
+            ff12_btlist, (unsigned long long)hle_frame, (unsigned long long)cnt_btl[0], (unsigned long long)cnt_btl[1],
+            (unsigned long long)cnt_btl[2], (unsigned long long)cnt_btl[3]);
+    if (fcn_on())
+        LOG("GPU --fcname %d @frame %llu: pages kept by their name %llu (2: would be); check: agreed %llu, BAD %llu (must "
+            "stay 0); refused: name differs %llu, no name for the snapshot %llu; names recorded %llu\n", ff12_fcname,
+            (unsigned long long)hle_frame, (unsigned long long)cnt_fcn[0], (unsigned long long)cnt_fcn[1],
+            (unsigned long long)cnt_fcn[2], (unsigned long long)cnt_fcn[3], (unsigned long long)cnt_fcn[4],
+            (unsigned long long)cnt_fcn[5]);
     if (ts_on())
         LOG("GPU --texsnap %d @frame %llu: pages kept by their sequence %llu, sequences recorded %llu; refused: no snapshot "
             "sequence %llu, sequence differs %llu, memory differs %llu; check: agreed %llu, BAD %llu (must stay 0); "
