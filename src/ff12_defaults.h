@@ -18,7 +18,10 @@
 #define FF12_DEF_RTSYNC       1    /* --rtsync (was 1 already) */
 #define FF12_DEF_NATIVEVS     1    /* --nativevs     FF12_NATIVE_VS */
 #define FF12_DEF_NATIVE2      4    /* --native2      FF12_NATIVE2 */
-#define FF12_DEF_GPUBUSY      1    /* --gpubusy (sceGxm) */
+#define FF12_DEF_GPUBUSY      0    /* --gpubusy (sceGxm; diagnostics only: GPU busy %, --gsprog GPU ms, gpumode.py). 0 since
+                                     2026-11-14: its poll thread (priority 0x40, core 2) took ~4.5 % of the GS thread's core;
+                                     device g13 fight f7500-10500 60.6 -> 63.3 % (3+3), shot identical. Profile / base runs that
+                                     need GPU numbers pass --gpubusy 1 */
 #define FF12_DEF_GSTHREAD     2    /* --gsthread */
 #define FF12_DEF_LAZYWT       1    /* --lazywt       FF12_LAZYWT */
 #define FF12_DEF_TEXPOOL      1    /* --texpool      FF12_TEXPOOL */
