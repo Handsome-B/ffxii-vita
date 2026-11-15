@@ -181,8 +181,9 @@ static int kick_native(R5900Ctx *c, uint32_t start, int pre, int batch)
     }
     /* D8_CHCR = STR: the model's normal-mode fromSPR into the MFIFO ring, D8's completion, the drain's walk */
     hle_stat_mmio++;
-    for (uint32_t i = 0; i < 8; i++) {             /* (hle_ram_wrote: a pack's write watch, --texgen) */
+    for (uint32_t i = 0; i < 8; i++) {             /* (hle_ram_wrote: a pack's write watch, --texgen; hle_ram_writing: --dmaimg waits) */
         uint8_t *q_ = hle_ram + (ring(madr0 + 16 * i, rbsr, rbor) & 0x1FFFFFF0u);
+        hle_ram_writing(q_, 16);
         memcpy(q_, spr_q(sadr0 + 16 * i), 16);
         hle_ram_wrote(q_, 16);
     }
@@ -424,6 +425,7 @@ static void sweep_rest(R5900Ctx *c, void (*guest)(R5900Ctx *))
                     const uint32_t r0 = ring(madr, rbsr, rbor) & 0x1FFFFFF0u;
                     if ((ring(madr + 112u, rbsr, rbor) & 0x1FFFFFF0u) == r0 + 112u) {
                         uint8_t *o = hle_ram + r0;
+                        hle_ram_writing(o, 128);
                         memcpy(o, tq, 48); memcpy(o + 48, &q6, 8); memcpy(o + 56, tq + 7, 72);
                         hle_ram_wrote(o, 128);
                     } else {
@@ -431,6 +433,7 @@ static void sweep_rest(R5900Ctx *c, void (*guest)(R5900Ctx *))
                         memcpy(qq, tq, 128); qq[6] = q6;
                         for (uint32_t i = 0; i < 8; i++) {
                             uint8_t *q_ = hle_ram + (ring(madr + 16 * i, rbsr, rbor) & 0x1FFFFFF0u);
+                            hle_ram_writing(q_, 16);
                             memcpy(q_, qq + 2 * i, 16);
                             hle_ram_wrote(q_, 16);
                         }
@@ -552,11 +555,13 @@ static void sweep_rest(R5900Ctx *c, void (*guest)(R5900Ctx *))
             const uint32_t r0 = ring(madr0, rbsr, rbor) & 0x1FFFFFF0u;
             if (sfast && (ring(madr0 + 112u, rbsr, rbor) & 0x1FFFFFF0u) == r0 + 112u) {   /* (--sweepfast: q is the chunk
                                                       the scratchpad holds; the ring's 8 quadwords in one piece) */
+                hle_ram_writing(hle_ram + r0, 128);
                 memcpy(hle_ram + r0, q, 128);
                 hle_ram_wrote(hle_ram + r0, 128);
             } else
                 for (uint32_t i = 0; i < 8; i++) {
                     uint8_t *q_ = hle_ram + (ring(madr0 + 16 * i, rbsr, rbor) & 0x1FFFFFF0u);
+                    hle_ram_writing(q_, 16);
                     memcpy(q_, spr_q(sadr0 + 16 * i), 16);
                     hle_ram_wrote(q_, 16);
                 }
