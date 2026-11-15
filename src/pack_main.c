@@ -1904,6 +1904,14 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     if (!strcmp(argv[*i], "--gpuprof") && *i + 1 < argc) { ff12_gsp_gpuprof = atoi(argv[++*i]); return 1; }
 #ifdef HLE_VITA                                    /* (--fxfb: the GXM back-end only; the host GL one has none) */
     if (!strcmp(argv[*i], "--fxfb") && *i + 1 < argc) { extern int ff12_gpu_fxfb; ff12_gpu_fxfb = atoi(argv[++*i]); return 1; }
+    /* --msaa N (default 0; 2, 4): multisampled 3D scenes, resolved to 1x targets (ff12_gpu_gxm.c). A multisampled scene
+       cannot read the target, so the soft shadows' DATE darkens move to the stencil: --dstencil 2 unless given */
+    if (!strcmp(argv[*i], "--msaa") && *i + 1 < argc) {
+        extern int ff12_gpu_msaa, ff12_dstencil;
+        ff12_gpu_msaa = atoi(argv[++*i]);
+        if (ff12_gpu_msaa >= 2 && ff12_dstencil < 0) ff12_dstencil = 2;
+        return 1;
+    }
 #endif
     if (!strcmp(argv[*i], "--gspcls") && *i + 1 < argc) { ff12_gsp_cls = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--eeprof") && *i + 1 < argc) { ff12_eep_hz = atoi(argv[++*i]); return 1; }   /* (Vita, ff12_eep.h) */

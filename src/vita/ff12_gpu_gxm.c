@@ -173,23 +173,46 @@ struct BeTex { SceGxmTexture tex; void *mem; int cls; int w, h, fmt, stride; uin
                SceUID ouid;                     /* (> 0: mem is a memory block of its own - the heap had no room, tex_ov) */
                void *pal; int pcls; uint32_t puse;      /* (BE_P8: its palette, 1 KB of texheap; puse: its last draw) */
                SceGxmTexture texm; int mips; };         /* (--envmip: be_tex_new_mip's, all its levels; mips > 1) */
-struct BeRt { SceGxmTexture tex; SceGxmColorSurface surf; SceGxmRenderTarget *grt; void *mem; int cls, w, h; uint32_t use; };
-struct BeZb { SceGxmDepthStencilSurface ds; void *mem, *smem; int cls, scls, w, h; };
+struct BeRt { SceGxmTexture tex; SceGxmColorSurface surf; SceGxmRenderTarget *grt; void *mem; int cls, w, h; uint32_t use;
+               SceGxmColorSurface surf_ms; SceGxmRenderTarget *grt_ms; };   /* (--msaa: its multisampled scenes') */
+struct BeZb { SceGxmDepthStencilSurface ds; void *mem, *smem; int cls, scls, w, h;
+              int ms; SceUID muid; };           /* (--msaa: its samples, in a memory block of its own) */
+
+/* --msaa N (Vita; default 0 off; 2, 4: SCE_GXM_MULTISAMPLE_2X / 4X): edge antialiasing of the 3D scenes. The colour
+   surfaces stay 1x (SCE_GXM_COLOR_SURFACE_SCALE_MSAA_DOWNSCALE: the samples are resolved in tile memory at the scene's
+   end), so target memory - sampled as textures, read back, synced as pages, copied, shuffled - keeps its layout. Which
+   scenes: the depth buffer decides, since its samples are kept between scenes (force load / store) and so its mode
+   must never change. A depth buffer of at least MS_MINW x MS_MINH (the 3D frame) is multisampled; a scene that opens
+   with it is a multisampled scene (its own SceGxmRenderTarget and colour surface for the target, fragment programs of
+   that mode); every other scene - without a depth buffer (2D, UI, copies, shuffles, pixel writes into a target, the
+   effect passes) or with a small one - stays 1x and pixel-exact. A draw without depth into the open multisampled scene
+   of its target (no scene break, as before) is multisampled too: axis-aligned quads on pixel edges cover all samples
+   alike, so it is exact but for edges inside pixels. */
+int ff12_gpu_msaa = 0;
+#define MS_MINW 512
+#define MS_MINH 384
+static int s_ms;                                   /* the open scene is multisampled */
+static uint64_t cnt_ms_scenes, cnt_ms_rd, cnt_ms_shuf, cnt_ms_date; /* multisampled scenes; their draws reading the target (one pass /
+                                                      DATE: framebuffer fetch), shuffles in them */
+static SceGxmMultisampleMode ms_mode(void)
+{
+    return ff12_gpu_msaa >= 4 ? SCE_GXM_MULTISAMPLE_4X : ff12_gpu_msaa >= 2 ? SCE_GXM_MULTISAMPLE_2X : SCE_GXM_MULTISAMPLE_NONE;
+}
 
 static SceGxmTexture dummy_tex;                    /* bound to samplers a draw does not use, or when memory ran out */
 
-static SceGxmRenderTarget *target_for(int w, int h)
+static SceGxmRenderTarget *target_for(int w, int h, int ms)
 {
-    static struct { int w, h; SceGxmRenderTarget *t; } ts[16];
+    static struct { int w, h, ms; SceGxmRenderTarget *t; } ts[24];
     static int nts;
-    for (int i = 0; i < nts; i++) if (ts[i].w == w && ts[i].h == h) return ts[i].t;
-    if (nts == 16) return NULL;
+    for (int i = 0; i < nts; i++) if (ts[i].w == w && ts[i].h == h && ts[i].ms == ms) return ts[i].t;
+    if (nts == 24) return NULL;
     SceGxmRenderTargetParams rp;
     memset(&rp, 0, sizeof rp);
     rp.width = (uint16_t)w;
     rp.height = (uint16_t)h;
     rp.scenesPerFrame = 8;                         /* scenes in flight on targets of this size (the maximum) */
-    rp.multisampleMode = SCE_GXM_MULTISAMPLE_NONE;
+    rp.multisampleMode = ms ? ms_mode() : SCE_GXM_MULTISAMPLE_NONE;
     rp.driverMemBlock = -1;
     SceGxmRenderTarget *t = NULL;
     int e = sceGxmCreateRenderTarget(&rp, &t);     /* (its driver memory: a block of main memory, made here) */
@@ -200,9 +223,9 @@ static SceGxmRenderTarget *target_for(int w, int h)
         hle_vita_mem_fatal(what, 0, e);
     }
     char why[48];
-    snprintf(why, sizeof why, "render target %dx%d made (%d sizes)", w, h, nts + 1);
+    snprintf(why, sizeof why, "render target %dx%d%s made (%d sizes)", w, h, ms ? " multisampled" : "", nts + 1);
     hle_vita_mem_log(why);
-    ts[nts].w = w; ts[nts].h = h; ts[nts].t = t;
+    ts[nts].w = w; ts[nts].h = h; ts[nts].ms = ms; ts[nts].t = t;
     nts++;
     return t;
 }
@@ -927,6 +950,7 @@ static SceGxmFragmentProgram *fprog(const BeDraw *d, int cmask, const Fs *f, int
     uint64_t key = op ? (uint64_t)1 << 62 | (uint64_t)(uintptr_t)f << 16 | nk :
                    (uint64_t)(d->blend ? 1 | d->beq << 1 | d->bsrc << 2 | d->bdst << 5 : 0) | (uint64_t)cmask << 8 |
                    (uint64_t)(uintptr_t)f << 16 | nk;
+    key |= (uint64_t)s_ms << 48;                   /* (--msaa: the open scene's mode; bits 48-55 are free) */
     uint32_t hsh = (uint32_t)((key * 0x9E3779B97F4A7C15ull) >> 54), slot = hsh;
     for (;;) {
         if (!fps[slot].fp) break;
@@ -947,7 +971,7 @@ static SceGxmFragmentProgram *fprog(const BeDraw *d, int cmask, const Fs *f, int
     bl.alphaDst = SCE_GXM_BLEND_FACTOR_ZERO;
     SceGxmFragmentProgram *fp = NULL;
     int e = sceGxmShaderPatcherCreateFragmentProgram(hle_gxm_patcher, f->id, SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4,
-                                                     SCE_GXM_MULTISAMPLE_NONE, op ? NULL : &bl,
+                                                     s_ms ? ms_mode() : SCE_GXM_MULTISAMPLE_NONE, op ? NULL : &bl,
                                                      native == 9 ? vsf_prog : native == 8 ? vsc_progs[1] : native == 7 ? vsra_prog : native == 6 ? vsc_prog : native == 5 ? vsa_prog : native == 3 ? vsr_prog :
                                                      native == 2 ? vsn2_prog : native ? vsn_prog : vs_prog, &fp);
     if (e < 0 || !fp) {   /* loud: the draws of this key are lost (the patcher's heaps full: hle_gxm_patcher_usage) */
@@ -1382,6 +1406,8 @@ int be_init(void)
     }
     texheap.twoend = ff12_texheap2 > 0;
     LOG("GPU: --texheap2 %d (textures heap: small blocks from the bottom, 256 KB and up from the top)\n", ff12_texheap2);
+    if (ff12_gpu_msaa) LOG("GPU: --msaa %d (depth buffers of %dx%d and up multisampled, and the scenes that use them)\n",
+                           ff12_gpu_msaa, MS_MINW, MS_MINH);
     hle_vita_mem_log("GPU back-end ready (vertex arena, heaps)");
     return 1;
 }
@@ -1744,7 +1770,7 @@ BeRt *be_rt_new(int w, int h)
     BeRt *r = calloc(1, sizeof *r);
     if (!r) return NULL;
     r->w = w; r->h = h;
-    r->grt = target_for(w, h);
+    r->grt = target_for(w, h, 0);
     r->mem = alloc_or_wait(&rtheap, (size_t)w * h * 4, &r->cls);
     if (!r->mem || !r->grt) { LOG("GPU: render target %dx%d not made\n", w, h); free(r); return NULL; }
     memset(r->mem, 0, (size_t)w * h * 4);
@@ -1840,16 +1866,36 @@ BeZb *be_zb_new(int w, int h)
     if (!z) return NULL;
     int aw = (int)ALIGN(w, 32), ah = (int)ALIGN(h, 32);
     z->w = w; z->h = h;
-    z->mem = alloc_or_wait(&rtheap, (size_t)aw * ah * 4, &z->cls);
-    if (!z->mem) { free(z); return NULL; }
-    memset(z->mem, 0, (size_t)aw * ah * 4);
-    if (be_stencil_ok()) {                         /* --dstencil: an 8-bit stencil beside the 32-bit float depth */
-        z->smem = alloc_or_wait(&rtheap, (size_t)aw * ah, &z->scls);
-        if (z->smem) memset(z->smem, 0, (size_t)aw * ah);
-        else { static int warned; if (warned++ < 4) LOG("GPU --dstencil: no memory for a %dx%d stencil\n", w, h); }
+    if (ff12_gpu_msaa >= 2 && w >= MS_MINW && h >= MS_MINH) {   /* --msaa: its samples (one block: depth, stencil) */
+        /* stride in samples 2 x: 2X's samples are 2 x 1, 4X's 2 x 2 (and so twice the rows) */
+        int st = be_stencil_ok();
+        size_t ns = (size_t)aw * 2 * ah * (ff12_gpu_msaa >= 4 ? 2 : 1), sz = ns * 4 + (st ? ns : 0);
+        SceUID u;
+        void *m = hle_gxm_mem_alloc_named(SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW, sz, &u, "ff12_msaa_depth");
+        if (!m) m = hle_gxm_mem_alloc_named(SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_NC_RW, sz, &u, "ff12_msaa_depth");
+        char why[64];
+        snprintf(why, sizeof why, "--msaa %d depth buffer %dx%d: %u KB%s", ff12_gpu_msaa, w, h, (unsigned)(sz >> 10),
+                 m ? "" : " NOT MADE (1x)");
+        hle_vita_mem_log(why);
+        if (m) {
+            memset(m, 0, sz);
+            z->ms = 1; z->muid = u; z->mem = m; z->smem = st ? (uint8_t *)m + ns * 4 : NULL;
+            sceGxmDepthStencilSurfaceInit(&z->ds, st ? SCE_GXM_DEPTH_STENCIL_FORMAT_DF32_S8 : SCE_GXM_DEPTH_STENCIL_FORMAT_DF32,
+                                          SCE_GXM_DEPTH_STENCIL_SURFACE_TILED, (unsigned)aw * 2, z->mem, z->smem);
+        }
     }
-    sceGxmDepthStencilSurfaceInit(&z->ds, z->smem ? SCE_GXM_DEPTH_STENCIL_FORMAT_DF32_S8 : SCE_GXM_DEPTH_STENCIL_FORMAT_DF32,
-                                  SCE_GXM_DEPTH_STENCIL_SURFACE_TILED, (unsigned)aw, z->mem, z->smem);
+    if (!z->ms) {
+        z->mem = alloc_or_wait(&rtheap, (size_t)aw * ah * 4, &z->cls);
+        if (!z->mem) { free(z); return NULL; }
+        memset(z->mem, 0, (size_t)aw * ah * 4);
+        if (be_stencil_ok()) {                     /* --dstencil: an 8-bit stencil beside the 32-bit float depth */
+            z->smem = alloc_or_wait(&rtheap, (size_t)aw * ah, &z->scls);
+            if (z->smem) memset(z->smem, 0, (size_t)aw * ah);
+            else { static int warned; if (warned++ < 4) LOG("GPU --dstencil: no memory for a %dx%d stencil\n", w, h); }
+        }
+        sceGxmDepthStencilSurfaceInit(&z->ds, z->smem ? SCE_GXM_DEPTH_STENCIL_FORMAT_DF32_S8 : SCE_GXM_DEPTH_STENCIL_FORMAT_DF32,
+                                      SCE_GXM_DEPTH_STENCIL_SURFACE_TILED, (unsigned)aw, z->mem, z->smem);
+    }
     sceGxmDepthStencilSurfaceSetForceLoadMode(&z->ds, SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_ENABLED);   /* kept between */
     sceGxmDepthStencilSurfaceSetForceStoreMode(&z->ds, SCE_GXM_DEPTH_STENCIL_FORCE_STORE_ENABLED); /* scenes */
     return z;
@@ -1870,13 +1916,23 @@ static void scene_begin(BeRt *r, BeZb *z)
     hle_gxm_close_scene();
     se_why = SE_PRESENT;
     uint64_t bt = bx_t0();
-    int e = sceGxmBeginScene(CTX, 0, r->grt, NULL, NULL, NULL, &r->surf, z ? &z->ds : NULL);
+    int ms = z && z->ms;                           /* (--msaa: the depth buffer's mode) */
+    if (ms && !r->grt_ms) {
+        r->grt_ms = target_for(r->w, r->h, 1);
+        sceGxmColorSurfaceInit(&r->surf_ms, SCE_GXM_COLOR_FORMAT_U8U8U8U8_ABGR, SCE_GXM_COLOR_SURFACE_LINEAR,
+                               SCE_GXM_COLOR_SURFACE_SCALE_MSAA_DOWNSCALE, SCE_GXM_OUTPUT_REGISTER_SIZE_32BIT,
+                               (unsigned)r->w, (unsigned)r->h, (unsigned)r->w, r->mem);
+    }
+    int e = ms && !r->grt_ms ? -1 : sceGxmBeginScene(CTX, 0, ms ? r->grt_ms : r->grt, NULL, NULL, NULL, ms ? &r->surf_ms : &r->surf,
+                                                     z ? &z->ds : NULL);
     bx_add(4, bt);
     if (e < 0) {
         static int warned;
-        if (warned++ < 8) LOG("GPU: sceGxmBeginScene %dx%d: %08x\n", r->w, r->h, (unsigned)e);
+        if (warned++ < 8) LOG("GPU: sceGxmBeginScene %dx%d%s: %08x\n", r->w, r->h, ms ? " multisampled" : "", (unsigned)e);
         return;
     }
+    s_ms = ms;
+    cnt_ms_scenes += (uint64_t)ms;
     hle_gxm_scene_owner(scene_end);
     if (split) { if (ff12_gsp_act) ff12_gsp_nsplit++; }
     else if (same_rt) GSP_ADD(scene_depth, 1);     /* (--gsprog: the scenes its draws opened) */
@@ -3004,6 +3060,10 @@ static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint1
     if (idx && nrun == 1) memcpy(id, idx, (size_t)n * esz);
     ff12_bt_mark(BT_D_ARENA);
     scene_begin(r, d->zb);
+    BeDraw d_ms;                                   /* (--msaa: a multisampled scene's fragment programs cannot read the
+                                                      target - sceGxm refuses them, 805b0003 - so DATE is not tested
+                                                      there: counted) */
+    if (s_ms && d->date) { d_ms = *d; d_ms.date = 0; d = &d_ms; cnt_ms_date++; }
     if (srt != r) return;
     CBZ(1, "cb_s1");
     ff12_bt_mark(BT_D_SCENE);
@@ -3073,7 +3133,8 @@ static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint1
         if (s != gc_st) gc_stencil(s);
         cnt_sten[s & 3]++;
     }
-    int op = d->shuf ? 3 : d->pass2 && d->onepass;   /* the second pass in this one (a reading fragment program) */
+    int op = d->shuf ? 3 : d->pass2 && d->onepass && !s_ms;   /* the second pass in this one (a reading fragment program;
+                                                      --msaa: not in a multisampled scene, two passes there) */
     const Fs *f = fs_for(variant_of(d, d->atest, op, d->cmask));
     if (op == 3 && is_uber(f)) return;   /* (be_shuffle_ok said no: not asked for) */
     if (op && is_uber(f)) {   /* that variant did not compile: two passes after all */
@@ -3091,6 +3152,7 @@ static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint1
         rd = d->date && !is_uber(fn);
         f = fn;
     }
+    if (s_ms) { cnt_ms_rd += (uint64_t)(rd != 0); cnt_ms_shuf += (uint64_t)(op == 3); }
     SceGxmFragmentProgram *fp = fprog(d, d->cmask, f, native, rd);
     CBZ(2, "cb_s2");
     ff12_bt_mark(BT_D_PROG);
@@ -3203,7 +3265,8 @@ static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint1
     }
     if (d->pass2 && !op && tp != 9) {
         int cm2 = d->pass2 == 1 ? 0 : d->pass2 == 3 ? d->cmask & 7 : d->cmask;
-        int p2rd = (tp == 1 || tp == 3) && d->pass2 != 1 && ff12_gpu_fsvar && !tp2plain;   /* --twopass 1: no discard */
+        int p2rd = (tp == 1 || tp == 3) && d->pass2 != 1 && ff12_gpu_fsvar && !tp2plain && !s_ms;   /* --twopass 1: no discard
+                                                      (--msaa: a reading program, not in a multisampled scene) */
         if (tp2plain) {                            /* (the strict depth test keeps the first pass's pixels: no test, no
                                                       read of the target - the blend unit's own blending) */
             float no[4] = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -3706,6 +3769,12 @@ void be_stats(void)
         char u[200];
         int pc = hle_gxm_patcher_usage(u, sizeof u);
         LOG("GPU sceGxm: %s (fullest %d %%); fragment programs refused %u, not kept (table full) %u\n", u, pc, nfp_fail, nfp_full);
+    }
+    if (ff12_gpu_msaa) {
+        LOG("GPU --msaa %d: %llu multisampled scenes of %llu; their draws reading the target %llu (must stay 0), shuffles %llu, "
+            "DATE draws without the test %llu\n",
+            ff12_gpu_msaa, (unsigned long long)cnt_ms_scenes, (unsigned long long)cnt_scenes, (unsigned long long)cnt_ms_rd,
+            (unsigned long long)cnt_ms_shuf, (unsigned long long)cnt_ms_date);
     }
     LOG("GPU texture writes: %llu KB in %llu ms; busy textures given new memory: %llu KB of the old contents copied in %llu ms (from a copy in main memory "
         "%llu times; copies made %llu, %u KB now)\n",
