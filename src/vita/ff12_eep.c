@@ -173,6 +173,7 @@ static void name_of(uint32_t key, char *b, size_t n)
     else snprintf(b, n, "fn_%08x", (unsigned)key);
 }
 
+int ff12_eep_prod = -1;                             /* --eepprod N (hudc): the excl / incl lists for producer N only */
 static void report(void)
 {
     memset(agg, 0, AC * sizeof *agg);
@@ -210,6 +211,7 @@ static void report(void)
         else { key = K_UNKNOWN; nunk++; }
         if (key >= K_NAMES) nin_g[in]++;
         s->key = key;
+        if (ff12_eep_prod >= 0 && s->prod != ff12_eep_prod) continue;   /* (--eepprod N: one producer's samples) */
         Agg *g = agg_of(key);
         if (!g) continue;
         g->n++;

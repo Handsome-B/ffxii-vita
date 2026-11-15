@@ -624,6 +624,148 @@ static void sweep_rest(R5900Ctx *c, void (*guest)(R5900Ctx *))
 #undef DR_FLUSH
 }
 
+/* --uikick N (hudc 2026-11-14; host FF12_UIKICK=N; default 0): the UI stage's kicks (ff12_c_kick while the UI producer
+   runs) made as kick_native makes a sweep kick, for any chunk of CNT / REF / REFS tags (no IRQ bit) that ends on a tag
+   boundary: fn_0025d518's swap and frame words, fn_00266b78's close (the last quadword's word a REF id: a CNT 0 tag put
+   after it, as the game does), its poll / SADR / QWC / room check / STR register accesses with their safe points (at
+   once when quiet), the chunk copied from the scratchpad into the MFIFO ring, D8's completion, and the drain's walk as
+   the core's chain_walk makes it (hle_pack_gfx per tag with TTE and per data run - CNT data from the ring, split where
+   it wraps; REF data from RAM with hle_pack_gfx_ref set - D1 TADR / MADR / CHCR's tag bits as it leaves them).
+   Refused (the original runs): anything kick_regs refuses, other tag ids, an IRQ bit, data outside RAM, a chunk over
+   the ring, the room check's pack hook live (--cchar3b / --nchar capture). Not the same: the core's DMA counters. */
+int ff12_uikick = -1;
+static uint64_t uk_st[8];                          /* taken, refused: chunk, regs, hooks; qw */
+int ff12_uikick_on(void)
+{
+    if (ff12_uikick < 0) { const char *e = getenv("FF12_UIKICK"); ff12_uikick = e ? atoi(e) : 0; }
+    return ff12_uikick > 0;
+}
+int ff12_uikick_do(R5900Ctx *c)
+{
+    extern int ff12_cchar3b_depth, ff12_cchar3b_pend, ff12_nchar_capture, hle_pack_gfx_ref;
+    if (ff12_cchar3b_depth > 0 || ff12_cchar3b_pend || ff12_nchar_capture) { uk_st[3]++; return 0; }
+    uint32_t idx = gw(CTX + 32);
+    if (idx > 1) { uk_st[1]++; return 0; }
+    uint32_t e = CTX + 16u * idx, start = gw(e), put = gw(e + 4);
+    if (put <= start || ((put - start) & 15u) || put - start > 0x2000u) { uk_st[1]++; return 0; }
+    uint32_t qwc = (put - start) >> 4;
+    /* the chunk's tags (in the scratchpad: spr_q masks to its 16 KB as the DMA does) */
+    for (uint32_t q = 0; q < qwc;) {
+        uint64_t t; memcpy(&t, spr_q(start + 16u * q), 8);
+        uint32_t n = (uint32_t)t & 0xFFFFu, id = (uint32_t)(t >> 28) & 7u, a = (uint32_t)(t >> 32);
+        if ((t >> 31) & 1) { uk_st[1]++; return 0; }
+        if (id == 1) q += 1u + n;
+        else if (id == 3 || id == 4) {
+            if ((a & 0x80000000u) || (a & 0x70000000u) == 0x70000000u || (a & 15u) || a + 16u * n > hle_ram_end) { uk_st[1]++; return 0; }
+            q += 1u;
+        } else { uk_st[1]++; return 0; }
+        if (q > qwc) { uk_st[1]++; return 0; }
+    }
+    uint32_t lastw, qfin = qwc;
+    { uint32_t w; memcpy(&w, spr_q(start + 16u * (qwc - 1u)), 4); lastw = w; }
+    int close = (lastw & 0x70000000u) == 0x30000000u;
+    if (close && qwc >= 512u) { uk_st[1]++; return 0; }   /* (the game's close would overwrite the last quadword) */
+    if (close) qfin = qwc + 1u;
+    uint32_t madr0, d1c, rbsr, rbor, tadr0;
+    if (!kick_regs(&madr0, &d1c, &tadr0, &rbsr, &rbor)) { uk_st[2]++; return 0; }
+    if (16u * qfin > rbsr + 16u) { uk_st[1]++; return 0; }
+    uk_st[0]++; uk_st[4] += qfin;
+    const uint32_t sp = (uint32_t)c->r[29].d[0], ni = 1u - idx, enew = CTX + 16u * ni, sadr0 = start & 0x3FF0u;
+    rtx_sd(c, sp - 16, c->r[16].d[0]);             /* fn_0025d518's frame (s0, ra), the index swapped */
+    rtx_sd(c, sp - 8, c->r[31].d[0]);
+    sw_(CTX + 32, ni);
+    rtx_sd(c, sp - 32, 0x0025d560ull);             /* fn_00266b78's frame (ra) */
+    if (close) {                                   /* fn_00266b78: a CNT 0 tag after (or over, at 512) the last quadword */
+        uint32_t at = start + 16u * qwc;
+        uint32_t w[4] = {0x10000000u, 0, 0, 0};
+        memcpy(spr_q(at), w, 16);
+    }
+    if (!hle_in_intr && hle_safe_points_quiet(50, 6)) {
+        reg_set(D8_SADR, sadr0);
+        reg_set(D8_QWC, qfin);
+        hle_stat_mmio += 6;
+        hle_safe_points(c, 50, 6);
+    } else {
+        mmio(c);                                   /* D8_CHCR read */
+        reg_set(D8_SADR, sadr0); mmio(c);
+        reg_set(D8_QWC, qfin); mmio(c);
+        mmio(c); mmio(c); mmio(c);                 /* the room check's reads */
+        if (reg(D8_MADR) != madr0 || reg(D1_TADR) != tadr0 || (reg(D8_CHCR) & 0x100) || reg(D1_CHCR) != d1c) st_dev++;
+    }
+    hle_stat_mmio++;                               /* D8_CHCR = STR */
+    {   /* the model's copy (x_spr_copy in ring runs): the write hooks around each run (--dmaimg waits in the first) */
+        uint32_t rend = rbor + rbsr + 16u;
+        for (uint32_t i = 0; i < qfin;) {
+            uint32_t a = ring(madr0 + 16u * i, rbsr, rbor), s = (sadr0 + 16u * i) & 0x3FF0u, k = qfin - i;
+            if ((rend - a) / 16u < k) k = (rend - a) / 16u;
+            if ((0x4000u - s) / 16u < k) k = (0x4000u - s) / 16u;
+            if (!k) k = 1;
+            uint8_t *q_ = hle_ram + (a & 0x1FFFFFF0u);
+            hle_ram_writing(q_, 16u * k);
+            memcpy(q_, hle_spr + s, 16u * k);
+            hle_ram_wrote(q_, 16u * k);
+            i += k;
+        }
+    }
+    uint32_t madr1 = ring(madr0 + 16u * qfin, rbsr, rbor);
+    reg_set(D8_CHCR, 0);
+    reg_set(D8_QWC, 0);
+    reg_set(D8_SADR, (sadr0 + 16u * qfin));
+    reg_set(D8_MADR, madr1);
+    hle_dmac_raise(8);
+    /* the drain: chain_walk over [tadr0, madr1) */
+    uint32_t tadr = tadr0, madr = reg(D1_MADR), lasttag = d1c & 0xFFFF0000u, end = rbor + rbsr + 16u;
+    int guard = 0;
+    while (guard++ < 4096) {
+        tadr = ring(tadr, rbsr, rbor);
+        if (tadr == madr1) break;
+        uint64_t t; memcpy(&t, hle_ram + tadr, 8);
+        uint32_t n = (uint32_t)t & 0xFFFFu, id = (uint32_t)(t >> 28) & 7u, a = (uint32_t)(t >> 32), tag_at = tadr;
+        lasttag = (uint32_t)t & 0xFFFF0000u;
+        int ref = id == 3 || id == 4;
+        if (ref) { madr = a + 16u * n; tadr += 16u; } else { madr = tadr + 16u + 16u * n; tadr = madr; }
+        if (hle_pack_gfx) {
+            hle_pack_gfx_ref = ref;
+            hle_pack_gfx(1, hle_ram + tag_at, NULL, 0);
+            if (ref) {
+                if (n) hle_pack_gfx(1, NULL, hle_ram + a, n);
+            } else {
+                uint32_t da = tag_at + 16u, k0 = n;
+                while (k0) {
+                    da = ring(da, rbsr, rbor);
+                    uint32_t k = k0;
+                    if (da + 16u * k > end) k = (end - da) / 16u;
+                    if (!k) k = 1;
+                    hle_pack_gfx(1, NULL, hle_ram + da, k);
+                    da += 16u * k; k0 -= k;
+                }
+            }
+            hle_pack_gfx_ref = 0;
+        }
+    }
+    reg_set(D1_TADR, tadr);
+    reg_set(D1_MADR, madr);
+    reg_set(D1_CHCR, (d1c & 0xFFFFu) | lasttag);
+    if (!hle_in_intr) hle_safe_point(c, 50);       /* (after the write) */
+    uint32_t snew = gw(enew);                      /* fn_0025d518's end */
+    sw_(enew + 4, snew);
+    setr(c, 2, sx(enew));
+    setr(c, 3, sx(snew));
+    setr(c, 4, sx(tadr0));
+    setr(c, 5, 16u * qfin);
+    setr(c, 6, sx(madr0));
+    setr(c, 7, 1);
+    setr(c, 8, 0);
+    return 1;
+}
+void ff12_uikick_stats(void)
+{
+    if (ff12_uikick <= 0) return;
+    LOG("UIKICK f%llu: kicks made %llu (%llu qw); refused: chunk %llu, registers %llu, hooks %llu; deviations %llu\n",
+        (unsigned long long)hle_frame, (unsigned long long)uk_st[0], (unsigned long long)uk_st[4], (unsigned long long)uk_st[1],
+        (unsigned long long)uk_st[2], (unsigned long long)uk_st[3], (unsigned long long)st_dev);
+}
+
 /* 1: the kick (fn_0025d518, context c at its entry) made here (guest: the original, for --shufhle 2's loop) */
 int ff12_shufhle_kick(R5900Ctx *c, void (*guest)(R5900Ctx *))
 {
@@ -668,6 +810,7 @@ void ff12_shufhle_orig(R5900Ctx *c, void (*guest)(R5900Ctx *))
 void ff12_shufhle_tick(void)
 {
     static uint64_t last;
+    { static uint64_t ul; if (hle_frame >= ul + 600) { ul = hle_frame; ff12_uikick_stats(); } }   /* (--uikick) */
     if (hle_frame >= last + 200 && (st_kick || st_ref[0])) {
         last = hle_frame;
         LOG("SHUFHLE f%llu: sweep kicks %llu, taken %llu; refused: not MFIFO %llu, stall control %llu, D8 busy %llu, "

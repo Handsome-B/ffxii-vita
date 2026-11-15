@@ -26,6 +26,7 @@
 #include "ff12_cenv.h"
 #include "ff12_cchar.h"
 #include "ff12_gsp.h"
+#include "ff12_prod.h"
 #include "ff12_bt.h"
 #ifndef HLE_VITA
 #include "ff12_b1.h"                               /* host debug: path B's checker (FF12_B1CHECK) */
@@ -8094,7 +8095,11 @@ static int rv_key_(Key *k, uint64_t rawc, const GsVertex *v, int nv, int sprite,
     if (ws == 0 || ws == 3 || wt == 0 || wt == 3) return 0;
     int lw = (int)((k->tex0 >> 26) & 15), lh = (int)((k->tex0 >> 30) & 15);
     if (lw > 10 || lh > 10) return 0;
-    if (ws != 2 && wt != 2 && !(ff12_hudrv > 0 && gs_ui_kick)) {   /* CLAMP / CLAMP: only into a queued per-vertex batch
+    extern int gs_hud, ff12_uinrv;
+    const int uinrv = ff12_uinrv && gs_hud == 2 && !lin;   /* (--uinat bit 7: a native UI sprite sampled point - CLAMP is the
+                                                      rectangle 0 .. size - 1 either way; bilinear ones not: the 4 taps of
+                                                      a per-vertex rectangle and the sampler's CLAMP differ, host g12 f1500) */
+    if (ws != 2 && wt != 2 && !(ff12_hudrv > 0 && gs_ui_kick) && !uinrv) {   /* CLAMP / CLAMP: only into a queued per-vertex batch
                                                       (--hudrv 1: a UI expander's draw begins one too) */
         if (!bkey_ok || !(bkey.clamp & CLAMP_RV) || !nbv || nnv) return 0;
         Key a = *k;
@@ -8542,6 +8547,24 @@ static void gpu_draw_(uint32_t prim, int ctxt, const GsVertex *v, int nv)
     if (ca_key(&k)) eq = bkey_ok && !memcmp(&k, &bkey, sizeof k);   /* (--clutatlas) */
     if (!eq && rva_upgrade(&k)) eq = 1;            /* (--glyphbatch 2) */
     gf_cur = (k.prim_bits & 32) && !ca_cur && !rv_cur && gf_ok();   /* (--fog: F in Vtx.w) */
+#ifndef HLE_VITA
+    {   /* host debug FF12_UIPRIM=<from frame>:<frames> (uinat): each GS draw of the UI stage - its final batch key's hash,
+           the fields, its vertices' box (pixels, before the scissor) */
+        static long long pf = -2, pn;
+        if (pf == -2) { const char *e = getenv("FF12_UIPRIM"); pf = e ? atoll(e) : -1; pn = e && strchr(e, ':') ? atoll(strchr(e, ':') + 1) : 1; }
+        if (pf >= 0 && (long long)hle_frame >= pf && (long long)hle_frame < pf + pn && ff12_prod_g == PR_UI) {
+            uint64_t h = 0xCBF29CE484222325ull; const uint8_t *kb = (const uint8_t *)&k;
+            for (size_t i = 0; i < sizeof k; i++) h = (h ^ kb[i]) * 0x100000001B3ull;
+            int x0 = 1 << 30, y0 = 1 << 30, x1 = -(1 << 30), y1 = -(1 << 30);
+            for (int i = 0; i < nv; i++) { if (v[i].x < x0) x0 = v[i].x; if (v[i].x > x1) x1 = v[i].x; if (v[i].y < y0) y0 = v[i].y; if (v[i].y > y1) y1 = v[i].y; }
+            extern int gs_hud;
+            LOG("UIP f%llu %016llx h%d prim %03x nv %d box %d %d %d %d sc %llx tex0 %llx clamp %llx test %llx alpha %llx frame %llx\n",
+                (unsigned long long)hle_frame, (unsigned long long)h, gs_hud, prim, nv, x0 >> 4, y0 >> 4, (x1 + 15) >> 4, (y1 + 15) >> 4,
+                (unsigned long long)k.scissor, (unsigned long long)k.tex0, (unsigned long long)k.clamp, (unsigned long long)k.test,
+                (unsigned long long)k.alpha, (unsigned long long)k.frame);
+        }
+    }
+#endif
     if (eq && bkey_ok && nbv && !nnv && keynorm_on()) key_soft();
     if (!bkey_ok || nnv || !eq || nbi - sg_nbi + 6 > BATCH_V) {
         rc_log("draw", &k, prim, v, nv);

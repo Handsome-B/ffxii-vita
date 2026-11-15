@@ -62,6 +62,61 @@ static int cap_kick3c;                             /* debug (FF12_VU1CAP): this 
 /* debug: FF12_KICKPROF=<first frame>:<frames>: per VU1 program (image hash, MSCAL address) the calls, XGKICKs, GIF
    quadwords, primitives' vertices (NLOOP of PRE packed tags) and the PRIM types, logged once at the window's end */
 static uint32_t kp_addr;                           /* the MSCAL address of the call in progress */
+
+#ifndef HLE_VITA
+#include "ff12_prod.h"
+
+/* host debug FF12_UIT=<from frame>:<frames> (uinat 2026-11-15): the UI stage's VIF1 commands and its expanders' GIF
+   packets, decoded (work/uinat/UINAT.md) */
+static long long uit_from = -2, uit_n;
+static int uit_on(void)
+{
+    if (uit_from == -2) {
+        const char *e = getenv("FF12_UIT");
+        uit_from = e ? atoll(e) : -1;
+        uit_n = e && strchr(e, ':') ? atoll(strchr(e, ':') + 1) : 1;
+    }
+    return uit_from >= 0 && (long long)hle_frame >= uit_from && (long long)hle_frame < uit_from + uit_n && FF12_PROD_V == PR_UI;
+}
+static void uit_gif(const char *what, const uint8_t *base, uint32_t qw, uint32_t wrap, uint32_t maxq)
+{
+    uint32_t q = qw, end = qw + maxq;
+    for (int pk = 0; pk < 256 && q < end; pk++) {
+        uint64_t t[2];
+        memcpy(t, base + 16 * (wrap ? (q & wrap) : q), 16);
+        q++;
+        uint32_t nloop = (uint32_t)(t[0] & 0x7FFF), eop = (uint32_t)(t[0] >> 15) & 1, pre = (uint32_t)(t[0] >> 46) & 1;
+        uint32_t prim = (uint32_t)(t[0] >> 47) & 0x7FF, flg = (uint32_t)(t[0] >> 58) & 3, nreg = (uint32_t)(t[0] >> 60) & 15;
+        if (!nreg) nreg = 16;
+        LOG("UIT  %s tag nloop %u eop %u pre %u prim %03x flg %u nreg %u regs %016llx\n", what, nloop, eop, pre, prim, flg,
+            nreg, (unsigned long long)t[1]);
+        if (flg == 0) {
+            for (uint32_t l = 0; l < nloop; l++) {
+                char line[1200]; int o = 0;
+                for (uint32_t r = 0; r < nreg; r++) {
+                    uint32_t w[4];
+                    memcpy(w, base + 16 * (wrap ? (q & wrap) : q), 16);
+                    q++;
+                    uint32_t reg = (uint32_t)(t[1] >> (4 * r)) & 15;
+                    if (o > 1100) continue;
+                    if (reg == 14) o += snprintf(line + o, sizeof line - o, " AD[%02x]=%08x%08x", w[2] & 0xFF, w[1], w[0]);
+                    else o += snprintf(line + o, sizeof line - o, " r%x=%08x,%08x,%08x,%08x", reg, w[0], w[1], w[2], w[3]);
+                }
+                if (l < 64) LOG("UIT   %s\n", line);
+            }
+        } else {
+            uint32_t d = flg == 1 ? (nloop * nreg + 1) / 2 : nloop;
+            if (flg == 2) { const uint32_t *w = (const uint32_t *)(base + 16 * (wrap ? (q & wrap) : q));
+                LOG("UIT   image %u qw: %08x %08x %08x %08x\n", d, w[0], w[1], w[2], w[3]); }
+            q += d;
+        }
+        if (eop) break;
+    }
+}
+#else
+#define uit_on() 0
+#define uit_gif(a, b, c, d, e) ((void)0)
+#endif
 typedef struct { uint64_t img; uint32_t addr; uint64_t calls, kicks, qw, verts, prims[8], ns, nat; } Kp;   /* ns, nat: b4diag */
 static Kp kp[64];
 static int nkp, kp_state = -1;
@@ -135,6 +190,7 @@ FF12_HOT void rt_vu1_xgkick(R5900Ctx *c, uint32_t qw)
 #ifndef HLE_VITA
     { extern void ff12_ui_dump(uint64_t img, uint32_t entry, const uint8_t *data, uint32_t qw);
       ff12_ui_dump(img_hash, kp_addr, data, qw); }   /* (host debug FF12_UIDUMP) */
+    { int ff12_uin_check_kick(const uint8_t *vu, uint32_t qw, uint32_t entry); ff12_uin_check_kick(data, qw, kp_addr); }   /* (FF12_UINAT_CHECK) */
 #endif
     {
         const uint32_t *t = (const uint32_t *)(data + 16 * (qw & 0x3FF));
@@ -177,6 +233,9 @@ FF12_HOT void rt_vu1_xgkick(R5900Ctx *c, uint32_t qw)
     hud_st[1] += (uint64_t)vif_hud;
     if (vif_hud && ff12_hudcut == 6) { ff12_vif1_ui_kick = 0; return; }   /* (--hudcut 6: no record) */
     ff12_vif1_hud = vif_hud;
+#ifndef HLE_VITA
+    if (uit_on()) { LOG("UIT xgkick qw %03x entry %x img %016llx\n", qw, kp_addr, (unsigned long long)img_hash); uit_gif("K", data, qw, 0x3FF, 1024); }
+#endif
     ff12_to_path1(data, qw);
     ff12_vif1_ui_kick = 0;
     ff12_vif1_hud = 0;
@@ -1147,9 +1206,26 @@ static size_t cmd_need(uint32_t w)
 static int v1s = -1;
 static uint64_t v1s_cmd[128], v1s_unp[2][2], v1s_unpn[2][5];
 #endif
+
 FF12_HOT static void vif1_cmd(uint32_t w, const uint32_t *d, const uint8_t *dsrc)
 {
     uint32_t cmd = (w >> 24) & 0x7F, num = (w >> 16) & 0xFF, imm = w & 0xFFFF;
+#ifndef HLE_VITA
+    if (uit_on()) {
+        uint32_t o = 0, ser = ff12_chunk_at((const uint8_t *)d, 4, &o);
+        extern int ff12_ui_part;
+        LOG("UIT f%llu p%d cmd %02x num %u imm %04x src %08x ser %u+%u img %016llx", (unsigned long long)hle_frame, ff12_ui_part, cmd, num, imm,
+            dsrc ? (unsigned)(dsrc - hle_ram) : 0xFFFFFFFFu, ser, o, (unsigned long long)img_hash);
+        if (cmd >= 0x60) {
+            uint32_t nw = unpack_words(cmd, num);
+            LOG(" UNPACK vn %u vl %u addr %03x flg %u usn %u cl %u wl %u mode %u:", (cmd >> 2) & 3, cmd & 3, imm & 0x3FF,
+                (imm >> 15) & 1, (imm >> 14) & 1, cl, wl, mode);
+            for (uint32_t k = 0; k < nw && k < 24; k++) LOG(" %08x", d[k]);
+        }
+        LOG("\n");
+        if (cmd == 0x50 || cmd == 0x51) uit_gif("D", (const uint8_t *)d, 0, 0, imm ? imm : 65536);
+    }
+#endif
 #ifndef HLE_VITA
     if (v1s < 0) { const char *e = getenv("FF12_V1STAT"); v1s = e && atoi(e); }
     if (v1s) {
@@ -1586,4 +1662,57 @@ void ff12_vif1_report(void)
         (unsigned long long)ff12_vu1_stats[4], (unsigned long long)ff12_vu1_stats[5],
         (unsigned long long)gs_stats[0], (unsigned long long)gs_stats[1], (unsigned long long)gs_stats[2],
         (unsigned long long)gs_stats[4]);
+}
+
+/* --uinat (ff12_uinat.c): a sprite batch made on the game thread, on this side in the original chunk's place */
+void ff12_vif1_uin_mscal(void)                     /* MSCAL 0xa10's effects on the VIF / VU1 state (mscal_body) */
+{
+    if (!micro) vu1_init();
+    top = tops;
+    itop = itops;
+    dbf ^= 1;
+    tops = base + (dbf ? ofst : 0);
+    rt_vu1_top = top;
+    rt_vu1_itop = itop;
+    ff12_vu1_stats[0]++;
+    img_rehash();
+    kp_addr = 0xa10;
+    extern uint64_t ff12_cur_prog;
+    ff12_cur_prog = img_hash;
+    ff12_gsp_mscal(img_hash, 0xa10);
+}
+void ff12_vif1_uin_kick(const uint8_t *pk, uint32_t qw)   /* the GIF packet as rt_vu1_xgkick hands it on */
+{
+    ff12_vu1_stats[3]++;
+    PZ_SCOPE(path1);
+    V1P_SCOPE(V1P_PATH1);
+    static uint64_t ui_img = ~0ull;
+    static int ui_fam;
+    if (img_hash != ui_img) { extern int ff12_ui_family(uint64_t img); ui_img = img_hash; ui_fam = ff12_ui_family(img_hash) != 0; }
+    extern int ff12_uinat(void);
+    ff12_vif1_ui_kick = ui_fam || (ff12_uinat() & 32);   /* (--uinat bit 5: as a UI-family kick, --uinative's way) */
+    extern int ff12_bt;
+    ff12_vif1_hud = (ff12_bt > 0 || ff12_hudcut > 0) ? 1 : (ff12_uinat() & 128) ? 2 : 0;   /* (--bt / --hudcut: the plain sprites
+                                                      are H's; --uinat bit 7: 2 marks them for the GPU layer) */
+    ff12_to_path1(pk, qw);
+    ff12_vif1_hud = 0;
+    ff12_vif1_ui_kick = 0;
+}
+/* micro memory holds the a10 program the expander copies (micro words 0x142 .. 0x204, by hash; once per image) */
+#define UIN_A10_HASH 0xed179c6a874de9d1ull         /* (the host log's "UINAT: a10 program" line: the same under every image seen) */
+int ff12_vif1_a10_ok(void)
+{
+    if (!micro) vu1_init();
+    img_rehash();
+    static uint64_t seen = ~0ull;
+    static int ok;
+    if (img_hash != seen) {
+        seen = img_hash;
+        uint64_t h = fnv(micro + 0xa10, 0x1028 - 0xa10);
+        ok = h == UIN_A10_HASH;
+        static int said;
+        if (said++ < 8) LOG("UINAT: a10 program hash %016llx under image %016llx: %s\n", (unsigned long long)h,
+                            (unsigned long long)img_hash, ok ? "the expander's" : "not the expander's (VIF codes)");
+    }
+    return ok;
 }

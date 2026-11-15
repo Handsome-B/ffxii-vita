@@ -45,10 +45,13 @@ static const uint64_t ui_imgs3[] = { 0xc6c487a7b4dcf4cfull, 0x9f428089b18ae702ul
    6 the ring (the VIF1 side sends no record for H's kicks), 7 the VU1 program (H's MSCALs not run). A visual check
    only: the HUD is missing. */
 int ff12_hudcut;
+#include "ff12_prod.h"
 int ff12_hud_prog(uint64_t img, uint32_t addr)
 {
     if (addr != 0xa10 && addr != 0xd50 && addr != 0x800) return 0;
-    return img == 0xc6c487a7b4dcf4cfull || img == 0x8983eb83972d05c9ull;
+    /* hudc 2026-11-14: the image hash covers all of VU1 micro memory and changes with the other programs loaded (golden
+       13's fight: aaf815da); the UI stage's producer at these entries is the same expander */
+    return img == 0xc6c487a7b4dcf4cfull || img == 0x8983eb83972d05c9ull || FF12_PROD_V == PR_UI;
 }
 int ff12_ui_family(uint64_t img)                   /* 1 + its index, 0: not of the family */
 {
@@ -177,3 +180,79 @@ void ff12_bt_report(void)
     memset(ff12_bt_acc, 0, sizeof ff12_bt_acc);
     memset(ff12_bt_nb, 0, sizeof ff12_bt_nb);
 }
+
+#ifndef HLE_VITA
+/* host debug FF12_HUDC_STAT=<stages> (hudc 2026-11-14): the UI stage's VIF1 DMA pieces (tags and data blocks) per stage
+   call, each hashed; at the stage's end compared with the previous stage call's list (same index / found anywhere), in
+   pieces and bytes; summed over <stages> stage calls and logged */
+typedef struct { uint64_t h; uint32_t n; uint8_t tag, ref; uint32_t w[4]; uint32_t addr; } hs_ent;
+static hs_ent *hs_cur, *hs_prev; static int hs_ncur, hs_nprev, hs_cap, hs_on = -1, hs_in;
+static uint64_t hs_acc[16];
+static uint64_t kh_cur[4096], kh_prev[4096]; static int kn_cur, kn_prev;
+void ff12_hudc_stat_kick(int up, uint32_t qwc);
+void ff12_hudc_stat_kick2(uint64_t h, int up, uint32_t qwc)
+{
+    if (hs_on <= 0 || !hs_in) return;
+    int i = kn_cur; if (kn_cur < 4096) kh_cur[kn_cur++] = h;
+    if (i < kn_prev && kh_prev[i] == h) { hs_acc[15]++; }
+    else for (int j = 0; j < kn_prev; j++) if (kh_prev[j] == h) { hs_acc[15]++; break; }
+    ff12_hudc_stat_kick(up, qwc);
+}
+void ff12_hudc_stat_kick(int up, uint32_t qwc) { if (hs_on > 0 && hs_in) { hs_acc[12]++; hs_acc[13] += (uint64_t)up; hs_acc[14] += qwc; } }
+static uint64_t hs_hash(const uint8_t *p, size_t n) { uint64_t h = 1469598103934665603ull; for (size_t i = 0; i < n; i++) h = (h ^ p[i]) * 1099511628211ull; return h ^ n; }
+void ff12_hudc_stat_gfx(const uint8_t *tag, const uint8_t *data, uint32_t n, int ref)
+{
+    if (hs_on < 0) { const char *e = getenv("FF12_HUDC_STAT"); hs_on = e ? atoi(e) : 0; }
+    if (!hs_on || !hs_in) return;
+    if (hs_ncur >= hs_cap) { hs_cap = hs_cap ? hs_cap * 2 : 4096; hs_cur = realloc(hs_cur, hs_cap * sizeof *hs_cur); hs_prev = realloc(hs_prev, hs_cap * sizeof *hs_prev); }
+    hs_ent *e = &hs_cur[hs_ncur++];
+    e->tag = tag != NULL; e->ref = (uint8_t)ref; e->n = tag ? 1 : n;
+    e->h = tag ? hs_hash(tag, 16) : hs_hash(data, 16u * n);
+    if (tag) memcpy(e->w, tag, 16); else { memcpy(e->w, data, 16); e->addr = data >= hle_ram && data < hle_ram + hle_ram_end ? (uint32_t)(data - hle_ram) : 0; }
+}
+static int hs_cmp(const void *a, const void *b) { uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b; return x < y ? -1 : x > y; }
+void ff12_hudc_stat_stage(int end)
+{
+    if (hs_on < 0) { const char *e = getenv("FF12_HUDC_STAT"); hs_on = e ? atoi(e) : 0; }
+    if (!hs_on) return;
+    if (!end) { hs_in = 1; hs_ncur = 0; memcpy(kh_prev, kh_cur, sizeof kh_cur); kn_prev = kn_cur; kn_cur = 0; return; }
+    hs_in = 0;
+    /* 0 stages, 1 tags, 2 data blocks, 3 data qw, 4 ref blocks, 5 ref qw, 6 same-index blocks, 7 same-index qw,
+       8 found-anywhere blocks, 9 found-anywhere qw, 10 same-index tags, 11 whole stage identical */
+    uint64_t *a = hs_acc; a[0]++;
+    uint64_t *ph = malloc((size_t)(hs_nprev + 1) * 8);
+    int np = 0; for (int i = 0; i < hs_nprev; i++) if (!hs_prev[i].tag) ph[np++] = hs_prev[i].h;
+    qsort(ph, np, 8, hs_cmp);
+    int same_all = hs_ncur == hs_nprev;
+    for (int i = 0; i < hs_ncur; i++) {
+        hs_ent *e = &hs_cur[i]; int si = i < hs_nprev && hs_prev[i].h == e->h && hs_prev[i].tag == e->tag;
+        if (!si) same_all = 0;
+        if (e->tag) { a[1]++; a[10] += si; continue; }
+        a[2]++; a[3] += e->n; if (e->ref) { a[4]++; a[5] += e->n; }
+        if (si) { a[6]++; a[7] += e->n; }
+        if (np && bsearch(&e->h, ph, np, 8, hs_cmp)) { a[8]++; a[9] += e->n; }
+    }
+    a[11] += same_all;
+    free(ph);
+    {   /* FF12_HUDC_DUMP=<frame>: the first stage call at or after it, piece by piece */
+        static int dinit; static uint64_t dfrom = ~0ull;
+        if (!dinit) { dinit = 1; const char *e = getenv("FF12_HUDC_DUMP"); if (e) dfrom = strtoull(e, NULL, 0); }
+        if (hle_frame >= dfrom) {
+            dfrom = ~0ull;
+            for (int i = 0; i < hs_ncur; i++) {
+                hs_ent *e = &hs_cur[i]; int si = i < hs_nprev && hs_prev[i].h == e->h && hs_prev[i].tag == e->tag;
+                LOG("HUDCD f%llu %4d %c n %5u ref %d %c %08x %08x %08x %08x @%06x h %016llx\n", (unsigned long long)hle_frame, i,
+                    e->tag ? 'T' : 'D', e->n, e->ref, si ? '=' : '*', e->w[0], e->w[1], e->w[2], e->w[3], e->addr, (unsigned long long)e->h);
+            }
+        }
+    }
+    hs_ent *t = hs_prev; hs_prev = hs_cur; hs_cur = t; hs_nprev = hs_ncur;
+    if (a[0] >= (uint64_t)hs_on) {
+        double s = (double)a[0];
+        LOG("HUDCSTAT f%llu: per UI stage: tags %.1f (same index %.1f), data blocks %.1f (%.1f qw; REF'd %.1f / %.1f qw); same index as the last stage %.1f (%.1f qw), found in the last stage %.1f (%.1f qw); whole stage identical %llu of %llu; kicks %.1f (uploads %.1f, chunk qw %.1f; chunks found in the last stage %.1f)\n",
+            (unsigned long long)hle_frame, a[1] / s, a[10] / s, a[2] / s, a[3] / s, a[4] / s, a[5] / s, a[6] / s, a[7] / s, a[8] / s, a[9] / s,
+            (unsigned long long)a[11], (unsigned long long)a[0], a[12] / s, a[13] / s, a[14] / s, a[15] / s);
+        memset(hs_acc, 0, sizeof hs_acc);
+    }
+}
+#endif

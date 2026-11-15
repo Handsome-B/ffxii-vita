@@ -27,6 +27,9 @@ extern int ff12_ncsp;                             /* --ncsp (ff12_ncull.c) */
 #include "ff12_loudfb.h"
 extern int ff12_nat_on;                           /* --natx (ff12_natx.c) */
 #include <time.h>
+#ifndef HLE_VITA
+#include <execinfo.h>
+#endif
 extern int ff12_speedb_live;                       /* --gamespeed / --catchup (below) */
 void ff12_speedb_update(int where);
 void ff12_speedb_report(void);
@@ -51,6 +54,7 @@ void hle_pack_report(void)
     { void ff12_vu0cull_report(void); ff12_vu0cull_report(); }
     { void ff12_ncull_report(void); ff12_ncull_report(); }
     ff12_cchar3_report();
+    { void ff12_uinat_report(void); ff12_uinat_report(); }
     ff12_fb_report();                              /* --loudfb: the fallback counters that moved */
 #ifdef HLE_VITA
     { void ff12_fmv_report(void); ff12_fmv_report(); }
@@ -780,13 +784,22 @@ void ff12_gfx_do(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n, ui
 /* --cenv (ff12_cenv.h): a record of the game's thread to the VIF1 side, in DMA order (the Vita's ring 1, else here) */
 void ff12_cenv_emit(const void *rec, uint32_t nb)
 {
+    { int ff12_uin_pending(void); void ff12_uin_flush(void); if (ff12_uin_pending()) ff12_uin_flush(); }   /* (--uinat) */
     if (ff12_gfxq_on && ff12_gfxq_cenv && ff12_gfxq_cenv(rec, nb)) return;
     ICW(ff12_ic_cenvdo, ff12_ic_n_cenvdo, ff12_cenv_do(rec, nb, hle_frame));   /* (host FF12_ICOUNT: VIF1-side work) */
 }
 static int cenv_live = -1;
 static void pack_gfx(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n);
+/* --uiskip N (hudc 2026-11-14; debug bound, default 0; the 2D layer is missing): 1 the UI stage fn_00325040 not run,
+   2 it runs but its VIF1 DMA pieces are dropped here (no ring copy / put, VIF1 or GS work), 3 they go through the ring
+   and the VIF1 side drops them (ff12_gfx_do: no VIF1 / VU1 / GS work), 4 the UI's GS image upload chunks are not sent
+   after frame 2000 (ff12_c_kick; the textures stay as last uploaded) */
+int ff12_uiskip;
+int ff12_uin_pending(void);
+void ff12_uin_flush(void);
 void hle_pack_gfx(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n)
 {
+    if (ff12_uin_pending()) ff12_uin_flush();      /* (--uinat: its queued items go first, in DMA order) */
     if (ff12_speedb_live) ff12_speedb_update(1);   /* (--gamespeed / --catchup: the game thread, every DMA start) */
     ICW(ff12_ic_pg, ff12_ic_n_pg, pack_gfx(ch, tag, data, n));   /* (host FF12_ICOUNT: the DMA model's calls here) */
 }
@@ -794,6 +807,7 @@ static int di = -1;                                /* --dmaimg's mode (pack_gfx)
 static uint64_t di_next_log;
 static void pack_gfx(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n)
 {
+    if (ff12_uiskip == 2 && ch == 1 && ff12_prod_g == PR_UI) return;   /* (--uiskip 2) */
     if (ff12_pinkfb) ff12_pink_pend = 0;           /* (--pinkfb: a mark is for this transfer alone) */
     if (di < 0) di = ff12_dmaimg_on();
     if (di && ch == 1 && tag) {                    /* (--dmaimg: the tag's VIF code, the last one if not a NOP) */
@@ -850,6 +864,9 @@ static void pack_gfx(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n
         }
     }
 #endif
+#ifndef HLE_VITA
+    if (ch == 1 && ff12_prod_g == PR_UI) { void ff12_hudc_stat_gfx(const uint8_t *, const uint8_t *, uint32_t, int); ff12_hudc_stat_gfx(tag, data, n, hle_pack_gfx_ref); }
+#endif
     if (ff12_pinkfb) ff12_pink_this = (uint8_t)ff12_pink_xfer(ch, tag);   /* (--pinkfb: this transfer is in a marked chain) */
     int di_ok = di && ch == 1 && !tag && hle_pack_gfx_ref && ff12_di_tagdirect && 16u * n >= (uint32_t)ff12_dmaimg_min &&
                 data >= hle_ram && (size_t)(data - hle_ram) + 16u * (size_t)n <= hle_ram_end;   /* (--dmaimg) */
@@ -899,6 +916,7 @@ void ff12_frame_block(uint64_t prev, uint64_t frame)
     { void ff12_shufhle_tick(void); ff12_shufhle_tick(); }   /* (--shufhle: its counters, host RAM hashes) */
     if (ff12_gsp_on) ff12_gsp_tick(frame);         /* (--gsprog: windows of the GS side's vblanks) */
     if (hle_frame % 50 == 0) ff12_intake_log();
+    { void ff12_uinat_report(void); ff12_uinat_report(); }
 #ifndef HLE_VITA
     {   /* host: FF12_GSPROF_AT=<f1>,<f2>,...: the GS-side zones' self times (the whole program) reported at those vblanks */
         static int n = -1, k;
@@ -1077,6 +1095,7 @@ FF12_HOT void ff12_cenv_do(const void *rec, uint32_t nb, uint64_t frame)
     ff12_vif1_cenv((const CenvRec *)rec);
 }
 
+void ff12_vif_frame_chk(uint64_t frame) { if (!gs_mem) gs_init(); if (frame != last_frame) vif_vblank(frame); }   /* (--uinat's records) */
 /* one transfer's data (frame: the vblank it was sent in) */
 FF12_HOT void ff12_gfx_do(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n, uint64_t frame)
 {
@@ -1089,6 +1108,7 @@ FF12_HOT void ff12_gfx_do(int ch, const uint8_t *tag, const uint8_t *data, uint3
     int v1p_gd __attribute__((cleanup(ff12_v1p_end))) = ff12_v1p_act && ch != 0 ? ff12_v1p_enter(V1P_GFXDO) : -1;   /* (its own part) */
     if (!gs_mem && !vif0_aside) gs_init();
     if (frame != last_frame && !vif0_aside) vif_vblank(frame);
+    if (ff12_uiskip == 3 && ch == 1 && FF12_PROD_V == PR_UI) return;   /* (--uiskip 3: the VIF1 side drops the UI's pieces) */
     if (ch == 1) {                                   /* VIF1: the TTE tag's upper half is two VIF codes */
         if (tag) {
             SPLIT_T0(0); ff12_vif1_data(tag + 8, 2); SPLIT_T1(0);
@@ -1230,7 +1250,55 @@ HLE_FN(ff12_c_envdraw)
 /* 00325040 the UI stage (from fn_001808f0) and 002c9a80 an effect's draw: --uicache (ff12_cchar3.h) takes their REF'd IMAGE
    data while they run; pure pass-throughs otherwise */
 void GUEST_FN(ff12_ui_stage)(R5900Ctx *c);
-HLE_FN(ff12_ui_stage) { PROD_SCOPE(PR_UI); ff12_uicache_enter(); GUEST_FN(ff12_ui_stage)(c); ff12_uicache_leave(); }
+#ifndef HLE_VITA
+void ff12_hudc_stat_stage(int end);
+#else
+#define ff12_hudc_stat_stage(e) ((void)0)
+#endif
+/* --uiskipm M (uinat 2026-11-15; debug census, default 0; parts of the 2D layer are missing): fn_00325040 run here as C
+   (the UI frame counter, then its six calls) with the parts in M left out: 1 the font atlas fn_00241188, 2 the icons
+   fn_0043bb48, 4 the UI textures fn_00329910(1), 8 the HUD / minimap fn_003dc8f0([0x004b7160]), 16 the 2D / menu module
+   fn_00333310([0x004b72cc]), 32 the text queue fn_00241b08 (work/uinat/UINAT.md) */
+int ff12_uiskipm;
+int ff12_ui_part;                                  /* (host FF12_UINK) the part of the UI stage running: 1..6, 0 none */
+#ifndef HLE_VITA
+static uint64_t uink_k[8], uink_q[8], uink_up[8], uink_n;
+static void uink_report(void)
+{
+    static const char *nm[8] = {"-", "font", "icons", "textures", "hud", "2d", "text", "?"};
+    if (++uink_n % 100) return;
+    char l[600]; int o = 0;
+    for (int k = 1; k < 7; k++) o += snprintf(l + o, sizeof l - o, " %s %.1f kicks (%.1f uploads) %.0f qw;", nm[k],
+                                              uink_k[k] / 100.0, uink_up[k] / 100.0, uink_q[k] / 100.0);
+    LOG("UINK f%llu per UI stage:%s\n", (unsigned long long)hle_frame, l);
+    memset(uink_k, 0, sizeof uink_k); memset(uink_q, 0, sizeof uink_q); memset(uink_up, 0, sizeof uink_up);
+}
+void ff12_uink_kick(int up, uint32_t qwc) { uink_k[ff12_ui_part & 7]++; uink_up[ff12_ui_part & 7] += (uint64_t)up; uink_q[ff12_ui_part & 7] += qwc; }
+#endif
+static void ui_stage_parts(R5900Ctx *c, int m)
+{
+    uint32_t n = (uint32_t)hle_mem_read(c, 0x004b7254u, 4);
+    hle_mem_write(c, 0x004b7254u, 4, n + 2);
+    ff12_ui_part = 1; if (!(m & 1)) hle_call(c, 0x00241188u, 0);
+    ff12_ui_part = 2; if (!(m & 2)) hle_call(c, 0x0043bb48u, 0);
+    ff12_ui_part = 3; if (!(m & 4)) hle_call(c, 0x00329910u, 1, 1u);
+    ff12_ui_part = 4; if (!(m & 8)) hle_call(c, 0x003dc8f0u, 1, (uint32_t)hle_mem_read(c, 0x004b7160u, 2));
+    ff12_ui_part = 5; if (!(m & 16)) hle_call(c, 0x00333310u, 1, (uint32_t)hle_mem_read(c, 0x004b72ccu, 4));
+    ff12_ui_part = 6; if (!(m & 32)) hle_call(c, 0x00241b08u, 0);
+    ff12_ui_part = 0;
+#ifndef HLE_VITA
+    uink_report();
+#endif
+}
+void ff12_uin_flush(void);
+HLE_FN(ff12_ui_stage) { if (ff12_uiskip == 1) return;
+#ifndef HLE_VITA
+    { void ff12_hprof_start(void); ff12_hprof_start(); }   /* (host FF12_HPROF: started here too) */
+#endif
+    PROD_SCOPE(PR_UI); ff12_hudc_stat_stage(0); ff12_uicache_enter();
+    if (ff12_uiskipm) ui_stage_parts(c, ff12_uiskipm); else GUEST_FN(ff12_ui_stage)(c);
+    ff12_uin_flush();                              /* (--uinat: the stage's last items) */
+    ff12_uicache_leave(); ff12_hudc_stat_stage(1); }
 void GUEST_FN(ff12_fx_draw)(R5900Ctx *c);
 HLE_FN(ff12_fx_draw) { PROD_SCOPE(PR_FX); ff12_uicache_enter(); GUEST_FN(ff12_fx_draw)(c); ff12_uicache_leave(); }
 /* 0026a920: the map object's one-time set-up after a map load (fn_00266818 calls it when G+0x420 is set, then clears
@@ -1319,9 +1387,83 @@ int ff12_shufhle_on(void);
 int ff12_shufhle_kick(R5900Ctx *c, void (*guest)(R5900Ctx *));
 void ff12_shufhle_orig(R5900Ctx *c, void (*guest)(R5900Ctx *));
 void GUEST_FN(ff12_c_kick)(R5900Ctx *c);
+/* (hudc) the chunk the kick would send: only GS image uploads (DMA cnt / ref tags whose VIF codes are NOP / FLUSH /
+   DIRECT / DIRECTHL, one ref at least) */
+static int kick_chunk(R5900Ctx *c, uint32_t *start, uint32_t *qwc)
+{
+    const uint32_t S = 0x004a7ba0u;                /* fn_0025d518's double-buffer state: halves (start, end) at 0 / 16, index at 32 */
+    uint32_t idx = (uint32_t)hle_mem_read(c, S + 32, 4);
+    uint32_t b = S + (idx << 4);
+    *start = (uint32_t)hle_mem_read(c, b, 4);
+    *qwc = ((uint32_t)hle_mem_read(c, b + 4, 4) - *start) >> 4;
+    return (int)idx;
+}
+static int kick_is_upload(R5900Ctx *c, uint32_t start, uint32_t qwc)
+{
+    int refs = 0;
+    for (uint32_t q = 0; q < qwc;) {
+        uint32_t w0 = (uint32_t)hle_mem_read(c, start + 16 * q, 4), w2 = (uint32_t)hle_mem_read(c, start + 16 * q + 8, 4),
+                 w3 = (uint32_t)hle_mem_read(c, start + 16 * q + 12, 4);
+        uint32_t id = (w0 >> 28) & 7, n = w0 & 0xFFFFu;
+        for (int k = 0; k < 2; k++) {
+            uint32_t v = ((k ? w3 : w2) >> 24) & 0x7Fu;
+            if (v != 0x00 && v != 0x11 && v != 0x50 && v != 0x51) return 0;
+        }
+        if (id == 1) q += 1 + n;
+        else if (id == 3) { if (((w3 >> 24) & 0x7Fu) != 0x51) return 0; refs++; q += 1; }
+        else return 0;
+    }
+    return refs > 0;
+}
+extern int ff12_ui_part;
 HLE_FN(ff12_c_kick)
 {
+#ifndef HLE_VITA
+    static int hk_on = -1; if (hk_on < 0) hk_on = getenv("FF12_HUDC_STAT") != NULL;
+    if (ff12_prod_g == PR_UI && ff12_ui_part) { void ff12_uink_kick(int up, uint32_t qwc); uint32_t st, q; kick_chunk(c, &st, &q); ff12_uink_kick(q && kick_is_upload(c, st, q), q);
+        static long long uf = -2, un; if (uf == -2) { const char *e = getenv("FF12_UIT"); uf = e ? atoll(e) : -1; un = e && strchr(e, ':') ? atoll(strchr(e, ':') + 1) : 1; }
+        if (uf >= 0 && (long long)hle_frame >= uf && (long long)hle_frame < uf + un) {
+            uint32_t sp = (uint32_t)c->r[29].d[0];
+            { static int bt = -1; if (bt < 0) { const char *e = getenv("FF12_UITBT"); bt = e ? atoi(e) : 0; }
+              if (bt > 0 && ff12_ui_part == 5) { bt--; void *fr[24]; int nf = backtrace(fr, 24); char **sy = backtrace_symbols(fr, nf);
+                  char l[1500]; int o = 0; for (int k = 1; k < nf && o < 1400; k++) { const char *p0 = strchr(sy[k], '('), *p1 = p0 ? strchr(p0, '+') : NULL;
+                      if (p0 && p1 && p1 > p0 + 1) o += snprintf(l + o, sizeof l - o, " %.*s", (int)(p1 - p0 - 1), p0 + 1); }
+                  LOG("UIT BT qwc %u:%s\n", q, l); free(sy); } }
+            LOG("UIT KICK p%d qwc %u ra %08x stack %08x %08x %08x %08x %08x %08x\n", ff12_ui_part, q, (uint32_t)c->r[31].d[0],
+                (uint32_t)hle_mem_read(c, sp, 4), (uint32_t)hle_mem_read(c, sp + 16, 4), (uint32_t)hle_mem_read(c, sp + 32, 4),
+                (uint32_t)hle_mem_read(c, sp + 48, 4), (uint32_t)hle_mem_read(c, sp + 64, 4), (uint32_t)hle_mem_read(c, sp + 120, 4));
+        } }
+    if (hk_on && ff12_prod_g == PR_UI) { void ff12_hudc_stat_kick2(uint64_t h, int up, uint32_t qwc); uint32_t st, q; kick_chunk(c, &st, &q); uint64_t h = 1469598103934665603ull; for (uint32_t k = 0; k < 4 * q; k++) h = (h ^ (uint32_t)hle_mem_read(c, st + 4 * k, 4)) * 1099511628211ull; ff12_hudc_stat_kick2(h, q && kick_is_upload(c, st, q), q); }
+#endif
+    if ((ff12_uiskip == 4 || ff12_uiskip == 5) && ff12_prod_g == PR_UI && hle_frame > 2000) {   /* (--uiskip 4: the UI's upload
+        chunks not sent; 5 (uinat): none of its chunks - no DMA model, ring or VIF1 work, only the guest's own code) */
+        uint32_t st, qwc; int idx = kick_chunk(c, &st, &qwc);
+        if (qwc && (ff12_uiskip == 5 || kick_is_upload(c, st, qwc))) {   /* fn_0025d518 without its fn_00266b78: the halves swapped, the other reset */
+            const uint32_t S = 0x004a7ba0u, o = S + ((1u - (uint32_t)idx) << 4);
+            hle_mem_write(c, S + 32, 4, 1u - (uint32_t)idx);
+            hle_mem_write(c, o + 4, 4, (uint32_t)hle_mem_read(c, o, 4));
+            c->r[2].d[0] = (uint64_t)(int64_t)(int32_t)o;
+            return;
+        }
+    }
     { int ff12_nchar_defer(R5900Ctx *c); if (ff12_nchar_depth > 0 && ff12_nchar_defer(c)) return; }   /* (--nchar 1) */
+    if (ff12_prod_g == PR_UI) {                    /* --uinat bit 6: a UI stage chunk of CNT tags (VIF codes inline) as a
+                                                      record for the VIF1 side - fn_0025d518 without its kick */
+        int ff12_uinat(void), ff12_uin_vifchunk(uint32_t start, uint32_t qwc);
+        static int m = -1; if (m < 0) m = ff12_uinat();
+        if (m & 64) {
+            uint32_t st, qwc; int idx = kick_chunk(c, &st, &qwc);
+            if (qwc && ff12_uin_vifchunk(st, qwc)) {
+                const uint32_t S = 0x004a7ba0u, o = S + ((1u - (uint32_t)idx) << 4);
+                hle_mem_write(c, S + 32, 4, 1u - (uint32_t)idx);
+                hle_mem_write(c, o + 4, 4, (uint32_t)hle_mem_read(c, o, 4));
+                c->r[2].d[0] = (uint64_t)(int64_t)(int32_t)o;
+                return;
+            }
+        }
+    }
+    { int ff12_uikick_on(void), ff12_uikick_do(R5900Ctx *c); static int uk = -1; if (uk < 0) uk = ff12_uikick_on();
+      if (uk && ff12_prod_g == PR_UI && ff12_uiskip != 4 && ff12_uikick_do(c)) return; }   /* (--uikick, ff12_shufhle.c) */
     static int on = -1, obs;                       /* (host FF12_COBS observes the kicks: the original then) */
     if (on < 0) {
 #ifndef HLE_VITA
@@ -1793,6 +1935,10 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     if (!strcmp(argv[*i], "--gamespeed") && *i + 1 < argc) { gamespeed_parse(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--catchup") && *i + 1 < argc) { ff12_catchup = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--hudcut") && *i + 1 < argc) { extern int ff12_hudcut; ff12_hudcut = atoi(argv[++*i]); return 1; }   /* (ff12_ui.c) */
+    if (!strcmp(argv[*i], "--uikick") && *i + 1 < argc) { extern int ff12_uikick; ff12_uikick = atoi(argv[++*i]); return 1; }   /* (ff12_shufhle.c) */
+    if (!strcmp(argv[*i], "--uiskip") && *i + 1 < argc) { ff12_uiskip = atoi(argv[++*i]); return 1; }   /* (hudc debug bound) */
+    if (!strcmp(argv[*i], "--uinat") && *i + 1 < argc) { extern int ff12_uinat_opt; ff12_uinat_opt = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--uiskipm") && *i + 1 < argc) { extern int ff12_uiskipm; ff12_uiskipm = atoi(argv[++*i]); return 1; }   /* (uinat census) */
     if (!strcmp(argv[*i], "--btlist") && *i + 1 < argc) { extern int ff12_btlist; ff12_btlist = atoi(argv[++*i]); return 1; }   /* (ff12_gpu.c) */
     if (!strcmp(argv[*i], "--fcname") && *i + 1 < argc) { extern int ff12_fcname; ff12_fcname = atoi(argv[++*i]); return 1; }   /* (ff12_gpu.c) */
     if (!strcmp(argv[*i], "--tgskip") && *i + 1 < argc) { extern uint64_t ff12_tgskip; ff12_tgskip = strtoull(argv[++*i], NULL, 16); return 1; }   /* (ff12_gpu.c) */
@@ -1916,6 +2062,7 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     if (!strcmp(argv[*i], "--gspcls") && *i + 1 < argc) { ff12_gsp_cls = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--eeprof") && *i + 1 < argc) { ff12_eep_hz = atoi(argv[++*i]); return 1; }   /* (Vita, ff12_eep.h) */
     if (!strcmp(argv[*i], "--eeproftop") && *i + 1 < argc) { ff12_eep_top = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--eepprod") && *i + 1 < argc) { extern int ff12_eep_prod __attribute__((weak)); if (&ff12_eep_prod) ff12_eep_prod = atoi(argv[++*i]); else ++*i; return 1; }
     if (!strcmp(argv[*i], "--statthread") && *i + 1 < argc) { extern int hle_x_set(const char *, int); hle_x_set("statthread", atoi(argv[++*i])); return 1; }   /* (core x_statthread: the Vita status update off the emulator thread) */
     if (!strcmp(argv[*i], "--heapchk") && *i + 1 < argc) { extern int hle_x_set(const char *, int); hle_x_set("heapchk", atoi(argv[++*i])); return 1; }   /* (core x_heapchk: the Vita low-heap guard every Nth vblank) */
     if (!strcmp(argv[*i], "--eeprofguest") && *i + 1 < argc) { ff12_eep_guest = atoi(argv[++*i]); return 1; }

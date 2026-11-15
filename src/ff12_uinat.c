@@ -1,0 +1,790 @@
+/* ff12_uinat.c - the native UI renderer, stage 1 (agent uinat, 2026-11-15; work/uinat/UINAT.md): the 2D module's draw
+ * leaves off the game thread's packet path.
+ *
+ * The 2D module (fn_00333310 <- the UI stage fn_00325040: the battle HUD, party panel, combat log, charge bar, menus)
+ * walks its node tree (fn_003335e0) and draws each node's sprite list (fn_00330f48). A run of plain sprites is one
+ * "sprite batch": fn_0032cd68 opens it in the scratchpad packet (a header for VU1: the node's matrix, its TEX1, a colour
+ * scale, a GIF tag pair), fn_0032d430 appends each sprite (TEX0, TEX2 or NOP, TEX1, CLAMP, 4 vertices as integers),
+ * fn_0032cea8 closes it (the last sprite marked, TEST / ALPHA, MSCAL 0xa10) and kicks it (fn_0032b308 -> fn_0025d518:
+ * the DMA model, the MFIFO ring, the VIF1 side's UNPACKs and the VU1 expander at a10, its XGKICK into the GS). Between
+ * nodes the module sets the GS scissor through a 2-quadword DIRECT chunk of its own kick (fn_00328b10).
+ *
+ * --uinat N (default 0; host FF12_UINAT):
+ *   bit 0 (1): the sprite batches made here: the three leaves run as C, reading what the originals read when they read
+ *     it, and the batch goes to the VIF1 side as one record (in DMA order, ring 1 on the Vita) - no packet writes, no
+ *     kick, no DMA walk or ring copy, no UNPACK. Nothing in the scratchpad or the packet halves is written.
+ *   bit 1 (2): the 2D DIRECT chunks (fn_00328b10: scissors) taken the same way: their quadwords to the VIF1 side as
+ *     a record item, the chunk not kicked.
+ *   bit 2 (4): the VIF1 side expands a sprite batch itself (the VU1 program at a10 as C: the same float operations in
+ *     the same order as its translation, ff12_vu1_*.c; the GIF packet into the GS path as the XGKICK would hand it on).
+ *     Without it the batch runs as the VIF codes the original chunk holds (NOP NOP FLUSH UNPACK header+sprites, FLUSHE
+ *     UNPACK 3 @0xf0, FLUSHE MSCAL 0x142) through the VIF1 interpreter: the translated VU1 program draws it.
+ *     The expander is used only while micro memory holds that program (its words at 0xa10..0x1028 checked by hash
+ *     after each change of micro memory); else the VIF codes (counted, loud).
+ *   Left to the original (counted, loud): a batch opened while the 2D module is not active ([0x004b72c4] = 0), a
+ *     sprite or close for another packet context than the open batch, more than UB_MAX sprites.
+ *   bit 6 (64): every other UI stage chunk made of CNT tags (VIF codes and inline data: the other batch kinds, text,
+ *     gradients, the minimap ...) goes to the VIF1 side as a record of its VIF words, not kicked (fn_0025d518's half
+ *     swap done here): no DMA model, MFIFO ring or MMIO; the VIF1 interpreter runs the same words. Chunks with REF tags
+ *     (IMAGE data by reference) are kicked as before (counted).
+ *   bit 5 (32): the expanded batches go to the GS as UI-family kicks (--uinative's packet path, CLUT loads owed by
+ *     name; with --hudrv 1 their CLAMP / CLAMP draws open per-vertex rectangle batches) whatever micro memory's image.
+ *   bit 7 (128): GPU layer - a native sprite's CLAMP / CLAMP draw sampled point takes the per-vertex rectangle key
+ *     (0 .. size - 1: the same clamp) and may begin such a batch, so the REGION_CLAMP sprites around it join it.
+ *   bit 3 (8): MEASUREMENT ONLY - the expanded batches are not handed to the GS (the sprites missing).
+ * Host check FF12_UINAT_CHECK=1 (with --uinat 1 or 5): the originals run (packets, kicks); the batch is captured here
+ *   beside them and expanded as bit 2 would, and each XGKICK of the a10 program is compared with that expansion (the
+ *   GS-visible bits: A+D data and register, tags, RGBA bytes, UV 14 bits, XYZ / Z / F / ADC); mismatches logged.
+ *
+ * Exactness: the record holds every input the VU1 program reads (bar the never-written words of the packet, which
+ * only reach bits the GS does not read). The VIF1 side applies the chunk's VIF state effects (MSCAL: TOP / ITOP /
+ * double buffer) as the interpreter would. Not applied: VU1 data memory (the UNPACKs and the program's output area) and
+ * the program's VU registers - nothing that runs after the UI reads them before writing them (checked by frames). */
+#include "ff12_defaults.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "hle.h"
+#include "ff12_loudfb.h"
+#include "ff12_prod.h"
+#include "ff12_eep.h"
+
+typedef uint32_t u32;
+typedef uint64_t u64;
+
+#ifndef FF12_DEF_UINAT
+#define FF12_DEF_UINAT 0
+#endif
+int ff12_uinat_opt = -1;                           /* --uinat N (pack_main.c); -1: host FF12_UINAT */
+static int un_mode = -1, un_check;
+int ff12_uinrv;                                    /* (--uinat bit 7: the GPU layer's per-vertex rectangle rule) */
+int ff12_uinat(void)
+{
+    if (un_mode >= 0) return un_mode;
+    const char *e = getenv("FF12_UINAT");
+    un_mode = ff12_uinat_opt >= 0 ? ff12_uinat_opt : e ? atoi(e) : FF12_DEF_UINAT;
+    ff12_uinrv = (un_mode & 128) != 0;
+#ifndef HLE_VITA
+    { const char *c = getenv("FF12_UINAT_CHECK"); un_check = c && atoi(c); }
+#endif
+    if (un_mode) LOG("UINAT: --uinat %d: the 2D module's%s%s made natively%s%s\n", un_mode, (un_mode & 1) ? " sprite batches" : "",
+                     (un_mode & 2) ? " and DIRECT chunks" : "", (un_mode & 4) ? ", the VIF1 side expands them" : "",
+                     un_check ? " (CHECK: the originals run, each XGKICK compared)" : "");
+    return un_mode;
+}
+
+static inline u64 gd(u32 a) { u64 v; memcpy(&v, hle_ram + (a & (HLE_RAM_SIZE - 1)), 8); return v; }
+#ifndef HLE_VITA
+#include <time.h>
+static uint64_t un_tns(void) { struct timespec ts; clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts); return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec; }
+static uint64_t un_t[4];                           /* (host) ns: node walk (top-level, inclusive), sprite lists (inclusive), type 4/5/9 guest calls */
+static int un_depth, un_sl;
+#endif
+static inline void sd_(u32 a, u64 v) { memcpy(hle_ram + (a & (HLE_RAM_SIZE - 1)), &v, 8); }
+static inline int32_t shv(u32 a) { return (int16_t)gh(a); }
+
+/* ------------------------------------------------------------------ the record (game thread -> VIF1 side) */
+/* items, each 16-byte aligned: a 16-byte head {kind, nb (bytes after the head), 0, 0} then its bytes */
+enum { UI_SPR = 1, UI_DIRECT = 2, UI_VIF = 3 };
+#define UB_MAX 64                                  /* sprites in one batch (the module closes at 12) */
+typedef struct {                                   /* one sprite as fn_0032d430 writes it, the VU1 program's inputs */
+    u64 tex0;                                      /* qw0: data, reg 6; flags (word 3: bit 0 last, bit 1 scaled) */
+    u32 flags, q1r;                                /* qw1: data q1d, register q1r (0x16 TEX2_1 or 0x7f) */
+    u64 q1d;
+    u64 clamp;                                     /* qw3: CLAMP_1 */
+    u32 z;                                         /* the XYZ quadwords' word 2 (state + 0x70 at the call) */
+    u32 uvf;                                       /* the first UV quadword's word 2 (flags before the close's mark) */
+    int32_t u0, u1, v0, v1, x0, x1, y0, y1;
+    uint8_t rgba[16];                              /* the 4 vertices' colours (bytes) */
+} USpr;
+typedef struct {
+    u32 prim, n;                                   /* PRIM (0x154 / 0x15c), sprites */
+    u32 mat[16];                                   /* header qw0-3: the matrix (state + 0x00 .. 0x3f), raw words */
+    u64 tex1;                                      /* header qw4: TEX1_1 (state + 0x88) */
+    int32_t csc[4];                                /* header qw5: the colour scale (lh state+0x5a x3, lh state+0x58) */
+    u64 test, alpha;                               /* at the close: state + 0x80, + 0x78 */
+} UHead;
+
+#define REC_CAP 65536
+static uint8_t rec_buf[REC_CAP] __attribute__((aligned(16)));
+static u32 rec_n;                                  /* bytes queued (game thread) */
+static uint64_t un_st[16];                         /* 0 batches native, 1 sprites, 2 DIRECT chunks native, 3 records,
+                                                      4 fallback: module inactive, 5 fallback: other context, 6 fallback:
+                                                      too many sprites, 7 empty batches, 8 VIF1: expanded, 9 VIF1: VIF
+                                                      codes, 10 VIF1: program not at a10 (VIF codes), 11 check: kicks
+                                                      compared, 12 check: bad, 13 check: expected but no kick */
+FF12_FB(uin_inact, "uinat: 2d batch while module inactive", un_st[4])
+FF12_FB(uin_ctx, "uinat: sprite for another context", un_st[5])
+FF12_FB(uin_many, "uinat: sprite batch too long", un_st[6])
+FF12_FB(uin_prog, "uinat: a10 program not loaded (vif codes)", un_st[10])
+FF12_FB(uin_bad, "uinat: check mismatch", un_st[12])
+
+void ff12_uin_do(const void *rec, uint32_t nb, uint64_t frame);
+int ff12_gfxq_uin(const void *rec, uint32_t nb) __attribute__((weak));   /* vita/ff12_gfxq.c: ring 1 */
+extern int ff12_gfxq_on;
+/* the queued items to the VIF1 side (before any other transfer, at the UI stage's end) */
+void ff12_uin_flush(void)
+{
+    if (!rec_n) return;
+    un_st[3]++;
+    if (!(ff12_gfxq_on && ff12_gfxq_uin && ff12_gfxq_uin(rec_buf, rec_n))) ff12_uin_do(rec_buf, rec_n, hle_frame);
+    rec_n = 0;
+}
+int ff12_uin_pending(void) { return rec_n != 0; }
+static uint8_t *rec_item(u32 kind, u32 nb)
+{
+    u32 need = 16 + ((nb + 15) & ~15u);
+    if (rec_n + need > REC_CAP) ff12_uin_flush();
+    uint8_t *h = rec_buf + rec_n;
+    u32 hd[4] = {kind, nb, 0, 0};
+    memcpy(h, hd, 16);
+    rec_n += need;
+    return h + 16;
+}
+
+/* ------------------------------------------------------------------ game thread: the sprite batch */
+static struct {
+    int open;                                      /* a batch is open (native, or captured beside the original) */
+    u32 ctx, state;
+    UHead h;
+    USpr s[UB_MAX];
+} B;
+/* host checks: 1 the leaves captured beside the originals, each a10 XGKICK compared with the expansion; 2 the native
+   sprite list predicted first (no record), then the original's leaves captured and the batches compared */
+static int chk_lv;                                 /* (check) inside a guest fn_00330f48 */
+static int chk_pred;                               /* (check 2) the prediction running */
+#define CHK_NB 128
+static UHead chk_ph[CHK_NB]; static USpr chk_ps[CHK_NB][UB_MAX]; static u32 chk_pn, chk_cn;   /* (check 2) predicted batches */
+
+static void beg_native(u32 st, u32 strip)          /* fn_0032cd68's reads */
+{
+    B.open = 1; B.state = st;
+    UHead *h = &B.h;
+    h->prim = strip ? 0x15cu : 0x154u;
+    h->n = 0;
+    for (int k = 0; k < 16; k++) h->mat[k] = gw(st + 4u * (u32)k);
+    h->tex1 = gd(st + 0x88);
+    int32_t a = shv(st + 0x5a);
+    h->csc[0] = h->csc[1] = h->csc[2] = a;
+    h->csc[3] = shv(st + 0x58);
+}
+/* fn_0032d430's reads: rect = the sprite's texel rectangle (as 16-bit fields), x y w h the screen one */
+static void spr_native(u32 st, u32 tex, u32 col, u32 cstep, int32_t ru, int32_t rv, int32_t rw, int32_t rh, int32_t x,
+                       int32_t y, int32_t w, int32_t h, u32 flags)   /* cstep: 4 (a colour per vertex) or 0 (fn_0032cfc0: one) */
+{
+    USpr *s = &B.s[B.h.n++];
+    s->u0 = ru; s->v0 = rv; s->u1 = ru + rw; s->v1 = rv + rh;
+    s->x0 = x; s->y0 = y; s->x1 = x + w; s->y1 = y + h;
+    if (rw != w || rh != h) flags |= 2u;
+    const u64 sf = gd(st + 0x58);
+    if (sf & (1ull << 48)) {                       /* (a fixed CLUT base 0x343c, NOP) */
+        s->tex0 = (gd(tex + 32) & 0xFFF8001FFFFFFFFFull) | (0xD0F0ull << 35);
+        s->q1d = 0; s->q1r = 0x7f;
+    } else {
+        const u64 t40 = gd(tex + 40);
+        const u32 psm = (u32)((int64_t)(t40 << 24) >> 32) & 0x3fu;
+        const u32 pal = gb(st + 92);
+        if (psm == 0x14) {                         /* T4 sheet read as T8, the palette's 16-entry slice as CSA */
+            u64 t = (gd(tex + 32) & 0xFFFFFFFFFC0FFFFFull) | 0x01300000ull;
+            s->tex0 = t + ((u64)(pal >> 4) << 39);
+            s->q1d = (gd(tex + 32) & 0x1FFFFFFFFFFFFFFFull) | ((u64)(pal & 15u) << 56);
+            s->q1r = 0x16;
+        } else if (psm == 0x13) {
+            if (sf & (1ull << 51)) {
+                u64 v = ((u64)pal << 2) + (((sf >> 52) & 1u) << 1);
+                s->tex0 = gd(tex + 32) + (v << 37);
+            } else s->tex0 = gd(tex + 32) + ((u64)pal << 39);
+            s->q1d = 0; s->q1r = 0x7f;
+        } else { s->tex0 = gd(tex + 32); s->q1d = 0; s->q1r = 0x7f; }
+    }
+    s->flags = flags;
+    s->clamp = ((u64)(int64_t)s->u0 << 4) | ((u64)(int64_t)(s->v1 - 1) << 34) | ((u64)(int64_t)(s->u1 - 1) << 14) | 10u |
+               ((u64)(int64_t)s->v0 << 24);   /* (64-bit shifts of the sign-extended words, as dsll / dsll32) */
+    s->uvf = flags;
+    s->z = gw(st + 0x70);
+    for (int k = 0; k < 16; k++) s->rgba[k] = gb(col + (u32)(k & 3) + cstep * (u32)(k >> 2));
+}
+#ifndef HLE_VITA
+static uint8_t chk_pk[16384] __attribute__((aligned(16)));
+static u32 chk_qw;
+static int chk_armed;
+#endif
+static u32 expand(const UHead *h, const USpr *s, uint8_t *out);
+static void end_native(u32 st)                     /* fn_0032cea8's reads; the batch queued for the VIF1 side */
+{
+    B.open = 0;
+    UHead *h = &B.h;
+    if (!h->n) { un_st[7]++; return; }             /* (the original kicks the header alone: no MSCAL, nothing drawn) */
+    B.s[h->n - 1].flags |= 1u;                     /* (the last sprite) */
+    h->test = gd(st + 0x80);
+    h->alpha = gd(st + 0x78);
+    if (chk_pred) {
+        if (chk_pn < CHK_NB) { chk_ph[chk_pn] = *h; memcpy(chk_ps[chk_pn], B.s, h->n * sizeof(USpr)); }
+        chk_pn++;
+        return;
+    }
+    un_st[0]++; un_st[1] += h->n;
+    const u32 nb = (u32)sizeof(UHead) + h->n * (u32)sizeof(USpr);
+    uint8_t *d = rec_item(UI_SPR, nb);
+    memcpy(d, h, sizeof(UHead));
+    memcpy(d + sizeof(UHead), B.s, h->n * sizeof(USpr));
+}
+
+/* fn_00330f48(list, state): a node's sprite list, as C. Runs of plain sprites (item type 2) are batches of at most 12
+   made here; the other item types call their guest functions (4 fn_0033b3d0, 5 fn_0033b240, 7 fn_0033c648, 9
+   fn_0033ab10 with state+0x5a = 128 around it), whose own leaves and kicks are the originals' */
+void GUEST_FN(ff12_uin_slist)(R5900Ctx *c);
+static uint64_t un_ty[16];                         /* (stats) items by type */
+static uint64_t un_nodes;                          /* (stats) fn_003335e0 calls */
+static void gauge_native(R5900Ctx *c, u32 it, u32 st);
+static void gauge_pred(R5900Ctx *c, u32 it, u32 st);
+static void slist_native(R5900Ctx *c, u32 list, u32 st)
+{
+    if (!gh(st + 88)) return;
+    u32 items = gw(list + 8);
+    const u32 n = (gw(list) >> 2) & 0xFFFFu;
+    for (u32 i = 0; i < n; i++, items += 4) {
+        u32 it = gw(items);
+        u32 w4 = gw(it + 4);
+        if (!(w4 & 1u)) continue;
+        const u32 ty = (w4 >> 2) & 15u;
+        if (!chk_pred) un_ty[ty]++;
+        switch (ty) {
+        case 2: {
+            beg_native(st, 1);
+            int left = 12;
+            for (;;) {
+                w4 = gw(it + 4);
+                if (w4 & 1u) {
+                    const int32_t adj = (int32_t)(w4 << 16) >> 22;
+                    const u32 fr = gw(it + 20) + (u32)(shv(it + 6) * 8);
+                    const u32 f4 = gw(fr + 4);
+                    const int32_t ru = (int16_t)gh(fr), rv = (int16_t)(uint16_t)(gh(fr + 2) + (u32)adj);
+                    const int32_t rw = (int16_t)(f4 & 0xFFFu), rh = (int16_t)(uint16_t)(((f4 >> 12) & 0xFFFu) - gb(it + 40));
+                    if (!left) { end_native(st); beg_native(st, 1); left = 12; }
+                    const u32 tex = gw(it + 16);
+                    const u32 b41 = gb(it + 41);
+                    const u32 t24 = gw(tex + 24) + 48u;
+                    const uint8_t pal = (uint8_t)(gb(t24 + gh(t24 + 18) + (b41 >> 4)) + (b41 & 15u));
+                    sb_(st + 92, pal);             /* (the original's write: later items read it) */
+                    spr_native(st, tex, it + 24, 4, ru, rv, rw, rh, shv(it + 8), shv(it + 10), gh(it + 12), gh(it + 14), 0);
+                    left--;
+                }
+                if (i == n - 1) { end_native(st); break; }
+                const u32 nx = gw(items + 4);
+                if (((gw(nx + 4) >> 2) & 15u) != 2) { end_native(st); break; }
+                items += 4; i++; it = nx;
+            }
+            break;
+        }
+        case 7:
+            if (un_mode & 16) {                    /* (bit 4: the gauges native) */
+                if (chk_pred) { gauge_pred(c, it, st); break; }
+                gauge_native(c, it, st);
+                break;
+            }
+            /* fall through */
+        case 4: case 5: case 9:
+            if (chk_pred) break;
+#ifndef HLE_VITA
+            if (ty == 4) {                         /* (host census: the callbacks) */
+                static u32 cb[32]; static uint64_t cbn[32], cbsaid;
+                const u32 f = gw(it + 16);
+                int k = 0; while (k < 32 && cbn[k] && cb[k] != f) k++;
+                if (k < 32) { cb[k] = f; cbn[k]++; }
+                if (hle_frame / 3000 != cbsaid) { cbsaid = hle_frame / 3000; char l[800]; int o = 0;
+                    for (int j = 0; j < 32 && cbn[j] && o < 760; j++) o += snprintf(l + o, sizeof l - o, " %08x:%llu", cb[j], (unsigned long long)cbn[j]);
+                    LOG("UINAT f%llu type-4 callbacks:%s\n", (unsigned long long)hle_frame, l); }
+            }
+#endif
+            if (ty == 9) {
+                const uint16_t sv = gh(st + 90);
+                sh_(st + 90, 128);
+                c->fpr[12].u = 0;
+                hle_call(c, 0x0033ab10u, 4, it, st, 0u, 0u);
+                sh_(st + 90, sv);
+            } else hle_call(c, ty == 4 ? 0x0033b3d0u : ty == 5 ? 0x0033b240u : 0x0033c648u, 2, it, st);
+            break;
+        default: break;
+        }
+    }
+}
+/* fn_0032cfc0 (one colour, state + 0x90) through a rectangle at host-side values (u v w h as 16-bit fields) */
+static void emit2(u32 st, u32 tex, const int32_t r[4], int32_t x, int32_t y, int32_t w, int32_t h)
+{
+    if (B.h.n >= UB_MAX) { un_st[6]++; return; }   /* (not expected: a gauge is at most 6 sprites) */
+    spr_native(st, tex, st + 144, 0, (int16_t)r[0], (int16_t)r[1], (int16_t)r[2], (int16_t)r[3], x, y, w, h, 0);
+}
+static void rect_at(u32 a, int32_t r[4]) { r[0] = shv(a); r[1] = shv(a + 2); r[2] = shv(a + 4); r[3] = shv(a + 6); }
+/* fn_0033b760(ctx, item, state, x, y, rects, len, height; mode): a gauge's three slices (cap, middle, cap) */
+static void gauge3(u32 it, u32 st, int32_t x, int32_t y, u32 rects, int32_t len, int32_t ht, u32 mode)
+{
+    if (len <= 0) return;
+    int32_t r[4];
+    const u32 tex = gw(it + 28);
+    const int32_t w0 = shv(rects + 4);
+    if (mode) {
+        rect_at(rects, r); emit2(st, tex, r, x, y, w0, ht);
+        if (w0 < len) { rect_at(rects + 8, r); emit2(st, gw(it + 28), r, x + w0, y, len - w0, ht); }
+        rect_at(rects + 16, r); emit2(st, gw(it + 28), r, x + len, y, shv(rects + 20), ht);
+        return;
+    }
+    const int32_t w2 = shv(rects + 20), mid = len - w0 - w2;
+    if (mid >= 0) {
+        rect_at(rects, r); emit2(st, tex, r, x, y, w0, ht);
+        x += shv(rects + 4);
+        if (mid > 0) { rect_at(rects + 8, r); emit2(st, gw(it + 28), r, x, y, mid, ht); x += mid; }
+        rect_at(rects + 16, r); emit2(st, gw(it + 28), r, x, y, shv(rects + 20), ht);
+        return;
+    }
+    const int32_t sum = w0 + w2;                   /* (sum 0: the original traps) */
+    const int32_t a = sum ? (int32_t)((int32_t)((uint32_t)w0 * (uint32_t)len) / sum) : 0;
+    const int32_t b = sum ? (int32_t)((int32_t)((uint32_t)w2 * (uint32_t)len) / sum) : 0;
+    rect_at(rects, r); r[2] = (int16_t)a; emit2(st, tex, r, x, y, a, ht);
+    rect_at(rects + 16, r);
+    r[0] = (int16_t)(uint16_t)((uint16_t)r[0] + (uint16_t)(gh(rects + 20) - (u32)b));
+    r[2] = (int16_t)b;
+    emit2(st, gw(it + 28), r, x + a, y, b, ht);
+}
+static inline uint8_t pal_of(u32 tex, u32 b)       /* the palette byte: tex's table at +24 (+48, + its +18) by b's nibbles */
+{
+    const u32 t = gw(tex + 24) + 48u;
+    return (uint8_t)(gb(t + gh(t + 18) + (b >> 4)) + (b & 15u));
+}
+/* fn_0033c648(item, state): a gauge (type 7) - its back and its fill as one batch of plain sprites (VU1 a10, PRIM
+   0x154), then the optional gradient part fn_0033b9b0 (VU1 d50) as guest code on a guest frame like the original's */
+static void gauge_native(R5900Ctx *c, u32 it, u32 st)
+{
+    int32_t val = (int32_t)gw(it + 16);
+    const u32 tpl = gw(it + 0);
+    int32_t x = shv(it + 8), y = shv(it + 10);
+    int32_t max = (int32_t)gw(it + 20);
+    const u32 s144 = gw(st + 144);
+    const uint16_t s90 = gh(st + 90);
+    if (val >= 0) { if (max < val) val = max; } else val = 0;
+    if ((gw(it + 4) >> 1) & 1u) sh_(st + 90, 128);
+    if (!gw(0x004b72c4u)) return;                  /* (as the original: no restore) */
+    beg_native(st, 0);
+    sb_(st + 92, pal_of(gw(it + 28), gb(it + 48)));
+    sb_(st + 144, (uint8_t)((int32_t)(gb(it + 80) * gb(it + 25)) >> 7));
+    sb_(st + 145, (uint8_t)((int32_t)(gb(it + 81) * gb(it + 25)) >> 7));
+    sb_(st + 146, (uint8_t)((int32_t)(gb(it + 82) * gb(it + 25)) >> 7));
+    sb_(st + 147, (uint8_t)((int32_t)(gb(it + 83) * gb(it + 24)) >> 7));
+    gauge3(it, st, x + shv(tpl + 20), y + shv(tpl + 22), it + 56, gh(it + 52), (int32_t)((gw(tpl + 32) >> 9) & 0x7f), 0);
+    const u32 fr = it + 84;
+    if ((gb(it + 27) & 1u) != 1u) {
+        sb_(st + 92, pal_of(gw(it + 28), gb(it + 49)));
+        sb_(st + 144, (uint8_t)((int32_t)(gb(it + 112) * gb(it + 25)) >> 7));
+        sb_(st + 145, (uint8_t)((int32_t)(gb(it + 113) * gb(it + 25)) >> 7));
+        sb_(st + 146, (uint8_t)((int32_t)(gb(it + 114) * gb(it + 25)) >> 7));
+        sb_(st + 147, (uint8_t)((int32_t)(gb(it + 115) * gb(it + 24)) >> 7));
+    }
+    int32_t len;
+    if (max == 0) len = 0;
+    else {
+        int32_t full = (gw(it + 24) >> 27) & 1u ? (int32_t)gh(it + 54) - shv(fr + 20) : (int32_t)gh(it + 54);
+        len = (int32_t)((uint32_t)full * (uint32_t)val) / max;
+    }
+    const u32 ht = (gw(tpl + 52) >> 9) & 0x7fu;
+    x += shv(tpl + 40); y += shv(tpl + 42);
+    if (len > 0) gauge3(it, st, x, y, fr, len, (int32_t)ht, (gw(it + 24) >> 27) & 1u);
+    end_native(st);
+    if (((gw(it + 24) >> 26) & 1u) && gw(it + 116) && len > 0 && !chk_pred) {
+        /* the gradient part: the original's frame (144 bytes) with its rectangle copy at +32 */
+        const u32 sp0 = (u32)c->r[29].d[0], sp = sp0 - 144u;
+        const uint16_t a66 = gh(tpl + 66);
+        const u32 t3 = gw(gw(it + 116) + 24), t0 = t3 + 52, t3b = t3 + 48;
+        const u32 idx = gh(((u32)(a66 >> 8) << 1) + t0 + 16) + (a66 & 0xffu);
+        const u32 fe = t3b + gh(t3b + 16) + 8u * gh((idx << 1) + t0 + 16);
+        const uint8_t t5 = gb(it + 25);
+        const u32 f4 = gw(fe + 4);
+        sh_(sp + 32 + 0, gh(fe)); sh_(sp + 32 + 2, gh(fe + 2)); sh_(sp + 32 + 4, (uint16_t)(f4 & 0xfffu)); sh_(sp + 32 + 6, (uint16_t)((f4 >> 12) & 0xfffu));
+        sb_(st + 148, t5); sb_(st + 150, t5); sb_(st + 149, t5);
+        sb_(st + 151, (uint8_t)((int32_t)(shv(st + 88) * (int32_t)gb(it + 26)) >> 7));
+        sb_(st + 92, pal_of(gw(it + 116), gb(it + 50)));
+        c->r[29].d[0] = (uint64_t)(int64_t)(int32_t)sp;
+        hle_call(c, 0x0033b9b0u, 7, it, st, (u32)x, (u32)y, sp + 32, (u32)len, ht);
+        c->r[29].d[0] = (uint64_t)(int64_t)(int32_t)sp0;
+    }
+    if (!chk_pred) {
+        sw_(st + 144, s144);
+        sd_(st + 88, gd(st + 88) & ~(1ull << 48));
+        sh_(st + 90, s90);
+    }
+}
+static void gauge_pred(R5900Ctx *c, u32 it, u32 st)   /* (check: the prediction leaves the state as it found it) */
+{
+    uint8_t sv[64];
+    for (int k = 0; k < 64; k++) sv[k] = gb(st + 88 + (u32)k);
+    gauge_native(c, it, st);
+    for (int k = 0; k < 64; k++) sb_(st + 88 + (u32)k, sv[k]);
+}
+static void slist_hook(R5900Ctx *c);
+HLE_FN(ff12_uin_slist)
+{
+#ifndef HLE_VITA
+    uint64_t t0 = un_sl++ ? 0 : un_tns();
+    slist_hook(c);
+    if (!--un_sl) un_t[1] += un_tns() - t0;
+#else
+    slist_hook(c);
+#endif
+}
+static void slist_hook(R5900Ctx *c)
+{
+    const int m = ff12_uinat();
+    if (!(m & 1)) { GUEST_FN(ff12_uin_slist)(c); return; }
+    const u32 list = (u32)c->r[4].d[0], st = (u32)c->r[5].d[0];
+    if (!gw(0x004b72c4u)) {                        /* (the module not active: fn_0032cd68 would not open a batch) */
+        un_st[4]++;
+        GUEST_FN(ff12_uin_slist)(c);
+        return;
+    }
+    if (un_check) {
+#ifndef HLE_VITA
+        {                                          /* the prediction (state+92 as it was), then the original */
+            const uint8_t s92 = gb(st + 92);
+            chk_pred = 1; chk_pn = 0; chk_cn = 0;
+            slist_native(c, list, st);
+            chk_pred = 0;
+            sb_(st + 92, s92);
+        }
+        chk_lv = 1;
+        GUEST_FN(ff12_uin_slist)(c);
+        chk_lv = 0;
+        if (chk_cn != chk_pn) {
+            un_st[12]++;
+            static int said;
+            if (said++ < 12) LOG("UINAT CHECK2 f%llu: list %08x: %u batches predicted, %u made\n", (unsigned long long)hle_frame, list, chk_pn, chk_cn);
+        }
+#endif
+        return;
+    }
+    slist_native(c, list, st);
+}
+
+/* the leaves: the originals. Host check: each non-empty close inside a guest sprite list takes the next predicted
+   batch, its expansion armed for the a10 XGKICK the close makes (ff12_uin_check_kick compares) */
+void GUEST_FN(ff12_uin_sbeg)(R5900Ctx *c);
+void GUEST_FN(ff12_uin_spr)(R5900Ctx *c);
+void GUEST_FN(ff12_uin_send)(R5900Ctx *c);
+void GUEST_FN(ff12_uin_direct)(R5900Ctx *c);
+HLE_FN(ff12_uin_sbeg) { GUEST_FN(ff12_uin_sbeg)(c); }
+HLE_FN(ff12_uin_spr) { GUEST_FN(ff12_uin_spr)(c); }
+HLE_FN(ff12_uin_send)
+{
+#ifndef HLE_VITA
+    if (chk_lv) {
+        const u32 ctx = (u32)c->r[4].d[0];
+        const u32 nq = (gw(ctx + 8) - gw(ctx + 4) - 32u) >> 4;
+        if (nq != 8) {
+            const u32 k = chk_cn++;
+            if (k >= chk_pn || k >= CHK_NB || nq != 8 + 16 * chk_ph[k].n) {
+                un_st[12]++;
+                static int said;
+                if (said++ < 12) LOG("UINAT CHECK f%llu: batch %u of the list: %u quadwords, predicted %d batches / %u sprites\n",
+                                     (unsigned long long)hle_frame, k, nq, (int)chk_pn, k < chk_pn && k < CHK_NB ? chk_ph[k].n : 0);
+            } else {
+                un_st[0]++; un_st[1] += chk_ph[k].n;
+                chk_qw = expand(&chk_ph[k], chk_ps[k], chk_pk);
+                chk_armed = 1;
+                GUEST_FN(ff12_uin_send)(c);
+                if (chk_armed) { un_st[13]++; chk_armed = 0; }
+                return;
+            }
+        } else un_st[7]++;
+    }
+#endif
+    GUEST_FN(ff12_uin_send)(c);
+}
+
+/* fn_00328b10(ctx, eop): the quadwords the caller wrote after the chunk's reserved tag, [start + 16, cur), plus an EOP
+   tag when a1 != 0; the original's DMA tag holds FLUSH (2D module active) or NOP, then DIRECT */
+HLE_FN(ff12_uin_direct)
+{
+    if (!(ff12_uinat() & 2) || un_check) { GUEST_FN(ff12_uin_direct)(c); return; }
+    const u32 ctx = (u32)c->r[4].d[0], eop = (u32)c->r[5].d[0];
+    const u32 start = gw(ctx + 4), cur = gw(ctx + 8);
+    u32 nq = (cur - start - 16u) >> 4;
+    if (cur < start + 16u || nq > 64 || ((start | cur) & 15u)) { GUEST_FN(ff12_uin_direct)(c); return; }
+    uint8_t *d = rec_item(UI_DIRECT, 16u * (nq + (eop ? 1u : 0u)));
+    for (u32 k = 0; k < nq; k++) { u64 lo = gd(start + 16 + 16 * k), hi = gd(start + 24 + 16 * k); memcpy(d + 16 * k, &lo, 8); memcpy(d + 16 * k + 8, &hi, 8); }
+    if (eop) { u64 lo = 0x8000ull, hi = 14; memcpy(d + 16 * nq, &lo, 8); memcpy(d + 16 * nq + 8, &hi, 8); }
+    un_st[2]++;
+}
+
+/* bit 6: a UI stage chunk [start, + qwc) kicked by fn_0025d518 - CNT tags only, their VIF codes and inline data (no
+   REF, no IMAGE by reference) - as one record item of VIF words (the tags' two VIF codes, then their data, in order).
+   1 = taken (the caller does fn_0025d518's half swap without the kick) */
+static uint64_t un_vc[3];                          /* chunks taken, their quadwords, refused */
+FF12_FB(uin_vcref, "uinat: 2d chunk left to the kick", un_vc[2])
+int ff12_uin_vifchunk(uint32_t start, uint32_t qwc)
+{
+    if (qwc > 2048 || (start & 15)) { un_vc[2]++; return 0; }
+    u32 q = 0, nw = 0;
+    for (; q < qwc;) {                             /* (the walk first: refuse before writing anything) */
+        const u32 w0 = gw(start + 16 * q), id = (w0 >> 28) & 7, n = w0 & 0xFFFFu;
+        if (id != 1 || q + 1 + n > qwc) { un_vc[2]++; return 0; }
+        nw += 2 + 4 * n;
+        q += 1 + n;
+    }
+    uint8_t *d = rec_item(UI_VIF, 4 * nw);
+    for (q = 0; q < qwc;) {
+        const u32 n = gw(start + 16 * q) & 0xFFFFu;
+        const u32 v[2] = {gw(start + 16 * q + 8), gw(start + 16 * q + 12)};
+        memcpy(d, v, 8); d += 8;
+        for (u32 k = 0; k < 4 * n; k++) { const u32 w = gw(start + 16 * (q + 1) + 4 * k); memcpy(d, &w, 4); d += 4; }
+        q += 1 + n;
+    }
+    un_vc[0]++; un_vc[1] += qwc;
+    return 1;
+}
+
+/* ------------------------------------------------------------------ VIF1 side */
+/* the VU1 program at a10 (micro words 0x142 .. 0x203) on a batch: the GIF packet it XGKICKs, quadword by quadword, as
+   its translation computes it (the same float operations in the same order under the same FPU mode; CLF = the operand
+   clamp). Words the GS does not read are written as the program would compute them from never-written inputs: 0. */
+#define MG_INLINE static inline __attribute__((always_inline))
+MG_INLINE float U_(u32 x) { float f; memcpy(&f, &x, 4); return f; }
+MG_INLINE u32 B_(float f) { u32 u; memcpy(&u, &f, 4); return u; }
+MG_INLINE float CLF(float x) { return U_(vu0_clamp(B_(x))); }
+MG_INLINE float fdivq(float s, float t)
+{
+    if ((B_(t) & 0x7FFFFFFFu) == 0) return U_(((B_(s) ^ B_(t)) & 0x80000000u) | 0x7F7FFFFFu);
+    return s / t;
+}
+MG_INLINE u32 ftoi(u32 x, int shift)
+{
+    if ((x & 0x7F800000u) == 0x7F800000u) x = (x & 0x80000000u) | 0x7F7FFFFFu;
+    float f = U_(x) * (shift == 0 ? 1.0f : 16.0f);
+    const u32 b = B_(f);
+    if ((b & 0x7FFFFFFFu) >= 0x4F000000u) return (b >> 31) ? 0x80000000u : 0x7FFFFFFFu;
+    return (u32)(int32_t)f;
+}
+static inline void q4(uint8_t *o, u32 a, u32 b, u32 c, u32 d) { u32 w[4] = {a, b, c, d}; memcpy(o, w, 16); }
+static inline void q2(uint8_t *o, u64 lo, u64 hi) { memcpy(o, &lo, 8); memcpy(o + 8, &hi, 8); }
+static u32 expand(const UHead *h, const USpr *s, uint8_t *out)
+{
+    u32 q = 0;
+    q2(out + 16 * q++, 0x1000000000000002ull, 14);  /* the TEST / ALPHA tag the close unpacked at 0xf0 */
+    q2(out + 16 * q++, h->test, 0x47);
+    q2(out + 16 * q++, h->alpha, 0x42);
+    float m[16];
+    for (int k = 0; k < 16; k++) m[k] = CLF(U_(h->mat[k]));   /* vf1..vf4 (operands: clamped) */
+    const float sc[4] = {(float)h->csc[0], (float)h->csc[1], (float)h->csc[2], (float)h->csc[3]};   /* vf17 itof0 */
+    const float r128 = CLF(U_(0x3c000000u)), half = CLF(U_(0x3f000000u));
+    /* vf15: (0 + clamp(-0x8000 as bits), 0, 0, 0xffff8000), rotated (MR32) after each vertex: XYZF2 word 3 */
+    u32 f15[4] = {B_(0.0f + CLF(U_(0xFFFF8000u))), 0, 0, 0xFFFF8000u};
+    for (u32 i = 0; i < h->n; i++) {
+        const USpr *p = &s[i];
+        q2(out + 16 * q++, 0x3000000000000001ull, 0xeee);   /* header qw6 */
+        { u32 w[4]; memcpy(w, &p->tex0, 8); w[2] = 6; w[3] = p->flags; memcpy(out + 16 * q++, w, 16); }
+        q2(out + 16 * q++, p->q1d, p->q1r);
+        q2(out + 16 * q++, (p->flags & 2u) ? h->tex1 : 0, 0x14);   /* the header's TEX1 when scaled */
+        q2(out + 16 * q++, (0xD000400000000001ull | ((u64)h->prim << 47)) | ((p->flags & 1u) ? 0x8000ull : 0), 0x000431431431431eull);
+        q2(out + 16 * q++, p->clamp, 8);
+        for (int v = 0; v < 4; v++) {
+            const int32_t xi = (v & 1) ? p->x1 : p->x0, yi = (v & 2) ? p->y1 : p->y0;
+            const int32_t ui = (v & 1) ? p->u1 : p->u0, vi = (v & 2) ? p->v1 : p->v0;
+            /* RGBA: itof0 * vf17 * (1/128), ftoi0 */
+            u32 cw[4];
+            for (int l = 0; l < 4; l++) {
+                float f = (float)(int32_t)p->rgba[4 * v + l];
+                f = f * sc[l];
+                f = f * r128;
+                cw[l] = ftoi(B_(f), 0);
+            }
+            q4(out + 16 * q++, cw[0], cw[1], cw[2], cw[3]);
+            /* UV: itof0 + 0.5, ftoi4 (words 2 / 3: flags or never written) */
+            const float fu = (float)ui + half, fv = (float)vi + half;
+            const u32 w2 = v == 0 ? p->uvf : 0;
+            q4(out + 16 * q++, ftoi(B_(fu), 4), ftoi(B_(fv), 4), ftoi(B_((float)(int32_t)w2 + half), 4), ftoi(B_(0.0f + half), 4));
+            /* XYZ: M (x, y, z bits, 1), / w, ftoi4; Z the raw bits; word 3 vf15.w */
+            const float fx = (float)xi, fy = (float)yi, fz = CLF(U_(p->z));
+            float a0 = m[0] * fx, a1 = m[1] * fx, a2 = m[2] * fx, a3 = m[3] * fx;
+            a0 = a0 + (m[4] * fy); a1 = a1 + (m[5] * fy); a2 = a2 + (m[6] * fy); a3 = a3 + (m[7] * fy);
+            a0 = a0 + (m[8] * fz); a1 = a1 + (m[9] * fz); a2 = a2 + (m[10] * fz); a3 = a3 + (m[11] * fz);
+            const float o0 = a0 + (m[12] * 1.0f), o1 = a1 + (m[13] * 1.0f), o3 = a3 + (m[15] * 1.0f);
+            (void)a2;
+            const float qn = fdivq(1.0f, o3);
+            const float x11 = o0 * qn, y11 = o1 * qn;
+            q4(out + 16 * q++, ftoi(B_(x11), 4), ftoi(B_(y11), 4), p->z, f15[3]);
+            const u32 t = f15[0]; f15[0] = f15[1]; f15[1] = f15[2]; f15[2] = f15[3]; f15[3] = t;
+        }
+    }
+    return q;
+}
+
+void ff12_vif1_uin_mscal(void);                    /* ff12_vif1.c: an MSCAL's TOP / ITOP / double-buffer effects */
+void ff12_vif1_uin_kick(const uint8_t *pk, uint32_t qw);   /* ff12_vif1.c: a GIF packet as the XGKICK hands it on */
+int ff12_vif1_a10_ok(void);                        /* ff12_vif1.c: micro memory holds the a10 program */
+void ff12_vif1_data(const uint8_t *p, uint32_t nwords);
+void ff12_to_gif(int path, const uint8_t *d, uint32_t nq);
+extern ptrdiff_t ff12_gfx_src_delta;
+extern const uint8_t *ff12_direct_buf, *ff12_direct_src;
+
+/* the batch as the original chunk's VIF codes (the interpreter, the translated VU1 program) */
+static void run_vifcodes(const UHead *h, const USpr *s)
+{
+    static uint32_t w[4 * (8 + 16 * UB_MAX + 16)] __attribute__((aligned(16)));
+    u32 n = 0, nh = 8 + 16 * h->n;
+    w[n++] = 0; w[n++] = 0; w[n++] = 0x11000000u; w[n++] = 0x6c008000u | (nh << 16);
+    memcpy(w + n, h->mat, 64); n += 16;
+    q2((uint8_t *)(w + n), h->tex1, 0x14); n += 4;
+    memcpy(w + n, h->csc, 16); n += 4;
+    q2((uint8_t *)(w + n), 0x3000000000000001ull, 0xeee); n += 4;
+    q2((uint8_t *)(w + n), 0xD000400000000001ull | ((u64)h->prim << 47), 0x000431431431431eull); n += 4;
+    for (u32 i = 0; i < h->n; i++) {
+        const USpr *p = &s[i];
+        memcpy(w + n, &p->tex0, 8); w[n + 2] = 6; w[n + 3] = p->flags; n += 4;
+        q2((uint8_t *)(w + n), p->q1d, p->q1r); n += 4;
+        q2((uint8_t *)(w + n), 0, 0x14); n += 4;
+        q2((uint8_t *)(w + n), p->clamp, 8); n += 4;
+        for (int v = 0; v < 4; v++) {
+            for (int l = 0; l < 4; l++) w[n + l] = p->rgba[4 * v + l];
+            n += 4;
+            w[n] = (u32)((v & 1) ? p->u1 : p->u0); w[n + 1] = (u32)((v & 2) ? p->v1 : p->v0); w[n + 2] = v == 0 ? p->uvf : 0; w[n + 3] = 0; n += 4;
+            w[n] = (u32)((v & 1) ? p->x1 : p->x0); w[n + 1] = (u32)((v & 2) ? p->y1 : p->y0); w[n + 2] = p->z; w[n + 3] = 0; n += 4;
+        }
+    }
+    w[n++] = 0; w[n++] = 0; w[n++] = 0x10000000u; w[n++] = 0x6c0380f0u;
+    q2((uint8_t *)(w + n), 0x1000000000000002ull, 14); n += 4;
+    q2((uint8_t *)(w + n), h->test, 0x47); n += 4;
+    q2((uint8_t *)(w + n), h->alpha, 0x42); n += 4;
+    w[n++] = 0; w[n++] = 0; w[n++] = 0x10000000u; w[n++] = 0x14000000u | (0xa10u >> 3);
+    ff12_gfx_src_delta = 0;
+    ff12_vif1_data((const uint8_t *)w, n);
+}
+
+void ff12_vif_frame_chk(uint64_t frame);
+void ff12_uin_do(const void *rec, uint32_t nb, uint64_t frame)
+{
+    ff12_vif_frame_chk(frame);
+    static uint8_t pk[16384] __attribute__((aligned(64)));
+    const uint8_t *p = (const uint8_t *)rec, *e = p + nb;
+    while (p + 16 <= e) {
+        u32 hd[4];
+        memcpy(hd, p, 16);
+        const uint8_t *d = p + 16;
+        p = d + ((hd[1] + 15) & ~15u);
+        if (hd[0] == UI_SPR) {
+            const UHead *h = (const UHead *)d;
+            const USpr *s = (const USpr *)(d + sizeof(UHead));
+            if ((un_mode & 4) && ff12_vif1_a10_ok()) {
+                u32 nq = expand(h, s, pk);
+                ff12_vif1_uin_mscal();
+                if (!(un_mode & 8)) ff12_vif1_uin_kick(pk, 0);   /* (bit 3: DEBUG bound - the batches not drawn) */
+                (void)nq;
+                un_st[8]++;
+            } else {
+                if (un_mode & 4) un_st[10]++;
+                run_vifcodes(h, s);
+                un_st[9]++;
+            }
+        } else if (hd[0] == UI_VIF) {              /* (the chunk's VIF words through the interpreter, as its DMA would) */
+            ff12_gfx_src_delta = 0;
+            ff12_vif1_data(d, hd[1] >> 2);
+        } else if (hd[0] == UI_DIRECT) {
+            ff12_direct_buf = d; ff12_direct_src = NULL;
+            ff12_to_gif(2, d, hd[1] >> 4);
+            ff12_direct_buf = ff12_direct_src = NULL;
+        }
+    }
+}
+
+#ifndef HLE_VITA
+/* host check: the a10 program's XGKICK (ff12_vif1.c) against the expansion; 1 = compared */
+static int gs_bits_eq(const uint8_t *a, const uint8_t *b, int kind)   /* kind: 0 tag / A+D, 1 RGBAQ, 3 UV, 4 XYZF2 */
+{
+    u32 x[4], y[4];
+    memcpy(x, a, 16); memcpy(y, b, 16);
+    switch (kind) {
+    case 1: for (int l = 0; l < 4; l++) if ((x[l] & 255) != (y[l] & 255)) return 0; return 1;
+    case 3: return (x[0] & 0x3FFF) == (y[0] & 0x3FFF) && (x[1] & 0x3FFF) == (y[1] & 0x3FFF);
+    case 4: return (x[0] & 0xFFFF) == (y[0] & 0xFFFF) && (x[1] & 0xFFFF) == (y[1] & 0xFFFF) && ((x[2] >> 4) & 0xFFFFFF) == ((y[2] >> 4) & 0xFFFFFF) &&
+                   ((x[3] >> 4) & 0xFF) == ((y[3] >> 4) & 0xFF) && ((x[3] >> 15) & 1) == ((y[3] >> 15) & 1);
+    case 14: return x[0] == y[0] && x[1] == y[1] && (x[2] & 0xFF) == (y[2] & 0xFF);
+    default: return x[0] == y[0] && x[1] == y[1] && x[2] == y[2] && x[3] == y[3];
+    }
+}
+int ff12_uin_check_kick(const uint8_t *vu, uint32_t qw, uint32_t entry)
+{
+    if (!chk_armed || entry != 0xa10) return 0;
+    chk_armed = 0;
+    un_st[11]++;
+    /* walk the expected packet's tags; compare each quadword by what it is */
+    u32 q = 0, bad = 0, badq = 0;
+    while (q < chk_qw) {
+        u64 lo, hi;
+        memcpy(&lo, chk_pk + 16 * q, 8); memcpy(&hi, chk_pk + 16 * q + 8, 8);
+        if (!gs_bits_eq(chk_pk + 16 * q, vu + 16 * ((qw + q) & 0x3FF), 0)) { if (!bad) badq = q; bad++; }
+        q++;
+        u32 nloop = (u32)(lo & 0x7FFF), nreg = (u32)(lo >> 60) & 15;
+        if (!nreg) nreg = 16;
+        for (u32 l = 0; l < nloop; l++)
+            for (u32 r = 0; r < nreg; r++, q++) {
+                int kind = (int)((hi >> (4 * r)) & 15);
+                if (!gs_bits_eq(chk_pk + 16 * q, vu + 16 * ((qw + q) & 0x3FF), kind)) { if (!bad) badq = q; bad++; }
+            }
+    }
+    if (bad) {
+        un_st[12]++;
+        static int said;
+        if (said++ < 12) {
+            LOG("UINAT CHECK f%llu: %u quadwords differ, the first at %u of %u:\n", (unsigned long long)hle_frame, bad, badq, chk_qw);
+            for (u32 k = badq > 2 ? badq - 2 : 0; k < badq + 3 && k < chk_qw; k++) {
+                u32 x[4], y[4];
+                memcpy(x, chk_pk + 16 * k, 16); memcpy(y, vu + 16 * ((qw + k) & 0x3FF), 16);
+                LOG("UINAT CHECK   q%u want %08x %08x %08x %08x got %08x %08x %08x %08x\n", k, x[0], x[1], x[2], x[3], y[0], y[1], y[2], y[3]);
+            }
+        }
+    }
+    return 1;
+}
+#endif
+
+void ff12_uinat_report(void)
+{
+    if (!un_mode) return;
+    static uint64_t said;
+    if (hle_frame / 600 == said) return;
+    said = hle_frame / 600;
+    LOG("UINAT f%llu: batches %llu (sprites %llu, empty %llu), DIRECT chunks %llu, records %llu; left to the original: "
+        "module inactive %llu, other context %llu, too long %llu; VIF1: expanded %llu, VIF codes %llu (program not at "
+        "a10 %llu); check: kicks %llu, bad %llu, missing %llu\n", (unsigned long long)hle_frame,
+        (unsigned long long)un_st[0], (unsigned long long)un_st[1], (unsigned long long)un_st[7], (unsigned long long)un_st[2],
+        (unsigned long long)un_st[3], (unsigned long long)un_st[4], (unsigned long long)un_st[5], (unsigned long long)un_st[6],
+        (unsigned long long)un_st[8], (unsigned long long)un_st[9], (unsigned long long)un_st[10], (unsigned long long)un_st[11],
+        (unsigned long long)un_st[12], (unsigned long long)un_st[13]);
+#ifndef HLE_VITA
+    LOG("UINAT f%llu: host CPU ms: node walk %.1f (sprite lists inside it %.1f)\n", (unsigned long long)hle_frame, un_t[0] / 1e6, un_t[1] / 1e6);
+    memset(un_t, 0, sizeof un_t);
+#endif
+    LOG("UINAT f%llu: 2D nodes drawn %llu; bit 6: chunks taken %llu (%llu qw), left to the kick %llu\n", (unsigned long long)hle_frame,
+        (unsigned long long)un_nodes, (unsigned long long)un_vc[0], (unsigned long long)un_vc[1], (unsigned long long)un_vc[2]);
+    LOG("UINAT f%llu: sprite-list items by type: 2 %llu, 4 %llu, 5 %llu, 7 %llu, 9 %llu, other %llu\n", (unsigned long long)hle_frame,
+        (unsigned long long)un_ty[2], (unsigned long long)un_ty[4], (unsigned long long)un_ty[5], (unsigned long long)un_ty[7],
+        (unsigned long long)un_ty[9], (unsigned long long)(un_ty[0] + un_ty[1] + un_ty[3] + un_ty[6] + un_ty[8] + un_ty[10] + un_ty[11] + un_ty[12] + un_ty[13] + un_ty[14] + un_ty[15]));
+}
+
+/* pass-through hooks (observation points for the next steps) */
+#define PASS(n) void GUEST_FN(n)(R5900Ctx *c); HLE_FN(n) { GUEST_FN(n)(c); }
+void GUEST_FN(ff12_uin_node)(R5900Ctx *c);
+HLE_FN(ff12_uin_node)
+{
+    un_nodes++;
+#ifndef HLE_VITA
+    uint64_t t0 = un_depth++ ? 0 : un_tns();
+    GUEST_FN(ff12_uin_node)(c);
+    if (!--un_depth) un_t[0] += un_tns() - t0;
+#else
+    GUEST_FN(ff12_uin_node)(c);
+#endif
+}
+PASS(ff12_uin_k800)
+PASS(ff12_uin_k8c8)
+PASS(ff12_uin_kdb38)
+PASS(ff12_uin_kc38)
+PASS(ff12_uin_kb9b0)
+PASS(ff12_uin_k5c28)
+PASS(ff12_uin_kdf78)

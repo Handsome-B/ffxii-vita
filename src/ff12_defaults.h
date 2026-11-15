@@ -22,6 +22,10 @@
                                      2026-11-14: its poll thread (priority 0x40, core 2) took ~4.5 % of the GS thread's core;
                                      device g13 fight f7500-10500 60.6 -> 63.3 % (3+3), shot identical. Profile / base runs that
                                      need GPU numbers pass --gpubusy 1 */
+#ifdef HLE_VITA
+#define FF12_DEF_UINAT       87    /* --uinat (2026-11-15: 2D sprite lists, scissors, gauges native; CNT-only UI chunks as records;
+                                     device 3 rounds g13 f7500-10500 61.4 -> 63.3 %, g9 f9000-13000 49.5 -> 50.6 %; 8 shots identical; needs trans_v5ks_uinat) */
+#endif
 #define FF12_DEF_GSTHREAD     2    /* --gsthread */
 #define FF12_DEF_LAZYWT       1    /* --lazywt       FF12_LAZYWT */
 #define FF12_DEF_TEXPOOL      1    /* --texpool      FF12_TEXPOOL */

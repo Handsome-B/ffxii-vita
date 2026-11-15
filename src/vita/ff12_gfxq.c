@@ -45,7 +45,8 @@
 extern int ff12_gq_ahead;                          /* --gqahead N (pack_main.c; default 2) */
 #define GQ_AHEAD ff12_gq_ahead                     /* presents the game may queue before it waits */
 enum { R_WRAP, R_DATA, R_TAG, R_PRESENT, R_GIF, R_PATH1, R_NVS, R_FRAME, R_NVS2, R_BATCH, R_GIFREF, R_B2, R_STORE, R_CENV,
-       R_CENV2, R_E4, R_SWEEP, R_SWEEP1, R_DREF, R_DCHK, R_P1C };
+       R_CENV2, R_E4, R_SWEEP, R_SWEEP1, R_DREF, R_DCHK, R_P1C, R_UIN };
+/* R_UIN (ring 1, --uinat): the 2D module's native items (ff12_uinat.c), for the VIF1 side in DMA order */
 /* R_P1C (ring 2, --ring2): a PATH1 packet with its vertex-triple tags compact (ff12_gs.c gs_p1c_pack) */
 /* R_DREF (ring 1, --dmaimg): a data transfer by reference - b the data's EE address, then 16 bytes {bytes, serial};
    R_DCHK: the same with the copy after those 16 bytes (--dmaimg 2 / --dmaimgverify: compared with EE memory, the copy
@@ -521,6 +522,7 @@ FF12_HOT static int vif_main(SceSize args, void *argp)
         case R_SWEEP1: sweep1_do(r->a, (const uint8_t *)(r + 1), r->nb, r->frame); break;
         case R_DREF: case R_DCHK: run_dref(r->kind, r->a, r->b, r->frame, (const uint8_t *)(r + 1)); break;
         case R_CENV: ff12_prod_v = (uint8_t)(r->a >> 16); ff12_cenv_do(r + 1, r->nb, r->frame); break;
+        case R_UIN: { void ff12_uin_do(const void *rec, uint32_t nb, uint64_t frame); ff12_prod_v = (uint8_t)(r->a >> 16); ff12_uin_do(r + 1, r->nb, r->frame); break; }
         case R_PRESENT:
             if (ff12_v1p_act) ff12_v1p_switch(V1P_FRAME);
             if (ff12_b2_live) ff12_b2_sync();      /* --b2: the queued batch before the present */
@@ -544,6 +546,7 @@ FF12_HOT static int vif_main(SceSize args, void *argp)
                 else if (it->kind == R_SWEEP1) sweep1_do(it->a, d, it->nb, it->frame);
                 else if (it->kind == R_DREF || it->kind == R_DCHK) run_dref(it->kind, it->a, it->b, it->frame, d);
                 else if (it->kind == R_CENV) { ff12_prod_v = (uint8_t)(it->a >> 16); ff12_cenv_do(d, it->nb, it->frame); }
+                else if (it->kind == R_UIN) { void ff12_uin_do(const void *rec, uint32_t nb, uint64_t frame); ff12_prod_v = (uint8_t)(it->a >> 16); ff12_uin_do(d, it->nb, it->frame); }
                 else {                             /* (the data's EE address, as R_DATA's: the --intake 2 key) */
                     extern ptrdiff_t ff12_gfx_src_delta;
                     ff12_gfx_src_delta = (ptrdiff_t)((intptr_t)it->b - (intptr_t)d);
@@ -592,9 +595,9 @@ static void gs_do(uint32_t kind, uint32_t a, uint32_t nb, uint64_t b, uint64_t f
         break;
     }
     case R_SWEEP: { GZ_SCOPE(rec_direct); gs_gif_sweep(d, (const uint64_t *)(const void *)(d + 112), (nb - 112) / 16); break; }
-    case R_PATH1: { GZ_SCOPE(rec_path1); extern int gs_ui_kick, gs_hud; gs_ui_kick = (int)(a & 1); gs_hud = (int)(a >> 1) & 1;
+    case R_PATH1: { GZ_SCOPE(rec_path1); extern int gs_ui_kick, gs_hud; gs_ui_kick = (int)(a & 1); gs_hud = (int)(a >> 1) & 3;
                     gs_path1_kick(d, 0); gs_ui_kick = 0; gs_hud = 0; break; }   /* (a: bit 0 --uinative, 1 --hudcut's H) */
-    case R_P1C: { GZ_SCOPE(rec_path1); extern int gs_hud; gs_hud = (int)(a >> 1) & 1; gs_path1_kick_c(d, nb); gs_hud = 0; break; }
+    case R_P1C: { GZ_SCOPE(rec_path1); extern int gs_hud; gs_hud = (int)(a >> 1) & 3; gs_path1_kick_c(d, nb); gs_hud = 0; break; }
     case R_NVS: { GZ_SCOPE(rec_native); gs_native_vs(b, d, d + sizeof(BeNative), (int)a); break; }
     case R_NVS2: {                                 /* BeNative2, a vertices, then the indices (the rest) */
         GZ_SCOPE(rec_native);
@@ -973,6 +976,19 @@ int ff12_gfxq_cenv(const void *rec, uint32_t nb)
     if (bd) { memcpy(bd, rec, nb); return 1; }
     Rec *r = q_reserve(&q1, rec_bytes(nb));
     r->kind = R_CENV; r->a = (uint32_t)ff12_prod_g << 16; r->nb = nb; r->frame = hle_frame; r->b = 0;
+    memcpy(r + 1, rec, nb);
+    q_publish(&q1, rec_bytes(nb));
+    return 1;
+}
+
+/* --uinat: the 2D module's items for the VIF1 side, behind the transfers before it; 1 = queued */
+int ff12_gfxq_uin(const void *rec, uint32_t nb)
+{
+    if (!ff12_gfxq_on || !started) return 0;
+    uint8_t *bd = bat_item(&q1, &b1, R_UIN, (uint32_t)ff12_prod_g << 16, nb, 0, hle_frame);
+    if (bd) { memcpy(bd, rec, nb); return 1; }
+    Rec *r = q_reserve(&q1, rec_bytes(nb));
+    r->kind = R_UIN; r->a = (uint32_t)ff12_prod_g << 16; r->nb = nb; r->frame = hle_frame; r->b = 0;
     memcpy(r + 1, rec, nb);
     q_publish(&q1, rec_bytes(nb));
     return 1;

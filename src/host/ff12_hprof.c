@@ -25,13 +25,16 @@ static uint64_t win_lo[16], win_hi[16];
 static int nwin;
 extern uint64_t hle_frame;
 extern volatile uint8_t ff12_eep_sub;
-static int hp_zone = -1;                           /* (FF12_HPROF_ZONE=n: only samples inside eeprof zone n) */
+static int hp_zone = -1;
+static int hp_prod = -1;                          /* (hudc FF12_HPROF_PROD=n: only samples while producer n runs, ff12_prod.h) */
+extern volatile uint8_t ff12_prod_g;                           /* (FF12_HPROF_ZONE=n: only samples inside eeprof zone n) */
 
 static void hp_sig(int s, siginfo_t *si, void *uc)
 {
     (void)s; (void)si;
     int w = 0;
     if (hp_zone >= 0 && ff12_eep_sub != hp_zone) return;
+    if (hp_prod >= 0 && ff12_prod_g != hp_prod) return;
     if (nwin) {
         const uint64_t f = hle_frame;
         for (w = 0; w < nwin; w++) if (f >= win_lo[w] && f < win_hi[w]) break;
@@ -70,6 +73,7 @@ void ff12_hprof_start(void)
     hp = malloc(sizeof *hp * HP_MAX);
     if (!hp) return;
     { const char *z = getenv("FF12_HPROF_ZONE"); if (z) hp_zone = atoi(z); }
+    { const char *z = getenv("FF12_HPROF_PROD"); if (z) hp_prod = atoi(z); }
     const char *wv = getenv("FF12_HPROF_WIN");
     for (const char *q = wv; q && *q && nwin < 16;) {
         char *e1, *e2;

@@ -161,6 +161,20 @@ HOOK(001a01d0, ff12_c_charobj)                      /* one render object (obj, a
 HOOK(0019e198, ff12_c_charbuild)                    /* character builder (obj, obj, root, rec, bones, t1, pass) */
 HOOK(00325040, ff12_ui_stage)                       /* the UI stage (from fn_001808f0): --uicache */
 HOOK(002c9a80, ff12_fx_draw)                        /* an effect's draw: --uicache */
+/* ---- uinat (work/uinat/UINAT.md): the 2D module's draw leaves (src/ff12_uinat.c); pass-throughs with --uinat 0 */
+HOOK(0032cd68, ff12_uin_sbeg)                       /* sprite batch begin (ctx, state, strip): header, VU1 entry a10 */
+HOOK(0032d430, ff12_uin_spr)                        /* one sprite (ctx, state, tex, colours, rect, x, y, w; h, flags) */
+HOOK(0032cea8, ff12_uin_send)                       /* sprite batch end (ctx, state): TEST / ALPHA, MSCAL a10, kick */
+HOOK(00328b10, ff12_uin_direct)                     /* a DIRECT A+D chunk kicked (ctx, gif tag?): the 2D scissors */
+HOOK(00330f48, ff12_uin_slist)                      /* a node's sprite list (list, state) */
+HOOK(003335e0, ff12_uin_node)                       /* a 2D node's draw (node, matrix) */
+HOOK(0032b7d0, ff12_uin_k800)                       /* other 2D batch kinds (VU1 entries 800 / 8c8 / c38 / d50 / 1a00 ...) */
+HOOK(0032c2f8, ff12_uin_k8c8)
+HOOK(0032db38, ff12_uin_kdb38)
+HOOK(0032df08, ff12_uin_kc38)
+HOOK(0033b9b0, ff12_uin_kb9b0)
+HOOK(00335c28, ff12_uin_k5c28)
+HOOK(0033df78, ff12_uin_kdf78)
 HOOK(0026c7b0, ff12_c_texbind)                      /* env texture bind (desc, variant, ctx, out, cache) */
 HOOK(0025d518, ff12_c_kick)                         /* the packet kick: every builder's scratchpad chunk */
 HOOK(00266c98, ff12_c_kickroom)                     /* fn_00266b78's MFIFO room check, just before D8_CHCR: --cchar3b */
