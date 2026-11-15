@@ -956,19 +956,44 @@ static void nc_chain(u32 tag, int which)
 static struct { u32 sk, stp; int kind; } nc_kt[64];
 static int nc_ktn;
 int ff12_native2_setup_ok(const uint8_t *micro);
+/* an unknown image's name for play logs: its chains' tags and a hash of micro memory as they leave it (16 KB) */
+static void nc_unk_log(u32 sk, u32 stp, const char *why)
+{
+    static struct { u32 sk, stp, gen; uint64_t h; } seen[64];
+    static int ns;
+    for (int k = 0; k < ns; k++) if (seen[k].sk == sk && seen[k].stp == stp && seen[k].gen == ff12_vif1_mgen) return;
+    if (ns >= 64) return;
+    uint64_t h = whash(ff12_vif1_micro(), 16384, 0xCBF29CE484222325ull);   /* (once per pair and micro memory state) */
+    for (int k = 0; k < ns; k++) if (seen[k].sk == sk && seen[k].stp == stp && seen[k].h == h) { seen[k].gen = ff12_vif1_mgen; return; }
+    seen[ns].sk = sk; seen[ns].stp = stp; seen[ns].gen = ff12_vif1_mgen; seen[ns].h = h; ns++;
+    LOG("NCOBJ f%llu: unknown image (run as VIF codes): skin %08x strip %08x, micro memory hash %016llx (%s)\n",
+        (unsigned long long)hle_frame, sk, stp, (unsigned long long)h, why);
+}
 static int nc_kind(u32 sk, u32 stp)
 {
     static u32 su_gen = ~0u;
     static int su_ok;
     if (su_gen != ff12_vif1_mgen) { su_gen = ff12_vif1_mgen; su_ok = ff12_native2_setup_ok(ff12_vif1_micro()); }
-    if (!su_ok) return 0;
+    if (!su_ok) { nc_unk_log(sk, stp, "setup module not render mode 2's"); return 0; }
     for (int k = 0; k < nc_ktn; k++) if (nc_kt[k].sk == sk && nc_kt[k].stp == stp) return nc_kt[k].kind;
     int v = ff12_native2_kind(ff12_vif1_micro(), 1);   /* (the chains are in micro memory now: nc_chain ran) */
     if (nc_ktn < 64) { nc_kt[nc_ktn].sk = sk; nc_kt[nc_ktn].stp = stp; nc_kt[nc_ktn].kind = v; nc_ktn++; }
     static unsigned nl;
     if (nl++ < 32) LOG("NCOBJ: chains skin %08x strip %08x: render mode 2 kind %d (%d matrices%s%s)\n", sk, stp, v, v & 15,
                        v & 16 ? ", culling" : "", v & 32 ? ", renormalising" : "");
+    if (!v) nc_unk_log(sk, stp, "no render mode 2 image");
     return v;
+}
+/* --ncunkt N (DEBUG, default 0; host FF12_NCUNKT; changes the picture and the speed): the unknown-image path forced for
+   images the records know, on both sides as for a real unknown image (the VIF1 side runs the batch as VIF codes,
+   nc_unknown; the game thread's nc_gkind says 0): 1 every batch, else only the batches whose skin chain tag is N (e.g.
+   0x4f0570). The repro of the Viera village cutscene's noise-textured characters (2026-11-14) */
+int ff12_ncunkt_opt = -1;
+int ff12_ncunkt_hit(uint32_t sk)
+{
+    if (ff12_ncunkt_opt < 0) { const char *e = getenv("FF12_NCUNKT"); ff12_ncunkt_opt = e ? (int)strtoul(e, NULL, 0) : 0;
+                               if (ff12_ncunkt_opt) LOG("NCOBJ: --ncunkt 0x%x (DEBUG: known images run as VIF codes)\n", ff12_ncunkt_opt); }
+    return ff12_ncunkt_opt && (ff12_ncunkt_opt == 1 || (uint32_t)ff12_ncunkt_opt == sk);
 }
 
 /* a chunk's bytes run through its VIF codes on a scratch copy of VU1 data memory (VU 75-77 the batch's) and decoded */
@@ -1317,6 +1342,7 @@ static void nc_bat(const NcBat *b, const uint16_t *ix, u32 nix)
     ff12_vif1_nc_regs(vr);
     vr[0] = 4; vr[1] = 4;                          /* (the matrices' STCYCL 4/4: the chunk's codes run from it) */
     int kind = b->msc ? nc_kind(b->sk, b->stp) : 0;
+    if (kind && ff12_ncunkt_opt && ff12_ncunkt_hit(b->sk)) kind = 0;   /* (--ncunkt: debug) */
 #ifndef HLE_VITA
     { static int dbg = -1; if (dbg < 0) dbg = getenv("FF12_NCDBG") ? atoi(getenv("FF12_NCDBG")) : 0;
       if ((dbg & 4) && kind == 1) kind = 0; }      /* (debug: rigid batches as an image the record does not know) */

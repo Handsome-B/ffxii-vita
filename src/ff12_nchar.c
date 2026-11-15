@@ -171,7 +171,7 @@ int ff12_nchar_mode(void)
 
 /* ------------------------------------------------------------------ counters */
 enum { N_CALLS, N_NATIVE, N_FB_C8, N_FB_ANIM, N_FB_STATE, N_BATCH, N_QW, N_TEX, N_CLUT, N_HALFQW, N_KICKS,
-       N_CHK, N_CHK_OK, N_CHK_CHAIN, N_CHK_SIDE, N_CHK_SKIP, N_BE, N_GBE, N_GMMIO, N_GVT, N_GKICK, N_PBE, N_EXTRA, N_EXTRAQW, N_DEFER, N_NTX, N_NTX_KEPT, N_NTX_CUTQW, N_NTX_PROBE, N_NTX_BADKEY, N_N };
+       N_CHK, N_CHK_OK, N_CHK_CHAIN, N_CHK_SIDE, N_CHK_SKIP, N_BE, N_GBE, N_GMMIO, N_GVT, N_GKICK, N_PBE, N_EXTRA, N_EXTRAQW, N_DEFER, N_NTX, N_NTX_KEPT, N_NTX_CUTQW, N_NTX_PROBE, N_NTX_BADKEY, N_NTX_UNKOBJ, N_N };
 static u64 nc[N_N];
 FF12_FB(fbc8, "nchar: left to original (extra chain)", nc[N_FB_C8])
 FF12_FB(fbanim, "nchar: left to original (animated CLUT)", nc[N_FB_ANIM])
@@ -308,6 +308,11 @@ static void nb_d868(u32 obj, u32 s4, u32 pair, u32 pass)
 
 /* ------------------------------------------------------------------ fn_0019dc40: the material (ALPHA, CLAMP, VU 70-71) */
 static u32 dcare[4096], ndc;                     /* chain quadwords whose upper 8 bytes are stale stack (check) */
+/* --nchartex with --nchar 3: the TEX0 quadwords whose CLD was cleared (their place in the chain and the words as the
+   builder made them), put back when the object keeps its uploads (nt_cut_end) */
+#define CS_MAX 4096
+static u32 cs_pos[CS_MAX], cs_n;
+static u64 cs_lo[CS_MAX], cs_hi[CS_MAX];
 static u32 dc_loc;                                 /* its frame's two TEX0 words on the guest stack (read uninitialised
                                                       when the material names no texture: kept in guest memory) */
 static void nb_dc40(u32 m, u32 nib, u32 tex0, u32 pass)
@@ -348,9 +353,11 @@ static void nb_dc40(u32 m, u32 nib, u32 tex0, u32 pass)
     if (cnt < 2 && ndc < 4096) dcare[ndc++] = vn;   /* (the second word: stale stack, unused - check masks it) */
     {
         u64 lo = gd(dc_loc), hi = gd(dc_loc + 8);
-        if (nt_bn) {                               /* (--nchartex: a native texture's TEX0 without its CLUT load) */
+        if (nt_bn && cs_n < CS_MAX) {              /* (--nchartex: a native texture's TEX0 without its CLUT load) */
+            u64 l0 = lo, h0 = hi;
             if (nt_find(lo)) lo = TEX0_KEY(lo);
             if (cnt >= 2 && nt_find(hi)) hi = TEX0_KEY(hi);
+            if (lo != l0 || hi != h0) { cs_pos[cs_n] = vn; cs_lo[cs_n] = l0; cs_hi[cs_n] = h0; cs_n++; }
         }
         q2(lo, hi); adv(16);
     }
@@ -384,6 +391,37 @@ uint32_t ff12_cenv_tex_char(uint32_t pix, uint32_t clut, int psm, int w, int h, 
 static u32 tx_pix[256], tx_r0[256], tx_r1[256], cl_src[256], cl_bytes[256], cl_r0[256], cl_r1[256];
 static uint16_t tx_w[256], tx_h[256];
 static uint8_t tx_dpsm[256], tx_on[256], tx_keep[256], tx_nat[256], cl_on[256], cl_keep[256], cl_nat[256];
+/* --nchartex's cut of the uploads no native draw needs: with --nchar 3 decided at the draw list's end (nt_cut_end), when
+   the batches' images are known - a batch whose image the record does not draw runs as VIF codes on the VIF1 side
+   (ff12_cchar.c nc_unknown) and its draws read GS memory: that object keeps every upload and CLUT load (the Viera
+   village cutscene's noise-textured characters, 2026-11-14) */
+static uint8_t *nt_drop;
+static u32 nt_dcap, nt_dat, nt_dpend;
+static int nc_gkind(u32 sk, u32 stp);
+static void nt_cut_end(void)
+{
+    nt_dpend = 0;
+    for (u32 i = 0; i < nbm; i++)
+        if (bmk[i].msc && !nc_gkind(bmk[i].sk, bmk[i].stp)) {
+            for (u32 k = 0; k < cs_n; k++) {       /* (the CLUT loads back: the TEX0 words as the builder made them) */
+                uint8_t *p = vq + 16u * cs_pos[k];
+                memcpy(p, &cs_lo[k], 8);
+                memcpy(p + 8, &cs_hi[k], 8);
+            }
+            nc[N_NTX_UNKOBJ]++;
+            return;
+        }
+    u32 w = 0;
+    for (u32 r = 0; r < vn; r++) {
+        if (r < nt_dat && nt_drop[r]) { nc[N_NTX_CUTQW]++; continue; }
+        if (w != r) memcpy(vq + 16u * w, vq + 16u * r, 16);
+        w++;
+    }
+    u32 d = vn - w;                                /* (every place noted since lies after the cut quadwords) */
+    vn = w;
+    for (u32 i = 0; i < nbm; i++) { bmk[i].q0 -= d; bmk[i].q1 -= d; }
+    for (u32 k = 0; k < ndc; k++) if (dcare[k] >= nt_dat) dcare[k] -= d;
+}
 /* 0: left to the original (nothing done); 1: done (vq / vn: the chain) */
 static int nb_run(const NbArgs *A, u32 spb)
 {
@@ -391,6 +429,8 @@ static int nb_run(const NbArgs *A, u32 spb)
     int ntx = nchartex() > 0 && count_be;          /* (replace only) */
     nt_bn = 0;
     nt_cur_key = 0;
+    nt_dpend = 0;
+    cs_n = 0;
     const u32 obj = A->obj, obj2 = A->obj2, root = A->root, rec = A->rec, bones = A->bones, t1 = A->t1 & 1,
               pass = A->pass;
     vn = 0;
@@ -635,16 +675,16 @@ static int nb_run(const NbArgs *A, u32 spb)
             }
         }
         if (ntx) {                                 /* (--nchartex: the uploads no draw of this object needs) */
-            static uint8_t *drop;
-            static u32 dcap;
-            if (vn > dcap) { dcap = vn + 4096; drop = realloc(drop, dcap); if (!drop) abort(); }
+            if (vn > nt_dcap) { nt_dcap = vn + 4096; nt_drop = realloc(nt_drop, nt_dcap); if (!nt_drop) abort(); }
+            uint8_t *drop = nt_drop;
             memset(drop, 0, vn);
             u32 any = 0;
             for (u32 k = 0; k < 256; k++) {
                 if (tx_on[k] && !tx_keep[k] && tx_r0[k] < tx_r1[k] && tx_r1[k] <= vn) { memset(drop + tx_r0[k], 1, tx_r1[k] - tx_r0[k]); any = 1; }
                 if (cl_on[k] && !cl_keep[k] && cl_r0[k] < cl_r1[k] && cl_r1[k] <= vn) { memset(drop + cl_r0[k], 1, cl_r1[k] - cl_r0[k]); any = 1; }
             }
-            if (any) {
+            if (any && nc_mark) { nt_dpend = 1; nt_dat = vn; }   /* (--nchar 3: cut at the draw list's end, nt_cut_end) */
+            else if (any) {
                 u32 w = 0;
                 for (u32 r = 0; r < vn; r++) {
                     if (drop[r]) { nc[N_NTX_CUTQW]++; continue; }
@@ -786,6 +826,7 @@ tail:
     q4(0x8000, 0, 0, 0); adv(16);
     q4(0x13000000u, 0, 0, 0); adv(16);
     h_kicks++;                                     /* (the builder's own final kick) */
+    if (nt_dpend) nt_cut_end();
 restore:
     if (caster) {
         u64 f = gd(obj + 0x200);
@@ -976,8 +1017,16 @@ static GtEnt *gt_get(u32 addr, u32 qwc, int *def)
     gst[0]++;
     return e;
 }
-/* render mode 2's kind of the micro memory the chains make (no setup check: VIF1's) */
+/* render mode 2's kind of the micro memory the chains make (no setup check: VIF1's); --ncunkt (ff12_cchar.c): 0 */
+static int nc_gkind_(u32 sk, u32 stp);
+extern int ff12_ncunkt_opt;
+int ff12_ncunkt_hit(uint32_t sk);
 static int nc_gkind(u32 sk, u32 stp)
+{
+    int v = nc_gkind_(sk, stp);
+    return v && ff12_ncunkt_opt && ff12_ncunkt_hit(sk) ? 0 : v;
+}
+static int nc_gkind_(u32 sk, u32 stp)
 {
     static struct { u32 sk, stp; int kind; } kt[64];
     static int ktn;
@@ -1441,14 +1490,14 @@ void ff12_nchar_stats(void)
     { void ff12_cchar3b_kinds_log(void); ff12_cchar3b_kinds_log(); }
     LOG("NCHAR f%llu: builder calls %llu, native %llu (left to the original: extra chain %llu, animated CLUT %llu, "
         "state %llu); batches %llu, textures %llu, CLUTs %llu, chain qw %llu (+%llu from the half), kicks saved %llu, "
-        "back-edges %llu; extra chains %llu (%llu qw); light kicks deferred %llu; native textures: items %llu (kept GS's %llu), upload qw cut %llu; model keys: probes %llu, bad %llu (VIF1 side: good %llu, bad %llu)\n",
+        "back-edges %llu; extra chains %llu (%llu qw); light kicks deferred %llu; native textures: items %llu (kept GS's %llu), upload qw cut %llu, objects with an unknown image (uploads kept) %llu; model keys: probes %llu, bad %llu (VIF1 side: good %llu, bad %llu)\n",
         (unsigned long long)hle_frame, (unsigned long long)nc[N_CALLS], (unsigned long long)nc[N_NATIVE],
         (unsigned long long)nc[N_FB_C8], (unsigned long long)nc[N_FB_ANIM], (unsigned long long)nc[N_FB_STATE],
         (unsigned long long)nc[N_BATCH], (unsigned long long)nc[N_TEX], (unsigned long long)nc[N_CLUT],
         (unsigned long long)nc[N_QW], (unsigned long long)nc[N_HALFQW], (unsigned long long)nc[N_KICKS],
         (unsigned long long)nc[N_BE], (unsigned long long)nc[N_EXTRA], (unsigned long long)nc[N_EXTRAQW],
         (unsigned long long)nc[N_DEFER], (unsigned long long)nc[N_NTX], (unsigned long long)nc[N_NTX_KEPT],
-        (unsigned long long)nc[N_NTX_CUTQW], (unsigned long long)nc[N_NTX_PROBE], (unsigned long long)nc[N_NTX_BADKEY],
+        (unsigned long long)nc[N_NTX_CUTQW], (unsigned long long)nc[N_NTX_UNKOBJ], (unsigned long long)nc[N_NTX_PROBE], (unsigned long long)nc[N_NTX_BADKEY],
         (unsigned long long)ff12_nchar_vst[0], (unsigned long long)ff12_nchar_vst[1]);
 #ifndef HLE_VITA
     LOG("NCHAR f%llu: host time: guest helper calls %llu, %.1f ms; texture ids %.1f ms\n", (unsigned long long)hle_frame, (unsigned long long)n_gcall, t_gcall / 1e6, t_tex / 1e6);

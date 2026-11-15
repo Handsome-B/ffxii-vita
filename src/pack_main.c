@@ -1781,6 +1781,8 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     if (!strcmp(argv[*i], "--gspath") && *i + 1 < argc) { extern int ff12_gspath; ff12_gspath = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--ring2") && *i + 1 < argc) { ff12_ring2 = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--ncunk") && *i + 1 < argc) { extern int ff12_ncunk_opt; ff12_ncunk_opt = atoi(argv[++*i]); return 1; }
+    /* --ncunkt N (DEBUG, default 0): known character images forced onto the unknown-image path (ff12_cchar.c) */
+    if (!strcmp(argv[*i], "--ncunkt") && *i + 1 < argc) { extern int ff12_ncunkt_opt; ff12_ncunkt_opt = (int)strtoul(argv[++*i], NULL, 0); return 1; }
     if (!strcmp(argv[*i], "--nfx") && *i + 1 < argc) { extern int ff12_nfx_opt; ff12_nfx_opt = atoi(argv[++*i]); return 1; }
     /* --v1bench N / --v1benchmask M / --v1benchfrom F (debug, vu1split): VU1 program forms timed in game (ff12_v1bench.c) */
     if (!strcmp(argv[*i], "--v1bench") && *i + 1 < argc) { extern int ff12_v1bench_opt; ff12_v1bench_opt = atoi(argv[++*i]); return 1; }
