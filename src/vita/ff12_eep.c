@@ -21,8 +21,14 @@ static const uint32_t ROOTS[] = {
 
 #define EEP_CH 12                                  /* [0] the loop now (0: none), [1] r31 (0: not a return address),
                                                       [2..] the guest stack's return addresses */
-typedef struct { uint32_t a[EEP_CH]; uint8_t zone, wait, tid, intr, sub, prod; int16_t sysno; uint16_t zraw; uint32_t key; } Smp;
-#define EEP_MAX 16384
+/* (gthread) core prepare_gen --fntag (FNTAG=1 builds): the shadow stack of the translated functions running now
+   (hle_fnmap.c); entries are function starts, 0x8xxxxxxx = a hooked function's C code (the call of a hook) */
+extern volatile uint32_t hle_ft_sp __attribute__((weak));
+extern volatile uint32_t hle_ft_stk[1024] __attribute__((weak));
+#define FT_N 10
+typedef struct { uint32_t a[EEP_CH]; uint8_t zone, wait, tid, intr, sub, prod; int16_t sysno; uint16_t zraw; uint32_t key;
+                 uint32_t ft[FT_N]; uint8_t nft; } Smp;
+#define EEP_MAX 32768
 #define POLL_US 10u                                /* a back-edge within this: a loop runs now */
 #define STACK_SCAN 1024u                           /* words */
 
@@ -88,6 +94,19 @@ static void take(void)
     s->zone = (uint8_t)zone_ix(s->zraw);
     s->sub = ff12_eep_sub < EEP_NSUB ? ff12_eep_sub : 0;
     s->prod = ff12_prod_g;                         /* (census2: the hooked builder running, ff12_prod.h) */
+    if (&hle_ft_sp) {                              /* (gthread) --fntag build: the shadow stack, innermost first */
+        uint32_t sp = hle_ft_sp, n = 0;
+        while (n < FT_N && n < sp && n < 1024u) { s->ft[n] = hle_ft_stk[(sp - 1u - n) & 1023u]; n++; }
+        s->nft = (uint8_t)n;
+        HleThread *t = hle_cur;
+        int in_intr = hle_in_intr;
+        R5900Ctx *c = in_intr ? hle_intr_ctx : t ? &t->c : NULL;
+        s->intr = (uint8_t)(in_intr != 0);
+        s->tid = t ? (uint8_t)(t->id < 255 ? t->id : 255) : 255;
+        s->sysno = c && s->zone == 1 ? (int16_t)c->r[3].d[0] : -1;
+        nsmp++;
+        return;
+    }
     volatile uint32_t *bc = (volatile uint32_t *)&hle_backedge_count;
     volatile uint64_t *bs = (volatile uint64_t *)&hle_stat_backedges;
     uint32_t c0 = *bc, s0 = (uint32_t)*bs;
@@ -171,6 +190,133 @@ static void name_of(uint32_t key, char *b, size_t n)
 {
     if (key < K_NAMES) snprintf(b, n, "%s", kname[key]);
     else snprintf(b, n, "fn_%08x", (unsigned)key);
+}
+
+
+/* ------------------------------------------------------------------ (gthread) the --fntag report */
+enum { B_WPRES, B_WRING1, B_WSTORE, B_VIOP, B_VSPU, B_VFRAME, B_VPLAT, B_SYS, B_INTR, B_PACE, B_RPC, B_DISC, B_DMA, B_SUB,
+       B_HOOK, B_GUEST, B_GUESTH, B_NONE, NB };
+static const char *const bname[NB] = {"wait: a present slot", "wait: ring 1 room", "wait: a store", "vblank: IOP runtime",
+    "vblank: SPU2 output", "vblank: frame event", "vblank: platform frame", "hle: syscall", "hle: interrupt handler",
+    "hle: idle pace", "hle: SIF RPC", "hle: disc", "DMA model", "hooked C code in a stage (eep_sub)", "hooked C code (no stage)",
+    "translated", "translated under a hook (a native's guest calls)", "no function"};
+typedef struct { uint32_t key, n, incl, sys, par[3], parn[3]; } Fa;
+#define FA 8192u
+static Fa *fa;
+static Fa *fa_of(uint32_t key)
+{
+    uint32_t h = (key * 2654435761u) >> 19;
+    for (uint32_t i = 0; i < FA; i++, h = (h + 1) & (FA - 1)) {
+        if (fa[h].key == key) return &fa[h];
+        if (!fa[h].key) { fa[h].key = key; return &fa[h]; }
+    }
+    return NULL;
+}
+static int bucket_of(const Smp *s)
+{
+    if (s->wait) return s->wait == EEP_W_PRESENT ? B_WPRES : s->wait == EEP_W_RING1 ? B_WRING1 : B_WSTORE;
+    if (s->zraw == PZ_iopvb) return B_VIOP;
+    if (s->zraw == PZ_iopspu) return B_VSPU;
+    if (s->zraw == PZ_frameev) return B_VFRAME;
+    if (s->zraw == PZ_platfr) return B_VPLAT;
+    switch (s->zone) {
+    case 1: return B_SYS;
+    case 2: return B_INTR;
+    case 3: return B_PACE;
+    case 4: return B_RPC;
+    case 5: return B_DISC;
+    case 6: return B_DMA;
+    }
+    if (!s->nft) return s->sub ? B_SUB : B_NONE;
+    if (s->ft[0] & 0x80000000u) return s->sub ? B_SUB : B_HOOK;   /* (a hook's own C code: by its stage if it set one) */
+    for (int k = 1; k < s->nft; k++) if (s->ft[k] & 0x80000000u) return B_GUESTH;
+    return B_GUEST;
+}
+static void ft_report(double per)
+{
+    if (!fa) fa = calloc(FA, sizeof *fa);
+    if (!fa) return;
+    memset(fa, 0, FA * sizeof *fa);
+    int nb[NB] = {0}, nsub[EEP_NSUB] = {0}, nsubg[EEP_NSUB] = {0}, depth = 0, full = 0;
+    for (int i = 0; i < nsmp; i++) {
+        Smp *s = &smp[i];
+        int b = bucket_of(s);
+        nb[b]++;
+        if (b == B_SUB) nsub[s->sub]++;
+        if ((b == B_GUEST || b == B_GUESTH) && s->sub) nsubg[s->sub]++;
+        depth += s->nft;
+        full += s->nft == FT_N;
+        if (!s->nft) continue;
+        Fa *g = fa_of(s->ft[0]);
+        if (!g) continue;
+        if (b == B_GUEST || b == B_GUESTH || b == B_HOOK || b == B_SUB) {   /* own time: the innermost function (translated or hook) */
+            g->n++;
+            uint32_t p = s->nft > 1 ? s->ft[1] : 0;
+            if (p) {
+                int j = 0;
+                while (j < 3 && g->par[j] && g->par[j] != p) j++;
+                if (j < 3) { g->par[j] = p; g->parn[j]++; }
+            }
+        } else g->sys++;                           /* (an HLE zone / wait / stage made from inside it) */
+        for (int k = 0; k < s->nft; k++) {         /* inclusive: each distinct function of the chain once */
+            int dup = 0;
+            for (int j = 0; j < k; j++) dup |= s->ft[j] == s->ft[k];
+            if (dup) continue;
+            Fa *h = fa_of(s->ft[k]);
+            if (h) h->incl++;
+        }
+    }
+    char b[1600];
+    int m = 0;
+    for (int k = 0; k < NB; k++)
+        m += snprintf(b + m, sizeof b - m, "%s%s %d (%.2f)", k ? ", " : "", bname[k], nb[k], nb[k] * per);
+    LOG("GSPROG f%lld EEPROF ft buckets (samples, ms/frame): %s; depth %.1f, chains cut at %d: %d\n", w_from, b,
+        nsmp ? (double)depth / nsmp : 0.0, FT_N, full);
+    static const char *sn[EEP_NSUB] = {"-", "VIF0", "VU0 micro", "VU0 image check", "ring put", "cenv", "chunk note",
+        "transfer here", "REF cache", "ring copy", "ring wait / wake", "ncull set-up", "ncull items", "ncull transforms",
+        "ncull LOD", "ncull billboards", "ncull animated", "ncull packets", "ncull box codes", "ncull sends", "ncull last group",
+        "nenv begin", "nenv textures", "nenv meshes", "nenv items", "nenv record", "nenv side effects", "nchar build",
+        "nchar helpers", "nchar record", "nchar put", "nanim head", "nanim load", "nanim math", "nanim anim", "nanim guest",
+        "nanim euler", "nvis", "nanim original", "c2 objupd", "c2 bonepass", "c2 bonerec", "c2 npcai", "c2 3da670",
+        "c2 animpass", "nchar textures", "nchar batches", "nchar rec palette", "nchar rec words", "nchar chunk check",
+        "nchar send"};
+    m = 0;
+    for (int k = 1; k < EEP_NSUB; k++)
+        if (nsub[k]) m += snprintf(b + m, sizeof b - m, "%s%s %d (%.2f)", m ? ", " : "", sn[k], nsub[k], nsub[k] * per);
+    LOG("GSPROG f%lld EEPROF ft stages (samples, ms/frame): %s\n", w_from, m ? b : "none");
+    m = 0;
+    for (int k = 1; k < EEP_NSUB; k++)
+        if (nsubg[k]) m += snprintf(b + m, sizeof b - m, "%s%s %d (%.2f)", m ? ", " : "", sn[k], nsubg[k], nsubg[k] * per);
+    LOG("GSPROG f%lld EEPROF ft translated in stages (samples, ms/frame): %s\n", w_from, m ? b : "none");
+    static uint8_t dn[FA];
+    for (int pass = 0; pass < 2; pass++) {
+        memset(dn, 0, sizeof dn);
+        int top = pass ? 80 : (ff12_eep_top > 40 ? ff12_eep_top : 120);
+        for (int k = 0; k < top; k++) {
+            int bi = -1;
+            for (uint32_t i = 0; i < FA; i++) {
+                uint32_t v = pass ? fa[i].incl : fa[i].n;
+                if (fa[i].key && !dn[i] && v && (bi < 0 || v > (pass ? fa[bi].incl : fa[bi].n))) bi = (int)i;
+            }
+            if (bi < 0) break;
+            dn[bi] = 1;
+            Fa *g = &fa[bi];
+            if (pass) {
+                LOG("GSPROG f%lld EEPROF ft incl %s%08x: %u %.2f\n", w_from, g->key & 0x80000000u ? "hook_" : "fn_",
+                    (unsigned)(g->key & 0x7fffffffu), (unsigned)g->incl, g->incl * per);
+                continue;
+            }
+            char pb[160];
+            int q = 0;
+            pb[0] = 0;
+            for (int j = 0; j < 3; j++)
+                if (g->par[j]) q += snprintf(pb + q, sizeof pb - q, " %s%08x:%u", g->par[j] & 0x80000000u ? "hook_" : "fn_",
+                                            (unsigned)(g->par[j] & 0x7fffffffu), (unsigned)g->parn[j]);
+            LOG("GSPROG f%lld EEPROF ft excl %s%08x: %u %.2f (in HLE / waits / stages below it %u %.2f); parents%s\n", w_from,
+                g->key & 0x80000000u ? "hook_" : "fn_", (unsigned)(g->key & 0x7fffffffu), (unsigned)g->n, g->n * per,
+                (unsigned)g->sys, g->sys * per, q ? pb : " -");
+        }
+    }
 }
 
 int ff12_eep_prod = -1;                             /* --eepprod N (hudc): the excl / incl lists for producer N only */
@@ -347,6 +493,7 @@ static void report(void)
             }
         }
     }
+    if (&hle_ft_sp) { ft_report(per); goto threads; }   /* (gthread: the --fntag report replaces the lists below) */
     static uint8_t done[AC];
     for (int pass = 0; pass < 2; pass++) {         /* 0: own samples, 1: inclusive */
         memset(done, 0, sizeof done);
@@ -453,6 +600,7 @@ static void report(void)
     for (int r = 0; r < NROOT; r++)
         LOG("GSPROG f%lld EEPROF root fn_%08x: innermost %d (%.2f ms/frame), inclusive %d (%.2f ms/frame)\n", w_from,
             (unsigned)ROOTS[r], rootn[r], rootn[r] * per, rooti[r], rooti[r] * per);
+threads:;
     char tb[256];
     int m = 0;
     for (int k = 0; k < 17 && m < (int)sizeof tb - 24; k++)

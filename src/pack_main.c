@@ -900,9 +900,45 @@ static void pack_gfx(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n
 
 /* once per vblank with graphics, before its first transfer (prev: the vblank before): stats and debug views. On the
    GS side of the graphics threads (--gsthread 2), else where the transfers are done */
+#ifndef HLE_VITA
+/* (ovh, host) FF12_GCOV_AT=f0:f1,f2:f3,...: gcov line counts of the --coverage units per window [f0, f1): counters reset
+   at f0, written at f1 (old .gcda removed first: gcov merges) and copied to $FF12_GCOV_DIR/f<f0>/ */
+void __gcov_dump(void) __attribute__((weak));
+void __gcov_reset(void) __attribute__((weak));
+static void ovh_gcov(uint64_t frame)
+{
+    static int n = -1;
+    static long long w[32];
+    static uint8_t done[32];
+    if (n < 0) {
+        n = 0;
+        const char *e = getenv("FF12_GCOV_AT");
+        while (e && *e && n < 32) { w[n++] = strtoll(e, (char **)&e, 10); if (*e == ':' || *e == ',') e++; }
+        if (n) LOG("OVH gcov: %d window bounds%s\n", n, __gcov_dump ? "" : " (no gcov in this build)");
+    }
+    if (!__gcov_dump) return;
+    for (int i = 0; i + 1 < n; i += 2) {
+        if (!done[i] && (long long)frame >= w[i]) { done[i] = 1; __gcov_reset(); LOG("OVH gcov: reset at f%lld\n", w[i]); }
+        if (!done[i + 1] && (long long)frame >= w[i + 1]) {
+            done[i + 1] = 1;
+            const char *d = getenv("FF12_GCOV_DIR"), *o = getenv("FF12_GCOV_OBJ");
+            char cmd[1024];
+            snprintf(cmd, sizeof cmd, "rm -f %s/*.gcda", o ? o : "obj/gen");
+            if (system(cmd)) {}
+            __gcov_dump();
+            snprintf(cmd, sizeof cmd, "mkdir -p %s/f%lld && cp %s/*.gcda %s/f%lld/", d ? d : ".", w[i], o ? o : "obj/gen",
+                     d ? d : ".", w[i]);
+            if (system(cmd)) {}
+            __gcov_reset();
+            LOG("OVH gcov: window f%lld-%lld written\n", w[i], w[i + 1]);
+        }
+    }
+}
+#endif
 void ff12_frame_block(uint64_t prev, uint64_t frame)
 {
 #ifndef HLE_VITA
+    ovh_gcov(frame);
     {   /* host: FF12_SIM_GS_MS=N - every vblank with graphics costs N ms more on the GS side (a slow device's
            GS-bound frames; with --paced: the pacing simulation of --rtclock / --catchup) */
         static int ms = -1;
@@ -1773,6 +1809,12 @@ void hle_pack_pace(uint64_t vtime)                 /* (core idle points: every g
    <img>@<entry>[,...] (host FF12_GSPSKIP: those programs' draws dropped, a visual check), --gpuprof N (Vita, with
    --gsprog: every Nth frame's scenes split by source, for the GPU time by source; each window's frame-time split),
    --eeprof N (Vita, with --gsprog: the game thread sampled N times a second by guest function, ff12_eep.h);
+   --ngrid N (default 0): native bodies of two VU0 loops, bit 0 fn_003a8fb0 (g9 grid normals), bit 1 fn_00260a70
+   (per-triangle set-up); exact (ff12_ngrid.c);
+   --eespin US / --gsspin US (Vita, measurements): the game thread busy US more each vblank / the GS thread US more each
+   present (a thread's criticality: the speed lost per ms added);
+   --eeproflite 1 (Vita, with --eeprof: the --gsprog windows open only the sampler, not the GS side's stats, which slow
+   the GS thread; ff12_eep.h);
    --bcext N (field; default FF12_DEF_BCEXT): --ncull 5's box codes decided from the extents of the corners' clip
    forms l - s w, l + s w (93-96 % of boxes; exact by margin, the rest by the corners as before), one box at a time
    (box_code_neon4); 2: check, every box decided so also run through the exact scalar box_code, mismatches counted (BCEXT report
@@ -2061,6 +2103,10 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
 #endif
     if (!strcmp(argv[*i], "--gspcls") && *i + 1 < argc) { ff12_gsp_cls = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--eeprof") && *i + 1 < argc) { ff12_eep_hz = atoi(argv[++*i]); return 1; }   /* (Vita, ff12_eep.h) */
+    if (!strcmp(argv[*i], "--ngrid") && *i + 1 < argc) { extern int ff12_ngrid; ff12_ngrid = atoi(argv[++*i]); return 1; }   /* (gthread: ff12_ngrid.c) */
+    if (!strcmp(argv[*i], "--eespin") && *i + 1 < argc) { extern int ff12_eespin_us; ff12_eespin_us = atoi(argv[++*i]); return 1; }   /* (gthread, Vita: ff12_dmaimg.c) */
+    if (!strcmp(argv[*i], "--gsspin") && *i + 1 < argc) { extern int ff12_gsspin_us; ff12_gsspin_us = atoi(argv[++*i]); return 1; }   /* (gthread, Vita: vita/ff12_gfxq.c) */
+    if (!strcmp(argv[*i], "--eeproflite") && *i + 1 < argc) { ff12_eep_lite = atoi(argv[++*i]); return 1; }   /* (Vita, ff12_eep.h) */
     if (!strcmp(argv[*i], "--eeproftop") && *i + 1 < argc) { ff12_eep_top = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--eepprod") && *i + 1 < argc) { extern int ff12_eep_prod __attribute__((weak)); if (&ff12_eep_prod) ff12_eep_prod = atoi(argv[++*i]); else ++*i; return 1; }
     if (!strcmp(argv[*i], "--statthread") && *i + 1 < argc) { extern int hle_x_set(const char *, int); hle_x_set("statthread", atoi(argv[++*i])); return 1; }   /* (core x_statthread: the Vita status update off the emulator thread) */

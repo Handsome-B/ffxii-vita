@@ -380,6 +380,7 @@ static void store_do(const Rec *r)
    and presents kept), 2 the VIF1 thread drops the VIF1 / GIF data as well - how fast the game's own threads run when
    graphics cost nothing (nothing flows back from these threads to the game) */
 extern int ff12_gsnull_opt;
+extern int ff12_gsspin_us;                         /* (gthread) --gsspin US (ff12_dmaimg.c, pack_main.c) */
 
 /* debug --v1mem N (ff12_v1p.h): per 100 vblanks, ring 1's bytes and how far behind the producer this thread reads them
    (bytes in flight: what was written since the record's bytes were), ring 2's, the busy time, and with the PMU the
@@ -642,6 +643,10 @@ static int gs_main(SceSize args, void *argp)
             ff12_present_frame = r->frame;
             { GZ_SCOPE(rec_present); do_present(r); }
             if (ff12_gsp_on) ff12_gsp_present();   /* (--gsprog / --gpuprof: frames counted, the next one split?) */
+            if (ff12_gsspin_us > 0) {              /* (gthread) --gsspin US: a measurement, the GS thread made slower */
+                uint64_t t0 = sceKernelGetProcessTimeWide();
+                while (sceKernelGetProcessTimeWide() - t0 < (uint64_t)ff12_gsspin_us) { }
+            }
             if (++npresent % 600 == 0) ff12_gz_report();
             break;
         }

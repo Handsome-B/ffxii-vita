@@ -23,6 +23,7 @@ int ff12_eep_loops = 0;                         /* --eeprofloops N (ff12_eep.h) 
 int ff12_eep_guest = 0;                        /* --eeprofguest N (ff12_eep.h) */
 int ff12_eep_guest_loops = 0;                  /* --eeprofguestloops 1 (ff12_eep.h) */
 int ff12_eep_top = 40;                           /* --eeproftop N (ff12_eep.h) */
+int ff12_eep_lite;                                 /* --eeproflite 1 (ff12_eep.h) */
 volatile uint8_t ff12_eep_wait;
 volatile uint8_t ff12_eep_sub;
 #ifdef HLE_VITA
@@ -428,8 +429,11 @@ void ff12_gsp_gpu_us(uint16_t tag, uint64_t us, int cls, int shared)
 }
 
 /* after a present (the GS side): the frame that ended counted by its class; the next one split every --gpuprof'th */
+static int lite_open;                              /* (--eeproflite: a window open, the GS side's stats off) */
+static uint64_t lite_pres;
 void ff12_gsp_present(void)
 {
+    if (lite_open) lite_pres++;
     if (!ff12_gsp_act) { ff12_gsp_split = 0; return; }
     fr_cnt[ff12_gsp_split]++;
     uint64_t n = fr_cnt[1] + fr_cnt[2];
@@ -670,6 +674,28 @@ void ff12_gsp_tick(uint64_t frame)
 {
     if (wcur >= nwin) return;
     long long f = (long long)frame, from = win[wcur].from, end = from + win[wcur].n;
+#ifdef HLE_VITA
+    if (ff12_eep_lite) {                           /* --eeproflite 1: only the --eeprof windows (no GS-side stats) */
+        if (lite_open) {
+            if (f < end) return;
+            ff12_eep_close(lite_pres);
+            LOG("GSPROG f%lld: window closed at frame %llu (--eeproflite: presents %llu)\n", from,
+                (unsigned long long)frame, (unsigned long long)lite_pres);
+            lite_open = 0;
+            wcur++;
+            while (wcur < nwin && win[wcur].from + win[wcur].n <= f) wcur++;
+            if (wcur >= nwin) return;
+            from = win[wcur].from;
+            end = from + win[wcur].n;
+        }
+        if (f < from || f >= end) return;
+        lite_pres = 0;
+        lite_open = 1;
+        LOG("GSPROG f%lld: window open (to f%lld) at frame %llu (--eeproflite)\n", from, end, (unsigned long long)frame);
+        ff12_eep_open(from);
+        return;
+    }
+#endif
     if (ff12_gsp_act) {
         if (f < end) return;
         ff12_gsp_switch_(ff12_gsp_tag);            /* (the open interval closed) */

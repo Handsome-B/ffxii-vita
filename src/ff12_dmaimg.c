@@ -285,8 +285,16 @@ int ff12_di_behind(void)
     ff12_di_st[24]++;
     return 1;
 }
+int ff12_eespin_us, ff12_gsspin_us;                /* (gthread) --eespin US / --gsspin US (pack_main.c; gsspin: vita/ff12_gfxq.c) */
 void hle_pack_vblank(void)
 {
+#ifdef HLE_VITA
+    if (ff12_eespin_us > 0) {                      /* (gthread) --eespin US: a measurement, the game thread made slower by
+                                                      US a vblank (virtual time does not move: same route) */
+        uint64_t t0 = sceKernelGetProcessTimeWide();
+        while (sceKernelGetProcessTimeWide() - t0 < (uint64_t)ff12_eespin_us) { }
+    }
+#endif
     if (di_state <= 0) return;
     uint32_t v = (uint32_t)hle_frame;
     di_ser_at[v & 15] = ff12_di_ser;               /* (the serials handed on before vblank v) */
