@@ -16,6 +16,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "hle.h"
+#include "ff12_defaults.h"
 #include "ff12_gs.h"
 
 static const uint64_t ui_imgs[] = {
@@ -60,6 +61,39 @@ int ff12_ui_family(uint64_t img)                   /* 1 + its index, 0: not of t
         for (unsigned i = 0; i < sizeof ui_imgs3 / sizeof ui_imgs3[0]; i++) if (ui_imgs3[i] == img) return (int)(i + 20);
     if (ff12_uifam2 > 0)
         for (unsigned i = 0; i < sizeof ui_imgs2 / sizeof ui_imgs2[0]; i++) if (ui_imgs2[i] == img) return (int)(i + 1 + sizeof ui_imgs / sizeof ui_imgs[0]);
+    return 0;
+}
+/* --uifam3 1 (lboard2 2026-11-16, default 0): the menu overlay's expander kicks known by their PROGRAM, not by the image
+   hash. The image hash covers all 16 KB of VU1 micro memory, so it changes whenever any other program left in micro
+   memory differs: by 2026-11-16 the main menu / license board image was 950cbc89a09beff3 (host and device menu
+   replay), neither --uifam2's 21a536f5 / eef70ba7 / 22fe38ef nor the older 44d07874 / 9c3ea5fb, and the board's 500
+   per-tile CLUT loads a vblank were real again. Here a kick belongs to the family when the translated unit running it
+   (its id: the hash of the program words it requires) is one of the menu expander's programs at its entries a10 / 800
+   / 0 / 18b0 / 8c8, and the kick is not the UI stage's (PR_UI: the battle / field HUD, which --hudfam decides). The
+   family path (ff12_gs.c ui_kick) is exact by construction for any packet; this only chooses which packets take it.
+   Host FF12_UIFAM3_LOG=1: each new (unit, image, entry, producer) of a kick logged (the first 64). */
+#ifndef FF12_DEF_UIFAM3
+#define FF12_DEF_UIFAM3 0
+#endif
+int ff12_uifam3 = FF12_DEF_UIFAM3;
+static const uint64_t ui_units3[] = { 0xe7e539383e275ec3ull, 0x70250a650bab062full, 0xc5ddb277332693ceull };   /* @800 a10 8c8 ba0; @0; @18b0 1a20 */
+int ff12_ui_family_unit(uint64_t unit, uint64_t img, uint32_t entry)
+{
+#ifndef HLE_VITA
+    static int lg = -1, nl;
+    static uint64_t seen[64][3];
+    if (lg < 0) { const char *e = getenv("FF12_UIFAM3_LOG"); lg = e && atoi(e); }
+    if (lg && nl < 64) {
+        int k;
+        for (k = 0; k < nl && !(seen[k][0] == unit && seen[k][1] == img && seen[k][2] == ((uint64_t)entry << 8 | FF12_PROD_V)); k++) {}
+        if (k == nl) { seen[nl][0] = unit; seen[nl][1] = img; seen[nl][2] = (uint64_t)entry << 8 | FF12_PROD_V; nl++;
+            LOG("UIFAM3 f%llu: unit %016llx img %016llx @%x prod %u\n", (unsigned long long)hle_frame, (unsigned long long)unit,
+                (unsigned long long)img, entry, (unsigned)FF12_PROD_V); }
+    }
+#endif
+    (void)img; (void)entry;
+    if (!unit || FF12_PROD_V == PR_UI) return 0;
+    for (unsigned i = 0; i < sizeof ui_units3 / sizeof ui_units3[0]; i++) if (ui_units3[i] == unit) return 1;
     return 0;
 }
 

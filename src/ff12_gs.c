@@ -3018,6 +3018,10 @@ static void ui_pal_done(uint64_t note)
 {
     if (note) ff12_gpu_ui_row_note(note);
     ff12_gpu_ui_row = -1;
+    extern int ff12_gpu_ui_chk;                    /* (--uinative 2: the run's check ends with it too - a run whose draws
+                                                      never reached the palette lookup, e.g. --uicull's, left it set for
+                                                      the next, unrelated draw: a false "bad") */
+    ff12_gpu_ui_chk = -1;
 }
 static void clut_load(uint64_t tex0)
 {

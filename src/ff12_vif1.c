@@ -62,6 +62,7 @@ static int cap_kick3c;                             /* debug (FF12_VU1CAP): this 
 /* debug: FF12_KICKPROF=<first frame>:<frames>: per VU1 program (image hash, MSCAL address) the calls, XGKICKs, GIF
    quadwords, primitives' vertices (NLOOP of PRE packed tags) and the PRIM types, logged once at the window's end */
 static uint32_t kp_addr;                           /* the MSCAL address of the call in progress */
+static uint64_t kp_unit;                           /* (--uifam3) the translated unit of that call (its id: the program's identity), 0 none */
 
 #ifndef HLE_VITA
 #include "ff12_prod.h"
@@ -228,7 +229,10 @@ FF12_HOT void rt_vu1_xgkick(R5900Ctx *c, uint32_t qw)
         static uint64_t ui_img = ~0ull;
         static int ui_fam;
         if (img_hash != ui_img) { extern int ff12_ui_family(uint64_t img); ui_img = img_hash; ui_fam = ff12_ui_family(img_hash) != 0; }
-        ff12_vif1_ui_kick = ui_fam;
+        extern int ff12_uifam3;
+        if (!ui_fam && ff12_uifam3 > 0) { extern int ff12_ui_family_unit(uint64_t unit, uint64_t img, uint32_t entry);
+                                          ff12_vif1_ui_kick = ff12_ui_family_unit(kp_unit, img_hash, kp_addr); }
+        else ff12_vif1_ui_kick = ui_fam;
     }
     hud_st[1] += (uint64_t)vif_hud;
     if (vif_hud && ff12_hudcut == 6) { ff12_vif1_ui_kick = 0; return; }   /* (--hudcut 6: no record) */
@@ -529,6 +533,7 @@ FF12_HOT static void mscal_body(uint32_t addr)
     static R5900VU0 cap_regs;
     if (capturing) { memcpy(cap_data, data, sizeof cap_data); cap_regs = vu1.vu0; cap_kick3c = 0; }
     const Ff12Vu1Unit *lp = vu1_find(addr);        /* the translation of this entry on this micro memory */
+    kp_unit = lp ? lp->id : 0;
 #ifndef HLE_VITA
     {   /* host debug FF12_V1DUMP=<img hex>@<entry hex>:<calls>[:<from frame>]: VU 0..23 and VF01..31 at those calls (water) */
         static uint64_t dimg; static uint32_t dent, dn; static long long df; static int di;

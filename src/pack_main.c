@@ -2030,6 +2030,7 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
 #endif
     if (!strcmp(argv[*i], "--pinkfb") && *i + 1 < argc) { ff12_pinkfb = atoi(argv[++*i]); return 1; }   /* (ff12_loudfb.h: 1 GPU layer, 2 original ran) */
     if (!strcmp(argv[*i], "--uifam2") && *i + 1 < argc) { extern int ff12_uifam2; ff12_uifam2 = atoi(argv[++*i]); return 1; }   /* (ff12_ui.c) */
+    if (!strcmp(argv[*i], "--uifam3") && *i + 1 < argc) { extern int ff12_uifam3; ff12_uifam3 = atoi(argv[++*i]); LOG("UI: --uifam3 %d: the menu expander's kicks known by program unit\n", ff12_uifam3); return 1; }   /* (lboard2: ff12_ui.c) */
     if (!strcmp(argv[*i], "--uicull") && *i + 1 < argc) { extern int ff12_uicull; ff12_uicull = atoi(argv[++*i]); return 1; }   /* (ff12_gpu.c) */
     if (!strcmp(argv[*i], "--direct0") && *i + 1 < argc) { extern int ff12_direct0; ff12_direct0 = atoi(argv[++*i]); return 1; }   /* (ff12_vif1.c) */
     if (!strcmp(argv[*i], "--tf4") && *i + 1 < argc) { extern int ff12_tf4; ff12_tf4 = atoi(argv[++*i]); return 1; }   /* (ff12_gpu.c, ff12_tf4.h) */
