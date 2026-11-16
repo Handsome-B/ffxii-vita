@@ -188,7 +188,10 @@ struct BeZb { SceGxmDepthStencilSurface ds; void *mem, *smem; int cls, scls, w, 
    effect passes) or with a small one - stays 1x and pixel-exact. A draw without depth into the open multisampled scene
    of its target (no scene break, as before) is multisampled too: axis-aligned quads on pixel edges cover all samples
    alike, so it is exact but for edges inside pixels. */
-int ff12_gpu_msaa = 0;
+#ifndef FF12_DEF_MSAA
+#define FF12_DEF_MSAA 0
+#endif
+int ff12_gpu_msaa = FF12_DEF_MSAA;
 #define MS_MINW 512
 #define MS_MINH 384
 static int s_ms;                                   /* the open scene is multisampled */

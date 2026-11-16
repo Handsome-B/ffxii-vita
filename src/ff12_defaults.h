@@ -23,6 +23,7 @@
                                      device g13 fight f7500-10500 60.6 -> 63.3 % (3+3), shot identical. Profile / base runs that
                                      need GPU numbers pass --gpubusy 1 */
 #ifdef HLE_VITA
+#define FF12_DEF_MSAA        4     /* --msaa (2026-11-15: user QA "looks way better"; device g13 63.6 -> 63.4 %, g9 50.1 -> 49.6 %; implies --dstencil 2) */
 #define FF12_DEF_NGRID       3     /* --ngrid (2026-11-15: native fn_003a8fb0 / fn_00260a70; device r2-r3 g13 65.2 -> 65.3 %, g9 51.1 -> 52.1 %; 6 shots identical; needs ff12_ngrid_gen.c in the patch dir) */
 #define FF12_DEF_UINAT       87    /* --uinat (2026-11-15: 2D sprite lists, scissors, gauges native; CNT-only UI chunks as records;
                                      device 3 rounds g13 f7500-10500 61.4 -> 63.3 %, g9 f9000-13000 49.5 -> 50.6 %; 8 shots identical; needs trans_v5ks_uinat) */

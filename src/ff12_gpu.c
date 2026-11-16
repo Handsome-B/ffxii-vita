@@ -6026,7 +6026,14 @@ static int ca_row(int ppsm, uint64_t texa, int off)
 int ff12_dstencil = -1;
 int ff12_gpu_dstencil_on(void)
 {
-    if (ff12_dstencil < 0) { const char *e = getenv("FF12_DSTENCIL"); ff12_dstencil = e ? atoi(e) : FF12_DEF_DSTENCIL; }
+    if (ff12_dstencil < 0) {                      /* (not given) */
+        const char *e = getenv("FF12_DSTENCIL");
+        ff12_dstencil = e ? atoi(e) : FF12_DEF_DSTENCIL;
+#ifdef HLE_VITA
+        extern int ff12_gpu_msaa;                 /* --msaa (also its default): a multisampled scene cannot read */
+        if (!e && ff12_gpu_msaa >= 2) ff12_dstencil = 2;   /* the target - the DATE darkens on the stencil */
+#endif
+    }
     return ff12_dstencil > 0;
 }
 /* --e4rec (ff12_e4rec.h, ff12_gpu_e4 below): per E4 state (1 mark, 2 unmark, 3 darken) the BeDraw a full flush of a
