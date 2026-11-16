@@ -890,6 +890,7 @@ static int di_room(void)
     ff12_di_st[24]++;
     return 0;
 }
+int ff12_gfxq_di_room(void) { return di_room(); }   /* (--uiup, ff12_uinat.c) */
 int ff12_gfxq_put(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n)
 {
     if (!ff12_gfxq_on || !gq_start()) return 0;

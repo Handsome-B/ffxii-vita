@@ -66,7 +66,7 @@ rlive_lists = ["lists/*.txt"]                 # lever rlive (v5s4urx): these fun
 # psp_rules = true                         # argument-liveness rules for hooked functions / syscalls (ABI variants)
 
 [build]                                    # mk/build.sh
-translation = "{work}/trans_v5ks_uinat"    # (uinat: trans_v5ks_1101 re-made with the uinat hooks) back-end v5s4ks (xlat5: work/xlat5/XLAT5.md section 6 regenerates it); needs y_hdr "mb,be"
+translation = "{work}/trans_v5ks_uiup"     # (uiup: trans_v5ks_uinat re-made with the uiup hook fn_00329910; uinat: trans_v5ks_1101 re-made with the uinat hooks) back-end v5s4ks (xlat5: work/xlat5/XLAT5.md section 6 regenerates it); needs y_hdr "mb,be"
 # translation = "{work}/trans_v4_crowd2"   # (v4, the A/B side: with y_hdr = ""; crowd2: main's trans_v4_1030 re-made with its hooks.def)
 # translation = "{work}/trans_ov_1026"     # (v0, exact: the A/B side; or TRANS=<dir> for mk/build.sh)
 hooks = "hooks.def"

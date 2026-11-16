@@ -23,6 +23,7 @@
                                      device g13 fight f7500-10500 60.6 -> 63.3 % (3+3), shot identical. Profile / base runs that
                                      need GPU numbers pass --gpubusy 1 */
 #ifdef HLE_VITA
+#define FF12_DEF_UIUP        3     /* --uiup (2026-11-16: UI upload chunks off the game thread + fn_00329910 in C; device 3 rounds g13 65.6 -> 66.5 %, g9 51.7 -> 52.0 %; shots identical; qc 26/26; needs trans_v5ks_uiup) */
 #define FF12_DEF_MKDEFER     1     /* --mkdefer (2026-11-15: B2 page marks deferred and joined; device 3 rounds g13 65.3 -> 65.6 %, GS ms/vblank 23.7 -> 22.6; g9 51.0 -> 51.2 %; 6 shots identical; host qc exact) */
 #define FF12_DEF_MSAA        4     /* --msaa (2026-11-15: user QA "looks way better"; device g13 63.6 -> 63.4 %, g9 50.1 -> 49.6 %; implies --dstencil 2) */
 #define FF12_DEF_NGRID       3     /* --ngrid (2026-11-15: native fn_003a8fb0 / fn_00260a70; device r2-r3 g13 65.2 -> 65.3 %, g9 51.1 -> 52.1 %; 6 shots identical; needs ff12_ngrid_gen.c in the patch dir) */

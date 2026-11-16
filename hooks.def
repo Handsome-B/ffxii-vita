@@ -177,6 +177,7 @@ HOOK(00335c28, ff12_uin_k5c28)
 HOOK(0033df78, ff12_uin_kdf78)
 HOOK(0026c7b0, ff12_c_texbind)                      /* env texture bind (desc, variant, ctx, out, cache) */
 HOOK(0025d518, ff12_c_kick)                         /* the packet kick: every builder's scratchpad chunk */
+HOOK(00329910, ff12_uiup_pass)                      /* the UI texture pass (a0 = slot bit): --uiup bit 1 */
 HOOK(00266c98, ff12_c_kickroom)                     /* fn_00266b78's MFIFO room check, just before D8_CHCR: --cchar3b */
 HOOK(0037f5f8, ff12_c_caster)                       /* one shadow caster's silhouette */
 HOOK(0026c510, ff12_c_proj)                         /* shadow projection onto the static receivers */

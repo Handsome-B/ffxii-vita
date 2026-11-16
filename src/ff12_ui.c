@@ -265,3 +265,62 @@ void ff12_hudc_stat_stage(int end)
     }
 }
 #endif
+
+#ifndef HLE_VITA
+/* host debug FF12_UIUP_STAT=<vblanks> (uiup 2026-11-16): the UI stage's pure image-upload chunks (ff12_c_kick) - per
+   present: chunks, REF'd bytes, CNT bytes; chunks whose tags AND REF'd bytes equal the last chunk of the same key (ra,
+   first BITBLTBUF) - the EE-side elision candidates. FF12_UIUP_DUMP=<frame>: every upload chunk of that vblank */
+#include "ff12_prod.h"
+typedef struct { uint32_t key_ra; uint64_t key_bb, th, dh; uint64_t last_f; } uu_ent;
+static uu_ent uu_tab[512]; static int uu_n;
+static uint64_t uu_acc[12], uu_f0;
+static long long uu_on = -2, uu_dump = -1;
+static uint64_t uu_h(uint64_t h, const uint8_t *p, size_t n) { for (size_t i = 0; i + 8 <= n; i += 8) { uint64_t w; memcpy(&w, p + i, 8); h = (h ^ w) * 1099511628211ull; } return h; }
+void ff12_uiup_stat(R5900Ctx *c, uint32_t st, uint32_t qwc)
+{
+    if (uu_on == -2) { const char *e = getenv("FF12_UIUP_STAT"); uu_on = e ? atoll(e) : 0; e = getenv("FF12_UIUP_DUMP"); uu_dump = e ? atoll(e) : -1; uu_f0 = hle_frame; }
+    if (uu_on <= 0) return;
+    uint32_t ra = (uint32_t)c->r[31].d[0];
+    uint64_t th = 1469598103934665603ull, dh = th, bb0 = ~0ull, refb = 0, cntb = 0; int tags = 0, refs = 0;
+    int dump = (long long)hle_frame == uu_dump;
+    uint64_t bb = 0, rg = 0;
+    for (uint32_t q = 0; q < qwc;) {
+        uint8_t t[16]; for (int k = 0; k < 16; k++) t[k] = (uint8_t)hle_mem_read(c, st + 16 * q + k, 1);
+        th = uu_h(th, t, 16); tags++;
+        uint32_t w0, w1; memcpy(&w0, t, 4); memcpy(&w1, t + 4, 4);
+        uint32_t id = (w0 >> 28) & 7, n = w0 & 0xFFFFu;
+        if (id == 1) {
+            for (uint32_t k = 0; k < n; k++) {   /* inline: A+D pairs (data, reg) after a GIF tag */
+                uint64_t d = hle_mem_read(c, st + 16 * (q + 1 + k), 8), r = hle_mem_read(c, st + 16 * (q + 1 + k) + 8, 8);
+                uint8_t b[16]; memcpy(b, &d, 8); memcpy(b + 8, &r, 8); th = uu_h(th, b, 16);
+                if ((r & 0xFF) == 0x50) { bb = d; if (bb0 == ~0ull) bb0 = d; }
+                if ((r & 0xFF) == 0x52) rg = d;
+            }
+            cntb += 16ull * n; q += 1 + n;
+        } else {
+            uint32_t a = w1 & 0x01FFFFF0u; uint64_t nb = 16ull * n;
+            if (a + nb <= hle_ram_end) dh = uu_h(dh, hle_ram + a, nb);
+            if (dump) LOG("UIUP f%llu ra %08x ref %08x %6llu B -> dbp %04llx dbw %llu psm %02llx %llux%llu\n", (unsigned long long)hle_frame, ra, a, (unsigned long long)nb,
+                          (unsigned long long)((bb >> 32) & 0x3FFF), (unsigned long long)((bb >> 48) & 0x3F), (unsigned long long)((bb >> 56) & 0x3F),
+                          (unsigned long long)(rg & 0xFFF), (unsigned long long)((rg >> 32) & 0xFFF));
+            refb += nb; refs++; q += 1;
+        }
+    }
+    int k = 0; while (k < uu_n && !(uu_tab[k].key_ra == ra && uu_tab[k].key_bb == bb0)) k++;
+    int seen = k < uu_n, same_t = seen && uu_tab[k].th == th, same_d = same_t && uu_tab[k].dh == dh;
+    if (!seen && uu_n < 512) { uu_n++; uu_tab[k].key_ra = ra; uu_tab[k].key_bb = bb0; }
+    if (k < 512) { uu_tab[k].th = th; uu_tab[k].dh = dh; uu_tab[k].last_f = hle_frame; }
+    uu_acc[0]++; uu_acc[1] += (uint64_t)tags; uu_acc[2] += refb; uu_acc[3] += cntb; uu_acc[4] += (uint64_t)refs;
+    uu_acc[5] += (uint64_t)same_t; uu_acc[6] += (uint64_t)same_d; if (same_d) uu_acc[7] += refb;
+    if (ra == 0x00329f48u) { uu_acc[8]++; uu_acc[9] += (uint64_t)same_d; uu_acc[10] += refb; }
+    if (dump) LOG("UIUP f%llu ra %08x chunk qwc %u tags %d refs %d ref %llu B cnt %llu B bb0 %016llx %s\n", (unsigned long long)hle_frame, ra, qwc, tags, refs,
+                  (unsigned long long)refb, (unsigned long long)cntb, (unsigned long long)bb0, same_d ? "SAME" : same_t ? "tags-same data-diff" : seen ? "tags-diff" : "new");
+    if (hle_frame - uu_f0 >= (uint64_t)uu_on) {
+        double p = (double)(hle_frame - uu_f0) / 2.0;
+        LOG("UIUPSTAT f%llu per present: upload chunks %.1f (tags %.1f, REFs %.1f, REF'd KB %.1f, CNT KB %.2f); same tags+data as the last of its key %.1f (%.1f KB), same tags only %.1f; fn_00329910 chunks %.1f (same %.1f, KB %.1f); keys %d\n",
+            (unsigned long long)hle_frame, uu_acc[0] / p, uu_acc[1] / p, uu_acc[4] / p, uu_acc[2] / 1024.0 / p, uu_acc[3] / 1024.0 / p, uu_acc[6] / p, uu_acc[7] / 1024.0 / p,
+            (uu_acc[5] - uu_acc[6]) / p, uu_acc[8] / p, uu_acc[9] / p, uu_acc[10] / 1024.0 / p, uu_n);
+        memset(uu_acc, 0, sizeof uu_acc); uu_f0 = hle_frame;
+    }
+}
+#endif

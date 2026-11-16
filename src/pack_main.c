@@ -1470,6 +1470,8 @@ HLE_FN(ff12_c_kick)
                 (uint32_t)hle_mem_read(c, sp + 48, 4), (uint32_t)hle_mem_read(c, sp + 64, 4), (uint32_t)hle_mem_read(c, sp + 120, 4));
         } }
     if (hk_on && ff12_prod_g == PR_UI) { void ff12_hudc_stat_kick2(uint64_t h, int up, uint32_t qwc); uint32_t st, q; kick_chunk(c, &st, &q); uint64_t h = 1469598103934665603ull; for (uint32_t k = 0; k < 4 * q; k++) h = (h ^ (uint32_t)hle_mem_read(c, st + 4 * k, 4)) * 1099511628211ull; ff12_hudc_stat_kick2(h, q && kick_is_upload(c, st, q), q); }
+    if ((uint32_t)c->r[31].d[0] == 0x00329f48u) { void ff12_uiup_capkick(R5900Ctx *c, uint32_t st, uint32_t q); uint32_t st, q; kick_chunk(c, &st, &q); ff12_uiup_capkick(c, st, q); }   /* (host FF12_UIUP_CHECK) */
+    if (ff12_prod_g == PR_UI) { void ff12_uiup_stat(R5900Ctx *c, uint32_t st, uint32_t q); uint32_t st, q; kick_chunk(c, &st, &q); if (q && kick_is_upload(c, st, q)) ff12_uiup_stat(c, st, q); }   /* (host FF12_UIUP_STAT) */
 #endif
     if ((ff12_uiskip == 4 || ff12_uiskip == 5) && ff12_prod_g == PR_UI && hle_frame > 2000) {   /* (--uiskip 4: the UI's upload
         chunks not sent; 5 (uinat): none of its chunks - no DMA model, ring or VIF1 work, only the guest's own code) */
@@ -1490,6 +1492,19 @@ HLE_FN(ff12_c_kick)
         if (m & 64) {
             uint32_t st, qwc; int idx = kick_chunk(c, &st, &qwc);
             if (qwc && ff12_uin_vifchunk(st, qwc)) {
+                const uint32_t S = 0x004a7ba0u, o = S + ((1u - (uint32_t)idx) << 4);
+                hle_mem_write(c, S + 32, 4, 1u - (uint32_t)idx);
+                hle_mem_write(c, o + 4, 4, (uint32_t)hle_mem_read(c, o, 4));
+                c->r[2].d[0] = (uint64_t)(int64_t)(int32_t)o;
+                return;
+            }
+        }
+        int ff12_uiup(void), ff12_uin_refchunk(uint32_t start, uint32_t qwc);   /* --uiup bit 0: a chunk with REF tags (the
+                                                      image uploads) as records, not kicked (ff12_uinat.c) */
+        static int uu = -1; if (uu < 0) uu = ff12_uiup();
+        if (uu & 1) {
+            uint32_t st, qwc; int idx = kick_chunk(c, &st, &qwc);
+            if (qwc && ff12_uin_refchunk(st, qwc)) {
                 const uint32_t S = 0x004a7ba0u, o = S + ((1u - (uint32_t)idx) << 4);
                 hle_mem_write(c, S + 32, 4, 1u - (uint32_t)idx);
                 hle_mem_write(c, o + 4, 4, (uint32_t)hle_mem_read(c, o, 4));
@@ -1980,6 +1995,7 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     if (!strcmp(argv[*i], "--uikick") && *i + 1 < argc) { extern int ff12_uikick; ff12_uikick = atoi(argv[++*i]); return 1; }   /* (ff12_shufhle.c) */
     if (!strcmp(argv[*i], "--uiskip") && *i + 1 < argc) { ff12_uiskip = atoi(argv[++*i]); return 1; }   /* (hudc debug bound) */
     if (!strcmp(argv[*i], "--uinat") && *i + 1 < argc) { extern int ff12_uinat_opt; ff12_uinat_opt = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--uiup") && *i + 1 < argc) { extern int ff12_uiup_opt; ff12_uiup_opt = atoi(argv[++*i]); return 1; }   /* (uiup) */
     if (!strcmp(argv[*i], "--uiskipm") && *i + 1 < argc) { extern int ff12_uiskipm; ff12_uiskipm = atoi(argv[++*i]); return 1; }   /* (uinat census) */
     if (!strcmp(argv[*i], "--btlist") && *i + 1 < argc) { extern int ff12_btlist; ff12_btlist = atoi(argv[++*i]); return 1; }   /* (ff12_gpu.c) */
     if (!strcmp(argv[*i], "--fcname") && *i + 1 < argc) { extern int ff12_fcname; ff12_fcname = atoi(argv[++*i]); return 1; }   /* (ff12_gpu.c) */

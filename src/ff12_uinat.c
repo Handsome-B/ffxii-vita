@@ -85,7 +85,7 @@ static inline int32_t shv(u32 a) { return (int16_t)gh(a); }
 
 /* ------------------------------------------------------------------ the record (game thread -> VIF1 side) */
 /* items, each 16-byte aligned: a 16-byte head {kind, nb (bytes after the head), 0, 0} then its bytes */
-enum { UI_SPR = 1, UI_DIRECT = 2, UI_VIF = 3 };
+enum { UI_SPR = 1, UI_DIRECT = 2, UI_VIF = 3, UI_REF = 4 };
 #define UB_MAX 64                                  /* sprites in one batch (the module closes at 12) */
 typedef struct {                                   /* one sprite as fn_0032d430 writes it, the VU1 program's inputs */
     u64 tex0;                                      /* qw0: data, reg 6; flags (word 3: bit 0 last, bit 1 scaled) */
@@ -540,6 +540,294 @@ int ff12_uin_vifchunk(uint32_t start, uint32_t qwc)
     return 1;
 }
 
+/* --uiup N (uiup 2026-11-16; host FF12_UIUP; default 0): bit 0 - a UI stage chunk with REF tags (the UI textures' /
+   icons' / text sheet's / CLUTs' GS IMAGE uploads: fn_00329910, fn_00243100, fn_0043e278 ... ~20 chunks, ~275 tags and
+   ~410 KB of REF'd data a present in golden 13) goes to the VIF1 side as record items, not kicked: CNT runs as a UI_VIF
+   item (their VIF codes and inline data), each REF as a UI_REF item - its tag's VIF codes and its data, by reference
+   (EE memory read by the VIF1 thread later, under --dmaimg's rules: a serial marks the range, the VIF1 side publishes
+   it done; only DIRECT / DIRECTHL data of --dmaimgmin bytes or more while the VIF1 thread keeps up) or else copied
+   into the item. fn_00266b78's close (a CNT 0 tag after a last quadword whose word 0 has REF's id) is a NOP NOP. No DMA
+   model, MFIFO ring copy, MMIO or per-tag ring puts on the game thread; the VIF1 side runs the same VIF words on the
+   same bytes in the same order (so --intake / --texmgr / --upskip see the same uploads). Not done (as --uinat bit 6):
+   the MFIFO ring's memory, the DMA registers and counters. The caller does fn_00266b78's half swap. */
+#ifndef FF12_DEF_UIUP
+#define FF12_DEF_UIUP 0
+#endif
+int ff12_uiup_opt = -1;                            /* --uiup N (pack_main.c) */
+static int uu_mode = -1;
+static uint64_t uu_st[8];                          /* chunks taken, quadwords, refused, REFs by reference, their bytes, REFs
+                                                      copied, their bytes, closes */
+FF12_FB(uiup_ref, "uiup: ref chunk left to the kick", uu_st[2])
+static uint64_t up_st[6];                          /* (bit 1) passes made, entries, fallbacks (helper case), check: kicks compared, bad, TEX0 bad */
+int ff12_uiup(void)
+{
+    if (uu_mode >= 0) return uu_mode;
+    const char *e = getenv("FF12_UIUP");
+    uu_mode = ff12_uiup_opt >= 0 ? ff12_uiup_opt : e ? atoi(e) : FF12_DEF_UIUP;
+    if (uu_mode) LOG("UIUP: --uiup %d: the UI stage's chunks with REF tags (image uploads) as records to the VIF1 side, not kicked\n", uu_mode);
+    return uu_mode;
+}
+#include "ff12_dmaimg.h"
+#include "ff12_texgen.h"
+int ff12_gfxq_di_room(void) __attribute__((weak));   /* vita/ff12_gfxq.c: ring 1 within --dmaimgq */
+static int uu_okref(void)                          /* by reference now (--dmaimg's rules) */
+{
+    const int thr = ff12_gfxq_on && ff12_gfxq_uin; /* (the Vita's threads: the record read later) */
+    return ff12_dmaimg_on() == 1 && (!thr || (!ff12_di_behind() && (!ff12_gfxq_di_room || ff12_gfxq_di_room())));
+}
+static int uin_refchunk(uint32_t start, uint32_t qwc, int okref);
+int ff12_uin_refchunk(uint32_t start, uint32_t qwc) { return uin_refchunk(start, qwc, -1); }
+static int uin_refchunk(uint32_t start, uint32_t qwc, int okref)
+{
+    if (qwc >= 512 || !qwc || (start & 15)) { uu_st[2]++; return 0; }
+    const int thr = ff12_gfxq_on && ff12_gfxq_uin;
+    if (okref < 0) okref = uu_okref();
+    int refs = 0;
+    for (u32 q = 0; q < qwc;) {                    /* (the walk first: refuse before writing anything) */
+        const u32 w0 = gw(start + 16 * q), w1 = gw(start + 16 * q + 4), id = (w0 >> 28) & 7, n = w0 & 0xFFFFu;
+        if (w0 >> 31) { uu_st[2]++; return 0; }    /* (IRQ) */
+        if (id == 1) { if (q + 1 + n > qwc) { uu_st[2]++; return 0; } q += 1 + n; }
+        else if (id == 3) {
+            if ((w1 & 0x80000000u) || (w1 & 0x70000000u) == 0x70000000u || (w1 & 15u) || (w1 & 0x0FFFFFFFu) + 16u * n > hle_ram_end) { uu_st[2]++; return 0; }
+            const u32 w2 = gw(start + 16 * q + 8), w3 = gw(start + 16 * q + 12);
+            const u32 cv = ((w3 >> 24) & 0x7Fu) ? (w3 >> 24) & 0x7Fu : (w2 >> 24) & 0x7Fu;
+            if (16u * n > 8192u && !(okref && (cv == 0x50 || cv == 0x51))) { uu_st[2]++; return 0; }   /* (too large to copy into the item) */
+            refs++; q += 1;
+        } else { uu_st[2]++; return 0; }
+    }
+    if (!refs) return 0;                           /* (CNT only: --uinat bit 6's) */
+    static int tg = -1; if (tg < 0) tg = ff12_texgen_on() > 0;
+    u32 q = 0;
+    while (q < qwc) {
+        const u32 w0 = gw(start + 16 * q), id = (w0 >> 28) & 7;
+        if (id == 1) {                             /* a run of CNT tags: one UI_VIF item */
+            u32 q1 = q, nw = 0;
+            while (q1 < qwc && ((gw(start + 16 * q1) >> 28) & 7) == 1) { const u32 n = gw(start + 16 * q1) & 0xFFFFu; nw += 2 + 4 * n; q1 += 1 + n; }
+            uint8_t *d = rec_item(UI_VIF, 4 * nw);
+            for (; q < q1;) {
+                const u32 n = gw(start + 16 * q) & 0xFFFFu;
+                const u32 v[2] = {gw(start + 16 * q + 8), gw(start + 16 * q + 12)};
+                memcpy(d, v, 8); d += 8;
+                memcpy(d, hle_ram + ((start + 16 * (q + 1)) & (HLE_RAM_SIZE - 1)), 16 * n); d += 16 * n;
+                q += 1 + n;
+            }
+            continue;
+        }
+        /* a REF tag */
+        const u32 n = w0 & 0xFFFFu, pa = gw(start + 16 * q + 4) & 0x0FFFFFF0u, nb = 16 * n;
+        const u32 w2 = gw(start + 16 * q + 8), w3 = gw(start + 16 * q + 12);
+        const u32 cv = ((w3 >> 24) & 0x7Fu) ? (w3 >> 24) & 0x7Fu : (w2 >> 24) & 0x7Fu;
+        const int byref = okref && n && (cv == 0x50 || cv == 0x51) && nb >= (u32)ff12_dmaimg_min;
+        uint8_t *d = rec_item(UI_REF, 32 + (byref ? 0 : nb));
+        u32 x[8] = {w2, w3, nb, 0, pa, n && tg ? (u32)hle_frame + 2u : 0u, byref ? 0u : 1u, 0};
+        if (byref) { x[3] = thr ? ff12_di_mark(pa, nb) : 0; uu_st[3]++; uu_st[4] += nb; }
+        else { memcpy(d + 32, hle_ram + pa, nb); uu_st[5]++; uu_st[6] += nb; }
+        memcpy(d, x, 32);
+        q += 1;
+    }
+    if (((gw(start + 16 * (qwc - 1)) >> 28) & 7) == 3) {   /* fn_00266b78's close: a CNT 0 tag, VIF codes NOP NOP */
+        uint8_t *d = rec_item(UI_VIF, 8);
+        memset(d, 0, 8);
+        uu_st[7]++;
+    }
+    uu_st[0]++; uu_st[1] += qwc;
+    ff12_uin_flush();                              /* (now: a writer waiting on a serial finds it in ring 1) */
+    return 1;
+}
+void ff12_uiup_report(void)
+{
+    if (uu_mode <= 0) return;
+    static uint64_t said;
+    if (hle_frame / 600 == said) return;
+    said = hle_frame / 600;
+    LOG("UIUP f%llu: chunks taken %llu (%llu qw), left to the kick %llu; REFs by reference %llu (%llu KB), copied %llu (%llu KB); closes %llu\n",
+        (unsigned long long)hle_frame, (unsigned long long)uu_st[0], (unsigned long long)uu_st[1], (unsigned long long)uu_st[2],
+        (unsigned long long)uu_st[3], (unsigned long long)(uu_st[4] >> 10), (unsigned long long)uu_st[5], (unsigned long long)(uu_st[6] >> 10),
+        (unsigned long long)uu_st[7]);
+    LOG("UIUP f%llu: texture passes made %llu (entries %llu), left to the original %llu; check: kicks %llu, MISMATCHES %llu, TEX0 bad %llu\n",
+        (unsigned long long)hle_frame, (unsigned long long)up_st[0], (unsigned long long)up_st[1], (unsigned long long)up_st[2],
+        (unsigned long long)up_st[3], (unsigned long long)up_st[4], (unsigned long long)up_st[5]);
+}
+
+/* --uiup bit 1 (2): fn_00329910 (the UI texture pass: up to 47 entries of 48 bytes at 0x5794d8; an entry whose flags
+   word [+40] holds (1 << a0) | 0xe0 gets its texture and CLUTs uploaded: TBP from 0x3520 up, CBP from 0x4000 down,
+   TEX0 stored at [+32], one kick each) made here: the same packet bytes written into the scratchpad half at its put
+   pointer (fn_0025f458 / fn_0025f490 / fn_0026b0b8's quadwords, the size helpers fn_0026e320 / fn_0026e390 by their
+   jump tables), the same TEX0, then the kick as the original makes it (hle_fn_ff12_c_kick with ra 0x00329f48 and the
+   pass's frame: --uiup bit 0 takes it as records). Not done: the D8_CHCR poll before each entry (an MMIO read). A size
+   helper case not known here: the original runs (counted). Host FF12_UIUP_CHECK=1: the pass is predicted here first
+   (the kick replaced by a capture), memory put back, then the original runs and its kicks / TEX0 words are compared */
+#define UP_E0 0x005794d8u
+#define UP_S  0x004a7ba0u
+FF12_FB(uiup_pass_fb, "uiup: texture pass left to the original", up_st[2])
+FF12_FB(uiup_chk_bad, "uiup: texture pass check mismatch", up_st[4])
+static int up_e320(u32 w, u32 h, u32 psm, int32_t *out)
+{
+    const int32_t a = (int32_t)(w * h);
+    if (psm >= 59) { *out = a; return 1; }
+    switch (gw(0x004d08a0u + 4 * psm)) {
+    case 0x0026e344u: case 0x0026e348u: { const int32_t x = (int32_t)((u32)a * 3u); *out = (int32_t)((u32)x + ((u32)x >> 31)) >> 1; return 1; }
+    case 0x0026e360u: *out = (a < 0 ? a + 3 : a) >> 2; return 1;
+    case 0x0026e378u: *out = (a < 0 ? a + 7 : a) >> 3; return 1;
+    case 0x0026e388u: *out = a; return 1;
+    }
+    return 0;
+}
+static int up_e390(u32 w, u32 psm, int32_t *out)
+{
+    const u32 k = psm - 19u;
+    int32_t x;
+    if (k >= 26u) x = (int32_t)w + 63;
+    else switch (gw(0x004d0990u + 4 * k)) {
+        case 0x0026e3b8u: x = (int32_t)w + 63; break;
+        case 0x0026e3c0u: x = ((int32_t)w + 127) & -128; break;
+        case 0x0026e3ccu: x = (int32_t)w; break;
+        default: return 0;
+    }
+    *out = (x < 0 ? x + 63 : x) >> 6;
+    return 1;
+}
+static inline void up_q(u32 *put, u64 lo, u64 hi) { sd_(*put, lo); sd_(*put + 8, hi); *put += 16; }
+static u32 up_ad(u32 *put, const u64 *d, const u32 *r, int n, int eop)   /* CNT tag + A+D GIF tag (fn_0025f458 / 490) + n
+                                                      A+D quadwords; the tag's VIF codes FLUSH, DIRECTHL qwc */
+{
+    const u32 tag = *put; *put += 16;
+    const u32 gif = *put;
+    up_q(put, 0x1000000000000000ull | (eop ? 0x8000u : 0u) | (u32)n, 14);
+    for (int k = 0; k < n; k++) up_q(put, d[k], r[k]);
+    const u64 qwc = (u64)(((*put - tag) >> 4) - 1u);
+    sd_(tag, 0x10000000ull | qwc);
+    sd_(tag + 8, qwc ? (qwc << 32) | 0x5100000011000000ull : 0);
+    (void)gif;
+    return tag;
+}
+static void up_img(u32 *put, int32_t qwc, u32 src)   /* fn_0026b0b8: per 16384 quadwords a CNT 1 (NOP, DIRECTHL 1) with
+                                                      an IMAGE GIF tag (EOP), then a REF of the data (NOP, DIRECTHL n) */
+{
+    for (int32_t done = 0; done < qwc;) {
+        int32_t n = qwc - done; if (n > 16384) n = 16384;
+        up_q(put, 0x10000001ull, 0x5100000100000000ull);
+        up_q(put, 0x0800000000008000ull | (u32)n, 0);
+        up_q(put, (u64)(0x30000000u | (u32)n) | (u64)(src + 16u * (u32)done) << 32, (u64)(0x51000000u | (u32)n) << 32);
+        done += n;
+    }
+}
+static int up_cap_on;                              /* (check) the kick replaced by a capture */
+static uint8_t up_cap[2][32768]; static u32 up_capn[2], up_capk[2];   /* (check) [0] predicted, [1] the original's kicks */
+void ff12_uiup_capkick(R5900Ctx *c, uint32_t st, uint32_t qwc)   /* (host: pack_main's kick, ra 0x00329f48, while armed) */
+{
+    (void)c;
+    if (up_cap_on != 2 || up_capn[1] + 16 * qwc > sizeof up_cap[1]) return;
+    memcpy(up_cap[1] + up_capn[1], hle_ram + (st & (HLE_RAM_SIZE - 1)), 16 * qwc);
+    up_capn[1] += 16 * qwc; up_capk[1]++;
+}
+static u64 up_tex0[47];
+void GUEST_FN(ff12_uiup_pass)(R5900Ctx *c);
+void hle_fn_ff12_c_kick(R5900Ctx *c);
+static int up_run(R5900Ctx *c, int dry)
+{
+    const u32 a0 = (u32)c->r[4].d[0];
+    const u64 mask = (u64)(int64_t)(int32_t)((1u << (a0 & 31)) | 0xe0u);
+    int32_t clutw, bw16;
+    if (!up_e320(16, 16, 0, &clutw) || !up_e390(16, 0, &bw16)) return 0;
+    const int32_t clutblk = (clutw + 63) >> 6, clutq = clutw / 4;
+    /* (the helper cases first: nothing written before a refusal) */
+    for (u32 i = 0; i < 47; i++) {
+        const u32 E = UP_E0 + 48 * i; const u64 fl = gd(E + 40);
+        if ((fl & mask) != mask) continue;
+        const u32 hdr = gw(E + 24), w = gh(hdr + 20), h = gh(hdr + 22), psm = (u32)(fl >> 8) & 0x3f;
+        int32_t bw, sz;
+        if (!w || !h || !up_e390(w, psm, &bw) || !up_e320(w, h, psm, &sz) || sz < 0) return 0;
+    }
+    const u64 ra0 = c->r[31].d[0], sp0 = c->r[29].d[0];
+    int32_t tbp = 0x3520, cbp = 0x4000;
+    u64 v0 = c->r[2].d[0];
+    int any = 0;
+    for (u32 i = 0; i < 47; i++) {
+        const u32 E = UP_E0 + 48 * i; const u64 fl = gd(E + 40);
+        if ((fl & mask) != mask) { v0 = fl & mask; any = 0; continue; }
+        const u32 hdr = gw(E + 24), w = gh(hdr + 20), h = gh(hdr + 22), psm = (u32)(fl >> 8) & 0x3f;
+        int32_t bw, sz;
+        up_e390(w, psm, &bw); up_e320(w, h, psm, &sz);
+        const u32 half = UP_S + 16 * gw(UP_S + 32);
+        u32 put = gw(half + 4);
+        const u32 put0 = put;
+        {   const u64 d[4] = {(u64)(uint32_t)tbp << 32 | (u64)(int64_t)bw << 48 | (u64)psm << 56, 0, (u64)w | (u64)h << 32, 0};
+            const u32 r[4] = {0x50, 0x51, 0x52, 0x53};
+            up_ad(&put, d, r, 4, 0); }
+        up_img(&put, sz / 4, hdr + gh(hdr + 12));
+        {   const u64 d[1] = {0}; const u32 r[1] = {0x3f}; up_ad(&put, d, r, 1, 1); }
+        const int32_t tbp0 = tbp;
+        tbp += (sz + 63) >> 6;
+        for (int32_t k = ((int32_t)gh(hdr + 14) + 255) >> 8; k != 0;) {
+            k--;
+            cbp -= clutblk;
+            const u64 d[4] = {(u64)(uint32_t)cbp << 32 | (u64)(int64_t)bw16 << 48, 0, 0x0000001000000010ull, 0};
+            const u32 r[4] = {0x50, 0x51, 0x52, 0x53};
+            up_ad(&put, d, r, 4, 0);
+            up_img(&put, clutq, gw(E + 16) + ((u32)k << 10));
+            const u64 d1[1] = {0}; const u32 r1[1] = {0x3f}; up_ad(&put, d1, r1, 1, 1);
+        }
+        const u32 tw = 31u - (u32)__builtin_clz(2u * w - 1u), th = 31u - (u32)__builtin_clz(2u * h - 1u);
+        const u64 tex0 = (u64)(int64_t)tbp0 | (u64)(int64_t)bw << 14 | (u64)psm << 20 | (u64)tw << 26 | (u64)th << 30 |
+                         1ull << 34 | (u64)(int64_t)cbp << 37 | 1ull << 61;
+        up_st[1]++;
+        if (dry) {                                 /* (check: the capture, then fn_0025d518's half swap) */
+            const u32 st = gw(half);
+            const u32 nq = (put - st) >> 4;
+            if (up_capn[0] + 16 * nq <= sizeof up_cap[0]) { memcpy(up_cap[0] + up_capn[0], hle_ram + (st & (HLE_RAM_SIZE - 1)), 16 * nq); up_capn[0] += 16 * nq; }
+            up_capk[0]++;
+            up_tex0[i] = tex0;
+            const u32 idx = gw(UP_S + 32), o = UP_S + 16 * (1u - idx);
+            sw_(half + 4, put); sw_(UP_S + 32, 1u - idx); sw_(o + 4, gw(o));
+            continue;
+        }
+        (void)put0;
+        sw_(half + 4, put);
+        sd_(E + 32, tex0);
+        c->r[31].d[0] = 0x00329f48ull;
+        c->r[29].d[0] = sp0 - 224;
+        hle_fn_ff12_c_kick(c);                     /* (fn_0025d518 as the original calls it) */
+        v0 = c->r[2].d[0]; any = 1;
+    }
+    (void)any;
+    c->r[31].d[0] = ra0; c->r[29].d[0] = sp0;
+    if (!dry) c->r[2].d[0] = v0;
+    return 1;
+}
+HLE_FN(ff12_uiup_pass)
+{
+    if (!(ff12_uiup() & 2) || hle_in_intr) { GUEST_FN(ff12_uiup_pass)(c); return; }
+#ifndef HLE_VITA
+    static int chk = -1; if (chk < 0) { const char *e = getenv("FF12_UIUP_CHECK"); chk = e && atoi(e); }
+    if (chk) {                                     /* predict (memory put back), then the original, then compare */
+        static uint8_t spr[16384], hv[2][8192], ent[47 * 48]; uint8_t st[48];
+        const u32 h0 = gw(UP_S) & (HLE_RAM_SIZE - 1), h1 = gw(UP_S + 16) & (HLE_RAM_SIZE - 1);
+        memcpy(spr, hle_ram, 16384); memcpy(ent, hle_ram + UP_E0, sizeof ent); memcpy(st, hle_ram + UP_S, 48);
+        memcpy(hv[0], hle_ram + h0, 8192); memcpy(hv[1], hle_ram + h1, 8192);
+        { static int said; if (!said++) LOG("UIUP check: packet halves at %08x / %08x\n", gw(UP_S), gw(UP_S + 16)); }
+        up_capn[0] = up_capn[1] = up_capk[0] = up_capk[1] = 0;
+        memset(up_tex0, 0, sizeof up_tex0);
+        R5900Ctx c2 = *c;
+        int ok = up_run(&c2, 1);
+        memcpy(hle_ram, spr, 16384); memcpy(hle_ram + UP_E0, ent, sizeof ent); memcpy(hle_ram + UP_S, st, 48);
+        memcpy(hle_ram + h0, hv[0], 8192); memcpy(hle_ram + h1, hv[1], 8192);
+        up_cap_on = 2;
+        GUEST_FN(ff12_uiup_pass)(c);
+        up_cap_on = 0;
+        if (!ok) { up_st[2]++; return; }
+        up_st[3] += up_capk[1];
+        int bad = up_capk[0] != up_capk[1] || up_capn[0] != up_capn[1] || memcmp(up_cap[0], up_cap[1], up_capn[0]);
+        if (bad) { up_st[4]++; LOG("UIUP check f%llu: MISMATCH kicks %u / %u, bytes %u / %u\n", (unsigned long long)hle_frame, up_capk[0], up_capk[1], up_capn[0], up_capn[1]); }
+        for (u32 i = 0; i < 47; i++) if (up_tex0[i] && up_tex0[i] != gd(UP_E0 + 48 * i + 32)) { up_st[5]++; LOG("UIUP check f%llu: TEX0 %u %016llx / %016llx\n", (unsigned long long)hle_frame, i, (unsigned long long)up_tex0[i], (unsigned long long)gd(UP_E0 + 48 * i + 32)); }
+        up_st[0]++;
+        return;
+    }
+#endif
+    if (!up_run(c, 0)) { up_st[2]++; GUEST_FN(ff12_uiup_pass)(c); return; }
+    up_st[0]++;
+}
+
 /* ------------------------------------------------------------------ VIF1 side */
 /* the VU1 program at a10 (micro words 0x142 .. 0x203) on a batch: the GIF packet it XGKICKs, quadword by quadword, as
    its translation computes it (the same float operations in the same order under the same FPU mode; CLF = the operand
@@ -684,6 +972,21 @@ void ff12_uin_do(const void *rec, uint32_t nb, uint64_t frame)
         } else if (hd[0] == UI_VIF) {              /* (the chunk's VIF words through the interpreter, as its DMA would) */
             ff12_gfx_src_delta = 0;
             ff12_vif1_data(d, hd[1] >> 2);
+        } else if (hd[0] == UI_REF) {              /* (--uiup: a REF tag's VIF codes, then its data as the DMA would) */
+            u32 x[8];
+            memcpy(x, d, 32);
+            extern uint32_t ff12_tg_rseq;
+            ff12_gfx_src_delta = 0;
+            ff12_vif1_data(d, 2);
+            if (x[2]) {
+                const uint8_t *ee = hle_ram + x[4], *src = x[6] ? d + 32 : ee;
+                ff12_gfx_src_delta = (ptrdiff_t)((intptr_t)ee - (intptr_t)src);
+                ff12_tg_rseq = x[5];
+                ff12_vif1_data(src, x[2] >> 2);
+                ff12_tg_rseq = 0;
+                ff12_gfx_src_delta = 0;
+            }
+            if (x[3]) { __sync_synchronize(); ff12_di_done = x[3]; }   /* (--dmaimg: the reads before the serial) */
         } else if (hd[0] == UI_DIRECT) {
             ff12_direct_buf = d; ff12_direct_src = NULL;
             ff12_to_gif(2, d, hd[1] >> 4);
@@ -745,6 +1048,7 @@ int ff12_uin_check_kick(const uint8_t *vu, uint32_t qw, uint32_t entry)
 
 void ff12_uinat_report(void)
 {
+    ff12_uiup_report();
     if (!un_mode) return;
     static uint64_t said;
     if (hle_frame / 600 == said) return;
