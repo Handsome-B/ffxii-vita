@@ -15,21 +15,26 @@ extern int ff12_bt, ff12_bt_in, ff12_bt_cls;
 extern uint64_t ff12_bt_t, ff12_bt_acc[BT_NCLS][BT_N], ff12_bt_nb[BT_NCLS];
 uint64_t ff12_bt_now(void);
 void ff12_bt_report(void);
+/* --rtprof 1 (rthreads, Vita debug): the stages SAMPLED instead (no clock): each mark stores the stage just ended and a
+   flush's begin its class; the --vif1prof sampler (ff12_v1p.c) counts them. BT_N: a flush's head (no mark yet),
+   BT_N + 1: outside the flushes */
+extern int ff12_bt_samp;
+extern volatile uint8_t ff12_bt_sl, ff12_bt_scls;
 static inline void ff12_bt_mark(int st)
 {
-    if (!ff12_bt_in) return;
+    if (!ff12_bt_in) { if (ff12_bt_samp) ff12_bt_sl = (uint8_t)st; return; }
     uint64_t t = ff12_bt_now();
     ff12_bt_acc[ff12_bt_cls][st] += t - ff12_bt_t;
     ff12_bt_t = t;
 }
 static inline void ff12_bt_begin(int cls)          /* a flush begins (cls: its class) */
 {
-    if (ff12_bt <= 0) return;
+    if (ff12_bt <= 0) { if (ff12_bt_samp) { ff12_bt_scls = (uint8_t)cls; ff12_bt_sl = BT_N; } return; }
     ff12_bt_in = 1; ff12_bt_cls = cls; ff12_bt_nb[cls]++;
     uint64_t t0 = ff12_bt_now();
     ff12_bt_t = ff12_bt_now();                     /* (calibration: one read) */
     ff12_bt_acc[cls][BT_CAL] += ff12_bt_t - t0;
 }
 static inline void ff12_bt_tail(int *st) { ff12_bt_mark(*st); }   /* (draw_any_'s return) */
-static inline void ff12_bt_end(int *st) { if (ff12_bt_in) { ff12_bt_mark(*st); ff12_bt_in = 0; } }
+static inline void ff12_bt_end(int *st) { if (ff12_bt_in) { ff12_bt_mark(*st); ff12_bt_in = 0; } else if (ff12_bt_samp) ff12_bt_sl = BT_N + 1; }
 #endif

@@ -63,7 +63,9 @@ enum { R_WRAP, R_DATA, R_TAG, R_PRESENT, R_GIF, R_PATH1, R_NVS, R_FRAME, R_NVS2,
    reference passed on with the record (the GS side drops it) */
 typedef struct { uint64_t buf; uint32_t off, nq; } GifRef;
 #define PINK_A 0x200u                              /* (--pinkfb) a ring-1 data / tag record's `a`: in a marked DMA chain */
-#define GSRC() ((uint32_t)ff12_gsp_src | (ff12_pink_v ? 0x80000000u : 0u))   /* ring 2's pad: --gsprog's tag, --pinkfb's bit 31 */
+#define GSRC() ((uint32_t)ff12_gsp_src | (uint32_t)(ff12_prod_v & 0x7Fu) << 16 | (ff12_pink_v ? 0x80000000u : 0u))   /* ring 2's
+                                                      pad: --gsprog's tag, (rthreads, --rtprof) the VIF1 side's producer
+                                                      in bits 16-22, --pinkfb's bit 31 */
 typedef struct { uint32_t kind, a, nb, pad; uint64_t frame, b; uint8_t fill[32]; } Rec;   /* 64 bytes */
 
 extern int ff12_gfxq_on;                           /* --gsthread (pack_main.c) */
@@ -284,10 +286,29 @@ static void do_present(const Rec *r)
 }
 
 /* each thread's time: waiting for records, and by the kind of record it worked on (us) */
-enum { S_CH0, S_CH1, S_CH2, S_TAG, S_PRESENT, S_GIF0, S_GIF1, S_GIF2, S_GIF3, S_PATH1, S_NVS, S_FRAME, S_BATCH, S_B2, S_N };
+enum { S_CH0, S_CH1, S_CH2, S_TAG, S_PRESENT, S_GIF0, S_GIF1, S_GIF2, S_GIF3, S_PATH1, S_NVS, S_FRAME, S_BATCH, S_B2,
+       S_CENV, S_STORE, S_N };
+/* (rthreads: "vblank stats" was every kind not listed - on the VIF1 thread mostly the lone --cenv / --nchar 3 NCOBJ
+   records, character and env drawing, not statistics; they have rows of their own now) */
 static const char *const s_name[S_N] = {"VIF0", "VIF1 data", "GIF data", "DMA tags", "present", "GIF -", "GIF PATH1",
                                         "GIF PATH2 (DIRECT)", "GIF PATH3", "PATH1 kicks", "native batches",
-                                        "vblank stats", "batches (--gfxbatch)", "B2 records"};
+                                        "vblank block", "batches (--gfxbatch)", "B2 records", "cenv / NCOBJ records",
+                                        "stores"};
+/* --rtprof (rthreads, ff12_v1p.c's sampler): the record / batch item kind each thread works on now (RT_IDLE: waiting
+   for its ring) - one store per record or item, kept without --rtprof */
+#define RT_IDLE 31
+volatile uint8_t ff12_rt_v1_kind = RT_IDLE, ff12_rt_gs_kind = RT_IDLE, ff12_rt_gs_prod;   /* (and the GS side's
+                                                      record's producer, ring 2's pad bits 16-22) */
+const char *ff12_rt_kind_name(int k)
+{
+    static const char *const n[] = {"wrap", "data", "tag", "present", "GIF", "PATH1", "NVS", "vblank", "NVS2", "batch",
+                                    "GIFREF", "B2", "store", "CENV", "CENV2", "E4", "SWEEP", "SWEEP1", "DREF", "DCHK", "P1C"};
+    if (k == RT_IDLE) return "(idle: ring empty)";
+    if (k == 30) return "(batch: between items)";
+    return k >= 0 && k < (int)(sizeof n / sizeof n[0]) ? n[k] : "?";
+}
+/* the VIF1 and GS threads' run time so far (us; SceKernelThreadInfo.runClocks) and preemptions; 0: not running */
+int ff12_gfxq_runclk(uint64_t v[6]);
 typedef struct { volatile uint64_t idle, busy[S_N]; uint64_t b_idle, b_busy[S_N]; } Tst;
 static Tst st_vif, st_gs;
 static int started, failed;
@@ -305,6 +326,8 @@ static int slot(const Rec *r)
     case R_BATCH: return S_BATCH;
     case R_B2: return S_B2;
     case R_E4: return S_PATH1;
+    case R_CENV: case R_CENV2: return S_CENV;
+    case R_STORE: return S_STORE;
     default: return S_FRAME;
     }
 }
@@ -487,7 +510,9 @@ FF12_HOT static int vif_main(SceSize args, void *argp)
             V1P_SCOPE(V1P_REC);
             bat_flush(&q2, &b2);
         }
+        ff12_rt_v1_kind = RT_IDLE;
         if ((r = q_next(&q1)) == NULL) break;
+        ff12_rt_v1_kind = (uint8_t)r->kind;
         if (ff12_v1p_nwin) ff12_v1p_tick(ff12_v1p_frame);   /* --vif1prof: windows open / close between records */
         int vp = ff12_v1p_act ? ff12_v1p_enter(V1P_REC) : -1;
         uint64_t t1 = now_us();
@@ -541,6 +566,7 @@ FF12_HOT static int vif_main(SceSize args, void *argp)
             for (uint32_t o = 0; o < r->nb;) {
                 const Item *it = (const Item *)((const uint8_t *)(r + 1) + o);
                 const uint8_t *d = (const uint8_t *)(it + 1);
+                ff12_rt_v1_kind = (uint8_t)it->kind;
                 if (ff12_pinkfb) ff12_pink_set_v((it->kind == R_DATA || it->kind == R_SWEEP1 || it->kind == R_TAG ||
                                                   it->kind == R_DREF || it->kind == R_DCHK) && (it->a & PINK_A));
                 if (it->kind == R_TAG) ff12_gfx_do((int)(it->a & 0xFF), d, NULL, 0, it->frame);
@@ -621,10 +647,18 @@ static int gs_main(SceSize args, void *argp)
     LOG("GS threads: GS / GPU on core 2\n");
     extern int ff12_gsprof_opt;
     ff12_gz_on = ff12_gsprof_opt;                  /* --gsprof 1: the GS-side zones on this thread */
+    {   /* --rtprof 1 (rthreads): the zones sampled (no clock reads; ff12_gz.c) unless --gsprof times them */
+        extern int ff12_rtprof, ff12_gz_samp;
+        if (ff12_rtprof && !ff12_gz_on) { ff12_gz_samp = 1; ff12_gz_on = 1; }
+    }
     unsigned npresent = 0;
     const Rec *r;
     uint64_t t0 = now_us();
-    while ((r = q_next(&q2)) != NULL) {
+    for (;;) {
+        ff12_rt_gs_kind = RT_IDLE;
+        if ((r = q_next(&q2)) == NULL) break;
+        ff12_rt_gs_kind = (uint8_t)r->kind;
+        ff12_rt_gs_prod = (uint8_t)((r->pad >> 16) & 0x7F);
         uint64_t t1 = now_us();
         st_gs.idle += t1 - t0;
         const uint8_t *d = (const uint8_t *)(r + 1);
@@ -659,10 +693,13 @@ static int gs_main(SceSize args, void *argp)
                     if (o + ib < r->nb) pf_ahead(d + o + ib, 256);
                     if (it->nb > 32u) pf_ahead((const uint8_t *)(it + 1) + 32, it->nb - 32u);
                 }
+                ff12_rt_gs_kind = (uint8_t)it->kind;
+                ff12_rt_gs_prod = (uint8_t)((it->pad >> 16) & 0x7F);
                 if (ff12_gsp_on) ff12_gsp_switch(it->kind == R_FRAME ? GSP_FRAME : (uint16_t)it->pad);
                 if (ff12_pinkfb) ff12_pink_cur = (it->kind == R_GIF || it->kind == R_GIFREF || it->kind == R_SWEEP || it->kind == R_PATH1 || it->kind == R_P1C || it->kind == R_NVS || it->kind == R_NVS2 ||
                                      it->kind == R_B2) && (it->pad >> 31);   /* (--pinkfb) */
                 gs_do(it->kind, it->a, it->nb, it->b, it->frame, (const uint8_t *)(it + 1));
+                ff12_rt_gs_kind = 30;
                 o += item_bytes(it->nb);
                 if (ff12_v1mem) vm_items++;
             }
@@ -676,6 +713,21 @@ static int gs_main(SceSize args, void *argp)
     }
     LOG("GS threads: the GS thread stopped\n");
     return 0;
+}
+
+int ff12_gfxq_runclk(uint64_t v[6])
+{
+    if (!started) return 0;
+    SceUID t[2] = {th_vif, th_gs};
+    for (int k = 0; k < 2; k++) {
+        SceKernelThreadInfo ti;
+        memset(&ti, 0, sizeof ti);
+        ti.size = sizeof ti;
+        if (t[k] >= 0 && sceKernelGetThreadInfo(t[k], &ti) >= 0) {
+            v[3 * k] = ti.runClocks; v[3 * k + 1] = ti.threadPreemptCount; v[3 * k + 2] = ti.intrPreemptCount;
+        } else v[3 * k] = v[3 * k + 1] = v[3 * k + 2] = 0;
+    }
+    return 1;
 }
 
 /* (raba) --membench 1: at the graphics threads' start, the ring copy's memcpy against other copies, from guest RAM

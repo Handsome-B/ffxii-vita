@@ -8,7 +8,11 @@ int ff12_gz_on;                                    /* --gsprof 1 (set by the GS 
 #define GZ_MAX 64
 static const char *gz_name[GZ_MAX] = {"(outside zones, idle included)"};
 static uint64_t gz_us[GZ_MAX], gz_n[GZ_MAX], gz_base[GZ_MAX];
-static int gz_nslots = 1, gz_cur;
+static int gz_nslots = 1;
+static volatile int gz_cur;                        /* (volatile: --rtprof's sampler reads it from another core) */
+int ff12_gz_samp;                                  /* --rtprof 1 (rthreads): zones change gz_cur alone (no clock read); the
+                                                      --vif1prof sampler (ff12_v1p.c) counts it */
+int ff12_gz_cur(void) { return gz_cur; }
 static uint64_t gz_t;
 
 #ifndef HLE_VITA
@@ -77,7 +81,7 @@ const char *ff12_gz_name(int slot) { return slot >= 0 && slot < gz_nslots ? gz_n
 static inline void gz_tag(int slot, uint64_t us) { if ((ff12_gspbe & 2) && ff12_gsp_act) ff12_gsp_zone_add(slot, us); }
 void ff12_gz_flush(void)                           /* (--gspbe 2: a source switch: the open zone's time so far is the old one's) */
 {
-    if (!ff12_gz_on || !gz_t) return;
+    if (!ff12_gz_on || !gz_t || ff12_gz_samp) return;
     uint64_t t = now_us();
     gz_us[gz_cur] += t - gz_t;
     gz_tag(gz_cur, t - gz_t);
@@ -85,6 +89,7 @@ void ff12_gz_flush(void)                           /* (--gspbe 2: a source switc
 }
 int ff12_gz_begin(int slot)
 {
+    if (ff12_gz_samp) { int p = gz_cur; gz_cur = slot; return p; }
     uint64_t t = now_us();
     if (gz_t) { gz_us[gz_cur] += t - gz_t; gz_tag(gz_cur, t - gz_t); }
     gz_t = t;
@@ -97,6 +102,7 @@ int ff12_gz_begin(int slot)
 void ff12_gz_end(const int *prev)
 {
     if (*prev < 0) return;
+    if (ff12_gz_samp) { gz_cur = *prev; return; }
     uint64_t t = now_us();
     gz_us[gz_cur] += t - gz_t;
     gz_tag(gz_cur, t - gz_t);
@@ -106,7 +112,7 @@ void ff12_gz_end(const int *prev)
 
 void ff12_gz_report(void)
 {
-    if (!ff12_gz_on) return;
+    if (!ff12_gz_on || ff12_gz_samp) return;
     uint64_t t = now_us();                         /* the open zone's time so far */
     if (gz_t) { gz_us[gz_cur] += t - gz_t; gz_tag(gz_cur, t - gz_t); }
     gz_t = t;

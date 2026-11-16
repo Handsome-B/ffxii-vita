@@ -98,7 +98,128 @@ static int v1p_samp;
 static volatile uint32_t samp[ZMAX], samp_n;
 static volatile uint32_t samp_p[PR_N][V1P_NFIXED + 1];   /* (census2: by producer x zone; [V1P_NFIXED] = the programs) */
 static uint64_t time_p[PR_N][V1P_NFIXED + 1];      /* (census2, timed windows: ns by producer x zone) */
+/* --rtprof 1 (rthreads, Vita debug): with --vif1prof windows, the sampler below also counts the GS thread (the record /
+   batch item kind it works on or idle, ff12_gz.c's zone, ff12_bt.h's flush stage, all sampled: no clock reads on that
+   thread), the VIF1 thread's record / item kind, and the game thread's waits (ff12_eep.h); RTPROF lines at the window's
+   end, with both threads' run time (runClocks: what preemption took). --rtprof implies --v1mem 16 (the VIF1 zones
+   sampled too) and runs the sampler on core 1 (the VIF1 thread's: the one with idle time) */
+int ff12_rtprof;
 #ifdef HLE_VITA
+#include "ff12_bt.h"
+#include "ff12_eep.h"
+#define RTK 32
+extern volatile uint8_t ff12_rt_v1_kind, ff12_rt_gs_kind, ff12_rt_gs_prod;
+extern int ff12_gz_cur(void);
+extern const char *ff12_gz_name(int slot);
+extern const char *ff12_rt_kind_name(int k);
+extern const char *ff12_bt_stage_name(int s);
+extern int ff12_gfxq_runclk(uint64_t v[6]);
+static volatile uint32_t rs_gp[PR_N + 1][RTK], rs_gs[RTK][64], rs_bt[BT_NCLS][BT_N + 2], rs_v1[RTK], rs_v1z[RTK][4], rs_game[4][3], rs_n;
+static uint64_t rs_run0[6];
+static void rt_sample(void)
+{
+    unsigned k = ff12_rt_gs_kind & (RTK - 1), z = (unsigned)ff12_gz_cur() & 63;
+    rs_gs[k][z]++;
+    { unsigned p = ff12_rt_gs_prod; rs_gp[p < PR_N ? p : PR_N][k]++; }
+    if (k != 31) rs_bt[ff12_bt_scls & (BT_NCLS - 1)][ff12_bt_sl < BT_N + 2 ? ff12_bt_sl : BT_N + 1]++;
+    unsigned v = ff12_rt_v1_kind & (RTK - 1);
+    rs_v1[v]++;
+    int c = cur;                                   /* (the VIF1 kind by a coarse zone: VU1 program / ring wait / other) */
+    rs_v1z[v][c >= V1P_NFIXED ? 1 : c == V1P_RINGWAIT ? 2 : c == V1P_OUT ? 3 : 0]++;
+    unsigned w = ff12_eep_wait & 3, sb = ff12_eep_sub;
+    rs_game[w][sb == EEP_S_QWAIT ? 1 : sb == EEP_S_COPY ? 2 : 0]++;
+    rs_n++;
+}
+static void rt_open(void)
+{
+    memset((void *)rs_gs, 0, sizeof rs_gs); memset((void *)rs_gp, 0, sizeof rs_gp); memset((void *)rs_bt, 0, sizeof rs_bt); memset((void *)rs_v1, 0, sizeof rs_v1);
+    memset((void *)rs_v1z, 0, sizeof rs_v1z); memset((void *)rs_game, 0, sizeof rs_game); rs_n = 0;
+    if (!ff12_gfxq_runclk(rs_run0)) memset(rs_run0, 0, sizeof rs_run0);
+}
+static void rt_report(long long from, long long n, uint64_t wall_ns)
+{
+    uint64_t run[6] = {0}, N = rs_n ? rs_n : 1;
+    ff12_gfxq_runclk(run);
+    const double ms_v = wall_ns / 1e6 / (double)n / (double)N;   /* ms per vblank of the window per sample */
+    uint64_t gidle = 0, v1idle = rs_v1[31];
+    for (int z = 0; z < 64; z++) gidle += rs_gs[31][z];
+    LOG("RTPROF f%lld-%lld: %u samples over %.1f ms (%.2f ms per vblank); GS thread busy %.1f%% (%.2f ms/vblank), VIF1 "
+        "thread busy %.1f%% (%.2f ms/vblank); run time (runClocks) VIF1 %.2f ms/vblank (preempted %llu by threads, %llu by "
+        "interrupts), GS %.2f ms/vblank (%llu, %llu)\n", from, from + n, (unsigned)rs_n, wall_ns / 1e6, wall_ns / 1e6 / n,
+        100.0 * (N - gidle) / N, (N - gidle) * ms_v, 100.0 * (N - v1idle) / N, (N - v1idle) * ms_v,
+        (run[0] - rs_run0[0]) / 1e3 / n, (unsigned long long)(run[1] - rs_run0[1]), (unsigned long long)(run[2] - rs_run0[2]),
+        (run[3] - rs_run0[3]) / 1e3 / n, (unsigned long long)(run[4] - rs_run0[4]), (unsigned long long)(run[5] - rs_run0[5]));
+    static const char *const gw[4] = {"working", "present slot", "ring 1 room", "store"};
+    static const char *const gs[3] = {"", " / ring wake or --dmaimg wait", " / ring copy"};
+    char line[1600];
+    int o = snprintf(line, sizeof line, "RTPROF f%lld game thread (ms/vblank):", from);
+    for (int w = 0; w < 4; w++) for (int q = 0; q < 3; q++)
+        if (rs_game[w][q]) o += snprintf(line + o, sizeof line - (size_t)o, " %s%s %.2f;", gw[w], gs[q], rs_game[w][q] * ms_v);
+    LOG("%s\n", line);
+    o = snprintf(line, sizeof line, "RTPROF f%lld VIF1 by kind (ms/vblank: all = other + VU1 programs + GS ring wait):", from);
+    for (int k = 0; k < RTK; k++)
+        if (rs_v1[k] * 500 >= N)
+            o += snprintf(line + o, sizeof line - (size_t)o, " %s %.2f = %.2f + %.2f + %.2f;", ff12_rt_kind_name(k),
+                          rs_v1[k] * ms_v, (rs_v1z[k][0] + rs_v1z[k][3]) * ms_v, rs_v1z[k][1] * ms_v, rs_v1z[k][2] * ms_v);
+    LOG("%s\n", line);
+    o = snprintf(line, sizeof line, "RTPROF f%lld GS by kind (ms/vblank):", from);
+    for (int k = 0; k < RTK; k++) {
+        uint64_t t = 0;
+        for (int z = 0; z < 64; z++) t += rs_gs[k][z];
+        if (t * 500 >= N) o += snprintf(line + o, sizeof line - (size_t)o, " %s %.2f;", ff12_rt_kind_name(k), t * ms_v);
+    }
+    LOG("%s\n", line);
+    for (unsigned p = 0; p <= PR_N; p++) {         /* the GS side by the VIF1 side's producer (ring 2's pad) */
+        uint64_t t = 0;
+        for (int k = 0; k < RTK; k++) if (k != 31 && k != 30) t += rs_gp[p][k];
+        if (t * 500 < N) continue;
+        o = snprintf(line, sizeof line, "RTPROF f%lld GS producer %s %.2f ms/vblank:", from, p < PR_N ? ff12_prod_name(p) : "?",
+                     t * ms_v);
+        for (int k = 0; k < RTK; k++)
+            if (k != 31 && k != 30 && rs_gp[p][k] * 1000 >= N)
+                o += snprintf(line + o, sizeof line - (size_t)o, " %s %.2f;", ff12_rt_kind_name(k), rs_gp[p][k] * ms_v);
+        LOG("%s\n", line);
+    }
+    {   /* the GS zones (self), all kinds together, then the top kind x zone cells */
+        uint64_t zt[64] = {0};
+        for (int k = 0; k < RTK; k++) if (k != 31) for (int z = 0; z < 64; z++) zt[z] += rs_gs[k][z];
+        o = snprintf(line, sizeof line, "RTPROF f%lld GS zones busy (self ms/vblank):", from);
+        uint8_t dn[64] = {0};
+        for (int r = 0; r < 40 && o < (int)sizeof line - 80; r++) {
+            int b = -1;
+            for (int z = 0; z < 64; z++) if (!dn[z] && zt[z] && (b < 0 || zt[z] > zt[b])) b = z;
+            if (b < 0 || zt[b] * 1000 < N) break;
+            dn[b] = 1;
+            o += snprintf(line + o, sizeof line - (size_t)o, " %s %.2f;", ff12_gz_name(b), zt[b] * ms_v);
+        }
+        LOG("%s\n", line);
+        static uint8_t dc[RTK][64];
+        memset(dc, 0, sizeof dc);
+        o = snprintf(line, sizeof line, "RTPROF f%lld GS kind x zone (ms/vblank):", from);
+        for (int r = 0; r < 30 && o < (int)sizeof line - 90; r++) {
+            int bk = -1, bz = -1;
+            for (int k = 0; k < RTK; k++) if (k != 31) for (int z = 0; z < 64; z++)
+                if (!dc[k][z] && rs_gs[k][z] && (bk < 0 || rs_gs[k][z] > rs_gs[bk][bz])) bk = k, bz = z;
+            if (bk < 0 || rs_gs[bk][bz] * 1000 < N) break;
+            dc[bk][bz] = 1;
+            o += snprintf(line + o, sizeof line - (size_t)o, " %s/%s %.2f;", ff12_rt_kind_name(bk), ff12_gz_name(bz),
+                          rs_gs[bk][bz] * ms_v);
+        }
+        LOG("%s\n", line);
+    }
+    static const char *const cn[BT_NCLS] = {"gs", "hud", "char", "nat", "gs/b2", "hud/b2", "char/b2", "nat/b2"};
+    for (int c = 0; c < BT_NCLS; c++) {
+        uint64_t t = 0;
+        for (int st = 0; st < BT_N + 2; st++) t += rs_bt[c][st];
+        if (t * 500 < N) continue;
+        o = snprintf(line, sizeof line, "RTPROF f%lld GS flush stages, class %s %.2f ms/vblank (after the mark):", from, cn[c],
+                     t * ms_v);
+        for (int st = 0; st < BT_N + 2; st++)
+            if (rs_bt[c][st] * 1000 >= N)
+                o += snprintf(line + o, sizeof line - (size_t)o, " %s %.2f;", ff12_bt_stage_name(st), rs_bt[c][st] * ms_v);
+        LOG("%s\n", line);
+    }
+}
 int ff12_v1p_samp_main(SceSize args, void *argp)
 {
     (void)args; (void)argp;
@@ -111,6 +232,7 @@ int ff12_v1p_samp_main(SceSize args, void *argp)
                 unsigned p = ff12_prod_v;
                 if (p < PR_N) samp_p[p][c < V1P_NFIXED ? c : V1P_NFIXED]++;
             }
+            if (ff12_rtprof) rt_sample();
         }
     }
     return 0;
@@ -323,6 +445,9 @@ void ff12_v1p_tick(uint64_t frame)
             v1p_samp = 0;
         }
         report(from, win[wcur].n, w_frames);
+#ifdef HLE_VITA
+        if (ff12_rtprof) rt_report(from, win[wcur].n, t_last - t_open);
+#endif
         wcur++;
         while (wcur < ff12_v1p_nwin && win[wcur].from + win[wcur].n <= f) wcur++;   /* (windows passed: skipped) */
         from = wcur < ff12_v1p_nwin ? win[wcur].from : -1;
@@ -335,14 +460,16 @@ void ff12_v1p_tick(uint64_t frame)
     if (v1p_pmu) { cc_last = ff12_pmu_cc(); ff12_pmu_read(ev_last); }
 #endif
 #ifdef HLE_VITA
-    if (ff12_v1mem & 16) {
+    if ((ff12_v1mem & 16) || ff12_rtprof) {
         static SceUID th = -1;
         extern int ff12_v1p_samp_main(SceSize, void *);
         if (th < 0) {
-            th = sceKernelCreateThread("ff12_v1samp", ff12_v1p_samp_main, 0x10000100, 0x4000, 0, SCE_KERNEL_CPU_MASK_USER_0, NULL);
+            th = sceKernelCreateThread("ff12_v1samp", ff12_v1p_samp_main, 0x10000100, 0x4000, 0,
+                                       ff12_rtprof ? SCE_KERNEL_CPU_MASK_USER_1 : SCE_KERNEL_CPU_MASK_USER_0, NULL);
             if (th >= 0) sceKernelStartThread(th, 0, NULL);
         }
         if (th >= 0) { memset((void *)samp, 0, sizeof samp); memset((void *)samp_p, 0, sizeof samp_p); samp_n = 0; v1p_samp = 1; }
+        if (th >= 0 && ff12_rtprof) rt_open();
     }
 #endif
     memset(z, 0, sizeof z);                        /* a window opens */

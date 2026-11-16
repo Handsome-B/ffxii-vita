@@ -2147,6 +2147,12 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     if (!strcmp(argv[*i], "--vif1chunkmb") && *i + 1 < argc) { ff12_v1f_chunk_mb = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--vif1pf") && *i + 1 < argc) { extern int ff12_v1f_pfdist; ff12_v1f_pfdist = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--v1mem") && *i + 1 < argc) { ff12_v1mem = atoi(argv[++*i]); return 1; }   /* (debug, ff12_v1p.h) */
+    if (!strcmp(argv[*i], "--rtprof") && *i + 1 < argc) {   /* (rthreads, debug: the render threads sampled, ff12_v1p.c) */
+        extern int ff12_rtprof, ff12_bt_samp;
+        ff12_rtprof = atoi(argv[++*i]);
+        ff12_bt_samp = ff12_rtprof > 0;
+        return 1;
+    }
     if (!strcmp(argv[*i], "--vif1fastmask") && *i + 1 < argc) { ff12_vif1fast_mask = (int)strtol(argv[++*i], NULL, 0); return 1; }
     if (!strcmp(argv[*i], "--vif1unpk") && *i + 1 < argc) { extern int ff12_vif1_unpk_slow; ff12_vif1_unpk_slow = !atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--vif1fifo") && *i + 1 < argc) { extern int ff12_vif1_fifo_copy; ff12_vif1_fifo_copy = atoi(argv[++*i]); return 1; }
@@ -2178,6 +2184,7 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     if (!strcmp(argv[*i], "--charbatch") && *i + 1 < argc) { extern int ff12_charbatch; ff12_charbatch = atoi(argv[++*i]); return 1; }
     /* --charrec N: 1 character (kind 4) batches drawn with the last full flushes' kept states (B2's fast flush with
        several states, a target sampled too); 0 as before (ff12_gpu.c, charrec) */
+    if (!strcmp(argv[*i], "--mkdefer") && *i + 1 < argc) { extern int ff12_mkdefer; ff12_mkdefer = atoi(argv[++*i]); return 1; }   /* (rthreads, ff12_gpu.c) */
     if (!strcmp(argv[*i], "--charrec") && *i + 1 < argc) { extern int ff12_charrec; ff12_charrec = atoi(argv[++*i]); return 1; }
     /* --envbatch N: 1 the environment items' sub-draws from uniform blocks of our own (sceGxm), the fragment block written once a pass; 0 as before (the A/B switch; ff12_gpu.c) */
     if (!strcmp(argv[*i], "--envbatch") && *i + 1 < argc) { extern int ff12_envbatch; ff12_envbatch = atoi(argv[++*i]); return 1; }

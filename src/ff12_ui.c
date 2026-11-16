@@ -113,6 +113,15 @@ void ff12_ui_dump(uint64_t img, uint32_t entry, const uint8_t *data, uint32_t qw
 /* --bt 1 (ff12_bt.h): the per-batch timers' sums and their report */
 #include "ff12_bt.h"
 int ff12_bt, ff12_bt_in, ff12_bt_cls;
+int ff12_bt_samp;                                  /* (--rtprof 1: sampled, ff12_bt.h) */
+volatile uint8_t ff12_bt_sl = BT_N + 1, ff12_bt_scls;
+const char *ff12_bt_stage_name(int s)              /* (--rtprof's report) */
+{
+    static const char *nm[BT_N + 2] = {"head", "rt", "zb", "tex", "state", "be", "mark", "b2fast", "d_entry", "d_scene",
+                                       "d_prog", "d_texf", "d_setup", "d_uni", "d_draw", "d_p2", "d_tail", "cal", "texa",
+                                       "texrt", "texget", "texp", "d_sc1", "d_sc2", "d_arena", "(flush head)", "(no flush)"};
+    return s >= 0 && s < BT_N + 2 ? nm[s] : "?";
+}
 uint64_t ff12_bt_t, ff12_bt_acc[BT_NCLS][BT_N], ff12_bt_nb[BT_NCLS];
 uint64_t ff12_bt_now(void)
 {

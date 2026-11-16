@@ -359,6 +359,19 @@ enum { CT32 = 0, CT24 = 1, CT16 = 2, CT16S = 10, T8 = 19, T4 = 20, T8H = 27, T4H
 /* ------------------------------------------------------------------ pages: ownership and versions */
 static uint32_t page_ver[512];                     /* stamp of the last CPU-side write */
 static uint32_t pv_gen;                            /* bumped whenever page_ver changes (a flush's target check) */
+/* --mkdefer 1 (rthreads, default 0; exact): B2's fast flush leaves its page marks (mk_begin / for_pages / mk_end over the
+   scissor box) pending; the next fast flush with the same box, target and page list adds its rounds to them (mk_end(a)
+   then mk_end(b) over one list = mk_end(a + b)). Every function that reads or writes the page state (page_rt, page_tag,
+   pg_ep, pg_chg, us_pgen, page_mblk, page_pblk and their counters) applies the pending marks first (MK_SYNC), so they
+   all see the state the marks one by one leave */
+#ifndef FF12_DEF_MKDEFER
+#define FF12_DEF_MKDEFER 0
+#endif
+int ff12_mkdefer = FF12_DEF_MKDEFER;
+static struct { int on; uint32_t fbp, fbw, reps; int fpsm, x0, y0, x1, y1; const void *rt; } mkp;
+static uint64_t cnt_mkd[3];                        /* fast-flush marks: deferred, joined to the pending ones, applied */
+static void mk_sync_(void);
+#define MK_SYNC() do { if (__builtin_expect(mkp.on, 0)) mk_sync_(); } while (0)
 static int16_t page_rt[512];                       /* render target (index + 1) whose drawing memory lacks; 0 = none */
 /* in a page a target drew: the blocks a later small CT32 upload wrote into both memory and the target (FF12 keeps
    CLUTs in the corner of a 256x224 work buffer), which memory holds current; bit n = block n */
@@ -727,9 +740,9 @@ static uint32_t pg_chg[512], chg_ctr;               /* when a block name on the 
 static uint32_t us_ctr = 1, us_G, us_pgen[512], us_bgen[16384];
 static uint32_t mw_pgen[512];                      /* --clutfast: the last write of memory there other than a transfer's
                                                       (a read-back, a copy landing: us_ctr then; transfers: us_bgen) */
-static void page_fresh(int p) { pg_ep[p & 511] = ++ep_ctr; pg_chg[p & 511] = ++chg_ctr; }
+static void page_fresh(int p) { MK_SYNC(); pg_ep[p & 511] = ++ep_ctr; pg_chg[p & 511] = ++chg_ctr; }
 static inline uint64_t bt_eff(uint32_t a)
-{
+{ MK_SYNC();
     a &= 16383;
     uint32_t e = pg_ep[a >> 5];
     return bt_ep[a] == e ? bt_tag[a] : tag_mix(0xB10C0000ull + ((uint64_t)e << 16), a) | 1ull << 63;   /* bit 63: no name */
@@ -800,7 +813,7 @@ static uint64_t pg_name(int p)                     /* --fcname: GS page p's cont
 uint64_t bt_eff_ext(uint32_t a) { return bt_eff(a); }
 #endif
 static inline void bt_set(uint32_t a, uint64_t v)
-{
+{ MK_SYNC();
     a &= 16383;
     if (bt_tag[a] == v && bt_ep[a] == pg_ep[a >> 5]) return;
     bt_tag[a] = v;
@@ -842,7 +855,7 @@ typedef struct {
 static CidC cidc[CID_CACHE];
 static uint64_t cnt_cid_hit, cnt_cid_miss;
 static uint64_t tex_cid(uint32_t tbp, uint32_t tbw, int psm, int tw, int th, uint64_t kta)
-{
+{ MK_SYNC();
     int bxs, bys, wide, s16;
     uint32_t pw;
     cid_unnamed = 0;
@@ -897,7 +910,7 @@ uint64_t ff12_gpu_mem_name(uint32_t bp, uint32_t bw, int psm, int w, int h)
     return tex_cid(bp, bw, psm, w, h, 0xC1D7ull);
 }
 int ff12_gpu_mem_unnamed(void) { return cid_unnamed; }   /* (the last ff12_gpu_mem_name's blocks without a name) */
-uint32_t ff12_gpu_name_gen(void) { return chg_ctr; }    /* (bumped by every change of a block's name: names since equal) */
+uint32_t ff12_gpu_name_gen(void) { MK_SYNC(); return chg_ctr; }    /* (bumped by every change of a block's name: names since equal) */
 /* the transfer in progress (named in ff12_gpu_image when its data comes, if no page changed epoch meanwhile) */
 static int tp_on;
 static uint32_t tp_bp, tp_bw, tp_ep;
@@ -1507,7 +1520,7 @@ static void rt_b2t(const Rt *r)
 /* the pages of a hook's rectangle, with the areas of the targets that own any of them (a read-back of a target syncs it
    from memory first: rt_upload) */
 void ff12_gpu_b2t_rtpm(uint64_t *pm)
-{
+{ MK_SYNC();
     uint64_t add[8] = {0};
     for (int i = 0; i < 8; i++)
         for (uint64_t m = pm[i]; m; m &= m - 1) {
@@ -1588,7 +1601,7 @@ static void rt_up_page(Rt *r, int p, int x0, int y0, int pw, int ph, int all, ui
         rtup_n[rtup_by & 7]++; rtup_px[rtup_by & 7] += (uint64_t)pw * ph;
 }
 static void rt_upload(Rt *r, int all)
-{
+{ MK_SYNC();
     PZ_SCOPE(gpurtup);
     int pw, ph;
     rt_page_dims(r, &pw, &ph);
@@ -1611,7 +1624,7 @@ static void rt_upload(Rt *r, int all)
    pages, as at the target's creation; but a page r drew keeps its pixels - none should be there: cnt_rtc_late) */
 static void rt_b2t(const Rt *r);
 static void rt_cover(Rt *r, int y1)
-{
+{ MK_SYNC();
     if (!r || !rtc_on()) return;
     if (y1 > r->h) y1 = r->h;
     if (y1 <= r->cov) return;
@@ -1647,7 +1660,7 @@ static void rt_cover(Rt *r, int y1)
 }
 
 static Rt *rt_find(uint32_t fbp, uint32_t fbw, int psm, int create)
-{
+{ MK_SYNC();
     for (int k = 0; k < nrt; k++)
         if (rts[k].fbp == fbp && rts[k].fbw == fbw) { rts[k].used = ++use_clock; return &rts[k]; }
     if (!create) return NULL;
@@ -1692,7 +1705,7 @@ uint64_t ff12_rb_ns[5];                            /* (ff12_gs.h: the STOREIMG l
 uint32_t ff12_rb_pages, ff12_rb_calls;
 uint64_t ff12_split_now(void);
 static void rt_readback(Rt *r)
-{
+{ MK_SYNC();
     PZ_SCOPE(gpurb);
     uint64_t tq0 = ff12_split_now(), tq1;
     ff12_rb_calls++;
@@ -1800,7 +1813,7 @@ static void rt_readback(Rt *r)
 }
 
 static Rt *cur_rt_for_pages;
-static void mark_gpu(int p) { if (ff12_rbd_live) debt_unpage(p); page_rt[p] = (int16_t)(cur_rt_for_pages - rts + 1); page_mblk[p] = 0; page_pblk[p] = 0; page_tag[p] = ++tag_fresh; page_fresh(p); us_pgen[p] = ++us_ctr; }
+static void mark_gpu(int p) { MK_SYNC(); if (ff12_rbd_live) debt_unpage(p); page_rt[p] = (int16_t)(cur_rt_for_pages - rts + 1); page_mblk[p] = 0; page_pblk[p] = 0; page_tag[p] = ++tag_fresh; page_fresh(p); us_pgen[p] = ++us_ctr; }
 /* mark_gpu over several boxes (a two-pass batch's runs, which overlap): the marks noted in order (mk_note), then each
    page set once as its last mark left it - the same page state and counters as the marks one by one (each mark takes
    the next value of tag_fresh, ep_ctr, chg_ctr and us_ctr, one each). mk_end(reps): the noted marks made reps times
@@ -1810,7 +1823,7 @@ static int16_t mk_list[512];
 static int mk_n;
 /* for_pages(bp, bw, psm, x, y, w, h, mark_gpu), the counters kept in registers (the same marks in the same order) */
 static void mark_gpu_rect(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, int h)
-{
+{ MK_SYNC();
     if (w <= 0 || h <= 0) return;
     int pw, ph;
     psm_page(psm, &pw, &ph);
@@ -1830,6 +1843,7 @@ static void mark_gpu_rect(uint32_t bp, uint32_t bw, int psm, int x, int y, int w
 }
 static void mk_begin(void)
 {
+    MK_SYNC();
     if (++mk_ser == 0) { memset(mk_seen, 0, sizeof mk_seen); mk_ser = 1; }
     mk_n = 0;
     mk_idx = 0;
@@ -1901,13 +1915,22 @@ static void mk_end(uint32_t reps)
     }
 #endif
 }
-static void mark_mem(int p) { page_rt[p] = 0; page_ver[p] = stamp; pv_gen++; }
+static void mk_sync_(void)
+{
+    Rt *keep = cur_rt_for_pages;
+    mkp.on = 0;
+    cur_rt_for_pages = (Rt *)mkp.rt;               /* (mk_end names the pages' target by it) */
+    mk_end(mkp.reps);
+    cur_rt_for_pages = keep;
+    cnt_mkd[2]++;
+}
+static void mark_mem(int p) { MK_SYNC(); page_rt[p] = 0; page_ver[p] = stamp; pv_gen++; }
 static int dirty_rt_acc;
-static void find_dirty(int p) { if (page_rt[p] && !dirty_rt_acc) dirty_rt_acc = page_rt[p]; }
+static void find_dirty(int p) { MK_SYNC(); if (page_rt[p] && !dirty_rt_acc) dirty_rt_acc = page_rt[p]; }
 static int other_rt;                               /* find_other: a page drawn by a target other than this one */
-static void find_other(int p) { if (page_rt[p] && page_rt[p] != other_rt && !dirty_rt_acc) dirty_rt_acc = page_rt[p]; }
+static void find_other(int p) { MK_SYNC(); if (page_rt[p] && page_rt[p] != other_rt && !dirty_rt_acc) dirty_rt_acc = page_rt[p]; }
 static void set_want(int p) { want[p] = 1; }
-static void clear_rt_pages(int p) { if (page_rt[p] == dirty_rt_acc) page_rt[p] = 0; }
+static void clear_rt_pages(int p) { MK_SYNC(); if (page_rt[p] == dirty_rt_acc) page_rt[p] = 0; }
 static void bump_ver(int p) { page_ver[p] = stamp; pv_gen++; }
 
 /* ------------------------------------------------------------------ lazy local copies
@@ -1939,7 +1962,7 @@ static void cpy_unmark(Cpy *c)
 }
 /* into GS memory now (waits for the GPU) */
 static void cpy_materialize(Cpy *c)
-{
+{ MK_SYNC();
     PZ_SCOPE(gpurb);
     fr_cur = FR_CPY;
     ff12_gpu_flush();
@@ -2047,7 +2070,7 @@ static void cpy_written_ct32(uint32_t bp, uint32_t bw, int x, int y, int w, int 
 }
 
 /* a local -> local copy: on the GPU when its source is a render target's, CT32 to CT32 in whole blocks; 1 if done */
-static Rt *rt_of_page(int p) { return page_rt[p] ? &rts[page_rt[p] - 1] : NULL; }
+static Rt *rt_of_page(int p) { MK_SYNC(); return page_rt[p] ? &rts[page_rt[p] - 1] : NULL; }
 extern int ff12_rbd_live;
 static void rbd_written(int psm, uint32_t bp, uint32_t bw, int x, int y, int w, int h);
 static const char *rbd_wsrc = "transfer";
@@ -2095,7 +2118,7 @@ static inline void ct32_blk_at(uint32_t bp, uint32_t bw, int bx, int by, int *p,
 static inline int pxm_get(int p, int lx, int ly) { return page_pxm[p] && (page_pxm[p][ly * 8 + (lx >> 3)] >> (lx & 7) & 1); }
 /* the pixels of a CT32 rectangle in the blocks part[p] names: memory's (page_pxm); 0 if there is no memory for it */
 static int pxm_mark(uint32_t bp, uint32_t bw, int x, int y, int w, int h, const uint32_t *part)
-{
+{ MK_SYNC();
     for (int by = y >> 3; by <= (y + h - 1) >> 3; by++)
         for (int bx = x >> 3; bx <= (x + w - 1) >> 3; bx++) {
             int p, b, lx0, ly0;
@@ -2334,7 +2357,7 @@ static int gpu_shuffle(uint32_t bp)
 
 int ff12_gpu_copy(uint32_t sbp, uint32_t sbw, int spsm, int sx, int sy, uint32_t dbp, uint32_t dbw, int dpsm, int dx,
                   int dy, int w, int h)
-{
+{ MK_SYNC();
     ff12_gs_ev++;                                  /* (B2: GS-side work) */
     c3_before_page(sbp); c3_before_page(dbp);     /* (--c3) */
     if (ff12_c3 == 2 && spsm == CT16 && dpsm == CT16 && sbp == dbp && c3b_shuf_copy(dbp)) return 1;   /* (--c3 2) */
@@ -2513,7 +2536,7 @@ static void gcl_guard(BeRt *r, int x0, int y0, int x1, int y1)
    row): the number of entries the GPU gives (gpr_*), 0 when the load needs only memory or cannot go to the GPU (then
    it reads as before) */
 int ff12_gpu_clut_probe(uint32_t cbp, int cpsm, int csm, int n, int base, int cx, int cy)
-{
+{ MK_SYNC();
     ff12_gs_ev++;                                  /* (B2: GS-side work) */
     gpr_n = 0; gpr_rt = NULL;
     if (!ff12_gpu_on || !reint_on() || (cpsm != CT32 && cpsm != CT24) || n <= 0 || n > 256) return 0;
@@ -2563,9 +2586,9 @@ int ff12_gpu_clut_probe(uint32_t cbp, int cpsm, int csm, int n, int base, int cx
    copy landing (mw_pgen). A draw there in between makes the blocks the target's (mark_gpu) but writes no memory: they
    are memory's again only by a transfer (us_bgen) or a skipped one (the same bytes). Then a load there reads what that
    load read */
-uint32_t ff12_gpu_gen_now(void) { return us_ctr; }
+uint32_t ff12_gpu_gen_now(void) { MK_SYNC(); return us_ctr; }
 int ff12_gpu_clut_loc_ok(const uint32_t *a, int nb, uint32_t G)
-{
+{ MK_SYNC();
     for (int k = 0; k < nb; k++) {
         uint32_t x = a[k] & 16383u, p = x >> 5, b = x & 31;
         if ((ncpy_live && page_cpy[p]) || (page_rt[p] && !(page_mblk[p] >> b & 1))) return 0;
@@ -2632,7 +2655,7 @@ static int up_psm, up_x, up_y, up_w, up_h;
 static int up_pw_, up_ph_, up_aligned, up_blocks;
 static uint32_t up_bwp;
 static void up_note(int p)
-{
+{ MK_SYNC();
     for (int k = 0; k < up_n; k++) if (up_page[k] == p) return;
     if (up_n == 512) return;
     int whole = 0;
@@ -2673,10 +2696,10 @@ static uint64_t us_qm[8];
 static int us_tpn;                                 /* --upskip 2: the last check's target pages and its blocks there */
 static int16_t us_tpp[US_TP];
 static uint32_t us_tpb[US_TP];
-static void us_page(int p) { us_pgen[p] = ++us_ctr; }
+static void us_page(int p) { MK_SYNC(); us_pgen[p] = ++us_ctr; }
 static void us_qpage(int p) { us_qm[(p >> 6) & 7] |= 1ull << (p & 63); }
 static void us_mark(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, int h)
-{
+{ MK_SYNC();
     us_G = ++us_ctr;
     if (w <= 0 || h <= 0) return;
     int bxs, bys, wide, s16;
@@ -3031,7 +3054,7 @@ static void debt_page(int p, int why) { if (owe_debt[p & 511] >= 0) { cnt_dmat_s
 void ff12_gpu_debt_all(void) { for (int d = 0; d < MAX_DEBT; d++) if (debts[d].live) debt_mat(d, 9); }
 /* the read-backs of the wanted pages of target r as a debt instead (1 if made: those pages no longer wanted) */
 static int debt_make(Rt *r)
-{
+{ MK_SYNC();
     int me = (int)(r - rts) + 1;
     if (r->psm != CT32) { cnt_dref[0]++; return 0; }
     int bx0 = 1 << 30, by0 = 1 << 30, bx1 = -1, by1 = -1;
@@ -3192,7 +3215,7 @@ static void rbd_page_written(int p, uint32_t skip)   /* rt_readback put page p i
 }
 static uint32_t *rbd_pre;
 static void rbd_snap(void)
-{
+{ MK_SYNC();
     if (!rbd_diff) { rbd_diff = calloc(1u << 20, 4); if (!rbd_diff) return; }
     if (!rbd_pre) rbd_pre = malloc(512u * 2048u * 4u);
     if (!rbd_pre) return;
@@ -3223,6 +3246,7 @@ static void rbd_page_written(int p, uint32_t skip) { (void)p; (void)skip; }
 #endif
 static void rbd_live_set(void)
 {
+    MK_SYNC();                                     /* (--mkdefer: the pending marks as rbd_live was when made) */
     ff12_rbd_live = ndebt > 0;
 #ifndef HLE_VITA
     if (rbd_ndiff > 0) ff12_rbd_live = 1;
@@ -3270,7 +3294,7 @@ static void lzd_pre(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, int 
 static void lzd_post(void);
 static int lzu_keep(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, int h);
 void ff12_gpu_mem_written(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, int h)
-{
+{ MK_SYNC();
     GZ_SCOPE(gpumemw);
     if (ff12_lazyup < 0) ff12_gpu_lazyup_on();     /* (--lazyup: resolved before its first use) */
     c3_before_page(bp);                            /* (--c3) */
@@ -3463,7 +3487,7 @@ void ff12_gpu_mem_written(uint32_t bp, uint32_t bw, int psm, int x, int y, int w
 /* the blocks the transfer writes through into their targets: from its linear data (CT32, w x h at x, y of a buffer
    at bp, bw), or (data NULL) from memory, which has them then */
 static void wt_apply(const uint8_t *data, uint32_t bp, uint32_t bw, int x, int y, int w, int h)
-{
+{ MK_SYNC();
     static uint8_t a128[256];
     if (!a128[1]) for (int a = 0; a < 256; a++) a128[a] = (uint8_t)(a >= 0x80 ? 255 : a * 255 / 128);
     static uint32_t *buf;
@@ -3577,7 +3601,7 @@ void ff12_gpu_trx_done(void)
 /* --texpool: a transfer's data (ff12_gpu_image): hashed once, its pages and whole blocks named, and the textures of
    its layout updated directly - by pointing at a pooled texture that holds the result already, else written */
 static void texpool_image(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, int h, const uint8_t *data, size_t len)
-{
+{ MK_SYNC();
     GZ_SCOPE(gputpimg);
     extern int ff12_img_hint_ok;                   /* --intake: the producer side hashed these bytes */
     extern uint64_t ff12_img_hint;
@@ -3697,7 +3721,7 @@ static void texpool_image(uint32_t bp, uint32_t bw, int psm, int x, int y, int w
 }
 
 void ff12_gpu_image(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, int h, const uint8_t *data, size_t len)
-{
+{ MK_SYNC();
     c3_before_page(bp);                            /* (--c3) */
     ff12_gs_ev++;                                  /* (B2: GS-side work) */
     PZ_SCOPE(gpuimg);
@@ -3813,7 +3837,7 @@ void ff12_gpu_mem_read(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, i
     b2t_nest--;
 }
 static void mem_read_(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, int h)
-{
+{ MK_SYNC();
     cpy_need(bp, bw, psm, x, y, w, h);
     if (w > 0 && h > 0 && any_blocks(bp, bw, psm, x, y, w, h)) {   /* block-exact: blocks memory has need nothing */
         memset(want, 0, sizeof want);
@@ -3862,7 +3886,7 @@ static uint32_t texel_rgba(int psm, uint32_t tbp, uint32_t tbw, int x, int y, ui
 }
 
 static uint64_t ctag_acc;
-static void acc_tag(int p) { ctag_acc = tag_mix(ctag_acc, page_tag[p]); }
+static void acc_tag(int p) { MK_SYNC(); ctag_acc = tag_mix(ctag_acc, page_tag[p]); }
 static uint64_t tex_ctag(uint32_t tbp, uint32_t tbw, int psm, int tw, int th)
 {
     ctag_acc = tag_mix((uint64_t)tbp, (uint64_t)tbw << 8 | (uint64_t)psm);
@@ -3888,7 +3912,7 @@ static uint32_t *dec_buf(size_t bytes)
 /* may a transfer to these pages be deferred: no target owns them (drawn, not in memory), no copy or write-through is
    pending */
 int ff12_gpu_b2t_ok(const uint64_t *pm)
-{
+{ MK_SYNC();
     if (ncpy_live || wt_n) return 0;
     for (int i = 0; i < 8; i++) {
         for (uint64_t m = pm[i]; m; m &= m - 1)
@@ -4578,7 +4602,7 @@ static uint64_t tfr_clamp;
 static int tfr_n;
 /* debug: FF12_TFRLOG=<first frame>: why a CT32/CT24 texture is not taken from a target (first 40) */
 static Rt *tex_from_rt(uint64_t t0, int *offx, int *offy)
-{
+{ MK_SYNC();
     const char *why = "";
     Rt *r = tex_from_rt_(t0, offx, offy, &why);
     static int lim = -1;
@@ -4609,7 +4633,7 @@ static Rt *tex_from_rt(uint64_t t0, int *offx, int *offy)
     return r;
 }
 static Rt *tex_from_rt_(uint64_t t0, int *offx, int *offy, const char **why)
-{
+{ MK_SYNC();
     int psm = (int)((t0 >> 20) & 63);
     uint32_t tbp = (uint32_t)(t0 & 0x3FFF), tbw = (uint32_t)((t0 >> 14) & 63);
     if ((psm != CT32 && psm != CT24) || (tbp & 31)) return NULL;
@@ -5541,7 +5565,7 @@ uint64_t ff12_usk_rH;                              /* the record's hash (--upski
 uint64_t ff12_usk_tgt;                             /* --upskip 2: checks passed with a page a target owns */
 /* --upskip: may this transfer be skipped (its destination holds these bytes: see us_mark) */
 int ff12_gpu_upskip_ok(uint64_t bb, uint64_t pos, uint64_t rg, uint64_t H, int hk)   /* hk: H is known */
-{
+{ MK_SYNC();
     if (!ff12_gpu_on) return 0;
     uint32_t bp = (uint32_t)((bb >> 32) & 0x3FFF), bw = (uint32_t)((bb >> 48) & 63);
     int psm = (int)((bb >> 56) & 63), x = (int)((pos >> 32) & 2047), y = (int)((pos >> 48) & 2047);
@@ -5711,7 +5735,7 @@ int ff12_gpu_lazyup_on(void)
 }
 /* 1: the write leaves the queued batch's flush as it was (no flush now) */
 static int lzu_keep(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, int h)
-{
+{ MK_SYNC();
     if (ff12_lazyup == 0 || !(nbv || nnv) || !ff12_gpu_lazyup_on() || !(ff12_lazyup & 1)) return 0;
     if (w <= 0 || h <= 0 || !bkey_ok || wt_n || shuf_n || ncpy_live || gs_b2t_ndef || c3_nseg || c3_in || c3x_rt ||
         c3_ov || dst_run || b2t_nest)
@@ -5740,7 +5764,7 @@ flush:
     return 0;
 }
 void ff12_gpu_upskip_apply(void)
-{
+{ MK_SYNC();
     for (int k = 0; k < us_tpn; k++) {
         page_mblk[us_tpp[k]] |= us_tpb[k];
         page_pblk[us_tpp[k]] &= ~us_tpb[k];
@@ -5750,7 +5774,7 @@ void ff12_gpu_upskip_apply(void)
    it writes (its pending data swizzled first: gs_mem_need), and each page it writes that a target owns, whole, as the
    target holds it (the queued batch and the lazy target writes first); into px, up to max words; the count (-1: more) */
 int ff12_gpu_usk_snap(uint64_t bb, uint64_t pos, uint64_t rg, uint32_t *px, int max, int pre)
-{
+{ MK_SYNC();
     uint32_t bp = (uint32_t)((bb >> 32) & 0x3FFF), bw = (uint32_t)((bb >> 48) & 63);
     int psm = (int)((bb >> 56) & 63), x = (int)((pos >> 32) & 2047), y = (int)((pos >> 48) & 2047);
     int w = (int)(rg & 4095), h = (int)((rg >> 32) & 4095);
@@ -5808,7 +5832,7 @@ int ff12_gpu_usk_snap(uint64_t bb, uint64_t pos, uint64_t rg, uint32_t *px, int 
    be taken first (counted). Exact: the draw follows (no early exit in ff12_gpu_flush) and writes them all. */
 static uint64_t cnt_rtc_claim, cnt_rtc_claimb;
 static void rtc_draw(Rt *r, const Key *k, int native, int n, int ni, int seq, int nrun, float (*run_box)[4])
-{
+{ MK_SYNC();
     uint64_t sc = k->scissor;
     int sx0 = (int)(sc & 2047), sx1 = (int)((sc >> 16) & 2047), sy0 = (int)((sc >> 32) & 2047), sy1 = (int)((sc >> 48) & 2047);
     if (native || bb_x0 > 1e8f || bb_x0 < -1e8f) { rt_cover(r, sy1 + 1); return; }
@@ -8333,7 +8357,7 @@ static void gsp_scissor(int ctxt, float *sc)
    full-screen layer as above, else blended: a particle (textured or not); the rest: other */
 enum { FXC_OTHER, FXC_FB, FXC_PART, FXC_PARTU, FXC_FULL, FXC_UI };
 static int fxc_class(uint32_t prim, int ctxt, double px_prim)
-{
+{ MK_SYNC();
     uint64_t fr = gs_regs.frame[ctxt], te = gs_regs.test[ctxt], zb = gs_regs.zbuf[ctxt], t0 = gs_regs.tex0[ctxt];
     if (prim & 16) {
         int psm = (int)((t0 >> 20) & 63);
@@ -10506,9 +10530,26 @@ static int b2_fast(int why)
     int mx0 = sx0 < 0 ? 0 : sx0, my0 = sy0 < 0 ? 0 : sy0, mx1 = sx1 > r->w - 1 ? r->w - 1 : sx1, my1 = sy1 > r->h - 1 ? r->h - 1 : sy1;
     if (mx1 >= mx0 && my1 >= my0) {                /* (the same box for each run: its pages set once, mk_end) */
         GZ_SCOPE(ev_mark);
-        mk_begin();
-        for_pages(fbp * 32, fbw, fpsm, mx0, my0, mx1 - mx0 + 1, my1 - my0 + 1, mk_note);
-        mk_end((uint32_t)nrun + 1);
+        { static int env = -1; if (env < 0) { const char *e = getenv("FF12_MKDEFER"); env = 1; if (e) ff12_mkdefer = atoi(e); } }   /* (host) */
+        if (ff12_mkdefer > 0 && !ff12_rbd_live) {  /* --mkdefer: pending (above) */
+            if (mkp.on && mkp.rt == (const void *)r && mkp.fbp == fbp && mkp.fbw == fbw && mkp.fpsm == fpsm && mkp.x0 == mx0 &&
+                mkp.y0 == my0 && mkp.x1 == mx1 && mkp.y1 == my1) {
+                mkp.reps += (uint32_t)nrun + 1;
+                cnt_mkd[1]++;
+            } else {
+                mk_begin();                        /* (applies the pending ones first) */
+                for_pages(fbp * 32, fbw, fpsm, mx0, my0, mx1 - mx0 + 1, my1 - my0 + 1, mk_note);
+                if (mk_idx) {
+                    mkp.fbp = fbp; mkp.fbw = fbw; mkp.fpsm = fpsm; mkp.x0 = mx0; mkp.y0 = my0; mkp.x1 = mx1; mkp.y1 = my1;
+                    mkp.rt = r; mkp.reps = (uint32_t)nrun + 1; mkp.on = 1;
+                    cnt_mkd[0]++;
+                }
+            }
+        } else {
+            mk_begin();
+            for_pages(fbp * 32, fbw, fpsm, mx0, my0, mx1 - mx0 + 1, my1 - my0 + 1, mk_note);
+            mk_end((uint32_t)nrun + 1);
+        }
     }
     bb_x0 = bb_y0 = 1e9f;
     bb_x1 = bb_y1 = -1e9f;
@@ -11455,6 +11496,9 @@ void ff12_gpu_stats(void)
             "drawn with the last B2 batch's state (fast flush; %llu of them --b2swap's, another named texture)\n",
             (unsigned long long)cnt_b2_rec, (unsigned long long)cnt_b2_calls, (unsigned long long)cnt_b2_pre,
             (unsigned long long)cnt_b2_fast, (unsigned long long)cnt_b2_swap);
+    if (ff12_mkdefer > 0)
+        LOG("GPU --mkdefer: fast-flush page marks deferred %llu, joined to the pending ones %llu, applied %llu\n",
+            (unsigned long long)cnt_mkd[0], (unsigned long long)cnt_mkd[1], (unsigned long long)cnt_mkd[2]);
     if (ff12_charrec > 0)
         LOG("GPU --charrec %d: kind-4 batches drawn with a kept state %llu (sampling a target %llu), no kept state %llu, "
             "kept states dropped %llu times; checked %llu, differing %llu (texel range only %llu)\n", ff12_charrec, (unsigned long long)cnt_k4c[0],
@@ -12175,7 +12219,7 @@ void ff12_gpu_sct_note(const char *s)
    equal when the GS memory they stand for is. */
 extern uint32_t *gs_mem;
 void *ff12_gpu_mem_eff_begin(void)
-{
+{ MK_SYNC();
     if (!ff12_gpu_on || !gs_mem) return NULL;
     fr_cur = FR_OTHER;
     ff12_gpu_flush();                              /* (the queued batch drawn: --lazyup may hold one past a transfer) */
