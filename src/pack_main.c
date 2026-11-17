@@ -2109,6 +2109,9 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     if (!strcmp(argv[*i], "--gpuprof") && *i + 1 < argc) { ff12_gsp_gpuprof = atoi(argv[++*i]); return 1; }
 #ifdef HLE_VITA                                    /* (--fxfb: the GXM back-end only; the host GL one has none) */
     if (!strcmp(argv[*i], "--fxfb") && *i + 1 < argc) { extern int ff12_gpu_fxfb; ff12_gpu_fxfb = atoi(argv[++*i]); return 1; }
+    /* --du2test N (debug, default 0; ff12_gpu_gxm.c): bit 1 every character batch takes a self copy first (the path of
+       the tester's crash 1116), bit 2 that copy with the old save (du2 only: the guard's DU2 line, no crash) */
+    if (!strcmp(argv[*i], "--du2test") && *i + 1 < argc) { extern int ff12_du2test; ff12_du2test = atoi(argv[++*i]); return 1; }
     /* --msaa N (default 0; 2, 4): multisampled 3D scenes, resolved to 1x targets (ff12_gpu_gxm.c). A multisampled scene
        cannot read the target, so the soft shadows' DATE darkens move to the stencil: --dstencil 2 unless given */
     if (!strcmp(argv[*i], "--msaa") && *i + 1 < argc) {

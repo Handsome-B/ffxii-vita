@@ -332,6 +332,33 @@ static uint64_t cnt_cc_full;                       /* (sub-draw passes with the 
 #define CC_FULL(sb) ((sb)->nmat > CC_SMALLMAT || (sb)->clip[3] > 0.5f)
 static const BeCharSub *dr_subs, *dr_sub;          /* its sub-draws, the one whose uniforms are written */
 static int dr_nsub;
+static int dr_i32;                                 /* draw_any's indices are u32 (be_draw_native_s) */
+static int dr_vp1, dr_vp_set;                      /* --envdiag 4: draw_any's batch into a 1x1 pixel viewport; set */
+/* draw_any's batch state above is set by its callers (be_draw_char, _native2, _native_s, _lit_s) for the one draw they
+   make. A draw the back-end makes of its own while that draw is being set up (self_copy's GPU copy, --fxfb 3's
+   snapshot, --scshare 2's queue, be_rt_write's blit) is a GS draw and must not see it: saved and cleared around it.
+   (du2fix 2026-11-16: self_copy kept dr_char, so the copy for a character batch sampling its own target went down
+   cb_draw with du2 NULL - the tester's data abort in cb_vtmpl, build 1116-1706.) */
+typedef struct {
+    const BeNative2 *u2;
+    const BeCharSub *subs, *sub;
+    const BeLit *l0, *lk;
+    int ch, cmix, nsub, lit, i32, vp1;
+} DrSave;
+static void dr_save(DrSave *s)
+{
+    s->u2 = du2; s->subs = dr_subs; s->sub = dr_sub; s->l0 = dr_l0; s->lk = dr_lk;
+    s->ch = dr_char; s->cmix = dr_cmix; s->nsub = dr_nsub; s->lit = dr_lit; s->i32 = dr_i32; s->vp1 = dr_vp1;
+    du2 = NULL; dr_subs = dr_sub = NULL; dr_l0 = dr_lk = NULL;
+    dr_char = dr_cmix = dr_nsub = dr_lit = dr_i32 = dr_vp1 = 0;
+}
+static void dr_restore(const DrSave *s)
+{
+    du2 = s->u2; dr_subs = s->subs; dr_sub = s->sub; dr_l0 = s->l0; dr_lk = s->lk;
+    dr_char = s->ch; dr_cmix = s->cmix; dr_nsub = s->nsub; dr_lit = s->lit; dr_i32 = s->i32; dr_vp1 = s->vp1;
+}
+static unsigned cnt_du2_lost;                      /* (never: draw_any_ with dr_char set and du2 NULL - the guard below) */
+FF12_FB(du2lost, "gxm: character batch without its mode-2 uniforms (guard, no crash)", cnt_du2_lost)
 static int vp_cur;                                 /* the vertex program set in the open scene: 0 GS, 1 native, 2 mode 2,
                                                       3 glyphs, 4 native with u32 indices (--cenv), 5 palette atlas,
                                                       6 characters (--cchar, u32 indices), 7 glyphs with the
@@ -1827,7 +1854,10 @@ void be_rt_write(BeRt *r, int x, int y, int w, int h, const uint32_t *px)
         Vtx q[6] = {{X0, Y0, 0, {255, 255, 255, 128}, 0, 0, 1, 1.0f}, {X1, Y0, 0, {255, 255, 255, 128}, W, 0, 1, 1.0f},
                     {X0, Y1, 0, {255, 255, 255, 128}, 0, H, 1, 1.0f}, {X1, Y0, 0, {255, 255, 255, 128}, W, 0, 1, 1.0f},
                     {X1, Y1, 0, {255, 255, 255, 128}, W, H, 1, 1.0f}, {X0, Y1, 0, {255, 255, 255, 128}, 0, H, 1, 1.0f}};
+        DrSave ds;
+        dr_save(&ds);
         be_draw(&d, q, 6);
+        dr_restore(&ds);
         cnt_rtblit++;
         return;
     }
@@ -2072,15 +2102,16 @@ static void fxs_take(BeRt *r)
     Vtx q[6] = {{0, 0, 0, {255, 255, 255, 128}, 0, 0, 1, 1.0f}, {W, 0, 0, {255, 255, 255, 128}, W, 0, 1, 1.0f},
                 {0, H, 0, {255, 255, 255, 128}, 0, H, 1, 1.0f}, {W, 0, 0, {255, 255, 255, 128}, W, 0, 1, 1.0f},
                 {W, H, 0, {255, 255, 255, 128}, W, H, 1, 1.0f}, {0, H, 0, {255, 255, 255, 128}, 0, H, 1, 1.0f}};
-    const BeNative2 *u2 = du2;
-    du2 = NULL;
+    DrSave ds;                                     /* (the caller's batch state: not this draw's) */
+    dr_save(&ds);
     be_draw(&d, q, 6);
-    du2 = u2;
+    dr_restore(&ds);
     fxs_ep = sc_epoch;
     cnt_fxfb[8]++;
 }
 
 extern int ff12_gpu_scshare;                       /* (ff12_gpu.c) */
+int ff12_du2test;                                  /* --du2test N (debug, pack_main.c; default 0) */
 static uint64_t cnt_scshare;                       /* --scshare: copies not made (the frame's copy taken) */
 static BeRt *self_copy(BeRt *r)
 {
@@ -2106,10 +2137,13 @@ static BeRt *self_copy(BeRt *r)
         Vtx q[6] = {{0, 0, 0, {255, 255, 255, 128}, 0, 0, 1, 1.0f}, {W, 0, 0, {255, 255, 255, 128}, W, 0, 1, 1.0f},
                     {0, H, 0, {255, 255, 255, 128}, 0, H, 1, 1.0f}, {W, 0, 0, {255, 255, 255, 128}, W, 0, 1, 1.0f},
                     {W, H, 0, {255, 255, 255, 128}, W, H, 1, 1.0f}, {0, H, 0, {255, 255, 255, 128}, 0, H, 1, 1.0f}};
-        const BeNative2 *u2 = du2;                 /* (the caller's render-mode-2 draw: not this one) */
-        du2 = NULL;
+        DrSave ds;                                 /* (the caller's batch state - a character, mode-2, static or lit
+                                                      draw: not this one; du2 alone left dr_char set: du2fix) */
+        if (ff12_du2test & 2) { ds.u2 = du2; du2 = NULL; }   /* (--du2test 2, debug: the old save, du2 only) */
+        else dr_save(&ds);
         be_draw(&d, q, 6);                         /* (r's scene ends: a switch) */
-        du2 = u2;
+        if (ff12_du2test & 2) du2 = ds.u2;
+        else dr_restore(&ds);
         if (srt == scratch) { cnt_selfgpu++; sc_ep = sc_epoch; sc_of = r; return scratch; }
     }
     finish(FW_SELF);
@@ -2466,8 +2500,6 @@ static void gpal_bind(const BeDraw *d, const Fs *f)
     for (int i = 0; i < 3; i++)                    /* --tfrows: the other rows' P8 views */
         if (f->s_tx[i] >= 0) gc_tex((unsigned)f->s_tx[i], i + 1 < p8m_n ? &p8m_tx[i + 1] : &dummy_tex);
 }
-static int dr_i32;                                 /* draw_any's indices are u32 (be_draw_native_s) */
-static int dr_vp1, dr_vp_set;                      /* --envdiag 4: draw_any's batch into a 1x1 pixel viewport; set */
 /* the env census (BeDraw.env: --cenv's batches as drawn), since the last stats: draws, indices; the scissor test in the
    shader (a discard), the alpha test (a discard), two passes, one pass (reading the target), blending, depth writes,
    DATE; the texture: none / P8 (hardware palette) / L8 with the shader's palette lookup / RGBA8 / other, its larger
@@ -2654,9 +2686,12 @@ static void sq_flush(void)
     sq_flushing = 1;
     sc_ep = 0;                                     /* (a fresh copy for the first, shared by the rest) */
     cnt_sq_fl++;
+    DrSave ds;                                     /* (GS draws: a flush from a native draw's sq_take is not that draw) */
+    dr_save(&ds);
     for (int k = 0; k < sq_n; k++)
         draw_any_(&sq[k].d, sq_v + sq[k].vo, sq[k].vb, sq[k].idx ? (const uint16_t *)(const void *)(sq_v + sq[k].io) : NULL,
                   sq[k].n, NULL, 0);
+    dr_restore(&ds);
     sq_n = 0; sq_top = 0; sq_rt = NULL;
     sq_flushing = 0;
 }
@@ -2986,6 +3021,20 @@ static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint1
     }
     BeRt *r = d->rt;
     if (!r || n <= 0) return;
+    if (__builtin_expect(dr_char && !du2, 0)) {    /* (never since du2fix: a character batch's state without its uniforms -
+                                                      loud, not a crash; a draw from an arena skipped, else drawn as the
+                                                      GS / native draw it is) */
+        static int nlog;
+        cnt_du2_lost++;
+        if (nlog++ < 8) LOG("DU2 f%llu: draw with the character-batch state but no mode-2 uniforms (placed %d, n %d, native %d): %s\n",
+                            (unsigned long long)hle_frame, placed, n, u != NULL, placed > 1 ? "skipped" : "drawn without it");
+        if (placed > 1) return;
+        DrSave ds;
+        dr_save(&ds);
+        draw_any_(d, v, vbytes, idx, n, u, placed);
+        dr_restore(&ds);
+        return;
+    }
     if (ff12_gpu_fxfb == 3 && r == fxfb_cur) {     /* --fxfb 3: the frame's 3D gives way to a draw with no depth buffer */
         if (d->zb) fxs_z = 1;
         else {
@@ -3029,6 +3078,11 @@ static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint1
         int drop;
         cp = fxfb_src(d, r, v, vbytes, idx, n, u, placed, &drop);
         if (drop) return;
+    }
+    if (__builtin_expect(ff12_du2test & 1, 0) && dr_char && !cp && d->tex_rt != r) {   /* (--du2test 1, debug: the
+                                                      crash's path forced - a self copy for each character batch) */
+        static uint64_t nt; static uint32_t ef;
+        if (!(nt++ & 255) || ef != sc_epoch) { ef = sc_epoch; sc_ep = 0; (void)self_copy(r); }
     }
     if (!cp && d->tex_rt == r) cp = self_copy(r);  /* the waits first (they end the scene) */
     if (ff12_gpu_scshare) sc_track(d, r, v, vbytes, idx, n, u, placed, 1);   /* (--scshare: what it draws) */
