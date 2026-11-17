@@ -27,9 +27,31 @@
 #define FF12_DEF_UIUP        3     /* --uiup (2026-11-16: UI upload chunks off the game thread + fn_00329910 in C; device 3 rounds g13 65.6 -> 66.5 %, g9 51.7 -> 52.0 %; shots identical; qc 26/26; needs trans_v5ks_uiup) */
 #define FF12_DEF_MKDEFER     1     /* --mkdefer (2026-11-15: B2 page marks deferred and joined; device 3 rounds g13 65.3 -> 65.6 %, GS ms/vblank 23.7 -> 22.6; g9 51.0 -> 51.2 %; 6 shots identical; host qc exact) */
 #define FF12_DEF_MSAA        4     /* --msaa (2026-11-15: user QA "looks way better"; device g13 63.6 -> 63.4 %, g9 50.1 -> 49.6 %; implies --dstencil 2) */
-#define FF12_DEF_NGRID       3     /* --ngrid (2026-11-15: native fn_003a8fb0 / fn_00260a70; device r2-r3 g13 65.2 -> 65.3 %, g9 51.1 -> 52.1 %; 6 shots identical; needs ff12_ngrid_gen.c in the patch dir) */
-#define FF12_DEF_UINAT       87    /* --uinat (2026-11-15: 2D sprite lists, scissors, gauges native; CNT-only UI chunks as records;
+#define FF12_DEF_NGRID       255   /* --ngrid (2026-11-17: 3 -> 255, batch 1 bits on with the batch; device 3 interleaved rounds same eboot, work/batch1/BATCH1.md s6: g13 63.3 -> 64.8 %, g9 50.8 -> 51.6 %, license board 49.9 -> 50.4 %; 2026-11-15, bits 0-1: native fn_003a8fb0 / fn_00260a70; device r2-r3 g13 65.2 -> 65.3 %, g9 51.1 -> 52.1 %; 6 shots identical; needs ff12_ngrid_gen.c in the patch dir) */
+#define FF12_DEF_UINAT       119   /* --uinat (2026-11-17: 87 -> 119, batch 1; device 3 interleaved rounds same eboot, work/batch1/BATCH1.md s6: g13 63.3 -> 64.8 %, g9 50.8 -> 51.6 %, license board 49.9 -> 50.4 %; 2026-11-15, 87: 2D sprite lists, scissors, gauges native; CNT-only UI chunks as records;
                                      device 3 rounds g13 f7500-10500 61.4 -> 63.3 %, g9 f9000-13000 49.5 -> 50.6 %; 8 shots identical; needs trans_v5ks_uinat) */
+#define FF12_DEF_TGWALK0     1     /* --tgwalk0 (batch 1 A1, 2026-11-17: tex_get without its debug page walk; device 3 interleaved rounds same eboot, work/batch1/BATCH1.md s6: g13 63.3 -> 64.8 %, g9 50.8 -> 51.6 %, license board 49.9 -> 50.4 %; 6 game frames identical off vs on; every lane host-exact) */
+#define FF12_DEF_TGMEMO      1     /* --tgmemo (batch 1 A2, 2026-11-17: tex_get last-hits memo; same batch evidence) */
+#define FF12_DEF_RTVFAST     1     /* --rtvfast (batch 1 A4, 2026-11-17: per-target vmax; same batch evidence) */
+#define FF12_DEF_STATINT     3600  /* --statint (batch 1 A7, 2026-11-17: periodic stats every 3600 frames not 600; same batch evidence) */
+#define FF12_DEF_PENDIX      1     /* --pendix (batch 1 C2, 2026-11-17: pending transfers by page; same batch evidence) */
+#define FF12_DEF_CLUTREP     1     /* --clutrep (batch 1 C1, 2026-11-17: repeated CLUT load short path; same batch evidence) */
+#define FF12_DEF_GIFJT       1     /* --gifjt (batch 1 C3, 2026-11-17: GIF walk jump table; same batch evidence) */
+#define FF12_DEF_VIFJT       1     /* --vifjt (batch 1 R2, 2026-11-17: VIF code dispatch table; same batch evidence) */
+#define FF12_DEF_B1D         5     /* --b1d (batch 1 lane D, 2026-11-17: bit 0 MFIFO room check native, bit 2 memcpy/memset hooks; same batch evidence) */
+#define FF12_DEF_UPALL       31    /* --upall (batch 1 D9, 2026-11-17: REF chunks of fx/char/env/other/shadow as VIF1 records; same batch evidence) */
+#endif
+#ifndef HLE_VITA                   /* the host keeps the batch-1 switches off (host qc refs unchanged) */
+#define FF12_DEF_TGWALK0     0
+#define FF12_DEF_TGMEMO      0
+#define FF12_DEF_RTVFAST     0
+#define FF12_DEF_STATINT     600
+#define FF12_DEF_PENDIX      0
+#define FF12_DEF_CLUTREP     0
+#define FF12_DEF_GIFJT       0
+#define FF12_DEF_VIFJT       0
+#define FF12_DEF_B1D         0
+#define FF12_DEF_UPALL       0
 #endif
 #define FF12_DEF_GSTHREAD     2    /* --gsthread */
 #define FF12_DEF_LAZYWT       1    /* --lazywt       FF12_LAZYWT */

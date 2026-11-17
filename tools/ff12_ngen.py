@@ -10,7 +10,7 @@ VFP's flush-to-zero already reads a denormal operand as the zero of its sign, cr
 that call anything (the natives must not change what a call sees). The output is game-derived: local only (a patch
 dir, never the pack repo)."""
 import os, re, sys
-sys.path.insert(0, os.path.expanduser("~/src/PS2RC-vita-gthread"))
+sys.path.insert(0, os.path.expanduser(os.environ.get("PS2RC_CORE", "~/src/PS2RC-vita")))
 from ps2rc.pipeline.prepare_gen import instrument_backedges  # noqa: E402
 
 trans, out, addrs = sys.argv[1], sys.argv[2], [a.lower().replace("fn_", "") for a in sys.argv[3:]]

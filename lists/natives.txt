@@ -40,3 +40,9 @@
 001b2f18
 003a8fb0    # --ngrid bit 0 (src/ff12_ngrid.c, not --natx: not in ff12_natx_list.h)
 00260a70    # --ngrid bit 1
+00288b28    # --ngrid bit 2 (D2)
+002c7fa8    # --ngrid bit 3 (D2)
+0039c2e0    # --ngrid bit 4 (D4)
+00260ed0    # --ngrid bit 5 (D5)
+00260f48    # --ngrid bit 6 (D5)
+0025f5c0    # --ngrid bit 7 (D5)

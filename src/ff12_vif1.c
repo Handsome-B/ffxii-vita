@@ -175,6 +175,7 @@ static int v1rec_cur;                              /* (--v1rec: this translated 
 int ff12_v1rec_kick(const uint8_t *data, uint32_t qw);
 void ff12_v1rec_end(void);
 int ff12_v1rec_unit(uint64_t unit);
+int ff12_vifjt = -1;                               /* --vifjt N (R2, batch 1 lane C; switch block in ff12_gs.c) */
 int ff12_vif1_ui_kick;                             /* the kick being handed on is a UI expander's (--uinative) */
 int ff12_vif1_hud;                                 /* ... and of the battle HUD's sheets (--hudcut: ff12_ui.c) */
 extern int ff12_hudcut;
@@ -1408,11 +1409,63 @@ static inline int vif1_triv(uint32_t w)            /* 1: done here */
     }
     return 1;
 }
+/* --vifjt 1 (R2, batch 1 lane C; host FF12_VIFJT): the parse loop dispatches by a table of the codes - the one-word
+   codes as --vif1cut 8 does them, MSCAL / MSCALF straight to mscal, UNPACK's size without cmd_need's chain of tests,
+   the rest as before. The same register writes and calls in the same order. Off while a host trace or count wants
+   every code through vif1_cmd (FF12_UIT..., FF12_V1STAT, FF12_SEQTRACE: as --vif1cut 8) */
+static uint8_t vjt_kind[128];                      /* 0 generic, 1 one-word (TRIV_MASK), 2 MSCAL / MSCALF, 3 UNPACK */
+static int vjt_on = -1;
+static int vjt_init(void)
+{
+    extern void ff12_b1c_resolve(void);
+    ff12_b1c_resolve();
+    vjt_on = ff12_vifjt > 0;
+#ifndef HLE_VITA
+    if (getenv("FF12_SEQTRACE") || getenv("FF12_V1STAT") || uit_on()) vjt_on = 0;
+#endif
+    for (int c = 0; c < 128; c++)
+        vjt_kind[c] = (uint8_t)(c <= 0x13 && ((TRIV_MASK >> c) & 1) ? 1 : (c == 0x14 || c == 0x15) ? 2 : c >= 0x60 ? 3 : 0);
+    return vjt_on;
+}
 FF12_HOT static size_t vif1_exec(const uint32_t *buf, size_t n, const uint8_t *src)
 {
     size_t i = 0;
     int pf = src && ff12_v1f(V1F_PF);              /* (not the FIFO: src NULL) */
     int triv = triv_on < 0 ? triv_init() : triv_on;
+    if (vjt_on < 0 ? vjt_init() : vjt_on) {        /* (--vifjt) */
+        while (i < n) {
+            uint32_t w = buf[i], cmd = (w >> 24) & 0x7F;
+            size_t need;
+            switch (vjt_kind[cmd]) {
+            case 1:
+                if (!triv) goto gen;
+                switch (cmd) {                     /* (vif1_triv's writes) */
+                case 0x01: cl = w & 0xFF; wl = (w >> 8) & 0xFF; break;
+                case 0x02: ofst = w & 0x3FF; dbf = 0; tops = base; break;
+                case 0x03: base = w & 0x3FF; break;
+                case 0x04: itops = w & 0x3FF; break;
+                case 0x05: mode = w & 3; break;
+                default: break;
+                }
+                if (pf) pf_cmd(buf + i, 1);
+                i++;
+                continue;
+            case 2:                                /* (vif1_cmd's MSCAL / MSCALF) */
+                if (pf) pf_cmd(buf + i, 1);
+                if (ff12_seq()) LOG("SEQ VIF1 MSCAL %x\n", (w & 0xFFFF) * 8u);
+                mscal((w & 0xFFFF) * 8u);
+                i++;
+                continue;
+            case 3: need = 1 + unpack_words(cmd, (w >> 16) & 0xFF); break;
+            default: gen: need = cmd_need(w); break;
+            }
+            if (i + need > n) break;
+            if (pf) pf_cmd(buf + i, need);
+            vif1_cmd(w, buf + i + 1, src ? src + 4 * (i + 1) : fifo_src(i + 1));
+            i += need;
+        }
+        return i;
+    }
     while (i < n) {
         if (triv && vif1_triv(buf[i])) {
             if (pf) pf_cmd(buf + i, 1);

@@ -210,7 +210,8 @@ FF12_HOT static const Rec *q_next(Q *q)
         uint32_t t = q->tail;
         if (q->head == t) {
             extern int ff12_gfxq_spin;             /* --gfxspin: the VIF1 thread spins longer before it sleeps */
-            int nspin = q == &q1 ? ff12_gfxq_spin : 2000;
+            extern int ff12_gfxq_spin2;            /* --gfxspin2 N (C5, ff12_gs.c's switches): the GS thread's (ring 2) */
+            int nspin = q == &q1 ? ff12_gfxq_spin : ff12_gfxq_spin2 > 0 ? ff12_gfxq_spin2 : 2000;
             for (int spin = 0; spin < nspin && q->head == t; spin++) cpu_yield();
             if (q->head == t) {
                 if (q_stop) return NULL;

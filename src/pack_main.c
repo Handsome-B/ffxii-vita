@@ -1523,6 +1523,26 @@ HLE_FN(ff12_c_kick)
         on = ff12_shufhle_on() && !obs;
     }
     if (on && ff12_shufhle_kick(c, GUEST_FN(ff12_c_kick))) return;
+    {   /* --upall (D9, ff12_uinat.c): another producer's chunk with REF tags as records to the VIF1 side, not kicked; refused
+           while an hle_pack_gfx interceptor on the game thread could act on it */
+        int ff12_upall(void), ff12_upall_wants(unsigned), ff12_upall_chunk(uint32_t, uint32_t), ff12_cenv_quiet(void);
+        extern int ff12_nchar_capture;               /* (--nchar: the kickroom hook copies the chunk) */
+        static int ua = -1; if (ua < 0) ua = ff12_upall();
+#ifndef HLE_VITA
+        { void ff12_upall_stat(uint32_t, uint32_t, unsigned); uint32_t st, q; kick_chunk(c, &st, &q); ff12_upall_stat(st, q, ff12_prod_g); }   /* (host FF12_UPALL_STAT) */
+#endif
+        if (ua && !obs && ff12_prod_g != PR_UI && ff12_upall_wants(ff12_prod_g) && !ff12_pinkfb && ff12_cchar3b_depth <= 0 && !ff12_cchar3b_pend &&
+            ff12_cchar3_depth <= 0 && ff12_uicache_depth <= 0 && !ff12_nchar_capture && ff12_cenv_quiet()) {
+            uint32_t st, qwc; int idx = kick_chunk(c, &st, &qwc);
+            if (qwc && ff12_upall_chunk(st, qwc)) {   /* fn_0025d518 without its fn_00266b78: the halves swapped, the other reset */
+                const uint32_t S = 0x004a7ba0u, o = S + ((1u - (uint32_t)idx) << 4);
+                hle_mem_write(c, S + 32, 4, 1u - (uint32_t)idx);
+                hle_mem_write(c, o + 4, 4, (uint32_t)hle_mem_read(c, o, 4));
+                c->r[2].d[0] = (uint64_t)(int64_t)(int32_t)o;
+                return;
+            }
+        }
+    }
 #ifndef HLE_VITA
     if (!on && !obs) { ff12_shufhle_orig(c, GUEST_FN(ff12_c_kick)); return; }   /* (FF12_ICOUNT) */
 #endif
@@ -1534,7 +1554,8 @@ HLE_FN(ff12_c_kick)
 void GUEST_FN(ff12_c_kickroom)(R5900Ctx *c);
 HLE_FN(ff12_c_kickroom)
 {
-    GUEST_FN(ff12_c_kickroom)(c);
+    extern int ff12_b1d, ff12_kickroom_native(R5900Ctx *c);        /* --b1d bit 0 (ff12_ngrid.c): the check as C */
+    if (!((ff12_b1d & 1) && ff12_kickroom_native(c))) GUEST_FN(ff12_c_kickroom)(c);
     if ((ff12_cchar3b_depth > 0 || ff12_cchar3b_pend) && c->r[2].d[0] == 0) ff12_cchar3b_kick();
     { extern int ff12_nchar_capture; void ff12_nchar_kick(void); if (ff12_nchar_capture && c->r[2].d[0] == 0) ff12_nchar_kick(); }
 }
@@ -1824,8 +1845,11 @@ void hle_pack_pace(uint64_t vtime)                 /* (core idle points: every g
    <img>@<entry>[,...] (host FF12_GSPSKIP: those programs' draws dropped, a visual check), --gpuprof N (Vita, with
    --gsprog: every Nth frame's scenes split by source, for the GPU time by source; each window's frame-time split),
    --eeprof N (Vita, with --gsprog: the game thread sampled N times a second by guest function, ff12_eep.h);
-   --ngrid N (default 0): native bodies of two VU0 loops, bit 0 fn_003a8fb0 (g9 grid normals), bit 1 fn_00260a70
-   (per-triangle set-up); exact (ff12_ngrid.c);
+   --ngrid N (default 0): native bodies of VU0 loops, bit 0 fn_003a8fb0 (g9 grid normals), bit 1 fn_00260a70
+   (per-triangle set-up), bits 2-7 (batch 1 lane D) fn_00288b28, fn_002c7fa8, fn_0039c2e0, fn_00260ed0, fn_00260f48,
+   fn_0025f5c0; exact (ff12_ngrid.c); --b1d N (default 0, batch 1 lane D, ff12_ngrid.c): bit 0 the MFIFO room check
+   fn_00266c98 as C with batched safe points, bit 1 the character palette conversion cache, bit 2 size-specialised
+   memcpy / memset;
    --eespin US / --gsspin US (Vita, measurements): the game thread busy US more each vblank / the GS thread US more each
    present (a thread's criticality: the speed lost per ms added);
    --eeproflite 1 (Vita, with --eeprof: the --gsprog windows open only the sampler, not the GS side's stats, which slow
@@ -1996,6 +2020,8 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     if (!strcmp(argv[*i], "--uiskip") && *i + 1 < argc) { ff12_uiskip = atoi(argv[++*i]); return 1; }   /* (hudc debug bound) */
     if (!strcmp(argv[*i], "--uinat") && *i + 1 < argc) { extern int ff12_uinat_opt; ff12_uinat_opt = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--uiup") && *i + 1 < argc) { extern int ff12_uiup_opt; ff12_uiup_opt = atoi(argv[++*i]); return 1; }   /* (uiup) */
+    if (!strcmp(argv[*i], "--upall") && *i + 1 < argc) { extern int ff12_upall_opt; ff12_upall_opt = atoi(argv[++*i]); return 1; }   /* (D9, ff12_uinat.c) */
+    if (!strcmp(argv[*i], "--upallchk") && *i + 1 < argc) { extern int ff12_upallchk_opt; ff12_upallchk_opt = atoi(argv[++*i]); return 1; }   /* (D9) */
     if (!strcmp(argv[*i], "--uiskipm") && *i + 1 < argc) { extern int ff12_uiskipm; ff12_uiskipm = atoi(argv[++*i]); return 1; }   /* (uinat census) */
     if (!strcmp(argv[*i], "--btlist") && *i + 1 < argc) { extern int ff12_btlist; ff12_btlist = atoi(argv[++*i]); return 1; }   /* (ff12_gpu.c) */
     if (!strcmp(argv[*i], "--fcname") && *i + 1 < argc) { extern int ff12_fcname; ff12_fcname = atoi(argv[++*i]); return 1; }   /* (ff12_gpu.c) */
@@ -2123,6 +2149,7 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
 #endif
     if (!strcmp(argv[*i], "--gspcls") && *i + 1 < argc) { ff12_gsp_cls = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--eeprof") && *i + 1 < argc) { ff12_eep_hz = atoi(argv[++*i]); return 1; }   /* (Vita, ff12_eep.h) */
+    if (!strcmp(argv[*i], "--b1d") && *i + 1 < argc) { extern int ff12_b1d; ff12_b1d = atoi(argv[++*i]); return 1; }   /* (batch 1 lane D, ff12_ngrid.c) */
     if (!strcmp(argv[*i], "--ngrid") && *i + 1 < argc) { extern int ff12_ngrid; ff12_ngrid = atoi(argv[++*i]); return 1; }   /* (gthread: ff12_ngrid.c) */
     if (!strcmp(argv[*i], "--eespin") && *i + 1 < argc) { extern int ff12_eespin_us; ff12_eespin_us = atoi(argv[++*i]); return 1; }   /* (gthread, Vita: ff12_dmaimg.c) */
     if (!strcmp(argv[*i], "--gsspin") && *i + 1 < argc) { extern int ff12_gsspin_us; ff12_gsspin_us = atoi(argv[++*i]); return 1; }   /* (gthread, Vita: vita/ff12_gfxq.c) */
@@ -2204,6 +2231,7 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     if (!strcmp(argv[*i], "--charbatch") && *i + 1 < argc) { extern int ff12_charbatch; ff12_charbatch = atoi(argv[++*i]); return 1; }
     /* --charrec N: 1 character (kind 4) batches drawn with the last full flushes' kept states (B2's fast flush with
        several states, a target sampled too); 0 as before (ff12_gpu.c, charrec) */
+    { extern int ff12_gpu_b1a_arg(const char *a, const char *v); if (*i + 1 < argc && ff12_gpu_b1a_arg(argv[*i], argv[*i + 1])) { ++*i; return 1; } }   /* (batch 1 lane A, ff12_gpu.c) */
     if (!strcmp(argv[*i], "--mkdefer") && *i + 1 < argc) { extern int ff12_mkdefer; ff12_mkdefer = atoi(argv[++*i]); return 1; }   /* (rthreads, ff12_gpu.c) */
     if (!strcmp(argv[*i], "--charrec") && *i + 1 < argc) { extern int ff12_charrec; ff12_charrec = atoi(argv[++*i]); return 1; }
     /* --envbatch N: 1 the environment items' sub-draws from uniform blocks of our own (sceGxm), the fragment block written once a pass; 0 as before (the A/B switch; ff12_gpu.c) */
@@ -2274,6 +2302,7 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     if (!strcmp(argv[*i], "--b2texmb") && *i + 1 < argc) { extern int ff12_b2tex_mb; ff12_b2tex_mb = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--flushwhy") && *i + 1 < argc) { extern int ff12_gpu_flushwhy; ff12_gpu_flushwhy = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--storeimg") && *i + 1 < argc) { extern int ff12_storeimg_opt; ff12_storeimg_opt = atoi(argv[++*i]); return 1; }
+    { extern int ff12_b1c_arg(const char *, const char *); if (*i + 1 < argc && ff12_b1c_arg(argv[*i], argv[*i + 1])) { ++*i; return 1; } }   /* (batch 1 lane C switches, ff12_gs.c) */
     return 0;
 }
 

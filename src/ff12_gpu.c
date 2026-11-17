@@ -368,11 +368,90 @@ static uint32_t pv_gen;                            /* bumped whenever page_ver c
 #define FF12_DEF_MKDEFER 0
 #endif
 int ff12_mkdefer = FF12_DEF_MKDEFER;
-static struct { int on; uint32_t fbp, fbw, reps; int fpsm, x0, y0, x1, y1; const void *rt; } mkp;
+static struct { int on; uint32_t fbp, fbw, reps; int fpsm, x0, y0, x1, y1; const void *rt;
+               int gs; uint32_t gbwp; int gpy0, gpy1, gpx0, gpx1; uint64_t bm[8]; } mkp;   /* (gs: --mkgs's pending marks, keyed by their page ranges) */
 static uint64_t cnt_mkd[3];                        /* fast-flush marks: deferred, joined to the pending ones, applied */
-static void mk_sync_(void);
-#define MK_SYNC() do { if (__builtin_expect(mkp.on, 0)) mk_sync_(); } while (0)
+/* batch 1, lane A switches (default 0, each read once; args.txt or the host env FF12_<NAME>):
+   --mkgs 1 (A3): the GS-model flush's page marks (one box, no runs) left pending like --mkdefer's, joined when the next
+     flush marks the same pages of the same target
+   --tgwalk0 1 (A1): tex_get without its debug find_dirty page walk (it only fed one LOG line, 24 textures)
+   --tgmemo 1 (A2): tex_get's last-hits memo, each entry valid while no input of the hit can have changed; 2: check mode
+     (the full lookup always runs and its result is compared with the memo's: TGMEMO lines, mismatches must stay 0)
+   --putfast 1 (A5), --rtvfast 1 (A4), --statint N (A7: the periodic stats every N frames, default 600) */
+static int b1a_mkgs = -1, b1a_tgwalk0 = -1, b1a_tgmemo = -1, b1a_putfast = -1, b1a_rtvfast = -1, b1a_statint = -1;
+#ifdef HLE_VITA
+#define B1A_DEF_TGWALK0 FF12_DEF_TGWALK0
+#define B1A_DEF_TGMEMO FF12_DEF_TGMEMO
+#define B1A_DEF_RTVFAST FF12_DEF_RTVFAST
+#define B1A_DEF_STATINT FF12_DEF_STATINT
+#else
+#define B1A_DEF_TGWALK0 0
+#define B1A_DEF_TGMEMO 0
+#define B1A_DEF_RTVFAST 0
+#define B1A_DEF_STATINT 600
+#endif
+static int b1a_env(const char *n, int def) { const char *e = getenv(n); return e ? atoi(e) : def; }
+static void b1a_init(void)
+{
+    if (b1a_mkgs < 0) b1a_mkgs = b1a_env("FF12_MKGS", 0);
+    if (b1a_tgwalk0 < 0) b1a_tgwalk0 = b1a_env("FF12_TGWALK0", B1A_DEF_TGWALK0);
+    if (b1a_tgmemo < 0) b1a_tgmemo = b1a_env("FF12_TGMEMO", B1A_DEF_TGMEMO);
+    if (b1a_putfast < 0) b1a_putfast = b1a_env("FF12_PUTFAST", 0);
+    if (b1a_rtvfast < 0) b1a_rtvfast = b1a_env("FF12_RTVFAST", B1A_DEF_RTVFAST);
+    if (b1a_statint < 0) b1a_statint = b1a_env("FF12_STATINT", B1A_DEF_STATINT);
+    if (b1a_statint < 1) b1a_statint = 600;
+}
+/* pack_main.c's argument chain: 1 when it took the switch (v = its value) */
+int ff12_gpu_b1a_arg(const char *a, const char *v)
+{
+    if (!strcmp(a, "--mkgs")) b1a_mkgs = atoi(v);
+    else if (!strcmp(a, "--tgwalk0")) b1a_tgwalk0 = atoi(v);
+    else if (!strcmp(a, "--tgmemo")) b1a_tgmemo = atoi(v);
+    else if (!strcmp(a, "--putfast")) b1a_putfast = atoi(v);
+    else if (!strcmp(a, "--rtvfast")) b1a_rtvfast = atoi(v);
+    else if (!strcmp(a, "--statint")) { b1a_statint = atoi(v); if (b1a_statint < 1) b1a_statint = 600; }
+    else return 0;
+    return 1;
+}
+/* A7: a periodic stats block's interval in frames (base: its usual one, for --statint 600) */
+static inline uint64_t b1a_iv(uint64_t base) { if (__builtin_expect(b1a_statint < 0, 0)) b1a_init(); return base * (uint64_t)b1a_statint / 600u; }
+static uint64_t cnt_mkg[3];                        /* --mkgs: deferred, joined, (applied: cnt_mkd[2]) */
+static void mk_sync_(const char *who);
+#define MK_SYNC() do { if (__builtin_expect(mkp.on, 0)) mk_sync_(__func__); } while (0)
 static int16_t page_rt[512];                       /* render target (index + 1) whose drawing memory lacks; 0 = none */
+/* --tgmemo (A2): tex_get's last hits. An entry is a texture lookup that was a plain hit (no read-back, no decode) with
+   every input of that result unchanged since: its key (TEX0's TBP TBW PSM TW TH, TEXA where used; not the sampled extent
+   - tfr_cols / rows - which only sets how much of the texture the read-back looks at: no page of an entry's texture is a
+   target's, so any extent reads back nothing); the pages' versions and owners (a bit per page of the texture; any write of page_ver[p], and any page_rt[p] set
+   to a target, on a page of an entry drops it: TGM_TOUCH); no new or re-keyed texture entry (tgm_sgen: tix_set - the entry
+   is the first candidate, so only a new entry of its key at a lower index could come before it); its entry's own key, GPU
+   texture and stamp compared at each use (the stamp against the pages' largest version, as the full lookup does); no
+   pending copy, deferred transfer or colour-segment draw (checked at each use) */
+#define TGM_SETS 64                                /* 4-way sets by the key's hash (a lookup sequence of more than a few textures */
+#define TGM_WAYS 4                                 /* thrashed a table of 8: 112 k of 132 k entries replaced before their next use) */
+#define TGM_N (TGM_SETS * TGM_WAYS)
+typedef struct { int valid; uint64_t key, kta; int ti; uint32_t maxv, tgen, age; const void *bt; uint64_t pg[8]; } TgMemo;
+static TgMemo tgm[TGM_N];
+static uint16_t tgm_u[512];                         /* per page: how many valid entries hold it */
+static uint32_t tgm_sgen[TGM_SETS], tgm_clock;        /* tix_set's count by set (a key's entries all hash to its set) */
+static inline unsigned tgm_set(uint64_t key, uint64_t kta) { return (unsigned)(((key ^ (kta * 0x9E3779B97F4A7C15ull)) * 0xD6E8FEB86659FD93ull) >> 58) & (TGM_SETS - 1); }
+static void tgm_drop(TgMemo *e)
+{
+    e->valid = 0;
+    for (int w = 0; w < 8; w++)
+        for (uint64_t m = e->pg[w]; m; m &= m - 1) tgm_u[w * 64 + __builtin_ctzll(m)]--;
+}
+static uint64_t cnt_tgm[12];                       /* [0] lookups, [1] memo hits, [2] entries made, [3] dropped by a page, [4] check
+                                                      mismatches, [5] not quiet, [6] key found but tix_set since, [7] its entry
+                                                      changed, [8] entries replaced, [9] a pending copy writes its pages */
+static void tgm_inval_page(int p)
+{
+    for (int i = 0; i < TGM_N; i++) {
+        TgMemo *e = &tgm[i];
+        if (e->valid && (e->pg[p >> 6] >> (p & 63) & 1)) { tgm_drop(e); cnt_tgm[3]++; }
+    }
+}
+#define TGM_TOUCH(p) do { if (__builtin_expect(tgm_u[p] != 0, 0)) tgm_inval_page(p); } while (0)
 /* in a page a target drew: the blocks a later small CT32 upload wrote into both memory and the target (FF12 keeps
    CLUTs in the corner of a 256x224 work buffer), which memory holds current; bit n = block n */
 static uint32_t page_mblk[512];
@@ -1154,6 +1233,7 @@ static int lix_find(uint32_t bp, uint32_t bw, int psm, int *out)
 /* e's key was set: its place in the index */
 static void tix_set(Tex *e)
 {
+    tgm_sgen[tgm_set(e->tex0, e->texa)]++;         /* (--tgmemo: a new or re-keyed entry of this key's set) */
     int i = (int)(e - texs);
     lix_set(i);
     if (tix_in[i]) {
@@ -1209,6 +1289,8 @@ typedef struct {
     uint32_t used;
     uint32_t chk_gen, chk_synced;                  /* a flush found no page newer than synced at pv_gen chk_gen + 1 */
     int cov, cov_n;                                /* --rtcover: rows [0, cov) synced (whole page rows), grows */
+    uint32_t vmax;                                 /* --rtvfast: at least the largest page_ver of its pages (rt_newer) */
+    uint32_t vp0, vspan;                           /* its pages: vp0 .. vp0 + vspan - 1 (mod 512), as rt_pages walks */
 } Rt;
 static Rt rts[MAX_RT];
 static int nrt;
@@ -1535,6 +1617,42 @@ void ff12_gpu_b2t_rtpm(uint64_t *pm)
 
 static uint32_t max_ver_acc;
 static void acc_max_ver(int p) { if (page_ver[p] > max_ver_acc) max_ver_acc = page_ver[p]; }
+/* --rtvfast (A4, gsfast a398d9a): each target's vmax: at least the largest page_ver of its pages (every page_ver write goes
+   through pv_note; a new target's is taken from its pages, rt_find) - while it is at most r->synced no page of it is newer
+   than its sync, and a target's version check needs no walk of its pages (rt_newer) */
+static void pv_note(int p, uint32_t v)
+{
+    if (b1a_rtvfast <= 0) return;
+    for (int k = 0; k < nrt; k++)
+        if (v > rts[k].vmax && (((uint32_t)p - rts[k].vp0) & 511) < rts[k].vspan) rts[k].vmax = v;
+}
+static void rt_b2t(const Rt *r);
+static void rt_pages(const Rt *r, void (*fn)(int));
+/* max_ver_acc > r->synced after max_ver_acc = 0, rt_b2t(r), rt_pages(r, acc_max_ver): the same answer (max_ver_acc is a
+   scratch value each user resets) */
+static inline int rt_newer(const Rt *r)
+{
+    max_ver_acc = 0;
+    rt_b2t(r);
+    if (b1a_rtvfast > 0) {
+#ifndef HLE_VITA
+        static int chk = -1;                       /* host debug FF12_MKCHECK=1: the walk made anyway, compared */
+        if (chk < 0) { const char *e = getenv("FF12_MKCHECK"); chk = e && atoi(e) > 0; }
+        if (chk && r->vmax <= r->synced) {
+            static uint64_t n, bad;
+            rt_pages(r, acc_max_ver);
+            n++;
+            bad += max_ver_acc > r->vmax;
+            if (n % 20000 == 0) LOG("MKCHECK rt_newer: %llu skipped walks checked, %llu mismatches\n", (unsigned long long)n,
+                                    (unsigned long long)bad);
+            max_ver_acc = 0;
+        }
+#endif
+        if (r->vmax <= r->synced) return 0;
+    }
+    rt_pages(r, acc_max_ver);
+    return max_ver_acc > r->synced;
+}
 
 /* the pages of a render target, one rectangle each (the targets' widths are whole pages) */
 static int rt_page_dims(const Rt *r, int *pw, int *ph) { psm_page(r->psm, pw, ph); return 0; }
@@ -1660,10 +1778,12 @@ static void rt_cover(Rt *r, int y1)
 }
 
 static Rt *rt_find(uint32_t fbp, uint32_t fbw, int psm, int create)
-{ MK_SYNC();
+{
+    if (b1a_mkgs <= 0) MK_SYNC();                  /* (--mkgs: only a lookup that makes or replaces a target applies the pending marks) */
     for (int k = 0; k < nrt; k++)
         if (rts[k].fbp == fbp && rts[k].fbw == fbw) { rts[k].used = ++use_clock; return &rts[k]; }
     if (!create) return NULL;
+    MK_SYNC();
     Rt *r;
     if (nrt < MAX_RT) r = &rts[nrt++];
     else {                                         /* the least recently used one */
@@ -1676,6 +1796,17 @@ static Rt *rt_find(uint32_t fbp, uint32_t fbw, int psm, int create)
     }
     memset(r, 0, sizeof *r);
     r->fbp = fbp; r->fbw = fbw; r->psm = psm; r->w = (int)(fbw ? fbw : 1) * 64; r->h = RT_H;
+    if (b1a_rtvfast > 0) {   /* rt_newer: its pages (rt_pages' walk: rows of bwp pages from fbp) and their largest version now */
+        int pw, ph;
+        psm_page(psm, &pw, &ph);
+        uint32_t bwp = (psm == T8 || psm == T4) ? (r->fbw >> 1 ? r->fbw >> 1 : 1) : (r->fbw ? r->fbw : 1);
+        uint32_t rows = (uint32_t)((r->h - 1) / ph + 1), cols = (uint32_t)((r->w - 1) / pw + 1);
+        r->vp0 = fbp & 511;
+        r->vspan = cols <= bwp && rows * bwp < 512 ? rows * bwp : 512;
+        max_ver_acc = 0;
+        rt_pages(r, acc_max_ver);
+        r->vmax = max_ver_acc;
+    }
     r->be = be_rt_new(r->w, r->h);
     rt_pm_ok[r - rts] = 0;                         /* (--b2tex: its area, and deferred transfers there first) */
     if (gs_b2t_ndef) gs_b2t_need(fbp * 32, r->fbw, psm, 0, 0, r->w, r->h, 4);
@@ -1796,8 +1927,10 @@ static void rt_readback(Rt *r)
         }
         page_pblk[p] = 0;
         ff12_rb_ns[4] += ff12_split_now() - tq1;
+        TGM_TOUCH(p);
         page_rt[p] = 0;
         page_ver[p] = stamp + 1;                   /* memory changed there: textures decoded from it redo */
+        pv_note(p, stamp + 1);
         pv_gen++;
         us_pgen[p] = ++us_ctr;
         mw_pgen[p] = us_ctr;
@@ -1813,7 +1946,7 @@ static void rt_readback(Rt *r)
 }
 
 static Rt *cur_rt_for_pages;
-static void mark_gpu(int p) { MK_SYNC(); if (ff12_rbd_live) debt_unpage(p); page_rt[p] = (int16_t)(cur_rt_for_pages - rts + 1); page_mblk[p] = 0; page_pblk[p] = 0; page_tag[p] = ++tag_fresh; page_fresh(p); us_pgen[p] = ++us_ctr; }
+static void mark_gpu(int p) { MK_SYNC(); TGM_TOUCH(p); if (ff12_rbd_live) debt_unpage(p); page_rt[p] = (int16_t)(cur_rt_for_pages - rts + 1); page_mblk[p] = 0; page_pblk[p] = 0; page_tag[p] = ++tag_fresh; page_fresh(p); us_pgen[p] = ++us_ctr; }
 /* mark_gpu over several boxes (a two-pass batch's runs, which overlap): the marks noted in order (mk_note), then each
    page set once as its last mark left it - the same page state and counters as the marks one by one (each mark takes
    the next value of tag_fresh, ep_ctr, chg_ctr and us_ctr, one each). mk_end(reps): the noted marks made reps times
@@ -1835,6 +1968,7 @@ static void mark_gpu_rect(uint32_t bp, uint32_t bw, int psm, int x, int y, int w
     for (int py = y / ph; py <= (y + h - 1) / ph; py++)
         for (int px = x / pw; px <= (x + w - 1) / pw + (int)extra; px++) {
             int p = (int)((p0 + (uint32_t)py * bwp + (uint32_t)px) & 511);
+            TGM_TOUCH(p);
             if (ff12_rbd_live) debt_unpage(p);    /* (--rbdefer: the page the target's again) */
             page_rt[p] = id; page_mblk[p] = 0; page_pblk[p] = 0; page_tag[p] = ++tf;
             pg_ep[p] = ++ec; pg_chg[p] = ++cc; us_pgen[p] = ++uc;
@@ -1892,6 +2026,7 @@ static void mk_end(uint32_t reps)
     for (int i = 0; i < mk_n; i++) {
         int p = mk_list[i];
         uint32_t k = r0 + mk_last[p];
+        TGM_TOUCH(p);
         if (ff12_rbd_live) debt_unpage(p);        /* (--rbdefer: the page the target's again) */
         page_rt[p] = id; page_mblk[p] = 0; page_pblk[p] = 0; page_tag[p] = t0 + k;
         pg_ep[p] = e0 + k; pg_chg[p] = c0 + k; us_pgen[p] = u0 + k;
@@ -1915,8 +2050,14 @@ static void mk_end(uint32_t reps)
     }
 #endif
 }
-static void mk_sync_(void)
+static struct { const char *who; uint64_t n; } mkw[48];   /* (--mkgs diagnostic: who applied the pending marks) */
+static void mk_sync_(const char *who)
 {
+    if (b1a_mkgs > 1) {
+        int i = 0;
+        while (i < 47 && mkw[i].who && mkw[i].who != who) i++;
+        mkw[i].who = who; mkw[i].n++;
+    }
     Rt *keep = cur_rt_for_pages;
     mkp.on = 0;
     cur_rt_for_pages = (Rt *)mkp.rt;               /* (mk_end names the pages' target by it) */
@@ -1924,14 +2065,42 @@ static void mk_sync_(void)
     cur_rt_for_pages = keep;
     cnt_mkd[2]++;
 }
-static void mark_mem(int p) { MK_SYNC(); page_rt[p] = 0; page_ver[p] = stamp; pv_gen++; }
+/* --mkgs: the marks of one box (mark_gpu_rect's) pending. The page list is the box's (same fbp / bwp / page ranges = the
+   same pages in the same order: mk_end(a) then mk_end(b) over one list = mk_end(a + b)) */
+static void mk_gs_defer(Rt *r, uint32_t fbp, uint32_t fbw, int fpsm, int x0, int y0, int x1, int y1)
+{
+    int pw, ph;
+    psm_page(fpsm, &pw, &ph);
+    const uint32_t bwp = (fpsm == T8 || fpsm == T4) ? (fbw >> 1 ? fbw >> 1 : 1) : (fbw ? fbw : 1);
+    const int py0 = y0 / ph, py1 = y1 / ph, px0 = x0 / pw, px1 = x1 / pw;
+    {   /* (how often the key of the previous flush's marks came again, whatever applied them in between) */
+        static struct { const Rt *r; uint32_t fbp, bwp; int a, b, c, d; } last;
+        cnt_mkg[2] += last.r == r && last.fbp == fbp && last.bwp == bwp && last.a == py0 && last.b == py1 && last.c == px0 && last.d == px1;
+        last.r = r; last.fbp = fbp; last.bwp = bwp; last.a = py0; last.b = py1; last.c = px0; last.d = px1;
+    }
+    if (mkp.on && mkp.gs && mkp.rt == (const void *)r && mkp.fbp == fbp && mkp.gbwp == bwp && mkp.gpy0 == py0 &&
+        mkp.gpy1 == py1 && mkp.gpx0 == px0 && mkp.gpx1 == px1) {
+        mkp.reps++;
+        cnt_mkg[1]++;
+        return;
+    }
+    mk_begin();                                    /* (applies the pending ones first) */
+    for_pages(fbp * 32, fbw, fpsm, x0, y0, x1 - x0 + 1, y1 - y0 + 1, mk_note);
+    if (!mk_idx) return;
+    mkp.fbp = fbp; mkp.gbwp = bwp; mkp.gpy0 = py0; mkp.gpy1 = py1; mkp.gpx0 = px0; mkp.gpx1 = px1;
+    mkp.rt = r; mkp.reps = 1; mkp.gs = 1; mkp.on = 1;
+    memset(mkp.bm, 0, sizeof mkp.bm);              /* (the pages pending: tex_get's memo reads only the others without applying them) */
+    for (int i = 0; i < mk_n; i++) mkp.bm[mk_list[i] >> 6] |= 1ull << (mk_list[i] & 63);
+    cnt_mkg[0]++;
+}
+static void mark_mem(int p) { MK_SYNC(); TGM_TOUCH(p); page_rt[p] = 0; page_ver[p] = stamp; pv_note(p, stamp); pv_gen++; }
 static int dirty_rt_acc;
 static void find_dirty(int p) { MK_SYNC(); if (page_rt[p] && !dirty_rt_acc) dirty_rt_acc = page_rt[p]; }
 static int other_rt;                               /* find_other: a page drawn by a target other than this one */
 static void find_other(int p) { MK_SYNC(); if (page_rt[p] && page_rt[p] != other_rt && !dirty_rt_acc) dirty_rt_acc = page_rt[p]; }
 static void set_want(int p) { want[p] = 1; }
 static void clear_rt_pages(int p) { MK_SYNC(); if (page_rt[p] == dirty_rt_acc) page_rt[p] = 0; }
-static void bump_ver(int p) { page_ver[p] = stamp; pv_gen++; }
+static void bump_ver(int p) { TGM_TOUCH(p); page_ver[p] = stamp; pv_note(p, stamp); pv_gen++; }
 
 /* ------------------------------------------------------------------ lazy local copies
    A local -> local copy (CT32) out of a render target is taken on the GPU (a snapshot of the source rectangle, in order
@@ -1991,7 +2160,9 @@ static void cpy_materialize(Cpy *c)
     ct32_blocks(dbp, dbw, dx, dy, w, h);
     for (int k = 0; k < blk_n; k++) {
         int p = blk_list[k];
+        TGM_TOUCH(p);
         page_ver[p] = stamp;
+        pv_note(p, stamp);
         page_tag[p] = ++tag_fresh;
         page_fresh(p);
         us_pgen[p] = ++us_ctr;
@@ -3131,8 +3302,10 @@ static int debt_make(Rt *r)
         owe_debt[p] = (int8_t)d;
         /* as rt_readback leaves the page */
         page_pblk[p] = 0;
+        TGM_TOUCH(p);
         page_rt[p] = 0;
         page_ver[p] = stamp + 1;
+        pv_note(p, stamp + 1);
         pv_gen++;
         us_pgen[p] = ++us_ctr;
         mw_pgen[p] = us_ctr;
@@ -3469,6 +3642,7 @@ void ff12_gpu_mem_written(uint32_t bp, uint32_t bw, int psm, int x, int y, int w
     if (ct32) {
         for (int k = 0; k < blk_n; k++) mark_mem(blk_list[k]);
         for (int k = 0; k < wt_n; k++) {           /* still the target's; memory has these blocks too */
+            TGM_TOUCH(wt_page[k]);
             page_rt[wt_page[k]] = wt_rt[k];
             page_mblk[wt_page[k]] |= wt_full[k];
             page_pblk[wt_page[k]] &= ~wt_full[k];
@@ -4143,7 +4317,110 @@ static BeTex *tex_get(uint64_t t0, uint64_t texa, int *tw_out, int *th_out)
     if (ff12_tgskip && (t0 & 0x3FFFFFFFFull) == ff12_tgskip) { last = r; lw = *tw_out; lh = *th_out; }
     return r;
 }
+static int tgm_hit_idx = -1;                       /* tex_get_full_: the entry of a plain first-candidate hit, else -1 */
+static BeTex *tex_get_full_(uint64_t t0, uint64_t texa, int *tw_out, int *th_out);
+static void tgm_make(uint64_t key, uint64_t kta, int ti, uint32_t maxv, const BeTex *bt,
+                     uint32_t tbp, uint32_t tbw, int psm, int tw, int th);
+static uint64_t tgm_tmp[8];
+static int tgm_bad;
+static int c3_page_in(uint32_t page);
+static void tgm_pg(int p) { tgm_tmp[p >> 6] |= 1ull << (p & 63); if (page_rt[p] || page_cpy[p]) tgm_bad = 1; }
+/* --tgmemo: the lookup of a texture whose last lookup was a plain hit on the same first candidate, nothing it depends on
+   changed (see TgMemo): the same result with no page walk and no index lookup; the full lookup's side effects done
+   by hand (the GS event count, the use clock, the hit count, the label) */
 static BeTex *tex_get_(uint64_t t0, uint64_t texa, int *tw_out, int *th_out)
+{
+    if (b1a_tgmemo <= 0) return tex_get_full_(t0, texa, tw_out, th_out);
+    const int psm = (int)((t0 >> 20) & 63), tw = (1 << ((t0 >> 26) & 15)) > 1024 ? 1024 : 1 << ((t0 >> 26) & 15),
+              th = (1 << ((t0 >> 30) & 15)) > 1024 ? 1024 : 1 << ((t0 >> 30) & 15);
+    const uint32_t tbp = (uint32_t)(t0 & 0x3FFF), tbw = (uint32_t)((t0 >> 14) & 63);
+    const uint64_t key = t0 & 0x3FFFFFFFFull;
+    const uint64_t kta = (psm == CT24 || psm == CT16 || psm == CT16S) ? texa : 0;
+    /* what the full lookup's read-back step does first: ff12_gpu_mem_read's c3_before_page(tbp) (draws the waiting --c3
+       projections when TBP's page is in their frame), the deferred transfers (--b2tex), cpy_need (the pending copies that
+       write a page of the texture: below, per entry) */
+    const int quiet = !gs_b2t_ndef && !(c3_nseg && !c3_in && c3_page_in(tbp >> 5));
+    cnt_tgm[5] += !quiet;
+    TgMemo *me = NULL;
+    cnt_tgm[0]++;
+    if (quiet) {
+        TgMemo *const set = &tgm[tgm_set(key, kta) * TGM_WAYS];
+        for (int i = 0; i < TGM_WAYS; i++) {
+            TgMemo *e = &set[i];
+            if (!e->valid || e->key != key || e->kta != kta) continue;
+            if (mkp.on) {                          /* pending marks: applied only if they touch this texture's pages (they are
+                                                      read here, and the memo's own pages are the only state it reads) */
+                int hit = !mkp.gs;
+                for (int w = 0; w < 8 && !hit; w++) hit = (mkp.bm[w] & e->pg[w]) != 0;
+                if (hit) { MK_SYNC(); if (!e->valid) continue; }
+            }
+            if (ncpy_live) {                       /* a pending copy writing a page of the texture: cpy_need would take it into memory */
+                int cp = 0;
+                for (int w = 0; w < 8 && !cp; w++)
+                    for (uint64_t m = e->pg[w]; m && !cp; m &= m - 1) cp = page_cpy[w * 64 + __builtin_ctzll(m)] != 0;
+                if (cp) { cnt_tgm[9]++; continue; }
+            }
+            if (e->tgen != tgm_sgen[tgm_set(key, kta)]) { cnt_tgm[6]++; continue; }
+            const Tex *c = &texs[e->ti];
+            if (c->tex0 != key || c->texa != kta || c->clut_ver != 0 || c->tex != e->bt || c->stamp < e->maxv) { cnt_tgm[7]++; continue; }
+            me = e;
+            break;
+        }
+    }
+    if (me && b1a_tgmemo == 1) {
+        Tex *c = &texs[me->ti];
+        *tw_out = tw; *th_out = th;
+        ff12_gs_ev++;                              /* (ff12_gpu_mem_read's) */
+        me->age = ++tgm_clock;
+        rb_why = "?"; rb_key = key; dirty_rt_acc = 0;
+        max_ver_acc = me->maxv;
+        tl_how = "hit"; tl_npg = 0;
+        c->used = ++use_clock; cnt_texhit++;
+        if (!c->ctag) c->ctag = tex_ctag(tbp, tbw, psm, tw, th);   /* (the full lookup's: all of it current) */
+        cnt_tgm[1]++;
+        return c->tex;
+    }
+    const void *want_bt = me ? me->bt : NULL;
+    const int want_ti = me ? me->ti : -1;
+    tgm_hit_idx = -1;
+    BeTex *r = tex_get_full_(t0, texa, tw_out, th_out);
+    if (me && b1a_tgmemo == 2) {                   /* check mode: the memo's answer against the full lookup's */
+        cnt_tgm[1]++;
+        if (r != want_bt || tgm_hit_idx != want_ti) {
+            cnt_tgm[4]++;
+            LOG("TGMEMO MISMATCH f%llu: TEX0 %09llx memo says texs[%d] %p, the lookup says texs[%d] %p (%s)\n",
+                 (unsigned long long)hle_frame, (unsigned long long)key, want_ti, want_bt, tgm_hit_idx, (const void *)r, tl_how);
+        }
+    }
+    if (tgm_hit_idx >= 0 && quiet && !me)
+        tgm_make(key, kta, tgm_hit_idx, max_ver_acc, r, tbp, tbw, psm, tw, th);
+    return r;
+}
+static void tgm_make(uint64_t key, uint64_t kta, int ti, uint32_t maxv, const BeTex *bt,
+                     uint32_t tbp, uint32_t tbw, int psm, int tw, int th)
+{
+    MK_SYNC();
+    memset(tgm_tmp, 0, sizeof tgm_tmp);
+    tgm_bad = 0;
+    for_pages(tbp, tbw, psm, 0, 0, tw, th, tgm_pg);
+    if (tgm_bad) return;                           /* a page a target owns: the full lookup reads it back */
+    TgMemo *e = NULL, *const set = &tgm[tgm_set(key, kta) * TGM_WAYS];
+    for (int i = 0; i < TGM_WAYS; i++) if (!set[i].valid) { e = &set[i]; break; }
+    if (!e) {                                      /* the way unused the longest */
+        e = &set[0];
+        for (int i = 1; i < TGM_WAYS; i++) if ((int32_t)(set[i].age - e->age) < 0) e = &set[i];
+        tgm_drop(e);
+        cnt_tgm[8]++;
+    }
+    e->age = ++tgm_clock;
+    e->valid = 1; e->key = key; e->kta = kta; e->ti = ti; e->maxv = maxv; e->tgen = tgm_sgen[tgm_set(key, kta)];
+    e->bt = bt;
+    memcpy(e->pg, tgm_tmp, sizeof e->pg);
+    for (int w = 0; w < 8; w++)
+        for (uint64_t m = e->pg[w]; m; m &= m - 1) tgm_u[w * 64 + __builtin_ctzll(m)]++;
+    cnt_tgm[2]++;
+}
+static BeTex *tex_get_full_(uint64_t t0, uint64_t texa, int *tw_out, int *th_out)
 {
     tl_how = "?"; tl_npg = 0;
     PZ_SCOPE(gputex);
@@ -4172,7 +4449,7 @@ static BeTex *tex_get_(uint64_t t0, uint64_t texa, int *tw_out, int *th_out)
     TG_CP(1);
     rb_why = "texture";
     rb_key = t0 & 0x3FFFFFFFFull;
-    {   /* debug: the textures that make read-backs (first 24 distinct TEX0 values) */
+    if (b1a_tgwalk0 <= 0) {   /* debug: the textures that make read-backs (first 24 distinct TEX0 values; --tgwalk0 1: not looked for) */
         GZ_SCOPE(tg_dirty);
         static uint64_t seen[24];
         static int nseen;
@@ -4229,6 +4506,7 @@ static BeTex *tex_get_(uint64_t t0, uint64_t texa, int *tw_out, int *th_out)
                         page_ver[((tbp >> 5) + (uint32_t)py * pbwp + (uint32_t)qx) & 511] > c->pst[py * pgx + qx]) { good = 0; break; }
         }
         if (good) {
+            if (j == 0 && c->stamp >= max_ver_acc) tgm_hit_idx = cand[j];   /* (--tgmemo: a plain hit on the first candidate) */
             c->used = ++use_clock; cnt_texhit++; tl_how = c->stamp >= max_ver_acc ? "hit" : "hit-pages";
             if (!c->ctag && c->stamp >= max_ver_acc) { GZ_SCOPE(tg_ctag1); c->ctag = tex_ctag(tbp, tbw, psm, tw, th); }   /* all of it current */
             return c->tex;
@@ -5177,6 +5455,10 @@ int ff12_gpu_init(void)
 {
     if (ff12_gpu_disable) { LOG("GPU: off (--gpu 0)\n"); ff12_gpu_state = -1; return 0; }
     ff12_gpu_state = 1;
+    b1a_init();
+    if (b1a_mkgs > 0 || b1a_tgwalk0 > 0 || b1a_tgmemo > 0 || b1a_putfast > 0 || b1a_rtvfast > 0 || b1a_statint != 600)
+        LOG("GPU batch1-A: --mkgs %d --tgwalk0 %d --tgmemo %d --putfast %d --rtvfast %d --statint %d\n", b1a_mkgs, b1a_tgwalk0,
+            b1a_tgmemo, b1a_putfast, b1a_rtvfast, b1a_statint);
     LOG("GPU: render-target sync method %d (--rtsync)\n", ff12_gpu_rtsync);
     if (!be_init()) { ff12_gpu_state = -1; return 0; }
     pal_tex = be_tex_new(256, 1, BE_RGBA8, NULL);
@@ -7216,7 +7498,7 @@ void ff12_gpu_flush(void)
             int k = 0;
             while (k < 32 && fh[k].n && fh[k].ra != ra) k++;
             if (k < 32) { fh[k].ra = ra; fh[k].n++; }
-            if (hle_frame >= last + 300) {
+            if (hle_frame >= last + b1a_iv(300)) {
                 last = hle_frame;
                 for (int i = 0; i < 32 && fh[i].n; i++)
                     LOG("FLUSHHIST f%llu: caller ff12_gpu_flush%+lld: %llu\n", (unsigned long long)hle_frame,
@@ -7318,9 +7600,7 @@ void ff12_gpu_flush(void)
     }
     if (r && rtc_on()) rtc_draw(r, k, native, n, ni, seq, nrun, run_box);   /* (--rtcover) */
     if (r && (r->chk_gen != pv_gen + 1 || r->chk_synced != r->synced)) {   /* no page version changed since: still none newer */
-        max_ver_acc = 0;
-        rt_b2t(r), rt_pages(r, acc_max_ver);
-        if (max_ver_acc > r->synced) rt_upload(r, 0); /* memory got newer data there (an upload) */
+        if (rt_newer(r)) rt_upload(r, 0);          /* memory got newer data there (an upload) */
         else { r->chk_gen = pv_gen + 1; r->chk_synced = r->synced; }
     }
     d.rt = r ? r->be : c3x_rt;
@@ -7951,6 +8231,8 @@ void ff12_gpu_flush(void)
         if (gs_dofchk > 0 && gs_dofchk_live)       /* (--dofrt check) */
             gs_dofchk_rect(3, "draw", fbp * 32, fbw, fpsm, mx0, my0, mx1 - mx0 + 1, my1 - my0 + 1);
         if (nrun) for_pages(fbp * 32, fbw, fpsm, mx0, my0, mx1 - mx0 + 1, my1 - my0 + 1, mk_note);
+        else if (b1a_mkgs > 0 && !ff12_rbd_live && !dof_valid && gs_dofchk <= 0)   /* --mkgs: pending, joined */
+            mk_gs_defer(r, fbp, fbw, fpsm, mx0, my0, mx1, my1);
         else mark_gpu_rect(fbp * 32, fbw, fpsm, mx0, my0, mx1 - mx0 + 1, my1 - my0 + 1);
     }
     if (nrun) mk_end(1);
@@ -8279,6 +8561,57 @@ static void put(const GsVertex *g, float x, float y, float z, const GsVertex *co
     }
     (void)g;
 }
+/* --putfast 1 (A5, gsfast 8380b92): a sprite's / triangle's vertices without per-vertex float compares (vcmpe + vmrs each on
+   the Vita). put_v: put() without the boxes; put_box: the primitive's box from its corners' order (x / 16 + PUT_BIAS keeps
+   the integers' order, and is never NaN or -0); put_ext: the texture extents of one corner. The batch box bb_* is updated
+   once a primitive; pb_* (read by put_end under sb_on only; nothing between put_begin and put_end changes sb_on) only then */
+#define PUT_BIAS (0.5f - 1.0f / 64.0f)
+static inline __attribute__((always_inline)) void put_v(float x, float y, float z, const GsVertex *col, float s, float t,
+                                                        float q, int fst)
+{
+    bi[nbi++] = (uint16_t)nbv;
+    Vtx *o = &bv[nbv++];
+    o->x = x; o->y = y; o->z = z;
+    o->c[0] = col->r; o->c[1] = col->g; o->c[2] = col->b; o->c[3] = col->a;
+    if (rv_cur) { o->s = s; o->t = t; memcpy(&o->q, rv_pk, 8); }   /* (--glyphbatch: FST, the rectangle) */
+    else {
+        if (fst) { o->s = s; o->t = t; o->q = 1.0f; }
+        else { o->s = s; o->t = t; o->q = q; }
+        o->w = ca_cur ? ca_w : gf_cur ? (float)col->f : 1.0f;   /* (--clutatlas: the palette's row; --fog: F, as the colour) */
+    }
+}
+static inline __attribute__((always_inline)) void put_ext(float s, float t, float q, int fst)   /* as put()'s */
+{
+    if (!fst) { float qq = q != 0.0f ? q : 1.0f; s = s / qq; t = t / qq; }
+    if (s < ex_s0) ex_s0 = s;
+    if (t < ex_t0) ex_t0 = t;
+    if (s > ex_s1) ex_s1 = s;
+    if (t > ex_t1) ex_t1 = t;
+}
+static inline __attribute__((always_inline)) void put_box(float x0, float y0, float x1, float y1)
+{
+    if (x0 < bb_x0) bb_x0 = x0;
+    if (x1 > bb_x1) bb_x1 = x1;
+    if (y0 < bb_y0) bb_y0 = y0;
+    if (y1 > bb_y1) bb_y1 = y1;
+    if (sb_on) {
+        if (x0 < pb_x0) pb_x0 = x0;
+        if (x1 > pb_x1) pb_x1 = x1;
+        if (y0 < pb_y0) pb_y0 = y0;
+        if (y1 > pb_y1) pb_y1 = y1;
+    }
+}
+#ifndef HLE_VITA
+static int pf_chk = -1;                            /* host debug FF12_MKCHECK=1: --putfast's boxes against the float compares */
+static uint64_t pf_n, pf_bad;
+#define PF_CHECK(a0, a1, a2, a3, b0, b1, b2, b3) do { \
+        if (pf_chk < 0) { const char *e_ = getenv("FF12_MKCHECK"); pf_chk = e_ && atoi(e_) > 0; } \
+        if (pf_chk) { pf_n++; pf_bad += !((a0) == (b0) && (a1) == (b1) && (a2) == (b2) && (a3) == (b3)); \
+            if (pf_n % 200000 == 0) LOG("MKCHECK putfast: %llu boxes checked, %llu mismatches\n", (unsigned long long)pf_n, (unsigned long long)pf_bad); } \
+    } while (0)
+#else
+#define PF_CHECK(a0, a1, a2, a3, b0, b1, b2, b3) ((void)0)
+#endif
 static void put_begin(int tme)
 {
     pb_x0 = pb_y0 = 1e30f;
@@ -8642,6 +8975,41 @@ static void gpu_draw_(uint32_t prim, int ctxt, const GsVertex *v, int nv)
         }
     }
     int zpsm = (int)((k.zbuf >> 24) & 15) | 0x30;
+    if (b1a_putfast > 0 && type == 6 && nv >= 2) {  /* --putfast: as the six put()s below, the boxes and extents once */
+        float x0 = v[0].x / 16.0f + PUT_BIAS, y0 = v[0].y / 16.0f + PUT_BIAS, x1 = v[1].x / 16.0f + PUT_BIAS,
+              y1 = v[1].y / 16.0f + PUT_BIAS;
+        float s0 = fst ? v[0].u / 16.0f : v[0].s, t0 = fst ? v[0].v / 16.0f : v[0].t;
+        float s1 = fst ? v[1].u / 16.0f : v[1].s, t1 = fst ? v[1].v / 16.0f : v[1].t, q = v[1].q, z = zf(v[1].z, zpsm);
+        put_v(x0, y0, z, &v[1], s0, t0, q, fst); put_v(x1, y0, z, &v[1], s1, t0, q, fst); put_v(x0, y1, z, &v[1], s0, t1, q, fst);
+        put_v(x1, y0, z, &v[1], s1, t0, q, fst); put_v(x1, y1, z, &v[1], s1, t1, q, fst); put_v(x0, y1, z, &v[1], s0, t1, q, fst);
+        int ox = v[0].x <= v[1].x, oy = v[0].y <= v[1].y;
+        put_box(ox ? x0 : x1, oy ? y0 : y1, ox ? x1 : x0, oy ? y1 : y0);
+        PF_CHECK(ox ? x0 : x1, oy ? y0 : y1, ox ? x1 : x0, oy ? y1 : y0, fminf(x0, x1), fminf(y0, y1), fmaxf(x0, x1), fmaxf(y0, y1));
+        if (pb_tme) { put_ext(s0, t0, q, fst); put_ext(s1, t0, q, fst); put_ext(s0, t1, q, fst); }   /* (the other corners repeat S and T) */
+        return;
+    }
+    if (b1a_putfast > 0 && nv >= 3) {              /* --putfast: as the three put()s below */
+        int ix0 = 0, ix1 = 0, iy0 = 0, iy1 = 0;
+        for (int i = 1; i < 3; i++) {
+            if (v[i].x < v[ix0].x) ix0 = i;
+            if (v[i].x > v[ix1].x) ix1 = i;
+            if (v[i].y < v[iy0].y) iy0 = i;
+            if (v[i].y > v[iy1].y) iy1 = i;
+        }
+        float X[3], Y[3];
+        for (int i = 0; i < 3; i++) {
+            X[i] = v[i].x / 16.0f + PUT_BIAS;
+            Y[i] = v[i].y / 16.0f + PUT_BIAS;
+            put_v(X[i], Y[i], zf(v[i].z, zpsm), iip ? &v[i] : &v[2], fst ? v[i].u / 16.0f : v[i].s,
+                  fst ? v[i].v / 16.0f : v[i].t, v[i].q, fst);
+        }
+        put_box(X[ix0], Y[iy0], X[ix1], Y[iy1]);
+        PF_CHECK(X[ix0], Y[iy0], X[ix1], Y[iy1], fminf(fminf(X[0], X[1]), X[2]), fminf(fminf(Y[0], Y[1]), Y[2]),
+                 fmaxf(fmaxf(X[0], X[1]), X[2]), fmaxf(fmaxf(Y[0], Y[1]), Y[2]));
+        if (pb_tme)
+            for (int i = 0; i < 3; i++) put_ext(fst ? v[i].u / 16.0f : v[i].s, fst ? v[i].v / 16.0f : v[i].t, v[i].q, fst);
+        return;
+    }
     if (type == 6 && nv >= 2) {                    /* sprite: two triangles, the second vertex's colour and Z */
         float x0 = v[0].x / 16.0f, y0 = v[0].y / 16.0f, x1 = v[1].x / 16.0f, y1 = v[1].y / 16.0f;
         float s0 = fst ? v[0].u / 16.0f : v[0].s, t0 = fst ? v[0].v / 16.0f : v[0].t;
@@ -8800,7 +9168,7 @@ static void sb_split(void)
             int afail = (int)((bkey.test >> 12) & 3), zw = (int)((bkey.test >> 16) & 1) && !((bkey.zbuf >> 32) & 1);
             int aw = ((uint32_t)(bkey.frame >> 32) & 0xFF000000u) != 0xFF000000u, bl = (bkey.prim_bits & 64) != 0;
             h[afail * 8 + zw * 4 + aw * 2 + bl]++;
-            if (hle_frame >= last + 300) {
+            if (hle_frame >= last + b1a_iv(300)) {
                 last = hle_frame;
                 for (int i = 0; i < 32; i++)
                     if (h[i]) LOG("SBHIST f%llu: AFAIL %d zwrite %d alpha written %d blend %d: %llu splits\n",
@@ -9006,9 +9374,9 @@ static void tris_bulk(TrisRun *r, int nv, const uint8_t *adc)
             if (adc) { h[5 + (type == 3 ? 0 : iip ? 1 : 2)] += (uint64_t)ntri; }
             static uint64_t hv, hr, hd;
             if (adc) { hv += (uint64_t)nv; hr++; for (int i = 0; i < nv; i++) hd += adc[i]; }
-            if (hle_frame >= last + 300 && hr) LOG("TRISHIST ADC runs %llu, vertices %llu, ADC vertices %llu; list %llu strip/fan iip %llu flat %llu\n",
+            if (hle_frame >= last + b1a_iv(300) && hr) LOG("TRISHIST ADC runs %llu, vertices %llu, ADC vertices %llu; list %llu strip/fan iip %llu flat %llu\n",
                 (unsigned long long)hr, (unsigned long long)hv, (unsigned long long)hd, (unsigned long long)h[5], (unsigned long long)h[6], (unsigned long long)h[7]);
-            if (hle_frame >= last + 300) {
+            if (hle_frame >= last + b1a_iv(300)) {
                 last = hle_frame;
                 LOG("TRISHIST f%llu: triangles: fast %llu, ADC %llu, soft boundary %llu, key %llu, full %llu\n",
                     (unsigned long long)hle_frame, (unsigned long long)h[0], (unsigned long long)h[1],
@@ -9046,6 +9414,36 @@ static void tris_bulk(TrisRun *r, int nv, const uint8_t *adc)
            strip's or fan's, a list's but its leftover; with ADC those of the triangles drawn) */
         int used = type == 3 ? 3 * ntri : nv;
         if (!adc) {
+            if (b1a_putfast > 0) {                 /* --putfast: the extremes as integers (floats of x, y are never NaN or -0: an
+                                                      integer / 16 + PUT_BIAS; the sign-folded bits keep their order) */
+#define PF_KEY(f) ({ int32_t b_; memcpy(&b_, &(f), 4); b_ ^ ((b_ >> 31) & 0x7FFFFFFF); })
+#define PF_VAL(k) ({ int32_t b_ = (k) ^ (((k) >> 31) & 0x7FFFFFFF); float f_; memcpy(&f_, &b_, 4); f_; })
+                int32_t kx0 = PF_KEY(cv[0].x), kx1 = kx0, ky0 = PF_KEY(cv[0].y), ky1 = ky0;
+                for (int i = 1; i < used; i++) {
+                    int32_t kx = PF_KEY(cv[i].x), ky = PF_KEY(cv[i].y);
+                    if (kx < kx0) kx0 = kx;
+                    if (kx > kx1) kx1 = kx;
+                    if (ky < ky0) ky0 = ky;
+                    if (ky > ky1) ky1 = ky;
+                }
+                float fx0 = PF_VAL(kx0), fx1 = PF_VAL(kx1), fy0 = PF_VAL(ky0), fy1 = PF_VAL(ky1);
+#ifndef HLE_VITA
+                {   /* (host check: the float compares' extremes; NaN is skipped by those, so none expected) */
+                    float rx0 = cv[0].x, rx1 = rx0, ry0 = cv[0].y, ry1 = ry0;
+                    for (int i = 1; i < used; i++) {
+                        if (cv[i].x < rx0) rx0 = cv[i].x;
+                        if (cv[i].x > rx1) rx1 = cv[i].x;
+                        if (cv[i].y < ry0) ry0 = cv[i].y;
+                        if (cv[i].y > ry1) ry1 = cv[i].y;
+                    }
+                    PF_CHECK(fx0, fy0, fx1, fy1, rx0, ry0, rx1, ry1);
+                }
+#endif
+                if (fx0 < x0) x0 = fx0;
+                if (fx1 > x1) x1 = fx1;
+                if (fy0 < y0) y0 = fy0;
+                if (fy1 > y1) y1 = fy1;
+            } else
             for (int i = 0; i < used; i++) {
                 if (cv[i].x < x0) x0 = cv[i].x;
                 if (cv[i].x > x1) x1 = cv[i].x;
@@ -9769,7 +10167,7 @@ static void c3m_built(const C3bSlot *sl)           /* a slot's mask built (c3b_r
     c3m_st[2 + b] += rep; c3m_st[4 + b] += was;
     if (ncur < 64) cur[ncur++] = sl->h;
     static uint64_t last;
-    if (hle_frame >= last + 300) {
+    if (hle_frame >= last + b1a_iv(300)) {
         last = hle_frame;
         LOG("C3MEMO f%llu: masks hashed 64x64 %llu / 128x128 %llu; repeats in the same frame %llu / %llu; as in the "
             "previous frame %llu / %llu; unhashed %llu; frames %llu\n", (unsigned long long)hle_frame,
@@ -10042,7 +10440,7 @@ static void c3_draw_k(int keep)
         c3_ncast = 1; c3_other = 0;
     }
     static uint64_t last;
-    if (hle_frame >= last + 600) {
+    if (hle_frame >= last + b1a_iv(600)) {
         last = hle_frame;
         LOG("C3 f%llu: projection calls %llu, casters %llu (snapshots %llu), triangles %llu kept %llu, draws %llu (%llu "
             "batches), fallbacks %llu\n", (unsigned long long)hle_frame, (unsigned long long)c3_st[0],
@@ -10299,7 +10697,7 @@ static void gpu_native_tris_(uint32_t prim, int ctxt, const BeNative *u0, const 
                       : memcmp(u.m, nun.m, sizeof u.m) ? 2 : memcmp(u.cs, nun.cs, sizeof u.cs) ? 3
                       : memcmp(u.par, nun.par, sizeof u.par) ? 4 : 5;
                 h[w]++;
-                if (hle_frame >= last + 300) {
+                if (hle_frame >= last + b1a_iv(300)) {
                     static const char *const nm[6] = {"GS state", "full", "matrix", "colour scale", "colour max / ST offset",
                                                       "XYOFFSET / Z scale"};
                     last = hle_frame;
@@ -10376,7 +10774,7 @@ static void b2_why(int r)
         b2w_kf[m]++;
     }
     static uint64_t last;
-    if (hle_frame >= last + 300) {
+    if (hle_frame >= last + b1a_iv(300)) {
         last = hle_frame;
         static const char *const rn[8] = {"fast", "not ok", "GS work since", "copies live", "key", "GPU CLUT", "texels", "?"};
         char o[900];
@@ -10532,7 +10930,7 @@ static int b2_fast(int why)
         GZ_SCOPE(ev_mark);
         { static int env = -1; if (env < 0) { const char *e = getenv("FF12_MKDEFER"); env = 1; if (e) ff12_mkdefer = atoi(e); } }   /* (host) */
         if (ff12_mkdefer > 0 && !ff12_rbd_live) {  /* --mkdefer: pending (above) */
-            if (mkp.on && mkp.rt == (const void *)r && mkp.fbp == fbp && mkp.fbw == fbw && mkp.fpsm == fpsm && mkp.x0 == mx0 &&
+            if (mkp.on && !mkp.gs && mkp.rt == (const void *)r && mkp.fbp == fbp && mkp.fbw == fbw && mkp.fpsm == fpsm && mkp.x0 == mx0 &&
                 mkp.y0 == my0 && mkp.x1 == mx1 && mkp.y1 == my1) {
                 mkp.reps += (uint32_t)nrun + 1;
                 cnt_mkd[1]++;
@@ -10541,7 +10939,7 @@ static int b2_fast(int why)
                 for_pages(fbp * 32, fbw, fpsm, mx0, my0, mx1 - mx0 + 1, my1 - my0 + 1, mk_note);
                 if (mk_idx) {
                     mkp.fbp = fbp; mkp.fbw = fbw; mkp.fpsm = fpsm; mkp.x0 = mx0; mkp.y0 = my0; mkp.x1 = mx1; mkp.y1 = my1;
-                    mkp.rt = r; mkp.reps = (uint32_t)nrun + 1; mkp.on = 1;
+                    mkp.rt = r; mkp.reps = (uint32_t)nrun + 1; mkp.gs = 0; mkp.on = 1;
                     cnt_mkd[0]++;
                 }
             }
@@ -11476,7 +11874,7 @@ void ff12_gpu_stats(void)
 {
     sct_frame();
     static uint64_t last;
-    if (hle_frame - last < 300) return;
+    if (hle_frame - last < b1a_iv(300)) return;
     last = hle_frame;
     if (ff12_pinkfb)
         LOG("GPU --pinkfb %d: batches marked: by FF12_PINK_BATCH %llu, by the record's mark %llu\n", ff12_pinkfb,
@@ -11496,6 +11894,21 @@ void ff12_gpu_stats(void)
             "drawn with the last B2 batch's state (fast flush; %llu of them --b2swap's, another named texture)\n",
             (unsigned long long)cnt_b2_rec, (unsigned long long)cnt_b2_calls, (unsigned long long)cnt_b2_pre,
             (unsigned long long)cnt_b2_fast, (unsigned long long)cnt_b2_swap);
+    if (b1a_tgmemo > 0)
+        LOG("GPU --tgmemo %d: lookups %llu, memo hits %llu, entries made %llu, dropped by a page %llu, check mismatches %llu; "
+            "not quiet %llu, key found but tix_set since %llu / entry changed %llu / a copy pending %llu, entries replaced %llu\n",
+            b1a_tgmemo, (unsigned long long)cnt_tgm[0], (unsigned long long)cnt_tgm[1], (unsigned long long)cnt_tgm[2],
+            (unsigned long long)cnt_tgm[3], (unsigned long long)cnt_tgm[4], (unsigned long long)cnt_tgm[5],
+            (unsigned long long)cnt_tgm[6], (unsigned long long)cnt_tgm[7], (unsigned long long)cnt_tgm[9], (unsigned long long)cnt_tgm[8]);
+    if (b1a_mkgs > 1) {
+        char b[900]; int o = 0;
+        for (int i = 0; i < 48 && mkw[i].who; i++) o += snprintf(b + o, sizeof b - (size_t)o, " %s %llu;", mkw[i].who, (unsigned long long)mkw[i].n);
+        LOG("GPU --mkgs 2: pending marks applied by:%s\n", b);
+    }
+    if (b1a_mkgs > 0)
+        LOG("GPU --mkgs: GS-model flush page marks deferred %llu, joined to the pending ones %llu (applied, with --mkdefer's: %llu); "
+            "same box as the flush before %llu\n", (unsigned long long)cnt_mkg[0], (unsigned long long)cnt_mkg[1],
+            (unsigned long long)cnt_mkd[2], (unsigned long long)cnt_mkg[2]);
     if (ff12_mkdefer > 0)
         LOG("GPU --mkdefer: fast-flush page marks deferred %llu, joined to the pending ones %llu, applied %llu\n",
             (unsigned long long)cnt_mkd[0], (unsigned long long)cnt_mkd[1], (unsigned long long)cnt_mkd[2]);
@@ -12189,7 +12602,7 @@ static void sct_frame(void)
         }
     }
     static uint64_t last;
-    if (hle_frame - last >= 300) {
+    if (hle_frame - last >= b1a_iv(300)) {
         last = hle_frame;
         for (int k = 0; k < sct_ncnt; k++) {
             if (!sct_cnt[k].n) continue;

@@ -87,7 +87,7 @@ trapset = "{work}/trapset.txt"             # functions whose accesses may reach 
 # callflush = ["fn_00000000:25"]           # register flushes before calls that read a register as a hidden argument
 natives = "lists/natives.txt"              # native C fast paths of the pack (y_nat_<addr>): --natx (src/ff12_natx.c)
 # layout = "layout"                        # code layout: cold.txt, order.ld
-patch_dir = "{work}/patch"                 # extra generated units
+patch_dir = "{work}/patch"             # extra generated units
 
 [run]                                      # mk/run_host.sh
 discmap = "{work}/discmap.txt"             # "lsn size ISO_PATH relative/path" per disc file

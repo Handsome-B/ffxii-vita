@@ -26,3 +26,157 @@ int ff12_ngrid = FF12_DEF_NGRID;                   /* --ngrid N (pack_main.c) */
     }
 NGRID(003a8fb0, 1)
 NGRID(00260a70, 2)
+/* batch 1 lane D (b1d): more bodies from the same recipe, one bit each (all leaves: nothing they call is changed):
+ * bit 2 fn_00288b28 (D2), bit 3 fn_002c7fa8 (D2), bit 4 fn_0039c2e0 (D4), bits 5-7 fn_00260ed0 / fn_00260f48 /
+ * fn_0025f5c0 (D5, the collision family; fn_00262808 calls out and is a --natx native already). */
+NGRID(00288b28, 4)
+NGRID(002c7fa8, 8)
+NGRID(0039c2e0, 16)
+NGRID(00260ed0, 32)
+NGRID(00260f48, 64)
+NGRID(0025f5c0, 128)
+
+/* ---- batch 1 lane D (b1d): --b1d N (default 0), one bit each --------------------------------------------------------
+ * bit 0 (1) D10: fn_00266c98 (fn_00266b78's MFIFO room check) native: its three reads of D8_QWC / D8_MADR / D1_TADR
+ *   (each a core MMIO read: a count and a safe point of 50 cycles before it) with the three safe points batched when
+ *   they are quiet (hle_safe_points_quiet: nothing due, nothing deliverable, no limit acting - then nothing between the
+ *   reads can change the registers or the virtual time except the 150 cycles themselves), the compare chain as the
+ *   translated body's, v0 / v1 as it leaves them (it stores no other register). Not quiet: the translated body. */
+int ff12_b1d = FF12_DEF_B1D;                                      /* --b1d N (pack_main.c) */
+#define D8_MADR_ 0x1000d010u
+#define D8_QWC_ 0x1000d020u
+#define D1_TADR_ 0x10009030u
+int ff12_kickroom_native(R5900Ctx *c)
+{
+    if (hle_in_intr || !hle_safe_points_quiet(50, 3)) return 0;
+    uint32_t qwc = (uint32_t)hle_mem_read(NULL, D8_QWC_, 4);
+    uint32_t madr = (uint32_t)hle_mem_read(NULL, D8_MADR_, 4);
+    uint32_t tadr = (uint32_t)hle_mem_read(NULL, D1_TADR_, 4);
+    hle_safe_points(c, 50, 3);
+    { static int once_; if (!once_) { once_ = 1; LOG("B1D: fn_00266c98 native from frame %llu\n", (unsigned long long)hle_frame); } }
+    uint32_t bytes = qwc << 4, end = madr + bytes + 1024u;
+    uint32_t v0, v1 = madr < tadr;
+    if (!v1) {                                     /* madr >= tadr */
+        if (tadr < madr) v0 = (tadr + 0x80000u) < end;
+        else v0 = 0;                               /* equal: empty ring */
+        if (tadr == madr) v1 = 0;
+        else v1 = tadr + 0x80000u;
+    } else {                                       /* madr < tadr */
+        v0 = tadr < end;
+    }
+    c->r[2].d[0] = (uint64_t)(int64_t)(int32_t)v0;
+    c->r[3].d[0] = (uint64_t)(int64_t)(int32_t)v1;
+    return 1;
+}
+
+/* ---- D8: --b1d bit 2 (4): the memcpy / memset hooks (hooks.def: HOOK(0045e9a4, ff12_memcpy), HOOK(0045ea54, ff12_memset)
+ * - renamed from the core's memcpy / memset, same addresses, so no translation change). The core's HLE_SCE bodies are
+ * then unbound names (hle_bind.h: hle_unbound_memcpy / hle_unbound_memset are their entry points, and their guest
+ * fallback hle_guest_unbound is a stub): they stay as the general path, and the two cases where they would call the
+ * translated original (memcpy: ranges overlapping, or hardware / VU memory over 1 MB; memset: hardware memory over
+ * 1 MB) are made here, in the core's order (writing hook, original, written hook).
+ * The case that is nearly every call - every byte in the guest RAM window proper (no KSEG / mirror / scratchpad /
+ * hardware), copy ranges not overlapping - is done here with the core's own steps in the same order (writing hook, the
+ * copy, the virtual time charge, v0, the written hook) minus its profiling zone and its repeated range checks, and
+ * the fixed sizes the game's callers use as constant-size copies / clears. */
+extern uint64_t hle_stat_fast_memcpy, hle_stat_fast_memset;
+void hle_unbound_memcpy(R5900Ctx *c);
+void hle_unbound_memset(R5900Ctx *c);
+void GUEST_FN(ff12_memcpy)(R5900Ctx *c);
+void GUEST_FN(ff12_memset)(R5900Ctx *c);
+/* the core's plain_ram (hle_sce.c): RAM, its KSEG / uncached mirrors, the scratchpad */
+static uint8_t *b1d_plain(uint32_t a, uint32_t n)
+{
+    if (a < hle_ram_end && n <= hle_ram_end - a) return hle_ram + a;
+    uint32_t seg = a >> 28;
+    if (seg == 2 || seg == 3 || seg == 8 || seg == 9 || seg == 0xA) {
+        uint32_t p = a & 0x0FFFFFFFu;
+        if (p < hle_ram_end && n <= hle_ram_end - p) return hle_ram + p;
+    }
+    if (a >= 0x70000000u && a - 0x70000000u < HLE_SPR_SIZE && n <= HLE_SPR_SIZE - (a - 0x70000000u))
+        return hle_spr + (a - 0x70000000u);
+    return NULL;
+}
+static void b1d_guest(R5900Ctx *c, void (*guest)(R5900Ctx *), uint32_t d, uint32_t n)
+{
+    if (hle_ram_writing_hook && n) { uint8_t *hd = b1d_plain(d, n); if (hd) hle_ram_writing(hd, n); }
+    guest(c);
+    if (hle_ram_written_hook && n) { uint8_t *hd = b1d_plain(d, n); if (hd) hle_ram_wrote(hd, n); }
+}
+
+static inline __attribute__((always_inline)) void b1d_copy(uint8_t *d, const uint8_t *s, uint32_t n)
+{
+    switch (n) {
+    case 16: memcpy(d, s, 16); return;
+    case 32: memcpy(d, s, 32); return;
+    case 48: memcpy(d, s, 48); return;
+    case 64: memcpy(d, s, 64); return;
+    case 96: memcpy(d, s, 96); return;
+    case 128: memcpy(d, s, 128); return;
+    case 192: memcpy(d, s, 192); return;
+    case 256: memcpy(d, s, 256); return;
+    default: memcpy(d, s, n); return;
+    }
+}
+static inline __attribute__((always_inline)) void b1d_fill(uint8_t *d, int v, uint32_t n)
+{
+    switch (n) {
+    case 16: memset(d, v, 16); return;
+    case 32: memset(d, v, 32); return;
+    case 64: memset(d, v, 64); return;
+    case 128: memset(d, v, 128); return;
+    case 256: memset(d, v, 256); return;
+    case 512: memset(d, v, 512); return;
+    default: memset(d, v, n); return;
+    }
+}
+HLE_FN(ff12_memcpy)
+{
+    if (__builtin_expect(ff12_b1d & 4, 0)) {
+        uint32_t d = ARG(0), s = ARG(1), n = ARG(2), end = hle_ram_end;
+        if (n && d < end && n <= end - d && s < end && n <= end - s) {
+            uint8_t *hd = hle_ram + d, *hs = hle_ram + s;
+            if (!(hd < hs + n && hs < hd + n)) {
+                if (hle_ram_writing_hook) hle_ram_writing(hd, n);
+                b1d_copy(hd, hs, n);
+                hle_stat_fast_memcpy++;
+                hle_time_charge(16 + n / 4);
+                RET(d);
+                if (hle_ram_written_hook) hle_ram_wrote(hd, n);
+                return;
+            }
+        }
+    }
+    {   /* (what the core's memcpy would hand to the translated original) */
+        uint32_t d = ARG(0), s = ARG(1), n = ARG(2);
+        if (n) {
+            uint8_t *hd = b1d_plain(d, n), *hs = b1d_plain(s, n);
+            if (((!hd || !hs) && n > (1u << 20)) || (hd && hs && hd < hs + n && hs < hd + n)) {
+                b1d_guest(c, GUEST_FN(ff12_memcpy), d, n);
+                return;
+            }
+        }
+    }
+    hle_unbound_memcpy(c);
+}
+HLE_FN(ff12_memset)
+{
+    if (__builtin_expect(ff12_b1d & 4, 0)) {
+        uint32_t d = ARG(0), v = ARG(1), n = ARG(2), end = hle_ram_end;
+        if (n && d < end && n <= end - d) {
+            uint8_t *hd = hle_ram + d;
+            if (hle_ram_writing_hook) hle_ram_writing(hd, n);
+            b1d_fill(hd, (int)(v & 0xFF), n);
+            hle_stat_fast_memset++;
+            hle_time_charge(16 + n / 8);
+            RET(d);
+            if (hle_ram_written_hook) hle_ram_wrote(hd, n);
+            return;
+        }
+    }
+    {
+        uint32_t d = ARG(0), n = ARG(2);
+        if (n && !b1d_plain(d, n) && n > (1u << 20)) { b1d_guest(c, GUEST_FN(ff12_memset), d, n); return; }
+    }
+    hle_unbound_memset(c);
+}

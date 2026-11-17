@@ -649,6 +649,196 @@ void ff12_uiup_report(void)
         (unsigned long long)up_st[3], (unsigned long long)up_st[4], (unsigned long long)up_st[5]);
 }
 
+/* --upall N (D9, batch 1 2026-11-17; host FF12_UPALL; default 0): --uiup bit 0's records for the chunks of every other
+   producer (ff12_prod.h), one bit per producer so each can be bisected: 1 effects (fx), 2 characters (char, cpass),
+   4 env (env0, env1, envcull), 8 other (no hooked builder), 16 shadows (lmask, caster, proj). A chunk kicked by
+   fn_0025d518 with REF tags (CNT / REF only, no IRQ, < 512 qw) goes to the VIF1 side as record items, not kicked: no
+   DMA model, MFIFO ring copy, MMIO or per-tag ring puts on the game thread. Unlike --uiup's items the VIF1 side runs
+   each tag as the DMA path's ff12_gfx_do calls (the tag, then its data), so its hooks (--cchar's REF notes, the
+   --cenv check) see the same calls in the same order: UI_CNTX = a CNT tag and its inline data, UI_REFX = a REF tag
+   and its data by reference (--dmaimg's rules and serials, as --uiup) or copied into the item. Bit 32: REF data of
+   any VIF code (UNPACK meshes too, not only DIRECT / DIRECTHL) by reference - NOT covered by --dmaimg's lifetime
+   study; only with a clean checker run. Bit 64: the selected producers' CNT-only chunks too (as --uinat bit 6 does for
+   the UI's, but with the DMA path's per-tag calls): NOT exact on the host - golden 9 differs from f8600 (2026-11-17: the
+   ~30 more guest kicks skipped a present shift the game's virtual time / idle polling enough to change its route; the
+   syscall counts drift from f7750); bit 32 is not validated either. Bits 1 + 2 + 4 + 8 + 16 (31): host frames identical
+   on goldens 13 / 9 / 12 (750 frames, menus and zone changes), --upallchk 0 MISMATCHES, --dmaimg host check the same
+   ranges and hazards as off (none before vblank +3). Census (host, g13 / g9): fx 14-60 REF chunks a present (DIRECT
+   only), cpass ~2, other ~2 (+ ~30 CNT-only); env, shadows and char: none with REF tags reach the kick. The caller (pack_main.c) refuses while a game-thread interceptor of
+   hle_pack_gfx could act (--cenv not quiet, --cchar3 / --cchar3b / --uicache scopes, --pinkfb).
+   --upallchk 1 (host FF12_UPALL_CHK): every by-reference range hashed when handed on and again when the VIF1 side
+   reads it: a difference is logged LOUD (UPALL MISMATCH) and counted. On the host the read is at once, so the host's
+   lifetime check is --dmaimg's simulated lag (each range also goes to ff12_di_host_put: DMAIMG HAZARD lines). */
+#ifndef FF12_DEF_UPALL
+#define FF12_DEF_UPALL 0
+#endif
+enum { UI_CNTX = 5, UI_REFX = 6 };
+int ff12_upall_opt = -1, ff12_upallchk_opt = -1;   /* --upall N / --upallchk N (pack_main.c) */
+static int ua_mode = -1, ua_chk;
+static uint64_t ua_st[PR_N][4];                    /* by producer: chunks taken, quadwords, REFs by reference, their bytes */
+static uint64_t ua_g[8];                           /* refused, REFs copied, their bytes, closes, check: compared, MISMATCHES,
+                                                      their bytes */
+FF12_FB(upall_ref, "upall: ref chunk left to the kick", ua_g[0])
+FF12_FB(upall_bad, "upall: by-reference range changed before read", ua_g[5])
+static const uint8_t ua_bits[PR_N] = {8, 4, 4, 2, 16, 16, 16, 0, 1, 2, 4};
+int ff12_upall(void)
+{
+    if (ua_mode >= 0) return ua_mode;
+    const char *e = getenv("FF12_UPALL");
+    ua_mode = ff12_upall_opt >= 0 ? ff12_upall_opt : e ? atoi(e) : FF12_DEF_UPALL;
+    e = getenv("FF12_UPALL_CHK");
+    ua_chk = ff12_upallchk_opt >= 0 ? ff12_upallchk_opt : e ? atoi(e) : 0;
+    if (ua_mode) LOG("UPALL: --upall %d (fx 1, char 2, env 4, other 8, shadow 16, any-VIF-code refs 32, CNT-only chunks 64): chunks with REF tags as records to the VIF1 side, not kicked; --upallchk %d\n", ua_mode, ua_chk);
+    return ua_mode;
+}
+int ff12_upall_wants(unsigned prod) { return prod < PR_N && (ff12_upall() & ua_bits[prod]); }
+static uint64_t ua_hash(const uint8_t *p, u32 n)
+{
+    uint64_t h = 1469598103934665603ull;
+    for (u32 i = 0; i + 8 <= n; i += 8) { uint64_t w; memcpy(&w, p + i, 8); h = (h ^ w) * 1099511628211ull; }
+    return h;
+}
+int ff12_upall_chunk(uint32_t start, uint32_t qwc)
+{
+    if (qwc >= 512 || !qwc || (start & 15)) { ua_g[0]++; return 0; }
+    const int thr = ff12_gfxq_on && ff12_gfxq_uin;
+    const int okref = uu_okref(), anyc = (ua_mode & 32) != 0;
+    int refs = 0;
+    for (u32 q = 0; q < qwc;) {                    /* (the walk first: refuse before writing anything) */
+        const u32 w0 = gw(start + 16 * q), w1 = gw(start + 16 * q + 4), id = (w0 >> 28) & 7, n = w0 & 0xFFFFu;
+        if (w0 >> 31) { ua_g[0]++; return 0; }     /* (IRQ) */
+        if (id == 1) { if (q + 1 + n > qwc) { ua_g[0]++; return 0; } q += 1 + n; }
+        else if (id == 3) {
+            if ((w1 & 0x80000000u) || (w1 & 0x70000000u) == 0x70000000u || (w1 & 15u) || (w1 & 0x0FFFFFFFu) + 16u * n > hle_ram_end) { ua_g[0]++; return 0; }
+            const u32 w2 = gw(start + 16 * q + 8), w3 = gw(start + 16 * q + 12);
+            const u32 cv = ((w3 >> 24) & 0x7Fu) ? (w3 >> 24) & 0x7Fu : (w2 >> 24) & 0x7Fu;
+            if (16u * n > 8192u && !(okref && (anyc || cv == 0x50 || cv == 0x51))) { ua_g[0]++; return 0; }   /* (too large to copy) */
+            refs++; q += 1;
+        } else { ua_g[0]++; return 0; }
+    }
+    if (!refs && !(ua_mode & 64)) return 0;        /* (CNT only: the kick's, unless bit 64) */
+    static int tg = -1; if (tg < 0) tg = ff12_texgen_on() > 0;
+    const unsigned pr = ff12_prod_g < PR_N ? ff12_prod_g : 0;
+    for (u32 q = 0; q < qwc;) {
+        const u32 ta = (start + 16 * q) & (HLE_RAM_SIZE - 1), w0 = gw(ta), id = (w0 >> 28) & 7, n = w0 & 0xFFFFu;
+        if (id == 1) {                             /* a CNT tag and its data: the DMA path's two calls */
+            uint8_t *d = rec_item(UI_CNTX, 16 + 16 * n);
+            memcpy(d, hle_ram + ta, 16 + 16 * (size_t)n);
+            q += 1 + n;
+            continue;
+        }
+        const u32 pa = gw(ta + 4) & 0x0FFFFFF0u, nb = 16 * n, w2 = gw(ta + 8), w3 = gw(ta + 12);
+        const u32 cv = ((w3 >> 24) & 0x7Fu) ? (w3 >> 24) & 0x7Fu : (w2 >> 24) & 0x7Fu;
+        const int byref = okref && n && (anyc || cv == 0x50 || cv == 0x51) && nb >= (u32)ff12_dmaimg_min;
+        uint8_t *d = rec_item(UI_REFX, 48 + (byref ? 0 : nb));
+        u32 x[8] = {nb, 0, n && tg ? (u32)hle_frame + 2u : 0u, byref ? 0u : 1u, 0, 0, 0, pa};
+        memcpy(d, hle_ram + ta, 16);
+        if (byref) {
+            if (ua_chk) { const uint64_t h = ua_hash(hle_ram + pa, nb); x[4] = (u32)h; x[5] = (u32)(h >> 32); x[6] = 1; }
+            if (thr) x[1] = ff12_di_mark(pa, nb);
+#ifndef HLE_VITA
+            else ff12_di_host_put(hle_ram + pa, nb);   /* (--dmaimg's host checker: the simulated VIF1 lag) */
+#endif
+            ua_st[pr][2]++; ua_st[pr][3] += nb;
+        } else { memcpy(d + 48, hle_ram + pa, nb); ua_g[1]++; ua_g[2] += nb; }
+        memcpy(d + 16, x, 32);
+        q += 1;
+    }
+    if (((gw(start + 16 * (qwc - 1)) >> 28) & 7) == 3) {   /* fn_00266b78's close: a CNT 0 tag, VIF codes NOP NOP */
+        uint8_t *d = rec_item(UI_CNTX, 16);
+        const u32 t[4] = {0x10000000u, 0, 0, 0};
+        memcpy(d, t, 16);
+        ua_g[3]++;
+    }
+    ua_st[pr][0]++; ua_st[pr][1] += qwc;
+    ff12_uin_flush();                              /* (now: a writer waiting on a serial finds it in ring 1) */
+    return 1;
+}
+void ff12_gfx_do(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n, uint64_t frame);
+static void ua_do_ref(const uint8_t *d, uint64_t frame)   /* (the VIF1 side: a UI_REFX item) */
+{
+    u32 x[8];
+    memcpy(x, d + 16, 32);
+    extern ptrdiff_t ff12_gfx_src_delta;
+    ff12_gfx_src_delta = 0;
+    ff12_gfx_do(1, d, NULL, 0, frame);
+    if (x[0]) {
+        const uint8_t *ee = hle_ram + x[7], *src = x[3] ? d + 48 : ee;
+        if (x[6]) {                                /* (--upallchk: the range as it was handed on) */
+            const uint64_t h = ua_hash(ee, x[0]);
+            ua_g[4]++;
+            if (h != ((uint64_t)x[5] << 32 | x[4])) {
+                ua_g[5]++; ua_g[6] += x[0];
+                static unsigned nlog;
+                if (nlog++ < 40) LOG("UPALL MISMATCH: EE %08x (%u bytes) handed on at f%llu changed before the VIF1 side read it at ~f%llu\n",
+                                     (unsigned)x[7], (unsigned)x[0], (unsigned long long)frame, (unsigned long long)hle_frame);
+            }
+        }
+        ff12_gfx_src_delta = (ptrdiff_t)((intptr_t)ee - (intptr_t)src);
+        ff12_tg_rseq = x[2];
+        ff12_gfx_do(1, NULL, src, x[0] >> 4, frame);
+        ff12_tg_rseq = 0;
+        ff12_gfx_src_delta = 0;
+    }
+    if (x[1]) { __sync_synchronize(); ff12_di_done = x[1]; }   /* (--dmaimg: the reads before the serial) */
+}
+static void ua_report(void)
+{
+    if (ua_mode <= 0) return;
+    static uint64_t said;
+    if (hle_frame / 600 == said) return;
+    said = hle_frame / 600;
+    static const char *nm[] = FF12_PROD_NAMES;
+    char s[700]; int m = 0;
+    for (int p = 0; p < PR_N && m < (int)sizeof s - 80; p++)
+        if (ua_st[p][0]) m += snprintf(s + m, sizeof s - (size_t)m, " %s %llu (%llu qw, refs %llu / %llu KB)", nm[p], (unsigned long long)ua_st[p][0],
+                                       (unsigned long long)ua_st[p][1], (unsigned long long)ua_st[p][2], (unsigned long long)(ua_st[p][3] >> 10));
+    LOG("UPALL f%llu: chunks taken by producer (by-reference REFs):%s; left to the kick %llu; REFs copied %llu (%llu KB); closes %llu; check: compared %llu, MISMATCHES %llu (%llu KB)\n",
+        (unsigned long long)hle_frame, m ? s : " none", (unsigned long long)ua_g[0], (unsigned long long)ua_g[1], (unsigned long long)(ua_g[2] >> 10),
+        (unsigned long long)ua_g[3], (unsigned long long)ua_g[4], (unsigned long long)ua_g[5], (unsigned long long)(ua_g[6] >> 10));
+}
+#ifndef HLE_VITA
+/* host census FF12_UPALL_STAT=<vblanks>: every chunk that reaches the kick, by producer, per present: chunks, those
+   --upall would take (CNT / REF only, REF in it, < 512 qw), their quadwords, REFs, REF'd KB DIRECT / other VIF code,
+   CNT-only chunks, other shapes */
+void ff12_upall_stat(uint32_t start, uint32_t qwc, unsigned prod)
+{
+    static long long on = -2; static uint64_t f0, a[PR_N][8];
+    if (on == -2) { const char *e = getenv("FF12_UPALL_STAT"); on = e ? atoll(e) : 0; f0 = hle_frame; }
+    if (on <= 0) return;
+    if (prod >= PR_N) prod = 0;
+    uint64_t *s = a[prod];
+    s[0]++;
+    int ok = qwc && qwc < 512 && !(start & 15), refs = 0; uint64_t bd = 0, bo = 0;
+    for (u32 q = 0; ok && q < qwc;) {
+        const u32 w0 = gw(start + 16 * q), id = (w0 >> 28) & 7, n = w0 & 0xFFFFu;
+        if (w0 >> 31) { ok = 0; break; }
+        if (id == 1) { if (q + 1 + n > qwc) ok = 0; q += 1 + n; }
+        else if (id == 3) {
+            const u32 w2 = gw(start + 16 * q + 8), w3 = gw(start + 16 * q + 12);
+            const u32 cv = ((w3 >> 24) & 0x7Fu) ? (w3 >> 24) & 0x7Fu : (w2 >> 24) & 0x7Fu;
+            if (cv == 0x50 || cv == 0x51) bd += 16u * n; else bo += 16u * n;
+            refs++; q += 1;
+        } else ok = 0;
+    }
+    if (ok && refs) { s[1]++; s[2] += qwc; s[3] += (uint64_t)refs; s[4] += bd; s[5] += bo; }
+    else if (ok) s[6]++;
+    else s[7]++;
+    if (hle_frame - f0 >= (uint64_t)on) {
+        static const char *nm[] = FF12_PROD_NAMES;
+        const double p = (double)(hle_frame - f0) / 2.0;
+        char b[1400]; int m = 0;
+        for (int k = 0; k < PR_N && m < (int)sizeof b - 120; k++) {
+            const uint64_t *t = a[k];
+            if (t[0]) m += snprintf(b + m, sizeof b - (size_t)m, " | %s: chunks %.1f, REF chunks %.1f (qw %.0f, REFs %.1f, KB direct %.1f other %.1f), CNT-only %.1f, other %.1f",
+                                    nm[k], t[0] / p, t[1] / p, t[2] / p, t[3] / p, t[4] / 1024.0 / p, t[5] / 1024.0 / p, t[6] / p, t[7] / p);
+        }
+        LOG("UPALLSTAT f%llu per present%s\n", (unsigned long long)hle_frame, b);
+        memset(a, 0, sizeof a); f0 = hle_frame;
+    }
+}
+#endif
+
 /* --uiup bit 1 (2): fn_00329910 (the UI texture pass: up to 47 entries of 48 bytes at 0x5794d8; an entry whose flags
    word [+40] holds (1 << a0) | 0xe0 gets its texture and CLUTs uploaded: TBP from 0x3520 up, CBP from 0x4000 down,
    TEX0 stored at [+32], one kick each) made here: the same packet bytes written into the scratchpad half at its put
@@ -987,6 +1177,12 @@ void ff12_uin_do(const void *rec, uint32_t nb, uint64_t frame)
                 ff12_gfx_src_delta = 0;
             }
             if (x[3]) { __sync_synchronize(); ff12_di_done = x[3]; }   /* (--dmaimg: the reads before the serial) */
+        } else if (hd[0] == UI_CNTX) {             /* (--upall: a CNT tag, then its data, as the DMA path hands them on) */
+            ff12_gfx_src_delta = 0;
+            ff12_gfx_do(1, d, NULL, 0, frame);
+            if (hd[1] > 16) ff12_gfx_do(1, NULL, d + 16, (hd[1] - 16) >> 4, frame);
+        } else if (hd[0] == UI_REFX) {             /* (--upall: a REF tag, then its data) */
+            ua_do_ref(d, frame);
         } else if (hd[0] == UI_DIRECT) {
             ff12_direct_buf = d; ff12_direct_src = NULL;
             ff12_to_gif(2, d, hd[1] >> 4);
@@ -1049,6 +1245,7 @@ int ff12_uin_check_kick(const uint8_t *vu, uint32_t qw, uint32_t entry)
 void ff12_uinat_report(void)
 {
     ff12_uiup_report();
+    ua_report();
     if (!un_mode) return;
     static uint64_t said;
     if (hle_frame / 600 == said) return;

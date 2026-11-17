@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stddef.h>
 #include "ff12_e4rec.h"
 #include "ff12_gs.h"
 #include "ff12_hot.h"
@@ -18,6 +19,60 @@
 #include "ff12_intake.h"
 #include "ff12_b2.h"
 #include "ff12_gsp.h"
+
+/* ------------------------------------------------------------------ batch 1, lane C: the switches (each default 0 =
+   today's code; args.txt / host argv --name N, or host env FF12_NAME=N; read once, at the first use)
+   --pendix N   C2 pend_add: older pending transfers tested by their pages (only those touching the new one's pages
+                are scanned; 2: the old scan, with a LOUD line if it changed one the filter would have skipped)
+   --clutrep N  C1 clut_load: the last plain CSM1 load again (same CBP / CPSM / CSA / size, CLUT buffer unchanged,
+                its blocks unwritten since) changes nothing: no name, no memo, no compare (2: both, LOUD on mismatch)
+   --kickfast N C4 vertex_kick: the context / attribute / XYOFFSET of the last kick kept while no register they come
+                from was written (2: both, LOUD on mismatch)
+   --gifjt N    C3 the GIF walk's PACKED / REGLIST registers by a jump table, XYZF2 / ST / RGBAQ inline (2: both
+                decodes compared, LOUD on mismatch)
+   --gfxspin2 N C5 ring 2's consumer (the GS thread) spins N times before it sleeps (0 = unset: 2000, today's);
+                ring 1's (the VIF1 thread) is the existing --gfxspin N
+   --vifjt N    R2 (ff12_vif1.c) VIF codes by a dispatch table */
+int ff12_pendix = -1, ff12_clutrep = -1, ff12_kickfast = -1, ff12_gifjt = -1, ff12_gfxq_spin2 = -1;
+extern int ff12_vifjt;
+#ifdef HLE_VITA
+#define B1C_D(n) FF12_DEF_##n
+#else
+#define B1C_D(n) 0
+#endif
+static const struct { const char *name, *env; int *v; int def; } b1c_sw[] = {
+    {"--pendix", "FF12_PENDIX", &ff12_pendix, B1C_D(PENDIX)},     {"--clutrep", "FF12_CLUTREP", &ff12_clutrep, B1C_D(CLUTREP)},
+    {"--kickfast", "FF12_KICKFAST", &ff12_kickfast, 0}, {"--gifjt", "FF12_GIFJT", &ff12_gifjt, B1C_D(GIFJT)},
+    {"--gfxspin2", "FF12_GFXSPIN2", &ff12_gfxq_spin2, 0}, {"--vifjt", "FF12_VIFJT", &ff12_vifjt, B1C_D(VIFJT)},
+};
+int ff12_b1c_arg(const char *a, const char *v)
+{
+    for (size_t k = 0; k < sizeof b1c_sw / sizeof b1c_sw[0]; k++)
+        if (!strcmp(a, b1c_sw[k].name)) { *b1c_sw[k].v = atoi(v); return 1; }
+    return 0;
+}
+static int gjt_cur;                                /* (--gifjt: the walks take gjt_run now) */
+#ifndef HLE_VITA
+static int gjt_rec;                                /* (--gifjt 2, host: record mode - draws, CLUT loads, transfers hashed) */
+static uint64_t gjt_h;
+static inline void gjt_mix(uint64_t v) { gjt_h = (gjt_h ^ v) * 0x100000001B3ull; gjt_h ^= gjt_h >> 29; }
+#define GJT_REC() gjt_rec
+#else
+#define GJT_REC() 0
+static inline void gjt_mix(uint64_t v) { (void)v; }
+#endif
+static int b1c_done;
+void ff12_b1c_resolve(void)                        /* (first use: env for the unset ones, then 0; one CONFIG line) */
+{
+    if (b1c_done) return;
+    b1c_done = 1;
+    for (size_t k = 0; k < sizeof b1c_sw / sizeof b1c_sw[0]; k++)
+        if (*b1c_sw[k].v < 0) { const char *e = getenv(b1c_sw[k].env); *b1c_sw[k].v = e ? atoi(e) : b1c_sw[k].def; }
+    gjt_cur = ff12_gifjt > 0;
+    LOG("CONFIG: b1c pendix=%d clutrep=%d kickfast=%d gifjt=%d gfxspin2=%d vifjt=%d\n", ff12_pendix, ff12_clutrep,
+        ff12_kickfast, ff12_gifjt, ff12_gfxq_spin2, ff12_vifjt);
+}
+#define B1C() (b1c_done || (ff12_b1c_resolve(), 1))
 
 uint32_t *gs_mem;
 GsRegs gs_regs;
@@ -739,9 +794,15 @@ typedef struct {
     uint32_t seq;                                  /* --gsmem: its place in the order of writes (blk_mseq) */
     int nlb;                                       /* --gsmem: its blocks not yet put into memory (an upper bound) */
     uint64_t pgm[8];                               /* --gsmem: its pages as a bit set */
+    struct PNode *pn;                              /* --pendix: its nodes in the page lists (one per pg[i]; NULL: none) */
+    uint32_t mark;                                 /* --pendix: the scan stamp it was found with */
 } Pend;
+typedef struct PNode { Pend *e; struct PNode *prev, *next; } PNode;   /* (--pendix) a pending transfer on a page */
 #define MAX_PEND 1024
 static Pend *pend[MAX_PEND];
+static PNode *page_head[512];                      /* (--pendix) the pending transfers on each page (their nodes) */
+static int pend_nopg;                              /* (--pendix) pending transfers outside the index: no pages, more
+                                                      than rect_pages lists, or no nodes - a scan takes them all */
 static int npend;
 static size_t pend_bytes;
 static uint16_t page_pend[512];                    /* pending transfers touching each page */
@@ -1055,6 +1116,14 @@ static void pend_count(const Pend *e, int delta)
 static void pend_remove(int k)
 {
     Pend *e = pend[k];
+    if (e->pn) {                                   /* (--pendix: out of its pages' lists) */
+        for (int i = 0; i < e->npg; i++) {
+            PNode *d = &e->pn[i];
+            if (d->prev) d->prev->next = d->next; else page_head[e->pg[i]] = d->next;
+            if (d->next) d->next->prev = d->prev;
+        }
+        free(e->pn);
+    } else if (ff12_pendix > 0) pend_nopg--;
     if (gsmem_on()) pend_owe(e, -1);
     pend_count(e, -1);
     pend_bytes -= e->len;
@@ -1421,37 +1490,107 @@ const uint8_t *gs_pending_rect(uint32_t bp, uint32_t bw, int psm, int w, int h, 
     if (r) { gs_plin[0]++; gs_plin[1] += (uint64_t)w * (uint64_t)h * (uint64_t)psm_bits(psm) / 8; }
     return r;
 }
+/* --pendix 1 (C2): a page -> pending-transfer index (page_head: each transfer's node per page, linked when it becomes
+   pending, unlinked when it leaves). The scan of older transfers visits only those on the new one's pages (both of
+   its actions need a page in common: a page this one rewrites entirely, or (--lazyrd) a rectangle of the same buffer
+   inside this one's - its pages a subset of this one's), in the same order (newest first: by seq, the pend[] order).
+   A transfer outside the index (no pages, a page list rect_pages cut at 1024, no nodes) or a new one with no pages /
+   a cut list: the full scan, as before. The full-page flags set for its own pages and cleared after (no 512-byte
+   clear). 2: the old scan, and a LOUD line for each transfer it changed that the index did not name */
+static uint8_t pix_full[512];                      /* (--pendix: the full-page flags, all 0 between calls) */
+static uint32_t pix_stamp;
+static Pend *pix_cand[MAX_PEND];
+uint64_t gs_pix_st[4];                             /* --pendix: adds scanned through the index, full scans, transfers
+                                                      visited through the index, misses (2) */
+/* one older transfer pend[k] against the new one: 1 if it changed (dropped or pages taken) */
+static int pend_older(int k, uint64_t bb, int lzr, int nx, int ny, int nw, int nh, const uint8_t *fullpage)
+{
+    const uint64_t DST = 0x3FFFFFFFull << 32;     /* DBP DBW DPSM */
+    Pend *o = pend[k];
+    if (lzr && ((o->bb ^ bb) & DST) == 0) {       /* (--lazyrd) a rectangle of the same buffer this one covers: replaced */
+        int ox = (int)((o->pos >> 32) & 2047), oy = (int)((o->pos >> 48) & 2047);
+        int ow = (int)(o->rg & 4095), oh = (int)((o->rg >> 32) & 4095);
+        if (nx <= ox && ny <= oy && nx + nw >= ox + ow && ny + nh >= oy + oh) { pend_remove(k); gs_lazy_stats[2]++; return 1; }
+    }
+    if (o->nleft <= 0) return 0;
+    int w = 0, n0 = o->nleft;
+    for (int i = 0; i < o->nleft; i++) if (!fullpage[o->left[i]]) o->left[w++] = o->left[i];
+    o->nleft = w;
+    if (!w) { pend_remove(k); gs_lazy_stats[2]++; return 1; }
+    return w != n0;
+}
+static int pend_at(uint32_t seq)                   /* (--pendix) pend[]'s index of the transfer with this seq */
+{
+    int lo = 0, hi = npend - 1;
+    while (lo < hi) { int m = (lo + hi) >> 1; if (pend[m]->seq < seq) lo = m + 1; else hi = m; }
+    return lo;
+}
 static void pend_add(uint64_t bb, uint64_t pos, uint64_t rg, uint8_t *data, size_t len, TmBuf *ref)
 {
     GZ_SCOPE(pendadd);
+    (void)B1C();
+    const int pix = ff12_pendix;
     Pend e;
-    memset(&e, 0, sizeof e);
-    e.bb = bb; e.pos = pos; e.rg = rg; e.data = data; e.len = len; e.ref = ref;
+    if (pix > 0) {                                 /* (the fields pend_rect_pages / pend_bgeo read; the rest below) */
+        e.bb = bb; e.pos = pos; e.rg = rg; e.data = data; e.len = len; e.ref = ref;
+        e.pg = NULL; e.npg = 0; e.seq = 0; e.nlb = 0; e.pn = NULL; e.mark = 0;
+        memset(e.pgm, 0, sizeof e.pgm);
+    } else {
+        memset(&e, 0, sizeof e);
+        e.bb = bb; e.pos = pos; e.rg = rg; e.data = data; e.len = len; e.ref = ref;
+    }
     uint16_t pg[1024];
-    uint8_t full[1024], fullpage[512];
+    uint8_t full[1024], fullpage_[512];
+    uint8_t *fullpage = pix > 0 ? pix_full : fullpage_;
     int n = pend_rect_pages(&e, pg, full, 1024);
     e.nleft = n <= PEND_PAGES ? n : -1;
     if (e.nleft > 0) memcpy(e.left, pg, (size_t)n * sizeof pg[0]);
-    memset(fullpage, 0, sizeof fullpage);
+    if (pix <= 0) memset(fullpage, 0, 512);
     for (int j = 0; j < n; j++) if (full[j]) fullpage[pg[j]] = 1;
     /* older transfers: the pages this one rewrites entirely are not needed from them any more; one with none left is
        dropped (an older transfer always goes into memory before a newer one that overlaps it, so the result is the same) */
-    const uint64_t DST = 0x3FFFFFFFull << 32;     /* DBP DBW DPSM */
     int lzr = lazyrd_on(), nx = (int)((pos >> 32) & 2047), ny = (int)((pos >> 48) & 2047);
     int nw = (int)(rg & 4095), nh = (int)((rg >> 32) & 4095);
     gs_pend_scan[2] += (uint64_t)npend; gs_pend_scan[3]++;
-    for (int k = npend - 1; k >= 0; k--) {
-        Pend *o = pend[k];
-        if (lzr && ((o->bb ^ bb) & DST) == 0) {   /* (--lazyrd) a rectangle of the same buffer this one covers: replaced */
-            int ox = (int)((o->pos >> 32) & 2047), oy = (int)((o->pos >> 48) & 2047);
-            int ow = (int)(o->rg & 4095), oh = (int)((o->rg >> 32) & 4095);
-            if (nx <= ox && ny <= oy && nx + nw >= ox + ow && ny + nh >= oy + oh) { pend_remove(k); gs_lazy_stats[2]++; continue; }
+    const int idx = pix > 0 && n > 0 && n < 1024 && !pend_nopg;   /* (--pendix: the index names every candidate) */
+    int nc = 0;
+    if (idx) {                                     /* the transfers on its pages, once each, newest first */
+        uint32_t st = ++pix_stamp;
+        for (int j = 0; j < n; j++)
+            for (PNode *d = page_head[pg[j]]; d; d = d->next)
+                if (d->e->mark != st) { d->e->mark = st; pix_cand[nc++] = d->e; }
+        for (int a = 1; a < nc; a++) {             /* (by seq, descending: few) */
+            Pend *x = pix_cand[a];
+            int b = a - 1;
+            while (b >= 0 && pix_cand[b]->seq < x->seq) { pix_cand[b + 1] = pix_cand[b]; b--; }
+            pix_cand[b + 1] = x;
         }
-        if (o->nleft <= 0) continue;
-        int w = 0;
-        for (int i = 0; i < o->nleft; i++) if (!fullpage[o->left[i]]) o->left[w++] = o->left[i];
-        o->nleft = w;
-        if (!w) { pend_remove(k); gs_lazy_stats[2]++; }
+    }
+    if (idx && pix == 1) {
+        gs_pix_st[0]++;
+        gs_pix_st[2] += (uint64_t)nc;
+        for (int c = 0; c < nc; c++) pend_older(pend_at(pix_cand[c]->seq), bb, lzr, nx, ny, nw, nh, fullpage);
+    } else {
+        if (pix == 1) gs_pix_st[1]++;
+        for (int k = npend - 1; k >= 0; k--) {
+            int named = idx && pend[k]->mark == pix_stamp;   /* (--pendix 2: the index found it) */
+            if (pend_older(k, bb, lzr, nx, ny, nw, nh, fullpage) && idx && !named) {
+                gs_pix_st[3]++;
+                static int lim = 20;
+                if (lim > 0) { lim--; LOG("PENDIX MISMATCH f%llu: the scan changed a pending transfer the page index did not name\n",
+                                          (unsigned long long)hle_frame); }
+            }
+        }
+    }
+    if (pix > 0) {
+        for (int j = 0; j < n; j++) fullpage[pg[j]] = 0;   /* (--pendix: back to all 0) */
+        static uint64_t said;
+        if (hle_frame / 600 != said) {
+            said = hle_frame / 600;
+            LOG("PENDIX f%llu: adds through the index %llu, full scans %llu, transfers visited by the index %llu, mismatches %llu\n",
+                (unsigned long long)hle_frame, (unsigned long long)gs_pix_st[0], (unsigned long long)gs_pix_st[1],
+                (unsigned long long)gs_pix_st[2], (unsigned long long)gs_pix_st[3]);
+        }
     }
     while (npend && (npend >= MAX_PEND || pend_bytes + len > (24u << 20))) {
         static int shown;
@@ -1496,6 +1635,17 @@ static void pend_add(uint64_t bb, uint64_t pos, uint64_t rg, uint8_t *data, size
         e.nlb = (g.bx1 - g.bx0 + 1) * (g.by1 - g.by0 + 1);
     }
     *ne = e;
+    if (pix > 0) {                                 /* (--pendix: into its pages' lists) */
+        ne->pn = n > 0 && n < 1024 ? malloc((size_t)n * sizeof(PNode)) : NULL;
+        if (ne->pn)
+            for (int i = 0; i < n; i++) {
+                PNode *d = &ne->pn[i];
+                d->e = ne; d->prev = NULL; d->next = page_head[pg[i]];
+                if (d->next) d->next->prev = d;
+                page_head[pg[i]] = d;
+            }
+        else pend_nopg++;
+    }
     pend[npend++] = ne;
     if (gsmem_on()) pend_owe(ne, +1);
     pend_bytes += len;
@@ -3023,6 +3173,22 @@ static void ui_pal_done(uint64_t note)
                                                       the next, unrelated draw: a false "bad") */
     ff12_gpu_ui_chk = -1;
 }
+/* --clutrep (C1): the last load whose outcome was plain (tl_ok, CSM1, a colour CPSM, no --b2tex data): its CLUT fields
+   and size (cr_f), the CLUT buffer's version it left, the write generation after it (ff12_gpu_clut_loc_ok: its blocks
+   unwritten since, memory's), its memo key and whether it named the slices */
+static int cr_valid, cr_nmok;
+static uint64_t cr_f, cr_ckey;
+static uint32_t cr_ver, cr_G;
+uint64_t gs_cr_st[3];                              /* --clutrep: repeats taken, refused by the blocks, mismatches (2) */
+static int ff12_gpu_clut_gpu_n_(void) { extern int ff12_gpu_clut_gpu_n(void); return ff12_gpu_clut_gpu_n(); }
+static void cr_report(void)
+{
+    static uint64_t said;
+    if (hle_frame / 600 == said) return;
+    said = hle_frame / 600;
+    LOG("CLUTREP f%llu: repeats taken %llu, refused by the blocks %llu, mismatches %llu\n", (unsigned long long)hle_frame,
+        (unsigned long long)gs_cr_st[0], (unsigned long long)gs_cr_st[1], (unsigned long long)gs_cr_st[2]);
+}
 static void clut_load(uint64_t tex0)
 {
     PZ_SCOPE(gsclut);
@@ -3131,6 +3297,42 @@ static void clut_load(uint64_t tex0)
     extern int ff12_gpu_reint_on(void);
     const int reint = ff12_gpu_on && ff12_gpu_reint_on();   /* --gpureint (else none of its work per load) */
     int base = (n == 16) ? csa * 16 : 0;
+    /* --clutrep (C1): the last plain load again (cr: below, at the end) - the flush rule above as always, then the
+       outcome that load had: nothing changes (same), its slice names, the soft boundary where it lies */
+    (void)B1C();
+    const uint64_t crf = (tex0 & (0x3FFFull << 37 | 15ull << 51 | 1ull << 55 | 31ull << 56)) | (uint64_t)(n == 256);
+    int crhit = 0;
+    if (ff12_clutrep > 0 && cr_valid && cr_f == crf && cr_ver == gs_clut_ver && !csm && !noread && !B2T_LIVE() &&
+        gs_dofchk <= 0 && !ui_defer && !gs_ui_nowe && ff12_gpu_on &&
+        !(reint && ff12_gpu_clut_gpu_n_())) {
+        uint32_t la[4];
+        int lnb = n == 16 ? 1 : (cpsm == CT32 || cpsm == CT24) ? 4 : 2;
+        for (int k = 0; k < lnb; k++) la[k] = (cbp + (uint32_t)k) & 0x3FFFu;
+        extern int ff12_gpu_clut_loc_ok(const uint32_t *a, int nb, uint32_t G);
+        crhit = ff12_gpu_clut_loc_ok(la, lnb, cr_G);
+        gs_cr_st[crhit ? 0 : 1]++;
+    }
+    if (crhit && ff12_clutrep == 1) {
+        if (cr_nmok)
+            for (int s = (base & 255) >> 4; s <= ((base & 255) + n - 1) >> 4; s++)
+                gs_clut_sname[s] = (cr_ckey ^ (uint64_t)(s + 1) * 0xD6E8FEB86659FD93ull) | 1;
+        if (pend) {
+            extern void ff12_gpu_soft_boundary(void);
+            ff12_gpu_soft_boundary();
+            gs_clut_noflush++;
+        }
+        if (ff12_clutfast > 0 && cr_ckey) {        /* (--clutfast's table as the load would leave it) */
+            int k = 0;
+            while (k < CLF_N && clf_key[k] != cr_ckey) k++;
+            if (k == CLF_N) k = (int)(clf_next++ % CLF_N);
+            clf_key[k] = cr_ckey;
+            clf_ver[k] = gs_clut_ver;
+        }
+        tl_ok = 1;
+        tl_ver = gs_clut_ver;
+        cr_report();
+        return;
+    }
     /* the entries this load writes: b0 .. b0 + n - 1 of the CLUT buffer (a 4-bit load's CSA slice never wraps), all of
        them 16-bit or not (f16); ne: their new values. The buffer's other entries stay as they are, so only this range
        is compared (and the buffer copied whole only when it changes) */
@@ -3251,6 +3453,19 @@ have:;
         if (clf) gs_clf[1]++;
         if (known) { gs_clf[2]++; gs_clf[3] += !same; }   /* (--clutfast 2: the check) */
     }
+    if (crhit) {                                     /* (--clutrep 2: the short path's answer against this one) */
+        const int nmok = ckey && !gpu && !gold;
+        if (!same || gpu || gold || nmok != cr_nmok || (nmok && ckey != cr_ckey)) {
+            gs_cr_st[2]++;
+            static int lim = 30;
+            if (lim > 0) {
+                lim--;
+                LOG("CLUTREP MISMATCH f%llu: tex0 %016llx same %d gpu %d gold %d key %016llx / %016llx nmok %d / %d\n",
+                    (unsigned long long)hle_frame, (unsigned long long)tex0, same, gpu, gold, (unsigned long long)ckey,
+                    (unsigned long long)cr_ckey, nmok, cr_nmok);
+            }
+        }
+    }
     {   /* (--clutatlas 2: the slices this load writes, named by its key or unnamed; a load that changes nothing keeps
            the names, or names them when it has a key) */
         const int nmok = ckey && !gpu && !gold;
@@ -3294,6 +3509,18 @@ have:;
        one read plain memory: CSM1, no GPU-held entries, no --uinative owed loads, not the debug checks) */
     tl_ok = !csm && !gpu && !gold && !noread && !ui_defer && !gs_ui_nowe && gs_dofchk <= 0 && ff12_gpu_on;
     tl_ver = gs_clut_ver;
+    if (ff12_clutrep > 0) {                          /* (--clutrep: this load as the one to repeat, when plain) */
+        cr_valid = tl_ok && !dlin && !B2T_LIVE() && (cpsm == CT32 || cpsm == CT24 || cpsm == CT16 || cpsm == CT16S);
+        if (cr_valid) {
+            extern uint32_t ff12_gpu_gen_now(void);
+            cr_f = crf;
+            cr_ver = gs_clut_ver;
+            cr_G = ff12_gpu_gen_now();
+            cr_ckey = ckey;
+            cr_nmok = ckey && !gpu && !gold;
+        }
+        cr_report();
+    }
 }
 
 /* ------------------------------------------------------------------ vertices and primitives */
@@ -3331,6 +3558,19 @@ static void vertex_kick(int draw)
     if (vn < need) return;
     if (draw) {
         uint32_t attr = (gs_regs.prmodecont & 1) ? (uint32_t)gs_regs.prim : (((uint32_t)gs_regs.prmode & ~7u) | type);
+        if (GJT_REC()) {                           /* (--gifjt 2: the draw hashed, not done) */
+            gjt_mix(0xD0 | (uint64_t)(attr | (type & 7)) << 8);
+            for (int i = 0; i < need; i++) {
+                const GsVertex *x = &vq[i];
+                uint32_t fs, ft, fq;
+                memcpy(&fs, &x->s, 4); memcpy(&ft, &x->t, 4); memcpy(&fq, &x->q, 4);
+                gjt_mix((uint64_t)(uint32_t)x->x | (uint64_t)(uint32_t)x->y << 32);
+                gjt_mix((uint64_t)x->z | (uint64_t)x->r << 32 | (uint64_t)x->g << 40 | (uint64_t)x->b << 48 | (uint64_t)x->a << 56);
+                gjt_mix((uint64_t)fs | (uint64_t)ft << 32);
+                gjt_mix((uint64_t)fq | (uint64_t)x->u << 32 | (uint64_t)x->v << 48);
+                gjt_mix(x->f);
+            }
+        } else
         gs_draw(attr | (type & 7), vq, need);
         gs_stats[0]++;
     }
@@ -3381,6 +3621,7 @@ static void reg_write(int reg, uint64_t v)
                     (unsigned long long)r->clamp[reg - 6]);
             }
         }
+        if (GJT_REC()) { r->tex0[reg - 6] = v; gjt_mix(0x60 | (uint64_t)reg << 8); gjt_mix(v); break; }   /* (--gifjt 2) */
         if (SEQ()) LOG("SEQ   TEX0_%d %016llx (prog %llx)\n", reg - 5, (unsigned long long)v,
                             (unsigned long long)ff12_cur_prog);
         r->tex0[reg - 6] = v; dl_clut(v); clut_load(v); break;
@@ -3391,6 +3632,7 @@ static void reg_write(int reg, uint64_t v)
         uint64_t m = 0xFFFFFFE0000FFFFFull & ~(63ull << 14);
         m = (63ull << 20) | (0x3FFFull << 37) | (15ull << 51) | (1ull << 55) | (31ull << 56) | (7ull << 61);
         r->tex0[reg - 0x16] = (r->tex0[reg - 0x16] & ~m) | (v & m);
+        if (GJT_REC()) { gjt_mix(0x16 | (uint64_t)reg << 8); gjt_mix(r->tex0[reg - 0x16]); break; }   /* (--gifjt 2) */
         clut_load(r->tex0[reg - 0x16]);
         break;
     }
@@ -3417,12 +3659,13 @@ static void reg_write(int reg, uint64_t v)
     case 0x51: r->trxpos = v; break;
     case 0x52: r->trxreg = v; break;
     case 0x53: r->trxdir = v;
+        if (GJT_REC()) { gjt_mix(0x53); gjt_mix(v); break; }   /* (--gifjt 2) */
         if (SEQ()) LOG("SEQ   IMAGE dbp %llx dpsm %llx dir %llu (prog %llx)\n",
                             (unsigned long long)((r->bitbltbuf >> 32) & 0x3FFF),
                             (unsigned long long)((r->bitbltbuf >> 56) & 63), (unsigned long long)(v & 3),
                             (unsigned long long)ff12_cur_prog);
         dl_trx(); trx_start(); break;
-    case 0x54: trx_feed = -1; trx_data((const uint8_t *)&v, 8); break;      /* HWREG */
+    case 0x54: trx_feed = -1; if (GJT_REC()) { gjt_mix(0x54); gjt_mix(v); break; } trx_data((const uint8_t *)&v, 8); break;      /* HWREG */
     default: break;
     }
 }
@@ -3531,6 +3774,7 @@ static void gif_qword(int path, const uint8_t *q)
             }
         }
     } else {                                         /* IMAGE */
+        if (GJT_REC()) { gjt_mix(0x1A); gjt_mix(lo); gjt_mix(hi); if (--g->nloop == 0) g->active = 0; return; }   /* (--gifjt 2) */
         if (src_pending) { src_path = path; src_log(q); }
         trx_feed = path;
         ff12_in_img[path & 3] += 16;
@@ -3538,6 +3782,98 @@ static void gif_qword(int path, const uint8_t *q)
         trx_data(q, 16);
         if (--g->nloop == 0) g->active = 0;
     }
+}
+
+/* --gifjt 1 (C3): a tag's PACKED / REGLIST data quadwords decoded in one loop - the register of each from the tag's
+   list (made once per REGS value), RGBAQ / ST / UV / XYZF2 / XYZ2 / NOP inline as gif_qword and reg_write do them,
+   A+D and the other registers through reg_write (its switch). The same writes in the same order: pure decode, a
+   vertex_kick per vertex as before (no runs). Tags themselves and IMAGE data stay gif_qword's / gif_walk's.
+   2 (host): every walk done both ways first in a record mode (draws, CLUT loads, transfers hashed, not done) from the
+   same state, the hashes and the GS registers / vertex queue / GIF state compared (LOUD on a mismatch), then done. */
+static uint8_t gjt_rl[4][16];
+static uint64_t gjt_rlk[4];
+static int gjt_rlok[4];
+uint64_t gs_gjt_st[4];                             /* --gifjt: quadwords taken, runs, checked walks, mismatches */
+static uint32_t gjt_run(int path, GifPath *g, const uint8_t *q, uint32_t m)
+{
+    if (!gjt_rlok[path] || gjt_rlk[path] != g->regs) {
+        for (int k = 0; k < 16; k++) gjt_rl[path][k] = (uint8_t)((g->regs >> (4 * k)) & 15);
+        gjt_rlk[path] = g->regs;
+        gjt_rlok[path] = 1;
+    }
+    const uint8_t *rl = gjt_rl[path];
+    gif_cur_path = path;
+    uint32_t k = 0, regi = g->regi, nreg = g->nreg, nloop = g->nloop;
+    GsRegs *R = &gs_regs;
+    if (g->flg == 0) {                               /* PACKED */
+        for (; k < m; k++) {
+            const uint8_t *p = q + 16 * k;
+            uint32_t w[4];
+            memcpy(w, p, 16);
+            switch (rl[regi]) {
+            case 0x1:
+                R->rgbaq = (uint64_t)(w[0] & 255) | ((uint64_t)(w[1] & 255) << 8) | ((uint64_t)(w[2] & 255) << 16) |
+                           ((uint64_t)(w[3] & 255) << 24) | ((uint64_t)(*(uint32_t *)&R->q) << 32);
+                break;
+            case 0x2:
+                R->st = (uint64_t)w[0] | ((uint64_t)w[1] << 32);
+                memcpy(&R->q, &w[2], 4);
+                R->rgbaq = (R->rgbaq & 0xFFFFFFFFull) | ((uint64_t)w[2] << 32);
+                break;
+            case 0x3: R->uv = (uint64_t)(w[0] & 0x3FFF) | ((uint64_t)(w[1] & 0x3FFF) << 16); break;
+            case 0x4:                                /* (reg_write 0x04 / 0x0c: no key register) */
+                gs_xyz_cur = (uint64_t)(w[0] & 0xFFFF) | ((uint64_t)(w[1] & 0xFFFF) << 16);
+                gs_z_cur = (w[2] >> 4) & 0xFFFFFF;
+                R->fog = (w[3] >> 4) & 0xFF;
+                vertex_kick(!((w[3] >> 15) & 1));
+                break;
+            case 0x5:                                /* (reg_write 0x05 / 0x0d) */
+                gs_xyz_cur = (uint64_t)(w[0] & 0xFFFF) | ((uint64_t)(w[1] & 0xFFFF) << 16);
+                gs_z_cur = w[2];
+                vertex_kick(!((w[3] >> 15) & 1));
+                break;
+            case 0xf: break;
+            case 0xe: { uint64_t lo, hi; memcpy(&lo, p, 8); memcpy(&hi, p + 8, 8); reg_write((int)(hi & 0xFF), lo); break; }
+            default:                                 /* PRIM, FOG, TEX0, CLAMP, XYZF3 / XYZ3, ...: gif_qword's own */
+                g->regi = regi; g->nloop = nloop;
+                gif_qword(path, p);
+                regi = g->regi; nloop = g->nloop;
+                if (!g->active) { k++; goto done; }
+                continue;
+            }
+            if (++regi == nreg) {
+                regi = 0;
+                if (--nloop == 0) { g->active = 0; k++; break; }
+            }
+        }
+    } else {                                         /* REGLIST: two 64-bit values a quadword */
+        for (; k < m; k++) {
+            const uint8_t *p = q + 16 * k;
+            for (int h = 0; h < 2; h++) {
+                uint64_t v;
+                memcpy(&v, p + 8 * h, 8);
+                switch (rl[regi]) {
+                case 0x1: R->rgbaq = v; break;
+                case 0x2: R->st = v; break;
+                case 0x3: R->uv = v; break;
+                case 0x4: gs_xyz_cur = v & 0xFFFFFFFFull; gs_z_cur = (uint32_t)((v >> 32) & 0xFFFFFF); R->fog = v >> 56; vertex_kick(1); break;
+                case 0x5: gs_xyz_cur = v & 0xFFFFFFFFull; gs_z_cur = (uint32_t)(v >> 32); vertex_kick(1); break;
+                case 0xe: case 0xf: break;
+                default: reg_write(rl[regi], v); break;
+                }
+                if (++regi == nreg) {
+                    regi = 0;
+                    if (--nloop == 0) { g->active = 0; k++; goto done; }
+                }
+            }
+        }
+    }
+done:
+    g->regi = regi;
+    g->nloop = nloop;
+    gs_gjt_st[0] += k;
+    gs_gjt_st[1]++;
+    return k;
 }
 
 /* --shufsweep (ff12_gpu.c): FF12's block-shuffle copy packet - one DIRECT, an A+D tag (NLOOP 6, EOP) with TEXFLUSH,
@@ -3646,6 +3982,84 @@ static int shs_packet(const uint8_t *d)
 extern int ff12_gspf;                              /* (vita/ff12_gfxq.c: --gspf) */
 #endif
 /* gs_gif's general walk: the GIF quadwords one by one, IMAGE runs in one transfer call */
+static void gif_walk(int path, GifPath *g, const uint8_t *data, uint32_t n);
+#ifndef HLE_VITA
+/* --gifjt 2 (host): the walk of data done with gif_qword's decode and with gjt_run's from the same state in record
+   mode; the hashes of what they did and the state they leave must match (then restored for the real walk) */
+typedef struct { int path; GifPath *g; const uint8_t *data; uint32_t n, qw; int kind; } GjtJob;
+static void gjt_do(const GjtJob *j);
+static void gjt_check_job(const GjtJob *j);
+static void gjt_check(int path, GifPath *g, const uint8_t *data, uint32_t n)
+{
+    GjtJob j = {path, g, data, n, 0, 0};
+    gjt_check_job(&j);
+}
+static void gjt_check_job(const GjtJob *j)
+{
+    int path = j->path;
+    GifPath *g = j->g;
+    uint32_t n = j->n;
+    GsRegs r0 = gs_regs;
+    GifPath g0 = *g;
+    GsVertex vq0[4];
+    memcpy(vq0, vq, sizeof vq);
+    int vn0 = vn, gcp0 = gif_cur_path, tf0 = trx_feed;
+    uint64_t x0 = gs_xyz_cur, st0[16], gj0[4];
+    uint32_t z0 = gs_z_cur, kv0 = gs_key_ver;
+    memcpy(st0, gs_stats, sizeof st0);
+    memcpy(gj0, gs_gjt_st, sizeof gj0);
+    uint64_t h[2], xr[2];
+    uint32_t zr[2], kv[2];
+    GsRegs rr[2];
+    GifPath gr[2];
+    GsVertex vr[2][4];
+    int vnr[2];
+    for (int pass = 0; pass < 2; pass++) {
+        gs_regs = r0; *g = g0; memcpy(vq, vq0, sizeof vq); vn = vn0; gs_xyz_cur = x0; gs_z_cur = z0; gs_key_ver = kv0;
+        gjt_rec = 1; gjt_h = 0xCBF29CE484222325ull; gjt_cur = pass;
+        gjt_do(j);
+        gjt_rec = 0;
+        h[pass] = gjt_h; rr[pass] = gs_regs; gr[pass] = *g; xr[pass] = gs_xyz_cur; zr[pass] = gs_z_cur; kv[pass] = gs_key_ver;
+        vnr[pass] = vn;
+        memset(vr[pass], 0, sizeof vr[pass]);
+        for (int i = 0; i < vn && i < 4; i++) vr[pass][i] = vq[i];
+    }
+    gjt_cur = 1;
+    int bad = h[0] != h[1] || memcmp(&rr[0], &rr[1], offsetof(GsRegs, q) + 4) || xr[0] != xr[1] || zr[0] != zr[1] ||
+              kv[0] != kv[1] || vnr[0] != vnr[1] || gr[0].active != gr[1].active || gr[0].nloop != gr[1].nloop ||
+              gr[0].regi != gr[1].regi || gr[0].flg != gr[1].flg || gr[0].nreg != gr[1].nreg;
+    for (int i = 0; i < vnr[0] && i < 4 && !bad; i++) {
+        const GsVertex *a = &vr[0][i], *b = &vr[1][i];
+        bad = a->x != b->x || a->y != b->y || a->z != b->z || a->r != b->r || a->g != b->g || a->b != b->b ||
+              a->a != b->a || memcmp(&a->s, &b->s, 4) || memcmp(&a->t, &b->t, 4) || memcmp(&a->q, &b->q, 4) ||
+              a->u != b->u || a->v != b->v || a->f != b->f;
+    }
+    gs_gjt_st[2]++;
+    if (bad) {
+        gs_gjt_st[3]++;
+        static int lim = 30;
+        if (lim > 0) {
+            lim--;
+            LOG("GIFJT MISMATCH f%llu: path %d, %u quadwords: hash %016llx / %016llx, regs %d, vn %d / %d, gif %d %u %u / %d %u %u\n",
+                (unsigned long long)hle_frame, path, n, (unsigned long long)h[0], (unsigned long long)h[1],
+                memcmp(&rr[0], &rr[1], offsetof(GsRegs, q) + 4) != 0, vnr[0], vnr[1], gr[0].active, gr[0].nloop,
+                gr[0].regi, gr[1].active, gr[1].nloop, gr[1].regi);
+        }
+    }
+    gs_regs = r0; *g = g0; memcpy(vq, vq0, sizeof vq); vn = vn0; gs_xyz_cur = x0; gs_z_cur = z0; gs_key_ver = kv0;
+    gif_cur_path = gcp0; trx_feed = tf0;
+    memcpy(gs_stats, st0, sizeof st0);
+    memcpy(gj0 + 2, gs_gjt_st + 2, 2 * sizeof gj0[0]);
+    memcpy(gs_gjt_st, gj0, sizeof gj0);
+    static uint64_t said;
+    if (hle_frame / 600 != said) {
+        said = hle_frame / 600;
+        LOG("GIFJT f%llu: walks checked %llu, mismatches %llu; quadwords taken %llu in %llu runs\n", (unsigned long long)hle_frame,
+            (unsigned long long)gs_gjt_st[2], (unsigned long long)gs_gjt_st[3], (unsigned long long)gs_gjt_st[0],
+            (unsigned long long)gs_gjt_st[1]);
+    }
+}
+#endif
 static void gif_walk(int path, GifPath *g, const uint8_t *data, uint32_t n)
 {
     for (uint32_t i = 0; i < n;) {
@@ -3654,6 +4068,12 @@ static void gif_walk(int path, GifPath *g, const uint8_t *data, uint32_t n)
 #endif
         if (g->active && g->flg >= 2) {              /* IMAGE data: the whole run in one transfer call */
             uint32_t m = n - i < g->nloop ? n - i : g->nloop;
+#ifndef HLE_VITA
+            if (gjt_rec) {                           /* (--gifjt 2: hashed, as gif_qword's IMAGE does it) */
+                for (uint32_t j = 0; j < m; j++) { uint64_t a, b; memcpy(&a, data + 16 * (i + j), 8); memcpy(&b, data + 16 * (i + j) + 8, 8); gjt_mix(0x1A); gjt_mix(a); gjt_mix(b); }
+                g->nloop -= m; if (!g->nloop) g->active = 0; i += m; continue;
+            }
+#endif
             if (src_pending) { src_path = path & 3; src_log(data + 16 * i); }
             gif_cur_path = trx_feed = path & 3;
             ff12_in_img[path & 3] += 16 * (uint64_t)m;
@@ -3664,6 +4084,7 @@ static void gif_walk(int path, GifPath *g, const uint8_t *data, uint32_t n)
             i += m;
             continue;
         }
+        if (gjt_cur && g->active) { i += gjt_run(path & 3, g, data + 16 * i, n - i); continue; }   /* (--gifjt) */
         gif_qword(path & 3, data + 16 * i);
         i++;
     }
@@ -3691,6 +4112,9 @@ void gs_gif(int path, const uint8_t *data, uint32_t n)
         data += 16 * (size_t)i;                      /* (the rest: the general walk) */
         n -= i;
     }
+#ifndef HLE_VITA
+    if (ff12_gifjt == 2) gjt_check(path, g, data, n);   /* (--gifjt 2: both decodes first, in record mode) */
+#endif
     gif_walk(path, g, data, n);
     gif_cur_path = 0;
     ff12_cur_prog = prog;
@@ -4892,6 +5316,7 @@ void gs_draw(uint32_t prim, const GsVertex *v, int nv)
 
 void gs_init(void)
 {
+    ff12_b1c_resolve();                            /* (batch 1 lane C switches) */
     ff12_gsp_init();                               /* (--gsprog / --gspskip: the host's environment) */
     if (!gs_mem) {
         gs_mem = calloc(GS_MEM_WORDS, 4);
@@ -5167,6 +5592,9 @@ void gs_path1_kick(const uint8_t *vu1mem, uint32_t qw)
 {
     if (gs_hud && ff12_hudcut == 5) return;        /* (--hudcut 5: H's records dropped unread) */
     if (gs_ui_kick && ui_on()) { ui_kick(vu1mem, qw); return; }
+#ifndef HLE_VITA
+    if (ff12_gifjt == 2) { GjtJob j = {1, &gp[1], vu1mem, 0, qw, 1}; gjt_check_job(&j); }   /* (--gifjt 2) */
+#endif
     path1_walk(vu1mem, qw);
 }
 static void path1_walk(const uint8_t *vu1mem, uint32_t qw)
@@ -5181,7 +5609,7 @@ static void path1_walk(const uint8_t *vu1mem, uint32_t qw)
             __builtin_prefetch(vu1mem + 16 * ((qw + 18) & 0x3FF));
         }
 #endif
-        if (!g->active) {                          /* the common triangle tags in one go */
+        if (!g->active && !GJT_REC()) {            /* the common triangle tags in one go (--gifjt 2's record: no) */
             uint64_t tlo;
             memcpy(&tlo, vu1mem + 16 * (qw & 0x3FF), 8);
             if (gif_fast_tris(vu1mem, &qw)) {
@@ -5191,6 +5619,14 @@ static void path1_walk(const uint8_t *vu1mem, uint32_t qw)
         }
         const uint8_t *q = vu1mem + 16 * (qw & 0x3FF);
         int was_tag = !g->active;
+        if (gjt_cur && !was_tag && g->flg < 2) {   /* (--gifjt: data quadwords up to the wrap / the guard in one loop) */
+            uint32_t m = 1024 - (qw & 0x3FF), gl = (uint32_t)(1024 - guard);
+            uint32_t k = gjt_run(1, g, q, m < gl ? m : gl);
+            qw += k;
+            guard += (int)k - 1;
+            if (!g->active && g->eop) break;       /* the EOP tag's data done */
+            continue;
+        }
         gif_qword(1, q);
         qw++;
         if (was_tag && !g->active && g->eop) break;          /* an EOP tag with no data */
@@ -5200,10 +5636,18 @@ static void path1_walk(const uint8_t *vu1mem, uint32_t qw)
 
 /* --ring2: a PATH1 packet gs_p1c_pack made (nb bytes), as path1_walk would walk the original: each tag tried by
    gif_fast_tris first, else its quadwords through gif_qword; a compact tag through p1c (above) */
+static void path1_kick_c(const uint8_t *s, uint32_t nb);
 void gs_path1_kick_c(const uint8_t *s, uint32_t nb)
 {
     if (gs_hud && ff12_hudcut == 5) return;        /* (--hudcut 5) */
     GS_UI_SETTLE();
+#ifndef HLE_VITA
+    if (ff12_gifjt == 2) { GjtJob j = {1, &gp[1], s, nb, 0, 2}; gjt_check_job(&j); }   /* (--gifjt 2) */
+#endif
+    path1_kick_c(s, nb);
+}
+static void path1_kick_c(const uint8_t *s, uint32_t nb)
+{
     GifPath *g = &gp[1];
     g->active = 0;
     uint32_t off = 0;
@@ -5227,7 +5671,7 @@ void gs_path1_kick_c(const uint8_t *s, uint32_t nb)
             p1c.x2 = ((hi >> 8) & 15) == 5;
             p1c.on = 1;
             p1c.exp = 0;
-            if (g->active || !gif_fast_tris(p1c_scr, &q)) {
+            if (g->active || GJT_REC() || !gif_fast_tris(p1c_scr, &q)) {
                 p1c_need();
                 for (uint32_t k = 0; k <= nq; k++) gif_qword(1, p1c_scr + 16 * k);
             }
@@ -5244,8 +5688,13 @@ void gs_path1_kick_c(const uint8_t *s, uint32_t nb)
             }
         } else {
             uint32_t data = flg == 0 ? nloop * nreg : flg == 1 ? (nloop * nreg + 1) / 2 : nloop;
-            if (g->active || !gif_fast_tris(t, &q))
-                for (uint32_t k = 0; k <= data; k++) gif_qword(1, t + 16 * k);
+            if (g->active || GJT_REC() || !gif_fast_tris(t, &q)) {
+                if (gjt_cur && !g->active && flg < 2) {   /* (--gifjt: the tag, then its data in one loop) */
+                    gif_qword(1, t);
+                    for (uint32_t k = 1; k <= data && g->active;) k += gjt_run(1, g, t + 16 * k, data + 1 - k);
+                } else
+                    for (uint32_t k = 0; k <= data; k++) gif_qword(1, t + 16 * k);
+            }
             off += 16 * (1 + data);
         }
         if (eop) break;
@@ -5386,3 +5835,12 @@ size_t gs_store_image(uint64_t bb, uint64_t pos, uint64_t rg, uint8_t *dst, size
     sp->pack = ff12_split_now() - t2;
     return n;
 }
+
+#ifndef HLE_VITA
+static void gjt_do(const GjtJob *j)                /* (--gifjt 2: the walk the job names) */
+{
+    if (j->kind == 0) gif_walk(j->path, j->g, j->data, j->n);
+    else if (j->kind == 1) path1_walk(j->data, j->qw);
+    else path1_kick_c(j->data, j->n);
+}
+#endif

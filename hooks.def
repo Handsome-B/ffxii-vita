@@ -111,8 +111,8 @@ HOOK(00453c90, sceMcSetFileInfo)
 HOOK(00453e60, sceMcRename)
 HOOK(00453fc0, sceMcUnformat)
 HOOK(00454090, sceMcGetEntSpace)
-HOOK(0045e9a4, memcpy)
-HOOK(0045ea54, memset)
+HOOK(0045e9a4, ff12_memcpy)     /* (the core's memcpy body is the general path of src/ff12_ngrid.c: --b1d 4) */
+HOOK(0045ea54, ff12_memset)
 
 /* S-command 0x23 (same shape as sceCdMmode 0x22, next to sceCdPowerOff 0x21): named from its structure - the
    signature database did not match it */
