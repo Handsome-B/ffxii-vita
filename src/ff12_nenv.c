@@ -377,7 +377,8 @@ static uint32_t morph_dyn(uint32_t mesh, uint32_t ctrl, uint32_t qwc, int keep)
             if (o->t > b->ext[3]) b->ext[3] = o->t;
         }
 #undef MW
-        const uint32_t pk[3] = {0, n / 2, n - 1};
+        uint32_t pk[3];
+        cenv_picks(&mvx[nv].x, sizeof(VtxN), n, pk);
         for (int q = 0; q < 3; q++) memcpy(b->pick[q], &mvx[nv + pk[q]].x, 16);
         nv += n;
         nb++;
@@ -511,7 +512,8 @@ static int l_batch(uint32_t ser, int st_opt)
         if (t < b->ext[2]) b->ext[2] = t;
         if (t > b->ext[3]) b->ext[3] = t;
     }
-    const uint32_t pk[3] = {0, n / 2, n - 1};
+    uint32_t pk[3];
+    cenv_picks(l_pos[l_nv], 16, n, pk);
     for (int q = 0; q < 3; q++) memcpy(b->pick[q], l_pos[l_nv + pk[q]], 16);
     l_nv += n;
     l_nb++;

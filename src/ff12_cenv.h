@@ -82,10 +82,43 @@ enum { CF_ATTR_SAME = 1 };                         /* every strip has the same C
 typedef struct {
     uint32_t i0, ni;                               /* its triangles: indices [i0, i0 + ni) of the mesh's */
     uint16_t v0, nv, s0, ns;                       /* its vertices [v0, v0 + nv), strips [s0, s0 + ns) */
-    float pick[3][4];                              /* positions 0, n / 2, n - 1 (run_vs's degenerate test) */
+    float pick[3][4];                              /* three positions for run_vs's degenerate test (cenv_picks) */
     float ext[4];                                  /* S min, S max, T min, T max (Q = 1 everywhere) */
 } CenvBatch;                                       /* 80 bytes */
 typedef struct { uint16_t nloop, prim; } CenvStrip;
+/* the three vertices a batch's degenerate test (run_vs, ff12_native_m1_degenerate) projects: vertex 0, the vertex
+   farthest from it and the vertex farthest from the line through those two - three non-collinear positions whenever
+   the batch has them, so only a transform that puts the whole batch on one screen point passes the test. (It was
+   vertices 0, n / 2 and n - 1: env meshes whose strips start and end on a shared vertex have those three equal, and
+   whole batches of a rock wall were left out as degenerate - wallhole, 2026-11-16.) The positions: n of them, x y z
+   as floats at base + j * stride bytes. */
+static inline void cenv_picks(const void *base, size_t stride, uint32_t n, uint32_t pk[3])
+{
+    const unsigned char *b = (const unsigned char *)base;
+    float a[3], c[3], d[3], best = 0.0f;
+    pk[0] = pk[1] = pk[2] = 0;
+    if (n < 2) return;
+    __builtin_memcpy(a, b, 12);
+    for (uint32_t j = 1; j < n; j++) {             /* the farthest from vertex 0 */
+        float v[3];
+        __builtin_memcpy(v, b + j * stride, 12);
+        float dx = v[0] - a[0], dy = v[1] - a[1], dz = v[2] - a[2], q = dx * dx + dy * dy + dz * dz;
+        if (q > best) { best = q; pk[1] = j; }
+    }
+    pk[2] = pk[1];
+    if (!(best > 0.0f)) return;
+    __builtin_memcpy(c, b + pk[1] * stride, 12);
+    d[0] = c[0] - a[0]; d[1] = c[1] - a[1]; d[2] = c[2] - a[2];
+    best = 0.0f;
+    for (uint32_t j = 1; j < n; j++) {             /* the farthest from that line: |d x (v - a)| */
+        float v[3];
+        __builtin_memcpy(v, b + j * stride, 12);
+        float ex = v[0] - a[0], ey = v[1] - a[1], ez = v[2] - a[2];
+        float cx = d[1] * ez - d[2] * ey, cy = d[2] * ex - d[0] * ez, cz = d[0] * ey - d[1] * ex;
+        float q = cx * cx + cy * cy + cz * cz;
+        if (q > best) { best = q; pk[2] = j; }
+    }
+}
 static inline uint32_t cenv_def_bytes(uint32_t nb, uint32_t ns, uint32_t nv, uint32_t ni)
 {
     return (uint32_t)((sizeof(CenvRec) + nb * sizeof(CenvBatch) + ns * sizeof(CenvStrip) + nv * sizeof(VtxN) + 2u * ni +

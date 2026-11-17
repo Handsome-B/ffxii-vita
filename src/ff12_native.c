@@ -22,6 +22,7 @@
 #include "r5900_rt.h"
 #include "ff12_gs.h"
 #include "ff12_gpu.h"
+#include "ff12_cenv.h"
 #include "ff12_loudfb.h"
 #if defined(__ARM_NEON) || defined(__ARM_NEON__)
 #include <arm_neon.h>
@@ -143,7 +144,14 @@ static uint64_t run_vs_calls, run_degenerate;
 static int degenerate(const R5900VU0 *r, const uint8_t *data, uint32_t T, uint32_t n)
 {
     if (n < 2) return 0;
-    uint32_t pick[3] = {0, n / 2, n - 1};
+    uint32_t pick[3];
+    if (T + 40 + n <= 1024) cenv_picks(data + 16 * (T + 40), 16, n, pick);
+    else {                                         /* (the positions wrap around VU1 memory) */
+        static float pos[1024][4];
+        uint32_t m = n > 1024 ? 1024 : n;
+        for (uint32_t j = 0; j < m; j++) memcpy(pos[j], vq(data, T + 40 + j), 16);
+        cenv_picks(pos, 16, m, pick);
+    }
     float sx[3], sy[3];
     for (int i = 0; i < 3; i++) {
         const uint32_t *pp = vq(data, T + 40 + pick[i]);
@@ -445,7 +453,7 @@ int ff12_native_m1_vs_ok(const R5900VU0 *r, const uint8_t *micro, uint64_t img, 
     return run_on && addr == 0x118 && (r->vi[1] & 0xFFFF) == M1_LOOP_A && mode1_image(micro, img) && vs_on && direct &&
            ff12_gpu_on && ff12_gpu_native_ok();
 }
-/* run_vs's degenerate test on a batch of n vertices given its positions 0, n / 2, n - 1 (the same arithmetic) */
+/* run_vs's degenerate test on a batch of n vertices given its three positions (cenv_picks; the same arithmetic) */
 int ff12_native_m1_degenerate(const R5900VU0 *r, const float pick[3][4], uint32_t n)
 {
     if (n < 2) return 0;

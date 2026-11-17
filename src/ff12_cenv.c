@@ -141,7 +141,8 @@ static int dec_batch(uint32_t ser)
         if (o->t < b->ext[2]) b->ext[2] = o->t;
         if (o->t > b->ext[3]) b->ext[3] = o->t;
     }
-    uint32_t pick[3] = {0, n / 2, n - 1};
+    uint32_t pick[3];
+    cenv_picks(vm[T + 40], 16, n, pick);
     for (int k = 0; k < 3; k++) memcpy(b->pick[k], vm[T + 40 + pick[k]], 16);
     b->i0 = d_ni;
     uint32_t base = d_nv;
