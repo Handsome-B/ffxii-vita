@@ -7,6 +7,9 @@
 #include <stdint.h>
 #include "hle_prof.h"
 
+/* zone slots (slot 0: outside zones); 64 until batch 3, whose zones took the pack past 63 names: later zones were
+   billed to slot 0 (--gsprof / --rtprof). --gspbe 2's per-source zone times (GspRow.zus) keep the first 64 */
+#define GZ_MAX 128
 extern int ff12_gz_on;
 int ff12_gz_slot(const char *name);                /* a zone's slot (by name; made on first use) */
 int ff12_gz_begin(int slot);                       /* the zone open before (for gz_end) */

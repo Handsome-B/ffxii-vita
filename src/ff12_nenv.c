@@ -249,6 +249,42 @@ static void mk_sweep(void)
         if (mk[k].st == 2 && serial - mk[k].clast > NENV_MORPH_AGE) { mk[k].st = 0; mk_bytes -= mk[k].bytes; }
 }
 static uint64_t lt_hash(uint32_t addr, uint32_t qwc);
+/* --morphpf 1 (batch 3 J2): the item loop's cache hints for the next drawn items' meshes (reads only: exact). Kept
+   morph meshes cost their lt_hash sample (17 scattered quadwords of cold data) on every draw. Per drawn item i, of
+   the next three candidates (codes < 2) j1 < j2 < j3: j3's item record is prefetched, j2's record (prefetched one
+   item ago) gives its mesh, whose header line is prefetched, and j1's header (prefetched one item ago) says whether
+   it is a morph mesh: then lt_hash's sample lines are prefetched. */
+extern int ff12_morphpf;
+static void morph_pf(uint32_t i, uint32_t count, uint32_t codes, uint32_t items, uint32_t itab, uint32_t mtab)
+{
+    uint32_t j[3], n = 0;
+    for (uint32_t k = i + 1; k < count && k < i + 24 && n < 3; k++)
+        if (((gh(codes + 2 * (k >> 3)) >> (2 * (k & 7))) & 3) < 2) j[n++] = k;
+    if (n > 2) __builtin_prefetch(hle_ram + ((itab + 48 * gh(items + 2 * j[2])) & (HLE_RAM_SIZE - 1)));
+    for (uint32_t q = 0; q < n && q < 2; q++) {
+        const uint32_t item = itab + 48 * gh(items + 2 * j[q]);
+        const int32_t mi = (int16_t)gh(item);
+        const uint32_t t0 = gw(mtab + 4 * (uint32_t)(mi + 1)) & 0xFFFFFF, mesh = mtab + 16 * t0;
+        if (q == 1) { __builtin_prefetch(hle_ram + ((mesh + 0x30) & (HLE_RAM_SIZE - 1))); continue; }
+        if (!gw(mesh + 0x30)) continue;
+        const uint32_t t1 = gw(mtab + 4 * (uint32_t)(mi + 2)) & 0xFFFFFF, qwc = t1 - t0 - 4;
+        if (!qwc || qwc > 0x100000u || !ram_ok2(mesh + 0x40, 16 * qwc)) continue;
+        const uint8_t *p = hle_ram + ((mesh + 0x40) & (HLE_RAM_SIZE - 1));
+        const uint32_t step = qwc > 16 ? qwc / 16 : 1;
+        for (uint32_t k = 0; k < qwc; k += step) __builtin_prefetch(p + 16u * k);
+        __builtin_prefetch(p + 16u * (qwc - 1));
+    }
+}
+/* --morphpf 2: the current item's morph mesh sample lines asked for as soon as the mesh is known (its header is read
+   here a little earlier than morph_dyn reads it), so the texture lookup in between overlaps them */
+static inline void morph_pf_cur(uint32_t mesh, uint32_t qwc)
+{
+    if (!gw(mesh + 0x30) || !qwc || qwc > 0x100000u || !ram_ok2(mesh + 0x40, 16 * qwc)) return;
+    const uint8_t *p = hle_ram + ((mesh + 0x40) & (HLE_RAM_SIZE - 1));
+    const uint32_t step = qwc > 16 ? qwc / 16 : 1;
+    for (uint32_t k = 0; k < qwc; k += step) __builtin_prefetch(p + 16u * k);
+    __builtin_prefetch(p + 16u * (qwc - 1));
+}
 /* the NenvDyn of a morph item into dyn_buf (its offset; ~0u: not this path's); keep 0: never kept (--nenv 2) */
 static uint32_t morph_dyn(uint32_t mesh, uint32_t ctrl, uint32_t qwc, int keep)
 {
@@ -827,10 +863,12 @@ int ff12_nenv_draw(R5900Ctx *c, uint32_t obj, uint32_t pass)
                     __builtin_prefetch(hle_ram + ((itb + 96 * nx + 64) & (HLE_RAM_SIZE - 1)));
                     break;
                 }
+            if ((ff12_morphpf & 1) && mode == 1) morph_pf(i, count, codes, items, itab, mtab);   /* (--morphpf 1, batch 3 J2) */
             const uint32_t flags = gw(item + 0x0c);
             const int32_t mi = (int16_t)gh(item);
             const uint32_t t0 = gw(mtab + 4 * (uint32_t)(mi + 1)) & 0xFFFFFF, t1 = gw(mtab + 4 * (uint32_t)(mi + 2)) & 0xFFFFFF;
             const uint32_t mesh = mtab + 16 * t0, qwc = t1 - t0 - 4;
+            if ((ff12_morphpf & 2) && mode == 1) morph_pf_cur(mesh, qwc);   /* (--morphpf 2, batch 3 J2) */
             /* an item this path does not draw is left to the original (the pass's other items hidden from it); the
                state below still follows it, as the original's own loop does */
             NE(EEP_S_NE_TEX);

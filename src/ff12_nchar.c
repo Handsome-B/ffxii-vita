@@ -391,6 +391,13 @@ uint32_t ff12_cenv_tex_char(uint32_t pix, uint32_t clut, int psm, int w, int h, 
 static u32 tx_pix[256], tx_r0[256], tx_r1[256], cl_src[256], cl_bytes[256], cl_r0[256], cl_r1[256];
 static uint16_t tx_w[256], tx_h[256];
 static uint8_t tx_dpsm[256], tx_on[256], tx_keep[256], tx_nat[256], cl_on[256], cl_keep[256], cl_nat[256];
+/* --b3j8 bit 0 (1; batch 3 J8): the indices where any of the six flag arrays above is set, so the builder's clears and
+   its cut loop walk those instead of 256 entries (the same flags: exact) */
+extern int ff12_b3j8;
+static uint8_t fl_in[256], fl_ix[256];
+static u32 fl_n;
+static inline void flm(u32 k) { if (ff12_b3j8 & 1) { k &= 255; if (!fl_in[k]) { fl_in[k] = 1; fl_ix[fl_n++] = (uint8_t)k; } } }
+static inline void fl_clr(u32 k) { tx_on[k] = tx_keep[k] = tx_nat[k] = 0; cl_on[k] = cl_keep[k] = cl_nat[k] = 0; }
 /* --nchartex's cut of the uploads no native draw needs: with --nchar 3 decided at the draw list's end (nt_cut_end), when
    the batches' images are known - a batch whose image the record does not draw runs as VIF codes on the VIF1 side
    (ff12_cchar.c nc_unknown) and its draws read GS memory: that object keeps every upload and CLUT load (the Viera
@@ -519,8 +526,11 @@ static int nb_run(const NbArgs *A, u32 spb)
         ff12_eep_sub = EEP_S_NCH_TEX;                 /* (crowd2: the textures / CLUTs part) */
         if (!caster) {
             u32 s8 = 0, nclut = 0;
+            if (ff12_b3j8 & 1) { for (u32 q = 0; q < fl_n; q++) { fl_clr(fl_ix[q]); fl_in[fl_ix[q]] = 0; } fl_n = 0; }
+            else {
             memset(tx_on, 0, sizeof tx_on); memset(tx_keep, 0, sizeof tx_keep); memset(tx_nat, 0, sizeof tx_nat);
             memset(cl_on, 0, sizeof cl_on); memset(cl_keep, 0, sizeof cl_keep); memset(cl_nat, 0, sizeof cl_nat);
+            }
             u32 ntex = gb(FTE + 0x30);
             for (u32 k = 0; k < ntex; k++) {
                 sb_(TL + s8, gb(FTE + 0x31 + k));
@@ -603,7 +613,7 @@ static int nb_run(const NbArgs *A, u32 spb)
                     q4(nq | 0x30000000u, pix, 0, nq | 0x50000000u); adv(16);
                 }
                 nc[N_TEX]++;
-                tx_r1[t] = vn; tx_on[t] = 1;
+                tx_r1[t] = vn; tx_on[t] = 1; flm(t);
                 if (noup) vn = vsave;                 /* (--ncharx 8: measurement, the upload left out) */
                 if (k + 1 < s8) BE(0x19e798);
             }
@@ -628,7 +638,7 @@ static int nb_run(const NbArgs *A, u32 spb)
                 u32 src = H488(obj2, c);
                 q4(nq | 0x30000000u, src, 0, nq | 0x50000000u); adv(16);
                 nc[N_CLUT]++;
-                cl_src[c] = src; cl_bytes[c] = 16u * nq; cl_r1[c] = vn; cl_on[c] = 1;
+                cl_src[c] = src; cl_bytes[c] = 16u * nq; cl_r1[c] = vn; cl_on[c] = 1; flm(c);
                 if (noup) vn = vsave;
                 if (k + 1 < nclut) BE(0x19ed00);
             }
@@ -669,8 +679,9 @@ static int nb_run(const NbArgs *A, u32 spb)
                         }
                         if (!id || nt_bn >= NT_MAX) { tx_keep[tx] = 1; if (clutted) cl_keep[cl] = 1; nc[N_NTX_KEPT]++; }
                         else { tx_nat[tx] = 1; if (clutted) cl_nat[cl] = 1; nc[N_NTX]++; }
+                        flm(tx); if (clutted) flm(cl);
                     }
-                } else if (ntx) { tx_keep[tx] = 1; cl_keep[cl] = 1; }
+                } else if (ntx) { tx_keep[tx] = 1; cl_keep[cl] = 1; flm(tx); flm(cl); }
                 if (k + 1 < s3) BE(0x19f150);
             }
         }
@@ -679,7 +690,9 @@ static int nb_run(const NbArgs *A, u32 spb)
             uint8_t *drop = nt_drop;
             memset(drop, 0, vn);
             u32 any = 0;
-            for (u32 k = 0; k < 256; k++) {
+            const u32 nk = (ff12_b3j8 & 1) ? fl_n : 256;
+            for (u32 q = 0; q < nk; q++) {
+                const u32 k = (ff12_b3j8 & 1) ? fl_ix[q] : q;
                 if (tx_on[k] && !tx_keep[k] && tx_r0[k] < tx_r1[k] && tx_r1[k] <= vn) { memset(drop + tx_r0[k], 1, tx_r1[k] - tx_r0[k]); any = 1; }
                 if (cl_on[k] && !cl_keep[k] && cl_r0[k] < cl_r1[k] && cl_r1[k] <= vn) { memset(drop + cl_r0[k], 1, cl_r1[k] - cl_r0[k]); any = 1; }
             }
@@ -693,6 +706,14 @@ static int nb_run(const NbArgs *A, u32 spb)
                 }
                 vn = w;
             }
+            if (ff12_b3j8 & 1) {                   /* (the entries cleared leave the list; keep / nat-only ones stay) */
+                u32 w = 0;
+                for (u32 q = 0; q < fl_n; q++) {
+                    const u32 k = fl_ix[q];
+                    if (tx_on[k] || cl_on[k]) { fl_clr(k); fl_in[k] = 0; } else fl_ix[w++] = (uint8_t)k;
+                }
+                fl_n = w;
+            } else
             for (u32 k = 0; k < 256; k++) if (tx_on[k] || cl_on[k]) { tx_on[k] = tx_keep[k] = tx_nat[k] = 0; cl_on[k] = cl_keep[k] = cl_nat[k] = 0; }
         }
         /* 0x19f258: TEXFLUSH */

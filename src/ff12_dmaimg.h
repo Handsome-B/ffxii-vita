@@ -47,6 +47,7 @@ extern int ff12_di_tagdirect;                      /* pack_gfx: the last channel
 extern int ff12_di_cur;                            /* pack_gfx -> ff12_gfxq_put: this data call goes by reference */
 extern uint64_t ff12_di_st[25];                    /* stats */
 
+extern int ff12_dmaimg_behind;                     /* --dmaimgbehind N (ff12_dmaimg.c; batch 3 I1) */
 extern int ff12_dmaimg_cool, ff12_dmaimg_coolus;    /* --dmaimgcool N[,U] (ff12_dmaimg.c) */
 int ff12_di_behind(void);                          /* the VIF1 thread more than this vblank behind */
 uint32_t ff12_di_mark(uint32_t pa, uint32_t nb);   /* the game thread: a new serial naming [pa, pa + nb) */

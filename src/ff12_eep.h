@@ -89,7 +89,16 @@ extern volatile uint8_t ff12_eep_sub;
 #define EEP_S_NCH_WORDS 48                         /* the record: CNTs and small REFs as VIF words */
 #define EEP_S_NCH_GT 49                            /* (raba) --nchar 3 record: the chunk checks (gt_get) */
 #define EEP_S_NCH_SEND 50                          /* (raba) --nchar 3 record: its send (ob_send) */
-#define EEP_NSUB 51
+#define EEP_S_NC_IHEAD 51                          /* (b3k --ncsz 1) the ncull item loop's parts: head (back-edge, record, early exits) */
+#define EEP_S_NC_INODE 52                          /* (--ncsz 1) the per-node depth byte (flag bit 30) */
+#define EEP_S_NC_IINST 53                          /* (--ncsz 1) instance +0x58, the LOD level's look-up */
+#define EEP_S_NC_IDEPTH 54                         /* (--ncsz 1) the depth test (its transforms: "transforms") */
+#define EEP_S_NC_ILIST 55                          /* (--ncsz 1) pass list, listed record, last seen */
+#define EEP_S_NC_IBE 56                            /* (--ncsz 1) the item's loop back-edge (its slow path: safe point, interrupts) */
+#define EEP_S_NC_ILAST 57                          /* (--ncsz 1) the last item seen per node group */
+#define EEP_S_NC_INI 58                            /* (--ncsz 1) the item snapshots' check (ni_ok: a 256-item slice a call) */
+#define EEP_S_NC_IISH 59                           /* (--ncsz 1) the instance words' check (ish_begin: a 256-item slice a call) */
+#define EEP_NSUB 60
 #define EEP_SUB(x) uint8_t eep_sub_prev_ = ff12_eep_sub; ff12_eep_sub = (x)
 #define EEP_SUB_END() (ff12_eep_sub = eep_sub_prev_)
 void ff12_eep_open(long long from);                /* (Vita) a --gsprog window opens / closes (ff12_gsp_tick) */

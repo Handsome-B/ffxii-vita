@@ -77,22 +77,34 @@ int ff12_ui_family(uint64_t img)                   /* 1 + its index, 0: not of t
 #endif
 int ff12_uifam3 = FF12_DEF_UIFAM3;
 static const uint64_t ui_units3[] = { 0xe7e539383e275ec3ull, 0x70250a650bab062full, 0xc5ddb277332693ceull };   /* @800 a10 8c8 ba0; @0; @18b0 1a20 */
+/* --hudfam3 1 (batch 3 H1, default 0; needs --uifam3): the same rule for the UI stage's own kicks (PR_UI: battle / field
+   HUD text, gauges, panels) - a kick whose translated unit is one of the HUD expander's programs takes ui_kick (A+D runs
+   and vertex runs in one go, CLUT loads owed by name) instead of path1_walk -> vertex_kick -> gpu_draw_. The units are
+   the PR_UI ones host FF12_UIFAM3_LOG=1 lists in goldens 13 / 9 / 12 */
+int ff12_hudfam3 = FF12_DEF_HUDFAM3;
+static const uint64_t hud_units3[] = { 0x2077ea1fb75788c6ull, 0x48660b367f82a314ull, 0x64bb13016891159cull, 0x70250a650bab062full, 0x79467bb47a79cfe4ull, 0x857785301a9d5f5dull, 0x90a123661d5bec72ull, 0xafd75566ee8b1c66ull, 0xe305812b98a6493full, 0xe7e539383e275ec3ull, 0xf76477fcebdeba79ull };
 int ff12_ui_family_unit(uint64_t unit, uint64_t img, uint32_t entry)
 {
 #ifndef HLE_VITA
     static int lg = -1, nl;
     static uint64_t seen[64][3];
-    if (lg < 0) { const char *e = getenv("FF12_UIFAM3_LOG"); lg = e && atoi(e); }
-    if (lg && nl < 64) {
+    if (lg < 0) { const char *e = getenv("FF12_UIFAM3_LOG"); lg = e ? atoi(e) : 0; }   /* (2: the UI stage's kicks only, by unit) */
+    if (lg && nl < 64 && (lg != 2 || FF12_PROD_V == PR_UI)) {
         int k;
-        for (k = 0; k < nl && !(seen[k][0] == unit && seen[k][1] == img && seen[k][2] == ((uint64_t)entry << 8 | FF12_PROD_V)); k++) {}
+        for (k = 0; k < nl && !(seen[k][0] == unit && (lg == 2 || (seen[k][1] == img && seen[k][2] == ((uint64_t)entry << 8 | FF12_PROD_V)))); k++) {}
         if (k == nl) { seen[nl][0] = unit; seen[nl][1] = img; seen[nl][2] = (uint64_t)entry << 8 | FF12_PROD_V; nl++;
             LOG("UIFAM3 f%llu: unit %016llx img %016llx @%x prod %u\n", (unsigned long long)hle_frame, (unsigned long long)unit,
                 (unsigned long long)img, entry, (unsigned)FF12_PROD_V); }
     }
 #endif
     (void)img; (void)entry;
-    if (!unit || FF12_PROD_V == PR_UI) return 0;
+    if (!unit) return 0;
+    if (FF12_PROD_V == PR_UI) {                    /* (--hudfam3, batch 3 H1: the UI stage's HUD expander programs) */
+        if (ff12_hudfam3 > 0)
+            for (unsigned i = 0; i < sizeof hud_units3 / sizeof hud_units3[0]; i++) if (hud_units3[i] == unit) return 2;   /* (2: ui_kick
+                                                      only - the GPU layer sees a plain kick: no --uicull, its bulk path kept) */
+        return 0;
+    }
     for (unsigned i = 0; i < sizeof ui_units3 / sizeof ui_units3[0]; i++) if (ui_units3[i] == unit) return 1;
     return 0;
 }

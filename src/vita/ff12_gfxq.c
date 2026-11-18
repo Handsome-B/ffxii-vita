@@ -175,8 +175,29 @@ static inline void pf_ahead(const void *p, uint32_t n)
     if (n > 256u) n = 256u;
     for (uint32_t o = 0; o < n; o += 32) __builtin_prefetch(c + o);
 }
+/* --uinring 1 (batch 3 H4, ff12_uinat.c): the UI records written straight into an R_UIN item of ring 1's open batch
+   (uin_it, uin_used bytes so far) instead of rec_buf then a copy. While it is open it is the batch's last item: every
+   other ring-1 writer closes it first (bat_item / bat_flush below), counted - none is expected (the UI code flushes its
+   items before any other transfer) */
+static Item *uin_it;
+static uint32_t uin_used;
+int ff12_gfxq_uin_live;                            /* (ff12_uinat.c: an item is open) */
+static uint64_t uin_st[4];                         /* items, bytes, closed by another writer */
+static void uin_end_(int other)
+{
+    if (!uin_it) return;
+    const uint32_t cap = uin_it->nb;
+    b1.used -= item_bytes(cap) - item_bytes(uin_used);
+    uin_it->nb = uin_used;
+    uin_it->frame = hle_frame;                     /* (as the copy's record: the vblank and producer at its flush) */
+    uin_it->a = (uint32_t)ff12_prod_g << 16;
+    uin_st[0]++; uin_st[1] += uin_used; uin_st[2] += (uint64_t)other;
+    uin_it = NULL;
+    ff12_gfxq_uin_live = 0;
+}
 static void bat_flush(Q *q, Bat *bt)
 {
+    if (__builtin_expect(uin_it != NULL, 0) && bt == &b1) uin_end_(1);
     if (!bt->r) return;
     bt->r->kind = R_BATCH;
     bt->r->a = 0;
@@ -192,6 +213,7 @@ static void bat_flush(Q *q, Bat *bt)
    alone (the open batch published first) */
 FF12_HOT static uint8_t *bat_item(Q *q, Bat *bt, uint32_t kind, uint32_t a, uint32_t nb, uint64_t b, uint64_t frame)
 {
+    if (__builtin_expect(uin_it != NULL, 0) && bt == &b1) uin_end_(1);
     uint32_t ib = item_bytes(nb);
     if (!ff12_gfxq_batch || ib > B_CAP / 4) { bat_flush(q, bt); return NULL; }
     if (bt->r && bt->used + ib > B_CAP) bat_flush(q, bt);
@@ -623,7 +645,7 @@ static void gs_do(uint32_t kind, uint32_t a, uint32_t nb, uint64_t b, uint64_t f
         break;
     }
     case R_SWEEP: { GZ_SCOPE(rec_direct); gs_gif_sweep(d, (const uint64_t *)(const void *)(d + 112), (nb - 112) / 16); break; }
-    case R_PATH1: { GZ_SCOPE(rec_path1); extern int gs_ui_kick, gs_hud; gs_ui_kick = (int)(a & 1); gs_hud = (int)(a >> 1) & 3;
+    case R_PATH1: { GZ_SCOPE(rec_path1); extern int gs_ui_kick, gs_hud; gs_ui_kick = (a & 8) ? 2 : (int)(a & 1); gs_hud = (int)(a >> 1) & 3;
                     gs_path1_kick(d, 0); gs_ui_kick = 0; gs_hud = 0; break; }   /* (a: bit 0 --uinative, 1 --hudcut's H) */
     case R_P1C: { GZ_SCOPE(rec_path1); extern int gs_hud; gs_hud = (int)(a >> 1) & 3; gs_path1_kick_c(d, nb); gs_hud = 0; break; }
     case R_NVS: { GZ_SCOPE(rec_native); gs_native_vs(b, d, d + sizeof(BeNative), (int)a); break; }
@@ -1040,6 +1062,30 @@ int ff12_gfxq_cenv(const void *rec, uint32_t nb)
     return 1;
 }
 
+/* --uinring (H4): need bytes of the open R_UIN item (one opened if none or full); NULL: not possible (the caller copies
+   as before). ff12_gfxq_uin_end closes it (its bytes then go to the VIF1 side with the batch) */
+#define UIN_CAP (B_CAP / 4 - 64u)
+uint8_t *ff12_gfxq_uin_alloc(uint32_t need)
+{
+    if (!ff12_gfxq_on || !started || need > UIN_CAP) return NULL;
+    if (uin_it && uin_used + need > UIN_CAP) uin_end_(0);
+    if (!uin_it) {
+        uint8_t *d = bat_item(&q1, &b1, R_UIN, (uint32_t)ff12_prod_g << 16, UIN_CAP, 0, hle_frame);
+        if (!d) return NULL;
+        uin_it = (Item *)d - 1;
+        uin_used = 0;
+        ff12_gfxq_uin_live = 1;
+    }
+    uint8_t *p = (uint8_t *)(uin_it + 1) + uin_used;
+    uin_used += need;
+    return p;
+}
+void ff12_gfxq_uin_end(void) { uin_end_(0); }
+void ff12_gfxq_uin_stats(void)
+{
+    if (uin_st[0]) LOG("UINRING f%llu: items %llu (%llu KB written in place), closed by another writer %llu\n", (unsigned long long)hle_frame,
+                       (unsigned long long)uin_st[0], (unsigned long long)(uin_st[1] >> 10), (unsigned long long)uin_st[2]);
+}
 /* --uinat: the 2D module's items for the VIF1 side, behind the transfers before it; 1 = queued */
 int ff12_gfxq_uin(const void *rec, uint32_t nb)
 {
@@ -1285,7 +1331,7 @@ FF12_HOT void ff12_gsq_gifref(int path, TmBuf *b, uint32_t off, uint32_t nq)
 FF12_HOT void ff12_gsq_path1(const uint8_t *vu1mem, uint32_t qw)
 {
     extern int ff12_vif1_ui_kick, ff12_vif1_hud;   /* (--uinative: a UI expander's kick; --hudcut: H's) */
-    uint32_t n = 0, ra = (uint32_t)ff12_vif1_ui_kick | (uint32_t)ff12_vif1_hud << 1;
+    uint32_t n = 0, ra = (uint32_t)(ff12_vif1_ui_kick & 1) | (uint32_t)ff12_vif1_hud << 1 | (ff12_vif1_ui_kick == 2 ? 8u : 0u);   /* (bit 3: --hudfam3's) */
     if (!ff12_vif1_ui_kick && ff12_ring2_on() && gs_p1c_scan(vu1mem, qw, &n)) {   /* (--ring2: compact) */
         uint8_t *o = bat_item(&q2, &b2, R_P1C, ra, 16 * n, 0, 0);
         if (o) {

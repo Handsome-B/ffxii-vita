@@ -388,6 +388,16 @@ static int b1a_mkgs = -1, b1a_tgwalk0 = -1, b1a_tgmemo = -1, b1a_putfast = -1, b
      only fills the CLUT version; 2: check mode (both, LOUD on a mismatch) */
 static int b2g_km = -1;
 int ff12_rkvif = -1;
+/* batch 3, lane G switches (default 0, read once; args.txt or the host env FF12_<NAME>); each 2 = check mode (both paths, LOUD):
+   --uskqm 1 (G1): ff12_gpu_upskip_ok's queued-batch page mask cached by the batch's (frame, zbuf, scissor)
+   --memrdpg 1 (G2): mem_read_ returns at once when no page of the texture's rectangle belongs to a render target
+   --usmark 1 (G3): us_mark takes the blocks of the any_blocks call just made for the transfer, not blk_at again
+   --cidmemo 1 (G4): texpool_image's tex_cid by (tbp, tbw, psm, tw, th) memo, valid while the pages' block names are unchanged
+   --triskey 1 (G5): tris_key's Key built once and compared once against bkey (a changed flag) */
+static int b3g_uskqm = -1, b3g_memrdpg = -1, b3g_usmark = -1, b3g_cidmemo = -1, b3g_triskey = -1;
+static uint64_t cnt_b3g[16];                       /* counters: [0] uskqm hits [1] mismatches, [2] usmark list used [3] mismatches, [4] memrdpg early exits
+                                                      [5] mismatches, [6] triskey one-compare runs [7] mismatches, [8] cid hits [9] misses [10] mismatches,
+                                                      [11] lzu_keep mask hits [12] mismatches */
 #ifdef HLE_VITA
 #define B1A_DEF_TGWALK0 FF12_DEF_TGWALK0
 #define B1A_DEF_TGMEMO FF12_DEF_TGMEMO
@@ -411,6 +421,11 @@ static void b1a_init(void)
     if (b1a_statint < 1) b1a_statint = 600;
     if (b2g_km < 0) b2g_km = b1a_env("FF12_KICKMEMO", FF12_DEF_KICKMEMO);
     if (ff12_rkvif < 0) ff12_rkvif = b1a_env("FF12_RKVIF", 0);
+    if (b3g_uskqm < 0) b3g_uskqm = b1a_env("FF12_USKQM", FF12_DEF_USKQM);
+    if (b3g_memrdpg < 0) b3g_memrdpg = b1a_env("FF12_MEMRDPG", FF12_DEF_MEMRDPG);
+    if (b3g_usmark < 0) b3g_usmark = b1a_env("FF12_USMARK", 0);
+    if (b3g_cidmemo < 0) b3g_cidmemo = b1a_env("FF12_CIDMEMO", 0);
+    if (b3g_triskey < 0) b3g_triskey = b1a_env("FF12_TRISKEY", FF12_DEF_TRISKEY);
 }
 /* pack_main.c's argument chain: 1 when it took the switch (v = its value) */
 int ff12_gpu_b1a_arg(const char *a, const char *v)
@@ -423,6 +438,11 @@ int ff12_gpu_b1a_arg(const char *a, const char *v)
     else if (!strcmp(a, "--statint")) { b1a_statint = atoi(v); if (b1a_statint < 1) b1a_statint = 600; }
     else if (!strcmp(a, "--kickmemo")) b2g_km = atoi(v);
     else if (!strcmp(a, "--rkvif")) ff12_rkvif = atoi(v);
+    else if (!strcmp(a, "--uskqm")) b3g_uskqm = atoi(v);
+    else if (!strcmp(a, "--memrdpg")) b3g_memrdpg = atoi(v);
+    else if (!strcmp(a, "--usmark")) b3g_usmark = atoi(v);
+    else if (!strcmp(a, "--cidmemo")) b3g_cidmemo = atoi(v);
+    else if (!strcmp(a, "--triskey")) b3g_triskey = atoi(v);
     else return 0;
     return 1;
 }
@@ -454,9 +474,14 @@ static void tgm_drop(TgMemo *e)
     for (int w = 0; w < 8; w++)
         for (uint64_t m = e->pg[w]; m; m &= m - 1) tgm_u[w * 64 + __builtin_ctzll(m)]--;
 }
-static uint64_t cnt_tgm[12];                       /* [0] lookups, [1] memo hits, [2] entries made, [3] dropped by a page, [4] check
+static uint64_t cnt_tgm[16];                       /* [0] lookups, [1] memo hits, [2] entries made, [3] dropped by a page, [4] check
                                                       mismatches, [5] not quiet, [6] key found but tix_set since, [7] its entry
                                                       changed, [8] entries replaced, [9] a pending copy writes its pages */
+/* P3: tex_get_'s outcome by the texture's format class (0 CT32, 1 T8, 2 T4, 3 other) and reason: [0] hit, [1] not quiet, [2] no entry
+   of the key, [3] a copy pending, [4] tix_set since, [5] entry changed (texture / stamp), [6] full lookup made no entry (not a
+   plain hit, or a target's page), [7] entry made */
+static uint64_t cnt_tgr[4][8];
+static inline int tgr_cls(int psm) { return psm == CT32 ? 0 : psm == T8 ? 1 : psm == T4 ? 2 : 3; }
 static void tgm_inval_page(int p)
 {
     for (int i = 0; i < TGM_N; i++) {
@@ -569,6 +594,7 @@ static const uint8_t blk32[4][8] = { { 0, 1, 4, 5, 16, 17, 20, 21 }, { 2, 3, 6, 
 static uint32_t blk_touch[512], blk_full[512];
 static int16_t blk_list[512];
 static int blk_n;
+static uint32_t blk_gen;                           /* (--usmark: bumped by each any_blocks call: is blk_list still one transfer's) */
 /* the same for the other layouts: a block is 256 bytes in each (CT32 8x8, CT16 16x8, T8 16x16, T4 32x16); 0 if the
    format has no table here (the caller then works by pages) */
 static const uint8_t blk16[8][4] = { { 0, 2, 8, 10 }, { 1, 3, 9, 11 }, { 4, 6, 12, 14 }, { 5, 7, 13, 15 },
@@ -577,6 +603,7 @@ static const uint8_t blk16s[8][4] = { { 0, 2, 16, 18 }, { 1, 3, 17, 19 }, { 8, 1
                                       { 4, 6, 20, 22 }, { 5, 7, 21, 23 }, { 12, 14, 28, 30 }, { 13, 15, 29, 31 } };
 static int any_blocks(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, int h)
 {
+    blk_gen++;
     for (int k = 0; k < blk_n; k++) blk_touch[blk_list[k]] = blk_full[blk_list[k]] = 0;
     blk_n = 0;
     int bxs, bys, wide;                            /* block width, height (log2); 32-bit-style table (8 x 4 blocks) */
@@ -943,9 +970,73 @@ typedef struct {
     int psm, unnamed, npg;                         /* npg 0: empty */
     uint64_t kta, cid;
     uint16_t pg[CID_PAGES];
+    uint64_t *ph;                                  /* --cidmemo: per page (as pg[]): the hash of its blocks' names, and */
+    uint16_t *pu;                                  /* the count of those with no name (both allocated on first use) */
 } CidC;
 static CidC cidc[CID_CACHE];
 static uint64_t cnt_cid_hit, cnt_cid_miss;
+static uint64_t cnt_cid_pgs, cnt_cid_blks, cnt_cid_inc;   /* --cidmemo: pages named, blocks named, entries redone in part */
+/* --cidmemo 1 (G4): the name as the chain of per-page hashes (a different value from the plain chain's, the same equality: a
+   function of the same block names in the same geometry) and a stale cache entry redone only on the pages whose block names
+   changed since (pg_chg > at): a small upload into a large texture names two pages of it, not all of its blocks. A texture
+   of more than CID_PAGES pages keeps the plain chain. 2: check mode - every answer also made from scratch and compared.
+   mode 0: from scratch, stored into c; 1: c's pages redone where changed, stored; 2: from scratch, not stored.
+   Returns 0 when the texture has more pages than an entry holds (or c's pages do not fit: the caller names it plain). */
+static uint64_t cid_pages_(CidC *c, uint32_t tbp, uint32_t tbw, int psm, uint64_t kta, int tw, int th, int bxs, int bys, int wide,
+                           uint32_t pw, int s16, int mode, int *unnamed)
+{
+    static int16_t slot[512];                      /* page -> its index (-1: none) */
+    static int init;
+    if (!init) { for (int i = 0; i < 512; i++) slot[i] = -1; init = 1; }
+    uint64_t php[CID_PAGES];
+    uint16_t pup[CID_PAGES], pgl[CID_PAGES];
+    uint8_t dirty[CID_PAGES];
+    int npg = 0, bad = 0;
+    if (mode == 1) {
+        npg = c->npg;
+        for (int k = 0; k < npg; k++) {
+            pgl[k] = c->pg[k];
+            slot[pgl[k]] = (int16_t)k;
+            dirty[k] = pg_chg[pgl[k]] > c->at;
+            if (dirty[k]) { php[k] = 0x9A6E5000ull + pgl[k]; pup[k] = 0; cnt_cid_pgs++; }
+            else { php[k] = c->ph[k]; pup[k] = c->pu[k]; }
+        }
+    }
+    for (int by = 0; by <= (th - 1) >> bys && !bad; by++)
+        for (int bx = 0; bx <= (tw - 1) >> bxs; bx++) {
+            uint32_t a = blk_at(tbp, bx, by, wide, pw, s16) & 16383;
+            uint32_t pg = a >> 5;
+            int k = slot[pg];
+            if (k < 0) {
+                if (mode == 1 || npg == CID_PAGES) { bad = 1; break; }   /* (mode 1: the geometry's pages are known: cannot happen) */
+                k = npg++;
+                pgl[k] = (uint16_t)pg; slot[pg] = (int16_t)k;
+                dirty[k] = 1; php[k] = 0x9A6E5000ull + pg; pup[k] = 0; cnt_cid_pgs++;
+            }
+            if (!dirty[k]) continue;
+            uint64_t t = bt_eff(a);
+            pup[k] = (uint16_t)(pup[k] + (uint16_t)(t >> 63));
+            php[k] = tag_mix(php[k], t);
+            cnt_cid_blks++;
+        }
+    for (int k = 0; k < npg; k++) slot[pgl[k]] = -1;
+    if (bad) return 0;
+    uint64_t h = tag_mix((uint64_t)psm | (uint64_t)tbw << 8 | (uint64_t)tw << 16 | (uint64_t)th << 32, kta);
+    int un = 0;
+    for (int k = 0; k < npg; k++) { h = tag_mix(h, php[k]); un += pup[k]; }
+    h = h ? h : 1;
+    *unnamed = un;
+    if (mode == 2) return h;
+    if (!c->ph && !(c->ph = malloc(CID_PAGES * sizeof *c->ph))) return 0;
+    if (!c->pu && !(c->pu = malloc(CID_PAGES * sizeof *c->pu))) return 0;
+    memcpy(c->ph, php, (size_t)npg * sizeof php[0]);
+    memcpy(c->pu, pup, (size_t)npg * sizeof pup[0]);
+    memcpy(c->pg, pgl, (size_t)npg * sizeof pgl[0]);
+    c->npg = npg;
+    c->tbp = tbp; c->tbw = tbw; c->psm = psm; c->tw = (uint32_t)tw; c->th = (uint32_t)th; c->kta = kta;
+    c->cid = h; c->unnamed = un; c->at = chg_ctr;
+    return h;
+}
 static uint64_t tex_cid(uint32_t tbp, uint32_t tbw, int psm, int tw, int th, uint64_t kta)
 { MK_SYNC();
     int bxs, bys, wide, s16;
@@ -955,13 +1046,48 @@ static uint64_t tex_cid(uint32_t tbp, uint32_t tbw, int psm, int tw, int th, uin
     uint64_t key = tag_mix((uint64_t)psm | (uint64_t)tbw << 8 | (uint64_t)tw << 16 | (uint64_t)th << 32 |
                            (uint64_t)tbp << 46, kta);
     CidC *c = &cidc[(key >> 32) & (CID_CACHE - 1)];
+    if (b3g_cidmemo > 0) {                         /* --cidmemo: per-page hashes (cid_pages_) */
+        uint64_t h;
+        int un = 0, mode = 0;
+        if (c->ph && c->npg && c->tbp == tbp && c->tbw == tbw && c->psm == psm && c->tw == (uint32_t)tw && c->th == (uint32_t)th &&
+            c->kta == kta) {
+            int i = 0;
+            while (i < c->npg && pg_chg[c->pg[i]] <= c->at) i++;
+            if (i == c->npg) {
+                cid_unnamed = c->unnamed; cnt_cid_hit++; cnt_b3g[8]++;
+                if (b3g_cidmemo >= 2) {
+                    uint64_t f = cid_pages_(c, tbp, tbw, psm, kta, tw, th, bxs, bys, wide, pw, s16, 2, &un);
+                    if (f != c->cid || un != c->unnamed) { cnt_b3g[10]++; LOG("CIDMEMO MISMATCH f%llu (a cached name)\n", (unsigned long long)hle_frame); }
+                }
+                return c->cid;
+            }
+            mode = 1; cnt_cid_inc++;
+        }
+        cnt_cid_miss++; cnt_b3g[9]++;
+        h = cid_pages_(c, tbp, tbw, psm, kta, tw, th, bxs, bys, wide, pw, s16, mode, &un);
+        if (h) {
+            if (b3g_cidmemo >= 2 && mode == 1) {
+                int un2 = 0;
+                uint64_t f = cid_pages_(c, tbp, tbw, psm, kta, tw, th, bxs, bys, wide, pw, s16, 2, &un2);
+                if (f != h || un2 != un) { cnt_b3g[10]++; LOG("CIDMEMO MISMATCH f%llu (a name made in part)\n", (unsigned long long)hle_frame); }
+            }
+            cid_unnamed = un;
+            return h;
+        }
+        if (mode == 1) {                           /* (cannot happen; from scratch, then) */
+            h = cid_pages_(c, tbp, tbw, psm, kta, tw, th, bxs, bys, wide, pw, s16, 0, &un);
+            if (h) { cid_unnamed = un; return h; }
+        }
+        c->npg = 0;                                /* (more pages than an entry holds: the plain chain below) */
+    }
     if (c->npg && c->tbp == tbp && c->tbw == tbw && c->psm == psm && c->tw == (uint32_t)tw && c->th == (uint32_t)th &&
-        c->kta == kta) {
+        c->kta == kta && !c->ph) {
         int i = 0;
         while (i < c->npg && pg_chg[c->pg[i]] <= c->at) i++;
         if (i == c->npg) { cid_unnamed = c->unnamed; cnt_cid_hit++; return c->cid; }
     }
     cnt_cid_miss++;
+    if (c->ph) { free(c->ph); free(c->pu); c->ph = NULL; c->pu = NULL; }   /* (--cidmemo: this entry holds a plain name now) */
     static uint8_t seen[512];
     uint16_t pgs[CID_PAGES];
     int npg = 0;
@@ -2876,12 +3002,15 @@ extern int ff12_upskip;
 uint64_t ff12_usk_gst[4];                          /* checks: [0] the same, [1] no / another record, [2] written since,
                                                       [3] busy (a lazy copy, write-through, shuffle, no block grid) */
 static uint64_t us_qm[8];
+static uint64_t us_qk[3];                           /* --uskqm: the key us_qm holds the mask of */
+static int us_qk_ok;
 #define US_TP 16
 static int us_tpn;                                 /* --upskip 2: the last check's target pages and its blocks there */
 static int16_t us_tpp[US_TP];
 static uint32_t us_tpb[US_TP];
 static void us_page(int p) { MK_SYNC(); us_pgen[p] = ++us_ctr; }
 static void us_qpage(int p) { us_qm[(p >> 6) & 7] |= 1ull << (p & 63); }
+static uint32_t us_blkgen;                         /* --usmark: blk_gen right after mem_written's any_blocks (0: not usable) */
 static void us_mark(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, int h)
 { MK_SYNC();
     us_G = ++us_ctr;
@@ -2889,6 +3018,28 @@ static void us_mark(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, int 
     int bxs, bys, wide, s16;
     uint32_t bpw;
     if (!blk_geom(psm, bw, &bxs, &bys, &wide, &bpw, &s16)) { for_pages(bp, bw, psm, x, y, w, h, us_page); return; }
+    if (b3g_usmark > 0 && us_blkgen && us_blkgen == blk_gen) {   /* --usmark: the blocks any_blocks listed for this very transfer (the same
+                                                                    rectangle and layout: the same blocks) */
+        for (int k = 0; k < blk_n; k++)
+            for (uint32_t m = blk_touch[blk_list[k]], b = 0; m; b++, m >>= 1)
+                if (m & 1) us_bgen[(uint32_t)blk_list[k] * 32u + b] = us_G;
+        cnt_b3g[2]++;
+        if (b3g_usmark < 2) return;
+        /* 2: the list's blocks all written above; the old walk follows and its blocks must each be in the list, and as many */
+        uint32_t nl = 0;
+        for (int k = 0; k < blk_n; k++) nl += (uint32_t)__builtin_popcount(blk_touch[blk_list[k]]);
+        static uint8_t seen[16384 / 8];
+        memset(seen, 0, sizeof seen);
+        uint32_t nw = 0;
+        for (int by = y >> bys; by <= (y + h - 1) >> bys; by++)
+            for (int bx = x >> bxs; bx <= (x + w - 1) >> bxs; bx++) {
+                uint32_t a = blk_at(bp, bx, by, wide, bpw, s16) & 16383;
+                if (!(blk_touch[a >> 5] >> (a & 31) & 1)) { cnt_b3g[3]++; LOG("USMARK MISMATCH f%llu: block %x not listed\n", (unsigned long long)hle_frame, a); }
+                if (!(seen[a >> 3] >> (a & 7) & 1)) { seen[a >> 3] |= (uint8_t)(1u << (a & 7)); nw++; }
+            }
+        if (nw != nl) { cnt_b3g[3]++; LOG("USMARK MISMATCH f%llu: %u blocks walked, %u listed\n", (unsigned long long)hle_frame, nw, nl); }
+        return;
+    }
     for (int by = y >> bys; by <= (y + h - 1) >> bys; by++)
         for (int bx = x >> bxs; bx <= (x + w - 1) >> bxs; bx++) us_bgen[blk_at(bp, bx, by, wide, bpw, s16) & 16383] = us_G;
 }
@@ -3504,6 +3655,7 @@ void ff12_gpu_mem_written(uint32_t bp, uint32_t bw, int psm, int x, int y, int w
     }
     /* block-exact where the format's blocks are known (ct32: named for the first one) */
     int ct32 = w > 0 && h > 0 && any_blocks(bp, bw, psm, x, y, w, h);
+    const uint32_t blk_gen_mw = blk_gen;           /* (--usmark) */
     wt_viamem = psm != CT32;
     int upp_any = 0;
     { GZ_SCOPE(mw_rb);
@@ -3666,6 +3818,7 @@ void ff12_gpu_mem_written(uint32_t bp, uint32_t bw, int psm, int x, int y, int w
             for (int k = 0; k < wt_n; k++) upp_part[wt_page[k]] = 0;
         }
     } else for_pages(bp, bw, psm, x, y, w, h, mark_mem);
+    us_blkgen = ct32 ? blk_gen_mw : 0;
     us_mark(bp, bw, psm, x, y, w, h);
     }
     b2t_nest--;
@@ -3869,7 +4022,8 @@ static void texpool_image(uint32_t bp, uint32_t bw, int psm, int x, int y, int w
         if (cw <= 0 || ch <= 0) continue;
         if (!((psm == CT32 && cw == w) || (psm == T8 && e->idx && cw == w) || (psm == T4 && e->idx))) continue;
         by_hash_skipped += len;                    /* (without the pool: a second hash of the data) */
-        uint64_t cid = tex_cid(bp, bw, psm, tw, th, 0);   /* what it holds after this transfer */
+        uint64_t cid;                              /* what it holds after this transfer */
+        { GZ_SCOPE(tp_cid); cid = tex_cid(bp, bw, psm, tw, th, 0); }   /* (P3: its own zone, debug-only) */
         if (e->pi && pool[e->pi - 1].cid == cid) { /* that already */
             e->stamp = stamp; e->ctag = 0;
             cnt_pdir_same++; px_pdir_same += (uint64_t)cw * ch;
@@ -3885,7 +4039,7 @@ static void texpool_image(uint32_t bp, uint32_t bw, int psm, int x, int y, int w
         if (x == 0 && y == 0 && cw == tw && ch == th) { tex_fresh(e, e->idx, tw, th); cnt_pdir_new++; }   /* the old one stays pooled */
         else if (!tex_owned(e)) { cnt_pdir_shared++; continue; }   /* shared: decoded again when next used */
         if (!e->tex) continue;                     /* no texture memory: stays stale */
-        if (psm == CT32 || psm == T8) be_tex_write(e->tex, x, y, cw, ch, data);
+        if (psm == CT32 || psm == T8) { GZ_SCOPE(tp_bew); be_tex_write(e->tex, x, y, cw, ch, data); }
         else {                                     /* T4: two pixels a byte, the first in the low nibble */
             uint8_t *b = malloc((size_t)cw * ch);
             if (!b) { e->stamp = 0; if (e->pi) pool_name(e->pi - 1, 0); continue; }
@@ -3894,7 +4048,7 @@ static void texpool_image(uint32_t bp, uint32_t bw, int psm, int x, int y, int w
                     size_t j = (size_t)yy * w + xx;
                     b[(size_t)yy * cw + xx] = (uint8_t)((data[j >> 1] >> ((j & 1) * 4)) & 15);
                 }
-            be_tex_write(e->tex, x, y, cw, ch, b);
+            { GZ_SCOPE(tp_bew); be_tex_write(e->tex, x, y, cw, ch, b); }
             free(b);
         }
         if (e->pi) pool_name(e->pi - 1, cid);
@@ -4023,9 +4177,37 @@ void ff12_gpu_mem_read(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, i
     mem_read_(bp, bw, psm, x, y, w, h);
     b2t_nest--;
 }
+static int mr_rt;
+static void mr_chk(int p) { mr_rt |= page_rt[p] != 0; }
+static void mem_read_body_(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, int h);
 static void mem_read_(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, int h)
 { MK_SYNC();
     cpy_need(bp, bw, psm, x, y, w, h);
+    uint64_t mr_rb0 = 0;
+    uint32_t mr_rbc0 = ff12_rb_calls;
+    int mr_pred = 0;
+    if (b3g_memrdpg > 0 && w > 0 && h > 0 && (psm == CT32 || psm == CT24 || psm == Z32 || psm == Z24 || psm == T8H || psm == T4HL ||
+                                              psm == T4HH || psm == T8 || psm == T4 || psm == CT16 || psm == Z16 || psm == CT16S ||
+                                              psm == Z16S)) {
+        /* --memrdpg: the pages the rectangle's blocks are on are among for_pages' (a superset): none a target's, and the block walk
+           below finds no page with anything to take back (need is 0 without page_rt) and returns - nothing else of it is read later
+           (every blk_list user calls any_blocks first; a format with a block grid never reaches the dirty-page walk) */
+        mr_rt = 0;
+        for_pages(bp, bw, psm, x, y, w, h, mr_chk);
+        if (!mr_rt) {
+            cnt_b3g[4]++;
+            if (b3g_memrdpg < 2) return;
+            mr_pred = 1; mr_rb0 = cnt_readback;
+        }
+    }
+    mem_read_body_(bp, bw, psm, x, y, w, h);
+    if (mr_pred && (cnt_readback != mr_rb0 || ff12_rb_calls != mr_rbc0)) {
+        cnt_b3g[5]++;
+        LOG("MEMRDPG MISMATCH f%llu: bp %04x bw %u psm %d %dx%d at %d,%d: a read-back came\n", (unsigned long long)hle_frame, bp, bw, psm, w, h, x, y);
+    }
+}
+static void mem_read_body_(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, int h)
+{
     if (w > 0 && h > 0 && any_blocks(bp, bw, psm, x, y, w, h)) {   /* block-exact: blocks memory has need nothing */
         memset(want, 0, sizeof want);
         for (int guard = 0; guard < MAX_RT; guard++) {
@@ -4355,6 +4537,7 @@ static BeTex *tex_get_(uint64_t t0, uint64_t texa, int *tw_out, int *th_out)
     const int quiet = !gs_b2t_ndef && !(c3_nseg && !c3_in && c3_page_in(tbp >> 5));
     cnt_tgm[5] += !quiet;
     TgMemo *me = NULL;
+    int why = quiet ? 2 : 1;                       /* (P3: cnt_tgr's reason) */
     cnt_tgm[0]++;
     if (quiet) {
         TgMemo *const set = &tgm[tgm_set(key, kta) * TGM_WAYS];
@@ -4371,15 +4554,16 @@ static BeTex *tex_get_(uint64_t t0, uint64_t texa, int *tw_out, int *th_out)
                 int cp = 0;
                 for (int w = 0; w < 8 && !cp; w++)
                     for (uint64_t m = e->pg[w]; m && !cp; m &= m - 1) cp = page_cpy[w * 64 + __builtin_ctzll(m)] != 0;
-                if (cp) { cnt_tgm[9]++; continue; }
+                if (cp) { cnt_tgm[9]++; why = 3; continue; }
             }
-            if (e->tgen != tgm_sgen[tgm_set(key, kta)]) { cnt_tgm[6]++; continue; }
+            if (e->tgen != tgm_sgen[tgm_set(key, kta)]) { cnt_tgm[6]++; why = 4; continue; }
             const Tex *c = &texs[e->ti];
-            if (c->tex0 != key || c->texa != kta || c->clut_ver != 0 || c->tex != e->bt || c->stamp < e->maxv) { cnt_tgm[7]++; continue; }
+            if (c->tex0 != key || c->texa != kta || c->clut_ver != 0 || c->tex != e->bt || c->stamp < e->maxv) { cnt_tgm[7]++; why = 5; continue; }
             me = e;
             break;
         }
     }
+    cnt_tgr[tgr_cls(psm)][me ? 0 : why]++;
     if (me && b1a_tgmemo == 1) {
         Tex *c = &texs[me->ti];
         *tw_out = tw; *th_out = th;
@@ -4407,6 +4591,7 @@ static BeTex *tex_get_(uint64_t t0, uint64_t texa, int *tw_out, int *th_out)
     }
     if (tgm_hit_idx >= 0 && quiet && !me)
         tgm_make(key, kta, tgm_hit_idx, max_ver_acc, r, tbp, tbw, psm, tw, th);
+    else if (!me) cnt_tgr[tgr_cls(psm)][6]++;
     return r;
 }
 static void tgm_make(uint64_t key, uint64_t kta, int ti, uint32_t maxv, const BeTex *bt,
@@ -4425,6 +4610,7 @@ static void tgm_make(uint64_t key, uint64_t kta, int ti, uint32_t maxv, const Be
         tgm_drop(e);
         cnt_tgm[8]++;
     }
+    cnt_tgr[tgr_cls(psm)][7]++;
     e->age = ++tgm_clock;
     e->valid = 1; e->key = key; e->kta = kta; e->ti = ti; e->maxv = maxv; e->tgen = tgm_sgen[tgm_set(key, kta)];
     e->bt = bt;
@@ -5891,13 +6077,20 @@ int ff12_gpu_upskip_ok(uint64_t bb, uint64_t pos, uint64_t rg, uint64_t H, int h
     if (q) {                                       /* the queued batch's pages: its frame and depth under the scissor */
         if (!bkey_ok) { ff12_usk_gst[3]++; ff12_usk_why = 1; return 0; }
         const Key *k = &bkey;
-        memset(us_qm, 0, sizeof us_qm);
-        uint64_t sc = k->scissor;
-        int sx0 = (int)(sc & 2047), sx1 = (int)((sc >> 16) & 2047), sy0 = (int)((sc >> 32) & 2047), sy1 = (int)((sc >> 48) & 2047);
-        uint32_t fbw = (uint32_t)((k->frame >> 16) & 63);
-        for_pages((uint32_t)(k->frame & 511) * 32, fbw, (int)((k->frame >> 24) & 63), sx0, sy0, sx1 - sx0 + 1, sy1 - sy0 + 1, us_qpage);
-        for_pages((uint32_t)(k->zbuf & 511) * 32, fbw, (int)((k->zbuf >> 24) & 15) | 0x30, sx0, sy0, sx1 - sx0 + 1,
-                  sy1 - sy0 + 1, us_qpage);
+        const int qh = b3g_uskqm > 0 && us_qk_ok && us_qk[0] == k->frame && us_qk[1] == k->zbuf && us_qk[2] == k->scissor;
+        uint64_t qchk[8];
+        if (qh) { cnt_b3g[0]++; if (b3g_uskqm >= 2) memcpy(qchk, us_qm, sizeof qchk); }
+        if (!qh || b3g_uskqm >= 2) {               /* (--uskqm: the mask is a function of the key's frame, zbuf and scissor alone) */
+            memset(us_qm, 0, sizeof us_qm);
+            uint64_t sc = k->scissor;
+            int sx0 = (int)(sc & 2047), sx1 = (int)((sc >> 16) & 2047), sy0 = (int)((sc >> 32) & 2047), sy1 = (int)((sc >> 48) & 2047);
+            uint32_t fbw = (uint32_t)((k->frame >> 16) & 63);
+            for_pages((uint32_t)(k->frame & 511) * 32, fbw, (int)((k->frame >> 24) & 63), sx0, sy0, sx1 - sx0 + 1, sy1 - sy0 + 1, us_qpage);
+            for_pages((uint32_t)(k->zbuf & 511) * 32, fbw, (int)((k->zbuf >> 24) & 15) | 0x30, sx0, sy0, sx1 - sx0 + 1,
+                      sy1 - sy0 + 1, us_qpage);
+            if (qh && memcmp(qchk, us_qm, sizeof qchk)) { cnt_b3g[1]++; LOG("USKQM MISMATCH f%llu\n", (unsigned long long)hle_frame); }
+            if (b3g_uskqm > 0) { us_qk[0] = k->frame; us_qk[1] = k->zbuf; us_qk[2] = k->scissor; us_qk_ok = 1; }
+        }
     }
     int keeps = psm == CT24 || psm == Z24 || psm == T8H || psm == T4HL || psm == T4HH;
     us_tpn = 0;
@@ -6022,6 +6215,8 @@ static void lzd_post(void)
 int ff12_lazyup = -1;
 static uint64_t cnt_lzu_keep, cnt_lzu_flush;       /* flushes left out, made (a queued batch there) */
 static uint64_t lzu_wm[8], lzu_bm[8];
+static uint64_t lzu_bk[3];                          /* --uskqm: the key lzu_bm holds the mask of */
+static int lzu_bk_ok;
 static void lzu_w(int p) { lzu_wm[(p >> 6) & 7] |= 1ull << (p & 63); }
 static void lzu_b(int p) { lzu_bm[(p >> 6) & 7] |= 1ull << (p & 63); }
 int ff12_gpu_lazyup_on(void)
@@ -6037,20 +6232,30 @@ static int lzu_keep(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, int 
         c3_ov || dst_run || b2t_nest)
         goto flush;
     memset(lzu_wm, 0, sizeof lzu_wm);
-    memset(lzu_bm, 0, sizeof lzu_bm);
     for_pages(bp, bw, psm, x, y, w, h, lzu_w);
     for (int i = 0; i < 8; i++)
         for (uint64_t m = lzu_wm[i]; m; m &= m - 1)
             if (page_rt[i * 64 + __builtin_ctzll(m)]) goto flush;   /* a target's page: read-backs, write-through */
     const Key *k = &bkey;
-    uint32_t fbw = (uint32_t)((k->frame >> 16) & 63);
-    int fw = (int)(fbw ? fbw : 1) * 64;
-    for_pages((uint32_t)(k->frame & 511) * 32, fbw, (int)((k->frame >> 24) & 63), 0, 0, fw, RT_H, lzu_b);
-    for_pages((uint32_t)(k->zbuf & 511) * 32, fbw, (int)((k->zbuf >> 24) & 15) | 0x30, 0, 0, fw, RT_H, lzu_b);
-    if (k->prim_bits & 16) {
-        int tw = 1 << ((k->tex0 >> 26) & 15), th = 1 << ((k->tex0 >> 30) & 15);
-        for_pages((uint32_t)(k->tex0 & 0x3FFF), (uint32_t)((k->tex0 >> 14) & 63), (int)((k->tex0 >> 20) & 63), 0, 0,
-                  tw > 1024 ? 1024 : tw, th > 1024 ? 1024 : th, lzu_b);
+    /* the batch's pages (frame and depth over the whole target, and its texture): a function of the key's frame, zbuf, TME and
+       TEX0 alone (--uskqm: kept while those are the same) */
+    const uint64_t kt = (k->prim_bits & 16) ? k->tex0 : 0;
+    const int bh = b3g_uskqm > 0 && lzu_bk_ok && lzu_bk[0] == k->frame && lzu_bk[1] == k->zbuf && lzu_bk[2] == kt;
+    uint64_t bchk[8];
+    if (bh) { cnt_b3g[11]++; if (b3g_uskqm >= 2) memcpy(bchk, lzu_bm, sizeof bchk); }
+    if (!bh || b3g_uskqm >= 2) {
+        memset(lzu_bm, 0, sizeof lzu_bm);
+        uint32_t fbw = (uint32_t)((k->frame >> 16) & 63);
+        int fw = (int)(fbw ? fbw : 1) * 64;
+        for_pages((uint32_t)(k->frame & 511) * 32, fbw, (int)((k->frame >> 24) & 63), 0, 0, fw, RT_H, lzu_b);
+        for_pages((uint32_t)(k->zbuf & 511) * 32, fbw, (int)((k->zbuf >> 24) & 15) | 0x30, 0, 0, fw, RT_H, lzu_b);
+        if (k->prim_bits & 16) {
+            int tw = 1 << ((k->tex0 >> 26) & 15), th = 1 << ((k->tex0 >> 30) & 15);
+            for_pages((uint32_t)(k->tex0 & 0x3FFF), (uint32_t)((k->tex0 >> 14) & 63), (int)((k->tex0 >> 20) & 63), 0, 0,
+                      tw > 1024 ? 1024 : tw, th > 1024 ? 1024 : th, lzu_b);
+        }
+        if (bh && memcmp(bchk, lzu_bm, sizeof bchk)) { cnt_b3g[12]++; LOG("USKQM MISMATCH f%llu (lzu_keep's mask)\n", (unsigned long long)hle_frame); }
+        if (b3g_uskqm > 0) { lzu_bk[0] = k->frame; lzu_bk[1] = k->zbuf; lzu_bk[2] = kt; lzu_bk_ok = 1; }
     }
     for (int i = 0; i < 8; i++) if (lzu_wm[i] & lzu_bm[i]) goto flush;
     cnt_lzu_keep++;
@@ -6080,6 +6285,7 @@ int ff12_gpu_usk_snap(uint64_t bb, uint64_t pos, uint64_t rg, uint32_t *px, int 
     if (!ff12_gpu_on || w <= 0 || h <= 0 || !blk_geom(psm, bw, &bxs, &bys, &wide, &bpw, &s16)) return -1;
     gs_mem_need(bp, bw, psm, x, y, w, h);
     memset(us_qm, 0, sizeof us_qm);
+    us_qk_ok = 0;                                  /* (--uskqm: us_qm is this snapshot's now) */
     for (int by = y >> bys; by <= (y + h - 1) >> bys; by++)
         for (int bx = x >> bxs; bx <= (x + w - 1) >> bxs; bx++) {
             uint32_t a = blk_at(bp, bx, by, wide, bpw, s16) & 16383;
@@ -9499,34 +9705,57 @@ void ff12_gpu_tris(uint32_t prim, int ctxt, const GsVertex *v, int nv, const uin
 typedef struct { Key k; uint32_t prim; int type, fst, iip, keq, zpsm, ntri; } TrisRun;
 static Vtx cv[1024];                               /* each vertex converted once (as put() makes it), then copied */
 /* the run's key (v: its vertices - only a TME + FST run's key and the debug logs read them; NULL for --gspath) */
+/* (a step that changes the key and returns 0 matters only after an earlier step returned 1: the old code compared at that one's end) */
+#define TK_UNCHANGED(n) do { if (b3g_triskey >= 2 && kmod && memcmp(&sv, kp, sizeof sv)) { cnt_b3g[7]++; \
+    LOG("TRISKEY MISMATCH f%llu: step %d changed the key and returned 0\n", (unsigned long long)hle_frame, n); } } while (0)
 static void tris_key(TrisRun *r, uint32_t prim, int ctxt, const GsVertex *v, int nv)
 {
     B2G_CEN(11);
     PK_SYNC();
     ff12_gs_ev++;                                  /* (B2: GS-side work) */
-    Key k;
-    key_cur(&k, prim, ctxt);
+    Key kl;                                        /* --triskey: the run's own Key is built in place (no copy into it below) */
+    Key *const kp = b3g_triskey > 0 ? &r->k : &kl;
+    key_cur(kp, prim, ctxt);
     int type = (int)(prim & 7), fst = (prim & 256) != 0, iip = (prim & 8) != 0;
     int keq = kc_eq;                               /* k equals the batch's key */
-    uint64_t rawc = k.clamp;
-    if ((prim & (16 | 256)) == (16 | 256) && ((k.clamp & 3) == 2 || ((k.clamp >> 2) & 3) == 2) && keynorm_on() &&
-        type >= 3 && clamp_inside(&k, v, nv, 0))
-        keq = bkey_ok && !memcmp(&k, &bkey, sizeof k);
+    uint64_t rawc = kp->clamp;
+    int kmod = 0;                                  /* --triskey: a step changed the key (one compare against bkey after them) */
+    Key sv;                                        /* (--triskey 2: the key before each step: a step that returns 0 must leave it) */
+    if (b3g_triskey >= 2) sv = *kp;
+    if ((prim & (16 | 256)) == (16 | 256) && ((kp->clamp & 3) == 2 || ((kp->clamp >> 2) & 3) == 2) && keynorm_on() &&
+        type >= 3 && clamp_inside(kp, v, nv, 0)) {
+        if (b3g_triskey > 0) kmod = 1;
+        else keq = bkey_ok && !memcmp(kp, &bkey, sizeof *kp);
+    } else TK_UNCHANGED(1);
     rv_cur = 0;
-    if (type >= 3 && gb_on() && rv_key(&k, rawc, v, nv, 0)) keq = bkey_ok && !memcmp(&k, &bkey, sizeof k);
-    if (ca_key(&k)) keq = bkey_ok && !memcmp(&k, &bkey, sizeof k);   /* (--clutatlas) */
-    if (!keq && rva_upgrade(&k)) keq = 1;          /* (--glyphbatch 2) */
-    gf_cur = (k.prim_bits & 32) && !ca_cur && !rv_cur && gf_ok();   /* (--fog: F in Vtx.w) */
+    if (b3g_triskey >= 2) sv = *kp;
+    if (type >= 3 && gb_on() && rv_key(kp, rawc, v, nv, 0)) {
+        if (b3g_triskey > 0) kmod = 1;
+        else keq = bkey_ok && !memcmp(kp, &bkey, sizeof *kp);
+    } else TK_UNCHANGED(2);
+    if (b3g_triskey >= 2) sv = *kp;
+    if (ca_key(kp)) {                              /* (--clutatlas) */
+        if (b3g_triskey > 0) kmod = 1;
+        else keq = bkey_ok && !memcmp(kp, &bkey, sizeof *kp);
+    } else TK_UNCHANGED(3);
+    if (kmod) {                                    /* --triskey: the steps' last compare only (none of them reads keq) */
+        keq = bkey_ok && !memcmp(kp, &bkey, sizeof *kp);
+        cnt_b3g[6]++;
+    }
+    if (!keq && rva_upgrade(kp)) keq = 1;          /* (--glyphbatch 2) */
+    gf_cur = (kp->prim_bits & 32) && !ca_cur && !rv_cur && gf_ok();   /* (--fog: F in Vtx.w) */
     if (keq && bkey_ok && nbv && !nnv && keynorm_on()) key_soft();
-    if (!keq) rc_log("tris", &k, prim, v, nv);
-    r->k = k; r->prim = prim; r->type = type; r->fst = fst; r->iip = iip; r->keq = keq;
-    r->zpsm = (int)((k.zbuf >> 24) & 15) | 0x30;
+    if (!keq) rc_log("tris", kp, prim, v, nv);
+    if (b3g_triskey <= 0) r->k = kl;
+    r->prim = prim; r->type = type; r->fst = fst; r->iip = iip; r->keq = keq;
+    r->zpsm = (int)((kp->zbuf >> 24) & 15) | 0x30;
     r->ntri = type == 3 ? nv / 3 : nv - 2;
 }
 /* the run's converted vertices (cv[0 .. nv), nv <= 1024, ntri > 0) into the batch */
 static void tris_bulk(TrisRun *r, int nv, const uint8_t *adc)
 {
-    Key k = r->k;
+    Key kcp;                                       /* --triskey: the run's Key read in place, not copied */
+    const Key *const kp = b3g_triskey > 0 ? &r->k : (kcp = r->k, &kcp);
     uint32_t prim = r->prim;
     int type = r->type, fst = r->fst, iip = r->iip, keq = r->keq, ntri = r->ntri, keyed = 0;
     float x0 = bb_x0, y0 = bb_y0, x1 = bb_x1, y1 = bb_y1;
@@ -9565,11 +9794,11 @@ static void tris_bulk(TrisRun *r, int nv, const uint8_t *adc)
         if (!ndraw) return;                    /* (nothing drawn: no flush either) */
     }
     if (!sb_on && (!bkey_ok || nnv || !keq)) {   /* the batch changes at the first triangle: first, then */
-        fr_gs(&k, 0);
+        fr_gs(kp, 0);
         ff12_gpu_flush();
         x0 = bb_x0; y0 = bb_y0; x1 = bb_x1; y1 = bb_y1;
         fr_newkey();
-        bkey = k; bk_raw();
+        bkey = *kp; bk_raw();
         kc_eq = !memcmp(&kc, &bkey, sizeof kc); keq = 1;
         bkey_ok = 1;
     }
@@ -9695,11 +9924,11 @@ static void tris_bulk(TrisRun *r, int nv, const uint8_t *adc)
         if (adc && adc[ic]) continue;          /* its last vertex has ADC: not drawn */
         if (!bkey_ok || nnv || nbi - sg_nbi + 3 > BATCH_V || (!keyed && !keq)) {
             bb_x0 = x0; bb_y0 = y0; bb_x1 = x1; bb_y1 = y1;
-            fr_gs(&k, 1);
+            fr_gs(kp, 1);
             ff12_gpu_flush();
             x0 = bb_x0; y0 = bb_y0; x1 = bb_x1; y1 = bb_y1;
             fr_newkey();
-            bkey = k; bk_raw();
+            bkey = *kp; bk_raw();
     kc_eq = !memcmp(&kc, &bkey, sizeof kc); keq = 1;
             bkey_ok = 1;
         }
@@ -9743,7 +9972,8 @@ static void gpu_tris_(uint32_t prim, int ctxt, const GsVertex *v, int nv, const 
 {
     TrisRun r;
     tris_key(&r, prim, ctxt, v, nv);
-    Key k = r.k;
+    Key kcp;
+    const Key *const kp = b3g_triskey > 0 ? &r.k : (kcp = r.k, &kcp);
     int type = r.type, fst = r.fst, iip = r.iip, keq = r.keq, zpsm = r.zpsm, ntri = r.ntri, keyed = 0;
     static int bulk = -1;                          /* debug: FF12_GPUBULK=0: one put() per triangle corner (as before) */
     if (bulk < 0) { const char *e = getenv("FF12_GPUBULK"); bulk = !(e && !strcmp(e, "0")); }
@@ -9766,10 +9996,10 @@ static void gpu_tris_(uint32_t prim, int ctxt, const GsVertex *v, int nv, const 
     for (int t = 0; t < ntri; t++) {
         if (adc && adc[type == 3 ? 3 * t + 2 : t + 2]) continue;   /* its last vertex has ADC: not drawn */
         if (!bkey_ok || nnv || nbi - sg_nbi + 3 > BATCH_V || (!keyed && !keq)) {
-            fr_gs(&k, 1);
+            fr_gs(kp, 1);
             ff12_gpu_flush();
             fr_newkey();
-            bkey = k; bk_raw();
+            bkey = *kp; bk_raw();
         kc_eq = !memcmp(&kc, &bkey, sizeof kc); keq = 1;
             bkey_ok = 1;
         }
@@ -12062,6 +12292,16 @@ void ff12_gpu_stats(void)
     if (ff12_keyver > 1)
         LOG("GPU --keyver %d: key cache hits checked %llu, MISMATCHES %llu\n", ff12_keyver, (unsigned long long)kv_chk[0],
             (unsigned long long)kv_chk[1]);
+    if (b3g_cidmemo > 0)
+        LOG("GPU --cidmemo %d: names redone in part %llu, pages named %llu, blocks named %llu\n", b3g_cidmemo, (unsigned long long)cnt_cid_inc,
+            (unsigned long long)cnt_cid_pgs, (unsigned long long)cnt_cid_blks);
+    if (b3g_uskqm > 0 || b3g_memrdpg > 0 || b3g_usmark > 0 || b3g_cidmemo > 0 || b3g_triskey > 0)
+        LOG("GPU batch3-G: --uskqm %d (hits %llu, MISMATCHES %llu) --memrdpg %d (early exits %llu, MISMATCHES %llu) --usmark %d (list used %llu, "
+            "MISMATCHES %llu) --cidmemo %d (hits %llu, misses %llu, MISMATCHES %llu) --triskey %d (one compare after steps %llu, MISMATCHES %llu)\n",
+            b3g_uskqm, (unsigned long long)cnt_b3g[0], (unsigned long long)cnt_b3g[1], b3g_memrdpg, (unsigned long long)cnt_b3g[4],
+            (unsigned long long)cnt_b3g[5], b3g_usmark, (unsigned long long)cnt_b3g[2], (unsigned long long)cnt_b3g[3], b3g_cidmemo,
+            (unsigned long long)cnt_b3g[8], (unsigned long long)cnt_b3g[9], (unsigned long long)cnt_b3g[10], b3g_triskey,
+            (unsigned long long)cnt_b3g[6], (unsigned long long)cnt_b3g[7]);
     if (b2g_km > 0)
         LOG("GPU --kickmemo %d: draws by the memo %llu, memos made %llu; check: %llu compared, %llu MISMATCHES\n", b2g_km,
             (unsigned long long)km_cnt[0], (unsigned long long)km_cnt[1], (unsigned long long)km_cnt[2], (unsigned long long)km_cnt[3]);
@@ -12085,6 +12325,18 @@ void ff12_gpu_stats(void)
             b1a_tgmemo, (unsigned long long)cnt_tgm[0], (unsigned long long)cnt_tgm[1], (unsigned long long)cnt_tgm[2],
             (unsigned long long)cnt_tgm[3], (unsigned long long)cnt_tgm[4], (unsigned long long)cnt_tgm[5],
             (unsigned long long)cnt_tgm[6], (unsigned long long)cnt_tgm[7], (unsigned long long)cnt_tgm[9], (unsigned long long)cnt_tgm[8]);
+    if (b1a_tgmemo > 0) {                          /* P3: by format class, then reason */
+        static const char *const cn[4] = { "CT32", "T8", "T4", "other" };
+        for (int c = 0; c < 4; c++) {
+            uint64_t t = 0;
+            for (int i = 0; i < 6; i++) t += cnt_tgr[c][i];
+            if (t) LOG("GPU --tgmemo by class %s: lookups %llu: hit %llu, not quiet %llu, no entry %llu, copy pending %llu, tix_set since %llu, "
+                       "entry changed %llu | full lookups with no entry made %llu, entries made %llu\n", cn[c], (unsigned long long)t,
+                       (unsigned long long)cnt_tgr[c][0], (unsigned long long)cnt_tgr[c][1], (unsigned long long)cnt_tgr[c][2],
+                       (unsigned long long)cnt_tgr[c][3], (unsigned long long)cnt_tgr[c][4], (unsigned long long)cnt_tgr[c][5],
+                       (unsigned long long)cnt_tgr[c][6], (unsigned long long)cnt_tgr[c][7]);
+        }
+    }
     if (b1a_mkgs > 1) {
         char b[900]; int o = 0;
         for (int i = 0; i < 48 && mkw[i].who; i++) o += snprintf(b + o, sizeof b - (size_t)o, " %s %llu;", mkw[i].who, (unsigned long long)mkw[i].n);

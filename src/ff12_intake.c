@@ -558,9 +558,13 @@ FF12_HOT static void trx_begin(int path, uint64_t dir)
 
 /* IMAGE data of this path: k bytes (a multiple of 16) at p, from EE address src (NULL: unknown); *rb (--texmgr 2):
    the cached copy that holds all k bytes (at *roff), compared equal */
-FF12_HOT static void trx_bytes(int path, const uint8_t *p, size_t k, const uint8_t *src, TmBuf **rb, size_t *roff)
+static int tb_why;                                 /* (P4: why trx_bytes gave no reference: B3C_NO_*) */
+int ff12_tmpart = -1;                              /* --tmpart (F6b, batch 3 lane F; ff12_gs.c's switches) */
+FF12_HOT static void trx_bytes(int path, const uint8_t *p, size_t k, const uint8_t *src, TmBuf **rb, size_t *roff,
+                               size_t *rlen)
 {
     ST *t = &st[path];
+    tb_why = B3C_NO_OFF;
     if (!t->on) return;
     if (t->done == 0) {                            /* the first data: its source is the key */
         t->hash = in_state != 3;
@@ -578,6 +582,7 @@ FF12_HOT static void trx_bytes(int path, const uint8_t *p, size_t k, const uint8
                 e->skip--;
                 PC(path, C_BACKOFF)++;
                 e = NULL;
+                tb_why = B3C_NO_BOFF;
             }
             t->e = e;
             pin[path] = e;
@@ -601,6 +606,7 @@ FF12_HOT static void trx_bytes(int path, const uint8_t *p, size_t k, const uint8
         else if (ff12_tg_rseq < t->tgr) t->tgr = ff12_tg_rseq;
     }
     size_t r = t->len - t->done, m = k < r ? k : r;
+    if (tb_why == B3C_NO_OFF) tb_why = B3C_NO_NOE;
     if (t->cmp) {
         int tgh = 0;                               /* --texgen: no write into these bytes since the copy's were read */
         if (!t->known && t->tgr && t->e->tg) {
@@ -625,9 +631,13 @@ FF12_HOT static void trx_bytes(int path, const uint8_t *p, size_t k, const uint8
         }
 #endif
         if (t->known || tgh || same(t->e->data + t->done, p, m)) {
-            if (rb && m == k) { *rb = t->e->buf; *roff = t->done; }
+            if (rb && m == k) { *rb = t->e->buf; *roff = t->done; *rlen = m; }
+            else if (rb && ff12_tmpart > 0 && m && !(m & 15)) { *rb = t->e->buf; *roff = t->done; *rlen = m; }   /* (F6b:
+                                                      the run goes on past the transfer: its part by reference) */
+            else tb_why = B3C_NO_PART;
             goto adv;
         }
+        tb_why = B3C_NO_DIFF;
         t->cmp = 0;                                /* differs: the equal prefix from the copy, the rest below */
         t->e->valid = 0;
         t->e->cser = 0;
@@ -739,8 +749,10 @@ static uint64_t now_us(void)
 }
 
 #define TM_SEGS 64
+#define TM_SEGS_MAX 256                            /* --tmsegs N (F6, batch 3 lane F; ff12_gs.c's switches): N a call */
 #define TM_MIN 256                                 /* runs shorter than this are copied on (cheaper than a reference) */
-static TmSeg tm_seg[TM_SEGS];
+int ff12_tmsegs = -1;
+static TmSeg tm_seg[TM_SEGS_MAX];
 static int tm_nseg;
 int ff12_intake_segs(const TmSeg **s) { *s = tm_seg; int n = tm_nseg; tm_nseg = 0; return n; }
 
@@ -750,6 +762,7 @@ FF12_HOT void ff12_intake_scan(int path, const uint8_t *d, uint32_t nq, const ui
     if (path < 2 || path > 3 || !ff12_intake_on()) return;
     tg_on = in_state >= 2 ? ff12_texgen_on() : 0;
     int tm = ff12_texmgr_on() >= 2 && in_state >= 2;
+    const int segs = ff12_tmsegs <= 0 ? TM_SEGS : ff12_tmsegs < TM_SEGS_MAX ? ff12_tmsegs : TM_SEGS_MAX;
 #ifndef HLE_VITA
     int ic = ff12_icount_begin(0);
 #endif
@@ -767,16 +780,22 @@ FF12_HOT void ff12_intake_scan(int path, const uint8_t *d, uint32_t nq, const ui
         if (g->active && g->flg >= 2) {            /* IMAGE: the whole run */
             uint32_t m = nq - i < g->nloop ? nq - i : g->nloop;
             TmBuf *rb = NULL;
-            size_t roff = 0;
-            int ask = tm && 16 * (size_t)m >= TM_MIN && tm_nseg < TM_SEGS;
-            trx_bytes(path, q, 16 * (size_t)m, src ? src + 16 * (size_t)i : NULL, ask ? &rb : NULL, &roff);
+            size_t roff = 0, rlen = 0;
+            int ask = tm && 16 * (size_t)m >= TM_MIN && tm_nseg < segs;
+            trx_bytes(path, q, 16 * (size_t)m, src ? src + 16 * (size_t)i : NULL, ask ? &rb : NULL, &roff, &rlen);
+            if (__builtin_expect(ff12_b3fwin >= 0, 0))   /* (P4: why the run went by reference or not) */
+            {
+                B3C_PAIR(rb ? B3C_ASK_GOT : ask ? B3C_ASK_NO : !tm ? B3C_ASK_OFF : 16 * (size_t)m < TM_MIN ? B3C_ASK_SMALL :
+                         B3C_ASK_FULL, 16 * (size_t)m);
+                if (ask && !rb) B3C_PAIR(tb_why, 16 * (size_t)m);
+            }
             if (rb) {                              /* (the reference taken now: the copy may change later in this call) */
                 ff12_tm_ref(rb);
-                tm_seg[tm_nseg].q0 = i; tm_seg[tm_nseg].nq = m; tm_seg[tm_nseg].off = (uint32_t)roff;
+                tm_seg[tm_nseg].q0 = i; tm_seg[tm_nseg].nq = (uint32_t)(rlen / 16); tm_seg[tm_nseg].off = (uint32_t)roff;
                 tm_seg[tm_nseg].buf = rb;
                 tm_nseg++;
                 ff12_tm_st[0]++;
-                ff12_tm_st[1] += 16 * (uint64_t)m;
+                ff12_tm_st[1] += (uint64_t)rlen;
             }
             g->nloop -= m;
             if (!g->nloop) g->active = 0;

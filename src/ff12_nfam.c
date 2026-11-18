@@ -2815,6 +2815,97 @@ L2fc:
     GR(31) = LD(sp + 24);
     SR(29, sp + 32);
 }
+/* ---- --nfcatch N (batch 3 J0; the switch is read in ff12_ncull_vu.c): fn_00370bc8's translated callers to the exact
+   leaf natives. The nfam hook (fn_00374310) calls n_00370bc8 directly; two translated functions call fn_00370bc8 too:
+   fn_003a6340 (a tail call; host census g9 f9000-13000: ~11.5 calls a vblank - a chain object at actor +328, its first
+   item) and fn_00372388 (the post family's catch-up steps when a character fell behind: ~40 calls a run, 30 steps
+   each). Their leaves ran translated (fntag g9: fn_00370bc8 1.75-2.5 ms/frame inclusive). The link wraps
+   y_nat_00370bc8 (pack.toml ldflags --wrap; the fn_00370bc8 stub of the translation calls it): with --nfcatch 1 its
+   body runs here as the v5 translation runs it - its frame from c's registers (c's callee-saved copies and ra
+   untouched, so every callee frame gets the words the translation's would), a0 / a1 / sp written to c as the
+   translation writes them - and the leaves are nfam's exact natives n_0036f440 / n_0036fd38 / n_00370670 (whatever
+   --nfam is; FPU mode as the nfam hook). 2: the fast leaves instead (ff12_nfast_fam.c, as the nfam route runs them with
+   --nfast bit 3: the same RAM writes, no stack frames / registers / clamps; not exact by construction). 3 (host check): every 16th call that on the side, then the translated body from the
+   same state; RAM, VU0 registers, v0 / v1 / f0 / f1 and the back-edges compared. */
+extern int ff12_nfcatch;
+static u64 j0_n[2];                                  /* routed calls, (check) */
+static void j0_00370bc8(R5900Ctx *c)
+{
+    uint8_t *const restrict M = hle_ram;
+    const u32 a0 = (u32)GR(4), a1 = (u32)GR(5);
+    const u32 sp = (u32)c->r[29].w[0] - 32u;
+    SD(sp + 0, (u64)(int64_t)(int32_t)(u32)GR(16));
+    SD(sp + 8, (u64)(int64_t)(int32_t)(u32)GR(17));
+    SD(sp + 16, (u64)(int64_t)(int32_t)(u32)GR(31));
+    c->r[29].w[0] = sp;
+    j0_n[0]++;
+    FMODE_ON();
+    if (ff12_nfcatch == 2) {                         /* (2: nfam's fast leaves, ff12_nfast_fam.c - the nfam route's on the Vita) */
+        ff12_nfast_0036f440(c);
+        c->r[4].d[0] = sx(a0); c->r[5].w[0] = a1;
+        ff12_nfast_0036fd38(c);
+        c->r[4].w[0] = a0; c->r[5].w[0] = a1; c->r[29].w[0] = sp + 32u;
+        ff12_nfast_00370670(c);
+    } else {
+        n_0036f440(c);
+        c->r[4].d[0] = sx(a0); c->r[5].w[0] = a1;
+        n_0036fd38(c);
+        c->r[4].w[0] = a0; c->r[5].w[0] = a1; c->r[29].w[0] = sp + 32u;
+        n_00370670(c);
+    }
+    FMODE_OFF();
+}
+void __real_y_nat_00370bc8(R5900Ctx *c);
+void __wrap_y_nat_00370bc8(R5900Ctx *c)
+{
+    if (!ff12_nfcatch) { __real_y_nat_00370bc8(c); return; }
+#ifndef HLE_VITA
+    static u64 nk;
+    if (ff12_nfcatch == 3 && ++nk % 16 == 1) {      /* (every 16th call checked: a whole-RAM copy each) */
+        static uint8_t *snap, *nat;
+        static u64 k_[4];                            /* checked, RAM differs, registers differ, back-edges differ */
+        if (!snap) { snap = malloc(HLE_RAM_SIZE); nat = malloc(HLE_RAM_SIZE); if (!snap || !nat) abort(); }
+        memcpy(snap, hle_ram, HLE_RAM_SIZE);
+        R5900Ctx save = *c;
+        u32 bec = hle_backedge_count, wh = hle_where;
+        u64 vt = hle_vtime, sb = hle_stat_backedges;
+        int ii = hle_in_intr;
+        hle_in_intr = 1;                             /* (no interrupt work inside the side run) */
+        j0_00370bc8(c);
+        const u64 be_n = (hle_stat_backedges - sb) + hle_backedge_count - bec;
+        R5900Ctx cn = *c;
+        memcpy(nat, hle_ram, HLE_RAM_SIZE);
+        memcpy(hle_ram, snap, HLE_RAM_SIZE);
+        *c = save;
+        hle_backedge_count = bec; hle_where = wh; hle_vtime = vt; hle_stat_backedges = sb;
+        hle_in_intr = ii;
+        __real_y_nat_00370bc8(c);
+        const u64 be_o = (hle_stat_backedges - sb) + hle_backedge_count - bec;
+        k_[0]++;
+        u64 nd = 0; u32 first = 0, fa = 0, fb = 0;
+        for (size_t i = 0; i < HLE_RAM_SIZE; i += 65536) {
+            if (!memcmp(nat + i, hle_ram + i, 65536)) continue;
+            for (size_t k = i; k < i + 65536; k += 4) {
+                u32 x, y; memcpy(&x, nat + k, 4); memcpy(&y, hle_ram + k, 4);
+                if (x != y) { if (!nd) { first = (u32)k; fa = x; fb = y; } nd++; }
+            }
+        }
+        const int dv = memcmp(&cn.vu0, &c->vu0, sizeof c->vu0) != 0;
+        const int rd = dv || cn.r[2].d[0] != c->r[2].d[0] || cn.r[3].d[0] != c->r[3].d[0] || cn.fpr[0].u != c->fpr[0].u ||
+                       cn.fpr[1].u != c->fpr[1].u || cn.r[29].d[0] != c->r[29].d[0];
+        static unsigned nl;
+        if (nd) { k_[1]++; if (nl++ < 20) LOG("NFCATCH check f%llu: %llu words differ, first %08x: native %08x original %08x (sp %08x)\n", (unsigned long long)hle_frame, (unsigned long long)nd, first, fa, fb, (u32)save.r[29].d[0]); }
+        if (rd) { k_[2]++; if (nl++ < 20) LOG("NFCATCH check f%llu: registers differ (vu0 %d, v0 %d, v1 %d, f0 %d, f1 %d)\n", (unsigned long long)hle_frame,
+                                             dv, cn.r[2].d[0] != c->r[2].d[0], cn.r[3].d[0] != c->r[3].d[0], cn.fpr[0].u != c->fpr[0].u, cn.fpr[1].u != c->fpr[1].u); }
+        if (be_n != be_o) { k_[3]++; if (nl++ < 20) LOG("NFCATCH check f%llu: back-edges native %llu original %llu\n", (unsigned long long)hle_frame, (unsigned long long)be_n, (unsigned long long)be_o); }
+        if (k_[0] % 2000 == 0) LOG("NFCATCH check f%llu: calls checked %llu, RAM differs %llu, registers differ %llu, back-edges differ %llu\n",
+                                   (unsigned long long)hle_frame, (unsigned long long)k_[0], (unsigned long long)k_[1], (unsigned long long)k_[2], (unsigned long long)k_[3]);
+        return;
+    }
+#endif
+    j0_00370bc8(c);
+}
+
 /* fn_00374310(a0): the post-bone family of one character */
 static void n_00374310(R5900Ctx *c)
 {

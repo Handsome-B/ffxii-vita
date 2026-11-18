@@ -104,7 +104,7 @@ typedef struct {
     uint64_t run_us, pre_thr, pre_intr;           /* (--gspbe 4, Vita) the GS thread's run time (runClocks) and preemptions */
     uint64_t pend_n, pend_bytes;                   /* (--gspbe 2) pending transfers it made be written (swizzled) into GS memory */
     uint64_t pgdec_n, pgdec_px;                    /* (--gspbe 2) texture pages decoded (tex_get's page-wise decode) */
-    uint32_t zus[64];                              /* (--gspbe 2, with --gsprof 1) GS-thread zone self time (us) by zone slot (ff12_gz.c GZ_MAX) */
+    uint32_t zus[64];                              /* (--gspbe 2, with --gsprof 1) GS-thread zone self time (us) by zone slot: the first 64 of ff12_gz.h GZ_MAX */
     uint64_t bx_us[5], bx_n[5], bx_st[5], bx_st_us[5];   /* (Vita --gspbe 1) back-end time by part: draws (draw_any), sceGxmDraw,
                                                       uniform reserves, scene ends, scene begins; calls >= 200 us */
     int32_t bx0, by0, bx1, by1;                    /* its primitives' screen box */

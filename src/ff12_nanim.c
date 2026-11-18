@@ -1735,6 +1735,23 @@ static inline u32 samp0(u32 ch, u32 anim)          /* fn_001a7208(ch, anim): the
     if (F(f20) == F(fpu_cvt_s(k))) sh_(ch + 4, 0xFFFFu);
     return gw(ch + 8);
 }
+/* --animpf 1 (batch 3 J6): anim_fast's loops get the exact path's prefetch (--nanim 65536; cache hints only, exact):
+   the channel record j + 3 and the bone of record j + 2 (its lines the chains / rows / flags touch) */
+extern int ff12_animpf;
+static inline void anim_pf(u32 s8, int32_t j, int32_t n, u32 bones)
+{
+    if (j + 3 < n) {
+        const uint8_t *r3 = hle_ram + ((s8 + 3u * 264u) & (HLE_RAM_SIZE - 1));
+        for (int o = 0; o < 264; o += 32) __builtin_prefetch(r3 + o, 0, 0);
+    }
+    if (j + 2 < n) {
+        const int32_t bi = lh_(s8 + 2u * 264u + 256u);
+        if (bi == -1) return;
+        const uint8_t *nb = hle_ram + ((bones + 656u * (u32)bi) & (HLE_RAM_SIZE - 1));
+        static const uint16_t L[] = {192, 224, 256, 384, 416, 448, 640};
+        for (unsigned q = 0; q < sizeof L / sizeof L[0]; q++) __builtin_prefetch(nb + L[q], 1, 0);
+    }
+}
 static void anim_fast_a(R5900Ctx *c, const GRegs *g, u32 a0, u32 a1, u32 ob, u32 bones, u32 sel, u32 aset, u32 adata,
                         u32 list, float w31)
 {
@@ -1750,6 +1767,7 @@ static void anim_fast_a(R5900Ctx *c, const GRegs *g, u32 a0, u32 a1, u32 ob, u32
     if (lh_(a0 + 632) > 0) {
         for (int32_t j = 0;;) {
             const u32 s8 = list + 264u * (u32)j;
+            if (ff12_animpf) anim_pf(s8, j, lh_(a0 + 632), bones);   /* (--animpf, batch 3 J6) */
             if (lh_(s8 + 256) != -1) {
                 if (((gw(aset + 4) >> 4) & 3) == 1) {
                     const u32 p = aset + gw(s8 + 252);
@@ -1843,6 +1861,7 @@ static void anim_fast(R5900Ctx *c)
         u32 mask = 0;
         for (int32_t j = 0;;) {
             const u32 s8 = list + 264u * (u32)j;
+            if (ff12_animpf) anim_pf(s8, j, lh_(a0 + 632), bones);   /* (--animpf, batch 3 J6) */
             if (m4 == 1) mask = gh(aset + gw(s8 + 252) + 2) & 0x1ffu;
             const u32 s2 = bones + 656u * (u32)lh_(s8 + 256);
             n_cnt[2]++; fs_cnt[1]++;

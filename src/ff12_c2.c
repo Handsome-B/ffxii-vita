@@ -83,6 +83,23 @@ static inline float wrap_pi(R5900Ctx *c, float f0, u32 be1, u32 be2)
     if (pi < f0) { f0 = f0 - tpi; while (pi < f0) { f0 = f0 - tpi; be_at(c, be2); } }
     return f0;
 }
+/* --objpf 1 (batch 3 J3): cache hints for objupd_native (reads only: exact). The ~290 objects (224 bytes) and their
+   elements' records were last touched a frame ago. Per element i: element i + 2's record; element i + 1's record
+   (prefetched one element ago) gives its channel records and its first two objects. Per object o: object o + 2. */
+extern int ff12_objpf;
+static inline void pf_lines(u32 a, u32 n)
+{
+    for (u32 x = a & ~31u; x < a + n; x += 32) __builtin_prefetch(hle_ram + (x & (HLE_RAM_SIZE - 1)));
+}
+static void objupd_pf(u32 el, int32_t i, int32_t n)
+{
+    if (i + 2 < n) pf_lines(el + 112u, 56u);
+    if (i + 1 >= n) return;
+    const u32 e1 = el + 56u;
+    const int32_t nch = (int16_t)gh(e1 + 24), nob = (int16_t)gh(e1 + 26);
+    if (nch > 0 && nch <= 64) pf_lines(gw(e1 + 16), 16u * (u32)nch);
+    if (nob > 0) pf_lines(gw(e1 + 20), nob > 1 ? 448u : 224u);
+}
 static void objupd_native(R5900Ctx *c)
 {
     const u32 sp0 = (u32)c->r[29].d[0], sp = sp0 - 208, L = 0x004a70b0u;
@@ -99,6 +116,7 @@ static void objupd_native(R5900Ctx *c)
     if (n <= 0) goto out;
     for (int32_t i = 0; i < n;) {
         const u32 el = gw(L + 12) + 56u * (u32)i;
+        if (ff12_objpf) objupd_pf(el, i, n);       /* (--objpf, batch 3 J3) */
         u32 fl = gw(el + 52);
         if (fl & 1) {
             const float dt = gf(el + 48);
@@ -205,6 +223,7 @@ static void objupd_native(R5900Ctx *c)
                 const float pi = U_(0x40490fdau), d180 = U_(0x43340000u);
                 for (int32_t o = 0; o < nob; o++) {
                     const u32 ob = gw(el + 20) + 224u * (u32)o;
+                    if (ff12_objpf && o + 2 < nob) pf_lines(ob + 448u, 224u);   /* (--objpf: object o + 2) */
                     ou_cnt[2]++;
                     u32 p;
                     if ((p = gw(ob + 188))) sw_(ob + 112, gw(p));

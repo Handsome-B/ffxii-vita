@@ -123,17 +123,35 @@ void ff12_uin_do(const void *rec, uint32_t nb, uint64_t frame);
 int ff12_gfxq_uin(const void *rec, uint32_t nb) __attribute__((weak));   /* vita/ff12_gfxq.c: ring 1 */
 extern int ff12_gfxq_on;
 /* the queued items to the VIF1 side (before any other transfer, at the UI stage's end) */
-void ff12_uin_flush(void)
+/* --uinring 1 (batch 3 H4, default 0; the Vita's threads only): the items written straight into ring 1's open R_UIN
+   item (vita/ff12_gfxq.c ff12_gfxq_uin_alloc), not into rec_buf and copied at the flush: the same bytes in the same
+   order. An item too large for a ring item (> ~16 KB) goes through rec_buf as before; the older kind is flushed first */
+int ff12_uinring = FF12_DEF_UINRING;
+uint8_t *ff12_gfxq_uin_alloc(uint32_t need) __attribute__((weak));
+void ff12_gfxq_uin_end(void) __attribute__((weak));
+extern int ff12_gfxq_uin_live __attribute__((weak));
+static void buf_flush(void)
 {
     if (!rec_n) return;
     un_st[3]++;
     if (!(ff12_gfxq_on && ff12_gfxq_uin && ff12_gfxq_uin(rec_buf, rec_n))) ff12_uin_do(rec_buf, rec_n, hle_frame);
     rec_n = 0;
 }
-int ff12_uin_pending(void) { return rec_n != 0; }
+void ff12_uin_flush(void)
+{
+    if (ff12_uinring > 0 && ff12_gfxq_uin_end) ff12_gfxq_uin_end();   /* (H4: at most one of the two holds items) */
+    buf_flush();
+}
+int ff12_uin_pending(void) { return rec_n != 0 || (ff12_uinring > 0 && &ff12_gfxq_uin_live && ff12_gfxq_uin_live); }
 static uint8_t *rec_item(u32 kind, u32 nb)
 {
     u32 need = 16 + ((nb + 15) & ~15u);
+    if (ff12_uinring > 0 && ff12_gfxq_on && ff12_gfxq_uin_alloc) {   /* (H4) */
+        if (rec_n) buf_flush();
+        uint8_t *h = ff12_gfxq_uin_alloc(need);
+        if (h) { u32 hd[4] = {kind, nb, 0, 0}; memcpy(h, hd, 16); return h + 16; }
+        ff12_gfxq_uin_end();
+    }
     if (rec_n + need > REC_CAP) ff12_uin_flush();
     uint8_t *h = rec_buf + rec_n;
     u32 hd[4] = {kind, nb, 0, 0};
@@ -640,6 +658,7 @@ void ff12_uiup_report(void)
     static uint64_t said;
     if (hle_frame / 600 == said) return;
     said = hle_frame / 600;
+    { void ff12_gfxq_uin_stats(void) __attribute__((weak)); if (ff12_uinring > 0 && ff12_gfxq_uin_stats) ff12_gfxq_uin_stats(); }   /* (H4) */
     LOG("UIUP f%llu: chunks taken %llu (%llu qw), left to the kick %llu; REFs by reference %llu (%llu KB), copied %llu (%llu KB); closes %llu\n",
         (unsigned long long)hle_frame, (unsigned long long)uu_st[0], (unsigned long long)uu_st[1], (unsigned long long)uu_st[2],
         (unsigned long long)uu_st[3], (unsigned long long)(uu_st[4] >> 10), (unsigned long long)uu_st[5], (unsigned long long)(uu_st[6] >> 10),
@@ -691,6 +710,10 @@ int ff12_upall(void)
     if (ua_mode) LOG("UPALL: --upall %d (fx 1, char 2, env 4, other 8, shadow 16, any-VIF-code refs 32, CNT-only chunks 64): chunks with REF tags as records to the VIF1 side, not kicked; --upallchk %d\n", ua_mode, ua_chk);
     return ua_mode;
 }
+/* --upallnd 1 (batch 3 H5, default 0; NOT validated - needs the host lifetime check FF12_DMAIMG_WATCH=1 --dmaimg 2 with
+   0 HAZARDS): REF data of any VIF code (UNPACK meshes, OFFSET ...) by reference, both in --upall's records (as its bit
+   32) and on the DMA path (pack_main.c pack_gfx: --dmaimg's rule without the DIRECT / DIRECTHL test) */
+int ff12_upallnd;
 int ff12_upall_wants(unsigned prod) { return prod < PR_N && (ff12_upall() & ua_bits[prod]); }
 static uint64_t ua_hash(const uint8_t *p, u32 n)
 {
@@ -702,7 +725,7 @@ int ff12_upall_chunk(uint32_t start, uint32_t qwc)
 {
     if (qwc >= 512 || !qwc || (start & 15)) { ua_g[0]++; return 0; }
     const int thr = ff12_gfxq_on && ff12_gfxq_uin;
-    const int okref = uu_okref(), anyc = (ua_mode & 32) != 0;
+    const int okref = uu_okref(), anyc = (ua_mode & 32) != 0 || ff12_upallnd > 0;   /* (H5: --upallnd as bit 32) */
     int refs = 0;
     for (u32 q = 0; q < qwc;) {                    /* (the walk first: refuse before writing anything) */
         const u32 w0 = gw(start + 16 * q), w1 = gw(start + 16 * q + 4), id = (w0 >> 28) & 7, n = w0 & 0xFFFFu;
@@ -1289,3 +1312,15 @@ PASS(ff12_uin_kc38)
 PASS(ff12_uin_kb9b0)
 PASS(ff12_uin_k5c28)
 PASS(ff12_uin_kdf78)
+
+/* batch 3 lane HI's switches (pack_main.c's argument chain: 1 when it took the switch, v = its value); each default 0 */
+int ff12_b3hi_arg(const char *a, const char *v)
+{
+    extern int ff12_hudfam3;
+    if (!strcmp(a, "--hudfam3")) { ff12_hudfam3 = atoi(v); LOG("UI: --hudfam3 %d (H1): the UI stage's HUD expander kicks known by program unit\n", ff12_hudfam3); }
+    else if (!strcmp(a, "--uinring")) { ff12_uinring = atoi(v); LOG("UI: --uinring %d (H4): UI records written in place in ring 1\n", ff12_uinring); }
+    else if (!strcmp(a, "--upallnd")) { ff12_upallnd = atoi(v); LOG("UI: --upallnd %d (H5): REF data of any VIF code by reference (not validated)\n", ff12_upallnd); }
+    else if (!strcmp(a, "--kickrec")) { extern int ff12_kickrec; ff12_kickrec = atoi(v); LOG("UI: --kickrec %d (H3): the record paths' kicks made natively (safe points, registers, MFIFO ring kept)\n", ff12_kickrec); }
+    else return 0;
+    return 1;
+}

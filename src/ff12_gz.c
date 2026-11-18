@@ -5,7 +5,6 @@
 #include "ff12_gz.h"
 
 int ff12_gz_on;                                    /* --gsprof 1 (set by the GS thread when it starts) */
-#define GZ_MAX 64
 static const char *gz_name[GZ_MAX] = {"(outside zones, idle included)"};
 static uint64_t gz_us[GZ_MAX], gz_n[GZ_MAX], gz_base[GZ_MAX];
 static int gz_nslots = 1;

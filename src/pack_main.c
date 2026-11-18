@@ -96,7 +96,9 @@ static uint64_t n_run, n_entry_nt, n_skip;          /* VU0: runaways, entries no
 FF12_FB(vu0run, "vu0: runaway program stopped", n_run)
 FF12_FB(vu0ent, "vu0: entry not translated", n_entry_nt)
 FF12_FB(vu0img, "vu0: untranslated image skipped", n_skip)
-void hle_pack_vcallms(R5900Ctx *c, uint32_t pc, uint32_t addr)
+/* the loaded VU0 micro image's translation (NULL: none of the four); hle_pack_vcallms's and (--animvu, batch 3 J1:
+   ff12_ncull_vu.c) the ncull native's one check per change of the micro memory */
+int (*ff12_vu0_image(void))(R5900Ctx *, uint32_t)
 {
     const uint8_t *micro = rt_vu0_mem - 0x4000;          /* VU0 micro memory (the core's VU memory at 0x11000000) */
     int (*run)(R5900Ctx *, uint32_t) = NULL;
@@ -128,12 +130,18 @@ void hle_pack_vcallms(R5900Ctx *c, uint32_t pc, uint32_t addr)
     }
     ok_gen = run ? gen : ~0u;
     EEP_SUB_END();
+    return run;
+}
+void hle_pack_vcallms(R5900Ctx *c, uint32_t pc, uint32_t addr)
+{
+    const uint8_t *micro = rt_vu0_mem - 0x4000;
+    int (*run)(R5900Ctx *, uint32_t) = ff12_vu0_image();
     if (run) {
         extern int ff12_vu0cull_on;
         int ff12_vu0cull(R5900Ctx *c, int *r);
         int r;
-        { void ff12_vu0_note(int img, uint32_t addr, int vif);
-          ff12_vu0_note(run == ff12_vu0 ? 0 : run == ff12_vu0b ? 1 : run == ff12_vu0c ? 2 : 3, addr, pc == 0); }
+        { void ff12_vu0_note(int img, uint32_t addr, int vif); extern int ff12_b3j8;   /* (--b3j8 2, batch 3 J8: the per-call stats scan off) */
+          if (!(ff12_b3j8 & 2)) ff12_vu0_note(run == ff12_vu0 ? 0 : run == ff12_vu0b ? 1 : run == ff12_vu0c ? 2 : 3, addr, pc == 0); }
         if (!(ff12_vu0cull_on && run == ff12_vu0b && addr == 0 && ff12_vu0cull(c, &r))) r = run(c, addr);
         if (r == 2) {                                    /* ended by the translator's runaway guard: logged, goes on */
             n_run++;
@@ -868,7 +876,8 @@ static void pack_gfx(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n
     if (ch == 1 && ff12_prod_g == PR_UI) { void ff12_hudc_stat_gfx(const uint8_t *, const uint8_t *, uint32_t, int); ff12_hudc_stat_gfx(tag, data, n, hle_pack_gfx_ref); }
 #endif
     if (ff12_pinkfb) ff12_pink_this = (uint8_t)ff12_pink_xfer(ch, tag);   /* (--pinkfb: this transfer is in a marked chain) */
-    int di_ok = di && ch == 1 && !tag && hle_pack_gfx_ref && ff12_di_tagdirect && 16u * n >= (uint32_t)ff12_dmaimg_min &&
+    extern int ff12_upallnd;                       /* (--upallnd, batch 3 H5: REF data of any VIF code by reference) */
+    int di_ok = di && ch == 1 && !tag && hle_pack_gfx_ref && (ff12_di_tagdirect || ff12_upallnd > 0) && 16u * n >= (uint32_t)ff12_dmaimg_min &&
                 data >= hle_ram && (size_t)(data - hle_ram) + 16u * (size_t)n <= hle_ram_end;   /* (--dmaimg) */
     if (di && hle_frame >= di_next_log) { di_next_log = hle_frame + 600; ff12_di_log(); }
     if (ch != 0 && ff12_gfxq_on && ff12_gfxq_put) {
@@ -1452,6 +1461,13 @@ static int kick_is_upload(R5900Ctx *c, uint32_t start, uint32_t qwc)
     return refs > 0;
 }
 extern int ff12_ui_part;
+/* (--kickrec, H3) the UI stage's record makers in today's order: --uinat bit 6's CNT-only chunk, else --uiup bit 0's */
+static int kickrec_ui(uint32_t st, uint32_t qwc)
+{
+    int ff12_uinat(void), ff12_uiup(void), ff12_uin_vifchunk(uint32_t, uint32_t), ff12_uin_refchunk(uint32_t, uint32_t);
+    if ((ff12_uinat() & 64) && ff12_uin_vifchunk(st, qwc)) return 1;
+    return (ff12_uiup() & 1) && ff12_uin_refchunk(st, qwc);
+}
 HLE_FN(ff12_c_kick)
 {
 #ifndef HLE_VITA
@@ -1485,7 +1501,13 @@ HLE_FN(ff12_c_kick)
         }
     }
     { int ff12_nchar_defer(R5900Ctx *c); if (ff12_nchar_depth > 0 && ff12_nchar_defer(c)) return; }   /* (--nchar 1) */
-    if (ff12_prod_g == PR_UI) {                    /* --uinat bit 6: a UI stage chunk of CNT tags (VIF codes inline) as a
+    extern int ff12_kickrec;                       /* --kickrec 1 (batch 3 H3, ff12_shufhle.c): the record paths below with the
+                                                      kick made natively (its safe points, registers and ring copy kept) */
+    int ff12_kickrec_do(R5900Ctx *c, int (*rec)(uint32_t, uint32_t));
+    if (ff12_prod_g == PR_UI && ff12_kickrec > 0) {
+        static int m = -1, uu = -1; if (m < 0) { int ff12_uinat(void), ff12_uiup(void); m = ff12_uinat(); uu = ff12_uiup(); }
+        if (((m & 64) || (uu & 1)) && ff12_kickrec_do(c, kickrec_ui)) return;
+    } else if (ff12_prod_g == PR_UI) {             /* --uinat bit 6: a UI stage chunk of CNT tags (VIF codes inline) as a
                                                       record for the VIF1 side - fn_0025d518 without its kick */
         int ff12_uinat(void), ff12_uin_vifchunk(uint32_t start, uint32_t qwc);
         static int m = -1; if (m < 0) m = ff12_uinat();
@@ -1533,6 +1555,7 @@ HLE_FN(ff12_c_kick)
 #endif
         if (ua && !obs && ff12_prod_g != PR_UI && ff12_upall_wants(ff12_prod_g) && !ff12_pinkfb && ff12_cchar3b_depth <= 0 && !ff12_cchar3b_pend &&
             ff12_cchar3_depth <= 0 && ff12_uicache_depth <= 0 && !ff12_nchar_capture && ff12_cenv_quiet()) {
+            if (ff12_kickrec > 0) { if (ff12_kickrec_do(c, ff12_upall_chunk)) return; goto kick_orig; }   /* (--kickrec) */
             uint32_t st, qwc; int idx = kick_chunk(c, &st, &qwc);
             if (qwc && ff12_upall_chunk(st, qwc)) {   /* fn_0025d518 without its fn_00266b78: the halves swapped, the other reset */
                 const uint32_t S = 0x004a7ba0u, o = S + ((1u - (uint32_t)idx) << 4);
@@ -1543,6 +1566,7 @@ HLE_FN(ff12_c_kick)
             }
         }
     }
+kick_orig:
 #ifndef HLE_VITA
     if (!on && !obs) { ff12_shufhle_orig(c, GUEST_FN(ff12_c_kick)); return; }   /* (FF12_ICOUNT) */
 #endif
@@ -2097,6 +2121,7 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     if (!strcmp(argv[*i], "--dmaimgverify") && *i + 1 < argc) { ff12_dmaimg_verify = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--dmaimgage") && *i + 1 < argc) { ff12_dmaimg_age = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--dmaimgq") && *i + 1 < argc) { ff12_dmaimg_q = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--dmaimgbehind") && *i + 1 < argc) { int v = atoi(argv[++*i]); ff12_dmaimg_behind = v < 0 ? 0 : v > 14 ? 14 : v; return 1; }   /* (batch 3 I1) */
     if (!strcmp(argv[*i], "--dmaimgcool") && *i + 1 < argc) { const char *v = argv[++*i], *k = strchr(v, ','); ff12_dmaimg_cool = atoi(v); if (k) ff12_dmaimg_coolus = atoi(k + 1); return 1; }
     if (!strcmp(argv[*i], "--glyphbatch") && *i + 1 < argc) { extern int ff12_gpu_glyphbatch; ff12_gpu_glyphbatch = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--clutatlas") && *i + 1 < argc) { extern int ff12_gpu_clutatlas; ff12_gpu_clutatlas = atoi(argv[++*i]); return 1; }
@@ -2232,6 +2257,7 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     if (!strcmp(argv[*i], "--charbatch") && *i + 1 < argc) { extern int ff12_charbatch; ff12_charbatch = atoi(argv[++*i]); return 1; }
     /* --charrec N: 1 character (kind 4) batches drawn with the last full flushes' kept states (B2's fast flush with
        several states, a target sampled too); 0 as before (ff12_gpu.c, charrec) */
+    { extern int ff12_b3hi_arg(const char *, const char *); if (*i + 1 < argc && ff12_b3hi_arg(argv[*i], argv[*i + 1])) { ++*i; return 1; } }   /* (batch 3 lane HI switches, ff12_uinat.c) */
     { extern int ff12_gpu_b1a_arg(const char *a, const char *v); if (*i + 1 < argc && ff12_gpu_b1a_arg(argv[*i], argv[*i + 1])) { ++*i; return 1; } }   /* (batch 1 lane A, ff12_gpu.c) */
     if (!strcmp(argv[*i], "--mkdefer") && *i + 1 < argc) { extern int ff12_mkdefer; ff12_mkdefer = atoi(argv[++*i]); return 1; }   /* (rthreads, ff12_gpu.c) */
     if (!strcmp(argv[*i], "--charrec") && *i + 1 < argc) { extern int ff12_charrec; ff12_charrec = atoi(argv[++*i]); return 1; }
@@ -2243,6 +2269,7 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     if (!strcmp(argv[*i], "--cenvn") && *i + 1 < argc) { ff12_cenvn_opt = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--nenv") && *i + 1 < argc) { ff12_nenv_opt = atoi(argv[++*i]); return 1; }   /* (ff12_nenv.h) */
     if (!strcmp(argv[*i], "--nvis") && *i + 1 < argc) { extern int ff12_nvis; ff12_nvis = atoi(argv[++*i]); return 1; }   /* (ff12_ncull.c) */
+    { extern int ff12_ncull_b3k_arg(const char *a, const char *v); if (*i + 1 < argc && ff12_ncull_b3k_arg(argv[*i], argv[*i + 1])) { ++*i; return 1; } }   /* (batch 3 lane K, ff12_ncull.c) */
     if (!strcmp(argv[*i], "--nvisbench") && *i + 1 < argc) { extern long long ff12_nvisbench; ff12_nvisbench = atoll(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--nvisalt") && *i + 1 < argc) { void ff12_nvisalt_set(const char *); ff12_nvisalt_set(argv[++*i]); return 1; }   /* (ff12_ncull.c, crowd4 debug: every second cull with --nvis B) */
     if (!strcmp(argv[*i], "--fvs") && *i + 1 < argc) { extern int ff12_fvs; ff12_fvs = atoi(argv[++*i]); return 1; }   /* (ff12_ncull.c, crowd4: the flat test's form, 0 NEON / 1 scalar) */
@@ -2304,6 +2331,7 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     if (!strcmp(argv[*i], "--flushwhy") && *i + 1 < argc) { extern int ff12_gpu_flushwhy; ff12_gpu_flushwhy = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--storeimg") && *i + 1 < argc) { extern int ff12_storeimg_opt; ff12_storeimg_opt = atoi(argv[++*i]); return 1; }
     { extern int ff12_b1c_arg(const char *, const char *); if (*i + 1 < argc && ff12_b1c_arg(argv[*i], argv[*i + 1])) { ++*i; return 1; } }   /* (batch 1 lane C switches, ff12_gs.c) */
+    { extern int ff12_b3j_arg(const char *, const char *); if (*i + 1 < argc && ff12_b3j_arg(argv[*i], argv[*i + 1])) { ++*i; return 1; } }   /* (batch 3 lane J switches, ff12_ncull_vu.c) */
     return 0;
 }
 

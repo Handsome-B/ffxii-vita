@@ -46,8 +46,24 @@
 #define FF12_DEF_KICKMEMO    1     /* --kickmemo (batch 2 C4, 2026-11-17: gpu_draw_ key memo; same batch evidence) */
 #define FF12_DEF_KEYVER      1     /* --keyver (batch 2 F7, 2026-11-17: key version bumped on a changed value only; same batch evidence) */
 #define FF12_DEF_ENVBATCH_V  1     /* --envbatch (batch 2, 2026-11-17: 0 -> 1 on the Vita; same batch evidence) */
+#define FF12_DEF_USK1CHK    1     /* --usk1chk (batch 3 F2, 2026-11-18: usk_finish takes the TRXDIR check's result when nothing it reads changed; device 3 interleaved rounds (work/batch3/rounds.txt, eboot batch3 786105e): g13 64.3 -> 66.8 %, g9 51.4 -> 53.1 %, menu board 48.9 -> 59.0 %; device shots g13 / g9 / g12 byte-identical to batch 2; host-exact: all ready switches on vs off, frames and RAMHASH g13 / g9 / g12 / board, qc 26/26) */
+#define FF12_DEF_SIGHASH    3     /* --sighash (batch 3 F3: sig_ver by pinned TmBuf pointer (bit 0) or producer hash (bit 1, the --upskip assumption); same batch evidence) */
+#define FF12_DEF_PENDSLAB   1     /* --pendslab (batch 3 F4: pending transfers and capture buffers from free lists; same batch evidence) */
+#define FF12_DEF_TMPART     1     /* --tmpart (batch 3 F6b: an IMAGE run longer than its transfer passes the part by reference; same batch evidence) */
+#define FF12_DEF_USKQM      1     /* --uskqm (batch 3 G1: upskip queued-batch page mask cached by frame / zbuf / scissor; same batch evidence) */
+#define FF12_DEF_MEMRDPG    1     /* --memrdpg (batch 3 G2: mem_read_ by page; same batch evidence) */
+#define FF12_DEF_TRISKEY    1     /* --triskey (batch 3 G5: tris_* key steps; same batch evidence) */
+#define FF12_DEF_HUDFAM3    1     /* --hudfam3 (batch 3 H1: the UI stage's HUD expander kicks by program unit; needs --uifam3; same batch evidence) */
+#define FF12_DEF_UINRING    1     /* --uinring (batch 3 H4: UI records written in place in ring 1; same batch evidence) */
+#define FF12_DEF_NFCATCH    2     /* --nfcatch (batch 3 J0: fn_00370bc8's routed callers with nfam's fast leaves; 2 is NOT exact by construction (the fast leaves), host frames / RAMHASH identical; same batch evidence) */
+#define FF12_DEF_ANIMVU     1     /* --animvu (batch 3 J1: ncull VCALLMS 0x117 native; same batch evidence) */
+#define FF12_DEF_MORPHPF    2     /* --morphpf (batch 3 J2: morph sample lines prefetched; same batch evidence) */
+#define FF12_DEF_OBJPF      1     /* --objpf (batch 3 J3: objupd_native prefetches; same batch evidence) */
+#define FF12_DEF_ROTPF      1     /* --rotpf (batch 3 J5: rotating whole-data checks hash with prefetch; same batch evidence) */
+#define FF12_DEF_B3J8       3     /* --b3j8 (batch 3 J8: bit 0 nchar flag arrays by index list, bit 1 ff12_vu0_note stats scan off; same batch evidence) */
+#define FF12_DEF_BBFAST     1     /* --bbfast (batch 3 K1: billboard products without the dead result clamps; same batch evidence) */
 #endif
-#ifndef HLE_VITA                   /* the host keeps the batch-1 switches off (host qc refs unchanged) */
+#ifndef HLE_VITA                   /* the host keeps the batch 1-3 switches off (host qc refs unchanged) */
 #define FF12_DEF_TGWALK0     0
 #define FF12_DEF_TGMEMO      0
 #define FF12_DEF_RTVFAST     0
@@ -64,6 +80,22 @@
 #define FF12_DEF_KICKMEMO    0
 #define FF12_DEF_KEYVER      0
 #define FF12_DEF_ENVBATCH_V  0
+#define FF12_DEF_USK1CHK    0
+#define FF12_DEF_SIGHASH    0
+#define FF12_DEF_PENDSLAB   0
+#define FF12_DEF_TMPART     0
+#define FF12_DEF_USKQM      0
+#define FF12_DEF_MEMRDPG    0
+#define FF12_DEF_TRISKEY    0
+#define FF12_DEF_HUDFAM3    0
+#define FF12_DEF_UINRING    0
+#define FF12_DEF_NFCATCH    0
+#define FF12_DEF_ANIMVU     0
+#define FF12_DEF_MORPHPF    0
+#define FF12_DEF_OBJPF      0
+#define FF12_DEF_ROTPF      0
+#define FF12_DEF_B3J8       0
+#define FF12_DEF_BBFAST     0
 #endif
 #define FF12_DEF_GSTHREAD     2    /* --gsthread */
 #define FF12_DEF_LAZYWT       1    /* --lazywt       FF12_LAZYWT */

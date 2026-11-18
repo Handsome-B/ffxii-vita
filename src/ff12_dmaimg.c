@@ -42,9 +42,9 @@ int ff12_dmaimg_on(void)
     di_state = ff12_dmaimg > 0 ? (ff12_dmaimg > 2 ? 2 : ff12_dmaimg) : 0;
     if (di_state) {
         hle_ram_writing_hook = core_writing;
-        LOG("GS: --dmaimg %d (REF'd DIRECT data of %d bytes or more by reference%s), --dmaimgverify %d, --dmaimgage %d, --dmaimgq %d\n",
+        LOG("GS: --dmaimg %d (REF'd DIRECT data of %d bytes or more by reference%s), --dmaimgverify %d, --dmaimgage %d, --dmaimgq %d, --dmaimgbehind %d\n",
             di_state, ff12_dmaimg_min, di_state == 2 ? "; CHECK: copied as before and compared with EE memory when run" : "",
-            ff12_dmaimg_verify, ff12_dmaimg_age, ff12_dmaimg_q);
+            ff12_dmaimg_verify, ff12_dmaimg_age, ff12_dmaimg_q, ff12_dmaimg_behind);
     }
     return di_state;
 }
@@ -277,10 +277,14 @@ static uint32_t di_ser_at[16];                     /* ff12_di_ser at the start o
    scene, where a reference only adds waits that drain the pipeline) makes the next N vblanks copy (default 0: off) */
 int ff12_dmaimg_cool = 0, ff12_dmaimg_coolus = 3000;   /* (off: device g5 dissolve 78.7 vs 78.2, g6 East End 81.8 vs 80.7 with it) */
 static uint32_t di_cool_until;
+/* --dmaimgbehind N (batch 3 I1, default 0 = as before): "behind" counts only records handed on before vblank v - N (N
+   0..14), so a VIF1 thread less than N + 1 vblanks behind still takes references. A speed rule only: the writer waits
+   and the vblank-age wait (--dmaimgage) keep every read ahead of every write whatever N is */
+int ff12_dmaimg_behind;
 int ff12_di_behind(void)
 {
     if ((int32_t)((uint32_t)hle_frame - di_cool_until) < 0) { ff12_di_st[24]++; return 1; }
-    uint32_t s = di_ser_at[(uint32_t)hle_frame & 15];
+    uint32_t s = di_ser_at[((uint32_t)hle_frame - (uint32_t)ff12_dmaimg_behind) & 15];
     if ((int32_t)(s - ff12_di_done) <= 0) return 0;
     ff12_di_st[24]++;
     return 1;

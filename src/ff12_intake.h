@@ -69,6 +69,40 @@ extern volatile int ff12_tm_live;                  /* copies alive */
 /* the GS side: a GIF stream whose data are a cached copy's (gs_gif, the capture by reference); drops the reference */
 void gs_gif_ref(int path, TmBuf *b, uint32_t off, uint32_t nq);
 
+/* batch 3 lane F (P4, debug): counters, reported over the --b3fwin window by ff12_gs.c (count / bytes pairs); the ASK ones
+   are the VIF1 side's (ff12_intake_scan: the IMAGE runs, by why they were or were not passed by reference) */
+enum {
+    B3C_CAP_REF, B3C_CAP_REF_B,      /* captures: by reference (--texmgr 2) */
+    B3C_CAP_USK, B3C_CAP_USK_B,      /* ... copied, whole in one call: skipped (--upskip) */
+    B3C_CAP_NOW, B3C_CAP_NOW_B,      /* ... taken now (not pending) */
+    B3C_CAP_DEF, B3C_CAP_DEF_B,      /* ... pending (lazy) */
+    B3C_CAP_B2T, B3C_CAP_B2T_B,      /* ... --b2tex deferred */
+    B3C_CAP_PCS, B3C_CAP_PCS_B,      /* ... in pieces (several calls) */
+    B3C_CAP_BOR, B3C_CAP_BOR_B,      /* F1: borrowed (of USK + NOW) */
+    B3C_ASK_GOT, B3C_ASK_GOT_B,      /* IMAGE runs: passed by reference */
+    B3C_ASK_NO, B3C_ASK_NO_B,         /* ... asked, no reference (not cached / not equal) */
+    B3C_ASK_SMALL, B3C_ASK_SMALL_B,   /* ... not asked: under TM_MIN */
+    B3C_ASK_FULL, B3C_ASK_FULL_B,   /* ... not asked: the call's segments full */
+    B3C_ASK_OFF, B3C_ASK_OFF_B,      /* ... not asked: --texmgr < 2 / not ready */
+    B3C_SIG_HIT,                     /* sig_ver: the same pending transfer again */
+    B3C_SIG_EQ, B3C_SIG_EQ_B, B3C_SIG_DIF, B3C_SIG_DIF_B, B3C_SIG_NEW, B3C_SIG_NEW_B,   /* compared equal / differ / new */
+    B3C_SIG_REF, B3C_SIG_REF_B,                        /* ... of the compares: by-reference transfers */
+    B3C_SIG_PTR, B3C_SIG_PTR_B,                        /* F3: compares left out (the same copy and offset) */
+    B3C_USK_FIN, B3C_USK_INV, B3C_USK_ONE, B3C_USK_BAD,   /* usk_finish: calls, invariant held, F2 one check, (2) disagree */
+    B3C_PEND_ADD, B3C_PEND_REM, B3C_PEND_SLAB,         /* pend_add, pend_remove, F4 slab takes */
+    B3C_OWE_CALL, B3C_OWE_MEMO,                        /* ui_owe_hit calls, F5 answers kept */
+    B3C_TRX,                                           /* host -> local TRXDIRs */
+    B3C_NO_OFF, B3C_NO_OFF_B, B3C_NO_NOE, B3C_NO_NOE_B, B3C_NO_DIFF, B3C_NO_DIFF_B, B3C_NO_PART, B3C_NO_PART_B,
+    B3C_NO_BOFF, B3C_NO_BOFF_B,                        /* asked / none by why: no transfer on, no equal copy (new,
+                                                          not found), differs, the run not all of the transfer's rest,
+                                                          backed off */
+    B3C_N
+};
+extern uint64_t ff12_b3c[B3C_N];
+extern long long ff12_b3fwin;
+#define B3C_ADD(i, n) do { if (__builtin_expect(ff12_b3fwin >= 0, 0)) ff12_b3c[i] += (uint64_t)(n); } while (0)
+#define B3C_PAIR(i, b) do { if (__builtin_expect(ff12_b3fwin >= 0, 0)) { ff12_b3c[i]++; ff12_b3c[(i) + 1] += (uint64_t)(b); } } while (0)
+
 /* --vif1fast (V1F_CHK, ff12_v1f.h): the game's thread, handing on a DMA transfer's data (bytes: what the VIF1 side will
    read; key: their EE address), gets the chunk's content serial (0: none; ff12_intake.c); the VIF1 side names the
    chunk whose data it is reading (ser 0: none) */

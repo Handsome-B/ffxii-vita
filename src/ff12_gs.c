@@ -39,6 +39,64 @@ int ff12_pendix = -1, ff12_clutrep = -1, ff12_kickfast = -1, ff12_gifjt = -1, ff
    cached key is the same. 2: also check mode in ff12_gpu.c's key_cur (each cache hit rebuilt and compared, LOUD) */
 int ff12_keyver = -1;
 extern int ff12_vifjt;
+/* ------------------------------------------------------------------ batch 3, lane F: the switches (default 0; set as
+   batch 1 lane C's: args.txt / host argv --name N, or FF12_NAME=N)
+   --capborrow N F1 trx_data: a transfer whose data all come in one call, and that is skipped (--upskip) or taken now
+                 (not pending, not --b2tex), is read from the caller's bytes (cap_bp), not copied into cap first
+   --usk1chk N   F2 usk_finish: the second ff12_gpu_upskip_ok is left out when nothing GS-side ran since the TRXDIR's
+                 (complete) check - the invariant list is at usk_finish; 2: both, LOUD on a disagreement
+   --sighash N   F3 sig_ver: bit 0, a by-reference pending transfer whose cached copy (TmBuf, pinned) and offset are the
+                 last compared ones' has their bytes: no compare (exact); bit 1 (2), a pending transfer whose producer hash
+                 (--intake) is the last compared one's: no compare (the --upskip assumption: a 64-bit hash)
+   --pendslab N  F4 pend_add / pend_remove: Pend objects and their page / node arrays from free lists, not malloc / free
+   --owebits N   F5 ui_owe_hit: the last answer kept while FRAME / ZBUF of the context and the owed loads are unchanged
+   --tmsegs N    F6 (ff12_intake.c) the IMAGE runs a GIF call may pass by reference: N (max 256) instead of 64
+   --tmpart N    F6b (ff12_intake.c) an IMAGE run that goes on past its transfer's last byte (FF12's menu uploads: the
+                 run is longer than the transfer) passes the transfer's part by reference when it equals the cached
+                 copy (a multiple of 16 bytes), the rest of the run as before: the GS side's GIF stream is the same
+                 bytes in the same order, in one more piece; such a transfer is then captured by reference (pending:
+                 no copy into a capture buffer, no ring copy)
+   --b3fwin F[:N] P4 (debug) lane F's counters over frames F .. F+N (N default 140): B3FWIN lines at the end */
+int ff12_capborrow = -1, ff12_usk1chk = -1, ff12_sighash = -1, ff12_pendslab = -1, ff12_owebits = -1;
+extern int ff12_tmsegs, ff12_tmpart;               /* (ff12_intake.c) */
+long long ff12_b3fwin = -1, ff12_b3fwin_n = 140;
+uint64_t ff12_b3c[B3C_N];
+static void b3f_tick_(void)                        /* (--b3fwin: the window's start and end, at a TRXDIR) */
+{
+    static uint64_t snap[B3C_N];
+    static int st;                                 /* 0 before, 1 in, 2 done */
+    if (st == 0 && (long long)hle_frame >= ff12_b3fwin) { memcpy(snap, ff12_b3c, sizeof snap); st = 1; return; }
+    if (st != 1 || (long long)hle_frame < ff12_b3fwin + ff12_b3fwin_n) return;
+    st = 2;
+    uint64_t d[B3C_N];
+    for (int i = 0; i < B3C_N; i++) d[i] = ff12_b3c[i] - snap[i];
+    double nv = (double)ff12_b3fwin_n;
+#define KB(i) (double)d[i] / 1024.0 / nv
+    LOG("B3FWIN f%lld-%lld (per vblank): TRXDIR %.1f; captures (n, KB): ref %.1f %.1f, copied whole: skipped %.1f %.1f, "
+        "taken now %.1f %.1f, pending %.1f %.1f, b2tex %.1f %.1f; in pieces %.1f %.1f; borrowed (F1) %.1f %.1f\n",
+        ff12_b3fwin, ff12_b3fwin + ff12_b3fwin_n, d[B3C_TRX] / nv, d[B3C_CAP_REF] / nv, KB(B3C_CAP_REF_B), d[B3C_CAP_USK] / nv,
+        KB(B3C_CAP_USK_B), d[B3C_CAP_NOW] / nv, KB(B3C_CAP_NOW_B), d[B3C_CAP_DEF] / nv, KB(B3C_CAP_DEF_B), d[B3C_CAP_B2T] / nv,
+        KB(B3C_CAP_B2T_B), d[B3C_CAP_PCS] / nv, KB(B3C_CAP_PCS_B), d[B3C_CAP_BOR] / nv, KB(B3C_CAP_BOR_B));
+    LOG("B3FWIN IMAGE runs (VIF1 side; n, KB): by reference %.1f %.1f, asked / none %.1f %.1f, small %.1f %.1f, segments full "
+        "%.1f %.1f, not asked (off) %.1f %.1f\n", d[B3C_ASK_GOT] / nv, KB(B3C_ASK_GOT_B), d[B3C_ASK_NO] / nv, KB(B3C_ASK_NO_B),
+        d[B3C_ASK_SMALL] / nv, KB(B3C_ASK_SMALL_B), d[B3C_ASK_FULL] / nv, KB(B3C_ASK_FULL_B), d[B3C_ASK_OFF] / nv,
+        KB(B3C_ASK_OFF_B));
+    LOG("B3FWIN IMAGE runs asked / none by why (n, KB): no transfer on %.1f %.1f, no equal copy %.1f %.1f, differs %.1f %.1f, "
+        "not all of the rest %.1f %.1f, backed off %.1f %.1f\n", d[B3C_NO_OFF] / nv, KB(B3C_NO_OFF_B), d[B3C_NO_NOE] / nv,
+        KB(B3C_NO_NOE_B), d[B3C_NO_DIFF] / nv, KB(B3C_NO_DIFF_B), d[B3C_NO_PART] / nv, KB(B3C_NO_PART_B),
+        d[B3C_NO_BOFF] / nv, KB(B3C_NO_BOFF_B));
+    LOG("B3FWIN sig_ver (n, KB): same transfer %.1f; compared equal %.1f %.1f, differ %.1f %.1f, new %.1f %.1f; of the "
+        "compares by reference %.1f %.1f; left out (F3) %.1f %.1f; gs_sig_cmp_bytes KB %.1f\n", d[B3C_SIG_HIT] / nv,
+        d[B3C_SIG_EQ] / nv, KB(B3C_SIG_EQ_B), d[B3C_SIG_DIF] / nv, KB(B3C_SIG_DIF_B), d[B3C_SIG_NEW] / nv, KB(B3C_SIG_NEW_B),
+        d[B3C_SIG_REF] / nv, KB(B3C_SIG_REF_B), d[B3C_SIG_PTR] / nv, KB(B3C_SIG_PTR_B),
+        (double)(d[B3C_SIG_EQ_B] + d[B3C_SIG_DIF_B]) / 1024.0 / nv);
+    LOG("B3FWIN upskip ends %.1f, nothing ran since the check %.1f, one check (F2) %.1f, disagreements (2) %llu; pend_add "
+        "%.1f, pend_remove %.1f, slab (F4) %.1f; ui_owe_hit %.1f, kept (F5) %.1f\n", d[B3C_USK_FIN] / nv, d[B3C_USK_INV] / nv,
+        d[B3C_USK_ONE] / nv, (unsigned long long)d[B3C_USK_BAD], d[B3C_PEND_ADD] / nv, d[B3C_PEND_REM] / nv,
+        d[B3C_PEND_SLAB] / nv, d[B3C_OWE_CALL] / nv, d[B3C_OWE_MEMO] / nv);
+#undef KB
+}
+#define B3F_TICK() do { if (__builtin_expect(ff12_b3fwin >= 0, 0)) b3f_tick_(); } while (0)
 #ifdef HLE_VITA
 #define B1C_D(n) FF12_DEF_##n
 #else
@@ -49,9 +107,19 @@ static const struct { const char *name, *env; int *v; int def; } b1c_sw[] = {
     {"--kickfast", "FF12_KICKFAST", &ff12_kickfast, 0}, {"--gifjt", "FF12_GIFJT", &ff12_gifjt, B1C_D(GIFJT)},
     {"--gfxspin2", "FF12_GFXSPIN2", &ff12_gfxq_spin2, 0}, {"--vifjt", "FF12_VIFJT", &ff12_vifjt, B1C_D(VIFJT)},
     {"--keyver", "FF12_KEYVER", &ff12_keyver, B1C_D(KEYVER)},
+    {"--capborrow", "FF12_CAPBORROW", &ff12_capborrow, 0}, {"--usk1chk", "FF12_USK1CHK", &ff12_usk1chk, B1C_D(USK1CHK)},
+    {"--sighash", "FF12_SIGHASH", &ff12_sighash, B1C_D(SIGHASH)},       {"--pendslab", "FF12_PENDSLAB", &ff12_pendslab, B1C_D(PENDSLAB)},
+    {"--owebits", "FF12_OWEBITS", &ff12_owebits, 0},       {"--tmsegs", "FF12_TMSEGS", &ff12_tmsegs, 0},
+    {"--tmpart", "FF12_TMPART", &ff12_tmpart, B1C_D(TMPART)},
 };
 int ff12_b1c_arg(const char *a, const char *v)
 {
+    if (!strcmp(a, "--b3fwin")) {
+        const char *c = strchr(v, ':');
+        ff12_b3fwin = atoll(v);
+        if (c) ff12_b3fwin_n = atoll(c + 1);
+        return 1;
+    }
     for (size_t k = 0; k < sizeof b1c_sw / sizeof b1c_sw[0]; k++)
         if (!strcmp(a, b1c_sw[k].name)) { *b1c_sw[k].v = atoi(v); return 1; }
     return 0;
@@ -76,6 +144,10 @@ void ff12_b1c_resolve(void)                        /* (first use: env for the un
     gjt_cur = ff12_gifjt > 0;
     LOG("CONFIG: b1c pendix=%d clutrep=%d kickfast=%d gifjt=%d gfxspin2=%d vifjt=%d keyver=%d\n", ff12_pendix, ff12_clutrep,
         ff12_kickfast, ff12_gifjt, ff12_gfxq_spin2, ff12_vifjt, ff12_keyver);
+    if (ff12_tmsegs > 256) ff12_tmsegs = 256;
+    LOG("CONFIG: b3f capborrow=%d usk1chk=%d sighash=%d pendslab=%d owebits=%d tmsegs=%d tmpart=%d b3fwin=%lld:%lld\n",
+        ff12_capborrow, ff12_usk1chk, ff12_sighash, ff12_pendslab, ff12_owebits, ff12_tmsegs, ff12_tmpart, ff12_b3fwin,
+        ff12_b3fwin_n);
 }
 #define B1C() (b1c_done || (ff12_b1c_resolve(), 1))
 
@@ -762,6 +834,9 @@ static int cap_defer;                              /* this transfer is not swizz
 static TmBuf *gif_ref;
 static TmBuf *cap_ref;
 static const uint8_t *cap_rp;
+/* --capborrow (F1): the data of the capture are the caller's bytes (trx_data's p), whole; they are read before that call
+   returns (ff12_gpu_image, or usk_finish / usk_abort) - NULL otherwise */
+static const uint8_t *cap_bp;
 /* --intake: which transfer of which PATH the capture is (TRXDIR writes of PATH2 / PATH3 counted as ff12_intake.c
    counts them), and whether all its data came from that PATH's IMAGE stream */
 static int gif_cur_path;                           /* the PATH whose GIF data is being taken (0: none) */
@@ -772,6 +847,7 @@ static uint32_t cap_ord;
 int ff12_img_hint_ok;                              /* (ff12_gpu.c) the hash of the data ff12_gpu_image gets */
 uint64_t ff12_img_hint;
 static void trx_data_mem(const uint8_t *p, uint32_t nbytes);
+static void cap_grow(size_t n);
 /* --b2tex (below trx_dir0): deferred transfers; the hooks of the GS model's readers and writers of memory */
 int gs_b2t_ndef;                                   /* deferred transfers (0: the hooks do nothing) */
 static int def_cap;                                /* the transfer being taken now is to be deferred */
@@ -801,8 +877,56 @@ typedef struct {
     uint64_t pgm[8];                               /* --gsmem: its pages as a bit set */
     struct PNode *pn;                              /* --pendix: its nodes in the page lists (one per pg[i]; NULL: none) */
     uint32_t mark;                                 /* --pendix: the scan stamp it was found with */
+    int slab;                                      /* --pendslab: a PendSlab's (pg, pn its arrays) */
+    size_t dsz;                                    /* --pendslab: data's allocation (0: not known) */
+    uint64_t H;                                    /* --sighash 2: the producer's hash of data (hok) */
+    int hok;
 } Pend;
 typedef struct PNode { Pend *e; struct PNode *prev, *next; } PNode;   /* (--pendix) a pending transfer on a page */
+/* --pendslab (F4): a pending transfer of up to PEND_PAGES pages with its page list and page-list nodes in one object,
+   from a free list (PS_KEEP kept), and capture buffers by power-of-two class (4 KB .. 256 KB, CB_KEEP kept a class)
+   from free lists, instead of malloc / free each time: memory management only */
+typedef struct PendSlab { Pend e; uint16_t pg[PEND_PAGES]; PNode pn[PEND_PAGES]; struct PendSlab *next; } PendSlab;
+#define PS_KEEP 256
+static PendSlab *ps_free;
+static int ps_nfree;
+#define CB_MIN 12
+#define CB_MAX 18
+#define CB_KEEP 4
+static void *cb_pool[CB_MAX - CB_MIN + 1][CB_KEEP];
+static int cb_n[CB_MAX - CB_MIN + 1];
+static void cb_put(void *p, size_t sz)             /* (a capture buffer back: kept when it is a class's) */
+{
+    if (!p) return;
+    for (int c = CB_MIN; c <= CB_MAX; c++)
+        if (sz == (size_t)1 << c) {
+            int i = c - CB_MIN;
+            if (cb_n[i] < CB_KEEP) { cb_pool[i][cb_n[i]++] = p; return; }
+            break;
+        }
+    free(p);
+}
+static void *cb_take(size_t n, size_t *sz)
+{
+    int c = CB_MIN;
+    while (c <= CB_MAX && ((size_t)1 << c) < n) c++;
+    if (c > CB_MAX) { *sz = n; return malloc(n); }
+    int i = c - CB_MIN;
+    *sz = (size_t)1 << c;
+    if (cb_n[i]) { B3C_ADD(B3C_PEND_SLAB, 1); return cb_pool[i][--cb_n[i]]; }
+    return malloc(*sz);
+}
+static void cap_grow(size_t n)                     /* (cap holds at least n bytes, or NULL) */
+{
+    if (ff12_pendslab > 0) {
+        size_t sz;
+        cb_put(cap, cap_max);
+        cap = cb_take(n, &sz);
+        cap_max = cap ? sz : 0;
+        return;
+    }
+    free(cap); cap = malloc(n); cap_max = cap ? n : 0;
+}
 #define MAX_PEND 1024
 static Pend *pend[MAX_PEND];
 static PNode *page_head[512];                      /* (--pendix) the pending transfers on each page (their nodes) */
@@ -1127,15 +1251,23 @@ static void pend_remove(int k)
             if (d->prev) d->prev->next = d->next; else page_head[e->pg[i]] = d->next;
             if (d->next) d->next->prev = d->prev;
         }
-        free(e->pn);
+        if (!e->slab) free(e->pn);
     } else if (ff12_pendix > 0) pend_nopg--;
     if (gsmem_on()) pend_owe(e, -1);
     pend_count(e, -1);
     pend_bytes -= e->len;
+    B3C_ADD(B3C_PEND_REM, 1);
     if (e->ref) ff12_tm_unref(e->ref);
+    else if (e->dsz) cb_put(e->data, e->dsz);
     else free(e->data);
-    free(e->pg);
-    free(e);
+    if (e->slab) {                                 /* (--pendslab) */
+        PendSlab *o = (PendSlab *)e;
+        if (ps_nfree < PS_KEEP) { o->next = ps_free; ps_free = o; ps_nfree++; }
+        else free(o);
+    } else {
+        free(e->pg);
+        free(e);
+    }
     memmove(&pend[k], &pend[k + 1], (size_t)(npend - k - 1) * sizeof *pend);
     npend--;
 }
@@ -1284,8 +1416,24 @@ uint64_t gs_sig_why[12], gs_sig_cmp_bytes;         /* [0] yes; no: 1 off / no pe
                                                       newer, 8 not covered, 9 no copy memory; [10] own transfers
                                                       with data by reference, [11] without */
 #define SIGC_N 32
-static struct { uint64_t bb, pos, rg; uint32_t len, ver, vseq, used; uint8_t *copy; } sigc[SIGC_N];
+/* --sighash (F3): an entry whose copy holds a by-reference transfer's bytes keeps that cached copy (pin: a reference
+   held, so it stays immutable - ff12_intake.h's TmBuf - and its memory is not reused) and where they were in it (pdat).
+   A later transfer of the same registers reading the same bytes of the same copy has the same bytes: the copy's version,
+   no compare. Pinned only up to SIGC_PIN bytes a transfer (32 entries: at most 32 x 128 KB held) */
+#define SIGC_PIN (128u << 10)
+static struct { uint64_t bb, pos, rg; uint32_t len, ver, vseq, used; uint8_t *copy; TmBuf *pin; const uint8_t *pdat;
+               uint64_t H; int hok; } sigc[SIGC_N];
 static uint32_t sigc_ver, sigc_clock;
+static void sigc_pin(int i, const Pend *e)         /* (--sighash: the copy now holds e's bytes) */
+{
+    TmBuf *n = (ff12_sighash & 1) && e->ref && e->len <= SIGC_PIN ? e->ref : NULL;
+    if (n) ff12_tm_ref(n);
+    if (sigc[i].pin) ff12_tm_unref(sigc[i].pin);
+    sigc[i].pin = n;
+    sigc[i].pdat = n ? e->data : NULL;
+    sigc[i].hok = (ff12_sighash & 2) && e->hok;    /* (2: the copy's bytes are the ones hashed to H) */
+    sigc[i].H = e->H;
+}
 static uint32_t sig_ver(const Pend *e)
 {
     int f = -1, v = 0;
@@ -1295,22 +1443,37 @@ static uint32_t sig_ver(const Pend *e)
     }
     if (f >= 0) {
         sigc[f].used = ++sigc_clock;
-        if (sigc[f].vseq == e->seq) return sigc[f].ver;
+        if (sigc[f].vseq == e->seq) { B3C_ADD(B3C_SIG_HIT, 1); return sigc[f].ver; }
         sigc[f].vseq = e->seq;
+        if (((ff12_sighash & 1) && e->ref && sigc[f].pin == e->ref && sigc[f].pdat == e->data) ||
+            ((ff12_sighash & 2) && e->hok && sigc[f].hok && sigc[f].H == e->H)) {
+            B3C_PAIR(B3C_SIG_PTR, e->len);         /* (the same bytes of the same immutable copy; 2: the same hash) */
+            return sigc[f].ver;
+        }
         gs_sig_cmp_bytes += e->len;
+        if (e->ref) B3C_PAIR(B3C_SIG_REF, e->len);
         if (memcmp(sigc[f].copy, e->data, e->len)) {
+            B3C_PAIR(B3C_SIG_DIF, e->len);
             memcpy(sigc[f].copy, e->data, e->len);
             if (!++sigc_ver) ++sigc_ver;
             sigc[f].ver = sigc_ver;
-        }
+        } else B3C_PAIR(B3C_SIG_EQ, e->len);
+        if (ff12_sighash > 0) sigc_pin(f, e);
         return sigc[f].ver;
     }
     if (e->len > (1u << 20)) return 0;
+    B3C_PAIR(B3C_SIG_NEW, e->len);
     uint8_t *c = realloc(sigc[v].copy, e->len);
-    if (!c) { free(sigc[v].copy); memset(&sigc[v], 0, sizeof sigc[v]); return 0; }
+    if (!c) {
+        free(sigc[v].copy);
+        if (sigc[v].pin) ff12_tm_unref(sigc[v].pin);
+        memset(&sigc[v], 0, sizeof sigc[v]);
+        return 0;
+    }
     memcpy(c, e->data, e->len);
     sigc[v].copy = c; sigc[v].bb = e->bb; sigc[v].pos = e->pos; sigc[v].rg = e->rg; sigc[v].len = (uint32_t)e->len;
     sigc[v].vseq = e->seq; sigc[v].used = ++sigc_clock;
+    if (ff12_sighash > 0 || sigc[v].pin) sigc_pin(v, e);
     if (!++sigc_ver) ++sigc_ver;
     return sigc[v].ver = sigc_ver;
 }
@@ -1530,15 +1693,25 @@ static int pend_at(uint32_t seq)                   /* (--pendix) pend[]'s index 
     while (lo < hi) { int m = (lo + hi) >> 1; if (pend[m]->seq < seq) lo = m + 1; else hi = m; }
     return lo;
 }
+static size_t pend_dsz;                            /* (--pendslab: the next pend_add's data allocation, 0: not known) */
+static uint64_t pend_H;                            /* (--sighash 2: the next pend_add's data hash, if pend_hok) */
+static int pend_hok;
 static void pend_add(uint64_t bb, uint64_t pos, uint64_t rg, uint8_t *data, size_t len, TmBuf *ref)
 {
     GZ_SCOPE(pendadd);
     (void)B1C();
+    B3C_ADD(B3C_PEND_ADD, 1);
     const int pix = ff12_pendix;
     Pend e;
+    size_t dsz = pend_dsz;
+    pend_dsz = 0;
+    uint64_t dH = pend_H;
+    int dhok = pend_hok;
+    pend_hok = 0;
     if (pix > 0) {                                 /* (the fields pend_rect_pages / pend_bgeo read; the rest below) */
         e.bb = bb; e.pos = pos; e.rg = rg; e.data = data; e.len = len; e.ref = ref;
         e.pg = NULL; e.npg = 0; e.seq = 0; e.nlb = 0; e.pn = NULL; e.mark = 0;
+        e.slab = 0; e.dsz = 0; e.H = 0; e.hok = 0;
         memset(e.pgm, 0, sizeof e.pgm);
     } else {
         memset(&e, 0, sizeof e);
@@ -1613,10 +1786,20 @@ static void pend_add(uint64_t bb, uint64_t pos, uint64_t rg, uint8_t *data, size
         pend_apply(1);
         gs_need_why = w0;
     }
-    Pend *ne = malloc(sizeof *ne);
-    uint16_t *npg = n > 0 ? malloc((size_t)n * sizeof *npg) : NULL;
+    Pend *ne;
+    uint16_t *npg;
+    PendSlab *sl = NULL;
+    if (ff12_pendslab > 0 && n > 0 && n <= PEND_PAGES) {   /* (--pendslab) */
+        if (ps_free) { sl = ps_free; ps_free = sl->next; ps_nfree--; B3C_ADD(B3C_PEND_SLAB, 1); }
+        else sl = malloc(sizeof *sl);
+    }
+    if (sl) { ne = &sl->e; npg = sl->pg; }
+    else {
+        ne = malloc(sizeof *ne);
+        npg = n > 0 ? malloc((size_t)n * sizeof *npg) : NULL;
+    }
     if (!ne || (n > 0 && !npg)) {                  /* no memory: swizzled now */
-        free(ne); free(npg);
+        if (!sl) { free(ne); free(npg); }
         uint64_t sbb = gs_regs.bitbltbuf, spos = gs_regs.trxpos, srg = gs_regs.trxreg;
         int sx = trx_x, sy = trx_y, sa = trx_active, snb = trx_nbits;
         uint64_t sbits = trx_bits;
@@ -1632,6 +1815,9 @@ static void pend_add(uint64_t bb, uint64_t pos, uint64_t rg, uint8_t *data, size
     if (n > 0) memcpy(npg, pg, (size_t)n * sizeof *npg);
     e.pg = npg;
     e.npg = n;
+    e.slab = sl != NULL;
+    e.dsz = ref ? 0 : dsz;
+    e.H = dH; e.hok = dhok;
     e.seq = ++gseq;
     for (int i = 0; i < n; i++) e.pgm[pg[i] >> 6] |= 1ull << (pg[i] & 63);
     {
@@ -1641,7 +1827,7 @@ static void pend_add(uint64_t bb, uint64_t pos, uint64_t rg, uint8_t *data, size
     }
     *ne = e;
     if (pix > 0) {                                 /* (--pendix: into its pages' lists) */
-        ne->pn = n > 0 && n < 1024 ? malloc((size_t)n * sizeof(PNode)) : NULL;
+        ne->pn = sl ? sl->pn : n > 0 && n < 1024 ? malloc((size_t)n * sizeof(PNode)) : NULL;
         if (ne->pn)
             for (int i = 0; i < n; i++) {
                 PNode *d = &ne->pn[i];
@@ -1757,6 +1943,8 @@ static uint32_t cap_G;                             /* --upskip: the write genera
 static void trx_dir0(int tpath, uint32_t tord)
 {
     GZ_SCOPE(updir0);
+    B3F_TICK();
+    B3C_ADD(B3C_TRX, 1);
     uint64_t bb = gs_regs.bitbltbuf, rg = gs_regs.trxreg;
     cap_G = 0;
     usk_lw = -1;
@@ -1772,7 +1960,7 @@ static void trx_dir0(int tpath, uint32_t tord)
     if (ff12_gpu_on) {                         /* capture the data linearly for the GPU's textures */
         size_t n = ((size_t)(rg & 4095) * (size_t)((rg >> 32) & 4095) * (size_t)psm_bits((int)((bb >> 56) & 63)) + 7) / 8;
         if (n && n <= (8u << 20)) {
-            if (n > cap_max) { free(cap); cap = malloc(n); cap_max = cap ? n : 0; }
+            if (n > cap_max) cap_grow(n);
             if (cap) {
                 cap_len = n; cap_n = 0; cap_bb = bb; cap_rg = rg; cap_pos = gs_regs.trxpos;
                 cap_path = tpath; cap_ord = tord; cap_pure = tord != 0;
@@ -2014,11 +2202,11 @@ static void def_apply(Def *d)
     int sdefer = cap_defer, spath = cap_path, spure = cap_pure, sdcap = def_cap;
     uint32_t sord = cap_ord;
     TmBuf *sref = cap_ref, *sgref = gif_ref;
-    const uint8_t *srp = cap_rp;
+    const uint8_t *srp = cap_rp, *sbp = cap_bp;
     static uint8_t *spare;                         /* (a capture buffer kept for the next one) */
     static size_t spare_max;
     cap = spare; cap_max = spare_max; spare = NULL; spare_max = 0;
-    cap_len = 0; cap_ref = NULL; def_cap = 0;
+    cap_len = 0; cap_ref = NULL; cap_bp = NULL; def_cap = 0;
     b2t_busy++;
     ff12_b2t_noflush = 1;
     gs_regs.bitbltbuf = d->bb; gs_regs.trxpos = d->pos; gs_regs.trxreg = d->rg; gs_regs.trxdir = 0;
@@ -2038,6 +2226,7 @@ static void def_apply(Def *d)
     trx_feed = sfeed;
     cap = scap; cap_len = slen; cap_n = sn; cap_max = smax; cap_bb = sbb; cap_pos = spos; cap_rg = srg;
     cap_defer = sdefer; cap_path = spath; cap_pure = spure; cap_ord = sord; cap_ref = sref; gif_ref = sgref; cap_rp = srp;
+    cap_bp = sbp;
     def_cap = sdcap;
     gs_b2t_st[3]++;
     gs_b2t_st[4] += d->len;
@@ -2141,6 +2330,13 @@ int ff12_upskip = -1;
 uint64_t ff12_usk_st[6];                           /* [0] skipped, [1] their bytes, [2] taken late (end: other data),
                                                       [3] taken late (incomplete) */
 int ff12_gpu_upskip_ok(uint64_t bb, uint64_t pos, uint64_t rg, uint64_t H, int hk);
+uint32_t ff12_gpu_upskip_gen(void);
+extern uint32_t ff12_gs_ev;
+extern uint64_t ff12_usk_tgt;
+static int usk_k_ok;                               /* (--usk1chk, usk_finish) the TRXDIR's check passed, the hash known */
+static uint64_t usk_k_H, usk_k_tgt;
+static uint32_t usk_k_ev, usk_k_rec, usk_k_G;
+uint32_t gs_b3_rec;                                /* GS-side records that do not bump ff12_gs_ev (B2, E4) */
 static int usk_on(void)
 {
     if (ff12_upskip < 0) { const char *e = getenv("FF12_UPSKIP"); ff12_upskip = e ? atoi(e) : FF12_DEF_UPSKIP; }
@@ -2158,8 +2354,10 @@ static int usk_try(int tpath, uint32_t tord)
     /* the hint is there when the producer has the whole transfer already; else the data's hash is checked at the end */
     int hk = ff12_intake_take(tpath, tord, bb, pos, rg, n, &H);
     if (!hk) ff12_usk_st[5]++;
-    if (n > cap_max) { free(cap); cap = malloc(n); cap_max = cap ? n : 0; }
+    if (n > cap_max) cap_grow(n);
     if (!cap) return 0;
+    uint64_t tgt0 = ff12_usk_tgt;
+    usk_k_ok = 0;
     if (!ff12_gpu_upskip_ok(bb, pos, rg, H, hk)) {
         extern int ff12_usk_why;
         extern uint32_t ff12_usk_wG, ff12_usk_rG;
@@ -2180,6 +2378,10 @@ static int usk_try(int tpath, uint32_t tord)
     cap_path = tpath; cap_ord = tord; cap_pure = 1;
     cap_defer = 0;
     usk_live = 1;
+    if (hk && ff12_usk1chk > 0) {                  /* (--usk1chk: what the end may take this check as) */
+        usk_k_ok = 1; usk_k_H = H; usk_k_ev = ff12_gs_ev; usk_k_rec = gs_b3_rec; usk_k_G = ff12_gpu_upskip_gen();
+        usk_k_tgt = ff12_usk_tgt - tgt0;
+    }
     return 1;
 }
 /* a skipped transfer is not (another TRXDIR before its end; or at its end, the hint does not hold): the GS model takes
@@ -2189,8 +2391,9 @@ static void usk_abort(void)
     usk_live = 0;
     size_t n = cap_n < cap_len ? cap_n : cap_len;
     uint8_t *tmp = n ? malloc(n) : NULL;
-    if (tmp) memcpy(tmp, cap_ref ? cap_rp : cap, n);
+    if (tmp) memcpy(tmp, cap_ref ? cap_rp : cap_bp ? cap_bp : cap, n);
     else n = 0;
+    cap_bp = NULL;
     if (cap_ref) { ff12_tm_unref(cap_ref); cap_ref = NULL; }
     uint64_t sr[4] = {gs_regs.bitbltbuf, gs_regs.trxpos, gs_regs.trxreg, gs_regs.trxdir};
     TmBuf *sgref = gif_ref;
@@ -2210,12 +2413,54 @@ static void usk_abort(void)
     gs_regs.bitbltbuf = sr[0]; gs_regs.trxpos = sr[1]; gs_regs.trxreg = sr[2]; gs_regs.trxdir = sr[3];
     gif_ref = sgref; trx_feed = sfeed; gif_cur_path = sgp;
 }
-/* a skipped transfer's data are all here */
+/* a skipped transfer's data are all here.
+   --usk1chk (F2): the end's ff12_gpu_upskip_ok is the TRXDIR's again when that one was complete (the hash known then:
+   it bumped ff12_gs_ev and counted the pass) and none of its inputs can have changed since. Its inputs (ff12_gpu.c):
+   the write-through queue (wt_n), the shuffle queue (shuf_n), the destination's record (us_rec: written only at a
+   transfer's end - another TRXDIR ends this one first), the queued batch (nbv / nnv, bkey), the lazy copies (ncpy_live,
+   page_cpy), the targets (page_rt, rts), the block / page write generations (us_bgen, us_pgen), --mkdefer's pending
+   page marks (MK_SYNC: made by flushes / draws), --c3's segments (c3_before_page: made by draws), the --upskip mode.
+   Every one is changed only by GS-side work: a draw, a flush, a transfer or copy, a CLUT load, a read of GS memory, a
+   target or display operation. Those all run through an ff12_gpu.c entry that bumps ff12_gs_ev, except B2 records
+   (gs_b2_native) and E4 records (gs_e4_rec), which bump gs_b3_rec here; a memory write also bumps the upskip
+   generation (ff12_gpu_upskip_gen). So with ff12_gs_ev, gs_b3_rec and the generation as the check left them, and the
+   producer's hash the same, nothing ran in between: the check would give the same answer with the same side effects
+   (the target-page lists rebuilt the same) - replayed here: ff12_gs_ev++, the pass counted, its target pages counted.
+   2: both, the end's check made as before, LOUD when it disagrees */
 static void usk_finish(void)
 {
     uint64_t H2;
-    if (cap_pure && ff12_intake_take(cap_path, cap_ord, cap_bb, cap_pos, cap_rg, cap_len, &H2) &&
-        ff12_gpu_upskip_ok(cap_bb, cap_pos, cap_rg, H2, 1)) {   /* (checked again: anything in between counts) */
+    B3C_ADD(B3C_USK_FIN, 1);
+    int hok = cap_pure && ff12_intake_take(cap_path, cap_ord, cap_bb, cap_pos, cap_rg, cap_len, &H2);
+    int one = 0;
+    if (usk_k_ok) {
+        usk_k_ok = 0;
+        extern uint32_t ff12_gs_ev;
+        one = hok && H2 == usk_k_H && ff12_gs_ev == usk_k_ev && gs_b3_rec == usk_k_rec && ff12_gpu_upskip_gen() == usk_k_G;
+        if (one) B3C_ADD(B3C_USK_INV, 1);
+    }
+    int ok;
+    if (one && ff12_usk1chk == 1) {                /* (the check's side effects, as it would make them) */
+        extern uint32_t ff12_gs_ev;
+        extern uint64_t ff12_usk_gst[4];
+        extern int ff12_usk_why;
+        ff12_gs_ev++;
+        ff12_usk_gst[0]++;
+        ff12_usk_tgt += usk_k_tgt;
+        ff12_usk_why = 0;
+        B3C_ADD(B3C_USK_ONE, 1);
+        ok = 1;
+    } else {
+        GZ_SCOPE(usk2);
+        ok = hok && ff12_gpu_upskip_ok(cap_bb, cap_pos, cap_rg, H2, 1);   /* (checked again: anything in between counts) */
+        if (one && !ok) {
+            B3C_ADD(B3C_USK_BAD, 1);
+            static int lim = 20;
+            if (lim > 0) { lim--; LOG("LOUD USK1CHK f%llu: the end's upskip check refused what the one check would pass\n",
+                                      (unsigned long long)hle_frame); }
+        }
+    }
+    if (ok) {
         extern void ff12_gpu_upskip_apply(void);
         if (ff12_upskip >= 2) ff12_gpu_upskip_apply();
         usk_live = 0;
@@ -2224,6 +2469,7 @@ static void usk_finish(void)
         usk_lw = 0;
         usk_log("skip", cap_bb, cap_pos, cap_rg, cap_path, 1, H2, 0);
         cap_len = 0;
+        cap_bp = NULL;
         if (cap_ref) { ff12_tm_unref(cap_ref); cap_ref = NULL; }
         trx_active = 0;
         return;
@@ -2254,7 +2500,7 @@ static int b2t_defer(int tpath, uint32_t tord)
     pm_rect(dbp, dbw, psm, trx_x, trx_y, w, h, pm);
     extern int ff12_gpu_b2t_ok(const uint64_t *pm);
     if (!ff12_gpu_b2t_ok(pm)) { gs_b2t_st[6]++; return 0; }
-    if (n > cap_max) { free(cap); cap = malloc(n); cap_max = cap ? n : 0; }
+    if (n > cap_max) cap_grow(n);
     if (!cap) return 0;
     extern void ff12_gpu_b2t_begin(void);
     ff12_gpu_b2t_begin();                          /* as ff12_gpu_mem_written begins: the queued draws first */
@@ -2819,10 +3065,20 @@ static void trx_data(const uint8_t *p, uint32_t nbytes)
             cap_rp = p;
             ff12_tm_st[5]++;
             ff12_tm_st[6] += k;
+            B3C_PAIR(B3C_CAP_REF, k);
         } else {
             if (gif_ref) ff12_tm_st[7]++;
-            GZ_SCOPE(gscap);
-            memcpy(cap + cap_n, p, k);
+            int whole = cap_n == 0 && k == cap_len;
+            if (__builtin_expect(ff12_b3fwin >= 0, 0))
+                B3C_PAIR(!whole ? B3C_CAP_PCS : def_cap ? B3C_CAP_B2T : usk_live ? B3C_CAP_USK : cap_defer ? B3C_CAP_DEF :
+                         B3C_CAP_NOW, k);
+            if (whole && ff12_capborrow > 0 && !def_cap && (usk_live || !cap_defer)) {
+                cap_bp = p;                        /* F1: all of it in this call, read before it returns: borrowed */
+                B3C_PAIR(B3C_CAP_BOR, k);
+            } else {
+                GZ_SCOPE(gscap);
+                memcpy(cap + cap_n, p, k);
+            }
         }
         cap_n += k;
     }
@@ -2848,12 +3104,14 @@ static void trx_data(const uint8_t *p, uint32_t nbytes)
             }
         }
         TmBuf *ref = cap_ref;
-        const uint8_t *cd = ref ? cap_rp : cap;
+        const uint8_t *cd = ref ? cap_rp : cap_bp ? cap_bp : cap;
         cap_ref = NULL;
+        cap_bp = NULL;
         ff12_gpu_image((uint32_t)((bb >> 32) & 0x3FFF), (uint32_t)((bb >> 48) & 63), (int)((bb >> 56) & 63),
                        (int)((pos >> 32) & 2047), (int)((pos >> 48) & 2047), (int)(rg & 4095), (int)((rg >> 32) & 4095), cd,
                        len);
         int chk_hok = cap_pure && ff12_img_hint_ok;    /* (--upskip 3) */
+        if (cap_defer && (ff12_sighash & 2)) { pend_hok = chk_hok; pend_H = ff12_img_hint; }   /* (--sighash 2) */
         ff12_img_hint_ok = 0;
         if (cap_defer) {                          /* the data becomes a pending transfer (a new capture buffer; by
                                                       reference: the copy's reference goes with it) */
@@ -2861,6 +3119,7 @@ static void trx_data(const uint8_t *p, uint32_t nbytes)
             trx_active = 0;
             if (ref) pend_add(bb, pos, rg, (uint8_t *)cd, len, ref);
             else {
+                pend_dsz = ff12_pendslab > 0 ? cap_max : 0;
                 pend_add(bb, pos, rg, cap, len, NULL);
                 cap = NULL;
                 cap_max = 0;
@@ -3025,6 +3284,7 @@ extern int ff12_hudcut;
 static int ui_defer, ui_force;                     /* in ui_kick: loads may be owed; settling: CLD / CBP0 not tested */
 typedef struct { uint64_t tex0, nm; uint32_t seq; } UiOwe;
 static UiOwe ui_ow8, ui_ow4[16];                   /* an owed 256-entry load; owed 16-entry loads by slice (tex0 0: none) */
+static uint32_t ui_owe_ser = 1;                    /* (--owebits: bumped by every change of ui_ow8 / ui_ow4) */
 int gs_ui_nowe;                                    /* owed loads (they stay owed between the family's packets;
                                                       any other GS-side work settles them first: GS_UI_SETTLE) */
 static uint32_t ui_seq;
@@ -3078,6 +3338,7 @@ static int ui_clut_defer(uint64_t tex0)
     if (!nm) { gs_ui_st[10]++; return 0; }
     if (unnamed) gs_ui_st[12]++;    /* (named by its pages' epochs, as clut_load's memo) */
     UiOwe o = {tex0, nm, ++ui_seq};
+    ui_owe_ser++;                                  /* (--owebits) */
     if (n == 256) { ui_ow8 = o; memset(ui_ow4, 0, sizeof ui_ow4); gs_ui_nowe = 1; }
     else { if (!ui_ow4[csa].tex0) gs_ui_nowe++; ui_ow4[csa] = o; }
     gs_ui_st[3]++;
@@ -3098,6 +3359,7 @@ static void ui_settle(void)                        /* the owed loads done, in th
     ui_ow8.tex0 = 0;
     memset(ui_ow4, 0, sizeof ui_ow4);
     gs_ui_nowe = 0;
+    ui_owe_ser++;                                  /* (--owebits) */
     int d = ui_defer;
     ui_defer = 0; ui_force = 1;
     for (int i = 0; i < k; i++) clut_load(l[i].tex0);
@@ -3112,7 +3374,22 @@ void ff12_gpu_ui_row_note(uint64_t key);
 void ff12_gpu_ui_row_mark(void);
 int ff12_gpu_ui_can(uint32_t attr, int ctxt);
 extern uint64_t ff12_gpu_ui_cnt[8];
-static int ui_owe_hit(int ctxt)                    /* an owed CLUT on a page the run may draw (FRAME / ZBUF, 16 rows) */
+/* --owebits (F5): ui_owe_hit's last answer, valid while the context's FRAME / ZBUF and the owed loads (ui_owe_ser: bumped
+   by every change of ui_ow8 / ui_ow4 - ui_clut_defer, ui_settle) are what it read */
+static struct { uint64_t frame, zbuf; uint32_t ser; int r; } uom[2];
+static int ui_owe_hit_(int ctxt);
+static int ui_owe_hit(int ctxt)
+{
+    B3C_ADD(B3C_OWE_CALL, 1);
+    if (ff12_owebits <= 0) return ui_owe_hit_(ctxt);
+    if (uom[ctxt].ser == ui_owe_ser && uom[ctxt].frame == gs_regs.frame[ctxt] && uom[ctxt].zbuf == gs_regs.zbuf[ctxt]) {
+        B3C_ADD(B3C_OWE_MEMO, 1);
+        return uom[ctxt].r;
+    }
+    uom[ctxt].ser = ui_owe_ser; uom[ctxt].frame = gs_regs.frame[ctxt]; uom[ctxt].zbuf = gs_regs.zbuf[ctxt];
+    return uom[ctxt].r = ui_owe_hit_(ctxt);
+}
+static int ui_owe_hit_(int ctxt)                   /* an owed CLUT on a page the run may draw (FRAME / ZBUF, 16 rows) */
 {
     uint32_t fbw = (uint32_t)((gs_regs.frame[ctxt] >> 16) & 63), span = 16 * (fbw ? fbw : 1);
     uint32_t f0 = (uint32_t)(gs_regs.frame[ctxt] & 511), z0 = (uint32_t)(gs_regs.zbuf[ctxt] & 511);
@@ -4414,6 +4691,12 @@ static float edge(float ax, float ay, float bx, float by, float px, float py)
    whole, the software GS one primitive at a time. set_prim: PRIM written first (a GIF tag's PRE; the queue starts
    empty), else the queue must be empty already. adc: per vertex, its kick draws nothing (NULL: none). The queue and
    the vertex registers are left as the kicks leave them. v[] in GS terms (XYOFFSET applied). */
+static int uik_live;                               /* (batch 3 P2: inside ui_kick, for its zones; read only with ff12_gz_on) */
+/* (P2) a pack zone whose closing costs no call while the zones are off (ff12_gz_end returns at once for prev < 0) */
+static inline void gzq_end(const int *prev) { if (__builtin_expect(*prev >= 0, 0)) ff12_gz_end(prev); }
+#define GZQ_SCOPE(id)                                                                                                 \
+    static int gz_slot_##id = -1;                                                                                     \
+    int gz_prev_##id __attribute__((cleanup(gzq_end))) = ff12_gz_enter(&gz_slot_##id, #id)
 void gs_native_tris(uint64_t prim, int set_prim, const GsVertex *v, int nv, const uint8_t *adc)
 {
     GS_UI_SETTLE();                                /* (not in ui_kick's own runs) */
@@ -4427,7 +4710,10 @@ void gs_native_tris(uint64_t prim, int set_prim, const GsVertex *v, int nv, cons
     int ntri = type == 3 ? nv / 3 : nv - 2;
     if (ntri > 0) {
         dl_draw(attr | type, ctxt, v, nv, ntri);
-        if (ff12_gpu_on) {
+        if (ff12_gpu_on && __builtin_expect(ff12_gz_on && uik_live, 0)) {   /* (P2: ui_kick's draws, their own zone) */
+            GZQ_SCOPE(uk_gsdraw);
+            ff12_gpu_tris(attr | type, ctxt, v, nv, adc);
+        } else if (ff12_gpu_on) {
             PZ_SCOPE(gsdraw);
             ff12_gpu_tris(attr | type, ctxt, v, nv, adc);
         } else
@@ -4518,6 +4804,7 @@ int gs_native_vs2(uint64_t prim, const void *u, const void *v, int nv, const uin
    (PRIM, the vertex queue), its triangles drawn at once */
 void gs_b2_native(const void *rec)
 {
+    gs_b3_rec++;                                   /* (--usk1chk: GS-side work that does not bump ff12_gs_ev) */
     GS_UI_SETTLE();
     const B2Hdr *h = (const B2Hdr *)rec;
     gs_regs.prim = h->last_prim;
@@ -4577,6 +4864,7 @@ static int e4g_same(uint64_t r, uint64_t v)        /* an A+D write that changes 
 }
 void gs_e4_rec(const void *rec)
 {
+    gs_b3_rec++;                                   /* (--usk1chk) */
     GS_UI_SETTLE();
     const E4RHdr *h = (const E4RHdr *)rec;
     const uint8_t *p = (const uint8_t *)rec + sizeof *h, *end = (const uint8_t *)rec + h->nb;
@@ -5433,7 +5721,8 @@ static void ui_verts(const uint8_t *mem, uint32_t b, uint32_t nloop, uint32_t nr
     int ctxt = (gs_regs.prmodecont & 1) ? (int)((prim >> 9) & 1) : (int)((gs_regs.prmode >> 9) & 1);
     uint32_t attr = (gs_regs.prmodecont & 1) ? (uint32_t)prim : (((uint32_t)gs_regs.prmode & ~7u) | type);
     uint64_t note;
-    ui_pal(attr, ctxt, &note);
+    { GZQ_SCOPE(uk_pal); ui_pal(attr, ctxt, &note); }   /* (P2: the owed CLUT loads) */
+    GZQ_SCOPE(uk_vx);                               /* (P2: the vertices; the draw nests as uk_gsdraw) */
     static int norun = -1;                         /* (debug: FF12_UI_NORUN=1: vertex by vertex always) */
     if (norun < 0) norun = getenv("FF12_UI_NORUN") != NULL;
     int nxyz = 0;
@@ -5527,7 +5816,9 @@ static void ui_verts(const uint8_t *mem, uint32_t b, uint32_t nloop, uint32_t nr
    rest of the packet. The tag state ends as gif_qword leaves it */
 static void ui_kick(const uint8_t *mem, uint32_t qw)
 {
-    GZ_SCOPE(uikick);
+    GZ_SCOPE(uikick);                              /* (P2: its self time = the tag parse and loop) */
+    if (gs_ui_kick == 2) gs_ui_kick = 0;           /* (--hudfam3, H1: ui_kick's walk, but the GPU layer sees a plain kick) */
+    uik_live = 1;
     GifPath *g = &gp[1];
     g->active = 0;
     gs_ui_st[0]++;
@@ -5569,25 +5860,28 @@ static void ui_kick(const uint8_t *mem, uint32_t qw)
             ui_settle();
             ui_defer = 0;
             gs_ui_st[2]++;
-            path1_walk(mem, qw);
+            uik_live = 0;
+            { GZQ_SCOPE(uk_walk); path1_walk(mem, qw); }   /* (P2: the general walk's part) */
             return;
         }
         gs_stats[1]++;                             /* the tag, as gif_qword counts it */
         if (pre) reg_write(0x00, (lo >> 47) & 0x7FF);
-        if (!nvx)
+        if (!nvx) {
+            GZQ_SCOPE(uk_ad);                       /* (P2: A+D register writes) */
             for (uint32_t i = 0; i < nloop * nreg; i++) {
                 uint64_t a, d;
                 memcpy(&d, mem + 16 * ((b + i) & 0x3FF), 8);
                 memcpy(&a, mem + 16 * ((b + i) & 0x3FF) + 8, 8);
                 reg_write((int)(a & 0xFF), d);
             }
-        else {
+        } else {
+            { GZQ_SCOPE(uk_ad);
             for (int j = 0; j < nad; j++) {
                 uint64_t a, d;
                 memcpy(&d, mem + 16 * ((b + (uint32_t)j) & 0x3FF), 8);
                 memcpy(&a, mem + 16 * ((b + (uint32_t)j) & 0x3FF) + 8, 8);
                 reg_write((int)(a & 0xFF), d);
-            }
+            } }
             ui_verts(mem, b + (uint32_t)nad, nloop, nreg - (uint32_t)nad, rl + nad, (int)pre);
         }
         gs_ui_st[1]++;
@@ -5596,6 +5890,7 @@ static void ui_kick(const uint8_t *mem, uint32_t qw)
         if (eop) break;
     }
     ui_defer = 0;                                  /* (the owed loads stay owed: the next packet may be the family's) */
+    uik_live = 0;
     static uint64_t said;
     if (hle_frame / 600 != said) {
         said = hle_frame / 600;
@@ -5618,6 +5913,7 @@ static void ui_kick(const uint8_t *mem, uint32_t qw)
 void gs_path1_kick(const uint8_t *vu1mem, uint32_t qw)
 {
     if (gs_hud && ff12_hudcut == 5) return;        /* (--hudcut 5: H's records dropped unread) */
+    if (gs_ui_kick == 2 && !ui_on()) gs_ui_kick = 0;   /* (--hudfam3's kick without --uinative: a plain one) */
     if (gs_ui_kick && ui_on()) { ui_kick(vu1mem, qw); return; }
 #ifndef HLE_VITA
     if (ff12_gifjt == 2) { GjtJob j = {1, &gp[1], vu1mem, 0, qw, 1}; gjt_check_job(&j); }   /* (--gifjt 2) */

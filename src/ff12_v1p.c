@@ -106,6 +106,7 @@ static uint64_t time_p[PR_N][V1P_NFIXED + 1];      /* (census2, timed windows: n
 int ff12_rtprof;
 #ifdef HLE_VITA
 #include "ff12_bt.h"
+#include "ff12_gz.h"                              /* (GZ_MAX) */
 #include "ff12_eep.h"
 #define RTK 32
 extern volatile uint8_t ff12_rt_v1_kind, ff12_rt_gs_kind, ff12_rt_gs_prod;
@@ -114,11 +115,11 @@ extern const char *ff12_gz_name(int slot);
 extern const char *ff12_rt_kind_name(int k);
 extern const char *ff12_bt_stage_name(int s);
 extern int ff12_gfxq_runclk(uint64_t v[6]);
-static volatile uint32_t rs_gp[PR_N + 1][RTK], rs_gs[RTK][64], rs_bt[BT_NCLS][BT_N + 2], rs_v1[RTK], rs_v1z[RTK][4], rs_game[4][3], rs_n;
+static volatile uint32_t rs_gp[PR_N + 1][RTK], rs_gs[RTK][GZ_MAX], rs_bt[BT_NCLS][BT_N + 2], rs_v1[RTK], rs_v1z[RTK][4], rs_game[4][3], rs_n;
 static uint64_t rs_run0[6];
 static void rt_sample(void)
 {
-    unsigned k = ff12_rt_gs_kind & (RTK - 1), z = (unsigned)ff12_gz_cur() & 63;
+    unsigned k = ff12_rt_gs_kind & (RTK - 1), z = (unsigned)ff12_gz_cur() & (GZ_MAX - 1);
     rs_gs[k][z]++;
     { unsigned p = ff12_rt_gs_prod; rs_gp[p < PR_N ? p : PR_N][k]++; }
     if (k != 31) rs_bt[ff12_bt_scls & (BT_NCLS - 1)][ff12_bt_sl < BT_N + 2 ? ff12_bt_sl : BT_N + 1]++;
@@ -142,7 +143,7 @@ static void rt_report(long long from, long long n, uint64_t wall_ns)
     ff12_gfxq_runclk(run);
     const double ms_v = wall_ns / 1e6 / (double)n / (double)N;   /* ms per vblank of the window per sample */
     uint64_t gidle = 0, v1idle = rs_v1[31];
-    for (int z = 0; z < 64; z++) gidle += rs_gs[31][z];
+    for (int z = 0; z < GZ_MAX; z++) gidle += rs_gs[31][z];
     LOG("RTPROF f%lld-%lld: %u samples over %.1f ms (%.2f ms per vblank); GS thread busy %.1f%% (%.2f ms/vblank), VIF1 "
         "thread busy %.1f%% (%.2f ms/vblank); run time (runClocks) VIF1 %.2f ms/vblank (preempted %llu by threads, %llu by "
         "interrupts), GS %.2f ms/vblank (%llu, %llu)\n", from, from + n, (unsigned)rs_n, wall_ns / 1e6, wall_ns / 1e6 / n,
@@ -165,7 +166,7 @@ static void rt_report(long long from, long long n, uint64_t wall_ns)
     o = snprintf(line, sizeof line, "RTPROF f%lld GS by kind (ms/vblank):", from);
     for (int k = 0; k < RTK; k++) {
         uint64_t t = 0;
-        for (int z = 0; z < 64; z++) t += rs_gs[k][z];
+        for (int z = 0; z < GZ_MAX; z++) t += rs_gs[k][z];
         if (t * 500 >= N) o += snprintf(line + o, sizeof line - (size_t)o, " %s %.2f;", ff12_rt_kind_name(k), t * ms_v);
     }
     LOG("%s\n", line);
@@ -181,24 +182,24 @@ static void rt_report(long long from, long long n, uint64_t wall_ns)
         LOG("%s\n", line);
     }
     {   /* the GS zones (self), all kinds together, then the top kind x zone cells */
-        uint64_t zt[64] = {0};
-        for (int k = 0; k < RTK; k++) if (k != 31) for (int z = 0; z < 64; z++) zt[z] += rs_gs[k][z];
+        uint64_t zt[GZ_MAX] = {0};
+        for (int k = 0; k < RTK; k++) if (k != 31) for (int z = 0; z < GZ_MAX; z++) zt[z] += rs_gs[k][z];
         o = snprintf(line, sizeof line, "RTPROF f%lld GS zones busy (self ms/vblank):", from);
-        uint8_t dn[64] = {0};
+        uint8_t dn[GZ_MAX] = {0};
         for (int r = 0; r < 40 && o < (int)sizeof line - 80; r++) {
             int b = -1;
-            for (int z = 0; z < 64; z++) if (!dn[z] && zt[z] && (b < 0 || zt[z] > zt[b])) b = z;
+            for (int z = 0; z < GZ_MAX; z++) if (!dn[z] && zt[z] && (b < 0 || zt[z] > zt[b])) b = z;
             if (b < 0 || zt[b] * 1000 < N) break;
             dn[b] = 1;
             o += snprintf(line + o, sizeof line - (size_t)o, " %s %.2f;", ff12_gz_name(b), zt[b] * ms_v);
         }
         LOG("%s\n", line);
-        static uint8_t dc[RTK][64];
+        static uint8_t dc[RTK][GZ_MAX];
         memset(dc, 0, sizeof dc);
         o = snprintf(line, sizeof line, "RTPROF f%lld GS kind x zone (ms/vblank):", from);
         for (int r = 0; r < 30 && o < (int)sizeof line - 90; r++) {
             int bk = -1, bz = -1;
-            for (int k = 0; k < RTK; k++) if (k != 31) for (int z = 0; z < 64; z++)
+            for (int k = 0; k < RTK; k++) if (k != 31) for (int z = 0; z < GZ_MAX; z++)
                 if (!dc[k][z] && rs_gs[k][z] && (bk < 0 || rs_gs[k][z] > rs_gs[bk][bz])) bk = k, bz = z;
             if (bk < 0 || rs_gs[bk][bz] * 1000 < N) break;
             dc[bk][bz] = 1;

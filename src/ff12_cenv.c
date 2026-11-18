@@ -351,6 +351,25 @@ static GEnt *g_mesh(uint32_t addr, uint32_t qwc)
    over the area's meshes (the map set-up / table check below catches those first), and the rest of the area must not
    be drawn stale while the turn comes round to it. (One mesh a call took ~1000 calls, seconds on the device.) */
 #define ROT_BYTES 32768u
+/* --rotpf 1 (batch 3 J5): the rotating whole-data checks' hashes (g_rotate, t_rotate: ~32 KB of meshes and up to a
+   whole texture per call, cold) with the lines 256-512 bytes ahead asked for first (ff12_intake.c's hash_pf): the same
+   arithmetic, the same values */
+extern int ff12_rotpf;
+static uint64_t rot_hash(const uint8_t *p, size_t len)
+{
+    if (ff12_rotpf) {
+        const size_t nw = len / 8;
+        uint64_t H = FF12_IMG_H0;
+        size_t i = 0;
+        for (; i + 32 <= nw; i += 32) {
+            for (int k = 256; k < 512; k += 32) __builtin_prefetch(p + 8 * i + k);
+            H = ff12_img_hash_words(H, p + 8 * i, 32);
+        }
+        H = ff12_img_hash_words(H, p + 8 * i, nw - i);
+        return ff12_img_hash_tail(H, p + (len & ~(size_t)7), len & 7);
+    }
+    return ff12_img_hash(p, len);
+}
 static void g_rotate(void)
 {
     uint32_t done = 0;
@@ -359,7 +378,7 @@ static void g_rotate(void)
         if (e->st != 1) continue;
         const uint8_t *p = hle_ram + (e->addr & (HLE_RAM_SIZE - 1));
         done += 16u * e->qwc;
-        if (ff12_img_hash(p, 16 * (size_t)e->qwc) != e->fh) {
+        if (rot_hash(p, 16 * (size_t)e->qwc) != e->fh) {
             static unsigned n;
             g_cnt[G_FULL_CHG]++;
             if (n++ < 40) LOG("CENV f%llu: mesh %08x (%u quadwords, id %u) changed under its sample: every id dropped\n",
@@ -698,7 +717,7 @@ static void t_rotate(void)
     for (uint32_t k = 0; k < 64; k++) {
         TEnt *e = &tt[t_rot++ & (TN - 1)];
         if (e->st != 1) continue;
-        if (ff12_img_hash(hle_ram + (e->pix & (HLE_RAM_SIZE - 1)), e->pbytes) != e->fh) {
+        if (rot_hash(hle_ram + (e->pix & (HLE_RAM_SIZE - 1)), e->pbytes) != e->fh) {
             t_cnt[T_FULLCHG]++;
             e->call = 0;
             e->ph ^= 1;                            /* (the next t_get defines it again under a new id) */
@@ -729,6 +748,14 @@ static int k_has(uint32_t d, uint32_t v)
 #define QN 8192
 static uint32_t q_addr[QN], q_qwc[QN], q_tex[QN];
 static uint32_t q_n, q_cur;
+/* --cenvreuse 1 (batch 3 J7, rebase of branch dmaimg c149e9c): the env draw's own mesh lookup per plain item
+   (ff12_cenv_enter, --cenvn) reused by the item's REF in ff12_cenv_gfx instead of a second g_mesh of the same mesh in
+   the same env draw call (which is a hit without a hash there: its hcall is this call's); only while no RESET came
+   after the set-up's lookups (q_resets, taken before the rotating checks, which may reset). 2: check (the lookup made
+   again must give the same entry) */
+extern int ff12_cenvreuse;
+static void *q_ent[QN];                            /* (GEnt *: the set-up's lookup, NULL: none) */
+static uint64_t q_resets = ~0ull;
 static int t_open;                                 /* --cenvn: inside an env draw whose items were resolved */
 
 /* --- the env draw's items: the REFs a plain item ends with ------------------------------------------------------- */
@@ -826,6 +853,7 @@ void ff12_cenv_enter(uint32_t obj, uint32_t pass)
                 TEnt *te = desc ? t_get(desc, var) : NULL;
                 if (!desc) t_cnt[T_NODESC]++;
                 GEnt *ge = plain && te ? g_mesh(mesh + 0x40, t1 - t0 - 4) : NULL;
+                if (q_n < QN) q_ent[q_n] = ge;     /* (--cenvreuse; q_n is this item's slot if it is plain) */
                 int ok = ge && !ge->nost;
                 if (ok) { ntex = te->id + 1; t_cnt[T_ITEMS_N]++; }
                 else { t_cnt[T_ITEMS_K]++; if (desc) k_add(desc, var); }
@@ -839,6 +867,7 @@ void ff12_cenv_enter(uint32_t obj, uint32_t pass)
         if (!nat || g_cnt[G_RESET] == resets) break;
         g_cnt[G_ITEMS] = items0; g_cnt[G_PLAIN] = plain0;
     }
+    q_resets = nat ? g_cnt[G_RESET] : ~0ull;      /* (--cenvreuse: the entries above stay valid until a RESET) */
     if (nat) t_rotate();
     g_rotate();
     g_open = 1;
@@ -970,7 +999,22 @@ int ff12_cenv_gfx(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n)
     if (((t >> 28) & 7) != 3 || vc[0] || vc[1]) return 0;
     uint32_t qwc = (uint32_t)(t & 0xFFFF), addr = (uint32_t)(t >> 32) & 0x7FFFFFF0u;
     if (!x_has(addr, qwc)) return 0;
-    GEnt *e = g_mesh(addr, qwc);
+    GEnt *e = NULL;
+    if (ff12_cenvreuse && t_open && q_resets == g_cnt[G_RESET]) {   /* the env draw's own lookup of this item's mesh */
+        uint32_t j = q_cur;
+        while (j < q_n && j < q_cur + 64 && (q_addr[j] != addr || q_qwc[j] != qwc)) j++;
+        if (j < q_n && j < q_cur + 64 && q_ent[j]) { e = (GEnt *)q_ent[j]; g_cnt[G_HIT]++; }
+        if (e && ff12_cenvreuse == 2) {            /* (check: the lookup made again must give the same entry) */
+            static uint64_t nchk, nbad;
+            GEnt *e2 = g_mesh(addr, qwc);
+            nchk++;
+            if (e2 != e && nbad++ < 20) LOG("CENVREUSE f%llu: mesh %08x: reused entry differs from the lookup (%llu checked)\n",
+                                          (unsigned long long)hle_frame, addr, (unsigned long long)nchk);
+            if (nchk % 200000 == 0) LOG("CENVREUSE: %llu reuses checked, %llu differ\n", (unsigned long long)nchk, (unsigned long long)nbad);
+            e = e2;
+        }
+    }
+    if (!e) e = g_mesh(addr, qwc);
     if (e && e->nost) e = NULL;                    /* (--cenv: the item may be textured) */
     if (!e) { g_call_bad++; g_frame_bad++; return 0; }
     CenvRec r;

@@ -640,7 +640,28 @@ int ff12_uikick_on(void)
     if (ff12_uikick < 0) { const char *e = getenv("FF12_UIKICK"); ff12_uikick = e ? atoi(e) : 0; }
     return ff12_uikick > 0;
 }
-int ff12_uikick_do(R5900Ctx *c)
+/* --kickrec 1 (batch 3 H3, default 0; pack_main.c ff12_c_kick): the chunks --uinat bit 6 / --uiup bit 0 / --upall take
+   as records get this kick made natively first - every guest-visible effect of fn_0025d518 / fn_00266b78 as above
+   (frames, the safe points, the DMA registers, the scratchpad-to-MFIFO copy, D8's completion, D1's registers as the
+   drain leaves them) - and only the drain's per-tag hle_pack_gfx calls replaced by the record (rec: the record maker;
+   it may refuse, then the drain goes per tag as --uikick's). So those paths keep the original's virtual time and RAM */
+int ff12_kickrec;
+static uint64_t kr_st[4];                          /* kicks made, of them as records, refused (the original runs) */
+static int uikick_core(R5900Ctx *c, int (*rec)(uint32_t, uint32_t));
+int ff12_uikick_do(R5900Ctx *c) { return uikick_core(c, NULL); }
+int ff12_kickrec_do(R5900Ctx *c, int (*rec)(uint32_t, uint32_t))
+{
+    int r = uikick_core(c, rec);
+    kr_st[r ? 0 : 2]++;
+    return r;
+}
+void ff12_kickrec_stats(void)
+{
+    if (!kr_st[0] && !kr_st[2]) return;
+    LOG("KICKREC f%llu: kicks made %llu (as records %llu, per tag %llu), refused %llu\n", (unsigned long long)hle_frame,
+        (unsigned long long)kr_st[0], (unsigned long long)kr_st[1], (unsigned long long)(kr_st[0] - kr_st[1]), (unsigned long long)kr_st[2]);
+}
+static int uikick_core(R5900Ctx *c, int (*rec)(uint32_t, uint32_t))
 {
     extern int ff12_cchar3b_depth, ff12_cchar3b_pend, ff12_nchar_capture, hle_pack_gfx_ref;
     if (ff12_cchar3b_depth > 0 || ff12_cchar3b_pend || ff12_nchar_capture) { uk_st[3]++; return 0; }
@@ -714,6 +735,8 @@ int ff12_uikick_do(R5900Ctx *c)
     reg_set(D8_MADR, madr1);
     hle_dmac_raise(8);
     /* the drain: chain_walk over [tadr0, madr1) */
+    int recd = rec && rec(start, qwc);             /* (--kickrec: the record in place of the per-tag calls) */
+    if (recd) kr_st[1]++;
     uint32_t tadr = tadr0, madr = reg(D1_MADR), lasttag = d1c & 0xFFFF0000u, end = rbor + rbsr + 16u;
     int guard = 0;
     while (guard++ < 4096) {
@@ -724,7 +747,7 @@ int ff12_uikick_do(R5900Ctx *c)
         lasttag = (uint32_t)t & 0xFFFF0000u;
         int ref = id == 3 || id == 4;
         if (ref) { madr = a + 16u * n; tadr += 16u; } else { madr = tadr + 16u + 16u * n; tadr = madr; }
-        if (hle_pack_gfx) {
+        if (hle_pack_gfx && !recd) {
             hle_pack_gfx_ref = ref;
             hle_pack_gfx(1, hle_ram + tag_at, NULL, 0);
             if (ref) {
@@ -810,7 +833,7 @@ void ff12_shufhle_orig(R5900Ctx *c, void (*guest)(R5900Ctx *))
 void ff12_shufhle_tick(void)
 {
     static uint64_t last;
-    { static uint64_t ul; if (hle_frame >= ul + 600) { ul = hle_frame; ff12_uikick_stats(); } }   /* (--uikick) */
+    { static uint64_t ul; if (hle_frame >= ul + 600) { ul = hle_frame; ff12_uikick_stats(); ff12_kickrec_stats(); } }   /* (--uikick, --kickrec) */
     if (hle_frame >= last + 200 && (st_kick || st_ref[0])) {
         last = hle_frame;
         LOG("SHUFHLE f%llu: sweep kicks %llu, taken %llu; refused: not MFIFO %llu, stall control %llu, D8 busy %llu, "
