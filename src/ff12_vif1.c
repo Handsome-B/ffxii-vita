@@ -437,15 +437,27 @@ FF12_HOT static void native_kick(uint32_t qw)
     COBS(ff12_cobs_natk = 0);
 }
 
-/* a translated program's result: 0 ended, 2 ended by the translator's runaway guard (more backward jumps in one call
-   than its limit: the program would have looped forever, e.g. on VU memory a skipped program left unprepared) -
-   logged (the first 20, then every power of two) and counted, the frame goes on; 1 = entry not translated. Every
+/* a translated program's result: 0 ended, 3 ended at a JR to a target with no translation (logged), 2 ended by
+   the translator's runaway guard (more backward jumps in one call than its limit: the program would have looped
+   forever, e.g. on VU memory a skipped program left unprepared) - logged (the first 20, then every power of two)
+   and counted, the frame goes on; 1 = entry not translated. Every
    call's count of backward jumps feeds the maximum (stats[7]); debug FF12_VU1BK=1 logs each image / entry's new
    maximum (the measure of the legitimate counts). */
 static uint64_t vu1_bk_sum, vu1_bk_calls;          /* debug (FF12_VU1BK): back-edges and calls in all */
 static int vu1_ran(int r, uint32_t addr)
 {
     uint32_t n = vu1.vu_backedges;
+    if (r == 3) {                                  /* a JR / JALR to a value with no translation (micro_gen, guard
+                                                      on): the program ended at that jump, the frame goes on. The
+                                                      translator missed a target: loud, the program and the target */
+        static uint64_t nj;
+        if (++nj <= 20 || !(nj & (nj - 1)))
+            LOG("VU1 WARNING: JR to an untranslated target: image %016llx entry 0x%x target 0x%x (byte 0x%x), f%llu "
+                "(#%llu) - the program ended there; re-make work/patch with a micro_gen that finds that target\n",
+                (unsigned long long)img_hash, addr, vu1.vu0.vi[26] & 0xFFFFu, (vu1.vu0.vi[26] & 0xFFFFu) * 8,
+                (unsigned long long)hle_frame, (unsigned long long)nj);
+        return 1;
+    }
     if (r != 0 && r != 2) return 0;
     if (n > ff12_vu1_stats[7]) ff12_vu1_stats[7] = n;
     if (r == 2) {
