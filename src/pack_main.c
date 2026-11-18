@@ -2207,6 +2207,7 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     if (!strcmp(argv[*i], "--keynorm") && *i + 1 < argc) { extern int ff12_gpu_keynorm; ff12_gpu_keynorm = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--clutrun") && *i + 1 < argc) { extern int ff12_gpu_clutrun; ff12_gpu_clutrun = atoi(argv[++*i]); return 1; }
 #ifdef HLE_VITA
+    { extern int ff12_b2b_arg(const char *, const char *); if (*i + 1 < argc && ff12_b2b_arg(argv[*i], argv[*i + 1])) { ++*i; return 1; } }   /* (batch 2 lane B switches, vita/ff12_gpu_gxm.c) */
     if (!strcmp(argv[*i], "--gxmcache") && *i + 1 < argc) { extern int ff12_gpu_gxmcache; ff12_gpu_gxmcache = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--hwpal") && *i + 1 < argc) { extern int ff12_hwpal_opt; ff12_hwpal_opt = atoi(argv[++*i]); return 1; }
     /* --gspbe 1 (debug, with --gsprog): the back-end's time by part per source (sceGxm waits; ff12_gpu_gxm.c) */

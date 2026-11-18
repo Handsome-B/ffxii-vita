@@ -508,6 +508,52 @@ FF12_FB(tf10, "texfilt 4-tap: other palette", tf_wbe_n[10])
 FF12_FB(tf11, "texfilt 4-tap: P8", tf_wbe_n[11])
 FF12_FB(tflost, "texfilt: point (variant failed)", cnt_tf_lost)
 static int tf_wbe_log = 20;
+/* batch 2 lane B switches (default 0, parsed by ff12_b2b_arg from pack_main.c, read as plain ints):
+   --bentry N (B2): bit 0 draw_any_'s entry: --tf4's flag read once, the --scshare tracker called only when it could do
+   anything (its own first test inline); bit 1 tf_mode_ once per draw (the entry's tf4 test, variant_of twice, the
+   texture filter block: 4 calls with the same answer);
+   --bprog N (B4): bit 0 rclip_ok without the software divisions (a power-of-two N: the mask, the same for the
+   non-negative edges it tests) and once per draw (draw_any_'s region clip and variant_of's V_SC);
+   --buni N (B3): bit 0 the vertex default uniform block of the draws with a scale-only or a native program reused
+   when its values equal the last one's; bit 1 the same for the fragment block; bit 2 2/w, 2/h once per target size.
+   B1 (scene_begin's early return exists), B5 (cull set on change only in cb_draw) and B6 (cb_draw's batch template)
+   need no code: see work/SMALL_WINS.md batch 2 lane B. */
+static int b2b_entry = FF12_DEF_BENTRY, b2b_prog = FF12_DEF_BPROG, b2b_uni = FF12_DEF_BUNI;   /* (Vita defaults since batch 2) */
+int ff12_b2b_arg(const char *a, const char *v)
+{
+    if (!strcmp(a, "--bentry")) { b2b_entry = atoi(v); return 1; }
+    if (!strcmp(a, "--bprog")) { b2b_prog = atoi(v); return 1; }
+    if (!strcmp(a, "--buni")) { b2b_uni = atoi(v); return 1; }
+    return 0;
+}
+/* per-draw memos (draw_any_ only: mm_in > 0; the pointer of the BeDraw the answer is for - draw_any_ copies a BeDraw
+   it changes, and every entry and exit of draw_any_ drops it, so a pointer reused by a later draw never hits) */
+static int mm_in;
+static const BeDraw *mm_d;
+static unsigned mm_ok;                             /* bit 0 tf_mode_, bit 1 rclip_ok */
+static int mm_tf_r, mm_tf_p8, mm_tf_wbe, mm_rc_r;
+static uint64_t cnt_b2b[12];                       /* tf_mode_ memo hits / computed, rclip_ok memo hits / computed, vertex blocks
+                                                      reused / written, fragment blocks reused / written, sc_track calls
+                                                      skipped, scene_begin calls */
+static int b2b_tf4 = -1;
+static inline int b2b_tf4_on(void)                 /* (--bentry 1: ff12_tf4_on read once, at the first draw) */
+{
+    if (b2b_tf4 < 0) { extern int ff12_tf4_on(void); b2b_tf4 = ff12_tf4_on() != 0; }
+    return b2b_tf4;
+}
+static inline int mm_enter(void)                   /* (draw_any_'s entry: the memos on only when a switch asks) */
+{
+    if (!((b2b_entry & 2) || (b2b_prog & 1))) return 0;
+    mm_in++; mm_d = NULL; mm_ok = 0;
+    return 1;
+}
+static inline void mm_leave(int *on) { if (*on) { mm_in--; mm_d = NULL; mm_ok = 0; } }
+static inline int mm_chk(const BeDraw *d, unsigned bit)
+{
+    if (!mm_in) return 0;
+    if (mm_d != d) { mm_d = d; mm_ok = 0; }
+    return (mm_ok & bit) != 0;
+}
 static uint64_t cnt_pink_d;                        /* --pinkfb: draws marked by the front end (BeDraw.pink) */
 static int tf_mode(const BeDraw *d, int *p8v)
 {
@@ -516,7 +562,16 @@ static int tf_mode(const BeDraw *d, int *p8v)
                                                       taps' draws sampled point; the front end as with 1) */
     return r;
 }
+static int tf_mode_raw(const BeDraw *d, int *p8v);
 static int tf_mode_(const BeDraw *d, int *p8v)
+{
+    if (!(b2b_entry & 2) || !d->filt) return tf_mode_raw(d, p8v);   /* (a draw with no filter answers 0 at once) */
+    if (mm_chk(d, 1)) { *p8v = mm_tf_p8; tf_wbe = mm_tf_wbe; cnt_b2b[0]++; return mm_tf_r; }
+    int r = tf_mode_raw(d, p8v);
+    if (mm_in) { mm_tf_r = r; mm_tf_p8 = *p8v; mm_tf_wbe = tf_wbe; mm_ok |= 1; cnt_b2b[1]++; }
+    return r;
+}
+static int tf_mode_raw(const BeDraw *d, int *p8v)
 {
     *p8v = 0;
     if (!d->filt || d->toff[3] < 0.5f || d->dof || d->shuf || (!d->tex && !d->tex_rt)) return 0;
@@ -548,7 +603,7 @@ static int tf_mode_(const BeDraw *d, int *p8v)
    picture). The shader's scissor uses the same pixels (v_pix = the window position: the viewport maps clip space onto
    the target 1:1) */
 int ff12_rclip = FF12_DEF_RCLIP;
-static int rclip_ok(const BeDraw *d)
+static int rclip_ok_raw(const BeDraw *d)
 {
     int n = ff12_rclip;
     if (n <= 0 || d->shuf || d->sw <= 0 || d->sh <= 0) return 0;
@@ -556,7 +611,19 @@ static int rclip_ok(const BeDraw *d)
     int x1 = d->sx + d->sw > d->rt->w ? d->rt->w : d->sx + d->sw, y1 = d->sy + d->sh > d->rt->h ? d->rt->h : d->sy + d->sh;
     if (x1 <= x0 || y1 <= y0) return 0;
     /* (an edge at the target's own edge needs no alignment) */
+    if ((b2b_prog & 1) && !(n & (n - 1))) {        /* (--bprog: the edges are > 0 here; a power of two: the mask, no software division) */
+        const int mk = n - 1;
+        return !(x0 & mk) && !(y0 & mk) && (!(x1 & mk) || x1 == d->rt->w) && (!(y1 & mk) || y1 == d->rt->h);
+    }
     return x0 % n == 0 && y0 % n == 0 && (x1 % n == 0 || x1 == d->rt->w) && (y1 % n == 0 || y1 == d->rt->h);
+}
+static int rclip_ok(const BeDraw *d)
+{
+    if (!(b2b_prog & 1)) return rclip_ok_raw(d);
+    if (mm_chk(d, 2)) { cnt_b2b[2]++; return mm_rc_r; }
+    int r = rclip_ok_raw(d);
+    if (mm_in) { mm_rc_r = r; mm_ok |= 2; cnt_b2b[3]++; }
+    return r;
 }
 /* op: 0 none, 1 the back-end's one pass (--onepass), 3 the channel shuffle, 4 a second pass reading the target */
 static uint64_t variant_of(const BeDraw *d, const float *atest, int op, int cmask)
@@ -787,8 +854,18 @@ static void variant_src(char *buf, uint64_t v)
 int ff12_gpu_gxmcache = FF12_DEF_GXMCACHE;
 static uint64_t gc_skip[4], gc_set[4];             /* state sets skipped / made: depth, fragment program, textures, - */
 static struct { int valid, dfunc, dwrite; const SceGxmFragmentProgram *fp; SceGxmTexture tx[2]; int txv[2]; } gc;
+/* --buni (batch 2 lane B3): the last default uniform blocks written for a scale-only / native vertex program and for a
+   fragment program, with the values they hold. A draw whose values are the same rebinds that buffer (sceGxm...Default
+   UniformBuffer, as cb_draw does) instead of reserving and writing a new one. Valid in the scene they were written in
+   (gc_reset) and while fewer than BU_AGE blocks of the same stage were reserved since (the context's uniform rings are
+   2 MB each: a block of <= 4 KB, 128 of them, is far from a wrap). */
+#define BU_AGE 128u
+typedef struct { float tsize[4], toff[4], mode[4], clamp[4], atest[4], afix, palon, fogc[4], s[4]; } BuFragV;
+static struct { void *vb; int vp, ok; float sc[2]; BeNative u; int isu; unsigned seq; } bu_v;
+static struct { void *fb; const void *f; int ok; BuFragV v; unsigned seq; } bu_f;
+static unsigned bu_vseq, bu_fseq;                  /* vertex / fragment default blocks reserved so far */
 static int gc_st;                                  /* --dstencil: the stencil state set (BeDraw.sten), -1 unknown */
-static void gc_reset(void) { memset(&gc, 0, sizeof gc); if (gc_st) gc_st = -1; }
+static void gc_reset(void) { memset(&gc, 0, sizeof gc); if (gc_st) gc_st = -1; bu_v.ok = bu_f.ok = 0; }
 static int st_on = -1;
 int be_stencil_ok(void)
 {
@@ -1938,6 +2015,7 @@ BeZb *be_zb_new(int w, int h)
 static void scene_begin(BeRt *r, BeZb *z)
 {
     int split = 0;
+    cnt_b2b[9]++;
     if (srt == r && (!z || z == szb)) {
         /* --gpuprof, a split frame: a new scene on this target (and depth buffer) for the next source's draws */
         if (ff12_gsp_split != 2 || !se_draws || ff12_gsp_draw_tag() == se_open_tag) return;
@@ -2226,9 +2304,25 @@ static void set_uniforms_fast(const BeDraw *d, const float *atest, const Fs *f, 
 {
     void *vb, *fb;
     uint64_t bt = bx_t0();
+    float sc[2];
+    if (b2b_uni & 4) {                             /* (--buni 4: 2 / w, 2 / h computed once per target size) */
+        static int sw_ = -1, sh_ = -1; static float s2[2];
+        if (d->rt->w != sw_ || d->rt->h != sh_) { s2[0] = 2.0f / (float)d->rt->w; s2[1] = 2.0f / (float)d->rt->h; sw_ = d->rt->w; sh_ = d->rt->h; }
+        sc[0] = s2[0]; sc[1] = s2[1];
+    } else { sc[0] = 2.0f / (float)d->rt->w; sc[1] = 2.0f / (float)d->rt->h; }
+    const int bv = (b2b_uni & 1) && !dr_lit && !dr_char && !du2;   /* (a scale-only or native program's block) */
+    if (bv && bu_v.ok && bu_v.vp == vp_cur && bu_vseq - bu_v.seq < BU_AGE && bu_v.isu == (u != NULL) &&
+        bu_v.sc[0] == sc[0] && bu_v.sc[1] == sc[1] && (!u || !memcmp(u, &bu_v.u, sizeof *u))) {
+        sceGxmSetVertexDefaultUniformBuffer(CTX, bu_v.vb);
+        cnt_b2b[4]++;
+        goto vdone;
+    }
     sceGxmReserveVertexDefaultUniformBuffer(CTX, &vb);
+    bu_vseq++;
     bx_add(2, bt);
-    float sc[2] = {2.0f / (float)d->rt->w, 2.0f / (float)d->rt->h};
+    if (bv) { cnt_b2b[5]++; bu_v.vb = vb; bu_v.vp = vp_cur; bu_v.sc[0] = sc[0]; bu_v.sc[1] = sc[1]; bu_v.isu = u != NULL;
+              if (u) bu_v.u = *u; bu_v.seq = bu_vseq; bu_v.ok = 1; }
+    else if (b2b_uni & 1) bu_v.ok = 0;
     if (dr_lit && u) lit_uw(vb, sc, u);            /* (--envgpu) */
     else if (dr_char) {                            /* --cchar: the batch's mode-2 uniforms, the sub-draw's skin, palette */
         const int16_t *o = vo_c[dr_char - 1];
@@ -2257,9 +2351,31 @@ static void set_uniforms_fast(const BeDraw *d, const float *atest, const Fs *f, 
         UW(vb, vo_n[7], u->xf, 4);
         UW(vb, vo_n[8], u->fog, 4);
     } else UW(vb, dr_gf ? vo_gf : dr_ra ? vo_ra : dr_rv ? vo_r : dr_atl ? vo_a : vo_scale, sc, 2);
+vdone:
     bt = bx_t0();
-    sceGxmReserveFragmentDefaultUniformBuffer(CTX, &fb);
-    bx_add(2, bt);
+    if (b2b_uni & 2) {                             /* (--buni 2: the fragment block reused when its values are the same) */
+        BuFragV cv;
+        memcpy(cv.tsize, d->tsize, 16); memcpy(cv.toff, d->toff, 16); memcpy(cv.mode, d->mode, 16);
+        memcpy(cv.clamp, d->clampr, 16); memcpy(cv.atest, atest, 16); cv.afix = d->afix; cv.palon = d->palon;
+        memcpy(cv.fogc, d->fogc, 16);
+        cv.s[0] = (float)d->sx; cv.s[1] = (float)d->sy; cv.s[2] = (float)(d->sx + d->sw); cv.s[3] = (float)(d->sy + d->sh);
+        if (d->sx <= 0 && d->sy <= 0 && d->sx + d->sw >= d->rt->w && d->sy + d->sh >= d->rt->h) cv.s[0] = -1.0f;   /* all */
+        if (bu_f.ok && bu_f.f == f && bu_fseq - bu_f.seq < BU_AGE && !memcmp(&cv, &bu_f.v, sizeof cv)) {
+            sceGxmSetFragmentDefaultUniformBuffer(CTX, bu_f.fb);
+            cnt_b2b[6]++;
+            bx_add(2, bt);
+            return;
+        }
+        sceGxmReserveFragmentDefaultUniformBuffer(CTX, &fb);
+        bu_fseq++;
+        bx_add(2, bt);
+        cnt_b2b[7]++;
+        bu_f.fb = fb; bu_f.f = f; bu_f.v = cv; bu_f.seq = bu_fseq; bu_f.ok = 1;
+    } else {
+        sceGxmReserveFragmentDefaultUniformBuffer(CTX, &fb);
+        bu_fseq++;
+        bx_add(2, bt);
+    }
     if (f->o_tsize >= 0) UW(fb, f->o_tsize, d->tsize, 4);
     if (f->o_toff >= 0) UW(fb, f->o_toff, d->toff, 4);
     if (f->o_mode >= 0) UW(fb, f->o_mode, d->mode, 4);
@@ -2280,6 +2396,7 @@ static void set_uniforms(const BeDraw *d, const float *atest, const Fs *f, const
     uf_slow++;
     void *vb, *fb;
     sceGxmReserveVertexDefaultUniformBuffer(CTX, &vb);
+    bu_vseq++; bu_v.ok = bu_f.ok = 0;
     float sc[2] = {2.0f / (float)d->rt->w, 2.0f / (float)d->rt->h};
     if (dr_lit && u) lit_us(vb, sc, u);            /* (--envgpu) */
     else if (dr_char) {                            /* --cchar */
@@ -2518,7 +2635,7 @@ static void env_census(const BeDraw *d, int op, int two, int n, int nrun)
     if (!(d->sx <= 0 && d->sy <= 0 && d->sx + d->sw >= d->rt->w && d->sy + d->sh >= d->rt->h)) {
         int keep = ff12_rclip;
         ff12_rclip = 32;
-        ec_al32 += rclip_ok(d);
+        ec_al32 += rclip_ok_raw(d);               /* (not the per-draw memo: the census asks with its own N) */
         ff12_rclip = keep;
         ec_lsc[0] = d->sx; ec_lsc[1] = d->sy; ec_lsc[2] = d->sx + d->sw; ec_lsc[3] = d->sy + d->sh;
         ec_lsc[4] = d->rt->w; ec_lsc[5] = d->rt->h;
@@ -3012,6 +3129,7 @@ static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint1
 {
     ff12_bt_mark(BT_F_BE);                         /* (--bt: the flush's back-end call up to here) */
     int bt_dlast __attribute__((cleanup(ff12_bt_tail))) = BT_D_TAIL;
+    int mm_on __attribute__((cleanup(mm_leave))) = mm_enter();   /* (--bentry 2, --bprog 1: per-draw memos) */
     {   /* --fbprobe 1: once, before the first draw */
         static int probed;
         if (ff12_gpu_fbprobe == 2 && !probed) { probed = 1; depth_probe(); }
@@ -3060,7 +3178,7 @@ static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint1
     ff12_bt_mark(BT_D_ENTRY);
     if (!u && !du2 && n > SEQ_N) n = SEQ_N;
     BeDraw tf4d;                                   /* --tf4: REPEAT axes proven not to wrap, clamped (the sampler's) */
-    if (d->filt && ff12_tf4_on()) {                /* --tf4: only draws that would take the 4 taps (the proof and the row
+    if (d->filt && ((b2b_entry & 1) ? b2b_tf4_on() : ff12_tf4_on())) {   /* --tf4: only draws that would take the 4 taps (the proof and the row
                                                       scan read the vertices: CPU on the GS thread) */
         int p8x, why = tf_mode_(d, &p8x) == 2 ? tf_wbe : -1;
         int gs = !u && !du2 && !dr_char && !dr_i32 && (placed == 0 || placed == 1);
@@ -3071,7 +3189,10 @@ static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint1
     const SceGxmTexture *tx = &dummy_tex;
     SceGxmTexture txr;                             /* (--hrep's copy) */
     if (ff12_gpu_scshare >= 2 && sq_take(d, r, v, vbytes, idx, n, u, placed)) return;   /* (--scshare 2: queued) */
-    if (ff12_gpu_scshare) sc_track(d, r, v, vbytes, idx, n, u, placed, 0);   /* (--scshare: what this draw samples) */
+    if (ff12_gpu_scshare) {                        /* (--scshare: what this draw samples; --bentry 1: sc_track's own first test here) */
+        if (!(b2b_entry & 1) || (r == sc_of && sc_ep == sc_epoch)) sc_track(d, r, v, vbytes, idx, n, u, placed, 0);
+        else { sc_smp_ok = 0; cnt_b2b[8]++; }
+    }
     ff12_bt_mark(BT_D_SC1);
     BeRt *cp = NULL;
     if (d->tex_rt == r && ff12_gpu_fxfb > 0) {     /* --fxfb: the screen-feedback class, no copy */
@@ -3085,7 +3206,9 @@ static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint1
         if (!(nt++ & 255) || ef != sc_epoch) { ef = sc_epoch; sc_ep = 0; (void)self_copy(r); }
     }
     if (!cp && d->tex_rt == r) cp = self_copy(r);  /* the waits first (they end the scene) */
-    if (ff12_gpu_scshare) sc_track(d, r, v, vbytes, idx, n, u, placed, 1);   /* (--scshare: what it draws) */
+    if (ff12_gpu_scshare && (!(b2b_entry & 1) || (r == sc_of && sc_ep == sc_epoch)))
+        sc_track(d, r, v, vbytes, idx, n, u, placed, 1);   /* (--scshare: what it draws) */
+    else if (ff12_gpu_scshare) cnt_b2b[8]++;
     ff12_bt_mark(BT_D_SC2);
     int nrun = (d->pass2 || d->runu) && d->nrun > 1 ? d->nrun : 1;   /* (--envsub: runs with their own uniforms) */
     void *vd = placed ? (void *)v : arena_get(vbytes);
@@ -3807,6 +3930,13 @@ void be_stats(void)
             "sceGxmDraws %llu, fragment blocks %llu\n", ff12_charbatch, (unsigned long long)cnt_cb[0],
             (unsigned long long)cnt_cb[5], (unsigned long long)cnt_cb[1], (unsigned long long)cnt_cb[2],
             (unsigned long long)cnt_cb[3], (unsigned long long)cnt_cb[4]);
+    if (b2b_entry || b2b_prog || b2b_uni || cnt_b2b[9])
+        LOG("GPU sceGxm batch 2 lane B: --bentry %d --bprog %d --buni %d: tf_mode_ memo hits %llu computed %llu, rclip_ok memo hits %llu "
+            "computed %llu, vertex blocks reused %llu written %llu, fragment blocks reused %llu written %llu, sc_track calls skipped %llu, "
+            "scene_begin calls %llu (scenes begun %llu)\n", b2b_entry, b2b_prog, b2b_uni, (unsigned long long)cnt_b2b[0],
+            (unsigned long long)cnt_b2b[1], (unsigned long long)cnt_b2b[2], (unsigned long long)cnt_b2b[3], (unsigned long long)cnt_b2b[4],
+            (unsigned long long)cnt_b2b[5], (unsigned long long)cnt_b2b[6], (unsigned long long)cnt_b2b[7], (unsigned long long)cnt_b2b[8],
+            (unsigned long long)cnt_b2b[9], (unsigned long long)cnt_scenes);
     LOG("GPU sceGxm --envbatch %d: batches %llu (left to set_uniforms %llu), sceGxmDraws %llu, vertex blocks %llu (shared with the run before %llu), "
         "fragment blocks %llu\n", ff12_envbatch, (unsigned long long)cnt_eb[0], (unsigned long long)cnt_eb[5],
         (unsigned long long)cnt_eb[1], (unsigned long long)cnt_eb[2], (unsigned long long)cnt_eb[4], (unsigned long long)cnt_eb[3]);

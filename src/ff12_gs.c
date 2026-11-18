@@ -34,6 +34,10 @@
                 ring 1's (the VIF1 thread) is the existing --gfxspin N
    --vifjt N    R2 (ff12_vif1.c) VIF codes by a dispatch table */
 int ff12_pendix = -1, ff12_clutrep = -1, ff12_kickfast = -1, ff12_gifjt = -1, ff12_gfxq_spin2 = -1;
+/* batch 2 lane G, --keyver N (F7 with C4): reg_write bumps gs_key_ver (ff12_gpu.c's key cache) only when a key register's
+   value changes (a UI sprite re-sends TEX0 / CLAMP / ... with the same values); key_of reads only those registers, so the
+   cached key is the same. 2: also check mode in ff12_gpu.c's key_cur (each cache hit rebuilt and compared, LOUD) */
+int ff12_keyver = -1;
 extern int ff12_vifjt;
 #ifdef HLE_VITA
 #define B1C_D(n) FF12_DEF_##n
@@ -44,6 +48,7 @@ static const struct { const char *name, *env; int *v; int def; } b1c_sw[] = {
     {"--pendix", "FF12_PENDIX", &ff12_pendix, B1C_D(PENDIX)},     {"--clutrep", "FF12_CLUTREP", &ff12_clutrep, B1C_D(CLUTREP)},
     {"--kickfast", "FF12_KICKFAST", &ff12_kickfast, 0}, {"--gifjt", "FF12_GIFJT", &ff12_gifjt, B1C_D(GIFJT)},
     {"--gfxspin2", "FF12_GFXSPIN2", &ff12_gfxq_spin2, 0}, {"--vifjt", "FF12_VIFJT", &ff12_vifjt, B1C_D(VIFJT)},
+    {"--keyver", "FF12_KEYVER", &ff12_keyver, B1C_D(KEYVER)},
 };
 int ff12_b1c_arg(const char *a, const char *v)
 {
@@ -69,8 +74,8 @@ void ff12_b1c_resolve(void)                        /* (first use: env for the un
     for (size_t k = 0; k < sizeof b1c_sw / sizeof b1c_sw[0]; k++)
         if (*b1c_sw[k].v < 0) { const char *e = getenv(b1c_sw[k].env); *b1c_sw[k].v = e ? atoi(e) : b1c_sw[k].def; }
     gjt_cur = ff12_gifjt > 0;
-    LOG("CONFIG: b1c pendix=%d clutrep=%d kickfast=%d gifjt=%d gfxspin2=%d vifjt=%d\n", ff12_pendix, ff12_clutrep,
-        ff12_kickfast, ff12_gifjt, ff12_gfxq_spin2, ff12_vifjt);
+    LOG("CONFIG: b1c pendix=%d clutrep=%d kickfast=%d gifjt=%d gfxspin2=%d vifjt=%d keyver=%d\n", ff12_pendix, ff12_clutrep,
+        ff12_kickfast, ff12_gifjt, ff12_gfxq_spin2, ff12_vifjt, ff12_keyver);
 }
 #define B1C() (b1c_done || (ff12_b1c_resolve(), 1))
 
@@ -3593,7 +3598,29 @@ static void reg_write(int reg, uint64_t v)
     GsRegs *r = &gs_regs;
     /* the registers in the GPU's batch key: 06-09, 16, 17, 3b, 40-43, 46-4f (a bit each; reg is A+D's byte, or < 0x10) */
     static const uint64_t keyreg[2] = {0x0800000000C003C0ull, 0xFFCFull};
-    if ((unsigned)reg < 0x80 && (keyreg[reg >> 6] >> (reg & 63) & 1)) gs_key_ver++;
+    if ((unsigned)reg < 0x80 && (keyreg[reg >> 6] >> (reg & 63) & 1)) {
+        if (ff12_keyver > 0) {                     /* --keyver: only a new value (the field the case below writes) */
+            const uint64_t *f; uint64_t nv = v;
+            switch (reg) {
+            case 0x06: case 0x07: f = &r->tex0[reg - 6]; break;
+            case 0x08: case 0x09: f = &r->clamp[reg - 8]; break;
+            case 0x16: case 0x17: {
+                uint64_t m = (63ull << 20) | (0x3FFFull << 37) | (15ull << 51) | (1ull << 55) | (31ull << 56) | (7ull << 61);
+                f = &r->tex0[reg - 0x16]; nv = (*f & ~m) | (v & m); break;
+            }
+            case 0x3b: f = &r->texa; break;
+            case 0x40: case 0x41: f = &r->scissor[reg - 0x40]; break;
+            case 0x42: case 0x43: f = &r->alpha[reg - 0x42]; break;
+            case 0x46: f = &r->colclamp; break;
+            case 0x47: case 0x48: f = &r->test[reg - 0x47]; break;
+            case 0x49: f = &r->pabe; break;
+            case 0x4a: case 0x4b: f = &r->fba[reg - 0x4a]; break;
+            case 0x4c: case 0x4d: f = &r->frame[reg - 0x4c]; break;
+            default: f = &r->zbuf[reg - 0x4e]; break;   /* (0x4e, 0x4f) */
+            }
+            if (*f != nv) gs_key_ver++;
+        } else gs_key_ver++;
+    }
     switch (reg) {
     case 0x00: r->prim = v; vn = 0; break;
     case 0x01: r->rgbaq = v; break;

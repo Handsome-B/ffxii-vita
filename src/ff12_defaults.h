@@ -40,6 +40,12 @@
 #define FF12_DEF_VIFJT       1     /* --vifjt (batch 1 R2, 2026-11-17: VIF code dispatch table; same batch evidence) */
 #define FF12_DEF_B1D         5     /* --b1d (batch 1 lane D, 2026-11-17: bit 0 MFIFO room check native, bit 2 memcpy/memset hooks; same batch evidence) */
 #define FF12_DEF_UPALL       31    /* --upall (batch 1 D9, 2026-11-17: REF chunks of fx/char/env/other/shadow as VIF1 records; same batch evidence) */
+#define FF12_DEF_BENTRY      3     /* --bentry (batch 2 B2, 2026-11-17: draw_any_ entry memos; work/batch2: device 3 interleaved rounds same eboot: g13 64.4 -> 65.0 %, g9 51.5 -> 52.0 % (GS 30.8 -> 29.8 ms/vblank), license board 50.5 -> 51.6 %; host-exact per lane) */
+#define FF12_DEF_BPROG       1     /* --bprog (batch 2 B4, 2026-11-17: rclip_ok without software divisions; same batch evidence) */
+#define FF12_DEF_BUNI        7     /* --buni (batch 2 B3, 2026-11-17: default uniform blocks reused; same batch evidence) */
+#define FF12_DEF_KICKMEMO    1     /* --kickmemo (batch 2 C4, 2026-11-17: gpu_draw_ key memo; same batch evidence) */
+#define FF12_DEF_KEYVER      1     /* --keyver (batch 2 F7, 2026-11-17: key version bumped on a changed value only; same batch evidence) */
+#define FF12_DEF_ENVBATCH_V  1     /* --envbatch (batch 2, 2026-11-17: 0 -> 1 on the Vita; same batch evidence) */
 #endif
 #ifndef HLE_VITA                   /* the host keeps the batch-1 switches off (host qc refs unchanged) */
 #define FF12_DEF_TGWALK0     0
@@ -52,6 +58,12 @@
 #define FF12_DEF_VIFJT       0
 #define FF12_DEF_B1D         0
 #define FF12_DEF_UPALL       0
+#define FF12_DEF_BENTRY      0
+#define FF12_DEF_BPROG       0
+#define FF12_DEF_BUNI        0
+#define FF12_DEF_KICKMEMO    0
+#define FF12_DEF_KEYVER      0
+#define FF12_DEF_ENVBATCH_V  0
 #endif
 #define FF12_DEF_GSTHREAD     2    /* --gsthread */
 #define FF12_DEF_LAZYWT       1    /* --lazywt       FF12_LAZYWT */
@@ -250,7 +262,7 @@
 #define FF12_DEF_NCHARTEX     1    /* --nchartex (with --nchar 1 above) */
 #define FF12_DEF_NCHARRING    0    /* --ncharring (with --nchar 1 above) */
 #define FF12_DEF_NFAM       767    /* --nfam (with --nfast 29: device golden 4 B vs bases, crowds +9.0 / +9.3 %, field +2 %) */
-#define FF12_DEF_NFAST      509    /* 509 since 2026-11-04 (nanim2: native path A, time 0; exact; device fights not slower: g5 f13500-16000 71.4 vs 71.0, g2 f12990-15312 67.0 vs 66.5); 253 since 2026-10-31 (crowd2: +fast pose sampling 32, native blends 64, object update 128); was 29: --nfast (NEON bones, native key decoders, fast family, native libvu0; eeprof f2300 / f7800 62.4 -> 56.8 / 65.6 -> 59.6 ms) */
+#define FF12_DEF_NFAST      509    /* 509 since 2026-11-04 (nanim2: native path A, time 0; NOTE: not bit-exact as a whole - bit 0 is the NEON bones, approximate; device fights not slower: g5 f13500-16000 71.4 vs 71.0, g2 f12990-15312 67.0 vs 66.5); 253 since 2026-10-31 (crowd2: +fast pose sampling 32, native blends 64, object update 128); was 29: --nfast (NEON bones, native key decoders, fast family, native libvu0; eeprof f2300 / f7800 62.4 -> 56.8 / 65.6 -> 59.6 ms) */
 #define FF12_DEF_C3LAZY       8    /* --c3lazy N (crowd2, work/crowd2/CROWD2.md: 8 with --nfast 253: g4 crowds +3.5 / +4.9 %) */
 #define FF12_DEF_NHALF        0    /* --nhalf (crowd3: off until the user's QA) */
 #define FF12_DEF_NANIM        20545 /* --nanim (exact native bones + animation; device g4 3 rounds: crowds +1.2 / +1.7 / +2.4 %, field flat) */
@@ -358,7 +370,7 @@
 #define FF12_DEF_CHARBATCH    1
 /* --envbatch N (envbatch 2026-11-03): the environment items' (--cenv, render mode 1) sub-draws on sceGxm drawn from uniform blocks of
    our own, as --charbatch does for the characters; 0 = as before (the A/B switch). Exact */
-#define FF12_DEF_ENVBATCH     0
+#define FF12_DEF_ENVBATCH     FF12_DEF_ENVBATCH_V   /* (the Vita 1 since batch 2, the host 0: see above) */
 /* --loudfb N (loudfb, 2026-11-02; ff12_loudfb.h): fallback counters that move show on the Vita's screen in magenta for
    ~5 s and are logged with their frame (LOUDFB lines); 2 lists every counter that is not 0. Display only (no guest
    state). The Vita: 1 (playtesting); the host: 0 */

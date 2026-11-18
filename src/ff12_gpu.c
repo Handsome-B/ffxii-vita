@@ -379,6 +379,15 @@ static uint64_t cnt_mkd[3];                        /* fast-flush marks: deferred
      (the full lookup always runs and its result is compared with the memo's: TGMEMO lines, mismatches must stay 0)
    --putfast 1 (A5), --rtvfast 1 (A4), --statint N (A7: the periodic stats every N frames, default 600) */
 static int b1a_mkgs = -1, b1a_tgwalk0 = -1, b1a_tgmemo = -1, b1a_putfast = -1, b1a_rtvfast = -1, b1a_statint = -1;
+/* batch 2, lane G switches (default 0, read once; args.txt or the host env FF12_<NAME>):
+   --kickmemo 1 (C4): a GS-model draw (gpu_draw_) whose key cache did not change since the last one, with the same PRIM,
+     where that one's key took none of the vertex- or state-dependent forms (clamp_inside, --glyphbatch's rectangle, the
+     palette atlas) and the batch it joins needs no flush: its key and flush checks are skipped (km_*). 2: check mode -
+     both paths run, the slow path's results compared with the memo's (KICKMEMO lines, LOUD on a mismatch)
+   --rkvif 1 (R1): B2 records' raw / normalised keys built on the VIF1 side into the record (ff12_b2.c), the GS side
+     only fills the CLUT version; 2: check mode (both, LOUD on a mismatch) */
+static int b2g_km = -1;
+int ff12_rkvif = -1;
 #ifdef HLE_VITA
 #define B1A_DEF_TGWALK0 FF12_DEF_TGWALK0
 #define B1A_DEF_TGMEMO FF12_DEF_TGMEMO
@@ -400,6 +409,8 @@ static void b1a_init(void)
     if (b1a_rtvfast < 0) b1a_rtvfast = b1a_env("FF12_RTVFAST", B1A_DEF_RTVFAST);
     if (b1a_statint < 0) b1a_statint = b1a_env("FF12_STATINT", B1A_DEF_STATINT);
     if (b1a_statint < 1) b1a_statint = 600;
+    if (b2g_km < 0) b2g_km = b1a_env("FF12_KICKMEMO", FF12_DEF_KICKMEMO);
+    if (ff12_rkvif < 0) ff12_rkvif = b1a_env("FF12_RKVIF", 0);
 }
 /* pack_main.c's argument chain: 1 when it took the switch (v = its value) */
 int ff12_gpu_b1a_arg(const char *a, const char *v)
@@ -410,6 +421,8 @@ int ff12_gpu_b1a_arg(const char *a, const char *v)
     else if (!strcmp(a, "--putfast")) b1a_putfast = atoi(v);
     else if (!strcmp(a, "--rtvfast")) b1a_rtvfast = atoi(v);
     else if (!strcmp(a, "--statint")) { b1a_statint = atoi(v); if (b1a_statint < 1) b1a_statint = 600; }
+    else if (!strcmp(a, "--kickmemo")) b2g_km = atoi(v);
+    else if (!strcmp(a, "--rkvif")) ff12_rkvif = atoi(v);
     else return 0;
     return 1;
 }
@@ -5456,6 +5469,7 @@ int ff12_gpu_init(void)
     if (ff12_gpu_disable) { LOG("GPU: off (--gpu 0)\n"); ff12_gpu_state = -1; return 0; }
     ff12_gpu_state = 1;
     b1a_init();
+    if (b2g_km > 0 || ff12_rkvif > 0) LOG("GPU batch2-G: --kickmemo %d --rkvif %d\n", b2g_km, ff12_rkvif);
     if (b1a_mkgs > 0 || b1a_tgwalk0 > 0 || b1a_tgmemo > 0 || b1a_putfast > 0 || b1a_rtvfast > 0 || b1a_statint != 600)
         LOG("GPU batch1-A: --mkgs %d --tgwalk0 %d --tgmemo %d --putfast %d --rtvfast %d --statint %d\n", b1a_mkgs, b1a_tgwalk0,
             b1a_tgmemo, b1a_putfast, b1a_rtvfast, b1a_statint);
@@ -8472,6 +8486,26 @@ static int kc_ctxt = -1, kc_eq;
 /* --keynorm 1: kc is normalised; kcr the raw key (kc_gen: its rebuilds), bkr the batch's raw key (of its latest draw) */
 static Key kcr, bkr;
 static uint32_t kc_gen, bkr_gen;
+static uint32_t kc_seq;                            /* (batch 2 C4) bumped at every rebuild of kc */
+extern int ff12_keyver;                            /* (--keyver, ff12_gs.c) */
+static uint64_t kv_chk[2];                         /* --keyver 2: cache hits checked, MISMATCHES */
+/* batch 2 lane G: profile zones splitting gsdraw (GS-model draws: gd_key = ff12_gpu_draw's key and flush checks, gd_put =
+   its vertices, gd_fl = the flushes it calls) and ev_rk (B2 records: rk_fl = the queued batch drawn first, rk_lit = the
+   kind-5 records, rk_c3 = the light-mask checks). Only with the zone profiles on (--gsprof / --rtprof): off, a branch */
+static int b2gz_s[8] = {-1, -1, -1, -1, -1, -1, -1, -1};
+enum { B2GZ_KEY, B2GZ_PUT, B2GZ_FL, B2GZ_RKFL, B2GZ_RKLIT, B2GZ_RKC3 };
+static const char *const b2gz_n[8] = {"gd_key", "gd_put", "gd_fl", "rk_fl", "rk_lit", "rk_c3", "", ""};
+static inline int b2gz_in(int z) { return __builtin_expect(ff12_gz_on, 0) ? ff12_gz_enter(&b2gz_s[z], b2gz_n[z]) : -1; }
+static inline void b2gz_out(int p) { if (__builtin_expect(p >= 0, 0)) ff12_gz_end(&p); }
+static inline void b2gz_to(int z) { if (__builtin_expect(ff12_gz_on, 0)) (void)ff12_gz_enter(&b2gz_s[z], b2gz_n[z]); }   /* (switch: the
+                                                      caller's b2gz_out restores the zone before) */
+#ifndef HLE_VITA
+uint64_t b2g_cen[24];                              /* host census FF12_B2GCEN=1 (batch 2 lane G) */
+int b2g_cen_on = -1;
+#define B2G_CEN(i) do { if (b2g_cen_on > 0) b2g_cen[i]++; } while (0)
+#else
+#define B2G_CEN(i) ((void)0)
+#endif
 static void bk_raw(void) { bkr = kcr; bkr_gen = kc_gen; bk_hud = gs_hud; }   /* (with bkey = the draw's key) */
 /* a draw whose normalised key equals the batch's: where its raw key changed, a two-pass batch gets a soft boundary
    (its later primitives in a new run where they overlap the earlier ones: the order the flush there gave) */
@@ -8508,9 +8542,21 @@ static void key_cur(Key *k, uint32_t prim, int ctxt)
     uint32_t bits = prim & (ff12_fog > 0 ? 16 | 32 | 64 | 256 : 16 | 64 | 256);
     if (off || kc_ctxt != ctxt || kc_ver != gs_key_ver || kc_bits != bits || kc_cv != gs_clut_ver) {
         key_of(&kc, prim, ctxt);
+        kc_seq++;                                  /* (batch 2 C4: kc's identity) */
         if (keynorm_on()) { kcr = kc; kc_gen++; key_norm(&kc); }
         kc_ctxt = ctxt; kc_ver = gs_key_ver; kc_bits = bits; kc_cv = gs_clut_ver;
         kc_eq = bkey_ok && memcmp(&kc, &bkey, sizeof kc) == 0;
+    } else if (ff12_keyver > 1) {                  /* (--keyver 2: the cached key against a fresh one) */
+        Key t;
+        key_of(&t, prim, ctxt);
+        if (keynorm_on()) key_norm(&t);
+        kv_chk[0]++;
+        if (memcmp(&t, &kc, sizeof t)) {
+            kv_chk[1]++;
+            static int lim = 20;
+            if (lim > 0) { lim--; LOG("KEYVER MISMATCH f%llu: prim %03x ctxt %d: the cached key differs from the registers'\n",
+                                      (unsigned long long)hle_frame, prim, ctxt); }
+        }
     }
     *k = kc;
 }
@@ -8845,9 +8891,11 @@ void ff12_gpu_draw(uint32_t prim, int ctxt, const GsVertex *v, int nv)
     if (ff12_gsp_skipped(prim, gs_regs.tex0[ctxt])) return;   /* (--gspskip) */
     if (ui_culled(ctxt, v, nv)) return;            /* (--uicull) */
     ff12_gs_ev++;                                  /* (B2: GS-side work) */
+    int zp = b2gz_in(B2GZ_KEY);
     put_begin((prim & 16) != 0);
     gpu_draw_(prim, ctxt, v, nv);
     put_end();
+    b2gz_out(zp);
     ca_done();                                     /* (--clutatlas) */
     if (ff12_gsp_act) gsp_gs(prim, ctxt, v, nv, NULL);
 }
@@ -8896,19 +8944,91 @@ static int rva_upgrade(const Key *k)
     cnt_rva_upv += (uint64_t)nbv;
     return 1;
 }
+/* --kickmemo (C4, batch 2 lane G): the last gpu_draw_'s key, when its key took no vertex- or state-dependent form - its
+   PRIM, kc's identity (kc_seq), its fog flag. A draw with that PRIM and kc unchanged (the key cache's own hit test, the
+   same kc build) needs no clamp_inside / rv_key / ca_key / rva_upgrade: each returns 0 for kc whatever the vertices
+   and the state (km_rv0, km_ca0), so its key is kc and eq is kc_eq; with the batch's room and no flush its draw goes to
+   the vertices at once. Exact by construction: every input of the skipped code is either kc (unchanged), PRIM (equal),
+   a constant switch, or checked here (the DOF check, --c3's waiting projections, --uinative's owed row) */
+/* 2 (an atlas memo): the last draw's key took a palette-atlas row (ca_key's cached lookup); valid while no other GS-side
+   entry (ff12_gs_ev: one bump, the draw's own) and no flush (ca_bser) came since - so the lookup, the batch (bkey = its
+   final key) and the atlas state are as it left them; its --tfrows tag is recomputed and must be the same */
+static struct { int ok, gf, row, tfr, tag; uint32_t prim, seq, ev; uint64_t bser; float w; Key k; } km;
+static int km_norm = -1, km_dbg = -1;
+static uint64_t km_cnt[4];                         /* fast draws, memos made, check: compared, MISMATCHES */
+static int km_rv0(const Key *k)                    /* rv_key_ returns 0 for k (its first tests: k alone) */
+{
+    if ((k->prim_bits & (16 | 256)) != (16 | 256)) return 1;
+    int ws = (int)(k->clamp & 3), wt = (int)((k->clamp >> 2) & 3);
+    if (ws == 0 || ws == 3 || wt == 0 || wt == 3) return 1;
+    return ((k->tex0 >> 26) & 15) > 10 || ((k->tex0 >> 30) & 15) > 10;
+}
+static int km_ca0(const Key *k)                    /* ca_key returns 0 for k (with ff12_gpu_ui_row < 0): ca_pre's tests of k */
+{
+    if ((k->prim_bits & 32) && gf_ok()) return 1;
+    if (!(k->prim_bits & 16) || !ca_on() || k->ntex) return 1;
+    int psm = (int)((k->tex0 >> 20) & 63);
+    if (!(psm == T8 || psm == T8H || psm == T4 || psm == T4HL || psm == T4HH)) return 1;
+    if (ff12_c3 == 2 && (((k->frame >> 16) & 63) == 1 || c3b_kind(k->frame))) return 1;
+    return two_pass(k);
+}
 static void gpu_draw_(uint32_t prim, int ctxt, const GsVertex *v, int nv)
 {
     PK_SYNC();
     Key k;
+    const Key *kq = &k;                            /* (the draw's key for the vertices: kc on --kickmemo's fast path) */
+    int km_hit = 0;
+    if (b2g_km > 0 && km.ok && prim == km.prim && kc_seq == km.seq && kc_ctxt == ctxt && kc_ver == gs_key_ver &&
+        kc_cv == gs_clut_ver && !(gs_dofchk_ctany && (prim & 16)) && !(c3_nseg && !c3_in) && ff12_gpu_ui_row < 0 &&
+        bkey_ok && !nnv && nbi - sg_nbi + 6 <= BATCH_V) {
+        if (km.ok == 1 && kc_eq) km_hit = 1;
+        else if (km.ok == 2 && ff12_gs_ev == km.ev + 1 && ca_bser == km.bser && ff12_gpu_ui_chk < 0 && !c3_in &&
+                 ca_lrow == km.row) {
+            int tag = -1;
+            if (km.tfr) { tag = tr_tag; if (!tr_has(ca_lrow) && tr_n >= ff12_tfrows) tag ^= 1; }   /* (as ca_key) */
+            if (tag == km.tag) km_hit = 2;
+        }
+        if (km_hit && b2g_km == 1) {               /* (--kickmemo 2: the slow path too, compared below) */
+            rv_cur = 0; ca_last_row = -1;          /* (as rv_key / ca_key leave them) */
+            if (km_hit == 1) { ca_cur = 0; gf_cur = km.gf; kq = &kc; }
+            else { ca_cur = 1; ca_w = km.w; tr_ptag = km.tag; gf_cur = 0; kq = &km.k; km.ev = ff12_gs_ev; }
+            if (nbv && km_norm) key_soft();
+            km_cnt[0]++;
+            goto km_put;
+        }
+    }
+    int km_uichk = ff12_gpu_ui_chk;
+    int km_fl = 0;
+#ifndef HLE_VITA
+    if (b2g_cen_on < 0) { const char *e = getenv("FF12_B2GCEN"); b2g_cen_on = e ? atoi(e) : 0; }
+    uint32_t cen_seq = kc_seq;
+    static uint32_t cen_prim = ~0u;
+    int cen_ci = 0;
+#endif
     key_cur(&k, prim, ctxt);
     int eq = kc_eq;
     uint64_t rawc = k.clamp;
     if ((prim & (16 | 256)) == (16 | 256) && ((k.clamp & 3) == 2 || ((k.clamp >> 2) & 3) == 2) && keynorm_on() &&
-        (prim & 7) >= 3 && clamp_inside(&k, v, nv, (prim & 7) == 6))
-        eq = bkey_ok && !memcmp(&k, &bkey, sizeof k);
+        (prim & 7) >= 3) {
+#ifndef HLE_VITA
+        cen_ci = 1;
+#endif
+        if (clamp_inside(&k, v, nv, (prim & 7) == 6)) eq = bkey_ok && !memcmp(&k, &bkey, sizeof k);
+    }
     rv_cur = 0;
     if ((prim & 7) >= 3 && gb_on() && rv_key(&k, rawc, v, nv, (prim & 7) == 6)) eq = bkey_ok && !memcmp(&k, &bkey, sizeof k);
     if (ca_key(&k)) eq = bkey_ok && !memcmp(&k, &bkey, sizeof k);   /* (--clutatlas) */
+#ifndef HLE_VITA
+    if (b2g_cen_on > 0) {
+        int hit = cen_seq == kc_seq, fl = !bkey_ok || nnv || !eq || nbi - sg_nbi + 6 > BATCH_V;
+        b2g_cen[0]++; b2g_cen[1] += hit; b2g_cen[2] += hit && prim == cen_prim;
+        b2g_cen[3] += hit && !cen_ci && !rv_cur && !ca_cur && !fl;
+        b2g_cen[4] += ca_cur; b2g_cen[5] += rv_cur; b2g_cen[6] += fl; b2g_cen[7] += (prim & 7) == 6;
+        b2g_cen[8] += cen_ci; b2g_cen[9] += hit && ca_cur && !fl && !rv_cur && !cen_ci;
+        b2g_cen[10] += hit && rv_cur && !fl;
+        cen_prim = prim;
+    }
+#endif
     if (!eq && rva_upgrade(&k)) eq = 1;            /* (--glyphbatch 2) */
     gf_cur = (k.prim_bits & 32) && !ca_cur && !rv_cur && gf_ok();   /* (--fog: F in Vtx.w) */
 #ifndef HLE_VITA
@@ -8933,13 +9053,56 @@ static void gpu_draw_(uint32_t prim, int ctxt, const GsVertex *v, int nv)
     if (!bkey_ok || nnv || !eq || nbi - sg_nbi + 6 > BATCH_V) {
         rc_log("draw", &k, prim, v, nv);
         fr_gs(&k, 1);
+        int fzp = b2gz_in(B2GZ_FL);
         ff12_gpu_flush();
+        b2gz_out(fzp);
         fr_newkey();
         bkey = k; bk_raw();
         kc_eq = !memcmp(&kc, &bkey, sizeof kc);
         bkey_ok = 1;
+        km_fl = 1;
     }
     if (rv_cur) rv_note();
+    if (b2g_km > 0) {                              /* --kickmemo: this draw's key as the memo; 2: the fast path's prediction checked */
+        if (km_norm < 0) {
+            km_norm = keynorm_on();
+#ifndef HLE_VITA
+            km_dbg = getenv("FF12_UIPRIM") != NULL || (getenv("FF12_KEYCACHE") && !strcmp(getenv("FF12_KEYCACHE"), "0"));
+#else
+            km_dbg = 0;
+#endif
+        }
+        int ci = (prim & (16 | 256)) == (16 | 256) && ((kc.clamp & 3) == 2 || ((kc.clamp >> 2) & 3) == 2) && km_norm &&
+                 (prim & 7) >= 3;
+        if (km_hit) {
+            km_cnt[2]++;
+            const Key *pk = km_hit == 1 ? &kc : &km.k;
+            int bad = km_fl || rv_cur || ca_cur != (km_hit == 2) || memcmp(&k, pk, sizeof k) ||
+                      (km_hit == 1 ? gf_cur != km.gf : (gf_cur || ca_w != km.w || tr_ptag != km.tag));
+            if (bad) {
+                km_cnt[3]++;
+                static int lim = 20;
+                if (lim > 0) {
+                    lim--;
+                    LOG("KICKMEMO MISMATCH f%llu: memo %d prim %03x flushed %d rv %d ca %d gf %d/%d row %.0f/%.0f tag %d/%d key %s memo's\n",
+                        (unsigned long long)hle_frame, km_hit, prim, km_fl, rv_cur, ca_cur, gf_cur, km.gf, ca_w, km.w,
+                        tr_ptag, km.tag, memcmp(&k, pk, sizeof k) ? "!=" : "==");
+                }
+            }
+        }
+        int stab = !km_dbg && !ci && !rv_cur && ((prim & 7) < 3 || !gb_on() || km_rv0(&kc)) &&
+                   (ff12_c3 != 2 || !c3b_kind(kc.frame));
+        km.ok = 0;
+        if (stab && !ca_cur && km_ca0(&kc) && !memcmp(&k, &kc, sizeof k)) km.ok = 1;
+        else if (stab && ca_cur && km_uichk < 0 && ff12_gpu_ui_row < 0 && !c3_in && bkey_ok && !memcmp(&k, &bkey, sizeof k)) {
+            km.ok = 2;                             /* (the atlas memo: as this draw left the lookup and the batch) */
+            km.k = k; km.ev = ff12_gs_ev; km.bser = ca_bser; km.row = ca_lrow; km.w = ca_w; km.tag = tr_ptag;
+            km.tfr = (kc.kpad & TF_LIN) && tfrows_on();
+        }
+        km.prim = prim; km.seq = kc_seq; km.gf = gf_cur;
+        km_cnt[1] += (uint64_t)(km.ok != 0);
+    }
+km_put:;
     stat_draws++;
     int type = (int)(prim & 7), fst = (prim & 256) != 0, iip = (prim & 8) != 0;
     {   /* debug: FF12_GPUDBG_Y=<y>: primitives that reach that row */
@@ -8959,12 +9122,12 @@ static void gpu_draw_(uint32_t prim, int ctxt, const GsVertex *v, int nv)
                 n++;
                 LOG("GPUDBG f%llu prim %03x nv %d y %d..%d x %d..%d FRAME %llx TEX0 %llx TEST %llx ALPHA %llx TEXA %llx\n",
                     (unsigned long long)hle_frame, prim, nv, ymin, ymax, v[0].x >> 4, v[nv - 1].x >> 4,
-                    (unsigned long long)k.frame, (unsigned long long)k.tex0, (unsigned long long)k.test,
-                    (unsigned long long)k.alpha, (unsigned long long)k.texa);
-                int tp = (int)((k.tex0 >> 20) & 63);
+                    (unsigned long long)kq->frame, (unsigned long long)kq->tex0, (unsigned long long)kq->test,
+                    (unsigned long long)kq->alpha, (unsigned long long)kq->texa);
+                int tp = (int)((kq->tex0 >> 20) & 63);
                 if ((prim & 16) && (tp == T4 || tp == T8)) {
-                    int o = tp == T4 ? (int)((k.tex0 >> 56) & 31) * 16 : 0, nc = tp == T4 ? 16 : 256;
-                    LOG("GPUDBG   CLAMP %llx CLUT (CSA %d, ver %u):", (unsigned long long)k.clamp, o / 16, gs_clut_ver);
+                    int o = tp == T4 ? (int)((kq->tex0 >> 56) & 31) * 16 : 0, nc = tp == T4 ? 16 : 256;
+                    LOG("GPUDBG   CLAMP %llx CLUT (CSA %d, ver %u):", (unsigned long long)kq->clamp, o / 16, gs_clut_ver);
                     for (int i = 0; i < nc; i++) LOG("%s %08x", i % 16 ? "" : "\nGPUDBG    ", gs_clut[(o + i) & 255]);
                     LOG("\n");
                 }
@@ -8974,7 +9137,8 @@ static void gpu_draw_(uint32_t prim, int ctxt, const GsVertex *v, int nv)
             }
         }
     }
-    int zpsm = (int)((k.zbuf >> 24) & 15) | 0x30;
+    int zpsm = (int)((kq->zbuf >> 24) & 15) | 0x30;
+    b2gz_to(B2GZ_PUT);
     if (b1a_putfast > 0 && type == 6 && nv >= 2) {  /* --putfast: as the six put()s below, the boxes and extents once */
         float x0 = v[0].x / 16.0f + PUT_BIAS, y0 = v[0].y / 16.0f + PUT_BIAS, x1 = v[1].x / 16.0f + PUT_BIAS,
               y1 = v[1].y / 16.0f + PUT_BIAS;
@@ -9337,6 +9501,7 @@ static Vtx cv[1024];                               /* each vertex converted once
 /* the run's key (v: its vertices - only a TME + FST run's key and the debug logs read them; NULL for --gspath) */
 static void tris_key(TrisRun *r, uint32_t prim, int ctxt, const GsVertex *v, int nv)
 {
+    B2G_CEN(11);
     PK_SYNC();
     ff12_gs_ev++;                                  /* (B2: GS-side work) */
     Key k;
@@ -9678,6 +9843,7 @@ int ff12_gpu_pk_run(uint32_t prim, int ctxt, const FF12PkIn *in, int *ndraw_out)
     int nv = in->nv, type = (int)(prim & 7), ntri = type == 3 ? nv / 3 : nv - 2;
     if (dbg || ntri <= 0 || nv > 1024 || type < 3 || type > 5 || (prim & (16 | 256)) == (16 | 256)) return 0;
     if (ff12_e4rings != 0 || (ff12_uicull && gs_ui_kick) || ff12_gsp_skipped(prim, gs_regs.tex0[ctxt])) return 0;
+    B2G_CEN(12);
     int gp = ff12_gspath, pf = (gp & 4) != 0, pf2 = (gp & 8) != 0;
     const uint8_t *cvp = in->cv;                   /* (--ring2: a compact tag's vertices, 24 bytes each) */
 #define PKV(i, o) (cvp ? pk_vtxc(in, (uint32_t)(i), zpsm, fst, wf, w, (o)) \
@@ -11481,6 +11647,8 @@ static void gpu_lit_rec(const CenvGsDef *g)
 }
 static void gpu_b2_native_(const B2Hdr *h, const B2Soft *s, const void *vv, const uint16_t *idx)
 {
+    B2G_CEN(13);
+    if (h->kind == 4) B2G_CEN(14);
     static int evz_s1 = -1;
     int evz_p __attribute__((cleanup(ff12_gz_end))) = ff12_gz_enter(&evz_s1, "ev_rk");
     PK_SYNC();
@@ -11490,8 +11658,10 @@ static void gpu_b2_native_(const B2Hdr *h, const B2Soft *s, const void *vv, cons
     }
     c3_other = 1;
     if (c3_nseg) {                                 /* (--c3: the waiting projections first if it draws on them) */
+        int czp = b2gz_in(B2GZ_RKC3);
         c3_before(h->frame, (h->prim_bits & 16) ? h->tex0 : 0);
         c3_before(h->r0[0], (h->prim_bits & 16) ? h->r0[8] : 0);
+        b2gz_out(czp);
     }
     Key kr, k0;                                    /* the last and the first call's raw keys */
     memset(&kr, 0, sizeof kr);
@@ -11515,7 +11685,7 @@ static void gpu_b2_native_(const B2Hdr *h, const B2Soft *s, const void *vv, cons
     int norm = keynorm_on();
     if (norm) key_norm(&k);
     if (h->kind == 4) { gpu_b2_char(h, (const uint8_t *)vv, &k, &kr, &k0); return; }   /* (--cchar) */
-    if (h->kind == 5) { gpu_b2_lit(h, (const uint8_t *)vv, &k, &kr, &k0); return; }   /* (--envgpu) */
+    if (h->kind == 5) { int lzp = b2gz_in(B2GZ_RKLIT); gpu_b2_lit(h, (const uint8_t *)vv, &k, &kr, &k0); b2gz_out(lzp); return; }   /* (--envgpu) */
     int k2 = h->kind == 2, kind = k2 ? 2 : h->kind == 3 ? 3 : 1;
     const void *u = k2 ? (const void *)&h->u2 : (const void *)&h->u;
     size_t usz = k2 ? sizeof h->u2 : sizeof h->u;
@@ -11545,7 +11715,7 @@ static void gpu_b2_native_(const B2Hdr *h, const B2Soft *s, const void *vv, cons
     }
     if (!go_on) {
         if ((nbv || nnv) && nkind == kind) tf_split_note(&k);   /* (--texfilt's census) */
-        if (nbv || nnv) { fr_cur = FR_B2; cnt_b2_pre++; ff12_gpu_flush(); }
+        if (nbv || nnv) { int rzp = b2gz_in(B2GZ_RKFL); fr_cur = FR_B2; cnt_b2_pre++; ff12_gpu_flush(); b2gz_out(rzp); }
         fr_newkey();
         bkey = k; bkr = k0; bkr_gen = kc_gen;
         bkey_ok = 1;
@@ -11889,6 +12059,21 @@ void ff12_gpu_stats(void)
         LOG("GPU --e4rings %d: shadowed objects %llu, ring pairs drawn %llu, dropped %llu, darkens compensated %llu (rings an "
             "object: %d)\n", ff12_e4rings, (unsigned long long)e4_st[0], (unsigned long long)e4_st[1],
             (unsigned long long)e4_st[2], (unsigned long long)e4_st[3], e4_lastk);
+    if (ff12_keyver > 1)
+        LOG("GPU --keyver %d: key cache hits checked %llu, MISMATCHES %llu\n", ff12_keyver, (unsigned long long)kv_chk[0],
+            (unsigned long long)kv_chk[1]);
+    if (b2g_km > 0)
+        LOG("GPU --kickmemo %d: draws by the memo %llu, memos made %llu; check: %llu compared, %llu MISMATCHES\n", b2g_km,
+            (unsigned long long)km_cnt[0], (unsigned long long)km_cnt[1], (unsigned long long)km_cnt[2], (unsigned long long)km_cnt[3]);
+#ifndef HLE_VITA
+    if (b2g_cen_on > 0)
+        LOG("B2GCEN f%llu: gpu_draw_ %llu: kc hit %llu (same prim %llu), plain-fast %llu, ca %llu (hit no-flush %llu), rv %llu (hit no-flush %llu), "
+            "flush %llu, sprite %llu, clamp-test %llu | tris_key %llu pk_run %llu | b2 recs %llu (kind4 %llu)\n",
+            (unsigned long long)hle_frame, (unsigned long long)b2g_cen[0], (unsigned long long)b2g_cen[1], (unsigned long long)b2g_cen[2],
+            (unsigned long long)b2g_cen[3], (unsigned long long)b2g_cen[4], (unsigned long long)b2g_cen[9], (unsigned long long)b2g_cen[5],
+            (unsigned long long)b2g_cen[10], (unsigned long long)b2g_cen[6], (unsigned long long)b2g_cen[7], (unsigned long long)b2g_cen[8],
+            (unsigned long long)b2g_cen[11], (unsigned long long)b2g_cen[12], (unsigned long long)b2g_cen[13], (unsigned long long)b2g_cen[14]);
+#endif
     if (cnt_b2_rec)
         LOG("GPU B2: %llu records (%llu native calls) taken, %llu of them after drawing the queued batch; %llu batches "
             "drawn with the last B2 batch's state (fast flush; %llu of them --b2swap's, another named texture)\n",
