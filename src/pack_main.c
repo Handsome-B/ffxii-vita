@@ -2072,6 +2072,7 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     if (!strcmp(argv[*i], "--fmvaudwait") && *i + 1 < argc) { extern int ff12_fmv_audwait; ff12_fmv_audwait = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--fmvaudq") && *i + 1 < argc) { extern int ff12_fmv_audq; ff12_fmv_audq = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--fmvtest") && *i + 1 < argc) { extern int ff12_fmv_test[4]; sscanf(argv[++*i], "%d,%d,%d,%d", &ff12_fmv_test[0], &ff12_fmv_test[1], &ff12_fmv_test[2], &ff12_fmv_test[3]); return 1; }
+    if (!strcmp(argv[*i], "--fmvhold") && *i + 1 < argc) { extern int ff12_fmv_hold; ff12_fmv_hold = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--fmvaud") && *i + 1 < argc) { extern int ff12_fmv_aud; ff12_fmv_aud = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--fmvas") && *i + 1 < argc) { extern int ff12_fmv_as; ff12_fmv_as = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--fmvgo") && *i + 1 < argc) { extern int ff12_fmv_go; ff12_fmv_go = atoi(argv[++*i]); return 1; }
@@ -2249,7 +2250,8 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     if (!strcmp(argv[*i], "--flickmon") && *i + 1 < argc) { sscanf(argv[++*i], "%lld:%lld", &fm_f0, &fm_f1); return 1; }
     if (!strcmp(argv[*i], "--shottag") && *i + 1 < argc) { snprintf(shot_tag, sizeof shot_tag, "%s", argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--rclip") && *i + 1 < argc) { extern int ff12_rclip; ff12_rclip = atoi(argv[++*i]); return 1; }
-    /* --msaavp N (default 1): a multisampled scene's viewport on the GS pixel grid (ff12_gpu_gxm.c; 0: the old placement) */
+    /* --msaavp N (default 4): a multisampled scene: 4 the viewport moved and the GS-vertex draws' attributes taken back (UI as 1x), 1 the viewport moved, 3 edge triangles carried (ff12_gpu_gxm.c; 0: none) */
+    if (!strcmp(argv[*i], "--msaavp4") && *i + 1 < argc) { extern int ff12_msaavp4; ff12_msaavp4 = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--msaavp") && *i + 1 < argc) { extern int ff12_msaavp; ff12_msaavp = atoi(argv[++*i]); return 1; }
     /* --seamcen N (default 1): MSAA edge pixels' texture coordinates at the centroid (bit 2: colour too; ff12_gpu_gxm.c) */
     if (!strcmp(argv[*i], "--seamcen") && *i + 1 < argc) { extern int ff12_seamcen; ff12_seamcen = atoi(argv[++*i]); return 1; }

@@ -230,18 +230,44 @@ int ff12_gpu_msaa = FF12_DEF_MSAA;
 static int s_ms;                                   /* the open scene is multisampled */
 static uint64_t cnt_ms_scenes, cnt_ms_rd, cnt_ms_shuf, cnt_ms_date; /* multisampled scenes; their draws reading the target (one pass /
                                                       DATE: framebuffer fetch), shuffles in them */
-/* --msaavp N (default 1; bugfix 2026-11-18): a multisampled scene's viewport moved by -PUT_BIAS (ff12_gpu.c: every vertex
+/* --msaavp N (default 4; bugfix 2026-11-18): a multisampled scene's viewport moved by -PUT_BIAS (ff12_gpu.c: every vertex
    is drawn at its GS position + 0.5 - 1/64, so that a 1x pixel centre samples where the GS samples its pixel). With
    the samples spread over the pixel, that bias put the GS's integer edges on pixel centres: a full-screen quad (the 3D
    frame's colour layers, fog, clears drawn as sprites) from GS 0 covered only the right / lower half of column 0 and
    row 0 - the samples outside kept what was there (a light line along the top and left screen edges, tester
    2026-11-18) - and every edge on an integer GS coordinate became a half-covered pixel. Moved, the GS's integer
    coordinates are the pixel edges again (axis-aligned quads on them cover all samples alike, as the --msaa note
-   says), the GS's sample point is the pixel's centre - 1/64. 0: the old placement (the A/B switch) */
-int ff12_msaavp = 1;
+   says), the GS's sample point is the pixel's centre - 1/64. 0: the old placement (the A/B switch).
+   3 (default since fix1118b, 2026-11-18): the viewport stays where 1x scenes have it (every draw samples its texture
+   where the GS and --msaa 0 do: with 1 the whole multisampled scene - the HUD and text drawn in it too - sampled half a
+   pixel off, and moved against the 1x scenes' draws: the tester's "2D UI shifting by a pixel here and there"), and only
+   the triangles that end exactly on the target's left / top edge (GS 0: x or y = PUT_BIAS) are carried one pixel past
+   it, their attributes extended along their own plane (ms_edge_ext, be_draw): column 0 / row 0's samples covered, every
+   pixel inside drawn as before. 3 left the half-covered pixels at every UI sprite edge (device shots 1118: ticks where
+   the menu box's pieces meet) and a faint line in column 0 where no GS-vertex draw covered it.
+   4 (default since fix1118b): the viewport moved as 1 (the GS's integer edges on pixel edges: no edge line, sprite
+   edges cover whole pixels as at 1x), and each GS-vertex draw's attributes (z, colour, s t q) taken back by the same
+   half pixel along each triangle's own plane (ms_vp_comp, triangles with one w: the 2D draws), so every pixel samples
+   where 1x / the GS do: the HUD and text placed and sampled as --msaa 0 (device shots), the 3D (native draws, and GS
+   draws with a perspective w) half a pixel moved as with 1. Only the HUD's draws are compensated (no depth buffer,
+   joining the 3D's scene, first triangle flat; --msaavp4 1 all 2D draws), in a cached copy: reading the GPU's vertex
+   memory with the CPU cost ~2 ms a frame (device census 1119-0020). Cost left: g13 fight about -2 points, GS thread
+   81 -> 86 % (device 1119-0041, one run). (1 was the default 1118-1923; 0: no edge fix, no cost) */
+int ff12_msaavp = 4;
+int ff12_msaavp4;                                   /* --msaavp4 N (test): 1 also compensate 2D draws with a depth buffer */
+static uint64_t cnt_msext_draws, cnt_msext_tris;   /* --msaavp 3: draws / triangles carried past the left / top edge */
+static int ms_edge_ext(Vtx *vt, int nv, const uint16_t *idx, int ni);
+static int ms_vp_comp(Vtx *vt, int nv, const uint16_t *idx, int ni, int keepq);
+/* the scene this draw goes into is multisampled: its depth buffer is, or it has none and joins the open scene of its
+   target (scene_begin keeps a scene open for a draw without a depth buffer: the HUD drawn after the 3D) */
+static BeRt *srt;
+static int ms_next(const BeDraw *d) { return d->zb ? d->zb->ms : (srt == d->rt && s_ms); }
+static uint64_t cnt_mscomp_draws, cnt_mscomp_tris;  /* --msaavp 4: draws / triangles whose attributes were taken back */
+static uint64_t cnt_msv_scan, cnt_msv_scanv, cnt_msv_copyb, cnt_msv_walk, cnt_msv_walkt;   /* (cost census: draws
+                                                      scanned, vertices scanned, bytes copied, draws / triangles walked) */
 static void vp_set(const BeRt *r)
 {
-    float b = s_ms && ff12_msaavp ? -(0.5f - 1.0f / 64.0f) : 0.0f;
+    float b = s_ms && (ff12_msaavp == 1 || ff12_msaavp == 4) ? -(0.5f - 1.0f / 64.0f) : 0.0f;
     sceGxmSetViewport(CTX, r->w / 2.0f + b, r->w / 2.0f, r->h / 2.0f + b, r->h / 2.0f, 0.5f, 0.5f);   /* y down, z 0..1 */
 }
 static SceGxmMultisampleMode ms_mode(void)
@@ -1561,7 +1587,7 @@ int be_init(void)
     texheap.twoend = ff12_texheap2 > 0;
     LOG("GPU: --texheap2 %d (textures heap: small blocks from the bottom, 256 KB and up from the top)\n", ff12_texheap2);
     if (ff12_gpu_msaa) LOG("GPU: --msaa %d (depth buffers of %dx%d and up multisampled, and the scenes that use them; "
-                           "--msaavp %d: their viewport on the GS pixel grid; --seamcen %d: centroid texture coordinates)\n", ff12_gpu_msaa, MS_MINW, MS_MINH,
+                           "--msaavp %d: the viewport on the GS pixel grid, 2D attributes as 1x (4; 1 moved only, 3 edge triangles); --seamcen %d: centroid texture coordinates)\n", ff12_gpu_msaa, MS_MINW, MS_MINH,
                            ff12_msaavp, ff12_seamcen);
     hle_vita_mem_log("GPU back-end ready (vertex arena, heaps)");
     return 1;
@@ -1806,6 +1832,8 @@ BeTex *be_tex_yuv(BeTex *t, void *mem, int w, int h, int sel)
     sceGxmTextureSetVAddrMode(&t->tex, SCE_GXM_TEXTURE_ADDR_CLAMP);
     return t;
 }
+/* a scene the GPU has not finished may sample t (no wait; --fmvhold) */
+int be_tex_busy(const BeTex *t) { return t && busy(t->use); }
 /* the GPU is done with t's memory (waits if a scene not finished yet samples it) */
 void be_tex_idle(const BeTex *t)
 {
@@ -3286,8 +3314,48 @@ static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint1
     if (!vd || (idx && !id)) return;
     if (!placed) memcpy(vd, v, vbytes);
     if (idx && nrun == 1) memcpy(id, idx, (size_t)n * esz);
+    /* --msaavp 4 / 3: a multisampled scene's GS-vertex draw changed in a cached copy (the caller's vertices when they
+       are in cached memory, placed 0; a batch's room, placed 1, read once), then written to vertex memory (vd, or a new
+       arena block for a room, which --fxmemo may keep and draw again): never the caller's, never twice. The arena and
+       the batch rooms are GPU memory that the CPU reads uncached: scanning and changing them in place cost the GS
+       thread ~2 ms a frame for ~25 draws (devices 1118-2347 / 1119-0020: g13 fight 67 -> 60 %, census in the --msaa
+       line), so they are only read once, by memcpy, and only for a draw whose first triangle is flat (2D) */
+    static Vtx *mcb;
+    static size_t mccap;
+    Vtx *msw = NULL;
+    if ((ff12_msaavp == 4 || ff12_msaavp == 3) && ms_next(d) && !u && !du2 && !dr_char && !dr_i32 &&
+        (placed == 0 || placed == 1) && vbytes >= 3 * sizeof(Vtx) &&
+        (ff12_msaavp == 3 || !d->zb || (ff12_msaavp4 & 1))) {   /* (4: the HUD's draws - no depth buffer, joining the
+                                                      3D's scene; --msaavp4 1 (test) all; 2D layers of the 3D frame stay
+                                                      moved as with 1) */
+        const Vtx *sv = (const Vtx *)v;            /* (placed 0: the caller's cached copy; 1: the room) */
+        int nv = (int)(vbytes / sizeof(Vtx)), go = 1;
+        if (ff12_msaavp == 4)                      /* (4: a 2D draw - its first triangle one z, one w; else nothing read) */
+            go = sv[1].z == sv[0].z && sv[2].z == sv[0].z && (d->rv || (sv[1].w == sv[0].w && sv[2].w == sv[0].w));
+        if (go && vbytes > mccap) { Vtx *nb = realloc(mcb, vbytes); if (nb) { mcb = nb; mccap = vbytes; } else go = 0; }
+        if (go) {
+            memcpy(mcb, v, vbytes);
+            cnt_msv_scan++; cnt_msv_copyb += vbytes;
+            int k, ok = 1;
+            const float B = 0.5f - 1.0f / 64.0f, E = 1.0f / 64.0f;
+            if (ff12_msaavp == 4) for (k = 3; k < nv && ok; k++) ok = mcb[k].z == mcb[0].z && (d->rv || mcb[k].w == mcb[0].w);
+            else for (k = 0, ok = 0; k < nv && !ok; k++) ok = (mcb[k].x > B - E && mcb[k].x < B + E) || (mcb[k].y > B - E && mcb[k].y < B + E);
+            cnt_msv_scanv += (uint64_t)k;
+            if (ok) msw = mcb;
+        }
+    }
+    void *mdst = msw && placed == 1 ? arena_get(vbytes) : NULL;   /* (before scene_begin: an arena wait ends scenes) */
     ff12_bt_mark(BT_D_ARENA);
     scene_begin(r, d->zb);
+    if (msw && s_ms) {
+        int nv = (int)(vbytes / sizeof(Vtx)), ni = idx ? n : (n < nv ? n : nv);
+        cnt_msv_walk++; cnt_msv_walkt += (uint64_t)(ni / 3);
+        int ch = ff12_msaavp == 4 ? ms_vp_comp(msw, nv, idx, ni, d->rv) : ms_edge_ext(msw, nv, idx, ni);
+        if (ch) {                                  /* (written to vertex memory: vd itself for a copy, a new block for a room) */
+            void *dst = placed == 1 ? mdst : vd;
+            if (dst) { memcpy(dst, msw, vbytes); vd = dst; }
+        }
+    }
     BeDraw d_ms;                                   /* (--msaa: a multisampled scene's fragment programs cannot read the
                                                       target - sceGxm refuses them, 805b0003 - so DATE is not tested
                                                       there: counted) */
@@ -3633,6 +3701,113 @@ static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint1
             ff12_bt_mark(BT_D_P2);
         }
     }
+}
+
+/* --msaavp 3: a multisampled scene's GS triangles (a list; indexed or not) with a vertex exactly on the target's left
+   or top edge (GS x or y = 0: PUT_BIAS) and none far past it - the full-screen layers, fades, clears drawn as sprites -
+   have that vertex carried one pixel past the edge: its attributes (z, colour, s t q) extended along the triangle's own
+   plane (from its current corners: a corner moved already lies on that plane), so every pixel the triangle covered
+   interpolates as before and the edge pixels' outer samples (the edge was on the pixel centres) are covered too, as
+   the GS and a 1x scene draw that pixel. Triangles with one w only (affine). vt: the vertices, changed in place */
+static int ms_edge_ext(Vtx *vt, int nv, const uint16_t *idx, int ni)
+{
+    const float B = 0.5f - 1.0f / 64.0f, E = 1.0f / 64.0f;
+    int moved_any = 0;
+    for (int t = 0; t + 2 < ni; t += 3) {
+        int k0 = idx ? idx[t] : t, k1 = idx ? idx[t + 1] : t + 1, k2 = idx ? idx[t + 2] : t + 2;
+        if (k0 >= nv || k1 >= nv || k2 >= nv) continue;
+        Vtx *o[3] = {&vt[k0], &vt[k1], &vt[k2]};
+        int on = 0;
+        for (int k = 0; k < 3; k++) on |= (o[k]->x > B - E && o[k]->x < B + E) || (o[k]->y > B - E && o[k]->y < B + E);
+        if (!on || o[0]->w != o[1]->w || o[0]->w != o[2]->w) continue;
+        float bx = o[1]->x - o[0]->x, by = o[1]->y - o[0]->y, cx = o[2]->x - o[0]->x, cy = o[2]->y - o[0]->y;
+        float det = bx * cy - cx * by;
+        if (det > -1e-4f && det < 1e-4f) continue;
+        float A[3][8], gx[8], gy[8];                /* z, colour 0..3, s, t, q */
+        for (int k = 0; k < 3; k++) {
+            A[k][0] = o[k]->z; A[k][5] = o[k]->s; A[k][6] = o[k]->t; A[k][7] = o[k]->q;
+            for (int j = 0; j < 4; j++) A[k][1 + j] = o[k]->c[j];
+        }
+        for (int j = 0; j < 8; j++) {
+            float db = A[1][j] - A[0][j], dc = A[2][j] - A[0][j];
+            gx[j] = (db * cy - dc * by) / det; gy[j] = (dc * bx - db * cx) / det;
+        }
+        int moved = 0;
+        for (int ax = 0; ax < 2; ax++) {           /* 0: the left edge (x), 1: the top edge (y) */
+            float m[3];
+            for (int k = 0; k < 3; k++) m[k] = ax ? o[k]->y : o[k]->x;
+            if (m[0] < B - 1.0f - E || m[1] < B - 1.0f - E || m[2] < B - 1.0f - E) continue;   /* (far past: covered) */
+            const float *g = ax ? gy : gx;
+            for (int k = 0; k < 3; k++) {
+                if (!(m[k] > B - E && m[k] < B + E)) continue;
+                Vtx *q = o[k];                     /* one pixel back along the axis */
+                if (ax) q->y -= 1.0f; else q->x -= 1.0f;
+                q->z -= g[0]; q->s -= g[5]; q->t -= g[6]; q->q -= g[7];
+                for (int j = 0; j < 4; j++) {
+                    float cv = (float)q->c[j] - g[1 + j];
+                    q->c[j] = (uint8_t)(cv < 0.0f ? 0 : cv > 255.0f ? 255 : cv + 0.5f);
+                }
+                moved = 1;
+            }
+        }
+        if (moved) { cnt_msext_tris++; moved_any = 1; }
+    }
+    if (moved_any) cnt_msext_draws++;
+    return moved_any;
+}
+
+/* --msaavp 4: with the viewport moved by -PUT_BIAS (vp_set), a pixel centre shows the attributes at its position +
+   PUT_BIAS: each vertex's attributes are taken back along its triangle's plane by PUT_BIAS in x and in y, so the pixel
+   shows what a 1x pixel shows (the 1x pixel set is the same: the edges are on pixel edges). A vertex shared by several
+   triangles (indexed) is changed once (its first triangle's plane: planar quads, sprites). Triangles with one w only */
+static int ms_vp_comp(Vtx *vt, int nv, const uint16_t *idx, int ni, int keepq)
+{
+    static uint8_t *done;
+    static int dcap;
+    const float B = 0.5f - 1.0f / 64.0f;
+    if (idx) {
+        if (nv > dcap) { uint8_t *nb = realloc(done, (size_t)nv); if (!nb) return 0; done = nb; dcap = nv; }
+        memset(done, 0, (size_t)nv);
+    }
+    int any = 0;
+    for (int t = 0; t + 2 < ni; t += 3) {
+        int k[3] = {idx ? idx[t] : t, idx ? idx[t + 1] : t + 1, idx ? idx[t + 2] : t + 2};
+        if (k[0] >= nv || k[1] >= nv || k[2] >= nv) continue;
+        Vtx *o[3] = {&vt[k[0]], &vt[k[1]], &vt[k[2]]};
+        if (!keepq && (o[0]->w != o[1]->w || o[0]->w != o[2]->w)) continue;
+        if (idx && done[k[0]] && done[k[1]] && done[k[2]]) continue;
+        float bx = o[1]->x - o[0]->x, by = o[1]->y - o[0]->y, cx = o[2]->x - o[0]->x, cy = o[2]->y - o[0]->y;
+        float det = bx * cy - cx * by;
+        if (det > -1e-4f && det < 1e-4f) continue;
+        float A[3][8], g[8];                       /* z, colour 0..3, s, t, q: g = (d/dx + d/dy) * PUT_BIAS */
+        for (int j = 0; j < 3; j++) {
+            A[j][0] = o[j]->z; A[j][5] = o[j]->s; A[j][6] = o[j]->t; A[j][7] = o[j]->q;
+            for (int c = 0; c < 4; c++) A[j][1 + c] = o[j]->c[c];
+        }
+        int flat = 1;
+        for (int j = 0; j < 8; j++) {
+            if (j == 7 && keepq) { g[j] = 0.0f; continue; }
+            float db = A[1][j] - A[0][j], dc = A[2][j] - A[0][j];
+            g[j] = ((db * cy - dc * by) + (dc * bx - db * cx)) / det * B;
+            if (j && g[j] != 0.0f) flat = 0;
+        }
+        if (flat && g[0] == 0.0f) continue;        /* (nothing varies: as it is) */
+        for (int j = 0; j < 3; j++) {
+            if (idx) { if (done[k[j]]) continue; done[k[j]] = 1; }
+            Vtx *q = o[j];
+            q->z -= g[0]; q->s -= g[5]; q->t -= g[6];
+            if (!keepq) q->q -= g[7];               /* (--glyphbatch: q / w hold the clamp rectangle, not numbers) */
+            for (int c = 0; c < 4; c++) {
+                if (g[1 + c] == 0.0f) continue;
+                float cv = (float)q->c[c] - g[1 + c];
+                q->c[c] = (uint8_t)(cv < 0.0f ? 0 : cv > 255.0f ? 255 : cv + 0.5f);
+            }
+        }
+        cnt_mscomp_tris++;
+        any = 1;
+    }
+    if (any) cnt_mscomp_draws++;
+    return any;
 }
 
 void be_draw(const BeDraw *d, const Vtx *v, int n)
@@ -4007,9 +4182,14 @@ void be_stats(void)
     }
     if (ff12_gpu_msaa) {
         LOG("GPU --msaa %d: %llu multisampled scenes of %llu; their draws reading the target %llu (must stay 0), shuffles %llu, "
-            "DATE draws without the test %llu\n",
+            "DATE draws without the test %llu; --msaavp %d: draws carried past the left / top edge %llu (%llu triangles), "
+            "attributes taken back %llu (%llu triangles); cost census: draws scanned %llu (%llu vertices), copied %llu KB, "
+            "walked %llu (%llu triangles)\n",
             ff12_gpu_msaa, (unsigned long long)cnt_ms_scenes, (unsigned long long)cnt_scenes, (unsigned long long)cnt_ms_rd,
-            (unsigned long long)cnt_ms_shuf, (unsigned long long)cnt_ms_date);
+            (unsigned long long)cnt_ms_shuf, (unsigned long long)cnt_ms_date, ff12_msaavp, (unsigned long long)cnt_msext_draws,
+            (unsigned long long)cnt_msext_tris, (unsigned long long)cnt_mscomp_draws, (unsigned long long)cnt_mscomp_tris,
+            (unsigned long long)cnt_msv_scan, (unsigned long long)cnt_msv_scanv, (unsigned long long)(cnt_msv_copyb >> 10),
+            (unsigned long long)cnt_msv_walk, (unsigned long long)cnt_msv_walkt);
     }
     LOG("GPU texture writes: %llu KB in %llu ms; busy textures given new memory: %llu KB of the old contents copied in %llu ms (from a copy in main memory "
         "%llu times; copies made %llu, %u KB now)\n",

@@ -33,6 +33,7 @@
 #include <stdio.h>
 #include <malloc.h>
 #include <psp2/avplayer.h>
+#include <psp2/gxm.h>
 #include <psp2/audioout.h>
 #include <psp2/sysmodule.h>
 #include <psp2/io/stat.h>
@@ -63,6 +64,67 @@ int ff12_fmv_alloc = 2;                            /* --fmvalloc N: 2 as 1, and 
 int ff12_fmv_kill;                                 /* --fmvkill N (test): at the N-th video frame of a movie the
                                                       watchdog takes the player for dead once (the reopen path) */
 int ff12_fmv_prio = 0xA0;                          /* --fmvprio P: the player's base priority (its threads ran at 185) */
+/* --fmvhold N (default 1; bug 1118-4, 2026-11-18): each decoded frame is copied (sceGxmTransferCopy, finished at once)
+   into one of FMV_COPIES buffers of ours, and the game's draws sample the copy, never the decoder's memory. The
+   player hands the frame before back to its decoder at sceAvPlayerGetVideoData, and with its output queue full it
+   decodes into it at once: draws still queued on the GPU then sampled a frame being overwritten - blocks of a later
+   picture in the part of the screen the GPU draws last (the bottom right quarter, its last macrotile; the tester's
+   intro movie, device shots 1118 fix1118b_fmv_vp0 f640; more often with --msaa 4, whose scenes finish later). A copy
+   is written again only when the GPU is done with it (else waited for: counted). 0: the decoder's frame (as before) */
+int ff12_fmv_hold = 1;
+#define FMV_COPIES 3
+static struct { BeTex *t; void *mem; SceUID uid; uint32_t sz; } ycp[FMV_COPIES];
+static int ycp_k;
+static unsigned n_copy, n_copy_wait, n_copy_fail;
+static unsigned n_race;                            /* frames handed back to the decoder while a GPU scene not finished
+                                                      could still sample them (--fmvhold 0: the bug's condition; 1: the
+                                                      draws sample our copies, so never) */
+static void *frame_block(unsigned type, uint32_t sz, uint32_t al, SceUID *uid);
+BeTex *be_tex_yuv(BeTex *t, void *mem, int w, int h, int sel);
+void be_tex_idle(const BeTex *t);
+int be_tex_busy(const BeTex *t);
+static void TLOG(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void ycp_free(void)                         /* (the GPU done with every copy first) */
+{
+    for (int k = 0; k < FMV_COPIES; k++) {
+        if (ycp[k].t) be_tex_idle(ycp[k].t);
+        if (ycp[k].mem) { sceGxmUnmapMemory(ycp[k].mem); sceKernelFreeMemBlock(ycp[k].uid); }
+        ycp[k].mem = NULL; ycp[k].sz = 0;
+    }
+}
+/* the decoder's frame (YUV 4:2:0, two planes: w x h luma, w x h / 2 chroma, stride w) as a copy of ours; NULL: none */
+static BeTex *ycp_take(const void *src, int w, int h, int sel)
+{
+    uint32_t sz = (uint32_t)w * (uint32_t)h * 3u / 2u, bsz = (sz + (256u << 10) - 1) & ~((256u << 10) - 1);
+    if (w & 3) return NULL;
+    int k = (ycp_k + 1) % FMV_COPIES;
+    if (ycp[k].mem && ycp[k].sz < bsz) {
+        if (ycp[k].t) be_tex_idle(ycp[k].t);
+        sceGxmUnmapMemory(ycp[k].mem); sceKernelFreeMemBlock(ycp[k].uid); ycp[k].mem = NULL; ycp[k].sz = 0;
+    }
+    if (!ycp[k].mem) {
+        static const unsigned types[2] = {SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW, SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_PHYCONT_NC_RW};
+        for (int j = 0; j < 2 && !ycp[k].mem; j++) {
+            uint32_t b = j ? (sz + (1u << 20) - 1) & ~((1u << 20) - 1) : bsz;
+            ycp[k].mem = frame_block(types[j], b, j ? 1u << 20 : 256u << 10, &ycp[k].uid);
+            if (ycp[k].mem) ycp[k].sz = b;
+        }
+        if (!ycp[k].mem) { n_copy_fail++; return NULL; }
+    }
+    if (ycp[k].t && be_tex_busy(ycp[k].t)) { n_copy_wait++; be_tex_idle(ycp[k].t); }   /* (the GPU may still read it) */
+    int e = sceGxmTransferCopy((uint32_t)w / 4u, (uint32_t)h * 3u / 2u, 0, 0, SCE_GXM_TRANSFER_COLORKEY_NONE,
+                               SCE_GXM_TRANSFER_FORMAT_U8U8U8U8_ABGR, SCE_GXM_TRANSFER_LINEAR, src, 0, 0, w,
+                               SCE_GXM_TRANSFER_FORMAT_U8U8U8U8_ABGR, SCE_GXM_TRANSFER_LINEAR, ycp[k].mem, 0, 0, w,
+                               NULL, 0, NULL);
+    if (e < 0) { if (n_copy_fail++ < 4) TLOG("FMV: sceGxmTransferCopy %08x: copied by the CPU\n", (unsigned)e); memcpy(ycp[k].mem, src, sz); }
+    else sceGxmTransferFinish();
+    BeTex *t = be_tex_yuv(ycp[k].t, ycp[k].mem, w, h, sel);
+    if (!t) return NULL;
+    ycp[k].t = t;
+    ycp_k = k;
+    n_copy++;
+    return t;
+}
 int ff12_fmv_aud = 1;                              /* --fmvaud N (test): 0 the audio thread never takes the player's audio */
 int ff12_fmv_as;                                   /* --fmvas T (test): every movie plays mov_T.mp4 instead of its own */
 int ff12_fmv_go = 2;                               /* --fmvgo N: 1 the player opens at the game's first picture of the
@@ -595,6 +657,7 @@ static void fmv_close(const char *why)
     if (pl) {
         aud_set(0);                               /* (the audio thread no longer reads the player) */
         if (ytex) be_tex_idle(ytex);               /* (the GPU done with the decoder's frames before they go) */
+        ycp_free();                                /* (--fmvhold's copies too) */
         th_status("close");
         sceAvPlayerClose(pl);
         pl = 0;
@@ -609,11 +672,12 @@ static void fmv_close(const char *why)
                 (unsigned)cur_trailer, (unsigned long long)fr_movie);
         }
         LOG("FMV f%llu: mov_%u stopped (%s) after %llu game frames: %llu frames decoded, %llu draws, audio frames %llu, "
-            "stalls %u; "
+            "stalls %u, --fmvhold %d: frames copied %u (waited for the GPU %u, failed %u), decoder frames given back while the GPU "
+            "could still sample them %u; "
             "FMV mem: general heap %u KB (peak %u), blocks %u KB (peak %u), frames %u KB (peak %u); allocations %u + %u "
             "frames, failed %u\n", (unsigned long long)ff12_present_frame, (unsigned)cur_trailer, why,
             (unsigned long long)(ff12_present_frame - req_frame), (unsigned long long)fr_movie, (unsigned long long)dr,
-            (unsigned long long)aud_frames, mv_stall, (unsigned)(m_heap >> 10), (unsigned)(pk_heap >> 10),
+            (unsigned long long)aud_frames, mv_stall, ff12_fmv_hold, n_copy, n_copy_wait, n_copy_fail, n_race, (unsigned)(m_heap >> 10), (unsigned)(pk_heap >> 10),
             (unsigned)(m_blk >> 10), (unsigned)(pk_blk >> 10), (unsigned)(m_frame >> 10), (unsigned)(pk_frame >> 10),
             n_gen, n_frame, n_fail);
         hle_vita_mem_log("FMV player closed");
@@ -712,7 +776,8 @@ static void fmv_status(const char *what)
     uint64_t now = sceKernelGetProcessTimeWide();
     LOG("FMV %s f%llu: mov_%u t %llu ms (frame %llu of %llu), active %d; draws %llu; video %llu, audio %llu (last %llu ms ago; pulls %u, "
         "empty %u, output max %u us; stamp %llu ms, back %u, step max %u ms, queued %d); "
-        "reads %u, %llu KB, up to %llu KB of %llu, max %llu us, read in progress %llu us, errors %u, short %u; events %u (last %d)\n", what,
+        "reads %u, %llu KB, up to %llu KB of %llu, max %llu us, read in progress %llu us, errors %u, short %u; events %u (last %d); --fmvhold %d: copied %u, "
+        "waits %u, given back while the GPU could sample them %u\n", what,
         (unsigned long long)ff12_present_frame, (unsigned)cur_trailer, (unsigned long long)sceAvPlayerCurrentTime(pl),
         (unsigned long long)last_ts, (unsigned long long)dur_ms, (int)sceAvPlayerIsActive(pl),
         (unsigned long long)(ff12_mov_draws - draws0), (unsigned long long)fr_movie, (unsigned long long)aud_frames,
@@ -720,7 +785,7 @@ static void fmv_status(const char *what)
         (unsigned long long)aud_ts_last, aud_ts_back, aud_ts_gap, aq_n, rd_n, (unsigned long long)(rd_bytes >> 10),
         (unsigned long long)(rd_end >> 10), (unsigned long long)(rd_size >> 10), (unsigned long long)rd_us_max,
         (unsigned long long)(rd_busy ? now - rd_t0 : 0), rd_err, rd_short,
-        ev_n, (int)ev_last);
+        ev_n, (int)ev_last, ff12_fmv_hold, n_copy, n_copy_wait, n_race);
     aud_calls = aud_empty = aud_out_max = 0;
     th_status(what);
 }
@@ -967,12 +1032,17 @@ void ff12_fmv_present(void)
         }
         if (ff12_fmv_wd > 1) { fmv_reopen(); return; }
     }
+    if (ff12_fmv_hold <= 0 && ytex && be_tex_busy(ytex)) n_race++;   /* (the frame below replaces it: counted) */
     SceAvPlayerFrameInfo fi;
     if (sceAvPlayerGetVideoData(pl, &fi) && fi.pData) {
         int w = (int)fi.details.video.width, h = (int)fi.details.video.height;
-        BeTex *t = w > 0 && h > 0 && w <= 1024 && h <= 1024 ? be_tex_yuv(yt, fi.pData, w, h, ff12_fmv_fmt) : NULL;
+        BeTex *t = NULL;
+        if (w > 0 && h > 0 && w <= 1024 && h <= 1024) {
+            if (ff12_fmv_hold > 0) t = ycp_take(fi.pData, w, h, ff12_fmv_fmt);   /* (--fmvhold: our copy) */
+            else if ((t = be_tex_yuv(yt, fi.pData, w, h, ff12_fmv_fmt))) yt = t;
+        }
         if (t) {
-            yt = ytex = t; yw = w; yh = h;
+            ytex = t; yw = w; yh = h;
             if (aud_pl != pl) aud_set(pl);         /* (--fmvaudwait 1: its audio from now on) */
             grace = 0;
             if (!fr_movie) LOG("FMV f%llu: first frame %dx%d (aspect %.3f) at +%llu frames\n",
