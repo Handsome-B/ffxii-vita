@@ -22,6 +22,7 @@
 #include "ff12_gs.h"
 #include "ff12_gpu.h"
 #include "ff12_b2.h"
+#include "ff12_gz.h"
 #include "ff12_icount.h"
 #include "ff12_v1p.h"
 #include "ff12_gsp.h"
@@ -36,6 +37,48 @@ int ff12_b2_live;
 uint32_t ff12_b2_m1_ntex;                          /* --nenv: the native texture (id + 1) of the next kind-1 calls; 0 none */
 static int b2_state = -1;                          /* -1 not read, else the mode (0 off, 1 render mode 1) */
 static int b2_check, b2_stat;
+/* host debug FF12_B4STAT=1 (batch 4 step 0): records and bytes by kind, records whose keys (raw, first, texture) and
+   uniforms equal the previous record's of their kind, kind-4 sub-draws whose palette equals the one before (logged with
+   the report) */
+static int b4_stat;
+/* batch 4 lane B switches (ff12_b2.h) */
+int ff12_partbox = FF12_DEF_PARTBOX, ff12_ringpldw, ff12_r1pldw, ff12_b2hdr = FF12_DEF_B2HDR, ff12_b2pal = FF12_DEF_B2PAL;   /* (Vita defaults since batch 4; --ringpldw stays 0: g5 -3.3 pt) */
+static int b4b_env(const char *n, int *v) { const char *e = getenv(n); if (e) *v = atoi(e); return 0; }
+int ff12_b4b_arg(const char *a, const char *v)
+{
+    if (!strcmp(a, "--partbox")) ff12_partbox = atoi(v);
+    else if (!strcmp(a, "--ringpldw")) ff12_ringpldw = atoi(v);
+    else if (!strcmp(a, "--r1pldw")) ff12_r1pldw = atoi(v);
+    else if (!strcmp(a, "--b2hdr")) ff12_b2hdr = atoi(v);
+    else if (!strcmp(a, "--b2pal")) ff12_b2pal = atoi(v);
+    else return 0;
+    return 1;
+}
+static void b4b_init(void)
+{
+    b4b_env("FF12_PARTBOX", &ff12_partbox);
+    b4b_env("FF12_RINGPLDW", &ff12_ringpldw);
+    b4b_env("FF12_R1PLDW", &ff12_r1pldw);
+    b4b_env("FF12_B2HDR", &ff12_b2hdr);
+    b4b_env("FF12_B2PAL", &ff12_b2pal);
+    if (ff12_ringpldw > 4096) ff12_ringpldw = 4096;
+    if (ff12_r1pldw > 4096) ff12_r1pldw = 4096;
+    ff12_ringpldw &= ~31; ff12_r1pldw &= ~31;
+    LOG("B4B: --partbox %d --ringpldw %d --r1pldw %d --b2hdr %d --b2pal %d\n", ff12_partbox, ff12_ringpldw, ff12_r1pldw,
+        ff12_b2hdr, ff12_b2pal);
+}
+/* --ringpldw: n bytes from s to d (a record in the ring, d + n <= end), 256 at a time, the lines ff12_ringpldw bytes
+   ahead (below end) prepared for writing first */
+static void cpy_pf(uint8_t *d, const void *s, size_t n, const uint8_t *end)
+{
+    const uint8_t *sp = (const uint8_t *)s;
+    for (size_t o = 0; o < n; o += 256) {
+        const uint8_t *a = (const uint8_t *)((uintptr_t)(d + o + (size_t)ff12_ringpldw) & ~(uintptr_t)31);
+        for (int k = 0; k < 8 && a + 32 * k < end; k++) ff12_pldw(a + 32 * k);
+        memcpy(d + o, sp + o, n - o < 256 ? n - o : 256);
+    }
+}
+static uint64_t b4c_rec[6], b4c_bytes[6], b4c_samek[6], b4c_sameku[6], b4c_consk, b4c_pal_sub, b4c_pal_eq, b4c_pal_eqb;
 
 enum { CT32 = 0, CT24 = 1, CT16 = 2, CT16S = 10, T8 = 19, T4 = 20, T8H = 27, T4HL = 36, T4HH = 44,
        Z32 = 48, Z24 = 49, Z16 = 50, Z16S = 58 };
@@ -299,19 +342,42 @@ static uint64_t c_calls5, c_tris5, c_rec5, c_run5;
 static CcSub psub[MAX_CSUB];
 static float ppal[MAX_CPAL];
 static uint32_t pnsub, pnpal;
-static uint64_t c_calls4, c_tris4, c_rec4;
+static uint64_t c_calls4, c_tris4, c_rec4, c_pal_dd;   /* (c_pal_dd: --b2pal's palettes named, not copied) */
 
 static void ext_reset(float *e) { e[0] = e[2] = 1e30f; e[1] = e[3] = -1e30f; }
+
+/* P2: record h against the last record of its kind (key fields as the GS compares them, then the uniforms) */
+static void p2_b2same(const B2Hdr *h)
+{
+    static B2Hdr prev[6];
+    static uint8_t have[6];
+    uint32_t k = h->kind > 5 ? 0 : h->kind;
+    ff12_p2[P2_B2_ALL + k]++;
+    if (have[k]) {
+        const B2Hdr *q = &prev[k];
+        int key = !memcmp(&h->frame, &q->frame, 11 * 8) && !memcmp(h->r0, q->r0, sizeof h->r0) && h->prim_bits == q->prim_bits &&
+                  h->tf == q->tf && h->tf0 == q->tf0 && h->tpad[0] == q->tpad[0] && h->tpad[1] == q->tpad[1];
+        if (key) {
+            ff12_p2[P2_B2_KEY + k]++;
+            if (h->kind != 3 && h->kind != 5 && !memcmp(h->kind == 2 || h->kind == 4 ? (const void *)&h->u2 : (const void *)&h->u,
+                        h->kind == 2 || h->kind == 4 ? (const void *)&q->u2 : (const void *)&q->u,
+                        h->kind == 2 || h->kind == 4 ? sizeof h->u2 : sizeof h->u)) ff12_p2[P2_B2_UNI + k]++;
+        }
+    }
+    prev[k] = *h;
+    have[k] = 1;
+}
 
 static void send(void)
 {
     if (!pb.n) return;
-    V1P_SCOPE(V1P_B2);                             /* (--vif1prof: the record made here, its hand-over NATSUB) */
+    V1P_SCOPE(V1P_B2REC);                          /* (--vif1prof: the record made here, its hand-over NATSUB) */
     uint16_t gsp_was = ff12_gsp_src;               /* (--gsprog: the record is its batch's source's) */
     ff12_gsp_src = pb_gsp;
-    uint32_t nb = pb.kind == 3 ? (uint32_t)((sizeof(B2Hdr) + pnref * sizeof(CenvRef) + pnrun * sizeof(CenvRun) + 15u) & ~15u)
-                : pb.kind == 5 ? (uint32_t)((sizeof(B2Hdr) + pnref * sizeof(CenvRef) + pnrun * sizeof(CenvRunL) + 15u) & ~15u)
-                : pb.kind == 4 ? (uint32_t)((sizeof(B2Hdr) + pnsub * sizeof(CcSub) + pnpal * 4u + 15u) & ~15u)
+    const uint32_t hb = b2_hdr_bytes((uint32_t)pb.kind);   /* (--b2hdr: the fixed part and the kind's uniforms) */
+    uint32_t nb = pb.kind == 3 ? (uint32_t)((hb + pnref * sizeof(CenvRef) + pnrun * sizeof(CenvRun) + 15u) & ~15u)
+                : pb.kind == 5 ? (uint32_t)((hb + pnref * sizeof(CenvRef) + pnrun * sizeof(CenvRunL) + 15u) & ~15u)
+                : pb.kind == 4 ? (uint32_t)((hb + pnsub * sizeof(CcSub) + pnpal * 4u + 15u) & ~15u)
                                : b2_rec_bytes((uint32_t)pb.kind, pb.nsoft, pb.nv, pb.ni);
     uint8_t *rb = NULL;                            /* --vif1fast (V1F_B2R): the record made in the GS ring itself */
     if (ff12_gs_fwd && ff12_gsq_b2_begin && ff12_v1f(V1F_B2R)) rb = ff12_gsq_b2_begin(nb);
@@ -322,8 +388,23 @@ static void send(void)
         if (!rec_buf) { LOG("B2: no memory for a record (%u bytes)\n", nb); abort(); }
     }
     if (!rb) rb = rec_buf;
+    if (__builtin_expect(b4_stat, 0) && pb.kind >= 1 && pb.kind <= 5) {   /* (FF12_B4STAT) */
+        static BKey lkr[6], lkr0[6];
+        static uint32_t lnt[6];
+        static BeNative lu[6];
+        static BeNative2 lu2[6];
+        static int lkind;
+        int kd = pb.kind, k2u = kd == 2 || kd == 4;
+        b4c_rec[kd]++; b4c_bytes[kd] += nb;
+        int sk = !memcmp(&lkr[kd], &pb.kr, sizeof pb.kr) && !memcmp(&lkr0[kd], &pb.kr0, sizeof pb.kr0) && lnt[kd] == pb.ntex;
+        int su = k2u ? !memcmp(&lu2[kd], &pb.u2, sizeof pb.u2) : !memcmp(&lu[kd], kd == 3 || kd == 5 ? &pu0 : &pb.u, sizeof pb.u);
+        b4c_samek[kd] += (uint64_t)sk; b4c_sameku[kd] += (uint64_t)(sk && su); b4c_consk += (uint64_t)(sk && lkind == kd);
+        lkr[kd] = pb.kr; lkr0[kd] = pb.kr0; lnt[kd] = pb.ntex; lkind = kd;
+        if (k2u) lu2[kd] = pb.u2; else lu[kd] = kd == 3 || kd == 5 ? pu0 : pb.u;
+    }
     B2Hdr *h = (B2Hdr *)rb;
-    memset(h, 0, sizeof *h);
+    if (!ff12_b2hdr) memset(h, 0, sizeof *h);
+    else { h->pad[0] = h->pad[1] = h->pad[2] = 0; }   /* (--b2hdr: every other field of the fixed part is set below) */
     h->frame = pb.kr.frame; h->zbuf = pb.kr.zbuf; h->test = pb.kr.test; h->alpha = pb.kr.alpha;
     h->scissor = pb.kr.scissor; h->fba = pb.kr.fba; h->pabe = pb.kr.pabe; h->colclamp = pb.kr.colclamp;
     h->tex0 = pb.kr.tex0; h->clamp = pb.kr.clamp; h->texa = pb.kr.texa;
@@ -340,9 +421,15 @@ static void send(void)
     memcpy(h->ext, pb.ext, sizeof h->ext);
     h->kind = (uint32_t)pb.kind;
     if (pb.kind == 1) h->pad[1] = pb.ntex;      /* (--nenv: kind 1 with a native texture) */
-    if (pb.kind == 2 || pb.kind == 4) { h->u2 = pb.u2; h->pad[2] = pb.ntex; }   /* (--nchartex: kinds 2 / 4) */
+    if (pb.kind == 2 || pb.kind == 4) {            /* (--nchartex: kinds 2 / 4) */
+        if (ff12_b2hdr) memcpy(rb + B2H_FIX, &pb.u2, sizeof pb.u2);   /* (--b2hdr: in u's place) */
+        else h->u2 = pb.u2;
+        h->pad[2] = pb.ntex;
+    }
     else h->u = pb.u;
-    uint8_t *p = rb + sizeof *h;
+    if (__builtin_expect(ff12_p2cnt, 0) && !ff12_b2hdr) p2_b2same(h);   /* (P2 reads a whole 704-byte header: not with --b2hdr) */
+    uint8_t *p = rb + hb;
+    const int pf = ff12_ringpldw > 0 && rb != rec_buf;   /* (--ringpldw: the payload copied with PLDW ahead) */
     if (pb.kind == 5) {                            /* (--envgpu, kind 5: the refs, the runs; nsoft 0) */
         h->pad[0] = pnref;
         h->pad[1] = pb.ntex;
@@ -368,14 +455,20 @@ static void send(void)
         h->pad[0] = pnsub;
         h->pad[1] = pnpal;
         memcpy(p, psub, pnsub * sizeof(CcSub)); p += pnsub * sizeof(CcSub);
-        memcpy(p, ppal, pnpal * 4u); p += pnpal * 4u;
+        if (pf) cpy_pf(p, ppal, pnpal * 4u, rb + nb); else memcpy(p, ppal, pnpal * 4u);
+        p += pnpal * 4u;
         memset(p, 0, (size_t)(rb + nb - p));
         pnsub = pnpal = 0;
         c_rec4++;
     } else {
         memcpy(p, psoft, pb.nsoft * sizeof(B2Soft)); p += pb.nsoft * sizeof(B2Soft);
-        memcpy(p, pv, pb.nv * b2_vtx_bytes((uint32_t)pb.kind)); p += pb.nv * b2_vtx_bytes((uint32_t)pb.kind);
-        memcpy(p, pidx, pb.ni * 2u);
+        if (pf) {
+            cpy_pf(p, pv, pb.nv * b2_vtx_bytes((uint32_t)pb.kind), rb + nb); p += pb.nv * b2_vtx_bytes((uint32_t)pb.kind);
+            cpy_pf(p, pidx, pb.ni * 2u, rb + nb);
+        } else {
+            memcpy(p, pv, pb.nv * b2_vtx_bytes((uint32_t)pb.kind)); p += pb.nv * b2_vtx_bytes((uint32_t)pb.kind);
+            memcpy(p, pidx, pb.ni * 2u);
+        }
         c_batches++;
         c_verts += pb.nv;
     }
@@ -436,6 +529,8 @@ int ff12_b2_init(void)
     b2_state = m <= 0 ? 0 : m >= 2 ? 2 : 1;
     b2_check = getenv("FF12_B2CHECK") != NULL;
     b2_stat = getenv("FF12_B2STAT") != NULL;
+    b4_stat = getenv("FF12_B4STAT") != NULL;
+    b4b_init();
     if (b2_state) {
         LOG("B2: --b2 %d: render mode 1%s drawn from the VIF1 side's batch records\n", m,
             b2_state >= 2 ? " and render mode 2" : "");
@@ -894,14 +989,31 @@ void ff12_b2_char(uint64_t prim, const BeNative2 *u0, uint32_t id, const float *
     }
     pb.kr = kr;
     pb.last_prim = prim;
+    if (__builtin_expect(b4_stat, 0)) {           /* (FF12_B4STAT: the palette the sub-draw before had) */
+        b4c_pal_sub++;
+        if (pnsub && (psub[pnsub - 1].nmat & 0xFF) == (uint32_t)nmat && !memcmp(ppal + psub[pnsub - 1].pal, pal, 64u * (uint32_t)nmat)) {
+            b4c_pal_eq++; b4c_pal_eqb += 64u * (uint32_t)nmat;
+        }
+    }
     CcSub *sb = &psub[pnsub++];
     sb->id = id; sb->nmat = (uint32_t)nmat | (uint32_t)cull << 8; sb->pal = pnpal; sb->ni = ni;
     memcpy(sb->skin, skin, sizeof sb->skin);
     if (clip) memcpy(sb->clip, clip, sizeof sb->clip);
     else memset(sb->clip, 0, sizeof sb->clip);
     if (ff12_ncdrop_opt == 2 && clip) { sb->clip[0] = u.xf[0] + 256.0f; sb->clip[3] = 1.0f; }   /* (--ncdrop 2: the test) */
-    memcpy(ppal + pnpal, pal, 64u * (uint32_t)nmat);
-    pnpal += 16u * (uint32_t)nmat;
+    if (__builtin_expect(ff12_p2cnt, 0) && pnsub > 1) {   /* (P2: equal neighbour palettes) */
+        const CcSub *pv = &psub[pnsub - 2];
+        ff12_p2[P2_B3_ALL]++;
+        ff12_p2[P2_B3_EQ] += (pv->nmat & 255u) == (uint32_t)nmat && !memcmp(ppal + pv->pal, pal, 64u * (uint32_t)nmat);
+    }
+    if (ff12_b2pal > 0 && pnsub > 1 && (psub[pnsub - 2].nmat & 0xFF) == (uint32_t)nmat &&
+        !memcmp(ppal + psub[pnsub - 2].pal, pal, 64u * (uint32_t)nmat)) {
+        sb->pal = psub[pnsub - 2].pal;             /* (--b2pal: the one before's palette, the same floats) */
+        c_pal_dd++;
+    } else {
+        memcpy(ppal + pnpal, pal, 64u * (uint32_t)nmat);
+        pnpal += 16u * (uint32_t)nmat;
+    }
     pb.nv += nv;
     pb.ni += ni;
     pb.ntri += ni / 3;
@@ -1084,12 +1196,22 @@ void ff12_b2_report(void)
         LOG("B2 f%llu: --envgpu (kind 5): %llu lit items, %llu triangles in %llu records (%llu runs)\n", (unsigned long long)hle_frame,
             (unsigned long long)c_calls5, (unsigned long long)c_tris5, (unsigned long long)c_rec5, (unsigned long long)c_run5);
     if (c_calls4)
-        LOG("B2 f%llu: --cchar (kind 4): %llu chunk passes, %llu triangles in %llu records\n", (unsigned long long)hle_frame,
-            (unsigned long long)c_calls4, (unsigned long long)c_tris4, (unsigned long long)c_rec4);
+        LOG("B2 f%llu: --cchar (kind 4): %llu chunk passes, %llu triangles in %llu records; --b2pal %d: palettes named %llu\n", (unsigned long long)hle_frame,
+            (unsigned long long)c_calls4, (unsigned long long)c_tris4, (unsigned long long)c_rec4, ff12_b2pal, (unsigned long long)c_pal_dd);
     LOG("B2 f%llu: GIF packets register-only %llu (%llu qw), others %llu (%llu qw); PATH1 kicks register-only %llu, "
         "others %llu\n", (unsigned long long)hle_frame, (unsigned long long)c_pk[0][1], (unsigned long long)c_pk_qw[0][1],
         (unsigned long long)c_pk[0][0], (unsigned long long)c_pk_qw[0][0], (unsigned long long)c_pk[1][1],
         (unsigned long long)c_pk[1][0]);
+    if (b4_stat) {
+        char l[640];
+        int o = snprintf(l, sizeof l, "B4STAT f%llu: header %u bytes; records / KB / same keys / same keys+uniforms by kind:",
+                         (unsigned long long)hle_frame, (unsigned)sizeof(B2Hdr));
+        for (int k = 1; k <= 5 && o < (int)sizeof l - 80; k++)
+            o += snprintf(l + o, sizeof l - o, " k%d %llu / %llu / %llu / %llu;", k, (unsigned long long)b4c_rec[k],
+                          (unsigned long long)(b4c_bytes[k] >> 10), (unsigned long long)b4c_samek[k], (unsigned long long)b4c_sameku[k]);
+        LOG("%s same key as the record just before %llu; kind-4 sub-draws %llu, palette = the one before %llu (%llu KB)\n", l,
+            (unsigned long long)b4c_consk, (unsigned long long)b4c_pal_sub, (unsigned long long)b4c_pal_eq, (unsigned long long)(b4c_pal_eqb >> 10));
+    }
     if (b2_check)
         LOG("B2CHECK f%llu: %llu calls checked, %llu with a key differing from the GS model's\n",
             (unsigned long long)hle_frame, (unsigned long long)c_chk, (unsigned long long)c_chk_bad);

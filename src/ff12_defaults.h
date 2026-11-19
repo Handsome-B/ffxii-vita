@@ -62,8 +62,22 @@
 #define FF12_DEF_ROTPF      1     /* --rotpf (batch 3 J5: rotating whole-data checks hash with prefetch; same batch evidence) */
 #define FF12_DEF_B3J8       3     /* --b3j8 (batch 3 J8: bit 0 nchar flag arrays by index list, bit 1 ff12_vu0_note stats scan off; same batch evidence) */
 #define FF12_DEF_BBFAST     1     /* --bbfast (batch 3 K1: billboard products without the dead result clamps; same batch evidence) */
+#define FF12_DEF_HISTOFF    1     /* --histoff (batch 4 M1, 2026-11-19: debug histograms off unless FF12_GPU_HIST; device 3 interleaved rounds main eboot 1119-0456 vs batch4 eboot 1119-0711 all on (work/batch4/m/rounds.txt): g13 f7500-10500 64.9 -> 65.6 %, g9 f9000-13000 52.7 -> 52.8 %, menu board f2460-2600 54.2 -> 56.1 %, g5 f2000-2400 75.3 -> 75.6 %; device shots g13 / g9 / g12 within main's own run-to-run spread (main vs main 15 px); host qc intro/play/fight/zone 21/21 exact all on) */
+#define FF12_DEF_T4PAL16    1     /* --t4pal16 (batch 4 M3: T4 palettes converted for 16 entries; same batch evidence) */
+#define FF12_DEF_K4SLOT     1     /* --k4slot (batch 4 M4: kind-4 states built in place, order array; same batch evidence) */
+#define FF12_DEF_UNXLAZY    1     /* --unxlazy (batch 4 M5: the C3 offset copies only where used; same batch evidence) */
+#define FF12_DEF_TFCENSUS   0     /* --tfcensus (batch 4 M6: 0 = the --texfilt split census (stats) off; same batch evidence) */
+#define FF12_DEF_CLUTFAST2  1     /* --clutfast2 (batch 4 M8: clut_load flushes first and patches in place, one gold range call, stored report frame; same batch evidence) */
+#define FF12_DEF_K2PLACE    1     /* --k2place (batch 4 Q4: kind-2 batches built in the batch room; same batch evidence) */
+#define FF12_DEF_TWTIME     0     /* --twtime (batch 4 Q1: 0 = be_tex_write stats timers off; same batch evidence) */
+#define FF12_DEF_VARMEMO    1     /* --varmemo (batch 4 Q2: variant_of draw-only part memoised; same batch evidence) */
+#define FF12_DEF_PARTBOX    1     /* --partbox (batch 4 M7: kind-3 part-mesh alpha range / box memo; same batch evidence) */
+#define FF12_DEF_B2HDR      1     /* --b2hdr (batch 4 B1: B2 record header = fixed part + its kind's uniforms, no 704-byte memset; same batch evidence) */
+#define FF12_DEF_B2PAL      1     /* --b2pal (batch 4 B3: equal neighbour kind-4 palettes shared; same batch evidence) */
+#define FF12_DEF_RTKIND     0     /* --rtkind (batch 4 R2: 0 = the rt kind bytes stored only under --rtprof; same batch evidence) */
+#define FF12_DEF_GSPF4      1536  /* --gspf4 (batch 4 R4: GS thread prefetch cursor 1536 bytes ahead through a batch; same batch evidence) */
 #endif
-#ifndef HLE_VITA                   /* the host keeps the batch 1-3 switches off (host qc refs unchanged) */
+#ifndef HLE_VITA                   /* the host keeps the batch 1-4 switches off (host qc refs unchanged) */
 #define FF12_DEF_TGWALK0     0
 #define FF12_DEF_TGMEMO      0
 #define FF12_DEF_RTVFAST     0
@@ -96,6 +110,15 @@
 #define FF12_DEF_ROTPF      0
 #define FF12_DEF_B3J8       0
 #define FF12_DEF_BBFAST     0
+#define FF12_DEF_HISTOFF    0
+#define FF12_DEF_T4PAL16    0
+#define FF12_DEF_K4SLOT     0
+#define FF12_DEF_UNXLAZY    0
+#define FF12_DEF_TFCENSUS   1
+#define FF12_DEF_K2PLACE    0
+#define FF12_DEF_PARTBOX    0
+#define FF12_DEF_B2HDR      0
+#define FF12_DEF_B2PAL      0
 #endif
 #define FF12_DEF_GSTHREAD     2    /* --gsthread */
 #define FF12_DEF_LAZYWT       1    /* --lazywt       FF12_LAZYWT */
@@ -462,7 +485,7 @@
 /* --ring2 N FF12_RING2 (ring2 2026-11-06, ff12_gs.c gs_p1c_pack / gs_path1_kick_c, vita/ff12_gfxq.c ff12_gsq_path1): PATH1
    vertex-triple tags travel to the GS thread compact (24 bytes + an ADC byte a vertex instead of 48). Bit 1 on. Exact (qc) */
 #ifdef HLE_VITA
-#define FF12_DEF_RING2        1    /* (ring2 2026-11-06: device g9 fight 3+3 37.7 -> 39.3 %, g7 flat; exact) */
+#define FF12_DEF_RING2        5    /* (batch 4 R1, 2026-11-19: 1 -> 5, ring 2 of 2 MB so the GS reads records from L2; device 3 interleaved rounds main eboot 1119-0456 vs batch4 eboot 1119-0711 all on (work/batch4/m/rounds.txt): g13 f7500-10500 64.9 -> 65.6 %, g9 f9000-13000 52.7 -> 52.8 %, menu board f2460-2600 54.2 -> 56.1 %, g5 f2000-2400 75.3 -> 75.6 %; device shots g13 / g9 / g12 within main's own run-to-run spread (main vs main 15 px); host qc intro/play/fight/zone 21/21 exact all on. ring2 2026-11-06: bit 0, device g9 fight 3+3 37.7 -> 39.3 %, g7 flat; exact) */
 #else
 #define FF12_DEF_RING2        0
 #endif

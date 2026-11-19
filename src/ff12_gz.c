@@ -136,3 +136,44 @@ void ff12_gz_report(void)
     memset(gz_n, 0, sizeof gz_n);
     LOG("%s\n", line);
 }
+
+/* ------------------------------------------------------------------ P2 (batch 4): counters, --p2cnt 1 (ff12_gz.h) */
+int ff12_p2cnt;
+uint64_t ff12_p2[P2_N];
+static struct { uint64_t prog; int path; uint64_t tags, loops; } p2_gd[160];
+static int p2_gdn;
+void ff12_p2_gd(uint64_t prog, int path, uint32_t nloop)
+{
+    int i = 0;
+    for (; i < p2_gdn; i++) if (p2_gd[i].prog == prog && p2_gd[i].path == path) break;
+    if (i == p2_gdn) { if (p2_gdn == 160) return; p2_gd[p2_gdn].prog = prog; p2_gd[p2_gdn].path = path; p2_gdn++; }
+    p2_gd[i].tags++; p2_gd[i].loops += nloop;
+}
+void ff12_p2_report(void)
+{
+    if (!ff12_p2cnt) return;
+    const uint64_t *c = ff12_p2;
+#define PCT(a, b) ((b) ? 100.0 * (double)(a) / (double)(b) : 0.0)
+    LOG("P2 f%llu: M10 whole blocks named %llu, name equal to the one before %llu (%.1f%%); B3 character palettes %llu, equal to "
+        "the previous sub-draw's %llu (%.1f%%)\n", (unsigned long long)hle_frame, (unsigned long long)c[P2_M10_ALL],
+        (unsigned long long)c[P2_M10_EQ], PCT(c[P2_M10_EQ], c[P2_M10_ALL]), (unsigned long long)c[P2_B3_ALL],
+        (unsigned long long)c[P2_B3_EQ], PCT(c[P2_B3_EQ], c[P2_B3_ALL]));
+    char line[600];
+    int o = snprintf(line, sizeof line, "P2 f%llu: B2 records by kind (all / same key / same key and uniforms):", (unsigned long long)hle_frame);
+    for (int k = 1; k <= 5; k++)
+        if (c[P2_B2_ALL + k])
+            o += snprintf(line + o, sizeof line - (size_t)o, " kind %d: %llu / %llu (%.1f%%) / %llu (%.1f%%);", k,
+                          (unsigned long long)c[P2_B2_ALL + k], (unsigned long long)c[P2_B2_KEY + k], PCT(c[P2_B2_KEY + k], c[P2_B2_ALL + k]),
+                          (unsigned long long)c[P2_B2_UNI + k], PCT(c[P2_B2_UNI + k], c[P2_B2_ALL + k]));
+    LOG("%s\n", line);
+    LOG("P2 f%llu: E2 e4g_draw groups %llu (strips in them %llu): ended by ALPHA write %llu, TEST write %llu, other A+D %llu, PRIM / "
+        "context change %llu, ring full %llu, end of record %llu\n", (unsigned long long)hle_frame, (unsigned long long)c[P2_E4_NGRP],
+        (unsigned long long)c[P2_E4_STRIPS], (unsigned long long)c[P2_E4_ALPHA], (unsigned long long)c[P2_E4_TEST],
+        (unsigned long long)c[P2_E4_OTHER], (unsigned long long)c[P2_E4_PRIM], (unsigned long long)c[P2_E4_FULL],
+        (unsigned long long)c[P2_E4_END]);
+    for (int i = 0; i < p2_gdn; i++)
+        LOG("P2 f%llu: E1 A+D loop tags declined by the fast walks: program %llx PATH %d: %llu tags, %llu loops\n",
+            (unsigned long long)hle_frame, (unsigned long long)p2_gd[i].prog, p2_gd[i].path, (unsigned long long)p2_gd[i].tags,
+            (unsigned long long)p2_gd[i].loops);
+#undef PCT
+}

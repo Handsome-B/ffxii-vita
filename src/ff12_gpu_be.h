@@ -222,6 +222,8 @@ void *be_batch_mem(size_t bytes);
 /* the batch in be_batch_mem's room: nv vertices; triangles as ni indices into them (idx NULL: 0, 1, 2, ..., ni = nv);
    u set: native vertices for the native vertex shader */
 void be_draw_batch(const BeDraw *d, const void *v, int nv, const uint16_t *idx, int ni, const BeNative *u);
+/* --k2place: a kind-2 batch (VtxN2, 48 bytes a vertex; room for BATCH_V of them in be_batch_mem's) the same way */
+void be_draw_batch2(const BeDraw *d, const VtxN2 *v, int nv, const uint16_t *idx, int ni, const BeNative2 *u);
 /* the alpha test's second pass (BeDraw.pass2 1..3) can be drawn in the first one, given whether the draw writes depth
    and its colour mask (sceGxm with --onepass 1: the fragment program reads the target's pixel) */
 int be_onepass_ok(int pass2, int zwrite, int cmask);

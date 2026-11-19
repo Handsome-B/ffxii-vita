@@ -21,6 +21,18 @@ void ff12_gz_ic_init(void);
 void ff12_gz_be(int on);                           /* (the back-end's calls: a zone of their own) */
 #endif
 
+/* P2 (batch 4, debug): --p2cnt 1 counts (cumulative; ff12_gz.c prints them every 600 presents and at the end of the run):
+   M10 whole blocks named by an upload / of them equal to the name before; B3 character sub-draw palettes / equal to the
+   previous sub-draw's; B2 batch records by kind / same key (frame..texa, r0, fog, tf) as the previous record of that kind /
+   and the same uniforms too; E2 e4g_draw groups by cause / strips in them; E1 A+D loop tags the fast walks decline, by
+   program and PATH. Off: one predicted branch at each site. */
+enum { P2_M10_ALL, P2_M10_EQ, P2_B3_ALL, P2_B3_EQ, P2_B2_ALL, P2_B2_KEY = P2_B2_ALL + 6, P2_B2_UNI = P2_B2_KEY + 6,
+       P2_E4_ALPHA = P2_B2_UNI + 6, P2_E4_TEST, P2_E4_OTHER, P2_E4_PRIM, P2_E4_FULL, P2_E4_END, P2_E4_STRIPS, P2_E4_NGRP, P2_N };
+extern int ff12_p2cnt;
+extern uint64_t ff12_p2[P2_N];
+void ff12_p2_gd(uint64_t prog, int path, uint32_t nloop);   /* (E1: an A+D loop tag the fast walks decline) */
+void ff12_p2_report(void);
+
 static inline int ff12_gz_enter(int *slot, const char *name)
 {
     if (!ff12_gz_on) return -1;

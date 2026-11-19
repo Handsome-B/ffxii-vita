@@ -50,6 +50,7 @@ void hle_pack_report(void)
     ff12_speedb_report();
     ff12_vif1_report();
     ff12_b2_report();
+    { void ff12_p2_report(void); ff12_p2_report(); }                              /* (batch 4 P2: --p2cnt 1) */
     { void ff12_nat_report(void); ff12_nat_report(); }
     { void ff12_vu0cull_report(void); ff12_vu0cull_report(); }
     { void ff12_ncull_report(void); ff12_ncull_report(); }
@@ -2263,6 +2264,7 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     if (!strcmp(argv[*i], "--charbatch") && *i + 1 < argc) { extern int ff12_charbatch; ff12_charbatch = atoi(argv[++*i]); return 1; }
     /* --charrec N: 1 character (kind 4) batches drawn with the last full flushes' kept states (B2's fast flush with
        several states, a target sampled too); 0 as before (ff12_gpu.c, charrec) */
+    { extern int ff12_b4b_arg(const char *, const char *); if (*i + 1 < argc && ff12_b4b_arg(argv[*i], argv[*i + 1])) { ++*i; return 1; } }   /* (batch 4 lane B switches, ff12_b2.c) */
     { extern int ff12_b3hi_arg(const char *, const char *); if (*i + 1 < argc && ff12_b3hi_arg(argv[*i], argv[*i + 1])) { ++*i; return 1; } }   /* (batch 3 lane HI switches, ff12_uinat.c) */
     { extern int ff12_gpu_b1a_arg(const char *a, const char *v); if (*i + 1 < argc && ff12_gpu_b1a_arg(argv[*i], argv[*i + 1])) { ++*i; return 1; } }   /* (batch 1 lane A, ff12_gpu.c) */
     if (!strcmp(argv[*i], "--mkdefer") && *i + 1 < argc) { extern int ff12_mkdefer; ff12_mkdefer = atoi(argv[++*i]); return 1; }   /* (rthreads, ff12_gpu.c) */
@@ -2286,6 +2288,9 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     if (!strcmp(argv[*i], "--sweepfast") && *i + 1 < argc) { extern int ff12_sweepfast; ff12_sweepfast = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--sweepdbg") && *i + 1 < argc) { extern int ff12_sweepdbg; ff12_sweepdbg = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--gspf") && *i + 1 < argc) { extern int ff12_gspf __attribute__((weak)); if (&ff12_gspf) ff12_gspf = atoi(argv[++*i]); else ++*i; return 1; }
+    if (!strcmp(argv[*i], "--p2cnt") && *i + 1 < argc) { extern int ff12_p2cnt; ff12_p2cnt = atoi(argv[++*i]); return 1; }   /* (batch 4 P2 counters, ff12_gz.c) */
+    if (!strcmp(argv[*i], "--gspf4") && *i + 1 < argc) { extern int ff12_gspf4 __attribute__((weak)); if (&ff12_gspf4) ff12_gspf4 = atoi(argv[++*i]); else ++*i; return 1; }   /* (batch 4 R4, vita/ff12_gfxq.c) */
+    if (!strcmp(argv[*i], "--rtkind") && *i + 1 < argc) { extern int ff12_rtkind __attribute__((weak)); if (&ff12_rtkind) ff12_rtkind = atoi(argv[++*i]); else ++*i; return 1; }   /* (batch 4 R2, vita/ff12_gfxq.c) */
     if (!strcmp(argv[*i], "--sweepq") && *i + 1 < argc) { ff12_sweepq = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--c3diag") && *i + 1 < argc) { extern int ff12_c3diag; ff12_c3diag = atoi(argv[++*i]); return 1; }
     /* --envmip N (default 0): the env's native textures with mip chains (1 point levels, 2 RGBA8 averaged; ff12_gpu.c) */

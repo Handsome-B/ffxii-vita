@@ -592,6 +592,20 @@ static int tf_wbe_log = 20;
    B1 (scene_begin's early return exists), B5 (cull set on change only in cb_draw) and B6 (cb_draw's batch template)
    need no code: see work/SMALL_WINS.md batch 2 lane B. */
 static int b2b_entry = FF12_DEF_BENTRY, b2b_prog = FF12_DEF_BPROG, b2b_uni = FF12_DEF_BUNI;   /* (Vita defaults since batch 2) */
+/* batch 4 lane Q switches (default 0 except --twtime, which is 1 as before; read as plain ints, parsed by ff12_b4q_arg, called from
+   ff12_gpu.c's argument chain):
+   --twtime 0 (Q1): be_tex_write's tw_us / orph_us stats timers (2 process-time calls a write) not taken
+   --varmemo 1 (Q2): variant_of's draw-only part memoised per draw (see the code)
+   --idxroom 1 (Q3): kind 2-5 draws' index copy straight into ring room
+   --k2place 1 (Q4): kind-2 batches built in the back-end's batch room (switch in ff12_gpu.c; be_draw_batch2 here) */
+static int b4q_twtime = FF12_DEF_TWTIME, b4q_varmemo = FF12_DEF_VARMEMO, b4q_idxroom;   /* (Vita defaults since batch 4) */
+int ff12_b4q_arg(const char *a, const char *v)
+{
+    if (!strcmp(a, "--twtime")) { b4q_twtime = atoi(v); return 1; }
+    if (!strcmp(a, "--varmemo")) { b4q_varmemo = atoi(v); return 1; }
+    if (!strcmp(a, "--idxroom")) { b4q_idxroom = atoi(v); return 1; }
+    return 0;
+}
 int ff12_b2b_arg(const char *a, const char *v)
 {
     if (!strcmp(a, "--bentry")) { b2b_entry = atoi(v); return 1; }
@@ -616,7 +630,7 @@ static inline int b2b_tf4_on(void)                 /* (--bentry 1: ff12_tf4_on r
 }
 static inline int mm_enter(void)                   /* (draw_any_'s entry: the memos on only when a switch asks) */
 {
-    if (!((b2b_entry & 2) || (b2b_prog & 1))) return 0;
+    if (!((b2b_entry & 2) || (b2b_prog & 1) || b4q_varmemo > 0)) return 0;
     mm_in++; mm_d = NULL; mm_ok = 0;
     return 1;
 }
@@ -699,13 +713,13 @@ static int rclip_ok(const BeDraw *d)
     return r;
 }
 /* op: 0 none, 1 the back-end's one pass (--onepass), 3 the channel shuffle, 4 a second pass reading the target */
-static uint64_t variant_of(const BeDraw *d, const float *atest, int op, int cmask)
+static uint64_t mm_vb;                             /* --varmemo: variant_base's answer for mm_d (mm_ok bit 2) */
+static uint64_t cnt_b4q[2];                        /* --varmemo: variant_base memo hits / computed */
+/* the part of variant_of that depends on the draw alone (not on atest, op, cmask), after its early returns */
+static uint64_t variant_base(const BeDraw *d)
 {
     uint64_t v = 0;
     int pk = ff12_pinkfb && d->pink;               /* (--pinkfb: a mark from the front end) */
-    if (d->shuf) return V_OP(3);                   /* the channel shuffle in place (nothing else of the state) */
-    if (d->dof) return V_DOF((uint64_t)(d->dof & 3));   /* (--dofrt 2: its shader; no scissor test, no alpha test) */
-    if (d->env && ff12_envdiag == 3) return V_MIN; /* (diagnostic) */
     if (!(d->sx <= 0 && d->sy <= 0 && d->sx + d->sw >= d->rt->w && d->sy + d->sh >= d->rt->h) &&
         !(d->env && ff12_envdiag == 6) && !rclip_ok(d) && !d->scin) v |= V_SC;   /* (--envsc: proven inside) */   /* (--envdiag 6, diagnostic: the env without its
                                                       scissor test; --rclip: the region clip does it) */
@@ -732,16 +746,30 @@ static uint64_t variant_of(const BeDraw *d, const float *atest, int op, int cmas
     int p8x, flx = tf_mode(d, &p8x);
     if (d->atl && (d->rv ? vprog_ra != NULL : vprog_a != NULL) && !(flx == 1 && p8x)) v |= V_ATL;   /* (--glyphbatch 2:
                                                       with V_RV; --texfilt's P8 view of one row: no lookup) */
-    if (atest[0] > 0.5f) {
-        v |= V_ATE | V_ATST((uint32_t)((int)atest[1] & 7));
-        if (atest[3] > 0.5f) v |= V_AINV;
-    }
     if (d->afix < -400.0f && d->afix > -600.0f) v |= V_AFIX(3u);
     else if (d->afix < -1.5f) v |= V_AFIX(1u);
     else if (d->afix >= 0.0f) v |= V_AFIX(2u);
     if (d->date) v |= V_DATE((uint64_t)(d->date & 3));
     if (pk) v |= V_PINK;
     if (d->fog) v |= V_FOG | (d->fog != 2 ? V_FOGV : 0);   /* (--fog: 1 and 3 per vertex, 2 the FOG register) */
+    return v;
+}
+/* op: 0 none, 1 the back-end's one pass (--onepass), 3 the channel shuffle, 4 a second pass reading the target */
+static uint64_t variant_of(const BeDraw *d, const float *atest, int op, int cmask)
+{
+    uint64_t v;
+    if (d->shuf) return V_OP(3);                   /* the channel shuffle in place (nothing else of the state) */
+    if (d->dof) return V_DOF((uint64_t)(d->dof & 3));   /* (--dofrt 2: its shader; no scissor test, no alpha test) */
+    if (d->env && ff12_envdiag == 3) return V_MIN; /* (diagnostic) */
+    if (b4q_varmemo > 0 && mm_chk(d, 4)) { v = mm_vb; cnt_b4q[0]++; }
+    else {
+        v = variant_base(d);
+        if (b4q_varmemo > 0 && mm_in) { mm_vb = v; mm_ok |= 4; cnt_b4q[1]++; }
+    }
+    if (atest[0] > 0.5f) {
+        v |= V_ATE | V_ATST((uint32_t)((int)atest[1] & 7));
+        if (atest[3] > 0.5f) v |= V_AINV;
+    }
     if (op || d->date) {
         if (op == 4) v |= V_P2;
         else if (op) v |= V_OP(d->pass2 == 1 ? 1 : 2);
@@ -1751,7 +1779,7 @@ void be_tex_write(BeTex *t, int x, int y, int w, int h, const void *px)
         void *n = heap_take(&texheap, sz, &c);
         if (n) {
             if (!all) {                            /* a part: the rest as it was (cheaper than a wait for the GPU) */
-                SceInt64 t0 = sceKernelGetProcessTimeWide();
+                SceInt64 t0 = b4q_twtime ? sceKernelGetProcessTimeWide() : 0;
                 if (t->sh) sh_hit++;
                 else if ((t->sh = sh_take(sz, &t->shcls)) != NULL) {
                     memcpy(t->sh, t->mem, sz);
@@ -1759,7 +1787,7 @@ void be_tex_write(BeTex *t, int x, int y, int w, int h, const void *px)
                     sh_new++;
                 }
                 memcpy(n, t->sh ? t->sh : (const uint8_t *)t->mem, sz);
-                orph_us += (uint64_t)(sceKernelGetProcessTimeWide() - t0);
+                if (b4q_twtime) orph_us += (uint64_t)(sceKernelGetProcessTimeWide() - t0);
                 orph_kb += sz >> 10;
             }
             tex_mem_free(t->mem, t->cls, t->ouid, t->use);
@@ -1772,13 +1800,13 @@ void be_tex_write(BeTex *t, int x, int y, int w, int h, const void *px)
     }
     const uint8_t *s = px;
     uint8_t *d = (uint8_t *)t->mem + ((size_t)y * t->stride + x) * bpp;
-    SceInt64 t0 = sceKernelGetProcessTimeWide();
+    SceInt64 t0 = b4q_twtime ? sceKernelGetProcessTimeWide() : 0;
     for (int r = 0; r < h; r++) memcpy(d + (size_t)r * t->stride * bpp, s + (size_t)r * w * bpp, (size_t)w * bpp);
     if (t->sh) {                                   /* the copy follows */
         uint8_t *e = t->sh + ((size_t)y * t->stride + x) * bpp;
         for (int r = 0; r < h; r++) memcpy(e + (size_t)r * t->stride * bpp, s + (size_t)r * w * bpp, (size_t)w * bpp);
     }
-    tw_us += (uint64_t)(sceKernelGetProcessTimeWide() - t0);
+    if (b4q_twtime) tw_us += (uint64_t)(sceKernelGetProcessTimeWide() - t0);
     tw_kb += ((uint64_t)w * h * bpp) >> 10;
 }
 
@@ -1891,6 +1919,7 @@ static uint64_t cnt_rclip_set, cnt_rclip_draws, cnt_hrep;
 static BeZb *szb;
 /* --gspbe 1 (debug, with --gsprog): the back-end's time by part, per source (GSPROG ... back-end lines): where the GS
    thread waits inside sceGxm (a full ring, a scene queue) instead of working */
+uint64_t ff12_gxm_nscenes(void) { return cnt_scenes; }   /* (P1, --rtprof 2: scenes begun) */
 static inline uint64_t bx_t0(void) { return (ff12_gspbe & 1) && ff12_gsp_act ? (uint64_t)sceKernelGetProcessTimeWide() : 0; }
 static void bx_add(int k, uint64_t t0)
 {
@@ -3975,6 +4004,26 @@ void be_draw_batch(const BeDraw *d, const void *v, int nv, const uint16_t *idx, 
     if (u) { if (vprog_n && ni > 0) draw_any(d, v, vb, idx, ni, u, 1); }
     else if (idx) { if (ni > 0) draw_any(d, v, vb, idx, ni > SEQ_N ? SEQ_N : ni, NULL, 1); }
     else draw_any(d, v, vb, NULL, nv > SEQ_N ? SEQ_N : nv, NULL, 1);
+}
+
+/* --k2place: the same for a kind-2 batch (VtxN2 vertices, mode-2 uniforms u) built in be_batch_mem's room */
+void be_draw_batch2(const BeDraw *d, const VtxN2 *v, int nv, const uint16_t *idx, int ni, const BeNative2 *u)
+{
+    size_t vb = (size_t)(nv > 0 ? nv : 0) * sizeof(VtxN2);
+    if (!bm_room || (const uint8_t *)v != bm_room || vb > bm_size) {
+        cnt_bm_copy++;
+        be_draw_native2(d, u, v, nv, idx, ni);
+        return;
+    }
+    ring_v.top = (size_t)(bm_room - arena) + ALIGN(vb, 16);   /* the room's used part stays the GPU's */
+    chunk_ep[ring_v.cur] = ep_cur;
+    bm_room = NULL;
+    bm_size = 0;
+    cnt_bm++;
+    if (!vprog_n2 || nv <= 0 || ni <= 0) return;
+    du2 = u;
+    draw_any(d, v, vb, idx, ni, NULL, 1);
+    du2 = NULL;
 }
 
 /* --fbprobe 3: is --twopass 1's second pass (a fragment program reading the target, no discard) pixel for pixel the

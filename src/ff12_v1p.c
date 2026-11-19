@@ -81,7 +81,7 @@ static const char *const zname[V1P_NFIXED] = {
     "DIRECT to GS side", "PATH3 to GS side", "intake scan", "PATH1 kick to GS side", "native batch submit",
     "B2 record building", "GS ring full: waiting", "vblank / present / store", "mode2 setup", "mode2 skinning",
     "mode2 strip loop", "gfx_do own", "cchar3b record own", "cchar3 replay own", "cchar M1 hooks", "cenv record",
-    "nenv lit lighting", "nenv degenerate tests", "nenv emit", "nenv defines"};
+    "nenv lit lighting", "nenv degenerate tests", "nenv emit", "nenv defines", "B2 record write (send)"};
 #define PMAX 192                                   /* programs per window (more: the rest in one slot) */
 #define ZMAX (V1P_NFIXED + PMAX + 1)
 typedef struct { uint64_t self, incl, n, nat, nat_incl, img; uint32_t addr, prod; uint64_t ev[FF12_PMU_NEV]; } Z;
@@ -115,12 +115,52 @@ extern const char *ff12_gz_name(int slot);
 extern const char *ff12_rt_kind_name(int k);
 extern const char *ff12_bt_stage_name(int s);
 extern int ff12_gfxq_runclk(uint64_t v[6]);
+extern int ff12_gfxq_gsstate(unsigned *status, unsigned *wtype, const char **wname, int *cpu, unsigned *intr, unsigned *tpre);
+/* --rtprof 2 (P1, batch 4): at each sample where the GS thread is not idle, its scheduler state (status, wait type and
+   object) by zone: where the "busy" thread is not on the CPU */
+#define GST_W 12
+static volatile uint32_t rs_gst[4][GZ_MAX], rs_gst_cpu[4], rs_gw_n[GST_W][GZ_MAX];
+static volatile uint32_t rs_gx[2][2], rs_gl[8], rs_gi, rs_gt; static uint32_t rs_pi, rs_pt, rs_rl;   /* (ready x interrupt-since-last-sample; ready run lengths; interrupts, thread preemptions seen) */
+#include <psp2/kernel/threadmgr.h>
+extern SceUID hle_vita_thr_id[16] __attribute__((weak));
+extern int hle_vita_thr_n __attribute__((weak));
+extern const char *hle_vita_thr_name[16] __attribute__((weak));
+static volatile uint32_t rs_pre[17];                /* GS ready samples: the noted thread [i] running on core 2 (16: none of them) */
+static uint32_t rs_gw_ty[GST_W]; static const char *rs_gw_nm[GST_W]; static volatile int rs_gw_k;
 static volatile uint32_t rs_gp[PR_N + 1][RTK], rs_gs[RTK][GZ_MAX], rs_bt[BT_NCLS][BT_N + 2], rs_v1[RTK], rs_v1z[RTK][4], rs_game[4][3], rs_n;
-static uint64_t rs_run0[6];
+static uint64_t rs_run0[6], rs_sc0;
+extern uint64_t ff12_gxm_nscenes(void);
 static void rt_sample(void)
 {
     unsigned k = ff12_rt_gs_kind & (RTK - 1), z = (unsigned)ff12_gz_cur() & (GZ_MAX - 1);
     rs_gs[k][z]++;
+    if (ff12_rtprof >= 2) {                        /* (P1: one thread-info call per sample) */
+        unsigned st, wt, in, tp; const char *wn; int cpu;
+        if (ff12_gfxq_gsstate(&st, &wt, &wn, &cpu, &in, &tp)) {
+            unsigned c = st == 1 ? 0 : st == 2 ? 1 : st == 8 ? 2 : 3;
+            if (rs_pi == ~0u) { rs_pi = in; rs_pt = tp; }   /* (a window's first sample) */
+            unsigned di = in - rs_pi; rs_pi = in; rs_gi += di; rs_gt += tp - rs_pt; rs_pt = tp;
+            rs_gx[c == 1][di > 0]++;
+            if (c == 1 && &hle_vita_thr_n) {        /* (who is on the GS thread's core: the noted threads, each running there?) */
+                int any = 0;
+                for (int i = 0; i < hle_vita_thr_n && i < 16; i++) {
+                    SceKernelThreadInfo ti;
+                    memset(&ti, 0, sizeof ti);
+                    ti.size = sizeof ti;
+                    if (sceKernelGetThreadInfo(hle_vita_thr_id[i], &ti) >= 0 && ti.status == 1 && ti.currentCpuId == 2) { rs_pre[i]++; any = 1; }
+                }
+                if (!any) rs_pre[16]++;
+            }
+            if (c == 1) rs_rl++; else if (rs_rl) { rs_gl[rs_rl < 4 ? rs_rl - 1 : rs_rl < 6 ? 3 : rs_rl < 10 ? 4 : 5]++; rs_rl = 0; }
+            if (k != 31) { rs_gst[c][z]++; rs_gst_cpu[cpu & 3]++; }
+            if (c == 2 && k != 31) {
+                int i = 0;
+                for (; i < rs_gw_k; i++) if (rs_gw_ty[i] == wt && rs_gw_nm[i] == wn) break;
+                if (i == rs_gw_k && i < GST_W) { rs_gw_ty[i] = wt; rs_gw_nm[i] = wn; rs_gw_k = i + 1; }
+                if (i < GST_W) rs_gw_n[i][z]++;
+            }
+        }
+    }
     { unsigned p = ff12_rt_gs_prod; rs_gp[p < PR_N ? p : PR_N][k]++; }
     if (k != 31) rs_bt[ff12_bt_scls & (BT_NCLS - 1)][ff12_bt_sl < BT_N + 2 ? ff12_bt_sl : BT_N + 1]++;
     unsigned v = ff12_rt_v1_kind & (RTK - 1);
@@ -134,8 +174,12 @@ static void rt_sample(void)
 static void rt_open(void)
 {
     memset((void *)rs_gs, 0, sizeof rs_gs); memset((void *)rs_gp, 0, sizeof rs_gp); memset((void *)rs_bt, 0, sizeof rs_bt); memset((void *)rs_v1, 0, sizeof rs_v1);
+    memset((void *)rs_gst, 0, sizeof rs_gst); memset((void *)rs_gst_cpu, 0, sizeof rs_gst_cpu);
+    memset((void *)rs_gx, 0, sizeof rs_gx); memset((void *)rs_gl, 0, sizeof rs_gl); rs_gi = rs_gt = rs_rl = 0; rs_pi = ~0u; memset((void *)rs_pre, 0, sizeof rs_pre);
+    memset((void *)rs_gw_n, 0, sizeof rs_gw_n); rs_gw_k = 0;
     memset((void *)rs_v1z, 0, sizeof rs_v1z); memset((void *)rs_game, 0, sizeof rs_game); rs_n = 0;
     if (!ff12_gfxq_runclk(rs_run0)) memset(rs_run0, 0, sizeof rs_run0);
+    rs_sc0 = ff12_gxm_nscenes();
 }
 static void rt_report(long long from, long long n, uint64_t wall_ns)
 {
@@ -150,6 +194,62 @@ static void rt_report(long long from, long long n, uint64_t wall_ns)
         100.0 * (N - gidle) / N, (N - gidle) * ms_v, 100.0 * (N - v1idle) / N, (N - v1idle) * ms_v,
         (run[0] - rs_run0[0]) / 1e3 / n, (unsigned long long)(run[1] - rs_run0[1]), (unsigned long long)(run[2] - rs_run0[2]),
         (run[3] - rs_run0[3]) / 1e3 / n, (unsigned long long)(run[4] - rs_run0[4]), (unsigned long long)(run[5] - rs_run0[5]));
+    if (ff12_rtprof >= 2) {                        /* P1: the GS thread's busy samples by scheduler state */
+        static const char *const cn2[4] = {"running", "ready (not scheduled)", "waiting", "other"};
+        char l2[1400];
+        int q = snprintf(l2, sizeof l2, "RTPROF f%lld P1 GS busy samples by state (ms/vblank):", from);
+        for (int c = 0; c < 4; c++) {
+            uint64_t t = 0;
+            for (int zz = 0; zz < GZ_MAX; zz++) t += rs_gst[c][zz];
+            q += snprintf(l2 + q, sizeof l2 - (size_t)q, " %s %.3f;", cn2[c], t * ms_v);
+        }
+        q += snprintf(l2 + q, sizeof l2 - (size_t)q, " cpu: %u %u %u %u samples", rs_gst_cpu[0], rs_gst_cpu[1], rs_gst_cpu[2], rs_gst_cpu[3]);
+        LOG("%s\n", l2);
+        {
+            uint64_t rdy = 0, sc = ff12_gxm_nscenes() - rs_sc0;
+            for (int zz = 0; zz < GZ_MAX; zz++) rdy += rs_gst[1][zz];
+            double rdy_ms = rdy * ms_v * (double)n;   /* (ready ms over the window) */
+            LOG("RTPROF f%lld P1 GPU scenes begun %.2f per vblank; GS ready ms per interrupt %.3f, per scene %.3f\n", from,
+                (double)sc / (double)n, rs_gi ? rdy_ms / (double)rs_gi : 0.0, sc ? rdy_ms / (double)sc : 0.0);
+        }
+        LOG("RTPROF f%lld P1 GS thread per sample (all samples, idle too): ready & interrupt since the last sample %u, ready & none %u, "
+            "not ready & interrupt %u, not ready & none %u; interrupts seen %u (%.2f per vblank), thread preemptions %u; ready runs by length "
+            "(samples of ~%.2f ms): 1: %u, 2: %u, 3: %u, 4-5: %u, 6-9: %u, 10+: %u\n", from, rs_gx[1][1], rs_gx[1][0], rs_gx[0][1],
+            rs_gx[0][0], rs_gi, (double)rs_gi / (double)n, rs_gt, wall_ns / 1e6 / (double)N, rs_gl[0], rs_gl[1], rs_gl[2], rs_gl[3], rs_gl[4], rs_gl[5]);
+        if (&hle_vita_thr_n) {
+            q = snprintf(l2, sizeof l2, "RTPROF f%lld P1 GS ready samples: threads running on core 2 then (samples; %u ready samples; each ~%.2f ms):", from, rs_gx[1][0] + rs_gx[1][1], wall_ns / 1e6 / (double)N);
+            for (int i = 0; i < hle_vita_thr_n && i < 16; i++) if (rs_pre[i]) q += snprintf(l2 + q, sizeof l2 - (size_t)q, " %s %u;", hle_vita_thr_name[i], rs_pre[i]);
+            q += snprintf(l2 + q, sizeof l2 - (size_t)q, " none of them %u", rs_pre[16]);
+            LOG("%s\n", l2);
+        }
+        for (int c = 1; c < 4; c++) {              /* not running: by zone */
+            uint64_t t = 0, zt[GZ_MAX];
+            for (int zz = 0; zz < GZ_MAX; zz++) t += (zt[zz] = rs_gst[c][zz]);
+            if (!t) continue;
+            q = snprintf(l2, sizeof l2, "RTPROF f%lld P1 %s by zone (ms/vblank):", from, cn2[c]);
+            for (int r = 0; r < 14; r++) {
+                int b = -1;
+                for (int zz = 0; zz < GZ_MAX; zz++) if (zt[zz] && (b < 0 || zt[zz] > zt[b])) b = zz;
+                if (b < 0) break;
+                q += snprintf(l2 + q, sizeof l2 - (size_t)q, " %s %.3f;", ff12_gz_name(b), zt[b] * ms_v);
+                zt[b] = 0;
+            }
+            LOG("%s\n", l2);
+        }
+        for (int i = 0; i < rs_gw_k && i < GST_W; i++) {
+            uint64_t t = 0, zt[GZ_MAX];
+            for (int zz = 0; zz < GZ_MAX; zz++) t += (zt[zz] = rs_gw_n[i][zz]);
+            q = snprintf(l2, sizeof l2, "RTPROF f%lld P1 waiting type %x on %s %.3f ms/vblank; zones:", from, rs_gw_ty[i], rs_gw_nm[i], t * ms_v);
+            for (int r = 0; r < 8; r++) {
+                int b = -1;
+                for (int zz = 0; zz < GZ_MAX; zz++) if (zt[zz] && (b < 0 || zt[zz] > zt[b])) b = zz;
+                if (b < 0) break;
+                q += snprintf(l2 + q, sizeof l2 - (size_t)q, " %s %.3f;", ff12_gz_name(b), zt[b] * ms_v);
+                zt[b] = 0;
+            }
+            LOG("%s\n", l2);
+        }
+    }
     static const char *const gw[4] = {"working", "present slot", "ring 1 room", "store"};
     static const char *const gs[3] = {"", " / ring wake or --dmaimg wait", " / ring copy"};
     char line[1600];

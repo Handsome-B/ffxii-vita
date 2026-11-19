@@ -57,6 +57,10 @@ extern int ff12_vifjt;
                  bytes in the same order, in one more piece; such a transfer is then captured by reference (pending:
                  no copy into a capture buffer, no ring copy)
    --b3fwin F[:N] P4 (debug) lane F's counters over frames F .. F+N (N default 140): B3FWIN lines at the end */
+/* batch 4 lane M, --clutfast2 1 (M8): clut_load's three cuts - a changing load with a queued batch flushes first and patches the
+   buffer in place (no 4-5 KB stack copies; the old path stays when --gpureint holds entries, gcl_to_cpu writes the buffer),
+   the --gpureint "gold" test is one range call, the 600-frame report tests use a stored window instead of a 64-bit divide */
+int ff12_clutfast2 = -1;
 int ff12_capborrow = -1, ff12_usk1chk = -1, ff12_sighash = -1, ff12_pendslab = -1, ff12_owebits = -1;
 extern int ff12_tmsegs, ff12_tmpart;               /* (ff12_intake.c) */
 long long ff12_b3fwin = -1, ff12_b3fwin_n = 140;
@@ -109,6 +113,7 @@ static const struct { const char *name, *env; int *v; int def; } b1c_sw[] = {
     {"--keyver", "FF12_KEYVER", &ff12_keyver, B1C_D(KEYVER)},
     {"--capborrow", "FF12_CAPBORROW", &ff12_capborrow, 0}, {"--usk1chk", "FF12_USK1CHK", &ff12_usk1chk, B1C_D(USK1CHK)},
     {"--sighash", "FF12_SIGHASH", &ff12_sighash, B1C_D(SIGHASH)},       {"--pendslab", "FF12_PENDSLAB", &ff12_pendslab, B1C_D(PENDSLAB)},
+    {"--clutfast2", "FF12_CLUTFAST2", &ff12_clutfast2, B1C_D(CLUTFAST2)},
     {"--owebits", "FF12_OWEBITS", &ff12_owebits, 0},       {"--tmsegs", "FF12_TMSEGS", &ff12_tmsegs, 0},
     {"--tmpart", "FF12_TMPART", &ff12_tmpart, B1C_D(TMPART)},
 };
@@ -715,6 +720,12 @@ void gs_decode_index(int psm, uint32_t bp, uint32_t bw, int x0, int y0, int w, i
 void gs_clut_rgba(int psm, uint64_t ta, uint32_t *out)
 {
     for (int i = 0; i < 256; i++) out[i] = texel_conv(psm, (uint32_t)i, ta);
+}
+/* --t4pal16: the first n entries only, the rest 0 */
+void gs_clut_rgba_n(int psm, uint64_t ta, uint32_t *out, int n)
+{
+    for (int i = 0; i < n; i++) out[i] = texel_conv(psm, (uint32_t)i, ta);
+    if (n < 256) memset(out + n, 0, (size_t)(256 - n) * sizeof out[0]);
 }
 /* a rectangle of a texture -> RGBA8 rows (out[y * stride + x]); one block address per run of a block row, as the
    IMAGE upload path */
@@ -3465,9 +3476,14 @@ uint64_t gs_cr_st[3];                              /* --clutrep: repeats taken, 
 static int ff12_gpu_clut_gpu_n_(void) { extern int ff12_gpu_clut_gpu_n(void); return ff12_gpu_clut_gpu_n(); }
 static void cr_report(void)
 {
-    static uint64_t said;
-    if (hle_frame / 600 == said) return;
-    said = hle_frame / 600;
+    static uint64_t said, lo;
+    if (ff12_clutfast2 > 0) {                      /* (--clutfast2: the same test against the window said / 600 spans) */
+        if (hle_frame >= lo && hle_frame < lo + 600) return;
+        lo = hle_frame / 600 * 600;
+    } else {
+        if (hle_frame / 600 == said) return;
+        said = hle_frame / 600;
+    }
     LOG("CLUTREP f%llu: repeats taken %llu, refused by the blocks %llu, mismatches %llu\n", (unsigned long long)hle_frame,
         (unsigned long long)gs_cr_st[0], (unsigned long long)gs_cr_st[1], (unsigned long long)gs_cr_st[2]);
 }
@@ -3521,9 +3537,11 @@ static void clut_load(uint64_t tex0)
     const int noread = ff12_lmask >= 1 && csm && !(cpsm == CT32 || cpsm == CT24 || cpsm == CT16 || cpsm == CT16S);
     if (noread) {
         ff12_lmask_noread++;
-        static uint64_t said;
-        if (hle_frame / 600 != said) {
-            said = hle_frame / 600;
+        static uint64_t said, lo;
+        int due;
+        if (ff12_clutfast2 > 0) { due = !(hle_frame >= lo && hle_frame < lo + 600); if (due) lo = hle_frame / 600 * 600; }
+        else { due = hle_frame / 600 != said; if (due) said = hle_frame / 600; }
+        if (due) {
             LOG("LMASK f%llu: CLUT loads that read no memory (CSM2, no colour CPSM) %llu\n", (unsigned long long)hle_frame,
                 (unsigned long long)ff12_lmask_noread);
         }
@@ -3723,7 +3741,11 @@ have:;
     int gold = 0;                                    /* --gpureint: entries of this load the GPU held (placeholders) */
     extern int ff12_gpu_clut_gpu(int e);
     extern int ff12_gpu_clut_gpu_n(void);
-    if (reint && ff12_gpu_clut_gpu_n()) for (int i = 0; i < n && !gold; i++) gold = ff12_gpu_clut_gpu(base + i);
+    extern int ff12_gpu_clut_gpu_any(int base, int n);
+    if (reint && ff12_gpu_clut_gpu_n()) {
+        if (ff12_clutfast2 > 0) gold = ff12_gpu_clut_gpu_any(base, n);
+        else for (int i = 0; i < n && !gold; i++) gold = ff12_gpu_clut_gpu(base + i);
+    }
     const int clf = ff12_clutfast > 0 && ckey && !gpu && !gold;   /* (--clutfast: a load it may know) */
     int known = 0, same;
     if (clf)
@@ -3758,7 +3780,11 @@ have:;
     if (!same) {
         extern void ff12_gpu_flush_r(int why);
         extern int ff12_gpu_pending_clut(void);
-        if (pend && ff12_gpu_pending_clut()) {       /* (--keynorm 1: a batch without a CLUT stays) */
+        if (pend && ff12_gpu_pending_clut() && ff12_clutfast2 > 0 && !(reint && ff12_gpu_clut_gpu_n())) {
+            ff12_gpu_flush_r(2);                     /* (--clutfast2: the draws first with the old buffer, then the entries in place) */
+            memcpy(gs_clut + b0, src, (size_t)n * sizeof src[0]);
+            memset(gs_clut16 + b0, f16, (size_t)n);
+        } else if (pend && ff12_gpu_pending_clut()) {       /* (--keynorm 1: a batch without a CLUT stays) */
             uint32_t nc[256];                        /* the buffer as it is now with this load's entries (the flush */
             uint8_t nc16[256];                       /* draws with the old one) */
             memcpy(nc, gs_clut, sizeof nc);
@@ -4811,7 +4837,7 @@ void gs_b2_native(const void *rec)
     vn = 0;
     if (!ff12_gpu_on || !(h->kind == 2 ? ff12_gpu_native2_ok() : h->kind == 4 ? ff12_gpu_char_ok() : ff12_gpu_native_ok())) return;
     GZ_SCOPE(b2draw);
-    const uint8_t *p = (const uint8_t *)rec + sizeof *h;
+    const uint8_t *p = (const uint8_t *)rec + b2_hdr_bytes(h->kind);   /* (--b2hdr: the kind's header) */
     if (h->kind == 3 || h->kind == 4) { ff12_gpu_b2_native(h, NULL, p, NULL); gs_stats[0] += h->ntri; return; }   /* (--cenv:
                                                       refs; --cchar: sub-draws) */
     const B2Soft *s = (const B2Soft *)p;
@@ -4835,6 +4861,7 @@ static uint32_t e4g_prim;
 static void e4g_draw(void)
 {
     if (!e4g_ns) return;
+    if (__builtin_expect(ff12_p2cnt, 0)) { ff12_p2[P2_E4_NGRP]++; ff12_p2[P2_E4_STRIPS] += (uint64_t)e4g_ns; }   /* (P2) */
     if (ff12_gpu_on) {
         PZ_SCOPE(gsdraw);
         ff12_gpu_e4(e4g_prim, e4g_ctxt, e4g_ns, e4g_sv, e4g_snv, e4g_sa);
@@ -4876,7 +4903,14 @@ void gs_e4_rec(const void *rec)
             p += 16u * x->n;
             int same = 1;
             for (int j = 0; j < x->n && same; j++) same = e4g_same(pr[2 * j], pr[2 * j + 1]);
-            if (!same) e4g_draw();
+            if (!same) {
+                if (__builtin_expect(ff12_p2cnt, 0) && e4g_ns) {   /* (P2: by the first register that changed) */
+                    int c = P2_E4_OTHER;
+                    for (int j = 0; j < x->n; j++) if (!e4g_same(pr[2 * j], pr[2 * j + 1])) { c = pr[2 * j] == 0x42 || pr[2 * j] == 0x43 ? P2_E4_ALPHA : pr[2 * j] == 0x47 || pr[2 * j] == 0x48 ? P2_E4_TEST : P2_E4_OTHER; break; }
+                    ff12_p2[c]++;
+                }
+                e4g_draw();
+            }
             for (int j = 0; j < x->n; j++) reg_write((int)pr[2 * j], pr[2 * j + 1]);
             continue;
         }
@@ -4888,7 +4922,10 @@ void gs_e4_rec(const void *rec)
         int ctxt = (gs_regs.prmodecont & 1) ? (int)((prim >> 9) & 1) : (int)((gs_regs.prmode >> 9) & 1);
         uint32_t type = (uint32_t)prim & 7;
         uint32_t attr = (gs_regs.prmodecont & 1) ? (uint32_t)prim : (((uint32_t)gs_regs.prmode & ~7u) | type);
-        if (e4g_ns && ((attr | type) != e4g_prim || ctxt != e4g_ctxt || e4g_ns == E4G_S || e4g_nv + nv > E4G_V)) e4g_draw();
+        if (e4g_ns && ((attr | type) != e4g_prim || ctxt != e4g_ctxt || e4g_ns == E4G_S || e4g_nv + nv > E4G_V)) {
+            if (__builtin_expect(ff12_p2cnt, 0)) ff12_p2[(attr | type) != e4g_prim || ctxt != e4g_ctxt ? P2_E4_PRIM : P2_E4_FULL]++;   /* (P2) */
+            e4g_draw();
+        }
         gs_regs.prim = prim;
         vn = 0;
         if (nv <= 0) continue;
@@ -4954,6 +4991,7 @@ void gs_e4_rec(const void *rec)
         gs_xyz_cur = l->xy;
         gs_z_cur = l->z;
     }
+    if (__builtin_expect(ff12_p2cnt, 0) && e4g_ns) ff12_p2[P2_E4_END]++;   /* (P2) */
     e4g_draw();
     if (ff12_gpu_on) ff12_gpu_e4_end();
 }
@@ -5270,7 +5308,7 @@ static int gif_fast_any(const uint8_t *mem, uint32_t *qw, uint64_t lo, uint64_t 
     for (uint32_t j = 0; j < nreg; j++) {
         rl[j] = (uint8_t)((hi >> (4 * j)) & 15);
         if ((rl[j] == 6 || rl[j] == 7) && texloop_on()) { ntex++; continue; }
-        if (rl[j] < 1 || rl[j] > 5) return 0;
+        if (rl[j] < 1 || rl[j] > 5) { if (__builtin_expect(ff12_p2cnt, 0) && rl[j] == 0xe) ff12_p2_gd(ff12_cur_prog, gif_cur_path, nloop); return 0; }   /* (P2: E1's A+D loops) */
         nxyz += rl[j] >= 4;
     }
     if (!nxyz || nloop * nreg > 1024) return 0;
