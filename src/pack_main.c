@@ -2249,6 +2249,10 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     if (!strcmp(argv[*i], "--flickmon") && *i + 1 < argc) { sscanf(argv[++*i], "%lld:%lld", &fm_f0, &fm_f1); return 1; }
     if (!strcmp(argv[*i], "--shottag") && *i + 1 < argc) { snprintf(shot_tag, sizeof shot_tag, "%s", argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--rclip") && *i + 1 < argc) { extern int ff12_rclip; ff12_rclip = atoi(argv[++*i]); return 1; }
+    /* --msaavp N (default 1): a multisampled scene's viewport on the GS pixel grid (ff12_gpu_gxm.c; 0: the old placement) */
+    if (!strcmp(argv[*i], "--msaavp") && *i + 1 < argc) { extern int ff12_msaavp; ff12_msaavp = atoi(argv[++*i]); return 1; }
+    /* --seamcen N (default 1): MSAA edge pixels' texture coordinates at the centroid (bit 2: colour too; ff12_gpu_gxm.c) */
+    if (!strcmp(argv[*i], "--seamcen") && *i + 1 < argc) { extern int ff12_seamcen; ff12_seamcen = atoi(argv[++*i]); return 1; }
 #endif
     /* --cbdiag 1 (diagnostic): why character records do not join a batch, sub-draws with the same uniforms (ff12_gpu.c) */
     if (!strcmp(argv[*i], "--cbdiag") && *i + 1 < argc) { extern int ff12_cbdiag; ff12_cbdiag = atoi(argv[++*i]); return 1; }

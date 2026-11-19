@@ -32,6 +32,39 @@
 #define ALIGN(x, a) (((x) + ((a) - 1)) & ~((size_t)(a) - 1))
 #define CTX hle_gxm_ctx
 
+/* --seamcen N (default 1; bug 1118, 2026-11-18): the fragment shaders' texture coordinates (v_stq; bit 2: the vertex
+   colour v_col too) interpolated at the covered samples' centroid (Cg semantic TEXCOORDn_CENTROID). In a --msaa scene
+   an edge pixel is shaded once, at its centre, even when the centre lies outside the triangle (only some samples
+   covered): the coordinates were extrapolated past the triangle, and where a texture is mapped up to its edge with the
+   GS's REPEAT the extrapolated coordinate wrapped to the texture's far side - the mirrored face halves, whose seam is
+   the half-face texture's edge, drew a thin dark line down every face (the samples of the seam pixels covered by one
+   half took the far side's texels). The PS2 GS samples pixel centres only, which are always inside. In a 1x scene a
+   pixel is drawn only when its centre is inside, so the centroid is the centre: unchanged. 0: centre interpolation */
+int ff12_seamcen = 1;
+static SceGxmProgram *gxm_compile_seam(const char *src, int fragment, const char *what)
+{
+    static const char *const from[2] = {"v_stq : TEXCOORD1", "v_col : TEXCOORD0"};
+    static const char *const to[2] = {"v_stq : TEXCOORD1_CENTROID", "v_col : TEXCOORD0_CENTROID"};
+    if (!fragment || !(ff12_seamcen & 3)) return hle_gxm_compile(src, fragment, what);
+    size_t n = strlen(src);
+    char *a = malloc(n + 64), *b = malloc(n + 64);
+    if (!a || !b) { free(a); free(b); return hle_gxm_compile(src, fragment, what); }
+    memcpy(a, src, n + 1);
+    for (int k = 0; k < 2; k++) {
+        if (!(ff12_seamcen & (1 << k))) continue;
+        char *p = strstr(a, from[k]);
+        if (!p || strstr(a, to[k])) continue;      /* (one fragment input each; already made over: nothing) */
+        size_t at = (size_t)(p - a), fl = strlen(from[k]), tl = strlen(to[k]);
+        memcpy(b, a, at); memcpy(b + at, to[k], tl); memcpy(b + at + tl, p + fl, n + 1 - at - fl);
+        n += tl - fl;
+        char *t = a; a = b; b = t;
+    }
+    SceGxmProgram *r = hle_gxm_compile(a, fragment, what);
+    free(a); free(b);
+    return r;
+}
+#define hle_gxm_compile gxm_compile_seam           /* (every fragment program of this back-end, made over) */
+
 /* ------------------------------------------------------------------ heaps */
 /* the buddy heap (ff12_buddy.h, shared with the host's simulation); texheap.twoend: --texheap2 (default 1) */
 #include "ff12_buddy.h"
@@ -197,6 +230,20 @@ int ff12_gpu_msaa = FF12_DEF_MSAA;
 static int s_ms;                                   /* the open scene is multisampled */
 static uint64_t cnt_ms_scenes, cnt_ms_rd, cnt_ms_shuf, cnt_ms_date; /* multisampled scenes; their draws reading the target (one pass /
                                                       DATE: framebuffer fetch), shuffles in them */
+/* --msaavp N (default 1; bugfix 2026-11-18): a multisampled scene's viewport moved by -PUT_BIAS (ff12_gpu.c: every vertex
+   is drawn at its GS position + 0.5 - 1/64, so that a 1x pixel centre samples where the GS samples its pixel). With
+   the samples spread over the pixel, that bias put the GS's integer edges on pixel centres: a full-screen quad (the 3D
+   frame's colour layers, fog, clears drawn as sprites) from GS 0 covered only the right / lower half of column 0 and
+   row 0 - the samples outside kept what was there (a light line along the top and left screen edges, tester
+   2026-11-18) - and every edge on an integer GS coordinate became a half-covered pixel. Moved, the GS's integer
+   coordinates are the pixel edges again (axis-aligned quads on them cover all samples alike, as the --msaa note
+   says), the GS's sample point is the pixel's centre - 1/64. 0: the old placement (the A/B switch) */
+int ff12_msaavp = 1;
+static void vp_set(const BeRt *r)
+{
+    float b = s_ms && ff12_msaavp ? -(0.5f - 1.0f / 64.0f) : 0.0f;
+    sceGxmSetViewport(CTX, r->w / 2.0f + b, r->w / 2.0f, r->h / 2.0f + b, r->h / 2.0f, 0.5f, 0.5f);   /* y down, z 0..1 */
+}
 static SceGxmMultisampleMode ms_mode(void)
 {
     return ff12_gpu_msaa >= 4 ? SCE_GXM_MULTISAMPLE_4X : ff12_gpu_msaa >= 2 ? SCE_GXM_MULTISAMPLE_2X : SCE_GXM_MULTISAMPLE_NONE;
@@ -1513,8 +1560,9 @@ int be_init(void)
     }
     texheap.twoend = ff12_texheap2 > 0;
     LOG("GPU: --texheap2 %d (textures heap: small blocks from the bottom, 256 KB and up from the top)\n", ff12_texheap2);
-    if (ff12_gpu_msaa) LOG("GPU: --msaa %d (depth buffers of %dx%d and up multisampled, and the scenes that use them)\n",
-                           ff12_gpu_msaa, MS_MINW, MS_MINH);
+    if (ff12_gpu_msaa) LOG("GPU: --msaa %d (depth buffers of %dx%d and up multisampled, and the scenes that use them; "
+                           "--msaavp %d: their viewport on the GS pixel grid; --seamcen %d: centroid texture coordinates)\n", ff12_gpu_msaa, MS_MINW, MS_MINH,
+                           ff12_msaavp, ff12_seamcen);
     hle_vita_mem_log("GPU back-end ready (vertex arena, heaps)");
     return 1;
 }
@@ -2056,7 +2104,7 @@ static void scene_begin(BeRt *r, BeZb *z)
     srt = r; szb = z;
     cnt_scenes++;
     sceGxmSetDefaultRegionClipAndViewport(CTX, (unsigned)r->w, (unsigned)r->h);
-    sceGxmSetViewport(CTX, r->w / 2.0f, r->w / 2.0f, r->h / 2.0f, r->h / 2.0f, 0.5f, 0.5f);   /* y down, z 0..1 */
+    vp_set(r);                                     /* (--msaavp: a multisampled scene's moved) */
     rc_cur[0] = rc_cur[1] = 0; rc_cur[2] = r->w; rc_cur[3] = r->h;   /* (--rclip: the whole target) */
     sceGxmSetCullMode(CTX, SCE_GXM_CULL_NONE);
     sceGxmSetVertexProgram(CTX, vprog);
@@ -3646,7 +3694,7 @@ void be_draw_native_s(const BeDraw *d, const BeNative *u, const VtxN *v, int nv,
     dr_i32 = 1;
     dr_vp1 = dgn == 4;
     draw_any(d, v, 0, (const uint16_t *)(const void *)idx, ni, u, 2);
-    if (dr_vp_set && srt) sceGxmSetViewport(CTX, srt->w / 2.0f, srt->w / 2.0f, srt->h / 2.0f, srt->h / 2.0f, 0.5f, 0.5f);
+    if (dr_vp_set && srt) vp_set(srt);
     dr_vp1 = dr_vp_set = 0;
     dr_i32 = 0;
     cnt_cs_draws++;
