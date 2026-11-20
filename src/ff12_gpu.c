@@ -13242,6 +13242,26 @@ int ff12_gpu_display_rgb(uint64_t dispfb, uint8_t *rgb, int w, int h)
     return 1;
 }
 
+/* a rectangle (x, y, w, h in display pixels) of the displayed picture as RGB (--autopilot reads the minimap with it:
+   only those pixels are read back; one GPU wait). 0 = no render target for DISPFB */
+int ff12_gpu_display_rect(uint64_t dispfb, int dh, int x, int y, int w, int h, uint8_t *rgb)
+{
+    c3_before_all();                               /* (--c3) */
+    ff12_gs_ev++;                                  /* (B2: GS-side work) */
+    if (!ff12_gpu_on || w <= 0 || h <= 0 || w > 256 || h > 256) return 0;
+    fr_cur = FR_DISPLAY;
+    ff12_gpu_flush();
+    Rt *r = display_rt(dispfb, (int)((dispfb >> 43) & 2047) + dh);
+    if (!r) return 0;
+    int sx = (int)((dispfb >> 32) & 2047) + x, sy = (int)((dispfb >> 43) & 2047) + y;
+    if (sx < 0 || sy < 0 || sx + w > r->w || sy + h > r->h) return 0;
+    static uint32_t px[256 * 256];                 /* (one caller: the present's thread) */
+    lz_flush(r->be);
+    be_rt_read(r->be, sx, sy, w, h, px);
+    for (int i = 0; i < w * h; i++) memcpy(rgb + 3 * i, (const uint8_t *)&px[i], 3);
+    return 1;
+}
+
 #ifndef HLE_VITA
 /* ------------------------------------------------------------------ scene trace (FF12_SCENETRACE, host debug) */
 #undef be_draw

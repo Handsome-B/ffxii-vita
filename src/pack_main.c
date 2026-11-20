@@ -57,6 +57,7 @@ void hle_pack_report(void)
     ff12_cchar3_report();
     { void ff12_uinat_report(void); ff12_uinat_report(); }
     ff12_fb_report();                              /* --loudfb: the fallback counters that moved */
+    { void ff12_ap_report(void); ff12_ap_report(); }   /* (--autopilot) */
 #ifdef HLE_VITA
     { void ff12_fmv_report(void); ff12_fmv_report(); }
 #else
@@ -549,6 +550,12 @@ static int display_tex(uintptr_t *tex, float uv[4])
 #ifdef HLE_VITA
     if (ff12_fmv_opt > 0) ff12_fmv_present();      /* --fmv: the player; the game's movie draws take its newest frame */
     if (shot_n) shot_take(dispfb, W, H);           /* (--shot) */
+    {   /* (--autopilot: a look at the minimap of this present) */
+        extern int ff12_ap_mode;
+        extern uint64_t ff12_present_frame;
+        void ff12_ap_present(uint64_t dispfb, int W, int H, uint64_t frame);
+        if (ff12_ap_mode) ff12_ap_present(dispfb, W, H, ff12_present_frame ? ff12_present_frame : hle_frame);
+    }
     if (fm_f0 >= 0) fm_take(dispfb, W, H);         /* (--flickmon) */
 #endif
     return r;
@@ -994,6 +1001,25 @@ void ff12_frame_block(uint64_t prev, uint64_t frame)
         }
     }
     gs_frame_dump(prev);
+#ifndef HLE_VITA
+    {   /* (--autopilot, host: a look at the minimap of the picture shown now; the Vita looks at its present) */
+        extern int ff12_ap_mode;
+        void ff12_ap_present(uint64_t dispfb, int W, int H, uint64_t frame);
+        if (ff12_ap_mode && ff12_gpu_on) {
+            uint64_t pm = hle_mem_read(NULL, 0x12000000u, 8);
+            uint32_t c2 = (pm & 2) ? 1 : 0;
+            uint64_t df = hle_mem_read(NULL, c2 ? 0x12000090u : 0x12000070u, 8);
+            uint64_t dp = hle_mem_read(NULL, c2 ? 0x120000A0u : 0x12000080u, 8);
+            int W = (int)((df >> 9) & 63) * 64, H = 448;
+            if (dp) {
+                int dw = (int)((dp >> 32) & 4095) + 1, magh = (int)((dp >> 23) & 15) + 1, dh = (int)((dp >> 44) & 2047) + 1;
+                W = dw / magh;
+                H = dh > 600 ? dh / 2 : dh;
+            }
+            ff12_ap_present(df, W, H, hle_frame);
+        }
+    }
+#endif
     {   /* debug: FF12_DISP_TRACE=<first>: per frame, the displayed buffer and its copyright row on the GPU */
         static long long dt = -2;
         if (dt == -2) { const char *e = getenv("FF12_DISP_TRACE"); dt = e ? atoll(e) : -1; }
@@ -2003,6 +2029,7 @@ const char *hle_pack_default_args(void) { return "--paced 1 --aspect 16:9 --snd 
 const char *ff12_kickprof_arg, *ff12_n2prof_arg;   /* --kickprof / --n2prof: FF12_KICKPROF / FF12_N2PROF's values */
 int hle_pack_host_arg(int argc, char **argv, int *i)
 {
+    { extern int ff12_ap_arg(int, char **, int *); if (ff12_ap_arg(argc, argv, i)) return 1; }   /* (--autopilot, ff12_autopilot.c) */
     if (!strcmp(argv[*i], "--vu1prof") && *i + 1 < argc) { ff12_vu1prof_opt = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--rtsync") && *i + 1 < argc) { ff12_gpu_rtsync = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--gpu") && *i + 1 < argc) { ff12_gpu_disable = !atoi(argv[++*i]); return 1; }

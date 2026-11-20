@@ -4594,3 +4594,22 @@ void be_tfbench(void)
     LOG("TFBENCH: done\n");
     hle_plat_log_flush();
 }
+
+/* --autopilot: the GPU memory in one line (AUTOPILOT MEM, with peaks): texture / render-target heaps, fragment
+   programs and variants, the shader patcher's fullest heap (ff12_autopilot.c; the game thread or the present's) */
+int ff12_gxm_ap_mem(char *buf, int n)
+{
+    static unsigned pk_tex, pk_rt;
+    static int pk_fps, pk_pc;
+    unsigned t = (unsigned)(texheap.used >> 10), r = (unsigned)(rtheap.used >> 10);
+    char u[200];
+    int pc = hle_gxm_patcher_usage(u, sizeof u);
+    if (t > pk_tex) pk_tex = t;
+    if (r > pk_rt) pk_rt = r;
+    if (nfps > pk_fps) pk_fps = nfps;
+    if (pc > pk_pc) pk_pc = pc;
+    return snprintf(buf, (size_t)n, "textures %u / %u KB (peak %u), render targets %u / %u KB (peak %u), fragment programs "
+                    "%d (peak %d), variants %d, patcher fullest %d %% (peak %d), refused %u", t,
+                    (unsigned)(texheap.size >> 10), pk_tex, r, (unsigned)(rtheap.size >> 10), pk_rt, nfps, pk_fps, nvars,
+                    pc, pk_pc, nfp_fail);
+}
