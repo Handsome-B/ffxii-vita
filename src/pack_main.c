@@ -2178,6 +2178,7 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     if (!strcmp(argv[*i], "--eeprof") && *i + 1 < argc) { ff12_eep_hz = atoi(argv[++*i]); return 1; }   /* (Vita, ff12_eep.h) */
     if (!strcmp(argv[*i], "--b1d") && *i + 1 < argc) { extern int ff12_b1d; ff12_b1d = atoi(argv[++*i]); return 1; }   /* (batch 1 lane D, ff12_ngrid.c) */
     if (!strcmp(argv[*i], "--ngrid") && *i + 1 < argc) { extern int ff12_ngrid; ff12_ngrid = atoi(argv[++*i]); return 1; }   /* (gthread: ff12_ngrid.c) */
+    { extern int ff12_b5j_arg(int, char **, int *); if (ff12_b5j_arg(argc, argv, i)) return 1; }   /* (batch 5 lane J: --gridfast / --colfast / --ptfast, ff12_ngrid.c) */
     if (!strcmp(argv[*i], "--eespin") && *i + 1 < argc) { extern int ff12_eespin_us; ff12_eespin_us = atoi(argv[++*i]); return 1; }   /* (gthread, Vita: ff12_dmaimg.c) */
     if (!strcmp(argv[*i], "--gsspin") && *i + 1 < argc) { extern int ff12_gsspin_us; ff12_gsspin_us = atoi(argv[++*i]); return 1; }   /* (gthread, Vita: vita/ff12_gfxq.c) */
     if (!strcmp(argv[*i], "--eeproflite") && *i + 1 < argc) { ff12_eep_lite = atoi(argv[++*i]); return 1; }   /* (Vita, ff12_eep.h) */

@@ -165,7 +165,8 @@ const char *ff12_bt_stage_name(int s)              /* (--rtprof's report) */
 {
     static const char *nm[BT_N + 2] = {"head", "rt", "zb", "tex", "state", "be", "mark", "b2fast", "d_entry", "d_scene",
                                        "d_prog", "d_texf", "d_setup", "d_uni", "d_draw", "d_p2", "d_tail", "cal", "texa",
-                                       "texrt", "texget", "texp", "d_sc1", "d_sc2", "d_arena", "(flush head)", "(no flush)"};
+                                       "texrt", "texget", "texp", "d_sc1", "d_sc2", "d_arena", "d_cb", "d_cchar", "d_eb", "d_end",
+                                       "d_ret", "d_out", "d_mscomp", "d_mswr", "(flush head)", "(no flush)"};
     return s >= 0 && s < BT_N + 2 ? nm[s] : "?";
 }
 uint64_t ff12_bt_t, ff12_bt_acc[BT_NCLS][BT_N], ff12_bt_nb[BT_NCLS];
@@ -218,7 +219,8 @@ void ff12_bt_report(void)
         memset(bt_sl, 0, sizeof bt_sl); bt_sl_n = bt_sl_us = 0;
     }
     static const char *nm[BT_N] = {"head", "rt", "zb", "tex", "state", "be", "mark", "b2fast", "d_entry", "d_scene",
-                                   "d_prog", "d_texf", "d_setup", "d_uni", "d_draw", "d_p2", "d_tail", "cal", "texa", "texrt", "texget", "texp", "d_sc1", "d_sc2", "d_arena"};
+                                   "d_prog", "d_texf", "d_setup", "d_uni", "d_draw", "d_p2", "d_tail", "cal", "texa", "texrt", "texget", "texp", "d_sc1", "d_sc2", "d_arena",
+                                   "d_cb", "d_cchar", "d_eb", "d_end", "d_ret", "d_out", "d_mscomp", "d_mswr"};
     static const char *cn[BT_NCLS] = {"gs", "hud", "char", "nat", "gs/b2", "hud/b2", "char/b2", "nat/b2"};
     if (ff12_bt <= 0) return;
     for (int c = 0; c < BT_NCLS; c++) {

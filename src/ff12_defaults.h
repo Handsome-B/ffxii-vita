@@ -76,8 +76,13 @@
 #define FF12_DEF_B2PAL      1     /* --b2pal (batch 4 B3: equal neighbour kind-4 palettes shared; same batch evidence) */
 #define FF12_DEF_RTKIND     0     /* --rtkind (batch 4 R2: 0 = the rt kind bytes stored only under --rtprof; same batch evidence) */
 #define FF12_DEF_GSPF4      1536  /* --gspf4 (batch 4 R4: GS thread prefetch cursor 1536 bytes ahead through a batch; same batch evidence) */
+#define FF12_DEF_GRIDFAST   1     /* --gridfast (batch 5 J1, 2026-11-19: fn_003a8fb0 by hand, lane loads / y-only stores; device 3 interleaved rounds main 934f1f4 vs batch5 (2026-11-19): g13 65.5 -> 66.0 %, g9 52.8 -> 53.3 %, menu board 54.3 -> 57.6 %, g5 75.7 -> 75.8 %, g12 73.8 -> 74.2 % (1 pair); --seamcen 0 shots byte-identical (g13/g9/g12 x4/board/tester x2)) */
+#define FF12_DEF_COLFAST    1     /* --colfast (batch 5 J2: bit 0 = fn_002605d0 native with fn_00260a70 inlined; bit 1 (J3) parked neutral; same batch evidence) */
+#define FF12_DEF_BIGSAME    1     /* --bigsame (batch 5 B1: a whole-texture direct update with unnamed blocks named by its data; same batch evidence) */
+#define FF12_DEF_MSVOWN     1     /* --msvown (batch 6 V1: the HUD batches of a multisampled scene built in the cached bv_own; same batch evidence) */
+#define FF12_DEF_MSVFAST    2     /* --msvfast (batch 6 V2: ms_vp_comp exact fast path; 1 (reciprocal) parked, not exact; same batch evidence) */
 #endif
-#ifndef HLE_VITA                   /* the host keeps the batch 1-4 switches off (host qc refs unchanged) */
+#ifndef HLE_VITA                   /* the host keeps the batch 1-5 switches off (host qc refs unchanged) */
 #define FF12_DEF_TGWALK0     0
 #define FF12_DEF_TGMEMO      0
 #define FF12_DEF_RTVFAST     0
@@ -119,6 +124,9 @@
 #define FF12_DEF_PARTBOX    0
 #define FF12_DEF_B2HDR      0
 #define FF12_DEF_B2PAL      0
+#define FF12_DEF_GRIDFAST   0
+#define FF12_DEF_COLFAST    0
+#define FF12_DEF_BIGSAME    0
 #endif
 #define FF12_DEF_GSTHREAD     2    /* --gsthread */
 #define FF12_DEF_LAZYWT       1    /* --lazywt       FF12_LAZYWT */

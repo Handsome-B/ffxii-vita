@@ -9,7 +9,8 @@
 #include <stdint.h>
 enum { BT_F_HEAD, BT_F_RT, BT_F_ZB, BT_F_TEX, BT_F_STATE, BT_F_BE, BT_F_MARK, BT_F_B2,
        BT_D_ENTRY, BT_D_SCENE, BT_D_PROG, BT_D_TEXF, BT_D_SETUP, BT_D_UNI, BT_D_DRAW, BT_D_P2, BT_D_TAIL, BT_CAL,
-       BT_F_TEXA, BT_F_TEXRT, BT_F_TEXGET, BT_F_TEXP, BT_D_SC1, BT_D_SC2, BT_D_ARENA, BT_N };
+       BT_F_TEXA, BT_F_TEXRT, BT_F_TEXGET, BT_F_TEXP, BT_D_SC1, BT_D_SC2, BT_D_ARENA,
+       BT_D_CB, BT_D_CCH, BT_D_EB, BT_D_END, BT_D_RET, BT_D_OUT, BT_D_MSC, BT_D_MSW, BT_N };   /* (batch 6 G0: draw_any_'s tail split) */
 #define BT_NCLS 8
 extern int ff12_bt, ff12_bt_in, ff12_bt_cls;
 extern uint64_t ff12_bt_t, ff12_bt_acc[BT_NCLS][BT_N], ff12_bt_nb[BT_NCLS];

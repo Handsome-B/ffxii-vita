@@ -46,3 +46,4 @@
 00260ed0    # --ngrid bit 5 (D5)
 00260f48    # --ngrid bit 6 (D5)
 0025f5c0    # --ngrid bit 7 (D5)
+002605d0    # --colfast bit 0 (batch 5 J2, src/ff12_ncol.c; the translated body without it)

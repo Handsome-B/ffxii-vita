@@ -6,6 +6,8 @@
  * (registers and VF lanes in C locals, loop safe points kept) with the cheaper FMAC lane of ff12_ngrid.h. The core's
  * prepare_gen --native (pack.toml [build] natives = lists/natives.txt) routes fn_<addr> to y_nat_<addr> and keeps the
  * translated body as fn_<addr>__ynguest. Without the generated unit the weak bodies below run the translated ones. */
+#include <stdlib.h>
+#include <string.h>
 #include "hle.h"
 #include "ff12_defaults.h"
 #ifndef FF12_DEF_NGRID
@@ -24,16 +26,29 @@ int ff12_ngrid = FF12_DEF_NGRID;                   /* --ngrid N (pack_main.c) */
         if (!once_) { once_ = 1; LOG("NGRID: fn_" #a " native from frame %llu\n", (unsigned long long)hle_frame); } \
         y_ngb_##a(c); \
     }
-NGRID(003a8fb0, 1)
+/* (batch 5 lane J) the same entry with a hand body (on: run, else the generated one) */
+extern int ff12_gridfast, ff12_ptfast, ff12_colfast;
+#define NGRIDH(a, bit, on, run) \
+    void fn_##a##__ynguest(R5900Ctx *c); \
+    void __attribute__((weak)) y_ngb_##a(R5900Ctx *c) { fn_##a##__ynguest(c); } \
+    void run(R5900Ctx *c); \
+    void y_nat_##a(R5900Ctx *c) \
+    { \
+        if (!(ff12_ngrid & (bit))) { fn_##a##__ynguest(c); return; } \
+        static int once_; \
+        if (!once_) { once_ = 1; LOG("NGRID: fn_" #a " native from frame %llu (hand body %d)\n", (unsigned long long)hle_frame, (on) ? 1 : 0); } \
+        if (on) run(c); else y_ngb_##a(c); \
+    }
+NGRIDH(003a8fb0, 1, ff12_gridfast, ff12_gridfast_run)      /* J1 --gridfast */
 NGRID(00260a70, 2)
 /* batch 1 lane D (b1d): more bodies from the same recipe, one bit each (all leaves: nothing they call is changed):
  * bit 2 fn_00288b28 (D2), bit 3 fn_002c7fa8 (D2), bit 4 fn_0039c2e0 (D4), bits 5-7 fn_00260ed0 / fn_00260f48 /
  * fn_0025f5c0 (D5, the collision family; fn_00262808 calls out and is a --natx native already). */
-NGRID(00288b28, 4)
+NGRIDH(00288b28, 4, ff12_ptfast, ff12_ptfast_run)          /* J4 --ptfast */
 NGRID(002c7fa8, 8)
 NGRID(0039c2e0, 16)
 NGRID(00260ed0, 32)
-NGRID(00260f48, 64)
+NGRIDH(00260f48, 64, ff12_colfast & 2, ff12_colfast_0f48)  /* J3 --colfast bit 1 (ff12_ncol.c) */
 NGRID(0025f5c0, 128)
 
 /* ---- batch 1 lane D (b1d): --b1d N (default 0), one bit each --------------------------------------------------------
@@ -179,4 +194,309 @@ HLE_FN(ff12_memset)
         if (n && !b1d_plain(d, n) && n > (1u << 20)) { b1d_guest(c, GUEST_FN(ff12_memset), d, n); return; }
     }
     hle_unbound_memset(c);
+}
+
+/* ---- batch 5 lane J: hand natives of ngen-generated bodies ----------------------------------------------------------
+ * J1 --gridfast N (default 0; with --ngrid bit 0): fn_003a8fb0 (a grid's normals from three rows of quadwords, three
+ *   loops: per row triple 1) y of the middle row = the scaled 4-neighbour sums, 2) z / w of the middle row = the
+ *   vertical / horizontal y differences and x / y of the top row swapped, 3) the last row's x / y swapped) by hand:
+ *   - the same ng_fmac1 operations in the same order with the same clamp bits as y_ngb_003a8fb0 (VFP scalar; on the
+ *     Vita the game thread's round-toward-zero + flush-to-zero; no contraction),
+ *   - only the lanes that are read are loaded (4-byte loads) and only the lanes that change are stored (4-byte stores):
+ *     the original's quadword stores write back the other lanes unchanged (nothing else writes them inside a step:
+ *     no back-edge, hence no safe point, between a step's loads and its stores; with M >= 4 the three rows' windows
+ *     [-16, +48) of a step are disjoint),
+ *   - the back-edges at the same places (RC_BACKEDGE_AT: the slow path at the same count, memory as the original's),
+ *   - the VF registers the original leaves: the last step's loaded quadwords re-read once at the end of each loop (each
+ *     one's memory is then what the last step loaded, or what it stored from that register), its computed lanes kept.
+ *   M < 4, a row base not 16-aligned or sizes out of range: the generated body.
+ *   2 (host): each call also runs the generated body from the same state and compares the context, all of RAM and the
+ *   back-edge count (GRIDFAST check lines). */
+#include "r5900_rt.h"
+#include "ff12_ngrid.h"
+int ff12_gridfast = FF12_DEF_GRIDFAST;                                 /* --gridfast N */
+int ff12_colfast = FF12_DEF_COLFAST;                                  /* --colfast N (ff12_ncol.c) */
+int ff12_ptfast;                                   /* --ptfast N */
+int ff12_b5j_arg(int argc, char **argv, int *i)    /* (pack_main.c: the lane's switches) */
+{
+    if (*i + 1 >= argc) return 0;
+    if (!strcmp(argv[*i], "--gridfast")) { ff12_gridfast = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--colfast")) { ff12_colfast = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--ptfast")) { ff12_ptfast = atoi(argv[++*i]); return 1; }
+    return 0;
+}
+
+#pragma GCC push_options
+#pragma GCC optimize("fp-contract=off")
+#define GF(op, a, s, t, cl) ng_fmac1(VU0_##op, (a), (s), (t), (cl), 1)
+#define GLW(b, o) rmb_lw(m_, (b), (o))
+#define GSW(b, o, v) rmb_sw(m_, (b), (o), (v))
+#define GLQ(n, b, o) do { R5900Reg128 q_; rmb_lq(m_, (b), (o), &q_); c->vu0.vf[n] = q_; } while (0)
+static uint64_t gf_st[4];                          /* calls, fast, steps (loop 1), fallbacks */
+static int gf_body(R5900Ctx *c)
+{
+    const R5900Mem m_ = {c->ram, c->ram_mask};
+    const uint32_t r4 = (uint32_t)c->r[4].d[0];
+    const int32_t n = (int32_t)GLW(r4, 16), mm = (int32_t)GLW(r4, 20), base = (int32_t)GLW(r4, 24);
+    if (mm < 4 || mm > (1 << 20) || n < 1 || n > (1 << 20) || (base & 15)) return 0;
+    R5900Reg128 v25;
+    rmb_lq(m_, r4, 48, &v25);
+    const uint32_t sx = v25.w[0], sy = v25.w[1], sz = v25.w[2];
+    const uint32_t oy = GF(ADD, 0u, 0u, 0x3F800000u, 3), oz = GF(ADD, 0u, 0u, 0x3F800000u, 3);   /* v30.y / .z */
+    const uint32_t s = (uint32_t)mm * 16u, s2 = 2u * s, b16 = (uint32_t)base + 16u;
+    uint32_t p = b16, lp = b16;
+    int32_t r10, r11;
+    uint32_t v20x = 0, v20y = 0, v20z = 0, v21x = 0, v21y = 0, v21z = 0, ay = 0, az = 0, v22y = 0, v23y = 0;
+    uint64_t steps = 0;
+    /* loop 1 (0x3a8fe0 / 0x3a8fe8) */
+    r10 = n - 2;
+    for (;;) {
+        r11 = mm - 2; r10 -= 1;
+        for (;;) {
+            r11 -= 2;
+            const uint32_t q = p + s, w = p + s2;
+            __builtin_prefetch(c->ram + ((q + 96u) & c->ram_mask));
+            __builtin_prefetch(c->ram + ((p + 96u) & c->ram_mask));
+            __builtin_prefetch(c->ram + ((w + 96u) & c->ram_mask));
+            const uint32_t x2 = GLW(q, -16), x4 = GLW(p, 0), x6 = GLW(w, 0), x8 = GLW(q, 16), y8 = GLW(q, 20);
+            const uint32_t x5 = GLW(q, 0), y5 = GLW(q, 4), x7 = GLW(p, 16), x9 = GLW(w, 16), x11 = GLW(q, 32);
+            uint32_t a;
+            a = GF(MUL, 0u, oz, x2, 1);
+            a = GF(MADD, a, oz, x4, 5);
+            a = GF(MADD, a, oz, x6, 5);
+            v20z = GF(MADD, a, oz, x8, 5);
+            v20x = GF(MUL, 0u, x5, 0x3F800000u, 2); v20y = GF(MUL, 0u, y5, 0x3F800000u, 2);
+            v20x = GF(MUL, 0u, v20x, sx, 1); v20y = GF(MUL, 0u, v20y, sy, 1); v20z = GF(MUL, 0u, v20z, sz, 1);
+            a = GF(MUL, 0u, oz, x5, 1);
+            a = GF(MADD, a, oz, x7, 5);
+            az = GF(MADD, a, oz, x9, 5);
+            v21z = GF(MADD, az, oz, x11, 5);
+            v21x = GF(MUL, 0u, x8, 0x3F800000u, 2); v21y = GF(MUL, 0u, y8, 0x3F800000u, 2);
+            a = GF(MUL, 0u, oy, v20x, 3);
+            a = GF(MADD, a, oy, v20y, 7);
+            const uint32_t n5 = GF(MADD, a, oy, v20z, 7);
+            v21x = GF(MUL, 0u, v21x, sx, 1); v21y = GF(MUL, 0u, v21y, sy, 1); v21z = GF(MUL, 0u, v21z, sz, 1);
+            GSW(q, 4, n5);
+            a = GF(MUL, 0u, oy, v21x, 3);
+            ay = GF(MADD, a, oy, v21y, 7);
+            GSW(q, 20, GF(MADD, ay, oy, v21z, 7));
+            lp = p; p += 32; steps++;
+            if (r11 > 0) { RC_BACKEDGE_AT(c, 0x003a8fe8u); continue; }
+            break;
+        }
+        p += 32;
+        if (r10 > 0) { RC_BACKEDGE_AT(c, 0x003a8fe0u); continue; }
+        break;
+    }
+    GLQ(3, lp + s2, -16); GLQ(10, lp, 32); GLQ(12, lp + s2, 32);
+    /* loop 2 (0x3a90a0 / 0x3a90a8) */
+    p = b16; r10 = n - 2;
+    for (;;) {
+        r11 = mm - 2; r10 -= 1;
+        for (;;) {
+            r11 -= 2;
+            const uint32_t q = p + s, w = p + s2;
+            __builtin_prefetch(c->ram + ((q + 96u) & c->ram_mask));
+            __builtin_prefetch(c->ram + ((p + 96u) & c->ram_mask));
+            __builtin_prefetch(c->ram + ((w + 96u) & c->ram_mask));
+            const uint32_t x4 = GLW(p, 0), y4 = GLW(p, 4), y6 = GLW(w, 4), y2 = GLW(q, -12), y8 = GLW(q, 20);
+            const uint32_t x7 = GLW(p, 16), y7 = GLW(p, 20), y9 = GLW(w, 20), y5 = GLW(q, 4), y11 = GLW(q, 36);
+            v20y = GF(SUB, 0u, y4, y6, 0);
+            v21y = GF(SUB, 0u, y2, y8, 0);
+            const uint32_t w29 = GF(MUL, 0u, 0x3F800000u, x4, 1);
+            const uint32_t n4x = GF(ADD, 0u, 0u, y4, 1);
+            v22y = GF(SUB, 0u, y7, y9, 0);
+            const uint32_t n5z = GF(ADD, 0u, 0u, v20y, 3);
+            const uint32_t n5w = GF(MUL, 0u, 0x3F800000u, v21y, 3);
+            v23y = GF(SUB, 0u, y5, y11, 0);
+            const uint32_t w28 = GF(MUL, 0u, 0x3F800000u, x7, 1);
+            const uint32_t n7x = GF(ADD, 0u, 0u, y7, 1);
+            const uint32_t n8z = GF(ADD, 0u, 0u, v22y, 3);
+            const uint32_t n8w = GF(MUL, 0u, 0x3F800000u, v23y, 3);
+            const uint32_t n7y = GF(ADD, 0u, 0u, w28, 3);
+            const uint32_t n4y = GF(ADD, 0u, 0u, w29, 3);
+            GSW(q, 8, n5z); GSW(q, 12, n5w); GSW(q, 24, n8z); GSW(q, 28, n8w);
+            GSW(p, 16, n7x); GSW(p, 20, n7y); GSW(p, 0, n4x); GSW(p, 4, n4y);
+            lp = p; p += 32;
+            if (r11 > 0) { RC_BACKEDGE_AT(c, 0x003a90a8u); continue; }
+            break;
+        }
+        p += 32;
+        if (r10 > 0) { RC_BACKEDGE_AT(c, 0x003a90a0u); continue; }
+        break;
+    }
+    GLQ(1, lp, -16); GLQ(2, lp + s, -16); GLQ(5, lp + s, 0); GLQ(6, lp + s2, 0); GLQ(8, lp + s, 16); GLQ(9, lp + s2, 16);
+    GLQ(11, lp + s, 32);
+    /* loop 3 (0x3a913c) */
+    uint32_t w28 = 0, w29 = 0;
+    r11 = mm - 2;
+    for (;;) {
+        r11 -= 2;
+        const uint32_t x4 = GLW(p, 0), y4 = GLW(p, 4), x7 = GLW(p, 16), y7 = GLW(p, 20);
+        w29 = GF(MUL, 0u, 0x3F800000u, x4, 1);
+        const uint32_t n4x = GF(ADD, 0u, 0u, y4, 1);
+        w28 = GF(MUL, 0u, 0x3F800000u, x7, 1);
+        const uint32_t n7x = GF(ADD, 0u, 0u, y7, 1);
+        const uint32_t n7y = GF(ADD, 0u, 0u, w28, 3);
+        const uint32_t n4y = GF(ADD, 0u, 0u, w29, 3);
+        GSW(p, 16, n7x); GSW(p, 20, n7y); GSW(p, 0, n4x); GSW(p, 4, n4y);
+        lp = p; p += 32;
+        if (r11 > 0) { RC_BACKEDGE_AT(c, 0x003a913cu); continue; }
+        break;
+    }
+    GLQ(4, lp, 0); GLQ(7, lp, 16);
+    c->vu0.vf[20].w[0] = v20x; c->vu0.vf[20].w[1] = v20y; c->vu0.vf[20].w[2] = v20z;
+    c->vu0.vf[21].w[0] = v21x; c->vu0.vf[21].w[1] = v21y; c->vu0.vf[21].w[2] = v21z;
+    c->vu0.vf[22].w[1] = v22y; c->vu0.vf[23].w[1] = v23y;
+    c->vu0.vf[25] = v25;
+    c->vu0.vf[28].w[3] = w28; c->vu0.vf[29].w[3] = w29;
+    c->vu0.vf[30].w[1] = oy; c->vu0.vf[30].w[2] = oz;
+    c->vu0.acc.w[1] = ay; c->vu0.acc.w[2] = az;
+    gf_st[2] += steps;
+    return 1;
+}
+#undef GLQ
+#pragma GCC pop_options
+
+/* (host) check mode of the lane's hand bodies: fast(c) from the state of the call (as an interrupt: the back-edge slow
+   path only charges time), then everything restored and the reference orig(c) run as the call itself; the context, all
+   of RAM and the back-edge count compared. st: calls, fast, (work), fallbacks; returns 1 when fast took the call */
+#ifndef HLE_VITA
+int ff12_b5j_check(R5900Ctx *c, int (*fast)(R5900Ctx *), void (*orig)(R5900Ctx *), const char *tag, uint64_t *st)
+{
+    static long from = -1;                         /* FF12_B5J_CHKFROM=<frame>: checks from that frame on (the fast body alone before) */
+    if (from < 0) { const char *e = getenv("FF12_B5J_CHKFROM"); from = e ? atol(e) : 0; }
+    if ((long)hle_frame < from) { if (fast(c)) { st[1]++; return 1; } st[3]++; orig(c); return 0; }
+    static uint8_t *snap, *nat;
+    static uint64_t k_[8][4];                      /* per tag: checked, context differs, RAM differs, back-edges differ */
+    static const char *tags[8];
+    unsigned t = 0;
+    while (t < 7 && tags[t] && tags[t] != tag) t++;
+    tags[t] = tag;
+    uint64_t *k = k_[t];
+    const size_t rs = (size_t)c->ram_mask + 1;
+    if (!snap) { snap = malloc(rs); nat = malloc(rs); }
+    memcpy(snap, c->ram, rs);
+    R5900Ctx save = *c;
+    uint32_t bec = hle_backedge_count, wh = hle_where;
+    uint64_t vt = hle_vtime, sb = hle_stat_backedges;
+    int ii = hle_in_intr;
+    hle_in_intr = 1;
+    int ok = fast(c);
+    uint64_t be_n = (hle_stat_backedges - sb) + hle_backedge_count - bec;
+    R5900Ctx cn = *c;
+    memcpy(nat, c->ram, rs);
+    memcpy(c->ram, snap, rs);
+    *c = save;
+    hle_backedge_count = bec; hle_where = wh; hle_vtime = vt; hle_stat_backedges = sb;
+    hle_in_intr = ii;
+    orig(c);
+    uint64_t be_o = (hle_stat_backedges - sb) + hle_backedge_count - bec;
+    if (!ok) { st[3]++; return 0; }
+    st[1]++;
+    k[0]++;
+    static unsigned nl;
+    if (memcmp(&cn, c, sizeof cn)) {
+        k[1]++;
+        const uint32_t *a = (const uint32_t *)(const void *)&cn, *b = (const uint32_t *)(const void *)c;
+        for (size_t w = 0; w < sizeof cn / 4 && nl < 40; w++)
+            if (a[w] != b[w]) { nl++; LOG("%s check f%llu: context word %u differs: fast %08x reference %08x\n", tag, (unsigned long long)hle_frame, (unsigned)w, a[w], b[w]); }
+    }
+    uint64_t nd = 0; uint32_t first = 0, fa = 0, fb = 0;
+    for (size_t i = 0; i < rs; i += 65536) {
+        if (!memcmp(nat + i, c->ram + i, 65536)) continue;
+        for (size_t w = i; w < i + 65536; w += 4) {
+            uint32_t x, y; memcpy(&x, nat + w, 4); memcpy(&y, c->ram + w, 4);
+            if (x != y) { if (!nd) { first = (uint32_t)w; fa = x; fb = y; } nd++; }
+        }
+    }
+    if (nd) { k[2]++; if (nl++ < 40) LOG("%s check f%llu: %llu RAM words differ, first %08x: fast %08x reference %08x\n", tag, (unsigned long long)hle_frame, (unsigned long long)nd, first, fa, fb); }
+    if (be_n != be_o) { k[3]++; if (nl++ < 40) LOG("%s check f%llu: back-edges fast %llu reference %llu\n", tag, (unsigned long long)hle_frame, (unsigned long long)be_n, (unsigned long long)be_o); }
+    if (k[0] % 500 == 0) LOG("%s check f%llu: calls %llu checked %llu, context differs %llu, RAM differs %llu, back-edges differ %llu; fallbacks %llu, work %llu\n",
+                             tag, (unsigned long long)hle_frame, (unsigned long long)st[0], (unsigned long long)k[0], (unsigned long long)k[1],
+                             (unsigned long long)k[2], (unsigned long long)k[3], (unsigned long long)st[3], (unsigned long long)st[2]);
+    return 1;
+}
+#endif
+
+void ff12_gridfast_run(R5900Ctx *c)
+{
+    gf_st[0]++;
+#ifndef HLE_VITA
+    if (ff12_gridfast == 2) { ff12_b5j_check(c, gf_body, y_ngb_003a8fb0, "GRIDFAST", gf_st); return; }
+#endif
+    if (gf_body(c)) gf_st[1]++;
+    else { gf_st[3]++; y_ngb_003a8fb0(c); }
+}
+
+/* J4 --ptfast N (default 0; with --ngrid bit 2): fn_00288b28 (points through the matrix VF01-VF04, divided by w,
+ *   FTOI4 x / y, FTOI0 z, clamped to the GS window with PMAXW / PMINW and packed to one doubleword each; 1 back if a
+ *   point was clamped) by hand: the matrix lanes and the constants in locals, the same ng_fmac1 / vu0_div / vu0_ftoi
+ *   operations in the same order, the MMI steps on local quadwords (the same mmi_* helpers) instead of the context;
+ *   the registers the original leaves (VF22-VF24, ACC, Q, r8 / r9 / r10 / r12 / r15 whole, r2) written once at the end.
+ *   A count < 1: the generated body. 2 (host): the check mode (PTFAST lines). */
+#pragma GCC push_options
+#pragma GCC optimize("fp-contract=off")
+static uint64_t pt_st[4];                          /* calls, fast, points, fallbacks */
+static int pt_body(R5900Ctx *c)
+{
+    const R5900Mem m_ = {c->ram, c->ram_mask};
+    int32_t r6 = (int32_t)c->r[6].d[0];
+    if (r6 < 1) return 0;
+    uint32_t r4 = (uint32_t)c->r[4].d[0], r5 = (uint32_t)c->r[5].d[0];
+    uint32_t m1[4], m2[4], m3[4], m4[4];
+    for (int l = 0; l < 4; l++) { m1[l] = c->vu0.vf[1].w[l]; m2[l] = c->vu0.vf[2].w[l]; m3[l] = c->vu0.vf[3].w[l]; m4[l] = c->vu0.vf[4].w[l]; }
+    R5900Reg128 v22, v23, v24, va, r8q, r9q, r15q;
+    R5900Reg128 r10q, r12q;
+    r10q.w[0] = 0xfff0u; r10q.w[1] = 0xfff0u; r10q.w[2] = 0x00ffffffu; r10q.w[3] = 0u;
+    r12q.w[0] = 0u; r12q.w[1] = 0u; r12q.w[2] = 0xffu; r12q.w[3] = 0u;
+    const R5900Reg128 z0 = c->r[0];
+    uint32_t q = 0;
+    int32_t r2 = 1;
+    uint64_t pts = 0;
+    rmb_lq(m_, r4, 0, &v22);
+    for (;;) {
+        for (int l = 0; l < 4; l++) {
+            uint32_t a = GF(MUL, 0u, m1[l], v22.w[0], 0);
+            a = GF(MADD, a, m2[l], v22.w[1], 4);
+            a = GF(MADD, a, m3[l], v22.w[2], 4);
+            va.w[l] = a;
+            v23.w[l] = GF(MADD, a, m4[l], 0x3F800000u, 6);
+        }
+        r4 += 16;
+        q = vu0_div(0x3F800000u, v23.w[3]);
+        rmb_lq(m_, r4, 0, &v22);
+        for (int l = 0; l < 4; l++) v24.w[l] = GF(MUL, 0u, v23.w[l], q, 1);
+        v24.w[0] = vu0_ftoi(v24.w[0], 4); v24.w[1] = vu0_ftoi(v24.w[1], 4);
+        v24.w[2] = vu0_ftoi(v24.w[2], 0);
+        r6 -= 1;
+        pts++;
+        r9q = mmi_pminw(mmi_pmaxw(v24, r12q), r10q);
+        r15q = mmi_ppach(z0, r9q);
+        r8q = mmi_ppach(z0, mmi_pceqw(v24, r9q));
+        const uint64_t t8 = (r8q.d[0] | 0xffff000000000000ull) + 1u;
+        r9q = mmi_ppacw(r9q, r9q);
+        if (t8 != 0) break;
+        rmb_sd(m_, r5, 0, r15q.d[0] | r9q.d[0] | 0xff00000000000000ull);
+        if (r6 != 0) { r5 += 8; RC_BACKEDGE_AT(c, 0x00288b40u); continue; }
+        r2 = 0;
+        break;
+    }
+    c->r[2].d[0] = (uint64_t)(int64_t)r2;
+    c->r[8] = r8q; c->r[9] = r9q; c->r[10] = r10q; c->r[12] = r12q; c->r[15] = r15q;
+    c->vu0.vf[22] = v22; c->vu0.vf[23] = v23; c->vu0.vf[24] = v24; c->vu0.acc = va;
+    c->vu0.vi[22] = q;
+    pt_st[2] += pts;
+    return 1;
+}
+#pragma GCC pop_options
+
+void ff12_ptfast_run(R5900Ctx *c)
+{
+    pt_st[0]++;
+#ifndef HLE_VITA
+    if (ff12_ptfast == 2) { ff12_b5j_check(c, pt_body, y_ngb_00288b28, "PTFAST", pt_st); return; }
+#endif
+    if (pt_body(c)) pt_st[1]++;
+    else { pt_st[3]++; y_ngb_00288b28(c); }
 }

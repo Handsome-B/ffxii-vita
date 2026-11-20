@@ -262,9 +262,26 @@ static int ms_vp_comp(Vtx *vt, int nv, const uint16_t *idx, int ni, int keepq);
    target (scene_begin keeps a scene open for a draw without a depth buffer: the HUD drawn after the 3D) */
 static BeRt *srt;
 static int ms_next(const BeDraw *d) { return d->zb ? d->zb->ms : (srt == d->rt && s_ms); }
+/* --msvown (V1): a draw without a depth buffer into r now would join r's open multisampled scene and be compensated
+   (ms_next, --msaavp 4): ff12_gpu.c's msv_pick asks at a batch's start which memory to build it in */
+extern uint64_t ff12_msv_cnt[4];
+int be_msv_open(const BeRt *r) { return ff12_msaavp == 4 && s_ms && srt == r && r; }
 static uint64_t cnt_mscomp_draws, cnt_mscomp_tris;  /* --msaavp 4: draws / triangles whose attributes were taken back */
 static uint64_t cnt_msv_scan, cnt_msv_scanv, cnt_msv_copyb, cnt_msv_walk, cnt_msv_walkt;   /* (cost census: draws
                                                       scanned, vertices scanned, bytes copied, draws / triangles walked) */
+/* batch 6 lane V (default 0, args.txt, read as plain ints; ff12_b4q_arg):
+   --msvown 1 (V1): the HUD's batches in a multisampled scene built in ff12_gpu.c's cached bv_own instead of a batch room
+     (msv_pick there, by be_msv_open below): draw_any_ gets them placed 0, so the 2D test, the copy into mcb and the
+     compensation read cached memory (no uncached read-back) and no second arena block is taken
+   --msvfast N (V2): 2 (exact): ms_vp_comp skips the divide of an attribute that does not vary over the triangle (its
+     gradient is that signed zero: num * det * B), and a placed-0 draw's vertex memory is written once (the compensated
+     copy, not the plain one first); 1: as 2, and the other gradients by one reciprocal of det a triangle (display-only:
+     an attribute may differ in its last bit, colour rounding +-1 at most)
+   V0 census (the --msaa line): KB copied from uncached rooms, triangles left as they are (nothing varies / degenerate),
+   compensated triangles with axis-aligned legs (sprite halves), gradient divides done / with a zero numerator */
+int ff12_msvown = FF12_DEF_MSVOWN, ff12_msvfast = FF12_DEF_MSVFAST;   /* (Vita defaults since batch 5) */
+static uint64_t cnt_msv_copyu, cnt_msv_flat, cnt_msv_degen, cnt_msv_axis, cnt_msv_div, cnt_msv_div0, cnt_msv_walk0;
+int be_msv_open(const BeRt *r);
 static void vp_set(const BeRt *r)
 {
     float b = s_ms && (ff12_msaavp == 1 || ff12_msaavp == 4) ? -(0.5f - 1.0f / 64.0f) : 0.0f;
@@ -604,6 +621,8 @@ int ff12_b4q_arg(const char *a, const char *v)
     if (!strcmp(a, "--twtime")) { b4q_twtime = atoi(v); return 1; }
     if (!strcmp(a, "--varmemo")) { b4q_varmemo = atoi(v); return 1; }
     if (!strcmp(a, "--idxroom")) { b4q_idxroom = atoi(v); return 1; }
+    if (!strcmp(a, "--msvown")) { ff12_msvown = atoi(v); return 1; }   /* (batch 6 lane V) */
+    if (!strcmp(a, "--msvfast")) { ff12_msvfast = atoi(v); return 1; }
     return 0;
 }
 int ff12_b2b_arg(const char *a, const char *v)
@@ -3225,9 +3244,12 @@ static void draw_any(const BeDraw *d, const void *v, size_t vbytes, const uint16
                      int placed)
 {
     uint64_t bt = bx_t0();
+    const int bt_out = ff12_bt_samp && (ff12_bt_sl == BT_N + 1 || ff12_bt_sl == BT_D_OUT);   /* (G0: a draw outside a flush) */
     draw_any_(d, v, vbytes, idx, n, u, placed);
     CBZ_END();
     bx_add(0, bt);
+    ff12_bt_mark(bt_out ? BT_D_OUT : BT_D_RET);    /* (G0, --rtprof 1: d_ret the flush after its back-end call, d_out the
+                                                      GS thread after a draw made outside a flush, up to the next flush) */
 }
 static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint16_t *idx, int n, const BeNative *u,
                       int placed)
@@ -3341,7 +3363,8 @@ static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint1
     }
     if (idx && nrun == 1) id = arena_get((size_t)n * esz);
     if (!vd || (idx && !id)) return;
-    if (!placed) memcpy(vd, v, vbytes);
+    const int msv_sw = ff12_msvfast > 0 && !placed; /* (--msvfast: a placed-0 draw's vertex memory written once) */
+    if (!placed && !msv_sw) memcpy(vd, v, vbytes);
     if (idx && nrun == 1) memcpy(id, idx, (size_t)n * esz);
     /* --msaavp 4 / 3: a multisampled scene's GS-vertex draw changed in a cached copy (the caller's vertices when they
        are in cached memory, placed 0; a batch's room, placed 1, read once), then written to vertex memory (vd, or a new
@@ -3365,6 +3388,7 @@ static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint1
         if (go) {
             memcpy(mcb, v, vbytes);
             cnt_msv_scan++; cnt_msv_copyb += vbytes;
+            if (placed == 1) cnt_msv_copyu += vbytes;  /* (V0: of those, read from an uncached room) */
             int k, ok = 1;
             const float B = 0.5f - 1.0f / 64.0f, E = 1.0f / 64.0f;
             if (ff12_msaavp == 4) for (k = 3; k < nv && ok; k++) ok = mcb[k].z == mcb[0].z && (d->rv || mcb[k].w == mcb[0].w);
@@ -3373,18 +3397,24 @@ static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint1
             if (ok) msw = mcb;
         }
     }
+    if (msv_sw && !msw) memcpy(vd, v, vbytes);     /* (--msvfast: not compensated - the plain copy, once) */
     void *mdst = msw && placed == 1 ? arena_get(vbytes) : NULL;   /* (before scene_begin: an arena wait ends scenes) */
     ff12_bt_mark(BT_D_ARENA);
     scene_begin(r, d->zb);
+    int msv_due = msv_sw && msw;                   /* (--msvfast: vd still to be written, from msw) */
     if (msw && s_ms) {
         int nv = (int)(vbytes / sizeof(Vtx)), ni = idx ? n : (n < nv ? n : nv);
         cnt_msv_walk++; cnt_msv_walkt += (uint64_t)(ni / 3);
+        cnt_msv_walk0 += (uint64_t)(placed == 0);
+        ff12_bt_mark(BT_D_MSC);                    /* (V0: --rtprof 1's d_mscomp: the compensation, d_mswr: its write) */
         int ch = ff12_msaavp == 4 ? ms_vp_comp(msw, nv, idx, ni, d->rv) : ms_edge_ext(msw, nv, idx, ni);
+        ff12_bt_mark(BT_D_MSW);
         if (ch) {                                  /* (written to vertex memory: vd itself for a copy, a new block for a room) */
             void *dst = placed == 1 ? mdst : vd;
-            if (dst) { memcpy(dst, msw, vbytes); vd = dst; }
+            if (dst) { memcpy(dst, msw, vbytes); vd = dst; msv_due = 0; }
         }
     }
+    if (msv_due) { ff12_bt_mark(BT_D_MSW); memcpy(vd, msw, vbytes); }   /* (unchanged: msw is still the caller's vertices) */
     BeDraw d_ms;                                   /* (--msaa: a multisampled scene's fragment programs cannot read the
                                                       target - sceGxm refuses them, 805b0003 - so DATE is not tested
                                                       there: counted) */
@@ -3624,12 +3654,17 @@ static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint1
     CBZ_END();
     ff12_bt_mark(BT_D_SETUP);
     PZ_SCOPE(gpudraw);
+    /* G0 (batch 6): marks for --rtprof 1's samples, each before the part it names (d_cb, d_cchar, d_eb; d_end: the
+       cleanups at the return - the PZ zone, mm_leave; --bt's timers give each the time before it instead) */
     if (dr_char && cb_ok(f, f2)) {                 /* --charbatch 1: the sub-draws from uniform blocks of our own */
+        ff12_bt_mark(BT_D_CB);
         cb_draw(d, f, f2, fp, fp2, fpf, fp2f, tx, tx0, at, tp, df1, df2, zw, (const uint8_t *)id, n);
+        ff12_bt_mark(BT_D_END);
         return;
     }
     if (dr_char) {                                 /* --cchar: the sub-draws, each with its palette (pass 1 of all, then
                                                       the alpha test's second pass of all) */
+        ff12_bt_mark(BT_D_CCH);
         const uint8_t *ixb = (const uint8_t *)id;
         const int small = dr_char;                 /* (the batch's program: 2 small, 1 full) */
         for (int pass = 0; pass < (fp2 ? 2 : 1); pass++) {
@@ -3679,10 +3714,13 @@ static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint1
             }
         }
         dr_sub = NULL;
+        ff12_bt_mark(BT_D_END);
         return;
     }
     if (u && dr_i32 && !dr_char && !du2 && !dr_lit && eb_ok(f, f2)) {   /* --envbatch 1: uniform blocks of our own */
+        ff12_bt_mark(BT_D_EB);
         eb_draw(d, f, f2, fp, fp2, tx, tx0, at, tp, df1, df2, zw, nrun, rid, id, n, u);
+        ff12_bt_mark(BT_D_END);
         return;
     }
     for (int k = 0; k < nrun; k++) {
@@ -3730,6 +3768,7 @@ static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint1
             ff12_bt_mark(BT_D_P2);
         }
     }
+    ff12_bt_mark(BT_D_END);
 }
 
 /* --msaavp 3: a multisampled scene's GS triangles (a list; indexed or not) with a vertex exactly on the target's left
@@ -3785,6 +3824,46 @@ static int ms_edge_ext(Vtx *vt, int nv, const uint16_t *idx, int ni)
     return moved_any;
 }
 
+/* --msvfast N (V2) for one triangle of ms_vp_comp: the same gradients and updates with integer tests in place of the
+   float compares (the A9's vcmp + vmrs): an attribute bit-equal at the three vertices (colours: equal bytes) has a zero
+   or NaN numerator, and num * det * B is then exactly num / det * B (det finite); g's "not zero" as its bits << 1 (a
+   NaN counts as not zero, as g != 0 does). 1: the varying ones as num * (B / det), not bit-exact. 1: the triangle changed */
+static inline uint32_t msv_bits(float f) { uint32_t u; memcpy(&u, &f, 4); return u; }
+static int msv_fast_tri(Vtx *o[3], uint8_t *done, const int k[3], float det, float bx, float by, float cx, float cy,
+                        int keepq, float A[3][8])
+{
+    const float B = 0.5f - 1.0f / 64.0f;
+    const int fin = det <= 3.4e38f && det >= -3.4e38f;
+    const float rd = ff12_msvfast == 1 ? B / det : 0.0f;
+    float g[8];
+    unsigned nz = 0;                               /* bit j: g[j] is not zero */
+    for (int j = 0; j < 8; j++) {
+        if (j == 7 && keepq) { g[j] = 0.0f; continue; }
+        float db = A[1][j] - A[0][j], dc = A[2][j] - A[0][j];
+        float num = (db * cy - dc * by) + (dc * bx - db * cx);
+        int same = j >= 1 && j <= 4 ? o[0]->c[j - 1] == o[1]->c[j - 1] && o[0]->c[j - 1] == o[2]->c[j - 1]
+                                    : msv_bits(A[0][j]) == msv_bits(A[1][j]) && msv_bits(A[0][j]) == msv_bits(A[2][j]);
+        if (same && fin) g[j] = num * det * B;
+        else if (ff12_msvfast == 1) g[j] = num * rd;
+        else g[j] = num / det * B;
+        nz |= (unsigned)((msv_bits(g[j]) << 1) != 0) << j;
+    }
+    if (!nz) { cnt_msv_flat++; return 0; }         /* (nothing varies: as it is) */
+    for (int j = 0; j < 3; j++) {
+        if (done) { if (done[k[j]]) continue; done[k[j]] = 1; }
+        Vtx *q = o[j];
+        q->z -= g[0]; q->s -= g[5]; q->t -= g[6];
+        if (!keepq) q->q -= g[7];
+        if (nz & 0x1E)
+            for (int c = 0; c < 4; c++) {
+                if (!(nz & (2u << c))) continue;
+                float cv = (float)q->c[c] - g[1 + c];
+                q->c[c] = (uint8_t)(cv < 0.0f ? 0 : cv > 255.0f ? 255 : cv + 0.5f);
+            }
+    }
+    return 1;
+}
+
 /* --msaavp 4: with the viewport moved by -PUT_BIAS (vp_set), a pixel centre shows the attributes at its position +
    PUT_BIAS: each vertex's attributes are taken back along its triangle's plane by PUT_BIAS in x and in y, so the pixel
    shows what a 1x pixel shows (the 1x pixel set is the same: the edges are on pixel edges). A vertex shared by several
@@ -3807,20 +3886,34 @@ static int ms_vp_comp(Vtx *vt, int nv, const uint16_t *idx, int ni, int keepq)
         if (idx && done[k[0]] && done[k[1]] && done[k[2]]) continue;
         float bx = o[1]->x - o[0]->x, by = o[1]->y - o[0]->y, cx = o[2]->x - o[0]->x, cy = o[2]->y - o[0]->y;
         float det = bx * cy - cx * by;
-        if (det > -1e-4f && det < 1e-4f) continue;
+        if (det > -1e-4f && det < 1e-4f) { cnt_msv_degen++; continue; }
         float A[3][8], g[8];                       /* z, colour 0..3, s, t, q: g = (d/dx + d/dy) * PUT_BIAS */
         for (int j = 0; j < 3; j++) {
             A[j][0] = o[j]->z; A[j][5] = o[j]->s; A[j][6] = o[j]->t; A[j][7] = o[j]->q;
             for (int c = 0; c < 4; c++) A[j][1 + c] = o[j]->c[c];
         }
+        if (ff12_msvfast > 0) {                    /* (V2's path: no float compares but det's range - each a vcmp + vmrs) */
+            if (msv_fast_tri(o, idx ? done : NULL, k, det, bx, by, cx, cy, keepq, A)) { cnt_mscomp_tris++; any = 1; }
+            continue;
+        }
         int flat = 1;
+        /* --msvfast (V2): fz - an attribute equal at the three vertices: its numerator is a signed zero, and so is
+           num / det * B; num * det * B is that same signed zero without the divide (det finite: not +-inf). 1: rd, the
+           other gradients as num * (B / det) - one divide a triangle, not bit-exact */
+        const int fz = ff12_msvfast > 0 && det <= 3.4e38f && det >= -3.4e38f;
+        const float rd = ff12_msvfast == 1 ? B / det : 0.0f;
         for (int j = 0; j < 8; j++) {
             if (j == 7 && keepq) { g[j] = 0.0f; continue; }
             float db = A[1][j] - A[0][j], dc = A[2][j] - A[0][j];
-            g[j] = ((db * cy - dc * by) + (dc * bx - db * cx)) / det * B;
+            float num = (db * cy - dc * by) + (dc * bx - db * cx);
+            if (fz && db == 0.0f && dc == 0.0f) { g[j] = num * det * B; cnt_msv_div0++; }
+            else if (ff12_msvfast == 1) g[j] = num * rd;
+            else { g[j] = num / det * B; cnt_msv_div++; cnt_msv_div0 += (uint64_t)(db == 0.0f && dc == 0.0f); }
             if (j && g[j] != 0.0f) flat = 0;
         }
-        if (flat && g[0] == 0.0f) continue;        /* (nothing varies: as it is) */
+        if (flat && g[0] == 0.0f) { cnt_msv_flat++; continue; }   /* (nothing varies: as it is) */
+        cnt_msv_axis += (uint64_t)((by == 0.0f || cy == 0.0f || o[2]->y == o[1]->y) &&   /* (an edge level, one upright) */
+                                   (bx == 0.0f || cx == 0.0f || o[2]->x == o[1]->x));
         for (int j = 0; j < 3; j++) {
             if (idx) { if (done[k[j]]) continue; done[k[j]] = 1; }
             Vtx *q = o[j];
@@ -4233,12 +4326,17 @@ void be_stats(void)
         LOG("GPU --msaa %d: %llu multisampled scenes of %llu; their draws reading the target %llu (must stay 0), shuffles %llu, "
             "DATE draws without the test %llu; --msaavp %d: draws carried past the left / top edge %llu (%llu triangles), "
             "attributes taken back %llu (%llu triangles); cost census: draws scanned %llu (%llu vertices), copied %llu KB, "
-            "walked %llu (%llu triangles)\n",
+            "walked %llu (%llu triangles); V0: copied from uncached rooms %llu KB, walked from cached copies %llu, triangles "
+            "as they are %llu (degenerate %llu), compensated with axis-aligned legs %llu, divides %llu (zero numerator %llu); "
+            "--msvown %d (draws taken from bv_own %llu, batches begun there %llu) --msvfast %d\n",
             ff12_gpu_msaa, (unsigned long long)cnt_ms_scenes, (unsigned long long)cnt_scenes, (unsigned long long)cnt_ms_rd,
             (unsigned long long)cnt_ms_shuf, (unsigned long long)cnt_ms_date, ff12_msaavp, (unsigned long long)cnt_msext_draws,
             (unsigned long long)cnt_msext_tris, (unsigned long long)cnt_mscomp_draws, (unsigned long long)cnt_mscomp_tris,
             (unsigned long long)cnt_msv_scan, (unsigned long long)cnt_msv_scanv, (unsigned long long)(cnt_msv_copyb >> 10),
-            (unsigned long long)cnt_msv_walk, (unsigned long long)cnt_msv_walkt);
+            (unsigned long long)cnt_msv_walk, (unsigned long long)cnt_msv_walkt, (unsigned long long)(cnt_msv_copyu >> 10),
+            (unsigned long long)cnt_msv_walk0, (unsigned long long)cnt_msv_flat, (unsigned long long)cnt_msv_degen,
+            (unsigned long long)cnt_msv_axis, (unsigned long long)cnt_msv_div, (unsigned long long)cnt_msv_div0, ff12_msvown,
+            (unsigned long long)ff12_msv_cnt[1], (unsigned long long)ff12_msv_cnt[0], ff12_msvfast);
     }
     LOG("GPU texture writes: %llu KB in %llu ms; busy textures given new memory: %llu KB of the old contents copied in %llu ms (from a copy in main memory "
         "%llu times; copies made %llu, %u KB now)\n",

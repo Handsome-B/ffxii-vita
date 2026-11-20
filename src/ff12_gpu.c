@@ -15,6 +15,7 @@
 #endif
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include "hle.h"
 #include "ff12_defaults.h"
 #include "hle_prof.h"
@@ -402,6 +403,27 @@ int ff12_rkvif = -1;
    --k4slot 1 (M4): kind-4 flushes build their k4c entries in place
    --unxlazy 1 (M5): the unx / un2x copies made only where they are used
    --tfcensus 0 (M6): the --texfilt split census at the flush head left out (default 1: as before) */
+/* batch 5, lane B switches (default 0, each read once; args.txt or the host env FF12_<NAME>):
+   --bigcen 1 (B0, a census; draws nothing differently; --bigcen F > 1: from frame F on): the big host -> local transfers (w x h >= 64 K px) - per transfer
+     its data's hash against the last four at that destination, upskip's verdict, the direct-update outcome of each
+     texture of its layout and the time split (ff12_gpu_mem_written / between / ff12_gpu_image / be_tex_write); a log
+     line per transfer (the first 2000) and a summary with the GPU stats */
+static int b5b_bigcen = -1;
+/* --bigsame 1 (B1): a direct update that writes a texture whole (at 0,0, its full size, every row: the texture's
+     contents are then a function of the transfer's data alone) and whose block names leave some blocks unnamed (a target
+     owns one of its pages: memory's blocks there stay unnamed, so tex_cid never repeats) is named by its data instead -
+     the data hash with the format and size. The pool then finds the texture that holds that data already (or the entry
+     the texture is attached to has that name: no write). Everything that writes a pooled texture in place renames it
+     (tp_dir, the decodes), so a name made this way stays true; decode lookups (tex_cid of memory's block names) never
+     meet it. The board's 512x512 T8 (the same data each frame, one page shared with a target) was written whole each
+     vblank. Exact given the 64-bit hash (the --upskip assumption) */
+static int b5b_bigsame = -1;
+static uint64_t cnt_bigsame[3];                    /* named by data, of them held already / found pooled */
+static int bigsame_on(void)
+{
+    if (b5b_bigsame < 0) { const char *e = getenv("FF12_BIGSAME"); b5b_bigsame = e ? atoi(e) : FF12_DEF_BIGSAME; }
+    return b5b_bigsame > 0;
+}
 static int b4q_k2place = -1;                        /* --k2place 1 (Q4): kind-2 batches built in the batch room (be_draw_batch2) */
 static int b4m_histoff = -1, b4m_palcache = -1, b4m_t4pal16 = -1, b4m_k4slot = -1, b4m_unxlazy = -1, b4m_tfcensus = -1;
 static int b3g_uskqm = -1, b3g_memrdpg = -1, b3g_usmark = -1, b3g_cidmemo = -1, b3g_triskey = -1;
@@ -468,6 +490,8 @@ int ff12_gpu_b1a_arg(const char *a, const char *v)
     else if (!strcmp(a, "--k4slot")) b4m_k4slot = atoi(v);
     else if (!strcmp(a, "--unxlazy")) b4m_unxlazy = atoi(v);
     else if (!strcmp(a, "--tfcensus")) b4m_tfcensus = atoi(v);
+    else if (!strcmp(a, "--bigcen")) b5b_bigcen = atoi(v);
+    else if (!strcmp(a, "--bigsame")) b5b_bigsame = atoi(v);
 #ifdef HLE_VITA
     else { extern int ff12_b4q_arg(const char *, const char *); return ff12_b4q_arg(a, v); }   /* (lane Q, vita/ff12_gpu_gxm.c) */
 #else
@@ -3661,13 +3685,111 @@ static void rbd_written(int psm, uint32_t bp, uint32_t bw, int x, int y, int w, 
 static void lzd_pre(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, int h);
 static void lzd_post(void);
 static int lzu_keep(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, int h);
+/* --bigcen (B0): the census of big direct updates (see b5b_bigcen) */
+#define BC_MINPX 65536
+#define BC_DST 16
+static int bc_on(void)
+{
+    if (b5b_bigcen < 0) b5b_bigcen = b1a_env("FF12_BIGCEN", 0);
+    return b5b_bigcen > 0;
+}
+static struct {
+    int pend;                                      /* 1: a big transfer begun (ff12_gpu_mem_written), 2: in its ff12_gpu_image */
+    uint32_t bp, bw;
+    int psm, x, y, w, h, why0, rtpg, out[8], unn, nd;
+    uint32_t wG0;
+    uint64_t rb0, fl0, t0, t1, t2, bew, hsh, H;
+    int hk;
+} bc;
+static struct { uint64_t key, H[4], f; uint32_t n; } bc_dst[BC_DST];
+static uint64_t bc_st[24], bc_why[10];
+static int bc_rtn;
+static void bc_rtp(int p) { bc_rtn += page_rt[p] != 0; }
+static uint64_t bc_now(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000u + (uint64_t)ts.tv_nsec / 1000u;
+}
+static void bc_begin(uint64_t t0, uint32_t bp, uint32_t bw, int psm, int x, int y, int w, int h)
+{
+    memset(&bc, 0, sizeof bc);
+    bc.pend = 1; bc.t0 = t0;
+    bc.bp = bp; bc.bw = bw; bc.psm = psm; bc.x = x; bc.y = y; bc.w = w; bc.h = h;
+    extern int ff12_usk_why;
+    extern uint32_t ff12_usk_wG;
+    bc.why0 = ff12_usk_why; bc.wG0 = ff12_usk_wG;
+    bc_rtn = 0;
+    for_pages(bp, bw, psm, x, y, w, h, bc_rtp);
+    bc.rtpg = bc_rtn;
+    bc.rb0 = cnt_readback; bc.fl0 = cnt_flush;
+}
+static void bc_report(void);
+/* the transfer's data has been seen (ff12_gpu_image done): its record */
+static void bc_end(const uint8_t *data, size_t len)
+{
+    uint64_t t3 = bc_now();
+    if (b5b_bigcen > 1 && hle_frame < (uint64_t)b5b_bigcen) { bc.pend = 0; return; }   /* (--bigcen F, F > 1: from frame F) */
+    if (!bc.hk) { uint64_t a = bc_now(); bc.H = ff12_img_hash(data, len); bc.hsh += bc_now() - a; }
+    uint64_t key = tag_mix((uint64_t)bc.bp | (uint64_t)bc.bw << 14 | (uint64_t)bc.psm << 20,
+                           (uint64_t)bc.x | (uint64_t)bc.y << 16 | (uint64_t)bc.w << 32 | (uint64_t)bc.h << 48);
+    int i = 0, rep = -1;
+    while (i < BC_DST && bc_dst[i].n && bc_dst[i].key != key) i++;
+    if (i == BC_DST) { i = BC_DST - 1; memset(&bc_dst[i], 0, sizeof bc_dst[i]); }
+    if (!bc_dst[i].n) { bc_dst[i].key = key; bc_st[4]++; }
+    else for (int j = 0; j < 4 && rep < 0; j++) if (j < (int)bc_dst[i].n && bc_dst[i].H[j] == bc.H) rep = j;
+    uint64_t age = bc_dst[i].n ? hle_frame - bc_dst[i].f : 0;
+    bc_st[0]++;
+    if (bc_dst[i].n) bc_st[rep == 0 ? 1 : rep > 0 ? 2 : 3]++;
+    memmove(&bc_dst[i].H[1], &bc_dst[i].H[0], 3 * sizeof bc_dst[i].H[0]);
+    bc_dst[i].H[0] = bc.H; bc_dst[i].f = hle_frame; bc_dst[i].n++;
+    for (int k = 0; k < 8; k++) bc_st[5 + k] += (uint64_t)bc.out[k];
+    bc_st[13] += bc.t1 - bc.t0; bc_st[14] += bc.t2 - bc.t1; bc_st[15] += t3 - bc.t2; bc_st[16] += bc.bew; bc_st[17] += bc.hsh;
+    bc_st[18] += (uint64_t)bc.rtpg; bc_st[19] += cnt_readback - bc.rb0; bc_st[20] += cnt_flush - bc.fl0; bc_st[21] += (uint64_t)bc.unn;
+    bc_why[bc.why0 >= 0 && bc.why0 < 10 ? bc.why0 : 9]++;
+    static int lim = 2000;
+    if (b5b_bigcen > 1 && bc_st[0] % 50 == 0) bc_report();
+    if (lim > 0) {
+        lim--;
+        LOG("BIGCEN f%llu: bp %04x bw %u psm %d %d,%d %dx%d hash %016llx %s (dest #%u, last %llu frames ago); upskip why %d "
+            "(%08x), target pages %d, read-backs %llu, flushes %llu; textures %d: same %d pooled %d shared %d none %d new %d "
+            "written %d other %d, unnamed blocks %d; us: mem_written %llu, between %llu, image %llu (be_tex_write %llu, hash %llu)\n",
+            (unsigned long long)hle_frame, bc.bp, bc.bw, bc.psm, bc.x, bc.y, bc.w, bc.h, (unsigned long long)bc.H,
+            bc_dst[i].n == 1 ? "first" : rep == 0 ? "SAME as last" : rep > 0 ? "same as an older one" : "new",
+            bc_dst[i].n, (unsigned long long)age, bc.why0, bc.wG0, bc.rtpg, (unsigned long long)(cnt_readback - bc.rb0),
+            (unsigned long long)(cnt_flush - bc.fl0), bc.nd, bc.out[0], bc.out[1], bc.out[2], bc.out[3], bc.out[4], bc.out[5],
+            bc.out[6], bc.unn, (unsigned long long)(bc.t1 - bc.t0), (unsigned long long)(bc.t2 - bc.t1),
+            (unsigned long long)(t3 - bc.t2), (unsigned long long)bc.bew, (unsigned long long)bc.hsh);
+    }
+    bc.pend = 0;
+}
+static void bc_report(void)
+{
+    if (!bc_on()) return;
+    LOG("GPU --bigcen @frame %llu: big transfers %llu (skipped by upskip %llu), first at their destination %llu, same data as "
+        "the last there %llu, as an older one %llu, new %llu; textures: same %llu pooled %llu shared %llu none %llu new %llu "
+        "written %llu other %llu; target pages %llu, read-backs %llu, flushes %llu, unnamed blocks %llu; ms: mem_written %.2f, "
+        "between %.2f, image %.2f (be_tex_write %.2f, hash %.2f); upskip verdicts 0-9:",
+        (unsigned long long)hle_frame, (unsigned long long)bc_st[0], (unsigned long long)bc_st[22],
+        (unsigned long long)bc_st[4], (unsigned long long)bc_st[1], (unsigned long long)bc_st[2], (unsigned long long)bc_st[3],
+        (unsigned long long)bc_st[5], (unsigned long long)bc_st[6], (unsigned long long)bc_st[7], (unsigned long long)bc_st[8],
+        (unsigned long long)bc_st[9], (unsigned long long)bc_st[10], (unsigned long long)bc_st[11],
+        (unsigned long long)bc_st[18], (unsigned long long)bc_st[19], (unsigned long long)bc_st[20], (unsigned long long)bc_st[21],
+        bc_st[13] / 1000.0, bc_st[14] / 1000.0, bc_st[15] / 1000.0, bc_st[16] / 1000.0, bc_st[17] / 1000.0);
+    for (int k = 0; k < 10; k++) LOG(" %llu", (unsigned long long)bc_why[k]);
+    LOG("\n");
+    if (b5b_bigsame > 0) LOG("BIGCEN --bigsame: named by data %llu, held already %llu, found pooled %llu\n",
+                             (unsigned long long)cnt_bigsame[0], (unsigned long long)cnt_bigsame[1], (unsigned long long)cnt_bigsame[2]);
+}
 void ff12_gpu_mem_written(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, int h)
 { MK_SYNC();
+    const uint64_t bc_t0 = bc_on() && (int64_t)w * h >= BC_MINPX ? bc_now() : 0;   /* (--bigcen) */
     GZ_SCOPE(gpumemw);
     if (ff12_lazyup < 0) ff12_gpu_lazyup_on();     /* (--lazyup: resolved before its first use) */
     c3_before_page(bp);                            /* (--c3) */
     ff12_gs_ev++;                                  /* (B2: GS-side work) */
     if (!ff12_gpu_on) return;
+    if (bc_t0) bc_begin(bc_t0, bp, bw, psm, x, y, w, h);
     /* pages the GPU drew that the write covers only in part (a CLUT, a small texture next to a frame buffer) come
        back to memory first, since memory then owns the whole page; pages it overwrites entirely need nothing */
     if (!ff12_b2t_noflush && !lzu_keep(bp, bw, psm, x, y, w, h)) {   /* (--b2tex materialising: made when the transfer
@@ -3853,6 +3975,7 @@ void ff12_gpu_mem_written(uint32_t bp, uint32_t bw, int psm, int x, int y, int w
     us_mark(bp, bw, psm, x, y, w, h);
     }
     b2t_nest--;
+    if (bc_t0) bc.t1 = bc_now();
 }
 
 /* the blocks the transfer writes through into their targets: from its linear data (CT32, w x h at x, y of a buffer
@@ -3985,6 +4108,7 @@ static void texpool_image(uint32_t bp, uint32_t bw, int psm, int x, int y, int w
             LOG("INTAKE hash mismatch: bp %04x bw %u psm %d %d,%d %dx%d len %lu\n", bp, bw, psm, x, y, w, h, (unsigned long)len);
     } else {
         GZ_SCOPE(imghash);
+        const uint64_t bct = bc.pend == 2 ? bc_now() : 0;   /* (--bigcen) */
 #ifndef HLE_VITA
         int ic = ff12_icount_begin(1);             /* (host debug FF12_INTAKE_ICOUNT=1) */
         H = ff12_img_hash(data, len);
@@ -3992,8 +4116,10 @@ static void texpool_image(uint32_t bp, uint32_t bw, int psm, int x, int y, int w
 #else
         H = ff12_img_hash(data, len);
 #endif
+        if (bct) bc.hsh += bc_now() - bct;
         ff12_in_trx[2] += len;
     }
+    if (bc.pend == 2) { bc.H = H; bc.hk = 1; }
     if (up_n && up_bp == bp && up_bw == bw && up_psm == psm && up_x == x && up_y == y && up_w == w && up_h == h) {
         GZ_SCOPE(tp_pgtag);
         uint64_t hsh = tag_mix(tag_mix((uint64_t)bp | (uint64_t)bw << 14 | (uint64_t)psm << 20, (uint64_t)x | (uint64_t)y << 16 |
@@ -4051,26 +4177,43 @@ static void texpool_image(uint32_t bp, uint32_t bw, int psm, int x, int y, int w
         if (tw > 1024) tw = 1024;
         if (th > 1024) th = 1024;
         int cw = x + w > tw ? tw - x : w, ch = y + h > th ? th - y : h;
-        if (cw <= 0 || ch <= 0) continue;
-        if (!((psm == CT32 && cw == w) || (psm == T8 && e->idx && cw == w) || (psm == T4 && e->idx))) continue;
+        if (bc.pend == 2) bc.nd++;
+        if (cw <= 0 || ch <= 0) { if (bc.pend == 2) bc.out[6]++; continue; }
+        if (!((psm == CT32 && cw == w) || (psm == T8 && e->idx && cw == w) || (psm == T4 && e->idx))) { if (bc.pend == 2) bc.out[6]++; continue; }
         by_hash_skipped += len;                    /* (without the pool: a second hash of the data) */
         uint64_t cid;                              /* what it holds after this transfer */
         { GZ_SCOPE(tp_cid); cid = tex_cid(bp, bw, psm, tw, th, 0); }   /* (P3: its own zone, debug-only) */
+        if (bc.pend == 2) bc.unn += cid_unnamed;
+        int bsd = 0;                               /* --bigsame: named by its data */
+        if (cid_unnamed && x == 0 && y == 0 && cw == tw && ch == th && cw == w && ch == h && bigsame_on()) {
+            cid = tag_mix(tag_mix(0xB165A3E0ull | (uint64_t)psm << 32 | (uint64_t)(e->idx != 0) << 40,
+                                  (uint64_t)tw | (uint64_t)th << 16 | (uint64_t)len << 32), H);
+            if (!cid) cid = 1;
+            bsd = 1;
+            cnt_bigsame[0]++;
+        }
         if (e->pi && pool[e->pi - 1].cid == cid) { /* that already */
+            if (bc.pend == 2) bc.out[0]++;
+            cnt_bigsame[1] += bsd;
             e->stamp = stamp; e->ctag = 0;
             cnt_pdir_same++; px_pdir_same += (uint64_t)cw * ch;
             continue;
         }
         int i = pool_find(cid, e->idx, tw, th);
         if (i >= 0) {                              /* a pooled texture holds it: no write */
+            if (bc.pend == 2) bc.out[1]++;
+            cnt_bigsame[2] += bsd;
             tex_attach(e, i);
             e->stamp = stamp; e->ctag = 0; e->ndw = 0;
             cnt_pdir_hit++; px_pdir_hit += (uint64_t)cw * ch;
             continue;
         }
-        if (x == 0 && y == 0 && cw == tw && ch == th) { tex_fresh(e, e->idx, tw, th); cnt_pdir_new++; }   /* the old one stays pooled */
-        else if (!tex_owned(e)) { cnt_pdir_shared++; continue; }   /* shared: decoded again when next used */
-        if (!e->tex) continue;                     /* no texture memory: stays stale */
+        int bcn = 0;                               /* (--bigcen: a new texture) */
+        if (x == 0 && y == 0 && cw == tw && ch == th) { tex_fresh(e, e->idx, tw, th); cnt_pdir_new++; bcn = 1; }   /* the old one stays pooled */
+        else if (!tex_owned(e)) { cnt_pdir_shared++; if (bc.pend == 2) bc.out[2]++; continue; }   /* shared: decoded again when next used */
+        if (!e->tex) { if (bc.pend == 2) bc.out[3]++; continue; }   /* no texture memory: stays stale */
+        const uint64_t bct = bc.pend == 2 ? bc_now() : 0;
+        if (bc.pend == 2) bc.out[bcn ? 4 : 5]++;
         if (psm == CT32 || psm == T8) { GZ_SCOPE(tp_bew); be_tex_write(e->tex, x, y, cw, ch, data); }
         else {                                     /* T4: two pixels a byte, the first in the low nibble */
             uint8_t *b = malloc((size_t)cw * ch);
@@ -4083,6 +4226,7 @@ static void texpool_image(uint32_t bp, uint32_t bw, int psm, int x, int y, int w
             { GZ_SCOPE(tp_bew); be_tex_write(e->tex, x, y, cw, ch, b); }
             free(b);
         }
+        if (bct) bc.bew += bc_now() - bct;
         if (e->pi) pool_name(e->pi - 1, cid);
         e->ndw = 0;
         e->stamp = stamp;
@@ -4112,9 +4256,12 @@ void ff12_gpu_image(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, int 
                 bp, bw, psm, x, y, w, h, data ? "data" : "copy", (unsigned long long)hh, dl);
         }
     }
+    const int bcx = data && bc.pend == 1 && bc.bp == bp && bc.bw == bw && bc.psm == psm && bc.x == x && bc.y == y &&
+                    bc.w == w && bc.h == h;    /* (--bigcen: the big transfer begun last) */
+    if (bcx) { bc.pend = 2; bc.t2 = bc_now(); }
     if (wt_n && (!data || !wt_viamem)) wt_apply(data, bp, bw, x, y, w, h);
     if (!data) { up_n = 0; tp_on = 0; return; }
-    if (texpool_on()) { texpool_image(bp, bw, psm, x, y, w, h, data, len); return; }
+    if (texpool_on()) { texpool_image(bp, bw, psm, x, y, w, h, data, len); if (bcx) bc_end(data, len); return; }
     if (up_n && up_bp == bp && up_bw == bw && up_psm == psm && up_x == x && up_y == y && up_w == w && up_h == h) {
         uint64_t hsh = tag_mix((uint64_t)bp | (uint64_t)bw << 14 | (uint64_t)psm << 20, (uint64_t)x | (uint64_t)y << 16 |
                                (uint64_t)w << 32 | (uint64_t)h << 48);
@@ -4196,6 +4343,7 @@ void ff12_gpu_image(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, int 
         px_direct += (uint64_t)cw * ch;
         GSP_ADD(direct, 1); GSP_ADD(direct_px, (uint64_t)cw * ch);
     }
+    if (bcx) bc_end(data, len);
 }
 
 static void mem_read_(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, int h);
@@ -5683,6 +5831,50 @@ static BeTex *pal_cur;                             /* the texture holding the pa
 static uint64_t cnt_pc[4];                         /* hits, misses (converted into a slot), unnamed / refused, check mismatches */
 static int pc_check = -1;
 
+/* --msvown (batch 6 V1, vita/ff12_gpu_gxm.c): msv_hold - the room is placed (bv_placed) but the GS batch being built
+   goes into bv_own (cached): msv_pick at a GS batch's start (bk_raw, with bkey; and after each flush for the batch that
+   goes on with that key) holds it when the key draws without a depth buffer (no ZTE, or --zalways' case: the flush's
+   own rule) into a target whose open scene is multisampled (be_msv_open: the HUD case --msaavp 4 compensates). The room
+   stays the back-end's untaken (be_batch_mem's room is taken only by be_draw_batch), native batches still use it (nvb);
+   a wrong guess either way only picks the slower memory: the draw is the same */
+static int msv_hold;
+#ifdef HLE_VITA
+extern int ff12_msvown;
+int be_msv_open(const BeRt *r);
+uint64_t ff12_msv_cnt[4];                          /* (census: batches begun in bv_own, flushes drawn from it, rooms back) */
+#endif
+static void msv_pick(const Key *k)
+{
+#ifdef HLE_VITA
+    if (ff12_msvown <= 0 || nbv) return;
+    int want = 0;
+    if (bv_placed) {
+        int zte = (int)((k->test >> 16) & 1), ztst = (int)((k->test >> 17) & 3), zmsk = (int)((k->zbuf >> 32) & 1);
+        static int zal = -1;                       /* (as ff12_gpu_flush's) */
+        if (zal < 0) { const char *e = getenv("FF12_ZALWAYS"); zal = e ? atoi(e) : ff12_gpu_zalways_opt > 0; }
+        if (!zte || (zal && ztst == 1 && zmsk)) {
+            uint32_t fbp = (uint32_t)(k->frame & 511), fbw = (uint32_t)((k->frame >> 16) & 63);
+            for (int i = 0; i < nrt; i++)          /* (rt_find's match without its side effects: no LRU stamp, no marks) */
+                if (rts[i].fbp == fbp && rts[i].fbw == fbw) { want = rts[i].be && be_msv_open(rts[i].be); break; }
+        }
+    }
+    if (want == msv_hold) return;
+    msv_hold = want;
+    bv = want ? bv_own : (Vtx *)(void *)nvb;       /* (placed: nvb is the room) */
+    ff12_msv_cnt[want ? 0 : 2]++;
+#else
+    (void)k;
+#endif
+}
+static void msv_drop(void)                         /* (back to the room: a batch begun without msv_pick - C3's replays) */
+{
+    msv_hold = 0;
+    bv = bv_placed ? (Vtx *)(void *)nvb : bv_own;
+#ifdef HLE_VITA
+    ff12_msv_cnt[2]++;
+#endif
+}
+
 /* the next batch's vertex memory */
 static void batch_mem(void)
 {
@@ -5695,6 +5887,7 @@ static void batch_mem(void)
     nvb = m ? (VtxN *)m : nvb_own;
     _Static_assert(BATCH_V * sizeof(VtxN2) <= BATCH_ROOM * sizeof(Vtx), "a kind-2 batch fits the room");
     nvb2 = m && b4q_k2place > 0 ? (VtxN2 *)m : nvb2_own;
+    if (msv_hold) { if (m) bv = bv_own; else msv_hold = 0; }   /* (--msvown: the GS batch stays in bv_own) */
 }
 
 volatile int ff12_gpu_state;                       /* for the status line: 0 not started, 1 starting, 2 on, -1 failed */
@@ -5958,7 +6151,11 @@ static void fr_gs(const Key *k, int full)
     else if (memcmp(k, &bkey, sizeof *k)) { fr_cur = FR_KEY; tf_split_note(k); if (flushwhy_on()) fr_keydiff(k, &bkey); }
     else fr_cur = full ? FR_FULL : FR_OTHER;
 }
-static void fr_newkey(void) { if (flushwhy_on()) kf_prev = bkey; }   /* (before bkey is replaced) */
+static void fr_newkey(void)                        /* (before bkey is replaced) */
+{
+    if (flushwhy_on()) kf_prev = bkey;
+    if (msv_hold && !nbv) msv_drop();              /* (--msvown: a new key's batch in the room unless bk_raw picks again) */
+}
 /* a native draw ends the batch: why (kind 1 or 2; part: which uniforms differ, else -1) */
 static void fr_nat(const Key *k, int kind, int full, int part)
 {
@@ -6197,6 +6394,7 @@ int ff12_gpu_upskip_ok(uint64_t bb, uint64_t pos, uint64_t rg, uint64_t H, int h
     if (!hk) return 1;                             /* (at the TRXDIR without the hash: checked again at the end) */
     ff12_gs_ev++;                                  /* (B2: GS-side work, as before) */
     ff12_usk_gst[0]++;
+    if (bc_on() && (int64_t)w * h >= BC_MINPX && (b5b_bigcen <= 1 || hle_frame >= (uint64_t)b5b_bigcen)) bc_st[22]++;   /* (--bigcen) */
     ff12_usk_tgt += anyt;
     return 1;
 }
@@ -8519,14 +8717,19 @@ void ff12_gpu_flush(void)
             fxm = 1;                               /* --dofrt 2: the composite drawn as one quad */
         if (fxm == 1) ;                            /* --fxmemo: drawn back from the kept copy */
         else if (fl_hud && ff12_hudcut == 4) ;     /* (--hudcut 4: no back-end draw; the placed room kept) */
-        else if (bv_placed) be_draw_batch(&d, bv, n, seq ? NULL : bi, seq ? n : ni, NULL);
+        else if (bv_placed && !msv_hold) be_draw_batch(&d, bv, n, seq ? NULL : bi, seq ? n : ni, NULL);
         else if (seq) be_draw(&d, bv, n);
         else be_draw_i(&d, bv, n, bi, ni);
         if (fxm >= 2) fxm_after(fxm, r);
     }
     ff12_gsp_dtag = 0xFFFFu;
     FZ_NEXT(fz, fl_mark);
-    if (bv_placed && !(fl_hud && ff12_hudcut == 4)) batch_mem();   /* the back-end has that room now: the next batch's */
+    if (bv_placed && !(fl_hud && ff12_hudcut == 4) && !(msv_hold && !native)) batch_mem();   /* the back-end has that room
+                                                      now: the next batch's (--msvown: a GS batch from bv_own left it) */
+#ifdef HLE_VITA
+    if (msv_hold && !native) ff12_msv_cnt[1]++;
+#endif
+    msv_pick(k);                                   /* (--msvown: for a batch that goes on with this key) */
     {
         int nr = 1;
         if ((d.pass2 || d.runu) && nrun) { nr = 0; for (int q = 0; q <= nrun; q++) nr += run_end[q] > (q ? run_end[q - 1] : 0); }
@@ -8836,7 +9039,8 @@ int b2g_cen_on = -1;
 #else
 #define B2G_CEN(i) ((void)0)
 #endif
-static void bk_raw(void) { bkr = kcr; bkr_gen = kc_gen; bk_hud = gs_hud; }   /* (with bkey = the draw's key) */
+static void bk_raw(void) { bkr = kcr; bkr_gen = kc_gen; bk_hud = gs_hud; msv_pick(&bkey); }   /* (with bkey = the draw's
+                                                      key; --msvown: the batch's memory) */
 /* a draw whose normalised key equals the batch's: where its raw key changed, a two-pass batch gets a soft boundary
    (its later primitives in a new run where they overlap the earlier ones: the order the flush there gave) */
 void ff12_gpu_soft_boundary(void);
@@ -12809,6 +13013,10 @@ void ff12_gpu_stats(void)
             (unsigned long long)cnt_pool_reuse, (unsigned long long)cnt_pool_evict, (unsigned long long)cnt_pool_nomem, (unsigned long long)cnt_pool_name, (unsigned long long)cnt_cid_hit,
             (unsigned long long)cnt_cid_miss,
             (unsigned long long)(by_hash_skipped >> 10));
+    bc_report();                                   /* (--bigcen) */
+    if (b5b_bigsame > 0)
+        LOG("GPU --bigsame: whole direct updates named by their data %llu, held already %llu, found pooled %llu\n",
+            (unsigned long long)cnt_bigsame[0], (unsigned long long)cnt_bigsame[1], (unsigned long long)cnt_bigsame[2]);
     if (texpool_on()) {
         extern uint64_t gs_clut_memo[2];
         LOG("GS CLUT loads (--texpool): remembered %llu, read %llu\n", (unsigned long long)gs_clut_memo[0],
