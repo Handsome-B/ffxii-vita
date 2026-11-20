@@ -298,7 +298,7 @@ int ff12_msvmemo, ff12_btnof;
    batch mixing two rows was not compensated and its HUD pixels sat half a pixel off (1 px after rounding). With 1 the
    w tests are skipped for atlas batches (q is compensated as before: it is the real q); ms_vp_comp gets it as bit 1 of
    keepq (so --msvmemo's key carries it) */
-int ff12_msvatlas;
+int ff12_msvatlas = 1;                              /* default 1 since 2026-11-20: HUD atlas batches compensated like the rest (device shots: changed HUD pixels land on --msaa 0 placement, g13 290/310, g12 280/311) */
 #define MSM_SETS 64
 #define MSM_WAYS 2
 #define MSM_MAXB 32768                             /* (a draw's input bytes: vertices + indices) */
