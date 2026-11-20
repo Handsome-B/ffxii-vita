@@ -1666,11 +1666,21 @@ HLE_FN(ff12_snd_cmd)
      frame gives the next frame 1.5 steps, so the logic keeps VBlank speed while fewer frames are rendered. Meant with
      the core's --rtclock 1 (VBlanks by the real clock); without it the game never sees a slow frame (virtual time)
      and k stays 1. K bounds the work per render (slower than 1/K of full speed stays slow motion).
-     --catchup wins over --gamespeed. 0 / 0 = untouched: nothing is read or written. */
+     --catchup wins over --gamespeed. 0 / 0 = untouched: nothing is read or written.
+   --ffwd N (the core's option, hle_bootpace.h; default 0): hold-to-fast-forward. While the core's fast-forward key is
+     held (Vita --ffwdkey, default the front-touch right bar's upper half) or in a --ffwd-at VBlank range,
+     k = max(k, N): N logic steps per rendered frame in state 2, so the in-between frames' rendering (VIF1 / VU1 / GS /
+     GPU) is never made - the game's own multi-step loop. Released: k as without it (B back to the game's value at the
+     next sample). Virtual time, the VBlanks and the sound model keep their pace (the music is not sped up). Weak
+     link: a core without hle_ffwd_now leaves it off. work/ffwd/FFWD.md. */
 int ff12_gamespeed = -1;                           /* -1: FF12_GAMESPEED / the default */
 long long ff12_gamespeed_from;                     /* @F: the first vblank it acts on */
 int ff12_catchup = -1;                             /* -1: FF12_CATCHUP / the default */
-int ff12_speedb_live = 1;                          /* 0 once both switches are known to be off */
+int ff12_speedb_live = 1;                          /* 0 once all three switches are known to be off */
+int hle_ffwd_now(void) __attribute__((weak));      /* --ffwd (the core, hle_bootpace.h) */
+int hle_ffwd_opt(void) __attribute__((weak));
+static int ffwd_n;                                 /* --ffwd N (0 = off) */
+volatile uint32_t ff12_ffwd_frames;                /* rendered frames with fast-forward on (the netlog heartbeat) */
 /* frameskip meter for the --netlog heartbeat (vita/ff12_netlog_hb.c, another thread: 32-bit counters, wrap-safe):
    rendered frames, logic steps (A x B, x100) and the VBlanks of game logic the frames covered (k x the interval asked,
    x100; the game's own slow motion in B left out), so game speed = logic VBlanks / real VBlanks */
@@ -1707,14 +1717,19 @@ static void speedb_init(void)
         LOG("GAMESPEED: --gamespeed %d@%lld: %d logic steps per rendered frame in the field (state 2) from vblank %lld "
             "(speed B 0x547ECC = the game's value x %d)\n", ff12_gamespeed, ff12_gamespeed_from, ff12_gamespeed,
             ff12_gamespeed_from, ff12_gamespeed);
-    ff12_speedb_live = ff12_catchup > 0 || ff12_gamespeed > 0;
+    ffwd_n = hle_ffwd_opt && hle_ffwd_now ? hle_ffwd_opt() : 0;
+    if (ffwd_n > 1) LOG("FFWD: --ffwd %d: %d logic steps per rendered frame in the field (state 2) while the "
+                        "fast-forward key is held / in --ffwd-at\n", ffwd_n, ffwd_n);
+    else ffwd_n = 0;
+    ff12_speedb_live = ff12_catchup > 0 || ff12_gamespeed > 0 || ffwd_n > 0;
 }
 void ff12_speedb_update(int where)
 {
     (void)where;
     if (!sb.init) speedb_init();
     if (!ff12_speedb_live) return;
-    if (ff12_catchup <= 0 && (long long)hle_frame < ff12_gamespeed_from) return;
+    int ff = ffwd_n ? hle_ffwd_now() : 0;
+    if (ff12_catchup <= 0 && !ffwd_n && (long long)hle_frame < ff12_gamespeed_from) return;
     float b, a;
     memcpy(&b, hle_ram + SB_ADDR, 4);
     memcpy(&a, hle_ram + 0x547EC8u, 4);
@@ -1737,7 +1752,8 @@ void ff12_speedb_update(int where)
                 k = (float)el / (float)iv;
                 if (k > (float)ff12_catchup) k = (float)ff12_catchup;
             }
-        } else k = (float)ff12_gamespeed;
+        } else if (ff12_gamespeed > 0 && (long long)hle_frame >= ff12_gamespeed_from) k = (float)ff12_gamespeed;
+        if (ff > 1 && (float)ff > k) k = (float)ff;   /* --ffwd held */
     }
     float want = sb.base * k;
     if (newf) {                                    /* (stats: this frame's A x B as the step loop will see it) */
@@ -1746,6 +1762,7 @@ void ff12_speedb_update(int where)
         ff12_fsk_frames++;
         ff12_fsk_steps100 += (uint32_t)((double)a * (double)want * 100.0 + 0.5);
         ff12_fsk_lvbl100 += (uint32_t)((double)k * (double)(iv >= 1 && iv <= 4 ? iv : 2) * 100.0 + 0.5);
+        if (ff > 1 && st == 2) ff12_ffwd_frames++;
         int kk = (int)(k * 2.0f + 0.5f);
         sb.n_k[kk < 8 ? kk : 7]++;
 #ifndef HLE_VITA
@@ -1769,7 +1786,7 @@ void ff12_speedb_update(int where)
         if (ff12_dmaimg_on()) ff12_di_writing(SB_ADDR, 4);
         memcpy(hle_ram + SB_ADDR, &want, 4);
         if (ff12_texgen_on()) ff12_tg_wrote(SB_ADDR, 4);
-        if (ff12_catchup <= 0 && sb.n_log++ < 8)
+        if (ff12_catchup <= 0 && !ffwd_n && sb.n_log++ < 8)
             LOG("GAMESPEED: speed B %g -> %g at vblank %llu (state %d)\n", b, want, (unsigned long long)hle_frame, st);
     }
     sb.written = want;

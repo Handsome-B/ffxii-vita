@@ -8,7 +8,8 @@
  * With --catchup / --gamespeed (frameskip; pack_main.c ff12_speedb_update):
  *   fps= rendered frames per second   steps= logic steps per rendered frame (1.00: no frames skipped)
  *   game= game speed: VBlanks of game logic per real VBlank (100 % = full speed; under it once K steps per frame
- *         are not enough, and outside the field, where no extra steps run) */
+ *         are not enough, and outside the field, where no extra steps run)
+ *   ffwd= rendered frames with --ffwd's fast-forward on in the last heartbeat (only when some were) */
 #include <stdio.h>
 #include "hle.h"
 
@@ -17,12 +18,14 @@ extern uint64_t gs_stats[16];                      /* [0] primitives, [2] transf
 extern volatile int ff12_gpu_state;
 extern int ff12_speedb_live;
 extern volatile uint32_t ff12_fsk_frames, ff12_fsk_steps100, ff12_fsk_lvbl100;   /* (pack_main.c) */
+extern volatile uint32_t ff12_ffwd_frames;         /* --ffwd (pack_main.c) */
 int ff12_gfxq_hb(uint64_t *vif_busy, uint64_t *gs_busy, int *presents);
 
 int hle_pack_netlog_hb(char *buf, unsigned n, unsigned dt_us)
 {
     static uint64_t l_ms, l_run, l_xgk, l_prim, l_gsb, l_vb, l_gb;
-    static uint32_t l_ff, l_fs, l_fl;
+    static uint32_t l_ff, l_fs, l_fl, l_fw;
+    uint32_t fw = ff12_ffwd_frames;
     uint32_t ff = ff12_fsk_frames, fs = ff12_fsk_steps100, fl = ff12_fsk_lvbl100;
     uint64_t ms = ff12_vu1_stats[0], run = ff12_vu1_stats[1], xgk = ff12_vu1_stats[3], prim = gs_stats[0];
     uint64_t gsb = gs_stats[2], vb = 0, gb = 0;
@@ -42,9 +45,10 @@ int hle_pack_netlog_hb(char *buf, unsigned n, unsigned dt_us)
         unsigned game = (unsigned)((uint64_t)(fl - l_fl) * 1000000000ull / ((uint64_t)dt_us * 5994u));   /* per mille */
         o += snprintf(buf + o, n - (unsigned)o, " fps=%u.%u steps=%u.%02u game=%u%%", fps10 / 10, fps10 % 10,
                       st100 / 100, st100 % 100, (game + 5) / 10);
+        if (fw != l_fw && o > 0 && (unsigned)o < n) o += snprintf(buf + o, n - (unsigned)o, " ffwd=%u", fw - l_fw);
     }
 #undef RATE
     l_ms = ms, l_run = run, l_xgk = xgk, l_prim = prim, l_gsb = gsb, l_vb = vb, l_gb = gb;
-    l_ff = ff, l_fs = fs, l_fl = fl;
+    l_ff = ff, l_fs = fs, l_fl = fl, l_fw = fw;
     return o;
 }
