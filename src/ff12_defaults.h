@@ -81,8 +81,10 @@
 #define FF12_DEF_BIGSAME    1     /* --bigsame (batch 5 B1: a whole-texture direct update with unnamed blocks named by its data; same batch evidence) */
 #define FF12_DEF_MSVOWN     1     /* --msvown (batch 6 V1: the HUD batches of a multisampled scene built in the cached bv_own; same batch evidence) */
 #define FF12_DEF_MSVFAST    2     /* --msvfast (batch 6 V2: ms_vp_comp exact fast path; 1 (reciprocal) parked, not exact; same batch evidence) */
+#define FF12_DEF_NGRP       1     /* --ngrp (batch 5 N1: node group + depth slot kept in the item snapshot; device 3 interleaved rounds main 3fde8a1 vs batch6 (2026-11-20): g13 65.8 -> 66.3 %, board 57.0 -> 57.5 %, g9 55.2 -> 55.5 % (plain), g5 75.5 -> 75.6 %, g12 74.3 -> 74.6 % (1 pair); --seamcen 0 shots byte-identical) */
+#define FF12_DEF_NISLICE    64    /* --nislice (batch 5 N2: ni_ok rotating slice 64 records; census 0 changes; same batch evidence) */
 #endif
-#ifndef HLE_VITA                   /* the host keeps the batch 1-5 switches off (host qc refs unchanged) */
+#ifndef HLE_VITA                   /* the host keeps the batch 1-6 switches off (host qc refs unchanged) */
 #define FF12_DEF_TGWALK0     0
 #define FF12_DEF_TGMEMO      0
 #define FF12_DEF_RTVFAST     0
@@ -127,6 +129,8 @@
 #define FF12_DEF_GRIDFAST   0
 #define FF12_DEF_COLFAST    0
 #define FF12_DEF_BIGSAME    0
+#define FF12_DEF_NGRP       0
+#define FF12_DEF_NISLICE    256
 #endif
 #define FF12_DEF_GSTHREAD     2    /* --gsthread */
 #define FF12_DEF_LAZYWT       1    /* --lazywt       FF12_LAZYWT */

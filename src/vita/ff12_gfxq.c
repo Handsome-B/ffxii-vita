@@ -329,11 +329,42 @@ static SceUID sem_present = -1;
 static void (*present_fn)(void);
 static volatile uint64_t game_wait_present, game_wait_store;   /* the game's waits, never reset (us; --gsprog) */
 
+/* --prlog N (batch 6 W0, a census): every N vblanks the presents' time by part, per present (us): the pack's parts
+   (ff12_pr_us: B2 sync, c3, the display flush, display_rt, the pack's rest), the core's GXM present (the whole present
+   less the pack's display_tex: scene ends, the display queue), and the slowest present's core part */
+static uint64_t now_us(void);
+static void pr_log(uint64_t all, uint64_t pack)
+{
+    extern int b6w_prlog;
+    extern uint64_t ff12_pr_us[8];
+    static uint64_t n, t_all, t_core, core_max, f0;
+    uint64_t core = all > pack ? all - pack : 0;
+    n++; t_all += all; t_core += core;
+    if (core > core_max) core_max = core;
+    if (!f0) f0 = hle_frame;
+    if (hle_frame - f0 < (uint64_t)b6w_prlog) return;
+    const uint64_t *p = ff12_pr_us;
+    uint64_t rest = p[4] > p[0] + p[1] + p[2] + p[3] ? p[4] - p[0] - p[1] - p[2] - p[3] : 0;
+    LOG("PRLOG f%llu-%llu: %llu presents, per present (us): all %llu = B2 sync %llu, c3 %llu, display flush %llu, display_rt %llu, "
+        "pack rest %llu, core GXM %llu (slowest %llu); per vblank %.2f ms\n", (unsigned long long)f0, (unsigned long long)hle_frame,
+        (unsigned long long)n, (unsigned long long)(t_all / n), (unsigned long long)(p[0] / n), (unsigned long long)(p[1] / n),
+        (unsigned long long)(p[2] / n), (unsigned long long)(p[3] / n), (unsigned long long)(rest / n), (unsigned long long)(t_core / n),
+        (unsigned long long)core_max, t_all / 1000.0 / (double)(hle_frame - f0));
+    memset(ff12_pr_us, 0, sizeof ff12_pr_us);
+    n = t_all = t_core = core_max = 0;
+    f0 = hle_frame;
+}
 static void do_present(const Rec *r)
 {
+    extern int b6w_prlog;
+    extern uint64_t ff12_pr_us[8];
     memcpy(ff12_disp_snap, r + 1, sizeof ff12_disp_snap);
     ff12_disp_snap_on = 1;
-    if (present_fn) present_fn();
+    if (__builtin_expect(b6w_prlog > 0, 0)) {
+        uint64_t pk0 = ff12_pr_us[4], t0 = now_us();
+        if (present_fn) present_fn();
+        pr_log(now_us() - t0, ff12_pr_us[4] - pk0);
+    } else if (present_fn) present_fn();
     ff12_disp_snap_on = 0;
     __sync_fetch_and_sub(&gq_presents, 1);
     mb();
@@ -967,9 +998,28 @@ static uint32_t put_tagcmd;
 static uint64_t put_ref_cmd[128][3];               /* (stats) by the first VIF code, then UNPACK / DIRECT / other next */
 /* --dmaimgq N: the VIF1 thread keeps up - ring 1 holds at most N KB it has not taken (published + the open batch);
    else --dmaimg copies (a reference read later only adds waits when the VIF1 thread is the limit) */
+/* --dmaimgslack N (batch 5 D2): the room limit applies only while the VIF1 thread's idle share over the last 16 observed
+   vblanks is below N % (a VIF1 thread with slack takes references without limit; a VIF1-bound scene keeps the rule).
+   Timing only: the writer waits and the vblank-age rule keep reads before writes whatever this answers */
+extern int ff12_dmaimg_slack;
+static int di_slack(void)
+{
+    static uint32_t fr = ~0u, pos;
+    static uint64_t ts[16], idl[16];
+    static int slack;
+    if (fr != (uint32_t)hle_frame) {
+        fr = (uint32_t)hle_frame;
+        const uint64_t t = now_us(), id = st_vif.idle;
+        const uint64_t dt = t - ts[pos & 15], di = id - idl[pos & 15];   /* (the slot written 16 observations ago) */
+        slack = ts[pos & 15] && dt > 0 && di * 100u >= (uint64_t)ff12_dmaimg_slack * dt;
+        ts[pos & 15] = t; idl[pos & 15] = id; pos++;
+    }
+    return slack;
+}
 static int di_room(void)
 {
     if (ff12_dmaimg_q <= 0) return 1;
+    if (ff12_dmaimg_slack > 0 && di_slack()) return 1;
     uint32_t held = q1.head - q1.tail + b1.used;
     if (held <= (uint32_t)ff12_dmaimg_q << 10) return 1;
     ff12_di_st[24]++;

@@ -70,7 +70,11 @@ static uint64_t now_us(void)
 int ff12_gz_slot(const char *name)
 {
     for (int i = 1; i < gz_nslots; i++) if (!strcmp(gz_name[i], name)) return i;
-    if (gz_nslots == GZ_MAX) return 0;
+    if (gz_nslots == GZ_MAX) {                     /* (batch 5 U0: say so once - such zones are billed to slot 0) */
+        static int said;
+        if (!said) { said = 1; LOG("GSPROF: all %d zone slots taken: zone %s (and later new ones) billed to slot 0\n", GZ_MAX, name); }
+        return 0;
+    }
     gz_name[gz_nslots] = name;
     return gz_nslots++;
 }

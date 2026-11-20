@@ -431,9 +431,16 @@ static uint64_t disp_reg(uint32_t a)
 static int display_tex(uintptr_t *tex, float uv[4]);
 int hle_pack_display_tex(uintptr_t *tex, float uv[4])
 {
-    if (ff12_b2_live && !ff12_gs_fwd) ff12_b2_sync();   /* --b2: the queued batch before the picture is shown */
+    extern int b6w_prlog;                          /* (--prlog W0: the parts' times; ff12_gpu.c) */
+    extern uint64_t ff12_pr_us[8];
+    uint64_t ff12_bt_now(void);
+    const int prl = b6w_prlog > 0;
+    uint64_t pt0 = prl ? ff12_bt_now() : 0;
+    if (ff12_b2_live && !ff12_gs_fwd) { GZ_SCOPE(pr_b2s); ff12_b2_sync(); }   /* --b2: the queued batch before the picture is shown */
+    uint64_t pt1 = prl ? ff12_bt_now() : 0;
     int r;
     ICW(ff12_ic_disp, ff12_ic_n_disp, r = display_tex(tex, uv));
+    if (prl) { uint64_t pt2 = ff12_bt_now(); ff12_pr_us[0] += pt1 - pt0; ff12_pr_us[4] += pt2 - pt0; }
     return r;
 }
 #ifdef HLE_VITA
@@ -548,6 +555,7 @@ static int display_tex(uintptr_t *tex, float uv[4])
     }
     int r = W > 0 && ff12_gpu_display_tex(dispfb, W, H, tex, uv);
 #ifdef HLE_VITA
+    GZ_SCOPE(pr_post);                             /* (W0: the movie, shots, autopilot, flickmon) */
     if (ff12_fmv_opt > 0) ff12_fmv_present();      /* --fmv: the player; the game's movie draws take its newest frame */
     if (shot_n) shot_take(dispfb, W, H);           /* (--shot) */
     {   /* (--autopilot: a look at the minimap of this present) */
@@ -2150,6 +2158,7 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     if (!strcmp(argv[*i], "--dmaimgverify") && *i + 1 < argc) { ff12_dmaimg_verify = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--dmaimgage") && *i + 1 < argc) { ff12_dmaimg_age = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--dmaimgq") && *i + 1 < argc) { ff12_dmaimg_q = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--dmaimgslack") && *i + 1 < argc) { extern int ff12_dmaimg_slack; ff12_dmaimg_slack = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--dmaimgbehind") && *i + 1 < argc) { int v = atoi(argv[++*i]); ff12_dmaimg_behind = v < 0 ? 0 : v > 14 ? 14 : v; return 1; }   /* (batch 3 I1) */
     if (!strcmp(argv[*i], "--dmaimgcool") && *i + 1 < argc) { const char *v = argv[++*i], *k = strchr(v, ','); ff12_dmaimg_cool = atoi(v); if (k) ff12_dmaimg_coolus = atoi(k + 1); return 1; }
     if (!strcmp(argv[*i], "--glyphbatch") && *i + 1 < argc) { extern int ff12_gpu_glyphbatch; ff12_gpu_glyphbatch = atoi(argv[++*i]); return 1; }

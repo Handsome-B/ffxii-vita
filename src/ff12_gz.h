@@ -11,6 +11,7 @@
    billed to slot 0 (--gsprof / --rtprof). --gspbe 2's per-source zone times (GspRow.zus) keep the first 64 */
 #define GZ_MAX 128
 extern int ff12_gz_on;
+extern int ff12_gz_samp;                     /* (ff12_gz.c: --rtprof 1 samples the zones, no clock reads) */
 int ff12_gz_slot(const char *name);                /* a zone's slot (by name; made on first use) */
 int ff12_gz_begin(int slot);                       /* the zone open before (for gz_end) */
 void ff12_gz_end(const int *prev);

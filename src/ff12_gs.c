@@ -4738,7 +4738,12 @@ void gs_native_tris(uint64_t prim, int set_prim, const GsVertex *v, int nv, cons
         dl_draw(attr | type, ctxt, v, nv, ntri);
         if (ff12_gpu_on && __builtin_expect(ff12_gz_on && uik_live, 0)) {   /* (P2: ui_kick's draws, their own zone) */
             GZQ_SCOPE(uk_gsdraw);
+            extern int ff12_gpu_uiz, ff12_gz_samp; /* (batch 5 U0: its sub-zones and counters, ff12_gpu.c; only with timed zones,
+                                                      --gsprof: under --rtprof's sampled zones they cost the board ~1 ms/vblank of GS
+                                                      that main's rounds did not pay, batch 6 merge) */
+            ff12_gpu_uiz = !ff12_gz_samp;
             ff12_gpu_tris(attr | type, ctxt, v, nv, adc);
+            ff12_gpu_uiz = 0;
         } else if (ff12_gpu_on) {
             PZ_SCOPE(gsdraw);
             ff12_gpu_tris(attr | type, ctxt, v, nv, adc);
@@ -5765,7 +5770,19 @@ static void ui_verts(const uint8_t *mem, uint32_t b, uint32_t nloop, uint32_t nr
     if (norun < 0) norun = getenv("FF12_UI_NORUN") != NULL;
     int nxyz = 0;
     for (uint32_t j = 0; j < nr; j++) nxyz += rl[j] >= 4;
-    if (!norun && nxyz && type >= 3 && type <= 5 && (pre || vn == 0) && nloop * nr <= 1024) {
+    int run = !norun && nxyz && type >= 3 && type <= 5 && (pre || vn == 0) && nloop * nr <= 1024;
+    if (__builtin_expect(ff12_gz_on, 0) && !ff12_gz_samp) {   /* (batch 5 U0: vertices by path; the line every 600 frames; timed zones only) */
+        static uint64_t uvc[4], said;
+        uvc[run ? 0 : 1]++; uvc[run ? 2 : 3] += (uint64_t)nloop * (uint64_t)nxyz;
+        if (hle_frame / 600 != said) {
+            said = hle_frame / 600;
+            LOG("UIVTX f%llu: ui_verts runs %llu (vertices %llu), vertex by vertex %llu (vertices %llu)\n",
+                (unsigned long long)hle_frame, (unsigned long long)uvc[0], (unsigned long long)uvc[2],
+                (unsigned long long)uvc[1], (unsigned long long)uvc[3]);
+            memset(uvc, 0, sizeof uvc);
+        }
+    }
+    if (run) {
         int32_t ox = (int32_t)(gs_regs.xyoffset[ctxt] & 0xFFFF), oy = (int32_t)((gs_regs.xyoffset[ctxt] >> 32) & 0xFFFF);
         static GsVertex gv[1024];
         static uint8_t adc[1024];

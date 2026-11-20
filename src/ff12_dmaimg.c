@@ -16,6 +16,7 @@ int ff12_dmaimg = -1;
 int ff12_dmaimg_min = -1;
 int ff12_dmaimg_verify = -1;
 int ff12_dmaimg_q = -1;
+int ff12_dmaimg_slack;                             /* --dmaimgslack N (batch 5 D2, vita/ff12_gfxq.c di_room; default 0 = off) */
 static int di_state = -1;
 uint32_t ff12_di_ref[DI_NBLK];
 uint32_t ff12_di_ser;

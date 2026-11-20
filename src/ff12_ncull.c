@@ -72,14 +72,22 @@ int ff12_ncsp = FF12_DEF_NCSP;                                     /* --ncsp N (
    --itempf 1 (K3): prefetches in the item loop (the node entry and LOD word of the item 8 ahead) and in the rotating
                      snapshot / instance checks (8 records ahead) - the same reads and values
    --ncsz 1 (P4, debug): the item loop's parts as --eeprof sub-zones (head / node / instance / depth / list / back-edge /
-                     last seen / the two rotating checks) and the exits counted (NCSTAT lines every 300 calls) */
-int b3k_bbfast = FF12_DEF_BBFAST, b3k_itemsel, b3k_sz, b3k_itempf;   /* (--bbfast: a Vita default since batch 3) */
+                     last seen / the two rotating checks) and the exits counted (NCSTAT lines every 300 calls)
+   batch 5 lane N (default off):
+   --ngrp N (N1): 1 the item's node group and depth slot (node table obj+0x148 +0 / +2) kept in the item snapshot (NI), made
+                     with it, the table's address in its signature, the same rotating slice compare as the records; the
+                     last-seen store reads them (no node table read). 2 (check) every listed item's kept value compared
+                     with the guest's, counted (NCULL2 ngrp line); the guest's value is used
+   --nislice N (N2): the rotating item snapshot check compares N records a call (default 256) */
+int b3k_bbfast = FF12_DEF_BBFAST, b3k_itemsel, b3k_sz, b3k_itempf, b5_ngrp = FF12_DEF_NGRP, b5_nislice = FF12_DEF_NISLICE;   /* (--ngrp / --nislice: Vita defaults since batch 6) */   /* (--bbfast: a Vita default since batch 3) */
 int ff12_ncull_b3k_arg(const char *a, const char *v)
 {
     if (!strcmp(a, "--bbfast")) b3k_bbfast = atoi(v);
     else if (!strcmp(a, "--itemsel")) b3k_itemsel = atoi(v);
     else if (!strcmp(a, "--ncsz")) b3k_sz = atoi(v);
     else if (!strcmp(a, "--itempf")) b3k_itempf = atoi(v);
+    else if (!strcmp(a, "--ngrp")) b5_ngrp = atoi(v);
+    else if (!strcmp(a, "--nislice")) { b5_nislice = atoi(v); if (b5_nislice < 1) b5_nislice = 1; if (b5_nislice > 65535) b5_nislice = 65535; }
     else return 0;
     return 1;
 }
@@ -1587,12 +1595,14 @@ static void static_check(R5900Ctx *c, uint32_t obj)
      geometry, each quadword once (material quadwords where the slot's material changed against the item 16 before in
      the same list), ending once every quadword of the groups' ranges is written.
    Virtual time: the same back-edges and safe points as --nvis 8 (per item, per group). */
-typedef struct { uint64_t gm; uint32_t fl, box; uint16_t mat, kind; int16_t node, lodg, lodl, mesh; } NI;   /* 32 B */
+typedef struct { uint64_t gm; uint32_t fl, box; uint16_t mat, kind; int16_t node, lodg, lodl, mesh; int16_t ng, na3; } NI;   /* 32 B */
 static NI *ni;
 static uint8_t *ni_raw;                            /* (the 48-byte records as snapshotted, + the mesh offset word) */
 static uint32_t *ni_ow;
-static uint32_t ni_n, ni_cap, ni_sig[4], ni_rot, ni_gen;
-static void ni_make(uint32_t k, const uint8_t *p, uint32_t otab)
+static uint32_t ni_n, ni_cap, ni_sig[4], ni_rot, ni_gen, ni_gt0;
+#define NG_NONE 0x7fff                             /* (--ngrp: the node entry is not in plain RAM: read it as before) */
+static uint64_t st_ng_chg, st_ng_chk, st_ng_bad;
+static void ni_make(uint32_t k, const uint8_t *p, uint32_t otab, uint32_t gt0)
 {
     NI *e = &ni[k];
     memcpy(ni_raw + 48u * k, p, 48);
@@ -1610,29 +1620,35 @@ static void ni_make(uint32_t k, const uint8_t *p, uint32_t otab)
     if (o) memcpy(&w, o, 4);
     ni_ow[k] = w;
     e->box = otab + ((w & 0xffffffu) << 4);
+    e->ng = e->na3 = NG_NONE;
+    if (b5_ngrp && gt0) {
+        const uint8_t *g = hptr(gt0 + ((uint32_t)(int32_t)e->node << 4), 4);
+        if (g) { memcpy(&s, g, 2); e->ng = s; memcpy(&s, g + 2, 2); e->na3 = s; }
+    }
 }
 /* 1: ni[] holds the call's items */
-static int ni_ok(uint32_t obj, uint32_t items, uint32_t otab, uint32_t n)
+static int ni_ok(uint32_t obj, uint32_t items, uint32_t otab, uint32_t n, uint32_t gt0)
 {
     const uint8_t *p = hptr(items, 48u * n);
     if (!p || n > 65535u) return 0;
     st_ni_calls++;
     const uint32_t sig[4] = {obj, items, otab, n};
-    if (!ni || memcmp(sig, ni_sig, sizeof sig)) {
+    const uint32_t gsig = b5_ngrp ? gt0 : 0;
+    if (!ni || memcmp(sig, ni_sig, sizeof sig) || gsig != ni_gt0) {
         if (n > ni_cap) {
             free(ni); free(ni_raw); free(ni_ow);
             ni_cap = n + 256;
             ni = malloc(ni_cap * sizeof *ni); ni_raw = malloc(48u * ni_cap); ni_ow = malloc(4u * ni_cap);
             if (!ni || !ni_raw || !ni_ow) abort();
         }
-        for (uint32_t k = 0; k < n; k++) ni_make(k, p + 48u * k, otab);
-        memcpy(ni_sig, sig, sizeof sig);
+        for (uint32_t k = 0; k < n; k++) ni_make(k, p + 48u * k, otab, gt0);
+        memcpy(ni_sig, sig, sizeof sig); ni_gt0 = gsig;
         ni_n = n; ni_rot = 0;
         st_ni_build++; ni_gen++;
         return 1;
     }
     /* a slice a call against guest memory: the records and their mesh offset words */
-    uint32_t a = ni_rot, b = a + 256u < n ? a + 256u : n, bad = 0;
+    uint32_t a = ni_rot, b = a + (uint32_t)b5_nislice < n ? a + (uint32_t)b5_nislice : n, bad = 0;
     const int ipf = b3k_itempf > 0;
     for (uint32_t k = a; k < b && !bad; k++) {
         if (ipf && k + 8 < b) {                    /* (--itempf: record and mesh word 8 ahead) */
@@ -1646,6 +1662,13 @@ static int ni_ok(uint32_t obj, uint32_t items, uint32_t otab, uint32_t n)
             uint32_t w = 0;
             if (o) memcpy(&w, o, 4);
             if (w != ni_ow[k]) bad = 1;
+            else if (gsig) {                       /* (--ngrp: the node entry as kept) */
+                const uint8_t *g = hptr(gt0 + ((uint32_t)(int32_t)ni[k].node << 4), 4);
+                int16_t v0 = NG_NONE, v1 = NG_NONE;
+                if (g) { memcpy(&v0, g, 2); memcpy(&v1, g + 2, 2); }
+                st_ng_chk++;
+                if (v0 != ni[k].ng || v1 != ni[k].na3) { bad = 1; st_ng_chg++; }
+            }
         }
     }
     ni_rot = b >= n ? 0 : b;
@@ -1654,7 +1677,7 @@ static int ni_ok(uint32_t obj, uint32_t items, uint32_t otab, uint32_t n)
         static int lg;
         if (lg++ < 10) LOG("NCULL2 f%llu: an item record changed since the snapshot (items %u-%u): made again\n",
                            (unsigned long long)hle_frame, a, b);
-        for (uint32_t k = 0; k < n; k++) ni_make(k, p + 48u * k, otab);
+        for (uint32_t k = 0; k < n; k++) ni_make(k, p + 48u * k, otab, gt0);
         ni_gen++;
     }
     return 1;
@@ -2385,7 +2408,7 @@ static void ncull_run_(R5900Ctx *c)
         uint32_t it = LW(obj + 300), in = LW(obj + 336);
         /* --nvis 64: the items from host records, the materials' fields once (ncull2 above) */
         if (b3k_sz) NSUB(EEP_S_NC_INI);
-        const int nc2 = (ff12_nvis & 64) && ni_ok(obj, it, otab, (uint32_t)n);
+        const int nc2 = (ff12_nvis & 64) && ni_ok(obj, it, otab, (uint32_t)n, LW(obj + 328));
         if (b3k_sz) NSUB(EEP_S_NC_ITEM);
         const uint32_t nm_n = LW(obj + 392), gt0 = LW(obj + 328);
         uint32_t lb[2] = {0, 0}, lc[2] = {0, 0};
@@ -2646,6 +2669,13 @@ static void ncull_run_(R5900Ctx *c)
                 if (gt0 == 0) continue;
                 const uint32_t ga = gt0 + ((uint32_t)(int32_t)e->node << 4);
                 int32_t g;
+                if (b5_ngrp && e->ng != NG_NONE) {
+                    g = e->ng;
+                    if (b5_ngrp == 2) {            /* (check: the guest's value is used) */
+                        const int32_t gg = LH(ga);
+                        if (gg != g) { st_ng_bad++; g = gg; }
+                    }
+                } else
                 if (fast && (uint32_t)(uint16_t)e->node < NTM_N) {
                     const uint32_t nd = (uint16_t)e->node;
                     if (ntm[nd].call != ntm_gen) { ntm[nd].g = (int16_t)LH(ga); ntm[nd].a3 = (int16_t)LH(ga + 2); ntm[nd].call = ntm_gen; }
@@ -3426,6 +3456,9 @@ void ff12_ncull_report(void)
             (unsigned long long)st_ni_chg, (unsigned long long)st_ni_calls, (unsigned long long)st_nw_hit,
             (unsigned long long)st_nw_miss, (unsigned long long)st_gg_groups, (unsigned long long)st_gg_visited,
             (unsigned long long)st_gg_early);
+    if (b5_ngrp)
+        LOG("NCULL2 --ngrp %d: node entries compared in the rotating slice %llu (changed %llu); listed items whose kept group differed from the guest's %llu (must be 0)\n",
+            b5_ngrp, (unsigned long long)st_ng_chk, (unsigned long long)st_ng_chg, (unsigned long long)st_ng_bad);
     if (ff12_nvis & 512)
         LOG("NCULL 512 (crowd4 shadows): instance tables read %llu, changed outside the cull %llu\n",
             (unsigned long long)st_ish_sync, (unsigned long long)st_ish_bad);

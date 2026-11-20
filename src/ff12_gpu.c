@@ -409,6 +409,23 @@ int ff12_rkvif = -1;
      texture of its layout and the time split (ff12_gpu_mem_written / between / ff12_gpu_image / be_tex_write); a log
      line per transfer (the first 2000) and a summary with the GPU stats */
 static int b5b_bigcen = -1;
+/* --atlasame 1 (batch 6 K2; default 0; exact): a big host -> local transfer (w x h >= 64 K px: the font atlas, 640 x 226 and
+   640 x 262 T4 at 2a00, sent every second frame in g9 / g13) takes --lazyup 1's rule - no flush of the queued batch when it
+   draws (frame, depth, texture) none of the pages the transfer writes (lzu_keep) - without the switch for all transfers.
+   The census (--bigcen, FF12_LZDIAG) says why --upskip refuses these: memory never holds the atlas when it comes (the
+   game rewrites 16 of its blocks with two 64 x 64 T8 uploads at the same base between sends, and 14 rows of the seam
+   with a 424 x 28 patch), so the write is real; only the flush is a choice, and in half the sends it is made for a batch
+   that touches none of those pages. 0: as before */
+static int k6_ame = -1;
+static uint64_t cnt_k6_ame;
+/* --uicamemo 1 (batch 6 K1; default 0; exact): tris_key's memo of the palette-atlas key for consecutive ui_kick runs (--kickmemo's
+   atlas case: km.ok == 2). The last run took an atlas key (ca_key: a row, forced by --uinative's owed load or looked up) and read
+   no vertex (clamp_inside's conditions are false for kc; rv_key_ reads vertices only when it returns 1, and it returned 0, which
+   depends on kc, bkey (unchanged: no flush), a queued batch of this model (the last run joined one) and gs_hud: the same); a run with the same PRIM and kc
+   (kc_seq, the key cache's own hit test), the same forced row (or the lookup's cached row), no GS-side entry between (ff12_gs_ev,
+   gs_b3_rec) and no flush (ca_bser) takes the key the steps would make: the last run's final key, with its --tfrows tag
+   recomputed (it must be the same), keq 1 (the batch's key is that key). 2: check mode - the steps run, then compared (UICAMEMO) */
+static int k6_ucm = -1;
 /* --bigsame 1 (B1): a direct update that writes a texture whole (at 0,0, its full size, every row: the texture's
      contents are then a function of the transfer's data alone) and whose block names leave some blocks unnamed (a target
      owns one of its pages: memory's blocks there stay unnamed, so tex_cid never repeats) is named by its data instead -
@@ -424,6 +441,25 @@ static int bigsame_on(void)
     if (b5b_bigsame < 0) { const char *e = getenv("FF12_BIGSAME"); b5b_bigsame = e ? atoi(e) : FF12_DEF_BIGSAME; }
     return b5b_bigsame > 0;
 }
+/* batch 6, lane WF switches (default 0, read once; args.txt or the host env FF12_<NAME>):
+   --tfcen 1 (F0, a census; draws nothing differently): the flush's texture stage by path - per textured flush the
+     env-texture / movie / target lookups (tex_from_rt_ by path: not a CT32 / CT24 page-aligned texture, no target, refused,
+     the first page's target, found by the list scan, found and uploaded) and tex_get by outcome (memo hit, hit, hit-pages,
+     ctag, pool, lazyrd, pages, pages-part, whole, other; --b2tex's own) plus the memo entries refused for a target's page;
+     GZ zones ft_tfr / ft_tget around the two calls (--rtprof / --gsprof). A TFCEN line with the GPU stats
+   --prlog N (W0, Vita, a census): every N vblanks a PRLOG line - the presents' time by part (B2 sync, c3, the display flush,
+     display_rt, the pack's rest, the core's GXM present) per present, and its slowest present; GZ sub-zones pr_* inside
+     rec_present are on with any --rtprof / --gsprof (no switch: zones only) */
+int b6w_prlog = -1;
+static int b6f_tfcen = -1;
+static uint64_t cnt_tfc[32];                       /* --tfcen: [0] textured flushes [1] env texture hits [2] movie hits; tex_from_rt_
+                                                      [3] quick no [4] no target [5] refused [6] first page's target [7] found
+                                                      [8] found + upload; tex_get [9] memo hit [10] hit [11] hit-pages [12] ctag
+                                                      [13] pool [14] lazyrd [15] pages [16] pages-part [17] whole [18] other
+                                                      [19] --b2tex's; [20] memo entries refused (a target's page) [21] tex_get calls */
+static int tfc_path;                               /* (--tfcen: tex_from_rt_'s path, 3..8) */
+uint64_t ff12_pr_us[8];                            /* (--prlog, us since its last line: [0] B2 sync [1] c3 [2] the display flush
+                                                      [3] display_rt [4] the pack's whole display_tex (hle_pack_display_tex) */
 static int b4q_k2place = -1;                        /* --k2place 1 (Q4): kind-2 batches built in the batch room (be_draw_batch2) */
 static int b4m_histoff = -1, b4m_palcache = -1, b4m_t4pal16 = -1, b4m_k4slot = -1, b4m_unxlazy = -1, b4m_tfcensus = -1;
 static int b3g_uskqm = -1, b3g_memrdpg = -1, b3g_usmark = -1, b3g_cidmemo = -1, b3g_triskey = -1;
@@ -466,6 +502,10 @@ static void b1a_init(void)
     if (b4m_k4slot < 0) b4m_k4slot = b1a_env("FF12_K4SLOT", FF12_DEF_K4SLOT);
     if (b4m_unxlazy < 0) b4m_unxlazy = b1a_env("FF12_UNXLAZY", FF12_DEF_UNXLAZY);
     if (b4m_tfcensus < 0) b4m_tfcensus = b1a_env("FF12_TFCENSUS", FF12_DEF_TFCENSUS);
+    if (k6_ame < 0) k6_ame = b1a_env("FF12_ATLASAME", 0);   /* (batch 6 K2) */
+    if (k6_ucm < 0) k6_ucm = b1a_env("FF12_UICAMEMO", 0);   /* (batch 6 K1) */
+    if (b6f_tfcen < 0) b6f_tfcen = b1a_env("FF12_TFCEN", 0);
+    if (b6w_prlog < 0) b6w_prlog = b1a_env("FF12_PRLOG", 0);
 }
 /* pack_main.c's argument chain: 1 when it took the switch (v = its value) */
 int ff12_gpu_b1a_arg(const char *a, const char *v)
@@ -490,8 +530,12 @@ int ff12_gpu_b1a_arg(const char *a, const char *v)
     else if (!strcmp(a, "--k4slot")) b4m_k4slot = atoi(v);
     else if (!strcmp(a, "--unxlazy")) b4m_unxlazy = atoi(v);
     else if (!strcmp(a, "--tfcensus")) b4m_tfcensus = atoi(v);
+    else if (!strcmp(a, "--atlasame")) k6_ame = atoi(v);   /* (batch 6 K2) */
+    else if (!strcmp(a, "--uicamemo")) k6_ucm = atoi(v);   /* (batch 6 K1) */
     else if (!strcmp(a, "--bigcen")) b5b_bigcen = atoi(v);
     else if (!strcmp(a, "--bigsame")) b5b_bigsame = atoi(v);
+    else if (!strcmp(a, "--tfcen")) b6f_tfcen = atoi(v);
+    else if (!strcmp(a, "--prlog")) b6w_prlog = atoi(v);
 #ifdef HLE_VITA
     else { extern int ff12_b4q_arg(const char *, const char *); return ff12_b4q_arg(a, v); }   /* (lane Q, vita/ff12_gpu_gxm.c) */
 #else
@@ -3066,9 +3110,32 @@ static uint32_t us_tpb[US_TP];
 static void us_page(int p) { MK_SYNC(); us_pgen[p] = ++us_ctr; }
 static void us_qpage(int p) { us_qm[(p >> 6) & 7] |= 1ull << (p & 63); }
 static uint32_t us_blkgen;                         /* --usmark: blk_gen right after mem_written's any_blocks (0: not usable) */
+#ifndef HLE_VITA
+/* K0 (host debug FF12_K2DIAG=1): who wrote a block last (us_mark's transfer: frame, destination, size), so a refused big upload says
+   which transfer wrote its blocks since its record */
+static struct { uint64_t fr; uint32_t bp, bw; int psm, x, y, w, h; } k2_wr[1024];
+static uint16_t k2_wi[16384];
+static uint32_t k2_wn;
+static int k2_diag = -1;
+static void k2_mark(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, int h)
+{
+    if (k2_diag < 0) { const char *e = getenv("FF12_K2DIAG"); k2_diag = e ? atoi(e) : 0; }
+    if (!k2_diag || w <= 0 || h <= 0) return;
+    int bxs, bys, wide, s16;
+    uint32_t bpw;
+    uint16_t id = (uint16_t)(1 + k2_wn++ % 1023);
+    k2_wr[id].fr = hle_frame; k2_wr[id].bp = bp; k2_wr[id].bw = bw; k2_wr[id].psm = psm; k2_wr[id].x = x; k2_wr[id].y = y; k2_wr[id].w = w; k2_wr[id].h = h;
+    if (!blk_geom(psm, bw, &bxs, &bys, &wide, &bpw, &s16)) return;
+    for (int by = y >> bys; by <= (y + h - 1) >> bys; by++)
+        for (int bx = x >> bxs; bx <= (x + w - 1) >> bxs; bx++) k2_wi[blk_at(bp, bx, by, wide, bpw, s16) & 16383] = id;
+}
+#endif
 static void us_mark(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, int h)
 { MK_SYNC();
     us_G = ++us_ctr;
+#ifndef HLE_VITA
+    k2_mark(bp, bw, psm, x, y, w, h);
+#endif
     if (w <= 0 || h <= 0) return;
     int bxs, bys, wide, s16;
     uint32_t bpw;
@@ -3696,7 +3763,7 @@ static int bc_on(void)
 static struct {
     int pend;                                      /* 1: a big transfer begun (ff12_gpu_mem_written), 2: in its ff12_gpu_image */
     uint32_t bp, bw;
-    int psm, x, y, w, h, why0, rtpg, out[8], unn, nd;
+    int psm, x, y, w, h, why0, rtpg, out[8], unn, nd, cls;   /* (K0: cls - the queued batch at the transfer: 0 none, 1 no page of it, 2 its frame / depth, 3 its texture's pages; FF12_LZDIAG=1) */
     uint32_t wG0;
     uint64_t rb0, fl0, t0, t1, t2, bew, hsh, H;
     int hk;
@@ -3753,12 +3820,12 @@ static void bc_end(const uint8_t *data, size_t len)
         lim--;
         LOG("BIGCEN f%llu: bp %04x bw %u psm %d %d,%d %dx%d hash %016llx %s (dest #%u, last %llu frames ago); upskip why %d "
             "(%08x), target pages %d, read-backs %llu, flushes %llu; textures %d: same %d pooled %d shared %d none %d new %d "
-            "written %d other %d, unnamed blocks %d; us: mem_written %llu, between %llu, image %llu (be_tex_write %llu, hash %llu)\n",
+            "written %d other %d, unnamed blocks %d, queued batch class %d; us: mem_written %llu, between %llu, image %llu (be_tex_write %llu, hash %llu)\n",
             (unsigned long long)hle_frame, bc.bp, bc.bw, bc.psm, bc.x, bc.y, bc.w, bc.h, (unsigned long long)bc.H,
             bc_dst[i].n == 1 ? "first" : rep == 0 ? "SAME as last" : rep > 0 ? "same as an older one" : "new",
             bc_dst[i].n, (unsigned long long)age, bc.why0, bc.wG0, bc.rtpg, (unsigned long long)(cnt_readback - bc.rb0),
             (unsigned long long)(cnt_flush - bc.fl0), bc.nd, bc.out[0], bc.out[1], bc.out[2], bc.out[3], bc.out[4], bc.out[5],
-            bc.out[6], bc.unn, (unsigned long long)(bc.t1 - bc.t0), (unsigned long long)(bc.t2 - bc.t1),
+            bc.out[6], bc.unn, bc.cls, (unsigned long long)(bc.t1 - bc.t0), (unsigned long long)(bc.t2 - bc.t1),
             (unsigned long long)(t3 - bc.t2), (unsigned long long)bc.bew, (unsigned long long)bc.hsh);
     }
     bc.pend = 0;
@@ -4781,7 +4848,7 @@ static void tgm_make(uint64_t key, uint64_t kta, int ti, uint32_t maxv, const Be
     memset(tgm_tmp, 0, sizeof tgm_tmp);
     tgm_bad = 0;
     for_pages(tbp, tbw, psm, 0, 0, tw, th, tgm_pg);
-    if (tgm_bad) return;                           /* a page a target owns: the full lookup reads it back */
+    if (tgm_bad) { cnt_tfc[20]++; return; }       /* a page a target owns: the full lookup reads it back */
     TgMemo *e = NULL, *const set = &tgm[tgm_set(key, kta) * TGM_WAYS];
     for (int i = 0; i < TGM_WAYS; i++) if (!set[i].valid) { e = &set[i]; break; }
     if (!e) {                                      /* the way unused the longest */
@@ -5293,6 +5360,7 @@ static Rt *tex_from_rt_(uint64_t t0, int *offx, int *offy, const char **why)
 { MK_SYNC();
     int psm = (int)((t0 >> 20) & 63);
     uint32_t tbp = (uint32_t)(t0 & 0x3FFF), tbw = (uint32_t)((t0 >> 14) & 63);
+    tfc_path = 3;
     if ((psm != CT32 && psm != CT24) || (tbp & 31)) return NULL;
     uint32_t pg = tbp >> 5;
     Rt *r = NULL;
@@ -5305,18 +5373,19 @@ static Rt *tex_from_rt_(uint64_t t0, int *offx, int *offy, const char **why)
     if (!r || r->fbw != tbw || (r->psm != CT32 && r->psm != CT24) || pg < r->fbp) {
         *why = !r ? "" : r->fbw != tbw ? "the page's target has another width" : pg < r->fbp ? "below the target"
                                                                                   : "the target's format";
+        tfc_path = r ? 5 : 4;
         return NULL;
     }
     uint32_t rel = pg - r->fbp;
     *offx = (int)(rel % r->fbw) * 64;
     *offy = (int)(rel / r->fbw) * 32;
-    if (*offy >= r->h) { *why = "below the target's height"; return NULL; }
+    if (*offy >= r->h) { *why = "below the target's height"; tfc_path = 5; return NULL; }
     if (rtc_on()) {                                /* --rtcover: the rows sampled (as below: tfr_rows, else declared) */
         int th0 = 1 << ((t0 >> 30) & 15);
         if (tfr_rows > 0 && th0 > tfr_rows) th0 = tfr_rows;
         rtup_by = 4; rt_cover(r, *offy + th0); rtup_by = 5;
     }
-    if (!found) return r;                          /* the target drew the first page: as before, no further checks */
+    if (!found) { tfc_path = 6; return r; }        /* the target drew the first page: as before, no further checks */
     /* the texture's part inside the target (FF12 declares 1024 x 1024 over its frame buffers): every page this
        target's, or memory's (the target takes memory's newer pages first) */
     int tw = 1 << ((t0 >> 26) & 15), th = 1 << ((t0 >> 30) & 15);
@@ -5327,10 +5396,11 @@ static Rt *tex_from_rt_(uint64_t t0, int *offx, int *offy, const char **why)
     other_rt = (int)(r - rts) + 1;
     dirty_rt_acc = 0;
     for_pages(tbp, tbw, psm, 0, 0, tw, th, find_other);
-    if (dirty_rt_acc) { *why = "another target's pages inside"; return NULL; }
+    if (dirty_rt_acc) { *why = "another target's pages inside"; tfc_path = 5; return NULL; }
     max_ver_acc = 0;
     rt_b2t(r), rt_pages(r, acc_max_ver);
-    if (max_ver_acc > r->synced) { rtup_by = 4; rt_upload(r, 0); }
+    tfc_path = 7;
+    if (max_ver_acc > r->synced) { rtup_by = 4; rt_upload(r, 0); tfc_path = 8; }
     return r;
 }
 
@@ -5900,6 +5970,7 @@ int ff12_gpu_init(void)
     if (b1a_mkgs > 0 || b1a_tgwalk0 > 0 || b1a_tgmemo > 0 || b1a_putfast > 0 || b1a_rtvfast > 0 || b1a_statint != 600)
         LOG("GPU batch1-A: --mkgs %d --tgwalk0 %d --tgmemo %d --putfast %d --rtvfast %d --statint %d\n", b1a_mkgs, b1a_tgwalk0,
             b1a_tgmemo, b1a_putfast, b1a_rtvfast, b1a_statint);
+    if (b6f_tfcen > 0 || b6w_prlog > 0) LOG("GPU batch6-WF: --tfcen %d --prlog %d\n", b6f_tfcen, b6w_prlog);
     LOG("GPU: render-target sync method %d (--rtsync)\n", ff12_gpu_rtsync);
     if (!be_init()) { ff12_gpu_state = -1; return 0; }
     pal_tex = be_tex_new(256, 1, BE_RGBA8, NULL);
@@ -6374,6 +6445,18 @@ int ff12_gpu_upskip_ok(uint64_t bb, uint64_t pos, uint64_t rg, uint64_t H, int h
             }
             anyt |= page_rt[p] != 0;
             if (tgt || us_bgen[a] != r->G || us_pgen[p] > r->G || (q && (us_qm[p >> 6] >> (p & 63) & 1))) {
+#ifndef HLE_VITA
+                if (k2_diag > 0 && (int64_t)w * h >= 65536) {
+                    static int lim = 60;
+                    uint16_t id = k2_wi[a];
+                    if (lim > 0 && !tgt && us_bgen[a] != r->G) {
+                        lim--;
+                        LOG("K2DIAG f%llu: upload bp %x bw %u psm %d %d,%d %dx%d block %x (blk %d,%d): gen %u vs record %u; last writer f%llu bp %x bw %u psm %d %d,%d %dx%d\n",
+                            (unsigned long long)hle_frame, bp, bw, psm, x, y, w, h, a, bx, by, us_bgen[a], r->G,
+                            (unsigned long long)k2_wr[id].fr, k2_wr[id].bp, k2_wr[id].bw, k2_wr[id].psm, k2_wr[id].x, k2_wr[id].y, k2_wr[id].w, k2_wr[id].h);
+                    }
+                }
+#endif
                 ff12_usk_gst[2]++;
                 us_why[tgt ? 4 : us_bgen[a] != r->G ? 5 : us_pgen[p] > r->G ? 6 : 7]++;
                 ff12_usk_why = tgt ? 5 : us_bgen[a] != r->G ? 6 : us_pgen[p] > r->G ? 7 : 8;
@@ -6420,6 +6503,7 @@ static int lzd_on(void)
 static void lzd_pre(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, int h)
 {
     if (!lzd_on() || !(nbv || nnv) || !bkey_ok || w <= 0 || h <= 0) return;
+    bc.cls = 1;
     memset(lzd_wm, 0, sizeof lzd_wm); memset(lzd_fm, 0, sizeof lzd_fm); memset(lzd_tm, 0, sizeof lzd_tm);
     for_pages(bp, bw, psm, x, y, w, h, lzd_w);
     const Key *k = &bkey;
@@ -6437,9 +6521,10 @@ static void lzd_pre(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, int 
     }
     int hf = 0, ht = 0;
     for (int i = 0; i < 8; i++) { hf |= (lzd_wm[i] & lzd_fm[i]) != 0; ht |= (lzd_wm[i] & lzd_tm[i]) != 0; }
-    if (hf) { ff12_lzd[2]++; return; }
+    if (hf) { ff12_lzd[2]++; bc.cls = 2; return; }
     if (!ht) { ff12_lzd[0]++; ff12_lzd[11] += !tme; return; }
     ff12_lzd[1]++;
+    bc.cls = 3;
     ff12_lzd[6 + (nnv ? (nkind > 0 && nkind <= 4 ? nkind : 0) : 0)]++;
     lzd_t0 = k->tex0; lzd_tw = tw; lzd_th = th;
     lzd_cid = tex_cid((uint32_t)(lzd_t0 & 0x3FFF), (uint32_t)((lzd_t0 >> 14) & 63), (int)((lzd_t0 >> 20) & 63), tw, th, 0);
@@ -6487,7 +6572,9 @@ int ff12_gpu_lazyup_on(void)
 /* 1: the write leaves the queued batch's flush as it was (no flush now) */
 static int lzu_keep(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, int h)
 { MK_SYNC();
-    if (ff12_lazyup == 0 || !(nbv || nnv) || !ff12_gpu_lazyup_on() || !(ff12_lazyup & 1)) return 0;
+    if (!(nbv || nnv)) return 0;
+    const int big = k6_ame > 0 && (int64_t)w * h >= 65536;   /* (--atlasame: the rule for big transfers alone) */
+    if (!big && (ff12_lazyup == 0 || !ff12_gpu_lazyup_on() || !(ff12_lazyup & 1))) return 0;
     if (w <= 0 || h <= 0 || !bkey_ok || wt_n || shuf_n || ncpy_live || gs_b2t_ndef || c3_nseg || c3_in || c3x_rt ||
         c3_ov || dst_run || b2t_nest)
         goto flush;
@@ -6519,6 +6606,7 @@ static int lzu_keep(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, int 
     }
     for (int i = 0; i < 8; i++) if (lzu_wm[i] & lzu_bm[i]) goto flush;
     cnt_lzu_keep++;
+    cnt_k6_ame += big && !(ff12_lazyup > 0 && (ff12_lazyup & 1));
     return 1;
 flush:
     cnt_lzu_flush++;
@@ -6910,6 +6998,8 @@ static int ca_pre(const Key *k)                    /* ca_key's conditions before
     return 1;
 }
 static int gf_ok(void);                           /* (--fog 3, below) */
+int ff12_gpu_uiz;                                  /* (K0: U0's flag and counters, defined with them below) */
+static uint64_t uz_cnt[32];
 static int ca_key(Key *k)
 {
     ca_cur = 0;
@@ -6919,6 +7009,10 @@ static int ca_key(Key *k)
     int psm = (int)((k->tex0 >> 20) & 63);
     int ppsm = (psm == T4 || psm == T4HL || psm == T4HH) ? T4 : T8;
     int off = ppsm == T4 ? (int)((k->tex0 >> 56) & 31) * 16 : 0;
+    if (__builtin_expect(ff12_gpu_uiz, 0)) {       /* (K0: how the row was found) */
+        uz_cnt[19] += ff12_gpu_ui_row < 0 && (ca_lver != gs_clut_ver || ca_ltexa != k->texa || ca_lpsm != ppsm || ca_loff != off);
+        uz_cnt[20] += ff12_gpu_ui_row >= 0;
+    }
     if (ff12_gpu_ui_row >= 0) {                    /* --uinative: an owed load's row (its entries, not the buffer's) */
         ca_lrow = ff12_gpu_ui_row;
         ca_used[ca_lrow] = 1;
@@ -6938,6 +7032,7 @@ static int ca_key(Key *k)
                 ca_lrow = ca_nm[slot].row;
                 ca_used[ca_lrow] = 1;
                 cnt_ca_nhit++;
+                if (ff12_gpu_uiz) uz_cnt[21]++;
                 if (ff12_gpu_clutatlas == 3) {     /* (the check: converted as ca_row would) */
                     uint32_t pal[256];
                     gs_clut_off = off;
@@ -6950,6 +7045,7 @@ static int ca_key(Key *k)
             } else {
                 ca_lrow = ca_row(ppsm, k->texa, off);
                 cnt_ca_nmiss++;
+                if (ff12_gpu_uiz) uz_cnt[22]++;
                 if (slot >= 0) { ca_nm[slot].k = nk; ca_nm[slot].row = (int16_t)ca_lrow; ca_nm[slot].gen = ca_rgen[ca_lrow]; }
             }
         } else ca_lrow = ca_row(ppsm, k->texa, off);
@@ -8245,7 +8341,13 @@ void ff12_gpu_flush(void)
         }
         int mvw = 0, mvh = 0, mvx = 0, mvy = 0;    /* --fmv: the movie's decoded picture instead of its upload */
         BeTex *mvt = ff12_mov_live && !c3_ov && !nt ? mov_tex_for(k->tex0, &mvx, &mvy, &mvw, &mvh) : NULL;
-        Rt *tr = (c3_ov || nt || mvt) ? NULL : tex_from_rt(k->tex0, &ox, &oy);
+        Rt *tr;
+        if (__builtin_expect(b6f_tfcen > 0, 0)) {  /* (--tfcen: the census and its zones) */
+            cnt_tfc[0]++; cnt_tfc[1] += nt != NULL; cnt_tfc[2] += mvt != NULL;
+            if (c3_ov || nt || mvt) tr = NULL;
+            else { GZ_SCOPE(ft_tfr); tfc_path = 3; tr = tex_from_rt(k->tex0, &ox, &oy); cnt_tfc[tfc_path]++; }
+        } else
+            tr = (c3_ov || nt || mvt) ? NULL : tex_from_rt(k->tex0, &ox, &oy);
         float bw, bh, ascale;
         if (mvt) {                                 /* the game's own sprite, layering and scaling: the picture's texels
                                                       at (mvx, mvy) of the GS texture; alpha 0x80 as uploaded */
@@ -8304,6 +8406,22 @@ void ff12_gpu_flush(void)
                 if (tps == T8 || tps == T4) d.tex = b2t_tex(k->tex0, &tw, &th, &b2ox, &b2oy, &b2bw, &b2bh);
             }
             uint64_t bt_tg0 = ff12_bt_in ? ff12_bt_now() : 0;
+            if (__builtin_expect(b6f_tfcen > 0, 0)) {   /* (--tfcen: tex_get by outcome) */
+                if (d.tex) cnt_tfc[19]++;
+                else {
+                    GZ_SCOPE(ft_tget);
+                    uint64_t mh = cnt_tgm[1];
+                    d.tex = tex_get(k->tex0, k->texa, &tw, &th);
+                    cnt_tfc[21]++;
+                    if (cnt_tgm[1] != mh && b1a_tgmemo == 1) cnt_tfc[9]++;
+                    else {
+                        static const char *const hn[8] = {"hit", "hit-pages", "ctag", "pool", "lazyrd", "pages", "pages-part", "whole"};
+                        int i = 0;
+                        while (i < 8 && strcmp(tl_how, hn[i])) i++;
+                        cnt_tfc[10 + i]++;
+                    }
+                }
+            }
             if (!d.tex) d.tex = tex_get(k->tex0, k->texa, &tw, &th);
             if (ff12_bt_in) {                      /* (--bt: the slow lookups, by how they went) */
                 uint64_t dt = ff12_bt_now() - bt_tg0;
@@ -8885,6 +9003,23 @@ static void key_norm(Key *k)
     if (((k->clamp >> 2) & 3) < 2) k->clamp &= ~(0xFFFFFull << 24);
 }
 
+/* batch 5 U0: ui_kick's runs (ff12_gs.c gs_native_tris sets ff12_gpu_uiz around ff12_gpu_tris while the zone profiles
+   are on: --gsprof / --rtprof): sub-zones of uk_gsdraw - uk_cull (ui_culled), uk_key (tris_key), uk_cv (the vertices
+   into cv[]), uk_bulk (tris_bulk; its flushes keep their own zones) - and the UIVTX counters: runs, vertices, TME + FST
+   runs, runs whose key read their vertices (clamp_inside past its key tests, rv_key_'s CLAMP-axis loop), culled, ADC.
+   Off: one test of a flag that stays 0 */
+int ff12_gpu_uiz;
+static int uz_s[8] = {-1, -1, -1, -1, -1, -1, -1, -1};
+static const char *const uz_n[8] = {"uk_cull", "uk_key", "uk_cv", "uk_bulk", "ukk_kc", "ukk_ci", "ukk_rv", "ukk_ca"};   /* (K0: key_cur, clamp_inside, rv_key, ca_key inside uk_key) */
+static uint64_t uz_cnt[32];                        /* runs, vertices, TME+FST, read their vertices, culled, ADC, clamp_inside
+                                                      read, rv_key read, triangles, runs of the general (put) path;
+                                                      [10] rv_cur, [11] ca_cur, [12] keq (no flush for the key), [13] memo-able:
+                                                      PRIM, context, kc_seq as the last run's, neither run's key took a vertex-
+                                                      or state-dependent form (U2's case) */
+static struct { uint32_t prim, seq; int ctxt, plain, ca, rv, row, pl, rd; } uz_last;
+static int uz_rd;                                  /* (this run's key read its vertices: 1 clamp_inside, 2 rv_key) */
+static inline int uz_in(int z) { return __builtin_expect(ff12_gpu_uiz, 0) ? ff12_gz_enter(&uz_s[z], uz_n[z]) : -1; }
+static inline void uz_out(int p) { if (__builtin_expect(p >= 0, 0)) ff12_gz_end(&p); }
 /* --keynorm 1: a REGION_CLAMP (CLAMP WMS / WMT 2) the primitive's texels stay within is a CLAMP. The shader clamps
    floor(u) to MINU..MAXU: no change where floor(u) is in there already, and CLAMP's 0..width - 1 holds that range. Only
    for UVs (FST) on a rectangle whose U depends on X alone (V on Y alone): every vertex at one of two X values, the same
@@ -8901,6 +9036,7 @@ static int clamp_inside(Key *k, const GsVertex *v, int nv, int sprite)
         int sz = 1 << ((k->tex0 >> (26 + 4 * ax)) & 15);
         if (sz > 1024) sz = 1024;
         if (hi > sz - 1 || lo > hi) return 0;
+        if (__builtin_expect(ff12_gpu_uiz, 0)) uz_rd |= 1;   /* (U0) */
         int pa = ax ? v[0].y : v[0].x, pb = pa, ua = ax ? v[0].v : v[0].u, ub = ua, nb = 0;
         for (int i = 1; i < n; i++) {             /* the two positions and their coordinates */
             int pp = ax ? v[i].y : v[i].x, uu = ax ? v[i].v : v[i].u;
@@ -8984,6 +9120,7 @@ static int rv_key_(Key *k, uint64_t rawc, const GsVertex *v, int nv, int sprite,
         } else {                                   /* CLAMP: 0 .. size - 1; texels: the flush's CLAMP extent */
             int sz = 1 << (ax ? lh : lw);
             rv_pk[2 * ax] = 0; rv_pk[2 * ax + 1] = (uint16_t)(sz - 1);
+            if (__builtin_expect(ff12_gpu_uiz, 0)) uz_rd |= 2;   /* (U0) */
             float e0 = INFINITY, e1 = -INFINITY;
             for (int i = 0; i < n; i++) { float c = (ax ? v[i].v : v[i].u) / 16.0f; if (c < e0) e0 = c; if (c > e1) e1 = c; }
             int cols = (int)ceilf(e1), c0 = e0 > 0.0f ? (int)floorf(e0) : 0;
@@ -9999,6 +10136,12 @@ static int e4_filter(uint32_t prim, int ctxt, const GsVertex *v, int nv, const G
 void ff12_gpu_tris(uint32_t prim, int ctxt, const GsVertex *v, int nv, const uint8_t *adc)
 {
     if (ff12_gsp_skipped(prim, gs_regs.tex0[ctxt])) return;   /* (--gspskip) */
+    if (__builtin_expect(ff12_gpu_uiz, 0)) {       /* (U0: the run counted, its cull test a zone) */
+        uz_cnt[0]++; uz_cnt[1] += (uint64_t)nv; uz_cnt[2] += (prim & (16 | 256)) == (16 | 256); uz_cnt[5] += adc != NULL;
+        int zp = uz_in(0), c = ui_culled(ctxt, v, nv);
+        uz_out(zp);
+        if (c) { uz_cnt[4]++; return; }
+    } else
     if (ui_culled(ctxt, v, nv)) return;            /* (--uicull) */
     if (ff12_e4rings != 0) {                       /* (--e4rings) */
         const GsVertex *vo;
@@ -10036,33 +10179,94 @@ static Vtx cv[1024];                               /* each vertex converted once
 /* (a step that changes the key and returns 0 matters only after an earlier step returned 1: the old code compared at that one's end) */
 #define TK_UNCHANGED(n) do { if (b3g_triskey >= 2 && kmod && memcmp(&sv, kp, sizeof sv)) { cnt_b3g[7]++; \
     LOG("TRISKEY MISMATCH f%llu: step %d changed the key and returned 0\n", (unsigned long long)hle_frame, n); } } while (0)
+static struct { int ok, urow, row, tfr, tag, hud, uik; uint32_t prim, seq, ev, rec, bser; float w; Key k; } ucm;
+static uint64_t ucm_cnt[4];                        /* runs by the memo, memos made, check: compared, MISMATCHES */
+static uint64_t ucm_why[12];                       /* runs by the first condition refusing a memo (0 debug, 1 clamp_inside's case, 2 no atlas key, 3 rv, 4 no queued batch at the key, 5 uichk, 6 c3, 7 no bkey, 8 c3b, 9 key != bkey, 10 no lok, 11 made) */
+extern uint32_t gs_b3_rec;
+extern int gs_hud;
+static int ucm_ci_reads(const Key *k)              /* clamp_inside would read the vertices for k: its first REGION_CLAMP axis passes the state-only test */
+{
+    for (int ax = 0; ax < 2; ax++) {
+        if (((k->clamp >> (2 * ax)) & 3) != 2) continue;
+        int lo = (int)((k->clamp >> (4 + 20 * ax)) & 1023), hi = (int)((k->clamp >> (14 + 20 * ax)) & 1023);
+        int sz = 1 << ((k->tex0 >> (26 + 4 * ax)) & 15);
+        if (sz > 1024) sz = 1024;
+        return !(hi > sz - 1 || lo > hi);
+    }
+    return 0;
+}
+static inline int ucm_ci(uint32_t prim, int type)   /* tris_key's clamp_inside step would read the vertices (for kc) */
+{
+    return (prim & (16 | 256)) == (16 | 256) && ((kc.clamp & 3) == 2 || ((kc.clamp >> 2) & 3) == 2) && keynorm_on() && type >= 3 &&
+           ucm_ci_reads(&kc);   /* (its state-only exits read nothing and change nothing) */
+}
+static inline int ucm_hit(uint32_t prim, int ctxt)   /* --uicamemo: this run may take the last run's atlas key (see k6_ucm) */
+{
+    if (!ucm.ok || prim != ucm.prim || kc_seq != ucm.seq || kc_ctxt != ctxt || kc_ver != gs_key_ver || kc_cv != gs_clut_ver ||
+        !bkey_ok || nnv || (gs_dofchk_ctany && (prim & 16)) || (c3_nseg && !c3_in) || c3_in || ff12_keyver > 1 ||
+        ff12_gs_ev != ucm.ev || gs_b3_rec != ucm.rec || ca_bser != ucm.bser || ff12_gpu_ui_chk >= 0 ||
+        ff12_gpu_ui_row != ucm.urow || gs_hud != ucm.hud || gs_ui_kick != ucm.uik)   /* (rv_key_ reads them) */
+        return 0;
+    if (ucm.urow < 0 && !(ca_lver == gs_clut_ver && ca_lrow == ucm.row && ca_lok)) return 0;   /* (the lookup's cached row) */
+    if (ucm.tfr && (tr_tag ^ (!tr_has(ucm.row) && tr_n >= ff12_tfrows)) != ucm.tag) return 0;   /* (as ca_key's tag) */
+    return 1;
+}
 static void tris_key(TrisRun *r, uint32_t prim, int ctxt, const GsVertex *v, int nv)
 {
     B2G_CEN(11);
     PK_SYNC();
+    int ucm_chk = 0;
+    const int ucm_nb = nbv != 0 && !nnv;               /* (--uicamemo: a batch of this GS model was queued at the key: rv_key_'s join test) */
+    if (__builtin_expect(k6_ucm > 0, 0) && ucm_hit(prim, ctxt)) {
+        ff12_gs_ev++;                              /* (B2: GS-side work) */
+        if (k6_ucm != 2) {                         /* (the key the steps would make) */
+            rv_cur = 0; ca_cur = 1; ca_w = ucm.w; ca_lrow = ucm.row; ca_last_row = -1; tr_ptag = ucm.tfr ? ucm.tag : -1; gf_cur = 0;
+            if (ucm.urow >= 0) { ca_used[ca_lrow] = 1; ca_lok = 1; ca_lver = ~0u; cnt_ui_forced++; }
+            if (nbv && keynorm_on()) key_soft();   /* (keq 1, bkey_ok, !nnv: as the steps' end) */
+            r->k = ucm.k;
+            r->prim = prim; r->type = (int)(prim & 7); r->fst = (prim & 256) != 0; r->iip = (prim & 8) != 0; r->keq = 1;
+            r->zpsm = (int)((ucm.k.zbuf >> 24) & 15) | 0x30;
+            r->ntri = r->type == 3 ? nv / 3 : nv - 2;
+            ucm_cnt[0]++;
+            ucm.ev = ff12_gs_ev;                   /* (the memo holds for the next run: this one's entry is its own) */
+            return;
+        }
+        ucm_chk = 1;                               /* (--uicamemo 2: the steps run, then compared) */
+    } else
     ff12_gs_ev++;                                  /* (B2: GS-side work) */
     Key kl;                                        /* --triskey: the run's own Key is built in place (no copy into it below) */
     Key *const kp = b3g_triskey > 0 ? &r->k : &kl;
+    int kz0 = uz_in(4);                            /* (K0) */
     key_cur(kp, prim, ctxt);
+    uz_out(kz0);
     int type = (int)(prim & 7), fst = (prim & 256) != 0, iip = (prim & 8) != 0;
     int keq = kc_eq;                               /* k equals the batch's key */
     uint64_t rawc = kp->clamp;
     int kmod = 0;                                  /* --triskey: a step changed the key (one compare against bkey after them) */
     Key sv;                                        /* (--triskey 2: the key before each step: a step that returns 0 must leave it) */
     if (b3g_triskey >= 2) sv = *kp;
-    if ((prim & (16 | 256)) == (16 | 256) && ((kp->clamp & 3) == 2 || ((kp->clamp >> 2) & 3) == 2) && keynorm_on() &&
-        type >= 3 && clamp_inside(kp, v, nv, 0)) {
+    kz0 = uz_in(5);
+    int kci = (prim & (16 | 256)) == (16 | 256) && ((kp->clamp & 3) == 2 || ((kp->clamp >> 2) & 3) == 2) && keynorm_on() &&
+        type >= 3 && clamp_inside(kp, v, nv, 0);
+    uz_out(kz0);
+    if (kci) {
         if (b3g_triskey > 0) kmod = 1;
         else keq = bkey_ok && !memcmp(kp, &bkey, sizeof *kp);
     } else TK_UNCHANGED(1);
     rv_cur = 0;
     if (b3g_triskey >= 2) sv = *kp;
-    if (type >= 3 && gb_on() && rv_key(kp, rawc, v, nv, 0)) {
+    kz0 = uz_in(6);
+    int krv = type >= 3 && gb_on() && rv_key(kp, rawc, v, nv, 0);
+    uz_out(kz0);
+    if (krv) {
         if (b3g_triskey > 0) kmod = 1;
         else keq = bkey_ok && !memcmp(kp, &bkey, sizeof *kp);
     } else TK_UNCHANGED(2);
     if (b3g_triskey >= 2) sv = *kp;
-    if (ca_key(kp)) {                              /* (--clutatlas) */
+    kz0 = uz_in(7);
+    int kca = ca_key(kp);
+    uz_out(kz0);
+    if (kca) {                                     /* (--clutatlas) */
         if (b3g_triskey > 0) kmod = 1;
         else keq = bkey_ok && !memcmp(kp, &bkey, sizeof *kp);
     } else TK_UNCHANGED(3);
@@ -10078,6 +10282,37 @@ static void tris_key(TrisRun *r, uint32_t prim, int ctxt, const GsVertex *v, int
     r->prim = prim; r->type = type; r->fst = fst; r->iip = iip; r->keq = keq;
     r->zpsm = (int)((kp->zbuf >> 24) & 15) | 0x30;
     r->ntri = type == 3 ? nv / 3 : nv - 2;
+    if (__builtin_expect(k6_ucm > 0, 0)) {   /* (K1: the check, then this run's memo) */
+        if (ucm_chk) {
+            ucm_cnt[2]++;
+            if (memcmp(&r->k, &ucm.k, sizeof ucm.k) || !keq || rv_cur || !ca_cur || ca_w != ucm.w || ca_lrow != ucm.row ||
+                tr_ptag != (ucm.tfr ? ucm.tag : -1) || gf_cur) {
+                ucm_cnt[3]++;
+                static int lim = 20;
+                if (lim > 0) {
+                    lim--;
+                    LOG("UICAMEMO MISMATCH f%llu: prim %03x keq %d rv %d ca %d row %d/%d tag %d/%d gf %d key %s memo's\n",
+                        (unsigned long long)hle_frame, prim, keq, rv_cur, ca_cur, ca_lrow, ucm.row, tr_ptag, ucm.tfr ? ucm.tag : -1,
+                        gf_cur, memcmp(&r->k, &ucm.k, sizeof ucm.k) ? "!=" : "==");
+                }
+            }
+        }
+        static int dbg = -1;
+        if (dbg < 0) { const char *e = getenv("FF12_KEYCACHE"), *rl = getenv("FF12_RCLOG"); dbg = (e && !strcmp(e, "0")) || (rl && atoi(rl) > 0); }
+        ucm.ok = 0;
+        if (k6_ucm >= 3) {   /* (K1 census, --uicamemo 3: the first condition that refuses a memo; as 1 otherwise, not paid by 1) */
+            int w = dbg ? 0 : ucm_ci(prim, type) ? 1 : !ca_cur ? 2 : rv_cur ? 3 : !ucm_nb ? 4 : ff12_gpu_ui_chk >= 0 ? 5 : c3_in ? 6 : !bkey_ok ? 7 :
+                    (ff12_c3 == 2 && c3b_kind(kc.frame)) ? 8 : memcmp(&r->k, &bkey, sizeof bkey) ? 9 : (ff12_gpu_ui_row < 0 && !ca_lok) ? 10 : 11;
+            ucm_why[w]++;
+        }
+        if (ca_cur && !rv_cur && ucm_nb && !dbg && ff12_gpu_ui_chk < 0 && !c3_in && bkey_ok && !ucm_ci(prim, type) &&
+            (ff12_c3 != 2 || !c3b_kind(kc.frame)) && !memcmp(&r->k, &bkey, sizeof bkey) && !(ff12_gpu_ui_row < 0 && !ca_lok)) {
+            ucm.ok = 1; ucm.hud = gs_hud; ucm.uik = gs_ui_kick; ucm.urow = ff12_gpu_ui_row; ucm.row = ca_lrow; ucm.w = ca_w; ucm.k = r->k;
+            ucm.tfr = (kc.kpad & TF_LIN) && tfrows_on(); ucm.tag = tr_ptag;
+            ucm.prim = prim; ucm.seq = kc_seq; ucm.ev = ff12_gs_ev; ucm.rec = gs_b3_rec; ucm.bser = ca_bser;
+            ucm_cnt[1]++;
+        }
+    }
 }
 /* the run's converted vertices (cv[0 .. nv), nv <= 1024, ntri > 0) into the batch */
 static void tris_bulk(TrisRun *r, int nv, const uint8_t *adc)
@@ -10299,13 +10534,39 @@ static void tris_bulk(TrisRun *r, int nv, const uint8_t *adc)
 static void gpu_tris_(uint32_t prim, int ctxt, const GsVertex *v, int nv, const uint8_t *adc)
 {
     TrisRun r;
+    int uzp = uz_in(1);                            /* (U0) */
+    uz_rd = 0;
     tris_key(&r, prim, ctxt, v, nv);
+    if (__builtin_expect(ff12_gpu_uiz, 0)) {
+        uz_cnt[3] += uz_rd != 0; uz_cnt[6] += uz_rd & 1; uz_cnt[7] += uz_rd >> 1; uz_cnt[8] += (uint64_t)(r.ntri > 0 ? r.ntri : 0);
+        uz_cnt[10] += rv_cur != 0; uz_cnt[11] += ca_cur != 0; uz_cnt[12] += r.keq != 0;
+        int plain = !uz_rd && !rv_cur && !ca_cur;
+        uz_cnt[13] += plain && uz_last.plain && uz_last.prim == prim && uz_last.ctxt == ctxt && uz_last.seq == kc_seq;
+        int same = uz_last.prim == prim && uz_last.ctxt == ctxt && uz_last.seq == kc_seq;   /* (K0: the run after one with the same PRIM and kc) */
+        uz_cnt[14] += same;
+        uz_cnt[15] += same && ca_cur && uz_last.ca;
+        uz_cnt[16] += same && ca_cur && uz_last.ca && uz_last.row == ca_lrow;
+        uz_cnt[17] += same && ca_cur && uz_last.ca && uz_last.row == ca_lrow && rv_cur == uz_last.rv;
+        uz_cnt[18] += ca_cur && !uz_rd;           /* (an atlas key that read no vertex) */
+        {   /* (K0: what an atlas memo as --kickmemo's could take: both runs' atlas key without reading vertices or an rv rectangle, the same PRIM, kc, row) */
+            int ci = (prim & (16 | 256)) == (16 | 256) && ((kc.clamp & 3) == 2 || ((kc.clamp >> 2) & 3) == 2) && keynorm_on() && (prim & 7) >= 3;
+            int pl = ca_cur && !rv_cur && !uz_rd && !ci;
+            uz_cnt[23] += same && pl && uz_last.pl && uz_last.row == ca_lrow;
+            uz_cnt[24] += same && !uz_rd && !uz_last.rd;   /* (same kc, neither run read vertices) */
+            uz_cnt[25] += rv_cur != 0 && !uz_rd;
+            uz_last.pl = pl; uz_last.rd = uz_rd;
+        }
+        uz_last.prim = prim; uz_last.ctxt = ctxt; uz_last.seq = kc_seq; uz_last.plain = plain;
+        uz_last.ca = ca_cur; uz_last.rv = rv_cur; uz_last.row = ca_lrow;
+    }
+    uz_out(uzp);
     Key kcp;
     const Key *const kp = b3g_triskey > 0 ? &r.k : (kcp = r.k, &kcp);
     int type = r.type, fst = r.fst, iip = r.iip, keq = r.keq, zpsm = r.zpsm, ntri = r.ntri, keyed = 0;
     static int bulk = -1;                          /* debug: FF12_GPUBULK=0: one put() per triangle corner (as before) */
     if (bulk < 0) { const char *e = getenv("FF12_GPUBULK"); bulk = !(e && !strcmp(e, "0")); }
     if (bulk && nv <= 1024 && ntri > 0) {
+        int uzc = uz_in(2);                        /* (U0) */
         for (int i = 0; i < nv; i++) {
             const GsVertex *x = &v[i];
             Vtx *o = &cv[i];
@@ -10318,9 +10579,13 @@ static void gpu_tris_(uint32_t prim, int ctxt, const GsVertex *v, int nv, const 
             o->w = ca_cur ? ca_w : gf_cur ? (float)x->f : 1.0f;   /* (--clutatlas: the palette's row; --fog: F) */
             if (rv_cur) memcpy(&o->q, rv_pk, 8);   /* (--glyphbatch: the rectangle) */
         }
+        uz_out(uzc);
+        int uzb = uz_in(3);
         tris_bulk(&r, nv, adc);
+        uz_out(uzb);
         return;
     }
+    if (__builtin_expect(ff12_gpu_uiz, 0)) uz_cnt[9]++;
     for (int t = 0; t < ntri; t++) {
         if (adc && adc[type == 3 ? 3 * t + 2 : t + 2]) continue;   /* its last vertex has ADC: not drawn */
         if (!bkey_ok || nnv || nbi - sg_nbi + 3 > BATCH_V || (!keyed && !keq)) {
@@ -12708,6 +12973,17 @@ void ff12_gpu_stats(void)
             b1a_tgmemo, (unsigned long long)cnt_tgm[0], (unsigned long long)cnt_tgm[1], (unsigned long long)cnt_tgm[2],
             (unsigned long long)cnt_tgm[3], (unsigned long long)cnt_tgm[4], (unsigned long long)cnt_tgm[5],
             (unsigned long long)cnt_tgm[6], (unsigned long long)cnt_tgm[7], (unsigned long long)cnt_tgm[9], (unsigned long long)cnt_tgm[8]);
+    if (b6f_tfcen > 0) {
+        const uint64_t *c = cnt_tfc;
+        LOG("TFCEN f%llu: textured flushes %llu: env texture %llu, movie %llu; tex_from_rt: not CT32/24 aligned %llu, no target %llu, refused %llu, "
+            "first page's target %llu, found by scan %llu, found + upload %llu | tex_get %llu: memo hit %llu, hit %llu, hit-pages %llu, ctag %llu, "
+            "pool %llu, lazyrd %llu, pages %llu, pages-part %llu, whole %llu, other %llu; --b2tex %llu; memo entries refused (target page) %llu\n",
+            (unsigned long long)hle_frame, (unsigned long long)c[0], (unsigned long long)c[1], (unsigned long long)c[2], (unsigned long long)c[3],
+            (unsigned long long)c[4], (unsigned long long)c[5], (unsigned long long)c[6], (unsigned long long)c[7], (unsigned long long)c[8],
+            (unsigned long long)c[21], (unsigned long long)c[9], (unsigned long long)c[10], (unsigned long long)c[11], (unsigned long long)c[12],
+            (unsigned long long)c[13], (unsigned long long)c[14], (unsigned long long)c[15], (unsigned long long)c[16], (unsigned long long)c[17],
+            (unsigned long long)c[18], (unsigned long long)c[19], (unsigned long long)c[20]);
+    }
     if (b1a_tgmemo > 0) {                          /* P3: by format class, then reason */
         static const char *const cn[4] = { "CT32", "T8", "T4", "other" };
         for (int c = 0; c < 4; c++) {
@@ -12890,6 +13166,22 @@ void ff12_gpu_stats(void)
             ff12_dofrt, (unsigned long long)dof_st[0], (unsigned long long)dof_st[1], (unsigned long long)dof_st[2],
             (unsigned long long)dof_st[3], (unsigned long long)dof_st[4], (unsigned long long)dof_st[5],
             (unsigned long long)dof_st[6]);
+    if (uz_cnt[0]) {                           /* (U0) */
+        LOG("UIVTX f%llu: ui_kick runs %llu, vertices %llu, triangles %llu; TME+FST %llu, key read the vertices %llu "
+            "(clamp_inside %llu, rv_key %llu); culled %llu, ADC %llu, put path %llu; rv %llu, ca %llu, key = batch's %llu, "
+            "memo-able %llu\n", (unsigned long long)hle_frame,
+            (unsigned long long)uz_cnt[0], (unsigned long long)uz_cnt[1], (unsigned long long)uz_cnt[8],
+            (unsigned long long)uz_cnt[2], (unsigned long long)uz_cnt[3], (unsigned long long)uz_cnt[6],
+            (unsigned long long)uz_cnt[7], (unsigned long long)uz_cnt[4], (unsigned long long)uz_cnt[5],
+            (unsigned long long)uz_cnt[9], (unsigned long long)uz_cnt[10], (unsigned long long)uz_cnt[11],
+            (unsigned long long)uz_cnt[12], (unsigned long long)uz_cnt[13]);
+        LOG("UIKEY f%llu: same PRIM+kc as the last run %llu, of them both atlas %llu, same row %llu, same rv %llu; atlas key without vertex reads %llu; "
+            "ca lookups %llu (forced row %llu, name hit %llu, ca_row %llu); atlas-memo hits %llu, same kc and neither read vertices %llu, rv without reads %llu\n", (unsigned long long)hle_frame,
+            (unsigned long long)uz_cnt[14], (unsigned long long)uz_cnt[15], (unsigned long long)uz_cnt[16], (unsigned long long)uz_cnt[17],
+            (unsigned long long)uz_cnt[18], (unsigned long long)uz_cnt[19], (unsigned long long)uz_cnt[20], (unsigned long long)uz_cnt[21],
+            (unsigned long long)uz_cnt[22], (unsigned long long)uz_cnt[23], (unsigned long long)uz_cnt[24], (unsigned long long)uz_cnt[25]);
+        memset(uz_cnt, 0, sizeof uz_cnt);
+    }
     if (ff12_texfilt > 0) {
         LOG("GPU --texfilt %d: batches (indices) point: GS-memory textures %llu (%llu), targets %llu (%llu), env %llu (%llu), "
             "other %llu (%llu); bilinear: %llu (%llu), %llu (%llu), %llu (%llu), %llu (%llu); glyph batches (the class per vertex) %llu (%llu); keys made with MMAG != MMIN "
@@ -13053,6 +13345,18 @@ void ff12_gpu_stats(void)
             "checked %llu, name mismatches %llu\n", ff12_gpu_clutatlas, (unsigned long long)hle_frame,
             (unsigned long long)cnt_ca_nhit, (unsigned long long)cnt_ca_nmiss, (unsigned long long)cnt_ca_nchk,
             (unsigned long long)cnt_ca_nbad);
+    if (k6_ucm > 0)                                /* (K1) */
+        LOG("GPU --uicamemo %d: ui_kick runs keyed by the memo %llu, memos made %llu; check: compared %llu, MISMATCHES %llu\n", k6_ucm,
+            (unsigned long long)ucm_cnt[0], (unsigned long long)ucm_cnt[1], (unsigned long long)ucm_cnt[2], (unsigned long long)ucm_cnt[3]);
+    if (k6_ucm >= 3)
+        LOG("GPU --uicamemo runs by the first refusal: debug %llu, clamp_inside %llu, no atlas key %llu, rv %llu, no queued batch %llu, uichk %llu, c3 %llu, no bkey %llu, c3b %llu, key != batch's %llu, no lok %llu; made %llu\n",
+            (unsigned long long)ucm_why[0], (unsigned long long)ucm_why[1], (unsigned long long)ucm_why[2], (unsigned long long)ucm_why[3],
+            (unsigned long long)ucm_why[4], (unsigned long long)ucm_why[5], (unsigned long long)ucm_why[6], (unsigned long long)ucm_why[7],
+            (unsigned long long)ucm_why[8], (unsigned long long)ucm_why[9], (unsigned long long)ucm_why[10], (unsigned long long)ucm_why[11]);
+    if (k6_ame > 0)                                /* (K2) */
+        LOG("GPU --atlasame %d @frame %llu: big-transfer flushes left out %llu (lazyup %d: %llu left out, %llu made)\n", k6_ame,
+            (unsigned long long)hle_frame, (unsigned long long)cnt_k6_ame, ff12_lazyup, (unsigned long long)cnt_lzu_keep,
+            (unsigned long long)cnt_lzu_flush);
     if (ff12_lazyup > 0)
         LOG("GPU --lazyup %d @frame %llu: mem-written flushes left out %llu, made %llu\n", ff12_lazyup,
             (unsigned long long)hle_frame, (unsigned long long)cnt_lzu_keep, (unsigned long long)cnt_lzu_flush);
@@ -13200,12 +13504,18 @@ int ff12_gpu_display_has_rt(uint64_t dispfb)
 
 int ff12_gpu_display_tex(uint64_t dispfb, int w, int h, uintptr_t *tex, float uv[4])
 {
-    c3_before_all();                               /* (--c3) */
+    const int prl = b6w_prlog > 0;                 /* (--prlog: the parts' times) */
+    uint64_t pt0 = prl ? ff12_bt_now() : 0, pt1;
+    { GZ_SCOPE(pr_c3); c3_before_all(); }          /* (--c3) */
+    if (prl) { pt1 = ff12_bt_now(); ff12_pr_us[1] += pt1 - pt0; pt0 = pt1; }
     ff12_gs_ev++;                                  /* (B2: GS-side work) */
     if (!ff12_gpu_on) return 0;
     fr_cur = FR_DISPLAY;
-    ff12_gpu_flush();
-    Rt *r = display_rt(dispfb, (int)((dispfb >> 43) & 2047) + h);
+    { GZ_SCOPE(pr_flush); ff12_gpu_flush(); }
+    if (prl) { pt1 = ff12_bt_now(); ff12_pr_us[2] += pt1 - pt0; pt0 = pt1; }
+    Rt *r;
+    { GZ_SCOPE(pr_drt); r = display_rt(dispfb, (int)((dispfb >> 43) & 2047) + h); }
+    if (prl) ff12_pr_us[3] += ff12_bt_now() - pt0;
     if (!r) return 0;
     int dbx = (int)((dispfb >> 32) & 2047), dby = (int)((dispfb >> 43) & 2047);
     *tex = be_rt_handle(r->be);
