@@ -381,6 +381,17 @@ static uint64_t cnt_mkd[3];                        /* fast-flush marks: deferred
      (the full lookup always runs and its result is compared with the memo's: TGMEMO lines, mismatches must stay 0)
    --putfast 1 (A5), --rtvfast 1 (A4), --statint N (A7: the periodic stats every N frames, default 600) */
 static int b1a_mkgs = -1, b1a_tgwalk0 = -1, b1a_tgmemo = -1, b1a_putfast = -1, b1a_rtvfast = -1, b1a_statint = -1;
+/* batch 7 lane MT: --tgver 1 (default 0; args.txt or the host env FF12_TGVER): --tgmemo's entries are not dropped by a
+   write to their pages (TGM_TOUCH, tgm_u kept 0) but checked at each use against the pages' current state, as the full
+   lookup's plain hit checks them: no page a target's (page_rt: the read-back), the pages' largest version recomputed
+   (acc_max_ver's) and the entry's texture stamp against it; the other checks as before. A failed check is a miss (the
+   entry stays, and the full lookup's next plain hit of the key takes its slot again). 2: as 1, and the "no new or
+   re-keyed texture entry" check, when its set's tix_set count moved, made again by asking the index (tix_find): the
+   entry is still the key's first candidate (host g13 with 1: 54 % of lookups failed that count; a 12-bit per-key
+   count did no better - the keys' own entries are set again). 3: as 2, and a plain hit on candidate j <= 4 is memoised
+   too when the j candidates before it have no per-page stamps (pst): at use each must still be the key's and have its
+   stamp below the pages' largest version (so the full lookup passes over it, as it did) */
+static int b7_tgver = -1;
 /* batch 2, lane G switches (default 0, read once; args.txt or the host env FF12_<NAME>):
    --kickmemo 1 (C4): a GS-model draw (gpu_draw_) whose key cache did not change since the last one, with the same PRIM,
      where that one's key took none of the vertex- or state-dependent forms (clamp_inside, --glyphbatch's rectangle, the
@@ -483,6 +494,7 @@ static void b1a_init(void)
     if (b1a_mkgs < 0) b1a_mkgs = b1a_env("FF12_MKGS", 0);
     if (b1a_tgwalk0 < 0) b1a_tgwalk0 = b1a_env("FF12_TGWALK0", B1A_DEF_TGWALK0);
     if (b1a_tgmemo < 0) b1a_tgmemo = b1a_env("FF12_TGMEMO", B1A_DEF_TGMEMO);
+    if (b7_tgver < 0) b7_tgver = b1a_env("FF12_TGVER", 0);
     if (b1a_putfast < 0) b1a_putfast = b1a_env("FF12_PUTFAST", 0);
     if (b1a_rtvfast < 0) b1a_rtvfast = b1a_env("FF12_RTVFAST", B1A_DEF_RTVFAST);
     if (b1a_statint < 0) b1a_statint = b1a_env("FF12_STATINT", B1A_DEF_STATINT);
@@ -513,6 +525,7 @@ int ff12_gpu_b1a_arg(const char *a, const char *v)
     if (!strcmp(a, "--mkgs")) b1a_mkgs = atoi(v);
     else if (!strcmp(a, "--tgwalk0")) b1a_tgwalk0 = atoi(v);
     else if (!strcmp(a, "--tgmemo")) b1a_tgmemo = atoi(v);
+    else if (!strcmp(a, "--tgver")) b7_tgver = atoi(v);   /* (batch 7 lane MT) */
     else if (!strcmp(a, "--putfast")) b1a_putfast = atoi(v);
     else if (!strcmp(a, "--rtvfast")) b1a_rtvfast = atoi(v);
     else if (!strcmp(a, "--statint")) { b1a_statint = atoi(v); if (b1a_statint < 1) b1a_statint = 600; }
@@ -560,7 +573,7 @@ static int16_t page_rt[512];                       /* render target (index + 1) 
 #define TGM_SETS 64                                /* 4-way sets by the key's hash (a lookup sequence of more than a few textures */
 #define TGM_WAYS 4                                 /* thrashed a table of 8: 112 k of 132 k entries replaced before their next use) */
 #define TGM_N (TGM_SETS * TGM_WAYS)
-typedef struct { int valid; uint64_t key, kta; int ti; uint32_t maxv, tgen, age; const void *bt; uint64_t pg[8]; } TgMemo;
+typedef struct { int valid; uint64_t key, kta; int ti; uint32_t maxv, tgen, age; const void *bt; uint64_t pg[8]; int nlo, lo[4]; } TgMemo;   /* (nlo / lo: --tgver 3) */
 static TgMemo tgm[TGM_N];
 static uint16_t tgm_u[512];                         /* per page: how many valid entries hold it */
 static uint32_t tgm_sgen[TGM_SETS], tgm_clock;        /* tix_set's count by set (a key's entries all hash to its set) */
@@ -568,12 +581,17 @@ static inline unsigned tgm_set(uint64_t key, uint64_t kta) { return (unsigned)((
 static void tgm_drop(TgMemo *e)
 {
     e->valid = 0;
+    if (b7_tgver > 0) return;                      /* (--tgver: tgm_u stays 0) */
     for (int w = 0; w < 8; w++)
         for (uint64_t m = e->pg[w]; m; m &= m - 1) tgm_u[w * 64 + __builtin_ctzll(m)]--;
 }
 static uint64_t cnt_tgm[16];                       /* [0] lookups, [1] memo hits, [2] entries made, [3] dropped by a page, [4] check
                                                       mismatches, [5] not quiet, [6] key found but tix_set since, [7] its entry
-                                                      changed, [8] entries replaced, [9] a pending copy writes its pages */
+                                                      changed, [8] entries replaced, [9] a pending copy writes its pages;
+                                                      --tgver: [10] hits on pages written since the entry was made, [11]
+                                                      missed: a page a target's, [12] missed: the stamp below the pages'
+                                                      versions now, [13] entries of the key taken again, [14] (2) still the first candidate after a tix_set,
+                                                      [15] (3) a candidate before it good now */
 /* P3: tex_get_'s outcome by the texture's format class (0 CT32, 1 T8, 2 T4, 3 other) and reason: [0] hit, [1] not quiet, [2] no entry
    of the key, [3] a copy pending, [4] tix_set since, [5] entry changed (texture / stamp), [6] full lookup made no entry (not a
    plain hit, or a target's page), [7] entry made */
@@ -4760,6 +4778,8 @@ static BeTex *tex_get(uint64_t t0, uint64_t texa, int *tw_out, int *th_out)
     return r;
 }
 static int tgm_hit_idx = -1;                       /* tex_get_full_: the entry of a plain first-candidate hit, else -1 */
+static int tgm_hit_nlo, tgm_hit_lo[4];             /* (--tgver 3: a plain hit on candidate j <= 4: the j candidates before it,
+                                                      each without per-page stamps - so not good only by its stamp) */
 static BeTex *tex_get_full_(uint64_t t0, uint64_t texa, int *tw_out, int *th_out);
 static void tgm_make(uint64_t key, uint64_t kta, int ti, uint32_t maxv, const BeTex *bt,
                      uint32_t tbp, uint32_t tbw, int psm, int tw, int th);
@@ -4803,8 +4823,40 @@ static BeTex *tex_get_(uint64_t t0, uint64_t texa, int *tw_out, int *th_out)
                     for (uint64_t m = e->pg[w]; m && !cp; m &= m - 1) cp = page_cpy[w * 64 + __builtin_ctzll(m)] != 0;
                 if (cp) { cnt_tgm[9]++; why = 3; continue; }
             }
-            if (e->tgen != tgm_sgen[tgm_set(key, kta)]) { cnt_tgm[6]++; why = 4; continue; }
+            if (e->tgen != tgm_sgen[tgm_set(key, kta)]) {
+                static int tvc[MAX_TEX];           /* (--tgver 2: still the key's first candidate - the index asked again; 3:
+                                                      still candidate nlo, the ones before it noted again) */
+                int nc = b7_tgver >= 2 ? tix_find(key, kta, 0, tvc) : 0;
+                if (nc <= e->nlo || tvc[e->nlo] != e->ti) { cnt_tgm[6]++; why = 4; continue; }
+                for (int i = 0; i < e->nlo; i++) e->lo[i] = tvc[i];
+                e->tgen = tgm_sgen[tgm_set(key, kta)];
+                cnt_tgm[14]++;
+            }
             const Tex *c = &texs[e->ti];
+            if (b7_tgver > 0) {                    /* --tgver: the pages as the full lookup reads them now */
+                uint32_t mv = 0;
+                int rt = 0;
+                for (int w = 0; w < 8 && !rt; w++)
+                    for (uint64_t m = e->pg[w]; m; m &= m - 1) {
+                        const int p = w * 64 + __builtin_ctzll(m);
+                        if (page_rt[p]) { rt = 1; break; }
+                        if (page_ver[p] > mv) mv = page_ver[p];
+                    }
+                if (rt) { cnt_tgm[11]++; why = 5; continue; }
+                if (c->tex0 != key || c->texa != kta || c->clut_ver != 0 || c->tex != e->bt) { cnt_tgm[7]++; why = 5; continue; }
+                if (c->stamp < mv) { cnt_tgm[12]++; why = 5; continue; }
+                int lok = 1;                       /* (--tgver 3: the candidates before it still not good: no per-page
+                                                      stamps, the stamp below the pages' versions) */
+                for (int i = 0; i < e->nlo && lok; i++) {
+                    const Tex *l = &texs[e->lo[i]];
+                    lok = l->tex0 == key && l->texa == kta && l->clut_ver == 0 && !l->pst && l->stamp < mv;
+                }
+                if (!lok) { cnt_tgm[15]++; why = 5; continue; }
+                cnt_tgm[10] += mv != e->maxv;
+                e->maxv = mv;
+                me = e;
+                break;
+            }
             if (c->tex0 != key || c->texa != kta || c->clut_ver != 0 || c->tex != e->bt || c->stamp < e->maxv) { cnt_tgm[7]++; why = 5; continue; }
             me = e;
             break;
@@ -4837,7 +4889,7 @@ static BeTex *tex_get_(uint64_t t0, uint64_t texa, int *tw_out, int *th_out)
         }
     }
     if (tgm_hit_idx >= 0 && quiet && !me)
-        tgm_make(key, kta, tgm_hit_idx, max_ver_acc, r, tbp, tbw, psm, tw, th);
+        tgm_make(key, kta, tgm_hit_idx, max_ver_acc, r, tbp, tbw, psm, tw, th);   /* (--tgver 3: tgm_hit_nlo / lo too) */
     else if (!me) cnt_tgr[tgr_cls(psm)][6]++;
     return r;
 }
@@ -4850,7 +4902,9 @@ static void tgm_make(uint64_t key, uint64_t kta, int ti, uint32_t maxv, const Be
     for_pages(tbp, tbw, psm, 0, 0, tw, th, tgm_pg);
     if (tgm_bad) { cnt_tfc[20]++; return; }       /* a page a target owns: the full lookup reads it back */
     TgMemo *e = NULL, *const set = &tgm[tgm_set(key, kta) * TGM_WAYS];
-    for (int i = 0; i < TGM_WAYS; i++) if (!set[i].valid) { e = &set[i]; break; }
+    if (b7_tgver > 0)                              /* (--tgver: an entry of the key kept after a failed check: its slot) */
+        for (int i = 0; i < TGM_WAYS; i++) if (set[i].valid && set[i].key == key && set[i].kta == kta) { e = &set[i]; e->valid = 0; cnt_tgm[13]++; break; }
+    if (!e) for (int i = 0; i < TGM_WAYS; i++) if (!set[i].valid) { e = &set[i]; break; }
     if (!e) {                                      /* the way unused the longest */
         e = &set[0];
         for (int i = 1; i < TGM_WAYS; i++) if ((int32_t)(set[i].age - e->age) < 0) e = &set[i];
@@ -4861,9 +4915,12 @@ static void tgm_make(uint64_t key, uint64_t kta, int ti, uint32_t maxv, const Be
     e->age = ++tgm_clock;
     e->valid = 1; e->key = key; e->kta = kta; e->ti = ti; e->maxv = maxv; e->tgen = tgm_sgen[tgm_set(key, kta)];
     e->bt = bt;
+    e->nlo = tgm_hit_nlo;
+    for (int i = 0; i < tgm_hit_nlo; i++) e->lo[i] = tgm_hit_lo[i];
     memcpy(e->pg, tgm_tmp, sizeof e->pg);
-    for (int w = 0; w < 8; w++)
-        for (uint64_t m = e->pg[w]; m; m &= m - 1) tgm_u[w * 64 + __builtin_ctzll(m)]++;
+    if (b7_tgver <= 0)                             /* (--tgver: tgm_u stays 0 - no drops by a page) */
+        for (int w = 0; w < 8; w++)
+            for (uint64_t m = e->pg[w]; m; m &= m - 1) tgm_u[w * 64 + __builtin_ctzll(m)]++;
     cnt_tgm[2]++;
 }
 static BeTex *tex_get_full_(uint64_t t0, uint64_t texa, int *tw_out, int *th_out)
@@ -4952,7 +5009,13 @@ static BeTex *tex_get_full_(uint64_t t0, uint64_t texa, int *tw_out, int *th_out
                         page_ver[((tbp >> 5) + (uint32_t)py * pbwp + (uint32_t)qx) & 511] > c->pst[py * pgx + qx]) { good = 0; break; }
         }
         if (good) {
-            if (j == 0 && c->stamp >= max_ver_acc) tgm_hit_idx = cand[j];   /* (--tgmemo: a plain hit on the first candidate) */
+            if (j == 0 && c->stamp >= max_ver_acc) { tgm_hit_idx = cand[j]; tgm_hit_nlo = 0; }   /* (--tgmemo: a plain hit on the first candidate) */
+            else if (b7_tgver >= 3 && j <= 4 && c->stamp >= max_ver_acc) {   /* (--tgver 3: on candidate j, the ones before
+                                                      it not good by their stamps alone) */
+                int ok = 1;
+                for (int i = 0; i < j && ok; i++) ok = texs[cand[i]].pst == NULL;
+                if (ok) { tgm_hit_idx = cand[j]; tgm_hit_nlo = j; for (int i = 0; i < j; i++) tgm_hit_lo[i] = cand[i]; }
+            }
             c->used = ++use_clock; cnt_texhit++; tl_how = c->stamp >= max_ver_acc ? "hit" : "hit-pages";
             if (!c->ctag && c->stamp >= max_ver_acc) { GZ_SCOPE(tg_ctag1); c->ctag = tex_ctag(tbp, tbw, psm, tw, th); }   /* all of it current */
             return c->tex;
@@ -12973,6 +13036,12 @@ void ff12_gpu_stats(void)
             b1a_tgmemo, (unsigned long long)cnt_tgm[0], (unsigned long long)cnt_tgm[1], (unsigned long long)cnt_tgm[2],
             (unsigned long long)cnt_tgm[3], (unsigned long long)cnt_tgm[4], (unsigned long long)cnt_tgm[5],
             (unsigned long long)cnt_tgm[6], (unsigned long long)cnt_tgm[7], (unsigned long long)cnt_tgm[9], (unsigned long long)cnt_tgm[8]);
+    if (b1a_tgmemo > 0 && b7_tgver > 0)
+        LOG("GPU --tgver %d: hits on written pages %llu, missed: a target's page %llu, stamp below the pages' versions %llu; entries taken again %llu\n",
+            b7_tgver, (unsigned long long)cnt_tgm[10], (unsigned long long)cnt_tgm[11], (unsigned long long)cnt_tgm[12],
+            (unsigned long long)cnt_tgm[13]);
+    if (b1a_tgmemo > 0 && b7_tgver >= 2) LOG("GPU --tgver %d: still its candidate after a tix_set %llu; (3) missed: a candidate before it good %llu\n",
+                                             b7_tgver, (unsigned long long)cnt_tgm[14], (unsigned long long)cnt_tgm[15]);
     if (b6f_tfcen > 0) {
         const uint64_t *c = cnt_tfc;
         LOG("TFCEN f%llu: textured flushes %llu: env texture %llu, movie %llu; tex_from_rt: not CT32/24 aligned %llu, no target %llu, refused %llu, "

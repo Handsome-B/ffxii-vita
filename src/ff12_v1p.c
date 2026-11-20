@@ -127,7 +127,7 @@ extern int hle_vita_thr_n __attribute__((weak));
 extern const char *hle_vita_thr_name[16] __attribute__((weak));
 static volatile uint32_t rs_pre[17];                /* GS ready samples: the noted thread [i] running on core 2 (16: none of them) */
 static uint32_t rs_gw_ty[GST_W]; static const char *rs_gw_nm[GST_W]; static volatile int rs_gw_k;
-static volatile uint32_t rs_gp[PR_N + 1][RTK], rs_gs[RTK][GZ_MAX], rs_bt[BT_NCLS][BT_N + 2], rs_v1[RTK], rs_v1z[RTK][4], rs_game[4][3], rs_n;
+static volatile uint32_t rs_gp[PR_N + 1][RTK], rs_gs[RTK][GZ_MAX], rs_bt[BT_NCLS][BT_N + 2], rs_v1[RTK], rs_v1z[RTK][4], rs_game[4][3], rs_n, rs_doz[GZ_MAX];
 static uint64_t rs_run0[6], rs_sc0;
 extern uint64_t ff12_gxm_nscenes(void);
 static void rt_sample(void)
@@ -163,6 +163,7 @@ static void rt_sample(void)
     }
     { unsigned p = ff12_rt_gs_prod; rs_gp[p < PR_N ? p : PR_N][k]++; }
     if (k != 31) rs_bt[ff12_bt_scls & (BT_NCLS - 1)][ff12_bt_sl < BT_N + 2 ? ff12_bt_sl : BT_N + 1]++;
+    if (k != 31 && ff12_bt_sl == BT_D_OUT) rs_doz[z]++;   /* (batch 7 P1: d_out by zone) */
     unsigned v = ff12_rt_v1_kind & (RTK - 1);
     rs_v1[v]++;
     int c = cur;                                   /* (the VIF1 kind by a coarse zone: VU1 program / ring wait / other) */
@@ -173,7 +174,7 @@ static void rt_sample(void)
 }
 static void rt_open(void)
 {
-    memset((void *)rs_gs, 0, sizeof rs_gs); memset((void *)rs_gp, 0, sizeof rs_gp); memset((void *)rs_bt, 0, sizeof rs_bt); memset((void *)rs_v1, 0, sizeof rs_v1);
+    memset((void *)rs_gs, 0, sizeof rs_gs); memset((void *)rs_gp, 0, sizeof rs_gp); memset((void *)rs_bt, 0, sizeof rs_bt); memset((void *)rs_doz, 0, sizeof rs_doz); memset((void *)rs_v1, 0, sizeof rs_v1);
     memset((void *)rs_gst, 0, sizeof rs_gst); memset((void *)rs_gst_cpu, 0, sizeof rs_gst_cpu);
     memset((void *)rs_gx, 0, sizeof rs_gx); memset((void *)rs_gl, 0, sizeof rs_gl); rs_gi = rs_gt = rs_rl = 0; rs_pi = ~0u; memset((void *)rs_pre, 0, sizeof rs_pre);
     memset((void *)rs_gw_n, 0, sizeof rs_gw_n); rs_gw_k = 0;
@@ -319,6 +320,22 @@ static void rt_report(long long from, long long n, uint64_t wall_ns)
             if (rs_bt[c][st] * 1000 >= N)
                 o += snprintf(line + o, sizeof line - (size_t)o, " %s %.2f;", ff12_bt_stage_name(st), rs_bt[c][st] * ms_v);
         LOG("%s\n", line);
+    }
+    {   /* (batch 7 P1: the d_out stage's samples by zone, largest first) */
+        uint64_t t = 0;
+        for (int z = 0; z < GZ_MAX; z++) t += rs_doz[z];
+        if (t * 1000 >= N) {
+            uint8_t dn[GZ_MAX] = {0};
+            o = snprintf(line, sizeof line, "RTPROF f%lld GS d_out by zone %.2f ms/vblank:", from, t * ms_v);
+            for (int r = 0; r < 16 && o < (int)sizeof line - 60; r++) {
+                int bz = -1;
+                for (int z = 0; z < GZ_MAX; z++) if (!dn[z] && rs_doz[z] && (bz < 0 || rs_doz[z] > rs_doz[bz])) bz = z;
+                if (bz < 0 || rs_doz[bz] * 2000 < N) break;
+                dn[bz] = 1;
+                o += snprintf(line + o, sizeof line - (size_t)o, " %s %.2f;", ff12_gz_name(bz), rs_doz[bz] * ms_v);
+            }
+            LOG("%s\n", line);
+        }
     }
 }
 int ff12_v1p_samp_main(SceSize args, void *argp)

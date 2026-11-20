@@ -282,6 +282,102 @@ static uint64_t cnt_msv_scan, cnt_msv_scanv, cnt_msv_copyb, cnt_msv_walk, cnt_ms
 int ff12_msvown = FF12_DEF_MSVOWN, ff12_msvfast = FF12_DEF_MSVFAST;   /* (Vita defaults since batch 5) */
 static uint64_t cnt_msv_copyu, cnt_msv_flat, cnt_msv_degen, cnt_msv_axis, cnt_msv_div, cnt_msv_div0, cnt_msv_walk0;
 int be_msv_open(const BeRt *r);
+/* batch 7 lane MT (default 0, args.txt, read as plain ints; ff12_b4q_arg):
+   --msvmemo 1 (MS1): an exact memo of ms_vp_comp. ms_vp_comp is a function of its arguments' bytes only (the vertices,
+     nv, the indices, ni, keepq; --msvfast is read once): a table of the last inputs and outputs (2-way sets by a hash of
+     nv, ni, keepq and the first / last vertex: a draw's place on screen, so the HUD's draws find their slot whatever the
+     order), each slot checked by memcmp of the whole input; on a match the stored output (and the return) is copied,
+     else ms_vp_comp runs and the slot is replaced. Nothing to invalidate (every byte read is compared); bounded
+     (MSM_N slots, MSM_MAXB a draw, MSM_TOTB in all). 2: check mode and census (MS0): the memo is looked up and kept,
+     ms_vp_comp always runs, and a hit's stored output is compared with it (MSVMEMO MISMATCH lines, must stay 0)
+   --btnof 1 (P1, profiler only): a draw made outside a flush marks "(no flush)" (BT_N + 1) on return, not d_out (the
+     stage then holds whatever the GS thread does next, up to the next flush: accounting, not a cost) */
+int ff12_msvmemo, ff12_btnof;
+/* --msvatlas 1 (correctness, lane UB's report 2026-11-20): --msaavp 4 compensates a draw only when its vertices share one
+   w (a 2D draw), but a palette-atlas batch's (d->atl, --clutatlas: GS W = 1) Vtx.w is each vertex's palette row: a
+   batch mixing two rows was not compensated and its HUD pixels sat half a pixel off (1 px after rounding). With 1 the
+   w tests are skipped for atlas batches (q is compensated as before: it is the real q); ms_vp_comp gets it as bit 1 of
+   keepq (so --msvmemo's key carries it) */
+int ff12_msvatlas;
+#define MSM_SETS 64
+#define MSM_WAYS 2
+#define MSM_MAXB 32768                             /* (a draw's input bytes: vertices + indices) */
+#define MSM_TOTB (1024u << 10)                    /* (384 KB filled in g13: half the lookups found no slot) */
+typedef struct { uint32_t h, age; int nv, ni, keepq, ix, ch, valid; size_t vb, cap; uint8_t *buf; } MsMemo;   /* buf: input
+                                                      vertices, indices, output vertices */
+static MsMemo msm[MSM_SETS * MSM_WAYS];
+static uint32_t msm_clock;
+static uint64_t cnt_msm_big;                       /* (not stored: over MSM_MAXB; the rest of cnt_msm[5]: the MSM_TOTB bound) */
+static size_t msm_tot;
+static uint64_t cnt_msm[8];                        /* [0] looked up, [1] hits, [2] same slot key, bytes differ, [3] no slot
+                                                      of the key, [4] stored, [5] not stored (size / bound), [6] check
+                                                      mismatches, [7] bytes compared (KB: >> 10 at the report) */
+static int ms_vp_comp(Vtx *vt, int nv, const uint16_t *idx, int ni, int keepq);
+static int ms_vp_memo(Vtx *vt, int nv, const uint16_t *idx, int ni, int keepq)
+{
+    const size_t vb = (size_t)nv * sizeof(Vtx), ib = idx ? (size_t)ni * 2 : 0;
+    uint32_t a[4], z[2];
+    memcpy(a, &vt[0], 16); memcpy(z, &vt[nv - 1], 8);
+    uint32_t h = (uint32_t)nv * 0x9E3779B1u ^ (uint32_t)ni * 0x85EBCA77u ^ (uint32_t)keepq ^ (uint32_t)(idx != NULL) << 31;
+    h = (h ^ a[0]) * 0xC2B2AE3Du; h = (h ^ a[1]) * 0x27D4EB2Fu; h = (h ^ a[2]) * 0x165667B1u; h = (h ^ a[3]) * 0x9E3779B1u;
+    h = (h ^ z[0]) * 0x85EBCA77u; h = (h ^ z[1]) * 0xC2B2AE3Du; h ^= h >> 15;
+    MsMemo *const set = &msm[(h >> 7) % MSM_SETS * MSM_WAYS];
+    MsMemo *e = NULL;
+    int keyed = 0;
+    cnt_msm[0]++;
+    for (int i = 0; i < MSM_WAYS; i++) {
+        MsMemo *c = &set[i];
+        if (!c->valid || c->h != h || c->nv != nv || c->ni != ni || c->keepq != keepq || c->ix != (idx != NULL)) continue;
+        keyed = 1;
+        cnt_msm[7] += vb + ib;
+        if (memcmp(c->buf, vt, vb) || (ib && memcmp(c->buf + vb, idx, ib))) continue;
+        e = c;
+        break;
+    }
+    if (e) {
+        e->age = ++msm_clock;
+        cnt_msm[1]++;
+        if (ff12_msvmemo == 1) {
+            if (e->ch) memcpy(vt, e->buf + vb + ib, vb);
+            return e->ch;
+        }
+        int ch = ms_vp_comp(vt, nv, idx, ni, keepq);   /* (2: check mode) */
+        if (ch != e->ch || (ch && memcmp(vt, e->buf + vb + ib, vb))) {
+            static int nlog;
+            cnt_msm[6]++;
+            if (nlog++ < 16) LOG("MSVMEMO MISMATCH f%llu: nv %d ni %d keepq %d: stored ch %d, computed %d\n",
+                                 (unsigned long long)hle_frame, nv, ni, keepq, e->ch, ch);
+        }
+        return ch;
+    }
+    cnt_msm[keyed ? 2 : 3]++;
+    const size_t need = vb + ib + vb;
+    MsMemo *w = NULL;
+    if (vb + ib <= MSM_MAXB) {
+        w = &set[0];
+        for (int i = 0; i < MSM_WAYS; i++) {
+            if (!set[i].valid) { w = &set[i]; break; }
+            if ((int32_t)(set[i].age - w->age) < 0) w = &set[i];
+        }
+        if (w->cap < need) {
+            if (msm_tot - w->cap + need > MSM_TOTB) w = NULL;
+            else {
+                uint8_t *nb = realloc(w->buf, need);
+                if (!nb) w = NULL;
+                else { msm_tot += need - w->cap; w->buf = nb; w->cap = need; }
+            }
+        }
+    }
+    if (!w) { cnt_msm[5]++; cnt_msm_big += vb + ib > MSM_MAXB; return ms_vp_comp(vt, nv, idx, ni, keepq); }
+    w->valid = 0;
+    memcpy(w->buf, vt, vb);
+    if (ib) memcpy(w->buf + vb, idx, ib);
+    int ch = ms_vp_comp(vt, nv, idx, ni, keepq);
+    if (ch) memcpy(w->buf + vb + ib, vt, vb);
+    w->h = h; w->nv = nv; w->ni = ni; w->ix = idx != NULL; w->keepq = keepq; w->vb = vb; w->ch = ch; w->valid = 1; w->age = ++msm_clock;
+    cnt_msm[4]++;
+    return ch;
+}
 static void vp_set(const BeRt *r)
 {
     float b = s_ms && (ff12_msaavp == 1 || ff12_msaavp == 4) ? -(0.5f - 1.0f / 64.0f) : 0.0f;
@@ -623,6 +719,9 @@ int ff12_b4q_arg(const char *a, const char *v)
     if (!strcmp(a, "--idxroom")) { b4q_idxroom = atoi(v); return 1; }
     if (!strcmp(a, "--msvown")) { ff12_msvown = atoi(v); return 1; }   /* (batch 6 lane V) */
     if (!strcmp(a, "--msvfast")) { ff12_msvfast = atoi(v); return 1; }
+    if (!strcmp(a, "--msvmemo")) { ff12_msvmemo = atoi(v); return 1; }   /* (batch 7 lane MT) */
+    if (!strcmp(a, "--btnof")) { ff12_btnof = atoi(v); return 1; }
+    if (!strcmp(a, "--msvatlas")) { ff12_msvatlas = atoi(v); return 1; }
     return 0;
 }
 int ff12_b2b_arg(const char *a, const char *v)
@@ -3248,7 +3347,7 @@ static void draw_any(const BeDraw *d, const void *v, size_t vbytes, const uint16
     draw_any_(d, v, vbytes, idx, n, u, placed);
     CBZ_END();
     bx_add(0, bt);
-    ff12_bt_mark(bt_out ? BT_D_OUT : BT_D_RET);    /* (G0, --rtprof 1: d_ret the flush after its back-end call, d_out the
+    ff12_bt_mark(bt_out ? (ff12_btnof > 0 ? BT_N + 1 : BT_D_OUT) : BT_D_RET);   /* (--btnof 1, P1: "(no flush)"; G0, --rtprof 1: d_ret the flush after its back-end call, d_out the
                                                       GS thread after a draw made outside a flush, up to the next flush) */
 }
 static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint16_t *idx, int n, const BeNative *u,
@@ -3375,6 +3474,7 @@ static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint1
     static Vtx *mcb;
     static size_t mccap;
     Vtx *msw = NULL;
+    const int msva = ff12_msvatlas > 0 && d->atl;  /* (--msvatlas: an atlas batch's w is its palette row) */
     if ((ff12_msaavp == 4 || ff12_msaavp == 3) && ms_next(d) && !u && !du2 && !dr_char && !dr_i32 &&
         (placed == 0 || placed == 1) && vbytes >= 3 * sizeof(Vtx) &&
         (ff12_msaavp == 3 || !d->zb || (ff12_msaavp4 & 1))) {   /* (4: the HUD's draws - no depth buffer, joining the
@@ -3383,7 +3483,7 @@ static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint1
         const Vtx *sv = (const Vtx *)v;            /* (placed 0: the caller's cached copy; 1: the room) */
         int nv = (int)(vbytes / sizeof(Vtx)), go = 1;
         if (ff12_msaavp == 4)                      /* (4: a 2D draw - its first triangle one z, one w; else nothing read) */
-            go = sv[1].z == sv[0].z && sv[2].z == sv[0].z && (d->rv || (sv[1].w == sv[0].w && sv[2].w == sv[0].w));
+            go = sv[1].z == sv[0].z && sv[2].z == sv[0].z && (d->rv || msva || (sv[1].w == sv[0].w && sv[2].w == sv[0].w));
         if (go && vbytes > mccap) { Vtx *nb = realloc(mcb, vbytes); if (nb) { mcb = nb; mccap = vbytes; } else go = 0; }
         if (go) {
             memcpy(mcb, v, vbytes);
@@ -3391,7 +3491,7 @@ static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint1
             if (placed == 1) cnt_msv_copyu += vbytes;  /* (V0: of those, read from an uncached room) */
             int k, ok = 1;
             const float B = 0.5f - 1.0f / 64.0f, E = 1.0f / 64.0f;
-            if (ff12_msaavp == 4) for (k = 3; k < nv && ok; k++) ok = mcb[k].z == mcb[0].z && (d->rv || mcb[k].w == mcb[0].w);
+            if (ff12_msaavp == 4) for (k = 3; k < nv && ok; k++) ok = mcb[k].z == mcb[0].z && (d->rv || msva || mcb[k].w == mcb[0].w);
             else for (k = 0, ok = 0; k < nv && !ok; k++) ok = (mcb[k].x > B - E && mcb[k].x < B + E) || (mcb[k].y > B - E && mcb[k].y < B + E);
             cnt_msv_scanv += (uint64_t)k;
             if (ok) msw = mcb;
@@ -3407,7 +3507,9 @@ static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint1
         cnt_msv_walk++; cnt_msv_walkt += (uint64_t)(ni / 3);
         cnt_msv_walk0 += (uint64_t)(placed == 0);
         ff12_bt_mark(BT_D_MSC);                    /* (V0: --rtprof 1's d_mscomp: the compensation, d_mswr: its write) */
-        int ch = ff12_msaavp == 4 ? ms_vp_comp(msw, nv, idx, ni, d->rv) : ms_edge_ext(msw, nv, idx, ni);
+        const int kq = (d->rv ? 1 : 0) | (msva ? 2 : 0);   /* (--msvatlas: bit 1, w not a perspective w) */
+        int ch = ff12_msaavp == 4 ? (ff12_msvmemo > 0 && nv > 0 ? ms_vp_memo(msw, nv, idx, ni, kq) : ms_vp_comp(msw, nv, idx, ni, kq))
+                                  : ms_edge_ext(msw, nv, idx, ni);   /* (--msvmemo: MS1's memo) */
         ff12_bt_mark(BT_D_MSW);
         if (ch) {                                  /* (written to vertex memory: vd itself for a copy, a new block for a room) */
             void *dst = placed == 1 ? mdst : vd;
@@ -3870,6 +3972,8 @@ static int msv_fast_tri(Vtx *o[3], uint8_t *done, const int k[3], float det, flo
    triangles (indexed) is changed once (its first triangle's plane: planar quads, sprites). Triangles with one w only */
 static int ms_vp_comp(Vtx *vt, int nv, const uint16_t *idx, int ni, int keepq)
 {
+    const int igw = keepq & 2;                     /* (--msvatlas 1: an atlas batch's w is its palette row - not tested) */
+    keepq &= 1;
     static uint8_t *done;
     static int dcap;
     const float B = 0.5f - 1.0f / 64.0f;
@@ -3882,7 +3986,7 @@ static int ms_vp_comp(Vtx *vt, int nv, const uint16_t *idx, int ni, int keepq)
         int k[3] = {idx ? idx[t] : t, idx ? idx[t + 1] : t + 1, idx ? idx[t + 2] : t + 2};
         if (k[0] >= nv || k[1] >= nv || k[2] >= nv) continue;
         Vtx *o[3] = {&vt[k[0]], &vt[k[1]], &vt[k[2]]};
-        if (!keepq && (o[0]->w != o[1]->w || o[0]->w != o[2]->w)) continue;
+        if (!keepq && !igw && (o[0]->w != o[1]->w || o[0]->w != o[2]->w)) continue;
         if (idx && done[k[0]] && done[k[1]] && done[k[2]]) continue;
         float bx = o[1]->x - o[0]->x, by = o[1]->y - o[0]->y, cx = o[2]->x - o[0]->x, cy = o[2]->y - o[0]->y;
         float det = bx * cy - cx * by;
@@ -4337,6 +4441,12 @@ void be_stats(void)
             (unsigned long long)cnt_msv_walk0, (unsigned long long)cnt_msv_flat, (unsigned long long)cnt_msv_degen,
             (unsigned long long)cnt_msv_axis, (unsigned long long)cnt_msv_div, (unsigned long long)cnt_msv_div0, ff12_msvown,
             (unsigned long long)ff12_msv_cnt[1], (unsigned long long)ff12_msv_cnt[0], ff12_msvfast);
+        if (ff12_msvmemo > 0)
+            LOG("GPU --msvmemo %d: looked up %llu, hits %llu, missed with the key found %llu, no slot of the key %llu, stored %llu, "
+                "not stored %llu (too big %llu), check mismatches %llu (must stay 0), compared %llu KB, memo %u KB\n", ff12_msvmemo,
+                (unsigned long long)cnt_msm[0], (unsigned long long)cnt_msm[1], (unsigned long long)cnt_msm[2],
+                (unsigned long long)cnt_msm[3], (unsigned long long)cnt_msm[4], (unsigned long long)cnt_msm[5],
+                (unsigned long long)cnt_msm_big, (unsigned long long)cnt_msm[6], (unsigned long long)(cnt_msm[7] >> 10), (unsigned)(msm_tot >> 10));
     }
     LOG("GPU texture writes: %llu KB in %llu ms; busy textures given new memory: %llu KB of the old contents copied in %llu ms (from a copy in main memory "
         "%llu times; copies made %llu, %u KB now)\n",
