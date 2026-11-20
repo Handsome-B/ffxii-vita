@@ -927,7 +927,7 @@ static void targets_load(void)
    replay has left the recording, the bot takes over there */
 typedef struct { float t, x, y; int zone; uint32_t h; } TrPt;
 static TrPt *trace;
-static int ntrace, trace_bad, trace_done, trace_same;
+static int ntrace, trace_bad, trace_done, trace_same, trace_checked;
 static uint32_t cur_hash, pos_hash;               /* this look's minimap hash; the POS line's */
 static double hash_since;
 static int frozen_k;
@@ -954,14 +954,26 @@ static void trace_check(void)
 {
     if (!ntrace || trace_done || ap_active || zcur < 0) return;
     int i = 0;
-    while (i + 1 < ntrace && trace[i + 1].t <= now_s) i++;
+    uint64_t ns = (uint64_t)(now_s * 59.94 + 0.5) / 120;   /* (the trace point of this 120-frame slot, before or after now) */
+    while (i + 1 < ntrace && (uint64_t)(trace[i + 1].t * 59.94f + 0.5f) / 120 <= ns) i++;
     if (now_s > trace[ntrace - 1].t + 2) {
         trace_done = 1;
-        LOG("AUTOPILOT ROUTE in step to the trace's end (t %.0f): %d of %d points with the same minimap pixels\n",
-            trace[ntrace - 1].t, trace_same, ntrace);
+        LOG("AUTOPILOT ROUTE %s to the trace's end (t %.0f): %d of %d points checked, %d with the same minimap pixels\n",
+            trace_checked ? "in step" : "NOT CHECKED", trace[ntrace - 1].t, trace_checked, ntrace, trace_same);
         return;
     }
-    if (fabsf(trace[i].t - (float)now_s) > 0.05f) return;   /* (the POS line of the same frame) */
+    if ((uint64_t)(trace[i].t * 59.94f + 0.5f) / 120 != (uint64_t)(now_s * 59.94 + 0.5) / 120) return;   /* (the same slot) */
+    {   /* the trace point of this slot (the loop above stops at the last one at or before now) */ }
+    if ((uint64_t)(trace[i].t * 59.94f + 0.5f) != (uint64_t)(now_s * 59.94 + 0.5)) {   /* another frame of the slot:
+                                                      positions only (pixels differ frame to frame) */
+        float dx = trace[i].x - wx, dy = trace[i].y - wy;
+        int off = trace[i].zone != zones[zcur]->id || dx * dx + dy * dy > 16 * 16;
+        trace_checked++;
+        trace_bad = off ? trace_bad + 1 : 0;
+        if (trace_bad >= 3) { trace_done = 1; ap_force = 1; LOG("AUTOPILOT ROUTE DIVERGED at t%.0f: the bot takes over\n", now_s); }
+        return;
+    }
+    trace_checked++;
     if (trace[i].h && trace[i].h == pos_hash) { trace_same++; trace_bad = 0; return; }   /* the same pixels: in step */
     float dx = trace[i].x - wx, dy = trace[i].y - wy;
     int off = trace[i].zone != zones[zcur]->id || dx * dx + dy * dy > 16 * 16;
@@ -1423,9 +1435,11 @@ static void decide(void)
         if (vx >= 0 && vy >= 0 && vx < VW && vy < VW && z->visit[vy][vx] == 0) z->visit[vy][vx] = 1;
     }
     if (act) cam_learn();
-    static double next_pos;
-    if (now_s >= next_pos) {
-        next_pos = now_s + 2;
+    static uint64_t pos_slot = ~0ull;              /* (a fixed grid: the first look of each 120-frame slot - the same
+                                                      frames in a recording and its replay, whatever the bot did) */
+    uint64_t slot = (uint64_t)(now_s * 59.94 + 0.5) / 120;
+    if (slot != pos_slot) {
+        pos_slot = slot;
         uint32_t hh = 2166136261u;                 /* the minimap's pixels: equal in a replay that is in step */
         for (size_t i = 0; i < sizeof rgb; i++) hh = (hh ^ rgb[i]) * 16777619u;
         LOG("AUTOPILOT POS f%llu t%.0f zone %d at %.0f,%.0f %s h%08x\n", (unsigned long long)hle_frame, now_s, z->id, wx,
