@@ -209,7 +209,8 @@ struct BeTex { SceGxmTexture tex; void *mem; int cls; int w, h, fmt, stride; uin
 struct BeRt { SceGxmTexture tex; SceGxmColorSurface surf; SceGxmRenderTarget *grt; void *mem; int cls, w, h; uint32_t use;
                SceGxmColorSurface surf_ms; SceGxmRenderTarget *grt_ms; };   /* (--msaa: its multisampled scenes') */
 struct BeZb { SceGxmDepthStencilSurface ds; void *mem, *smem; int cls, scls, w, h;
-              int ms; SceUID muid; };           /* (--msaa: its samples, in a memory block of its own) */
+              int ms; SceUID muid;              /* (--msaa: its samples, in a memory block of its own) */
+              SceGxmDepthStencilSurface ds1; SceUID uid1; int has1, no1; };   /* (--msaamenu: a multisampled one's 1x twin) */
 
 /* --msaa N (Vita; default 0 off; 2, 4: SCE_GXM_MULTISAMPLE_2X / 4X): edge antialiasing of the 3D scenes. The colour
    surfaces stay 1x (SCE_GXM_COLOR_SURFACE_SCALE_MSAA_DOWNSCALE: the samples are resolved in tile memory at the scene's
@@ -261,7 +262,22 @@ static int ms_vp_comp(Vtx *vt, int nv, const uint16_t *idx, int ni, int keepq);
 /* the scene this draw goes into is multisampled: its depth buffer is, or it has none and joins the open scene of its
    target (scene_begin keeps a scene open for a draw without a depth buffer: the HUD drawn after the 3D) */
 static BeRt *srt;
-static int ms_next(const BeDraw *d) { return d->zb ? d->zb->ms : (srt == d->rt && s_ms); }
+/* --msaamenu N (MZ1, batch 10; default 0 off; QA item: not exact): frames with no 3D geometry (menus: the license board)
+   drawn without MSAA. MZ0's census: the board frame has no native (env / char) draw at all; its only depth-tested draws
+   are a small particle-like class testing against UI-only Z, so the rule keys on native draws, not on depth tests.
+   Decided per present (be_rt_handle, after the frame's flush): after N presents in a row without a native draw the
+   multisampled depth buffers are used through a 1x twin (ds1: its own memory block, made on first use, one per
+   multisampled depth buffer, which are never freed), so their scenes are 1x scenes - the --msaa 0 path: 1x programs,
+   no ms_vp_comp / d_mswr, the viewport and UI placement as 1x (--msaavp / --msvown / --msvatlas follow s_ms); the
+   first present after a frame with a native draw goes back to 4X. The mode changes only there, with the open scene
+   closed, so a scene never mixes sample counts; the frame that brings the first native draw is drawn 1x (one frame).
+   The twin's depth is not carried over (each mode keeps its own; the 3D frame clears its Z). If the twin cannot be
+   made, that depth buffer stays multisampled. */
+int ff12_msaamenu;
+static int mz_on = 1, mz_nat, mz_quiet;            /* MSAA in use now; a native draw since the last present; presents without */
+static uint64_t cnt_mz_pres1, cnt_mz_sw[2], cnt_mz_scenes1;   /* presents in 1x, switches to 1x / back to MSAA, 1x twin scenes */
+static inline int zb_ms(const BeZb *z) { return z->ms && (mz_on || z->no1); }
+static int ms_next(const BeDraw *d) { return d->zb ? zb_ms(d->zb) : (srt == d->rt && s_ms); }
 /* --msvown (V1): a draw without a depth buffer into r now would join r's open multisampled scene and be compensated
    (ms_next, --msaavp 4): ff12_gpu.c's msv_pick asks at a batch's start which memory to build it in */
 extern uint64_t ff12_msv_cnt[4];
@@ -725,6 +741,7 @@ int ff12_b4q_arg(const char *a, const char *v)
     if (!strcmp(a, "--msvatlas")) { ff12_msvatlas = atoi(v); return 1; }
     if (!strcmp(a, "--ptdbg")) { ff12_ptdbg = atoi(v); return 1; }   /* (batch 8 FX3) */
     if (!strcmp(a, "--ptlayer")) { ff12_ptlayer = atoi(v); return 1; }
+    if (!strcmp(a, "--msaamenu")) { ff12_msaamenu = atoi(v); return 1; }   /* (batch 10 MZ1) */
     return 0;
 }
 int ff12_b2b_arg(const char *a, const char *v)
@@ -2357,6 +2374,21 @@ uintptr_t be_rt_handle(BeRt *r)
     se_why = SE_DISPLAY;
     if (++sc_epoch == 0) sc_epoch = 1;             /* (--scshare: a new frame) */
     if (srt == r) hle_gxm_close_scene();           /* the screen's scene samples it next */
+    if (ff12_msaamenu > 0 && ff12_gpu_msaa >= 2) { /* --msaamenu (MZ1): this frame's mode decides the next one's */
+        int want = mz_nat ? 1 : (++mz_quiet >= ff12_msaamenu ? 0 : mz_on);
+        if (mz_nat) mz_quiet = 0;
+        mz_nat = 0;
+        if (want != mz_on) {
+            if (srt) hle_gxm_close_scene();       /* (no scene spans the change) */
+            mz_on = want;
+            cnt_mz_sw[want]++;
+            static int nlog;
+            extern uint64_t ff12_present_frame;
+            if (nlog++ < 64) LOG("GPU --msaamenu: f%llu pf%llu scenes now %s\n", (unsigned long long)hle_frame,
+                                 (unsigned long long)ff12_present_frame, want ? "multisampled" : "1x");
+        }
+        cnt_mz_pres1 += (uint64_t)!mz_on;
+    }
     se_why = SE_PRESENT;
     r->use = ep_cur;
     return (uintptr_t)&r->tex;
@@ -2419,7 +2451,27 @@ static void scene_begin(BeRt *r, BeZb *z)
     hle_gxm_close_scene();
     se_why = SE_PRESENT;
     uint64_t bt = bx_t0();
-    int ms = z && z->ms;                           /* (--msaa: the depth buffer's mode) */
+    if (z && z->ms && !mz_on && !z->has1 && !z->no1) {   /* --msaamenu: the 1x twin, made on first use */
+        int aw = (int)ALIGN(z->w, 32), ah = (int)ALIGN(z->h, 32), st = z->smem != NULL;
+        size_t ns = (size_t)aw * ah, sz = ns * 4 + (st ? ns : 0);
+        SceUID u;
+        void *m = hle_gxm_mem_alloc_named(SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW, sz, &u, "ff12_msaamenu_depth");
+        if (!m) m = hle_gxm_mem_alloc_named(SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_NC_RW, sz, &u, "ff12_msaamenu_depth");
+        char why[72];
+        snprintf(why, sizeof why, "--msaamenu 1x depth twin %dx%d: %u KB%s", z->w, z->h, (unsigned)(sz >> 10),
+                 m ? "" : " NOT MADE (stays multisampled)");
+        hle_vita_mem_log(why);
+        if (m) {
+            memset(m, 0, sz);
+            z->uid1 = u; z->has1 = 1;
+            sceGxmDepthStencilSurfaceInit(&z->ds1, st ? SCE_GXM_DEPTH_STENCIL_FORMAT_DF32_S8 : SCE_GXM_DEPTH_STENCIL_FORMAT_DF32,
+                                          SCE_GXM_DEPTH_STENCIL_SURFACE_TILED, (unsigned)aw, m, st ? (uint8_t *)m + ns * 4 : NULL);
+            sceGxmDepthStencilSurfaceSetForceLoadMode(&z->ds1, SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_ENABLED);
+            sceGxmDepthStencilSurfaceSetForceStoreMode(&z->ds1, SCE_GXM_DEPTH_STENCIL_FORCE_STORE_ENABLED);
+        } else z->no1 = 1;
+    }
+    int ms = z && zb_ms(z);                        /* (--msaa: the depth buffer's mode; --msaamenu: now) */
+    const SceGxmDepthStencilSurface *zds = !z ? NULL : z->ms && !ms ? &z->ds1 : &z->ds;
     if (ms && !r->grt_ms) {
         r->grt_ms = target_for(r->w, r->h, 1);
         sceGxmColorSurfaceInit(&r->surf_ms, SCE_GXM_COLOR_FORMAT_U8U8U8U8_ABGR, SCE_GXM_COLOR_SURFACE_LINEAR,
@@ -2427,7 +2479,7 @@ static void scene_begin(BeRt *r, BeZb *z)
                                (unsigned)r->w, (unsigned)r->h, (unsigned)r->w, r->mem);
     }
     int e = ms && !r->grt_ms ? -1 : sceGxmBeginScene(CTX, 0, ms ? r->grt_ms : r->grt, NULL, NULL, NULL, ms ? &r->surf_ms : &r->surf,
-                                                     z ? &z->ds : NULL);
+                                                     zds);
     bx_add(4, bt);
     if (e < 0) {
         static int warned;
@@ -2436,6 +2488,7 @@ static void scene_begin(BeRt *r, BeZb *z)
     }
     s_ms = ms;
     cnt_ms_scenes += (uint64_t)ms;
+    cnt_mz_scenes1 += (uint64_t)(z && z->ms && !ms);
     hle_gxm_scene_owner(scene_end);
     if (split) { if (ff12_gsp_act) ff12_gsp_nsplit++; }
     else if (same_rt) GSP_ADD(scene_depth, 1);     /* (--gsprog: the scenes its draws opened) */
@@ -3534,6 +3587,7 @@ static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint1
     }
     BeRt *r = d->rt;
     if (!r || n <= 0) return;
+    mz_nat |= u != NULL || du2 != NULL;            /* (--msaamenu: a native - env / char - draw this frame) */
     if (__builtin_expect(dr_char && !du2, 0)) {    /* (never since du2fix: a character batch's state without its uniforms -
                                                       loud, not a crash; a draw from an arena skipped, else drawn as the
                                                       GS / native draw it is) */
@@ -4649,6 +4703,10 @@ void be_stats(void)
         LOG("GPU --ptlayer %d: class draws lean %llu; not: state %llu, texture size / offset / region %llu, program %llu\n",
             ff12_ptlayer, (unsigned long long)cnt_ptl[0], (unsigned long long)cnt_ptl[1], (unsigned long long)cnt_ptl[2],
             (unsigned long long)cnt_ptl[3]);
+    if (ff12_gpu_msaa && ff12_msaamenu > 0)
+        LOG("GPU --msaamenu %d: presents drawn 1x %llu, switches to 1x %llu / back %llu, 1x twin scenes %llu, now %s\n",
+            ff12_msaamenu, (unsigned long long)cnt_mz_pres1, (unsigned long long)cnt_mz_sw[0], (unsigned long long)cnt_mz_sw[1],
+            (unsigned long long)cnt_mz_scenes1, mz_on ? "multisampled" : "1x");
     if (ff12_gpu_msaa) {
         LOG("GPU --msaa %d: %llu multisampled scenes of %llu; their draws reading the target %llu (must stay 0), shuffles %llu, "
             "DATE draws without the test %llu; --msaavp %d: draws carried past the left / top edge %llu (%llu triangles), "
