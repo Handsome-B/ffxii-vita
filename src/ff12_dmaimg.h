@@ -45,7 +45,7 @@ extern uint32_t ff12_di_ser;                       /* the game thread: the last 
 extern volatile uint32_t ff12_di_done;             /* the VIF1 thread: the last serial run */
 extern int ff12_di_tagdirect;                      /* pack_gfx: the last channel-1 tag's VIF code is DIRECT / DIRECTHL */
 extern int ff12_di_cur;                            /* pack_gfx -> ff12_gfxq_put: this data call goes by reference */
-extern uint64_t ff12_di_st[32];                    /* stats */
+extern uint64_t ff12_di_st[48];                    /* stats */
 /* --dmaimgres N (batch 8 G2, default 0 = off; the Vita): every REF'd DIRECT transfer by reference (no "behind" / ring-room
    copy at the hand-on); where today's rules wait for the VIF1 thread (the vblank-age deadline, a waiting writer) the
    game thread instead copies the records the VIF1 thread has not taken yet into a side arena (N KB, 1 = 4096) and the

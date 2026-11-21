@@ -2175,6 +2175,7 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     if (!strcmp(argv[*i], "--dmaimgverify") && *i + 1 < argc) { ff12_dmaimg_verify = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--dmaimgage") && *i + 1 < argc) { ff12_dmaimg_age = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--dmaimgq") && *i + 1 < argc) { ff12_dmaimg_q = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--dmaimgresvif") && *i + 1 < argc) { extern int ff12_dmaimg_resvif; ff12_dmaimg_resvif = atoi(argv[++*i]); return 1; }   /* (batch 8 GT2) */
     if (!strcmp(argv[*i], "--dmaimgres") && *i + 1 < argc) { ff12_dmaimg_res = atoi(argv[++*i]); return 1; }   /* (batch 8 G2, ff12_dmaimg.h) */
     if (!strcmp(argv[*i], "--dmaimgslack") && *i + 1 < argc) { extern int ff12_dmaimg_slack; ff12_dmaimg_slack = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--dmaimgbehind") && *i + 1 < argc) { int v = atoi(argv[++*i]); ff12_dmaimg_behind = v < 0 ? 0 : v > 14 ? 14 : v; return 1; }   /* (batch 3 I1) */

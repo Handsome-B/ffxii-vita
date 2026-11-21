@@ -31,7 +31,8 @@ int ff12_di_cur;
    copied as the VIF1 thread was behind; --dmaimgres (vita/ff12_gfxq.c): [25] records rescued, [26] their bytes, [27] waits
    for a record the VIF1 thread had taken, [28] waits as the arena was full, [29] copied at the hand-on as the rescue
    list was full, [30] rescue us (deadline + writers), [31] arena high-water bytes */
-uint64_t ff12_di_st[32];
+uint64_t ff12_di_st[48];
+int ff12_dmaimg_resvif;                            /* --dmaimgresvif N (batch 8 GT2): --dmaimgres only while VIF1's idle share is N % or more */
 int ff12_dmaimg_res;
 static void core_writing(uint32_t pa, uint32_t n) { ff12_di_writing(pa, n); }
 
@@ -368,6 +369,12 @@ void ff12_di_log(void)
             "copied as the list was full %llu; arena high-water %llu KB\n", (unsigned long long)hle_frame,
             (unsigned long long)s[25], (unsigned long long)(s[26] >> 10), (unsigned long long)(s[30] / 1000),
             (unsigned long long)s[27], (unsigned long long)s[28], (unsigned long long)s[29], (unsigned long long)(s[31] >> 10));
+    if (ff12_dmaimg_res && ff12_dmaimg_resvif > 0)
+        LOG("DMAIMG f%llu: --dmaimgresvif %d: transfers by the rescue rule %llu, as without it %llu; VIF1 idle share over 16 vblanks, observations 0-9/10-19/.../90+ %%: "
+            "%llu %llu %llu %llu %llu %llu %llu %llu %llu %llu\n", (unsigned long long)hle_frame, ff12_dmaimg_resvif,
+            (unsigned long long)s[42], (unsigned long long)s[43], (unsigned long long)s[32], (unsigned long long)s[33], (unsigned long long)s[34],
+            (unsigned long long)s[35], (unsigned long long)s[36], (unsigned long long)s[37], (unsigned long long)s[38], (unsigned long long)s[39],
+            (unsigned long long)s[40], (unsigned long long)s[41]);
 #ifndef HLE_VITA
     w_report();
     LOG("DMAIMG host check f%llu: unchanged to +16 %llu, changed: covered %llu, HAZARDS %llu (changed before vblank "

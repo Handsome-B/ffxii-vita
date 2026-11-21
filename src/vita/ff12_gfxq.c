@@ -1009,20 +1009,26 @@ static uint64_t put_ref_cmd[128][3];               /* (stats) by the first VIF c
 /* --dmaimgslack N (batch 5 D2): the room limit applies only while the VIF1 thread's idle share over the last 16 observed
    vblanks is below N % (a VIF1 thread with slack takes references without limit; a VIF1-bound scene keeps the rule).
    Timing only: the writer waits and the vblank-age rule keep reads before writes whatever this answers */
-extern int ff12_dmaimg_slack;
-static int di_slack(void)
+extern int ff12_dmaimg_slack, ff12_dmaimg_resvif;
+static int di_idle_pct(void)                       /* the VIF1 thread's idle share (%) over the last 16 observed vblanks (-1: not yet known) */
 {
     static uint32_t fr = ~0u, pos;
     static uint64_t ts[16], idl[16];
-    static int slack;
+    static int pct = -1;
     if (fr != (uint32_t)hle_frame) {
         fr = (uint32_t)hle_frame;
         const uint64_t t = now_us(), id = st_vif.idle;
         const uint64_t dt = t - ts[pos & 15], di = id - idl[pos & 15];   /* (the slot written 16 observations ago) */
-        slack = ts[pos & 15] && dt > 0 && di * 100u >= (uint64_t)ff12_dmaimg_slack * dt;
+        pct = ts[pos & 15] && dt > 0 ? (int)(di * 100u / dt) : -1;
         ts[pos & 15] = t; idl[pos & 15] = id; pos++;
+        if (pct >= 0) ff12_di_st[32 + (pct > 99 ? 9 : pct / 10)]++;     /* (stats: the histogram, 10 % steps) */
     }
-    return slack;
+    return pct;
+}
+static int di_slack(void)
+{
+    const int p = di_idle_pct();
+    return p >= 0 && p >= ff12_dmaimg_slack;
 }
 static int di_room(void)
 {
@@ -1167,13 +1173,20 @@ int ff12_gfxq_put(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n)
     if (tg < 0) tg = ff12_texgen_on() > 0;
     uint32_t ca = (uint32_t)ch | (tg && hle_pack_gfx_ref ? TG_A_REF : 0u) | (uint32_t)ff12_prod_g << 16 | (ff12_pinkfb && ff12_pink_this ? PINK_A : 0u);   /* (--pinkfb: bit 9) (census2: the
                                                       producer in bits 16-23; the consumers take a & 0xFF, a & TG_A_REF) */
-    int res = 0;                                   /* --dmaimgres: every one by reference, on the rescue list */
-    if (ff12_di_cur && ff12_dmaimg_res && res_ok()) {
+    int res = 0;                                   /* --dmaimgres: every one by reference, on the rescue list (--dmaimgresvif N: only
+                                                      while the VIF1 thread's idle share is N % or more; else as without it) */
+    int resoff = 0;
+    if (ff12_dmaimg_res && ff12_dmaimg_resvif > 0) {
+        const int p = di_idle_pct();
+        resoff = p < 0 || p < ff12_dmaimg_resvif;
+        ff12_di_st[42 + resoff]++;
+    }
+    if (ff12_di_cur && ff12_dmaimg_res && !resoff && res_ok()) {
         if (res_h - res_t + n / (Q_CHUNK / 16) + 1 > RES_N) res_retire();
         if (res_h - res_t + n / (Q_CHUNK / 16) + 1 <= RES_N) res = 1;
         else ff12_di_st[29]++;                     /* (the list full: copied) */
     }
-    if (ff12_di_cur && (res || (!ff12_dmaimg_res && !ff12_di_behind() && di_room()))) {   /* --dmaimg: by reference (the same
+    if (ff12_di_cur && (res || ((!ff12_dmaimg_res || resoff) && !ff12_di_behind() && di_room()))) {   /* --dmaimg: by reference (the same
                                                       pieces as the copies below) */
         static uint32_t vcnt;
         const int chk = ff12_dmaimg_on() == 2;
