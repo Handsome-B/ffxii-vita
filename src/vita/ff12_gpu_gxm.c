@@ -1279,7 +1279,7 @@ static const Fs *fs_for_(uint64_t v)
    2 with a shader of the vertex colour only (no texture: the pixels' fill + blend alone); 4 drawn through a viewport of
    half the width and height about the target's centre (a quarter of the pixels, the same triangles and state: the
    per-pixel share of the class's cost). Bits combine. */
-int ff12_pt_cur, ff12_ptdbg, ff12_ptlayer;
+int ff12_pt_cur, ff12_ptdbg, ff12_ptlayer = 1;   /* --ptlayer default 1 since 2026-11-21 (user approved the device side-by-sides): lean particle shaders; g9 spells 42 -> 57 %, g9 f3419-5226 48 -> 55 %, window 57.5 -> 60.3 % */
 static uint64_t cnt_pt[4];                         /* class draws: lean shader, not lean (state), lean failed, quarter viewport */
 #define PT_NV 16
 static struct { uint64_t v; int state; Fs fs; } pt_vars[PT_NV];
