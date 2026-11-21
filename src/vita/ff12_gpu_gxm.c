@@ -273,7 +273,7 @@ static BeRt *srt;
    closed, so a scene never mixes sample counts; the frame that brings the first native draw is drawn 1x (one frame).
    The twin's depth is not carried over (each mode keeps its own; the 3D frame clears its Z). If the twin cannot be
    made, that depth buffer stays multisampled. */
-int ff12_msaamenu;
+int ff12_msaamenu = 8;                         /* default 8 since 2026-11-21 (user: "indistinguishable"): menu frames at 1x; device board 67.3 -> 76.4 %, gameplay byte-identical */
 static int mz_on = 1, mz_nat, mz_quiet;            /* MSAA in use now; a native draw since the last present; presents without */
 static uint64_t cnt_mz_pres1, cnt_mz_sw[2], cnt_mz_scenes1;   /* presents in 1x, switches to 1x / back to MSAA, 1x twin scenes */
 static inline int zb_ms(const BeZb *z) { return z->ms && (mz_on || z->no1); }
