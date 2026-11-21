@@ -1346,6 +1346,29 @@ int ff12_gfxq_uin(const void *rec, uint32_t nb)
     return 1;
 }
 
+/* --sndmask -1 (batch 9 MX1; the core's adaptive mixer placement): once a present, over the last 16 presents - the GS thread
+   (core 2) is the wall (idle share <= MX_GS %) while the VIF1 thread has slack (idle share >= MX_VIF %): the mixer runs on
+   cores 0-1 only (0x30000); else on cores 0-2 (0x70000; 0x50000 cost g13 5 pt, and a VIF1-bound scene needs core 1).
+   Timing only (the mixer's work is the same wherever it runs); the core limits a change to once a second */
+#define MX_GS 8
+#define MX_VIF 25
+int hle_vita_snd_place(int mask);                  /* (core, hle_vita_audio.c: 0 when --sndmask is not -1) */
+static void mx_tick(void)
+{
+    static int off;
+    static uint32_t pos;
+    static uint64_t ts[16], vi[16], gi[16];
+    if (off) return;
+    const uint64_t t = now_us(), v = st_vif.idle, g = st_gs.idle;
+    const uint32_t k = pos++ & 15;
+    const uint64_t dt = t - ts[k], dv = v - vi[k], dg = g - gi[k];
+    const int ok = ts[k] && dt > 0;
+    ts[k] = t; vi[k] = v; gi[k] = g;
+    if (!ok) return;
+    const int vp = (int)(dv * 100u / dt), gp = (int)(dg * 100u / dt);
+    if (!hle_vita_snd_place(gp <= MX_GS && vp >= MX_VIF ? 0x30000 : 0x70000) && pos > 64) off = 1;
+}
+
 /* the platform's present (every second vblank): queued with the display registers as they are now; 1 = queued */
 int hle_pack_present_async(void (*fn)(void))
 {
@@ -1397,6 +1420,7 @@ int hle_pack_present_async(void (*fn)(void))
         waits = wait_us = 0;
         q1.bytes = q1.recs = q2.bytes = q2.recs = q2.waits = q2.wait_us = 0;
     }
+    mx_tick();
     Rec *r = q_reserve(&q1, rec_bytes(40));
     r->kind = R_PRESENT; r->a = 0; r->nb = 40; r->frame = hle_frame;
     static const uint32_t a[5] = {0x12000000u, 0x12000070u, 0x12000080u, 0x12000090u, 0x120000A0u};
