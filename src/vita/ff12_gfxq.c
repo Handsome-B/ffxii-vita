@@ -303,8 +303,16 @@ static void run_dref(uint32_t kind, uint32_t a, uint64_t b, uint64_t frame, cons
 {
     uint32_t hdr[4];
     memcpy(hdr, d, 16);
-    const uint8_t *ee = (const uint8_t *)(uintptr_t)b, *src = ee;
-    if (kind == R_DCHK) { src = d + 16; ff12_di_check(src, ee, hdr[0], (uint32_t)frame); }
+    const uint8_t *ee = (const uint8_t *)(uintptr_t)b, *src = ee, *cmp = ee;
+    if (ff12_dmaimg_res) {                         /* --dmaimgres: taken (0 -> 1), or the game thread's copy (3) */
+        uint32_t *st = (uint32_t *)(uintptr_t)d + 2, v = 0;
+        if (!__atomic_compare_exchange_n(st, &v, 1u, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            while (v != 3u) { cpu_yield(); v = __atomic_load_n(st, __ATOMIC_ACQUIRE); }   /* (2: being copied) */
+            src = cmp = (const uint8_t *)(uintptr_t)((const uint32_t *)(const void *)d)[3];
+        }
+    }
+    if (kind == R_DCHK) { src = d + 16; ff12_di_check(src, cmp, hdr[0], (uint32_t)frame); }   /* (rescued: compared with
+                                                      EE memory as it was at the rescue) */
     {   /* (stats: how many vblanks behind the game this runs) */
         uint32_t lag = (uint32_t)hle_frame - (uint32_t)frame;
         ff12_di_st[lag == 0 ? 10 : lag == 1 ? 11 : lag == 2 ? 12 : lag <= 4 ? 13 : lag <= 8 ? 14 : lag <= 16 ? 15 : 16]++;
@@ -1026,6 +1034,112 @@ static int di_room(void)
     return 0;
 }
 int ff12_gfxq_di_room(void) { return di_room(); }   /* (--uiup, ff12_uinat.c) */
+/* --dmaimgres (batch 8 G2, ff12_dmaimg.h): the records by reference not yet run, in serial order (the game thread's list;
+   a record's state word is its header's third word: 0 queued, 1 taken by the VIF1 thread, 2 being copied, 3 copied -
+   the fourth word then the copy's address), and the arena the copies go to (a byte ring; a copy freed when its record
+   has run, in allocation order). A record's ring bytes stay put until the VIF1 thread has run it (only this thread
+   reserves ring 1, and the tail passes a record only after its serial is published), so the list may point into them */
+typedef struct { uint32_t ser, pa, nb; uint32_t *h; } ResEnt;
+#define RES_N 8192u
+static ResEnt *res_q;
+static uint32_t res_h, res_t, res_dl;              /* the list: head, tail, the deadline's scan position */
+typedef struct { uint32_t ser, end; } ResAl;
+static ResAl *res_al;                              /* the arena's allocations, oldest first */
+static uint32_t res_alh, res_alt;
+static uint8_t *res_a;
+static uint32_t res_asz, res_ah, res_at;           /* the arena: size (a power of two), head, tail (bytes, mod 2^32) */
+static int res_ok(void)
+{
+    static int st = -1;
+    if (st >= 0) return st;
+    uint32_t kb = ff12_dmaimg_res == 1 ? 4096u : (uint32_t)ff12_dmaimg_res, sz = 1u << 16;
+    while (sz < (kb << 10) && sz < (64u << 20)) sz <<= 1;
+    res_q = malloc(RES_N * sizeof *res_q);
+    res_al = malloc(RES_N * sizeof *res_al);
+    res_a = memalign(64, sz);
+    st = res_q && res_al && res_a;
+    if (st) res_asz = sz;
+    else { free(res_q); free(res_al); free(res_a); LOG("GS: --dmaimgres: no memory for the arena (%u KB): off\n", sz >> 10); }
+    return st;
+}
+static void res_retire(void)
+{
+    mb();                                          /* (the serial after the tail the ring was reserved against) */
+    const uint32_t done = ff12_di_done;
+    while (res_t != res_h && (int32_t)(res_q[res_t & (RES_N - 1)].ser - done) <= 0) res_t++;
+    if ((int32_t)(res_dl - res_t) < 0) res_dl = res_t;
+    while (res_alt != res_alh && (int32_t)(res_al[res_alt & (RES_N - 1)].ser - done) <= 0)
+        res_at = res_al[res_alt++ & (RES_N - 1)].end;
+}
+static uint8_t *res_alloc(uint32_t nb, uint32_t ser)
+{
+    nb = (nb + 63u) & ~63u;
+    if (res_alh - res_alt >= RES_N || nb > res_asz) return NULL;
+    uint32_t off = res_ah & (res_asz - 1), skip = off + nb > res_asz ? res_asz - off : 0;
+    if (res_asz - (res_ah - res_at) < skip + nb) return NULL;
+    res_ah += skip;
+    uint8_t *p = res_a + (res_ah & (res_asz - 1));
+    res_ah += nb;
+    res_al[res_alh++ & (RES_N - 1)] = (ResAl){ser, res_ah};
+    if (res_ah - res_at > ff12_di_st[31]) ff12_di_st[31] = res_ah - res_at;
+    return p;
+}
+/* one record: 1 = copied (or the VIF1 thread has it no more), 0 = wait for it (taken: being read now; or no arena room) */
+static int res_one(const ResEnt *e)
+{
+    uint32_t v = __atomic_load_n(&e->h[2], __ATOMIC_ACQUIRE);
+    if (v == 3u) return 1;
+    if (v != 0u) return 0;
+    const uint32_t ah = res_ah, alh = res_alh;
+    uint8_t *p = res_alloc(e->nb, e->ser);
+    if (!p) { ff12_di_st[28]++; return 0; }
+    if (!__atomic_compare_exchange_n(&e->h[2], &v, 2u, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        res_ah = ah, res_alh = alh;                /* (taken meanwhile: the allocation given back) */
+        return v == 3u;
+    }
+    uint8_t es = ff12_eep_sub;
+    ff12_eep_sub = EEP_S_COPY;
+    ring_cpy(p, hle_ram + e->pa, e->nb);
+    ff12_eep_sub = es;
+    e->h[3] = (uint32_t)(uintptr_t)p;
+    __atomic_store_n(&e->h[2], 3u, __ATOMIC_RELEASE);
+    ff12_di_st[25]++;
+    ff12_di_st[26] += e->nb;
+    return 1;
+}
+void ff12_gfxq_di_rescue(uint32_t need, uint32_t pa, uint32_t n)
+{
+    if (!res_q) { ff12_gfxq_di_wait(need); return; }
+    uint64_t t0 = now_us();
+    res_retire();
+    const uint32_t b0 = pa >> DI_SHIFT, b1e = n ? (pa + n - 1) >> DI_SHIFT : 0;
+    uint32_t wait = 0;                             /* the newest serial still to wait for */
+    uint32_t i = n ? res_t : res_dl;
+    for (; i != res_h; i++) {
+        const ResEnt *e = &res_q[i & (RES_N - 1)];
+        if ((int32_t)(e->ser - need) > 0) break;
+        if (n && (b1e < e->pa >> DI_SHIFT || b0 > (e->pa + e->nb - 1) >> DI_SHIFT)) continue;   /* (not this writer's) */
+        if (res_one(e)) continue;
+        if (__atomic_load_n(&e->h[2], __ATOMIC_ACQUIRE) == 1u) ff12_di_st[27]++;
+        ff12_gfxq_di_wait(e->ser);                 /* (it runs now, or the arena is full: then every record before it
+                                                      has run when this returns) */
+        res_retire();
+        if ((int32_t)(i - res_t) < 0) i = res_t - 1;
+    }
+    if (!n) res_dl = i;                            /* (every record up to need handled: the next deadline starts here) */
+    {   /* the serials that are not on the list (the UI's references): waited for as before */
+        const uint32_t done = ff12_di_done, m = ff12_di_fs_n < DI_FS ? ff12_di_fs_n : DI_FS;
+        uint32_t k = 0;
+        for (; k < m; k++) {
+            const uint32_t s = ff12_di_fs[(ff12_di_fs_n - 1 - k) & (DI_FS - 1)];
+            if ((int32_t)(s - done) <= 0) break;
+            if ((int32_t)(s - need) <= 0) { wait = s; break; }
+        }
+        if (k == m && m == DI_FS && ff12_di_fs_n > DI_FS) wait = need;   /* (older ones not kept: the whole range) */
+    }
+    if (wait && (int32_t)(wait - ff12_di_done) > 0) ff12_gfxq_di_wait(wait);
+    ff12_di_st[30] += now_us() - t0;
+}
 int ff12_gfxq_put(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n)
 {
     if (!ff12_gfxq_on || !gq_start()) return 0;
@@ -1053,12 +1167,19 @@ int ff12_gfxq_put(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n)
     if (tg < 0) tg = ff12_texgen_on() > 0;
     uint32_t ca = (uint32_t)ch | (tg && hle_pack_gfx_ref ? TG_A_REF : 0u) | (uint32_t)ff12_prod_g << 16 | (ff12_pinkfb && ff12_pink_this ? PINK_A : 0u);   /* (--pinkfb: bit 9) (census2: the
                                                       producer in bits 16-23; the consumers take a & 0xFF, a & TG_A_REF) */
-    if (ff12_di_cur && !ff12_di_behind() && di_room()) {   /* --dmaimg: by reference (the same pieces as the copies below) */
+    int res = 0;                                   /* --dmaimgres: every one by reference, on the rescue list */
+    if (ff12_di_cur && ff12_dmaimg_res && res_ok()) {
+        if (res_h - res_t + n / (Q_CHUNK / 16) + 1 > RES_N) res_retire();
+        if (res_h - res_t + n / (Q_CHUNK / 16) + 1 <= RES_N) res = 1;
+        else ff12_di_st[29]++;                     /* (the list full: copied) */
+    }
+    if (ff12_di_cur && (res || (!ff12_dmaimg_res && !ff12_di_behind() && di_room()))) {   /* --dmaimg: by reference (the same
+                                                      pieces as the copies below) */
         static uint32_t vcnt;
         const int chk = ff12_dmaimg_on() == 2;
         while (n) {
-            uint32_t k = n < Q_CHUNK / 16 ? n : Q_CHUNK / 16, nb = 16 * k;
-            uint32_t hdr[4] = {nb, ff12_di_mark((uint32_t)(data - hle_ram), nb), 0, 0};
+            uint32_t k = n < Q_CHUNK / 16 ? n : Q_CHUNK / 16, nb = 16 * k, pa = (uint32_t)(data - hle_ram);
+            uint32_t hdr[4] = {nb, res ? ff12_di_mark_listed(pa, nb) : ff12_di_mark(pa, nb), 0, 0};
             int cp = chk || (ff12_dmaimg_verify > 0 && ++vcnt % (uint32_t)ff12_dmaimg_verify == 0);
             uint32_t kind = cp ? R_DCHK : R_DREF, pb = cp ? 16 + nb : 16;
             uint8_t *bd = bat_item(&q1, &b1, kind, ca, pb, (uint64_t)(uintptr_t)data, hle_frame);
@@ -1069,6 +1190,7 @@ int ff12_gfxq_put(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n)
                 bd = (uint8_t *)(r + 1);
             }
             memcpy(bd, hdr, 16);
+            if (res) res_q[res_h++ & (RES_N - 1)] = (ResEnt){hdr[1], pa, nb, (uint32_t *)(void *)bd};
             if (cp) {
                 uint8_t es = ff12_eep_sub;
                 ff12_eep_sub = EEP_S_COPY;

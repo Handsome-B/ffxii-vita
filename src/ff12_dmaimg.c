@@ -28,8 +28,11 @@ int ff12_di_cur;
    have waited, [10..16] lag histogram (vblanks: 0, 1, 2, 3-4, 5-8, 9-16, more), [17] max lag;
    host checker: [18] ranges checked to the end, [19] changed, covered by a waiting writer, [20] HAZARDS (changed, no
    waiting writer), [21] hashed bytes; [22] vblank starts that waited (--dmaimgage), [23] their us, [24] transfers
-   copied as the VIF1 thread was behind */
-uint64_t ff12_di_st[25];
+   copied as the VIF1 thread was behind; --dmaimgres (vita/ff12_gfxq.c): [25] records rescued, [26] their bytes, [27] waits
+   for a record the VIF1 thread had taken, [28] waits as the arena was full, [29] copied at the hand-on as the rescue
+   list was full, [30] rescue us (deadline + writers), [31] arena high-water bytes */
+uint64_t ff12_di_st[32];
+int ff12_dmaimg_res;
 static void core_writing(uint32_t pa, uint32_t n) { ff12_di_writing(pa, n); }
 
 int ff12_dmaimg_on(void)
@@ -46,14 +49,23 @@ int ff12_dmaimg_on(void)
         LOG("GS: --dmaimg %d (REF'd DIRECT data of %d bytes or more by reference%s), --dmaimgverify %d, --dmaimgage %d, --dmaimgq %d, --dmaimgbehind %d\n",
             di_state, ff12_dmaimg_min, di_state == 2 ? "; CHECK: copied as before and compared with EE memory when run" : "",
             ff12_dmaimg_verify, ff12_dmaimg_age, ff12_dmaimg_q, ff12_dmaimg_behind);
+        if (ff12_dmaimg_res) LOG("GS: --dmaimgres %d: every transfer by reference; rescue copies (arena %d KB) instead of the waits\n",
+                                 ff12_dmaimg_res, ff12_dmaimg_res == 1 ? 4096 : ff12_dmaimg_res);
     }
     return di_state;
 }
 
-uint32_t ff12_di_mark(uint32_t pa, uint32_t nb)
+/* --dmaimgres: the serials given by callers other than ring 1's rescue list (ff12_uinat.c's UI references): the rescue
+   cannot copy those, it waits for them (the newest DI_FS) */
+uint32_t ff12_di_fs[DI_FS], ff12_di_fs_n;
+static uint32_t di_mark_(uint32_t pa, uint32_t nb, int listed);
+uint32_t ff12_di_mark(uint32_t pa, uint32_t nb) { return di_mark_(pa, nb, 0); }
+uint32_t ff12_di_mark_listed(uint32_t pa, uint32_t nb) { return di_mark_(pa, nb, 1); }
+static uint32_t di_mark_(uint32_t pa, uint32_t nb, int listed)
 {
     uint32_t s = ++ff12_di_ser;
     if (!s) s = ++ff12_di_ser;                     /* (0: never a record's) */
+    if (!listed && ff12_dmaimg_res) ff12_di_fs[ff12_di_fs_n++ & (DI_FS - 1)] = s;
     uint32_t b = pa >> DI_SHIFT, e = (pa + nb - 1) >> DI_SHIFT;
     for (; b <= e && b < DI_NBLK; b++) ff12_di_ref[b] = s;
     ff12_di_st[0]++;
@@ -260,7 +272,8 @@ void ff12_di_writing(uint32_t pa, uint32_t n)
     if (game < 0) game = sceKernelGetThreadId();   /* (the first writer that must wait: the game thread, see .h) */
     if (sceKernelGetThreadId() != game || !ff12_gfxq_di_wait) { ff12_di_st[9]++; return; }
     uint64_t t0 = sceKernelGetProcessTimeWide();
-    ff12_gfxq_di_wait(need);
+    if (ff12_dmaimg_res && ff12_gfxq_di_rescue) ff12_gfxq_di_rescue(need, pa, n);   /* (--dmaimgres: copies, no wait) */
+    else ff12_gfxq_di_wait(need);
     uint64_t dt = sceKernelGetProcessTimeWide() - t0;
     ff12_di_st[3]++;
     ff12_di_st[4] += dt;
@@ -309,7 +322,8 @@ void hle_pack_vblank(void)
     uint32_t need = di_ser_at[(v - (uint32_t)age + 1u) & 15];   /* (age 2: before vblank v - 1 began) */
     if ((int32_t)(need - ff12_di_done) <= 0 || !ff12_gfxq_di_wait) return;
     uint64_t t0 = sceKernelGetProcessTimeWide();
-    ff12_gfxq_di_wait(need);
+    if (ff12_dmaimg_res && ff12_gfxq_di_rescue) ff12_gfxq_di_rescue(need, 0, 0);   /* (--dmaimgres: copies, no wait) */
+    else ff12_gfxq_di_wait(need);
     uint64_t dt = sceKernelGetProcessTimeWide() - t0;
     ff12_di_st[22]++;
     ff12_di_st[23] += dt;
@@ -349,6 +363,11 @@ void ff12_di_log(void)
         (unsigned long long)s[9], (unsigned long long)s[6], (unsigned long long)(s[7] >> 20), (unsigned long long)s[8],
         (unsigned long long)s[10], (unsigned long long)s[11], (unsigned long long)s[12], (unsigned long long)s[13],
         (unsigned long long)s[14], (unsigned long long)s[15], (unsigned long long)s[16], (unsigned long long)s[17]);
+    if (ff12_dmaimg_res)
+        LOG("DMAIMG f%llu: --dmaimgres: rescued %llu (%llu KB), %llu ms; waited for a taken record %llu, arena full %llu; "
+            "copied as the list was full %llu; arena high-water %llu KB\n", (unsigned long long)hle_frame,
+            (unsigned long long)s[25], (unsigned long long)(s[26] >> 10), (unsigned long long)(s[30] / 1000),
+            (unsigned long long)s[27], (unsigned long long)s[28], (unsigned long long)s[29], (unsigned long long)(s[31] >> 10));
 #ifndef HLE_VITA
     w_report();
     LOG("DMAIMG host check f%llu: unchanged to +16 %llu, changed: covered %llu, HAZARDS %llu (changed before vblank "

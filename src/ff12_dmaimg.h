@@ -45,17 +45,29 @@ extern uint32_t ff12_di_ser;                       /* the game thread: the last 
 extern volatile uint32_t ff12_di_done;             /* the VIF1 thread: the last serial run */
 extern int ff12_di_tagdirect;                      /* pack_gfx: the last channel-1 tag's VIF code is DIRECT / DIRECTHL */
 extern int ff12_di_cur;                            /* pack_gfx -> ff12_gfxq_put: this data call goes by reference */
-extern uint64_t ff12_di_st[25];                    /* stats */
+extern uint64_t ff12_di_st[32];                    /* stats */
+/* --dmaimgres N (batch 8 G2, default 0 = off; the Vita): every REF'd DIRECT transfer by reference (no "behind" / ring-room
+   copy at the hand-on); where today's rules wait for the VIF1 thread (the vblank-age deadline, a waiting writer) the
+   game thread instead copies the records the VIF1 thread has not taken yet into a side arena (N KB, 1 = 4096) and the
+   VIF1 thread reads that copy. The copy is taken at the same moment as today's wait, before any write: exact as
+   reference mode. Only a record the VIF1 thread is reading at that moment is waited for (vita/ff12_gfxq.c) */
+extern int ff12_dmaimg_res;
 
 extern int ff12_dmaimg_behind;                     /* --dmaimgbehind N (ff12_dmaimg.c; batch 3 I1) */
 extern int ff12_dmaimg_cool, ff12_dmaimg_coolus;    /* --dmaimgcool N[,U] (ff12_dmaimg.c) */
 int ff12_di_behind(void);                          /* the VIF1 thread more than this vblank behind */
 uint32_t ff12_di_mark(uint32_t pa, uint32_t nb);   /* the game thread: a new serial naming [pa, pa + nb) */
+uint32_t ff12_di_mark_listed(uint32_t pa, uint32_t nb);   /* (--dmaimgres: the same, for a record on ring 1's rescue list) */
+#define DI_FS 256
+extern uint32_t ff12_di_fs[DI_FS], ff12_di_fs_n;  /* (--dmaimgres: the newest serials not on the list) */
 void ff12_di_writing(uint32_t pa, uint32_t n);     /* [pa, pa + n) is about to be written (the game thread) */
 void ff12_di_check(const uint8_t *copy, const uint8_t *ee, uint32_t nb, uint32_t frame);   /* (VIF1: the compare) */
 void ff12_di_log(void);                            /* stats, every few hundred vblanks */
 void ff12_di_host_put(const uint8_t *data, uint32_t nb);   /* (host checker: a range handed on) */
 /* vita/ff12_gfxq.c: wait until the VIF1 thread has run serial ser (ring 1's open batch published first) */
 void ff12_gfxq_di_wait(uint32_t ser) __attribute__((weak));
+/* vita/ff12_gfxq.c (--dmaimgres): every record up to serial need not run yet rescued (copied for the VIF1 thread); n 0:
+   all of them (the vblank deadline), else only those naming a block of [pa, pa + n) (a writer) */
+void ff12_gfxq_di_rescue(uint32_t need, uint32_t pa, uint32_t n) __attribute__((weak));
 
 #endif
