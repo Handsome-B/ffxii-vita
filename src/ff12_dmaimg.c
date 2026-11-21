@@ -32,8 +32,8 @@ int ff12_di_cur;
    for a record the VIF1 thread had taken, [28] waits as the arena was full, [29] copied at the hand-on as the rescue
    list was full, [30] rescue us (deadline + writers), [31] arena high-water bytes */
 uint64_t ff12_di_st[48];
-int ff12_dmaimg_resvif;                            /* --dmaimgresvif N (batch 8 GT2): --dmaimgres only while VIF1's idle share is N % or more */
-int ff12_dmaimg_res;
+int ff12_dmaimg_resvif = FF12_DEF_DMAIMGRESVIF;                            /* --dmaimgresvif N (batch 8 GT2): --dmaimgres only while VIF1's idle share is N % or more */
+int ff12_dmaimg_res = FF12_DEF_DMAIMGRES;
 static void core_writing(uint32_t pa, uint32_t n) { ff12_di_writing(pa, n); }
 
 int ff12_dmaimg_on(void)
