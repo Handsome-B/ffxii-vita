@@ -712,6 +712,7 @@ static int b2b_entry = FF12_DEF_BENTRY, b2b_prog = FF12_DEF_BPROG, b2b_uni = FF1
    --idxroom 1 (Q3): kind 2-5 draws' index copy straight into ring room
    --k2place 1 (Q4): kind-2 batches built in the back-end's batch room (switch in ff12_gpu.c; be_draw_batch2 here) */
 static int b4q_twtime = FF12_DEF_TWTIME, b4q_varmemo = FF12_DEF_VARMEMO, b4q_idxroom;   /* (Vita defaults since batch 4) */
+extern int ff12_pt_cur, ff12_ptdbg, ff12_ptlayer;   /* (batch 8 FX3, below) */
 int ff12_b4q_arg(const char *a, const char *v)
 {
     if (!strcmp(a, "--twtime")) { b4q_twtime = atoi(v); return 1; }
@@ -722,6 +723,8 @@ int ff12_b4q_arg(const char *a, const char *v)
     if (!strcmp(a, "--msvmemo")) { ff12_msvmemo = atoi(v); return 1; }   /* (batch 7 lane MT) */
     if (!strcmp(a, "--btnof")) { ff12_btnof = atoi(v); return 1; }
     if (!strcmp(a, "--msvatlas")) { ff12_msvatlas = atoi(v); return 1; }
+    if (!strcmp(a, "--ptdbg")) { ff12_ptdbg = atoi(v); return 1; }   /* (batch 8 FX3) */
+    if (!strcmp(a, "--ptlayer")) { ff12_ptlayer = atoi(v); return 1; }
     return 0;
 }
 int ff12_b2b_arg(const char *a, const char *v)
@@ -1267,6 +1270,172 @@ static const Fs *fs_for_(uint64_t v)
         LOG("GPU: shader variant %09llx %s in %llu ms (%d variants)\n", (unsigned long long)v, x->state > 0 ? "compiled" : "failed",
             (unsigned long long)((sceKernelGetProcessTimeWide() - t0) / 1000), nvars);
     return x->state > 0 ? &x->fs : uber_for(v);
+}
+
+/* ---- batch 8 FX3: the particle class (ff12_gpu.c pt_class: T8 / T4 textured, blended, depth-tested GEQUAL / GREATER,
+   no depth writes - the spells' flames). ff12_pt_cur: set by ff12_gpu.c around such a batch's back-end draw (only
+   while --ptdbg / --ptlayer ask for it).
+   --ptdbg N (DEBUG bounds, default 0; the picture is wrong for 2 and 4): 1 the class drawn with the lean shader (below);
+   2 with a shader of the vertex colour only (no texture: the pixels' fill + blend alone); 4 drawn through a viewport of
+   half the width and height about the target's centre (a quarter of the pixels, the same triangles and state: the
+   per-pixel share of the class's cost). Bits combine. */
+int ff12_pt_cur, ff12_ptdbg, ff12_ptlayer;
+static uint64_t cnt_pt[4];                         /* class draws: lean shader, not lean (state), lean failed, quarter viewport */
+#define PT_NV 16
+static struct { uint64_t v; int state; Fs fs; } pt_vars[PT_NV];
+static int pt_nvars;
+/* the lean source for variant v (0: v has state the lean shader does not do - the normal variant is drawn). The GS's
+   modulate (TFX 0) without the integer steps: RGB = T * Cf / 128, A = TA * Af / 128 (TCC; else Af), in the / 255 and
+   / 128 domains as the uber shader's result - the same to rounding (about 1 level) */
+static int pt_src(char *buf, uint64_t v, int mode)
+{
+    char *o = buf;
+    *o = 0;
+    if (mode == 2) {                               /* (--ptdbg 2: the vertex colour) */
+        cat(&o, "float4 main(float4 v_col : TEXCOORD0, float3 v_stq : TEXCOORD1) : COLOR {\n"
+                "  return float4(v_col.rgb * (1.0 / 255.0), min(v_col.a * (1.0 / 128.0), 1.0));\n}\n");
+        return 1;
+    }
+    const uint64_t ok = V_SC | V_TEX | V_FST | V_WS(3) | V_WT(3) | V_FLH | V_TCC;
+    if ((v & ~ok) || !(v & V_TEX) || !(v & V_FLH)) return 0;   /* (TFX 0 only: V_TFX bits are 0) */
+    int a = (int)((v >> 3) & 3), b = (int)((v >> 5) & 3);
+    if (a == 3 || b == 3) return 0;
+    cat(&o, "float4 main(float4 v_col : TEXCOORD0, float3 v_stq : TEXCOORD1, float3 v_pix : TEXCOORD2,\n"
+            "            uniform sampler2D u_tex, uniform float4 u_tsize, uniform float4 u_toff, uniform float4 u_clamp,\n"
+            "            uniform float4 u_sc) : COLOR {\n");
+    if (v & V_SC)
+        cat(&o, "  { float2 p = floor(v_pix.xy / v_pix.z); if (p.x < u_sc.x || p.y < u_sc.y || p.x >= u_sc.z || p.y >= u_sc.w) discard; }\n");
+    cat(&o, (v & V_FST) ? "  float2 uv = v_stq.xy;\n" : "  float2 uv = v_stq.xy / v_stq.z * u_tsize.xy;\n");
+    static const char *const hs[3] = {"", "  uv.x = clamp(uv.x, 0.5, u_tsize.x - 0.5);\n",
+                                      "  uv.x = clamp(uv.x, u_clamp.x + 0.5, u_clamp.y + 0.5);\n"};
+    static const char *const ht[3] = {"", "  uv.y = clamp(uv.y, 0.5, u_tsize.y - 0.5);\n",
+                                      "  uv.y = clamp(uv.y, u_clamp.z + 0.5, u_clamp.w + 0.5);\n"};
+    cat(&o, hs[a]); cat(&o, ht[b]);
+    cat(&o, "  half4 t = tex2D(u_tex, (uv + u_toff.xy) / u_tsize.zw);\n"
+            "  half4 c = half4(v_col);\n");
+    cat(&o, (v & V_TCC) ? "  return float4(t.rgb * c.rgb * (1.0 / 128.0), min(t.a * (half)u_toff.z * c.a * (1.0 / 16384.0), 1.0));\n}\n"
+                        : "  return float4(t.rgb * c.rgb * (1.0 / 128.0), min(c.a * (1.0 / 128.0), 1.0));\n}\n");
+    return 1;
+}
+static const Fs *pt_fs(uint64_t v, int mode)       /* (NULL: the normal variant) */
+{
+    uint64_t key = mode == 2 ? ~0ull : v;
+    for (int i = 0; i < pt_nvars; i++) if (pt_vars[i].v == key) return pt_vars[i].state > 0 ? &pt_vars[i].fs : NULL;
+    if (pt_nvars == PT_NV) return NULL;
+    static char src[4096];
+    int i = pt_nvars++;
+    pt_vars[i].v = key; pt_vars[i].state = -1;
+    if (!pt_src(src, v, mode)) { pt_vars[i].state = -2; return NULL; }
+    SceGxmProgram *p = hle_gxm_compile(src, 1, "GS particle");
+    if (p) {
+        SceGxmShaderPatcherId id = hle_gxm_register(p);
+        if (id) { pt_vars[i].fs.id = id; fs_params(&pt_vars[i].fs, p); pt_vars[i].state = 1; }
+    }
+    LOG("GPU --ptdbg: particle shader for variant %09llx (mode %d) %s\n", (unsigned long long)v, mode,
+        pt_vars[i].state > 0 ? "compiled" : "FAILED (the normal variant)");
+    if (pt_vars[i].state < 0) cnt_pt[2]++;
+    return pt_vars[i].state > 0 ? &pt_vars[i].fs : NULL;
+}
+
+/* --ptlayer N (batch 8 FX3, default 0; NOT exact, effects only - the user's QA decides): cheaper particle pixels.
+   1: the class's GS draws with the palette atlas layout (one row, the sampler's bilinear through a P8 view of it, no
+   scissor test, the GS's modulate) drawn with the lean shaders (ff12_gpu_shaders.h vs_pt_gxm / fs_pt_gxm): the texture
+   mapping per vertex, one texture read of a varying, one multiply. A CLAMP / REGION_CLAMP axis is the sampler's CLAMP
+   (only where the GS's region is the whole texture: the same as the shader's clamp to the texel centres), a REPEAT
+   axis the sampler's REPEAT (texfilt's own condition). Anything else draws as before (counted) */
+static SceGxmProgram *vspt_prog, *fspt_prog[2];
+static SceGxmVertexProgram *vprog_pt;
+static SceGxmShaderPatcherId fspt_id[2];
+static const SceGxmProgramParameter *ppt_scale, *ppt_tc, *ppt_ka;
+static int fspt_tex[2] = {-1, -1};
+static int pt_ready;                               /* 0 not tried, 1 ready, -1 not available */
+static uint64_t cnt_ptl[6];                        /* drawn lean; not: state, texture size / offset / region, program */
+static int pt_init(void)
+{
+    if (pt_ready) return pt_ready > 0;
+    pt_ready = -1;
+    vspt_prog = hle_gxm_compile(vs_pt_gxm, 0, "GS particle");
+    SceGxmShaderPatcherId vid = vspt_prog ? hle_gxm_register(vspt_prog) : 0;
+    if (!vid) { LOG("GPU --ptlayer: vertex shader NOT available\n"); return 0; }
+    SceGxmVertexAttribute aa[4];
+    memset(aa, 0, sizeof aa);
+    const char *an_[4] = {"a_pos", "a_col", "a_stq", "a_w"};
+    uint16_t aoff[4] = {0, 12, 16, 28};
+    uint8_t afmt[4] = {SCE_GXM_ATTRIBUTE_FORMAT_F32, SCE_GXM_ATTRIBUTE_FORMAT_U8N, SCE_GXM_ATTRIBUTE_FORMAT_F32,
+                       SCE_GXM_ATTRIBUTE_FORMAT_F32};
+    uint8_t acnt[4] = {3, 4, 3, 1};
+    int na = 0;
+    for (int i = 0; i < 4; i++) {
+        const SceGxmProgramParameter *q = sceGxmProgramFindParameterByName(vspt_prog, an_[i]);
+        if (!q) continue;                          /* (a_w is unused: the compiler may drop it) */
+        aa[na].offset = aoff[i]; aa[na].format = afmt[i]; aa[na].componentCount = acnt[i];
+        aa[na].regIndex = (uint16_t)sceGxmProgramParameterGetResourceIndex(q);
+        na++;
+    }
+    SceGxmVertexStream ast = {sizeof(Vtx), SCE_GXM_INDEX_SOURCE_INDEX_16BIT};
+    if (sceGxmShaderPatcherCreateVertexProgram(hle_gxm_patcher, vid, aa, (unsigned)na, &ast, 1, &vprog_pt) < 0) vprog_pt = NULL;
+    ppt_scale = sceGxmProgramFindParameterByName(vspt_prog, "u_scale");
+    ppt_tc = sceGxmProgramFindParameterByName(vspt_prog, "u_tc");
+    ppt_ka = sceGxmProgramFindParameterByName(vspt_prog, "u_ka");
+    for (int k = 0; k < 2; k++) {
+        fspt_prog[k] = hle_gxm_compile(fs_pt_gxm[k], 1, "GS particle");
+        fspt_id[k] = fspt_prog[k] ? hle_gxm_register(fspt_prog[k]) : 0;
+        const SceGxmProgramParameter *t = fspt_prog[k] ? sceGxmProgramFindParameterByName(fspt_prog[k], "u_tex") : NULL;
+        fspt_tex[k] = t ? (int)sceGxmProgramParameterGetResourceIndex(t) : -1;
+    }
+    int ok = vprog_pt && ppt_scale && ppt_tc && ppt_ka && fspt_id[0] && fspt_id[1] && fspt_tex[0] >= 0 && fspt_tex[1] >= 0;
+    LOG("GPU --ptlayer %d: particle shaders %s\n", ff12_ptlayer, ok ? "ready" : "NOT available (the class draws as before)");
+    pt_ready = ok ? 1 : -1;
+    return ok;
+}
+static struct { uint32_t key; SceGxmFragmentProgram *fp; } pt_fps[32];
+static int pt_nfps;
+static SceGxmFragmentProgram *pt_fprog(const BeDraw *d, int tcc)   /* (NULL: refused) */
+{
+    uint32_t key = (uint32_t)(d->blend ? 1 | d->beq << 1 | d->bsrc << 2 | d->bdst << 5 : 0) | (uint32_t)d->cmask << 8 |
+                   (uint32_t)s_ms << 12 | (uint32_t)tcc << 13 | 1u << 14;
+    for (int i = 0; i < pt_nfps; i++) if (pt_fps[i].key == key) return pt_fps[i].fp;
+    if (pt_nfps == 32) return NULL;
+    SceGxmBlendInfo bl;
+    memset(&bl, 0, sizeof bl);
+    int cm = d->cmask;
+    bl.colorMask = (uint8_t)(((cm & 1) ? SCE_GXM_COLOR_MASK_R : 0) | ((cm & 2) ? SCE_GXM_COLOR_MASK_G : 0) |
+                             ((cm & 4) ? SCE_GXM_COLOR_MASK_B : 0) | ((cm & 8) ? SCE_GXM_COLOR_MASK_A : 0));
+    bl.colorFunc = d->blend ? (d->beq == BE_REVSUB ? SCE_GXM_BLEND_FUNC_REVERSE_SUBTRACT : SCE_GXM_BLEND_FUNC_ADD)
+                            : SCE_GXM_BLEND_FUNC_NONE;
+    bl.alphaFunc = d->blend ? SCE_GXM_BLEND_FUNC_ADD : SCE_GXM_BLEND_FUNC_NONE;
+    bl.colorSrc = d->blend ? bfac[d->bsrc] : SCE_GXM_BLEND_FACTOR_ONE;
+    bl.colorDst = d->blend ? bfac[d->bdst] : SCE_GXM_BLEND_FACTOR_ZERO;
+    bl.alphaSrc = SCE_GXM_BLEND_FACTOR_ONE;
+    bl.alphaDst = SCE_GXM_BLEND_FACTOR_ZERO;
+    SceGxmFragmentProgram *fp = NULL;
+    int e = sceGxmShaderPatcherCreateFragmentProgram(hle_gxm_patcher, fspt_id[tcc], SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4,
+                                                     s_ms ? ms_mode() : SCE_GXM_MULTISAMPLE_NONE, &bl, vspt_prog, &fp);
+    if (e < 0) { fp = NULL; LOG("GPU --ptlayer: fragment program refused (key %x): %08x\n", (unsigned)key, (unsigned)e); }
+    pt_fps[pt_nfps].key = key; pt_fps[pt_nfps].fp = fp; pt_nfps++;
+    return fp;
+}
+/* may this draw (the open scene's; GS vertices with the palette atlas layout) be drawn lean? *tcc: its alpha mode;
+   txr: the texture's control words as the draw samples them (the P8 view), given the axes' address modes here */
+static int pt_lean(const BeDraw *d, SceGxmTexture *txr, int *tcc)
+{
+    uint64_t v = variant_of(d, d->atest, 0, d->cmask);
+    const uint64_t ok = V_TEX | V_FST | V_WS(3) | V_WT(3) | V_FLH | V_TCC;
+    if ((v & ~ok) || !(v & V_TEX) || !(v & V_FLH)) { cnt_ptl[1]++; return 0; }
+    int ax[2] = {(int)((v >> 3) & 3), (int)((v >> 5) & 3)};
+    SceGxmTextureAddrMode am[2];
+    for (int i = 0; i < 2; i++) {
+        float n = d->tsize[i], tn = d->tsize[2 + i];
+        if (ax[i] == 0) am[i] = SCE_GXM_TEXTURE_ADDR_REPEAT;   /* (texfilt checked: the texture's own size, no offset) */
+        else if (ax[i] == 1 && n == tn && d->toff[i] == 0.0f) am[i] = SCE_GXM_TEXTURE_ADDR_CLAMP;
+        else if (ax[i] == 2 && d->toff[i] == 0.0f && d->clampr[2 * i] <= 0.0f && d->clampr[2 * i + 1] >= tn - 1.0f)
+            am[i] = SCE_GXM_TEXTURE_ADDR_CLAMP;   /* (the region is the whole texture) */
+        else { cnt_ptl[2]++; return 0; }
+    }
+    sceGxmTextureSetUAddrMode(txr, am[0]);
+    sceGxmTextureSetVAddrMode(txr, am[1]);
+    *tcc = (v & V_TCC) != 0;
+    return 1;
 }
 
 /* op: a one-pass variant (its own blend and colour mask: none here) */
@@ -3599,6 +3768,10 @@ static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint1
         cnt_op_fail++;
         f = fs_for(variant_of(d, d->atest, 0, d->cmask));
     }
+    if (ff12_pt_cur && (ff12_ptdbg & 3) && !op && !d->pass2 && !d->date && (native == 0 || native == 5)) {   /* (--ptdbg 1 / 2) */
+        const Fs *fq = pt_fs(variant_of(d, d->atest, 0, d->cmask), (ff12_ptdbg & 2) ? 2 : 1);
+        if (fq) { f = fq; cnt_pt[0]++; } else cnt_pt[1]++;
+    }
     cnt_op += (uint64_t)op;
     int rd = (op || d->date) && !is_uber(f);   /* (DATE: the uber shader draws without it) */
     if (d->date && !rd) cnt_date_lost++;
@@ -3687,6 +3860,17 @@ static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint1
                     } else return;
                 }
             }
+        }
+    }
+    SceGxmFragmentProgram *ptfp = NULL;            /* (--ptlayer 1: the lean program; NULL: drawn as before) */
+    int pttex = -1;
+    if (__builtin_expect(ff12_pt_cur && ff12_ptlayer == 1, 0) && native == 5 && !op && !rd && !d->pass2 && !d->date &&
+        f != NULL && !is_uber(f) && tx == &txr && pt_init()) {
+        int tcc = 0;
+        if (pt_lean(d, &txr, &tcc)) {
+            ptfp = pt_fprog(d, tcc);
+            pttex = fspt_tex[tcc];
+            if (!ptfp) cnt_ptl[3]++;
         }
     }
     CBZ(3, "cb_s3");
@@ -3825,6 +4009,17 @@ static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint1
         ff12_bt_mark(BT_D_END);
         return;
     }
+    if (ptfp) {                                    /* --ptlayer 1: the lean shaders (their own uniforms, below) */
+        sceGxmSetVertexProgram(CTX, vprog_pt);
+        vp_cur = 11; gc.fp = NULL;
+        cnt_ptl[0]++;
+    }
+    const int ptq = ff12_pt_cur && (ff12_ptdbg & 4);   /* (--ptdbg 4: a quarter of the pixels) */
+    if (ptq) {
+        float bq = s_ms && (ff12_msaavp == 1 || ff12_msaavp == 4) ? -(0.5f - 1.0f / 64.0f) : 0.0f;
+        sceGxmSetViewport(CTX, r->w / 2.0f + bq, r->w / 4.0f, r->h / 2.0f + bq, r->h / 4.0f, 0.5f, 0.5f);
+        cnt_pt[3]++;
+    }
     for (int k = 0; k < nrun; k++) {
         int i0 = nrun > 1 && k ? d->run[k - 1] : 0, i1 = nrun > 1 && k < nrun - 1 ? d->run[k] : n;
         const void *ix = nrun > 1 ? (const void *)rid[k] : id ? id : seq_idx;
@@ -3833,6 +4028,25 @@ static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint1
         if (dr_lit) dr_lk = d->runl && nrun > 1 ? &d->runl[k] : dr_l0;   /* (--envgpu: its light) */
         if (k && (tp == 8 || df2 != df1)) gc_depth(df1, zw);   /* (--twopass2 1: its function too) */
         else if (k) gc_dwrite(zw);                 /* the first pass's state again */
+        if (ptfp) {                                /* (--ptlayer 1) */
+            gc_fp(ptfp);
+            gc_tex((unsigned)pttex, tx);
+            void *vb;
+            sceGxmReserveVertexDefaultUniformBuffer(CTX, &vb);
+            bu_vseq++;
+            const int fst = d->mode[2] > 0.5f;
+            float sc[2] = {2.0f / (float)d->rt->w, 2.0f / (float)d->rt->h};
+            float tc[4] = {(fst ? 1.0f : d->tsize[0]) / d->tsize[2], (fst ? 1.0f : d->tsize[1]) / d->tsize[3],
+                           d->toff[0] / d->tsize[2], d->toff[1] / d->tsize[3]};
+            float ka[2] = {(d->mode[1] > 0.5f ? d->toff[2] / 16384.0f : 1.0f / 128.0f) * 255.0f, fst ? 1.0f : 0.0f};
+            sceGxmSetUniformDataF(vb, ppt_scale, 0, 2, sc);
+            sceGxmSetUniformDataF(vb, ppt_tc, 0, 4, tc);
+            sceGxmSetUniformDataF(vb, ppt_ka, 0, 2, ka);
+            if (!ff12_gpu_null) sceGxmDraw(CTX, SCE_GXM_PRIMITIVE_TRIANGLES, ixf, ix, (unsigned)(i1 - i0));
+            dr_n++;
+            se_draws++;
+            continue;
+        }
         gc_fp(fp);
         if (f->s_tex >= 0) gc_tex((unsigned)f->s_tex, is_uber(f) ? tx0 : tx);
         if (f->s_pal >= 0) gc_tex((unsigned)f->s_pal, d->pal ? &d->pal->tex : &dummy_tex);
@@ -3870,6 +4084,7 @@ static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint1
             ff12_bt_mark(BT_D_P2);
         }
     }
+    if (ptq) vp_set(r);
     ff12_bt_mark(BT_D_END);
 }
 
@@ -4426,6 +4641,14 @@ void be_stats(void)
         int pc = hle_gxm_patcher_usage(u, sizeof u);
         LOG("GPU sceGxm: %s (fullest %d %%); fragment programs refused %u, not kept (table full) %u\n", u, pc, nfp_fail, nfp_full);
     }
+    if (ff12_ptdbg || ff12_ptlayer)
+        LOG("GPU --ptdbg %d --ptlayer %d: class draws with the lean / vertex-colour shader %llu, not lean (state) %llu, shaders "
+            "failed %llu, quarter viewport %llu\n", ff12_ptdbg, ff12_ptlayer, (unsigned long long)cnt_pt[0],
+            (unsigned long long)cnt_pt[1], (unsigned long long)cnt_pt[2], (unsigned long long)cnt_pt[3]);
+    if (ff12_ptlayer)
+        LOG("GPU --ptlayer %d: class draws lean %llu; not: state %llu, texture size / offset / region %llu, program %llu\n",
+            ff12_ptlayer, (unsigned long long)cnt_ptl[0], (unsigned long long)cnt_ptl[1], (unsigned long long)cnt_ptl[2],
+            (unsigned long long)cnt_ptl[3]);
     if (ff12_gpu_msaa) {
         LOG("GPU --msaa %d: %llu multisampled scenes of %llu; their draws reading the target %llu (must stay 0), shuffles %llu, "
             "DATE draws without the test %llu; --msaavp %d: draws carried past the left / top edge %llu (%llu triangles), "

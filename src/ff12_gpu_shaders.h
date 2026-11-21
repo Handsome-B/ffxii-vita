@@ -737,4 +737,34 @@ static const char *const fs_dof2_gxm __attribute__((unused)) =
     "  return float4(s, pr);\n"
     "}\n";
 
+/* batch 8 FX3 --ptlayer 1 (sceGxm; NOT exact, effects only): the particle class's lean shaders (vita/ff12_gpu_gxm.c
+   pt_*). The vertex shader does the texture mapping per vertex - (S / Q, T / Q) or the FST texel position scaled and
+   offset to the texture's normalised coordinates (u_tc) - so the fragment shader's one texture read takes a varying
+   as it is (no dependent read) and the GS's modulate is one multiply (the colour pre-scaled: RGB x 255 / 128, alpha by
+   u_ka). The GS divides S T by Q per pixel: the clip w is 1 / Q (the position scaled by it: the same pixel, the same
+   depth), so the GPU's perspective-correct interpolation of S / Q weighted by Q gives (sum S) / (sum Q) - the GS's own
+   mapping. The colour is interpolated that way too: it differs from the GS's screen-linear colour only inside triangles
+   whose Q and colour both vary. The palette atlas vertex layout (W = 1, Vtx.w the row: unused here). The fragment
+   shader's - 0.5 level: the GS truncates its products (floor), the output register rounds - without it the lean
+   picture was 2.1 levels brighter on average (device g9 f12700, up to 20 where many additive layers overlap) */
+static const char *const vs_pt_gxm __attribute__((unused)) =
+    "void main(float3 a_pos, float4 a_col, float3 a_stq, float a_w, uniform float2 u_scale, uniform float4 u_tc,\n"
+    "          uniform float2 u_ka, float4 out v_position : POSITION, float4 out v_col : TEXCOORD0,\n"
+    "          float2 out v_tc : TEXCOORD1) {\n"
+    "  float q = u_ka.y > 0.5 ? 1.0 : a_stq.z;\n"   /* (u_ka.y 1: FST, texel coordinates) */
+    "  float w = q > 0.0 ? 1.0 / q : 1.0;\n"
+    "  if (!(q > 0.0)) q = 1.0;\n"
+    "  v_col = a_col * float4(255.0 / 128.0, 255.0 / 128.0, 255.0 / 128.0, u_ka.x);\n"
+    "  v_tc = a_stq.xy / q * u_tc.xy + u_tc.zw;\n"
+    "  v_position = float4(a_pos.x * u_scale.x - 1.0, a_pos.y * u_scale.y - 1.0, a_pos.z * 2.0 - 1.0, 1.0) * w;\n"
+    "}\n";
+static const char *const fs_pt_gxm[2] __attribute__((unused)) = {   /* [tcc]: the texture's alpha used */
+    "half4 main(half4 v_col : TEXCOORD0, float2 v_tc : TEXCOORD1, uniform sampler2D u_tex) : COLOR {\n"
+    "  half4 t = tex2D(u_tex, v_tc);\n"
+    "  return half4(t.rgb * v_col.rgb - 0.5 / 255.0, v_col.a);\n"
+    "}\n",
+    "half4 main(half4 v_col : TEXCOORD0, float2 v_tc : TEXCOORD1, uniform sampler2D u_tex) : COLOR {\n"
+    "  return tex2D(u_tex, v_tc) * v_col - half4(0.5 / 255.0, 0.5 / 255.0, 0.5 / 255.0, 0.5 / 128.0);\n"
+    "}\n"};
+
 #endif

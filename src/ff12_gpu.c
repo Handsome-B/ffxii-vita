@@ -549,6 +549,8 @@ int ff12_gpu_b1a_arg(const char *a, const char *v)
     else if (!strcmp(a, "--bigsame")) b5b_bigsame = atoi(v);
     else if (!strcmp(a, "--tfcen")) b6f_tfcen = atoi(v);
     else if (!strcmp(a, "--prlog")) b6w_prlog = atoi(v);
+    else if (!strcmp(a, "--ptskip")) { extern int ff12_ptskip; ff12_ptskip = atoi(v); }   /* (batch 8 FX0 b) */
+    else if (!strcmp(a, "--ptcen")) { extern int ff12_gpu_ptcen_arg(const char *); ff12_gpu_ptcen_arg(v); }   /* (batch 8 FX0) */
 #ifdef HLE_VITA
     else { extern int ff12_b4q_arg(const char *, const char *); return ff12_b4q_arg(a, v); }   /* (lane Q, vita/ff12_gpu_gxm.c) */
 #else
@@ -6267,6 +6269,190 @@ static void fr_keydiff(const Key *a, const Key *b)  /* a: the new key, b: the ba
     if (!memcmp(&x, &y, sizeof x)) kf_norm_same++;
     if (((a->clamp & 3) == 2 || ((a->clamp >> 2) & 3) == 2) && (m & (1u << KF_CLAMP))) kf_clamp_rc++;
 }
+/* --ptcen F[:N] (batch 8 FX0, default 0; host FF12_PTCEN=F[:N]; a census, no behaviour change): the particle class's
+   batches over frames [F, F+N) (N default 500), logged as PTCEN lines when the window closes. The class (pt_class):
+   textured with the CLUT (T8 / T4), blended, depth-tested GEQUAL / GREATER and writing no depth (ZMSK, or the alpha
+   test NEVER with AFAIL FB_ONLY) - the spells' flame particles (BATCH8 fact 1: TEST 0x51001, ALPHA 0x44 / 0x48).
+   Counted: the class's batches and vertices, why each ended (flush reasons; for key changes the fields that differed,
+   TEX1's class / --tfrows tag included, and whether the next key was the class too or the one 2 batches ago), its
+   ALPHA values, the atlas rows a batch held, CLUT changes met while such a batch was queued; and for FX2 the readers
+   of a target's destination alpha after the class drew into it in the same frame (DATE, a blend with C = Ad, the
+   target sampled as a CT32 texture with TCC) */
+static long long ptc_f0 = -2, ptc_f1;
+static int ptc_done;
+static uint64_t ptc_b, ptc_v, ptc_why[FR_N], ptc_kf[1 << 15], ptc_cc, ptc_aba, ptc_ccl, ptc_ccl_kept, ptc_alpha[4],
+    ptc_rows[6], ptc_rd[4], ptc_rdf, ptc_frames, ptc_b2b, ptc_lin, ptc_fge;
+static uint64_t ptc_fr = ~0ull;                    /* (the frame whose class targets are noted) */
+static uint32_t ptc_fbp[2];                        /* (this frame's class targets: FBP + 1, 0 none) */
+static int ptc_frd;
+static int ptc_on(void)
+{
+    if (__builtin_expect(ptc_f0 == -2, 0)) {
+        const char *e = getenv("FF12_PTCEN");
+        ptc_f0 = -1;
+        if (e) { long long n = 500; ptc_f0 = atoll(e); const char *c = strchr(e, ':'); if (c) n = atoll(c + 1); ptc_f1 = ptc_f0 + n; }
+    }
+    return ptc_f0 >= 0 && (long long)hle_frame >= ptc_f0 && !ptc_done;
+}
+int ff12_gpu_ptcen_arg(const char *v)               /* (--ptcen F[:N]) */
+{
+    long long n = 500;
+    ptc_f0 = atoll(v);
+    const char *c = strchr(v, ':');
+    if (c) n = atoll(c + 1);
+    ptc_f1 = ptc_f0 + n;
+    return 1;
+}
+static int pt_class(const Key *k)
+{
+    if ((k->prim_bits & (16 | 64)) != (16 | 64)) return 0;
+    int psm = (int)((k->tex0 >> 20) & 63);
+    if (!(psm == T8 || psm == T8H || psm == T4 || psm == T4HL || psm == T4HH)) return 0;
+    uint32_t t = (uint32_t)k->test;
+    int ztst = (int)((t >> 17) & 3);
+    if (!(t & 0x10000) || (ztst != 2 && ztst != 3)) return 0;   /* (ZTE, GEQUAL / GREATER) */
+    int nozw = (int)((k->zbuf >> 32) & 1) || ((t & 1) && ((t >> 1) & 7) == 0 && ((t >> 12) & 3) == 1);
+    return nozw;
+}
+static unsigned ptc_mask(const Key *a, const Key *b)   /* fr_keydiff's fields, + bit 14: TEX1's class / --tfrows tag */
+{
+    unsigned m = 0;
+    if ((a->frame ^ b->frame) & 0xFFFFFFFFull) m |= 1u << KF_FB;
+    if ((a->frame ^ b->frame) >> 32) m |= 1u << KF_FBMSK;
+    if (a->zbuf != b->zbuf) m |= 1u << KF_ZBUF;
+    if (a->test != b->test) m |= 1u << KF_TEST;
+    if (a->alpha != b->alpha) m |= 1u << KF_ALPHA;
+    if ((a->tex0 ^ b->tex0) & 0x3FFFFFFFFull) m |= 1u << KF_TEX;
+    if ((a->tex0 ^ b->tex0) & 0x1C00000000ull) m |= 1u << KF_TFX;
+    if ((a->tex0 ^ b->tex0) >> 37) m |= 1u << KF_CLUTF;
+    if (a->clamp != b->clamp) m |= 1u << KF_CLAMP;
+    if (a->scissor != b->scissor) m |= 1u << KF_SCISSOR;
+    if (a->texa != b->texa) m |= 1u << KF_TEXA;
+    if (a->clut_ver != b->clut_ver) m |= 1u << KF_CLUTV;
+    if (a->prim_bits != b->prim_bits) m |= 1u << KF_PRIM;
+    if (a->fba != b->fba || a->pabe != b->pabe || a->colclamp != b->colclamp || a->ntex != b->ntex || a->fogc != b->fogc ||
+        a->fogf != b->fogf) m |= 1u << KF_MISC;
+    if (a->kpad != b->kpad) m |= 1u << 14;
+    return m;
+}
+static Key ptc_prev;                               /* (the class batch's key before the queued one) */
+static void ptc_key(const Key *k)                  /* a key change ends the queued batch (fr_gs / fr_nat) */
+{
+    if (!ptc_on() || !pt_class(&bkey)) return;
+    ptc_kf[ptc_mask(k, &bkey) & 0x7FFF]++;
+    ptc_cc += pt_class(k);
+    ptc_aba += !memcmp(k, &ptc_prev, sizeof *k);
+}
+static void ptc_report(void);
+static void ptc_flush(int why, int rows)           /* (ff12_gpu_flush: the queued batch, before it is drawn) */
+{
+    if (!ptc_on()) return;
+    if ((long long)hle_frame >= ptc_f1) { ptc_report(); ptc_done = 1; return; }
+    if (!bkey_ok || nnv) return;
+    if (hle_frame != ptc_fr) { ptc_fr = hle_frame; ptc_fbp[0] = ptc_fbp[1] = 0; ptc_rdf += ptc_frd; ptc_frd = 0; }
+    uint32_t fbp = (uint32_t)(bkey.frame & 511) + 1;
+    if (pt_class(&bkey)) {
+        if (!ptc_fbp[0] && !ptc_fbp[1]) ptc_frames++;
+        if (ptc_fbp[0] != fbp && ptc_fbp[1] != fbp) ptc_fbp[ptc_fbp[0] ? 1 : 0] = fbp;
+        ptc_b++; ptc_v += (uint64_t)nbv; ptc_why[why]++;
+        uint32_t a = (uint32_t)bkey.alpha & 0xFF;
+        ptc_alpha[a == 0x44 ? 0 : a == 0x48 ? 1 : a == 0x42 ? 2 : 3]++;
+        ptc_rows[rows < 0 ? 0 : rows > 5 ? 5 : rows]++;
+        ptc_lin += (bkey.kpad & TF_LIN) != 0; ptc_fge += (bkey.prim_bits & 32) != 0;
+        ptc_prev = bkey;
+        return;
+    }
+    if (!ptc_fbp[0] && !ptc_fbp[1]) return;
+    int on = fbp == ptc_fbp[0] || fbp == ptc_fbp[1], r = 0;
+    uint32_t t = (uint32_t)bkey.test, a = (uint32_t)bkey.alpha;
+    if (on && (t & 0x4000)) { ptc_rd[0]++; r = 1; }                         /* DATE */
+    if (on && (bkey.prim_bits & 64) && ((a >> 4) & 3) == 1) { ptc_rd[1]++; r = 1; }   /* C = Ad */
+    if (bkey.prim_bits & 16) {                     /* a class target sampled with its alpha */
+        uint32_t tbp = (uint32_t)(bkey.tex0 & 0x3FFF), tp = (uint32_t)((bkey.tex0 >> 20) & 63);
+        for (int i = 0; i < 2; i++)
+            if (ptc_fbp[i] && tbp == (ptc_fbp[i] - 1) * 32 && tp == CT32 && ((bkey.tex0 >> 34) & 1)) { ptc_rd[2]++; r = 1; }
+    }
+    if (r) {
+        ptc_frd = 1;
+        static int lim = 12;
+        if (lim > 0) {
+            lim--;
+            char nm[96] = "";
+#ifndef HLE_VITA
+            extern const char *ff12_gsp_tag_name(uint16_t tag, char *b, size_t n);
+            ff12_gsp_tag_name(gsp_btag_now(), nm, sizeof nm);
+#endif
+            LOG("PTCEN reader f%llu %s: FRAME %llx TEST %llx ALPHA %llx TEX0 %llx prim %x nv %d box %.0f,%.0f-%.0f,%.0f\n",
+                (unsigned long long)hle_frame, nm, (unsigned long long)bkey.frame, (unsigned long long)bkey.test,
+                (unsigned long long)bkey.alpha, (unsigned long long)bkey.tex0, bkey.prim_bits, nbv, bb_x0, bb_y0, bb_x1, bb_y1);
+        }
+    }
+    ptc_b2b++;
+}
+static void ptc_clut(int kept)                     /* a CLUT change met while a class batch was queued */
+{
+    if (!ptc_on() || !bkey_ok || nnv || !pt_class(&bkey)) return;
+    ptc_ccl++; ptc_ccl_kept += kept;
+}
+static void ptc_report(void)
+{
+    char line[1200];
+    uint64_t nk = 0;
+    for (unsigned m = 0; m < (1u << 15); m++) nk += ptc_kf[m];
+    int o = snprintf(line, sizeof line, "PTCEN f%lld-%lld: class batches %llu (%llu verts, %.1f a batch) in %llu frames; ended by:",
+                     ptc_f0, ptc_f1, (unsigned long long)ptc_b, (unsigned long long)ptc_v, ptc_b ? (double)ptc_v / ptc_b : 0.0,
+                     (unsigned long long)ptc_frames);
+    for (int i = 0; i < FR_N && o < (int)sizeof line - 64; i++)
+        if (ptc_why[i]) o += snprintf(line + o, sizeof line - (size_t)o, " %s %llu,", fr_name[i], (unsigned long long)ptc_why[i]);
+    LOG("%s\n", line);
+    LOG("PTCEN key changes %llu: the next key the class too %llu, the key 2 class batches ago %llu; ALPHA 44 %llu 48 %llu 42 %llu "
+        "other %llu; atlas rows a batch (tfrows count 0..4, 5 more) %llu %llu %llu %llu %llu %llu; CLUT changes met %llu (kept "
+        "by the atlas %llu)\n", (unsigned long long)nk, (unsigned long long)ptc_cc, (unsigned long long)ptc_aba,
+        (unsigned long long)ptc_alpha[0], (unsigned long long)ptc_alpha[1], (unsigned long long)ptc_alpha[2],
+        (unsigned long long)ptc_alpha[3], (unsigned long long)ptc_rows[0], (unsigned long long)ptc_rows[1],
+        (unsigned long long)ptc_rows[2], (unsigned long long)ptc_rows[3], (unsigned long long)ptc_rows[4],
+        (unsigned long long)ptc_rows[5], (unsigned long long)ptc_ccl, (unsigned long long)ptc_ccl_kept);
+    LOG("PTCEN FX2 dest-alpha readers after the class in a frame: DATE %llu, blend C = Ad %llu, target sampled CT32 + TCC %llu; "
+        "frames with any %llu of %llu; other batches after the class %llu; class batches bilinear %llu, FGE %llu\n", (unsigned long long)ptc_rd[0],
+        (unsigned long long)ptc_rd[1], (unsigned long long)ptc_rd[2], (unsigned long long)(ptc_rdf + ptc_frd),
+        (unsigned long long)ptc_frames, (unsigned long long)ptc_b2b, (unsigned long long)ptc_lin, (unsigned long long)ptc_fge);
+    static const char *const kn15 = "TEX1 class / tfrows tag";
+    for (int r = 0; r < 12; r++) {
+        unsigned best = 0;
+        for (unsigned m = 1; m < (1u << 15); m++) if (ptc_kf[m] > ptc_kf[best]) best = m;
+        if (!best || !ptc_kf[best]) break;
+        o = snprintf(line, sizeof line, "PTCEN   KEYDIFF %8llu:", (unsigned long long)ptc_kf[best]);
+        for (int b = 0; b < 15; b++)
+            if (best & (1u << b)) o += snprintf(line + o, sizeof line - (size_t)o, " %s;", b < KF_N ? kf_name[b] : kn15);
+        LOG("%s\n", line);
+        ptc_kf[best] = 0;
+    }
+}
+/* --ptskip N (batch 8 FX0 b, default 0; a DEBUG bound, the picture is wrong): the particle class (pt_class) - bits:
+   1 its batches get no back-end draw (all GS-side work kept: keys, flushes, textures, palettes, vertices); 2 only its
+   ALPHA 0x48 (additive) batches, 4 only its 0x44 (over) ones; 8 a class draw meeting a queued class batch takes that
+   batch's ALPHA (no ALPHA break: the bound of one blend state, FX2); 16 also its texture (TEX0's TBP / TBW / size,
+   CLAMP, TEX1's class: the bound of a texture atlas). Read with the switches; device plain runs, HB speed */
+int ff12_ptskip;
+#ifdef HLE_VITA
+extern int ff12_pt_cur, ff12_ptdbg, ff12_ptlayer;   /* (batch 8 FX3: vita/ff12_gpu_gxm.c --ptdbg / --ptlayer) */
+#endif
+static inline int pt_skipdraw(const Key *k)
+{
+    if (__builtin_expect(!(ff12_ptskip & 7), 1) || !pt_class(k)) return 0;
+    uint32_t a = (uint32_t)k->alpha & 0xFF;
+    return (ff12_ptskip & 1) || ((ff12_ptskip & 2) && a == 0x48) || ((ff12_ptskip & 4) && a == 0x44);
+}
+static void pt_merge(Key *k)                       /* (ca_key, an atlas key: bits 8 / 16) */
+{
+    if (!bkey_ok || nnv || !nbv || !pt_class(&bkey) || !pt_class(k)) return;
+    k->alpha = bkey.alpha;
+    if (ff12_ptskip & 16) {
+        k->tex0 = (k->tex0 & ~0x3FFFFFFFFull) | (bkey.tex0 & 0x3FFFFFFFFull);
+        k->clamp = bkey.clamp;
+        k->kpad = bkey.kpad;
+    }
+}
 /* --texfilt: batches ended by a key that differs from the queued batch's only in TEX1's class */
 static uint64_t tf_splits, tf_b2diff, tf_splits2[8];   /* (tf_splits2: by native kind, 0 GS) */
 static void tf_split_note(const Key *a)
@@ -6282,7 +6468,7 @@ static void fr_gs(const Key *k, int full)
     if (!nbv && !nnv) return;
     if (nnv) fr_cur = FR_N2G;
     else if (!bkey_ok) fr_cur = FR_OTHER;
-    else if (memcmp(k, &bkey, sizeof *k)) { fr_cur = FR_KEY; tf_split_note(k); if (flushwhy_on()) fr_keydiff(k, &bkey); }
+    else if (memcmp(k, &bkey, sizeof *k)) { fr_cur = FR_KEY; tf_split_note(k); if (flushwhy_on()) fr_keydiff(k, &bkey); ptc_key(k); }
     else fr_cur = full ? FR_FULL : FR_OTHER;
 }
 static void fr_newkey(void)                        /* (before bkey is replaced) */
@@ -6296,7 +6482,7 @@ static void fr_nat(const Key *k, int kind, int full, int part)
     if (!nbv && !nnv) return;
     if (nbv) fr_cur = FR_G2N;
     else if (!bkey_ok) fr_cur = FR_OTHER;
-    else if (memcmp(k, &bkey, sizeof *k)) { fr_cur = FR_KEY; tf_split_note(k); if (flushwhy_on()) fr_keydiff(k, &bkey); }
+    else if (memcmp(k, &bkey, sizeof *k)) { fr_cur = FR_KEY; tf_split_note(k); if (flushwhy_on()) fr_keydiff(k, &bkey); ptc_key(k); }
     else if (nkind != kind) fr_cur = FR_NKIND;
     else if (full) fr_cur = FR_FULL;
     else { fr_cur = FR_NUNI; if (part >= 0) nu_cnt[kind - 1][part & 7]++; }
@@ -7144,6 +7330,7 @@ static int ca_key(Key *k)
                                                       of several: device g5 f9000-14500, a 64 x 64 T4 effect over the
                                                       screen in many rows cost 3-9 %) */
     if (ppsm == T4) k->tex0 &= ~(31ull << 56);
+    if (__builtin_expect(ff12_ptskip & 24, 0)) pt_merge(k);   /* (--ptskip 8 / 16: debug bounds) */
     ca_cur = 1;
     ca_w = (float)ca_lrow;
     if (rv_cur) {                                  /* --glyphbatch 2: the row in the rectangle's high bits */
@@ -7259,6 +7446,7 @@ int ff12_gpu_pending_clut(void)
     }
     if (!keynorm_on() || !bkey_ok || two_pass_ord(&bkey)) return 1;   /* (a two-pass batch: flushed as before) */
     if (!(bkey.prim_bits & 16)) return 0;
+    if (__builtin_expect(ptc_f0 != -1, 0)) ptc_clut(bkey.clut_ver == CA_MARK);   /* (--ptcen) */
     if (bkey.clut_ver == CA_MARK) { cnt_ca_kept++; return 0; }
     int psm = (int)((bkey.tex0 >> 20) & 63);
     return psm == T8 || psm == T8H || psm == T4 || psm == T4HL || psm == T4HH;
@@ -8117,6 +8305,7 @@ void ff12_gpu_flush(void)
     ca_brow0 = CA_ROWS; ca_brow1 = -1;
     int tr_bn = tr_n, tr_brows[4] = {tr_rows[0], tr_rows[1], tr_rows[2], tr_rows[3]};   /* (--tfrows: its rows) */
     tr_n = 0;
+    if (__builtin_expect(ptc_f0 != -1, 0)) ptc_flush(why, tr_bn);   /* (--ptcen) */
     if (!c3_in) c3_other = 1;                      /* (--c3: a light mask may have changed) */
     int b2q = b2_q;
     b2_q = 0;
@@ -8898,14 +9087,24 @@ void ff12_gpu_flush(void)
             fxm = 1;                               /* --dofrt 2: the composite drawn as one quad */
         if (fxm == 1) ;                            /* --fxmemo: drawn back from the kept copy */
         else if (fl_hud && ff12_hudcut == 4) ;     /* (--hudcut 4: no back-end draw; the placed room kept) */
-        else if (bv_placed && !msv_hold) be_draw_batch(&d, bv, n, seq ? NULL : bi, seq ? n : ni, NULL);
-        else if (seq) be_draw(&d, bv, n);
-        else be_draw_i(&d, bv, n, bi, ni);
+        else if (pt_skipdraw(k)) ;                 /* (--ptskip 1 / 2 / 4: debug bound) */
+        else {
+#ifdef HLE_VITA
+            ff12_pt_cur = __builtin_expect(ff12_ptdbg | ff12_ptlayer, 0) && pt_class(k);   /* (batch 8 FX3: the back-end's
+                                                      particle class draws) */
+#endif
+            if (bv_placed && !msv_hold) be_draw_batch(&d, bv, n, seq ? NULL : bi, seq ? n : ni, NULL);
+            else if (seq) be_draw(&d, bv, n);
+            else be_draw_i(&d, bv, n, bi, ni);
+#ifdef HLE_VITA
+            ff12_pt_cur = 0;
+#endif
+        }
         if (fxm >= 2) fxm_after(fxm, r);
     }
     ff12_gsp_dtag = 0xFFFFu;
     FZ_NEXT(fz, fl_mark);
-    if (bv_placed && !(fl_hud && ff12_hudcut == 4) && !(msv_hold && !native)) batch_mem();   /* the back-end has that room
+    if (bv_placed && !(fl_hud && ff12_hudcut == 4) && !(msv_hold && !native) && !(!native && pt_skipdraw(k))) batch_mem();   /* the back-end has that room
                                                       now: the next batch's (--msvown: a GS batch from bv_own left it) */
 #ifdef HLE_VITA
     if (msv_hold && !native) ff12_msv_cnt[1]++;
