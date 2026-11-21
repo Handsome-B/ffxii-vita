@@ -32,6 +32,7 @@
                                      device 3 rounds g13 f7500-10500 61.4 -> 63.3 %, g9 f9000-13000 49.5 -> 50.6 %; 8 shots identical; needs trans_v5ks_uinat) */
 #define FF12_DEF_TGWALK0     1     /* --tgwalk0 (batch 1 A1, 2026-11-17: tex_get without its debug page walk; device 3 interleaved rounds same eboot, work/batch1/BATCH1.md s6: g13 63.3 -> 64.8 %, g9 50.8 -> 51.6 %, license board 49.9 -> 50.4 %; 6 game frames identical off vs on; every lane host-exact) */
 #define FF12_DEF_TGMEMO      1     /* --tgmemo (batch 1 A2, 2026-11-17: tex_get last-hits memo; same batch evidence) */
+#define FF12_DEF_TGVER       3     /* --tgver (batch 7 lane MT, 2026-11-20: tgmemo entries validated by page versions; exact (check mode 0 mismatches, zone check); device 3 interleaved rounds on nightly 1120-1724, rtprof: g13 67.0 -> 67.1 %, g9 54.0 -> 54.2 %, board 56.2 -> 57.4 %, on ahead in 9 of 9 pairs) */
 #define FF12_DEF_RTVFAST     1     /* --rtvfast (batch 1 A4, 2026-11-17: per-target vmax; same batch evidence) */
 #define FF12_DEF_STATINT     3600  /* --statint (batch 1 A7, 2026-11-17: periodic stats every 3600 frames not 600; same batch evidence) */
 #define FF12_DEF_PENDIX      1     /* --pendix (batch 1 C2, 2026-11-17: pending transfers by page; same batch evidence) */
@@ -87,6 +88,7 @@
 #ifndef HLE_VITA                   /* the host keeps the batch 1-6 switches off (host qc refs unchanged) */
 #define FF12_DEF_TGWALK0     0
 #define FF12_DEF_TGMEMO      0
+#define FF12_DEF_TGVER       0
 #define FF12_DEF_RTVFAST     0
 #define FF12_DEF_STATINT     600
 #define FF12_DEF_PENDIX      0

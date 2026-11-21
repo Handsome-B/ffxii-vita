@@ -494,7 +494,7 @@ static void b1a_init(void)
     if (b1a_mkgs < 0) b1a_mkgs = b1a_env("FF12_MKGS", 0);
     if (b1a_tgwalk0 < 0) b1a_tgwalk0 = b1a_env("FF12_TGWALK0", B1A_DEF_TGWALK0);
     if (b1a_tgmemo < 0) b1a_tgmemo = b1a_env("FF12_TGMEMO", B1A_DEF_TGMEMO);
-    if (b7_tgver < 0) b7_tgver = b1a_env("FF12_TGVER", 0);
+    if (b7_tgver < 0) b7_tgver = b1a_env("FF12_TGVER", FF12_DEF_TGVER);
     if (b1a_putfast < 0) b1a_putfast = b1a_env("FF12_PUTFAST", 0);
     if (b1a_rtvfast < 0) b1a_rtvfast = b1a_env("FF12_RTVFAST", B1A_DEF_RTVFAST);
     if (b1a_statint < 0) b1a_statint = b1a_env("FF12_STATINT", B1A_DEF_STATINT);
