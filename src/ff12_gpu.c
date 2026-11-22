@@ -9331,7 +9331,7 @@ static int rv_key_(Key *k, uint64_t rawc, const GsVertex *v, int nv, int sprite,
    battle HUD's) with CLAMP / CLAMP takes the per-vertex rectangle key (0 .. size - 1, the shader's CLAMP; a bilinear
    draw its decoded texels, as a CLAMP draw joining a rectangle batch does) even with no rectangle batch queued, so the
    REGION_CLAMP elements after it join its batch instead of ending it */
-int ff12_hudrv;
+int ff12_hudrv = FF12_DEF_HUDRV;
 extern int gs_ui_kick;
 /* --texfilt: a glyph batch's key carries no filter class (TF_ON alone): each draw's class rides in its vertices
    (MINV's bit 15, the rectangle's values being 10-bit), so text the game samples nearest and icons it samples

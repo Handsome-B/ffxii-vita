@@ -35,6 +35,7 @@
 #define FF12_DEF_TGVER       3     /* --tgver (batch 7 lane MT, 2026-11-20: tgmemo entries validated by page versions; exact (check mode 0 mismatches, zone check); device 3 interleaved rounds on nightly 1120-1724, rtprof: g13 67.0 -> 67.1 %, g9 54.0 -> 54.2 %, board 56.2 -> 57.4 %, on ahead in 9 of 9 pairs) */
 #define FF12_DEF_DMAIMGRES   1     /* --dmaimgres (batch 8 G2, 2026-11-21: unread DIRECT records rescued at the vblank deadline instead of waiting; exact (MISMATCHES 0, shots identical)) with --dmaimgresvif 10 (GT2: only while VIF1 is >= 10 % idle). Device: g9 56.1 -> 57.1 % (3/3), g13 +0.1..0.3, g5d not worse (81.6 -> 81.8 mean of 5 pairs) */
 #define FF12_DEF_DMAIMGRESVIF 10
+#define FF12_DEF_HUDRV        1     /* --hudrv (2026-11-22: HUD bilinear-into-rectangle joins; device 3 interleaved pairs g9 53.78 -> 53.94 % (3/3), g13 neutral; shots --seamcen 0 byte-identical g13 f9000, g9 f11000, tester f3900 / f4900) */
 #define FF12_DEF_RTVFAST     1     /* --rtvfast (batch 1 A4, 2026-11-17: per-target vmax; same batch evidence) */
 #define FF12_DEF_STATINT     3600  /* --statint (batch 1 A7, 2026-11-17: periodic stats every 3600 frames not 600; same batch evidence) */
 #define FF12_DEF_PENDIX      1     /* --pendix (batch 1 C2, 2026-11-17: pending transfers by page; same batch evidence) */
@@ -93,6 +94,7 @@
 #define FF12_DEF_TGVER       0
 #define FF12_DEF_DMAIMGRES   0
 #define FF12_DEF_DMAIMGRESVIF 0
+#define FF12_DEF_HUDRV        0
 #define FF12_DEF_RTVFAST     0
 #define FF12_DEF_STATINT     600
 #define FF12_DEF_PENDIX      0
