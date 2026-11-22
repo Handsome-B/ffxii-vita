@@ -2649,7 +2649,7 @@ static void fxs_take(BeRt *r)
    and its layers' fill through the GS shader. 9 (a DEBUG bound, the picture is wrong): the class is not drawn; 8 (DEBUG) only its first 6 indices (one layer) after
    the copy. The
    class and what it was: the "GPU --fblean" stats line, FBLEAN lines for the first draws */
-int ff12_fblean, ff12_fb_cur;
+int ff12_fblean = 3, ff12_fb_cur;   /* Vita default 3 (GL1b, user QA 2026-11-22: g2/g5 effect stretches +16 pt) */
 static uint64_t cnt_fbl[8];                        /* 0 class draws, 1 dropped (9), 2 not the class (state), 3 small,
                                                       4 no box, 5 vertices, 6 box px (K) */
 static int fbl_class(const BeDraw *d, const BeRt *r, const void *v, size_t vbytes, const uint16_t *idx, int n,
