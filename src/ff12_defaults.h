@@ -36,6 +36,7 @@
 #define FF12_DEF_DMAIMGRES   1     /* --dmaimgres (batch 8 G2, 2026-11-21: unread DIRECT records rescued at the vblank deadline instead of waiting; exact (MISMATCHES 0, shots identical)) with --dmaimgresvif 10 (GT2: only while VIF1 is >= 10 % idle). Device: g9 56.1 -> 57.1 % (3/3), g13 +0.1..0.3, g5d not worse (81.6 -> 81.8 mean of 5 pairs) */
 #define FF12_DEF_DMAIMGRESVIF 10
 #define FF12_DEF_HUDRV        1     /* --hudrv (2026-11-22: HUD bilinear-into-rectangle joins; device 3 interleaved pairs g9 53.78 -> 53.94 % (3/3), g13 neutral; shots --seamcen 0 byte-identical g13 f9000, g9 f11000, tester f3900 / f4900) */
+#define FF12_DEF_P1CBULK      5     /* --p1cbulk (batch 11 PK, 2026-11-22: P1C key kept across kicks + one ring item for consecutive packets; exact (check mode 0 mismatches / 4.46 M, shots identical); device g9 60.27 -> 60.64 % (3/3), spell 2 +0.8, g13 flat) */
 #define FF12_DEF_RTVFAST     1     /* --rtvfast (batch 1 A4, 2026-11-17: per-target vmax; same batch evidence) */
 #define FF12_DEF_STATINT     3600  /* --statint (batch 1 A7, 2026-11-17: periodic stats every 3600 frames not 600; same batch evidence) */
 #define FF12_DEF_PENDIX      1     /* --pendix (batch 1 C2, 2026-11-17: pending transfers by page; same batch evidence) */

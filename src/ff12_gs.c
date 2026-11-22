@@ -118,7 +118,7 @@ static const struct { const char *name, *env; int *v; int def; } b1c_sw[] = {
     {"--clutfast2", "FF12_CLUTFAST2", &ff12_clutfast2, B1C_D(CLUTFAST2)},
     {"--owebits", "FF12_OWEBITS", &ff12_owebits, 0},       {"--tmsegs", "FF12_TMSEGS", &ff12_tmsegs, 0},
     {"--tmpart", "FF12_TMPART", &ff12_tmpart, B1C_D(TMPART)},
-    {"--p1cbulk", "FF12_P1CBULK", &ff12_p1cbulk, 0},
+    {"--p1cbulk", "FF12_P1CBULK", &ff12_p1cbulk, B1C_D(P1CBULK)},
 };
 int ff12_b1c_arg(const char *a, const char *v)
 {
