@@ -13,6 +13,7 @@
  * The GS scissor is a test in the fragment shader (GXM clips per tile only). */
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 #include <psp2/gxm.h>
 #include <psp2/kernel/sysmem.h>
 #include <psp2/kernel/processmgr.h>
@@ -742,6 +743,7 @@ int ff12_b4q_arg(const char *a, const char *v)
     if (!strcmp(a, "--ptdbg")) { ff12_ptdbg = atoi(v); return 1; }   /* (batch 8 FX3) */
     if (!strcmp(a, "--ptlayer")) { ff12_ptlayer = atoi(v); return 1; }
     if (!strcmp(a, "--msaamenu")) { ff12_msaamenu = atoi(v); return 1; }   /* (batch 10 MZ1) */
+    if (!strcmp(a, "--fblean")) { extern int ff12_fblean; ff12_fblean = atoi(v); return 1; }   /* (batch 10 GL1b) */
     return 0;
 }
 int ff12_b2b_arg(const char *a, const char *v)
@@ -1922,6 +1924,13 @@ int be_init(void)
                            "--msaavp %d: the viewport on the GS pixel grid, 2D attributes as 1x (4; 1 moved only, 3 edge triangles); --seamcen %d: centroid texture coordinates)\n", ff12_gpu_msaa, MS_MINW, MS_MINH,
                            ff12_msaavp, ff12_seamcen);
     hle_vita_mem_log("GPU back-end ready (vertex arena, heaps)");
+    {   /* --fblean 1-3: every layer count's programs compiled now (the runtime compiler takes ~0.1 s a program: met in
+           the effect's first frames they stalled the GS thread ~1 s) */
+        extern int ff12_fblean;
+        extern void ff12_fbl_precompile(int mode);
+        if (ff12_fblean >= 1 && ff12_fblean <= 3) ff12_fbl_precompile(ff12_fblean);
+        if (ff12_fblean == 13) ff12_fbl_precompile(3);
+    }
     return 1;
 }
 
@@ -2631,6 +2640,348 @@ static void fxs_take(BeRt *r)
     dr_restore(&ds);
     fxs_ep = sc_epoch;
     cnt_fxfb[8]++;
+}
+
+/* --fblean N (batch 10 GL1b, default 0; NOT exact, effects only - the user's QA decides): the full-screen feedback class -
+   a blended GS draw with no depth test or write that samples the target it draws into (CT24 / CT32 as the frame's own
+   texture, ff12_gpu.c's tag ff12_fb_cur) and covers over a quarter of it (the glow / blur layers over the whole frame;
+   --fxfb takes the small ones). Each such draw costs a GPU copy of the target (a copy scene and a reopened target scene)
+   and its layers' fill through the GS shader. 9 (a DEBUG bound, the picture is wrong): the class is not drawn; 8 (DEBUG) only its first 6 indices (one layer) after
+   the copy. The
+   class and what it was: the "GPU --fblean" stats line, FBLEAN lines for the first draws */
+int ff12_fblean, ff12_fb_cur;
+static uint64_t cnt_fbl[8];                        /* 0 class draws, 1 dropped (9), 2 not the class (state), 3 small,
+                                                      4 no box, 5 vertices, 6 box px (K) */
+static int fbl_class(const BeDraw *d, const BeRt *r, const void *v, size_t vbytes, const uint16_t *idx, int n,
+                     const BeNative *u, int placed)
+{
+    if (u || du2 || (placed != 0 && placed != 1) || !v || d->tex || d->pal || d->pidx || d->pal_rt || d->run || d->runu ||
+        d->nrun > 1 || !d->blend || d->zwrite || d->pass2 || d->date || d->shuf || d->dof || d->rv || d->atl ||
+        (d->zb && d->depth != DT_ALWAYS)) {
+        cnt_fbl[2]++; return 0;
+    }
+    float db[4], sb[4];
+    if (!fxfb_box(d, v, vbytes, idx, n, db, sb)) { cnt_fbl[4]++; return 0; }
+    float a = (db[2] - db[0]) * (db[3] - db[1]);
+    if (a <= 0.25f * (float)r->w * (float)r->h) { cnt_fbl[3]++; return 0; }
+    cnt_fbl[0]++; cnt_fbl[5] += (uint64_t)n; cnt_fbl[6] += (uint64_t)(a / 1024.0f);
+    static int nlog;
+    if (nlog < 32) {
+        nlog++;
+        const Vtx *q = (const Vtx *)v;
+        LOG("FBLEAN f%llu: target %dx%d ms %d, n %d idx %d, drawn %.1f,%.1f-%.1f,%.1f, sampled %.1f,%.1f-%.1f,%.1f, blend %d/%d/%d "
+            "cmask %x filt %d mode %.0f %.0f %.0f %.0f toff %.1f %.1f %.0f %.0f tsize %.0f %.0f %.0f %.0f afix %.3f atest %.0f "
+            "fog %d v0 c %d %d %d %d xy %.1f %.1f st %.2f %.2f q %.3f w %.3f\n",
+            (unsigned long long)hle_frame, r->w, r->h, s_ms, n, idx != NULL, (double)db[0], (double)db[1], (double)db[2],
+            (double)db[3], (double)sb[0], (double)sb[1], (double)sb[2], (double)sb[3], d->beq, d->bsrc, d->bdst, d->cmask,
+            d->filt, (double)d->mode[0], (double)d->mode[1], (double)d->mode[2], (double)d->mode[3], (double)d->toff[0],
+            (double)d->toff[1], (double)d->toff[2], (double)d->toff[3], (double)d->tsize[0], (double)d->tsize[1],
+            (double)d->tsize[2], (double)d->tsize[3], (double)d->afix, (double)d->atest[0], d->fog, q[0].c[0], q[0].c[1],
+            q[0].c[2], q[0].c[3], (double)q[0].x, (double)q[0].y, (double)q[0].s, (double)q[0].t, (double)q[0].q,
+            (double)q[0].w);
+    }
+    return 1;
+}
+
+/* --fblean 1 / 2: the class's layers drawn as ONE full-screen pass. The draw is L quads (6 indices each, L <= FBL_L), each
+   the target's copy mapped axis-aligned (an affine S / T of x / y) with one colour, blended (Cs - Cd) As + Cd, the GS's
+   modulate with the texture alpha fixed (CT24, TCC: At = TEXA's) - the zoom-glow layers. All the layers sample the same
+   copy, so the chain of L blends at a pixel is a function of the copy alone: one quad over the layers' common box with a
+   shader of L + 1 bilinear reads (ff12_gpu_shaders.h fs_fbl_gxm text, made per L).
+   1: the copy as before (full resolution); the pass writes the chain's result (no blend; alpha := the last layer's As,
+   as the GS leaves it). 2: the copy at half resolution (one quarter of the copy's pixels); the pass blends ONE,
+   SRC_ALPHA: RGB = the layers' weighted sum S, A = the product P of the (1 - As) - the target keeps its own pixel at full
+   resolution (Cd P + S), only the layers' taps are half resolution; its alpha is not written (stays the target's).
+   3: as 2, with at most FBL_G taps: consecutive layers grouped, each group read once at its middle layer's map and
+   weighted by its layers' summed blend weights (the zoom layers are 0.1-2 pixels apart: a shorter blur trail).
+   Layers may be fans: each layer's alpha per vertex = its peak x a weight shared by all the layers (the vignette of
+   the radial glow), drawn as the widest layer's triangles with that weight in the vertex alpha.
+   Anything else in the class (more layers, a non-affine map, other blend / texture function) draws as before: counted */
+#define FBL_L 16                                   /* layers at most (1 / 2: 8 - their taps are varyings, 10 at most) */
+#define FBL_T 16                                   /* triangles a layer at most */
+static float fbl_k[4 * (FBL_L + 1)], fbl_c[4 * FBL_L];
+static Vtx fbl_q[3 * FBL_T];                       /* (the merged pass's triangles) */
+static int fbl_nl, fbl_nv, fbl_go, fbl_mode, fbl_mode_want;                         /* (the parsed draw: layers; 1 the draw below is the merged pass) */
+static uint64_t cnt_fblm[8];                       /* merged draws; refused: layers / indices, state, quad not affine,
+                                                      colour varies, box, shader */
+static int fbl_parse(const BeDraw *d, const BeRt *r, const void *v, size_t vbytes, const uint16_t *idx, int n)
+{
+    const Vtx *q = (const Vtx *)v;
+    int nv = idx ? (int)(vbytes / sizeof(Vtx)) : n;
+    if (n % 3 || n < 6 || n > 3 * FBL_T * FBL_L) { cnt_fblm[1]++; return 0; }
+    if (d->beq != BE_ADD || d->bsrc != BF_SRC_ALPHA || d->bdst != BF_INV_SRC_ALPHA || d->mode[0] != 0.0f ||
+        (d->mode[1] > 0.5f && d->toff[2] >= 0.0f) || d->atest[0] != 0.0f || d->fog || d->palon != 0.0f ||
+        (d->cmask & 7) != 7) { cnt_fblm[2]++; return 0; }
+    const int fst = d->mode[2] > 0.5f;
+    const float at = d->mode[1] > 0.5f ? (-d->toff[2] - 1.0f) / 128.0f : 1.0f;   /* (TCC with At fixed; else As = Af) */
+    /* each triangle's texel map X = ax x + bx, Y = ay y + by (axis-aligned; checked); a layer = the run of triangles
+       with one map */
+    int T = n / 3, L = 0, lt0[FBL_L + 1];
+    float m[FBL_L][4];
+    for (int t = 0; t < T; t++) {
+        const Vtx *p[3];
+        float X[3], Y[3];
+        for (int c = 0; c < 3; c++) {
+            int i = idx ? idx[3 * t + c] : 3 * t + c;
+            if (i >= nv) { cnt_fblm[1]++; return 0; }
+            p[c] = &q[i];
+            if (fst) { X[c] = p[c]->s + d->toff[0]; Y[c] = p[c]->t + d->toff[1]; }
+            else {
+                if (!(p[c]->q > 0.0f)) { cnt_fblm[3]++; return 0; }
+                X[c] = p[c]->s / p[c]->q * d->tsize[0] + d->toff[0]; Y[c] = p[c]->t / p[c]->q * d->tsize[1] + d->toff[1];
+            }
+        }
+        /* the map from the triangle's two vertices furthest apart in x (in y) */
+        int a = 0, b = 1, e = 0, f = 1;
+        for (int c = 0; c < 3; c++) for (int k = c + 1; k < 3; k++) {
+            if (fabsf(p[k]->x - p[c]->x) > fabsf(p[b]->x - p[a]->x)) { a = c; b = k; }
+            if (fabsf(p[k]->y - p[c]->y) > fabsf(p[f]->y - p[e]->y)) { e = c; f = k; }
+        }
+        if (fabsf(p[b]->x - p[a]->x) < 0.5f || fabsf(p[f]->y - p[e]->y) < 0.5f) { cnt_fblm[3]++; return 0; }
+        float ax = (X[b] - X[a]) / (p[b]->x - p[a]->x), bx = X[a] - ax * p[a]->x;
+        float ay = (Y[f] - Y[e]) / (p[f]->y - p[e]->y), by = Y[e] - ay * p[e]->y;
+        for (int c = 0; c < 3; c++)
+            if (fabsf(ax * p[c]->x + bx - X[c]) > 0.1f || fabsf(ay * p[c]->y + by - Y[c]) > 0.1f) { cnt_fblm[3]++; return 0; }
+        int sh = 0;                                /* (it shares a vertex with the triangle before: a quad's second half, a
+                                                      fan's next; a new layer's first triangle shares none) */
+        if (t) for (int c = 0; c < 3; c++) for (int k = 0; k < 3; k++)
+            sh |= idx ? idx[3 * t + c] == idx[3 * (t - 1) + k] : !memcmp(&q[3 * t + c].x, &q[3 * (t - 1) + k].x, 2 * sizeof(float));
+        if (L && sh) {                             /* (the same layer: the maps agree within 0.3 texel across the target -
+                                                      the GS's 1/16 pixel vertices make each triangle's map a little off) */
+            float dx0 = bx - m[L - 1][2], dx1 = dx0 + (ax - m[L - 1][0]) * (float)r->w;
+            float dy0 = by - m[L - 1][3], dy1 = dy0 + (ay - m[L - 1][1]) * (float)r->h;
+            if (fabsf(dx0) < 0.3f && fabsf(dx1) < 0.3f && fabsf(dy0) < 0.3f && fabsf(dy1) < 0.3f) continue;
+        }
+        if (L == FBL_L) { cnt_fblm[1]++; return 0; }
+        m[L][0] = ax; m[L][1] = ay; m[L][2] = bx; m[L][3] = by;
+        lt0[L++] = t;
+    }
+    lt0[L] = T;
+    if (L > 8 && fbl_mode_want != 3) { cnt_fblm[1]++; return 0; }   /* (1 / 2: L + 1 / L varyings) */
+    int nt = lt0[1] - lt0[0];
+    if (nt > FBL_T) { cnt_fblm[1]++; return 0; }
+    for (int l = 1; l < L; l++) if (lt0[l + 1] - lt0[l] != nt) { cnt_fblm[1]++; return 0; }
+    /* the colours: RGB one per layer; alpha per vertex = the layer's peak x a weight shared by all layers (vertex k of
+       each layer's triangles); the geometry drawn: the largest layer's triangles with that weight */
+    int g = 0;
+    float ga = -1.0f, A[FBL_L], lw[FBL_L], lh[FBL_L];
+    for (int l = 0; l < L; l++) {
+        float x0 = 1e9f, x1 = -1e9f, y0 = 1e9f, y1 = -1e9f, pk = 0.0f;
+        for (int k = 0; k < 3 * nt; k++) {
+            const Vtx *p = &q[idx ? idx[3 * lt0[l] + k] : 3 * lt0[l] + k];
+            if (p->x < x0) x0 = p->x;
+            if (p->x > x1) x1 = p->x;
+            if (p->y < y0) y0 = p->y;
+            if (p->y > y1) y1 = p->y;
+            if (p->c[3] > pk) pk = p->c[3];
+        }
+        A[l] = pk; lw[l] = x1 - x0; lh[l] = y1 - y0;
+        if (x1 - x0 > ga) { ga = x1 - x0; g = l; }
+    }
+    for (int l = 0; l < L; l++)                    /* (stacked layers only: each within 10 % of the widest's size) */
+        if (lw[l] < 0.9f * lw[g] || lh[l] < 0.9f * lh[g]) { cnt_fblm[5]++; return 0; }
+    int ga2 = 0;                                   /* (the alpha pattern from the layer with the highest peak: the least
+                                                      rounded) */
+    for (int l = 1; l < L; l++) if (A[l] > A[ga2]) ga2 = l;
+    float gp = A[ga2];
+    for (int l = 0; l < L; l++) {
+        for (int k = 0; k < 3 * nt; k++) {
+            const Vtx *p = &q[idx ? idx[3 * lt0[l] + k] : 3 * lt0[l] + k], *pg = &q[idx ? idx[3 * lt0[ga2] + k] : 3 * lt0[ga2] + k];
+            float w = gp > 0.0f ? pg->c[3] / gp : 1.0f, tol = 0.2f * A[l];
+            if (fabsf(p->c[3] - A[l] * w) > (tol > 5.0f ? tol : 5.0f)) { cnt_fblm[4]++; return 0; }   /* (the alpha
+                                                      pattern within 20 %: small layers round) */
+            for (int c = 0; c < 3; c++) if (abs((int)p->c[c] - (int)pg->c[c]) > 2) { cnt_fblm[4]++; return 0; }   /* (RGB per
+                                                      vertex: one pattern for all the layers) */
+        }
+    }
+    float u0 = 1e9f, v0 = 1e9f, u1 = -1e9f, v1 = -1e9f;
+    for (int k = 0; k < 3 * nt; k++) {
+        const Vtx *p = &q[idx ? idx[3 * lt0[g] + k] : 3 * lt0[g] + k], *pa = &q[idx ? idx[3 * lt0[ga2] + k] : 3 * lt0[ga2] + k];
+        Vtx o = *p;
+        float w = gp > 0.0f ? pa->c[3] / gp : 1.0f;
+        o.c[3] = (uint8_t)(w * 255.0f + 0.5f);   /* (RGB as the GS's: 128 = 1.0, the shader's x 255 / 128) */
+        o.s = p->x; o.t = p->y; o.q = 1.0f; o.w = 1.0f;
+        fbl_q[k] = o;
+        if (p->x < u0) u0 = p->x;
+        if (p->x > u1) u1 = p->x;
+        if (p->y < v0) v0 = p->y;
+        if (p->y > v1) v1 = p->y;
+    }
+    if ((u1 - u0) * (v1 - v0) <= 0.25f * (float)r->w * (float)r->h) { cnt_fblm[5]++; return 0; }
+    for (int l = 0; l < L; l++) {
+        float *k = &fbl_k[4 * (l + 1)], *cc = &fbl_c[4 * l];
+        k[0] = m[l][0] / d->tsize[2]; k[1] = m[l][1] / d->tsize[3]; k[2] = m[l][2] / d->tsize[2]; k[3] = m[l][3] / d->tsize[3];
+        cc[0] = cc[1] = cc[2] = 1.0f;            /* (the RGB: the vertices' shared pattern) */
+        float a = A[l] / 128.0f * at;
+        cc[3] = a > 1.0f ? 1.0f : a;
+    }
+    fbl_k[0] = 1.0f / (float)r->w; fbl_k[1] = 1.0f / (float)r->h; fbl_k[2] = 0.0f; fbl_k[3] = 0.0f;   /* (the pixel itself) */
+    fbl_nl = L;
+    fbl_nv = 3 * nt;
+    {   /* (what is merged after frame 14000: the first 12) */
+        static int nlg;
+        if (hle_frame >= 14000 && nlg < 12) {
+            nlg++;
+            LOG("FBLEAN merged f%llu: target %dx%d, %d layers of %d triangles, widest %.0fx%.0f, peaks %.0f..%.0f\n",
+                (unsigned long long)hle_frame, r->w, r->h, L, nt, (double)lw[g], (double)lh[g], (double)A[0], (double)A[L - 1]);
+        }
+    }
+    return 1;
+}
+/* --fblean 2: the target at half resolution (point samples: texel 2i + 1 of each pair; one kept, bounded) */
+static BeRt *fbl_half, *fbl_hk[2];                 /* (the copy in use; kept per target size, two sizes: a target of another
+                                                      size in turn must not free and allocate one per draw) */
+static BeRt *fbl_half_copy(BeRt *r)
+{
+    int w = r->w / 2, h = r->h / 2, k = 0;
+    if (fbl_hk[0] && (fbl_hk[0]->w != w || fbl_hk[0]->h != h)) k = 1;
+    if (k && fbl_hk[1] && (fbl_hk[1]->w != w || fbl_hk[1]->h != h)) {   /* (a third size: the older slot replaced) */
+        be_rt_free(fbl_hk[1]); fbl_hk[1] = NULL;
+    }
+    if (!fbl_hk[k]) fbl_hk[k] = be_rt_new(w, h);
+    fbl_half = fbl_hk[k];
+    if (!fbl_half) return NULL;
+    BeDraw d;
+    memset(&d, 0, sizeof d);
+    d.rt = fbl_half; d.tex_rt = r; d.cmask = 15; d.sw = w; d.sh = h;
+    d.tsize[0] = d.tsize[2] = (float)r->w; d.tsize[1] = d.tsize[3] = (float)r->h;
+    d.toff[2] = 128.0f; d.toff[3] = 1.0f;
+    d.mode[0] = 1.0f; d.mode[1] = 1.0f; d.mode[2] = 1.0f; d.mode[3] = 5.0f;
+    d.afix = -1.0f;
+    float W = (float)w, H = (float)h, S = (float)r->w, T = (float)r->h;
+    Vtx q[6] = {{0, 0, 0, {255, 255, 255, 128}, 0, 0, 1, 1.0f}, {W, 0, 0, {255, 255, 255, 128}, S, 0, 1, 1.0f},
+                {0, H, 0, {255, 255, 255, 128}, 0, T, 1, 1.0f}, {W, 0, 0, {255, 255, 255, 128}, S, 0, 1, 1.0f},
+                {W, H, 0, {255, 255, 255, 128}, S, T, 1, 1.0f}, {0, H, 0, {255, 255, 255, 128}, 0, T, 1, 1.0f}};
+    DrSave ds;
+    dr_save(&ds);
+    be_draw(&d, q, 6);
+    dr_restore(&ds);
+    return srt == fbl_half ? fbl_half : NULL;
+}
+/* the merged pass's programs, per [mode 1 / 2 / 3][layers 1..FBL_L]: a vertex shader that computes every tap's texture
+   coordinate (taps: 1 the pixel itself + L layers; 2 the L layers; 3 at most FBL_G groups of consecutive layers, each
+   tap at its middle layer's map, weighted by the group's summed blend weights) as its own varying, so the fragment
+   shader's reads are all non-dependent (a coordinate computed in the fragment shader costs ~3x a read: VITA_PERF_FACTS
+   s6); the fragment shader: the reads, the blend chain's arithmetic */
+#define FBL_G 3
+typedef struct {
+    int st, T;
+    SceGxmProgram *vs, *fs;
+    SceGxmVertexProgram *vp;
+    SceGxmShaderPatcherId fid;
+    const SceGxmProgramParameter *pscale, *pk, *pc;
+    int tex;
+    SceGxmFragmentProgram *fp[2];
+} FblSh;
+static FblSh fbl_sh[3][FBL_L];
+static int fbl_taps(int mode, int L) { return mode == 1 ? L + 1 : mode == 2 ? L : (L < FBL_G ? L : FBL_G); }
+static int fbl_grp(int L, int g) { int K = L < FBL_G ? L : FBL_G; return g * L / K; }   /* (group g's first layer) */
+static FblSh *fbl_prog(int mode, int L)              /* (mode < 0: -mode's programs compiled only) */
+{
+    int cmp = mode < 0;
+    if (cmp) mode = -mode;
+    FblSh *e = &fbl_sh[mode - 1][L - 1];
+    if (!e->st) {
+        e->st = -1;
+        int T = fbl_taps(mode, L);
+        e->T = T;
+        static char src[4096];
+        char *o = src;
+        o += sprintf(o, "void main(float3 a_pos, float4 a_col, float3 a_stq, uniform float2 u_scale, uniform float4 u_k[%d],\n"
+                        "          float4 out v_position : POSITION, float4 out v_col : TEXCOORD0", T);
+        for (int i = 0; i < T; i++) o += sprintf(o, ", float2 out v_t%d : TEXCOORD%d", i, i + 1);
+        o += sprintf(o, ") {\n  v_col = a_col;\n");
+        for (int i = 0; i < T; i++) o += sprintf(o, "  v_t%d = a_stq.xy * u_k[%d].xy + u_k[%d].zw;\n", i, i, i);
+        o += sprintf(o, "  v_position = float4(a_pos.x * u_scale.x - 1.0, a_pos.y * u_scale.y - 1.0, a_pos.z * 2.0 - 1.0, 1.0);\n}\n");
+        e->vs = hle_gxm_compile(src, 0, "GS feedback layers");
+        o = src;
+        o += sprintf(o, "half4 main(half4 v_col : TEXCOORD0");
+        for (int i = 0; i < T; i++) o += sprintf(o, ", float2 v_t%d : TEXCOORD%d", i, i + 1);
+        o += sprintf(o, ", uniform sampler2D u_tex, uniform float4 u_c[%d]) : COLOR {\n  half3 s;\n  half a;\n"
+                        "  half3 vc = v_col.rgb * 1.9921875;\n", L);
+        if (mode == 1) {
+            o += sprintf(o, "  s = tex2D(u_tex, v_t0).rgb;\n");
+            for (int l = 0; l < L; l++)
+                o += sprintf(o, "  a = (half)u_c[%d].a * v_col.a;\n  s = lerp(s, tex2D(u_tex, v_t%d).rgb * vc, a);\n", l, l + 1);
+            o += sprintf(o, "  return half4(s, a);\n}\n");
+        } else if (mode == 2) {
+            o += sprintf(o, "  half p = 1.0;\n  s = half3(0.0, 0.0, 0.0);\n");
+            for (int l = 0; l < L; l++)
+                o += sprintf(o, "  a = (half)u_c[%d].a * v_col.a;\n  s = lerp(s, tex2D(u_tex, v_t%d).rgb * vc, a);\n"
+                                "  p = p * (1.0 - a);\n", l, l);
+            o += sprintf(o, "  return half4(s, p);\n}\n");
+        } else {                                   /* (3: the weights from the last layer down: w_l = a_l x the product
+                                                      of (1 - a) above it; a group's weight their sum) */
+            int K = T;
+            o += sprintf(o, "  half p = 1.0;\n  half g[%d];\n", K);
+            for (int k = 0; k < K; k++) o += sprintf(o, "  g[%d] = 0.0;\n", k);
+            for (int l = L - 1; l >= 0; l--) {
+                int k = K - 1;
+                while (k > 0 && fbl_grp(L, k) > l) k--;
+                o += sprintf(o, "  a = (half)u_c[%d].a * v_col.a;\n  g[%d] += a * p;\n  p = p * (1.0 - a);\n", l, k);
+            }
+            o += sprintf(o, "  s = half3(0.0, 0.0, 0.0);\n");
+            for (int k = 0; k < K; k++) o += sprintf(o, "  s += tex2D(u_tex, v_t%d).rgb * g[%d];\n", k, k);
+            o += sprintf(o, "  return half4(s * vc, p);\n}\n");
+        }
+        e->fs = hle_gxm_compile(src, 1, "GS feedback layers");
+        SceGxmShaderPatcherId vid = e->vs ? hle_gxm_register(e->vs) : 0;
+        e->fid = e->fs ? hle_gxm_register(e->fs) : 0;
+        if (vid && e->fid) {
+            SceGxmVertexAttribute aa[3];
+            memset(aa, 0, sizeof aa);
+            const char *an_[3] = {"a_pos", "a_col", "a_stq"};
+            uint16_t aoff[3] = {0, 12, 16};
+            uint8_t afmt[3] = {SCE_GXM_ATTRIBUTE_FORMAT_F32, SCE_GXM_ATTRIBUTE_FORMAT_U8N, SCE_GXM_ATTRIBUTE_FORMAT_F32};
+            uint8_t acnt[3] = {3, 4, 3};
+            int na = 0;
+            for (int i = 0; i < 3; i++) {
+                const SceGxmProgramParameter *q = sceGxmProgramFindParameterByName(e->vs, an_[i]);
+                if (!q) continue;
+                aa[na].offset = aoff[i]; aa[na].format = afmt[i]; aa[na].componentCount = acnt[i];
+                aa[na].regIndex = (uint16_t)sceGxmProgramParameterGetResourceIndex(q);
+                na++;
+            }
+            SceGxmVertexStream ast = {sizeof(Vtx), SCE_GXM_INDEX_SOURCE_INDEX_16BIT};
+            if (sceGxmShaderPatcherCreateVertexProgram(hle_gxm_patcher, vid, aa, (unsigned)na, &ast, 1, &e->vp) < 0) e->vp = NULL;
+            e->pscale = sceGxmProgramFindParameterByName(e->vs, "u_scale");
+            e->pk = sceGxmProgramFindParameterByName(e->vs, "u_k");
+            e->pc = sceGxmProgramFindParameterByName(e->fs, "u_c");
+            const SceGxmProgramParameter *t = sceGxmProgramFindParameterByName(e->fs, "u_tex");
+            e->tex = t ? (int)sceGxmProgramParameterGetResourceIndex(t) : -1;
+            if (e->vp && e->pscale && e->pk && e->pc && e->tex >= 0) e->st = 1;
+        }
+        LOG("GPU --fblean %d: layer shaders (%d layers, %d taps) %s\n", mode, L, T, e->st > 0 ? "ready" : "FAILED (drawn as before)");
+    }
+    if (e->st < 0 || cmp) return NULL;
+    if (!e->fp[s_ms]) {
+        SceGxmBlendInfo bl;
+        memset(&bl, 0, sizeof bl);
+        if (mode == 1) {
+            bl.colorMask = SCE_GXM_COLOR_MASK_ALL;
+            bl.colorFunc = bl.alphaFunc = SCE_GXM_BLEND_FUNC_NONE;
+            bl.colorSrc = bl.alphaSrc = SCE_GXM_BLEND_FACTOR_ONE;
+            bl.colorDst = bl.alphaDst = SCE_GXM_BLEND_FACTOR_ZERO;
+        } else {
+            bl.colorMask = SCE_GXM_COLOR_MASK_R | SCE_GXM_COLOR_MASK_G | SCE_GXM_COLOR_MASK_B;
+            bl.colorFunc = bl.alphaFunc = SCE_GXM_BLEND_FUNC_ADD;
+            bl.colorSrc = SCE_GXM_BLEND_FACTOR_ONE; bl.colorDst = SCE_GXM_BLEND_FACTOR_SRC_ALPHA;
+            bl.alphaSrc = SCE_GXM_BLEND_FACTOR_ZERO; bl.alphaDst = SCE_GXM_BLEND_FACTOR_ONE;
+        }
+        SceGxmFragmentProgram *fp = NULL;
+        int er = sceGxmShaderPatcherCreateFragmentProgram(hle_gxm_patcher, e->fid, SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4,
+                                                          s_ms ? ms_mode() : SCE_GXM_MULTISAMPLE_NONE, &bl, e->vs, &fp);
+        if (er < 0) { LOG("GPU --fblean: fragment program refused: %08x\n", (unsigned)er); e->st = -1; return NULL; }
+        e->fp[s_ms] = fp;
+    }
+    return e;
+}
+void ff12_fbl_precompile(int mode)
+{
+    for (int L = 1; L <= FBL_L; L++) {
+        if (mode == 3 || L <= 8) (void)fbl_prog(-mode, L);
+        if (mode >= 2 && L <= 8) (void)fbl_prog(-1, L);   /* (2 / 3 fall back to 1 when the half copy is not made) */
+    }
 }
 
 extern int ff12_gpu_scshare;                       /* (ff12_gpu.c) */
@@ -3654,6 +4005,21 @@ static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint1
         static uint64_t nt; static uint32_t ef;
         if (!(nt++ & 255) || ef != sc_epoch) { ef = sc_epoch; sc_ep = 0; (void)self_copy(r); }
     }
+    if (__builtin_expect(ff12_fb_cur, 0) && !cp && d->tex_rt == r && fbl_class(d, r, v, vbytes, idx, n, u, placed)) {
+        if (ff12_fblean == 9) { cnt_fbl[1]++; return; }   /* (--fblean 9: debug bound) */
+        if (ff12_fblean == 8 && idx && n > 6) n = 6;   /* (--fblean 8: debug bound - the copy and the first layer only) */
+        fbl_mode_want = ff12_fblean == 13 ? 3 : ff12_fblean;
+        if (((ff12_fblean >= 1 && ff12_fblean <= 3) || ff12_fblean == 13) && fbl_parse(d, r, v, vbytes, idx, n)) {   /* (--fblean
+                                                      1 / 2 / 3: one pass; 13 DEBUG: 3 without the pass's draw) */
+            fbl_mode = ff12_fblean == 13 ? 3 : ff12_fblean;
+            if (ff12_fblean >= 2) cp = fbl_half_copy(r);
+            if (cp || fbl_nl <= 8) {               /* (no half copy and too many layers for 1: drawn as before) */
+                if (!cp) cp = self_copy(r);       /* (2 without its half copy: the full one, drawn as 1) */
+                v = fbl_q; vbytes = (size_t)fbl_nv * sizeof(Vtx); idx = NULL; n = fbl_nv; placed = 0;
+                fbl_go = 1;                       /* (after the copies: their own draws come through here first) */
+            }
+        }
+    }
     if (!cp && d->tex_rt == r) cp = self_copy(r);  /* the waits first (they end the scene) */
     if (ff12_gpu_scshare && (!(b2b_entry & 1) || (r == sc_of && sc_ep == sc_epoch)))
         sc_track(d, r, v, vbytes, idx, n, u, placed, 1);   /* (--scshare: what it draws) */
@@ -3927,6 +4293,23 @@ static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint1
             if (!ptfp) cnt_ptl[3]++;
         }
     }
+    FblSh *fbls = NULL;                            /* (--fblean 1 / 2 / 3: the merged layers' programs) */
+    SceGxmTexture fbltx;
+    if (__builtin_expect(fbl_go, 0)) {
+        fbl_go = 0;
+        if (native == 0 && v == (const void *)fbl_q && cp && !d->pass2 && !d->date)   /* (tx may be a filtering copy: cp's own) */
+            fbls = fbl_prog(cp == fbl_half ? fbl_mode : 1, fbl_nl);
+        else if (cnt_fblm[6] < 4)
+            LOG("GPU --fblean: merged pass not drawn: native %d quad %d copy %d pass2 %d date %d\n", native, v == (const void *)fbl_q,
+                cp != NULL, d->pass2, d->date);
+        if (fbls) {
+            fbltx = cp->tex;
+            sceGxmTextureSetMinFilter(&fbltx, SCE_GXM_TEXTURE_FILTER_LINEAR);
+            sceGxmTextureSetMagFilter(&fbltx, SCE_GXM_TEXTURE_FILTER_LINEAR);
+            sceGxmTextureSetUAddrMode(&fbltx, SCE_GXM_TEXTURE_ADDR_CLAMP);
+            sceGxmTextureSetVAddrMode(&fbltx, SCE_GXM_TEXTURE_ADDR_CLAMP);
+        } else cnt_fblm[6]++;
+    }
     CBZ(3, "cb_s3");
     ff12_bt_mark(BT_D_TEXF);
     {   /* --drawlog F0:F1 (debug, flick): the draws sampling a 1024 x 1024 texture, presents F0..F1 */
@@ -4060,6 +4443,35 @@ static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint1
     if (u && dr_i32 && !dr_char && !du2 && !dr_lit && eb_ok(f, f2)) {   /* --envbatch 1: uniform blocks of our own */
         ff12_bt_mark(BT_D_EB);
         eb_draw(d, f, f2, fp, fp2, tx, tx0, at, tp, df1, df2, zw, nrun, rid, id, n, u);
+        ff12_bt_mark(BT_D_END);
+        return;
+    }
+    if (fbls) {                                    /* --fblean 1 / 2 / 3: the merged layers, one pass */
+        sceGxmSetVertexProgram(CTX, fbls->vp);
+        vp_cur = 12; gc.fp = NULL;
+        gc_fp(fbls->fp[s_ms]);
+        gc_tex((unsigned)fbls->tex, &fbltx);
+        float tk[4 * (FBL_L + 1)];                 /* (the taps' maps) */
+        const int L = fbl_nl, md = cp == fbl_half ? fbl_mode : 1;
+        if (md == 1) memcpy(tk, fbl_k, sizeof(float) * 4 * (size_t)(L + 1));
+        else if (md == 2) memcpy(tk, fbl_k + 4, sizeof(float) * 4 * (size_t)L);
+        else for (int g = 0; g < fbls->T; g++) {   /* (3: a group's middle layer) */
+            int l0 = fbl_grp(L, g), l1 = g + 1 < fbls->T ? fbl_grp(L, g + 1) : L;
+            memcpy(tk + 4 * g, fbl_k + 4 * (1 + (l0 + l1 - 1) / 2), sizeof(float) * 4);
+        }
+        void *vb, *fb;
+        sceGxmReserveVertexDefaultUniformBuffer(CTX, &vb);
+        bu_vseq++;
+        float sc[2] = {2.0f / (float)d->rt->w, 2.0f / (float)d->rt->h};
+        sceGxmSetUniformDataF(vb, fbls->pscale, 0, 2, sc);
+        sceGxmSetUniformDataF(vb, fbls->pk, 0, 4 * (unsigned)fbls->T, tk);
+        sceGxmReserveFragmentDefaultUniformBuffer(CTX, &fb);
+        bu_fseq++;
+        sceGxmSetUniformDataF(fb, fbls->pc, 0, 4 * (unsigned)L, fbl_c);
+        if (!ff12_gpu_null && ff12_fblean != 13) sceGxmDraw(CTX, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U16, seq_idx, (unsigned)fbl_nv);
+        dr_n++;
+        se_draws++;
+        cnt_fblm[0]++;
         ff12_bt_mark(BT_D_END);
         return;
     }
@@ -4740,6 +5152,15 @@ void be_stats(void)
                            (unsigned long long)cnt_fxfb[0], (unsigned long long)cnt_fxfb[6], (unsigned long long)cnt_fxfb[1],
                            (unsigned long long)cnt_fxfb[2], (unsigned long long)cnt_fxfb[3], (unsigned long long)cnt_fxfb[4],
                            (unsigned long long)cnt_fxfb[5], (unsigned long long)cnt_fxfb[7], (unsigned long long)cnt_fxfb[8]);
+    if (ff12_fblean) LOG("GPU --fblean %d: class draws %llu (%llu vertices, %llu Mpx of boxes), dropped (9) %llu; refused: state %llu, "
+                         "a quarter or less %llu, no box %llu\n", ff12_fblean, (unsigned long long)cnt_fbl[0], (unsigned long long)cnt_fbl[5],
+                         (unsigned long long)(cnt_fbl[6] >> 10), (unsigned long long)cnt_fbl[1], (unsigned long long)cnt_fbl[2],
+                         (unsigned long long)cnt_fbl[3], (unsigned long long)cnt_fbl[4]);
+    if ((ff12_fblean >= 1 && ff12_fblean <= 3) || ff12_fblean == 13)
+        LOG("GPU --fblean %d: merged passes %llu; drawn as before: layers / indices %llu, state %llu, not affine %llu, colour "
+            "varies %llu, box %llu, program %llu\n", ff12_fblean, (unsigned long long)cnt_fblm[0], (unsigned long long)cnt_fblm[1],
+            (unsigned long long)cnt_fblm[2], (unsigned long long)cnt_fblm[3], (unsigned long long)cnt_fblm[4],
+            (unsigned long long)cnt_fblm[5], (unsigned long long)cnt_fblm[6]);
     if (ff12_gpu_selfcopy) LOG("GPU --selfcopy 1: %llu self copies drawn by the GPU (no wait); --scshare %d (FIGHT1): %llu not made "
                                "(the frame's copy taken); queued %llu, queue flushes %llu (by why %llu %llu %llu %llu %llu %llu %llu %llu)\n", (unsigned long long)cnt_selfgpu,
                                ff12_gpu_scshare, (unsigned long long)cnt_scshare, (unsigned long long)cnt_sq_q, (unsigned long long)cnt_sq_fl,

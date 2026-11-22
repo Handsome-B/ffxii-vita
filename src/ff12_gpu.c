@@ -6437,6 +6437,18 @@ int ff12_ptskip;
 #ifdef HLE_VITA
 extern int ff12_pt_cur, ff12_ptdbg, ff12_ptlayer;   /* (batch 8 FX3: vita/ff12_gpu_gxm.c --ptdbg / --ptlayer) */
 #endif
+/* --fblean (batch 10 GL1b; vita/ff12_gpu_gxm.c): the full-screen feedback class's state - textured and blended, the
+   texture the frame target itself (TBP = FBP's, CT32 / CT24), no depth test (ZTE 0 or ZTST ALWAYS) */
+extern int ff12_fblean, ff12_fb_cur;
+static inline int fb_class(const Key *k)
+{
+    if ((k->prim_bits & (16 | 64)) != (16 | 64)) return 0;
+    int psm = (int)((k->tex0 >> 20) & 63);
+    if (psm != CT32 && psm != CT24) return 0;
+    if ((uint32_t)(k->tex0 & 0x3FFF) != (uint32_t)(k->frame & 511) * 32u) return 0;
+    uint32_t t = (uint32_t)k->test;
+    return !(t & 0x10000) || ((t >> 17) & 3) == 1;
+}
 static inline int pt_skipdraw(const Key *k)
 {
     if (__builtin_expect(!(ff12_ptskip & 7), 1) || !pt_class(k)) return 0;
@@ -9096,12 +9108,31 @@ void ff12_gpu_flush(void)
 #ifdef HLE_VITA
             ff12_pt_cur = __builtin_expect(ff12_ptdbg | ff12_ptlayer, 0) && pt_class(k);   /* (batch 8 FX3: the back-end's
                                                       particle class draws) */
+            ff12_fb_cur = __builtin_expect(ff12_fblean, 0) && fb_class(k);   /* (batch 10 GL1b: the full-screen feedback
+                                                      class's candidates; the back-end checks the rest) */
+#endif
+#ifndef HLE_VITA
+            {   /* (debug, batch 10 GL1b: FF12_FBDUMP=N - the vertices of the first N --fblean class draws) */
+                static int fbd = -1;
+                if (fbd < 0) { const char *e = getenv("FF12_FBDUMP"); fbd = e ? atoi(e) : 0; }
+                if (fbd > 0 && fb_class(k)) {
+                    fbd--;
+                    LOG("FBDUMP f%llu n %d ni %d seq %d mode %g %g %g %g tsize %g %g %g %g toff %g %g %g %g\n", (unsigned long long)hle_frame,
+                        n, ni, seq, d.mode[0], d.mode[1], d.mode[2], d.mode[3], d.tsize[0], d.tsize[1], d.tsize[2], d.tsize[3],
+                        d.toff[0], d.toff[1], d.toff[2], d.toff[3]);
+                    for (int i = 0; i < n; i++)
+                        LOG("FBDUMP  v%d %.2f %.2f %.4f c %d %d %d %d st %.4f %.4f %.4f w %.4f\n", i, bv[i].x, bv[i].y, bv[i].z,
+                            bv[i].c[0], bv[i].c[1], bv[i].c[2], bv[i].c[3], bv[i].s, bv[i].t, bv[i].q, bv[i].w);
+                    if (!seq) for (int i = 0; i + 2 < ni; i += 3) LOG("FBDUMP  t %d %d %d\n", bi[i], bi[i + 1], bi[i + 2]);
+                }
+            }
 #endif
             if (bv_placed && !msv_hold) be_draw_batch(&d, bv, n, seq ? NULL : bi, seq ? n : ni, NULL);
             else if (seq) be_draw(&d, bv, n);
             else be_draw_i(&d, bv, n, bi, ni);
 #ifdef HLE_VITA
             ff12_pt_cur = 0;
+            ff12_fb_cur = 0;
 #endif
         }
         if (fxm >= 2) fxm_after(fxm, r);
