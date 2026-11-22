@@ -106,6 +106,8 @@ static void b3f_tick_(void)                        /* (--b3fwin: the window's st
 #else
 #define B1C_D(n) 0
 #endif
+/* batch 11 PK (lane PK, b11pk): --p1cbulk N (default 0; see path1_kick_c): bit 16 the P1C census (PK0, debug) */
+int ff12_p1cbulk = -1;
 static const struct { const char *name, *env; int *v; int def; } b1c_sw[] = {
     {"--pendix", "FF12_PENDIX", &ff12_pendix, B1C_D(PENDIX)},     {"--clutrep", "FF12_CLUTREP", &ff12_clutrep, B1C_D(CLUTREP)},
     {"--kickfast", "FF12_KICKFAST", &ff12_kickfast, 0}, {"--gifjt", "FF12_GIFJT", &ff12_gifjt, B1C_D(GIFJT)},
@@ -116,6 +118,7 @@ static const struct { const char *name, *env; int *v; int def; } b1c_sw[] = {
     {"--clutfast2", "FF12_CLUTFAST2", &ff12_clutfast2, B1C_D(CLUTFAST2)},
     {"--owebits", "FF12_OWEBITS", &ff12_owebits, 0},       {"--tmsegs", "FF12_TMSEGS", &ff12_tmsegs, 0},
     {"--tmpart", "FF12_TMPART", &ff12_tmpart, B1C_D(TMPART)},
+    {"--p1cbulk", "FF12_P1CBULK", &ff12_p1cbulk, 0},
 };
 int ff12_b1c_arg(const char *a, const char *v)
 {
@@ -5232,6 +5235,7 @@ static void pk_gsvi(const uint8_t *mem, uint32_t base, int i, int xyz2, int32_t 
     else { g->z = c[5] & 0xFFFFFF; g->f = (uint8_t)(c[5] >> 24); }
     g->u = (uint16_t)(gs_regs.uv & 0x3FFF); g->v = (uint16_t)((gs_regs.uv >> 16) & 0x3FFF);
 }
+static int p1k_took, p1k_sx;                       /* (--p1cbulk: set by gif_pk_triples' runs) */
 static int gif_pk_triples(const uint8_t *mem, uint32_t base, int nv, int xyz2, uint64_t prim, int pre, int setxyz)
 {
     if (!ff12_gpu_on || nv <= 0 || nv > 1024 || dl_on()) return 0;
@@ -5281,6 +5285,8 @@ static int gif_pk_triples(const uint8_t *mem, uint32_t base, int nv, int xyz2, u
         gs_z_cur = l.z;
     }
     gs_stats[1]++;
+    p1k_took = 1;                                  /* (--p1cbulk: the tag went into the GPU run; how its queue / registers end) */
+    p1k_sx = setxyz;
     if (spl) {                                     /* (--gspath bit 16, debug: the run's time by stage) */
         static uint64_t sp[4], spf;
         uint64_t t2 = ff12_split_now();
@@ -6012,6 +6018,135 @@ static void path1_walk(const uint8_t *vu1mem, uint32_t qw)
     }
 }
 
+/* --p1cbulk bit 16 (batch 11 PK0, debug census): the compact tags of P1C packets - per packet, and whether a tag
+   could join the previous compact tag's GPU run: in the same packet (the previous tag compact, taken by the GPU run,
+   the same tag but NLOOP / EOP, PRE) or across packets (that and no GS-side work between: ff12_gs_ev, gs_b3_rec, the key
+   and CLUT versions, gs_hud and the GS registers as that run left them). The host also counts the program
+   7fcf628bb0fc2a81 (g9's particle strips) apart (ff12_cur_prog: the GS work is inline there). Every 600 frames */
+static struct { uint64_t lo, hi; uint32_t ev, b3, kv, cv; int hud, ok; GsRegs regs; } p1k;
+static uint64_t p1k_st[2][12], p1k_ch[2][6], p1k_said;   /* [all, the program]: packets, one-tag packets, tags, compact,
+                                                      taken by the run, vertices, triangles, joins in the packet, joins
+                                                      across packets, ...; chain lengths 1, 2-3, 4-7, 8-15, 16-31, 32+ */
+static uint32_t p1k_chain[2];
+static void p1k_chain_end(int w)
+{
+    uint32_t n = p1k_chain[w];
+    if (!n) return;
+    p1k_ch[w][n < 2 ? 0 : n < 4 ? 1 : n < 8 ? 2 : n < 16 ? 3 : n < 32 ? 4 : 5]++;
+    p1k_chain[w] = 0;
+}
+static void p1k_tag(int first, int cross, int ntags, uint64_t lo, uint64_t hi, int compact, int took, uint32_t nv)
+{
+    int prog = 0;
+#ifndef HLE_VITA
+    prog = ff12_cur_prog == 0x7fcf628bb0fc2a81ull;
+#endif
+    for (int w = 0; w <= prog; w++) {
+        uint64_t *c = p1k_st[w];
+        if (first) { c[0]++; c[1] += ntags == 1; }
+        c[2]++;
+        if (!compact) { p1k_chain_end(w); continue; }
+        c[3]++;
+        if (!took) { p1k_chain_end(w); continue; }
+        uint32_t type = (uint32_t)(lo >> 47) & 7;
+        c[4]++; c[5] += nv; c[6] += type == 3 ? nv / 3 : nv - 2;
+        int same = p1k.ok && !((lo ^ p1k.lo) & ~0x1FFFFull) && hi == p1k.hi && ((lo >> 46) & 1);
+        int join = 0;
+        if (same && !first) { c[7]++; join = 1; }
+        else if (same && first && cross) { c[8]++; join = 1; }
+        if (!join) p1k_chain_end(w);
+        p1k_chain[w]++;
+    }
+    p1k.ok = compact && took;                      /* (the snapshot after this tag) */
+    if (p1k.ok) {
+        p1k.lo = lo; p1k.hi = hi; p1k.ev = ff12_gs_ev; p1k.b3 = gs_b3_rec; p1k.kv = gs_key_ver; p1k.cv = gs_clut_ver;
+        p1k.hud = gs_hud; p1k.regs = gs_regs;
+    }
+}
+static int p1k_cross(void)                         /* (at a packet's start: nothing on the GS side since the snapshot) */
+{
+    return p1k.ok && p1k.ev == ff12_gs_ev && p1k.b3 == gs_b3_rec && p1k.kv == gs_key_ver && p1k.cv == gs_clut_ver &&
+           p1k.hud == gs_hud && !memcmp(&p1k.regs, &gs_regs, sizeof gs_regs);
+}
+static void p1k_report(void)
+{
+    if (hle_frame < p1k_said + 600) return;
+    p1k_said = hle_frame;
+    for (int w = 0; w < 2; w++) {
+        const uint64_t *c = p1k_st[w], *h = p1k_ch[w];
+        if (!c[0]) continue;
+        LOG("P1CCEN f%llu %s: packets %llu (one tag %llu), tags %llu, compact %llu, in the GPU run %llu (vertices %llu, "
+            "triangles %llu); could join the run before: in the packet %llu, across packets %llu; chains 1:%llu 2-3:%llu "
+            "4-7:%llu 8-15:%llu 16-31:%llu 32+:%llu\n", (unsigned long long)hle_frame, w ? "7fcf628b" : "all",
+            (unsigned long long)c[0], (unsigned long long)c[1], (unsigned long long)c[2], (unsigned long long)c[3],
+            (unsigned long long)c[4], (unsigned long long)c[5], (unsigned long long)c[6], (unsigned long long)c[7],
+            (unsigned long long)c[8], (unsigned long long)h[0], (unsigned long long)h[1], (unsigned long long)h[2],
+            (unsigned long long)h[3], (unsigned long long)h[4], (unsigned long long)h[5]);
+    }
+    memset(p1k_st, 0, sizeof p1k_st);
+    memset(p1k_ch, 0, sizeof p1k_ch);
+}
+
+/* --p1cbulk 1 (batch 11 PK1): a compact tag with PRE whose tag (but NLOOP / EOP) is the one of the last compact tag
+   gif_pk_triples drew (so gif_fast_tris / gif_fast_any route it there the same way) goes straight to the GPU run as
+   gif_pk_triples sends it, with the last run's key when ff12_gpu_pk_cont finds nothing changed since (no GS-side entry
+   between, the key's state as it was: g9's particle strips are one tag a kick, ~200 kicks a vblank under one key). The
+   GS queue, registers and counts as gif_pk_triples leaves them. 0: not taken, nothing done (the usual path). --p1cbulk
+   2: the check (ff12_gpu.c); 16: the census (PK0) */
+static struct { uint64_t lo, hi; int ok, sx; } p1b;
+static int p1b_kick(uint64_t lo, uint64_t hi, uint32_t nv)
+{
+    if (!p1b.ok || ((lo ^ p1b.lo) & ~0xFFFFull) || hi != p1b.hi || !((lo >> 46) & 1) || !ff12_gpu_on || !nv || nv > 1024 ||
+        (ff12_gspath & 16) || dl_on())
+        return 0;
+    uint64_t prim = (lo >> 47) & 0x7FF;
+    uint32_t type = (uint32_t)prim & 7;
+    int ntri = type == 3 ? (int)nv / 3 : (int)nv - 2;
+    if (ntri <= 0) return 0;
+    GS_UI_SETTLE();                                /* (as gif_pk_triples: first) */
+    int ctxt = (gs_regs.prmodecont & 1) ? (int)((prim >> 9) & 1) : (int)((gs_regs.prmode >> 9) & 1);
+    uint32_t attr = (gs_regs.prmodecont & 1) ? (uint32_t)prim : (((uint32_t)gs_regs.prmode & ~7u) | type);
+    int32_t ox = (int32_t)(gs_regs.xyoffset[ctxt] & 0xFFFF), oy = (int32_t)((gs_regs.xyoffset[ctxt] >> 32) & 0xFFFF);
+    int xyz2 = p1c.x2, ndraw = 0;
+    {
+        PZ_SCOPE(gsdraw);
+        FF12PkIn in = {p1c_scr, 1, (int)nv, xyz2, ox, oy, (float)(uint16_t)(gs_regs.uv & 0x3FFF) / 16.0f,
+                       (float)(uint16_t)((gs_regs.uv >> 16) & 0x3FFF) / 16.0f, (float)(uint8_t)gs_regs.fog, p1c.v, p1c.adc};
+        gs_regs.prim = prim;                       /* (gif_pk_triples: PRE's PRIM, the queue emptied - before the run; the
+                                                      usual path after a refusal writes them the same way) */
+        vn = 0;
+        if (!ff12_gpu_pk_cont(attr | type, ctxt, &in, &ndraw)) return 0;
+        dl_draw(attr | type, ctxt, NULL, (int)nv, ntri);
+    }
+    gs_stats[0] += (uint64_t)ndraw;
+    GsVertex l;                                    /* the queue and registers as gif_pk_triples leaves them */
+    const uint8_t *mem = p1c_scr;
+    uint32_t base = 1;
+    if (type == 3) {
+        vn = (int)nv % 3;
+        for (int i = 0; i < vn; i++) pk_gsvi(mem, base, (int)nv - vn + i, xyz2, ox, oy, &vq[i]);
+    } else {
+        pk_gsvi(mem, base, type == 5 ? 0 : (int)nv - 2, xyz2, ox, oy, &vq[0]);
+        pk_gsvi(mem, base, (int)nv - 1, xyz2, ox, oy, &vq[1]);
+        vn = 2;
+    }
+    pk_gsvi(mem, base, (int)nv - 1, xyz2, ox, oy, &l);
+    union { float f; uint32_t u; } fs_, ft_, fq_;
+    fs_.f = l.s; ft_.f = l.t; fq_.f = l.q;
+    gs_regs.st = fs_.u | (uint64_t)ft_.u << 32;
+    gs_regs.rgbaq = l.r | (uint64_t)l.g << 8 | (uint64_t)l.b << 16 | (uint64_t)l.a << 24 | (uint64_t)fq_.u << 32;
+    gs_regs.fog = l.f;
+    memcpy(&gs_regs.q, &fq_.f, 4);
+    if (p1b.sx) {                                  /* (gif_fast_any's: XYZ as the last vertex's) */
+        uint32_t xy;
+        memcpy(&xy, p1c.v + 24 * (nv - 1) + 16, 4);
+        gs_xyz_cur = (uint64_t)(xy & 0xFFFF) | ((uint64_t)(xy >> 16) << 16);
+        gs_z_cur = l.z;
+    }
+    gs_stats[1]++;
+    return 1;
+}
+
 /* --ring2: a PATH1 packet gs_p1c_pack made (nb bytes), as path1_walk would walk the original: each tag tried by
    gif_fast_tris first, else its quadwords through gif_qword; a compact tag through p1c (above) */
 static void path1_kick_c(const uint8_t *s, uint32_t nb);
@@ -6024,11 +6159,47 @@ void gs_path1_kick_c(const uint8_t *s, uint32_t nb)
 #endif
     path1_kick_c(s, nb);
 }
+/* --p1cbulk 4 (the Vita's ring, ff12_gfxq.c): packets gs_p1c_pack made, one after another (nb bytes) - each as its own
+   gs_path1_kick_c, as separate records would be taken */
+void gs_path1_kick_cm(const uint8_t *s, uint32_t nb)
+{
+    uint32_t off = 0;
+    while (off + 16 <= nb) {
+        uint32_t o = off;
+        for (;;) {                                 /* (the packet: its tags to the EOP) */
+            uint64_t l0;
+            memcpy(&l0, s + o, 8);
+            uint32_t nl = (uint32_t)(l0 & 0x7FFF), fl = (uint32_t)(l0 >> 58) & 3, nr = (uint32_t)(l0 >> 60) & 15;
+            if (!nr) nr = 16;
+            if ((l0 >> 16) & 1) { uint32_t nvv = nl * nr / 3; o += 16 + P1C_PAD(nvv) + P1C_PAD(24 * nvv); }
+            else o += 16 * (1 + (fl == 0 ? nl * nr : fl == 1 ? (nl * nr + 1) / 2 : nl));
+            if (((l0 >> 15) & 1) || o + 16 > nb) break;
+        }
+        if (o > nb) o = nb;
+        gs_path1_kick_c(s + off, o - off);
+        off = o;
+    }
+}
 static void path1_kick_c(const uint8_t *s, uint32_t nb)
 {
     GifPath *g = &gp[1];
     g->active = 0;
     uint32_t off = 0;
+    const int cen = (ff12_p1cbulk & 16) != 0;      /* (--p1cbulk bit 16: the census, PK0) */
+    int cfirst = 1, ccross = cen && p1k_cross(), cntags = 0;
+    if (cen) {                                     /* (the packet's tags counted first) */
+        for (uint32_t o = 0; o + 16 <= nb;) {
+            uint64_t l0, h0;
+            memcpy(&l0, s + o, 8);
+            memcpy(&h0, s + o + 8, 8);
+            uint32_t nl = (uint32_t)(l0 & 0x7FFF), fl = (uint32_t)(l0 >> 58) & 3, nr = (uint32_t)(l0 >> 60) & 15;
+            if (!nr) nr = 16;
+            cntags++;
+            if ((l0 >> 16) & 1) { uint32_t nvv = nl * nr / 3; o += 16 + P1C_PAD(nvv) + P1C_PAD(24 * nvv); }
+            else o += 16 * (1 + (fl == 0 ? nl * nr : fl == 1 ? (nl * nr + 1) / 2 : nl));
+            if ((l0 >> 15) & 1) break;
+        }
+    }
     while (off + 16 <= nb) {
         const uint8_t *t = s + off;
         uint64_t lo, hi;
@@ -6049,10 +6220,16 @@ static void path1_kick_c(const uint8_t *s, uint32_t nb)
             p1c.x2 = ((hi >> 8) & 15) == 5;
             p1c.on = 1;
             p1c.exp = 0;
-            if (g->active || GJT_REC() || !gif_fast_tris(p1c_scr, &q)) {
+            p1k_took = 0;
+            if (__builtin_expect(ff12_p1cbulk & 1, 0) && !g->active && !GJT_REC() && p1b_kick(lo, hi, nv))
+                p1k_took = 1, p1k_sx = p1b.sx;     /* (--p1cbulk 1) */
+            else if (g->active || GJT_REC() || !gif_fast_tris(p1c_scr, &q)) {
                 p1c_need();
                 for (uint32_t k = 0; k <= nq; k++) gif_qword(1, p1c_scr + 16 * k);
+                p1k_took = 0;
             }
+            if (__builtin_expect(ff12_p1cbulk & 3, 0)) { p1b.ok = p1k_took; p1b.lo = lo; p1b.hi = hi; p1b.sx = p1k_sx; }
+            if (cen) { p1k_tag(cfirst, ccross, cntags, lo, hi, 1, p1k_took, nv); cfirst = 0; }
             p1c.on = 0;
             off += 16 + P1C_PAD(nv) + P1C_PAD(24 * nv);
             static uint64_t said;
@@ -6073,9 +6250,22 @@ static void path1_kick_c(const uint8_t *s, uint32_t nb)
                 } else
                     for (uint32_t k = 0; k <= data; k++) gif_qword(1, t + 16 * k);
             }
+            if (cen) { p1k_tag(cfirst, ccross, cntags, lo, hi, 0, 0, 0); cfirst = 0; }
             off += 16 * (1 + data);
         }
         if (eop) break;
+    }
+    if (cen) p1k_report();
+    if (__builtin_expect(ff12_p1cbulk & 3, 0)) {   /* (--p1cbulk: its counts every 600 frames) */
+        static uint64_t said;
+        if (hle_frame >= said + 600) {
+            said = hle_frame;
+            uint64_t v[6];
+            ff12_gpu_pk_stats(v);
+            LOG("P1CBULK f%llu: runs with the kept key %llu, refused %llu; check: compared %llu, MISMATCHES %llu (must be 0), "
+                "refused %llu\n", (unsigned long long)hle_frame, (unsigned long long)v[0], (unsigned long long)v[1],
+                (unsigned long long)v[2], (unsigned long long)v[3], (unsigned long long)v[4]);
+        }
     }
 }
 

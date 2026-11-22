@@ -43,6 +43,10 @@ extern int ff12_gspath;
    R G B A bytes, X | Y << 16, Z (XYZ2) or Z24 | F << 24 (XYZF2)), cadc their ADC bits (a byte each); mem / base unused */
 typedef struct { const uint8_t *mem; uint32_t base; int nv, xyz2; int32_t ox, oy; float fs, ft, ff; const uint8_t *cv, *cadc; } FF12PkIn;
 int ff12_gpu_pk_run(uint32_t prim, int ctxt, const FF12PkIn *in, int *ndraw);
+/* --p1cbulk 1 (batch 11 PK1, ff12_gs.c): as ff12_gpu_pk_run with the last run's key kept (no GS-side entry since, the
+   key's state unchanged); 0: not taken, nothing done. Stats: continued, refused, check compared, MISMATCHES, refused */
+int ff12_gpu_pk_cont(uint32_t prim, int ctxt, const FF12PkIn *in, int *ndraw);
+void ff12_gpu_pk_stats(uint64_t v[6]);
 /* a GS Z as the GPU's depth (zpsm: ZBUF's PSM | 0x30: 49 Z24, 50 Z16, 58 Z16S, else Z32) */
 static inline float ff12_gpu_zf(uint32_t z, int zpsm)
 {

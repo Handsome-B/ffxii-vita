@@ -10912,45 +10912,101 @@ static inline void pk_vtxc(const FF12PkIn *in, uint32_t i, int zpsm, int fst, in
     v.w = !wf ? w : in->xyz2 ? in->ff : (float)(zf >> 24);
     memcpy(o, &v, sizeof v);
 }
-int ff12_gpu_pk_run(uint32_t prim, int ctxt, const FF12PkIn *in, int *ndraw_out)
+/* batch 11 PK1 (--p1cbulk, ff12_gs.c path1_kick_c): a --gspath run's key kept for the next one (pkm). A later run
+   of the same PRIM and context with no GS-side entry between (ff12_gs_ev, gs_b3_rec), the key cache as it was (kc_seq,
+   its key and CLUT versions), no flush since (ca_bser) and the atlas lookup's row as it was takes that key without
+   tris_key's steps: the steps would make the same key from the same state (as --kickmemo's atlas case for gpu_draw_,
+   batch 2 G). tris_key's side effects are made as the steps make them (ff12_gs_ev, rv_cur, ca_cur, ca_last_row, ca_w,
+   tr_ptag, gf_cur, key_soft). Not taken (0, nothing done): --uicamemo, --pinkfb, --keyver 2, --triskey 2, --dofrt's check,
+   a light mask pending (c3_before), --ptskip 8 / 16, a UI row, FF12_KEYCACHE=0, a key not equal to the batch's (the
+   flush and rva_upgrade: tris_key's way). --p1cbulk 2 (check): every --gspath run computes the memo's key before
+   tris_key and compares (P1CBULK MISMATCH, LOUD) */
+extern int ff12_p1cbulk;                           /* (ff12_gs.c) */
+static struct { TrisRun r; uint32_t prim, ev, b3, bser, kseq; int ctxt, ok, ca, row, tag, gf; float caw; } pkm;
+static uint64_t pkm_st[6];                         /* continued runs, refused (pk_cont), check: compared, MISMATCHES, would have been refused */
+static int pkm_kcoff = -1;
+static void pkm_note(const TrisRun *r, uint32_t prim, int ctxt)   /* (after tris_key: before ca_done clears ca_cur) */
 {
-    static int dbg = -1;                           /* (the debug logs that read GsVertex: FF12_RCLOG, FF12_TRISDUMP;
-                                                      FF12_GPUBULK=0; FF12_TRISHIST and FF12_GPUIDX=0: no direct path) */
-    static int nodirect;
-    if (dbg < 0) {
-        const char *e = getenv("FF12_GPUBULK"), *x = getenv("FF12_GPUIDX");
-        dbg = (getenv("FF12_RCLOG") && atoi(getenv("FF12_RCLOG")) > 0) || (e && !strcmp(e, "0"));
-#ifndef HLE_VITA
-        dbg |= getenv("FF12_TRISDUMP") != NULL;
-#endif
-        nodirect = getenv("FF12_TRISHIST") != NULL || (x && !strcmp(x, "0"));
+    if (pkm.ok == 2) {                             /* (--p1cbulk 2: what pkm_take would have made, against tris_key's) */
+        int gf = (pkm.r.k.prim_bits & 32) && !pkm.ca && gf_ok();
+        int bad = memcmp(&r->k, &pkm.r.k, sizeof r->k) || !r->keq || r->zpsm != pkm.r.zpsm || r->fst != pkm.r.fst ||
+                  r->iip != pkm.r.iip || r->type != pkm.r.type || rv_cur || ca_cur != pkm.ca || gf_cur != gf ||
+                  (pkm.ca && (ca_lrow != pkm.row || ca_w != pkm.caw || tr_ptag != pkm.tag)) || ca_last_row != -1;
+        if (bad) {
+            pkm_st[3]++;
+            static int lim = 20;
+            if (lim > 0) {
+                lim--;
+                LOG("P1CBULK MISMATCH f%llu: prim %03x keq %d ca %d/%d row %d/%d tag %d/%d gf %d/%d rv %d key %s\n",
+                    (unsigned long long)hle_frame, prim, r->keq, ca_cur, pkm.ca, ca_lrow, pkm.row, tr_ptag, pkm.tag, gf_cur, gf,
+                    rv_cur, memcmp(&r->k, &pkm.r.k, sizeof r->k) ? "differs" : "same");
+            }
+        }
     }
-    int nv = in->nv, type = (int)(prim & 7), ntri = type == 3 ? nv / 3 : nv - 2;
-    if (dbg || ntri <= 0 || nv > 1024 || type < 3 || type > 5 || (prim & (16 | 256)) == (16 | 256)) return 0;
-    if (ff12_e4rings != 0 || (ff12_uicull && gs_ui_kick) || ff12_gsp_skipped(prim, gs_regs.tex0[ctxt])) return 0;
-    B2G_CEN(12);
-    int gp = ff12_gspath, pf = (gp & 4) != 0, pf2 = (gp & 8) != 0;
-    const uint8_t *cvp = in->cv;                   /* (--ring2: a compact tag's vertices, 24 bytes each) */
+    pkm.r = *r; pkm.prim = prim; pkm.ctxt = ctxt; pkm.kseq = kc_seq;
+    pkm.ca = ca_cur; pkm.row = ca_lrow; pkm.caw = ca_w; pkm.tag = tr_ptag; pkm.gf = gf_cur;
+    pkm.ok = 1;
+}
+static void pkm_end(void) { pkm.ev = ff12_gs_ev; pkm.b3 = gs_b3_rec; pkm.bser = ca_bser; }
+/* the memo's key for a run of prim / ctxt / nv now: 1 (*keq, *tag: the --tfrows tag ca_key would take) or 0 */
+static int pkm_can(uint32_t prim, int ctxt, int *keq, int *tag)
+{
+    if (!pkm.ok || prim != pkm.prim || ctxt != pkm.ctxt || ff12_gs_ev != pkm.ev || gs_b3_rec != pkm.b3 || ca_bser != pkm.bser)
+        return 0;
+    if (pkm_kcoff < 0) { const char *e = getenv("FF12_KEYCACHE"); pkm_kcoff = e && !strcmp(e, "0"); }
+    uint32_t bits = prim & (ff12_fog > 0 ? 16 | 32 | 64 | 256 : 16 | 64 | 256);
+    if (pkm_kcoff || kc_seq != pkm.kseq || kc_ctxt != ctxt || kc_ver != gs_key_ver || kc_bits != bits || kc_cv != gs_clut_ver)
+        return 0;
+    if (k6_ucm > 0 || ff12_pinkfb || ff12_keyver > 1 || b3g_triskey >= 2 || (gs_dofchk_ctany && (prim & 16)) ||
+        (c3_nseg && !c3_in) || (ff12_ptskip & 24) || ff12_gpu_ui_row >= 0 || ff12_gpu_ui_chk >= 0 || ff12_gpu_uiz)
+        return 0;
+    int tg = -1;
+    if (pkm.ca) {
+        if (ca_lver != gs_clut_ver || ca_lrow != pkm.row || !ca_lok) return 0;   /* (ca_key's cached lookup: that row) */
+        if ((kc.kpad & TF_LIN) && tfrows_on()) {   /* (as ca_key: the tag, and the key's kpad with it) */
+            tg = tr_tag;
+            if (!tr_has(ca_lrow) && tr_n >= ff12_tfrows) tg ^= 1;
+        }
+        if (tg != pkm.tag) return 0;
+    }
+    int q = pkm.ca ? bkey_ok && !memcmp(&pkm.r.k, &bkey, sizeof bkey) : kc_eq;   /* (tris_key's keq after its steps) */
+    if (!q) return 0;
+    *keq = q;
+    *tag = tg;
+    return 1;
+}
+static void pkm_take(TrisRun *r, int nv, int tag)  /* tris_key's work for the memo's key */
+{
+    B2G_CEN(11);
+    ff12_gs_ev++;                                  /* (B2: GS-side work) */
+    if (ff12_c3 == 2) c3b_note(gs_regs.frame[pkm.ctxt]);   /* (key_cur's: a repeat changes nothing) */
+    rv_cur = 0;
+    ca_cur = 0;
+    ca_last_row = -1;
+    if (pkm.ca) { tr_ptag = tag; ca_cur = 1; ca_w = (float)ca_lrow; }
+    gf_cur = (pkm.r.k.prim_bits & 32) && !ca_cur && !rv_cur && gf_ok();
+    if (bkey_ok && nbv && !nnv && keynorm_on()) key_soft();
+    *r = pkm.r;
+    r->keq = 1;
+    r->ntri = r->type == 3 ? nv / 3 : nv - 2;
+}
+static void pkm_check_pre(uint32_t prim, int ctxt, int nv)   /* (--p1cbulk 2: before tris_key; pkm_check after it) */
+{
+    int keq, tag;
+    pkm_st[2]++;
+    if (!pkm_can(prim, ctxt, &keq, &tag)) { pkm_st[4]++; pkm.ok = 0; return; }
+    pkm.ok = 2;                                    /* (compared in pkm_note) */
+    pkm.tag = tag;
+    (void)nv;
+}
+/* the run's vertices into the batch once its key is made (ff12_gpu_pk_run, ff12_gpu_pk_cont) */
+static inline __attribute__((always_inline)) int pk_emit(TrisRun *r, uint32_t prim, int ctxt, const FF12PkIn *in, int *ndraw_out,
+                                                         int nv, int type, int ntri, int gp, int pf, int pf2, int nodirect)
+{
+    const uint8_t *cvp = in->cv;
 #define PKV(i, o) (cvp ? pk_vtxc(in, (uint32_t)(i), zpsm, fst, wf, w, (o)) \
                        : pk_vtx(in, in->base + 3 * (uint32_t)(i), zpsm, fst, wf, w, (o)))
-    if (cvp) {                                     /* (the first vertices, the next tag's first lines) */
-        if (pf | pf2) {
-            uint32_t e = 24u * (uint32_t)(nv < 8 ? nv : 8), nx = (24u * (uint32_t)nv + 15u) & ~15u;
-            for (uint32_t q = 0; q < e; q += 32) __builtin_prefetch(cvp + q);
-            __builtin_prefetch(cvp + nx);
-            __builtin_prefetch(cvp + nx + 32);
-        }
-    } else if (pf2) {                                     /* (bit 8: the first vertices' lines fetched during the key's work,
-                                                      the next tag's first lines too) */
-        uint32_t e = in->base + 3 * (uint32_t)(nv < 6 ? nv : 6);
-        for (uint32_t q = in->base; q < e; q += 2) __builtin_prefetch(PK_QW(in, q));
-        uint32_t nx = in->base + 3 * (uint32_t)nv;
-        __builtin_prefetch(PK_QW(in, nx));
-        __builtin_prefetch(PK_QW(in, nx + 2));
-    }
-    TrisRun r;
-    tris_key(&r, prim, ctxt, NULL, nv);            /* (rv_key, clamp_inside: TME + FST only; rv_cur stays 0) */
-    int zpsm = r.zpsm, fst = r.fst, wf = !ca_cur && gf_cur;
+    int zpsm = r->zpsm, fst = r->fst, wf = !ca_cur && gf_cur;
     float w = ca_cur ? ca_w : 1.0f;
     static uint8_t adc[1024];
     int ndraw = ntri, any_adc = 0, scanned = 0;
@@ -10958,7 +11014,7 @@ int ff12_gpu_pk_run(uint32_t prim, int ctxt, const FF12PkIn *in, int *ndraw_out)
        vertices it uses), then the vertices used converted into the batch with the box and extents as tris_bulk keeps
        them (the same vertices, order, indices); else (a flat or fan run, a soft boundary, no room, the profile's
        pixels) the vertices into cv and tris_bulk */
-    int direct = (gp & 32) && !nodirect && r.iip && (type == 3 || type == 4) && !sb_on;
+    int direct = (gp & 32) && !nodirect && r->iip && (type == 3 || type == 4) && !sb_on;
     if (direct) {
         ndraw = 0;
         scanned = 1;
@@ -10979,18 +11035,18 @@ int ff12_gpu_pk_run(uint32_t prim, int ctxt, const FF12PkIn *in, int *ndraw_out)
             ca_done();
             if (ff12_gsp_act) {                    /* (its vertices counted: their x, y) */
                 for (int i = 0; i < nv; i++) PKV(i, &cv[i]);
-                gsp_vtx(r.prim, ctxt, cv, nv, adc);
+                gsp_vtx(r->prim, ctxt, cv, nv, adc);
             }
             return 1;
         }
-        int fl = !bkey_ok || nnv || !r.keq;
+        int fl = !bkey_ok || nnv || !r->keq;
         if (fl) {                                  /* (as tris_bulk: the batch changes at the first triangle) */
-            fr_gs(&r.k, 0);
+            fr_gs(&r->k, 0);
             ff12_gpu_flush();
             fr_newkey();
-            bkey = r.k; bk_raw();
+            bkey = r->k; bk_raw();
             kc_eq = !memcmp(&kc, &bkey, sizeof kc);
-            r.keq = 1;
+            r->keq = 1;
             bkey_ok = 1;
         }
         if (nbi - sg_nbi + 3 * ndraw > BATCH_V) direct = 0;   /* (no room: tris_bulk, its flush made) */
@@ -11017,11 +11073,11 @@ int ff12_gpu_pk_run(uint32_t prim, int ctxt, const FF12PkIn *in, int *ndraw_out)
         }
     }
     if (!direct) {
-        tris_bulk(&r, nv, any_adc ? adc : NULL);
+        tris_bulk(r, nv, any_adc ? adc : NULL);
         if (any_adc) { ndraw = 0; for (int t = 0; t < ntri; t++) ndraw += !adc[type == 3 ? 3 * t + 2 : t + 2]; }
         *ndraw_out = ndraw;
         ca_done();
-        if (ff12_gsp_act) gsp_vtx(r.prim, ctxt, cv, nv, any_adc ? adc : NULL);
+        if (ff12_gsp_act) gsp_vtx(r->prim, ctxt, cv, nv, any_adc ? adc : NULL);
         return 1;
     }
     /* direct: the used vertices (a strip's: of a triangle drawn; a list's: of its triangles drawn) */
@@ -11077,10 +11133,80 @@ int ff12_gpu_pk_run(uint32_t prim, int ctxt, const FF12PkIn *in, int *ndraw_out)
     bb_x0 = x0; bb_y0 = y0; bb_x1 = x1; bb_y1 = y1;
     *ndraw_out = ndraw;
     ca_done();
-    if (gsp) gsp_vtx(r.prim, ctxt, cv, nv, any_adc ? adc : NULL);
+    if (gsp) gsp_vtx(r->prim, ctxt, cv, nv, any_adc ? adc : NULL);
     return 1;
 #undef PKV
 }
+int ff12_gpu_pk_run(uint32_t prim, int ctxt, const FF12PkIn *in, int *ndraw_out)
+{
+    static int dbg = -1;                           /* (the debug logs that read GsVertex: FF12_RCLOG, FF12_TRISDUMP;
+                                                      FF12_GPUBULK=0; FF12_TRISHIST and FF12_GPUIDX=0: no direct path) */
+    static int nodirect;
+    if (dbg < 0) {
+        const char *e = getenv("FF12_GPUBULK"), *x = getenv("FF12_GPUIDX");
+        dbg = (getenv("FF12_RCLOG") && atoi(getenv("FF12_RCLOG")) > 0) || (e && !strcmp(e, "0"));
+#ifndef HLE_VITA
+        dbg |= getenv("FF12_TRISDUMP") != NULL;
+#endif
+        nodirect = getenv("FF12_TRISHIST") != NULL || (x && !strcmp(x, "0"));
+    }
+    int nv = in->nv, type = (int)(prim & 7), ntri = type == 3 ? nv / 3 : nv - 2;
+    if (dbg || ntri <= 0 || nv > 1024 || type < 3 || type > 5 || (prim & (16 | 256)) == (16 | 256)) return 0;
+    if (ff12_e4rings != 0 || (ff12_uicull && gs_ui_kick) || ff12_gsp_skipped(prim, gs_regs.tex0[ctxt])) return 0;
+    B2G_CEN(12);
+    int gp = ff12_gspath, pf = (gp & 4) != 0, pf2 = (gp & 8) != 0;
+    const uint8_t *cvp = in->cv;                   /* (--ring2: a compact tag's vertices, 24 bytes each) */
+    if (cvp) {                                     /* (the first vertices, the next tag's first lines) */
+        if (pf | pf2) {
+            uint32_t e = 24u * (uint32_t)(nv < 8 ? nv : 8), nx = (24u * (uint32_t)nv + 15u) & ~15u;
+            for (uint32_t q = 0; q < e; q += 32) __builtin_prefetch(cvp + q);
+            __builtin_prefetch(cvp + nx);
+            __builtin_prefetch(cvp + nx + 32);
+        }
+    } else if (pf2) {                                     /* (bit 8: the first vertices' lines fetched during the key's work,
+                                                      the next tag's first lines too) */
+        uint32_t e = in->base + 3 * (uint32_t)(nv < 6 ? nv : 6);
+        for (uint32_t q = in->base; q < e; q += 2) __builtin_prefetch(PK_QW(in, q));
+        uint32_t nx = in->base + 3 * (uint32_t)nv;
+        __builtin_prefetch(PK_QW(in, nx));
+        __builtin_prefetch(PK_QW(in, nx + 2));
+    }
+    TrisRun r;
+    if (__builtin_expect(ff12_p1cbulk & 2, 0)) pkm_check_pre(prim, ctxt, nv);   /* (--p1cbulk 2: the memo's key, then compared) */
+    tris_key(&r, prim, ctxt, NULL, nv);            /* (rv_key, clamp_inside: TME + FST only; rv_cur stays 0) */
+    if (__builtin_expect(ff12_p1cbulk & 3, 0)) pkm_note(&r, prim, ctxt);
+    int ok = pk_emit(&r, prim, ctxt, in, ndraw_out, nv, type, ntri, gp, pf, pf2, nodirect);
+    if (__builtin_expect(ff12_p1cbulk & 3, 0)) pkm_end();
+    return ok;
+}
+/* --p1cbulk 1 (ff12_gpu.h): ff12_gpu_pk_run with the memo's key (pkm above); 0: not taken, nothing done */
+int ff12_gpu_pk_cont(uint32_t prim, int ctxt, const FF12PkIn *in, int *ndraw_out)
+{
+    int nv = in->nv, type = (int)(prim & 7), ntri = type == 3 ? nv / 3 : nv - 2, keq, tag;
+    if (ntri <= 0 || nv > 1024 || ff12_e4rings != 0 || (ff12_uicull && gs_ui_kick) || ff12_gsp_skipped(prim, gs_regs.tex0[ctxt]) ||
+        !pkm_can(prim, ctxt, &keq, &tag)) {
+        pkm_st[1]++;
+        return 0;
+    }
+    B2G_CEN(12);
+    int gp = ff12_gspath, pf = (gp & 4) != 0, pf2 = (gp & 8) != 0;
+    const uint8_t *cvp = in->cv;
+    if (cvp && (pf | pf2)) {                       /* (as ff12_gpu_pk_run) */
+        uint32_t e = 24u * (uint32_t)(nv < 8 ? nv : 8), nx = (24u * (uint32_t)nv + 15u) & ~15u;
+        for (uint32_t q = 0; q < e; q += 32) __builtin_prefetch(cvp + q);
+        __builtin_prefetch(cvp + nx);
+        __builtin_prefetch(cvp + nx + 32);
+    }
+    static int nodirect = -1;                      /* (as ff12_gpu_pk_run's) */
+    if (nodirect < 0) { const char *x = getenv("FF12_GPUIDX"); nodirect = getenv("FF12_TRISHIST") != NULL || (x && !strcmp(x, "0")); }
+    TrisRun r;
+    pkm_take(&r, nv, tag);
+    pkm_st[0]++;
+    int ok = pk_emit(&r, prim, ctxt, in, ndraw_out, nv, type, ntri, gp, pf, pf2, nodirect);
+    pkm_end();
+    return ok;
+}
+void ff12_gpu_pk_stats(uint64_t v[6]) { memcpy(v, pkm_st, sizeof pkm_st); }
 
 /* triangles in clip space, for the GPU to clip (a native render mode's triangles that cross the guard band: the PS2
    clipped them with VU1 code). Per vertex: x, y, z, w as the VU's transform made them (GS screen coordinates times

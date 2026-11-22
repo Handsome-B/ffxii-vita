@@ -181,6 +181,11 @@ static uint32_t rec_bytes(uint32_t nb) { return (64 + nb + 63) & ~63u; }
 typedef struct { uint32_t kind, a, nb, pad; uint64_t b, frame; } Item;   /* 32 bytes, then the data, 16-aligned */
 typedef struct { Rec *r; uint32_t used, pfto; } Bat;   /* (pfto: --ringpldw / --r1pldw, prepared up to this offset) */
 static Bat b1, b2;                                 /* the game's (ring 1), the VIF1 thread's (ring 2) */
+/* --p1cbulk 4 (batch 11 PK1b, ff12_gsq_path1 below): the open ring-2 batch's last R_P1C item, grown by the next packets */
+#define P1C_MULTI 16u
+#define P1C_MCAP 8192u
+static struct { Rec *r; Item *it; uint32_t end; } p1m;
+static uint64_t p1m_st[2];                         /* packets appended, items made */
 extern int ff12_gfxq_batch;                        /* --gfxbatch (pack_main.c) */
 static uint64_t bat_recs, bat_items;               /* (ring 1 and 2 together, for the log) */
 static uint32_t item_bytes(uint32_t nb) { return (uint32_t)((sizeof(Item) + nb + 15) & ~15u); }
@@ -229,6 +234,7 @@ static void bat_flush(Q *q, Bat *bt)
     bt->r = NULL;
     bt->used = 0;
     bat_recs++;
+    if (bt == &b2) p1m.it = NULL;                  /* (--p1cbulk 4: no item to grow in the next batch) */
 }
 /* an item's data space in the open batch (one opened if none); NULL: batches off or the item too large - it goes
    alone (the open batch published first) */
@@ -723,7 +729,10 @@ static void gs_do(uint32_t kind, uint32_t a, uint32_t nb, uint64_t b, uint64_t f
     case R_SWEEP: { GZ_SCOPE(rec_direct); gs_gif_sweep(d, (const uint64_t *)(const void *)(d + 112), (nb - 112) / 16); break; }
     case R_PATH1: { GZ_SCOPE(rec_path1); extern int gs_ui_kick, gs_hud; gs_ui_kick = (a & 8) ? 2 : (int)(a & 1); gs_hud = (int)(a >> 1) & 3;
                     gs_path1_kick(d, 0); gs_ui_kick = 0; gs_hud = 0; break; }   /* (a: bit 0 --uinative, 1 --hudcut's H) */
-    case R_P1C: { GZ_SCOPE(rec_path1); extern int gs_hud; gs_hud = (int)(a >> 1) & 3; gs_path1_kick_c(d, nb); gs_hud = 0; break; }
+    case R_P1C: { GZ_SCOPE(rec_path1); extern int gs_hud; gs_hud = (int)(a >> 1) & 3;
+                  if (a & P1C_MULTI) gs_path1_kick_cm(d, nb);   /* (--p1cbulk 4: several packets) */
+                  else gs_path1_kick_c(d, nb);
+                  gs_hud = 0; break; }
     case R_NVS: { GZ_SCOPE(rec_native); gs_native_vs(b, d, d + sizeof(BeNative), (int)a); break; }
     case R_NVS2: {                                 /* BeNative2, a vertices, then the indices (the rest) */
         GZ_SCOPE(rec_native);
@@ -1599,11 +1608,44 @@ FF12_HOT void ff12_gsq_gifref(int path, TmBuf *b, uint32_t off, uint32_t nq)
 
 /* a PATH1 packet: its GIF tags walked to the EOP in VU1 memory (wrapping at 1024 quadwords, as gs_path1_kick reads
    it), copied out from quadword 0 */
+/* --p1cbulk 4 (batch 11 PK1b): a compact PATH1 packet right after another in the open batch (that R_P1C item its last,
+   the same flags and source tag) is appended to that item (a | P1C_MULTI: several packets, each walked as its own -
+   gs_path1_kick_c per packet, the same calls in the same order as separate items), so g9's one-tag particle kicks
+   reach the GS thread as one item, not ~250 a vblank. Items up to P1C_MCAP bytes */
 FF12_HOT void ff12_gsq_path1(const uint8_t *vu1mem, uint32_t qw)
 {
     extern int ff12_vif1_ui_kick, ff12_vif1_hud;   /* (--uinative: a UI expander's kick; --hudcut: H's) */
     uint32_t n = 0, ra = (uint32_t)(ff12_vif1_ui_kick & 1) | (uint32_t)ff12_vif1_hud << 1 | (ff12_vif1_ui_kick == 2 ? 8u : 0u);   /* (bit 3: --hudfam3's) */
     if (!ff12_vif1_ui_kick && ff12_ring2_on() && gs_p1c_scan(vu1mem, qw, &n)) {   /* (--ring2: compact) */
+        extern int ff12_p1cbulk;
+        int one = 0;                               /* (--p1cbulk 4: a one-tag packet, its tag the EOP one) */
+        if (__builtin_expect(ff12_p1cbulk & 4, 0)) {
+            uint64_t t;
+            memcpy(&t, vu1mem + 16 * (qw & 0x3FF), 8);
+            uint32_t nl = (uint32_t)(t & 0x7FFF), nr = (uint32_t)(t >> 60) & 15;
+            if (!nr) nr = 16;
+            one = ((t >> 15) & 1) && ((t >> 58) & 3) == 0 && 1 + nl * nr == n;
+        }
+        if (one) {
+            Item *pi = p1m.it;                     /* (the batch's last item, made or grown here: append) */
+            if (pi && p1m.r == b2.r && b2.r && p1m.end == b2.used &&
+                (uint8_t *)pi + item_bytes(pi->nb) == (uint8_t *)(b2.r + 1) + b2.used && pi->kind == R_P1C && (pi->a & ~P1C_MULTI) == ra &&
+                pi->pad == GSRC() && pi->nb + 16 * n <= P1C_MCAP && b2.used - item_bytes(pi->nb) + item_bytes(pi->nb + 16 * n) <= B_CAP) {
+                uint8_t *o = (uint8_t *)(pi + 1) + pi->nb;
+                uint32_t nb;
+                if (ff12_ring2 & 8) {
+                    static uint8_t stage[16 * 1024] __attribute__((aligned(64)));
+                    nb = gs_p1c_pack(vu1mem, qw, n, stage);
+                    memcpy(o, stage, nb);
+                } else nb = gs_p1c_pack(vu1mem, qw, n, o);
+                b2.used += item_bytes(pi->nb + nb) - item_bytes(pi->nb);
+                pi->nb += nb;
+                pi->a |= P1C_MULTI;
+                p1m.end = b2.used;
+                p1m_st[0]++;
+                return;
+            }
+        }
         uint8_t *o = bat_item(&q2, &b2, R_P1C, ra, 16 * n, 0, 0);
         if (o) {
             uint32_t nb;
@@ -1617,6 +1659,15 @@ FF12_HOT void ff12_gsq_path1(const uint8_t *vu1mem, uint32_t qw)
             Item *it = (Item *)(void *)o - 1;      /* (the open batch's last item: shrunk to what was written) */
             b2.used -= item_bytes(16 * n) - item_bytes(nb);
             it->nb = nb;
+            if (one) {                             /* (--p1cbulk 4) */
+                p1m.r = b2.r; p1m.it = it; p1m.end = b2.used; p1m_st[1]++;
+                static uint64_t said;
+                if (hle_frame >= said + 600) {
+                    said = hle_frame;
+                    LOG("P1CMERGE f%llu: one-tag packets appended to the item before %llu, items begun %llu\n",
+                        (unsigned long long)hle_frame, (unsigned long long)p1m_st[0], (unsigned long long)p1m_st[1]);
+                }
+            } else p1m.it = NULL;
             return;
         }
         Rec *r = q_reserve(&q2, rec_bytes(16 * 1024));

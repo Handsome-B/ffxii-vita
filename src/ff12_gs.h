@@ -75,6 +75,7 @@ int ff12_ring2_on(void);
 int gs_p1c_scan(const uint8_t *vu1mem, uint32_t qw, uint32_t *n);
 uint32_t gs_p1c_pack(const uint8_t *vu1mem, uint32_t qw, uint32_t n, uint8_t *o);
 void gs_path1_kick_c(const uint8_t *s, uint32_t nb);
+void gs_path1_kick_cm(const uint8_t *s, uint32_t nb);   /* (--p1cbulk 4: several such packets, one after another) */
 /* --uinative (ff12_gs.c): CLUT loads of the UI expanders' packets owed by name; GS-side work other than those packets
    settles them first (every GS-side entry: GIF, PATH1, native draws, B2 / cenv records, the vblank block, stores, CPU
    reads of GS memory) */
