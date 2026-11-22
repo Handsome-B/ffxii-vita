@@ -108,6 +108,8 @@ static void b3f_tick_(void)                        /* (--b3fwin: the window's st
 #endif
 /* batch 11 PK (lane PK, b11pk): --p1cbulk N (default 0; see path1_kick_c): bit 16 the P1C census (PK0, debug) */
 int ff12_p1cbulk = -1;
+int ff12_fxbox = -1;                               /* batch 11 EB (b11eb): --fxbox N (ff12_e4rec.h) */
+uint64_t ff12_fxbox_gs[4];
 static const struct { const char *name, *env; int *v; int def; } b1c_sw[] = {
     {"--pendix", "FF12_PENDIX", &ff12_pendix, B1C_D(PENDIX)},     {"--clutrep", "FF12_CLUTREP", &ff12_clutrep, B1C_D(CLUTREP)},
     {"--kickfast", "FF12_KICKFAST", &ff12_kickfast, 0}, {"--gifjt", "FF12_GIFJT", &ff12_gifjt, B1C_D(GIFJT)},
@@ -119,6 +121,7 @@ static const struct { const char *name, *env; int *v; int def; } b1c_sw[] = {
     {"--owebits", "FF12_OWEBITS", &ff12_owebits, 0},       {"--tmsegs", "FF12_TMSEGS", &ff12_tmsegs, 0},
     {"--tmpart", "FF12_TMPART", &ff12_tmpart, B1C_D(TMPART)},
     {"--p1cbulk", "FF12_P1CBULK", &ff12_p1cbulk, B1C_D(P1CBULK)},
+    {"--fxbox", "FF12_FXBOX", &ff12_fxbox, 0},
 };
 int ff12_b1c_arg(const char *a, const char *v)
 {
@@ -4866,14 +4869,61 @@ static const GsVertex *e4g_sv[E4G_S];
 static const uint8_t *e4g_sa[E4G_S];
 static int e4g_snv[E4G_S], e4g_ns, e4g_nv, e4g_ctxt;
 static uint32_t e4g_prim;
+/* --fxbox 2 (ff12_e4rec.h): the queued strips' sources; e4g_lz: GS vertices not made yet (strips e4g_lz0..e4g_ns-1) */
+static E4RStrip e4g_rs[E4G_S];
+static int e4g_lz;
+const E4RStrip *ff12_e4_rs;
+void (*ff12_e4_mat)(void);
+/* one strip's GS vertices and ADC flags from its record vertices (gs_e4_rec's conversion; *fogp: FOG in and out) */
+static inline void e4g_conv(GsVertex *g, uint8_t *ad, const E4RVtx *vx, const E4RVtxT *vt, int nv, int32_t ox, int32_t oy,
+                            uint32_t s0, uint32_t t0, uint32_t qr, uint16_t uu, uint16_t uv, uint64_t *fogp)
+{
+    uint64_t fog = *fogp;
+    for (int i = 0; i < nv; i++) {
+        E4RVtx wt;
+        const E4RVtx *w = &vx[i];
+        GsVertex *o = &g[i];
+        if (vt) {
+            wt.xy = vt[i].xy; wt.z = vt[i].z; wt.rgba = vt[i].rgba; wt.fl = vt[i].fl; w = &wt;
+            o->s = vt[i].s; o->t = vt[i].t; o->q = vt[i].q;
+        } else {
+        memcpy(&o->s, &s0, 4); memcpy(&o->t, &t0, 4); memcpy(&o->q, &qr, 4);
+        }
+        o->r = (uint8_t)w->rgba; o->g = (uint8_t)(w->rgba >> 8); o->b = (uint8_t)(w->rgba >> 16); o->a = (uint8_t)(w->rgba >> 24);
+        o->u = uu; o->v = uv;
+        if (w->fl & 2) fog = (w->fl >> 8) & 0xFF;
+        o->f = (uint8_t)fog;
+        o->x = (int32_t)(w->xy & 0xFFFF) - ox;
+        o->y = (int32_t)(w->xy >> 16) - oy;
+        o->z = w->z;
+        ad[i] = (uint8_t)(w->fl & 1);
+    }
+    *fogp = fog;
+}
+static void e4g_mat(void)                          /* (--fxbox 2: the GS vertices of the queued strips, once) */
+{
+    if (!e4g_lz) return;
+    for (int s = 0; s < e4g_ns; s++) {
+        const E4RStrip *r = &e4g_rs[s];
+        uint64_t fog = r->fog;
+        e4g_conv((GsVertex *)e4g_sv[s], &e4g_adc[e4g_sv[s] - e4g_v], (const E4RVtx *)r->v, NULL, e4g_snv[s], r->ox, r->oy,
+                 r->s0, r->t0, r->qr, r->uu, r->uv, &fog);
+    }
+    e4g_lz = 0;
+}
 static void e4g_draw(void)
 {
     if (!e4g_ns) return;
     if (__builtin_expect(ff12_p2cnt, 0)) { ff12_p2[P2_E4_NGRP]++; ff12_p2[P2_E4_STRIPS] += (uint64_t)e4g_ns; }   /* (P2) */
+    if (ff12_fxbox & 16) ff12_fxbox_gs[1]++;      /* (--fxbox census) */
     if (ff12_gpu_on) {
         PZ_SCOPE(gsdraw);
+        if (e4g_lz) { ff12_e4_rs = e4g_rs; ff12_e4_mat = e4g_mat; }
         ff12_gpu_e4(e4g_prim, e4g_ctxt, e4g_ns, e4g_sv, e4g_snv, e4g_sa);
+        ff12_e4_rs = NULL;
+        e4g_lz = 0;
     } else {
+        e4g_mat();
         uint32_t type = e4g_prim & 7;
         for (int s = 0; s < e4g_ns; s++) {
             const GsVertex *v = e4g_sv[s];
@@ -4901,6 +4951,9 @@ void gs_e4_rec(const void *rec)
 {
     gs_b3_rec++;                                   /* (--usk1chk) */
     GS_UI_SETTLE();
+    (void)B1C();                                   /* (--fxbox resolved) */
+    const int fxcen = ff12_fxbox & 16, fxlz = (ff12_fxbox & 3) == 3 && ff12_gpu_on;
+    if (fxcen) ff12_fxbox_gs[0]++;
     const E4RHdr *h = (const E4RHdr *)rec;
     const uint8_t *p = (const uint8_t *)rec + sizeof *h, *end = (const uint8_t *)rec + h->nb;
     for (uint32_t it = 0; it < h->nitem && p + sizeof(E4RItem) <= end; it++) {
@@ -4909,6 +4962,11 @@ void gs_e4_rec(const void *rec)
         if (x->type == E4R_AD) {
             const uint64_t *pr = (const uint64_t *)p;
             p += 16u * x->n;
+            if (fxcen) {                           /* (census: A+D items, those writing more than ALPHA_1 / TEST_1) */
+                int oth = 0;
+                for (int j = 0; j < x->n; j++) oth |= pr[2 * j] != 0x42 && pr[2 * j] != 0x47;
+                ff12_fxbox_gs[2]++; ff12_fxbox_gs[3] += (uint64_t)oth;
+            }
             int same = 1;
             for (int j = 0; j < x->n && same; j++) same = e4g_same(pr[2 * j], pr[2 * j + 1]);
             if (!same) {
@@ -4945,27 +5003,48 @@ void gs_e4_rec(const void *rec)
         uint64_t fog = gs_regs.fog;
         GsVertex *g = &e4g_v[e4g_nv];
         uint8_t *ad = &e4g_adc[e4g_nv];
-        for (int i = 0; i < nv; i++) {
-            E4RVtx wt;
-            const E4RVtx *w = &vx[i];
-            GsVertex *o = &g[i];
-            if (vt) {
-                wt.xy = vt[i].xy; wt.z = vt[i].z; wt.rgba = vt[i].rgba; wt.fl = vt[i].fl; w = &wt;
-                o->s = vt[i].s; o->t = vt[i].t; o->q = vt[i].q;
-            } else {
-            memcpy(&o->s, &s0, 4); memcpy(&o->t, &t0, 4); memcpy(&o->q, &qr, 4);
-            }
-            o->r = (uint8_t)w->rgba; o->g = (uint8_t)(w->rgba >> 8); o->b = (uint8_t)(w->rgba >> 16); o->a = (uint8_t)(w->rgba >> 24);
-            o->u = uu; o->v = uv;
-            if (w->fl & 2) fog = (w->fl >> 8) & 0xFF;
-            o->f = (uint8_t)fog;
-            o->x = (int32_t)(w->xy & 0xFFFF) - ox;
-            o->y = (int32_t)(w->xy >> 16) - oy;
-            o->z = w->z;
-            ad[i] = (uint8_t)(w->fl & 1);
-        }
-        gs_stats[1]++;
         int ntri = type == 3 ? nv / 3 : nv - 2;
+        /* --fxbox 2: a plain strip that is queued keeps its record vertices; its GS vertices wait (e4g_mat) */
+        int lazy = fxlz && !vt && ntri > 0 && (e4g_lz || !e4g_ns);
+        if (lazy && !dl_on()) {
+            E4RStrip *rs = &e4g_rs[e4g_ns];
+            rs->v = vx; rs->ox = ox; rs->oy = oy; rs->s0 = s0; rs->t0 = t0; rs->qr = qr; rs->uu = uu; rs->uv = uv;
+            rs->fog = (uint8_t)fog; rs->adc = x->adc != 0;
+            uint32_t na = 0;
+            for (int i = 0; i < nv; i++) {         /* (FOG as the strip leaves it; the triangles ADC drops) */
+                uint32_t fl = vx[i].fl;
+                if (fl & 2) fog = (fl >> 8) & 0xFF;
+                if (x->adc && (type == 3 ? i % 3 == 2 : i >= 2)) na += fl & 1;
+            }
+            gs_stats[0] += (uint64_t)ntri - na;
+            gs_stats[1]++;
+            dl_draw(attr | type, ctxt, g, nv, ntri);   /* (dl off: it reads no vertex) */
+            e4g_sv[e4g_ns] = g; e4g_snv[e4g_ns] = nv; e4g_sa[e4g_ns] = x->adc ? ad : NULL;
+            e4g_ns++;
+            e4g_nv += nv;
+            e4g_prim = attr | type; e4g_ctxt = ctxt;
+            e4g_lz = 1;
+            /* the queue as below, from the vertices it keeps (made one by one: the same values) */
+            int k0 = type == 3 ? nv - nv % 3 : nv < 3 ? 0 : -1;
+            uint8_t adt;
+            if (k0 >= 0) {
+                vn = nv - k0;
+                for (int i = 0; i < vn; i++) { uint64_t f0 = rs->fog; for (int j = 0; j < k0 + i; j++) if (vx[j].fl & 2) f0 = (vx[j].fl >> 8) & 0xFF;
+                                               e4g_conv(&vq[i], &adt, &vx[k0 + i], NULL, 1, ox, oy, s0, t0, qr, uu, uv, &f0); }
+            } else {
+                int ia = type == 5 ? 0 : nv - 2;
+                uint64_t f0 = rs->fog;
+                for (int j = 0; j < ia; j++) if (vx[j].fl & 2) f0 = (vx[j].fl >> 8) & 0xFF;
+                e4g_conv(&vq[0], &adt, &vx[ia], NULL, 1, ox, oy, s0, t0, qr, uu, uv, &f0);
+                f0 = rs->fog;
+                for (int j = 0; j < nv - 1; j++) if (vx[j].fl & 2) f0 = (vx[j].fl >> 8) & 0xFF;
+                e4g_conv(&vq[1], &adt, &vx[nv - 1], NULL, 1, ox, oy, s0, t0, qr, uu, uv, &f0);
+                vn = 2;
+            }
+        } else {
+        if (e4g_lz) e4g_mat();                     /* (--fxbox 2: a strip of the other kind joins: all made now) */
+        e4g_conv(g, ad, vx, vt, nv, ox, oy, s0, t0, qr, uu, uv, &fog);
+        gs_stats[1]++;
         if (ntri > 0) {
             dl_draw(attr | type, ctxt, g, nv, ntri);
             e4g_sv[e4g_ns] = g; e4g_snv[e4g_ns] = nv; e4g_sa[e4g_ns] = x->adc ? ad : NULL;
@@ -4984,6 +5063,7 @@ void gs_e4_rec(const void *rec)
             vq[0] = type == 5 ? g[0] : g[nv - 2];
             vq[1] = g[nv - 1];
             vn = 2;
+        }
         }
         E4RVtx lt;
         const E4RVtx *l = &vx[nv - 1];

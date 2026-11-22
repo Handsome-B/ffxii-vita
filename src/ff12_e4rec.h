@@ -47,6 +47,18 @@ int ff12_v1rec_unit(uint64_t unit);                /* the VIF1 side: 1 = this un
 int ff12_v1rec_kick(const uint8_t *data, uint32_t qw);   /* 1 = taken into the open record */
 void ff12_v1rec_end(void);                         /* the program's call ended: the open record to the GS side */
 
+/* --fxbox N (batch 11 lane EB; ff12_gs.c's switch table, default 0): bit 1 E4's fast passes leaner (ff12_gpu.c
+   ff12_gpu_e4: key by registers, the strips by index from the back-end's memory); bit 16 census (FXBOX line, sub-zones) */
+extern int ff12_fxbox;
+extern uint64_t ff12_fxbox_gs[4];
+/* --fxbox 2 (EB1b, with 1): a strip's GS vertices made only when a path needs them - ff12_gpu_e4's fast pass converts
+   the record's vertices straight to the back-end's (one conversion, not two). While ff12_gpu_e4 runs from gs_e4_rec in
+   this mode ff12_e4_rs[s] describes strip s (its E4RVtx and the registers its GsVertex conversion reads) and
+   ff12_e4_mat() fills the GsVertex / ADC arrays the call was given (once); otherwise ff12_e4_rs is NULL */
+typedef struct { const void *v; int32_t ox, oy; uint32_t s0, t0, qr; uint16_t uu, uv; uint8_t fog, adc; } E4RStrip;
+extern const E4RStrip *ff12_e4_rs;
+extern void (*ff12_e4_mat)(void);                  /* (census: records, groups, A+D items, of them with other registers) */
+
 /* the GS side */
 void gs_e4_rec(const void *rec);                   /* ff12_gs.c */
 void ff12_gpu_e4(uint32_t prim, int ctxt, int ns, const GsVertex *const *sv, const int *snv, const uint8_t *const *sadc);   /* ff12_gpu.c */

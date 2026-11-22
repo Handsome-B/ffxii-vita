@@ -7165,10 +7165,14 @@ int ff12_gpu_dstencil_on(void)
 /* --e4rec (ff12_e4rec.h, ff12_gpu_e4 below): per E4 state (1 mark, 2 unmark, 3 darken) the BeDraw a full flush of a
    batch of that state made, its key, target and the GS-side event count then (valid while ff12_gs_ev is unchanged:
    no GS-side work since but B2 / E4 records, as B2's fast flush) */
-typedef struct { int ok; uint32_t ev; Key key; BeDraw d; Rt *r; } E4C;
+/* --fxbox 1 (batch 11 EB1): the GS registers key_of reads for an E4 pass (TME is never set in E4's states), kept with
+   the BeDraw: the same registers give the same key, so the fast path's key build and compare are skipped */
+typedef struct { uint64_t frame, zbuf, test, alpha, scissor, fba, pabe, colclamp, fogcol; uint32_t pb; int ctxt; } E4Raw;
+typedef struct { int ok; uint32_t ev; Key key; BeDraw d; Rt *r; E4Raw raw; } E4C;
 static E4C e4c[4];
 static int e4_cap;                                 /* the next flush is E4's of this state: keep its BeDraw */
 static Key e4_capk;                                /* (its key, as ff12_gpu_e4 made it) */
+static E4Raw e4_capraw;                            /* (--fxbox: the registers it was made from) */
 static uint64_t e4r_gst[12];                         /* groups drawn fast, groups by the full path, groups in another state,
                                                       triangles fast, BeDraws kept, refused (why: 5 no target / guard /
                                                       DOF / runs ..., 6 key), stencil passes (--e4rec 2), fast refusals: 8
@@ -9001,7 +9005,7 @@ void ff12_gpu_flush(void)
         if (c->ok && memcmp(k, &e4_capk, sizeof *k)) { c->ok = 0; e4r_gst[6]++; }
         else if (!c->ok) e4r_gst[5]++;
         else e4r_gst[4]++;
-        c->ev = ff12_gs_ev; c->key = *k; c->d = d; c->r = r;
+        c->ev = ff12_gs_ev; c->key = *k; c->d = d; c->r = r; c->raw = e4_capraw;
         e4_cap = 0;
     }
     if (b2q && native) {                           /* B2's fast flush: this BeDraw for the next B2 batch with this key */
@@ -12625,6 +12629,150 @@ static int e4p_add(int cls, const Key *k, Vtx *tv, int n, float x0, float y0, fl
     return 1;
 }
 
+/* --fxbox (batch 11 lane EB, ff12_e4rec.h): bit 1 (EB1) E4's fast passes leaner - the key build and compare skipped
+   when the GS registers it reads are the ones the kept BeDraw's key was made from (E4Raw); the strips' vertices
+   converted once each and drawn by index from the back-end's own memory (be_batch_mem / be_draw_batch: no staging
+   triangle list, no copy), the kept BeDraw used in place. The same triangles in the same order with the same vertex
+   values: exact. A flat (IIP 0) strip whose vertices' colours differ takes the triangle-list path as before.
+   Bit 4 (with 1): the strips drawn as the triangle list the list path makes (written in place: no staging copy) instead
+   of by index - the GPU gets the very same vertex stream as before.
+   Bit 8 (with 1): that triangle list handed to be_draw (copied by the back-end, as the list path does: the same call).
+   Bit 16 (EB0, census): counters (FXBOX line with the GPU stats) and --gsprof / --rtprof sub-zones of the fast pass
+   (fx_key, fx_cvt, fx_mark) */
+#define E4FX_V 4096
+static uint64_t fxc[16];                           /* fast passes, raw-register key hits, indexed draws, flat strips with
+                                                      several colours (list path), strips, vertices in, indices out,
+                                                      calls, full, other state, room refused, records (gs side) ... */
+static inline void e4_raw_of(E4Raw *w, uint32_t prim, int ctxt)
+{
+    w->frame = gs_regs.frame[ctxt]; w->zbuf = gs_regs.zbuf[ctxt]; w->test = gs_regs.test[ctxt];
+    w->alpha = gs_regs.alpha[ctxt]; w->scissor = gs_regs.scissor[ctxt]; w->fba = gs_regs.fba[ctxt];
+    w->pabe = gs_regs.pabe; w->colclamp = gs_regs.colclamp; w->fogcol = gs_regs.fogcol;
+    w->pb = prim & (16 | 32 | 64 | 256); w->ctxt = ctxt;
+}
+static inline int e4_raw_eq(const E4Raw *w, uint32_t prim, int ctxt)
+{
+    return w->ctxt == ctxt && w->pb == (prim & (16 | 32 | 64 | 256)) && w->alpha == gs_regs.alpha[ctxt] &&
+           w->test == gs_regs.test[ctxt] && w->frame == gs_regs.frame[ctxt] && w->zbuf == gs_regs.zbuf[ctxt] &&
+           w->scissor == gs_regs.scissor[ctxt] && w->fba == gs_regs.fba[ctxt] && w->pabe == gs_regs.pabe &&
+           w->colclamp == gs_regs.colclamp && w->fogcol == gs_regs.fogcol;
+}
+#define FXZ(name) static int fxz_##name = -1; int fxp_##name = fxcen && ff12_gz_on ? ff12_gz_enter(&fxz_##name, #name) : -1
+#define FXZ_END(name) do { if (fxp_##name != -1) { ff12_gz_end(&fxp_##name); fxp_##name = -1; } } while (0)
+/* --fxbox 1: the fast pass's triangles from the strips - each vertex converted once into cv (cached memory), indices
+   for the triangles drawn (ADC's left out, at most 4096 triangles and strips of at most 1024 vertices, as the list
+   path), their box; 0: a flat strip with several colours (the list path then) */
+static Vtx fx_cv[E4FX_V];
+static uint16_t fx_ix[3 * 4096];
+/* a strip's triangles as indices (base + its vertex numbers; ADC's left out; at most 4096 triangles in all, as the list
+   path) and the box of the vertices they use (b: x0 y0 x1 y1, widened): min / max over that set, as over the triangles'
+   corners - when nothing is left out, the strip's first vertices themselves */
+static uint8_t fx_ad[1024], fx_used[1024];
+static inline void e4_fx_tris(const Vtx *cv, int m, int ntri, int type, const uint8_t *adc, int base, int *pn, float b[4])
+{
+    int n = *pn, lim = type == 3 ? 3 * ntri : m, full = n + 3 * ntri <= 3 * 4096;
+    if (adc && full) for (int t = 0; t < ntri && full; t++) full = !adc[type == 3 ? 3 * t + 2 : t + 2];
+    if (!full) memset(fx_used, 0, (size_t)lim);
+    for (int t = 0; t < ntri && n + 3 <= 3 * 4096; t++) {
+        int ia = type == 3 ? 3 * t : type == 5 ? 0 : t, ib = type == 3 ? 3 * t + 1 : t + 1, ic = ib + 1;
+        if (adc && adc[ic]) continue;
+        fx_ix[n] = (uint16_t)(base + ia); fx_ix[n + 1] = (uint16_t)(base + ib); fx_ix[n + 2] = (uint16_t)(base + ic);
+        if (!full) fx_used[ia] = fx_used[ib] = fx_used[ic] = 1;
+        n += 3;
+    }
+    for (int i = 0; i < lim; i++) {
+        if (!full && !fx_used[i]) continue;
+        const Vtx *o = &cv[i];
+        if (o->x < b[0]) b[0] = o->x;
+        if (o->x > b[2]) b[2] = o->x;
+        if (o->y < b[1]) b[1] = o->y;
+        if (o->y > b[3]) b[3] = o->y;
+    }
+    *pn = n;
+}
+static int e4_fx_build(uint32_t prim, int zpsm, int ns, const GsVertex *const *sv, const int *snv, const uint8_t *const *sadc,
+                       int *pnv, int *pni, float bb[4])
+{
+    int iip = (prim & 8) != 0, type = (int)(prim & 7), nv = 0, n = 0;
+    float bx[4] = {1e9f, 1e9f, -1e9f, -1e9f};
+    if (!iip)
+        for (int s = 0; s < ns; s++) {
+            const GsVertex *v = sv[s];
+            uint32_t c0;
+            memcpy(&c0, &v[0].r, 4);
+            for (int i = 1; i < snv[s]; i++) { uint32_t c; memcpy(&c, &v[i].r, 4); if (c != c0) return 0; }
+        }
+    for (int s = 0; s < ns; s++) {
+        const GsVertex *v = sv[s];
+        const uint8_t *adc = sadc[s];
+        int m = snv[s], ntri = type == 3 ? m / 3 : m - 2;
+        if (ntri <= 0 || m > 1024) continue;
+        if (nv + m > E4FX_V) return 0;
+        Vtx *cv = &fx_cv[nv];
+        for (int i = 0; i < m; i++) {
+            const GsVertex *x = &v[i];
+            Vtx *o = &cv[i];
+            o->x = x->x / 16.0f + (0.5f - 1.0f / 64.0f);
+            o->y = x->y / 16.0f + (0.5f - 1.0f / 64.0f);
+            o->z = zf(x->z, zpsm);
+            o->c[0] = x->r; o->c[1] = x->g; o->c[2] = x->b; o->c[3] = x->a;
+            o->s = x->s; o->t = x->t; o->q = x->q;
+            o->w = 1.0f;
+        }
+        e4_fx_tris(cv, m, ntri, type, adc, nv, &n, bx);
+        nv += m;
+    }
+    *pnv = nv; *pni = n;
+    bb[0] = bx[0]; bb[1] = bx[1]; bb[2] = bx[2]; bb[3] = bx[3];
+    return 1;
+}
+
+/* --fxbox 2: e4_fx_build from the record's vertices (ff12_e4_rs) - the values gs_e4_rec's GsVertex conversion and the
+   list path's Vtx conversion give, in one step */
+static int e4_fx_build_raw(uint32_t prim, int zpsm, int ns, const E4RStrip *rs, const int *snv, int *pnv, int *pni, float bb[4])
+{
+    int iip = (prim & 8) != 0, type = (int)(prim & 7), nv = 0, n = 0;
+    float bx[4] = {1e9f, 1e9f, -1e9f, -1e9f};
+    if (!iip)
+        for (int s = 0; s < ns; s++) {
+            const E4RVtx *v = (const E4RVtx *)rs[s].v;
+            for (int i = 1; i < snv[s]; i++) if (v[i].rgba != v[0].rgba) return 0;
+        }
+    for (int s = 0; s < ns; s++) {
+        const E4RStrip *r = &rs[s];
+        const E4RVtx *v = (const E4RVtx *)r->v;
+        int m = snv[s], ntri = type == 3 ? m / 3 : m - 2;
+        if (ntri <= 0 || m > 1024) continue;
+        if (nv + m > E4FX_V) return 0;
+        Vtx *cv = &fx_cv[nv];
+        float fs, ft, fq;
+        memcpy(&fs, &r->s0, 4); memcpy(&ft, &r->t0, 4); memcpy(&fq, &r->qr, 4);
+        for (int i = 0; i < m; i++) {
+            const E4RVtx *w = &v[i];
+            Vtx *o = &cv[i];
+            int32_t gx = (int32_t)(w->xy & 0xFFFF) - r->ox, gy = (int32_t)(w->xy >> 16) - r->oy;
+            o->x = gx / 16.0f + (0.5f - 1.0f / 64.0f);
+            o->y = gy / 16.0f + (0.5f - 1.0f / 64.0f);
+            o->z = zf(w->z, zpsm);
+            memcpy(o->c, &w->rgba, 4);
+            o->s = fs; o->t = ft; o->q = fq;
+            o->w = 1.0f;
+        }
+        uint8_t *adc = NULL;
+        if (r->adc) { adc = fx_ad; for (int i = 0; i < m; i++) fx_ad[i] = (uint8_t)(v[i].fl & 1); }
+        e4_fx_tris(cv, m, ntri, type, adc, nv, &n, bx);
+        nv += m;
+    }
+    *pnv = nv; *pni = n;
+    bb[0] = bx[0]; bb[1] = bx[1]; bb[2] = bx[2]; bb[3] = bx[3];
+    return 1;
+}
+static inline void e4_gv0(GsVertex *g, const E4RStrip *r)   /* (the colour e4_class reads, from strip r's first vertex) */
+{
+    uint32_t c = ((const E4RVtx *)r->v)[0].rgba;
+    g->r = (uint8_t)c; g->g = (uint8_t)(c >> 8); g->b = (uint8_t)(c >> 16); g->a = (uint8_t)(c >> 24);
+}
+
 /* --e4rec (ff12_e4rec.h): strips of one PRIM and one state from an E4 record (gs_e4_rec). In one of E4's three states
    (e4_class) with a kept BeDraw for it (e4c: the same key, no GS-side work since, as B2's fast flush) the triangles are
    drawn here at once: the queued batch first (it is older), then one back-end draw of the strips' triangles with the
@@ -12632,35 +12780,74 @@ static int e4p_add(int cls, const Key *k, Vtx *tv, int n, float x0, float y0, fl
    intake, the key's lookups or the target / depth buffer / blend / test set-up. Otherwise (the first pass of a state
    after other GS work, another state) the strips go through ff12_gpu_tris as any GS-model run, and for an E4 state the
    batch is flushed at once with its BeDraw kept (e4_cap). */
+static void e4_fx_after(Rt *r, const Key *kp, const float bb[4], int n, int fxcen);
 void ff12_gpu_e4(uint32_t prim, int ctxt, int ns, const GsVertex *const *sv, const int *snv, const uint8_t *const *sadc)
 {
+    const E4RStrip *rs = ff12_e4_rs;               /* (--fxbox 2: GS vertices not made yet) */
+    int lz = rs != NULL;
+    ff12_e4_rs = NULL;
+#define E4MAT() do { if (lz) { ff12_e4_mat(); lz = 0; } } while (0)
+    if (lz && !(ff12_fxbox > 0 && (ff12_fxbox & 1) && ff12_e4rec != 3)) E4MAT();
     if (ns <= 0 || ff12_gsp_skipped(prim, gs_regs.tex0[ctxt])) return;   /* (--gspskip) */
     if (ff12_e4rings < 0) { const char *e = getenv("FF12_E4RINGS"); ff12_e4rings = e ? atoi(e) : FF12_DEF_E4RINGS; }
-    int cls = ff12_e4rings == 0 && !(prim & 16) ? e4_class(prim, ctxt, sv[0], snv[0]) : 0;
-    for (int s = 1; s < ns && cls; s++) if (e4_class(prim, ctxt, sv[s], snv[s]) != cls) cls = 0;
+    int cls = 0;
+    if (ff12_e4rings == 0 && !(prim & 16)) {
+        if (lz) {
+            GsVertex g0;
+            e4_gv0(&g0, &rs[0]);
+            cls = e4_class(prim, ctxt, &g0, snv[0]);
+            for (int s = 1; s < ns && cls; s++) { e4_gv0(&g0, &rs[s]); if (e4_class(prim, ctxt, &g0, snv[s]) != cls) cls = 0; }
+        } else {
+            cls = e4_class(prim, ctxt, sv[0], snv[0]);
+            for (int s = 1; s < ns && cls; s++) if (e4_class(prim, ctxt, sv[s], snv[s]) != cls) cls = 0;
+        }
+    }
     e4p_draw_if(cls);                              /* (--e4rec 3: the pending draw first unless this joins it) */
+    if (!cls) E4MAT();
     if (!cls) {                                    /* (another state: as any GS-model run) */
         e4r_gst[2]++;
+        if (ff12_fxbox > 0 && (ff12_fxbox & 16)) fxc[9]++;
         for (int s = 0; s < ns; s++) ff12_gpu_tris(prim, ctxt, sv[s], snv[s], sadc[s]);
         return;
     }
+    const int fx = ff12_fxbox > 0 && (ff12_fxbox & 1), fxcen = ff12_fxbox > 0 && (ff12_fxbox & 16);
+    if (fxcen) { fxc[7]++; for (int s = 0; s < ns; s++) { fxc[4]++; fxc[5] += (uint64_t)snv[s]; } }
     Key k;
+    const Key *kp = &k;                            /* (--fxbox 1: the kept key when the registers are its own) */
+    E4C *c = &e4c[cls];
+    int why;
+    FXZ(fx_key);
+    if (fx) {                                      /* (key_of / key_norm read registers only: after the c3 calls, as before) */
+        if (c3_nseg && !c3_in) c3_before(gs_regs.frame[ctxt], 0);   /* (as key_cur) */
+        if (ff12_c3 == 2) c3b_note(gs_regs.frame[ctxt]);
+        int guard = (gcl_n && gcl_rt == c->r) || c3_nseg || (ncpy_live && !b2cpy_on()) || dof_valid ||
+                    (gs_dofchk > 0 && gs_dofchk_live);
+        if (c->ok && c->ev == ff12_gs_ev && !guard && e4_raw_eq(&c->raw, prim, ctxt)) { kp = &c->key; why = 0; fxc[1]++; }
+        else {
+            key_of(&k, prim, ctxt);
+            if (keynorm_on()) key_norm(&k);
+            why = !c->ok ? 8 : c->ev != ff12_gs_ev ? 8 : memcmp(&k, &c->key, sizeof k) ? 9 : guard ? 10 : 0;
+        }
+    } else {
     key_of(&k, prim, ctxt);
     if (keynorm_on()) key_norm(&k);
     if (c3_nseg && !c3_in) c3_before(gs_regs.frame[ctxt], 0);   /* (as key_cur) */
     if (ff12_c3 == 2) c3b_note(gs_regs.frame[ctxt]);
-    E4C *c = &e4c[cls];
-    int why = !c->ok ? 8 : c->ev != ff12_gs_ev ? 8 : memcmp(&k, &c->key, sizeof k) ? 9 :
+    why = !c->ok ? 8 : c->ev != ff12_gs_ev ? 8 : memcmp(&k, &c->key, sizeof k) ? 9 :
               (gcl_n && gcl_rt == c->r) || c3_nseg || (ncpy_live && !b2cpy_on()) || dof_valid ||
               (gs_dofchk > 0 && gs_dofchk_live) ? 10 : 0;
-    if (why) {                                     /* the full path, its BeDraw kept */
+    }
+    FXZ_END(fx_key);
+    if (why) {
+        E4MAT();
+        if (fxcen) fxc[8]++;                                     /* the full path, its BeDraw kept */
         e4p_draw();
         e4r_gst[1]++;
         e4r_gst[why]++;
         uint32_t ev0 = ff12_gs_ev;
         for (int s = 0; s < ns; s++) ff12_gpu_tris(prim, ctxt, sv[s], snv[s], sadc[s]);
         if (nbv && !nnv && bkey_ok && !memcmp(&bkey, &k, sizeof k)) {
-            e4_cap = cls; e4_capk = k;
+            e4_cap = cls; e4_capk = k; e4_raw_of(&e4_capraw, prim, ctxt);
             fr_cur = FR_KEY;
             ff12_gpu_flush();
             e4_cap = 0;
@@ -12670,10 +12857,50 @@ void ff12_gpu_e4(uint32_t prim, int ctxt, int ns, const GsVertex *const *sv, con
         return;
     }
     if (nbv || nnv) { fr_cur = FR_KEY; ff12_gpu_flush(); }   /* (the queued batch: before these) */
+    if (fxcen) fxc[0]++;
+    if (fx && !(ff12_e4rec == 3 && c->d.sten)) {   /* --fxbox 1: by index from the back-end's memory (not with --e4rec 3's
+                                                      merged draws: they take the triangle list) */
+        int fnv = 0, fni = 0;
+        float bb[4];
+        FXZ(fx_cvt);
+        int zp = (int)((kp->zbuf >> 24) & 15) | 0x30;
+        int ok = lz ? e4_fx_build_raw(prim, zp, ns, rs, snv, &fnv, &fni, bb) : e4_fx_build(prim, zp, ns, sv, snv, sadc, &fnv, &fni, bb);
+        FXZ_END(fx_cvt);
+        if (fxcen && lz) fxc[11]++;
+        if (ok && !fni) return;                    /* (nothing drawn: nothing to do, as gpu_tris_) */
+        if (ok) {
+            e4p_draw();
+            PZ_SCOPE(gpu);
+            lz_pre(&c->d);
+            if (ff12_gsp_act) ff12_gsp_dtag = gsp_btag_now();
+            if (ff12_fxbox & 8) {                  /* (--fxbox 8: that triangle list through be_draw, as the list path) */
+                static Vtx fx_tl8[3 * 4096];
+                for (int i = 0; i < fni; i++) fx_tl8[i] = fx_cv[fx_ix[i]];
+                be_draw(&c->d, fx_tl8, fni);
+            } else if (ff12_fxbox & 4) {           /* (--fxbox 4: the triangle list the list path draws, written in place) */
+                static Vtx fx_tl[3 * 4096];
+                Vtx *room = be_batch_mem((size_t)fni * sizeof(Vtx));
+                Vtx *o = room ? room : fx_tl;
+                for (int i = 0; i < fni; i++) o[i] = fx_cv[fx_ix[i]];
+                if (room) be_draw_batch(&c->d, room, fni, NULL, fni, NULL);
+                else { be_draw(&c->d, fx_tl, fni); if (fxcen) fxc[10]++; }
+            } else {
+            Vtx *room = be_batch_mem((size_t)fnv * sizeof(Vtx));
+            if (room) { memcpy(room, fx_cv, (size_t)fnv * sizeof(Vtx)); be_draw_batch(&c->d, room, fnv, fx_ix, fni, NULL); }
+            else { be_draw_i(&c->d, fx_cv, fnv, fx_ix, fni); if (fxcen) fxc[10]++; }
+            }
+            ff12_gsp_dtag = 0xFFFFu;
+            if (fxcen) { fxc[2]++; fxc[6] += (uint64_t)fni; }
+            e4_fx_after(c->r, kp, bb, fni, fxcen);
+            return;
+        }
+        if (fxcen) fxc[3]++;
+    }
+    E4MAT();
     /* the triangles as gpu_tris_ puts them into a batch: each vertex converted once, a flat triangle's colour its
        last vertex's, ADC's triangles left out; the box of the vertices drawn */
     static Vtx tv[3 * 4096];
-    int zpsm = (int)((k.zbuf >> 24) & 15) | 0x30, iip = (prim & 8) != 0, type = (int)(prim & 7), n = 0;
+    int zpsm = (int)((kp->zbuf >> 24) & 15) | 0x30, iip = (prim & 8) != 0, type = (int)(prim & 7), n = 0;
     float x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f;
     for (int s = 0; s < ns; s++) {
         const GsVertex *v = sv[s];
@@ -12707,20 +12934,27 @@ void ff12_gpu_e4(uint32_t prim, int ctxt, int ns, const GsVertex *const *sv, con
         }
     }
     if (!n) return;                                /* (nothing drawn: nothing to do, as gpu_tris_) */
-    if (ff12_e4rec == 3 && c->d.sten && e4_ts_ok() && e4p_add(cls, &k, tv, n, x0, y0, x1, y1)) return;   /* (--e4rec 3) */
+    if (ff12_e4rec == 3 && c->d.sten && e4_ts_ok() && e4p_add(cls, kp, tv, n, x0, y0, x1, y1)) return;   /* (--e4rec 3) */
     e4p_draw();
     PZ_SCOPE(gpu);
-    Rt *r = c->r;
     BeDraw d = c->d;
     lz_pre(&d);
     if (ff12_gsp_act) ff12_gsp_dtag = gsp_btag_now();
     be_draw(&d, tv, n);
     ff12_gsp_dtag = 0xFFFFu;
+    float bb[4] = {x0, y0, x1, y1};
+    e4_fx_after(c->r, kp, bb, n, fxcen);
+}
+/* a fast pass drawn: its accounting and the target's pages under the triangles, inside the scissor (as the flush) */
+static void e4_fx_after(Rt *r, const Key *kp, const float bb[4], int n, int fxcen)
+{
+    FXZ(fx_mark);
+    float x0 = bb[0], y0 = bb[1], x1 = bb[2], y1 = bb[3];
     fr_draws++;
     if (ff12_gsp_on) gsp_flushed(FR_KEY, 1, (uint64_t)n);
     rt_serial++;
     cur_rt_for_pages = r;                          /* the pages under the triangles, inside the scissor (as the flush) */
-    uint64_t sc = k.scissor;
+    uint64_t sc = kp->scissor;
     int sx0 = (int)(sc & 2047), sx1 = (int)((sc >> 16) & 2047), sy0 = (int)((sc >> 32) & 2047), sy1 = (int)((sc >> 48) & 2047);
     int mx0 = (int)ceilf(x0 - 0.5f), my0 = (int)ceilf(y0 - 0.5f), mx1 = (int)ceilf(x1 - 0.5f) - 1, my1 = (int)ceilf(y1 - 0.5f) - 1;
     if (mx0 < sx0) mx0 = sx0;
@@ -12731,14 +12965,15 @@ void ff12_gpu_e4(uint32_t prim, int ctxt, int ns, const GsVertex *const *sv, con
     if (my1 > sy1) my1 = sy1;
     if (mx1 > r->w - 1) mx1 = r->w - 1;
     if (my1 > r->h - 1) my1 = r->h - 1;
-    uint32_t fbp = (uint32_t)(k.frame & 511), fbw = (uint32_t)((k.frame >> 16) & 63);
-    int fpsm = (int)((k.frame >> 24) & 63);
+    uint32_t fbp = (uint32_t)(kp->frame & 511), fbw = (uint32_t)((kp->frame >> 16) & 63);
+    int fpsm = (int)((kp->frame >> 24) & 63);
     if (mx1 >= mx0 && my1 >= my0) mark_gpu_rect(fbp * 32, fbw, fpsm, mx0, my0, mx1 - mx0 + 1, my1 - my0 + 1);
     stat_batches++;
     stat_draws += (uint64_t)(n / 3);
     stat_tris += (uint64_t)(n / 3);
     e4r_gst[0]++;
     e4r_gst[3] += (uint64_t)(n / 3);
+    FXZ_END(fx_mark);
 }
 void ff12_gpu_e4_report(void)
 {
@@ -12749,6 +12984,15 @@ void ff12_gpu_e4_report(void)
         (unsigned long long)e4r_gst[8], (unsigned long long)e4r_gst[9], (unsigned long long)e4r_gst[10],
         (unsigned long long)e4r_gst[2], (unsigned long long)e4r_gst[4], (unsigned long long)e4r_gst[5],
         (unsigned long long)e4r_gst[6], (unsigned long long)e4r_gst[7]);
+    if (fxc[7])
+        LOG("FXBOX (--fxbox %d): E4 calls %llu (fast %llu, full %llu, other state %llu), strips %llu, vertices %llu; fast: key "
+            "by registers %llu, indexed %llu (%llu indices), flat strips with several colours %llu, no room %llu; gs side: "
+            "records %llu, groups %llu, A+D items %llu (other registers %llu); from record vertices (2) %llu\n", ff12_fxbox, (unsigned long long)fxc[7],
+            (unsigned long long)fxc[0], (unsigned long long)fxc[8], (unsigned long long)fxc[9], (unsigned long long)fxc[4],
+            (unsigned long long)fxc[5], (unsigned long long)fxc[1], (unsigned long long)fxc[2], (unsigned long long)fxc[6],
+            (unsigned long long)fxc[3], (unsigned long long)fxc[10], (unsigned long long)ff12_fxbox_gs[0],
+            (unsigned long long)ff12_fxbox_gs[1], (unsigned long long)ff12_fxbox_gs[2], (unsigned long long)ff12_fxbox_gs[3],
+            (unsigned long long)fxc[11]);
     if (e4p_st[2])
         LOG("GPU --e4rec 3: two-sided draws %llu (%llu passes in them); probe: %s\n", (unsigned long long)e4p_st[0],
             (unsigned long long)e4p_st[1], e4_tsmap == 1 ? "positive area = front" : e4_tsmap == 0 ? "negative area = front" : "unusable");
