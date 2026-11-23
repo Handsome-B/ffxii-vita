@@ -323,7 +323,7 @@ int ff12_msvmemo, ff12_btnof;
    2 (check mode, with 1): every compensated draw also run through the old loop on a copy; outputs and returns compared
      (HUDBE MISMATCH lines, must stay 0). (HB2 proper - the compensation at batch build - is batch 9's MS2e --msvput2:
      exact, not faster; not rebuilt.) */
-int ff12_hudbe;
+int ff12_hudbe = 1;   /* Vita default 1 (batch 12 HB2b: exact; g13 +0.49 3/3, g9 +0.10 3/3; d_mscomp 0.77 -> 0.42 ms/vb) */
 /* --hud1x 1 (HB1, batch 12 lane HB; NOT exact - user QA): the frame's HUD (the depth-less GS draws that would join the
    open multisampled 3D scene and be compensated by --msaavp 4) drawn in a 1x scene on the same target after the
    multisampled scene ends: no compensation, no copy, 1x fragment programs; the HUD's pixels are --msaa 0's. Costs one
