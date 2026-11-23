@@ -10004,7 +10004,7 @@ static void gpu_draw_(uint32_t prim, int ctxt, const GsVertex *v, int nv)
            the fields, its vertices' box (pixels, before the scissor) */
         static long long pf = -2, pn;
         if (pf == -2) { const char *e = getenv("FF12_UIPRIM"); pf = e ? atoll(e) : -1; pn = e && strchr(e, ':') ? atoll(strchr(e, ':') + 1) : 1; }
-        if (pf >= 0 && (long long)hle_frame >= pf && (long long)hle_frame < pf + pn && ff12_prod_g == PR_UI) {
+        if (pf >= 0 && (long long)hle_frame >= pf && (long long)hle_frame < pf + pn && (ff12_prod_g == PR_UI || getenv("FF12_UIPRIMALL"))) {
             uint64_t h = 0xCBF29CE484222325ull; const uint8_t *kb = (const uint8_t *)&k;
             for (size_t i = 0; i < sizeof k; i++) h = (h ^ kb[i]) * 0x100000001B3ull;
             int x0 = 1 << 30, y0 = 1 << 30, x1 = -(1 << 30), y1 = -(1 << 30);
@@ -10014,6 +10014,12 @@ static void gpu_draw_(uint32_t prim, int ctxt, const GsVertex *v, int nv)
                 (unsigned long long)hle_frame, (unsigned long long)h, gs_hud, prim, nv, x0 >> 4, y0 >> 4, (x1 + 15) >> 4, (y1 + 15) >> 4,
                 (unsigned long long)k.scissor, (unsigned long long)k.tex0, (unsigned long long)k.clamp, (unsigned long long)k.test,
                 (unsigned long long)k.alpha, (unsigned long long)k.frame);
+            if (getenv("FF12_UIPRIMV"))            /* (credit: the vertices too - xy 12.4, rgba, uv 10.4, TEX1, TEXCLUT) */
+                for (int i = 0; i < nv && i < 4; i++)
+                    LOG("UIPV %d xy %d %d z %u c %u %u %u %u uv %u %u st %g %g q %g tex1 %llx texclut %llx texa %llx rtex0 %llx\n", i,
+                        v[i].x, v[i].y, (unsigned)v[i].z, v[i].r, v[i].g, v[i].b, v[i].a, v[i].u, v[i].v, v[i].s, v[i].t, v[i].q,
+                        (unsigned long long)gs_regs.tex1[ctxt], (unsigned long long)gs_regs.texclut, (unsigned long long)k.texa,
+                        (unsigned long long)gs_regs.tex0[ctxt]);
         }
     }
 #endif
@@ -13578,6 +13584,83 @@ static Rt *display_rt(uint64_t dispfb, int y1)   /* y1: the rows shown, from the
     return r;
 }
 
+/* --credit (ff12_credit.c): the credit line over the shown picture during the opening movie. The picture's displayed
+   rectangle is copied into a target of our own and the credit drawn there as one sprite (our texture, composed once
+   from the game's font in guest RAM), and that copy is shown instead: the game's targets and GS memory are never
+   drawn into, so nothing of the guest or the GS model changes, and showing a picture twice cannot draw it twice.
+   Two copies alternate (the GPU may still show the last); everything is freed once the window is over. */
+int ff12_credit_alpha(uint64_t f);
+int ff12_credit_image(uint32_t **px, int *w, int *h);
+extern int ff12_credit, ff12_credit_f1, ff12_credit_y;
+#ifdef HLE_VITA
+extern uint64_t ff12_present_frame;
+#define CR_FRAME (ff12_present_frame ? ff12_present_frame : hle_frame)
+#else
+#define CR_FRAME hle_frame
+#endif
+static BeRt *cr_rt[2];
+static BeTex *cr_tex;
+static int cr_k, cr_rw, cr_rh, cr_tw, cr_th, cr_state;   /* cr_state: 0 not made yet, 1 made, -1 off for good */
+static uint64_t cnt_cr_shown;
+static void cr_free(void)
+{
+    for (int k = 0; k < 2; k++) if (cr_rt[k]) { be_rt_free(cr_rt[k]); cr_rt[k] = NULL; }
+    if (cr_tex) { be_tex_free(cr_tex); cr_tex = NULL; }
+}
+static BeRt *credit_over(Rt *r, int dbx, int dby, int w, int h)
+{
+    if (__builtin_expect(ff12_credit <= 0 || cr_state < 0, 1)) return NULL;
+    uint64_t f = CR_FRAME;
+    int a = ff12_credit_alpha(f);
+    if (a <= 0) {
+        if (cr_state == 1 && (int64_t)f >= ff12_credit_f1) {   /* (the window is over: shown once a boot) */
+            cr_free();
+            cr_state = -1;
+            LOG("credit: done at f%llu (%llu pictures with it)\n", (unsigned long long)f, (unsigned long long)cnt_cr_shown);
+        }
+        return NULL;
+    }
+    if (!cr_state) {
+        uint32_t *px;
+        cr_state = -1;
+        if (!ff12_credit_image(&px, &cr_tw, &cr_th)) return NULL;
+        cr_tex = be_tex_new(cr_tw, cr_th, BE_RGBA8, px);
+        free(px);
+        if (!cr_tex || !be_tex_ok(cr_tex)) { LOG("credit: no texture memory: no credit\n"); cr_free(); return NULL; }
+        cr_state = 1;
+    }
+    if (w <= 0 || h <= 0 || dbx + w > r->w || dby + h > r->h) return NULL;
+    if (cr_rw != w || cr_rh != h) {
+        for (int k = 0; k < 2; k++) if (cr_rt[k]) { be_rt_free(cr_rt[k]); cr_rt[k] = NULL; }
+        cr_rw = w; cr_rh = h;
+    }
+    cr_k ^= 1;
+    if (!cr_rt[cr_k] && !(cr_rt[cr_k] = be_rt_new(w, h))) return NULL;
+    BeRt *o = cr_rt[cr_k];
+    quad_copy(o, w, h, 0, 0, r->be, r->w, r->h, dbx, dby, w, h, 15, -0.5f);
+    BeDraw d;
+    memset(&d, 0, sizeof d);
+    d.rt = o; d.cmask = 15; d.sx = 0; d.sy = 0; d.sw = w; d.sh = h; d.tex = cr_tex;
+    d.tsize[0] = d.tsize[2] = (float)cr_tw; d.tsize[1] = d.tsize[3] = (float)cr_th;
+    d.toff[2] = 255.0f; d.toff[3] = 1.0f;          /* (the texture's alpha is already in the GS domain) */
+    d.mode[0] = 0.0f; d.mode[1] = 1.0f; d.mode[2] = 1.0f; d.mode[3] = 5.0f;   /* MODULATE, TCC, texel coords, clamp */
+    d.afix = -1.0f;
+    d.blend = 1; d.beq = BE_ADD; d.bsrc = BF_SRC_ALPHA; d.bdst = BF_INV_SRC_ALPHA;   /* ALPHA 0x44, as the title labels */
+    float X0 = (float)((w - cr_tw) / 2), Y0 = (float)(ff12_credit_y - 6 + (h - 448) / 2);   /* (6: the image's margin) */
+    float X1 = X0 + (float)cr_tw, Y1 = Y0 + (float)cr_th, S1 = (float)cr_tw, T1 = (float)cr_th;
+    uint8_t ca = (uint8_t)a;
+    Vtx q[6] = {{X0, Y0, 0, {128, 128, 128, ca}, 0, 0, 1, 1.0f}, {X1, Y0, 0, {128, 128, 128, ca}, S1, 0, 1, 1.0f},
+                {X0, Y1, 0, {128, 128, 128, ca}, 0, T1, 1, 1.0f}, {X1, Y0, 0, {128, 128, 128, ca}, S1, 0, 1, 1.0f},
+                {X1, Y1, 0, {128, 128, 128, ca}, S1, T1, 1, 1.0f}, {X0, Y1, 0, {128, 128, 128, ca}, 0, T1, 1, 1.0f}};
+#ifndef HLE_VITA
+    sct_kind = "credit";
+#endif
+    lz_pre(&d);
+    be_draw(&d, q, 6);
+    cnt_cr_shown++;
+    return o;
+}
+
 void ff12_gpu_why(const char *w) { rb_why = w; }
 void ff12_gpu_why_key(uint64_t k) { rb_key = k; }
 
@@ -14187,6 +14270,10 @@ int ff12_gpu_display_tex(uint64_t dispfb, int w, int h, uintptr_t *tex, float uv
     if (prl) ff12_pr_us[3] += ff12_bt_now() - pt0;
     if (!r) return 0;
     int dbx = (int)((dispfb >> 32) & 2047), dby = (int)((dispfb >> 43) & 2047);
+    {   /* (--credit: a copy with the credit shown instead) */
+        BeRt *co = credit_over(r, dbx, dby, w, h);
+        if (co) { *tex = be_rt_handle(co); uv[0] = uv[1] = 0.0f; uv[2] = uv[3] = 1.0f; return 1; }
+    }
     *tex = be_rt_handle(r->be);
     uv[0] = (float)dbx / (float)r->w; uv[1] = (float)dby / (float)r->h;
     uv[2] = (float)(dbx + w) / (float)r->w; uv[3] = (float)(dby + h) / (float)r->h;
@@ -14207,14 +14294,18 @@ int ff12_gpu_display_rgb(uint64_t dispfb, uint8_t *rgb, int w, int h)
     Rt *r = display_rt(dispfb, (int)((dispfb >> 43) & 2047) + h);
     if (!r) return 0;
     int dbx = (int)((dispfb >> 32) & 2047), dby = (int)((dispfb >> 43) & 2047);
-    uint8_t *px = malloc((size_t)r->w * r->h * 4);
+    BeRt *co = credit_over(r, dbx, dby, w, h);    /* (--credit: the copy with the credit, read instead) */
+    BeRt *rb = co ? co : r->be;
+    int rw_ = co ? w : r->w, rh_ = co ? h : r->h;
+    if (co) dbx = dby = 0;
+    uint8_t *px = malloc((size_t)rw_ * rh_ * 4);
     if (!px) return 0;
-    lz_flush(r->be);
-    be_rt_read(r->be, 0, 0, r->w, r->h, (uint32_t *)px);
+    lz_flush(rb);
+    be_rt_read(rb, 0, 0, rw_, rh_, (uint32_t *)px);
     for (int y = 0; y < h; y++)
         for (int x = 0; x < w; x++) {
             int sx = x + dbx, sy = y + dby;
-            const uint8_t *s = (sx < r->w && sy < r->h) ? px + 4 * (sy * r->w + sx) : (const uint8_t *)"\0\0\0";
+            const uint8_t *s = (sx < rw_ && sy < rh_) ? px + 4 * (sy * rw_ + sx) : (const uint8_t *)"\0\0\0";
             memcpy(rgb + 3 * (y * w + x), s, 3);
         }
     free(px);

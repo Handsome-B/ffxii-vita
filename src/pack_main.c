@@ -214,6 +214,7 @@ HLE_FN(ff12_mpeg_getpicture)
     uint64_t save[8];
     for (int k = 0; k < 8; k++) save[k] = c->r[4 + k].d[0];
     mov_pics_done++;
+    { extern uint64_t ff12_mov_pic_frame; ff12_mov_pic_frame = hle_frame; }   /* (--credit: the movie is playing) */
     int fed = 0;
     while (!mov_eos && mov_pics_seen <= mov_pics_done && fed < 256) {
         /* this picture has started and the ring is empty: the decoder would not ask yet (the real IPU needs only the
@@ -2055,6 +2056,7 @@ const char *ff12_kickprof_arg, *ff12_n2prof_arg;   /* --kickprof / --n2prof: FF1
 int hle_pack_host_arg(int argc, char **argv, int *i)
 {
     { extern int ff12_ap_arg(int, char **, int *); if (ff12_ap_arg(argc, argv, i)) return 1; }   /* (--autopilot, ff12_autopilot.c) */
+    { extern int ff12_credit_arg(int, char **, int *); if (ff12_credit_arg(argc, argv, i)) return 1; }   /* (--credit, ff12_credit.c) */
     if (!strcmp(argv[*i], "--vu1prof") && *i + 1 < argc) { ff12_vu1prof_opt = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--rtsync") && *i + 1 < argc) { ff12_gpu_rtsync = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--gpu") && *i + 1 < argc) { ff12_gpu_disable = !atoi(argv[++*i]); return 1; }
