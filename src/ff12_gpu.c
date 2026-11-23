@@ -3772,6 +3772,7 @@ static void rbd_written(int psm, uint32_t bp, uint32_t bw, int x, int y, int w, 
 static void lzd_pre(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, int h);
 static void lzd_post(void);
 static int lzu_keep(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, int h);
+static int crun_n;                                 /* (--uinat2 bit 6: the composite batch's runs kept, below) */
 /* --bigcen (B0): the census of big direct updates (see b5b_bigcen) */
 #define BC_MINPX 65536
 #define BC_DST 16
@@ -6832,7 +6833,8 @@ int ff12_gpu_lazyup_on(void)
 }
 /* 1: the write leaves the queued batch's flush as it was (no flush now) */
 static int lzu_keep(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, int h)
-{ MK_SYNC();
+{
+    if (crun_n) return 0;                          /* (--uinat2 bit 6: a composite batch's runs - all drawn first) */ MK_SYNC();
     if (!(nbv || nnv)) return 0;
     const int big = k6_ame > 0 && (int64_t)w * h >= 65536;   /* (--atlasame: the rule for big transfers alone) */
     if (!big && (ff12_lazyup == 0 || !ff12_gpu_lazyup_on() || !(ff12_lazyup & 1))) return 0;
@@ -8291,7 +8293,135 @@ static void fog_setup(BeDraw *d, const Key *k, int native)
     else cnt_fog[2]++;
 }
 
+/* --uinat2 bit 6 (uinat3 S3, the composite batch): where a GS-model batch would be flushed only because the next run's
+   key differs in TEX0 / CLAMP / SCISSOR / TEST / CLUT version / filter class (the rest of the key - target, depth,
+   ALPHA, PRIM bits ... - equal), the batch is cut instead: the run so far is kept (its key, vertex and index range,
+   box, extents, rectangle union, atlas rows) with the state reset as a flush leaves it, and the batch goes on with the
+   new key. The flush then draws the runs in order, each as the flush of its own batch would (flush_body on the run's
+   state; the room is handed back after the last). Not cut (a plain flush): two-pass keys, soft boundaries, a CLUT
+   palette made at the flush (only atlas or no-CLUT keys), a key sampling its own target, --dstencil runs, E4 capture,
+   light masks (--c3), --gpureint entries, B2, native batches, more than CRUN_MAX runs. Events that a queued batch must
+   be drawn before see every run: the CLUT-overlap test takes the runs' boxes (ff12_gpu_pending_overlaps_box), a GS
+   memory write flushes them all (lzu_keep), the rest flush as before. */
+#define CRUN_MAX 32
+typedef struct { Key k; float bb[4], ex[4]; int rvb[4]; uint64_t rvb_pm[8]; int rvb_pm_ok, cab0, cab1, trn, trr[4], hud, v1, i0, i1; } CRun;
+static CRun crun[CRUN_MAX];
+static int crun_i0, crun_on = -1, crun_mid, crun_room, crun_rt_ok;
+static Rt *crun_rt;                                /* (the composite batch's target, found by its first run's flush) */
+#ifndef HLE_VITA
+static int crun_cen_on = -1, crun_cen_ok;           /* (host census FF12_CRUNCEN=1: which consecutive runs' draws differ only in the texture) */
+static BeDraw crun_cen_d;
+#endif   /* (crun_n above) runs kept, the current run's first index, the switch, inside a run's flush */
+static uint64_t crun_st[4];                        /* cuts, batches drawn as runs, their runs, flushes refused a cut (census) */
+uint64_t *ff12_gpu_crun_st(void) { return crun_st; }
+static int crun_key_ok(const Key *k)               /* a run's key: no CLUT palette made at its flush, not sampling its target */
+{
+    if (two_pass(k)) return 0;
+    if (!(k->prim_bits & 16)) return 1;
+    if (k->clut_ver != 0 && k->clut_ver != CA_MARK) return 0;
+    uint32_t fbp = (uint32_t)(k->frame & 511), fbw = (uint32_t)((k->frame >> 16) & 63), span = (fbw ? fbw : 1) * (RT_H / 32);
+    return !(((((uint32_t)(k->tex0 & 0x3FFF) >> 5) - fbp) & 511) < span);
+}
+static int crun_mergeable(const Key *a, const Key *b)
+{
+    Key x = *a, y = *b;
+    x.tex0 = y.tex0 = 0; x.clamp = y.clamp = 0; x.scissor = y.scissor = 0; x.test = y.test = 0; x.clut_ver = y.clut_ver = 0; x.kpad = y.kpad = 0;
+    return !memcmp(&x, &y, sizeof x);
+}
+static void flush_body(void);
+static int crun_cut(const Key *kp)                 /* 1: the batch cut for kp's run (the caller goes on as after a flush) */
+{
+    if (crun_on < 0) { extern int ff12_uinat2(void); crun_on = (ff12_uinat2() & 64) != 0; }
+    if (!crun_on) return 0;
+    /* (the flushes happen in the order and with the state they had: only front-end work between the runs that reads what
+       a flush changes is refused here - light-mask chains (--c3 2's atlas state), --gpureint entries, --dstencil runs,
+       E4 capture) */
+    if (!bkey_ok || nnv || !nbv || sb_on || sg_n || crun_n >= CRUN_MAX - 1 || dst_run || e4_cap || c3x_rt || c3_ov || c3_in ||
+        (ff12_c3 == 2 && c3b_kind(bkey.frame)) || gcl_n || b2_q || nbi == crun_i0) { crun_st[3]++; return 0; }
+    if (!crun_mergeable(&bkey, kp) || !crun_key_ok(&bkey) || !crun_key_ok(kp)) { crun_st[3]++; return 0; }
+    CRun *c = &crun[crun_n++];
+    c->k = bkey; c->hud = bk_hud;
+    c->bb[0] = bb_x0; c->bb[1] = bb_y0; c->bb[2] = bb_x1; c->bb[3] = bb_y1;
+    c->ex[0] = ex_s0; c->ex[1] = ex_s1; c->ex[2] = ex_t0; c->ex[3] = ex_t1;
+    memcpy(c->rvb, rvb, sizeof c->rvb); memcpy(c->rvb_pm, rvb_pm, sizeof c->rvb_pm); c->rvb_pm_ok = rvb_pm_ok;
+    c->cab0 = ca_brow0; c->cab1 = ca_brow1; c->trn = tr_n; memcpy(c->trr, tr_rows, sizeof c->trr);
+    c->v1 = nbv; c->i0 = crun_i0; c->i1 = nbi;
+    crun_i0 = nbi;
+    bb_x0 = bb_y0 = 1e9f; bb_x1 = bb_y1 = -1e9f;   /* (the state as a flush leaves it) */
+    ex_s0 = ex_t0 = INFINITY; ex_s1 = ex_t1 = -INFINITY;
+    rvb_reset();
+    ca_brow0 = CA_ROWS; ca_brow1 = -1;
+    tr_n = 0;
+    bk_hud = 0;
+    crun_st[0]++;
+    return 1;
+}
 void ff12_gpu_flush(void)
+{
+    if (!crun_n) { flush_body(); return; }
+    /* the runs, each as its own batch's flush: its state restored, its indices moved to the front (the vertices stay:
+       the indices are absolute), the current run last */
+    const int why = fr_cur;
+    Vtx *base = bv;
+    const int nv_all = nbv, ni_all = nbi, i0_cur = crun_i0;
+    Key kcur = bkey;
+    const int hud_cur = bk_hud;
+    const float bbc[4] = {bb_x0, bb_y0, bb_x1, bb_y1}, exc[4] = {ex_s0, ex_s1, ex_t0, ex_t1};
+    int rvbc[4]; uint64_t rvpc[8]; const int rvpokc = rvb_pm_ok;
+    memcpy(rvbc, rvb, sizeof rvbc); memcpy(rvpc, rvb_pm, sizeof rvpc);
+    const int cab0c = ca_brow0, cab1c = ca_brow1, trnc = tr_n;
+    int trrc[4]; memcpy(trrc, tr_rows, sizeof trrc);
+    const int nr = crun_n;
+    crun_st[1]++; crun_st[2] += (uint64_t)nr + 1;
+    crun_n = 0; crun_i0 = 0;
+    crun_room = bv_placed && !msv_hold && be_batch_claim(base, nv_all);   /* (the room for all the runs, drawn in place) */
+    for (int r = 0; r <= nr; r++) {
+        const CRun *c = r < nr ? &crun[r] : NULL;
+        const int i0 = c ? c->i0 : i0_cur, i1 = c ? c->i1 : ni_all, v0 = r ? crun[r - 1].v1 : 0;
+        bv = base + v0;                            /* (the run's vertices; its indices made relative to them) */
+        for (int i = i0; i < i1; i++) bi[i - i0] = (uint16_t)(bi[i] - v0);
+        nbv = (c ? c->v1 : nv_all) - v0; nbi = i1 - i0; bseq = 0;
+        bkey = c ? c->k : kcur; bk_hud = c ? c->hud : hud_cur;
+        const float *b = c ? c->bb : bbc, *e = c ? c->ex : exc;
+        bb_x0 = b[0]; bb_y0 = b[1]; bb_x1 = b[2]; bb_y1 = b[3];
+        ex_s0 = e[0]; ex_s1 = e[1]; ex_t0 = e[2]; ex_t1 = e[3];
+        memcpy(rvb, c ? c->rvb : rvbc, sizeof rvb); memcpy(rvb_pm, c ? c->rvb_pm : rvpc, sizeof rvb_pm); rvb_pm_ok = c ? c->rvb_pm_ok : rvpokc;
+        ca_brow0 = c ? c->cab0 : cab0c; ca_brow1 = c ? c->cab1 : cab1c;
+        tr_n = c ? c->trn : trnc; memcpy(tr_rows, c ? c->trr : trrc, sizeof tr_rows);
+        fr_cur = why;
+        crun_mid = r < nr;
+#ifndef HLE_VITA
+        if (crun_cen_on < 0) { const char *e = getenv("FF12_CRUNCEN"); crun_cen_on = e && atoi(e); }
+        crun_cen_ok = 0;
+#endif
+        flush_body();
+#ifndef HLE_VITA
+        if (crun_cen_on) {
+            static BeDraw pd; static int pv; static uint64_t cc[8], said;
+            if (crun_cen_ok && pv && r) {
+                BeDraw a = crun_cen_d, b = pd;
+                cc[0]++;
+                int rvatl = a.rv && a.atl && b.rv && b.atl;
+                a.tex = b.tex = NULL; a.pink = b.pink = 0;
+                if (!memcmp(&a, &b, sizeof a)) { cc[1]++; cc[2] += rvatl; cc[3] += rvatl && crun_cen_d.prow; cc[4] += crun_cen_d.tex == pd.tex;
+                    cc[5] += crun_cen_d.tex && pd.tex && crun_cen_d.tex != pd.tex; }
+                else { a.sx = b.sx; a.sy = b.sy; a.sw = b.sw; a.sh = b.sh; if (!memcmp(&a, &b, sizeof a)) cc[6]++;
+                       BeDraw a2 = crun_cen_d, b2 = pd; a2.tex = b2.tex = NULL; a2.pink = b2.pink = 0; a2.prow = b2.prow = 0; if (!memcmp(&a2, &b2, sizeof a2)) cc[7]++; }
+            }
+            pv = crun_cen_ok; if (crun_cen_ok) pd = crun_cen_d;
+            if (r == nr) pv = 0;
+            if (hle_frame / 600 != said) { said = hle_frame / 600; LOG("CRUNCEN f%llu: run pairs %llu, draws equal but the texture %llu (rectangle + atlas %llu, with a single row %llu; same texture %llu, two textures %llu); equal but texture + scissor %llu; equal but texture + row %llu\n",
+                (unsigned long long)hle_frame, (unsigned long long)cc[0], (unsigned long long)cc[1], (unsigned long long)cc[2], (unsigned long long)cc[3], (unsigned long long)cc[4], (unsigned long long)cc[5], (unsigned long long)cc[6], (unsigned long long)cc[7]); }
+        }
+#endif
+    }
+    crun_mid = 0;
+    crun_room = 0;
+    crun_rt_ok = 0;
+    if (bv == base + (nr ? crun[nr - 1].v1 : 0)) bv = base;   /* (no room taken by the last run's flush: the batch memory's start) */
+    bkey = kcur;                                   /* (the batch's key, as a plain flush leaves it) */
+}
+static void flush_body(void)
 {
     int why = fr_cur;
     fr_cur = FR_OTHER;
@@ -8319,18 +8449,29 @@ void ff12_gpu_flush(void)
            TEST / CLUT version / filter class - what a composite batch would draw with one set-up) */
         static int on = -1; if (on < 0) { const char *e = getenv("FF12_COMPCEN"); on = e && atoi(e); }
         if (on) {
-            static Key pk; static int pv; static uint64_t c[6], said;
+            static Key pk; static int pv; static uint64_t c[6], said, ch[5], c2, c3, c4, c5, c6, ut[2]; static int chn;
             const int gsm = nbv > 0 && !nnv;
             if (gsm && pv) {
                 Key a = bkey, b = pk;
                 int dtex = a.tex0 != b.tex0 || a.clut_ver != b.clut_ver || a.kpad != b.kpad, dcl = a.clamp != b.clamp, dsc = a.scissor != b.scissor, dte = a.test != b.test;
                 a.tex0 = b.tex0 = 0; a.clamp = b.clamp = 0; a.scissor = b.scissor = 0; a.test = b.test = 0; a.clut_ver = b.clut_ver = 0; a.kpad = b.kpad = 0;
                 c[0]++;
-                if (!memcmp(&a, &b, sizeof a)) { c[1]++; c[2] += dtex; c[3] += dsc; c[4] += dte; c[5] += dcl; }
+                if (!memcmp(&a, &b, sizeof a)) { c[1]++; c[2] += dtex; c[3] += dsc; c[4] += dte; c[5] += dcl; chn++; if (!dsc && !dte) c2++;
+                    if (!dsc && !dte && (bkey.clamp & CLAMP_RV) && (pk.clamp & CLAMP_RV) && bkey.clut_ver == CA_MARK && pk.clut_ver == CA_MARK) {
+                        c3++;                      /* (rectangle + atlas keys: the HUD class) */
+                        if (ut[0] == 0) { ut[0] = pk.tex0; }
+                        if (bkey.tex0 == ut[0] || bkey.tex0 == ut[1] || !ut[1]) { if (bkey.tex0 != ut[0]) ut[1] = bkey.tex0; c4++; } else { ut[0] = pk.tex0; ut[1] = bkey.tex0; }
+                    } else ut[0] = ut[1] = 0;
+                    if (!dte && (bkey.clamp & CLAMP_RV) && (pk.clamp & CLAMP_RV) && bkey.clut_ver == CA_MARK && pk.clut_ver == CA_MARK) c5++;   /* (scissor may differ) */
+                    if ((bkey.clamp & CLAMP_RV) && (pk.clamp & CLAMP_RV) && bkey.clut_ver == CA_MARK && pk.clut_ver == CA_MARK) c6++; }
+                else { int b2 = chn <= 1 ? chn : chn <= 3 ? 2 : chn <= 7 ? 3 : 4; ch[b2]++; chn = 0; ut[0] = ut[1] = 0; }
             }
             if (gsm) { pk = bkey; pv = 1; } else pv = 0;
             if (hle_frame / 600 != said) { said = hle_frame / 600; LOG("COMPCEN f%llu: GS-model flushes after one %llu, sharing the rest of the key %llu (texture differs %llu, scissor %llu, test %llu, clamp %llu)\n",
-                (unsigned long long)hle_frame, (unsigned long long)c[0], (unsigned long long)c[1], (unsigned long long)c[2], (unsigned long long)c[3], (unsigned long long)c[4], (unsigned long long)c[5]); }
+                (unsigned long long)hle_frame, (unsigned long long)c[0], (unsigned long long)c[1], (unsigned long long)c[2], (unsigned long long)c[3], (unsigned long long)c[4], (unsigned long long)c[5]);
+                LOG("COMPCEN f%llu: chains of merged flushes 0 %llu, 1 %llu, 2-3 %llu, 4-7 %llu, 8+ %llu; merges with the same SCISSOR and TEST %llu (rectangle + atlas keys %llu, within 2 textures %llu)\n", (unsigned long long)hle_frame,
+                    (unsigned long long)ch[0], (unsigned long long)ch[1], (unsigned long long)ch[2], (unsigned long long)ch[3], (unsigned long long)ch[4], (unsigned long long)c2, (unsigned long long)c3, (unsigned long long)c4);
+                LOG("COMPCEN f%llu: rectangle + atlas merges with the same TEST %llu, any %llu\n", (unsigned long long)hle_frame, (unsigned long long)c5, (unsigned long long)c6); }
         }
     }
 #endif
@@ -8470,10 +8611,18 @@ void ff12_gpu_flush(void)
         stat_batches++;
         return;
     }
-    Rt *r = c3x_rt ? NULL : rt_find(fbp, fbw, fpsm, 1);   /* (--c3 2: a mask atlas instead, no GS memory of its own) */
+    Rt *r;
+    const int crun_cont = crun_rt_ok && !c3x_rt;   /* (--uinat2 bit 6: a later run of a composite batch - its target found,
+                                                      its deferred transfers and copies done by the first run's flush, and
+                                                      nothing ran between) */
+    if (crun_cont) r = crun_rt;
+    else {
+    r = c3x_rt ? NULL : rt_find(fbp, fbw, fpsm, 1);   /* (--c3 2: a mask atlas instead, no GS memory of its own) */
     if (r) rt_b2t(r);                              /* (--b2tex: deferred transfers in its area first) */
+    }
+    if (crun_mid) { crun_rt = r; crun_rt_ok = 1; }
     if (ncpy_live) {                               /* pending copies into what this draws on or samples */
-        if (r) cpy_need_rt(r);
+        if (r && !crun_cont) cpy_need_rt(r);
         if (k->prim_bits & 16) {
             int tps = (int)((k->tex0 >> 20) & 63), ttw = 1 << ((k->tex0 >> 26) & 15), tth = 1 << ((k->tex0 >> 30) & 15);
             cpy_need((uint32_t)(k->tex0 & 0x3FFF), (uint32_t)((k->tex0 >> 14) & 63), tps, 0, 0, ttw > 1024 ? 1024 : ttw,
@@ -9162,7 +9311,11 @@ void ff12_gpu_flush(void)
                 }
             }
 #endif
-            if (bv_placed && !msv_hold) be_draw_batch(&d, bv, n, seq ? NULL : bi, seq ? n : ni, NULL);
+#ifndef HLE_VITA
+            if (crun_cen_on) { crun_cen_d = d; crun_cen_ok = 1; }   /* (host census FF12_CRUNCEN: the run's draw) */
+#endif
+            if (crun_room) be_draw_run(&d, bv, n, bi, ni);   /* (--uinat2 bit 6: a run inside the claimed room) */
+            else if (bv_placed && !msv_hold) be_draw_batch(&d, bv, n, seq ? NULL : bi, seq ? n : ni, NULL);
             else if (seq) be_draw(&d, bv, n);
             else be_draw_i(&d, bv, n, bi, ni);
 #ifdef HLE_VITA
@@ -9174,12 +9327,12 @@ void ff12_gpu_flush(void)
     }
     ff12_gsp_dtag = 0xFFFFu;
     FZ_NEXT(fz, fl_mark);
-    if (bv_placed && !(fl_hud && ff12_hudcut == 4) && !(msv_hold && !native) && !(!native && pt_skipdraw(k))) batch_mem();   /* the back-end has that room
+    if (bv_placed && !crun_mid && !(fl_hud && ff12_hudcut == 4) && !(msv_hold && !native) && !(!native && pt_skipdraw(k))) batch_mem();   /* the back-end has that room
                                                       now: the next batch's (--msvown: a GS batch from bv_own left it) */
 #ifdef HLE_VITA
     if (msv_hold && !native) ff12_msv_cnt[1]++;
 #endif
-    msv_pick(k);                                   /* (--msvown: for a batch that goes on with this key) */
+    if (!crun_mid) msv_pick(k);                    /* (--msvown: for a batch that goes on with this key) */
     {
         int nr = 1;
         if ((d.pass2 || d.runu) && nrun) { nr = 0; for (int q = 0; q <= nrun; q++) nr += run_end[q] > (q ? run_end[q - 1] : 0); }
@@ -9912,7 +10065,9 @@ static uint16_t rva_rows[512];
 static uint64_t cnt_rva_up, cnt_rva_upv;
 static int rva_upgrade(const Key *k)
 {
-    if (!rv_cur || !ca_cur || !bkey_ok || !nbv || nnv || sb_on || sg_n || nbv > 512 || !rva_on()) return 0;
+    const int v0 = crun_n ? crun[crun_n - 1].v1 : 0;   /* (--uinat2 bit 6: the current run's vertices only - the batch a
+                                                      flush would have left) */
+    if (!rv_cur || !ca_cur || !bkey_ok || nbv == v0 || nnv || sb_on || sg_n || nbv - v0 > 512 || !rva_on()) return 0;
     if (bkey.clut_ver != CA_MARK || (bkey.clamp & CLAMP_RV) || bkey.clamp != (1u | 1u << 2)) return 0;
     if ((bkey.prim_bits & (16 | 256)) != (16 | 256)) return 0;
     Key a = *k;
@@ -9920,15 +10075,15 @@ static int rva_upgrade(const Key *k)
     if (memcmp(&a, &bkey, sizeof a)) return 0;
     int lw = (int)((bkey.tex0 >> 26) & 15), lh = (int)((bkey.tex0 >> 30) & 15);
     if (lw > 10 || lh > 10) return 0;
-    for (int i = 0; i < nbv; i++) {                /* (read back: the batch's rows; short batches only) */
+    for (int i = v0; i < nbv; i++) {               /* (read back: the batch's rows; short batches only) */
         float w = bv[i].w;
         int row = (int)w;
         if (row < 0 || row >= CA_ROWS || (float)row != w || bv[i].q != 1.0f) return 0;
-        rva_rows[i] = (uint16_t)row;
+        rva_rows[i - v0] = (uint16_t)row;
     }
     uint16_t pk[4] = {0, (uint16_t)((1 << lw) - 1), 0, (uint16_t)((1 << lh) - 1)};
-    for (int i = 0; i < nbv; i++) {
-        uint16_t q[4] = {(uint16_t)(pk[0] | (rva_rows[i] & 63) << 10), (uint16_t)(pk[1] | (rva_rows[i] >> 6) << 10), pk[2], pk[3]};
+    for (int i = v0; i < nbv; i++) {
+        uint16_t q[4] = {(uint16_t)(pk[0] | (rva_rows[i - v0] & 63) << 10), (uint16_t)(pk[1] | (rva_rows[i - v0] >> 6) << 10), pk[2], pk[3]};
         memcpy(&bv[i].q, q, 8);
     }
     const float e[4] = {ex_s0, ex_s1, ex_t0, ex_t1};
@@ -9944,7 +10099,7 @@ static int rva_upgrade(const Key *k)
     bkey.clamp = CLAMP_RV | 2u | 2u << 2;
     kc_eq = !memcmp(&kc, &bkey, sizeof kc);
     cnt_rva_up++;
-    cnt_rva_upv += (uint64_t)nbv;
+    cnt_rva_upv += (uint64_t)(nbv - v0);
     return 1;
 }
 /* --kickmemo (C4, batch 2 lane G): the last gpu_draw_'s key, when its key took no vertex- or state-dependent form - its
@@ -10265,7 +10420,46 @@ int ff12_gpu_pending_overlaps(uint32_t page, int npages)
 /* --csm2ovl 1 (ff12_gs.c): as ff12_gpu_pending_overlaps, but a CLUT on the batch target's pages (its 512 lines) counts
    only when it is on the pages the batch can draw: its scissor (and its box, vertices in pixels) - the GPU draws
    nothing outside the scissor. why: 0 none, 1 two-pass without a box, 2 samples its target, 3 under the scissor / box */
+static int pending_box_one(const Key *bk, const float *bb, uint32_t page, int npages, int *why);
+static int pending_box_cur(uint32_t page, int npages, int *why);
 int ff12_gpu_pending_overlaps_box(uint32_t page, int npages, int *why)
+{
+    int r = pending_box_cur(page, npages, why);
+    for (int k = 0; k < crun_n && !r; k++) {       /* (--uinat2 bit 6: the composite batch's earlier runs, not drawn yet) */
+        r = pending_box_one(&crun[k].k, crun[k].bb, page, npages, why);
+        if (r) crun_st[3]++;
+    }
+    return r;
+}
+static int pending_box_one(const Key *bk, const float *bb, uint32_t page, int npages, int *why)
+{   /* (an earlier run: a GS-model, atlas / no-CLUT key not sampling its target - pending_box_cur's box test) */
+    uint32_t fbp = (uint32_t)(bk->frame & 511), fbw = (uint32_t)((bk->frame >> 16) & 63);
+    uint32_t span = (fbw ? fbw : 1) * (RT_H / 32);
+    int in = 0;
+    for (int k = 0; k < npages && !in; k++) in = (((page + (uint32_t)k) - fbp) & 511) < span;
+    if (!in) return 0;
+    int sx0 = (int)(bk->scissor & 2047), sx1 = (int)((bk->scissor >> 16) & 2047);
+    int sy0 = (int)((bk->scissor >> 32) & 2047), sy1 = (int)((bk->scissor >> 48) & 2047);
+    int x0 = sx0, y0 = sy0, x1 = sx1, y1 = sy1;
+    if (bb[0] > -1e8f) {
+        int bx0 = (int)ceilf(bb[0] - 0.5f), by0 = (int)ceilf(bb[1] - 0.5f);
+        int bx1 = (int)ceilf(bb[2] - 0.5f) - 1, by1 = (int)ceilf(bb[3] - 0.5f) - 1;
+        if (bx0 > x0) x0 = bx0;
+        if (by0 > y0) y0 = by0;
+        if (bx1 < x1) x1 = bx1;
+        if (by1 < y1) y1 = by1;
+    }
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > (int)(fbw ? fbw : 1) * 64 - 1) x1 = (int)(fbw ? fbw : 1) * 64 - 1;
+    if (y1 > RT_H - 1) y1 = RT_H - 1;
+    po_page = page; po_np = npages; po_hit = 0;
+    if (x1 >= x0 && y1 >= y0)
+        for_pages(fbp * 32, fbw, (int)((bk->frame >> 24) & 63), x0, y0, x1 - x0 + 1, y1 - y0 + 1, po_acc);
+    if (po_hit) *why = 3;
+    return po_hit;
+}
+static int pending_box_cur(uint32_t page, int npages, int *why)
 {
     *why = 0;
     if (!nbv && !nnv) return 0;
@@ -10882,7 +11076,7 @@ static void tris_bulk(TrisRun *r, int nv, const uint8_t *adc)
     }
     if (!sb_on && (!bkey_ok || nnv || !keq)) {   /* the batch changes at the first triangle: first, then */
         fr_gs(kp, 0);
-        ff12_gpu_flush();
+        if (!crun_cut(kp)) ff12_gpu_flush();       /* (--uinat2 bit 6: a run of a composite batch instead) */
         x0 = bb_x0; y0 = bb_y0; x1 = bb_x1; y1 = bb_y1;
         fr_newkey();
         bkey = *kp; bk_raw();
@@ -11012,7 +11206,7 @@ static void tris_bulk(TrisRun *r, int nv, const uint8_t *adc)
         if (!bkey_ok || nnv || nbi - sg_nbi + 3 > BATCH_V || (!keyed && !keq)) {
             bb_x0 = x0; bb_y0 = y0; bb_x1 = x1; bb_y1 = y1;
             fr_gs(kp, 1);
-            ff12_gpu_flush();
+            if (!(!keyed && !keq && nbi - sg_nbi + 3 <= BATCH_V && crun_cut(kp))) ff12_gpu_flush();   /* (--uinat2 bit 6) */
             x0 = bb_x0; y0 = bb_y0; x1 = bb_x1; y1 = bb_y1;
             fr_newkey();
             bkey = *kp; bk_raw();

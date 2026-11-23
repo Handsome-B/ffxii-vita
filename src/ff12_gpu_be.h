@@ -222,6 +222,11 @@ void *be_batch_mem(size_t bytes);
 /* the batch in be_batch_mem's room: nv vertices; triangles as ni indices into them (idx NULL: 0, 1, 2, ..., ni = nv);
    u set: native vertices for the native vertex shader */
 void be_draw_batch(const BeDraw *d, const void *v, int nv, const uint16_t *idx, int ni, const BeNative *u);
+/* --uinat2 bit 6 (a composite batch's runs in one room): be_batch_claim claims be_batch_mem's room for nv GS vertices
+   (as be_draw_batch's claim; 0: not that room, the runs are drawn by copy); be_draw_run draws a run placed inside the
+   claimed room (no copy; outside it: be_draw_i) */
+int be_batch_claim(const void *v, int nv);
+void be_draw_run(const BeDraw *d, const void *v, int nv, const uint16_t *idx, int ni);
 /* --k2place: a kind-2 batch (VtxN2, 48 bytes a vertex; room for BATCH_V of them in be_batch_mem's) the same way */
 void be_draw_batch2(const BeDraw *d, const VtxN2 *v, int nv, const uint16_t *idx, int ni, const BeNative2 *u);
 /* the alpha test's second pass (BeDraw.pass2 1..3) can be drawn in the first one, given whether the draw writes depth

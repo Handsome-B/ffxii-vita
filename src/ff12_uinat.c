@@ -1434,6 +1434,9 @@ void ff12_uinat_report(void)
         { uint64_t *ff12_gpu_uism_st(void); const uint64_t *m = ff12_gpu_uism_st();
           if (u2_mode & 16) LOG("UINAT2 f%llu: bit 4 runs by the key memo %llu, memos made %llu; check: compared %llu, MISMATCHES %llu\n", (unsigned long long)hle_frame,
                                 (unsigned long long)m[0], (unsigned long long)m[1], (unsigned long long)m[2], (unsigned long long)m[3]); }
+        { uint64_t *ff12_gpu_crun_st(void); const uint64_t *cr = ff12_gpu_crun_st();
+          if (u2_mode & 64) LOG("UINAT2 f%llu: bit 6 composite batches: cuts %llu, batches drawn as runs %llu (%llu runs), cuts refused (key) / run-box overlaps %llu\n",
+                                (unsigned long long)hle_frame, (unsigned long long)cr[0], (unsigned long long)cr[1], (unsigned long long)cr[2], (unsigned long long)cr[3]); }
         { uint64_t *ff12_gpu_uisf_st(void); const uint64_t *f = ff12_gpu_uisf_st();
           if (u2_mode & 32) LOG("UINAT2 f%llu: bit 5 memo runs appended directly %llu, left to tris_bulk %llu\n", (unsigned long long)hle_frame,
                                 (unsigned long long)f[0], (unsigned long long)f[1]); }

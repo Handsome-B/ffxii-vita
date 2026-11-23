@@ -207,7 +207,8 @@ static uint16_t *seq_idx;                          /* 0, 1, 2, ... (SEQ_N of the
 struct BeTex { SceGxmTexture tex; void *mem; int cls; int w, h, fmt, stride; uint32_t use; uint8_t *sh; int shcls;
                SceUID ouid;                     /* (> 0: mem is a memory block of its own - the heap had no room, tex_ov) */
                void *pal; int pcls; uint32_t puse;      /* (BE_P8: its palette, 1 KB of texheap; puse: its last draw) */
-               SceGxmTexture texm; int mips; };         /* (--envmip: be_tex_new_mip's, all its levels; mips > 1) */
+               SceGxmTexture texm; int mips;            /* (--envmip: be_tex_new_mip's, all its levels; mips > 1) */
+               uint32_t wgen; };                         /* (--tf4sc: bumped by every be_tex_write) */
 struct BeRt { SceGxmTexture tex; SceGxmColorSurface surf; SceGxmRenderTarget *grt; void *mem; int cls, w, h; uint32_t use;
                SceGxmColorSurface surf_ms; SceGxmRenderTarget *grt_ms; };   /* (--msaa: its multisampled scenes') */
 struct BeZb { SceGxmDepthStencilSurface ds; void *mem, *smem; int cls, scls, w, h;
@@ -667,6 +668,15 @@ static int hrep_ok(const BeDraw *d)
            d->tsize[3] == (float)t->h && d->toff[0] == 0.0f && d->toff[1] == 0.0f;
 }
 
+/* --tvmemo 1 (uinat4, default 0): a filtered draw's view of its texture - the control words with LINEAR filters, REPEAT
+   addressing where the sampler wraps, the P8 format and palette of the atlas row - kept by (source control words,
+   palette address, those choices) in TVM_N slots and copied on a hit instead of made again (the same 16 bytes) */
+int ff12_tvmemo;
+int ff12_tf4sc;                                    /* --tf4sc 1 (uinat4, default 0): tf4_sub's REGION_REPEAT tiles kept as textures (TSC_N slots) */
+#define TVM_N 8
+static struct { SceGxmTexture src, out; const void *pal; unsigned fk; } tvm[TVM_N];
+static unsigned tvm_clk, tvm_fk;
+static uint64_t cnt_tvm[2];
 /* --texfilt (BeDraw.filt): how a filtered draw samples. V_FLH: the sampler's bilinear (the control words copied with a
    LINEAR filter) at the continuous texel position, clamped to the texel centres CLAMP / REGION_CLAMP allow (both taps
    then stay inside: the same as the GS clamping each tap), a REPEAT axis wrapped by the sampler (the texture a power of
@@ -764,6 +774,8 @@ int ff12_b4q_arg(const char *a, const char *v)
     if (!strcmp(a, "--msvmemo")) { ff12_msvmemo = atoi(v); return 1; }   /* (batch 7 lane MT) */
     if (!strcmp(a, "--btnof")) { ff12_btnof = atoi(v); return 1; }
     if (!strcmp(a, "--msvatlas")) { ff12_msvatlas = atoi(v); return 1; }
+    if (!strcmp(a, "--tvmemo")) { ff12_tvmemo = atoi(v); return 1; }   /* (uinat4) */
+    if (!strcmp(a, "--tf4sc")) { ff12_tf4sc = atoi(v); return 1; }   /* (uinat4) */
     if (!strcmp(a, "--hudbe")) { ff12_hudbe = atoi(v); return 1; }   /* (batch 12 lane HB) */
     if (!strcmp(a, "--hud1x")) { ff12_hud1x = atoi(v); return 1; }
     if (!strcmp(a, "--ptdbg")) { ff12_ptdbg = atoi(v); return 1; }   /* (batch 8 FX3) */
@@ -2106,6 +2118,7 @@ static void *sh_take(size_t sz, int *cls)
 void be_tex_write(BeTex *t, int x, int y, int w, int h, const void *px)
 {
     if (!t || !t->mem) return;
+    { static uint32_t g; t->wgen = ++g; }          /* (unique over all textures: --tf4sc's key) */
     if (t->mips > 1) {                             /* (be_tex_new_mip's: not written; a caller's mistake) */
         static int warned;
         if (warned++ < 4) LOG("GPU: be_tex_write on a mip-mapped texture ignored\n");
@@ -3508,6 +3521,11 @@ static void env_census_log(void)
    (u mod P)), then bilinear as any other V_FLH draw (P8 views of CLUT textures included). Copied at the draw (the
    texture's content then is the one the draw reads; 1 KB for the 32 x 32 L8 tiles golden 5 has) */
 static BeTex tf4_st;
+extern int ff12_tf4sc;                             /* (above) */
+#define TSC_N 8
+static struct { BeTex *t; const BeTex *src; void *mem, *pal; uint32_t wgen; int x0, y0, pw, ph, fmt; } tsc[TSC_N];
+static unsigned tsc_clk;
+static uint64_t cnt_tsc[2];
 static uint64_t cnt_tf4_sub, cnt_tf4_subno;
 FF12_FB(tf4sub, "texfilt: region repeat tile not copied (4-tap)", cnt_tf4_subno)
 static const BeDraw *tf4_sub(const BeDraw *d, BeDraw *o)
@@ -3522,6 +3540,34 @@ static const BeDraw *tf4_sub(const BeDraw *d, BeDraw *o)
     if ((pw & (pw - 1)) || (ph & (ph - 1)) || pw < 8 || ph < 1 || pw > 256 || ph > 256 || x0 < 0 || y0 < 0 ||
         x0 + pw > t->w || y0 + ph > t->h || !t->mem || t->mips > 1 ||
         (float)(int)d->toff[0] != d->toff[0] || (float)(int)d->toff[1] != d->toff[1]) { cnt_tf4_subno++; return d; }
+    if (ff12_tf4sc > 0) {                          /* --tf4sc 1 (uinat4): the tile kept as a texture of its own, by the source's
+                                                      memory, write generation, place, size, format and palette */
+        int k = 0;
+        while (k < TSC_N && !(tsc[k].t && tsc[k].src == t && tsc[k].mem == t->mem && tsc[k].wgen == t->wgen && tsc[k].x0 == x0 &&
+                              tsc[k].y0 == y0 && tsc[k].pw == pw && tsc[k].ph == ph && tsc[k].fmt == t->fmt && tsc[k].pal == t->pal)) k++;
+        if (k == TSC_N) {                          /* (made: the slot's texture rewritten - be_tex_write's orphaning if busy) */
+            k = (int)(tsc_clk++ % TSC_N);
+            if (tsc[k].t && (tsc[k].t->w != pw || tsc[k].t->h != ph || tsc[k].t->fmt != t->fmt)) { be_tex_free(tsc[k].t); tsc[k].t = NULL; }
+            if (!tsc[k].t) tsc[k].t = be_tex_new(pw, ph, t->fmt, NULL);
+            if (!tsc[k].t || !tsc[k].t->mem) { cnt_tf4_subno++; return d; }
+            static uint8_t row[256 * 256 * 4];
+            for (int y = 0; y < ph; y++)
+                memcpy(row + (size_t)y * pw * bpp, (const uint8_t *)t->mem + ((size_t)(y0 + y) * t->stride + x0) * bpp, (size_t)pw * bpp);
+            be_tex_write(tsc[k].t, 0, 0, pw, ph, row);
+            if (t->fmt == BE_P8 && t->pal) { tsc[k].t->pal = t->pal; sceGxmTextureSetPalette(&tsc[k].t->tex, t->pal); }
+            tsc[k].src = t; tsc[k].mem = t->mem; tsc[k].wgen = t->wgen; tsc[k].x0 = x0; tsc[k].y0 = y0; tsc[k].pw = pw; tsc[k].ph = ph;
+            tsc[k].fmt = t->fmt; tsc[k].pal = t->pal;
+            cnt_tsc[1]++;
+        } else cnt_tsc[0]++;
+        *o = *d;
+        o->tex = tsc[k].t;
+        o->tsize[0] = o->tsize[2] = (float)pw; o->tsize[1] = o->tsize[3] = (float)ph;
+        o->toff[0] = o->toff[1] = 0.0f;
+        o->mode[3] = 0.0f;
+        o->hrep = 0; o->mip = 0;
+        cnt_tf4_sub++;
+        return o;
+    }
     uint8_t *mem = arena_get((size_t)pw * ph * bpp);
     if (!mem) { cnt_tf4_subno++; return d; }
     for (int y = 0; y < ph; y++)
@@ -4276,6 +4322,22 @@ static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint1
             }
         }
         if (fl == 2 && d->tex && tx == &d->tex->texm) tx = tx0 = &d->tex->tex;
+        int tvm_slot = -1;                         /* (--uinat2 bit 6's companion --tvmemo: the filtered view's control words kept) */
+        if (fl == 1 && tx != &dummy_tex && ff12_tvmemo > 0) {
+            const int m = (int)d->mode[3];
+            const int pm = p8v && d->atl && !d->prow && d->nprow >= 2 && d->nprow <= 4 && !is_uber(f) && !u;
+            if (!pm) {
+                const void *pl = p8v ? (const void *)((const uint8_t *)d->pal->mem + (d->atl ? (size_t)(d->prow - 1) * 1024u : 0)) : NULL;
+                const unsigned fk = (unsigned)p8v | (((m & 3) == 0 || ((m >> 2) & 3) == 0) ? 2u : 0u);
+                for (int k = 0; k < TVM_N; k++)
+                    if (tvm[k].fk == fk + 1 && tvm[k].pal == pl && !memcmp(&tvm[k].src, tx, sizeof *tx)) { tvm_slot = k; break; }
+                if (tvm_slot >= 0) { txr = tvm[tvm_slot].out; tx = &txr; if (p8v) p8m_n = 0; cnt_tvm[0]++; if (p8v) cnt_tf_p8v++; goto tvm_done; }
+                tvm_slot = (int)(tvm_clk++ % TVM_N);
+                tvm[tvm_slot].src = *tx; tvm[tvm_slot].pal = pl; tvm[tvm_slot].fk = 0;
+                tvm_fk = fk + 1;
+                cnt_tvm[1]++;
+            }
+        }
         if (fl == 1 && tx != &dummy_tex) {
             if (tx != &txr) { txr = *tx; tx = &txr; }
             sceGxmTextureSetMinFilter(&txr, SCE_GXM_TEXTURE_FILTER_LINEAR);
@@ -4319,7 +4381,9 @@ static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint1
                     } else return;
                 }
             }
+            if (tvm_slot >= 0) { tvm[tvm_slot].out = txr; tvm[tvm_slot].fk = tvm_fk; }   /* (--tvmemo: kept for the next) */
         }
+    tvm_done:;
     }
     SceGxmFragmentProgram *ptfp = NULL;            /* (--ptlayer 1: the lean program; NULL: drawn as before) */
     int pttex = -1;
@@ -5050,6 +5114,28 @@ void be_draw_batch(const BeDraw *d, const void *v, int nv, const uint16_t *idx, 
     else draw_any(d, v, vb, NULL, nv > SEQ_N ? SEQ_N : nv, NULL, 1);
 }
 
+/* --uinat2 bit 6: a composite batch's runs drawn from one room (ff12_gpu.c flush of the runs) */
+static const uint8_t *crm_lo, *crm_hi;
+int be_batch_claim(const void *v, int nv)
+{
+    size_t vb = (size_t)(nv > 0 ? nv : 0) * sizeof(Vtx);
+    crm_lo = crm_hi = NULL;
+    if (!bm_room || (const uint8_t *)v != bm_room || vb > bm_size || !vb) return 0;
+    ring_v.top = (size_t)(bm_room - arena) + ALIGN(vb, 16);   /* the room's used part stays the GPU's (be_draw_batch's) */
+    chunk_ep[ring_v.cur] = ep_cur;
+    bm_room = NULL;
+    bm_size = 0;
+    cnt_bm++;
+    crm_lo = (const uint8_t *)v; crm_hi = crm_lo + vb;
+    return 1;
+}
+void be_draw_run(const BeDraw *d, const void *v, int nv, const uint16_t *idx, int ni)
+{
+    size_t vb = (size_t)(nv > 0 ? nv : 0) * sizeof(Vtx);
+    if (!crm_lo || (const uint8_t *)v < crm_lo || (const uint8_t *)v + vb > crm_hi) { cnt_bm_copy++; be_draw_i(d, v, nv, idx, ni); return; }
+    if (nv <= 0 || ni <= 0) return;
+    draw_any(d, v, vb, idx, ni > SEQ_N ? SEQ_N : ni, NULL, 1);
+}
 /* --k2place: the same for a kind-2 batch (VtxN2 vertices, mode-2 uniforms u) built in be_batch_mem's room */
 void be_draw_batch2(const BeDraw *d, const VtxN2 *v, int nv, const uint16_t *idx, int ni, const BeNative2 *u)
 {
@@ -5234,6 +5320,8 @@ void be_stats(void)
                       ff12_tf4_on(), (unsigned long long)tf4_n[0], (unsigned long long)tf4_n[1], (unsigned long long)tf4_n[2],
                       (unsigned long long)tf4_n[3]);
     if (tf4_gpt) LOG("GPU sceGxm --tf4: atlas batches given a P8 view per row (2..4 rows from the vertices) %llu\n", (unsigned long long)tf4_gpt);
+    if (ff12_tvmemo > 0) LOG("GPU sceGxm --tvmemo: filtered views by the memo %llu, made %llu\n", (unsigned long long)cnt_tvm[0], (unsigned long long)cnt_tvm[1]);
+    if (ff12_tf4sc > 0) LOG("GPU sceGxm --tf4sc: REGION_REPEAT tiles kept %llu, made %llu\n", (unsigned long long)cnt_tsc[0], (unsigned long long)cnt_tsc[1]);
     if (cnt_tf4_sub || cnt_tf4_subno) LOG("GPU sceGxm --tf4: REGION_REPEAT tiles copied to a texture of their own %llu, not %llu\n",
                                           (unsigned long long)cnt_tf4_sub, (unsigned long long)cnt_tf4_subno);
     if (cnt_pal_set) LOG("GPU sceGxm --hwpal: palettes written %llu (given new memory %llu)\n",

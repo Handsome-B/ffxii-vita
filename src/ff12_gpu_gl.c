@@ -703,6 +703,8 @@ void be_draw_batch(const BeDraw *d, const void *v, int nv, const uint16_t *idx, 
     else if (idx) be_draw_i(d, v, nv, idx, ni);
     else be_draw(d, v, nv);
 }
+int be_batch_claim(const void *v, int nv) { (void)v; (void)nv; return 0; }   /* (GL: client arrays, the runs drawn as be_draw_i) */
+void be_draw_run(const BeDraw *d, const void *v, int nv, const uint16_t *idx, int ni) { be_draw_i(d, v, nv, idx, ni); }
 void be_draw_batch2(const BeDraw *d, const VtxN2 *v, int nv, const uint16_t *idx, int ni, const BeNative2 *u)
 {
     be_draw_native2(d, u, v, nv, idx, ni);
