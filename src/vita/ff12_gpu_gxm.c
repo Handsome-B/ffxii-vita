@@ -14,6 +14,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <stddef.h>
 #include <psp2/gxm.h>
 #include <psp2/kernel/sysmem.h>
 #include <psp2/kernel/processmgr.h>
@@ -310,6 +311,29 @@ int be_msv_open(const BeRt *r);
    --btnof 1 (P1, profiler only): a draw made outside a flush marks "(no flush)" (BT_N + 1) on return, not d_out (the
      stage then holds whatever the GS thread does next, up to the next flush: accounting, not a cost) */
 int ff12_msvmemo, ff12_btnof;
+/* batch 12 lane HB (default 0, args.txt, read as a plain int; ff12_b4q_arg): --hudbe N (bits), the HUD's back-end draws
+   (--msaavp 4's compensation of the depth-less draws joining the multisampled 3D scene):
+   1 (HB2b, exact): ms_vp_comp's triangles with --msvfast 2 through msv_hb_tri - which attributes vary is found by
+     integer compares of the vertices' bytes in memory (not of VFP registers: each vmov / vmrs back to the core stalls
+     the A9's VFP), and only the varying ones get a gradient (a HUD sprite half: s and t; z, colour and q are flat). An
+     attribute equal at the three vertices gives msv_fast_tri a signed-zero gradient (num = +-0, det finite), and x -
+     (+-0) is x unless x is -0: such a triangle (a flat value -0, a denormal, NaN or inf; det not finite) goes the old way. The w
+     test and the degenerate test as integer compares of the same values (NaN / signed zeros kept as the float tests
+     have them). Same values, same order, same done flags: the output bytes are msv_fast_tri's.
+   2 (check mode, with 1): every compensated draw also run through the old loop on a copy; outputs and returns compared
+     (HUDBE MISMATCH lines, must stay 0). (HB2 proper - the compensation at batch build - is batch 9's MS2e --msvput2:
+     exact, not faster; not rebuilt.) */
+int ff12_hudbe;
+/* --hud1x 1 (HB1, batch 12 lane HB; NOT exact - user QA): the frame's HUD (the depth-less GS draws that would join the
+   open multisampled 3D scene and be compensated by --msaavp 4) drawn in a 1x scene on the same target after the
+   multisampled scene ends: no compensation, no copy, 1x fragment programs; the HUD's pixels are --msaa 0's. Costs one
+   scene end / begin a frame (more when 3D follows the HUD: the multisampled scene is reopened - counted) */
+int ff12_hud1x;
+static BeRt *h1_rt;
+static uint32_t h1_ep = 0xFFFFFFFFu;
+static uint64_t cnt_h1[3];                         /* HUD 1x scenes opened, multisampled scenes reopened after one, draws in them */
+static uint64_t cnt_hb[6];                         /* triangles by msv_hb_tri: changed, flat; fallbacks to the old path;
+                                                      check: draws compared, mismatches; attributes given a gradient */
 /* --msvatlas 1 (correctness, lane UB's report 2026-11-20): --msaavp 4 compensates a draw only when its vertices share one
    w (a 2D draw), but a palette-atlas batch's (d->atl, --clutatlas: GS W = 1) Vtx.w is each vertex's palette row: a
    batch mixing two rows was not compensated and its HUD pixels sat half a pixel off (1 px after rounding). With 1 the
@@ -740,6 +764,8 @@ int ff12_b4q_arg(const char *a, const char *v)
     if (!strcmp(a, "--msvmemo")) { ff12_msvmemo = atoi(v); return 1; }   /* (batch 7 lane MT) */
     if (!strcmp(a, "--btnof")) { ff12_btnof = atoi(v); return 1; }
     if (!strcmp(a, "--msvatlas")) { ff12_msvatlas = atoi(v); return 1; }
+    if (!strcmp(a, "--hudbe")) { ff12_hudbe = atoi(v); return 1; }   /* (batch 12 lane HB) */
+    if (!strcmp(a, "--hud1x")) { ff12_hud1x = atoi(v); return 1; }
     if (!strcmp(a, "--ptdbg")) { ff12_ptdbg = atoi(v); return 1; }   /* (batch 8 FX3) */
     if (!strcmp(a, "--ptlayer")) { ff12_ptlayer = atoi(v); return 1; }
     if (!strcmp(a, "--msaamenu")) { ff12_msaamenu = atoi(v); return 1; }   /* (batch 10 MZ1) */
@@ -4060,6 +4086,19 @@ static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint1
        the batch rooms are GPU memory that the CPU reads uncached: scanning and changing them in place cost the GS
        thread ~2 ms a frame for ~25 draws (devices 1118-2347 / 1119-0020: g13 fight 67 -> 60 %, census in the --msaa
        line), so they are only read once, by memcpy, and only for a draw whose first triangle is flat (2D) */
+    if (__builtin_expect(ff12_hud1x > 0, 0)) {     /* --hud1x (HB1): a depth-less GS draw into the open multisampled scene of
+                                                      its target (the HUD after the 3D) ends that scene; it and the draws
+                                                      after it go into a 1x scene on the same target */
+        if (d->zb && srt == r && ep_cur == h1_ep && h1_rt == r) { cnt_h1[1]++; h1_rt = NULL; }   /* (3D after the HUD:
+                                                      the multisampled scene reopened) */
+        if (!d->zb && srt == r && s_ms && ff12_msaavp == 4 && !u && !du2 && !dr_char && !dr_i32 && (placed == 0 || placed == 1)) {
+            hle_gxm_close_scene();
+            scene_begin(r, NULL);
+            cnt_h1[0]++;
+            h1_rt = r; h1_ep = ep_cur;
+        }
+        if (!d->zb && srt == r && ep_cur == h1_ep) cnt_h1[2]++;
+    }
     static Vtx *mcb;
     static size_t mccap;
     Vtx *msw = NULL;
@@ -4647,11 +4686,138 @@ static int msv_fast_tri(Vtx *o[3], uint8_t *done, const int k[3], float det, flo
     return 1;
 }
 
+/* --hudbe 1 (HB2b, batch 12 lane HB): msv_fast_tri's result with only the varying attributes computed. Varying = the
+   three vertices' bytes differ (read from memory as integers). A flat float attribute must be finite and not -0 (its
+   gradient is then a signed zero and the subtraction leaves it as it is), else -1: the caller takes the old path.
+   det is finite here (the caller's test). 1: the triangle changed, 0: nothing varies (as it is) */
+static inline uint32_t hb_u32(const void *p) { uint32_t u; memcpy(&u, p, 4); return u; }
+static int msv_hb_tri(Vtx *o[3], uint8_t *done, const int k[3], float det, float bx, float by, float cx, float cy,
+                      int keepq)
+{
+    const float B = 0.5f - 1.0f / 64.0f;
+    static const uint8_t off[4] = {offsetof(Vtx, z), offsetof(Vtx, s), offsetof(Vtx, t), offsetof(Vtx, q)};
+    const uint8_t *p0 = (const uint8_t *)o[0], *p1 = (const uint8_t *)o[1], *p2 = (const uint8_t *)o[2];
+    float g[8];
+    unsigned var = 0, nz = 0;                      /* bit j: attribute j (z, colour 0..3, s, t, q as msv_fast_tri) varies /
+                                                      its gradient is not zero */
+    for (int a = 0; a < 4; a++) {
+        if (a == 3 && keepq) break;
+        const uint32_t a0 = hb_u32(p0 + off[a]), a1 = hb_u32(p1 + off[a]), a2 = hb_u32(p2 + off[a]);
+        if (a0 == a1 && a0 == a2) {
+            if ((a0 & 0x7FFFFFFFu) >= 0x7F800000u || a0 == 0x80000000u || ((a0 & 0x7F800000u) == 0 && (a0 & 0x7FFFFFu)))
+                return -1;                         /* (NaN / inf, -0, a denormal: a flush-to-zero mode would change it) */
+            continue;
+        }
+        const int j = a ? a + 4 : 0;
+        float A0, A1, A2;
+        memcpy(&A0, &a0, 4); memcpy(&A1, &a1, 4); memcpy(&A2, &a2, 4);
+        float db = A1 - A0, dc = A2 - A0;
+        float num = (db * cy - dc * by) + (dc * bx - db * cx);
+        g[j] = num / det * B;
+        var |= 1u << j;
+        nz |= (unsigned)((msv_bits(g[j]) << 1) != 0) << j;
+    }
+    if (hb_u32(o[0]->c) != hb_u32(o[1]->c) || hb_u32(o[0]->c) != hb_u32(o[2]->c))
+        for (int c = 0; c < 4; c++) {
+            if (o[0]->c[c] == o[1]->c[c] && o[0]->c[c] == o[2]->c[c]) continue;
+            float A0 = o[0]->c[c], A1 = o[1]->c[c], A2 = o[2]->c[c];
+            float db = A1 - A0, dc = A2 - A0;
+            float num = (db * cy - dc * by) + (dc * bx - db * cx);
+            g[1 + c] = num / det * B;
+            var |= 2u << c;
+            nz |= (unsigned)((msv_bits(g[1 + c]) << 1) != 0) << (1 + c);
+        }
+    cnt_hb[5] += (uint64_t)__builtin_popcount(var);
+    if (!nz) { cnt_msv_flat++; cnt_hb[1]++; return 0; }   /* (nothing varies: as it is) */
+    for (int j = 0; j < 3; j++) {
+        if (done) { if (done[k[j]]) continue; done[k[j]] = 1; }
+        Vtx *q = o[j];
+        if (var & 1) q->z -= g[0];                 /* (a flat one: x - (+-0) = x, x not -0) */
+        if (var & 0x20) q->s -= g[5];
+        if (var & 0x40) q->t -= g[6];
+        if (var & 0x80) q->q -= g[7];              /* (keepq: never set) */
+        if (nz & 0x1E)
+            for (int c = 0; c < 4; c++) {
+                if (!(nz & (2u << c))) continue;
+                float cv = (float)q->c[c] - g[1 + c];
+                q->c[c] = (uint8_t)(cv < 0.0f ? 0 : cv > 255.0f ? 255 : cv + 0.5f);
+            }
+    }
+    cnt_hb[0]++;
+    return 1;
+}
+/* --hudbe 1: ms_vp_comp's loop (--msvfast 2) with msv_hb_tri; the w and degenerate tests on the values' bits (equal bits
+   and not NaN: the floats are equal; else the float test decides) */
+static int ms_vp_hb(Vtx *vt, int nv, const uint16_t *idx, int ni, int keepq)
+{
+    const int igw = keepq & 2;
+    keepq &= 1;
+    static uint8_t *done;
+    static int dcap;
+    if (idx) {
+        if (nv > dcap) { uint8_t *nb = realloc(done, (size_t)nv); if (!nb) return 0; done = nb; dcap = nv; }
+        memset(done, 0, (size_t)nv);
+    }
+    int any = 0;
+    for (int t = 0; t + 2 < ni; t += 3) {
+        int k[3] = {idx ? idx[t] : t, idx ? idx[t + 1] : t + 1, idx ? idx[t + 2] : t + 2};
+        if (k[0] >= nv || k[1] >= nv || k[2] >= nv) continue;
+        Vtx *o[3] = {&vt[k[0]], &vt[k[1]], &vt[k[2]]};
+        if (!keepq && !igw) {
+            const uint32_t w0 = hb_u32(&o[0]->w), w1 = hb_u32(&o[1]->w), w2 = hb_u32(&o[2]->w);
+            if (!(w0 == w1 && w0 == w2 && (w0 & 0x7FFFFFFFu) <= 0x7F800000u) && (o[0]->w != o[1]->w || o[0]->w != o[2]->w))
+                continue;
+        }
+        if (idx && done[k[0]] && done[k[1]] && done[k[2]]) continue;
+        float bx = o[1]->x - o[0]->x, by = o[1]->y - o[0]->y, cx = o[2]->x - o[0]->x, cy = o[2]->y - o[0]->y;
+        float det = bx * cy - cx * by;
+        const uint32_t da = msv_bits(det) & 0x7FFFFFFFu;
+        if (da < 0x38D1B717u) { cnt_msv_degen++; continue; }   /* (|det| < 1e-4f: bits of 1e-4f; NaN above, as the
+                                                      float test lets it through) */
+        int r = da < 0x7F800000u ? msv_hb_tri(o, idx ? done : NULL, k, det, bx, by, cx, cy, keepq) : -1;
+        if (r < 0) {                               /* (the old path for this triangle) */
+            float A[3][8];
+            for (int j = 0; j < 3; j++) {
+                A[j][0] = o[j]->z; A[j][5] = o[j]->s; A[j][6] = o[j]->t; A[j][7] = o[j]->q;
+                for (int c = 0; c < 4; c++) A[j][1 + c] = o[j]->c[c];
+            }
+            cnt_hb[2]++;
+            r = msv_fast_tri(o, idx ? done : NULL, k, det, bx, by, cx, cy, keepq, A);
+        }
+        if (r) { cnt_mscomp_tris++; any = 1; }
+    }
+    if (any) cnt_mscomp_draws++;
+    return any;
+}
+static int ms_vp_comp0(Vtx *vt, int nv, const uint16_t *idx, int ni, int keepq);
+static int ms_vp_comp(Vtx *vt, int nv, const uint16_t *idx, int ni, int keepq)
+{
+    if (!(ff12_hudbe & 1) || ff12_msvfast != 2) return ms_vp_comp0(vt, nv, idx, ni, keepq);
+    if (!(ff12_hudbe & 2)) return ms_vp_hb(vt, nv, idx, ni, keepq);
+    static Vtx *cb;                                /* (check mode: the old loop on a copy) */
+    static size_t ccap;
+    const size_t vb = (size_t)nv * sizeof(Vtx);
+    if (vb > ccap) { Vtx *nb = realloc(cb, vb); if (!nb) return ms_vp_hb(vt, nv, idx, ni, keepq); cb = nb; ccap = vb; }
+    memcpy(cb, vt, vb);
+    int r0 = ms_vp_comp0(cb, nv, idx, ni, keepq), r1 = ms_vp_hb(vt, nv, idx, ni, keepq);
+    cnt_hb[3]++;
+    if (r0 != r1 || memcmp(cb, vt, vb)) {
+        static int nlog;
+        cnt_hb[4]++;
+        if (nlog++ < 16) {
+            int i = 0;
+            while (i < nv && !memcmp(&cb[i], &vt[i], sizeof(Vtx))) i++;
+            LOG("HUDBE MISMATCH f%llu: nv %d ni %d keepq %d idx %d: returns %d / %d, first vertex differing %d\n",
+                (unsigned long long)hle_frame, nv, ni, keepq, idx != NULL, r0, r1, i);
+        }
+    }
+    return r1;
+}
 /* --msaavp 4: with the viewport moved by -PUT_BIAS (vp_set), a pixel centre shows the attributes at its position +
    PUT_BIAS: each vertex's attributes are taken back along its triangle's plane by PUT_BIAS in x and in y, so the pixel
    shows what a 1x pixel shows (the 1x pixel set is the same: the edges are on pixel edges). A vertex shared by several
    triangles (indexed) is changed once (its first triangle's plane: planar quads, sprites). Triangles with one w only */
-static int ms_vp_comp(Vtx *vt, int nv, const uint16_t *idx, int ni, int keepq)
+static int ms_vp_comp0(Vtx *vt, int nv, const uint16_t *idx, int ni, int keepq)
 {
     const int igw = keepq & 2;                     /* (--msvatlas 1: an atlas batch's w is its palette row - not tested) */
     keepq &= 1;
@@ -5134,6 +5300,14 @@ void be_stats(void)
             (unsigned long long)cnt_msv_walk0, (unsigned long long)cnt_msv_flat, (unsigned long long)cnt_msv_degen,
             (unsigned long long)cnt_msv_axis, (unsigned long long)cnt_msv_div, (unsigned long long)cnt_msv_div0, ff12_msvown,
             (unsigned long long)ff12_msv_cnt[1], (unsigned long long)ff12_msv_cnt[0], ff12_msvfast);
+        if (ff12_hud1x)
+            LOG("GPU --hud1x %d: HUD 1x scenes %llu, multisampled scenes reopened after one %llu, draws in them %llu\n", ff12_hud1x,
+                (unsigned long long)cnt_h1[0], (unsigned long long)cnt_h1[1], (unsigned long long)cnt_h1[2]);
+        if (ff12_hudbe)
+            LOG("GPU --hudbe %d: msv_hb_tri triangles changed %llu, as they are %llu, old path %llu; attributes with a gradient "
+                "%llu; check: draws compared %llu, mismatches %llu (must stay 0)\n", ff12_hudbe, (unsigned long long)cnt_hb[0],
+                (unsigned long long)cnt_hb[1], (unsigned long long)cnt_hb[2], (unsigned long long)cnt_hb[5],
+                (unsigned long long)cnt_hb[3], (unsigned long long)cnt_hb[4]);
         if (ff12_msvmemo > 0)
             LOG("GPU --msvmemo %d: looked up %llu, hits %llu, missed with the key found %llu, no slot of the key %llu, stored %llu, "
                 "not stored %llu (too big %llu), check mismatches %llu (must stay 0), compared %llu KB, memo %u KB\n", ff12_msvmemo,
