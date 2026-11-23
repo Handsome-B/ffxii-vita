@@ -671,8 +671,8 @@ static int hrep_ok(const BeDraw *d)
 /* --tvmemo 1 (uinat4, default 0): a filtered draw's view of its texture - the control words with LINEAR filters, REPEAT
    addressing where the sampler wraps, the P8 format and palette of the atlas row - kept by (source control words,
    palette address, those choices) in TVM_N slots and copied on a hit instead of made again (the same 16 bytes) */
-int ff12_tvmemo;
-int ff12_tf4sc;                                    /* --tf4sc 1 (uinat4, default 0): tf4_sub's REGION_REPEAT tiles kept as textures (TSC_N slots) */
+int ff12_tvmemo = 1;   /* Vita default 1 (uinat4 TV, exact; with --uinat2 127 and --tf4sc 1: g13 +0.56 3/3) */
+int ff12_tf4sc = 1;                                   /* --tf4sc 1 (uinat4, default 0): tf4_sub's REGION_REPEAT tiles kept as textures (TSC_N slots) */
 #define TVM_N 8
 static struct { SceGxmTexture src, out; const void *pal; unsigned fk; } tvm[TVM_N];
 static unsigned tvm_clk, tvm_fk;
