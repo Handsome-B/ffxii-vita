@@ -861,7 +861,7 @@ static void draw_any(const BeDraw *d, const Vtx *v, int n, const VtxN *vn, const
         static long long f0, f1;
         if (on < 0) { const char *e = getenv("FF12_DRAWLOG"); on = e && sscanf(e, "%lld:%lld", &f0, &f1) == 2; }
         if (on && (long long)hle_frame >= f0 && (long long)hle_frame <= f1 &&
-            ((d->tex && d->tex->w == 1024) || (!d->tex && !d->tex_rt && d->sy >= 300))) {
+            ((d->tex && d->tex->w == (getenv("FF12_DRAWLOG_TW") ? atoi(getenv("FF12_DRAWLOG_TW")) : 1024)) || (!d->tex && !d->tex_rt && d->sy >= 300))) {
             int x0 = d->sx < 0 ? 0 : d->sx, y0 = d->sy < 0 ? 0 : d->sy;
             int x1 = d->sx + d->sw > d->rt->w ? d->rt->w : d->sx + d->sw, y1 = d->sy + d->sh > d->rt->h ? d->rt->h : d->sy + d->sh;
             int rc = x0 % 32 == 0 && y0 % 32 == 0 && (x1 % 32 == 0 || x1 == d->rt->w) && (y1 % 32 == 0 || y1 == d->rt->h);

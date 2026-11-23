@@ -18,16 +18,17 @@
  *     top left at the pen; the pen then moves by the advance. Codes are ASCII for the Latin letters.
  *   - 0x00574488: pointer to the font CLUT (CT32 32 x 16; T4 CSM1, CSA 0: entries 0-7 row 0, 8-15 row 1): 1-7 a
  *     black outline ramp, 8-15 grey to e3 (the fill).
- * Style: the title menu's "New Game" / "Load Game" labels (T8 bitmaps, 128 x 27 sprites, MODULATE 0x80, ALPHA 0x44):
- *   glyphs at 1:1 (the same cap height, 15 px), a cream fill (240 237 200), a soft gold glow (255 237 48). The glyph's
- *   own fill coverage (luminance x alpha) gives the cream layer, its whole alpha the glow's source.
- * Timing (game frames; the movie's first picture is ~f324, the title menu comes only after a button press, ~f1095 in
- *   golden 12): shown from A to B (--creditf A:B, default FF12_CREDIT_F0:F1 = 950:1050, the user's pick), fading in
- *   over the first and out over the last --creditfade N frames (12); only while the movie is playing (a picture asked
- *   in the last 10 frames: a skipped movie ends it). The window never meets the title menu (its button is enabled
- *   at ~f1150).
- * Placement: centred horizontally, the cell tops at --credity (298: the bottom third of the picture, under the logo the
- *   movie shows at ~15 % of the height in this window). */
+ * Style (credit2, user 2026-11-23): the copyright line the title shows at the bottom from ~f1096 ("(c)2006 SQUARE
+ *   ENIX ..."). That line is a pre-drawn bitmap (a 256 x 64 CLUT texture, two 256 x 32 sprites at GS rows 412..444,
+ *   MODULATE 0x80, ALPHA 0x44), not font text, so the credit uses the closest font: font a's glyphs scaled to the
+ *   copyright's cap height (9 px: caps on rows 422..430; font a's 13: x 0.69), its grey-white (218 218 218, alpha 1, no glow),
+ *   the font's own CLUT ramp (its dark outline ramp included). Scaled on the CPU with an area filter at the exact
+ *   fractional pen positions (advances scaled too), as one 1:1 sprite.
+ * Timing (game frames; the movie's first picture is ~f324): shown from A to B (--creditf A:B, default
+ *   FF12_CREDIT_F0:F1 = 700:900, the user's pick), fading in over the first and out over the last --creditfade N frames
+ *   (12); only while the movie is playing (a picture asked in the last 10 frames: a skipped movie ends it).
+ * Placement: centred horizontally like the copyright, the caps' top on GS row --credity (422: the copyright's), in the
+ *   movie's bottom letterbox bar (rows 400..447). */
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -38,19 +39,21 @@
 #ifndef FF12_CREDIT_TEXT
 #define FF12_CREDIT_TEXT "Port by Handsome B"
 #endif
-#define CR_PAD 6                                   /* glow margin of the image (pixels) */
+#define CR_CAP 9.0f                                /* the copyright line's cap height (pixels): font a's is 13 */
+#define CR_GREY 218.0f                             /* its grey-white */
 #define CR_SPACE 5                                 /* the space's advance (the font has no glyph for it) */
 
 int ff12_credit = FF12_DEF_CREDIT;                 /* --credit N: 1 on (Vita default 1, host 0: ff12_defaults.h) */
 #ifndef FF12_CREDIT_F0
-#define FF12_CREDIT_F0 950                         /* the window (game frames; user's pick, 2026-11-22) */
-#define FF12_CREDIT_F1 1050
+#define FF12_CREDIT_F0 700                         /* the window (game frames; user's pick, 2026-11-23) */
+#define FF12_CREDIT_F1 900
 #define FF12_CREDIT_FADE 12
 #endif
 int ff12_credit_f0 = FF12_CREDIT_F0, ff12_credit_f1 = FF12_CREDIT_F1;   /* --creditf A:B: shown from A, gone at B */
 int ff12_credit_fade = FF12_CREDIT_FADE;          /* --creditfade N: frames of the fade in and of the fade out */
-int ff12_credit_y = 298;                           /* --credity: the glyph cells' top (GS rows; 298: the cells' centre
-                                                      at ~69 % of the 448 rows, under the movie's logo) */
+int ff12_credit_y = 422;                           /* --credity: the caps' top row (GS rows; 422: the copyright line's) */
+static int cr_top;                                 /* the composed image's top row (GS rows) */
+int ff12_credit_top(void) { return cr_top; }
 uint64_t ff12_mov_pic_frame;                       /* the frame of the movie's last picture asked (pack_main.c) */
 
 int ff12_credit_arg(int argc, char **argv, int *i)
@@ -139,65 +142,56 @@ int ff12_credit_image(uint32_t **out, int *ow, int *oh)
         tw += g[n].adv;
     }
     if (tw > ext) ext = tw;
-    const int W = ext + 2 * CR_PAD, H = 25 + 2 * CR_PAD;
-    float *fill = calloc((size_t)W * H, sizeof *fill), *mask = calloc((size_t)W * H * 2, sizeof *mask);
+    /* the run at the font's own size (premultiplied), then area-resampled by sc onto the screen's pixel grid */
+    const float sc = CR_CAP / 13.0f, ytop = (float)ff12_credit_y - 5.0f * sc;   /* (font a's caps: cell rows 5..17) */
+    const int W1 = ext + 2, H1 = 27;
+    cr_top = (int)floorf(ytop) - 1;
+    const float oy = ytop - (float)cr_top, ox = 1.0f;   /* (the run's origin in the image: a 1-pixel margin) */
+    const int W = (int)ceilf((float)W1 * sc) + 3, H = (int)ceilf((float)H1 * sc) + 3;
+    float *hi = calloc((size_t)W1 * H1 * 4, sizeof *hi);
     uint32_t *px = malloc((size_t)W * H * 4);
-    if (!fill || !mask || !px) { free(fill); free(mask); free(px); return 0; }
-    float *tmp = mask + W * H;                     /* (the blur's pass) */
-    static const float core[3] = {240.0f, 237.0f, 200.0f}, gcol[3] = {255.0f, 237.0f, 48.0f};
-    const float gain = 0.8f, sig = 1.8f, gmax = 0.5f, outw = 0.6f;
-    int pen = CR_PAD;
+    if (!hi || !px) { free(hi); free(px); return 0; }
+    int pen = 1;
     for (int k = 0; k < n; k++) {
-        for (int y = 0; y < g[k].h; y++)
+        for (int y = 0; y < g[k].h && y < H1; y++)
             for (int x = 0; x < g[k].w; x++) {
-                int i = tex_at(&at, g[k].u + x, g[k].v + y);
-                if (!i) continue;
-                int X = pen + x, Y = CR_PAD + y;
-                if (X < 0 || X >= W || Y >= H) continue;
-                float A = (float)((pal[i] >> 24) > 128 ? 128 : (pal[i] >> 24)) / 128.0f;
-                float fa = A * (float)(pal[i] & 255) / 227.0f;   /* the fill's coverage */
-                if (fa > 1.0f) fa = 1.0f;
-                fill[Y * W + X] = fa + fill[Y * W + X] * (1.0f - fa);   /* (the cream layer's coverage; flat colour) */
-                float m = A * (i >= 8 ? 1.0f : outw);
-                if (m > mask[Y * W + X]) mask[Y * W + X] = m;
+                int i = tex_at(&at, g[k].u + x, g[k].v + y), X = pen + x;
+                if (!i || X >= W1) continue;
+                float A = (float)((pal[i] >> 24) > 128 ? 128 : (pal[i] >> 24)) / 128.0f, *q = &hi[4 * (y * W1 + X)];
+                for (int c = 0; c < 3; c++) {      /* (the CLUT colour, the fill tinted to the copyright's grey) */
+                    float v = (float)((pal[i] >> (8 * c)) & 255) * CR_GREY / 227.0f;
+                    q[c] = v * A + q[c] * (1.0f - A);
+                }
+                q[3] = A + q[3] * (1.0f - A);
             }
         pen += g[k].adv;
     }
-    float kw[16];
-    int R = (int)ceilf(sig * 3.0f);
-    if (R > 7) R = 7;
-    float ks = 0.0f;
-    for (int d = -R; d <= R; d++) ks += kw[d + R] = expf(-(float)(d * d) / (2.0f * sig * sig));
-    for (int d = -R; d <= R; d++) kw[d + R] /= ks;
-    for (int y = 0; y < H; y++)
-        for (int x = 0; x < W; x++) {
-            float s = 0.0f;
-            for (int d = -R; d <= R; d++) { int xx = x + d; xx = xx < 0 ? 0 : xx >= W ? W - 1 : xx; s += kw[d + R] * mask[y * W + xx]; }
-            tmp[y * W + x] = s;
-        }
-    for (int y = 0; y < H; y++)
-        for (int x = 0; x < W; x++) {
-            float s = 0.0f;
-            for (int d = -R; d <= R; d++) { int yy = y + d; yy = yy < 0 ? 0 : yy >= H ? H - 1 : yy; s += kw[d + R] * tmp[yy * W + x]; }
-            float gl = gain * s;
-            if (gl > gmax) gl = gmax;
-            float fa = fill[y * W + x];
-            float a = fa + gl * (1.0f - fa);       /* the cream layer over the glow */
-            uint32_t c = 0;
-            if (a > 0.0f) {
-                uint32_t ch[3];
-                for (int q = 0; q < 3; q++) {
-                    float v = (core[q] * fa + gcol[q] * gl * (1.0f - fa)) / a;
-                    ch[q] = v >= 255.0f ? 255u : (uint32_t)(v + 0.5f);
+    for (int Y = 0; Y < H; Y++)                    /* out pixel (X, Y) covers [(X - ox) / sc, (X + 1 - ox) / sc) of the run */
+        for (int X = 0; X < W; X++) {
+            float x0 = ((float)X - ox) / sc, x1 = ((float)X + 1.0f - ox) / sc, y0 = ((float)Y - oy) / sc,
+                  y1 = ((float)Y + 1.0f - oy) / sc, acc[4] = {0, 0, 0, 0}, wsum = (x1 - x0) * (y1 - y0);
+            for (int sy = (int)floorf(y0); sy < (int)ceilf(y1); sy++) {
+                if (sy < 0 || sy >= H1) continue;
+                float wy = fminf(y1, (float)sy + 1.0f) - fmaxf(y0, (float)sy);
+                for (int sx = (int)floorf(x0); sx < (int)ceilf(x1); sx++) {
+                    if (sx < 0 || sx >= W1) continue;
+                    float w = wy * (fminf(x1, (float)sx + 1.0f) - fmaxf(x0, (float)sx));
+                    for (int c = 0; c < 4; c++) acc[c] += w * hi[4 * (sy * W1 + sx) + c];
                 }
+            }
+            float a = acc[3] / wsum;
+            uint32_t c = 0;
+            if (a > 0.002f) {
+                uint32_t ch[3];
+                for (int q = 0; q < 3; q++) { float v = acc[q] / acc[3]; ch[q] = v >= 255.0f ? 255u : (uint32_t)(v + 0.5f); }
                 uint32_t aa = (uint32_t)(a * 128.0f + 0.5f);
                 c = ch[0] | ch[1] << 8 | ch[2] << 16 | (aa > 128 ? 128u : aa) << 24;
             }
-            px[y * W + x] = c;
+            px[Y * W + X] = c;
         }
-    free(fill); free(mask);
-    LOG("credit: \"%s\" composed from the game's font (page %08x, table %08x, CLUT %08x): %dx%d\n", text, page, tab,
-        clut, W, H);
+    free(hi);
+    LOG("credit: \"%s\" composed from the game's font (page %08x, table %08x, CLUT %08x): %dx%d at x %.2f, top row %d\n",
+        text, page, tab, clut, W, H, sc, cr_top);
     *out = px; *ow = W; *oh = H;
     return 1;
 }

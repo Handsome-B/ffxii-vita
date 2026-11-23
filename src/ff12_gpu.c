@@ -14060,7 +14060,8 @@ static Rt *display_rt(uint64_t dispfb, int y1)   /* y1: the rows shown, from the
    Two copies alternate (the GPU may still show the last); everything is freed once the window is over. */
 int ff12_credit_alpha(uint64_t f);
 int ff12_credit_image(uint32_t **px, int *w, int *h);
-extern int ff12_credit, ff12_credit_f1, ff12_credit_y;
+int ff12_credit_top(void);
+extern int ff12_credit, ff12_credit_f1;
 #ifdef HLE_VITA
 extern uint64_t ff12_present_frame;
 #define CR_FRAME (ff12_present_frame ? ff12_present_frame : hle_frame)
@@ -14115,7 +14116,7 @@ static BeRt *credit_over(Rt *r, int dbx, int dby, int w, int h)
     d.mode[0] = 0.0f; d.mode[1] = 1.0f; d.mode[2] = 1.0f; d.mode[3] = 5.0f;   /* MODULATE, TCC, texel coords, clamp */
     d.afix = -1.0f;
     d.blend = 1; d.beq = BE_ADD; d.bsrc = BF_SRC_ALPHA; d.bdst = BF_INV_SRC_ALPHA;   /* ALPHA 0x44, as the title labels */
-    float X0 = (float)((w - cr_tw) / 2), Y0 = (float)(ff12_credit_y - 6 + (h - 448) / 2);   /* (6: the image's margin) */
+    float X0 = (float)((w - cr_tw) / 2), Y0 = (float)(ff12_credit_top() + (h - 448) / 2);   /* (centred; its top row) */
     float X1 = X0 + (float)cr_tw, Y1 = Y0 + (float)cr_th, S1 = (float)cr_tw, T1 = (float)cr_th;
     uint8_t ca = (uint8_t)a;
     Vtx q[6] = {{X0, Y0, 0, {128, 128, 128, ca}, 0, 0, 1, 1.0f}, {X1, Y0, 0, {128, 128, 128, ca}, S1, 0, 1, 1.0f},
