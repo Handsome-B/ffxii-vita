@@ -80,6 +80,20 @@ void gs_path1_kick_cm(const uint8_t *s, uint32_t nb);   /* (--p1cbulk 4: several
    settles them first (every GS-side entry: GIF, PATH1, native draws, B2 / cenv records, the vblank block, stores, CPU
    reads of GS memory) */
 extern int gs_ui_nowe;
+/* --uinat2 bit 0 (uinat3 S1a, ff12_uinat.c): a native sprite batch of the 2D module as the GS-visible values the a10
+   expander's packet holds (TEST, ALPHA; per sprite TEX0, TEX2 or NOP, TEX1, PRIM, CLAMP and 4 strip vertices), taken
+   by gs_uis_rec as ui_kick takes that packet (the same register writes, owed CLUT loads and runs, in the same order) */
+typedef struct { uint32_t rgba, uv, xy, zf; } GsUisV;   /* RGBA bytes; U | V << 16 (14 bits); X | Y << 16 (16 bits);
+                                                      Z (24 bits) | F << 24 (XYZF2) */
+typedef struct { uint64_t tex0, q1d, tex1, clamp; uint32_t q1r, adc; GsUisV v[4]; } GsUisSpr;   /* adc: bit i vertex i */
+typedef struct { uint32_t n, prim, pad[2]; uint64_t test, alpha; } GsUisHdr;   /* then n GsUisSpr */
+void gs_uis_rec(const uint8_t *rec);
+int gs_ui_on(void);
+/* --uinat2 bit 2 (uinat3 S2a): any UI-family PATH1 packet pre-walked on the VIF1 side (gs_uip_build: ui_kick's tag
+   rules, A+D pairs, PRE runs' vertices decoded, the rest of the packet raw where ui_kick would walk it generally),
+   taken by gs_uip_rec as ui_kick takes the packet. Returns the record's bytes (0: not taken - send the packet) */
+uint32_t gs_uip_build(const uint8_t *vu1mem, uint32_t qw, uint8_t *out, uint32_t cap);
+void gs_uip_rec(const uint8_t *rec, int uik);   /* uik: gs_ui_kick's value for the GPU layer (0: --hudfam3's kick) */
 void gs_ui_settle_now(void);
 #define GS_UI_SETTLE() do { if (gs_ui_nowe) gs_ui_settle_now(); } while (0)
 

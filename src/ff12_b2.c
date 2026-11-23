@@ -614,6 +614,35 @@ FF12_HOT void ff12_b2_path1(const uint8_t *vu1mem, uint32_t qw)
     if (bar) barrier(bar);
 }
 
+/* --uinat2 bit 0 (uinat3 S1a): a native sprite batch's record (ff12_gs.h) in the shadow as ff12_b2_path1 takes the
+   a10 expander's packet for it: the A+D registers, PRE's PRIM, the XYZF2 kicks (ADC: 0x0c), the tags' state */
+FF12_HOT void ff12_b2_uis(const uint8_t *rec)
+{
+    BGif *g = &bg[1];
+    g->active = 0;
+    bar = 0;
+    nreg_pkt = prim_tag0 = 0;
+    k4c_lo = 0xFFFFFFFFu; k4c_hi = 0;
+    GsUisHdr h;
+    memcpy(&h, rec, sizeof h);
+    const GsUisSpr *sp = (const GsUisSpr *)(const void *)(rec + sizeof h);
+    reg(0x47, h.test);
+    reg(0x42, h.alpha);
+    for (uint32_t i = 0; i < h.n; i++) {
+        const GsUisSpr *x = &sp[i];
+        reg(0x06, x->tex0);
+        reg((int)x->q1r, x->q1d);
+        reg(0x14, x->tex1);
+        reg(0x00, h.prim);
+        reg(0x08, x->clamp);
+        for (int v = 0; v < 4; v++) reg((x->adc >> v) & 1u ? 0x0c : 0x04, 0);
+    }
+    g->nloop = 0; g->eop = 1; g->flg = 0; g->nreg = 13; g->regs = 0x000431431431431eull; g->regi = 0; g->active = 0;
+    g->skp = 0; g->kck = 0;                        /* (--vif1fast: tag_skip of the last tag - A+D in it: not passed over) */
+    c_pk[1][bar == 0]++;
+    if (bar) barrier(bar);
+}
+
 void ff12_b2_native_other(uint64_t prim)
 {
     br.prim = prim;

@@ -3362,7 +3362,24 @@ static int ui_clut_defer(uint64_t tex0)
     return 1;
 }
 static void ui_settle(void);
-void gs_ui_settle_now(void) { if (!ui_defer) ui_settle(); }   /* (GS_UI_SETTLE: GS-side work other than ui_kick) */
+void gs_ui_settle_now(void)
+{
+#ifndef HLE_VITA
+    {   /* (host census FF12_SETTLEWHY=1: who settles owed loads - by return address) */
+        static int on = -1; if (on < 0) { const char *e = getenv("FF12_SETTLEWHY"); on = e && atoi(e); }
+        if (on && !ui_defer) {
+            static struct { void *ra; uint64_t n, l; } h[24]; static uint64_t said;
+            void *ra = __builtin_return_address(0);
+            int k = 0; while (k < 24 && h[k].n && h[k].ra != ra) k++;
+            if (k < 24) { h[k].ra = ra; h[k].n++; h[k].l += (uint64_t)gs_ui_nowe; }
+            if (hle_frame / 1200 != said) { said = hle_frame / 1200;
+                for (int i = 0; i < 24 && h[i].n; i++) LOG("SETTLEWHY f%llu gs_init%+lld: %llu calls, %llu owed\n", (unsigned long long)hle_frame, (long long)((char *)h[i].ra - (char *)gs_init),
+                                                         (unsigned long long)h[i].n, (unsigned long long)h[i].l); }
+        }
+    }
+#endif
+    if (!ui_defer) ui_settle();
+}   /* (GS_UI_SETTLE: GS-side work other than ui_kick) */
 static void ui_settle(void)                        /* the owed loads done, in their order */
 {
     if (!gs_ui_nowe) return;
@@ -4426,9 +4443,39 @@ static void gif_walk(int path, GifPath *g, const uint8_t *data, uint32_t n)
     }
 }
 
+/* --uinat2 bit 3 (uinat3 S1c): a GIF transfer of PACKED A+D tags whose registers neither read nor load the CLUT, touch
+   GS memory nor draw (no PRIM, TEX0 / TEX2, TEXCLUT, transfer, vertex, SIGNAL / FINISH / LABEL registers: SCISSOR,
+   TEST, ALPHA, FRAME, ... - the UI's scissor chunks) does not settle the owed CLUT loads: ui_kick keeps them owed over
+   the same A+D writes inside the family's packets; the loads stay in their order for the next settle */
+static uint64_t gs_ros_st[2];                      /* transfers that kept the loads owed, that settled them (bit 3 on) */
+uint64_t *gs_ros_stats(void) { return gs_ros_st; }
+static int gif_regonly(const GifPath *g, const uint8_t *d, uint32_t n)
+{
+    if (g->active || !n) return 0;
+    for (uint32_t i = 0; i < n;) {
+        uint64_t lo, hi;
+        memcpy(&lo, d + 16 * i, 8); memcpy(&hi, d + 16 * i + 8, 8);
+        const uint32_t nloop = (uint32_t)(lo & 0x7FFF), nreg = (uint32_t)(lo >> 60) & 15;
+        if (((lo >> 58) & 3) != 0 || ((lo >> 46) & 1) || nreg != 1 || (hi & 15) != 0xE) return 0;   /* (PACKED, no PRE, A+D only) */
+        if (i + 1 + nloop > n) return 0;
+        for (uint32_t k = 0; k < nloop; k++) {
+            const int a = d[16 * (i + 1 + k) + 8];
+            if (!((a >= 0x08 && a <= 0x0b) || (a >= 0x14 && a <= 0x15) || (a >= 0x18 && a <= 0x1b) || a == 0x22 ||
+                  (a >= 0x34 && a <= 0x3b) || a == 0x3d || (a >= 0x40 && a <= 0x4f) || a == 0x7f)) return 0;
+        }
+        i += 1 + nloop;
+        if ((lo >> 15) & 1) return i == n;
+    }
+    return 0;
+}
 void gs_gif(int path, const uint8_t *data, uint32_t n)
 {
-    GS_UI_SETTLE();
+    {
+        static int ros = -1;
+        if (ros < 0) { extern int ff12_uinat2(void); ros = (ff12_uinat2() & 8) != 0; }
+        if (ros && gs_ui_nowe && path == 2 && gif_regonly(&gp[2], data, n)) gs_ros_st[0]++;
+        else { if (ros && gs_ui_nowe) gs_ros_st[1]++; GS_UI_SETTLE(); }
+    }
     PZ_SCOPE(gs);
     uint64_t prog = ff12_cur_prog;                   /* debug attribution: PATH2 / PATH3 draws count as program 2 / 3 */
     ff12_cur_prog = (uint64_t)(path & 3);
@@ -6048,6 +6095,341 @@ static void ui_kick(const uint8_t *mem, uint32_t qw)
             (unsigned long long)ff12_gpu_ui_cnt[6], (unsigned long long)gs_ui_st[8], (unsigned long long)gs_ui_st[9],
             (unsigned long long)gs_ui_st[10], (unsigned long long)gs_ui_st[11], (unsigned long long)gs_ui_st[12]);
     }
+}
+
+int gs_ui_on(void) { return ui_on(); }
+/* --uinat2 bit 0 (uinat3 S1a): a native sprite batch's record (ff12_gs.h GsUisHdr, n GsUisSpr) as ui_kick takes the
+   a10 expander's packet for it (tags: TEST / ALPHA by A+D; per sprite TEX0, TEX2 or NOP, TEX1 by A+D, then PRE PRIM,
+   CLAMP by A+D and the 4 vertices RGBAQ UV XYZF2 - ui_verts' run): the same register writes, owed CLUT loads, runs
+   and counters in the same order, without the GIF walk or the quadword decode. The caller (ff12_uinat.c) sends it only
+   while ui_on() (else the packet goes as before). */
+void gs_uis_rec(const uint8_t *rec)
+{
+    if (gs_hud && ff12_hudcut == 5) return;        /* (--hudcut 5) */
+    GZ_SCOPE(uikick);
+    GsUisHdr h;
+    memcpy(&h, rec, sizeof h);
+    const GsUisSpr *sp = (const GsUisSpr *)(const void *)(rec + sizeof h);
+    gs_ui_kick = 1;                                /* (as the UI-family kick: ff12_gpu.c reads it) */
+    uik_live = 1;
+    GifPath *g = &gp[1];
+    g->active = 0;
+    gs_ui_st[0]++;
+    static int nodefer = -1;
+    if (nodefer < 0) nodefer = getenv("FF12_UI_NODEFER") != NULL;
+    ui_defer = !nodefer;
+    gs_stats[1]++;
+    { GZQ_SCOPE(uk_ad); reg_write(0x47, h.test); reg_write(0x42, h.alpha); }
+    gs_ui_st[1]++;
+    static int norun = -1;
+    if (norun < 0) norun = getenv("FF12_UI_NORUN") != NULL;
+    static int uis_b1 = -1;                        /* --uinat2 bit 1 (S1b): 1, or 2 with the host check FF12_UINAT2_CHECK=2 */
+    if (uis_b1 < 0) {
+        extern int ff12_uinat2(void);
+        uis_b1 = (ff12_uinat2() & 2) ? 1 : 0;
+#ifndef HLE_VITA
+        { const char *c = getenv("FF12_UINAT2_CHECK"); if (uis_b1 && c && atoi(c) == 2) uis_b1 = 2; }
+#endif
+    }
+    for (uint32_t i = 0; i < h.n; i++) {
+        const GsUisSpr *s = &sp[i];
+        gs_stats[1]++;
+        { GZQ_SCOPE(uk_ad); reg_write(0x06, s->tex0); reg_write((int)s->q1r, s->q1d); reg_write(0x14, s->tex1); }
+        gs_ui_st[1]++;
+        gs_stats[1]++;
+        reg_write(0x00, h.prim);
+        { GZQ_SCOPE(uk_ad); reg_write(0x08, s->clamp); }
+        /* ui_verts(mem, b, 1, 12, {1, 3, 4} x 4, pre 1): its run */
+        uint64_t prim = gs_regs.prim;
+        uint32_t type = (uint32_t)prim & 7;
+        int ctxt = (gs_regs.prmodecont & 1) ? (int)((prim >> 9) & 1) : (int)((gs_regs.prmode >> 9) & 1);
+        uint32_t attr = (gs_regs.prmodecont & 1) ? (uint32_t)prim : (((uint32_t)gs_regs.prmode & ~7u) | type);
+        if (norun || type < 3 || type > 5) {       /* (not the run: never for PRIM 0x154 / 0x15c; debug FF12_UI_NORUN) */
+            static uint8_t pk[16 * 13];
+            for (int v = 0; v < 4; v++) {
+                const GsUisV *x = &s->v[v];
+                uint32_t w[12] = {x->rgba & 255, (x->rgba >> 8) & 255, (x->rgba >> 16) & 255, x->rgba >> 24,
+                                  x->uv & 0xFFFF, x->uv >> 16, 0, 0,
+                                  x->xy & 0xFFFF, x->xy >> 16, (x->zf & 0xFFFFFF) << 4, ((x->zf >> 24) << 4) | ((s->adc >> v) & 1u) << 15};
+                memcpy(pk + 16 * (3 * v), w, 16); memcpy(pk + 16 * (3 * v + 1), w + 4, 16); memcpy(pk + 16 * (3 * v + 2), w + 8, 16);
+            }
+            static const uint8_t rl[12] = {1, 3, 4, 1, 3, 4, 1, 3, 4, 1, 3, 4};
+            ui_verts(pk, 0, 1, 12, rl, 1);
+            gs_ui_st[1]++;
+            continue;
+        }
+        uint64_t note;
+        { GZQ_SCOPE(uk_pal); ui_pal(attr, ctxt, &note); }
+        GZQ_SCOPE(uk_vx);
+        int32_t ox = (int32_t)(gs_regs.xyoffset[ctxt] & 0xFFFF), oy = (int32_t)((gs_regs.xyoffset[ctxt] >> 32) & 0xFFFF);
+        GsVertex gv[4];
+        uint8_t adc[4];
+        uint32_t s0 = (uint32_t)gs_regs.st, t0 = (uint32_t)(gs_regs.st >> 32), qr;
+        memcpy(&qr, &gs_regs.q, 4);
+        for (int v = 0; v < 4; v++) {
+            const GsUisV *x = &s->v[v];
+            GsVertex *o = &gv[v];
+            memcpy(&o->s, &s0, 4);
+            memcpy(&o->t, &t0, 4);
+            memcpy(&o->q, &qr, 4);
+            o->r = (uint8_t)x->rgba; o->g = (uint8_t)(x->rgba >> 8); o->b = (uint8_t)(x->rgba >> 16); o->a = (uint8_t)(x->rgba >> 24);
+            o->u = (uint16_t)(x->uv & 0x3FFF); o->v = (uint16_t)((x->uv >> 16) & 0x3FFF);
+            o->f = (uint8_t)(x->zf >> 24);
+            o->x = (int32_t)(x->xy & 0xFFFF) - ox;
+            o->y = (int32_t)(x->xy >> 16) - oy;
+            o->z = x->zf & 0xFFFFFF;
+            adc[v] = (uint8_t)((s->adc >> v) & 1u);
+        }
+        if (uis_b1)                                /* (--uinat2 bit 1: a strip's ADC on its first two vertices ends no triangle -
+                                                      the run without it draws the same) */
+            gs_native_tris(prim, 0, gv, 4, (type == 4 && !(s->adc & 12u)) ? NULL : s->adc ? adc : NULL);
+        else
+        gs_native_tris(prim, 0, gv, 4, s->adc ? adc : NULL);
+        const GsUisV *l = &s->v[3];
+        gs_regs.st = (uint64_t)s0 | ((uint64_t)t0 << 32);   /* the registers as ui_verts' run leaves them */
+        memcpy(&gs_regs.q, &qr, 4);
+        gs_regs.rgbaq = (uint64_t)l->rgba | ((uint64_t)qr << 32);
+        gs_regs.uv = (uint64_t)(l->uv & 0x3FFF) | ((uint64_t)((l->uv >> 16) & 0x3FFF) << 16);
+        gs_regs.fog = l->zf >> 24;
+        gs_xyz_cur = (uint64_t)(l->xy & 0xFFFF) | ((uint64_t)(l->xy >> 16) << 16);
+        gs_z_cur = l->zf & 0xFFFFFF;
+        ui_pal_done(note);
+        gs_ui_st[1]++;
+    }
+    g->nloop = 0; g->eop = 1; g->flg = 0; g->nreg = 13; g->regs = 0x000431431431431eull; g->regi = 0; g->active = 0;
+    ui_defer = 0;
+    uik_live = 0;
+    gs_ui_kick = 0;
+}
+
+/* --uinat2 bit 2 (uinat3 S2a): a UI-family packet pre-walked (VIF1 side) into a record of items, each 16-byte aligned:
+   UIP_AD   {kind, n, pre, prim} n x {reg, value}: a tag of A+D registers only (PRE's PRIM first when pre)
+   UIP_RUN  {kind, nad, pre, prim, nv, fl, 0, 0} nad x {reg, value}, nv x UipV: a tag of leading A+D then one loop of
+            vertex registers that ui_verts takes as one run (PRE, type 3..5, each loop iteration's registers RGBAQ / ST /
+            UV at most once each, then its XYZF2 / XYZ2 last): the vertices' decoded fields; fl bits: 1 RGBAQ, 2 ST, 4 UV
+            in the loop (the others come from the registers at the run's start), 8 XYZF2 (else XYZ2), 16 an ADC set
+   UIP_RAW  {kind, nad, pre, prim, nloop, nr, 0, 0} rl[16], nad x {reg, value}, nloop x nr quadwords: another vertex tag
+            ui_kick takes (ui_verts on the quadwords)
+   UIP_WALK {kind, nq, 0, 0} nq quadwords: the rest of the packet from a tag ui_kick does not take (the general walk)
+   UIP_END  {kind, eop, nreg, 0, regs lo, regs hi}: the last tag's state (ui_kick's g-> fields) */
+enum { UIP_AD = 1, UIP_RUN, UIP_RAW, UIP_WALK, UIP_END };
+typedef struct { uint32_t rgba, st[3], uv, xy, zf, pad; } UipV;   /* RGBA bytes; S T Q bits; U | V << 16; X | Y << 16;
+                                                      Z (XYZF2: 24 bits | F << 24; XYZ2: 32 bits in pad, F unchanged) */
+#define UIP_HDR(o, a, b, c, d) do { uint32_t h_[4] = {(a), (b), (c), (d)}; memcpy((o), h_, 16); (o) += 16; } while (0)
+uint32_t gs_uip_build(const uint8_t *mem, uint32_t qw, uint8_t *out, uint32_t cap)
+{
+    static int norun = -1;
+    if (norun < 0) norun = getenv("FF12_UI_NORUN") != NULL;
+    uint8_t *o = out, *end = out + cap - 64;
+    uint64_t lo = 0, hi = 0;
+    for (int guard = 0; guard < 1024; guard++) {
+        memcpy(&lo, mem + 16 * (qw & 0x3FF), 8);
+        memcpy(&hi, mem + 16 * (qw & 0x3FF) + 8, 8);
+        uint32_t nloop = (uint32_t)(lo & 0x7FFF), eop = (uint32_t)(lo >> 15) & 1, pre = (uint32_t)(lo >> 46) & 1;
+        uint32_t nreg = (uint32_t)(lo >> 60) & 15, prim = (uint32_t)(lo >> 47) & 0x7FF;
+        if (!nreg) nreg = 16;
+        uint8_t rl[16];
+        int ok = ((lo >> 58) & 3) == 0 && nloop > 0 && nloop * nreg <= 1024, nad = 0, nvx = 0;
+        for (uint32_t j = 0; ok && j < nreg; j++) {
+            rl[j] = (uint8_t)((hi >> (4 * j)) & 15);
+            if (rl[j] == 0xE) { if (nvx) ok = 0; nad++; }
+            else if (rl[j] >= 1 && rl[j] <= 5) nvx++;
+            else ok = 0;
+        }
+        if (ok && nvx && nad && nloop != 1) ok = 0;
+        uint32_t b = qw + 1;
+        if (ok && nad)
+            for (uint32_t i = 0; ok && i < (nvx ? 1u : nloop); i++)
+                for (int j = 0; ok && j < nad; j++)
+                    ok = ui_ad_ok(mem[16 * ((b + i * nreg + (uint32_t)j) & 0x3FF) + 8]);
+        if (!ok) {                                 /* the rest of the packet raw: ui_kick's general walk */
+            uint32_t n = 0;
+            for (int g2 = 0; g2 < 1024 && n < 1024; g2++) {
+                uint64_t t;
+                memcpy(&t, mem + 16 * ((qw + n) & 0x3FF), 8);
+                uint32_t nl = (uint32_t)(t & 0x7FFF), ep = (uint32_t)(t >> 15) & 1, fl = (uint32_t)(t >> 58) & 3;
+                uint32_t nr = (uint32_t)(t >> 60) & 15;
+                if (!nr) nr = 16;
+                n += 1 + (fl == 0 ? nl * nr : fl == 1 ? (nl * nr + 1) / 2 : nl);
+                if (ep) break;
+            }
+            if (n > 1024) n = 1024;
+            if (o + 16 + 16 * (size_t)n > end) return 0;
+            UIP_HDR(o, UIP_WALK, n, 0, 0);
+            for (uint32_t k = 0; k < n; k++, o += 16) memcpy(o, mem + 16 * ((qw + k) & 0x3FF), 16);
+            UIP_HDR(o, 0, 0, 0, 0);                /* (no UIP_END: the walk leaves the tag state) */
+            return (uint32_t)(o - out);
+        }
+        if (!nvx) {
+            const uint32_t n = nloop * nreg;
+            if (o + 16 + 16 * (size_t)n > end) return 0;
+            UIP_HDR(o, UIP_AD, n, pre, prim);
+            for (uint32_t i = 0; i < n; i++, o += 16) {
+                uint64_t a, d;
+                memcpy(&d, mem + 16 * ((b + i) & 0x3FF), 8);
+                memcpy(&a, mem + 16 * ((b + i) & 0x3FF) + 8, 8);
+                a &= 0xFF;
+                memcpy(o, &a, 8); memcpy(o + 8, &d, 8);
+            }
+        } else {
+            const uint32_t nr = nreg - (uint32_t)nad, type = prim & 7;
+            /* the run's shape: PRE, type 3..5, nloop x nr <= 1024 (ui_verts' run test with pre: vn not read), each
+               iteration's XYZ last and RGBAQ / ST / UV at most once */
+            int shape = pre && !norun && type >= 3 && type <= 5 && nloop * nr <= 1024 && (rl[nreg - 1] == 4 || rl[nreg - 1] == 5);
+            uint32_t fl = 0;
+            for (uint32_t j = (uint32_t)nad; shape && j + 1 < nreg; j++) {
+                const uint32_t bit = rl[j] == 1 ? 1u : rl[j] == 2 ? 2u : rl[j] == 3 ? 4u : 0u;
+                if (!bit || (fl & bit)) shape = 0;
+                fl |= bit;
+            }
+            if (shape && rl[nreg - 1] == 4) fl |= 8;
+            const size_t need = shape ? 32 + 16 * (size_t)nad + sizeof(UipV) * nloop : 48 + 16 * (size_t)nad + 16 * (size_t)nloop * nr;
+            if (o + need > end) return 0;
+            if (shape) { UIP_HDR(o, UIP_RUN, (uint32_t)nad, pre, prim); UIP_HDR(o, nloop, fl, 0, 0); }
+            else { UIP_HDR(o, UIP_RAW, (uint32_t)nad, pre, prim); UIP_HDR(o, nloop, nr, 0, 0); memcpy(o, rl + nad, nr); memset(o + nr, 0, 16 - nr); o += 16; }
+            uint8_t *ft = shape ? o - 16 : NULL;   /* (the run's fl word: its ADC bit set below) */
+            for (int j = 0; j < nad; j++, o += 16) {
+                uint64_t a, d;
+                memcpy(&d, mem + 16 * ((b + (uint32_t)j) & 0x3FF), 8);
+                memcpy(&a, mem + 16 * ((b + (uint32_t)j) & 0x3FF) + 8, 8);
+                a &= 0xFF;
+                memcpy(o, &a, 8); memcpy(o + 8, &d, 8);
+            }
+            uint32_t vb = b + (uint32_t)nad;
+            if (shape) {
+                for (uint32_t i = 0; i < nloop; i++) {
+                    UipV v;
+                    memset(&v, 0, sizeof v);
+                    for (uint32_t j = 0; j < nr; j++, vb++) {
+                        uint32_t w[4];
+                        memcpy(w, mem + 16 * (vb & 0x3FF), 16);
+                        switch (rl[nad + j]) {
+                        case 1: v.rgba = (w[0] & 255) | (w[1] & 255) << 8 | (w[2] & 255) << 16 | (w[3] & 255) << 24; break;
+                        case 2: v.st[0] = w[0]; v.st[1] = w[1]; v.st[2] = w[2]; break;
+                        case 3: v.uv = (w[0] & 0x3FFF) | (w[1] & 0x3FFF) << 16; break;
+                        case 4: v.xy = (w[0] & 0xFFFF) | (w[1] & 0xFFFF) << 16; v.zf = ((w[2] >> 4) & 0xFFFFFF) | ((w[3] >> 4) & 0xFF) << 24;
+                                v.pad = (w[3] >> 15) & 1; break;
+                        default: v.xy = (w[0] & 0xFFFF) | (w[1] & 0xFFFF) << 16; v.zf = w[2]; v.pad = (w[3] >> 15) & 1; break;
+                        }
+                    }
+                    if (v.pad) ft[4] |= 16;            /* (fl's ADC bit: little-endian low byte) */
+                    memcpy(o, &v, sizeof v); o += sizeof v;
+                }
+                o = out + (((size_t)(o - out) + 15) & ~(size_t)15);
+            } else {
+                for (uint32_t k = 0; k < nloop * nr; k++, o += 16) memcpy(o, mem + 16 * ((vb + k) & 0x3FF), 16);
+            }
+        }
+        qw = b + nloop * nreg;
+        if (eop) break;
+    }
+    if (o + 32 > end + 64) return 0;
+    UIP_HDR(o, UIP_END, (uint32_t)(lo >> 15) & 1, (uint32_t)(lo >> 60) & 15, 0);
+    memcpy(o, &hi, 8); memset(o + 8, 0, 8); o += 16;
+    UIP_HDR(o, 0, 0, 0, 0);
+    return (uint32_t)(o - out);
+}
+void gs_uip_rec(const uint8_t *rec, int uik)
+{
+    if (gs_hud && ff12_hudcut == 5) return;        /* (--hudcut 5) */
+    GZ_SCOPE(uikick);
+    gs_ui_kick = uik;
+    uik_live = 1;
+    GifPath *g = &gp[1];
+    g->active = 0;
+    gs_ui_st[0]++;
+    static int nodefer = -1;
+    if (nodefer < 0) nodefer = getenv("FF12_UI_NODEFER") != NULL;
+    ui_defer = !nodefer;
+    const uint8_t *p = rec;
+    for (;;) {
+        uint32_t h[4];
+        memcpy(h, p, 16); p += 16;
+        if (h[0] == UIP_AD) {
+            gs_stats[1]++;
+            if (h[2]) reg_write(0x00, h[3]);
+            { GZQ_SCOPE(uk_ad);
+            for (uint32_t i = 0; i < h[1]; i++, p += 16) { uint64_t a, d; memcpy(&a, p, 8); memcpy(&d, p + 8, 8); reg_write((int)a, d); } }
+            gs_ui_st[1]++;
+        } else if (h[0] == UIP_RUN || h[0] == UIP_RAW) {
+            uint32_t h2[4];
+            memcpy(h2, p, 16); p += 16;
+            uint8_t rl[16];
+            if (h[0] == UIP_RAW) { memcpy(rl, p, 16); p += 16; }
+            gs_stats[1]++;
+            if (h[2]) reg_write(0x00, h[3]);
+            { GZQ_SCOPE(uk_ad);
+            for (uint32_t i = 0; i < h[1]; i++, p += 16) { uint64_t a, d; memcpy(&a, p, 8); memcpy(&d, p + 8, 8); reg_write((int)a, d); } }
+            if (h[0] == UIP_RAW) {
+                ui_verts(p, 0, h2[0], h2[1], rl, (int)h[2]);
+                p += 16 * (size_t)h2[0] * h2[1];
+            } else {                               /* ui_verts' run on the decoded vertices */
+                const uint32_t nv = h2[0], fl = h2[1];
+                uint64_t prim = gs_regs.prim;
+                uint32_t type = (uint32_t)prim & 7;
+                int ctxt = (gs_regs.prmodecont & 1) ? (int)((prim >> 9) & 1) : (int)((gs_regs.prmode >> 9) & 1);
+                uint32_t attr = (gs_regs.prmodecont & 1) ? (uint32_t)prim : (((uint32_t)gs_regs.prmode & ~7u) | type);
+                uint64_t note;
+                { GZQ_SCOPE(uk_pal); ui_pal(attr, ctxt, &note); }
+                GZQ_SCOPE(uk_vx);
+                int32_t ox = (int32_t)(gs_regs.xyoffset[ctxt] & 0xFFFF), oy = (int32_t)((gs_regs.xyoffset[ctxt] >> 32) & 0xFFFF);
+                static GsVertex gv[1024];
+                static uint8_t adc[1024];
+                uint32_t s0 = (uint32_t)gs_regs.st, t0 = (uint32_t)(gs_regs.st >> 32), qr;
+                memcpy(&qr, &gs_regs.q, 4);
+                uint64_t rgbaq = gs_regs.rgbaq, uv = gs_regs.uv, fog = gs_regs.fog, xyz = gs_xyz_cur;
+                uint32_t z = gs_z_cur;
+                const UipV *vv = (const UipV *)(const void *)p;
+                for (uint32_t i = 0; i < nv; i++) {
+                    const UipV *x = &vv[i];
+                    if (fl & 2) { s0 = x->st[0]; t0 = x->st[1]; qr = x->st[2]; rgbaq = (rgbaq & 0xFFFFFFFFull) | ((uint64_t)qr << 32); }
+                    if (fl & 1) rgbaq = (uint64_t)x->rgba | ((uint64_t)qr << 32);
+                    if (fl & 4) uv = x->uv;
+                    xyz = x->xy;
+                    if (fl & 8) { z = x->zf & 0xFFFFFF; fog = x->zf >> 24; } else z = x->zf;
+                    GsVertex *o = &gv[i];
+                    uint32_t qq = (uint32_t)(rgbaq >> 32);
+                    memcpy(&o->s, &s0, 4); memcpy(&o->t, &t0, 4); memcpy(&o->q, &qq, 4);
+                    o->r = (uint8_t)rgbaq; o->g = (uint8_t)(rgbaq >> 8); o->b = (uint8_t)(rgbaq >> 16); o->a = (uint8_t)(rgbaq >> 24);
+                    o->u = (uint16_t)(uv & 0x3FFF); o->v = (uint16_t)((uv >> 16) & 0x3FFF);
+                    o->f = (uint8_t)fog;
+                    o->x = (int32_t)(x->xy & 0xFFFF) - ox;
+                    o->y = (int32_t)(x->xy >> 16) - oy;
+                    o->z = z;
+                    adc[i] = (uint8_t)x->pad;
+                }
+                gs_native_tris(prim, 0, gv, (int)nv, (fl & 16) ? adc : NULL);
+                gs_regs.st = (uint64_t)s0 | ((uint64_t)t0 << 32);
+                memcpy(&gs_regs.q, &qr, 4);
+                gs_regs.rgbaq = rgbaq;
+                gs_regs.uv = uv;
+                gs_regs.fog = fog;
+                gs_xyz_cur = xyz;
+                gs_z_cur = z;
+                ui_pal_done(note);
+                p += ((sizeof(UipV) * nv + 15) & ~(size_t)15);
+            }
+            gs_ui_st[1]++;
+        } else if (h[0] == UIP_WALK) {
+            static uint8_t pk[16 * 1024] __attribute__((aligned(64)));
+            memcpy(pk, p, 16 * (size_t)h[1]);
+            p += 16 * (size_t)h[1];
+            ui_settle();
+            ui_defer = 0;
+            gs_ui_st[2]++;
+            uik_live = 0;
+            { GZQ_SCOPE(uk_walk); path1_walk(pk, 0); }
+            gs_ui_kick = 0;
+            return;
+        } else if (h[0] == UIP_END) {
+            uint64_t regs;
+            memcpy(&regs, p, 8); p += 16;
+            g->nloop = 0; g->eop = h[1]; g->flg = 0; g->nreg = h[2] ? h[2] : 16; g->regs = regs; g->regi = 0; g->active = 0;
+        } else break;
+    }
+    ui_defer = 0;
+    uik_live = 0;
+    gs_ui_kick = 0;
 }
 
 /* PATH1 (XGKICK): the GIF packet at quadword qw of VU1 memory (16 KB, wrapping), up to the end of its EOP tag */

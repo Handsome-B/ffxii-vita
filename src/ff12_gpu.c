@@ -8314,6 +8314,26 @@ void ff12_gpu_flush(void)
         }
     }
 #endif
+#ifndef HLE_VITA
+    {   /* (host census FF12_COMPCEN=1, uinat3 S3: adjacent GS-model flushes whose keys differ only in TEX0 / CLAMP / SCISSOR /
+           TEST / CLUT version / filter class - what a composite batch would draw with one set-up) */
+        static int on = -1; if (on < 0) { const char *e = getenv("FF12_COMPCEN"); on = e && atoi(e); }
+        if (on) {
+            static Key pk; static int pv; static uint64_t c[6], said;
+            const int gsm = nbv > 0 && !nnv;
+            if (gsm && pv) {
+                Key a = bkey, b = pk;
+                int dtex = a.tex0 != b.tex0 || a.clut_ver != b.clut_ver || a.kpad != b.kpad, dcl = a.clamp != b.clamp, dsc = a.scissor != b.scissor, dte = a.test != b.test;
+                a.tex0 = b.tex0 = 0; a.clamp = b.clamp = 0; a.scissor = b.scissor = 0; a.test = b.test = 0; a.clut_ver = b.clut_ver = 0; a.kpad = b.kpad = 0;
+                c[0]++;
+                if (!memcmp(&a, &b, sizeof a)) { c[1]++; c[2] += dtex; c[3] += dsc; c[4] += dte; c[5] += dcl; }
+            }
+            if (gsm) { pk = bkey; pv = 1; } else pv = 0;
+            if (hle_frame / 600 != said) { said = hle_frame / 600; LOG("COMPCEN f%llu: GS-model flushes after one %llu, sharing the rest of the key %llu (texture differs %llu, scissor %llu, test %llu, clamp %llu)\n",
+                (unsigned long long)hle_frame, (unsigned long long)c[0], (unsigned long long)c[1], (unsigned long long)c[2], (unsigned long long)c[3], (unsigned long long)c[4], (unsigned long long)c[5]); }
+        }
+    }
+#endif
     int dst_was = dst_run;                         /* (--dstencil: a run of its draws goes on only through this flush) */
     dst_run = 0;
     ca_bser++;                                     /* (--clutatlas: rows the queued batch used are free after this) */
@@ -8427,7 +8447,22 @@ void ff12_gpu_flush(void)
     FZ_NEXT(fz, fl_rt);
     int fl_hud = bk_hud && !native;                /* (--hudcut 3 / 4) */
     bk_hud = 0;
-    if ((fl_hud && ff12_hudcut == 3) ||
+    int cmp_drop = 0;                              /* (--uinat2 bit 7, DEBUG bound of the composite batch: a GS-model batch whose key
+                                                      equals the previous GS-model flush's but for TEX0 / CLAMP / SCISSOR / TEST /
+                                                      CLUT version / filter class is not drawn - the picture is wrong) */
+    {
+        static int cb = -1; if (cb < 0) { extern int ff12_uinat2(void); cb = (ff12_uinat2() & 128) != 0; }
+        if (cb) {
+            static Key pk; static int pv;
+            if (!native && pv) {
+                Key a = *k, b = pk;
+                a.tex0 = b.tex0 = 0; a.clamp = b.clamp = 0; a.scissor = b.scissor = 0; a.test = b.test = 0; a.clut_ver = b.clut_ver = 0; a.kpad = b.kpad = 0;
+                cmp_drop = !memcmp(&a, &b, sizeof a);
+            }
+            if (!native) { pk = *k; pv = 1; } else pv = 0;
+        }
+    }
+    if ((fl_hud && ff12_hudcut == 3) || cmp_drop ||
         (!native && !dofx && !c3x_rt && !c3_ov && e3_skip(k, fbp, fbw, fpsm, n))) {   /* --e3skip; --hudcut 3 */
         bb_x0 = bb_y0 = 1e9f;
         bb_x1 = bb_y1 = -1e9f;
@@ -10514,7 +10549,162 @@ static inline int ucm_hit(uint32_t prim, int ctxt)   /* --uicamemo: this run may
     if (ucm.tfr && (tr_tag ^ (!tr_has(ucm.row) && tr_n >= ff12_tfrows)) != ucm.tag) return 0;   /* (as ca_key's tag) */
     return 1;
 }
+int ff12_gpu_uis = -1;                             /* --uinat2 bit 1: UI-family runs' keys without clamp_inside (2: check; -1 unread) */
+/* --uinat2 bit 4 (uinat3 S1b-3): a UI-family run's rectangle + atlas key kept for the next run (uism): with bit 1 the
+   runs of the HUD's sprites read no vertex for their key, so a later run whose key registers equal the memo's but for
+   CLAMP's region (each sprite's own cell: the rectangle, from CLAMP itself), with no GS-side entry between (ff12_gs_ev,
+   gs_b3_rec), no flush (ca_bser: the batch's key is still the memo's) and a forced atlas row (--uinative) takes the
+   memo's key, the rectangle made from CLAMP and the row as ca_key makes them - without key_cur / rv_key / ca_key. The
+   key cache (kc) is left as it was: key_cur rebuilds it at the next generic run (its version moved), and key_soft has
+   nothing to do (an atlas key is never two-pass: ca_pre). FF12_UINAT2_CHECK=3: tris_key runs too and both are compared */
+static struct { TrisRun r; uint64_t rg[12]; uint32_t prim, ev, b3, bser; int ctxt, ok, row, tag, hud, lin; } uism;
+static int uism_hit;                               /* (this run took the memo: --uinat2 bit 5's append may follow) */
+static int uisf_on = -1;                           /* --uinat2 bit 5 (S1b-4): a memo run's 4-vertex strip appended directly */
+static uint64_t uisf_st[2];                        /* runs appended directly, memo runs left to tris_bulk */
+uint64_t *ff12_gpu_uisf_st(void) { return uisf_st; }
+static int uism_on = -1;
+static uint64_t uism_st[4];                        /* runs by the memo, memos made, check compared, MISMATCHES */
+uint64_t *ff12_gpu_uism_st(void) { return uism_st; }
+static void uism_regs(uint64_t *g, int ctxt)
+{
+    g[0] = gs_regs.frame[ctxt]; g[1] = gs_regs.zbuf[ctxt]; g[2] = gs_regs.test[ctxt]; g[3] = gs_regs.alpha[ctxt];
+    g[4] = gs_regs.scissor[ctxt]; g[5] = gs_regs.fba[ctxt]; g[6] = gs_regs.pabe; g[7] = gs_regs.colclamp;
+    g[8] = gs_regs.tex0[ctxt]; g[9] = gs_regs.texa; g[10] = gs_clut_ver; g[11] = 0;   /* (TEX1's class: a rectangle key's kpad is TF_ON
+                                                      whatever the class - the class rides in the rectangle, set per run) */
+}
+
+static uint64_t uis_st[4];                         /* runs without clamp_inside, with it, check: compared, MISMATCHES */
+uint64_t *ff12_gpu_uis_st(void) { return uis_st; }
+static void tris_key_(TrisRun *r, uint32_t prim, int ctxt, const GsVertex *v, int nv);
+extern int gs_hud;
+static int uism_take(TrisRun *r, uint32_t prim, int ctxt, int nv, int dry)   /* 1: the memo's key (dry: no side effects, r only) */
+{
+#ifndef HLE_VITA
+    static int why = -1; if (why < 0) { const char *e = getenv("FF12_UISMWHY"); why = e && atoi(e); }   /* (host census: the first refusing condition) */
+    if (why) {   static uint64_t w[12], said; int i = !uism.ok ? 0 : prim != uism.prim ? 1 : ff12_gs_ev != uism.ev ? 2 : gs_b3_rec != uism.b3 ? 3 :
+            ca_bser != uism.bser ? 4 : ff12_gpu_ui_row < 0 ? 5 : !nbv ? 6 : (gs_regs.clamp[ctxt] & 15) != 10 ? 7 : 8;
+        static uint64_t rk[12];
+        if (i == 8) { uint64_t g[12]; uism_regs(g, ctxt); for (int k = 0; k < 12; k++) if (g[k] != uism.rg[k]) { i = 9 + (k == 8 ? 1 : k == 10 ? 2 : 0); rk[k]++; break; } }
+        if (hle_frame / 1200 != said) LOG("UISMWHY regs: frame %llu zbuf %llu test %llu alpha %llu scissor %llu fba %llu pabe %llu colclamp %llu tex0 %llu texa %llu cv %llu tf %llu\n",
+            (unsigned long long)rk[0], (unsigned long long)rk[1], (unsigned long long)rk[2], (unsigned long long)rk[3], (unsigned long long)rk[4], (unsigned long long)rk[5],
+            (unsigned long long)rk[6], (unsigned long long)rk[7], (unsigned long long)rk[8], (unsigned long long)rk[9], (unsigned long long)rk[10], (unsigned long long)rk[11]);
+        static uint64_t x[8];
+        if (i == 8) x[!gs_ui_kick ? 0 : gs_hud != uism.hud ? 1 : !bkey_ok ? 2 : nnv ? 3 : b3g_triskey <= 0 ? 4 : ctxt != uism.ctxt ? 5 : ((c3_nseg && !c3_in) || c3_in || ff12_c3 == 2) ? 6 : 7]++;
+        if (i == 8 && w[8] % 50000 == 1) LOG("UISMWHY2 uik %llu hud %llu bkey %llu nnv %llu triskey %llu ctxt %llu c3 %llu rest %llu dof %d ucm %d pt %d keyver %d\n",
+            (unsigned long long)x[0], (unsigned long long)x[1], (unsigned long long)x[2], (unsigned long long)x[3], (unsigned long long)x[4], (unsigned long long)x[5],
+            (unsigned long long)x[6], (unsigned long long)x[7], gs_dofchk_ctany, k6_ucm, ff12_ptskip, ff12_keyver);
+        w[i]++;
+        if (hle_frame / 1200 != said) { said = hle_frame / 1200; LOG("UISMWHY f%llu: nomemo %llu prim %llu ev %llu b3 %llu bser %llu norow %llu nbv %llu clamp %llu ok %llu reg %llu tex0 %llu cv %llu\n",
+            (unsigned long long)hle_frame, (unsigned long long)w[0], (unsigned long long)w[1], (unsigned long long)w[2], (unsigned long long)w[3], (unsigned long long)w[4],
+            (unsigned long long)w[5], (unsigned long long)w[6], (unsigned long long)w[7], (unsigned long long)w[8], (unsigned long long)w[9], (unsigned long long)w[10], (unsigned long long)w[11]); } }
+#endif
+    if (!uism.ok || prim != uism.prim || ctxt != uism.ctxt || ff12_gs_ev != uism.ev || gs_b3_rec != uism.b3 || ca_bser != uism.bser ||
+        !gs_ui_kick || ff12_hudrv <= 0 || ff12_gpu_ui_row < 0 || gs_hud != uism.hud || ff12_gpu_ui_chk >= 0 || !bkey_ok || !nbv || nnv ||
+        (c3_nseg && !c3_in) || c3_in || gs_dofchk_ctany || ff12_keyver > 1 || k6_ucm > 0 || b3g_triskey <= 0 ||
+        (ff12_ptskip & 24))
+        return 0;
+    const uint64_t cl = gs_regs.clamp[ctxt];
+    if ((cl & 15) != 10) return 0;                 /* (REGION_CLAMP on both axes: the rectangle from CLAMP alone) */
+    uint64_t g[12];
+    uism_regs(g, ctxt);
+    if (memcmp(g, uism.rg, sizeof g)) return 0;
+    const int row = ff12_gpu_ui_row;
+    int tag = -1;
+    const int klin = (uism.r.k.kpad & TF_LIN) != 0;   /* (ca_key's filter class: a rectangle key's is TF_ON alone - never) */
+    if (klin && tfrows_on()) {
+        tag = tr_tag;
+        if (!tr_has(row) && tr_n >= ff12_tfrows) tag ^= 1;
+        if (tag != uism.tag) return 0;             /* (another --tfrows tag: another key) */
+    } else if (klin && row != uism.row) return 0;  /* (a bilinear atlas key holds its row) */
+    *r = uism.r;
+    r->ntri = r->type == 3 ? nv / 3 : nv - 2;
+    if (dry) return 1;
+    if (ff12_c3 == 2) c3b_note(gs_regs.frame[ctxt]);   /* (key_cur's: a repeat of the memo's FRAME changes nothing) */
+    if (nnv || !bkey_ok || !nbv || ca_bser != uism.bser) return 0;   /* (c3b_note may have drawn the batch) */
+    ff12_gs_ev++;
+    for (int ax = 0; ax < 2; ax++) {               /* rv_key_'s REGION_CLAMP axes */
+        int lo = (int)((cl >> (4 + 20 * ax)) & 1023), hi = (int)((cl >> (14 + 20 * ax)) & 1023);
+        rv_pk[2 * ax] = (uint16_t)lo; rv_pk[2 * ax + 1] = (uint16_t)hi;
+        rv_ur[2 * ax] = lo; rv_ur[2 * ax + 1] = hi;
+    }
+    {
+        int pw, ph, lw = (int)((r->k.tex0 >> 26) & 15), lh = (int)((r->k.tex0 >> 30) & 15);
+        psm_page((int)((r->k.tex0 >> 20) & 63), &pw, &ph);
+        int tw = 1 << lw, th = 1 << lh, gx = (tw + pw - 1) / pw, gy = (th + ph - 1) / ph;
+        rv_pgx = gx * gy <= 512 ? gx : -1;
+        rv_pg[0] = rv_ur[0] / pw; rv_pg[1] = rv_ur[1] / pw; rv_pg[2] = rv_ur[2] / ph; rv_pg[3] = rv_ur[3] / ph;
+        if (rv_pg[0] < 0) rv_pg[0] = 0;
+        if (rv_pg[2] < 0) rv_pg[2] = 0;
+        if (rv_pg[1] >= gx) rv_pg[1] = gx - 1;
+        if (rv_pg[3] >= gy) rv_pg[3] = gy - 1;
+    }
+    if (ff12_texfilt > 0 && (ff12_tf_class(gs_regs.tex1[ctxt]) & TF_LIN)) rv_pk[2] |= 0x8000u;   /* (rv_key's lin: this run's TEX1) */
+    rv_cur = 1;
+    cnt_rv_draws++;
+    ca_last_row = -1;                              /* ca_key with a forced row */
+    ca_lrow = row;
+    ca_used[row] = 1;
+    ca_lok = 1;
+    ca_lver = ~0u;
+    cnt_ui_forced++;
+    tr_ptag = tag;
+    ca_cur = 1;
+    ca_w = (float)row;
+    rv_pk[0] = (uint16_t)((rv_pk[0] & 1023u) | (unsigned)(row & 63) << 10);
+    rv_pk[1] = (uint16_t)((rv_pk[1] & 1023u) | (unsigned)(row >> 6) << 10);
+    cnt_rva_draws++;
+    gf_cur = 0;
+    r->keq = 1;
+    uism_st[0]++;
+    uism_hit = 1;
+    return 1;
+}
 static void tris_key(TrisRun *r, uint32_t prim, int ctxt, const GsVertex *v, int nv)
+{
+    if (__builtin_expect(uism_on < 0, 0)) {
+        extern int ff12_uinat2(void);
+        uism_on = (ff12_uinat2() & 16) ? 1 : 0;
+#ifndef HLE_VITA
+        { const char *c = getenv("FF12_UINAT2_CHECK"); if (uism_on && c && atoi(c) == 3) uism_on = 2; }
+#endif
+    }
+    if (uism_on > 0) {
+        if (uism_on == 2) {                        /* (check: the memo's key against tris_key's) */
+            TrisRun m;
+            int took = uism_take(&m, prim, ctxt, nv, 1);
+            tris_key_(r, prim, ctxt, v, nv);
+            if (took) {
+                uism_st[2]++;
+                int lin = ff12_texfilt > 0 && (ff12_tf_class(gs_regs.tex1[ctxt]) & TF_LIN), row = ff12_gpu_ui_row;
+                uint16_t pk[4] = {(uint16_t)((gs_regs.clamp[ctxt] >> 4) & 1023), (uint16_t)((gs_regs.clamp[ctxt] >> 14) & 1023),
+                                  (uint16_t)((gs_regs.clamp[ctxt] >> 24) & 1023), (uint16_t)((gs_regs.clamp[ctxt] >> 34) & 1023)};
+                if (lin) pk[2] |= 0x8000u;
+                pk[0] = (uint16_t)((pk[0] & 1023u) | (unsigned)(row & 63) << 10);
+                pk[1] = (uint16_t)((pk[1] & 1023u) | (unsigned)(row >> 6) << 10);
+                if (memcmp(&m.k, &r->k, sizeof m.k) || !r->keq || m.zpsm != r->zpsm || m.type != r->type || m.fst != r->fst || m.iip != r->iip ||
+                    !rv_cur || !ca_cur || ca_lrow != row || ca_w != (float)row || memcmp(pk, rv_pk, sizeof pk) || gf_cur) {
+                    if (uism_st[3]++ < 20) LOG("UINAT2 MEMO MISMATCH f%llu: prim %03x keq %d rv %d ca %d row %d/%d key %s\n", (unsigned long long)hle_frame,
+                                              prim, r->keq, rv_cur, ca_cur, ca_lrow, row, memcmp(&m.k, &r->k, sizeof m.k) ? "differs" : "same");
+                }
+            }
+        } else if (!uism_take(r, prim, ctxt, nv, 0)) tris_key_(r, prim, ctxt, v, nv);
+        else return;
+        /* the memo for the next run: a rectangle + forced-row atlas key that read no vertex */
+        uism.ok = 0;
+        if (rv_cur && ca_cur && ff12_gpu_ui_row >= 0 && gs_ui_kick && ff12_hudrv > 0 && (gs_regs.clamp[ctxt] & 15) == 10 && ff12_gpu_uis > 0 &&
+            ff12_gpu_ui_chk < 0 && !c3_in) {
+            uism.r = *r; uism.r.keq = 1; uism.prim = prim; uism.ctxt = ctxt; uism.row = ca_lrow; uism.tag = tr_ptag; uism.hud = gs_hud;
+            uism.lin = ff12_texfilt > 0 && (ff12_tf_class(gs_regs.tex1[ctxt]) & TF_LIN);
+            uism_regs(uism.rg, ctxt);
+            uism.ok = 1;
+            uism_st[1]++;
+        }
+        return;
+    }
+    tris_key_(r, prim, ctxt, v, nv);
+}
+static void uism_end(void) { uism.ev = ff12_gs_ev; uism.b3 = gs_b3_rec; uism.bser = ca_bser; }
+static void tris_key_(TrisRun *r, uint32_t prim, int ctxt, const GsVertex *v, int nv)
 {
     B2G_CEN(11);
     PK_SYNC();
@@ -10549,8 +10739,26 @@ static void tris_key(TrisRun *r, uint32_t prim, int ctxt, const GsVertex *v, int
     Key sv;                                        /* (--triskey 2: the key before each step: a step that returns 0 must leave it) */
     if (b3g_triskey >= 2) sv = *kp;
     kz0 = uz_in(5);
-    int kci = (prim & (16 | 256)) == (16 | 256) && ((kp->clamp & 3) == 2 || ((kp->clamp >> 2) & 3) == 2) && keynorm_on() &&
+    /* --uinat2 bit 1 (uinat3 S1b): a record sprite's run (gs_uis_rec) whose rectangle key rv_key_ is sure to make
+       (--hudrv with a UI-family kick, TME + FST, REGION_CLAMP on both axes, sizes <= 1024): clamp_inside's CLAMP is
+       replaced by CLAMP_RV there and its rectangle comes from rawc - the key and rectangle are the same without it */
+    /* (any UI-family run qualifies: CLAMP or REGION_CLAMP on each axis - clamp_inside only turns REGION_CLAMP into CLAMP,
+       which rv_key_ neither refuses nor reads under --hudrv; ff12_gpu_uis: the switch, 2 with the check) */
+    if (__builtin_expect(ff12_gpu_uis < 0, 0)) {
+        extern int ff12_uinat2(void);
+        ff12_gpu_uis = (ff12_uinat2() & 2) ? 1 : 0;
+#ifndef HLE_VITA
+        { const char *c = getenv("FF12_UINAT2_CHECK"); if (ff12_gpu_uis && c && atoi(c) == 2) ff12_gpu_uis = 2; }
+#endif
+    }
+    const uint32_t wst = (uint32_t)kp->clamp & 3, wtt = (uint32_t)(kp->clamp >> 2) & 3;
+    const int uis_noci = ff12_gpu_uis > 0 && ff12_hudrv > 0 && gs_ui_kick && (prim & (16 | 256)) == (16 | 256) && type >= 3 && gb_on() &&
+        (wst == 1 || wst == 2) && (wtt == 1 || wtt == 2) && ((kp->tex0 >> 26) & 15) <= 10 && ((kp->tex0 >> 30) & 15) <= 10;
+    Key uis_k0;
+    if (uis_noci && ff12_gpu_uis > 1) uis_k0 = *kp;    /* (check: clamp_inside's key, then rv_key_'s, compared below) */
+    int kci = !uis_noci && (prim & (16 | 256)) == (16 | 256) && ((kp->clamp & 3) == 2 || ((kp->clamp >> 2) & 3) == 2) && keynorm_on() &&
         type >= 3 && clamp_inside(kp, v, nv, 0);
+    uis_st[uis_noci ? 0 : 1] += ff12_gpu_uis > 0 && gs_ui_kick;
     uz_out(kz0);
     if (kci) {
         if (b3g_triskey > 0) kmod = 1;
@@ -10561,6 +10769,19 @@ static void tris_key(TrisRun *r, uint32_t prim, int ctxt, const GsVertex *v, int
     kz0 = uz_in(6);
     int krv = type >= 3 && gb_on() && rv_key(kp, rawc, v, nv, 0);
     uz_out(kz0);
+    if (uis_noci && ff12_gpu_uis > 1) {            /* (--uinat2 check, FF12_UINAT2_CHECK=2: the steps as tris_key runs them) */
+        uint16_t pk[4]; int ur[4], pg[4], pgx = rv_pgx, cur = rv_cur;
+        memcpy(pk, rv_pk, sizeof pk); memcpy(ur, rv_ur, sizeof ur); memcpy(pg, rv_pg, sizeof pg);
+        Key a = uis_k0;
+        if (keynorm_on()) clamp_inside(&a, v, nv, 0);
+        int ok = rv_key(&a, rawc, v, nv, 0);
+        uis_st[2]++;
+        if (!ok || !krv || memcmp(&a, kp, sizeof a) || memcmp(pk, rv_pk, sizeof pk) || memcmp(ur, rv_ur, sizeof ur) ||
+            memcmp(pg, rv_pg, sizeof pg) || pgx != rv_pgx || cur != rv_cur) {
+            if (uis_st[3]++ < 10) LOG("UINAT2 KEY MISMATCH f%llu: TEX0 %016llx CLAMP %llx rv %d / %d\n", (unsigned long long)hle_frame,
+                                     (unsigned long long)uis_k0.tex0, (unsigned long long)rawc, krv, ok);
+        }
+    }
     if (krv) {
         if (b3g_triskey > 0) kmod = 1;
         else keq = bkey_ok && !memcmp(kp, &bkey, sizeof *kp);
@@ -10868,6 +11089,59 @@ static void gpu_tris_(uint32_t prim, int ctxt, const GsVertex *v, int nv, const 
     int type = r.type, fst = r.fst, iip = r.iip, keq = r.keq, zpsm = r.zpsm, ntri = r.ntri, keyed = 0;
     static int bulk = -1;                          /* debug: FF12_GPUBULK=0: one put() per triangle corner (as before) */
     if (bulk < 0) { const char *e = getenv("FF12_GPUBULK"); bulk = !(e && !strcmp(e, "0")); }
+    if (uism_hit) {                                /* --uinat2 bit 5 (S1b-4): a memo run's strip of 4 FST vertices (keq, no ADC, no soft
+                                                      boundary) as tris_bulk's no-flush path appends it - the same vertices, indices,
+                                                      box, extents and counters, without its general steps */
+        uism_hit = 0;
+        if (uisf_on < 0) { extern int ff12_uinat2(void); uisf_on = (ff12_uinat2() & 32) != 0; }
+        static int shared = -1;
+        if (shared < 0) { const char *e = getenv("FF12_GPUIDX"); shared = !(e && !strcmp(e, "0")); }
+        if (uisf_on && bulk && nv == 4 && type == 4 && fst && !adc && !sb_on && keq && bkey_ok && !nnv && shared && nbi - sg_nbi + 6 <= BATCH_V) {
+            Vtx c4[4];
+            float x0 = bb_x0, y0 = bb_y0, x1 = bb_x1, y1 = bb_y1;
+            for (int i = 0; i < 4; i++) {
+                const GsVertex *x = &v[i];
+                Vtx *o = &c4[i];
+                o->x = x->x / 16.0f + (0.5f - 1.0f / 64.0f);
+                o->y = x->y / 16.0f + (0.5f - 1.0f / 64.0f);
+                o->z = zf(x->z, zpsm);
+                o->c[0] = x->r; o->c[1] = x->g; o->c[2] = x->b; o->c[3] = x->a;
+                o->s = x->u / 16.0f; o->t = x->v / 16.0f;
+                o->w = ca_w;
+                memcpy(&o->q, rv_pk, 8);
+                if (o->x < x0) x0 = o->x;
+                if (o->x > x1) x1 = o->x;
+                if (o->y < y0) y0 = o->y;
+                if (o->y > y1) y1 = o->y;
+            }
+            rv_note();
+            ext_add(c4, 4, 1);
+            if (iip) {
+                Vtx *ob = &bv[nbv];
+                uint16_t *ix = &bi[nbi];
+                uint16_t b = (uint16_t)nbv;
+                memcpy(ob, c4, sizeof c4);
+                ix[0] = b; ix[1] = (uint16_t)(b + 1); ix[2] = (uint16_t)(b + 2);
+                ix[3] = (uint16_t)(b + 1); ix[4] = (uint16_t)(b + 2); ix[5] = (uint16_t)(b + 3);
+                nbv += 4; nbi += 6;
+                bseq = 0;
+            } else {
+                Vtx t6[6] = {c4[0], c4[1], c4[2], c4[1], c4[2], c4[3]};
+                memcpy(t6[0].c, c4[2].c, 4); memcpy(t6[1].c, c4[2].c, 4);
+                memcpy(t6[3].c, c4[3].c, 4); memcpy(t6[4].c, c4[3].c, 4);
+                memcpy(&bv[nbv], t6, sizeof t6);
+                uint16_t *ix = &bi[nbi];
+                for (int i = 0; i < 6; i++) ix[i] = (uint16_t)(nbv + i);
+                nbi += 6; nbv += 6;
+            }
+            stat_draws += 2;
+            bb_x0 = x0; bb_y0 = y0; bb_x1 = x1; bb_y1 = y1;
+            uisf_st[0]++;
+            if (uism.ok) uism_end();
+            return;
+        }
+        uisf_st[1]++;
+    }
     if (bulk && nv <= 1024 && ntri > 0) {
         int uzc = uz_in(2);                        /* (U0) */
         for (int i = 0; i < nv; i++) {
@@ -10886,6 +11160,7 @@ static void gpu_tris_(uint32_t prim, int ctxt, const GsVertex *v, int nv, const 
         int uzb = uz_in(3);
         tris_bulk(&r, nv, adc);
         uz_out(uzb);
+        if (uism_on > 0 && uism.ok) uism_end();   /* (--uinat2 bit 4: the state the memo holds for) */
         return;
     }
     if (__builtin_expect(ff12_gpu_uiz, 0)) uz_cnt[9]++;

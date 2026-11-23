@@ -1768,6 +1768,27 @@ void ff12_vif1_uin_kick(const uint8_t *pk, uint32_t qw)   /* the GIF packet as r
     ff12_vif1_hud = 0;
     ff12_vif1_ui_kick = 0;
 }
+/* --uinat2 bit 0 (uinat3 S1a): a native sprite batch's record (ff12_gs.h GsUisHdr) handed on as ff12_vif1_uin_kick
+   hands on its packet (the same counters and flags; ff12_to_uis instead of ff12_to_path1). ok: the kick would be a
+   UI-family one (ui_kick on the GS side) */
+int ff12_vif1_uis_ok(void)
+{
+    static uint64_t ui_img = ~0ull;
+    static int ui_fam;
+    if (img_hash != ui_img) { extern int ff12_ui_family(uint64_t img); ui_img = img_hash; ui_fam = ff12_ui_family(img_hash) != 0; }
+    extern int ff12_uinat(void);
+    return ui_fam || (ff12_uinat() & 32);
+}
+void ff12_to_uis(const uint8_t *rec, uint32_t nb, int hud);   /* pack_main.c */
+void ff12_vif1_uis_kick(const uint8_t *rec, uint32_t nb)
+{
+    ff12_vu1_stats[3]++;
+    PZ_SCOPE(path1);
+    V1P_SCOPE(V1P_PATH1);
+    extern int ff12_uinat(void);
+    extern int ff12_bt;
+    ff12_to_uis(rec, nb, (ff12_bt > 0 || ff12_hudcut > 0) ? 1 : (ff12_uinat() & 128) ? 2 : 0);
+}
 /* micro memory holds the a10 program the expander copies (micro words 0x142 .. 0x204, by hash; once per image) */
 #define UIN_A10_HASH 0xed179c6a874de9d1ull         /* (the host log's "UINAT: a10 program" line: the same under every image seen) */
 int ff12_vif1_a10_ok(void)

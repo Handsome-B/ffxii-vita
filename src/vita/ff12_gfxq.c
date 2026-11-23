@@ -45,7 +45,9 @@
 extern int ff12_gq_ahead;                          /* --gqahead N (pack_main.c; default 2) */
 #define GQ_AHEAD ff12_gq_ahead                     /* presents the game may queue before it waits */
 enum { R_WRAP, R_DATA, R_TAG, R_PRESENT, R_GIF, R_PATH1, R_NVS, R_FRAME, R_NVS2, R_BATCH, R_GIFREF, R_B2, R_STORE, R_CENV,
-       R_CENV2, R_E4, R_SWEEP, R_SWEEP1, R_DREF, R_DCHK, R_P1C, R_UIN };
+       R_CENV2, R_E4, R_SWEEP, R_SWEEP1, R_DREF, R_DCHK, R_P1C, R_UIN, R_UIS, R_UIP };
+/* R_UIP (ring 2, --uinat2 bit 2): a UI-family packet pre-walked (ff12_gs.c gs_uip_build; a: gs_hud << 1) for gs_uip_rec */
+/* R_UIS (ring 2, --uinat2 bit 0): a native sprite batch's record (ff12_gs.h GsUisHdr; a: gs_hud << 1) for gs_uis_rec */
 /* R_UIN (ring 1, --uinat): the 2D module's native items (ff12_uinat.c), for the VIF1 side in DMA order */
 /* R_P1C (ring 2, --ring2): a PATH1 packet with its vertex-triple tags compact (ff12_gs.c gs_p1c_pack) */
 /* R_DREF (ring 1, --dmaimg): a data transfer by reference - b the data's EE address, then 16 bytes {bytes, serial};
@@ -407,7 +409,7 @@ volatile uint8_t ff12_rt_v1_kind = RT_IDLE, ff12_rt_gs_kind = RT_IDLE, ff12_rt_g
 const char *ff12_rt_kind_name(int k)
 {
     static const char *const n[] = {"wrap", "data", "tag", "present", "GIF", "PATH1", "NVS", "vblank", "NVS2", "batch",
-                                    "GIFREF", "B2", "store", "CENV", "CENV2", "E4", "SWEEP", "SWEEP1", "DREF", "DCHK", "P1C"};
+                                    "GIFREF", "B2", "store", "CENV", "CENV2", "E4", "SWEEP", "SWEEP1", "DREF", "DCHK", "P1C", "UIN", "UIS", "UIP"};
     if (k == RT_IDLE) return "(idle: ring empty)";
     if (k == 30) return "(batch: between items)";
     return k >= 0 && k < (int)(sizeof n / sizeof n[0]) ? n[k] : "?";
@@ -719,7 +721,7 @@ static void gs_do(uint32_t kind, uint32_t a, uint32_t nb, uint64_t b, uint64_t f
         else { GZ_SCOPE(rec_path3); gs_gif_ref((int)a, tb, x.off, x.nq); }
         return;
     }
-    if (ff12_gsnull_opt && (kind == R_GIF || kind == R_SWEEP || kind == R_PATH1 || kind == R_P1C || kind == R_NVS || kind == R_NVS2 || kind == R_B2 || kind == R_E4)) return;
+    if (ff12_gsnull_opt && (kind == R_GIF || kind == R_SWEEP || kind == R_PATH1 || kind == R_P1C || kind == R_NVS || kind == R_NVS2 || kind == R_B2 || kind == R_E4 || kind == R_UIS || kind == R_UIP)) return;
     switch (kind) {
     case R_GIF: {
         if (a == 2) { GZ_SCOPE(rec_direct); gs_gif(2, d, nb / 16); }
@@ -744,6 +746,8 @@ static void gs_do(uint32_t kind, uint32_t a, uint32_t nb, uint64_t b, uint64_t f
     case R_FRAME: { GZ_SCOPE(rec_vblank); ff12_frame_block(b, frame); break; }
     case R_B2: { GZ_SCOPE(rec_b2); gs_b2_native(d); break; }
     case R_E4: { GZ_SCOPE(rec_path1); gs_e4_rec(d); break; }
+    case R_UIS: { GZ_SCOPE(rec_path1); extern int gs_hud; gs_hud = (int)(a >> 1) & 3; gs_uis_rec(d); gs_hud = 0; break; }   /* (--uinat2) */
+    case R_UIP: { GZ_SCOPE(rec_path1); extern int gs_hud; gs_hud = (int)(a >> 1) & 3; gs_uip_rec(d, (int)(a & 1)); gs_hud = 0; break; }   /* (--uinat2 bit 2) */
     }
     if (kind == R_CENV2) ff12_gpu_cenv_rec(d);     /* (--cenv: also under --gsnull - the arena is memory) */
 }
@@ -777,7 +781,7 @@ static int gs_main(SceSize args, void *argp)
         if (ff12_gsp_on)                           /* --gsprog: the record's source (batch items: each its own) */
             ff12_gsp_switch(r->kind == R_PRESENT ? GSP_PRESENT : r->kind == R_STORE || r->kind == R_FRAME ? GSP_FRAME
                             : r->kind == R_BATCH ? ff12_gsp_tag : (uint16_t)r->pad);
-        if (ff12_pinkfb) ff12_pink_cur = (r->kind == R_GIF || r->kind == R_GIFREF || r->kind == R_SWEEP || r->kind == R_PATH1 || r->kind == R_P1C || r->kind == R_NVS || r->kind == R_NVS2 ||
+        if (ff12_pinkfb) ff12_pink_cur = (r->kind == R_GIF || r->kind == R_GIFREF || r->kind == R_SWEEP || r->kind == R_PATH1 || r->kind == R_P1C || r->kind == R_UIS || r->kind == R_UIP || r->kind == R_NVS || r->kind == R_NVS2 ||
                                          r->kind == R_B2) && (r->pad >> 31);   /* (--pinkfb) */
         if (r->kind == R_PRESENT || r->kind == R_STORE) GS_UI_SETTLE();   /* (--uinative: owed CLUT loads done first) */
         switch (r->kind) {
@@ -810,7 +814,7 @@ static int gs_main(SceSize args, void *argp)
                 RT_SET(ff12_rt_gs_kind, (uint8_t)it->kind);
                 RT_SET(ff12_rt_gs_prod, (uint8_t)((it->pad >> 16) & 0x7F));
                 if (ff12_gsp_on) ff12_gsp_switch(it->kind == R_FRAME ? GSP_FRAME : (uint16_t)it->pad);
-                if (ff12_pinkfb) ff12_pink_cur = (it->kind == R_GIF || it->kind == R_GIFREF || it->kind == R_SWEEP || it->kind == R_PATH1 || it->kind == R_P1C || it->kind == R_NVS || it->kind == R_NVS2 ||
+                if (ff12_pinkfb) ff12_pink_cur = (it->kind == R_GIF || it->kind == R_GIFREF || it->kind == R_SWEEP || it->kind == R_PATH1 || it->kind == R_P1C || it->kind == R_UIS || it->kind == R_UIP || it->kind == R_NVS || it->kind == R_NVS2 ||
                                      it->kind == R_B2) && (it->pad >> 31);   /* (--pinkfb) */
                 gs_do(it->kind, it->a, it->nb, it->b, it->frame, (const uint8_t *)(it + 1));
                 RT_SET(ff12_rt_gs_kind, 30);
@@ -1701,6 +1705,27 @@ FF12_HOT void ff12_gsq_path1(const uint8_t *vu1mem, uint32_t qw)
     memcpy(o, vu1mem + 16 * s, 16 * (size_t)first);
     if (first < n) memcpy(o + 16 * first, vu1mem, 16 * (size_t)(n - first));
     q_publish(&q2, rec_bytes(16 * n));
+}
+
+/* --uinat2 bit 2 (uinat3 S2a): a pre-walked UI-family packet for gs_uip_rec (a: gs_hud << 1 | gs_ui_kick for the GPU layer) */
+FF12_HOT void ff12_gsq_uip(const uint8_t *rec, uint32_t nb, int a)
+{
+    uint8_t *o = bat_item(&q2, &b2, R_UIP, (uint32_t)a, nb, 0, 0);
+    if (o) { memcpy(o, rec, nb); return; }
+    Rec *r = q_reserve(&q2, rec_bytes(nb));
+    r->kind = R_UIP; r->a = (uint32_t)a; r->nb = nb; r->pad = GSRC();
+    memcpy(r + 1, rec, nb);
+    q_publish(&q2, rec_bytes(nb));
+}
+/* --uinat2 bit 0 (uinat3 S1a): a native sprite batch's record for gs_uis_rec (hud: gs_hud's value, as R_PATH1's a) */
+FF12_HOT void ff12_gsq_uis(const uint8_t *rec, uint32_t nb, int hud)
+{
+    uint8_t *o = bat_item(&q2, &b2, R_UIS, (uint32_t)hud << 1, nb, 0, 0);
+    if (o) { memcpy(o, rec, nb); return; }
+    Rec *r = q_reserve(&q2, rec_bytes(nb));
+    r->kind = R_UIS; r->a = (uint32_t)hud << 1; r->nb = nb; r->pad = GSRC();
+    memcpy(r + 1, rec, nb);
+    q_publish(&q2, rec_bytes(nb));
 }
 
 FF12_HOT void ff12_gsq_native_vs(uint64_t prim, const void *u, const void *v, int nv)

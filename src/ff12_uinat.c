@@ -1116,6 +1116,109 @@ static u32 expand(const UHead *h, const USpr *s, uint8_t *out)
     return q;
 }
 
+/* --uinat2 bit 0 (uinat3 S1a): the batch as the GS-visible values of expand()'s packet (ff12_gs.h GsUisHdr + n
+   GsUisSpr) - the same float operations in the same order, only the bits the GS (ui_kick) reads kept: TEST, ALPHA,
+   per sprite TEX0, TEX2 / NOP, TEX1, CLAMP, and per vertex RGBA bytes, UV 14 bits, X Y 16 bits, Z 24 bits, F, ADC */
+#include "ff12_gs.h"
+static u32 uis_build(const UHead *h, const USpr *s, uint8_t *out)
+{
+    GsUisHdr hd = {h->n, h->prim, {0, 0}, h->test, h->alpha};
+    memcpy(out, &hd, sizeof hd);
+    GsUisSpr *o = (GsUisSpr *)(void *)(out + sizeof hd);
+    float m[16];
+    for (int k = 0; k < 16; k++) m[k] = CLF(U_(h->mat[k]));
+    const float sc[4] = {(float)h->csc[0], (float)h->csc[1], (float)h->csc[2], (float)h->csc[3]};
+    const float r128 = CLF(U_(0x3c000000u)), half = CLF(U_(0x3f000000u));
+    u32 f15[4] = {B_(0.0f + CLF(U_(0xFFFF8000u))), 0, 0, 0xFFFF8000u};
+    for (u32 i = 0; i < h->n; i++, o++) {
+        const USpr *p = &s[i];
+        o->tex0 = p->tex0; o->q1d = p->q1d; o->q1r = p->q1r;
+        o->tex1 = (p->flags & 2u) ? h->tex1 : 0;
+        o->clamp = p->clamp;
+        o->adc = 0;
+        for (int v = 0; v < 4; v++) {
+            const int32_t xi = (v & 1) ? p->x1 : p->x0, yi = (v & 2) ? p->y1 : p->y0;
+            const int32_t ui = (v & 1) ? p->u1 : p->u0, vi = (v & 2) ? p->v1 : p->v0;
+            u32 rgba = 0;
+            for (int l = 0; l < 4; l++) {
+                float f = (float)(int32_t)p->rgba[4 * v + l];
+                f = f * sc[l];
+                f = f * r128;
+                rgba |= (ftoi(B_(f), 0) & 255u) << (8 * l);
+            }
+            const float fu = (float)ui + half, fv = (float)vi + half;
+            const u32 uu = ftoi(B_(fu), 4) & 0x3FFFu, vv = ftoi(B_(fv), 4) & 0x3FFFu;
+            const float fx = (float)xi, fy = (float)yi, fz = CLF(U_(p->z));
+            float a0 = m[0] * fx, a1 = m[1] * fx, a2 = m[2] * fx, a3 = m[3] * fx;
+            a0 = a0 + (m[4] * fy); a1 = a1 + (m[5] * fy); a2 = a2 + (m[6] * fy); a3 = a3 + (m[7] * fy);
+            a0 = a0 + (m[8] * fz); a1 = a1 + (m[9] * fz); a2 = a2 + (m[10] * fz); a3 = a3 + (m[11] * fz);
+            const float o0 = a0 + (m[12] * 1.0f), o1 = a1 + (m[13] * 1.0f), o3 = a3 + (m[15] * 1.0f);
+            (void)a2;
+            const float qn = fdivq(1.0f, o3);
+            const float x11 = o0 * qn, y11 = o1 * qn;
+            const u32 w3 = f15[3];
+            o->v[v].rgba = rgba;
+            o->v[v].uv = uu | vv << 16;
+            o->v[v].xy = (ftoi(B_(x11), 4) & 0xFFFFu) | (ftoi(B_(y11), 4) & 0xFFFFu) << 16;
+            o->v[v].zf = ((p->z >> 4) & 0xFFFFFFu) | ((w3 >> 4) & 0xFFu) << 24;
+            o->adc |= ((w3 >> 15) & 1u) << v;
+            const u32 t = f15[0]; f15[0] = f15[1]; f15[1] = f15[2]; f15[2] = f15[3]; f15[3] = t;
+        }
+    }
+    return (u32)sizeof hd + h->n * (u32)sizeof(GsUisSpr);
+}
+#ifndef HLE_VITA
+/* host check FF12_UINAT2_CHECK=1: the record's values against expand()'s packet as ui_kick decodes it */
+static uint64_t uis_chk[2];                        /* batches compared, MISMATCHES */
+static void uis_check(const UHead *h, const USpr *s, const uint8_t *rec, const uint8_t *pk)
+{
+    uis_chk[0]++;
+    GsUisHdr hd; memcpy(&hd, rec, sizeof hd);
+    const GsUisSpr *o = (const GsUisSpr *)(const void *)(rec + sizeof hd);
+    int bad = 0;
+    u64 lo, hi;
+    #define QW(q) (memcpy(&lo, pk + 16 * (q), 8), memcpy(&hi, pk + 16 * (q) + 8, 8))
+    QW(1); bad |= lo != hd.test || (hi & 255) != 0x47;
+    QW(2); bad |= lo != hd.alpha || (hi & 255) != 0x42;
+    for (u32 i = 0; i < h->n && !bad; i++) {
+        const u32 b = 3 + 18 * i;
+        QW(b + 1); bad |= lo != o[i].tex0 || (hi & 255) != 6;
+        QW(b + 2); bad |= lo != o[i].q1d || (hi & 255) != o[i].q1r;
+        QW(b + 3); bad |= lo != o[i].tex1 || (hi & 255) != 0x14;
+        QW(b + 4); bad |= ((lo >> 47) & 0x7FF) != hd.prim || !((lo >> 46) & 1);
+        QW(b + 5); bad |= lo != o[i].clamp || (hi & 255) != 8;
+        for (int v = 0; v < 4; v++) {
+            u32 w[12];
+            memcpy(w, pk + 16 * (b + 6 + 3 * v), 48);
+            const GsUisV *x = &o[i].v[v];
+            bad |= (w[0] & 255) != (x->rgba & 255) || (w[1] & 255) != ((x->rgba >> 8) & 255) || (w[2] & 255) != ((x->rgba >> 16) & 255) ||
+                   (w[3] & 255) != (x->rgba >> 24);
+            bad |= (w[4] & 0x3FFF) != (x->uv & 0x3FFF) || (w[5] & 0x3FFF) != (x->uv >> 16);
+            bad |= (w[8] & 0xFFFF) != (x->xy & 0xFFFF) || (w[9] & 0xFFFF) != (x->xy >> 16) || ((w[10] >> 4) & 0xFFFFFF) != (x->zf & 0xFFFFFF) ||
+                   ((w[11] >> 4) & 255) != (x->zf >> 24) || ((w[11] >> 15) & 1) != ((o[i].adc >> v) & 1);
+        }
+    }
+    #undef QW
+    if (bad) { if (uis_chk[1]++ < 10) LOG("UINAT2 CHECK MISMATCH f%llu: batch of %u sprites\n", (unsigned long long)hle_frame, h->n); }
+}
+#endif
+#ifndef FF12_DEF_UINAT2
+#define FF12_DEF_UINAT2 0                          /* (a default: ff12_defaults.h) */
+#endif
+int ff12_uinat2_opt = -1;                          /* --uinat2 N (pack_main.c; host FF12_UINAT2); default FF12_DEF_UINAT2 */
+static int u2_mode = -1;
+int ff12_uinat2(void)
+{
+    if (u2_mode >= 0) return u2_mode;
+    const char *e = getenv("FF12_UINAT2");
+    u2_mode = ff12_uinat2_opt >= 0 ? ff12_uinat2_opt : e ? atoi(e) : FF12_DEF_UINAT2;
+    if (u2_mode) LOG("UINAT2: --uinat2 %d: bit 0 the native sprite batches to the GS as records (gs_uis_rec), not GIF packets; bit 1 their runs' key "
+                     "without clamp_inside; bit 2 the other UI-family packets pre-walked (gs_uip_rec)\n", u2_mode);
+    return u2_mode;
+}
+static uint64_t u2_st[4];                          /* records sent, their sprites, batches left to the packet (not ui_on) */
+int ff12_vif1_uis_ok(void);                        /* ff12_vif1.c: the batch's kick would be a UI-family one (ui_kick) */
+void ff12_vif1_uis_kick(const uint8_t *rec, uint32_t nb);   /* ff12_vif1.c: the record handed on as the kick would be */
 void ff12_vif1_uin_mscal(void);                    /* ff12_vif1.c: an MSCAL's TOP / ITOP / double-buffer effects */
 void ff12_vif1_uin_kick(const uint8_t *pk, uint32_t qw);   /* ff12_vif1.c: a GIF packet as the XGKICK hands it on */
 int ff12_vif1_a10_ok(void);                        /* ff12_vif1.c: micro memory holds the a10 program */
@@ -1171,7 +1274,40 @@ void ff12_uin_do(const void *rec, uint32_t nb, uint64_t frame)
         if (hd[0] == UI_SPR) {
             const UHead *h = (const UHead *)d;
             const USpr *s = (const USpr *)(d + sizeof(UHead));
+#ifndef HLE_VITA
+            {   /* (host census FF12_UISAME=1: records byte-identical to the record at the same index of the last frame) */
+                static int on = -1; if (on < 0) { const char *c = getenv("FF12_UISAME"); on = c && atoi(c); }
+                if (on) {
+                    static uint64_t hp[2][512], fr, cur; static u32 ix, np; static uint64_t st[4];
+                    if (frame != fr) {
+                        if (fr && (frame / 600 != fr / 600))
+                            LOG("UISAME f%llu: records %llu, same as the last frame's at that index %llu (sprites %llu / %llu)\n",
+                                (unsigned long long)frame, (unsigned long long)st[0], (unsigned long long)st[1], (unsigned long long)st[2], (unsigned long long)st[3]);
+                        fr = frame; cur ^= 1; np = ix; ix = 0;
+                    }
+                    uint64_t hh = 1469598103934665603ull;
+                    for (u32 k = 0; k + 8 <= hd[1]; k += 8) { uint64_t w; memcpy(&w, d + k, 8); hh = (hh ^ w) * 1099511628211ull; }
+                    st[0]++; st[3] += h->n;
+                    if (ix < 512) { if (ix < np && hp[cur ^ 1][ix] == hh) { st[1]++; st[2] += h->n; } hp[cur][ix] = hh; }
+                    ix++;
+                }
+            }
+#endif
             if ((un_mode & 4) && ff12_vif1_a10_ok()) {
+                if ((ff12_uinat2() & 1) && !(un_mode & 8) && gs_ui_on() && ff12_vif1_uis_ok()) {
+                    static uint8_t ub[sizeof(GsUisHdr) + UB_MAX * sizeof(GsUisSpr)] __attribute__((aligned(16)));
+                    const u32 n = uis_build(h, s, ub);
+#ifndef HLE_VITA
+                    { static int ck = -1; if (ck < 0) { const char *c = getenv("FF12_UINAT2_CHECK"); ck = c && atoi(c); }
+                      if (ck) { expand(h, s, pk); uis_check(h, s, ub, pk); } }
+#endif
+                    ff12_vif1_uin_mscal();
+                    ff12_vif1_uis_kick(ub, n);
+                    u2_st[0]++; u2_st[1] += h->n;
+                    un_st[8]++;
+                    continue;
+                }
+                if (ff12_uinat2() & 1) u2_st[2]++;
                 u32 nq = expand(h, s, pk);
                 ff12_vif1_uin_mscal();
                 if (!(un_mode & 8)) ff12_vif1_uin_kick(pk, 0);   /* (bit 3: DEBUG bound - the batches not drawn) */
@@ -1284,6 +1420,31 @@ void ff12_uinat_report(void)
     LOG("UINAT f%llu: host CPU ms: node walk %.1f (sprite lists inside it %.1f)\n", (unsigned long long)hle_frame, un_t[0] / 1e6, un_t[1] / 1e6);
     memset(un_t, 0, sizeof un_t);
 #endif
+    if (u2_mode > 0) {
+#ifndef HLE_VITA
+        LOG("UINAT2 f%llu: records %llu (sprites %llu), left to the packet %llu; check: compared %llu, MISMATCHES %llu\n", (unsigned long long)hle_frame,
+            (unsigned long long)u2_st[0], (unsigned long long)u2_st[1], (unsigned long long)u2_st[2], (unsigned long long)uis_chk[0], (unsigned long long)uis_chk[1]);
+        { uint64_t *gs_ros_stats(void); const uint64_t *r = gs_ros_stats();
+          extern uint64_t gs_ui_st[16];
+          LOG("UINAT2 f%llu: bit 3 GIF transfers that kept the owed loads %llu, settled them %llu; CLUT loads owed %llu, done (settled) %llu\n",
+              (unsigned long long)hle_frame, (unsigned long long)r[0], (unsigned long long)r[1], (unsigned long long)gs_ui_st[3], (unsigned long long)gs_ui_st[4]); }
+        { extern uint64_t ff12_uip_st[4];
+          if (u2_mode & 4) LOG("UINAT2 f%llu: bit 2 packets as records %llu (%llu KB), left as packets %llu\n", (unsigned long long)hle_frame,
+                               (unsigned long long)ff12_uip_st[0], (unsigned long long)(ff12_uip_st[1] >> 10), (unsigned long long)ff12_uip_st[2]); }
+        { uint64_t *ff12_gpu_uism_st(void); const uint64_t *m = ff12_gpu_uism_st();
+          if (u2_mode & 16) LOG("UINAT2 f%llu: bit 4 runs by the key memo %llu, memos made %llu; check: compared %llu, MISMATCHES %llu\n", (unsigned long long)hle_frame,
+                                (unsigned long long)m[0], (unsigned long long)m[1], (unsigned long long)m[2], (unsigned long long)m[3]); }
+        { uint64_t *ff12_gpu_uisf_st(void); const uint64_t *f = ff12_gpu_uisf_st();
+          if (u2_mode & 32) LOG("UINAT2 f%llu: bit 5 memo runs appended directly %llu, left to tris_bulk %llu\n", (unsigned long long)hle_frame,
+                                (unsigned long long)f[0], (unsigned long long)f[1]); }
+        { uint64_t *ff12_gpu_uis_st(void); const uint64_t *g = ff12_gpu_uis_st();
+          if (u2_mode & 2) LOG("UINAT2 f%llu: bit 1 UI-family runs without clamp_inside %llu, with it %llu; key check: compared %llu, MISMATCHES %llu\n", (unsigned long long)hle_frame,
+                               (unsigned long long)g[0], (unsigned long long)g[1], (unsigned long long)g[2], (unsigned long long)g[3]); }
+#else
+        LOG("UINAT2 f%llu: records %llu (sprites %llu), left to the packet %llu\n", (unsigned long long)hle_frame,
+            (unsigned long long)u2_st[0], (unsigned long long)u2_st[1], (unsigned long long)u2_st[2]);
+#endif
+    }
     LOG("UINAT f%llu: 2D nodes drawn %llu; bit 6: chunks taken %llu (%llu qw), left to the kick %llu\n", (unsigned long long)hle_frame,
         (unsigned long long)un_nodes, (unsigned long long)un_vc[0], (unsigned long long)un_vc[1], (unsigned long long)un_vc[2]);
     LOG("UINAT f%llu: sprite-list items by type: 2 %llu, 4 %llu, 5 %llu, 7 %llu, 9 %llu, other %llu\n", (unsigned long long)hle_frame,

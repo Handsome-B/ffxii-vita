@@ -713,11 +713,31 @@ FF12_HOT static void to_gif_(int path, const uint8_t *d, uint32_t nq)
    NOT hle_plat_pace_now_us: the pacing clock is moved back by the lag forgiveness (hle_plat_pace_adjust, any thread),
    so an interval across an adjustment is wrong (it can wrap negative) */
 uint64_t ff12_mono_us(void) { return (uint64_t)(hle_host_seconds() * 1e6); }
+extern int ff12_uiskip;
+void ff12_gsq_uip(const uint8_t *rec, uint32_t nb, int hud) __attribute__((weak));   /* vita/ff12_gfxq.c: ring 2 (--uinat2 bit 2) */
+uint64_t ff12_uip_st[4];                           /* (--uinat2 bit 2) records, their bytes, packets left as packets */
 FF12_HOT void ff12_to_path1(const uint8_t *vu1mem, uint32_t qw)
 {
     if (ff12_gsp_on) ff12_gsp_kicklog(vu1mem, qw);   /* (debug, host FF12_GSPKICK) */
+    if (ff12_uiskip == 6 && FF12_PROD_V == PR_UI && hle_frame > 2000) return;   /* (--uiskip 6: the UI's XGKICKs not handed to the GS) */
     B1(ff12_b1_path1(vu1mem, qw));
     if (ff12_b2_live) ff12_b2_path1(vu1mem, qw);
+    {   /* --uinat2 bit 2 (uinat3 S2a): a UI-family packet (ui_kick on the GS side) pre-walked into a record */
+        extern int ff12_vif1_ui_kick, ff12_vif1_hud;
+        static int u2 = -1; if (u2 < 0) { int ff12_uinat2(void); u2 = (ff12_uinat2() & 4) != 0; }
+        if (u2 && ff12_vif1_ui_kick && gs_ui_on()) {   /* (2: --hudfam3's - ui_kick's walk with gs_ui_kick 0 for the GPU layer) */
+            static uint8_t rb[64 * 1024] __attribute__((aligned(64)));
+            uint32_t nb = gs_uip_build(vu1mem, qw, rb, sizeof rb);
+            if (nb) {
+                ff12_uip_st[0]++; ff12_uip_st[1] += nb;
+                const int uik = ff12_vif1_ui_kick == 1;
+                if (ff12_gs_fwd) ff12_gsq_uip(rb, nb, ff12_vif1_hud << 1 | uik);
+                else { extern int gs_hud; GSW({ gs_hud = ff12_vif1_hud; gs_uip_rec(rb, uik); gs_hud = 0; }); }
+                return;
+            }
+            ff12_uip_st[2]++;
+        }
+    }
     if (ff12_gs_fwd) ff12_gsq_path1(vu1mem, qw);
     else {
         extern int gs_ui_kick, ff12_vif1_ui_kick, gs_hud, ff12_vif1_hud;
@@ -728,6 +748,17 @@ FF12_HOT void ff12_to_path1(const uint8_t *vu1mem, uint32_t qw)
             GSW({ gs_hud = ff12_vif1_hud; gs_path1_kick_c(pk, nb); gs_hud = 0; });
         } else GSW({ gs_ui_kick = ff12_vif1_ui_kick; gs_hud = ff12_vif1_hud; gs_path1_kick(vu1mem, qw); gs_ui_kick = 0; gs_hud = 0; });
     }
+}
+/* --uinat2 bit 0 (uinat3 S1a): a native sprite batch's record (ff12_gs.h) to the GS side, as ff12_to_path1 hands on
+   the a10 expander's packet for it as a UI-family kick (hud: gs_hud's value) */
+void ff12_gsq_uis(const uint8_t *rec, uint32_t nb, int hud) __attribute__((weak));   /* vita/ff12_gfxq.c: ring 2 */
+void ff12_b2_uis(const uint8_t *rec);              /* ff12_b2.c: the packet's register writes and kicks in the shadow */
+FF12_HOT void ff12_to_uis(const uint8_t *rec, uint32_t nb, int hud)
+{
+    if (ff12_uiskip == 6 && FF12_PROD_V == PR_UI && hle_frame > 2000) return;   /* (--uiskip 6) */
+    if (ff12_b2_live) ff12_b2_uis(rec);
+    if (ff12_gs_fwd) ff12_gsq_uis(rec, nb, hud);
+    else { extern int gs_hud; GSW({ gs_hud = hud; gs_uis_rec(rec); gs_hud = 0; }); }
 }
 FF12_HOT void ff12_to_native_vs(uint64_t prim, const void *u, const void *v, int nv)
 {
@@ -818,7 +849,9 @@ static void pack_gfx(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n
 /* --uiskip N (hudc 2026-11-14; debug bound, default 0; the 2D layer is missing): 1 the UI stage fn_00325040 not run,
    2 it runs but its VIF1 DMA pieces are dropped here (no ring copy / put, VIF1 or GS work), 3 they go through the ring
    and the VIF1 side drops them (ff12_gfx_do: no VIF1 / VU1 / GS work), 4 the UI's GS image upload chunks are not sent
-   after frame 2000 (ff12_c_kick; the textures stay as last uploaded) */
+   after frame 2000 (ff12_c_kick; the textures stay as last uploaded), 6 (uinat3 S0) the UI's XGKICK packets (every VU1
+   expander kind and the --uinat records) not handed to the GS after frame 2000 (ff12_to_path1, the VIF1 side): guest,
+   kicks, VIF1 / VU1 work and the uploads as usual, no GS-model work for the UI's draws */
 int ff12_uiskip;
 int ff12_uin_pending(void);
 void ff12_uin_flush(void);
@@ -2098,6 +2131,7 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     if (!strcmp(argv[*i], "--uikick") && *i + 1 < argc) { extern int ff12_uikick; ff12_uikick = atoi(argv[++*i]); return 1; }   /* (ff12_shufhle.c) */
     if (!strcmp(argv[*i], "--uiskip") && *i + 1 < argc) { ff12_uiskip = atoi(argv[++*i]); return 1; }   /* (hudc debug bound) */
     if (!strcmp(argv[*i], "--uinat") && *i + 1 < argc) { extern int ff12_uinat_opt; ff12_uinat_opt = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--uinat2") && *i + 1 < argc) { extern int ff12_uinat2_opt; ff12_uinat2_opt = atoi(argv[++*i]); return 1; }   /* (uinat3) */
     if (!strcmp(argv[*i], "--uiup") && *i + 1 < argc) { extern int ff12_uiup_opt; ff12_uiup_opt = atoi(argv[++*i]); return 1; }   /* (uiup) */
     if (!strcmp(argv[*i], "--upall") && *i + 1 < argc) { extern int ff12_upall_opt; ff12_upall_opt = atoi(argv[++*i]); return 1; }   /* (D9, ff12_uinat.c) */
     if (!strcmp(argv[*i], "--upallchk") && *i + 1 < argc) { extern int ff12_upallchk_opt; ff12_upallchk_opt = atoi(argv[++*i]); return 1; }   /* (D9) */
