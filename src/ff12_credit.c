@@ -33,6 +33,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "hle.h"
+#include "ff12_defaults.h"
 
 #ifndef FF12_CREDIT_TEXT
 #define FF12_CREDIT_TEXT "Port by Handsome B"
@@ -40,7 +41,7 @@
 #define CR_PAD 6                                   /* glow margin of the image (pixels) */
 #define CR_SPACE 5                                 /* the space's advance (the font has no glyph for it) */
 
-int ff12_credit;                                   /* --credit N: 1 on (default 0) */
+int ff12_credit = FF12_DEF_CREDIT;                 /* --credit N: 1 on (Vita default 1, host 0: ff12_defaults.h) */
 #ifndef FF12_CREDIT_F0
 #define FF12_CREDIT_F0 950                         /* the window (game frames; user's pick, 2026-11-22) */
 #define FF12_CREDIT_F1 1050
