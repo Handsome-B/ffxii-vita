@@ -98,7 +98,15 @@ extern volatile uint8_t ff12_eep_sub;
 #define EEP_S_NC_ILAST 57                          /* (--ncsz 1) the last item seen per node group */
 #define EEP_S_NC_INI 58                            /* (--ncsz 1) the item snapshots' check (ni_ok: a 256-item slice a call) */
 #define EEP_S_NC_IISH 59                           /* (--ncsz 1) the instance words' check (ish_begin: a 256-item slice a call) */
-#define EEP_NSUB 60
+#define EEP_S_KICK 60                              /* (lane NC) the packet kick hook fn_0025d518 (ff12_c_kick): its own checks */
+#define EEP_S_KICK_UI 61                           /* (lane NC) its UI stage paths (records, --uiskip, --uikick) */
+#define EEP_S_KICK_DEFER 62                        /* (lane NC) --nchar's deferred kick */
+#define EEP_S_KICK_SHUF 63                         /* (lane NC) --shufhle's native sweep kick */
+#define EEP_S_KICK_UPALL 64                        /* (lane NC) --upall's chunk as records */
+#define EEP_S_KICK_ORIG 65                         /* (lane NC) the original kick (fn_00266b78, the DMA model: its own stages) */
+#define EEP_NSUB 66
+#define EEP_SUBC(x) __attribute__((cleanup(ff12_eep_sub_restore))) uint8_t eep_subc_prev_ = ff12_eep_sub; ff12_eep_sub = (x)
+static inline void ff12_eep_sub_restore(uint8_t *p) { ff12_eep_sub = *p; }
 #define EEP_SUB(x) uint8_t eep_sub_prev_ = ff12_eep_sub; ff12_eep_sub = (x)
 #define EEP_SUB_END() (ff12_eep_sub = eep_sub_prev_)
 void ff12_eep_open(long long from);                /* (Vita) a --gsprog window opens / closes (ff12_gsp_tick) */

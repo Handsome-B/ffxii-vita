@@ -1542,6 +1542,7 @@ static int kickrec_ui(uint32_t st, uint32_t qwc)
 HLE_FN(ff12_c_kick)
 {
     U5T(U5T_KICK);
+    EEP_SUBC(EEP_S_KICK);                          /* (lane NC: --eeprof stages of the kick) */
 #ifndef HLE_VITA
     static int hk_on = -1; if (hk_on < 0) hk_on = getenv("FF12_HUDC_STAT") != NULL;
     if (ff12_prod_g == PR_UI && ff12_ui_part) { void ff12_uink_kick(int up, uint32_t qwc); uint32_t st, q; kick_chunk(c, &st, &q); ff12_uink_kick(q && kick_is_upload(c, st, q), q);
@@ -1561,6 +1562,7 @@ HLE_FN(ff12_c_kick)
     if ((uint32_t)c->r[31].d[0] == 0x00329f48u) { void ff12_uiup_capkick(R5900Ctx *c, uint32_t st, uint32_t q); uint32_t st, q; kick_chunk(c, &st, &q); ff12_uiup_capkick(c, st, q); }   /* (host FF12_UIUP_CHECK) */
     if (ff12_prod_g == PR_UI) { void ff12_uiup_stat(R5900Ctx *c, uint32_t st, uint32_t q); uint32_t st, q; kick_chunk(c, &st, &q); if (q && kick_is_upload(c, st, q)) ff12_uiup_stat(c, st, q); }   /* (host FF12_UIUP_STAT) */
 #endif
+    if (ff12_prod_g == PR_UI) ff12_eep_sub = EEP_S_KICK_UI;
     if ((ff12_uiskip == 4 || ff12_uiskip == 5) && ff12_prod_g == PR_UI && hle_frame > 2000) {   /* (--uiskip 4: the UI's upload
         chunks not sent; 5 (uinat): none of its chunks - no DMA model, ring or VIF1 work, only the guest's own code) */
         uint32_t st, qwc; int idx = kick_chunk(c, &st, &qwc);
@@ -1572,7 +1574,8 @@ HLE_FN(ff12_c_kick)
             return;
         }
     }
-    { int ff12_nchar_defer(R5900Ctx *c); if (ff12_nchar_depth > 0 && ff12_nchar_defer(c)) return; }   /* (--nchar 1) */
+    { int ff12_nchar_defer(R5900Ctx *c); if (ff12_nchar_depth > 0) { ff12_eep_sub = EEP_S_KICK_DEFER; if (ff12_nchar_defer(c)) return; } }   /* (--nchar 1) */
+    ff12_eep_sub = ff12_prod_g == PR_UI ? EEP_S_KICK_UI : EEP_S_KICK;
     extern int ff12_kickrec;                       /* --kickrec 1 (batch 3 H3, ff12_shufhle.c): the record paths below with the
                                                       kick made natively (its safe points, registers and ring copy kept) */
     int ff12_kickrec_do(R5900Ctx *c, int (*rec)(uint32_t, uint32_t));
@@ -1618,7 +1621,9 @@ HLE_FN(ff12_c_kick)
 #endif
         on = ff12_shufhle_on() && !obs;
     }
+    ff12_eep_sub = EEP_S_KICK_SHUF;
     if (on && ff12_shufhle_kick(c, GUEST_FN(ff12_c_kick))) return;
+    ff12_eep_sub = EEP_S_KICK_UPALL;
     {   /* --upall (D9, ff12_uinat.c): another producer's chunk with REF tags as records to the VIF1 side, not kicked; refused
            while an hle_pack_gfx interceptor on the game thread could act on it */
         int ff12_upall(void), ff12_upall_wants(unsigned), ff12_upall_chunk(uint32_t, uint32_t), ff12_cenv_quiet(void);
@@ -1641,6 +1646,7 @@ HLE_FN(ff12_c_kick)
         }
     }
 kick_orig:
+    ff12_eep_sub = EEP_S_KICK_ORIG;
 #ifndef HLE_VITA
     if (!on && !obs) { ff12_shufhle_orig(c, GUEST_FN(ff12_c_kick)); return; }   /* (FF12_ICOUNT) */
 #endif

@@ -925,8 +925,10 @@ static uint64_t ob_bytes;                          /* (host: the records' bytes,
 #ifndef HLE_VITA
 static uint64_t ob_tsend;                          /* (host: the time in ff12_cenv_emit - the VIF1 side's, on the host) */
 #endif
+static int ob_dry;                                 /* (--ncdbg 8: the record made again, not sent) */
 static void ob_send(void)
 {
+    if (ob_dry) return;
     NcHdr *h = (NcHdr *)ob;
     h->nb = (u32)obn;
     h->nit = onit;
@@ -1362,7 +1364,9 @@ int ff12_nchar_build(R5900Ctx *c, void (*guest)(R5900Ctx *))
             memcpy(em + en, nt_bld, nt_bn * sizeof(NtPair)); en += nt_bn;
             ff12_nchar_emit_nt = em; ff12_nchar_emit_ntn = en;
             int done = 0;
-            if (mode == 3) { EEP_SUB(EEP_S_NCH_REC); done = ncobj_emit(shift, em, en); EEP_SUB_END(); }
+            if (mode == 3) { EEP_SUB(EEP_S_NCH_REC); done = ncobj_emit(shift, em, en);
+                extern int ff12_ncdbg; if ((ff12_ncdbg & 8) && done) { ob_dry = 1; ncobj_emit(shift, em, en); ob_dry = 0; }   /* (--ncdbg 8) */
+                EEP_SUB_END(); }
 #ifndef FF12_NCREC_ONLY
             if (!done) { EEP_SUB(EEP_S_NCH_REC); ff12_cchar3b_emit_chain(vq, vn, 0x00100000u); EEP_SUB_END(); }
 #else

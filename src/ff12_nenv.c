@@ -1051,6 +1051,7 @@ int ff12_nenv_draw(R5900Ctx *c, uint32_t obj, uint32_t pass)
                 for (int q = 0; q < 4; q++) it->cs[q] = 1.0f;
             }
         }
+        { extern int ff12_ncdbg; if ((ff12_ncdbg & 4) && !again && why == ~0u) continue; }   /* (--ncdbg 4, lane NC: the loop again) */
         if (why != ~0u || ff12_cenv_resets() == resets) break;
         st[S_AGAIN]++;                             /* (a cache reset on the way dropped ids named above: again) */
     }

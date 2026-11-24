@@ -80,6 +80,14 @@ int ff12_ncsp = FF12_DEF_NCSP;                                     /* --ncsp N (
                      with the guest's, counted (NCULL2 ngrp line); the guest's value is used
    --nislice N (N2): the rotating item snapshot check compares N records a call (default 256) */
 int b3k_bbfast = FF12_DEF_BBFAST, b3k_itemsel, b3k_sz, b3k_itempf, b5_ngrp = FF12_DEF_NGRP, b5_nislice = FF12_DEF_NISLICE;   /* (--ngrp / --nislice: Vita defaults since batch 6) */   /* (--bbfast: a Vita default since batch 3) */
+/* lane NC (2026-11-24, branch nc; default 0, read at start):
+   --ncdbg N (debug, measurement only: the device's run-twice bounds; the picture stays, the time doubles): 1 the box codes'
+                     fv_vis twice per listed item; 2 the animated items' micro call twice; 4 (ff12_nenv.c) the env pass's item
+                     loop twice (its own retry path); 8 (ff12_nchar.c) the builder's record made twice (the second not sent)
+   --nc N (the lane's items, bits: see each) */
+int ff12_ncdbg, ff12_nc;
+uint64_t ff12_nc_unc[6];
+static volatile uint32_t nc_sink;
 int ff12_ncull_b3k_arg(const char *a, const char *v)
 {
     if (!strcmp(a, "--bbfast")) b3k_bbfast = atoi(v);
@@ -87,6 +95,8 @@ int ff12_ncull_b3k_arg(const char *a, const char *v)
     else if (!strcmp(a, "--ncsz")) b3k_sz = atoi(v);
     else if (!strcmp(a, "--itempf")) b3k_itempf = atoi(v);
     else if (!strcmp(a, "--ngrp")) b5_ngrp = atoi(v);
+    else if (!strcmp(a, "--ncdbg")) ff12_ncdbg = atoi(v);
+    else if (!strcmp(a, "--nc")) ff12_nc = atoi(v);
     else if (!strcmp(a, "--nislice")) { b5_nislice = atoi(v); if (b5_nislice < 1) b5_nislice = 1; if (b5_nislice > 65535) b5_nislice = 65535; }
     else return 0;
     return 1;
@@ -1477,7 +1487,16 @@ static int fv_vis(uint32_t ix, uint32_t mat, uint32_t wm, uint32_t box, uint32_t
         if (!box || !sc_get(ix, wm, box, P, H)) return 1;
         for (int k = 0; k < 3; k++) E[k] = fabsf(H[k]) + fabsf(H[3 + k]) + fabsf(H[6 + k]);
         if (f) { memcpy(f->p, P, 12); memcpy(f->e, E, 12); f->wm = wm; f->gen = sc_ngen[nd]; sc_ns[nd].gen = sc_ngen[nd]; st_fv[3]++; }
-        else st_fv[4]++;
+        else {
+            st_fv[4]++;
+#ifndef HLE_VITA
+            {   /* (lane NC, host: why not cacheable - item index, not a node's matrix (its own: animated / billboard), node
+                   index, no box, the table) */
+                extern uint64_t ff12_nc_unc[6];
+                ff12_nc_unc[ix >= SC_N ? 0 : ix >= fvb_cap ? 5 : (wm < nodes || ((wm - nodes) & 63)) ? 1 : nd >= SC_NODES ? 2 : !box ? 3 : 4]++;
+            }
+#endif
+        }
     }
     uint8_t hd = 0, *hp = fvh && ix < fvb_cap ? &fvh[ix] : &hd;
     const int s = ff12_fvs == 1 ? fv_test_s(m, P, E) : ff12_fvs == 0 ? fv_test(m, P, E) : fv_test_e(m, P, E, hp);
@@ -2477,6 +2496,17 @@ static void ncull_run_(R5900Ctx *c)
             if (nc2) {
                 if (!fast && i + 6 < n) __builtin_prefetch(c->ram + ((in + 6 * 96 + 80) & (HLE_RAM_SIZE - 1)));
                 if (fast && i + 16 < n) { __builtin_prefetch(&ni[i + 16]); if (!(i & 7)) { __builtin_prefetch(&ish_loc[i + 16]); __builtin_prefetch(&ish_58[i + 16]); } }
+                if ((ff12_nc & 1) && fast && i + 8 < n) {   /* (--nc 1, NC1: an animated item's micro call inputs 8 items
+                                                      ahead - its local matrix, its node matrix - and its instance's
+                                                      matrix words the result is stored into; prefetch only) */
+                    const uint32_t l8 = ish_loc[i + 8];
+                    if (l8) {
+                        pf(c, l8); pf(c, l8 + 32);
+                        const uint32_t n8 = nodes308 + ((uint32_t)(uint16_t)ni[i + 8].node << 6);
+                        pf(c, n8); pf(c, n8 + 32);
+                        pf(c, in + 8u * 96u); pf(c, in + 8u * 96u + 32u); pf(c, in + 8u * 96u + 64u);
+                    }
+                }
                 if (ipf && i + 8 < n) {            /* (--itempf: the node entry and the LOD word 8 items ahead) */
                     const NI *f = &ni[i + 8];
                     if ((uint32_t)(uint16_t)f->node < NTM_N) __builtin_prefetch(&ntm[(uint16_t)f->node]);
@@ -2565,6 +2595,7 @@ static void ncull_run_(R5900Ctx *c)
                     s5 = in;
                     NSUB(EEP_S_NC_ANIM);
                     callms(c, 0x00268864u, nm, loc);
+                    if (ff12_ncdbg & 2) callms(c, 0x00268864u, nm, loc);   /* (--ncdbg 2: the same inputs again) */
                     NSUB(szon ? EEP_S_NC_IINST : EEP_S_NC_ITEM);
                     cv_anim++;
                     SW(s5 + 88, s5);
@@ -2803,10 +2834,21 @@ static void ncull_run_(R5900Ctx *c)
                                     const LRec *pa = &lrp[k + 8];
                                     if (pa->ix < fvb_cap) __builtin_prefetch(&fvb[pa->ix]);
                                     const uint32_t pn = (pa->wm - sc_sig[3]) >> 6;
+                                    if ((ff12_nc & 2) && (pa->wm < sc_sig[3] || ((pa->wm - sc_sig[3]) & 63) || pn >= SC_NODES)) {
+                                        pf(c, pa->wm & ~15u); pf(c, (pa->wm & ~15u) + 32u); pf(c, pa->box & ~15u);   /* (--nc 2, NC2: a
+                                                      matrix that is not a node's - animated, billboards: fv_vis reads it
+                                                      and the box whole; prefetch only) */
+                                    }
                                     if (sc_ns && pn < SC_NODES) {
                                         __builtin_prefetch(&sc_ns[pn]);
                                         const uint32_t na = sc_sig[3] + 64u * pn;   /* (the node matrix, compared once a call) */
                                         if (na + 64 <= hle_ram_end) { __builtin_prefetch(c->ram + na); __builtin_prefetch(c->ram + na + 32); }
+                                        if ((ff12_nc & 4) && sc_ncopy) {   /* (--nc 4, NC3: the node's copy the once-a-call compare reads, its
+                                                      mark and the item's hint; prefetch only) */
+                                            __builtin_prefetch(sc_ncopy[pn]); __builtin_prefetch(sc_ncopy[pn] + 32);
+                                            __builtin_prefetch(&sc_nmark[pn]);
+                                            if (fvh && pa->ix < fvb_cap) __builtin_prefetch(&fvh[pa->ix]);
+                                        }
                                     }
                                 }
                                 ix = lrp[k].ix; kind = lrp[k].kind; mat = lrp[k].mat; wm = lrp[k].wm; box = lrp[k].box;
@@ -2824,7 +2866,8 @@ static void ncull_run_(R5900Ctx *c)
                             if ((int32_t)slot[si] != (int32_t)mat) slot[si] = (int16_t)mat;   /* lh against lhu, as the original */
                             int vk;
                             const int mc = (ff12_nvis & 128) ? nc2_memo(ix, mat, wm, box, -1) : -1;
-                            if (ff12_nvis & 256) vk = kind <= 4 ? fv_vis(ix, mat, wm, box, mats) : 1;   /* (crowd4 above) */
+                            if (ff12_nvis & 256) { vk = kind <= 4 ? fv_vis(ix, mat, wm, box, mats) : 1;   /* (crowd4 above) */
+                                if ((ff12_ncdbg & 1) && kind <= 4) nc_sink += (uint32_t)fv_vis(ix, mat, wm, box, mats); }   /* (--ncdbg 1) */
                             else if (mc >= 0) vk = !(mc & 2);
                             else {
                                 vk = vis_core(ix, kind >= 1 && kind <= 4 ? 0 : kind, mat, wm, mats, box, 0, 0);   /* (billboards: their own matrix, made above) */
@@ -3463,6 +3506,10 @@ void ff12_ncull_report(void)
         LOG("NCULL 512 (crowd4 shadows): instance tables read %llu, changed outside the cull %llu\n",
             (unsigned long long)st_ish_sync, (unsigned long long)st_ish_bad);
     if (ff12_nvis & 256)
+#ifndef HLE_VITA
+        { extern uint64_t ff12_nc_unc[6]; LOG("NC NVIS 256 not cacheable by reason: item index %llu, own matrix %llu, node index %llu, no box %llu, other %llu, table %llu\n",
+            (unsigned long long)ff12_nc_unc[0], (unsigned long long)ff12_nc_unc[1], (unsigned long long)ff12_nc_unc[2], (unsigned long long)ff12_nc_unc[3], (unsigned long long)ff12_nc_unc[4], (unsigned long long)ff12_nc_unc[5]); }
+#endif
         LOG("NVIS 256 (crowd4 flat): out %llu, in %llu, precise path %llu; boxes made %llu, not cacheable %llu\n",
             (unsigned long long)st_fv[0], (unsigned long long)st_fv[1], (unsigned long long)st_fv[2],
             (unsigned long long)st_fv[3], (unsigned long long)st_fv[4]);

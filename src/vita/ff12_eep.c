@@ -279,7 +279,7 @@ static void ft_report(double per)
         "nchar helpers", "nchar record", "nchar put", "nanim head", "nanim load", "nanim math", "nanim anim", "nanim guest",
         "nanim euler", "nvis", "nanim original", "c2 objupd", "c2 bonepass", "c2 bonerec", "c2 npcai", "c2 3da670",
         "c2 animpass", "nchar textures", "nchar batches", "nchar rec palette", "nchar rec words", "nchar chunk check",
-        "nchar send", "ncull i.head", "ncull i.node", "ncull i.inst", "ncull i.depth", "ncull i.list", "ncull i.backedge", "ncull i.last", "ncull i.snapchk", "ncull i.instchk"};
+        "nchar send", "ncull i.head", "ncull i.node", "ncull i.inst", "ncull i.depth", "ncull i.list", "ncull i.backedge", "ncull i.last", "ncull i.snapchk", "ncull i.instchk", "kick", "kick ui", "kick defer", "kick shufhle", "kick upall", "kick orig"};
     m = 0;
     for (int k = 1; k < EEP_NSUB; k++)
         if (nsub[k]) m += snprintf(b + m, sizeof b - m, "%s%s %d (%.2f)", m ? ", " : "", sn[k], nsub[k], nsub[k] * per);
@@ -431,7 +431,7 @@ static void report(void)
                                             "box codes", "sends", "last group", "begin", "textures", "meshes", "items", "record", "side effects",
                                             "nchar build", "nchar helpers", "nchar record", "nchar put",
                                             "nanim head", "nanim load", "nanim math", "nanim anim",
-                                            "nanim guest", "nanim euler", "nvis", "nanim original", "c2 objupd 259998", "c2 bonepass 1b0f48", "c2 bonerec 1af1a8", "c2 npcai 1f9ff0", "c2 3da670", "c2 animpass 2633d0", "nchar textures", "nchar batches", "nchar rec palette", "nchar rec words", "nchar chunk check", "nchar send", "ncull i.head", "ncull i.node", "ncull i.inst", "ncull i.depth", "ncull i.list", "ncull i.backedge", "ncull i.last", "ncull i.snapchk", "ncull i.instchk"};
+                                            "nanim guest", "nanim euler", "nvis", "nanim original", "c2 objupd 259998", "c2 bonepass 1b0f48", "c2 bonerec 1af1a8", "c2 npcai 1f9ff0", "c2 3da670", "c2 animpass 2633d0", "nchar textures", "nchar batches", "nchar rec palette", "nchar rec words", "nchar chunk check", "nchar send", "ncull i.head", "ncull i.node", "ncull i.inst", "ncull i.depth", "ncull i.list", "ncull i.backedge", "ncull i.last", "ncull i.snapchk", "ncull i.instchk", "kick", "kick ui", "kick defer", "kick shufhle", "kick upall", "kick orig"};
         int ns[EEP_NSUB] = {0}, nn[EEP_NSUB] = {0}, no[EEP_NSUB] = {0};
         for (int i = 0; i < nsmp; i++) {
             if (smp[i].zone == 6 && smp[i].sub < EEP_S_NC_SETUP) ns[smp[i].sub]++;
