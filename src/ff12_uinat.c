@@ -48,6 +48,7 @@
 #include "ff12_loudfb.h"
 #include "ff12_prod.h"
 #include "ff12_eep.h"
+#include "ff12_u5t.h"
 
 typedef uint32_t u32;
 typedef uint64_t u64;
@@ -143,15 +144,17 @@ void ff12_uin_flush(void)
     buf_flush();
 }
 int ff12_uin_pending(void) { return rec_n != 0 || (ff12_uinring > 0 && &ff12_gfxq_uin_live && ff12_gfxq_uin_live); }
+static int rec_ring;                               /* (uinat5) the last rec_item is in ring 1 (stays put until run) */
 static uint8_t *rec_item(u32 kind, u32 nb)
 {
     u32 need = 16 + ((nb + 15) & ~15u);
     if (ff12_uinring > 0 && ff12_gfxq_on && ff12_gfxq_uin_alloc) {   /* (H4) */
         if (rec_n) buf_flush();
         uint8_t *h = ff12_gfxq_uin_alloc(need);
-        if (h) { u32 hd[4] = {kind, nb, 0, 0}; memcpy(h, hd, 16); return h + 16; }
+        if (h) { u32 hd[4] = {kind, nb, 0, 0}; memcpy(h, hd, 16); rec_ring = 1; return h + 16; }
         ff12_gfxq_uin_end();
     }
+    rec_ring = 0;
     if (rec_n + need > REC_CAP) ff12_uin_flush();
     uint8_t *h = rec_buf + rec_n;
     u32 hd[4] = {kind, nb, 0, 0};
@@ -269,6 +272,7 @@ static void slist_native(R5900Ctx *c, u32 list, u32 st)
         if (!chk_pred) un_ty[ty]++;
         switch (ty) {
         case 2: {
+            U5T(U5T_SL2);
             beg_native(st, 1);
             int left = 12;
             for (;;) {
@@ -297,6 +301,7 @@ static void slist_native(R5900Ctx *c, u32 list, u32 st)
         }
         case 7:
             if (un_mode & 16) {                    /* (bit 4: the gauges native) */
+                U5T(U5T_SL7);
                 if (chk_pred) { gauge_pred(c, it, st); break; }
                 gauge_native(c, it, st);
                 break;
@@ -315,13 +320,14 @@ static void slist_native(R5900Ctx *c, u32 list, u32 st)
                     LOG("UINAT f%llu type-4 callbacks:%s\n", (unsigned long long)hle_frame, l); }
             }
 #endif
+            { U5T(ty == 9 ? U5T_SL9 : ty == 4 ? U5T_SL4 : U5T_SL5);
             if (ty == 9) {
                 const uint16_t sv = gh(st + 90);
                 sh_(st + 90, 128);
                 c->fpr[12].u = 0;
                 hle_call(c, 0x0033ab10u, 4, it, st, 0u, 0u);
                 sh_(st + 90, sv);
-            } else hle_call(c, ty == 4 ? 0x0033b3d0u : ty == 5 ? 0x0033b240u : 0x0033c648u, 2, it, st);
+            } else hle_call(c, ty == 4 ? 0x0033b3d0u : ty == 5 ? 0x0033b240u : 0x0033c648u, 2, it, st); }
             break;
         default: break;
         }
@@ -440,6 +446,7 @@ static void gauge_pred(R5900Ctx *c, u32 it, u32 st)   /* (check: the prediction 
 static void slist_hook(R5900Ctx *c);
 HLE_FN(ff12_uin_slist)
 {
+    U5T(U5T_SLIST);
 #ifndef HLE_VITA
     uint64_t t0 = un_sl++ ? 0 : un_tns();
     slist_hook(c);
@@ -491,6 +498,7 @@ HLE_FN(ff12_uin_sbeg) { GUEST_FN(ff12_uin_sbeg)(c); }
 HLE_FN(ff12_uin_spr) { GUEST_FN(ff12_uin_spr)(c); }
 HLE_FN(ff12_uin_send)
 {
+    U5T(U5T_SEND);
 #ifndef HLE_VITA
     if (chk_lv) {
         const u32 ctx = (u32)c->r[4].d[0];
@@ -520,6 +528,7 @@ HLE_FN(ff12_uin_send)
    tag when a1 != 0; the original's DMA tag holds FLUSH (2D module active) or NOP, then DIRECT */
 HLE_FN(ff12_uin_direct)
 {
+    U5T(U5T_DIRECT);
     if (!(ff12_uinat() & 2) || un_check) { GUEST_FN(ff12_uin_direct)(c); return; }
     const u32 ctx = (u32)c->r[4].d[0], eop = (u32)c->r[5].d[0];
     const u32 start = gw(ctx + 4), cur = gw(ctx + 8);
@@ -594,24 +603,59 @@ static int uu_okref(void)                          /* by reference now (--dmaimg
     return ff12_dmaimg_on() == 1 && (!thr || (!ff12_di_behind() && (!ff12_gfxq_di_room || ff12_gfxq_di_room())));
 }
 static int uin_refchunk(uint32_t start, uint32_t qwc, int okref);
+int ff12_gfxq_res_now(uint32_t k) __attribute__((weak));   /* (uinat5 S4b: vita/ff12_gfxq.c) */
+uint32_t ff12_gfxq_res_add(uint32_t pa, uint32_t nb, uint32_t *h) __attribute__((weak));
+static inline void ff12_uin_yield(void)
+{
+#ifdef HLE_VITA
+    __asm__ volatile("yield");
+#endif
+}
+static uint64_t u2_rs[3];                          /* (bit 8) REFs on the rescue list, their bytes, outside ring 1 (unlisted) */
+int ff12_uinat2(void);
 int ff12_uin_refchunk(uint32_t start, uint32_t qwc) { return uin_refchunk(start, qwc, -1); }
+#ifndef HLE_VITA
+static uint64_t rfz_n[8], rfz_q[8], rfz_b, rfz_cv[128];                /* (uinat5 host FF12_RFZ: --uiup bit 0's refusals by reason: 0 size, 1 IRQ, 2 CNT over, 3 REF address, 4 REF too large to copy (not by reference now), 5 the same with by-reference allowed, 6 other tag) */
+static void rfz_(int k, u32 qwc)
+{
+    static int on = -1; if (on < 0) on = getenv("FF12_RFZ") != NULL;
+    if (!on) return;
+    rfz_n[k]++; rfz_q[k] += qwc;
+    static uint64_t said;
+    if (hle_frame / 600 != said) { said = hle_frame / 600;
+        LOG("RFZ f%llu: big REF bytes %llu (cv 50 %llu, 51 %llu, other %llu)\n", (unsigned long long)hle_frame, (unsigned long long)rfz_b, (unsigned long long)rfz_cv[0x50], (unsigned long long)rfz_cv[0x51], (unsigned long long)(rfz_n[4] + rfz_n[5] - rfz_cv[0x50] - rfz_cv[0x51]));
+        LOG("RFZ f%llu: uiup refusals (n / qw): size %llu/%llu irq %llu cnt %llu refaddr %llu big %llu/%llu bigref %llu/%llu tag %llu/%llu\n", (unsigned long long)hle_frame,
+            (unsigned long long)rfz_n[0], (unsigned long long)rfz_q[0], (unsigned long long)rfz_n[1], (unsigned long long)rfz_n[2], (unsigned long long)rfz_n[3],
+            (unsigned long long)rfz_n[4], (unsigned long long)rfz_q[4], (unsigned long long)rfz_n[5], (unsigned long long)rfz_q[5], (unsigned long long)rfz_n[6], (unsigned long long)rfz_q[6]); }
+}
+#define RFZ(k) rfz_(k, qwc)
+#else
+#define RFZ(k) ((void)0)
+#endif
 static int uin_refchunk(uint32_t start, uint32_t qwc, int okref)
 {
-    if (qwc >= 512 || !qwc || (start & 15)) { uu_st[2]++; return 0; }
+    if (qwc >= 512 || !qwc || (start & 15)) { uu_st[2]++; RFZ(0); return 0; }
     const int thr = ff12_gfxq_on && ff12_gfxq_uin;
     if (okref < 0) okref = uu_okref();
+    /* (uinat5 S4b, --uinat2 bit 8: when the plain rule says no, DIRECT data by reference on --dmaimgres's rescue list -
+       as the kick's own path would take it after the DMA model - instead of refusing a large REF / copying a small one) */
+    const int rsv = !okref && thr && (ff12_uinat2() & 256) && ff12_dmaimg_on() == 1 && ff12_gfxq_res_now && ff12_gfxq_res_now(qwc);
     int refs = 0;
     for (u32 q = 0; q < qwc;) {                    /* (the walk first: refuse before writing anything) */
         const u32 w0 = gw(start + 16 * q), w1 = gw(start + 16 * q + 4), id = (w0 >> 28) & 7, n = w0 & 0xFFFFu;
-        if (w0 >> 31) { uu_st[2]++; return 0; }    /* (IRQ) */
-        if (id == 1) { if (q + 1 + n > qwc) { uu_st[2]++; return 0; } q += 1 + n; }
+        if (w0 >> 31) { uu_st[2]++; RFZ(1); return 0; }    /* (IRQ) */
+        if (id == 1) { if (q + 1 + n > qwc) { uu_st[2]++; RFZ(2); return 0; } q += 1 + n; }
         else if (id == 3) {
-            if ((w1 & 0x80000000u) || (w1 & 0x70000000u) == 0x70000000u || (w1 & 15u) || (w1 & 0x0FFFFFFFu) + 16u * n > hle_ram_end) { uu_st[2]++; return 0; }
+            if ((w1 & 0x80000000u) || (w1 & 0x70000000u) == 0x70000000u || (w1 & 15u) || (w1 & 0x0FFFFFFFu) + 16u * n > hle_ram_end) { uu_st[2]++; RFZ(3); return 0; }
             const u32 w2 = gw(start + 16 * q + 8), w3 = gw(start + 16 * q + 12);
             const u32 cv = ((w3 >> 24) & 0x7Fu) ? (w3 >> 24) & 0x7Fu : (w2 >> 24) & 0x7Fu;
-            if (16u * n > 8192u && !(okref && (cv == 0x50 || cv == 0x51))) { uu_st[2]++; return 0; }   /* (too large to copy into the item) */
+            if (16u * n > 8192u && !((okref || rsv) && (cv == 0x50 || cv == 0x51))) { uu_st[2]++;
+#ifndef HLE_VITA
+                rfz_b += 16u * n; rfz_cv[cv & 0x7f]++;
+#endif
+                RFZ(4 + okref); return 0; }   /* (too large to copy into the item) */
             refs++; q += 1;
-        } else { uu_st[2]++; return 0; }
+        } else { uu_st[2]++; RFZ(6); return 0; }
     }
     if (!refs) return 0;                           /* (CNT only: --uinat bit 6's) */
     static int tg = -1; if (tg < 0) tg = ff12_texgen_on() > 0;
@@ -635,10 +679,16 @@ static int uin_refchunk(uint32_t start, uint32_t qwc, int okref)
         const u32 n = w0 & 0xFFFFu, pa = gw(start + 16 * q + 4) & 0x0FFFFFF0u, nb = 16 * n;
         const u32 w2 = gw(start + 16 * q + 8), w3 = gw(start + 16 * q + 12);
         const u32 cv = ((w3 >> 24) & 0x7Fu) ? (w3 >> 24) & 0x7Fu : (w2 >> 24) & 0x7Fu;
-        const int byref = okref && n && (cv == 0x50 || cv == 0x51) && nb >= (u32)ff12_dmaimg_min;
-        uint8_t *d = rec_item(UI_REF, 32 + (byref ? 0 : nb));
-        u32 x[8] = {w2, w3, nb, 0, pa, n && tg ? (u32)hle_frame + 2u : 0u, byref ? 0u : 1u, 0};
+        const int dir = n && (cv == 0x50 || cv == 0x51) && nb >= (u32)ff12_dmaimg_min;
+        const int byref = okref && dir, res = rsv && dir;
+        uint8_t *d = rec_item(UI_REF, 32 + (byref ? 0 : res ? 16 : nb));
+        u32 x[8] = {w2, w3, nb, 0, pa, n && tg ? (u32)hle_frame + 2u : 0u, byref ? 0u : res ? 2u : 1u, 0};
         if (byref) { x[3] = thr ? ff12_di_mark(pa, nb) : 0; uu_st[3]++; uu_st[4] += nb; }
+        else if (res) {                            /* (bit 8) listed, its header after x; outside ring 1: by reference, not listed */
+            if (rec_ring) { x[3] = ff12_gfxq_res_add(pa, nb, (uint32_t *)(void *)(d + 32)); u2_rs[0]++; u2_rs[1] += nb; }
+            else { x[6] = 0; x[3] = ff12_di_mark(pa, nb); memset(d + 32, 0, 16); u2_rs[2]++; }
+            uu_st[3]++; uu_st[4] += nb;
+        }
         else { memcpy(d + 32, hle_ram + pa, nb); uu_st[5]++; uu_st[6] += nb; }
         memcpy(d, x, 32);
         q += 1;
@@ -1010,6 +1060,7 @@ static int up_run(R5900Ctx *c, int dry)
 }
 HLE_FN(ff12_uiup_pass)
 {
+    U5T(U5T_UIUP);
     if (!(ff12_uiup() & 2) || hle_in_intr) { GUEST_FN(ff12_uiup_pass)(c); return; }
 #ifndef HLE_VITA
     static int chk = -1; if (chk < 0) { const char *e = getenv("FF12_UIUP_CHECK"); chk = e && atoi(e); }
@@ -1213,7 +1264,7 @@ int ff12_uinat2(void)
     const char *e = getenv("FF12_UINAT2");
     u2_mode = ff12_uinat2_opt >= 0 ? ff12_uinat2_opt : e ? atoi(e) : FF12_DEF_UINAT2;
     if (u2_mode) LOG("UINAT2: --uinat2 %d: bit 0 the native sprite batches to the GS as records (gs_uis_rec), not GIF packets; bit 1 their runs' key "
-                     "without clamp_inside; bit 2 the other UI-family packets pre-walked (gs_uip_rec)\n", u2_mode);
+                     "without clamp_inside; bit 2 the other UI-family packets pre-walked (gs_uip_rec); bit 8 --uiup REFs on the rescue list when not by reference\n", u2_mode);
     return u2_mode;
 }
 static uint64_t u2_st[4];                          /* records sent, their sprites, batches left to the packet (not ui_on) */
@@ -1328,7 +1379,14 @@ void ff12_uin_do(const void *rec, uint32_t nb, uint64_t frame)
             ff12_gfx_src_delta = 0;
             ff12_vif1_data(d, 2);
             if (x[2]) {
-                const uint8_t *ee = hle_ram + x[4], *src = x[6] ? d + 32 : ee;
+                const uint8_t *ee = hle_ram + x[4], *src = x[6] == 1u ? d + 32 : ee;
+                if (x[6] == 2u) {                  /* (--uinat2 bit 8: on the rescue list - taken 0 -> 1, or the game thread's copy 3) */
+                    uint32_t *st = (uint32_t *)(void *)(d + 32) + 2, v = 0;
+                    if (!__atomic_compare_exchange_n(st, &v, 1u, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                        while (v != 3u) { ff12_uin_yield(); v = __atomic_load_n(st, __ATOMIC_ACQUIRE); }
+                        src = (const uint8_t *)(uintptr_t)st[1];
+                    }
+                }
                 ff12_gfx_src_delta = (ptrdiff_t)((intptr_t)ee - (intptr_t)src);
                 ff12_tg_rseq = x[5];
                 ff12_vif1_data(src, x[2] >> 2);
@@ -1447,6 +1505,8 @@ void ff12_uinat_report(void)
         LOG("UINAT2 f%llu: records %llu (sprites %llu), left to the packet %llu\n", (unsigned long long)hle_frame,
             (unsigned long long)u2_st[0], (unsigned long long)u2_st[1], (unsigned long long)u2_st[2]);
 #endif
+        if (u2_mode & 256) LOG("UINAT2 f%llu: bit 8 --uiup REFs on the rescue list %llu (%llu KB), by reference outside ring 1 %llu\n", (unsigned long long)hle_frame,
+                               (unsigned long long)u2_rs[0], (unsigned long long)(u2_rs[1] >> 10), (unsigned long long)u2_rs[2]);
     }
     LOG("UINAT f%llu: 2D nodes drawn %llu; bit 6: chunks taken %llu (%llu qw), left to the kick %llu\n", (unsigned long long)hle_frame,
         (unsigned long long)un_nodes, (unsigned long long)un_vc[0], (unsigned long long)un_vc[1], (unsigned long long)un_vc[2]);
@@ -1456,10 +1516,11 @@ void ff12_uinat_report(void)
 }
 
 /* pass-through hooks (observation points for the next steps) */
-#define PASS(n) void GUEST_FN(n)(R5900Ctx *c); HLE_FN(n) { GUEST_FN(n)(c); }
+#define PASS(n) void GUEST_FN(n)(R5900Ctx *c); HLE_FN(n) { U5T(U5T_KIND); GUEST_FN(n)(c); }
 void GUEST_FN(ff12_uin_node)(R5900Ctx *c);
 HLE_FN(ff12_uin_node)
 {
+    U5T(U5T_NODE);
     un_nodes++;
 #ifndef HLE_VITA
     uint64_t t0 = un_depth++ ? 0 : un_tns();

@@ -1126,6 +1126,23 @@ static int res_one(const ResEnt *e)
     ff12_di_st[26] += e->nb;
     return 1;
 }
+/* (uinat5 S4b, --uinat2 bit 8) --uiup's REF data by reference on the rescue list when --dmaimg's plain rule (not behind,
+   ring room) says no: the same rule as ff12_gfxq_put's (--dmaimgres on, VIF1 idle share as --dmaimgresvif, list room);
+   h: the item's 16-byte header {bytes, serial, state, copy} inside ring 1 (it stays put until the VIF1 thread runs it) */
+int ff12_gfxq_res_now(uint32_t k)
+{
+    if (!ff12_dmaimg_res || !res_ok()) return 0;
+    if (ff12_dmaimg_resvif > 0) { const int p = di_idle_pct(); if (p < 0 || p < ff12_dmaimg_resvif) return 0; }
+    if (res_h - res_t + k > RES_N) res_retire();
+    return res_h - res_t + k <= RES_N;
+}
+uint32_t ff12_gfxq_res_add(uint32_t pa, uint32_t nb, uint32_t *h)
+{
+    const uint32_t s = ff12_di_mark_listed(pa, nb);
+    h[0] = nb; h[1] = s; h[2] = 0; h[3] = 0;
+    res_q[res_h++ & (RES_N - 1)] = (ResEnt){s, pa, nb, h};
+    return s;
+}
 void ff12_gfxq_di_rescue(uint32_t need, uint32_t pa, uint32_t n)
 {
     if (!res_q) { ff12_gfxq_di_wait(need); return; }

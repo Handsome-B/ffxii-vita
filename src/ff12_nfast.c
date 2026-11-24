@@ -29,6 +29,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "hle.h"
+#include "ff12_u5t.h"
 #include "r5900_rt.h"
 
 typedef uint32_t u32;
@@ -136,7 +137,26 @@ void GUEST_FN(ff12_nfast_rotx)(R5900Ctx *c);
 void GUEST_FN(ff12_nfast_roty)(R5900Ctx *c);
 /* (--natx's y_nat_ functions call these for the original) */
 void fn_0045c960__ynguest(R5900Ctx *c) { GUEST_FN(ff12_nfast_mulmat)(c); }
+static void mulmat_body(R5900Ctx *c);
+int ff12_uix2_on(int bit);                         /* (uinat5 --uix2 bit 1: run twice while the UI stage runs, ff12_uin5.c) */
+void ff12_uix2_begin(void *s);
+void ff12_uix2_end(const void *s);
 HLE_FN(ff12_nfast_mulmat)                           /* sceVu0MulMatrix(m0, m1, m2): m0[j] = m1 x m2[j] */
+{
+    U5T(U5T_MULMAT);
+    const u64 a0 = c->r[4].d[0], a1 = c->r[5].d[0], a2 = c->r[6].d[0];
+    mulmat_body(c);
+    const u32 o = (u32)a0, i1 = (u32)a1, i2 = (u32)a2;
+    if (ff12_uix2_on(2) && (o + 64 <= i1 || i1 + 64 <= o) && (o + 64 <= i2 || i2 + 64 <= o)) {
+        u64 s[8]; ff12_uix2_begin(s);
+        const u64 r4 = c->r[4].d[0], r5 = c->r[5].d[0], r6 = c->r[6].d[0], r7 = c->r[7].d[0];
+        c->r[4].d[0] = a0; c->r[5].d[0] = a1; c->r[6].d[0] = a2;
+        mulmat_body(c);
+        c->r[4].d[0] = r4; c->r[5].d[0] = r5; c->r[6].d[0] = r6; c->r[7].d[0] = r7;
+        ff12_uix2_end(s);
+    }
+}
+static void mulmat_body(R5900Ctx *c)
 {
     if (!((n_state >= 0 ? n_state : ff12_nfast_mode()) & 16)) {
         if (y_nat_0045c960) y_nat_0045c960(c); else GUEST_FN(ff12_nfast_mulmat)(c);

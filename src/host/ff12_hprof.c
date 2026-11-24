@@ -26,6 +26,8 @@ static int nwin;
 extern uint64_t hle_frame;
 extern volatile uint8_t ff12_eep_sub;
 static int hp_zone = -1;
+static int hp_part = -1;
+extern int ff12_ui_part;
 static int hp_prod = -1;                          /* (hudc FF12_HPROF_PROD=n: only samples while producer n runs, ff12_prod.h) */
 extern volatile uint8_t ff12_prod_g;                           /* (FF12_HPROF_ZONE=n: only samples inside eeprof zone n) */
 
@@ -35,6 +37,8 @@ static void hp_sig(int s, siginfo_t *si, void *uc)
     int w = 0;
     if (hp_zone >= 0 && ff12_eep_sub != hp_zone) return;
     if (hp_prod >= 0 && ff12_prod_g != hp_prod) return;
+    if (hp_part >= 0 && hp_part != 99 && ff12_ui_part != hp_part) return;
+    if (hp_part == 99) w = ff12_ui_part;               /* (99: every part, the part as the sample's window index) */   /* (uinat5 FF12_HPROF_PART=n: only while UI stage part n runs; with --uiskipm 64) */
     if (nwin) {
         const uint64_t f = hle_frame;
         for (w = 0; w < nwin; w++) if (f >= win_lo[w] && f < win_hi[w]) break;
@@ -74,6 +78,7 @@ void ff12_hprof_start(void)
     if (!hp) return;
     { const char *z = getenv("FF12_HPROF_ZONE"); if (z) hp_zone = atoi(z); }
     { const char *z = getenv("FF12_HPROF_PROD"); if (z) hp_prod = atoi(z); }
+    { const char *z = getenv("FF12_HPROF_PART"); if (z) hp_part = atoi(z); }
     const char *wv = getenv("FF12_HPROF_WIN");
     for (const char *q = wv; q && *q && nwin < 16;) {
         char *e1, *e2;
@@ -84,7 +89,7 @@ void ff12_hprof_start(void)
         q = *e2 == ',' ? e2 + 1 : e2;
         if (*e2 != ',') break;
     }
-    if (nwin) hw = malloc(HP_MAX);
+    if (nwin || hp_part == 99) hw = malloc(HP_MAX);
     struct sigaction sa;
     memset(&sa, 0, sizeof sa);
     sa.sa_sigaction = hp_sig;

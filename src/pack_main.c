@@ -18,6 +18,7 @@
 #include "ff12_cobs.h"
 #include "ff12_texgen.h"
 #include "ff12_prod.h"
+#include "ff12_u5t.h"
 extern int ff12_bcext;                            /* --bcext (ff12_vu0cull.c) */
 extern int ff12_ncsp;                             /* --ncsp (ff12_ncull.c) */
 #include "ff12_cenv.h"
@@ -1393,12 +1394,12 @@ static void ui_stage_parts(R5900Ctx *c, int m)
 {
     uint32_t n = (uint32_t)hle_mem_read(c, 0x004b7254u, 4);
     hle_mem_write(c, 0x004b7254u, 4, n + 2);
-    ff12_ui_part = 1; if (!(m & 1)) hle_call(c, 0x00241188u, 0);
-    ff12_ui_part = 2; if (!(m & 2)) hle_call(c, 0x0043bb48u, 0);
-    ff12_ui_part = 3; if (!(m & 4)) hle_call(c, 0x00329910u, 1, 1u);
-    ff12_ui_part = 4; if (!(m & 8)) hle_call(c, 0x003dc8f0u, 1, (uint32_t)hle_mem_read(c, 0x004b7160u, 2));
-    ff12_ui_part = 5; if (!(m & 16)) hle_call(c, 0x00333310u, 1, (uint32_t)hle_mem_read(c, 0x004b72ccu, 4));
-    ff12_ui_part = 6; if (!(m & 32)) hle_call(c, 0x00241b08u, 0);
+    ff12_ui_part = 1; { U5T(1); if (!(m & 1)) hle_call(c, 0x00241188u, 0); }
+    ff12_ui_part = 2; { U5T(2); if (!(m & 2)) hle_call(c, 0x0043bb48u, 0); }
+    ff12_ui_part = 3; { U5T(3); if (!(m & 4)) hle_call(c, 0x00329910u, 1, 1u); }
+    ff12_ui_part = 4; { U5T(4); if (!(m & 8)) hle_call(c, 0x003dc8f0u, 1, (uint32_t)hle_mem_read(c, 0x004b7160u, 2)); }
+    ff12_ui_part = 5; { U5T(5); if (!(m & 16)) hle_call(c, 0x00333310u, 1, (uint32_t)hle_mem_read(c, 0x004b72ccu, 4)); }
+    ff12_ui_part = 6; { U5T(6); if (!(m & 32)) hle_call(c, 0x00241b08u, 0); }
     ff12_ui_part = 0;
 #ifndef HLE_VITA
     uink_report();
@@ -1406,6 +1407,7 @@ static void ui_stage_parts(R5900Ctx *c, int m)
 }
 void ff12_uin_flush(void);
 HLE_FN(ff12_ui_stage) { if (ff12_uiskip == 1) return;
+    U5T(U5T_STAGE);
 #ifndef HLE_VITA
     { void ff12_hprof_start(void); ff12_hprof_start(); }   /* (host FF12_HPROF: started here too) */
 #endif
@@ -1539,6 +1541,7 @@ static int kickrec_ui(uint32_t st, uint32_t qwc)
 }
 HLE_FN(ff12_c_kick)
 {
+    U5T(U5T_KICK);
 #ifndef HLE_VITA
     static int hk_on = -1; if (hk_on < 0) hk_on = getenv("FF12_HUDC_STAT") != NULL;
     if (ff12_prod_g == PR_UI && ff12_ui_part) { void ff12_uink_kick(int up, uint32_t qwc); uint32_t st, q; kick_chunk(c, &st, &q); ff12_uink_kick(q && kick_is_upload(c, st, q), q);
@@ -1581,6 +1584,7 @@ HLE_FN(ff12_c_kick)
         int ff12_uinat(void), ff12_uin_vifchunk(uint32_t start, uint32_t qwc);
         static int m = -1; if (m < 0) m = ff12_uinat();
         if (m & 64) {
+            U5T(U5T_KVIF);
             uint32_t st, qwc; int idx = kick_chunk(c, &st, &qwc);
             if (qwc && ff12_uin_vifchunk(st, qwc)) {
                 const uint32_t S = 0x004a7ba0u, o = S + ((1u - (uint32_t)idx) << 4);
@@ -1594,6 +1598,7 @@ HLE_FN(ff12_c_kick)
                                                       image uploads) as records, not kicked (ff12_uinat.c) */
         static int uu = -1; if (uu < 0) uu = ff12_uiup();
         if (uu & 1) {
+            U5T(U5T_KREF);
             uint32_t st, qwc; int idx = kick_chunk(c, &st, &qwc);
             if (qwc && ff12_uin_refchunk(st, qwc)) {
                 const uint32_t S = 0x004a7ba0u, o = S + ((1u - (uint32_t)idx) << 4);
@@ -2135,6 +2140,8 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     if (!strcmp(argv[*i], "--uiup") && *i + 1 < argc) { extern int ff12_uiup_opt; ff12_uiup_opt = atoi(argv[++*i]); return 1; }   /* (uiup) */
     if (!strcmp(argv[*i], "--upall") && *i + 1 < argc) { extern int ff12_upall_opt; ff12_upall_opt = atoi(argv[++*i]); return 1; }   /* (D9, ff12_uinat.c) */
     if (!strcmp(argv[*i], "--upallchk") && *i + 1 < argc) { extern int ff12_upallchk_opt; ff12_upallchk_opt = atoi(argv[++*i]); return 1; }   /* (D9) */
+    if (!strcmp(argv[*i], "--u5t") && *i + 1 < argc) { extern int ff12_u5t; ff12_u5t = atoi(argv[++*i]); return 1; }   /* (uinat5 debug time split, ff12_u5t.h) */
+    if (!strcmp(argv[*i], "--uix2") && *i + 1 < argc) { extern int ff12_uix2; ff12_uix2 = atoi(argv[++*i]); return 1; }   /* (uinat5 debug cost bound, ff12_uin5.c) */
     if (!strcmp(argv[*i], "--uiskipm") && *i + 1 < argc) { extern int ff12_uiskipm; ff12_uiskipm = atoi(argv[++*i]); return 1; }   /* (uinat census) */
     if (!strcmp(argv[*i], "--btlist") && *i + 1 < argc) { extern int ff12_btlist; ff12_btlist = atoi(argv[++*i]); return 1; }   /* (ff12_gpu.c) */
     if (!strcmp(argv[*i], "--fcname") && *i + 1 < argc) { extern int ff12_fcname; ff12_fcname = atoi(argv[++*i]); return 1; }   /* (ff12_gpu.c) */
