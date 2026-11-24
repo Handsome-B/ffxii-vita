@@ -119,6 +119,7 @@ static int shuf_n;
 static int nbv, nnv;                               /* (the batch: its GS / native vertices, below) */
 static void shuf_flush(void);
 static void gsp_flushed(int why, uint64_t draws, uint64_t verts);   /* (--gsprog, below) */
+extern int ff12_gpdbg;                            /* (--gpdbg, below) */
 static uint16_t gsp_btag_now(void);
 #define SHUF_SYNC() (shuf_n ? shuf_flush() : (void)0)
 static int dst_run;                                /* (--dstencil, below) */
@@ -9268,7 +9269,7 @@ static void flush_body(void)
             bv[i].x += (float)c3x_dx * w; bv[i].y += (float)c3x_dy * w;
         }
     }
-    if (ff12_gsp_act) ff12_gsp_dtag = gsp_btag_now();   /* (--gpuprof: the scenes split by the batch's source) */
+    if (ff12_gsp_act || ff12_gpdbg) ff12_gsp_dtag = gsp_btag_now();   /* (--gpuprof: the scenes split by the batch's source) */
     FZ_NEXT(fz, fl_be);
     if (native) {                                  /* clip space: drawn within the scissor */
         if (nkind == 2) { if (bv_placed && nvb2 != nvb2_own) be_draw_batch2(&d, nvb2, nn_v, nib, nn_i, pun2); else be_draw_native2(&d, pun2, nvb2, nn_v, nib, nn_i); }
@@ -9849,6 +9850,9 @@ static void rc_log(const char *where, const Key *k, uint32_t prim, const GsVerte
 }
 static void gpu_draw_(uint32_t prim, int ctxt, const GsVertex *v, int nv);
 /* --gsprog (ff12_gsp.h): a draw's numbers for its source's row; the batch's first source (the batches it began) */
+/* --gpdbg N (batch 13 lane GP, DEBUG bounds, default 0; vita/ff12_gpu_gxm.c): the batches' first source kept outside
+   --gsprog windows too, so the back-end knows a DIRECT-path draw */
+int ff12_gpdbg;
 static uint16_t gsp_btag;
 static int gsp_bopen;
 static void gsp_bnote(void) { if (!gsp_bopen && (nbv || nnv)) { gsp_btag = ff12_gsp_tag; gsp_bopen = 1; } }
@@ -10054,6 +10058,7 @@ void ff12_gpu_draw(uint32_t prim, int ctxt, const GsVertex *v, int nv)
     b2gz_out(zp);
     ca_done();                                     /* (--clutatlas) */
     if (ff12_gsp_act) gsp_gs(prim, ctxt, v, nv, NULL);
+    else if (ff12_gpdbg) gsp_bnote();             /* (--gpdbg: the batch's source kept) */
 }
 /* --glyphbatch 2: the draw being put is a per-vertex clamp one with an atlas palette (key k) and the queued batch an
    atlas batch of FST draws whose key differs only in CLAMP, there CLAMP / CLAMP (a REGION_CLAMP clamp_inside made one
@@ -10702,6 +10707,7 @@ void ff12_gpu_tris(uint32_t prim, int ctxt, const GsVertex *v, int nv, const uin
     gpu_tris_(prim, ctxt, v, nv, adc);
     ca_done();                                     /* (--clutatlas) */
     if (ff12_gsp_act) gsp_gs(prim, ctxt, v, nv, adc);
+    else if (ff12_gpdbg) gsp_bnote();             /* (--gpdbg) */
 }
 /* a GS-model triangle run's state (gpu_tris_ in parts: tris_key, the vertices converted, tris_bulk; --gspath's
    PACKED tags convert their vertices themselves between tris_key and tris_bulk) */
@@ -12556,6 +12562,7 @@ void ff12_gpu_native_tris(uint32_t prim, int ctxt, const BeNative *u0, const Vtx
     if (u0->par[3] == 3.0f && ff12_gpu_c3_on() && c3_add(prim, ctxt, u0, v, nv)) return;   /* (--c3: waits) */
     gpu_native_tris_(prim, ctxt, u0, v, nv);
     if (ff12_gsp_act) gsp_nat(prim, ctxt, (prim & 7) == 3 ? (uint64_t)(nv / 3) : nv > 2 ? (uint64_t)(nv - 2) : 0);
+    else if (ff12_gpdbg) gsp_bnote();             /* (--gpdbg) */
 }
 static void gpu_native_tris_(uint32_t prim, int ctxt, const BeNative *u0, const VtxN *v, int nv)
 {
@@ -13065,7 +13072,7 @@ static void e4p_draw(void)
     Rt *r = e4p.r;
     PZ_SCOPE(gpu);
     lz_pre(&d);
-    if (ff12_gsp_act) ff12_gsp_dtag = gsp_btag_now();
+    if (ff12_gsp_act || ff12_gpdbg) ff12_gsp_dtag = gsp_btag_now();
     be_draw(&d, e4p_v, e4p.n);
     ff12_gsp_dtag = 0xFFFFu;
     fr_draws++;
@@ -13378,7 +13385,7 @@ void ff12_gpu_e4(uint32_t prim, int ctxt, int ns, const GsVertex *const *sv, con
             e4p_draw();
             PZ_SCOPE(gpu);
             lz_pre(&c->d);
-            if (ff12_gsp_act) ff12_gsp_dtag = gsp_btag_now();
+            if (ff12_gsp_act || ff12_gpdbg) ff12_gsp_dtag = gsp_btag_now();
             if (ff12_fxbox & 8) {                  /* (--fxbox 8: that triangle list through be_draw, as the list path) */
                 static Vtx fx_tl8[3 * 4096];
                 for (int i = 0; i < fni; i++) fx_tl8[i] = fx_cv[fx_ix[i]];
@@ -13445,7 +13452,7 @@ void ff12_gpu_e4(uint32_t prim, int ctxt, int ns, const GsVertex *const *sv, con
     PZ_SCOPE(gpu);
     BeDraw d = c->d;
     lz_pre(&d);
-    if (ff12_gsp_act) ff12_gsp_dtag = gsp_btag_now();
+    if (ff12_gsp_act || ff12_gpdbg) ff12_gsp_dtag = gsp_btag_now();
     be_draw(&d, tv, n);
     ff12_gsp_dtag = 0xFFFFu;
     float bb[4] = {x0, y0, x1, y1};
@@ -13992,6 +13999,7 @@ void ff12_gpu_native2_tris(uint32_t prim, int ctxt, const BeNative2 *u0, const V
     if (ff12_gsp_skipped(prim, gs_regs.tex0[ctxt])) return;   /* (--gspskip) */
     gpu_native2_tris_(prim, ctxt, u0, v, nv, idx, ni);
     if (ff12_gsp_act) gsp_nat(prim, ctxt, (uint64_t)(ni / 3));
+    else if (ff12_gpdbg) gsp_bnote();             /* (--gpdbg) */
 }
 static void gpu_native2_tris_(uint32_t prim, int ctxt, const BeNative2 *u0, const VtxN2 *v, int nv, const uint16_t *idx, int ni)
 {
