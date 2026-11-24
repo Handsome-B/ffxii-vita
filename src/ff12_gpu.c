@@ -215,7 +215,7 @@ int ff12_envmip;
 /* --envtri 1 (default 0, sceGxm back-end): the --envmip chains' sampler blends between the two nearest levels
    (SCE_GXM_TEXTURE_MIP_FILTER_ENABLED; min/mag stay point) instead of switching level at a hard edge (a visible line
    across long receding floors). Not for shader-palette (L8) chains: blended indices would pick wrong palette rows */
-int ff12_envtri;
+int ff12_envtri = FF12_DEF_ENVTRI;   /* --envtri (Vita default 1: ff12_defaults.h) */
 /* --envate 1 (default 0): an env batch's alpha test left out where it cannot fail (exact): the alpha the shader tests
    (env_ate_free: the texture function of the texel alpha and the vertex alpha) has a range from the texture's alphas
    (CsTex.amin / amax: the palette entries its texels use, or its RGBA8 texels, as converted with this TEXA) and the
