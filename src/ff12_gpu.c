@@ -30,6 +30,12 @@
 #include "ff12_prod.h"
 #include "ff12_bt.h"
 #ifndef HLE_VITA
+void ch0_ev_site(int line);                        /* (CH0 census: which GS-side entries bumped ff12_gs_ev) */
+#define CH0_EV() do { ff12_gs_ev++; ch0_ev_site(__LINE__); } while (0)
+#else
+#define CH0_EV() do { ff12_gs_ev++; } while (0)
+#endif
+#ifndef HLE_VITA
 #include "ff12_b1.h"                               /* host debug: path B's checker (FF12_B1CHECK) */
 #endif
 
@@ -1324,7 +1330,7 @@ static void idle_unlink(int i)
 static void pool_kill(int i, int keep_tex)         /* out of the pool (its GPU texture freed unless kept) */
 {
     PoolE *q = &pool[i];
-    if (gs_b2t_state > 0) ff12_gs_ev++;            /* (--b2tex: an idle one B2's fast flush may hold) */
+    if (gs_b2t_state > 0) CH0_EV();            /* (--b2tex: an idle one B2's fast flush may hold) */
     pool_unhash(i);
     if (!keep_tex) be_tex_free(q->tex);
     q->tex = NULL;
@@ -1384,7 +1390,7 @@ static int pool_new(int idx, int tw, int th)       /* a new entry (refs 1, no na
 /* the back-end is short of texture memory: up to n idle pooled textures freed (the oldest first); how many */
 int ff12_gpu_tex_evict(int n)
 {
-    ff12_gs_ev++;                                  /* (B2: GS-side work) */
+    CH0_EV();                                  /* (B2: GS-side work) */
     int k = 0;
     while (k < n && idle_head >= 0) {
         int v = idle_head;
@@ -2791,7 +2797,7 @@ static int gpu_shuffle(uint32_t bp)
 int ff12_gpu_copy(uint32_t sbp, uint32_t sbw, int spsm, int sx, int sy, uint32_t dbp, uint32_t dbw, int dpsm, int dx,
                   int dy, int w, int h)
 { MK_SYNC();
-    ff12_gs_ev++;                                  /* (B2: GS-side work) */
+    CH0_EV();                                  /* (B2: GS-side work) */
     c3_before_page(sbp); c3_before_page(dbp);     /* (--c3) */
     if (ff12_c3 == 2 && spsm == CT16 && dpsm == CT16 && sbp == dbp && c3b_shuf_copy(dbp)) return 1;   /* (--c3 2) */
     static int off = -1;
@@ -2970,7 +2976,7 @@ static void gcl_guard(BeRt *r, int x0, int y0, int x1, int y1)
    it reads as before) */
 int ff12_gpu_clut_probe(uint32_t cbp, int cpsm, int csm, int n, int base, int cx, int cy)
 { MK_SYNC();
-    ff12_gs_ev++;                                  /* (B2: GS-side work) */
+    CH0_EV();                                  /* (B2: GS-side work) */
     gpr_n = 0; gpr_rt = NULL;
     if (!ff12_gpu_on || !reint_on() || (cpsm != CT32 && cpsm != CT24) || n <= 0 || n > 256) return 0;
     Rt *r = NULL;
@@ -3037,7 +3043,7 @@ int ff12_gpu_clut_gpu_n(void) { return gcl_n; }            /* how many (0: ff12_
    are memory's values, or (gpu: the probe's answer is for this load) the GPU's where the probe said */
 void ff12_gpu_clut_commit(int n, int base, int gpu)
 {
-    ff12_gs_ev++;                                  /* (B2: GS-side work) */
+    CH0_EV();                                  /* (B2: GS-side work) */
     if (!ff12_gpu_on) return;
     int had = 0;
     for (int i = 0; i < n && i < 256; i++) {       /* the entries this load wrote: no longer the old GPU ones */
@@ -3880,7 +3886,7 @@ void ff12_gpu_mem_written(uint32_t bp, uint32_t bw, int psm, int x, int y, int w
     GZ_SCOPE(gpumemw);
     if (ff12_lazyup < 0) ff12_gpu_lazyup_on();     /* (--lazyup: resolved before its first use) */
     c3_before_page(bp);                            /* (--c3) */
-    ff12_gs_ev++;                                  /* (B2: GS-side work) */
+    CH0_EV();                                  /* (B2: GS-side work) */
     if (!ff12_gpu_on) return;
     if (bc_t0) bc_begin(bc_t0, bp, bw, psm, x, y, w, h);
     /* pages the GPU drew that the write covers only in part (a CLUT, a small texture next to a frame buffer) come
@@ -4181,7 +4187,7 @@ static void wt_apply(const uint8_t *data, uint32_t bp, uint32_t bw, int x, int y
 void ff12_gpu_trx_done(void)
 {
     lzd_post();                                    /* (debug FF12_LZDIAG) */
-    ff12_gs_ev++;                                  /* (B2: GS-side work) */
+    CH0_EV();                                  /* (B2: GS-side work) */
     if (ff12_gpu_on && wt_n) wt_apply(NULL, 0, 0, 0, 0, 0, 0);
 }
 
@@ -4333,7 +4339,7 @@ static void texpool_image(uint32_t bp, uint32_t bw, int psm, int x, int y, int w
 void ff12_gpu_image(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, int h, const uint8_t *data, size_t len)
 { MK_SYNC();
     c3_before_page(bp);                            /* (--c3) */
-    ff12_gs_ev++;                                  /* (B2: GS-side work) */
+    CH0_EV();                                  /* (B2: GS-side work) */
     PZ_SCOPE(gpuimg);
     if (!ff12_gpu_on) return;
     if (fc_log_on()) fc_log_image(bp, bw, psm, x, y, w, h, data, len);
@@ -4443,7 +4449,7 @@ static void mem_read_(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, in
 void ff12_gpu_mem_read(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, int h)
 {
     c3_before_page(bp);                            /* (--c3) */
-    ff12_gs_ev++;                                  /* (B2: GS-side work) */
+    CH0_EV();                                  /* (B2: GS-side work) */
     if (!ff12_gpu_on) return;
     if (gs_b2t_ndef) gs_b2t_need(bp, bw, psm, x, y, w, h, 7);   /* (--b2tex: deferred transfers there first) */
     b2t_nest++;
@@ -4565,7 +4571,7 @@ int ff12_gpu_b2t_ok(const uint64_t *pm)
 /* a deferred transfer begins: what ff12_gpu_mem_written does first (the queued draws drawn, a write-through applied) */
 void ff12_gpu_b2t_begin(void)
 {
-    ff12_gs_ev++;
+    CH0_EV();
     if (!ff12_gpu_on) return;
     fr_cur = FR_MEMW;
     ff12_gpu_flush();
@@ -4615,7 +4621,7 @@ static BeTex *b2t_tex(uint64_t t0, int *tw_out, int *th_out, int *ox, int *oy, i
             e->pst = NULL;
             e->tex0 = ~0ull;                       /* (TEX_NONE: found by nothing) */
             tix_set(e);
-            ff12_gs_ev++;                          /* (B2's fast flush may hold its texture) */
+            CH0_EV();                          /* (B2's fast flush may hold its texture) */
             cnt_b2t[11]++;
         }
     }
@@ -4874,7 +4880,7 @@ static BeTex *tex_get_(uint64_t t0, uint64_t texa, int *tw_out, int *th_out)
     if (me && b1a_tgmemo == 1) {
         Tex *c = &texs[me->ti];
         *tw_out = tw; *th_out = th;
-        ff12_gs_ev++;                              /* (ff12_gpu_mem_read's) */
+        CH0_EV();                              /* (ff12_gpu_mem_read's) */
         me->age = ++tgm_clock;
         rb_why = "?"; rb_key = key; dirty_rt_acc = 0;
         max_ver_acc = me->maxv;
@@ -5549,6 +5555,17 @@ static uint64_t cnt_cc_gi, cnt_cc_noroom;
 static BeCharSub ccs[CC_SUB];
 static float ccs_pal[CC_SUB * BE_CHAR_PALAVG * 16];   /* (room checked per record) */
 static int nccs, nccs_pal, nbi_char;                /* (nbi_char: the batch's sub-draw indices, nib32's or not) */
+/* CH2a --chdirect 4 (lane CH): the queued kind-4 batch as runs of records - a record whose key differs from the last
+   run's only in its named texture (TEX0, CLAMP, TEXA, the texture id, CLUT version, filter class) or whose uniforms
+   differ is a new run of the batch instead of a flush; the batch's state is resolved once at its flush and each later
+   run's BeDraw is that state with its texture part made as the full flush makes it for a named texture (ch2_tex);
+   each run is drawn with its own uniforms and sub-draws, in order. Only while no GS-side work comes between
+   (ff12_gs_ev), both keys textured by a named texture or both untextured */
+#define CHR_MAX 64
+typedef struct { Key key; BeNative2 u; int sub0; } ChRun;
+static ChRun chr[CHR_MAX];
+static int chr_n;                                  /* runs in the queued kind-4 batch (0/1: none of its own) */
+static uint32_t chr_ev;
 static uint64_t cnt_cc_def, cnt_cc_reset, cnt_cc_rec, cnt_cc_sub, cnt_cc_miss, cnt_cc_full, cnt_cc_flush;
 /* --cenv (ff12_cenv.h): the environment's cached meshes - their vertices in the back-end's static arena (be_static_mem),
    their triangles' indices here (absolute arena vertex numbers, per batch); a kind-3 batch's indices go to nib32 */
@@ -6512,6 +6529,7 @@ extern uint64_t po_why[6];
    inside the last flush's), without their lookups; the page marking and the lazy writes as the flush does them */
 uint32_t ff12_gs_ev;
 typedef struct { int ok; uint32_t ev; Key key; BeDraw d; Rt *r; int tfr[4]; int eta[2]; } B2C;
+static void ch_put(const B2C *c);                  /* (CH1, below) */
 static B2C b2c;
 /* --charrec 1 (charrec 2026-11-11; host FF12_CHARREC; default 0): B2's fast flush for character (kind 4) batches from the
    last K4C_N full flushes' states instead of the last one only, also for a batch that samples a render target. Golden
@@ -6549,6 +6567,93 @@ static void k4c_put(const B2C *c)
     k4c[0] = *c;
 }
 static void k4c_clear(void) { if (k4c_n) { k4c_n = 0; cnt_k4c[3]++; } }
+#ifndef HLE_VITA
+/* CH0 census (host FF12_CHCEN=1, lane CH stage 0): for each kind-4 batch that takes the full flush, why B2's fast flush
+   refused it (ch0_why: 1 no kept state with its key, 2 kept but GS-side work since, 3 texels outside, 4 not ok / other)
+   and whether the full flush's state equals the last full flush's state for the same key kept in a 64-entry table that
+   neither GS-side work nor other flushes clear (what a resolve-once char path could reuse), by BeDraw field */
+static int ch0_cen = -1, ch0_why;
+#define CH0_NS 48
+static int ch0_sl[CH0_NS], ch0_nsl;                /* the sites' lines; ch0_sc: bumps by site, ch0_ofl: other-kind flushes */
+static uint32_t ch0_sc[CH0_NS + 2];
+static uint64_t ch0_sh[CH0_NS + 2], ch0_sh0, ch0_shn;
+void ch0_ev_site(int line)
+{
+    int i = 0;
+    while (i < ch0_nsl && ch0_sl[i] != line) i++;
+    if (i == ch0_nsl && ch0_nsl < CH0_NS) ch0_sl[ch0_nsl++] = line;
+    if (i < CH0_NS) ch0_sc[i]++;
+}
+static struct { Key key; BeDraw d; Rt *r; uint64_t ser; uint32_t sc[CH0_NS + 2]; uint32_t ev; } ch0_tab[64];
+static int ch0_tn;
+static uint64_t ch0_c[5][4], ch0_df[8], ch0_ser, ch0_side[4];
+static int ch0_cen_on(void) { if (ch0_cen < 0) { const char *e = getenv("FF12_CHCEN"); ch0_cen = e && atoi(e); } return ch0_cen; }
+static void ch0_cen_state(const Key *k, const BeDraw *d, Rt *r)
+{
+    int w = ch0_why < 0 || ch0_why > 4 ? 0 : ch0_why;
+    ch0_why = 0;
+    int i = 0;
+    while (i < ch0_tn && memcmp(&ch0_tab[i].key, k, sizeof *k)) i++;
+    if (i == ch0_tn) {
+        ch0_c[w][0]++;
+        if (ch0_tn < 64) i = ch0_tn++;
+        else { i = 0; for (int j = 1; j < 64; j++) if (ch0_tab[j].ser < ch0_tab[i].ser) i = j; }
+    } else {
+        BeDraw a = *d, b = ch0_tab[i].d;
+        if (!memcmp(&a, &b, sizeof a) && r == ch0_tab[i].r) {
+            ch0_c[w][1]++;
+            if (w == 1 || w == 2) {                /* (what came between: by site; [CH0_NS] other-kind flushes) */
+                int any = 0;
+                ch0_sc[CH0_NS + 1] = ff12_gs_ev;
+                for (int q = 0; q <= CH0_NS; q++) if (ch0_sc[q] != ch0_tab[i].sc[q]) { ch0_sh[q]++; any = 1; }
+                if (!any) ch0_sh0 += ff12_gs_ev == ch0_tab[i].ev ? 1 : 0;
+                if (!any && ff12_gs_ev != ch0_tab[i].ev) ch0_sh[CH0_NS + 1]++;   /* (another file's bump) */
+                ch0_shn++;
+            }
+        }
+        else {
+            ch0_c[w][2]++;
+            if (r != ch0_tab[i].r || a.rt != b.rt) ch0_df[0]++;
+            if (a.zb != b.zb) ch0_df[1]++;
+            if (a.tex != b.tex) ch0_df[2]++;
+            if (a.pal != b.pal || a.palon != b.palon) ch0_df[3]++;
+            a.rt = b.rt; a.zb = b.zb; a.tex = b.tex; a.pal = b.pal; a.palon = b.palon;
+            if (memcmp(&a, &b, sizeof a)) ch0_df[4]++;
+        }
+    }
+    ch0_tab[i].key = *k; ch0_tab[i].d = *d; ch0_tab[i].r = r; ch0_tab[i].ser = ++ch0_ser;
+    memcpy(ch0_tab[i].sc, ch0_sc, sizeof ch0_sc); ch0_tab[i].ev = ff12_gs_ev;
+    static uint64_t said;
+    if (hle_frame / 600 != said) {
+        said = hle_frame / 600;
+        static const char *const wn[5] = {"?", "no kept state", "GS work since", "texels", "other"};
+        for (int x = 0; x < 5; x++)
+            if (ch0_c[x][0] + ch0_c[x][1] + ch0_c[x][2])
+                LOG("CHCEN f%llu char full flushes, fast refused by %s: key new to the 64 table %llu, state equal to its last %llu, "
+                    "differing %llu\n", (unsigned long long)hle_frame, wn[x], (unsigned long long)ch0_c[x][0],
+                    (unsigned long long)ch0_c[x][1], (unsigned long long)ch0_c[x][2]);
+        LOG("CHCEN f%llu differing fields: target %llu, depth %llu, texture %llu, palette %llu, other %llu; side work in char full "
+            "flushes: target upload %llu, copies live %llu, GPU CLUT guard %llu\n", (unsigned long long)hle_frame,
+            (unsigned long long)ch0_df[0], (unsigned long long)ch0_df[1], (unsigned long long)ch0_df[2],
+            (unsigned long long)ch0_df[3], (unsigned long long)ch0_df[4], (unsigned long long)ch0_side[0],
+            (unsigned long long)ch0_side[1], (unsigned long long)ch0_side[2]);
+        {
+            char o[1200]; int w2 = 0;
+            for (int q = 0; q < ch0_nsl && w2 < 1100; q++) if (ch0_sh[q]) w2 += snprintf(o + w2, sizeof o - (size_t)w2, " l%d %llu", ch0_sl[q], (unsigned long long)ch0_sh[q]);
+            LOG("CHCEN f%llu equal-state reuses after a miss %llu: nothing between %llu, other-kind flushes %llu, other files' bumps only %llu; "
+                "bumps by line:%s\n", (unsigned long long)hle_frame, (unsigned long long)ch0_shn, (unsigned long long)ch0_sh0,
+                (unsigned long long)ch0_sh[CH0_NS], (unsigned long long)ch0_sh[CH0_NS + 1], o);
+            memset(ch0_sh, 0, sizeof ch0_sh); ch0_sh0 = ch0_shn = 0;
+        }
+        memset(ch0_c, 0, sizeof ch0_c); memset(ch0_df, 0, sizeof ch0_df); memset(ch0_side, 0, sizeof ch0_side);
+    }
+}
+#define CH0_WHY(x) do { if (nkind == 4) ch0_why = (x); } while (0)
+#define CH0_SIDE(i) do { if (ch0_cen > 0 && native && nkind == 4) ch0_side[i]++; } while (0)
+#else
+#define CH0_WHY(x) do { } while (0)
+#define CH0_SIDE(i) do { } while (0)
+#endif
 /* --k4slot 1 (M4): the entries stay in their slots, k4c_ord lists the slots most recent first (a permutation of 0..K4C_N-1);
    a new state is built in its slot with one copy of b2c, not three copies and a memmove */
 static uint8_t k4c_ord[K4C_N] = {0, 1, 2, 3};
@@ -6742,7 +6847,7 @@ int ff12_gpu_upskip_ok(uint64_t bb, uint64_t pos, uint64_t rg, uint64_t H, int h
         }
     ff12_usk_why = 0;
     if (!hk) return 1;                             /* (at the TRXDIR without the hash: checked again at the end) */
-    ff12_gs_ev++;                                  /* (B2: GS-side work, as before) */
+    CH0_EV();                                  /* (B2: GS-side work, as before) */
     ff12_usk_gst[0]++;
     if (bc_on() && (int64_t)w * h >= BC_MINPX && (b5b_bigcen <= 1 || hle_frame >= (uint64_t)b5b_bigcen)) bc_st[22]++;   /* (--bigcen) */
     ff12_usk_tgt += anyt;
@@ -7421,7 +7526,7 @@ int ff12_gpu_ui_can(uint32_t attr, int ctxt)
 }
 void ff12_gpu_flush_r(int why)                     /* ff12_gs.c's: 1 CLUT load (overlap), 2 CLUT changed, 3 CSM2 */
 {
-    ff12_gs_ev++;                                  /* (B2: GS-side work) */
+    CH0_EV();                                  /* (B2: GS-side work) */
     fr_cur = why == 2 ? FR_CLUT_CHG : FR_CLUT_PRE;
     if (why == 3 && (nbv || nnv)) po_why[5]++;
     ff12_gpu_flush();
@@ -8334,6 +8439,115 @@ static int crun_mergeable(const Key *a, const Key *b)
     return !memcmp(&x, &y, sizeof x);
 }
 static void flush_body(void);
+static void ch0_report(void);
+static int ch2_key_ok(const Key *k)                /* (a key a run may have: untextured or a named texture) */
+{
+    return !(k->prim_bits & 16) || (k->ntex && !(k->ntex & CENV_NTEX_CHECK) && !(k->clamp & CLAMP_RV));
+}
+static int ch2_joinable(const Key *a, const Key *b)   /* (a and b differ only in the texture part) */
+{
+    if (!ch2_key_ok(a) || !ch2_key_ok(b)) return 0;
+    Key x = *a, y = *b;
+    x.tex0 = y.tex0 = 0; x.clamp = y.clamp = 0; x.texa = y.texa = 0; x.ntex = y.ntex = 0; x.clut_ver = y.clut_ver = 0; x.kpad = y.kpad = 0;
+    return !memcmp(&x, &y, sizeof x);
+}
+/* the texture part of a native kind-4 batch's BeDraw as the full flush makes it (fl_tex, a named texture or none);
+   0: it cannot (the full flush would take another branch) */
+static int ch2_tex(BeDraw *d, const Key *k)
+{
+    if (!(k->prim_bits & 16)) return d->tex == NULL && !d->tex_rt;
+    if (ff12_envdiag == 5 || c3_ov || ff12_mov_live) return 0;
+    CsTex *nt = ct_use(k->ntex - 1, k->texa);
+    if (!nt || !nt->tex) return 0;
+    int tw = nt->tw, th = nt->th, wms = (int)(k->clamp & 3), wmt = (int)((k->clamp >> 2) & 3);
+    d->tex = nt->tex;
+    d->tsize[0] = (float)tw; d->tsize[1] = (float)th; d->tsize[2] = (float)tw; d->tsize[3] = (float)th;
+    d->toff[0] = 0.0f; d->toff[1] = 0.0f; d->toff[2] = 255.0f; d->toff[3] = 1.0f;
+    d->mode[0] = (float)((k->tex0 >> 35) & 3); d->mode[1] = (float)((k->tex0 >> 34) & 1);
+    d->mode[2] = (k->prim_bits & 256) ? 1.0f : 0.0f; d->mode[3] = (float)(wms + 4 * wmt);
+    d->mip = ff12_envmip > 0 && wms != 3 && wmt != 3;
+    d->clampr[0] = (float)((k->clamp >> 4) & 1023); d->clampr[1] = (float)((k->clamp >> 14) & 1023);
+    d->clampr[2] = (float)((k->clamp >> 24) & 1023); d->clampr[3] = (float)((k->clamp >> 34) & 1023);
+    d->filt = k->kpad ? (k->kpad & TF_LIN) != 0 : 0;
+    d->pal = nt->pal ? nt->pal : NULL;
+    d->palon = nt->pal ? 1.0f : 0.0f;
+    return 1;
+}
+#ifndef HLE_VITA
+static int ch2_chk = -1;                           /* host FF12_CH2A_CHECK=1: no runs; each char flush's BeDraw compared with
+                                                      the one ch2_tex makes from the previous record's, where it would join */
+static struct { int ok; Key key; BeDraw d; uint32_t ev; } ch2_prev;
+static uint64_t ch2_cc[8];                         /* compared, equal, differing; fields: tex, tsize/toff, mode/clampr, filt/mip, pal */
+static void ch2_check(const BeDraw *d)
+{
+    if (ch2_chk < 0) { const char *e = getenv("FF12_CH2A_CHECK"); ch2_chk = e && atoi(e) > 0; }
+    if (!ch2_chk) return;
+    if (ch2_prev.ok && ch2_prev.ev == ff12_gs_ev && ch2_joinable(&ch2_prev.key, &bkey)) {
+        BeDraw x = ch2_prev.d;
+        if (ch2_tex(&x, &bkey)) {
+            ch2_cc[0]++;
+            BeDraw a = x, b = *d;
+            a.nrun = b.nrun = 0; a.run = b.run = NULL; a.runu = b.runu = NULL; a.runl = b.runl = NULL;
+            if (!memcmp(&a, &b, sizeof a)) ch2_cc[1]++;
+            else {
+                ch2_cc[2]++;
+                if (a.tex != b.tex) ch2_cc[3]++;
+                if (memcmp(a.tsize, b.tsize, sizeof a.tsize) || memcmp(a.toff, b.toff, sizeof a.toff)) ch2_cc[4]++;
+                if (memcmp(a.mode, b.mode, sizeof a.mode) || memcmp(a.clampr, b.clampr, sizeof a.clampr)) ch2_cc[5]++;
+                if (a.filt != b.filt || a.mip != b.mip) ch2_cc[6]++;
+                if (a.pal != b.pal || a.palon != b.palon) ch2_cc[7]++;
+                static int nl;
+                if (nl++ < 10) {
+                    const uint8_t *pa = (const uint8_t *)&a, *pb = (const uint8_t *)&b;
+                    size_t o = 0; while (o < sizeof a && pa[o] == pb[o]) o++;
+                    LOG("CH2A check f%llu: derived state differs (first byte %zu of %zu)\n", (unsigned long long)hle_frame, o, sizeof a);
+                }
+            }
+        }
+    }
+    ch2_prev.ok = 1; ch2_prev.key = bkey; ch2_prev.d = *d; ch2_prev.ev = ff12_gs_ev;
+    static uint64_t said;
+    if (hle_frame / 600 != said) {
+        said = hle_frame / 600;
+        LOG("CH2A check f%llu: joinable records compared %llu, equal %llu, differing %llu (tex %llu, size/offset %llu, mode/clamp %llu, "
+            "filter/mip %llu, palette %llu)\n", (unsigned long long)hle_frame, (unsigned long long)ch2_cc[0], (unsigned long long)ch2_cc[1],
+            (unsigned long long)ch2_cc[2], (unsigned long long)ch2_cc[3], (unsigned long long)ch2_cc[4], (unsigned long long)ch2_cc[5],
+            (unsigned long long)ch2_cc[6], (unsigned long long)ch2_cc[7]);
+    }
+}
+#else
+static inline void ch2_check(const BeDraw *d) { (void)d; }
+#endif
+static uint64_t cnt_chr[4];                        /* batches with runs, runs drawn after the first, runs refused (no state) */
+/* a kind-4 batch's back-end draw: as one (be_draw_char), or run by run (CH2a) */
+static void ch2_draw(BeDraw *d, const BeNative2 *u, int nn_c, int n_ccs)
+{
+    if (chr_n <= 1) {
+        ch2_check(d);
+        be_draw_char(d, u, (const VtxC *)cc_base, nib32, nn_c, ccs, n_ccs);
+        chr_n = 0;
+        return;
+    }
+    cnt_chr[0]++;
+    for (int i = 0; i < chr_n; i++) {
+        int s0 = chr[i].sub0, s1 = i + 1 < chr_n ? chr[i + 1].sub0 : n_ccs;
+        if (s1 <= s0) continue;
+        if (!i) { be_draw_char(d, u, (const VtxC *)cc_base, nib32, nn_c, ccs, s1); continue; }
+        BeDraw x = *d;
+        if (!ch2_tex(&x, &chr[i].key)) { cnt_chr[2]++; continue; }   /* (never: the join tested the key) */
+        lz_pre(&x);
+        be_draw_char(&x, &chr[i].u, (const VtxC *)cc_base, nib32, nn_c, ccs + s0, s1 - s0);
+        cnt_chr[1]++;
+    }
+    chr_n = 0;
+}
+static uint64_t cht_t[5], cht_tn;                  /* (CH1: ch_hit's --bt timers, below) */
+static uint64_t cnt_ch2[8];                        /* (CH2: [0] char full flushes marked as the fast flush does) */
+static uint64_t ch0_ip[4], ch0_isp[4], ch0_imax;   /* (CH0: intake parts - before gpu_b2_char, its compares + key set-up
+                                                      (the flush excluded), the sub-draw loop, after; records > 1 ms by part) */
+static uint64_t ch0_ie;                            /* (the record's entry time) */
+static uint64_t ch0_t_rec, ch0_t_fl, ch0_n_rec, ch0_n_fl, ch0_n_sub, ch0_n_skip, ch0_t_c3, ch0_n_c3, ch0_t_sub;   /* (CH0) */
+static int chdirect(void);                         /* (CH1, below) */
 static int crun_cut(const Key *kp)                 /* 1: the batch cut for kp's run (the caller goes on as after a flush) */
 {
     if (crun_on < 0) { extern int ff12_uinat2(void); crun_on = (ff12_uinat2() & 64) != 0; }
@@ -8433,6 +8647,9 @@ static void flush_body(void)
     SHUF_SYNC();
     if (!nbv && !nnv) { if (ff12_pinkfb) ff12_pink_fl = 0; return; }
 #ifndef HLE_VITA
+    if (!(nnv && nkind == 4)) ch0_sc[CH0_NS]++;   /* (CH0 census: a flush of another kind) */
+#endif
+#ifndef HLE_VITA
     {   /* debug (host): FF12_HUDTRACE=<from frame>:<n>: each flush - why, the batch's source, key, size, box */
         static long long tf = -2; static int tn;
         if (tf == -2) { const char *e = getenv("FF12_HUDTRACE"); tf = -1; if (e) sscanf(e, "%lld:%d", &tf, &tn); }
@@ -8494,7 +8711,8 @@ static void flush_body(void)
     if (b2q && !nbv && b2_fast(why)) return;     /* B2: the last B2 flush's state still holds */
     if (ff12_c3 == 2 && c3b_take()) return;        /* (--c3 2: a light mask's 1fe draw, kept for the atlas) */
     PZ_SCOPE(gpu);
-    if (ff12_bt > 0) { static uint64_t said; if (hle_frame / 600 != said) { said = hle_frame / 600; ff12_bt_report(); } }
+    if (ff12_bt > 0) { static uint64_t said; const uint64_t iv = ff12_bt > 1 ? (uint64_t)ff12_bt : 600;   /* (--bt N >= 2: lines every N frames) */
+                       if (hle_frame / iv != said) { said = hle_frame / iv; ff12_bt_report(); ch0_report(); } }
     ff12_bt_begin(nnv ? (nkind == 4 ? 2 : 3) : bk_hud ? 1 : 0);   /* (--bt) */
     int bt_last __attribute__((cleanup(ff12_bt_end))) = BT_F_MARK;
     Fz fz __attribute__((cleanup(fz_done))) = {-1, 0};
@@ -8627,6 +8845,7 @@ static void flush_body(void)
     }
     if (crun_mid) { crun_rt = r; crun_rt_ok = 1; }
     if (ncpy_live) {                               /* pending copies into what this draws on or samples */
+        CH0_SIDE(1);
         if (r && !crun_cont) cpy_need_rt(r);
         if (k->prim_bits & 16) {
             int tps = (int)((k->tex0 >> 20) & 63), ttw = 1 << ((k->tex0 >> 26) & 15), tth = 1 << ((k->tex0 >> 30) & 15);
@@ -8636,7 +8855,7 @@ static void flush_body(void)
     }
     if (r && rtc_on()) rtc_draw(r, k, native, n, ni, seq, nrun, run_box);   /* (--rtcover) */
     if (r && (r->chk_gen != pv_gen + 1 || r->chk_synced != r->synced)) {   /* no page version changed since: still none newer */
-        if (rt_newer(r)) rt_upload(r, 0);          /* memory got newer data there (an upload) */
+        if (rt_newer(r)) { CH0_SIDE(0); rt_upload(r, 0); }   /* memory got newer data there (an upload) */
         else { r->chk_gen = pv_gen + 1; r->chk_synced = r->synced; }
     }
     d.rt = r ? r->be : c3x_rt;
@@ -8669,6 +8888,7 @@ static void flush_body(void)
               ((fbmsk & 0xFF000000u) != 0xFF000000u) << 3;
     int gcl_hit = 0;                               /* (B2's fast flush: not after a guard) */
     if (r && gcl_n && gcl_rt == r) {               /* --gpureint: the GPU CLUT's texels in this target, drawn over? */
+        CH0_SIDE(2);
         gcl_hit = 1;
         int gx0 = sx0, gy0 = sy0, gx1 = sx1 + 1, gy1 = sy1 + 1;
         if (!native && bb_x0 > -1e8f) {            /* the batch's box (all its runs) within the scissor */
@@ -9209,6 +9429,9 @@ static void flush_body(void)
         c->ev = ff12_gs_ev; c->key = *k; c->d = d; c->r = r; c->raw = e4_capraw;
         e4_cap = 0;
     }
+#ifndef HLE_VITA
+    if (b2q && native && nkind == 4 && ch0_cen_on() > 0) ch0_cen_state(k, &d, r);   /* (CH0 census) */
+#endif
     if (b2q && native) {                           /* B2's fast flush: this BeDraw for the next B2 batch with this key */
         b2c.ok = r && !gcl_hit && !d.tex_rt && d.palon != 2.0f && (!ncpy_live || b2cpy_on());
 #ifndef HLE_VITA
@@ -9246,6 +9469,11 @@ static void flush_body(void)
             }
             if (c.ok) k4c_put(&c);
         } else k4c_clear();
+        if (nkind == 4 && charrec_on() && (chdirect() & 1)) {   /* (--chdirect 1: kept by key) */
+            B2C c = b2c;
+            c.ok = r && !gcl_hit && d.palon != 2.0f && (!ncpy_live || b2cpy_on());
+            ch_put(&c);
+        }
     } else {
         k4c_clear();
         b2c.ok = 0;
@@ -9279,7 +9507,7 @@ static void flush_body(void)
         if (nkind == 2) { if (bv_placed && nvb2 != nvb2_own) be_draw_batch2(&d, nvb2, nn_v, nib, nn_i, pun2); else be_draw_native2(&d, pun2, nvb2, nn_v, nib, nn_i); }
         else if (nkind == 3) be_draw_native_s(&d, pun, (const VtxN *)cs_base, nn_v, nib32, nn_i);
         else if (nkind == 5) be_draw_lit_s(&d, pun, &nlit, (const VtxL *)lm_base, nn_v, nib32, nn_i);   /* (--envgpu) */
-        else if (nkind == 4) { if (ff12_charrec <= 0 || !(ff12_charrec & 8)) be_draw_char(&d, pun2, (const VtxC *)cc_base, nib32, nn_c, ccs, n_ccs); cnt_cc_flush++; }
+        else if (nkind == 4) { if (ff12_charrec <= 0 || !(ff12_charrec & 8)) ch2_draw(&d, pun2, nn_c, n_ccs); else chr_n = 0; cnt_cc_flush++; }
         else if (bv_placed) be_draw_batch(&d, nvb, nn_v, nib, nn_i, pun);
         else be_draw_native(&d, pun, nvb, nn_v, nib, nn_i);
         bb_x0 = bb_y0 = -1e9f;
@@ -9364,6 +9592,7 @@ static void flush_body(void)
        (where FF12 keeps CLUTs) stays memory's */
     int mx0 = 0, my0 = 0, mx1 = -1, my1 = -1;
     if (nrun) mk_begin();                          /* (runs: their pages set once each, mk_end) */
+    const int ch_mk = native && nkind == 4 && !nrun && (chdirect() & 8);   /* (--chdirect 8, CH2d) */
     for (int ru = 0; ru <= nrun && r; ru++) {     /* (--c3 2: an atlas has no GS memory) */           /* each run's box (as each was a batch of its own) */
         const float *b = ru < nrun ? run_box[ru] : NULL;
         float b0 = b ? b[0] : bb_x0, b1 = b ? b[1] : bb_y0, b2 = b ? b[2] : bb_x1, b3 = b ? b[3] : bb_y1;
@@ -9386,6 +9615,24 @@ static void flush_body(void)
         if (gs_dofchk > 0 && gs_dofchk_live)       /* (--dofrt check) */
             gs_dofchk_rect(3, "draw", fbp * 32, fbw, fpsm, mx0, my0, mx1 - mx0 + 1, my1 - my0 + 1);
         if (nrun) for_pages(fbp * 32, fbw, fpsm, mx0, my0, mx1 - mx0 + 1, my1 - my0 + 1, mk_note);
+        else if (ch_mk && ff12_mkdefer > 0 && !ff12_rbd_live && !dof_valid && gs_dofchk <= 0) {   /* --chdirect 8 (CH2d): a
+                                                      character batch's pages as B2's fast flush marks them (--mkdefer:
+                                                      pending, joined with the same box's) */
+            if (mkp.on && !mkp.gs && mkp.rt == (const void *)r && mkp.fbp == fbp && mkp.fbw == fbw && mkp.fpsm == fpsm &&
+                mkp.x0 == mx0 && mkp.y0 == my0 && mkp.x1 == mx1 && mkp.y1 == my1) {
+                mkp.reps += 1;
+                cnt_mkd[1]++;
+            } else {
+                mk_begin();
+                for_pages(fbp * 32, fbw, fpsm, mx0, my0, mx1 - mx0 + 1, my1 - my0 + 1, mk_note);
+                if (mk_idx) {
+                    mkp.fbp = fbp; mkp.fbw = fbw; mkp.fpsm = fpsm; mkp.x0 = mx0; mkp.y0 = my0; mkp.x1 = mx1; mkp.y1 = my1;
+                    mkp.rt = r; mkp.reps = 1; mkp.gs = 0; mkp.on = 1;
+                    cnt_mkd[0]++;
+                }
+            }
+            cnt_ch2[0]++;
+        }
         else if (b1a_mkgs > 0 && !ff12_rbd_live && !dof_valid && gs_dofchk <= 0)   /* --mkgs: pending, joined */
             mk_gs_defer(r, fbp, fbw, fpsm, mx0, my0, mx1, my1);
         else mark_gpu_rect(fbp * 32, fbw, fpsm, mx0, my0, mx1 - mx0 + 1, my1 - my0 + 1);
@@ -10054,7 +10301,7 @@ void ff12_gpu_draw(uint32_t prim, int ctxt, const GsVertex *v, int nv)
 {
     if (ff12_gsp_skipped(prim, gs_regs.tex0[ctxt])) return;   /* (--gspskip) */
     if (ui_culled(ctxt, v, nv)) return;            /* (--uicull) */
-    ff12_gs_ev++;                                  /* (B2: GS-side work) */
+    CH0_EV();                                  /* (B2: GS-side work) */
     int zp = b2gz_in(B2GZ_KEY);
     put_begin((prim & 16) != 0);
     gpu_draw_(prim, ctxt, v, nv);
@@ -10825,7 +11072,7 @@ static int uism_take(TrisRun *r, uint32_t prim, int ctxt, int nv, int dry)   /* 
     if (dry) return 1;
     if (ff12_c3 == 2) c3b_note(gs_regs.frame[ctxt]);   /* (key_cur's: a repeat of the memo's FRAME changes nothing) */
     if (nnv || !bkey_ok || !nbv || ca_bser != uism.bser) return 0;   /* (c3b_note may have drawn the batch) */
-    ff12_gs_ev++;
+    CH0_EV();
     for (int ax = 0; ax < 2; ax++) {               /* rv_key_'s REGION_CLAMP axes */
         int lo = (int)((cl >> (4 + 20 * ax)) & 1023), hi = (int)((cl >> (14 + 20 * ax)) & 1023);
         rv_pk[2 * ax] = (uint16_t)lo; rv_pk[2 * ax + 1] = (uint16_t)hi;
@@ -10915,7 +11162,7 @@ static void tris_key_(TrisRun *r, uint32_t prim, int ctxt, const GsVertex *v, in
     int ucm_chk = 0;
     const int ucm_nb = nbv != 0 && !nnv;               /* (--uicamemo: a batch of this GS model was queued at the key: rv_key_'s join test) */
     if (__builtin_expect(k6_ucm > 0, 0) && ucm_hit(prim, ctxt)) {
-        ff12_gs_ev++;                              /* (B2: GS-side work) */
+        CH0_EV();                              /* (B2: GS-side work) */
         if (k6_ucm != 2) {                         /* (the key the steps would make) */
             rv_cur = 0; ca_cur = 1; ca_w = ucm.w; ca_lrow = ucm.row; ca_last_row = -1; tr_ptag = ucm.tfr ? ucm.tag : -1; gf_cur = 0;
             if (ucm.urow >= 0) { ca_used[ca_lrow] = 1; ca_lok = 1; ca_lver = ~0u; cnt_ui_forced++; }
@@ -10930,7 +11177,7 @@ static void tris_key_(TrisRun *r, uint32_t prim, int ctxt, const GsVertex *v, in
         }
         ucm_chk = 1;                               /* (--uicamemo 2: the steps run, then compared) */
     } else
-    ff12_gs_ev++;                                  /* (B2: GS-side work) */
+    CH0_EV();                                  /* (B2: GS-side work) */
     Key kl;                                        /* --triskey: the run's own Key is built in place (no copy into it below) */
     Key *const kp = b3g_triskey > 0 ? &r->k : &kl;
     int kz0 = uz_in(4);                            /* (K0) */
@@ -11498,7 +11745,7 @@ static int pkm_can(uint32_t prim, int ctxt, int *keq, int *tag)
 static void pkm_take(TrisRun *r, int nv, int tag)  /* tris_key's work for the memo's key */
 {
     B2G_CEN(11);
-    ff12_gs_ev++;                                  /* (B2: GS-side work) */
+    CH0_EV();                                  /* (B2: GS-side work) */
     if (ff12_c3 == 2) c3b_note(gs_regs.frame[pkm.ctxt]);   /* (key_cur's: a repeat changes nothing) */
     rv_cur = 0;
     ca_cur = 0;
@@ -11742,7 +11989,7 @@ void ff12_gpu_tris_h(uint32_t prim, int ctxt, const GsHVertex *v, int nv)
 static void gpu_tris_h_(uint32_t prim, int ctxt, const GsHVertex *v, int nv)
 {
     PK_SYNC();
-    ff12_gs_ev++;                                  /* (B2: GS-side work) */
+    CH0_EV();                                  /* (B2: GS-side work) */
     if ((prim & 32) && ff12_fog > 0) { prim &= ~32u; cnt_fog_h++; }   /* (--fog: clip space - W is the position's: no fog) */
     Key k;
     key_cur(&k, prim, ctxt);
@@ -12130,7 +12377,7 @@ int ff12_gpu_shuf_fast(uint32_t sbp, uint32_t dbp)
     uint32_t pg = (dbp >> 5) & 511;
     int sz = c3b_s[c3b_cur].sz;
     if (sz == 256 ? pg - 0x1e0u >= 32u || !c3b_s[c3b_cur].live : sz == 128 ? pg - 0x1f8u >= 4u : pg - 0x1feu >= 2u) return 0;
-    ff12_gs_ev++;                                  /* (as ff12_gpu_copy: B2: GS-side work) */
+    CH0_EV();                                  /* (as ff12_gpu_copy: B2: GS-side work) */
     c3_before_page(sbp); c3_before_page(dbp);     /* (--c3) */
     if (!c3b_shuf_copy(dbp)) return 0;             /* (the same test again: c3_before_page draws no light mask here) */
     ff12_shuffast_n++;
@@ -12150,7 +12397,7 @@ int ff12_gpu_shuf_again(uint32_t bp)
     int sz = c3b_s[c3b_cur].sz;
     if (sz == 256 ? pg - 0x1e0u >= 32u || !c3b_s[c3b_cur].live : sz == 128 ? pg - 0x1f8u >= 4u : pg - 0x1feu >= 2u) return 0;
     if (!c3b_s[c3b_cur].shuf) return 0;            /* (the first copy noted it) */
-    ff12_gs_ev++;
+    CH0_EV();
     c3b_st[3]++;
     ff12_shuffast_n++;
     ff12_shufrun_n++;
@@ -12571,7 +12818,7 @@ void ff12_gpu_native_tris(uint32_t prim, int ctxt, const BeNative *u0, const Vtx
 static void gpu_native_tris_(uint32_t prim, int ctxt, const BeNative *u0, const VtxN *v, int nv)
 {
     PK_SYNC();
-    ff12_gs_ev++;                                  /* (B2: GS-side work) */
+    CH0_EV();                                  /* (B2: GS-side work) */
     int type = (int)(prim & 7), ntri = type == 3 ? nv / 3 : nv - 2;
     if (ntri <= 0 || nv > BATCH_V) return;
     Key k;
@@ -12702,6 +12949,138 @@ static void b2_why(int r)
 #else
 static inline void b2_why(int r) { (void)r; }
 #endif
+/* CH1 --chdirect (lane CH; Vita / host FF12_CHDIRECT; default 0): character (kind-4) batches resolved once per key.
+   bit 1 (CH1a): a 64-entry table (bit 2: a hit also becomes one of --charrec's 4 states) of the full flushes' states (B2C) for kind-4 keys that sample no target and whose
+   texture, if any, is a named one (--nchartex: ct_use, not GS memory), kept across GS-side work and other flushes
+   (unlike --charrec's 4 states, which ff12_gs_ev and any other flush clear). A batch whose key is there and whose
+   inputs the full flush would read are unchanged takes B2's fast flush with that state: the inputs are recomputed as
+   the full flush computes them - the target (rt_find: the same slot, its back-end target and size), the depth buffer
+   (zb_get), the named texture (ct_use: its texture, palette, size, alpha range) - and the full flush's own side
+   work on them is done the same way first (deferred transfers into the target, pending copies into the target and the
+   texture's area, --rtcover's coverage, an upload when memory got newer data there, --dofrt's phase reset); everything else in its BeDraw
+   is a function of the key. Not taken (the full flush instead) with a light-mask atlas, --c3 overlay, E4 capture,
+   composite runs, a GPU CLUT guard on the target or --envdiag 5. Exact: the same BeDraw (host
+   FF12_CHARREC_CHECK=1 checks every hit against the full flush, as --charrec's). */
+int ff12_chdirect = -1;
+/* --chdbg (lane CH, DEBUG bounds, wrong picture; default 0): bit 1 the gxm back-end's kept char set-up (ff12_gpu_gxm.c);
+   bit 2 a character record joins the queued kind-4 batch whatever its texture (TEX0, CLAMP, TEXA, named texture, CLUT
+   version, filter class) and uniforms (the batch's first record's are drawn) - one flush and one back-end set-up per run
+   of records with the same target, depth, test and blend: the ceiling of a char-run submit's GS-side saving */
+int ff12_chdbg;
+static uint64_t cnt_chdbg[2];
+static int chdirect(void)
+{
+    if (ff12_chdirect < 0) { const char *e = getenv("FF12_CHDIRECT"); ff12_chdirect = e ? atoi(e) : 0; }
+    return ff12_chdirect;
+}
+#define CHT_N 64
+typedef struct {
+    B2C c;
+    uint32_t h, ser;
+    BeTex *nt_tex, *nt_pal;                        /* (the named texture as the full flush found it) */
+    int nt_tw, nt_th, nt_amin, nt_amax, nt_hw;
+    int rw, rh;
+} ChEnt;
+static ChEnt cht[CHT_N];
+static uint32_t cht_h[CHT_N];                      /* (the entries' hashes, packed: a lookup reads 4 cache lines, not 64) */
+static int cht_n;
+static uint32_t cht_ser;
+static uint64_t cnt_ch[10];                        /* hits, no entry, refused: state, target, depth, texture, put, put refused,
+                                                      entries replaced, (spare) */
+static inline uint32_t ch_hash(const Key *k)
+{
+    const uint32_t *w = (const uint32_t *)k;
+    uint32_t h = 2166136261u;
+    for (size_t i = 0; i < sizeof *k / 4; i++) h = (h ^ w[i]) * 16777619u;
+    return h;
+}
+static void ch_put(const B2C *c)                   /* (the full flush's state for its kind-4 key) */
+{
+    const Key *k = &c->key;
+    int tex = (k->prim_bits & 16) != 0;
+    if (!c->ok || c->d.tex_rt || c->d.pal_rt || c->d.pidx || (tex && (!k->ntex || (k->ntex & CENV_NTEX_CHECK))) ||
+        ff12_envdiag == 5) { cnt_ch[7]++; return; }
+    CsTex *nt = NULL;
+    if (tex) {
+        uint32_t id = k->ntex - 1;
+        nt = id < CENV_MAX_TEX ? cs_tex[id] : NULL;
+        if (!nt || !nt->tex || c->d.tex != nt->tex) { cnt_ch[7]++; return; }
+    }
+    uint32_t h = ch_hash(k);
+    int i = 0;
+    while (i < cht_n && (cht_h[i] != h || memcmp(&cht[i].c.key, k, sizeof *k))) i++;
+    if (i == cht_n) {
+        if (cht_n < CHT_N) i = cht_n++;
+        else { i = 0; for (int j = 1; j < CHT_N; j++) if (cht[j].ser < cht[i].ser) i = j; cnt_ch[8]++; }
+    }
+    ChEnt *e = &cht[i];
+    e->c = *c; e->h = h; e->ser = ++cht_ser; cht_h[i] = h;
+    e->rw = c->r ? c->r->w : 0; e->rh = c->r ? c->r->h : 0;
+    e->nt_tex = nt ? nt->tex : NULL; e->nt_pal = nt ? nt->pal : NULL;
+    e->nt_tw = nt ? nt->tw : 0; e->nt_th = nt ? nt->th : 0;
+    e->nt_amin = nt ? nt->amin : 0; e->nt_amax = nt ? nt->amax : 0; e->nt_hw = nt ? nt->hw : 0;
+    cnt_ch[6]++;
+}
+#define CHT_T(i) do { if (cht_tb) { uint64_t t_ = ff12_bt_now(); cht_t[i] += t_ - cht_tb; cht_tb = t_; } } while (0)
+static B2C *ch_hit(void)                           /* (bkey: the queued kind-4 batch's key) */
+{
+    uint64_t cht_tb = __builtin_expect(ff12_bt > 0, 0) ? ff12_bt_now() : 0;
+    if (cht_tb) cht_tn++;
+    const Key *k = &bkey;
+    uint32_t h = ch_hash(k);
+    int i = 0;
+    while (i < cht_n && (cht_h[i] != h || memcmp(&cht[i].c.key, k, sizeof *k))) i++;
+    CHT_T(0);                                      /* (--bt: ch_hit's parts by plain timers - it runs before the fast
+                                                      flush's own --bt stages begin) */
+    if (i == cht_n) { cnt_ch[1]++; return NULL; }
+    ChEnt *e = &cht[i];
+    if (c3x_rt || c3_ov || e4_cap || crun_n || crun_rt_ok) { cnt_ch[2]++; return NULL; }
+    /* the target, as fl_rt finds it, with its side work */
+    uint32_t fbp = (uint32_t)(k->frame & 511), fbw = (uint32_t)((k->frame >> 16) & 63);
+    int fpsm = (int)((k->frame >> 24) & 63);
+    if (ff12_dofrt != 0 && (ff12_dofrt > 0 || ff12_gpu_dofrt_on())) dof_ph = 0;   /* (dof_class's reset for a native batch) */
+    Rt *r = rt_find(fbp, fbw, fpsm, 0);
+    if (!r || r != e->c.r || r->be != e->c.d.rt || r->w != e->rw || r->h != e->rh) { cnt_ch[3]++; return NULL; }
+    rt_b2t(r);
+    if (ncpy_live) {
+        cpy_need_rt(r);
+        if (k->prim_bits & 16) {
+            int tps = (int)((k->tex0 >> 20) & 63), ttw = 1 << ((k->tex0 >> 26) & 15), tth = 1 << ((k->tex0 >> 30) & 15);
+            cpy_need((uint32_t)(k->tex0 & 0x3FFF), (uint32_t)((k->tex0 >> 14) & 63), tps, 0, 0, ttw > 1024 ? 1024 : ttw,
+                     tth > 1024 ? 1024 : tth);
+        }
+    }
+    if (rtc_on()) rtc_draw(r, k, 1, 0, 0, 0, 0, NULL);   /* (--rtcover: a native batch covers to the scissor's bottom) */
+    if (r->chk_gen != pv_gen + 1 || r->chk_synced != r->synced) {
+        if (rt_newer(r)) rt_upload(r, 0);
+        else { r->chk_gen = pv_gen + 1; r->chk_synced = r->synced; }
+    }
+    CHT_T(1);                                      /* (the target and its side work) */
+    /* the depth buffer, as fl_zb */
+    int zte = (int)((k->test >> 16) & 1), ztst = (int)((k->test >> 17) & 3), zmsk = (int)((k->zbuf >> 32) & 1);
+    static int zal = -1;
+    if (zal < 0) { const char *ez = getenv("FF12_ZALWAYS"); zal = ez ? atoi(ez) : ff12_gpu_zalways_opt > 0; }
+    BeZb *zb = zte && !(zal && ztst == 1 && zmsk) ? zb_get((uint32_t)(k->zbuf & 511), r->w, r->h) : NULL;
+    if (zb != e->c.d.zb) { cnt_ch[4]++; return NULL; }
+    if (gcl_n && gcl_rt == r) { cnt_ch[2]++; return NULL; }
+    CHT_T(2);
+    /* the named texture, as fl_tex */
+    if (k->prim_bits & 16) {
+        CsTex *nt = ct_use(k->ntex - 1, k->texa);
+        if (!nt || !nt->tex || nt->tex != e->nt_tex || nt->pal != e->nt_pal || nt->tw != e->nt_tw || nt->th != e->nt_th ||
+            nt->amin != e->nt_amin || nt->amax != e->nt_amax || nt->hw != e->nt_hw) { cnt_ch[5]++; return NULL; }
+    }
+    CHT_T(3);
+    e->c.ev = ff12_gs_ev;                          /* (valid now: b2_fast's own checks follow) */
+    cnt_ch[0]++;
+    if (ff12_chdirect & 2) {                       /* (bit 2: also one of --charrec's states, for the batches that follow
+                                                      with no GS-side work between) */
+        if (b4m_k4slot > 0) { B2C *sl = k4c_slot(k); *sl = e->c; sl->ok = 1; }
+        else k4c_put(&e->c);
+        cnt_ch[9]++;
+    }
+    return &e->c;
+}
 static int b2_fast(int why)
 {
     static int on = -1;
@@ -12712,9 +13091,13 @@ static int b2_fast(int why)
     if (nkind == 4 && charrec_on()) {              /* --charrec: the kept kind-4 state with this key */
         int i = 0;
         while (i < k4c_n && memcmp(&K4C(i)->key, &bkey, sizeof bkey)) i++;
-        if (i == k4c_n || K4C(i)->ev != ff12_gs_ev) { cnt_k4c[2]++; return 0; }
-        c = K4C(i);
+        if (i == k4c_n || K4C(i)->ev != ff12_gs_ev) {
+            B2C *ch = (chdirect() & 1) ? ch_hit() : NULL;   /* (--chdirect 1: the key's resolved state) */
+            if (!ch) { cnt_k4c[2]++; CH0_WHY(i == k4c_n ? 1 : 2); return 0; }
+            c = ch;
+        } else c = K4C(i);
     } else k4c_clear();                            /* (another kind's batch: it may draw where a kept state samples) */
+    CH0_WHY(4);
     if (!c->ok) { b2_why(1); return 0; }
     if (c->ev != ff12_gs_ev) { b2_why(2); return 0; }
     if (ncpy_live && !b2cpy_on()) { b2_why(3); return 0; }
@@ -12746,8 +13129,8 @@ static int b2_fast(int why)
         if (all < 0) all = getenv("FF12_TFR_ALL") != NULL;
         if (all) cols = rows = 0;
         const int *p = c->tfr;                    /* [c0, cols) x [r0, rows), 0: the declared size */
-        if (p[1] && (!cols || c0 < p[0] || cols > p[1])) { b2_why(6); return 0; }
-        if (p[3] && (!rows || r0 < p[2] || rows > p[3])) { b2_why(6); return 0; }
+        if (p[1] && (!cols || c0 < p[0] || cols > p[1])) { b2_why(6); CH0_WHY(3); return 0; }
+        if (p[3] && (!rows || r0 < p[2] || rows > p[3])) { b2_why(6); CH0_WHY(3); return 0; }
     }
     if (c != &b2c) {                               /* (--charrec: a kept kind-4 state) */
         if (k4c_check()) { k4c_chk = c; return 0; }   /* (FF12_CHARREC_CHECK: the full flush, compared) */
@@ -12809,7 +13192,7 @@ static int b2_fast(int why)
     if (nkind == 2) { if (bv_placed && nvb2 != nvb2_own) be_draw_batch2(&d, nvb2, nn_v, nib, nn_i, &nun2); else be_draw_native2(&d, &nun2, nvb2, nn_v, nib, nn_i); }
     else if (nkind == 3) be_draw_native_s(&d, &nun, (const VtxN *)cs_base, nn_v, nib32, nn_i);
     else if (nkind == 5) be_draw_lit_s(&d, &nun, &nlit, (const VtxL *)lm_base, nn_v, nib32, nn_i);   /* (--envgpu) */
-    else if (nkind == 4) { if (ff12_charrec <= 0 || !(ff12_charrec & 8)) be_draw_char(&d, &nun2, (const VtxC *)cc_base, nib32, nn_c, ccs, n_ccs); cnt_cc_flush++; }
+    else if (nkind == 4) { if (ff12_charrec <= 0 || !(ff12_charrec & 8)) ch2_draw(&d, &nun2, nn_c, n_ccs); else chr_n = 0; cnt_cc_flush++; }
     else if (bv_placed) be_draw_batch(&d, nvb, nn_v, nib, nn_i, &nun);
     else be_draw_native(&d, &nun, nvb, nn_v, nib, nn_i);
     if (bv_placed) batch_mem();
@@ -12927,9 +13310,36 @@ static void cb_diag(const B2Hdr *h, const CcSub *sb, const float *pal, const Key
 /* --cchar: a B2 record of kind 4 (ff12_cchar.h): its sub-draws joined to the queued kind-4 batch when the key (raw and
    normalised: no soft boundary inside a character batch), the uniforms and room allow, else that batch drawn first;
    each sub-draw's chunk indices (absolute arena numbers) appended to nib32, its palette kept */
+/* CH0 (lane CH stage 0, debug; --bt 1): kind-4 record intake by plain timers, outside the flushes --bt splits: the record
+   path (ff12_gpu_b2_native for kind 4, the flush it triggers excluded) and that triggered flush; per record, sub-draw */
+
+static void ch0_report(void)
+{
+    if (!ch0_n_rec) return;
+    LOG("BT f%llu char records %llu (sub-draws %llu, skipped %llu): intake us %llu (%.2f a record), the flushes they "
+        "trigger %llu (us %llu); in the intake: waiting light-mask projections drawn first %llu (us %llu), sub-draw copies "
+        "us %llu\n", (unsigned long long)hle_frame, (unsigned long long)ch0_n_rec, (unsigned long long)ch0_n_sub,
+        (unsigned long long)ch0_n_skip, (unsigned long long)ch0_t_rec, (double)ch0_t_rec / (double)ch0_n_rec,
+        (unsigned long long)ch0_n_fl, (unsigned long long)ch0_t_fl, (unsigned long long)ch0_n_c3,
+        (unsigned long long)ch0_t_c3, (unsigned long long)ch0_t_sub);
+    if (cht_tn)
+        LOG("BT f%llu --chdirect lookups %llu: us lookup %llu, target + side work %llu, depth %llu, texture %llu\n",
+            (unsigned long long)hle_frame, (unsigned long long)cht_tn, (unsigned long long)cht_t[0], (unsigned long long)cht_t[1],
+            (unsigned long long)cht_t[2], (unsigned long long)cht_t[3]);
+    memset(cht_t, 0, sizeof cht_t); cht_tn = 0;
+    LOG("BT f%llu char intake parts us: before gpu_b2_char %llu, compares + key %llu, after the sub-draw loop %llu; "
+        "> 1 ms: %llu / %llu / loop %llu / %llu; longest record %llu us\n", (unsigned long long)hle_frame,
+        (unsigned long long)ch0_ip[0], (unsigned long long)ch0_ip[1], (unsigned long long)ch0_ip[3],
+        (unsigned long long)ch0_isp[0], (unsigned long long)ch0_isp[1], (unsigned long long)ch0_isp[2],
+        (unsigned long long)ch0_isp[3], (unsigned long long)ch0_imax);
+    memset(ch0_ip, 0, sizeof ch0_ip); memset(ch0_isp, 0, sizeof ch0_isp); ch0_imax = 0;
+    ch0_t_rec = ch0_t_fl = ch0_n_rec = ch0_n_fl = ch0_n_sub = ch0_n_skip = ch0_t_c3 = ch0_n_c3 = ch0_t_sub = 0;
+}
 static void gpu_b2_char(const B2Hdr *h, const uint8_t *p, const Key *k, const Key *kr, const Key *k0)
 {
     GZ_SCOPE(cb_rec);
+    uint64_t ct_a = __builtin_expect(ff12_bt > 0, 0) ? ff12_bt_now() : 0, ct_f0 = ch0_t_fl;
+    if (ct_a && ch0_ie) { uint64_t x = ct_a - ch0_ie; ch0_ip[0] += x; ch0_isp[0] += x > 1000; }
     const CcSub *sb = (const CcSub *)p;
     const float *pal = (const float *)(p + h->pad[0] * sizeof(CcSub));
     uint32_t ni = 0;
@@ -12937,18 +13347,51 @@ static void gpu_b2_char(const B2Hdr *h, const uint8_t *p, const Key *k, const Ke
     int go_on = !(nbv || !bkey_ok || nkind != 4 || nbi_char + (int)ni > 3 * BATCH_V || nccs + (int)h->pad[0] > CC_SUB ||
                   nccs_pal + (int)h->pad[1] > CC_SUB * BE_CHAR_PALAVG * 16 || memcmp(k, &bkey, sizeof *k) ||
                   memcmp(k0, &bkr, sizeof *k0) || memcmp(b2_u2(h), &nun2, sizeof nun2));
+    const int ch2 = (chdirect() & 4) != 0;
+    int ch2_run = 0;                               /* (CH2a: this record begins a run of the queued batch) */
+    if (ch2 && chr_n > 1 && nkind == 4 && !nbv && bkey_ok) {   /* (runs: joins the last run only with its key and uniforms) */
+        const ChRun *lr = &chr[chr_n - 1];
+        go_on = !(nbi_char + (int)ni > 3 * BATCH_V || nccs + (int)h->pad[0] > CC_SUB ||
+                  nccs_pal + (int)h->pad[1] > CC_SUB * BE_CHAR_PALAVG * 16 || memcmp(k, &lr->key, sizeof *k) ||
+                  memcmp(k0, &bkr, sizeof *k0) || memcmp(b2_u2(h), &lr->u, sizeof lr->u));
+    }
+    if (ch2 && !go_on && chr_n >= 1 && chr_n < CHR_MAX && !nbv && bkey_ok && nkind == 4 && chr_ev == ff12_gs_ev &&
+        nbi_char + (int)ni <= 3 * BATCH_V && nccs + (int)h->pad[0] <= CC_SUB &&
+        nccs_pal + (int)h->pad[1] <= CC_SUB * BE_CHAR_PALAVG * 16 && ch2_joinable(k, &chr[chr_n - 1].key)) {
+        ChRun *nr = &chr[chr_n++];
+        nr->key = *k; nr->u = *b2_u2(h); nr->sub0 = nccs;
+        go_on = 1; ch2_run = 1;
+        cnt_chr[3]++;
+    }
+    if (__builtin_expect(ff12_chdbg & 2, 0) && !go_on && !nbv && bkey_ok && nkind == 4 && nbi_char + (int)ni <= 3 * BATCH_V &&
+        nccs + (int)h->pad[0] <= CC_SUB && nccs_pal + (int)h->pad[1] <= CC_SUB * BE_CHAR_PALAVG * 16) {   /* (--chdbg 2) */
+        Key a = *k, b = bkey;
+        a.tex0 = b.tex0 = 0; a.clamp = b.clamp = 0; a.texa = b.texa = 0; a.ntex = b.ntex = 0; a.clut_ver = b.clut_ver = 0; a.kpad = b.kpad = 0;
+        go_on = !memcmp(&a, &b, sizeof a);
+        cnt_chdbg[go_on ? 0 : 1]++;
+    }
     if (ff12_cbdiag < 0) { const char *e = getenv("FF12_CBDIAG"); ff12_cbdiag = e ? atoi(e) : 0; }
     if (ff12_cbdiag) cb_diag(h, sb, pal, k, go_on, nbi_char + (int)ni > 3 * BATCH_V || nccs + (int)h->pad[0] > CC_SUB ||
                                                        nccs_pal + (int)h->pad[1] > CC_SUB * BE_CHAR_PALAVG * 16);
     if (!go_on) {
         if ((nbv || nnv) && nkind == 4) tf_split_note(k);   /* (--texfilt's census) */
-        if (nbv || nnv) { GZ_SCOPE(cb_fl); fr_cur = FR_B2; cnt_b2_pre++; ff12_gpu_flush(); }
+        if (nbv || nnv) {
+            GZ_SCOPE(cb_fl); fr_cur = FR_B2; cnt_b2_pre++;
+            if (ff12_bt > 0) { uint64_t t0 = ff12_bt_now(); ff12_gpu_flush(); ch0_t_fl += ff12_bt_now() - t0; ch0_n_fl++; }
+            else ff12_gpu_flush();
+        }
         fr_newkey();
         bkey = *k; bkr = *k0; bkr_gen = kc_gen;
         bkey_ok = 1;
         nun2 = *b2_u2(h);
         nkind = 4;
+        if (ch2) {                                 /* (CH2a: the batch's first run) */
+            chr_n = ch2_key_ok(k) ? 1 : 0;
+            chr[0].key = *k; chr[0].u = nun2; chr[0].sub0 = 0;
+            chr_ev = ff12_gs_ev;
+        }
     }
+    (void)ch2_run;
     kc_ctxt = -1;                                  /* the key cache: rebuilt (and compared with bkey) at the next draw */
 #ifdef HLE_VITA
     extern int ff12_gspf;                          /* (--gspf 2: the palettes read ahead - the record is in the ring,
@@ -12961,6 +13404,8 @@ static void gpu_b2_char(const B2Hdr *h, const uint8_t *p, const Key *k, const Ke
 #endif
     const float *lp_pal = NULL;                    /* (--b2pal: the last palette copied, its offset in the record) */
     uint32_t lp_off = 0, lp_nmat = 0;
+    uint64_t st0 = __builtin_expect(ff12_bt > 0, 0) ? ff12_bt_now() : 0;   /* (CH0: the sub-draw loop) */
+    if (st0 && ct_a) { uint64_t x = st0 - ct_a - (ch0_t_fl - ct_f0); ch0_ip[1] += x; ch0_isp[1] += x > 1000; }
     for (uint32_t j = 0; j < h->pad[0]; j++) {
 #ifdef HLE_VITA
         if (ff12_gspf > 1 && j + 2 < h->pad[0]) {  /* (the palette two sub-draws on) */
@@ -12975,7 +13420,9 @@ static void gpu_b2_char(const B2Hdr *h, const uint8_t *p, const Key *k, const Ke
         c->ni = m->ni; c->nmat = (int)nmat; c->cull = (int)(sb[j].nmat >> 8) & 3;
         memcpy(c->skin, sb[j].skin, sizeof c->skin);
         memcpy(c->clip, sb[j].clip, sizeof c->clip);
-        if (ff12_b2pal > 0 && lp_pal && sb[j].pal == lp_off && nmat == lp_nmat) c->pal = lp_pal;   /* (--b2pal: the
+        if (__builtin_expect(ff12_chdbg & 8, 0)) c->pal = pal + sb[j].pal;   /* (--chdbg 8, DEBUG bound: the record's own
+                                                      palette, not copied - wrong if its ring bytes are reused first) */
+        else if (ff12_b2pal > 0 && lp_pal && sb[j].pal == lp_off && nmat == lp_nmat) c->pal = lp_pal;   /* (--b2pal: the
                                                       palette the sub-draw before was given, the same floats) */
         else {
             memcpy(ccs_pal + nccs_pal, pal + sb[j].pal, 64u * nmat);
@@ -12992,6 +13439,8 @@ static void gpu_b2_char(const B2Hdr *h, const uint8_t *p, const Key *k, const Ke
         nbi_char += m->ni;
         cnt_cc_sub++;
     }
+    uint64_t st1 = st0 ? ff12_bt_now() : 0;
+    if (st0) { ch0_t_sub += st1 - st0; ch0_isp[2] += st1 - st0 > 1000; }
     nnv++;                                         /* (a native batch: nnv > 0; the vertices are the arena's) */
     if (h->prim_bits & 16) {
         if (h->ext[0] < ns0) ns0 = h->ext[0];
@@ -13005,9 +13454,23 @@ static void gpu_b2_char(const B2Hdr *h, const uint8_t *p, const Key *k, const Ke
     cnt_b2_rec++;
     cnt_b2_calls += h->ncalls;
     cnt_cc_rec++;
+    if (st1) { uint64_t x = ff12_bt_now() - st1; ch0_ip[3] += x; ch0_isp[3] += x > 1000; }
 }
 void ff12_gpu_b2_native(const B2Hdr *h, const B2Soft *s, const void *vv, const uint16_t *idx)
 {
+    if (__builtin_expect(ff12_bt > 0, 0) && h->kind == 4) {   /* (CH0: the record path's time, its flush excluded) */
+        uint64_t t0 = ff12_bt_now(), f0 = ch0_t_fl;
+        ch0_ie = t0;
+        if (ff12_gsp_skipped(h->prim_bits, h->tex0)) { ch0_n_skip++; return; }
+        ch0_n_rec++; ch0_n_sub += h->pad[0];
+        gpu_b2_native_(h, s, vv, idx);
+        if (ff12_gsp_act) { if (ff12_gsp_cls) ff12_gsp_setcls(FXC_OTHER); ff12_gsp_nat(h->prim_bits | 3, h->ntri, h->frame, h->tex0, h->alpha, h->test); gsp_bnote(); }
+        uint64_t x = ff12_bt_now() - t0 - (ch0_t_fl - f0);
+        ch0_t_rec += x;
+        if (x > ch0_imax) ch0_imax = x;
+        ch0_ie = 0;
+        return;
+    }
     if (ff12_gsp_skipped(h->prim_bits, h->tex0)) return;   /* (--gspskip) */
     gpu_b2_native_(h, s, vv, idx);
     if (ff12_gsp_act) { if (ff12_gsp_cls) ff12_gsp_setcls(FXC_OTHER); ff12_gsp_nat(h->prim_bits | 3, h->ntri, h->frame, h->tex0, h->alpha, h->test); gsp_bnote(); }
@@ -13595,7 +14058,7 @@ static void gpu_lit_rec(const CenvGsDef *g)
 {
     if (g->kind == CR_LRESET) {
         if (nnv && nkind == 5) { fr_cur = FR_OTHER; ff12_gpu_flush(); }
-        ff12_gs_ev++;
+        CH0_EV();
         if (lm_base) be_lit_reset();
         for (uint32_t k = 0; k < CENV_LIT_IDS; k++) { free(lm_mesh[k].idx); free(lm_mesh[k].rng); memset(&lm_mesh[k], 0, sizeof lm_mesh[k]); }
         cnt_lm_reset++;
@@ -13638,8 +14101,10 @@ static void gpu_b2_native_(const B2Hdr *h, const B2Soft *s, const void *vv, cons
     c3_other = 1;
     if (c3_nseg) {                                 /* (--c3: the waiting projections first if it draws on them) */
         int czp = b2gz_in(B2GZ_RKC3);
+        uint64_t ct0 = __builtin_expect(ff12_bt > 0, 0) && h->kind == 4 ? ff12_bt_now() : 0;
         c3_before(h->frame, (h->prim_bits & 16) ? h->tex0 : 0);
         c3_before(h->r0[0], (h->prim_bits & 16) ? h->r0[8] : 0);
+        if (ct0) { ch0_t_c3 += ff12_bt_now() - ct0; ch0_n_c3++; }   /* (CH0: the projections drawn first) */
         b2gz_out(czp);
     }
     Key kr, k0;                                    /* the last and the first call's raw keys */
@@ -13875,7 +14340,7 @@ void ff12_gpu_cchar_rec(const void *rec)
     const CcGsDef *g = (const CcGsDef *)rec;
     if (g->kind == CR_CRESET) {
         if (nnv && nkind == 4) { fr_cur = FR_OTHER; ff12_gpu_flush(); }
-        ff12_gs_ev++;
+        CH0_EV();
         if (cc_base) be_char_reset();
         for (uint32_t k = 0; k < CCHAR_MAX_ID; k++) { free(cc_mesh[k].idx); cc_mesh[k].idx = NULL; cc_mesh[k].gi = NULL; cc_mesh[k].ni = 0; }
         cc_itop = 0;                               /* (--charbatch: the index part emptied with the vertices) */
@@ -13924,13 +14389,13 @@ void ff12_gpu_cenv_rec(const void *rec)
     c3_before_all();                               /* (--c3) */
     if (g->kind == CR_TEXDEF) {                    /* --cenvn: a texture (or its CLUT) defined */
         if (nnv && (nkind == 3 || nkind == 5) && bkey.ntex == ((const CenvTexDef *)rec)->id + 1) { fr_cur = FR_OTHER; ff12_gpu_flush(); }
-        ff12_gs_ev++;                              /* (B2's fast flush: its BeDraw may name the old one) */
+        CH0_EV();                              /* (B2's fast flush: its BeDraw may name the old one) */
         if (ff12_gpu_on) ct_def((const CenvTexDef *)rec);
         return;
     }
     if (g->kind == CR_RESET) {
         if (nnv && (nkind == 3 || nkind == 5)) { fr_cur = FR_OTHER; ff12_gpu_flush(); }
-        ff12_gs_ev++;
+        CH0_EV();
         ct_free_all();
         if (cs_base) be_static_reset();
         for (uint32_t k = 0; k < CENV_MAX_ID; k++) {
@@ -14008,7 +14473,7 @@ void ff12_gpu_native2_tris(uint32_t prim, int ctxt, const BeNative2 *u0, const V
 static void gpu_native2_tris_(uint32_t prim, int ctxt, const BeNative2 *u0, const VtxN2 *v, int nv, const uint16_t *idx, int ni)
 {
     PK_SYNC();
-    ff12_gs_ev++;                                  /* (B2: GS-side work) */
+    CH0_EV();                                  /* (B2: GS-side work) */
     if (nv <= 0 || ni < 3 || nv > BATCH_V || ni > 3 * BATCH_V) return;
     Key k;
     key_cur(&k, prim, ctxt);
@@ -14247,6 +14712,20 @@ void ff12_gpu_stats(void)
             "kept states dropped %llu times; checked %llu, differing %llu (texel range only %llu)\n", ff12_charrec, (unsigned long long)cnt_k4c[0],
             (unsigned long long)cnt_k4c[1], (unsigned long long)cnt_k4c[2], (unsigned long long)cnt_k4c[3],
             (unsigned long long)cnt_k4c[4], (unsigned long long)cnt_k4c[5], (unsigned long long)cnt_k4c[6]);
+    if (ff12_chdirect & 4)
+        LOG("GPU --chdirect CH2a: records begun as runs %llu; batches drawn as runs %llu, runs after the first %llu (refused %llu)\n",
+            (unsigned long long)cnt_chr[3], (unsigned long long)cnt_chr[0], (unsigned long long)cnt_chr[1], (unsigned long long)cnt_chr[2]);
+    if (ff12_chdirect & 8)
+        LOG("GPU --chdirect CH2d: char full flushes marked as B2's fast flush marks %llu\n", (unsigned long long)cnt_ch2[0]);
+    if (ff12_chdbg & 2)
+        LOG("GPU --chdbg %d: records joined across texture / uniforms %llu, refused %llu\n", ff12_chdbg,
+            (unsigned long long)cnt_chdbg[0], (unsigned long long)cnt_chdbg[1]);
+    if (ff12_chdirect > 0)
+        LOG("GPU --chdirect %d: kind-4 states by key: hits %llu, no entry %llu; refused: state %llu, target %llu, depth %llu, "
+            "texture %llu; kept %llu (refused %llu, replaced %llu); into --charrec's %llu\n", ff12_chdirect, (unsigned long long)cnt_ch[0],
+            (unsigned long long)cnt_ch[1], (unsigned long long)cnt_ch[2], (unsigned long long)cnt_ch[3],
+            (unsigned long long)cnt_ch[4], (unsigned long long)cnt_ch[5], (unsigned long long)cnt_ch[6],
+            (unsigned long long)cnt_ch[7], (unsigned long long)cnt_ch[8], (unsigned long long)cnt_ch[9]);
     if (cnt_cc_def || cnt_cc_rec)
         LOG("GPU --cchar: chunks defined %llu, resets %llu, kind-4 records %llu, sub-draws %llu (missing %llu), batches drawn "
             "%llu, arena full %llu\n", (unsigned long long)cnt_cc_def, (unsigned long long)cnt_cc_reset,
@@ -14742,7 +15221,7 @@ int ff12_gpu_display_tex(uint64_t dispfb, int w, int h, uintptr_t *tex, float uv
     uint64_t pt0 = prl ? ff12_bt_now() : 0, pt1;
     { GZ_SCOPE(pr_c3); c3_before_all(); }          /* (--c3) */
     if (prl) { pt1 = ff12_bt_now(); ff12_pr_us[1] += pt1 - pt0; pt0 = pt1; }
-    ff12_gs_ev++;                                  /* (B2: GS-side work) */
+    CH0_EV();                                  /* (B2: GS-side work) */
     if (!ff12_gpu_on) return 0;
     fr_cur = FR_DISPLAY;
     { GZ_SCOPE(pr_flush); ff12_gpu_flush(); }
@@ -14769,7 +15248,7 @@ int ff12_gpu_display_tex(uint64_t dispfb, int w, int h, uintptr_t *tex, float uv
 int ff12_gpu_display_rgb(uint64_t dispfb, uint8_t *rgb, int w, int h)
 {
     c3_before_all();                               /* (--c3) */
-    ff12_gs_ev++;                                  /* (B2: GS-side work) */
+    CH0_EV();                                  /* (B2: GS-side work) */
     if (!ff12_gpu_on) return 0;
     fr_cur = FR_DISPLAY;
     ff12_gpu_flush();
@@ -14799,7 +15278,7 @@ int ff12_gpu_display_rgb(uint64_t dispfb, uint8_t *rgb, int w, int h)
 int ff12_gpu_display_rect(uint64_t dispfb, int dh, int x, int y, int w, int h, uint8_t *rgb)
 {
     c3_before_all();                               /* (--c3) */
-    ff12_gs_ev++;                                  /* (B2: GS-side work) */
+    CH0_EV();                                  /* (B2: GS-side work) */
     if (!ff12_gpu_on || w <= 0 || h <= 0 || w > 256 || h > 256) return 0;
     fr_cur = FR_DISPLAY;
     ff12_gpu_flush();

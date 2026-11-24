@@ -835,6 +835,8 @@ int ff12_storelag = 0;
 int ff12_gfxq_spin = 2000;                         /* --gfxspin N (vita/ff12_gfxq.c): the VIF1 thread's spins before it sleeps */
 int ff12_gfxq_kb = 8192;                            /* --gfxqkb N (vita/ff12_gfxq.c): the game -> VIF1 ring */
 int ff12_gfxq_batch = FF12_DEF_GFXBATCH;                            /* --gfxbatch (vita/ff12_gfxq.c) */
+int ff12_pstl_f0 = -1, ff12_pstl_n = 256, ff12_psrh_n;   /* --pstl / --psrh (lane PS, debug; vita/ff12_gfxq.c) */
+long long ff12_psrh_at[8];
 int ff12_gq_ahead = 2;                                             /* --gqahead N (crowd2; vita/ff12_gfxq.c GQ_AHEAD: presents the game may queue) */
 int ff12_gfxq_put(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n) __attribute__((weak));
 void ff12_gfx_do(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n, uint64_t frame);
@@ -2153,6 +2155,8 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     if (!strcmp(argv[*i], "--fcname") && *i + 1 < argc) { extern int ff12_fcname; ff12_fcname = atoi(argv[++*i]); return 1; }   /* (ff12_gpu.c) */
     if (!strcmp(argv[*i], "--tgskip") && *i + 1 < argc) { extern uint64_t ff12_tgskip; ff12_tgskip = strtoull(argv[++*i], NULL, 16); return 1; }   /* (ff12_gpu.c) */
     if (!strcmp(argv[*i], "--hudrv") && *i + 1 < argc) { extern int ff12_hudrv; ff12_hudrv = atoi(argv[++*i]); return 1; }   /* (ff12_gpu.c) */
+    if (!strcmp(argv[*i], "--chdbg") && *i + 1 < argc) { extern int ff12_chdbg; ff12_chdbg = atoi(argv[++*i]); return 1; }   /* (lane CH bounds) */
+    if (!strcmp(argv[*i], "--chdirect") && *i + 1 < argc) { extern int ff12_chdirect; ff12_chdirect = atoi(argv[++*i]); return 1; }   /* (lane CH, ff12_gpu.c) */
     if (!strcmp(argv[*i], "--bt") && *i + 1 < argc) { extern int ff12_bt; ff12_bt = atoi(argv[++*i]); return 1; }   /* (ff12_bt.h) */
     if (!strcmp(argv[*i], "--hudfam") && *i + 1 < argc) { extern int ff12_hudfam; ff12_hudfam = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--uinative") && *i + 1 < argc) { extern int ff12_uinative; ff12_uinative = atoi(argv[++*i]); return 1; }
@@ -2321,6 +2325,9 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     if (!strcmp(argv[*i], "--twopass") && *i + 1 < argc) { extern int ff12_gpu_twopass; ff12_gpu_twopass = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--gfxbatch") && *i + 1 < argc) { ff12_gfxq_batch = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--c3lazy") && *i + 1 < argc) { extern int ff12_c3lazy_opt; ff12_c3lazy_opt = atoi(argv[++*i]); return 1; }
+    /* --pstl F0[:N] / --psrh F[,F...] (lane PS, debug: the present timeline / the device in-step RAM hash; vita/ff12_gfxq.c) */
+    if (!strcmp(argv[*i], "--pstl") && *i + 1 < argc) { const char *v = argv[++*i]; ff12_pstl_f0 = atoi(v); const char *c = strchr(v, ':'); if (c) ff12_pstl_n = atoi(c + 1); LOG("PSTL: --pstl from f%d, %d presents\n", ff12_pstl_f0, ff12_pstl_n); return 1; }
+    if (!strcmp(argv[*i], "--psrh") && *i + 1 < argc) { const char *v = argv[++*i]; ff12_psrh_n = 0; while (v && *v && ff12_psrh_n < 8) { ff12_psrh_at[ff12_psrh_n++] = atoll(v); v = strchr(v, ','); if (v) v++; } return 1; }
     if (!strcmp(argv[*i], "--gqahead") && *i + 1 < argc) { ff12_gq_ahead = atoi(argv[++*i]); if (ff12_gq_ahead < 1) ff12_gq_ahead = 1; if (ff12_gq_ahead > 4) ff12_gq_ahead = 4; LOG("GQ: --gqahead %d: presents the game may queue before it waits\n", ff12_gq_ahead); return 1; }
     if (!strcmp(argv[*i], "--vif1fast") && *i + 1 < argc) { ff12_vif1fast = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--vif1chunkmb") && *i + 1 < argc) { ff12_v1f_chunk_mb = atoi(argv[++*i]); return 1; }

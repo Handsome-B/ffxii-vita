@@ -370,8 +370,40 @@ static void pr_log(uint64_t all, uint64_t pack)
     n = t_all = t_core = core_max = 0;
     f0 = hle_frame;
 }
+/* --pstl F0[:N] (lane PS census, debug, default off; changes no output): a timeline of N presents (default 256, at
+   most 1024) from the first present the game queues at or after vblank F0 - per present the game's entry / slot-wait
+   end / exit in hle_pack_present_async, the VIF1 thread's hand-on, the GS thread's present start / end (us), the game
+   thread's run clock, presents queued, ring fills and the threads' cumulative idle / wait clocks - dumped as PSTL lines
+   by the game thread once the GS thread has drawn the last one (work/present/PRESENT.md reads them).
+   --psrh F[,F...] (debug): at the first present at or after each vblank F (at most 8) a hash of guest RAM, the
+   scratchpad and virtual time (PSRH lines): equal across configurations = the game ran the same (the device in-step
+   check for pipeline-depth switches) */
+extern int ff12_pstl_f0, ff12_pstl_n, ff12_psrh_n;   /* (pack_main.c) */
+extern long long ff12_psrh_at[8];
+typedef struct { uint64_t g0, g1, g2, v, s0, s1, grun0, grun2, gsidle, vifidle, wpres, wring1, wstore, diw, dvb;
+                 uint32_t frame, pq, q1f, q2f; } Pst;
+static Pst *pst;
+static volatile int pst_k0 = -1, pst_done;
+static uint32_t pst_gseq, pst_vseq, pst_sseq;
+static inline Pst *pst_at(uint32_t seq)
+{
+    const int k0 = pst_k0;
+    if (__builtin_expect(k0 < 0, 1) || !pst) return NULL;
+    const uint32_t i = seq - (uint32_t)k0;
+    return i < (uint32_t)ff12_pstl_n ? &pst[i] : NULL;
+}
+static void pst_idle(Pst *pe);
+static uint64_t pst_runclk(void)
+{
+    SceKernelThreadInfo ti;
+    memset(&ti, 0, sizeof ti);
+    ti.size = sizeof ti;
+    return sceKernelGetThreadInfo(sceKernelGetThreadId(), &ti) >= 0 ? (uint64_t)ti.runClocks : 0;
+}
 static void do_present(const Rec *r)
 {
+    Pst *pe = pst_at(pst_sseq);
+    if (__builtin_expect(pe != NULL, 0)) pe->s0 = sceKernelGetProcessTimeWide();
     extern int b6w_prlog;
     extern uint64_t ff12_pr_us[8];
     memcpy(ff12_disp_snap, r + 1, sizeof ff12_disp_snap);
@@ -382,6 +414,12 @@ static void do_present(const Rec *r)
         pr_log(now_us() - t0, ff12_pr_us[4] - pk0);
     } else if (present_fn) present_fn();
     ff12_disp_snap_on = 0;
+    if (__builtin_expect(pe != NULL, 0)) {
+        pe->s1 = sceKernelGetProcessTimeWide();
+        pst_idle(pe);
+        if (pe == &pst[ff12_pstl_n - 1]) { mb(); pst_done = 1; }
+    }
+    pst_sseq++;
     __sync_fetch_and_sub(&gq_presents, 1);
     mb();
     if (present_wait) { present_wait = 0; sceKernelSignalSema(sem_present, 1); }
@@ -418,6 +456,7 @@ const char *ff12_rt_kind_name(int k)
 int ff12_gfxq_runclk(uint64_t v[6]);
 typedef struct { volatile uint64_t idle, busy[S_N]; uint64_t b_idle, b_busy[S_N]; } Tst;
 static Tst st_vif, st_gs;
+static void pst_idle(Pst *pe) { pe->gsidle = st_gs.idle; pe->vifidle = st_vif.idle; }
 static int started, failed;
 static int slot(const Rec *r)
 {
@@ -659,6 +698,7 @@ FF12_HOT static int vif_main(SceSize args, void *argp)
         case R_PRESENT:
             if (ff12_v1p_act) ff12_v1p_switch(V1P_FRAME);
             if (ff12_b2_live) ff12_b2_sync();      /* --b2: the queued batch before the present */
+            { Pst *pe = pst_at(pst_vseq++); if (__builtin_expect(pe != NULL, 0)) pe->v = sceKernelGetProcessTimeWide(); }   /* (--pstl) */
             if (ff12_gs_fwd) fwd(r); else do_present(r);
             break;
         case R_STORE:
@@ -1403,6 +1443,54 @@ static void mx_tick(void)
 int hle_pack_present_async(void (*fn)(void))
 {
     if (!ff12_gfxq_on || !started) return 0;       /* (no graphics yet: the platform presents itself) */
+    Pst *pe = NULL;                                /* (--pstl: this present's timeline entry) */
+    if (__builtin_expect(ff12_pstl_f0 >= 0 || ff12_psrh_n, 0)) {
+        static int rh_k;
+        while (rh_k < ff12_psrh_n && (long long)hle_frame >= ff12_psrh_at[rh_k]) {   /* --psrh: the in-step check */
+            uint64_t h = 1469598103934665603ull, hs = h;
+            for (uint32_t i = 0; i < hle_ram_end; i += 8) { uint64_t w; memcpy(&w, hle_ram + i, 8); h = (h ^ w) * 1099511628211ull; }
+            for (uint32_t i = 0; i < 0x4000u; i += 8) { uint64_t w; memcpy(&w, hle_spr + i, 8); hs = (hs ^ w) * 1099511628211ull; }
+            LOG("PSRH f%llu (asked f%lld): ram %016llx spr %016llx vtime %llu\n", (unsigned long long)hle_frame,
+                ff12_psrh_at[rh_k], (unsigned long long)h, (unsigned long long)hs, (unsigned long long)hle_vtime);
+            rh_k++;
+        }
+        if (ff12_pstl_f0 >= 0) {
+            if (pst_k0 < 0 && !pst && (long long)hle_frame >= ff12_pstl_f0) {
+                if (ff12_pstl_n < 2) ff12_pstl_n = 2;
+                if (ff12_pstl_n > 1024) ff12_pstl_n = 1024;
+                pst = (Pst *)calloc((size_t)ff12_pstl_n, sizeof(Pst));
+                if (pst) { mb(); pst_k0 = (int)pst_gseq; LOG("PSTL: window from f%llu, %d presents (present %u)\n", (unsigned long long)hle_frame, ff12_pstl_n, pst_gseq); }
+                else ff12_pstl_f0 = -1;
+            }
+            pe = pst_at(pst_gseq);
+            if (pe) {
+                pe->g0 = sceKernelGetProcessTimeWide();
+                pe->grun0 = pst_runclk();
+                pe->frame = (uint32_t)hle_frame; pe->pq = (uint32_t)gq_presents;
+                pe->q1f = q1.head - q1.tail; pe->q2f = q2.head - q2.tail;
+                pe->wpres = game_wait_present; pe->wring1 = q1.wait_all; pe->wstore = game_wait_store;
+                pe->diw = ff12_di_st[4]; pe->dvb = ff12_di_st[23];
+            }
+            if (pst_done == 1) {                   /* the GS thread drew the window's last present: the lines */
+                pst_done = 2;
+                const uint64_t t = pst[0].g0;
+#define PR(x) (long long)((x) ? (int64_t)((x) - t) : -1)
+                LOG("PSTL fields: i frame g0 g1 g2 v s0 s1 (us from the first entry) grun0 grun2 (game run clock, us) pq q1KB q2KB "
+                    "gsidle vifidle wpres wring1 wstore diw dvb (cumulative us)\n");
+                for (int i = 0; i < ff12_pstl_n; i++) {
+                    const Pst *e = &pst[i];
+                    LOG("PSTL %d %u %lld %lld %lld %lld %lld %lld %llu %llu %u %u %u %llu %llu %llu %llu %llu %llu %llu\n", i, e->frame,
+                        PR(e->g0), PR(e->g1), PR(e->g2), PR(e->v), PR(e->s0), PR(e->s1), (unsigned long long)e->grun0,
+                        (unsigned long long)e->grun2, e->pq, e->q1f >> 10, e->q2f >> 10, (unsigned long long)e->gsidle,
+                        (unsigned long long)e->vifidle, (unsigned long long)e->wpres, (unsigned long long)e->wring1,
+                        (unsigned long long)e->wstore, (unsigned long long)e->diw, (unsigned long long)e->dvb);
+                }
+#undef PR
+                LOG("PSTL end\n");
+            }
+            pst_gseq++;
+        }
+    }
     bat_flush(&q1, &b1);                           /* the frame's transfers on their way before the present */
     present_fn = fn;
     static uint64_t waits, wait_us;
@@ -1422,6 +1510,7 @@ int hle_pack_present_async(void (*fn)(void))
         game_wait_present += dt;
         ff12_eep_wait = 0;
     }
+    if (__builtin_expect(pe != NULL, 0)) pe->g1 = sceKernelGetProcessTimeWide();
     static unsigned np;
     if (++np % 600 == 0) {                         /* every 600 presents: who waited for whom */
         LOG("GS threads: the game waited for the drawing %llu times, %llu ms; queued %llu MB in %llu records; VIF1 "
@@ -1458,6 +1547,7 @@ int hle_pack_present_async(void (*fn)(void))
     for (int k = 0; k < 5; k++) regs[k] = hle_mem_read(NULL, a[k], 8);
     __sync_fetch_and_add(&gq_presents, 1);
     q_publish(&q1, rec_bytes(40));
+    if (__builtin_expect(pe != NULL, 0)) { pe->g2 = sceKernelGetProcessTimeWide(); pe->grun2 = pst_runclk(); }
     return 1;
 }
 

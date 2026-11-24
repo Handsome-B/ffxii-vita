@@ -4132,6 +4132,18 @@ static int cb_fsz(const Fs *f)                     /* a fragment program's defau
     for (int i = 0; i < 9; i++) if (o[i] >= 0 && o[i] + nc[i] > e) e = o[i] + nc[i];
     return e * 4;
 }
+/* --chdbg 1 (lane CH, DEBUG bound - wrong picture): a character draw that follows another on the same open scene, with no
+   other draw between and the same BeDraw but for the texture, is drawn with that draw's resolved GXM state (programs,
+   texture, depth, alpha-test pass) and its own uniforms and sub-draws - draw_any_'s set-up skipped (only the texture
+   is wrong). The ceiling of a char-run submit's set-up saving */
+extern int ff12_chdbg;
+static uint32_t dra_seq;                           /* (draw_any_ entries) */
+static struct {
+    int ok; BeRt *r; uint32_t ep, seq; BeDraw d;   /* (d: the draw's state, its texture pointer cleared) */
+    const Fs *f, *f2; SceGxmFragmentProgram *fp, *fp2, *fpf, *fp2f;
+    SceGxmTexture tx, tx0; float at[4]; int tp; SceGxmDepthFunc df1, df2; SceGxmDepthWriteMode zw;
+} chs;
+static uint64_t cnt_chs[2];                        /* char draws through the kept set-up, through draw_any_ */
 static int cb_ok(const Fs *f, const Fs *f2)
 {
     if (ff12_charbatch <= 0 || !ff12_gpu_gxmcache || !vfast[5] || (vprog_cs[1] && !vfast[7]) || !f->fast ||
@@ -4654,6 +4666,7 @@ static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint1
 {
     ff12_bt_mark(BT_F_BE);                         /* (--bt: the flush's back-end call up to here) */
     int bt_dlast __attribute__((cleanup(ff12_bt_tail))) = BT_D_TAIL;
+    dra_seq++;
     int mm_on __attribute__((cleanup(mm_leave))) = mm_enter();   /* (--bentry 2, --bprog 1: per-draw memos) */
     {   /* --fbprobe 1: once, before the first draw */
         static int probed;
@@ -5007,6 +5020,9 @@ static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint1
         }
         cnt_sten[s & 3]++;
     }
+    if (__builtin_expect(ff12_chdbg & 4, 0) && dr_char) ff12_bt_mark(BT_F_TEXRT);   /* (--chdbg 4, lane CH sizing: a char
+                                                      draw's d_prog split - "texrt" up to here (programs, texture, depth),
+                                                      d_prog the fragment-program choice after) */
     int op = d->shuf ? 3 : d->pass2 && d->onepass && !s_ms;   /* the second pass in this one (a reading fragment program;
                                                       --msaa: not in a multisampled scene, two passes there) */
     const Fs *f = fs_for(variant_of(d, d->atest, op, d->cmask));
@@ -5256,6 +5272,12 @@ static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint1
     /* G0 (batch 6): marks for --rtprof 1's samples, each before the part it names (d_cb, d_cchar, d_eb; d_end: the
        cleanups at the return - the PZ zone, mm_leave; --bt's timers give each the time before it instead) */
     if (dr_char && cb_ok(f, f2)) {                 /* --charbatch 1: the sub-draws from uniform blocks of our own */
+        if (__builtin_expect(ff12_chdbg & 1, 0)) { /* (--chdbg 1: kept for the char draws right after this one) */
+            chs.ok = 1; chs.r = r; chs.ep = ep_cur; chs.seq = dra_seq; chs.d = *d; chs.d.tex = NULL;
+            chs.f = f; chs.f2 = f2; chs.fp = fp; chs.fp2 = fp2; chs.fpf = fpf; chs.fp2f = fp2f;
+            chs.tx = *tx; chs.tx0 = *tx0; memcpy(chs.at, at, sizeof chs.at); chs.tp = tp; chs.df1 = df1; chs.df2 = df2; chs.zw = zw;
+            cnt_chs[1]++;
+        }
         ff12_bt_mark(BT_D_CB);
         cb_draw(d, f, f2, fp, fp2, fpf, fp2f, tx, tx0, at, tp, df1, df2, zw, (const uint8_t *)id, n);
         ff12_bt_mark(BT_D_END);
@@ -5860,6 +5882,16 @@ void be_draw_char(const BeDraw *d, const BeNative2 *u, const VtxC *arena_v, cons
     if (vprog_cs[1])
         for (int k = 0; k < nsub; k++) if (CC_FULL(&sub[k])) { dr_cmix = 1; break; }
     du2 = u; dr_char = vprog_cs[1] ? 2 : 1; dr_subs = sub; dr_nsub = nsub; dr_i32 = 1;
+    BeDraw dk;
+    if (__builtin_expect(ff12_chdbg & 1, 0)) { dk = dd; dk.tex = NULL; }
+    if (__builtin_expect(ff12_chdbg & 1, 0) && chs.ok && !idx && chs.r == dd.rt && srt == dd.rt && chs.ep == ep_cur &&
+        chs.seq == dra_seq && !ff12_gpu_null && !memcmp(&dk, &chs.d, sizeof dk)) {   /* (--chdbg 1: DEBUG bound, the kept
+                                                      set-up for a draw whose state is the kept one's but for the texture) */
+        cc_ep = ep_cur;
+        cb_draw(&dd, chs.f, chs.f2, chs.fp, chs.fp2, chs.fpf, chs.fp2f, &chs.tx, &chs.tx0, chs.at, chs.tp, chs.df1, chs.df2,
+                chs.zw, NULL, ni);
+        cnt_chs[0]++;
+    } else
     draw_any(&dd, arena_v, 0, (const uint16_t *)(const void *)idx, ni, NULL, 3);
     du2 = NULL; dr_char = 0; dr_subs = NULL; dr_nsub = 0; dr_i32 = 0;
     cnt_cc_draws++;
@@ -6101,6 +6133,7 @@ void be_stats(void)
                                           (unsigned long long)cnt_tf4_sub, (unsigned long long)cnt_tf4_subno);
     if (cnt_pal_set) LOG("GPU sceGxm --hwpal: palettes written %llu (given new memory %llu)\n",
                          (unsigned long long)cnt_pal_set, (unsigned long long)cnt_pal_orphan);
+    if (ff12_chdbg & 1) LOG("GPU sceGxm --chdbg 1: char draws with the kept set-up %llu, through draw_any_ %llu\n", (unsigned long long)cnt_chs[0], (unsigned long long)cnt_chs[1]);
     if (cnt_cc_draws) LOG("GPU sceGxm --cchar: %llu character batches, %llu sub-draws (with the full program: %llu), %llu arena waits\n",
                           (unsigned long long)cnt_cc_draws, (unsigned long long)cnt_cc_subs, (unsigned long long)cnt_cc_full,
                           (unsigned long long)cnt_cc_waits);
