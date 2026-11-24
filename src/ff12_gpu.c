@@ -12970,7 +12970,7 @@ int ff12_chdbg;
 static uint64_t cnt_chdbg[2];
 static int chdirect(void)
 {
-    if (ff12_chdirect < 0) { const char *e = getenv("FF12_CHDIRECT"); ff12_chdirect = e ? atoi(e) : 0; }
+    if (ff12_chdirect < 0) { const char *e = getenv("FF12_CHDIRECT"); ff12_chdirect = e ? atoi(e) : FF12_DEF_CHDIRECT; }
     return ff12_chdirect;
 }
 #define CHT_N 64

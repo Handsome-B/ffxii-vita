@@ -40,6 +40,7 @@
 #define FF12_DEF_CREDIT       1     /* --credit (2026-11-22: intro credit, user asked for it in the Vita build; visual QA on the device pending) */
 #define FF12_DEF_ENVTRI       1     /* --envtri (2026-11-24: trilinear on --envmip chains; fixes the mip seam the user saw in Barheim corridors; device cost 0) */
 #define FF12_DEF_NC           7     /* --nc (2026-11-24: lane NC env-cull prefetches; exact; g13 +0.32 3/3, g9 +0.46 2/2) */
+#define FF12_DEF_CHDIRECT     12    /* --chdirect (2026-11-24: lane CH2 char record join + page marks; exact; g13 +0.41 3/3, GS -0.40 ms/vb) */
 #define FF12_DEF_P1CBULK      5     /* --p1cbulk (batch 11 PK, 2026-11-22: P1C key kept across kicks + one ring item for consecutive packets; exact (check mode 0 mismatches / 4.46 M, shots identical); device g9 60.27 -> 60.64 % (3/3), spell 2 +0.8, g13 flat) */
 #define FF12_DEF_RTVFAST     1     /* --rtvfast (batch 1 A4, 2026-11-17: per-target vmax; same batch evidence) */
 #define FF12_DEF_STATINT     3600  /* --statint (batch 1 A7, 2026-11-17: periodic stats every 3600 frames not 600; same batch evidence) */
@@ -103,6 +104,7 @@
 #define FF12_DEF_CREDIT       0
 #define FF12_DEF_ENVTRI       0
 #define FF12_DEF_NC           0
+#define FF12_DEF_CHDIRECT     0
 #define FF12_DEF_RTVFAST     0
 #define FF12_DEF_STATINT     600
 #define FF12_DEF_PENDIX      0
