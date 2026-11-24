@@ -2112,6 +2112,7 @@ BeTex *be_tex_new(int w, int h, int fmt, const void *px)
    BeTex.tex samples level 0 alone (as be_tex_new's: point, CLAMP), texm all the levels (point, the nearest level - no
    mip filter -, REPEAT: see V_MIP). Never written again (be_tex_write ignores it): made anew instead */
 static uint64_t cnt_mip_tex, cnt_mip_kb;
+extern int ff12_envtri;
 BeTex *be_tex_new_mip(int w, int h, int fmt, int levels, const void *const *lv)
 {
     if (levels <= 1) return be_tex_new(w, h, fmt, lv[0]);
@@ -2134,7 +2135,8 @@ BeTex *be_tex_new_mip(int w, int h, int fmt, int levels, const void *const *lv)
     sceGxmTextureInitLinear(&t->texm, t->mem, tex_fmt(fmt), (unsigned)w, (unsigned)h, (unsigned)levels);
     sceGxmTextureSetMinFilter(&t->texm, SCE_GXM_TEXTURE_FILTER_POINT);
     sceGxmTextureSetMagFilter(&t->texm, SCE_GXM_TEXTURE_FILTER_POINT);
-    sceGxmTextureSetMipFilter(&t->texm, SCE_GXM_TEXTURE_MIP_FILTER_DISABLED);
+    sceGxmTextureSetMipFilter(&t->texm, ff12_envtri && fmt != BE_L8 ? SCE_GXM_TEXTURE_MIP_FILTER_ENABLED
+                                                                 : SCE_GXM_TEXTURE_MIP_FILTER_DISABLED);
     sceGxmTextureSetUAddrMode(&t->texm, SCE_GXM_TEXTURE_ADDR_REPEAT);
     sceGxmTextureSetVAddrMode(&t->texm, SCE_GXM_TEXTURE_ADDR_REPEAT);
     t->mips = levels;

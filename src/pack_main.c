@@ -2395,6 +2395,7 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     if (!strcmp(argv[*i], "--sweepq") && *i + 1 < argc) { ff12_sweepq = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--c3diag") && *i + 1 < argc) { extern int ff12_c3diag; ff12_c3diag = atoi(argv[++*i]); return 1; }
     /* --envmip N (default 0): the env's native textures with mip chains (1 point levels, 2 RGBA8 averaged; ff12_gpu.c) */
+    if (!strcmp(argv[*i], "--envtri") && *i + 1 < argc) { extern int ff12_envtri; ff12_envtri = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--envmip") && *i + 1 < argc) { extern int ff12_envmip; ff12_envmip = atoi(argv[++*i]); return 1; }
     /* --envate 1 / --envsc 1 / --hrep N (default 0, exact): env alpha tests that cannot fail and scissor tests of env
        batches inside the scissor left out; REPEAT by the sampler (ff12_gpu.c) */
