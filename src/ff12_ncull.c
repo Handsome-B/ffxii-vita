@@ -85,7 +85,7 @@ int b3k_bbfast = FF12_DEF_BBFAST, b3k_itemsel, b3k_sz, b3k_itempf, b5_ngrp = FF1
                      fv_vis twice per listed item; 2 the animated items' micro call twice; 4 (ff12_nenv.c) the env pass's item
                      loop twice (its own retry path); 8 (ff12_nchar.c) the builder's record made twice (the second not sent)
    --nc N (the lane's items, bits: see each) */
-int ff12_ncdbg, ff12_nc;
+int ff12_ncdbg, ff12_nc = FF12_DEF_NC;   /* --nc: Vita default 7 (ff12_defaults.h) */
 uint64_t ff12_nc_unc[6];
 static volatile uint32_t nc_sink;
 int ff12_ncull_b3k_arg(const char *a, const char *v)
