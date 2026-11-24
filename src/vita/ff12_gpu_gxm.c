@@ -359,7 +359,7 @@ int ff12_hudbe = 1;   /* Vita default 1 (batch 12 HB2b: exact; g13 +0.49 3/3, g9
    open multisampled 3D scene and be compensated by --msaavp 4) drawn in a 1x scene on the same target after the
    multisampled scene ends: no compensation, no copy, 1x fragment programs; the HUD's pixels are --msaa 0's. Costs one
    scene end / begin a frame (more when 3D follows the HUD: the multisampled scene is reopened - counted) */
-int ff12_hud1x;
+int ff12_hud1x = 1;   /* Vita default 1 (batch 12 HB1, user OK 2026-11-24; g13 +0.93 3/3; HUD as with --msaa 0) */
 static BeRt *h1_rt;
 static uint32_t h1_ep = 0xFFFFFFFFu;
 static uint64_t cnt_h1[3];                         /* HUD 1x scenes opened, multisampled scenes reopened after one, draws in them */
@@ -3952,7 +3952,7 @@ static int sq_take(const BeDraw *d, BeRt *r, const void *v, size_t vbytes, const
      haze; not the --fblean class) samples the previous present's frame target (--fxfb's fxfb_prev) instead, when that
      was drawn in the previous present and has the same size.
    Counted in the "GPU --gp4" stats line. */
-int ff12_gp4;
+int ff12_gp4 = 3;   /* Vita default 3 (lane GP4, user OK 2026-11-24; effect windows g9 +1.1..1.6, g2 +1.6..2.0) */
 #define GQ_MAX 160
 #define GQ_VB (640 * 1024)
 #define GQ_RT 8
