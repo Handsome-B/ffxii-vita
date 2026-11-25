@@ -1769,6 +1769,15 @@ volatile uint32_t ff12_ffwd_frames;                /* rendered frames with fast-
    rendered frames, logic steps (A x B, x100) and the VBlanks of game logic the frames covered (k x the interval asked,
    x100; the game's own slow motion in B left out), so game speed = logic VBlanks / real VBlanks */
 volatile uint32_t ff12_fsk_frames, ff12_fsk_steps100, ff12_fsk_lvbl100;
+volatile uint32_t ff12_fsk_iv100, ff12_fsk_k100;   /* the VBlanks asked per frame (x100) and k (x100), summed: drawn fps vs the
+                                                      target (59.94 x frames / asked VBlanks) and the mean skip factor */
+/* the core's on-screen line (hle_vita.c): counters since boot; 1 while frameskip (--catchup) is on */
+int hle_pack_fsk_counters(uint32_t *frames, uint32_t *iv100, uint32_t *k100)
+{
+    if (!ff12_speedb_live || ff12_catchup <= 0) return 0;
+    *frames = ff12_fsk_frames, *iv100 = ff12_fsk_iv100, *k100 = ff12_fsk_k100;
+    return 1;
+}
 static void gamespeed_parse(const char *s)
 {
     ff12_gamespeed = atoi(s);
@@ -1846,6 +1855,8 @@ void ff12_speedb_update(int where)
         ff12_fsk_frames++;
         ff12_fsk_steps100 += (uint32_t)((double)a * (double)want * 100.0 + 0.5);
         ff12_fsk_lvbl100 += (uint32_t)((double)k * (double)(iv >= 1 && iv <= 4 ? iv : 2) * 100.0 + 0.5);
+        ff12_fsk_iv100 += (iv >= 1 && iv <= 4 ? iv : 2) * 100u;
+        ff12_fsk_k100 += (uint32_t)((double)k * 100.0 + 0.5);
         if (ff > 1 && st == 2) ff12_ffwd_frames++;
         int kk = (int)(k * 2.0f + 0.5f);
         sb.n_k[kk < 8 ? kk : 7]++;
