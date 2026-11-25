@@ -312,7 +312,7 @@ static inline int zb_ms(const BeZb *z) { return z->ms && (mz_on || z->no1); }
      begins with dst_clear (ff12_gpu.c: stencil := 0 over the whole target at the run's first mark), so the stencil is
      dead at the scene's start. md_tb then grows by depth writes only (stencil writes outside R are dead too). Checked
      at run time: a stencil test on a plane begun so before a whole-target stencil := 0 is counted ("MZ" line, must be 0) */
-int ff12_mdskip, ff12_mdcen, ff12_mdload;
+int ff12_mdskip, ff12_mdcen, ff12_mdload = 2;   /* --mdload: Vita default 2 (lane MZ1b, exact; effect windows ~+0.9, g9 +0.11, g13 -0.15 - recheck after the next PGO refresh) */
 /* --mdprof N (batch 14 MZ, DEBUG cost bound): the md_ path's GS-thread work (md_open's classify, the per-draw written box)
    done N times (idempotent repeats): its cost x N, for a device bound of what one costs */
 int ff12_mdprof;
