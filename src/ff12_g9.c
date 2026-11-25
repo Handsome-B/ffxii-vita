@@ -14,8 +14,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include "hle.h"
+#include "ff12_defaults.h"
 
-int ff12_g9, ff12_g9dbg;
+int ff12_g9 = FF12_DEF_G9, ff12_g9dbg;   /* --g9: Vita default 14 (ff12_defaults.h) */
 
 int ff12_g9_arg(const char *a, const char *v)
 {
