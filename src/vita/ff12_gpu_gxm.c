@@ -219,6 +219,7 @@ struct BeZb { SceGxmDepthStencilSurface ds; void *mem, *smem; int cls, scls, w, 
               SceGxmDepthStencilSurface mdv[2][3]; uint8_t mdv_ok[2];   /* (batch 11 MD: ds / ds1 without force load (1),
                                                       store (2), both (3)) */
               uint8_t md_st1[2], md_used; uint8_t md_endwhy;
+              uint8_t mz_dirty[2];                  /* (--mdload 2 check: begun without the load while md_st1, no full stencil clear since) */
               int16_t md_tb[2][4];                  /* (MD: the box any draw may have written depth / stencil in, x0 y0
                                                       x1 y1 past; empty x0 >= x1) */
               SceGxmDepthStencilSurface zro[2]; uint8_t zro_ok;
@@ -305,8 +306,26 @@ static inline int zb_ms(const BeZb *z) { return z->ms && (mz_on || z->no1); }
      the buffer's memset at its making: allowed only while no draw ever wrote depth or stencil outside R (md_tb: the
      union of every depth / stencil-writing draw's scissor box; the whole target for a 1x two-pass stencil-writing draw,
      whose reading second pass keeps pixels outside it), so those samples hold 0 either way. The stencil inside R must be known
-     all zero too (never set to 1 since the buffer was made: md_st1; each per plane, the samples and --msaamenu's 1x twin), or absent. */
+     all zero too (never set to 1 since the buffer was made: md_st1; each per plane, the samples and --msaamenu's 1x twin), or absent.
+   --mdload 2 (batch 14 MZ, exact by argument, checked): as 1, and md_st1 no longer refuses when the stencil's only user is
+     --dstencil (not --e4rec 2 / 3): every stencil read is then a darken inside a dstencil run, and every run that reads
+     begins with dst_clear (ff12_gpu.c: stencil := 0 over the whole target at the run's first mark), so the stencil is
+     dead at the scene's start. md_tb then grows by depth writes only (stencil writes outside R are dead too). Checked
+     at run time: a stencil test on a plane begun so before a whole-target stencil := 0 is counted ("MZ" line, must be 0) */
 int ff12_mdskip, ff12_mdcen, ff12_mdload;
+/* --mdprof N (batch 14 MZ, DEBUG cost bound): the md_ path's GS-thread work (md_open's classify, the per-draw written box)
+   done N times (idempotent repeats): its cost x N, for a device bound of what one costs */
+int ff12_mdprof;
+static const BeZb *md_lz; static const BeRt *md_lr; static int md_lms, md_lsc[4];   /* (md_boxq: the last plain scissor box grown) */
+static int mz_st = -1;                             /* (--mdload 2: the stencil's only user is --dstencil) */
+static uint64_t cnt_mz[4];                         /* (--mdload 2: loads skipped with md_st1 set, stencil reads before a clear
+                                                      (must stay 0), whole-target clears ending one, stencil-only writes kept
+                                                      out of md_tb) */
+static int mz_stok(void)
+{
+    if (mz_st < 0) { extern int ff12_e4rec_on(void); mz_st = ff12_mdload == 2 && ff12_gpu_dstencil_on() && ff12_e4rec_on() != 2 && ff12_e4rec_on() != 3; }
+    return mz_st;
+}
 static int md_nl;                                  /* (draw_any_ -> scene_begin: the scene about to begin needs no load) */
 static uint64_t cnt_md_open[2], cnt_md_cls[2][8], cnt_md_dead[2], cnt_md_need[2], cnt_md_by[2][16], cnt_md_pres,
                 cnt_md_nl, cnt_md_st1, cnt_md_deadby[16];
@@ -825,6 +844,7 @@ int ff12_b4q_arg(const char *a, const char *v)
     if (!strcmp(a, "--mdskip")) { ff12_mdskip = atoi(v); return 1; }   /* (batch 11 lane MD) */
     if (!strcmp(a, "--mdcen")) { ff12_mdcen = atoi(v); return 1; }
     if (!strcmp(a, "--mdload")) { ff12_mdload = atoi(v); return 1; }
+    if (!strcmp(a, "--mdprof")) { extern int ff12_mdprof; ff12_mdprof = atoi(v); return 1; }   /* (batch 14 MZ, debug) */
     return 0;
 }
 int ff12_b2b_arg(const char *a, const char *v)
@@ -2438,6 +2458,7 @@ BeRt *be_rt_new(int w, int h)
 void be_rt_free(BeRt *r)
 {
     if (!r) return;
+    if (md_lr == r) md_lr = NULL;                  /* (batch 14 MZ1b: md_boxq's last box) */
     if (gq_n) gq_flush(4);                         /* (--gp4: before any target goes) */
     if (sq_rt == r) { sq_why = 1; sq_flush(); }
     se_why = SE_FREE;
@@ -2542,6 +2563,7 @@ uintptr_t be_rt_handle(BeRt *r)
 
 BeZb *be_zb_new(int w, int h)
 {
+    md_lz = NULL;                                  /* (batch 14 MZ1b: md_boxq's last box) */
     BeZb *z = calloc(1, sizeof *z);
     if (!z) return NULL;
     int aw = (int)ALIGN(w, 32), ah = (int)ALIGN(h, 32);
@@ -4455,14 +4477,71 @@ static int md_cls(const BeDraw *d, const BeRt *r, const void *v, size_t vbytes, 
     }
     return 4;
 }
+/* (batch 11 MD: the box draw d may write depth / stencil in, grown into its plane's md_tb; the slow path of md_boxq) */
+static void __attribute__((noinline)) md_box(const BeDraw *d, BeRt *r, int native)
+{
+    int sw = szb->smem && ((d->sten & 3) == 1 || (d->sten2 & 3) == 1);   /* (:= 0 keeps the memset's 0 where it was) */
+    if (sw && ff12_mdload == 2 && mz_stok()) { sw = 0; cnt_mz[3] += (uint64_t)!d->zwrite; }   /* (--mdload 2: the stencil is dead at scene starts) */
+    if (d->zwrite || sw) {
+        int b[4] = {0, 0, r->w, r->h};
+        /* (the whole target only where a pixel outside the scissor may be kept, not discarded: --twopass's reading
+           second pass, V_P2 - 1x, FB_ONLY / RGB_ONLY, which writes no depth, but a stencil op would apply) */
+        if (!(!s_ms && d->pass2 && sw) && !d->shuf && !d->dof) {
+            if (d->sx > 0) b[0] = d->sx;
+            if (d->sy > 0) b[1] = d->sy;
+            if (d->sx + d->sw < r->w) b[2] = d->sx + d->sw;
+            if (d->sy + d->sh < r->h) b[3] = d->sy + d->sh;
+        }
+        int16_t *tb = szb->md_tb[szb->ms && !s_ms];
+        if (ff12_mdcen && b[0] < b[2] && b[1] < b[3] && (tb[0] >= tb[2] || b[0] < tb[0] || b[1] < tb[1] || b[2] > tb[2] || b[3] > tb[3])) {
+            static int nlog;                   /* (census: what grows the written box) */
+            if (nlog++ < 24) LOG("MDCEN f%llu: depth/stencil written box of a %dx%d depth buffer%s grows by %d %d %d %d (zwrite %d "
+                                 "sten %d/%d pass2 %d date %d shuf %d dof %d sc %d %d %d %d native %d char %d)\n",
+                                 (unsigned long long)hle_frame, szb->w, szb->h, szb->ms ? (s_ms ? " (4x)" : " (1x twin)") : "",
+                                 b[0], b[1], b[2], b[3], d->zwrite, d->sten, d->sten2, d->pass2, d->date, d->shuf, d->dof,
+                                 d->sx, d->sy, d->sw, d->sh, native, dr_char);
+        }
+        if (b[0] < b[2] && b[1] < b[3]) {
+            if (tb[0] >= tb[2]) { tb[0] = (int16_t)b[0]; tb[1] = (int16_t)b[1]; tb[2] = (int16_t)b[2]; tb[3] = (int16_t)b[3]; }
+            else {
+                if (b[0] < tb[0]) tb[0] = (int16_t)b[0];
+                if (b[1] < tb[1]) tb[1] = (int16_t)b[1];
+                if (b[2] > tb[2]) tb[2] = (int16_t)b[2];
+                if (b[3] > tb[3]) tb[3] = (int16_t)b[3];
+            }
+        }
+    }
+}
+/* (batch 14 MZ1b: md_box only for draws that may grow the box: depth or stencil writes, and of those not again for the
+   draw before's scissor on the same target / plane - md_tb only grows, so the same box again changes nothing) */
+static int md_box_on = -1;                         /* (--mdload / --mdcen / --zview 1: the box is kept; -1 not known yet) */
+static inline void md_boxq(const BeDraw *d, BeRt *r, int native)
+{
+    if (__builtin_expect(md_box_on != 0, 0)) {
+        if (md_box_on < 0) md_box_on = (ff12_mdload | ff12_mdcen | (ff12_zview & 1)) != 0;
+        if (!md_box_on || !szb || !d->zb) return;
+        const int st = (d->sten | d->sten2) & 3;   /* (a stencil code: md_box decides) */
+        if (!d->zwrite && !st) return;
+        if (!st && !d->shuf && !d->dof && ff12_mdprof <= 1 && szb == md_lz && r == md_lr && s_ms == md_lms &&
+            d->sx == md_lsc[0] && d->sy == md_lsc[1] && d->sw == md_lsc[2] && d->sh == md_lsc[3]) return;
+        for (int k = 0; k < (ff12_mdprof > 1 ? ff12_mdprof : 1); k++) { __asm__ volatile("" ::: "memory"); md_box(d, r, native); }   /* (--mdprof: repeats) */
+        if (!st && !d->shuf && !d->dof) { md_lz = szb; md_lr = r; md_lms = s_ms; md_lsc[0] = d->sx; md_lsc[1] = d->sy; md_lsc[2] = d->sw; md_lsc[3] = d->sh; }
+    }
+}
 static void md_open(const BeDraw *d, BeRt *r, const void *v, size_t vbytes, const uint16_t *idx, int n,
                     const BeNative *u, int placed)
 {
     BeZb *z = d->zb;
     const int ms = zb_ms(z);
     int c = md_cls(d, r, v, vbytes, idx, n, u, placed, ms);
+    for (int k = 1; k < ff12_mdprof; k++) { __asm__ volatile("" ::: "memory"); c = md_cls(d, r, v, vbytes, idx, n, u, placed, ms); }   /* (--mdprof) */
     const int dead = c == 0 && (!z->smem || !z->md_st1[z->ms && !ms]);   /* (the load is dead: MD1) */
     if ((ff12_mdload > 0 || (ff12_zview & 1)) && dead) md_nl = 1;
+    else if (ff12_mdload == 2 && c == 0 && mz_stok()) {   /* (--mdload 2: the stencil set before, but dead: MZ) */
+        md_nl = 1;
+        z->mz_dirty[z->ms && !ms] = 1;
+        cnt_mz[0]++;
+    }
     else if ((ff12_zview & 1) && c == 0 && z->smem && !zv_st) md_nl = 2;   /* (--zview 1: stencil live, plane not attached) */
     if (!ff12_mdcen) return;
     cnt_md_open[ms]++;
@@ -4873,7 +4952,7 @@ static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint1
         int sc = d->zb && d->zb->smem && st_on != 0 ? (d->sten & 3) | (d->sten2 & 3) << 2 : 0;
         zv_st = sc != 0;
     }
-    if ((ff12_mdcen | ff12_mdload | (ff12_zview & 1)) && d->zb && (srt != r || szb != d->zb)) md_open(d, r, v, vbytes, idx, n, u, placed);   /* (batch 11 MD) */
+    if (d->zb && (srt != r || szb != d->zb) && (ff12_mdcen | ff12_mdload | (ff12_zview & 1))) md_open(d, r, v, vbytes, idx, n, u, placed);   /* (batch 11 MD) */
     if (ff12_zro) {                                /* (--zro: does this draw write depth or stencil? as zw / gc_stencil below) */
         int sw = 0;
         if (d->zb && d->zb->smem && st_on != 0) {
@@ -4973,44 +5052,24 @@ static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint1
     }
     r->use = ep_cur;
     r->gq_ep = sc_epoch;                           /* (--gp4) */
-    if ((ff12_mdload | ff12_mdcen | (ff12_zview & 1)) && szb && d->zb) {   /* (batch 11 MD: the box this draw may write depth / stencil in) */
-        int sw = szb->smem && ((d->sten & 3) == 1 || (d->sten2 & 3) == 1);   /* (:= 0 keeps the memset's 0 where it was) */
-        if (d->zwrite || sw) {
-            int b[4] = {0, 0, r->w, r->h};
-            /* (the whole target only where a pixel outside the scissor may be kept, not discarded: --twopass's reading
-               second pass, V_P2 - 1x, FB_ONLY / RGB_ONLY, which writes no depth, but a stencil op would apply) */
-            if (!(!s_ms && d->pass2 && sw) && !d->shuf && !d->dof) {
-                if (d->sx > 0) b[0] = d->sx;
-                if (d->sy > 0) b[1] = d->sy;
-                if (d->sx + d->sw < r->w) b[2] = d->sx + d->sw;
-                if (d->sy + d->sh < r->h) b[3] = d->sy + d->sh;
-            }
-            int16_t *tb = szb->md_tb[szb->ms && !s_ms];
-            if (ff12_mdcen && b[0] < b[2] && b[1] < b[3] && (tb[0] >= tb[2] || b[0] < tb[0] || b[1] < tb[1] || b[2] > tb[2] || b[3] > tb[3])) {
-                static int nlog;                   /* (census: what grows the written box) */
-                if (nlog++ < 24) LOG("MDCEN f%llu: depth/stencil written box of a %dx%d depth buffer%s grows by %d %d %d %d (zwrite %d "
-                                     "sten %d/%d pass2 %d date %d shuf %d dof %d sc %d %d %d %d native %d char %d)\n",
-                                     (unsigned long long)hle_frame, szb->w, szb->h, szb->ms ? (s_ms ? " (4x)" : " (1x twin)") : "",
-                                     b[0], b[1], b[2], b[3], d->zwrite, d->sten, d->sten2, d->pass2, d->date, d->shuf, d->dof,
-                                     d->sx, d->sy, d->sw, d->sh, native, dr_char);
-            }
-            if (b[0] < b[2] && b[1] < b[3]) {
-                if (tb[0] >= tb[2]) { tb[0] = (int16_t)b[0]; tb[1] = (int16_t)b[1]; tb[2] = (int16_t)b[2]; tb[3] = (int16_t)b[3]; }
-                else {
-                    if (b[0] < tb[0]) tb[0] = (int16_t)b[0];
-                    if (b[1] < tb[1]) tb[1] = (int16_t)b[1];
-                    if (b[2] > tb[2]) tb[2] = (int16_t)b[2];
-                    if (b[3] > tb[3]) tb[3] = (int16_t)b[3];
-                }
-            }
-        }
-    }
+    md_boxq(d, r, native);
     int zon = szb && d->zb && d->depth != DT_OFF;
     SceGxmDepthWriteMode zw = szb && d->zb && d->zwrite ? SCE_GXM_DEPTH_WRITE_ENABLED : SCE_GXM_DEPTH_WRITE_DISABLED;
     gc_depth(zon ? dfunc[d->depth] : SCE_GXM_DEPTH_FUNC_ALWAYS, zw);
     if (st_on > 0) {                               /* --dstencil */
         int s = szb && d->zb && szb->smem ? (d->sten & 3) | (d->sten2 & 3) << 2 : 0;
         if (s != gc_st) gc_stencil(s);
+        if (s && ff12_mdload == 2) {               /* (--mdload 2's check: no stencil read between a load skipped so and a clear) */
+            uint8_t *dy = &szb->mz_dirty[szb->ms && !s_ms];
+            if (*dy && ((s & 3) == 3 || ((s >> 2) & 3) == 3)) {
+                cnt_mz[1]++;
+                static int nlog;
+                if (nlog++ < 8) LOG("MZ f%llu: stencil read before a whole-target clear in a %dx%d depth buffer%s (target %dx%d, sten %d/%d)\n",
+                                    (unsigned long long)hle_frame, szb->w, szb->h, szb->ms ? (s_ms ? " (4x)" : " (1x twin)") : "",
+                                    r->w, r->h, d->sten, d->sten2);
+            } else if (*dy && s == 2 && d->depth == DT_OFF && d->sx <= 0 && d->sy <= 0 && d->sx + d->sw >= r->w &&
+                       d->sy + d->sh >= r->h) { *dy = 0; cnt_mz[2]++; }
+        }
         if (((s & 3) == 1 || ((s >> 2) & 3) == 1) && !szb->md_st1[szb->ms && !s_ms]) {   /* (MD: stencil may be non-zero) */
             szb->md_st1[szb->ms && !s_ms] = 1;
             cnt_md_st1++;
@@ -6201,6 +6260,10 @@ void be_stats(void)
             (unsigned long long)cnt_md_cls[1][7], (unsigned long long)cnt_md_cls[0][7],
             (unsigned long long)cnt_md_dead[1], (unsigned long long)cnt_md_dead[0], (unsigned long long)cnt_md_need[1],
             (unsigned long long)cnt_md_need[0], b, (unsigned long long)cnt_md_st1, (unsigned long long)cnt_md_nl);
+        if (ff12_mdload == 2)
+            LOG("MZ --mdload 2 (stencil dead: %d): loads skipped with the stencil set before %llu; stencil reads before a clear %llu "
+                "(must be 0); clears after one %llu; stencil-only writes kept out of the box %llu\n", mz_stok(),
+                (unsigned long long)cnt_mz[0], (unsigned long long)cnt_mz[1], (unsigned long long)cnt_mz[2], (unsigned long long)cnt_mz[3]);
     }
     if (ff12_gpu_msaa) {
         LOG("GPU --msaa %d: %llu multisampled scenes of %llu; their draws reading the target %llu (must stay 0), shuffles %llu, "
