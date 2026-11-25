@@ -868,6 +868,38 @@ static int di = -1;                                /* --dmaimg's mode (pack_gfx)
 static uint64_t di_next_log;
 static void pack_gfx(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n)
 {
+#ifndef HLE_VITA
+    {   /* host FF12_G9CEN=f0:f1 (lane G9 census): hle_pack_gfx calls by producer between frames f0 and f1 - tags (by
+           DMA id), data pieces (inline / REF), bytes, by the tag's VIF code (DIRECT / UNPACK / other); G9CEN lines */
+        static long long f0 = -2, f1; static uint64_t nt[16][8], nd[16][2], bd[16][2][3], nk[16]; static uint32_t cmd;
+        if (f0 == -2) { const char *e = getenv("FF12_G9CEN"); f0 = e ? atoll(e) : -1; f1 = e && strchr(e, ':') ? atoll(strchr(e, ':') + 1) : 0; }
+        if (f0 >= 0 && ch == 1 && (long long)hle_frame >= f0 && (long long)hle_frame < f1) {
+            const unsigned p = ff12_prod_g & 15;
+            if (tag) {
+                uint32_t w2, w3; memcpy(&w2, tag + 8, 4); memcpy(&w3, tag + 12, 4);
+                cmd = ((w3 >> 24) & 0x7Fu) ? (w3 >> 24) & 0x7Fu : (w2 >> 24) & 0x7Fu;
+                nt[p][(tag[3] >> 4) & 7u]++;
+            } else {
+                const int r = hle_pack_gfx_ref != 0, k = cmd == 0x50 || cmd == 0x51 ? 0 : cmd >= 0x60 ? 1 : 2;
+                nd[p][r]++; bd[p][r][k] += 16ull * n;
+            }
+        }
+        if (f0 >= 0 && (long long)hle_frame >= f1 && !nk[15]) {
+            nk[15] = 1;
+            static const char *nm[] = FF12_PROD_NAMES;
+            const double vb = (double)(f1 - f0);
+            for (int p = 0; p < 11; p++) {
+                uint64_t t = 0; for (int i = 0; i < 8; i++) t += nt[p][i];
+                if (!t && !nd[p][0] && !nd[p][1]) continue;
+                LOG("G9CEN %s per vb: tags %.1f (refe %.1f cnt %.1f next %.1f ref %.1f refs %.1f call %.1f ret %.1f end %.1f), "
+                    "data inline %.1f (%.1f KB: direct %.1f unpack %.1f other %.1f), ref %.1f (%.1f KB: direct %.1f unpack %.1f other %.1f)\n",
+                    nm[p], t / vb, nt[p][0] / vb, nt[p][1] / vb, nt[p][2] / vb, nt[p][3] / vb, nt[p][4] / vb, nt[p][5] / vb, nt[p][6] / vb, nt[p][7] / vb,
+                    nd[p][0] / vb, (bd[p][0][0] + bd[p][0][1] + bd[p][0][2]) / 1024.0 / vb, bd[p][0][0] / 1024.0 / vb, bd[p][0][1] / 1024.0 / vb, bd[p][0][2] / 1024.0 / vb,
+                    nd[p][1] / vb, (bd[p][1][0] + bd[p][1][1] + bd[p][1][2]) / 1024.0 / vb, bd[p][1][0] / 1024.0 / vb, bd[p][1][1] / 1024.0 / vb, bd[p][1][2] / 1024.0 / vb);
+            }
+        }
+    }
+#endif
     if (ff12_uiskip == 2 && ch == 1 && ff12_prod_g == PR_UI) return;   /* (--uiskip 2) */
     if (ff12_pinkfb) ff12_pink_pend = 0;           /* (--pinkfb: a mark is for this transfer alone) */
     if (di < 0) di = ff12_dmaimg_on();
@@ -930,7 +962,12 @@ static void pack_gfx(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n
 #endif
     if (ff12_pinkfb) ff12_pink_this = (uint8_t)ff12_pink_xfer(ch, tag);   /* (--pinkfb: this transfer is in a marked chain) */
     extern int ff12_upallnd;                       /* (--upallnd, batch 3 H5: REF data of any VIF code by reference) */
-    int di_ok = di && ch == 1 && !tag && hle_pack_gfx_ref && (ff12_di_tagdirect || ff12_upallnd > 0) && 16u * n >= (uint32_t)ff12_dmaimg_min &&
+    extern int ff12_g9;                            /* (lane G9 --g9 bit 0, G9a: the "other" producer's REF data of any VIF code, 64
+                                                      bytes or more, by reference too - g9's particle / effect vertex REFs, ~140 KB a
+                                                      vblank copied otherwise; the --dmaimg rules keep the reads before any write) */
+    int di_ok = di && ch == 1 && !tag && hle_pack_gfx_ref &&
+                (((ff12_di_tagdirect || ff12_upallnd > 0) && 16u * n >= (uint32_t)ff12_dmaimg_min) ||
+                 ((ff12_g9 & 1) && ff12_prod_g == PR_NONE && n >= 4u)) &&
                 data >= hle_ram && (size_t)(data - hle_ram) + 16u * (size_t)n <= hle_ram_end;   /* (--dmaimg) */
     if (di && hle_frame >= di_next_log) { di_next_log = hle_frame + 600; ff12_di_log(); }
     if (ch != 0 && ff12_gfxq_on && ff12_gfxq_put) {
@@ -2458,6 +2495,7 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     if (!strcmp(argv[*i], "--storeimg") && *i + 1 < argc) { extern int ff12_storeimg_opt; ff12_storeimg_opt = atoi(argv[++*i]); return 1; }
     { extern int ff12_b1c_arg(const char *, const char *); if (*i + 1 < argc && ff12_b1c_arg(argv[*i], argv[*i + 1])) { ++*i; return 1; } }   /* (batch 1 lane C switches, ff12_gs.c) */
     { extern int ff12_b3j_arg(const char *, const char *); if (*i + 1 < argc && ff12_b3j_arg(argv[*i], argv[*i + 1])) { ++*i; return 1; } }   /* (batch 3 lane J switches, ff12_ncull_vu.c) */
+    { extern int ff12_g9_arg(const char *, const char *); if (*i + 1 < argc && ff12_g9_arg(argv[*i], argv[*i + 1])) { ++*i; return 1; } }   /* (lane G9 switches, ff12_g9.c) */
     return 0;
 }
 

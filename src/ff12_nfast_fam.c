@@ -31,13 +31,24 @@ typedef int32_t s32;
 static inline u32 LW(u32 a) { u32 v; memcpy(&v, hle_ram + (a & AM), 4); return v; }
 static inline u32 LH(u32 a) { uint16_t v; memcpy(&v, hle_ram + (a & AM), 2); return v; }
 static inline u32 LB(u32 a) { return hle_ram[a & AM]; }
+#ifndef NF_G9
 static inline float LF(u32 a) { float v; memcpy(&v, hle_ram + (a & AM), 4); return v; }
+#else                                              /* (lane G9c, ff12_nfast_fam_g9.c: the floats loaded / stored straight from / to
+                                                      VFP registers - guest float words are 4-aligned, quadwords 16-aligned;
+                                                      the same bytes, no integer round trip through the stack) */
+static inline float LF(u32 a) { return *(const float *)(const void *)(hle_ram + (a & AM)); }
+#endif
 static inline float U_(u32 x) { float f; memcpy(&f, &x, 4); return f; }
 static inline u32 B_(float f) { u32 u; memcpy(&u, &f, 4); return u; }
 
 typedef struct { float x, y, z, w; } V;
+#ifndef NF_G9
 static inline V LQ(u32 a) { V v; memcpy(&v, hle_ram + (a & AM & ~15u), 16); return v; }
 static inline void SQ(u32 a, V v) { memcpy(hle_ram + (a & AM & ~15u), &v, 16); }
+#else
+static inline V LQ(u32 a) { const float *p = (const float *)(const void *)(hle_ram + (a & AM & ~15u)); V v = { p[0], p[1], p[2], p[3] }; return v; }
+static inline void SQ(u32 a, V v) { float *p = (float *)(void *)(hle_ram + (a & AM & ~15u)); p[0] = v.x; p[1] = v.y; p[2] = v.z; p[3] = v.w; }
+#endif
 /* acc = a x; acc += b y; acc += c z; r = acc + d (d times VF00.w) */
 static inline V xf4(V a, V b, V c, V d, V v)
 {

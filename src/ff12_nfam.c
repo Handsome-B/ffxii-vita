@@ -191,6 +191,12 @@ void ff12_nfast_00370670(R5900Ctx *c);
 int ff12_nfast_00370fd8(R5900Ctx *c);
 void ff12_nfast_0036f440(R5900Ctx *c);
 void ff12_nfast_0036fd38(R5900Ctx *c);
+void ff12_nfast_00370670_g9(R5900Ctx *c);           /* (lane G9c: the same leaves with direct VFP loads / stores, ff12_nfast_fam_g9.c) */
+int ff12_nfast_00370fd8_g9(R5900Ctx *c);
+void ff12_nfast_0036f440_g9(R5900Ctx *c);
+void ff12_nfast_0036fd38_g9(R5900Ctx *c);
+extern int ff12_g9;
+#define NFL(fn, g) ((g) ? fn##_g9 : fn)                  /* (--g9 bit 2: the routed calls' leaves, bit 3: the nfam route's) */
 static u64 st_calls[8];                              /* chain calls, items, 0036f440, 0036fd38, 00370670, 00370fd8, pre calls */
 
 
@@ -2072,12 +2078,12 @@ static void n_00370bc8(R5900Ctx *c)
     SD(sp + 16, GR(31));
     GR(17) = GR(5);
     c->r[31].d[0] = 0x00370be4ull;
-    if (nf_fam) ff12_nfast_0036f440(c);
+    if (nf_fam) NFL(ff12_nfast_0036f440, ff12_g9 & 8)(c);
     else if (fm & 2) { st_calls[2]++; LNB(); n_0036f440(c); LNE(0); } else FMODE_GUEST(fn_0036f440(c));
     GR(4) = GR(16);
     GR(5) = GR(17);
     c->r[31].d[0] = 0x00370bf0ull;
-    if (nf_fam) ff12_nfast_0036fd38(c);
+    if (nf_fam) NFL(ff12_nfast_0036fd38, ff12_g9 & 8)(c);
     else if (fm & 4) { st_calls[3]++; LNB(); n_0036fd38(c); LNE(1); } else FMODE_GUEST(fn_0036fd38(c));
     GR(4) = GR(16);
     GR(5) = GR(17);
@@ -2085,14 +2091,14 @@ static void n_00370bc8(R5900Ctx *c)
     GR(16) = LD(sp + 0);
     GR(31) = LD(sp + 16);
     SR(29, sp + 32);
-    if (nf_fam & 1) ff12_nfast_00370670(c);
+    if (nf_fam & 1) NFL(ff12_nfast_00370670, ff12_g9 & 8)(c);
     else if (fm & 8) { st_calls[4]++; LNB(); n_00370670(c); LNE(2); } else FMODE_GUEST(fn_00370670(c));
 }
 
 static inline void w_00370fd8(R5900Ctx *c, u32 ra)
 {
     c->r[31].d[0] = sx(ra);
-    if (nf_fam && ff12_nfast_00370fd8(c)) return;
+    if (nf_fam && NFL(ff12_nfast_00370fd8, ff12_g9 & 8)(c)) return;
     if (fm & 16) { st_calls[5]++; LNB(); n_00370fd8(c); LNE(3); } else FMODE_GUEST(fn_00370fd8(c));
 }
 
@@ -2829,6 +2835,49 @@ L2fc:
    same state; RAM, VU0 registers, v0 / v1 / f0 / f1 and the back-edges compared. */
 extern int ff12_nfcatch;
 static u64 j0_n[2];                                  /* routed calls, (check) */
+/* (lane G9, --g9dbg bit 0 / host FF12_G9CEN=f0:f1) the routed calls' sizes and (--g9dbg 1) their leaves' times */
+extern int ff12_g9dbg;
+#ifdef HLE_VITA
+#include <psp2/kernel/processmgr.h>
+static inline u32 g9_us(void) { return sceKernelGetProcessTimeLow(); }
+#else
+#include <time.h>
+static inline u32 g9_us(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (u32)(t.tv_sec * 1000000ull + t.tv_nsec / 1000); }
+#endif
+static u64 g9_t[4], g9_k[16], g9_calls, g9_t2;
+static void g9_census(uint8_t *restrict M, u32 o, u32 it)
+{
+    (void)o;
+    const u32 ng = LB(it + 0);
+    g9_k[0] += ng;
+    for (u32 gi = 0, g = LW(it + 8); gi < ng; gi++, g += 64) {
+        g9_k[1] += LB(g + 3);
+        g9_k[2] += LB(g + 37) & 0x7fu;
+        g9_k[3] += LB(g + 36);
+    }
+    g9_k[4] += LB(it + 40);
+    g9_k[5] += LB(it + 7);
+    g9_k[6] += LB(it + 3);
+    for (u32 kind = 0; kind < 3; kind++) {
+        const u32 n = LB(it + 4 + kind), stride = kind ? 80u : 64u;
+        g9_k[7 + kind] += n;
+        for (u32 i = 0, p = LW(it + 16 + 4 * kind); i < n; i++, p += stride) g9_k[10 + kind] += LB(p + 3);
+    }
+}
+static void g9_report(void)
+{
+    static u64 last;
+    if (hle_frame < last + 600) return;
+    const double n = g9_calls ? (double)g9_calls : 1.0, vb = (double)(hle_frame - last);
+    if (last && g9_calls)
+        LOG("G9T f%llu: %llu calls (%.1f a vb); us a call: f440 %.1f fd38 %.1f 0670 %.1f all %.1f; a call: groups %.1f segs %.1f springs %.1f "
+            "hist %.1f lookats %.1f pend %.1f links %.1f colliders %.1f/%.1f/%.1f points %.1f/%.1f/%.1f; second (warm) run %.1f\n",
+            (unsigned long long)hle_frame, (unsigned long long)g9_calls, g9_calls / vb, g9_t[0] / n, g9_t[1] / n, g9_t[2] / n,
+            g9_t[3] / n, g9_k[0] / n, g9_k[1] / n, g9_k[2] / n, g9_k[3] / n, g9_k[4] / n, g9_k[5] / n, g9_k[6] / n, g9_k[7] / n,
+            g9_k[8] / n, g9_k[9] / n, g9_k[10] / n, g9_k[11] / n, g9_k[12] / n, g9_t2 / n);
+    last = hle_frame;
+    g9_calls = 0; g9_t2 = 0; memset(g9_t, 0, sizeof g9_t); memset(g9_k, 0, sizeof g9_k);
+}
 static void j0_00370bc8(R5900Ctx *c)
 {
     uint8_t *const restrict M = hle_ram;
@@ -2839,13 +2888,41 @@ static void j0_00370bc8(R5900Ctx *c)
     SD(sp + 16, (u64)(int64_t)(int32_t)(u32)GR(31));
     c->r[29].w[0] = sp;
     j0_n[0]++;
+    if (ff12_g9dbg & 4) { c->r[29].w[0] = sp + 32u; return; }   /* (lane G9 --g9dbg bit 2: bound, NOT exact - the call's work skipped) */
+    if (ff12_g9 & 2) { pf_item1(M, a1); pf_item2(M, a1); }   /* (lane G9 --g9 bit 1, G9b: the item's arrays and its groups'
+                                                      segments / springs / histories prefetched, as the nfam route's --nfam bit 9
+                                                      does - cache hints only: exact) */
     FMODE_ON();
-    if (ff12_nfcatch == 2) {                         /* (2: nfam's fast leaves, ff12_nfast_fam.c - the nfam route's on the Vita) */
-        ff12_nfast_0036f440(c);
+    if (ff12_nfcatch == 2 && ff12_g9dbg & 1) {      /* (lane G9 --g9dbg bit 0: the same calls, timed and counted) */
+        g9_census(M, a0, a1);
+        const u32 t0 = g9_us();
+        NFL(ff12_nfast_0036f440, ff12_g9 & 4)(c);
+        const u32 t1 = g9_us();
         c->r[4].d[0] = sx(a0); c->r[5].w[0] = a1;
-        ff12_nfast_0036fd38(c);
+        NFL(ff12_nfast_0036fd38, ff12_g9 & 4)(c);
+        const u32 t2 = g9_us();
         c->r[4].w[0] = a0; c->r[5].w[0] = a1; c->r[29].w[0] = sp + 32u;
-        ff12_nfast_00370670(c);
+        NFL(ff12_nfast_00370670, ff12_g9 & 4)(c);
+        const u32 t3 = g9_us();
+        g9_t[0] += t1 - t0; g9_t[1] += t2 - t1; g9_t[2] += t3 - t2; g9_t[3] += t3 - t0; g9_calls++;
+        if (ff12_g9dbg & 2) {                        /* (bit 1, measurement only, NOT exact: the leaves again on the state they
+                                                        left - warm caches; the chain moves twice a frame) */
+            c->r[4].d[0] = sx(a0); c->r[5].w[0] = a1; c->r[29].w[0] = sp;
+            const u32 u0 = g9_us();
+            NFL(ff12_nfast_0036f440, ff12_g9 & 4)(c);
+            c->r[4].d[0] = sx(a0); c->r[5].w[0] = a1;
+            NFL(ff12_nfast_0036fd38, ff12_g9 & 4)(c);
+            c->r[4].w[0] = a0; c->r[5].w[0] = a1; c->r[29].w[0] = sp + 32u;
+            NFL(ff12_nfast_00370670, ff12_g9 & 4)(c);
+            g9_t2 += g9_us() - u0;
+        }
+        g9_report();
+    } else if (ff12_nfcatch == 2) {                  /* (2: nfam's fast leaves, ff12_nfast_fam.c - the nfam route's on the Vita) */
+        NFL(ff12_nfast_0036f440, ff12_g9 & 4)(c);
+        c->r[4].d[0] = sx(a0); c->r[5].w[0] = a1;
+        NFL(ff12_nfast_0036fd38, ff12_g9 & 4)(c);
+        c->r[4].w[0] = a0; c->r[5].w[0] = a1; c->r[29].w[0] = sp + 32u;
+        NFL(ff12_nfast_00370670, ff12_g9 & 4)(c);
     } else {
         n_0036f440(c);
         c->r[4].d[0] = sx(a0); c->r[5].w[0] = a1;
