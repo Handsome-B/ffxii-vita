@@ -21,6 +21,7 @@
 #include "ff12_defaults.h"
 #include "ff12_gpu_be.h"
 #include "ff12_gs.h"
+#include "ff12_e4rec.h"
 
 /* --wdirect N (water; FF12_DEF_WDIRECT, host FF12_WDIRECT): 1 the native program's strips go to the GS side as render
    mode 1 native calls (B2 kind 1: VtxN in window coordinates, an identity transform, colour scale 1; the ADC'd
@@ -512,6 +513,113 @@ int ff12_nwater_flat(NfxVu *v, uint8_t *d, u32 pc, NfxKick kick, uint64_t img)
         if (hle_frame != lf) { lf = hle_frame; LOG("WFLAT f%llu: calls %llu flattened %llu (other %llu), blocks whole %llu by cell %llu, vertices kicked %llu\n",
             (unsigned long long)hle_frame, (unsigned long long)wf_st[5], (unsigned long long)wf_st[0], (unsigned long long)wf_st[1],
             (unsigned long long)wf_st[2], (unsigned long long)wf_st[3], (unsigned long long)wf_st[4]); }
+    }
+    return 0x17a;
+}
+
+/* --wgpu N (wgpu 2026-11-26; FF12_DEF_WGPU, host FF12_WGPU; not exact, the effects rule): 1 the water surface's waves on
+   the GPU - the program is not run on the CPU: its call's constants (the transform, colour, brightness and clamp rules,
+   the screen / grid texture mapping, the clip box) and the grid's wave data (VU 30 + i: height, texture offsets) go to
+   the GS side as one record item (E4R_WATER, ff12_e4rec.h), drawn as one native batch by the water vertex shader
+   (vs_water, ff12_gpu_shaders.h) with the program's per-vertex maths in float: the same grid, triangles, ADC rule,
+   state packets, tag PRIM, texture and blending as the program's strips. Only calls that look like the water
+   (wf_is_water) and fit; the rest as before (--wflat, else the program). 0: off */
+int ff12_wgpu_opt = -1;
+static int wgpu_mode = -1;
+int ff12_wgpu_want(void)
+{
+    if (wgpu_mode < 0) {
+        const char *e = getenv("FF12_WGPU");
+        wgpu_mode = ff12_wgpu_opt >= 0 ? ff12_wgpu_opt : e ? atoi(e) : FF12_DEF_WGPU;
+        if (wgpu_mode) LOG("NWATER: --wgpu %d: the water surface's waves on the GPU (not exact)\n", wgpu_mode);
+    }
+    return wgpu_mode;
+}
+int ff12_gpu_water_ok(void);                       /* (ff12_gpu.c: the back-end has the water vertex shader) */
+void ff12_to_e4(const void *rec, uint32_t nb);     /* (pack_main.c: the GS side, in the order of everything handed on) */
+extern uint16_t ff12_gsp_src;
+extern int ff12_b2_live;
+void ff12_b2_native_other(uint64_t prim);
+#define WG_MAXV 864                                /* (VU 30 .. 893: the wave data below the first row's buffer) */
+static uint8_t wg_buf[sizeof(E4RHdr) + sizeof(E4RItem) + sizeof(E4RWater) + 16 * WG_MAXV] __attribute__((aligned(16)));
+static uint64_t wg_st[3];                          /* calls drawn on the GPU, not (another use / shape), vertices */
+
+int ff12_nwater_gpu(NfxVu *v, uint8_t *d, u32 pc, NfxKick kick, uint64_t img)
+{
+    (void)img;
+    if (pc != 0) return -1;
+    const u32 *vu = (const u32 *)d;
+    const u32 rows = nv_ilw(d, 20, 0), cols = nv_ilw(d, 20, 1);
+    if (cols < 2 || rows < 2 || cols > 42 || rows * cols > WG_MAXV) { wg_st[1]++; return -1; }
+    if ((vu[17] & 1) || nv_uf(nv_fb(0.0f + wc(vu + 80, 3))) >= 0.5f) { wg_st[1]++; return -1; }   /* (wf_is_water: no
+                                                      fade, a small height scale) */
+    {   /* the GS side can draw it (asked once: the back-end is made before the first water call) */
+        static int ok = -1;
+        if (ok < 0) { ok = ff12_gpu_water_ok(); LOG("NWATER: --wgpu: the water vertex shader %s\n", ok ? "ready" : "NOT available (as before)"); }
+        if (!ok) { wg_st[1]++; return -1; }
+    }
+    kick(0xb);
+    E4RHdr *h = (E4RHdr *)wg_buf;
+    E4RItem *it = (E4RItem *)(h + 1);
+    E4RWater *wr = (E4RWater *)(it + 1);
+    uint32_t *hq = (uint32_t *)(wr + 1);
+    const u32 nv = rows * cols;
+    const uint64_t prim = (vu[1] >> 15) & 0x7FF;   /* (the tag's PRIM, PRE) */
+    if (ff12_b2_live) ff12_b2_native_other(prim);  /* (B2: the PRIM write and the vertex kicks: a barrier) */
+    memset(it, 0, sizeof *it);
+    it->type = E4R_WATER; it->prim = (uint32_t)prim;
+    memset(wr, 0, sizeof *wr);
+    for (int r = 0; r < 4; r++) for (int l = 0; l < 4; l++) wr->u.m[4 * r + l] = wc(vu + 4 * (7 + r), l);
+    for (int l = 0; l < 4; l++) wr->w.wc[l] = (float)(int32_t)vu[24 + l];
+    const int scr = (vu[16] & 0xFFFF) != 0;
+    float *w0 = wr->w.w[0], *w1 = wr->w.w[1], *w2 = wr->w.w[2], *w3 = wr->w.w[3], *w4 = wr->w.w[4];
+    w0[0] = nv_c(vu[84]); w0[1] = nv_c(vu[85]); w0[2] = nv_c(vu[86]); w0[3] = nv_c(vu[87]);
+    w1[0] = wc(vu + 4, 3); w1[1] = wc(vu + 80, 3); w1[2] = wc(vu + 20, 0); w1[3] = wc(vu + 20, 1);
+    w2[0] = wc(vu + 20, 2); w2[1] = wc(vu + 20, 3); w2[2] = wc(vu + 16, 2); w2[3] = wc(vu + 16, 3);
+    if (scr) {
+        w3[0] = wc(vu + 8, 0) - wc(vu + 8, 2); w3[1] = wc(vu + 8, 1) - wc(vu + 8, 3);
+        w3[2] = wc(vu + 12, 0) * wc(vu + 12, 2); w3[3] = wc(vu + 12, 1) * wc(vu + 12, 3);
+    } else { w3[0] = nv_c(vu[88]); w3[1] = nv_c(vu[89]); w3[2] = nv_c(vu[90]); w3[3] = nv_c(vu[91]); }
+    w4[0] = wc(vu + 4, 0); w4[1] = wc(vu + 4, 1); w4[2] = wc(vu + 4, 2); w4[3] = scr ? 1.0f : 0.0f;
+    wr->rows = (uint16_t)rows; wr->cols = (uint16_t)cols;
+    for (u32 r = 0, i = 0; r < rows; r++)
+        for (u32 c = 0; c < cols; c++, i++, hq += 4) {
+            const u32 *p = (const u32 *)(d + 16 * ((30 + i) & 0x3FF));
+            hq[0] = nv_fb(nv_c(p[0])); hq[1] = nv_fb(nv_c(p[2])); hq[2] = nv_fb(nv_c(p[3])); hq[3] = r | c << 8;
+        }
+#ifndef HLE_VITA
+    {   /* (debug: vertex 0 as the program makes it vs this formula) */
+        static int nl;
+        if (nl < 6 && getenv("FF12_WGPUDBG")) {
+            nl++;
+            WK k;
+            for (int r = 0; r < 4; r++) for (int l = 0; l < 4; l++) k.m[r][l] = wc(vu + 4 * (7 + r), l);
+            memcpy(k.b1, vu + 4, 16);
+            for (int l = 0; l < 4; l++) { k.c10b[l] = nv_fb((float)(int32_t)vu[24 + l]); k.c10[l] = nv_uf(k.c10b[l]); }
+            memcpy(k.c11, vu + 20, 16); memcpy(k.c14, vu + 16, 16);
+            k.k11x = wc(k.c11, 0); k.k11y = wc(k.c11, 1);
+            k.y16 = nv_fb(0.0f + wc(k.b1, 3)); k.h19 = nv_fb(0.0f + wc(vu + 80, 3));
+            k.scr = scr; k.fade = 0; k.adcv = vu[3] & 0xFFFF;
+            k.uvo[0] = w3[0]; k.uvo[1] = w3[1]; k.uvs[0] = w3[2]; k.uvs[1] = w3[3];
+            WV o; u32 st[4] = {0, 0, 0x3F800000u, 0x3F800000u}, uv[2] = {vu[88], vu[89]};
+            w_vert(&k, vu[84], vu[86], vu + 4 * 30, st, uv, &o, NULL);
+            float x = nv_c(vu[84]), z = nv_c(vu[86]), h = nv_c(vu[120]), y = h * w1[1] > w1[0] ? h * w1[1] : w1[0], c[4];
+            for (int l = 0; l < 4; l++) c[l] = wr->u.m[l] * x + wr->u.m[4 + l] * y + wr->u.m[8 + l] * z + wr->u.m[12 + l];
+            LOG("WGPUDBG prog xyz %d %d %u out %u col %u %u %u %u | gpu sv %g %g z16 %g w %g b1 %g %g %g\n", (int)o.xyz[0], (int)o.xyz[1], o.xyz[2], o.out,
+                o.col[0], o.col[1], o.col[2], o.col[3], c[0] / c[3], c[1] / c[3], c[2] / c[3], c[3], w4[0], w4[1], w4[2]);
+        }
+    }
+#endif
+    const uint32_t nb = (uint32_t)((uint8_t *)hq - wg_buf);
+    h->nb = nb; h->nitem = 1; h->gsp = ff12_gsp_src; h->pad = 0;
+    ff12_to_e4(wg_buf, nb);
+    kick(0x12);
+    v->vi[1] = 0x25e; v->vi[15] = 0x12;            /* (as --wflat: the registers the next calls read) */
+    wg_st[0]++; wg_st[2] += nv;
+    if (hle_frame % 600 == 0) {
+        static uint64_t lf;
+        if (hle_frame != lf) { lf = hle_frame; LOG("WGPU f%llu: calls on the GPU %llu, not %llu, vertices %llu\n", (unsigned long long)hle_frame,
+            (unsigned long long)wg_st[0], (unsigned long long)wg_st[1], (unsigned long long)wg_st[2]); }
     }
     return 0x17a;
 }

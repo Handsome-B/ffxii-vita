@@ -585,6 +585,12 @@ static SceGxmProgram *vsnl_prog;                   /* --envgpu: the lit env vert
 static SceGxmVertexProgram *vprog_nl;              /* (its stream indexed by 32 bits: the lit arena) */
 static const SceGxmProgramParameter *pl_q[17];     /* u_scale, u_m0-3, u_cs, u_par, u_xf, u_fog, u_n0-2, u_l0-3, u_lp */
 static int dr_lit;                                 /* draw_any's batch is a lit one (be_draw_lit_s) */
+static SceGxmProgram *vsw_prog;                    /* --wgpu 1: the water surface's vertex shader (NULL: none) */
+static SceGxmVertexProgram *vprog_w;
+static const SceGxmProgramParameter *pw_q[11];     /* u_scale, u_m0-3, u_xf, u_wc, u_w1-4 */
+static int16_t vo_w[11];
+static int vfast_w;
+static const BeWater *dr_w;                        /* draw_any's batch is a water one (be_draw_water): its uniforms */
 static const BeLit *dr_l0, *dr_lk;                 /* its light: the draw's own, the run's being drawn */
 static SceGxmProgram *vsn2_prog;                   /* render mode 2's vertex shader (NULL: none) */
 static SceGxmVertexProgram *vprog_n2;
@@ -621,18 +627,19 @@ typedef struct {
     const BeNative2 *u2;
     const BeCharSub *subs, *sub;
     const BeLit *l0, *lk;
+    const BeWater *w;
     int ch, cmix, nsub, lit, i32, vp1;
 } DrSave;
 static void dr_save(DrSave *s)
 {
-    s->u2 = du2; s->subs = dr_subs; s->sub = dr_sub; s->l0 = dr_l0; s->lk = dr_lk;
+    s->u2 = du2; s->subs = dr_subs; s->sub = dr_sub; s->l0 = dr_l0; s->lk = dr_lk; s->w = dr_w; dr_w = NULL;
     s->ch = dr_char; s->cmix = dr_cmix; s->nsub = dr_nsub; s->lit = dr_lit; s->i32 = dr_i32; s->vp1 = dr_vp1;
     du2 = NULL; dr_subs = dr_sub = NULL; dr_l0 = dr_lk = NULL;
     dr_char = dr_cmix = dr_nsub = dr_lit = dr_i32 = dr_vp1 = 0;
 }
 static void dr_restore(const DrSave *s)
 {
-    du2 = s->u2; dr_subs = s->subs; dr_sub = s->sub; dr_l0 = s->l0; dr_lk = s->lk;
+    du2 = s->u2; dr_subs = s->subs; dr_sub = s->sub; dr_l0 = s->l0; dr_lk = s->lk; dr_w = s->w;
     dr_char = s->ch; dr_cmix = s->cmix; dr_nsub = s->nsub; dr_lit = s->lit; dr_i32 = s->i32; dr_vp1 = s->vp1;
 }
 static unsigned cnt_du2_lost;                      /* (never: draw_any_ with dr_char set and du2 NULL - the guard below) */
@@ -1781,6 +1788,37 @@ int be_init(void)
         }
         LOG("GPU: lit env vertex shader (--envgpu) %s\n", vprog_nl ? "ready" : "NOT available (lit env items lit on the CPU)");
     }
+    if (vprog_n && ff12_wgpu_want()) {             /* --wgpu 1: optional (without it the water is drawn as before) */
+        vsw_prog = hle_gxm_compile(vs_water_gxm, 0, "water surface");
+        SceGxmShaderPatcherId vsw_id = vsw_prog ? hle_gxm_register(vsw_prog) : 0;
+        if (vsw_id) {
+            SceGxmVertexAttribute aw[3];
+            memset(aw, 0, sizeof aw);
+            const char *nn[3] = {"a_pos", "a_col", "a_st"};
+            uint16_t woff[3] = {0, 16, 20};
+            uint8_t wfmt[3] = {SCE_GXM_ATTRIBUTE_FORMAT_F32, SCE_GXM_ATTRIBUTE_FORMAT_U8, SCE_GXM_ATTRIBUTE_FORMAT_F32};
+            uint8_t wcnt[3] = {4, 4, 3};
+            int na = 0;
+            for (int i = 0; i < 3; i++) {              /* (one the compiler left out is not bound) */
+                const SceGxmProgramParameter *q = sceGxmProgramFindParameterByName(vsw_prog, nn[i]);
+                if (!q) continue;
+                aw[na].offset = woff[i]; aw[na].format = wfmt[i]; aw[na].componentCount = wcnt[i];
+                aw[na].regIndex = (uint16_t)sceGxmProgramParameterGetResourceIndex(q);
+                na++;
+            }
+            SceGxmVertexStream wst = {sizeof(VtxN), SCE_GXM_INDEX_SOURCE_INDEX_16BIT};
+            if (na < 2 || sceGxmShaderPatcherCreateVertexProgram(hle_gxm_patcher, vsw_id, aw, (unsigned)na, &wst, 1, &vprog_w) < 0)
+                { LOG("GPU: water surface vertex program not made (%d attributes)\n", na); vprog_w = NULL; }
+            static const char *const wn[11] = {"u_scale", "u_m0", "u_m1", "u_m2", "u_m3", "u_xf", "u_wc", "u_w1", "u_w2",
+                                               "u_w3", "u_w4"};
+            for (int i = 0; vprog_w && i < 11; i++)
+                if (!(pw_q[i] = sceGxmProgramFindParameterByName(vsw_prog, wn[i]))) {
+                    LOG("GPU: water surface vertex shader: no parameter %s\n", wn[i]);
+                    vprog_w = NULL;
+                }
+        }
+        LOG("GPU: water surface vertex shader (--wgpu) %s\n", vprog_w ? "ready" : "NOT available (the water drawn as before)");
+    }
     vsn2_prog = hle_gxm_compile(vs_native2_gxm, 0, "render mode 2");   /* optional, as the native one */
     SceGxmShaderPatcherId vsn2_id = vsn2_prog ? hle_gxm_register(vsn2_prog) : 0;
     if (vsn2_id) {
@@ -1988,6 +2026,10 @@ int be_init(void)
         const SceGxmProgramParameter *q[9] = {pn_scale, pn_m[0], pn_m[1], pn_m[2], pn_m[3], pn_cs, pn_par, pn_xf, pn_fog};
         vfast[1] = 1;
         for (int i = 0; i < 9; i++) { vo_n[i] = (int16_t)uf_off(vsn_prog, q[i], i ? 4 : 2); vfast[1] &= vo_n[i] >= 0; }
+    }
+    if (vprog_w) {                                 /* --wgpu */
+        vfast_w = 1;
+        for (int i = 0; i < 11; i++) { vo_w[i] = (int16_t)uf_off(vsw_prog, pw_q[i], i ? 4 : 2); vfast_w &= vo_w[i] >= 0; }
     }
     if (vprog_nl) {                                /* --envgpu */
         vfast_l = 1;
@@ -3528,6 +3570,22 @@ static void lit_uw(void *vb, const float *sc, const BeNative *u)   /* --envgpu: 
     for (int i = 0; i < 4; i++) UW(vb, vo_l[12 + i], l->l[i], 4);
     UW(vb, vo_l[16], l->lp, 4);
 }
+static void wat_uw(void *vb, const float *sc, const BeNative *u)   /* --wgpu: the water program's uniforms (offsets) */
+{
+    UW(vb, vo_w[0], sc, 2);
+    for (int i = 0; i < 4; i++) UW(vb, vo_w[1 + i], u->m + 4 * i, 4);
+    UW(vb, vo_w[5], u->xf, 4);
+    UW(vb, vo_w[6], dr_w->wc, 4);
+    for (int i = 0; i < 4; i++) UW(vb, vo_w[7 + i], dr_w->w[1 + i], 4);
+}
+static void wat_us(void *vb, const float *sc, const BeNative *u)   /* (the same by name) */
+{
+    sceGxmSetUniformDataF(vb, pw_q[0], 0, 2, sc);
+    for (int i = 0; i < 4; i++) sceGxmSetUniformDataF(vb, pw_q[1 + i], 0, 4, u->m + 4 * i);
+    sceGxmSetUniformDataF(vb, pw_q[5], 0, 4, u->xf);
+    sceGxmSetUniformDataF(vb, pw_q[6], 0, 4, dr_w->wc);
+    for (int i = 0; i < 4; i++) sceGxmSetUniformDataF(vb, pw_q[7 + i], 0, 4, dr_w->w[1 + i]);
+}
 static void lit_us(void *vb, const float *sc, const BeNative *u)   /* (the same by name) */
 {
     const BeLit *l = dr_lk;
@@ -3551,7 +3609,7 @@ static void set_uniforms_fast(const BeDraw *d, const float *atest, const Fs *f, 
         if (d->rt->w != sw_ || d->rt->h != sh_) { s2[0] = 2.0f / (float)d->rt->w; s2[1] = 2.0f / (float)d->rt->h; sw_ = d->rt->w; sh_ = d->rt->h; }
         sc[0] = s2[0]; sc[1] = s2[1];
     } else { sc[0] = 2.0f / (float)d->rt->w; sc[1] = 2.0f / (float)d->rt->h; }
-    const int bv = (b2b_uni & 1) && !dr_lit && !dr_char && !du2;   /* (a scale-only or native program's block) */
+    const int bv = (b2b_uni & 1) && !dr_lit && !dr_char && !du2 && !dr_w;   /* (a scale-only or native program's block) */
     if (bv && bu_v.ok && bu_v.vp == vp_cur && bu_vseq - bu_v.seq < BU_AGE && bu_v.isu == (u != NULL) &&
         bu_v.sc[0] == sc[0] && bu_v.sc[1] == sc[1] && (!u || !memcmp(u, &bu_v.u, sizeof *u))) {
         sceGxmSetVertexDefaultUniformBuffer(CTX, bu_v.vb);
@@ -3564,7 +3622,8 @@ static void set_uniforms_fast(const BeDraw *d, const float *atest, const Fs *f, 
     if (bv) { cnt_b2b[5]++; bu_v.vb = vb; bu_v.vp = vp_cur; bu_v.sc[0] = sc[0]; bu_v.sc[1] = sc[1]; bu_v.isu = u != NULL;
               if (u) bu_v.u = *u; bu_v.seq = bu_vseq; bu_v.ok = 1; }
     else if (b2b_uni & 1) bu_v.ok = 0;
-    if (dr_lit && u) lit_uw(vb, sc, u);            /* (--envgpu) */
+    if (dr_w && u) wat_uw(vb, sc, u);              /* (--wgpu) */
+    else if (dr_lit && u) lit_uw(vb, sc, u);       /* (--envgpu) */
     else if (dr_char) {                            /* --cchar: the batch's mode-2 uniforms, the sub-draw's skin, palette */
         const int16_t *o = vo_c[dr_char - 1];
         UW(vb, o[0], sc, 2);
@@ -3633,13 +3692,14 @@ vdone:
 }
 static void set_uniforms(const BeDraw *d, const float *atest, const Fs *f, const BeNative *u)
 {
-    if (ff12_gpu_gxmcache && f->fast && (dr_lit ? vfast_l : vfast[dr_char ? (dr_char == 2 ? 7 : 5) : du2 ? 2 : u ? 1 : dr_ra ? 6 : dr_rv ? 3 : dr_atl ? 4 : dr_gf ? 8 : 0])) { uf_fast++; set_uniforms_fast(d, atest, f, u); return; }
+    if (ff12_gpu_gxmcache && f->fast && (dr_w ? vfast_w : dr_lit ? vfast_l : vfast[dr_char ? (dr_char == 2 ? 7 : 5) : du2 ? 2 : u ? 1 : dr_ra ? 6 : dr_rv ? 3 : dr_atl ? 4 : dr_gf ? 8 : 0])) { uf_fast++; set_uniforms_fast(d, atest, f, u); return; }
     uf_slow++;
     void *vb, *fb;
     sceGxmReserveVertexDefaultUniformBuffer(CTX, &vb);
     bu_vseq++; bu_v.ok = bu_f.ok = 0;
     float sc[2] = {2.0f / (float)d->rt->w, 2.0f / (float)d->rt->h};
-    if (dr_lit && u) lit_us(vb, sc, u);            /* (--envgpu) */
+    if (dr_w && u) wat_us(vb, sc, u);              /* (--wgpu) */
+    else if (dr_lit && u) lit_us(vb, sc, u);       /* (--envgpu) */
     else if (dr_char) {                            /* --cchar */
         const SceGxmProgramParameter *const *q = pcq[dr_char - 1];
         sceGxmSetUniformDataF(vb, q[0], 0, 2, sc);
@@ -5201,10 +5261,10 @@ static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint1
     dr_ra = dr_rv && d->atl && vprog_ra;           /* (--glyphbatch 2: only when be_rvatl_ok said so) */
     dr_gf = !du2 && !u && !dr_rv && !dr_atl && d->fog == 3 && vprog_gf;   /* (--fog 3) */
     int native = dr_char ? (dr_char == 2 ? 8 : 6) : du2 ? 2 : u ? 1 : dr_ra ? 7 : dr_rv ? 3 : dr_atl ? 5 : dr_gf ? 9 : 0;
-    int vpc = dr_lit && native == 1 ? 10 : native == 1 && dr_i32 ? 4 : native;   /* (10: --envgpu's lit program) */  /* (4: u32 indices, the native program indexed by 32 bits; 6: characters,
+    int vpc = dr_w && native == 1 ? 11 : dr_lit && native == 1 ? 10 : native == 1 && dr_i32 ? 4 : native;   /* (10: --envgpu's lit program) */  /* (4: u32 indices, the native program indexed by 32 bits; 6: characters,
                                                       also u32) */
     if (vp_cur != vpc) {
-        sceGxmSetVertexProgram(CTX, vpc == 10 ? vprog_nl : vpc == 9 ? vprog_gf : vpc == 8 ? vprog_cs[1] : vpc == 7 ? vprog_ra : vpc == 6 ? vprog_c : vpc == 4 ? vprog_n32 : native == 5 ? vprog_a : native == 3 ? vprog_r :
+        sceGxmSetVertexProgram(CTX, vpc == 11 ? vprog_w : vpc == 10 ? vprog_nl : vpc == 9 ? vprog_gf : vpc == 8 ? vprog_cs[1] : vpc == 7 ? vprog_ra : vpc == 6 ? vprog_c : vpc == 4 ? vprog_n32 : native == 5 ? vprog_a : native == 3 ? vprog_r :
                                native == 2 ? vprog_n2 : native ? vprog_n : vprog);
         vp_cur = vpc; gc.fp = NULL;
         if (__builtin_expect(fsc_on, 0)) fsc_vp_set++;
@@ -6001,6 +6061,18 @@ void be_draw_native(const BeDraw *d, const BeNative *u, const VtxN *v, int nv, c
 {
     if (!vprog_n || nv <= 0 || ni <= 0) return;
     draw_any(d, v, (size_t)nv * sizeof(VtxN), idx, ni, u, 0);
+}
+
+/* --wgpu 1: the water surface by its vertex shader (the native one's vertices and fragment programs) */
+static uint64_t cnt_w_draws;
+int be_water_ok(void) { return vprog_w != NULL; }
+void be_draw_water(const BeDraw *d, const BeNative *u, const BeWater *w, const VtxN *v, int nv, const uint16_t *idx, int ni)
+{
+    if (!vprog_w || nv <= 0 || ni <= 0 || !u || !w) return;
+    dr_w = w;
+    draw_any(d, v, (size_t)nv * sizeof(VtxN), idx, ni, u, 0);
+    dr_w = NULL;
+    cnt_w_draws++;
 }
 
 /* --cenv: the static geometry arena (one memory block, kept; its own epoch of last use) */

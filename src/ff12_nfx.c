@@ -33,6 +33,8 @@ typedef void (*NfxKick)(uint32_t qw);
 int ff12_nwater_run(NfxVu *v, uint8_t *d, u32 pc, NfxKick kick);   /* ff12_nwater.c (--nfx 512) */
 int ff12_nwater_flat(NfxVu *v, uint8_t *d, u32 pc, NfxKick kick, uint64_t img);   /* ff12_nwater.c (--wflat) */
 int ff12_wflat_on(void);
+int ff12_wgpu_want(void);                          /* ff12_nwater.c (--wgpu) */
+int ff12_nwater_gpu(NfxVu *v, uint8_t *d, u32 pc, NfxKick kick, uint64_t img);
 int ff12_nrib_run(NfxVu *v, uint8_t *d, u32 pc, NfxKick kick);    /* ff12_nrib.c (--nfx 1024) */
 int ff12_nribd_run(NfxVu *v, uint8_t *d, u32 pc, NfxKick kick);   /* ff12_nrib.c (--nfx 2048) */
 
@@ -4093,6 +4095,13 @@ FF12_HOT int ff12_nfx_run(R5900Ctx *c, uint64_t unit, uint64_t img, uint32_t add
         }
     }
 #endif
+    if (unit == 0x76c395f2f1bf784bull && ff12_wgpu_want() && !(ff12_v1rec_opt > 0 && (ff12_v1rec_opt & 1))) {   /* --wgpu
+                                                      (ff12_nwater.c): the water surface's waves on the GPU */
+        NfxVu fv;
+        nv_load(&fv, nfx_regs(c));
+        int tpc = ff12_nwater_gpu(&fv, data, addr >> 3, kick, img);
+        if (tpc >= 0) { nv_store(&fv, nfx_regs(c), (u32)tpc); return 1; }   /* (else: as before) */
+    }
     if (unit == 0x76c395f2f1bf784bull && ff12_wflat_on()) {   /* --wflat (ff12_nwater.c): the water surface flat and coarse */
         NfxVu fv;
         nv_load(&fv, nfx_regs(c));

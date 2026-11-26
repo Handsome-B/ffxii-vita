@@ -41,6 +41,10 @@ typedef struct {                                   /* the lit vertex shader's li
                                                       bit-7 glows), 1 module 0x443 (a type-5 point light) */
 } BeLit;
 
+/* --wgpu 1 (ff12_nwater.c): the water surface's uniforms for its vertex shader (vs_water, ff12_gpu_shaders.h; with
+   BeNative's m and xf) */
+typedef struct { float wc[4], w[5][4]; } BeWater;
+
 /* render mode 2's vertex (48 bytes): the skinned position and normal, the vertex colour (the colour table's 0..1
    floats), S T - lit and transformed by the mode-2 vertex shader (BeNative2) */
 typedef struct { float x, y, z, nx, ny, nz, c[4], s, t; } VtxN2;
@@ -235,6 +239,10 @@ int be_onepass_ok(int pass2, int zwrite, int cmask);
 /* triangles of render mode 2's vertices (indices into v), lit and transformed by its vertex shader */
 void be_draw_native2(const BeDraw *d, const BeNative2 *u, const VtxN2 *v, int nv, const uint16_t *idx, int ni);
 int be_native2_ok(void);                           /* the mode-2 vertex shader is there */
+/* --wgpu 1: the water surface's triangles (VtxN as vs_water reads them; indices into v) by its vertex shader */
+void be_draw_water(const BeDraw *d, const BeNative *u, const BeWater *w, const VtxN *v, int nv, const uint16_t *idx, int ni);
+int be_water_ok(void);                             /* the water vertex shader is there */
+int ff12_wgpu_want(void);                          /* ff12_nwater.c: --wgpu asked (the back-ends make its program then) */
 /* --cenv (ff12_cenv.h): a static geometry arena - be_static_mem gives `bytes` of memory the GPU reads (kept; the caller
    places native vertices in it), be_static_reset waits until no draw the GPU has not finished reads it (before the caller
    writes over vertices drawn before), be_draw_native_s draws native triangles from it: v the arena, idx ni absolute

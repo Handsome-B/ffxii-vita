@@ -114,14 +114,17 @@ static GLuint prog_c;                              /* --cchar: render mode 2's s
 static GLuint prog_d;                              /* --dofrt 2: the depth of field's shader (BeDraw.dof) */
 static GLint ug_fogw;                              /* (--fog 3: prog_g's u_fogw) */
 static GLint ud_scale, ud_tex, ud_tsize, ud_toff, ud_mode, ud_dof, ud_dmode;
-static GLint loc[8][18], un_m[4], un_cs, un_par, un_xf, un_fog, u2_m[4], u2_l[6], u2_k[7], u2_par, u2_xf;
+static GLint loc[9][18], un_m[4], un_cs, un_par, un_xf, un_fog, u2_m[4], u2_l[6], u2_k[7], u2_par, u2_xf;
 static GLuint prog_nl;                             /* --envgpu: the lit env vertex shader's program */
+static GLuint prog_w;                              /* --wgpu: the water surface's vertex shader's program */
+static GLint uw_m[4], uw_xf, uw_wc, uw_w[5];
+static const BeWater *dwat;                        /* draw_any's water batch (with u): its uniforms */
 static GLint ul_m[4], ul_cs, ul_par, ul_xf, ul_fog, ul_n[3], ul_l[4], ul_lp;
 static GLint uc_m[4], uc_l[6], uc_k[7], uc_par, uc_xf, uc_skin, uc_pal, uc_env, uc_clip;
 static void use_prog(int native)
 {
     GLint *l = loc[native];
-    prog = native == 7 ? prog_nl : native == 6 ? prog_ra : native == 5 ? prog_c : native == 4 ? prog_a : native == 3 ? prog_r : native == 2 ? prog_n2 : native ? prog_n : prog_g;
+    prog = native == 8 ? prog_w : native == 7 ? prog_nl : native == 6 ? prog_ra : native == 5 ? prog_c : native == 4 ? prog_a : native == 3 ? prog_r : native == 2 ? prog_n2 : native ? prog_n : prog_g;
     u_scale = l[0]; u_tsize = l[1]; u_toff = l[2]; u_mode = l[3]; u_clamp = l[4]; u_atest = l[5]; u_afix = l[6];
     u_tex = l[7]; u_pal = l[8]; u_palon = l[9]; u_pidx = l[10]; u_prt = l[11]; u_prtsz = l[12];
     u_date = l[13]; u_dtex = l[14]; u_filt = l[15]; u_fogc = l[16]; u_fogon = l[17];
@@ -269,6 +272,30 @@ int be_init(void)
             }
         }
         LOG("GPU: lit env vertex shader (--envgpu) %s\n", prog_nl ? "ready" : "NOT available");
+    }
+    {   /* --wgpu: the water surface's vertex shader with the same fragment shader (optional) */
+        GLuint vw = prog_n && ff12_wgpu_want() ? compile(VS_TYPE, vs_water_src) : 0;
+        if (vw) {
+            prog_w = glCreateProgram();
+            glAttachShader(prog_w, vw);
+            glAttachShader(prog_w, fs);
+            glBindAttribLocation(prog_w, 0, "a_pos");
+            glBindAttribLocation(prog_w, 1, "a_col");
+            glBindAttribLocation(prog_w, 2, "a_st");
+            glLinkProgram(prog_w);
+            GLint okw = 0;
+            glGetProgramiv(prog_w, GL_LINK_STATUS, &okw);
+            if (!okw) prog_w = 0;
+            else {
+                get_locs(prog_w, loc[8]);
+                char nm[8];
+                for (int i = 0; i < 4; i++) { snprintf(nm, sizeof nm, "u_m%d", i); uw_m[i] = glGetUniformLocation(prog_w, nm); }
+                for (int i = 0; i < 5; i++) { snprintf(nm, sizeof nm, "u_w%d", i); uw_w[i] = glGetUniformLocation(prog_w, nm); }
+                uw_xf = glGetUniformLocation(prog_w, "u_xf");
+                uw_wc = glGetUniformLocation(prog_w, "u_wc");
+            }
+            LOG("GPU: water surface vertex shader (--wgpu) %s\n", prog_w ? "ready" : "NOT available");
+        }
     }
     {   /* render mode 2's vertex shader with the same fragment shader (optional) */
         GLuint vn = compile(VS_TYPE, vs_native2_src);
@@ -682,6 +709,14 @@ static int dnsub;
 void be_draw(const BeDraw *d, const Vtx *v, int n) { draw_any(d, v, n, NULL, NULL, 0, NULL); }
 void be_draw_i(const BeDraw *d, const Vtx *v, int nv, const uint16_t *idx, int ni) { (void)nv; draw_any(d, v, 0, NULL, idx, ni, NULL); }
 int be_native_ok(void) { return prog_n != 0; }
+int be_water_ok(void) { return prog_w != 0; }
+void be_draw_water(const BeDraw *d, const BeNative *u, const BeWater *w, const VtxN *v, int nv, const uint16_t *idx, int ni)
+{
+    if (!prog_w || nv <= 0 || ni <= 0 || !u || !w) return;
+    dwat = w;
+    draw_any(d, NULL, 0, v, idx, ni, u);
+    dwat = NULL;
+}
 void be_draw_native(const BeDraw *d, const BeNative *u, const VtxN *v, int nv, const uint16_t *idx, int ni)
 {
     if (prog_n && nv > 0 && ni > 0) draw_any(d, NULL, 0, v, idx, ni, u);
@@ -989,7 +1024,7 @@ static void draw_any(const BeDraw *d, const Vtx *v, int n, const VtxN *vn, const
             }
         }
     }
-    use_prog(dvl ? 7 : dvc ? 5 : du2 ? 2 : u ? 1 : d->rv ? (d->atl && prog_ra ? 6 : 3) : d->atl && prog_a ? 4 : 0);
+    use_prog(dwat && u ? 8 : dvl ? 7 : dvc ? 5 : du2 ? 2 : u ? 1 : d->rv ? (d->atl && prog_ra ? 6 : 3) : d->atl && prog_a ? 4 : 0);
     BeRt *r = d->rt;
     glBindFramebuffer(GL_FRAMEBUFFER, r->fbo);
     glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, d->zb ? d->zb->rb : 0);
@@ -1115,6 +1150,18 @@ static void draw_any(const BeDraw *d, const Vtx *v, int n, const VtxN *vn, const
         for (int i = 0; i < 3; i++) glUniform4fv(ul_n[i], 1, dlit->n[i]);
         for (int i = 0; i < 4; i++) glUniform4fv(ul_l[i], 1, dlit->l[i]);
         glUniform4fv(ul_lp, 1, dlit->lp);
+    } else if (dwat && u) {                        /* --wgpu: the water shader's inputs and uniforms */
+        glEnableVertexAttribArray(0);
+        glEnableVertexAttribArray(1);
+        glEnableVertexAttribArray(2);
+        glDisableVertexAttribArray(3);
+        glVertexAttribPointer(0, 4, GL_FLOAT, GL_FALSE, sizeof(VtxN), &vn[0].x);
+        glVertexAttribPointer(1, 4, GL_UNSIGNED_BYTE, GL_FALSE, sizeof(VtxN), &vn[0].c[0]);
+        glVertexAttribPointer(2, 3, GL_FLOAT, GL_FALSE, sizeof(VtxN), &vn[0].s);
+        for (int i = 0; i < 4; i++) glUniform4fv(uw_m[i], 1, u->m + 4 * i);
+        glUniform4fv(uw_xf, 1, u->xf);
+        glUniform4fv(uw_wc, 1, dwat->wc);
+        for (int i = 0; i < 5; i++) glUniform4fv(uw_w[i], 1, dwat->w[i]);
     } else if (u) {                                /* native: the vertex shader's inputs and uniforms */
         glEnableVertexAttribArray(0);
         glEnableVertexAttribArray(1);

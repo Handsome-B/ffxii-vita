@@ -5555,7 +5555,9 @@ static BeNative nun;
 static float ns0 = 1e30f, ns1 = -1e30f, nt0 = 1e30f, nt1 = -1e30f;
 static int nkind = 1;                              /* the native batch's shader: 1 render mode 1's, 2 render mode 2's,
                                                       3 render mode 1's from --cenv's cached meshes (nib32), 4 the
-                                                      characters from --cchar's arena (nib32, sub-draws ccs) */
+                                                      characters from --cchar's arena (nib32, sub-draws ccs), 6 the
+                                                      water surface (--wgpu: nwat's uniforms, vs_water) */
+static BeWater nwat;
 /* --cchar (ff12_cchar.h): the character arena (be_char_mem), each chunk's triangles as absolute arena vertex numbers;
    a kind-4 batch: its indices in nib32, its sub-draws (a chunk's pass each: index range, palette, skin) */
 typedef struct { uint32_t ni; uint32_t *idx, *gi; } CcMeshG;   /* gi: --charbatch 1, the same indices in the character
@@ -8854,6 +8856,13 @@ static void flush_body(void)
             if (!native) { pk = *k; pv = 1; } else pv = 0;
         }
     }
+    {   /* --wgpu bit 8 (DEBUG bound, wgpu 2026-11-26; the picture is wrong): a GS-model batch drawing into the water's frame
+           copy (FBP 0x1e0) with a texture is not drawn - the water then refracts what that page held before. Bit 4 (W3,
+           not exact, effects rule): the same only in every other pair of vblanks (the copy made every other frame at 30
+           fps: the water refracts a copy up to one frame old; each copy skipped saves its scene break) */
+        static int wcs = -1; if (wcs < 0) wcs = ff12_wgpu_want() & 12;
+        if (wcs && !native && fbp == 0x1e0 && (k->prim_bits & 16) && ((wcs & 8) || ((hle_frame >> 1) & 1))) cmp_drop = 1;
+    }
     if ((fl_hud && ff12_hudcut == 3) || cmp_drop ||
         (!native && !dofx && !c3x_rt && !c3_ov && e3_skip(k, fbp, fbw, fpsm, n))) {   /* --e3skip; --hudcut 3 */
         bb_x0 = bb_y0 = 1e9f;
@@ -9536,6 +9545,7 @@ static void flush_body(void)
         else if (nkind == 3) be_draw_native_s(&d, pun, (const VtxN *)cs_base, nn_v, nib32, nn_i);
         else if (nkind == 5) be_draw_lit_s(&d, pun, &nlit, (const VtxL *)lm_base, nn_v, nib32, nn_i);   /* (--envgpu) */
         else if (nkind == 4) { if (ff12_charrec <= 0 || !(ff12_charrec & 8)) ch2_draw(&d, pun2, nn_c, n_ccs); else chr_n = 0; cnt_cc_flush++; }
+        else if (nkind == 6) be_draw_water(&d, pun, &nwat, nvb, nn_v, nib, nn_i);   /* (--wgpu) */
         else if (bv_placed) be_draw_batch(&d, nvb, nn_v, nib, nn_i, pun);
         else be_draw_native(&d, pun, nvb, nn_v, nib, nn_i);
         bb_x0 = bb_y0 = -1e9f;
@@ -12910,6 +12920,121 @@ static void gpu_native_tris_(uint32_t prim, int ctxt, const BeNative *u0, const 
     stat_draws += (uint64_t)ntri;
 }
 
+/* --wgpu 1 (ff12_nwater.c): one water surface call - its grid's wave data (hq: rows x cols vertices of 4 words: the
+   height, the two texture offsets as the VU memory holds them, row | column << 8) and the program's triangles (each row
+   pair a strip, old row / new row zig-zag), with the transform (u0: m), the water uniforms (w) and the GS state now
+   (XYOFFSET, the Z format into xf): a native batch of kind 6 (vs_water), joined with the one before only when
+   everything is the same. The texels sampled are not known here (the vertex shader computes S T): the batch's
+   extents are the whole texture (0..1) */
+int ff12_gpu_water_ok(void) { return be_water_ok(); }
+void ff12_gpu_water(uint32_t prim, int ctxt, const BeNative *u0, const BeWater *w, const uint32_t *hq, int rows, int cols)
+{
+    if (ff12_gsp_skipped(prim, gs_regs.tex0[ctxt])) return;   /* (--gspskip) */
+    PK_SYNC();
+    CH0_EV();
+    const int nv = rows * cols, ni = 6 * (rows - 1) * (cols - 1);
+    if (rows < 2 || cols < 2 || rows > 64 || cols > 64 || nv > BATCH_V || ni > 3 * BATCH_V) return;
+    {   /* --wgpu bit 2 (W2): a call whose grid lies wholly outside the scissor is not drawn (exact: the grid's points lie
+           in the box of its corner rows / columns and its height range; with every corner of that box in front of the eye
+           its picture lies in the box of the corners' pictures) */
+        static int cul = -1; if (cul < 0) cul = (ff12_wgpu_want() & 2) != 0;
+        static uint64_t wc_n[2];
+        if (cul) {
+            float hmax = -1e30f;
+            for (int i = 0; i < rows * cols; i++) { float h; memcpy(&h, hq + 4 * i, 4); if (h > hmax) hmax = h; }
+            const float y0 = w->w[1][0], y1 = w->w[1][1] * hmax > y0 ? w->w[1][1] * hmax : y0;
+            const float xs[2] = {w->w[0][0], w->w[0][0] + (float)(rows - 1) * w->w[0][1]};
+            const float zs[2] = {w->w[0][2], w->w[0][2] + (float)(cols - 1) * w->w[0][3]};
+            const float ys[2] = {y0, y1};
+            const float ox = (float)(gs_regs.xyoffset[ctxt] & 0xFFFF) / 16.0f, oy = (float)((gs_regs.xyoffset[ctxt] >> 32) & 0xFFFF) / 16.0f;
+            const uint64_t sc = gs_regs.scissor[ctxt];
+            const float sx0 = (float)(sc & 0x7FF), sx1 = (float)((sc >> 16) & 0x7FF) + 1.0f;
+            const float sy0 = (float)((sc >> 32) & 0x7FF), sy1 = (float)((sc >> 48) & 0x7FF) + 1.0f;
+            float bx0 = 1e30f, by0 = 1e30f, bx1 = -1e30f, by1 = -1e30f;
+            int front = 1;
+            for (int q = 0; q < 8 && front; q++) {
+                const float x = xs[q & 1], y = ys[(q >> 1) & 1], z = zs[q >> 2], *m = u0->m;
+                const float X = m[0] * x + m[4] * y + m[8] * z + m[12], Y = m[1] * x + m[5] * y + m[9] * z + m[13];
+                const float W = m[3] * x + m[7] * y + m[11] * z + m[15];
+                if (!(W > 1e-6f)) { front = 0; break; }
+                const float px = X / W - ox, py = Y / W - oy;
+                if (px < bx0) bx0 = px;
+                if (px > bx1) bx1 = px;
+                if (py < by0) by0 = py;
+                if (py > by1) by1 = py;
+            }
+            wc_n[1]++;
+            if (front && (bx1 < sx0 - 1.0f || bx0 > sx1 + 1.0f || by1 < sy0 - 1.0f || by0 > sy1 + 1.0f)) {
+                wc_n[0]++;
+                if ((wc_n[1] & 4095) == 0) LOG("WGPU: --wgpu 2: calls off the scissor %llu of %llu\n", (unsigned long long)wc_n[0], (unsigned long long)wc_n[1]);
+                return;
+            }
+            if ((wc_n[1] & 4095) == 0) LOG("WGPU: --wgpu 2: calls off the scissor %llu of %llu\n", (unsigned long long)wc_n[0], (unsigned long long)wc_n[1]);
+        }
+    }
+    Key k;
+    key_cur(&k, prim, ctxt);
+#ifndef HLE_VITA
+    { static int nl; if (nl < 24) { nl++; LOG("WGPU dbg f%llu: prim %x TEX0 %016llx FRAME %016llx ZBUF %016llx TEST %llx ALPHA %llx CLAMP %llx %dx%d\n",
+        (unsigned long long)hle_frame, prim, (unsigned long long)k.tex0, (unsigned long long)k.frame, (unsigned long long)k.zbuf,
+        (unsigned long long)k.test, (unsigned long long)k.alpha, (unsigned long long)k.clamp, rows, cols); } }
+#endif
+    BeNative u = *u0;
+    int zpsm = (int)((k.zbuf >> 24) & 15) | 0x30;
+    u.xf[0] = (float)(gs_regs.xyoffset[ctxt] & 0xFFFF) / 16.0f;
+    u.xf[1] = (float)((gs_regs.xyoffset[ctxt] >> 32) & 0xFFFF) / 16.0f;
+    u.xf[2] = 0.5f - 1.0f / 64.0f;                 /* as put() */
+    u.xf[3] = zpsm == Z24 ? 1.0f / 16777216.0f : (zpsm == Z16 || zpsm == Z16S) ? 1.0f / 65536.0f : 1.0f / 4294967296.0f;
+    int go_on = !(nbv || !bkey_ok || nkind != 6 || nnv + nv > BATCH_V || nni + ni > 3 * BATCH_V || !kc_eq ||
+                  memcmp(&u, &nun, sizeof u) != 0 || memcmp(w->wc, nwat.wc, sizeof nwat.wc) != 0 ||
+                  memcmp(w->w[1], nwat.w[1], 4 * sizeof nwat.w[1]) != 0);   /* (w[0], the grid: in the vertices) */
+    if (go_on && nnv && keynorm_on()) key_soft();
+    if (!go_on) {
+        fr_nat(&k, 1, nnv + nv > BATCH_V || nni + ni > 3 * BATCH_V, memcmp(u.m, nun.m, sizeof u.m) ? 0 : 3);
+        ff12_gpu_flush();
+        fr_newkey();
+        bkey = k; bk_raw();
+        kc_eq = 1;
+        bkey_ok = 1;
+        nun = u;
+        nwat = *w;
+        nkind = 6;
+    }
+    float gx[64], gz[64];                          /* (the program's sums: x a row, z a column) */
+    gx[0] = w->w[0][0]; gz[0] = w->w[0][2];
+    for (int r = 1; r < rows; r++) gx[r] = gx[r - 1] + w->w[0][1];
+    for (int c = 1; c < cols; c++) gz[c] = gz[c - 1] + w->w[0][3];
+    const int base = nnv;
+    VtxN *o = nvb + nnv;
+    for (int i = 0; i < nv; i++, o++, hq += 4) {   /* (the grid position here: calls of one state join one batch) */
+        const int r = (int)(hq[3] & 255), c = (int)((hq[3] >> 8) & 255);
+        float hv[3];
+        memcpy(hv, hq, 12);
+        o->x = gx[r]; o->y = hv[0]; o->z = gz[c]; o->w = 1.0f;
+        o->c[0] = (uint8_t)r; o->c[1] = (uint8_t)c; o->c[2] = o->c[3] = 0;
+        o->s = hv[1]; o->t = hv[2]; o->q = 1.0f;
+    }
+    nnv += nv;
+    uint16_t *x = nib + nni;
+    for (int r = 0; r + 1 < rows; r++)
+        for (int c = 0; c + 1 < cols; c++) {
+            const uint16_t o0 = (uint16_t)(base + r * cols + c), n0 = (uint16_t)(o0 + cols);
+            x[0] = o0; x[1] = n0; x[2] = (uint16_t)(o0 + 1);
+            x[3] = n0; x[4] = (uint16_t)(o0 + 1); x[5] = (uint16_t)(n0 + 1);
+            x += 6;
+        }
+    nni += ni;
+    if (prim & 16) {                               /* (the texels: all of the texture) */
+        if (0.0f < ns0) ns0 = 0.0f;
+        if (1.0f > ns1) ns1 = 1.0f;
+        if (0.0f < nt0) nt0 = 0.0f;
+        if (1.0f > nt1) nt1 = 1.0f;
+    }
+    stat_draws += (uint64_t)(ni / 3);
+    if (ff12_gsp_act) gsp_nat(prim, ctxt, (uint64_t)(ni / 3));
+    else if (ff12_gpdbg) gsp_bnote();
+}
+
 /* B2 (ff12_b2.h): a batch of render mode 1's calls made on the VIF1 side - the key from its register shadow, the
    uniforms, vertices, indices, extents and soft boundaries ff12_gpu_native_tris would have made - drawn now, after the
    GS model's queued batch (one submission order). The key's CLUT version is the GS model's now: nothing between the
@@ -13113,7 +13238,7 @@ static int b2_fast(int why)
 {
     static int on = -1;
     if (on < 0) { const char *e = getenv("FF12_B2FAST"); on = !(e && *e == '0'); }
-    if (!on || !nnv || nbv) return 0;
+    if (!on || !nnv || nbv || nkind == 6) return 0;   /* (--wgpu: a water batch takes the full flush) */
     B2C *c = &b2c;
     k4c_chk = NULL;
     if (nkind == 4 && charrec_on()) {              /* --charrec: the kept kind-4 state with this key */
@@ -13221,6 +13346,7 @@ static int b2_fast(int why)
     else if (nkind == 3) be_draw_native_s(&d, &nun, (const VtxN *)cs_base, nn_v, nib32, nn_i);
     else if (nkind == 5) be_draw_lit_s(&d, &nun, &nlit, (const VtxL *)lm_base, nn_v, nib32, nn_i);   /* (--envgpu) */
     else if (nkind == 4) { if (ff12_charrec <= 0 || !(ff12_charrec & 8)) ch2_draw(&d, &nun2, nn_c, n_ccs); else chr_n = 0; cnt_cc_flush++; }
+    else if (nkind == 6) be_draw_water(&d, &nun, &nwat, nvb, nn_v, nib, nn_i);   /* (--wgpu) */
     else if (bv_placed) be_draw_batch(&d, nvb, nn_v, nib, nn_i, &nun);
     else be_draw_native(&d, &nun, nvb, nn_v, nib, nn_i);
     if (bv_placed) batch_mem();

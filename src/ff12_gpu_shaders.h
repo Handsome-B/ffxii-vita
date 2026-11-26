@@ -238,6 +238,58 @@ static const char *const vs_nlit_gxm __attribute__((unused)) =
     "  v_position = float4(xh * u_scale.x - p.w, yh * u_scale.y - p.w, p.z * u_xf.w * 2.0 - p.w, p.w);\n"
     "}\n";
 
+/* --wgpu 1 (wgpu 2026-11-26, ff12_nwater.c): the water surface program's per-vertex maths (unit 76c395f2, VU 30 + i
+   the vertex's wave data: x height, z w texture offsets) on the GPU. VtxN as: a_pos x z the grid position, y the height,
+   a_st x y the offsets (raw), a_col x y the grid row / column. Uniforms (BeWater): u_wc VF10 (the colour, alpha) (BeWater.w[0], the grid,
+   is applied on the GS side), u_w1 (VF16 y = the y floor, VF19 y = the height scale, VF11 x = brightness / height, VF11 y = offset scale),
+   u_w2 (brightness max, min, colour max, min), u_w3 the screen ST (VF26 xy offset, VF27 xy scale) or the grid's own
+   UV (u0, v0, u step a row, v step a column), u_w4 the clip box (VF01 xyz) and w 1 = screen ST. Out in window
+   coordinates with W 1 (as the GS path: colour, S T and Z screen-linear, Q 1); a vertex outside the box (ADC) or
+   behind the eye gets the clip distance -1e9 (Z: the tag's XYZF2 takes FTOI4's word >> 4, i.e. floor(z / w)): its triangles are not drawn (the program's rule; the GL form clips them
+   at the far plane instead). The same outputs as vs_native (its fragment programs are used) */
+#define VS_WATER_BODY(F2, F3, F4) \
+    "  float h = a_pos.y;\n" \
+    "  float x = a_pos.x, z = a_pos.z;\n" \
+    "  float y = max(u_w1.x, u_w1.y * h);\n" \
+    "  float b = max(min(1.0 + h * u_w1.z, u_w2.x), u_w2.y);\n" \
+    "  " F3 " rgb = max(min(u_wc.xyz * b, u_w2.z), u_w2.w);\n" \
+    "  v_col = " F4 "(floor(clamp(rgb, 0.0, 255.0)), u_wc.w) + 1.0 / 32.0;\n" \
+    "  " F4 " p = u_m0 * x + u_m1 * y + u_m2 * z + u_m3;\n" \
+    "  float iw = p.w > 0.0 ? 1.0 / p.w : 0.0;\n" \
+    "  " F3 " sv = p.xyz * iw;\n" \
+    "  bool vin = p.w > 0.0 && sv.x >= 0.0 && sv.y >= 0.0 && sv.z >= 0.0 && sv.x <= u_w4.x && sv.y <= u_w4.y && sv.z <= u_w4.z;\n" \
+    "  " F2 " st = u_w4.w > 0.5 ? (sv.xy - u_w3.xy) * u_w3.zw : u_w3.xy + a_col.xy * u_w3.zw;\n" \
+    "  st += a_st.xy * u_w1.w;\n" \
+    "  v_stq = " F3 "(st, 1.0);\n" \
+    "  float xh = sv.x + u_xf.z - u_xf.x, yh = sv.y + u_xf.z - u_xf.y;\n" \
+    "  if (!vin) { xh = 0.0; yh = 0.0; }\n"
+static const char *const vs_water_src __attribute__((unused)) =
+    "attribute vec4 a_pos;\n"
+    "attribute vec4 a_col;\n"
+    "attribute vec3 a_st;\n"
+    "uniform vec2 u_scale;\n"
+    "uniform vec4 u_m0, u_m1, u_m2, u_m3, u_xf, u_wc, u_w1, u_w2, u_w3, u_w4;\n"
+    "varying vec4 v_col;\n"
+    "varying vec3 v_stq;\n"
+    "varying vec2 v_fog;\n"
+    "void main() {\n"
+    VS_WATER_BODY("vec2", "vec3", "vec4")
+    "  v_fog = vec2(255.0, 1.0);\n"
+    "  gl_Position = vec4(xh * u_scale.x - 1.0, yh * u_scale.y - 1.0, vin ? floor(sv.z) * u_xf.w * 2.0 - 1.0 : 2.0, 1.0);\n"
+    "}\n";
+static const char *const vs_water_gxm __attribute__((unused)) =
+    "void main(float4 a_pos, float4 a_col, float3 a_st, uniform float2 u_scale, uniform float4 u_m0, uniform float4 u_m1,\n"
+    "          uniform float4 u_m2, uniform float4 u_m3, uniform float4 u_xf, uniform float4 u_wc,\n"
+    "          uniform float4 u_w1, uniform float4 u_w2, uniform float4 u_w3, uniform float4 u_w4,\n"
+    "          float4 out v_position : POSITION, float4 out v_col : TEXCOORD0, float3 out v_stq : TEXCOORD1,\n"
+    "          float3 out v_pix : TEXCOORD2, float out v_fog : TEXCOORD5, float out v_clip : CLP0) {\n"
+    VS_WATER_BODY("float2", "float3", "float4")
+    "  v_pix = float3(xh, yh, 1.0);\n"
+    "  v_fog = 255.0;\n"
+    "  v_clip = vin ? 1.0 : -1.0e9;\n"
+    "  v_position = float4(xh * u_scale.x - 1.0, yh * u_scale.y - 1.0, floor(sv.z) * u_xf.w * 2.0 - 1.0, 1.0);\n"
+    "}\n";
+
 /* render mode 2's vertex shader (BeNative2): the transform, the lighting (two 4-direction light matrices, 6 light
    colours and an ambient, times the vertex colour, clamped, by a flag at least the vertex colour) - the strip loop's
    maths in float; S T 1 (the GS's S / Q, T / Q with Q = 1 / w) */

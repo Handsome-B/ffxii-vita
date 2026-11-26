@@ -22,11 +22,14 @@
 #define FF12_E4REC_H
 #include <stdint.h>
 #include "ff12_gs.h"
+#include "ff12_gpu_be.h"
 
 extern int ff12_e4rec;                             /* --e4rec N (pack_main.c; -1: FF12_E4REC / FF12_DEF_E4REC) */
 int ff12_e4rec_on(void);                           /* the mode (0 off) */
 
-enum { E4R_AD = 1, E4R_STRIP = 2, E4R_STRIPT = 3 };   /* STRIPT (water 2026-11-04, --v1rec): a strip with ST per vertex */
+enum { E4R_AD = 1, E4R_STRIP = 2, E4R_STRIPT = 3, E4R_WATER = 4 };   /* STRIPT (water 2026-11-04, --v1rec): a strip with
+                                                      ST per vertex; WATER (--wgpu 1, ff12_nwater.c): a water surface call
+                                                      for the GPU (E4RWater, then rows x cols vertices of 4 words) */
 typedef struct { uint32_t nb, nitem, gsp, pad; } E4RHdr;                 /* nb: the whole record, 16-byte aligned */
 typedef struct { uint16_t type, n; uint32_t prim, adc, pad; } E4RItem;   /* AD: n (reg, value) pairs of 8 + 8 bytes;
                                                                             STRIP: n vertices (E4RVtx); prim the
@@ -36,6 +39,9 @@ typedef struct { uint32_t xy, z, rgba, fl; } E4RVtx;   /* X | Y << 16 (12.4, bef
                                                           fl: bit 0 ADC, bit 1 XYZF2 (Z 24 bits, FOG in bits 8..15) */
 typedef struct { uint32_t xy, z, rgba, fl; float s, t, q; uint32_t pad; } E4RVtxT;   /* STRIPT: as E4RVtx, and S T Q as the
                                                           vertex's last PACKED ST wrote them (Q: its third word) */
+
+typedef struct { BeNative u; BeWater w; uint16_t rows, cols; uint32_t pad[3]; } E4RWater;   /* (WATER: the item's
+                                                      prim is the strips' tag PRIM; u: the transform, w: vs_water's) */
 
 /* --v1rec N (water 2026-11-04; FF12_DEF_V1REC, host FF12_V1REC): the XGKICKs of chosen translated VU1 programs taken as
    E4 records (above) instead of GIF packets when they have the record's shape (A+D state without kicks / transfers /

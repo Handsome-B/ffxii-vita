@@ -5034,6 +5034,24 @@ void gs_e4_rec(const void *rec)
             for (int j = 0; j < x->n; j++) reg_write((int)pr[2 * j], pr[2 * j + 1]);
             continue;
         }
+        if (x->type == E4R_WATER) {                /* --wgpu 1: a water surface call for the GPU (ff12_nwater.c) */
+            const E4RWater *wr = (const E4RWater *)p;
+            const int rows = wr->rows, cols = wr->cols;
+            p += sizeof *wr + 16u * (size_t)rows * (size_t)cols;
+            if (e4g_ns) e4g_draw();
+            uint64_t prim = x->prim;
+            int ctxt = (gs_regs.prmodecont & 1) ? (int)((prim >> 9) & 1) : (int)((gs_regs.prmode >> 9) & 1);
+            uint32_t type = (uint32_t)prim & 7;
+            uint32_t attr = (gs_regs.prmodecont & 1) ? (uint32_t)prim : (((uint32_t)gs_regs.prmode & ~7u) | type);
+            gs_regs.prim = prim;
+            vn = 0;
+            if (ff12_gpu_on && ff12_gpu_water_ok() && rows >= 2 && cols >= 2) {
+                PZ_SCOPE(gsdraw);
+                ff12_gpu_water(attr | type, ctxt, &wr->u, &wr->w, (const uint32_t *)(wr + 1), rows, cols);
+                gs_stats[0] += (uint64_t)(2 * (rows - 1) * (cols - 1));
+            }
+            continue;
+        }
         const E4RVtx *vx = (const E4RVtx *)p;
         const E4RVtxT *vt = x->type == E4R_STRIPT ? (const E4RVtxT *)p : NULL;   /* (--v1rec: S T Q a vertex) */
         int nv = x->n;
