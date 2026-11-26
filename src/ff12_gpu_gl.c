@@ -666,6 +666,8 @@ void be_stats(void)
     if (tf4_n[0]) LOG("GPU GL --tf4 %d: filtered draws with a wrapping axis %llu: clamped (no wrap proven) %llu, range unknown %llu, two periods %llu\n",
                       ff12_tf4_on(), (unsigned long long)tf4_n[0], (unsigned long long)tf4_n[1], (unsigned long long)tf4_n[2],
                       (unsigned long long)tf4_n[3]);
+    if (tf4_ee[0]) LOG("UI6 U1: --tf4 ranges with the early stop %llu, stopped early %llu, triangles not walked %llu of %llu\n",
+                       (unsigned long long)tf4_ee[0], (unsigned long long)tf4_ee[1], (unsigned long long)tf4_ee[2], (unsigned long long)tf4_ee[3]);
     if (tf4_gpt) LOG("GPU GL --tf4: atlas batches given a P8 view per row (2..4 rows from the vertices) %llu\n", (unsigned long long)tf4_gpt);
 }
 

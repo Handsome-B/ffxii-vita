@@ -4533,6 +4533,8 @@ static uint32_t texel_rgba(int psm, uint32_t tbp, uint32_t tbw, int x, int y, ui
     return c;
 }
 
+static uint64_t cnt_u6[8];                         /* (--ui6: [0] U2 lookups without the pool, [1] of them named after all - lazyrd) */
+int ff12_ui6_on(void);
 static uint64_t ctag_acc;
 static void acc_tag(int p) { MK_SYNC(); ctag_acc = tag_mix(ctag_acc, page_tag[p]); }
 static uint64_t tex_ctag(uint32_t tbp, uint32_t tbw, int psm, int tw, int th)
@@ -4770,7 +4772,8 @@ static BeTex *tex_get_(uint64_t t0, uint64_t texa, int *tw_out, int *th_out);
    copy the first one returned, unchecked (stale pages possible: a visual check / speed bound only) */
 uint64_t ff12_tgskip;
 static uint64_t tg_cp[8];                          /* (--bt: tex_get's checkpoints, this call) */
-uint64_t tg_sub[4], tg_subn[4];                    /* (--bt, fontx: in the pending-transfer step: fc2 signatures, texsnap,
+uint64_t tg_sub[4], tg_subn[4], tg5_sub[8];       /* (tg5_sub, ui6 S0: CP5..6 - ctag, ctag loop, pick, cid, pool_find, miss log, flush, pending rect) */
+                                        /* (--bt, fontx: in the pending-transfer step: fc2 signatures, texsnap,
                                                       gs_mem_need (us; n: its bytes swizzled), --fcname names) */
 #define TG_CP(k) do { if (ff12_bt_in) tg_cp[k] = ff12_bt_now(); } while (0)
 static BeTex *tex_get(uint64_t t0, uint64_t texa, int *tw_out, int *th_out)
@@ -5039,7 +5042,10 @@ static BeTex *tex_get_full_(uint64_t t0, uint64_t texa, int *tw_out, int *th_out
     }
     TG_CP(5);
     uint64_t ct;
+    uint64_t t5 = ff12_bt_in ? ff12_bt_now() : 0;  /* (--bt, ui6 S0: CP5..6's parts, tg5_sub) */
+    #define TG5(k) do { if (ff12_bt_in) { uint64_t t_ = ff12_bt_now(); tg5_sub[k] += t_ - t5; t5 = t_; } } while (0)
     { GZ_SCOPE(tg_ctag); ct = tex_ctag(tbp, tbw, psm, tw, th); }
+    TG5(0);
     for (int j = 0; j < ncand; j++) {              /* a copy decoded from what memory holds now */
         Tex *c = &texs[cand[j]];
         if (c->ctag != ct) continue;
@@ -5050,6 +5056,7 @@ static BeTex *tex_get_full_(uint64_t t0, uint64_t texa, int *tw_out, int *th_out
     }
     /* decoded anew: into a copy of its own while there are few (memory may hold one of them again), else over the
        oldest copy, the pages that changed */
+    TG5(1);
     if (ndup < 4) e = NULL;
     else {
         for (int j = 0; j < ncand; j++) {
@@ -5058,9 +5065,17 @@ static BeTex *tex_get_full_(uint64_t t0, uint64_t texa, int *tw_out, int *th_out
         }
     }
     uint64_t cid = 0;
-    if (texpool_on()) {                            /* --texpool: a pooled texture with this content */
+    /* --ui6 bit 1 (U2): a lookup of part of a texture with a copy of its own that the page-wise decode below brings up to
+       date (the font atlas, every frame): no pool lookup - its content name walks every block of the whole texture,
+       and a pooled copy of that content would give the same texels where the batch samples */
+    const int u2_nopool = (ff12_ui6_on() & 2) && part && e && aligned && e->tex && tex_owned(e);
+    if (u2_nopool) cnt_u6[0]++;
+    if (texpool_on() && !u2_nopool) {              /* --texpool: a pooled texture with this content */
+        TG5(2);
         { GZ_SCOPE(tg_cid); cid = tex_cid(tbp, tbw, psm, tw, th, kta); }
+        TG5(3);
         int i = pool_find(cid, clutted, tw, th);
+        TG5(4);
         if (i >= 0) {
             if (!e) {
                 if (ntex < MAX_TEX) e = &texs[ntex++];
@@ -5098,9 +5113,14 @@ static BeTex *tex_get_full_(uint64_t t0, uint64_t texa, int *tw_out, int *th_out
             seen[cid & 4095] = cid;
         }
     }
+    TG5(5);
     ff12_gpu_flush();                              /* the texture object changes: queued draws first */
+    TG5(6);
     int lst = 0;
     const uint8_t *lin = (psm == T8 || psm == T4 || psm == CT32) ? gs_pending_rect(tbp, tbw, psm, tw, th, &lst) : NULL;
+    TG5(7);
+    #undef TG5
+    if (lin && u2_nopool && texpool_on()) { cid = tex_cid(tbp, tbw, psm, tw, th, kta); cnt_u6[1]++; }   /* (--ui6 bit 1: its name after all) */
     if (lin) {                                     /* --lazyrd: decoded from the transfer, nothing swizzled */
         cnt_texdec++; px_texdec += (uint64_t)tw * th; cnt_texlin++; tl_how = "lazyrd";
         GSP_ADD(texdec, 1); GSP_ADD(texdec_px, (uint64_t)tw * th);
@@ -7982,6 +8002,14 @@ int ff12_gpu_texfilt_on(void)
 /* --tf4 N (host FF12_TF4=N; tf4tap): bits in ff12_tf4.h (1: REPEAT / REGION_REPEAT axes proven not to wrap clamped,
    the sampler's bilinear instead of the 4 taps); both back-ends apply it (GL: the same taps, exact) */
 int ff12_tf4 = -1;
+/* --ui6 N (lane UI6, 2026-11-26; default 0, host FF12_UI6): the UI's remaining GS-side cost, exact cuts. Bit 0 (U1):
+   --tf4's period proof stops walking a draw's triangles once its range already spans two periods (ff12_tf4.h) */
+int ff12_ui6 = -1;
+int ff12_ui6_on(void)
+{
+    if (ff12_ui6 < 0) { const char *e = getenv("FF12_UI6"); ff12_ui6 = e ? atoi(e) : 0; if (ff12_ui6) LOG("UI6: --ui6 %d\n", ff12_ui6); }
+    return ff12_ui6;
+}
 int ff12_tf4_on(void)
 {
     if (ff12_tf4 < 0) { const char *e = getenv("FF12_TF4"); ff12_tf4 = e ? atoi(e) : FF12_DEF_TF4; }
@@ -15018,6 +15046,9 @@ void ff12_gpu_stats(void)
             (unsigned long long)cnt_pool_reuse, (unsigned long long)cnt_pool_evict, (unsigned long long)cnt_pool_nomem, (unsigned long long)cnt_pool_name, (unsigned long long)cnt_cid_hit,
             (unsigned long long)cnt_cid_miss,
             (unsigned long long)(by_hash_skipped >> 10));
+    if (ff12_ui6 > 0)
+        LOG("UI6 f%llu: U2 part lookups without the pool %llu (named after all %llu)\n", (unsigned long long)hle_frame,
+            (unsigned long long)cnt_u6[0], (unsigned long long)cnt_u6[1]);
     bc_report();                                   /* (--bigcen) */
     if (b5b_bigsame > 0)
         LOG("GPU --bigsame: whole direct updates named by their data %llu, held already %llu, found pooled %llu\n",

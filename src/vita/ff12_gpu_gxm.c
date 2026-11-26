@@ -4829,6 +4829,7 @@ static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint1
         if (why == 1 && d != &tf4d) d = tf4_sub(d, &tf4d);   /* (--tf4 2: a REGION_REPEAT tile as a texture the sampler wraps) */
         if (gs && why == 9) d = tf4_glyph(d, (const Vtx *)v, idx, n, &tf4d);
     }
+    ff12_bt_mark(BT_D_TF4);
     const SceGxmTexture *tx = &dummy_tex;
     SceGxmTexture txr;                             /* (--hrep's copy) */
     if (ff12_gpu_scshare >= 2 && sq_take(d, r, v, vbytes, idx, n, u, placed)) return;   /* (--scshare 2: queued) */
@@ -5156,6 +5157,7 @@ static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint1
                 cnt_tvm[1]++;
             }
         }
+        ff12_bt_mark(BT_D_TVM);
         if (fl == 1 && tx != &dummy_tex) {
             if (tx != &txr) { txr = *tx; tx = &txr; }
             sceGxmTextureSetMinFilter(&txr, SCE_GXM_TEXTURE_FILTER_LINEAR);
@@ -5203,6 +5205,7 @@ static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint1
         }
     tvm_done:;
     }
+    ff12_bt_mark(BT_D_TXS);
     SceGxmFragmentProgram *ptfp = NULL;            /* (--ptlayer 1: the lean program; NULL: drawn as before) */
     int pttex = -1;
     if (__builtin_expect(ff12_pt_cur && ff12_ptlayer == 1, 0) && native == 5 && !op && !rd && !d->pass2 && !d->date &&
@@ -6185,6 +6188,8 @@ void be_stats(void)
     if (tf4_n[0]) LOG("GPU sceGxm --tf4 %d: filtered draws with a wrapping axis %llu: clamped (no wrap proven) %llu, range unknown %llu, two periods %llu\n",
                       ff12_tf4_on(), (unsigned long long)tf4_n[0], (unsigned long long)tf4_n[1], (unsigned long long)tf4_n[2],
                       (unsigned long long)tf4_n[3]);
+    if (tf4_ee[0]) LOG("UI6 U1: --tf4 ranges with the early stop %llu, stopped early %llu, triangles not walked %llu of %llu\n",
+                       (unsigned long long)tf4_ee[0], (unsigned long long)tf4_ee[1], (unsigned long long)tf4_ee[2], (unsigned long long)tf4_ee[3]);
     if (tf4_gpt) LOG("GPU sceGxm --tf4: atlas batches given a P8 view per row (2..4 rows from the vertices) %llu\n", (unsigned long long)tf4_gpt);
     if (ff12_tvmemo > 0) LOG("GPU sceGxm --tvmemo: filtered views by the memo %llu, made %llu\n", (unsigned long long)cnt_tvm[0], (unsigned long long)cnt_tvm[1]);
     if (ff12_tf4sc > 0) LOG("GPU sceGxm --tf4sc: REGION_REPEAT tiles kept %llu, made %llu\n", (unsigned long long)cnt_tsc[0], (unsigned long long)cnt_tsc[1]);

@@ -209,6 +209,12 @@ void ff12_bt_report(void)
             (unsigned long long)tg_sub[1], (unsigned long long)tg_sub[2], (unsigned long long)tg_subn[2],
             (unsigned long long)tg_sub[3]);
         memset(tg_sub, 0, sizeof tg_sub); memset(tg_subn, 0, sizeof tg_subn);
+        extern uint64_t tg5_sub[8];               /* (ui6 S0: CP5..6's parts) */
+        LOG("BT f%llu cp5-6 parts (us): ctag %llu, ctag loop %llu, pick %llu, cid %llu, pool_find %llu, miss log %llu, flush %llu, pending rect %llu\n",
+            (unsigned long long)hle_frame, (unsigned long long)tg5_sub[0], (unsigned long long)tg5_sub[1], (unsigned long long)tg5_sub[2],
+            (unsigned long long)tg5_sub[3], (unsigned long long)tg5_sub[4], (unsigned long long)tg5_sub[5], (unsigned long long)tg5_sub[6],
+            (unsigned long long)tg5_sub[7]);
+        memset(tg5_sub, 0, sizeof tg5_sub);
     }
     if (bt_sl_n) {
         LOG("BT f%llu slow texture lookups (>= 50 us): %llu, %llu us\n", (unsigned long long)hle_frame,
@@ -220,7 +226,7 @@ void ff12_bt_report(void)
     }
     static const char *nm[BT_N] = {"head", "rt", "zb", "tex", "state", "be", "mark", "b2fast", "d_entry", "d_scene",
                                    "d_prog", "d_texf", "d_setup", "d_uni", "d_draw", "d_p2", "d_tail", "cal", "texa", "texrt", "texget", "texp", "d_sc1", "d_sc2", "d_arena",
-                                   "d_cb", "d_cchar", "d_eb", "d_end", "d_ret", "d_out", "d_mscomp", "d_mswr"};
+                                   "d_cb", "d_cchar", "d_eb", "d_end", "d_ret", "d_out", "d_mscomp", "d_mswr", "d_tf4", "d_tvm", "d_txs"};
     static const char *cn[BT_NCLS] = {"gs", "hud", "char", "nat", "gs/b2", "hud/b2", "char/b2", "nat/b2"};
     if (ff12_bt <= 0) return;
     for (int c = 0; c < BT_NCLS; c++) {

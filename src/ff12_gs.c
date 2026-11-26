@@ -3919,6 +3919,10 @@ uint64_t gs_xyz_cur;
 uint32_t gs_z_cur;
 
 uint32_t gs_key_ver;                               /* bumped by writes of the registers in the GPU's batch key */
+/* --ui6 bit 2 (U3): TEX1 writes bump gs_key_ver only for a new value, as --keyver does for the key's other registers
+   (every UI sprite record re-sends TEX1 with the value it had: each made ff12_gpu.c's key cache rebuild the key); the
+   key reads TEX1's value only. Checked by --keyver 2 (KEYVER MISMATCH) */
+static int u6_kv = -1;
 static void reg_write(int reg, uint64_t v)
 {
     GsRegs *r = &gs_regs;
@@ -3980,7 +3984,10 @@ static void reg_write(int reg, uint64_t v)
         r->tex0[reg - 6] = v; dl_clut(v); clut_load(v); break;
     case 0x08: case 0x09: r->clamp[reg - 8] = v; break;
     case 0x0a: r->fog = v >> 56; if (ff12_fog > 0) gs_key_ver++; break;   /* (--fog: FOG, FOGCOL in an FGE draw's key) */
-    case 0x14: case 0x15: r->tex1[reg - 0x14] = v; if (ff12_texfilt > 0) gs_key_ver++; break;   /* (--texfilt: in the key) */
+    case 0x14: case 0x15:                            /* (--texfilt: in the key; --ui6 bit 2: as --keyver, a new value only) */
+        if (__builtin_expect(u6_kv < 0, 0)) { extern int ff12_ui6_on(void); u6_kv = ff12_ui6_on(); }
+        if (ff12_texfilt > 0 && (!(u6_kv & 4) || r->tex1[reg - 0x14] != v)) gs_key_ver++;
+        r->tex1[reg - 0x14] = v; break;
     case 0x16: case 0x17: {                          /* TEX2: the TEX0 fields PSM, CBP, CPSM, CSM, CSA, CLD */
         uint64_t m = 0xFFFFFFE0000FFFFFull & ~(63ull << 14);
         m = (63ull << 20) | (0x3FFFull << 37) | (15ull << 51) | (1ull << 55) | (31ull << 56) | (7ull << 61);

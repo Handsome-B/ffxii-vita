@@ -23,7 +23,10 @@
 
 extern int ff12_tf4;
 int ff12_tf4_on(void);                              /* (ff12_gpu.c) */
+int ff12_ui6_on(void);                              /* (ff12_gpu.c: --ui6 N, lane UI6's bits) */
+static uint64_t tf4_ee[4];                          /* (--ui6 bit 0: ranges walked, cut early, triangles not walked, triangles of the ranges) */
 
+#define TF4_EPS_ (1.0f / 64.0f)                     /* (= TF4_EPS, below) */
 typedef struct { float x, y, b[3]; } Tf4P;          /* a polygon corner: window position, barycentrics of the triangle */
 
 /* clip a convex polygon (n corners) to the half-plane sgn * (coord - c) >= 0 (coord: x when ax 0, y when 1) */
@@ -47,7 +50,23 @@ static int tf4_clip(Tf4P *o, const Tf4P *p, int n, int ax, float c, float sgn)
 
 /* the texel coordinates the draw's pixels sample (before the wrap): r = u0 u1 v0 v1. 0: not known (a vertex at w <= 0
    or q <= 0, nothing inside, too many triangles) */
+/* --ui6 bit 0 (ui6 U1): the walk stops as soon as the range so far spans more than a period plus a texel on a wrapping
+   axis (ee: bit 0 s, bit 1 t; P0 / P1 their periods): the whole range contains it, so tf4_axis says two periods for the
+   whole as well - returned as 2 (the caller's answer is the same: d unchanged). The margin (one texel and a relative
+   1e-6) is far beyond the float rounding of tf4_axis's bounds */
+static int tf4_range_(const BeDraw *d, int rw, int rh, const Vtx *v, const uint16_t *idx, int n, float r[4], int ee, float P0, float P1);
 static int tf4_range(const BeDraw *d, int rw, int rh, const Vtx *v, const uint16_t *idx, int n, float r[4])
+{
+    return tf4_range_(d, rw, rh, v, idx, n, r, 0, 0.0f, 0.0f);
+}
+static int tf4_span_out(float a, float b, float P)  /* 1: [a - 0.5 + EPS, b + 0.5 - EPS] holds a period boundary m P well inside */
+{
+    const double lo = (double)a - 0.5 + (double)TF4_EPS_, hi = (double)b + 0.5 - (double)TF4_EPS_;
+    const double dl = 1e-3 * (1.0 + fabs(lo) + fabs(hi));   /* (far beyond tf4_axis's float rounding) */
+    const double m = ceil((lo + dl) / (double)P);
+    return m * (double)P < hi - dl;
+}
+static int tf4_range_(const BeDraw *d, int rw, int rh, const Vtx *v, const uint16_t *idx, int n, float r[4], int ee, float P0, float P1)
 {
     if (rw <= 0 || n < 3 || n > 3 * 512) return 0;
     float x0 = (float)(d->sx > 0 ? d->sx : 0) + 0.5f, y0 = (float)(d->sy > 0 ? d->sy : 0) + 0.5f;
@@ -103,6 +122,10 @@ static int tf4_range(const BeDraw *d, int rw, int rh, const Vtx *v, const uint16
             if (vv > r[3]) r[3] = vv;
             any = 1;
         }
+        if (ee && any && (((ee & 1) && tf4_span_out(r[0], r[1], P0)) || ((ee & 2) && tf4_span_out(r[2], r[3], P1)))) {
+            tf4_ee[1]++; tf4_ee[2] += (uint64_t)((n - i - 3) / 3);
+            return 2;
+        }
     }
     return any;
 }
@@ -132,7 +155,17 @@ static const BeDraw *tf4_fold(const BeDraw *d, int rw, int rh, const Vtx *v, con
     if (ws != 0 && ws != 3 && wt != 0 && wt != 3) return d;
     tf4_n[0]++;
     float r[4];
-    if (!tf4_range(d, rw, rh, v, idx, n, r)) { tf4_n[2]++; return d; }
+    int ee = 0;
+    float P0 = 0.0f, P1 = 0.0f;
+    if (ff12_ui6_on() & 1) {                       /* (--ui6 bit 0: the periods tf4_axis will use) */
+        if (ws == 0 || ws == 3) { P0 = ws == 0 ? d->tsize[0] : d->clampr[0] + 1.0f; if (P0 >= 1.0f) ee |= 1; }
+        if (wt == 0 || wt == 3) { P1 = wt == 0 ? d->tsize[1] : d->clampr[2] + 1.0f; if (P1 >= 1.0f) ee |= 2; }
+        tf4_ee[0]++;
+    }
+    const int rk = tf4_range_(d, rw, rh, v, idx, n, r, ee, P0, P1);
+    if (ee) tf4_ee[3] += (uint64_t)(n / 3);
+    if (rk == 2) { tf4_n[3]++; return d; }         /* (--ui6 bit 0: two periods already) */
+    if (!rk) { tf4_n[2]++; return d; }
     int nws = ws, nwt = wt;
     float cl[4] = {d->clampr[0], d->clampr[1], d->clampr[2], d->clampr[3]}, ox = 0.0f, oy = 0.0f;
     if ((ws == 0 || ws == 3) &&
