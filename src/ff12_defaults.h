@@ -392,7 +392,11 @@
 /* --v1rec N (water 2026-11-04; ff12_e4rec.h): the water's translated programs' kicks as E4 records (GS side: no GIF walk);
    bits 1 surface, 2 ripples; exact */
 #define FF12_DEF_V1REC        0
+#ifdef HLE_VITA
+#define FF12_DEF_WGPU         3   /* --wgpu (2026-11-26, user asked for the Firemane waves back): GPU waves + off-screen cull; looks like the original; g9 fight -0.59 pt vs flat (original -2.76) */
+#else
 #define FF12_DEF_WGPU         0   /* --wgpu (wgpu 2026-11-26, ff12_nwater.c; not exact, effects rule): 1 the water surface's waves on the GPU (vs_water) */
+#endif
 #define FF12_DEF_WDIRECT      0   /* --wdirect (water, ff12_nwater.c; EXPERIMENTAL, host frames wrong: effects after the water missing): the native water surface's strips as render mode 1 native calls */
 #ifdef HLE_VITA                    /* user QA 2026-11-10: looks more correct; device g9 fight (with --ncunk 1) 42.6 -> 45.5 % */
 #define FF12_DEF_WFLAT        1
