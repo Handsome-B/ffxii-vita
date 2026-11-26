@@ -3145,7 +3145,7 @@ static int fbl_parse(const BeDraw *d, const BeRt *r, const void *v, size_t vbyte
    unchecked); the layers' RGB one value; the pass drawn as one rectangle over the layers' common box (stacked within
    10 % as fbl_parse's). The picture differs only in the sliver pixels (off the shown rows) and by the merged pass's own
    approximations (--fblean 3: half-resolution taps, <= 3 groups) */
-int ff12_fxg;                                      /* --fxg N (FXG lane switches; default 0) */
+int ff12_fxg = 1;                                    /* --fxg N (FXG lane switches; default 0) */
 static int fbl_parse_box(const BeDraw *d, const BeRt *r, const void *v, size_t vbytes, const uint16_t *idx, int n)
 {
     const Vtx *q = (const Vtx *)v;
