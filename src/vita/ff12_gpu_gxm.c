@@ -836,6 +836,8 @@ int ff12_b4q_arg(const char *a, const char *v)
     if (!strcmp(a, "--ptlayer")) { ff12_ptlayer = atoi(v); return 1; }
     if (!strcmp(a, "--msaamenu")) { ff12_msaamenu = atoi(v); return 1; }   /* (batch 10 MZ1) */
     if (!strcmp(a, "--fblean")) { extern int ff12_fblean; ff12_fblean = atoi(v); return 1; }   /* (batch 10 GL1b) */
+    if (!strcmp(a, "--fxg")) { extern int ff12_fxg; ff12_fxg = atoi(v); return 1; }   /* (FXG) */
+    if (!strcmp(a, "--fbldbg")) { extern int ff12_fbldbg; ff12_fbldbg = atoi(v); return 1; }   /* (FXG, debug) */
     if (!strcmp(a, "--zview")) { extern int ff12_zview; ff12_zview = atoi(v); return 1; }   /* (batch 13 GP2/3) */
     if (!strcmp(a, "--gp4")) { extern int ff12_gp4; ff12_gp4 = atoi(v); return 1; }   /* (batch 13 GP4) */
     if (!strcmp(a, "--gp4dbg")) { extern int ff12_gp4dbg; ff12_gp4dbg = atoi(v); return 1; }   /* (batch 13 GP4) */
@@ -3091,6 +3093,180 @@ static int fbl_parse(const BeDraw *d, const BeRt *r, const void *v, size_t vbyte
     }
     return 1;
 }
+/* --fxg bit 0 (FXG1, effects - not exact): the class draws fbl_parse refuses because the game's clipping made slivers.
+   g9's zoom glow comes as L layers, each a full-target rectangle the GS clipped at the scissor's edge: two big triangles
+   plus 1-2 slivers (<= ~2 px across, at y ~448-450 / -1, outside the shown rows) whose texture coordinates are clamped at
+   the copy's edge, and the layer's vertices duplicated (no index shared between its triangles). fbl_parse then sees a
+   new map at each sliver (or a vertex off the map) and draws the class as before (a full-resolution copy + L layers
+   through the GS shader). Here a layer is the run of triangles with one vertex alpha sharing a vertex position with the
+   run; its map is that of its largest triangle (every vertex of its triangles >= 3 px across within 0.3 texel, slivers
+   unchecked); the layers' RGB one value; the pass drawn as one rectangle over the layers' common box (stacked within
+   10 % as fbl_parse's). The picture differs only in the sliver pixels (off the shown rows) and by the merged pass's own
+   approximations (--fblean 3: half-resolution taps, <= 3 groups) */
+int ff12_fxg;                                      /* --fxg N (FXG lane switches; default 0) */
+static int fbl_parse_box(const BeDraw *d, const BeRt *r, const void *v, size_t vbytes, const uint16_t *idx, int n)
+{
+    const Vtx *q = (const Vtx *)v;
+    int nv = idx ? (int)(vbytes / sizeof(Vtx)) : n;
+    if (n % 3 || n < 6 || n > 3 * FBL_T * FBL_L) return 0;
+    if (d->beq != BE_ADD || d->bsrc != BF_SRC_ALPHA || d->bdst != BF_INV_SRC_ALPHA || d->mode[0] != 0.0f ||
+        (d->mode[1] > 0.5f && d->toff[2] >= 0.0f) || d->atest[0] != 0.0f || d->fog || d->palon != 0.0f ||
+        (d->cmask & 7) != 7) return 0;
+    const int fst = d->mode[2] > 0.5f;
+    const float at = d->mode[1] > 0.5f ? (-d->toff[2] - 1.0f) / 128.0f : 1.0f;
+    const int T = n / 3;
+    int L = 0, lt0[FBL_L + 1], big[FBL_L];
+    float bigA[FBL_L], sumA[FBL_L], A[FBL_L], bx0[FBL_L], by0[FBL_L], bx1[FBL_L], by1[FBL_L];
+    const Vtx *c0 = NULL;
+    for (int t = 0; t < T; t++) {
+        const Vtx *p[3];
+        for (int c = 0; c < 3; c++) {
+            int i = idx ? idx[3 * t + c] : 3 * t + c;
+            if (i >= nv) return 0;
+            p[c] = &q[i];
+            if (!fst && !(p[c]->q > 0.0f)) return 0;
+            if (!c0) c0 = p[c];
+            for (int k = 0; k < 3; k++) if (abs((int)p[c]->c[k] - (int)c0->c[k]) > 2) return 0;   /* (RGB one value) */
+        }
+        if (p[1]->c[3] != p[0]->c[3] || p[2]->c[3] != p[0]->c[3]) return 0;   /* (alpha one value a layer) */
+        int same = 0;
+        if (L && p[0]->c[3] == (uint8_t)A[L - 1])
+            for (int u = lt0[L - 1]; u < t && !same; u++)
+                for (int c = 0; c < 3 && !same; c++) {
+                    const Vtx *w = &q[idx ? idx[3 * u + c] : 3 * u + c];
+                    for (int k = 0; k < 3; k++) if (w->x == p[k]->x && w->y == p[k]->y) { same = 1; break; }
+                }
+        float ar = 0.5f * fabsf((p[1]->x - p[0]->x) * (p[2]->y - p[0]->y) - (p[2]->x - p[0]->x) * (p[1]->y - p[0]->y));
+        if (same) {                                /* (a layer's triangles tile its box: one that would overlap them - the
+                                                      next layer with the same alpha and a shared corner - starts one) */
+            float x0 = bx0[L - 1], y0 = by0[L - 1], x1 = bx1[L - 1], y1 = by1[L - 1];
+            for (int c = 0; c < 3; c++) {
+                if (p[c]->x < x0) x0 = p[c]->x;
+                if (p[c]->x > x1) x1 = p[c]->x;
+                if (p[c]->y < y0) y0 = p[c]->y;
+                if (p[c]->y > y1) y1 = p[c]->y;
+            }
+            if (sumA[L - 1] + ar > 1.02f * (x1 - x0) * (y1 - y0) + 4.0f) same = 0;
+        }
+        if (!same) {
+            if (L == FBL_L) return 0;
+            lt0[L] = t; A[L] = p[0]->c[3]; big[L] = t; bigA[L] = -1.0f; sumA[L] = 0.0f;
+            bx0[L] = by0[L] = 1e9f; bx1[L] = by1[L] = -1e9f;
+            L++;
+        }
+        sumA[L - 1] += ar;
+        if (ar > bigA[L - 1]) { bigA[L - 1] = ar; big[L - 1] = t; }
+        for (int c = 0; c < 3; c++) {
+            if (p[c]->x < bx0[L - 1]) bx0[L - 1] = p[c]->x;
+            if (p[c]->x > bx1[L - 1]) bx1[L - 1] = p[c]->x;
+            if (p[c]->y < by0[L - 1]) by0[L - 1] = p[c]->y;
+            if (p[c]->y > by1[L - 1]) by1[L - 1] = p[c]->y;
+        }
+    }
+    lt0[L] = T;
+    if (L > 8 && fbl_mode_want != 3) return 0;
+    float m[FBL_L][4];
+    float u0 = -1e9f, v0 = -1e9f, u1 = 1e9f, v1 = 1e9f, gw = 0.0f, gh = 0.0f;
+    for (int l = 0; l < L; l++) {
+        const Vtx *p[3];
+        float X[3], Y[3];
+        for (int c = 0; c < 3; c++) {
+            p[c] = &q[idx ? idx[3 * big[l] + c] : 3 * big[l] + c];
+            if (fst) { X[c] = p[c]->s + d->toff[0]; Y[c] = p[c]->t + d->toff[1]; }
+            else { X[c] = p[c]->s / p[c]->q * d->tsize[0] + d->toff[0]; Y[c] = p[c]->t / p[c]->q * d->tsize[1] + d->toff[1]; }
+        }
+        int a = 0, b = 1, e = 0, f = 1;
+        for (int c = 0; c < 3; c++) for (int k = c + 1; k < 3; k++) {
+            if (fabsf(p[k]->x - p[c]->x) > fabsf(p[b]->x - p[a]->x)) { a = c; b = k; }
+            if (fabsf(p[k]->y - p[c]->y) > fabsf(p[f]->y - p[e]->y)) { e = c; f = k; }
+        }
+        if (fabsf(p[b]->x - p[a]->x) < 0.25f * (float)r->w || fabsf(p[f]->y - p[e]->y) < 0.25f * (float)r->h) return 0;
+        float ax = (X[b] - X[a]) / (p[b]->x - p[a]->x), bxx = X[a] - ax * p[a]->x;
+        float ay = (Y[f] - Y[e]) / (p[f]->y - p[e]->y), byy = Y[e] - ay * p[e]->y;
+        m[l][0] = ax; m[l][1] = ay; m[l][2] = bxx; m[l][3] = byy;
+        for (int t = lt0[l]; t < lt0[l + 1]; t++) {   /* (the layer's other big triangles on the same map) */
+            const Vtx *g[3];
+            float x0 = 1e9f, x1 = -1e9f, y0 = 1e9f, y1 = -1e9f;
+            for (int c = 0; c < 3; c++) {
+                g[c] = &q[idx ? idx[3 * t + c] : 3 * t + c];
+                if (g[c]->x < x0) x0 = g[c]->x;
+                if (g[c]->x > x1) x1 = g[c]->x;
+                if (g[c]->y < y0) y0 = g[c]->y;
+                if (g[c]->y > y1) y1 = g[c]->y;
+            }
+            if (x1 - x0 < 3.0f || y1 - y0 < 3.0f) continue;   /* (a sliver) */
+            for (int c = 0; c < 3; c++) {
+                float Xc, Yc;
+                if (fst) { Xc = g[c]->s + d->toff[0]; Yc = g[c]->t + d->toff[1]; }
+                else { Xc = g[c]->s / g[c]->q * d->tsize[0] + d->toff[0]; Yc = g[c]->t / g[c]->q * d->tsize[1] + d->toff[1]; }
+                if (fabsf(ax * g[c]->x + bxx - Xc) > 0.3f || fabsf(ay * g[c]->y + byy - Yc) > 0.3f) return 0;
+            }
+        }
+        float w = bx1[l] - bx0[l], h = by1[l] - by0[l];
+        if (w > gw) gw = w;
+        if (h > gh) gh = h;
+        if (bx0[l] > u0) u0 = bx0[l];              /* (the common box: the layers' intersection) */
+        if (by0[l] > v0) v0 = by0[l];
+        if (bx1[l] < u1) u1 = bx1[l];
+        if (by1[l] < v1) v1 = by1[l];
+    }
+    for (int l = 0; l < L; l++)
+        if (bx1[l] - bx0[l] < 0.9f * gw || by1[l] - by0[l] < 0.9f * gh) return 0;
+    if ((u1 - u0) * (v1 - v0) <= 0.25f * (float)r->w * (float)r->h) return 0;
+    const Vtx *pc = c0;
+    const float cx[6] = {u0, u1, u0, u1, u1, u0}, cy[6] = {v0, v0, v1, v0, v1, v1};
+    for (int k = 0; k < 6; k++) {
+        Vtx o = *pc;
+        o.x = cx[k]; o.y = cy[k];
+        o.c[3] = 255;
+        o.s = o.x; o.t = o.y; o.q = 1.0f; o.w = 1.0f;
+        fbl_q[k] = o;
+    }
+    for (int l = 0; l < L; l++) {
+        float *k = &fbl_k[4 * (l + 1)], *cc = &fbl_c[4 * l];
+        k[0] = m[l][0] / d->tsize[2]; k[1] = m[l][1] / d->tsize[3]; k[2] = m[l][2] / d->tsize[2]; k[3] = m[l][3] / d->tsize[3];
+        cc[0] = cc[1] = cc[2] = 1.0f;
+        float a = A[l] / 128.0f * at;
+        cc[3] = a > 1.0f ? 1.0f : a;
+    }
+    fbl_k[0] = 1.0f / (float)r->w; fbl_k[1] = 1.0f / (float)r->h; fbl_k[2] = 0.0f; fbl_k[3] = 0.0f;
+    fbl_nl = L;
+    fbl_nv = 6;
+    cnt_fblm[7]++;
+    return 1;
+}
+/* --fbldbg N (FXG, DEBUG): the first N class draws fbl_parse refuses, logged with the reason and every vertex (FBLDBG
+   lines), for an offline look at why they do not merge */
+int ff12_fbldbg;
+static void fbl_dump(const BeDraw *d, const BeRt *r, const void *v, size_t vbytes, const uint16_t *idx, int n)
+{
+    uint64_t c0[8];                                /* (the real parse runs after this one: counts restored) */
+    memcpy(c0, cnt_fblm, sizeof c0);
+    int ok = fbl_parse(d, r, v, vbytes, idx, n), why = 0;
+    for (int k = 1; k < 8; k++) if (cnt_fblm[k] != c0[k]) why = k;
+    memcpy(cnt_fblm, c0, sizeof c0);
+    static int nok;
+    if (ok && nok >= 8) return;                    /* (the first 8 merged ones: the header only, why 0) */
+    if (ok) nok++;
+    else ff12_fbldbg--;
+    const Vtx *q = (const Vtx *)v;
+    int nv = idx ? (int)(vbytes / sizeof(Vtx)) : n;
+    LOG("FBLDBG f%llu why %d target %dx%d n %d nv %d idx %d mode %.0f %.0f %.0f %.0f toff %.2f %.2f %.0f %.0f tsize %.0f %.0f %.0f %.0f "
+        "blend %d/%d/%d zb %d depth %d ms %d srt %d\n", (unsigned long long)hle_frame, why, r->w, r->h, n, nv, idx != NULL, (double)d->mode[0],
+        (double)d->mode[1], (double)d->mode[2], (double)d->mode[3], (double)d->toff[0], (double)d->toff[1], (double)d->toff[2],
+        (double)d->toff[3], (double)d->tsize[0], (double)d->tsize[1], (double)d->tsize[2], (double)d->tsize[3], d->beq, d->bsrc,
+        d->bdst, d->zb != NULL, d->depth, s_ms, srt == r);
+    if (ok) return;
+    if (idx) {
+        char b[512], *o = b;
+        for (int i = 0; i < n && i < 96 && o < b + sizeof b - 8; i++) o += sprintf(o, " %u", (unsigned)idx[i]);
+        LOG("FBLDBG idx%s\n", b);
+    }
+    for (int i = 0; i < nv && i < 64; i++)
+        LOG("FBLDBG v%d %.4f %.4f %.6f c %d %d %d %d st %.6f %.6f q %.6f w %.4f\n", i, (double)q[i].x, (double)q[i].y,
+            (double)q[i].z, q[i].c[0], q[i].c[1], q[i].c[2], q[i].c[3], (double)q[i].s, (double)q[i].t, (double)q[i].q,
+            (double)q[i].w);
+}
 /* --fblean 2: the target at half resolution (point samples: texel 2i + 1 of each pair; one kept, bounded) */
 static BeRt *fbl_half, *fbl_hk[2];                 /* (the copy in use; kept per target size, two sizes: a target of another
                                                       size in turn must not free and allocate one per draw) */
@@ -4853,7 +5029,10 @@ static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint1
         if (ff12_fblean == 9) { cnt_fbl[1]++; return; }   /* (--fblean 9: debug bound) */
         if (ff12_fblean == 8 && idx && n > 6) n = 6;   /* (--fblean 8: debug bound - the copy and the first layer only) */
         fbl_mode_want = ff12_fblean == 13 ? 3 : ff12_fblean;
-        if (((ff12_fblean >= 1 && ff12_fblean <= 3) || ff12_fblean == 13) && fbl_parse(d, r, v, vbytes, idx, n)) {   /* (--fblean
+        if (__builtin_expect(ff12_fbldbg > 0, 0) && ((ff12_fblean >= 1 && ff12_fblean <= 3) || ff12_fblean == 13))
+            fbl_dump(d, r, v, vbytes, idx, n);   /* (--fbldbg N, DEBUG: the first N refused draws, vertices) */
+        if (((ff12_fblean >= 1 && ff12_fblean <= 3) || ff12_fblean == 13) &&
+            (fbl_parse(d, r, v, vbytes, idx, n) || ((ff12_fxg & 1) && fbl_parse_box(d, r, v, vbytes, idx, n)))) {   /* (--fblean
                                                       1 / 2 / 3: one pass; 13 DEBUG: 3 without the pass's draw) */
             fbl_mode = ff12_fblean == 13 ? 3 : ff12_fblean;
             if (ff12_fblean >= 2) cp = fbl_half_copy(r);
@@ -6343,9 +6522,9 @@ void be_stats(void)
                          (unsigned long long)cnt_fbl[3], (unsigned long long)cnt_fbl[4]);
     if ((ff12_fblean >= 1 && ff12_fblean <= 3) || ff12_fblean == 13)
         LOG("GPU --fblean %d: merged passes %llu; drawn as before: layers / indices %llu, state %llu, not affine %llu, colour "
-            "varies %llu, box %llu, program %llu\n", ff12_fblean, (unsigned long long)cnt_fblm[0], (unsigned long long)cnt_fblm[1],
+            "varies %llu, box %llu, program %llu; of the refused, merged by --fxg 1's box rule %llu\n", ff12_fblean, (unsigned long long)cnt_fblm[0], (unsigned long long)cnt_fblm[1],
             (unsigned long long)cnt_fblm[2], (unsigned long long)cnt_fblm[3], (unsigned long long)cnt_fblm[4],
-            (unsigned long long)cnt_fblm[5], (unsigned long long)cnt_fblm[6]);
+            (unsigned long long)cnt_fblm[5], (unsigned long long)cnt_fblm[6], (unsigned long long)cnt_fblm[7]);
     if (ff12_gpu_selfcopy) LOG("GPU --selfcopy 1: %llu self copies drawn by the GPU (no wait); --scshare %d (FIGHT1): %llu not made "
                                "(the frame's copy taken); queued %llu, queue flushes %llu (by why %llu %llu %llu %llu %llu %llu %llu %llu)\n", (unsigned long long)cnt_selfgpu,
                                ff12_gpu_scshare, (unsigned long long)cnt_scshare, (unsigned long long)cnt_sq_q, (unsigned long long)cnt_sq_fl,
