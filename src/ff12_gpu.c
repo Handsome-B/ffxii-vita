@@ -8007,7 +8007,7 @@ int ff12_tf4 = -1;
 int ff12_ui6 = -1;
 int ff12_ui6_on(void)
 {
-    if (ff12_ui6 < 0) { const char *e = getenv("FF12_UI6"); ff12_ui6 = e ? atoi(e) : 0; if (ff12_ui6) LOG("UI6: --ui6 %d\n", ff12_ui6); }
+    if (ff12_ui6 < 0) { const char *e = getenv("FF12_UI6"); ff12_ui6 = e ? atoi(e) : FF12_DEF_UI6; if (ff12_ui6) LOG("UI6: --ui6 %d\n", ff12_ui6); }
     return ff12_ui6;
 }
 int ff12_tf4_on(void)
