@@ -2942,7 +2942,7 @@ static uint64_t cnt_fxfb[10];                       /* 0 caught, 1 not a candida
    sc_track (--scshare, both phases). Before, each of those scanned the vertices again, with the divides, out of the
    batch's room: GPU memory the CPU reads uncached (~139 MB/s): a self-sampling puff of golden 16's boss intro was
    scanned four times, its other passes once. Same arithmetic in the same order: the same boxes */
-int ff12_bbvbox;
+int ff12_bbvbox = 1;   /* Vita default 2026-11-27 (lane BB1: exact, g16 intro ~+0.6) */
 static uint32_t vbm_gen;                           /* (draw_any_ entries: a memo of another entry is stale) */
 static struct {
     uint32_t gen; const void *v; size_t vb; const uint16_t *idx; int n;
