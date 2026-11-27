@@ -102,6 +102,8 @@ typedef struct {
              pabe, fba[2], frame[2], zbuf[2], tex1[2], fog, fogcol;
 } B2Regs;
 static B2Regs br;
+int ff12_b2_cullregs(uint64_t prim, uint64_t *xyoff, uint64_t *scissor)   /* (lane W2, --wg2 4: ff12_nwater.c's cull) */
+{ if (!ff12_b2_live) return 0; const int c = (br.prmodecont & 1) ? (int)((prim >> 9) & 1) : (int)((br.prmode >> 9) & 1); *xyoff = br.xyoffset[c]; *scissor = br.scissor[c]; return 1; }
 typedef struct { int active; uint32_t nloop, nreg, flg, regi, eop; uint64_t regs; uint32_t skp, kck; } BGif;   /* skp, kck:
                                                    --vif1fast's walk by tags (tag_skip) */
 static BGif bg[4];

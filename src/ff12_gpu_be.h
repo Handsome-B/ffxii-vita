@@ -242,6 +242,16 @@ int be_native2_ok(void);                           /* the mode-2 vertex shader i
 /* --wgpu 1: the water surface's triangles (VtxN as vs_water reads them; indices into v) by its vertex shader */
 void be_draw_water(const BeDraw *d, const BeNative *u, const BeWater *w, const VtxN *v, int nv, const uint16_t *idx, int ni);
 int be_water_ok(void);                             /* the water vertex shader is there */
+/* --wg2 bit 1 (W2a, lane W2 2026-11-26): the water calls' own wave words as the vertices (16 bytes: height, the two
+   texture offsets, row | column << 8 - the E4R_WATER record's, copied as they are), one sub-draw a call: its grid
+   (rows x cols, the triangles from a static index list per column count in the back-end) and the grid sums (g[i]:
+   x of row i, z of column i - the program's sums, as kind 6 put them in the vertices) as uniforms (vs_water2) */
+#define BE_WG_MAX 64
+#define BE_WSUB_MAX 32                             /* a batch's sub-draws at most */
+typedef struct { uint32_t v0; uint16_t rows, cols; float g[BE_WG_MAX][4]; } BeWaterSub;   /* v0: its first vertex */
+void be_draw_water2(const BeDraw *d, const BeNative *u, const BeWater *w, const void *v, int nv, const BeWaterSub *s, int ns);
+int be_water2_ok(void);                            /* vs_water2 is there (0: kind 6 as before) */
+int ff12_wg2_want(void);                           /* ff12_nwater.c: --wg2 N */
 int ff12_wgpu_want(void);                          /* ff12_nwater.c: --wgpu asked (the back-ends make its program then) */
 /* --cenv (ff12_cenv.h): a static geometry arena - be_static_mem gives `bytes` of memory the GPU reads (kept; the caller
    places native vertices in it), be_static_reset waits until no draw the GPU has not finished reads it (before the caller

@@ -59,7 +59,8 @@ static inline float ff12_gpu_zf(uint32_t z, int zpsm)
 void ff12_gpu_tris_h(uint32_t prim, int ctxt, const GsHVertex *v, int nv);
 void ff12_gpu_native_tris(uint32_t prim, int ctxt, const BeNative *u, const VtxN *v, int nv);
 int ff12_gpu_water_ok(void);                       /* --wgpu: the back-end has the water vertex shader */
-void ff12_gpu_water(uint32_t prim, int ctxt, const BeNative *u, const BeWater *w, const uint32_t *hq, int rows, int cols);
+void ff12_gpu_water(uint32_t prim, int ctxt, const BeNative *u, const BeWater *w, const uint32_t *hq, int rows, int cols,
+                    const float *hmax);            /* (hmax: --wg2 2's height maximum, NULL: scanned here) */
 int ff12_gpu_native_ok(void);
 void ff12_gpu_native2_tris(uint32_t prim, int ctxt, const BeNative2 *u, const VtxN2 *v, int nv, const uint16_t *idx, int ni);
 int ff12_gpu_native2_ok(void);

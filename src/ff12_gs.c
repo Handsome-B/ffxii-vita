@@ -5045,9 +5045,13 @@ void gs_e4_rec(const void *rec)
             uint32_t attr = (gs_regs.prmodecont & 1) ? (uint32_t)prim : (((uint32_t)gs_regs.prmode & ~7u) | type);
             gs_regs.prim = prim;
             vn = 0;
+            if (!rows) { ff12_gs_ev++; continue; }  /* (--wg2 4: culled on the VIF1 side - the GS side's entry as its cull) */
             if (ff12_gpu_on && ff12_gpu_water_ok() && rows >= 2 && cols >= 2) {
                 PZ_SCOPE(gsdraw);
-                ff12_gpu_water(attr | type, ctxt, &wr->u, &wr->w, (const uint32_t *)(wr + 1), rows, cols);
+                { extern unsigned ff12_wg2_vdec; ff12_wg2_vdec = wr->pad[2]; }   /* (host FF12_WG2CHK: the VIF1 side's cull) */
+                float hm;                          /* (--wg2 2: the height maximum from the VIF1 side) */
+                if (wr->pad[1]) memcpy(&hm, &wr->pad[0], 4);
+                ff12_gpu_water(attr | type, ctxt, &wr->u, &wr->w, (const uint32_t *)(wr + 1), rows, cols, wr->pad[1] ? &hm : NULL);
                 gs_stats[0] += (uint64_t)(2 * (rows - 1) * (cols - 1));
             }
             continue;

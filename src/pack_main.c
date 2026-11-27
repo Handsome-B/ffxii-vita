@@ -2467,6 +2467,7 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     if (!strcmp(argv[*i], "--envate") && *i + 1 < argc) { extern int ff12_envate; ff12_envate = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--envsc") && *i + 1 < argc) { extern int ff12_envsc; ff12_envsc = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--m1list") && *i + 1 < argc) { extern int ff12_m1list_opt; ff12_m1list_opt = atoi(argv[++*i]); return 1; }   /* (water, ff12_nenv.c) */
+    if (!strcmp(argv[*i], "--wg2") && *i + 1 < argc) { extern int ff12_wg2_opt; ff12_wg2_opt = atoi(argv[++*i]); return 1; }   /* (lane W2: the water's GS-side cost, ff12_nwater.c) */
     if (!strcmp(argv[*i], "--wgpu") && *i + 1 < argc) { extern int ff12_wgpu_opt; ff12_wgpu_opt = atoi(argv[++*i]); return 1; }   /* (wgpu: the water's waves on the GPU, ff12_nwater.c) */
     if (!strcmp(argv[*i], "--wflat") && *i + 1 < argc) { extern int ff12_wflat_opt; ff12_wflat_opt = atoi(argv[++*i]); return 1; }   /* (wflat: the water surface flat, ff12_nwater.c) */
     if (!strcmp(argv[*i], "--wdirect") && *i + 1 < argc) { extern int ff12_wdirect_opt; ff12_wdirect_opt = atoi(argv[++*i]); return 1; }   /* (water, ff12_nwater.c) */

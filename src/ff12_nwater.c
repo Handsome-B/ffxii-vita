@@ -535,6 +535,22 @@ int ff12_wgpu_want(void)
     }
     return wgpu_mode;
 }
+/* --wg2 N (lane W2 2026-11-26; FF12_DEF_WG2, host FF12_WG2; with --wgpu): the water calls' GS-side cost cut, bits:
+   1 (W2a) the record's wave words drawn as they are (16-byte vertices, static index lists, the grid sums as uniforms:
+   vs_water2; ff12_gpu.c kind 7), 2 (W2b) the cull's height range from this side (no scan of the wave words on the GS
+   side), 4 (W2c) the off-scissor cull made on this side (from B2's register shadow): a culled call hands on only the
+   item's header (no wave words). Exact vs --wgpu 3. 0: off */
+int ff12_wg2_opt = -1;
+int ff12_wg2_want(void)
+{
+    static int m = -1;
+    if (m < 0) {
+        const char *e = getenv("FF12_WG2");
+        m = ff12_wg2_opt >= 0 ? ff12_wg2_opt : e ? atoi(e) : FF12_DEF_WG2;
+        if (m) LOG("NWATER: --wg2 %d: the water calls' GS-side cost cut (W2: 1 record vertices, 2 height range here, 4 cull here)\n", m);
+    }
+    return m;
+}
 int ff12_gpu_water_ok(void);                       /* (ff12_gpu.c: the back-end has the water vertex shader) */
 void ff12_to_e4(const void *rec, uint32_t nb);     /* (pack_main.c: the GS side, in the order of everything handed on) */
 extern uint16_t ff12_gsp_src;
@@ -542,7 +558,34 @@ extern int ff12_b2_live;
 void ff12_b2_native_other(uint64_t prim);
 #define WG_MAXV 864                                /* (VU 30 .. 893: the wave data below the first row's buffer) */
 static uint8_t wg_buf[sizeof(E4RHdr) + sizeof(E4RItem) + sizeof(E4RWater) + 16 * WG_MAXV] __attribute__((aligned(16)));
-static uint64_t wg_st[3];                          /* calls drawn on the GPU, not (another use / shape), vertices */
+static uint64_t wg_st[5];                          /* calls drawn on the GPU, not (another use / shape), vertices; --wg2 4:
+                                                      calls kept, culled here */
+int ff12_b2_cullregs(uint64_t prim, uint64_t *xyoff, uint64_t *scissor);   /* (ff12_b2.c: B2's register shadow) */
+/* --wg2 4 (W2c): is the call's grid wholly outside the scissor? ff12_gpu.c's --wgpu 2 test (the same expressions) on
+   B2's register shadow of XYOFFSET / SCISSOR (the context the tag's PRIM picks) */
+static int wg_off(const float *m, const BeWater *w, int rows, int cols, float hmax, uint64_t xyo, uint64_t sc)
+{
+    const float y0 = w->w[1][0], y1 = w->w[1][1] * hmax > y0 ? w->w[1][1] * hmax : y0;
+    const float xs[2] = {w->w[0][0], w->w[0][0] + (float)(rows - 1) * w->w[0][1]};
+    const float zs[2] = {w->w[0][2], w->w[0][2] + (float)(cols - 1) * w->w[0][3]};
+    const float ys[2] = {y0, y1};
+    const float ox = (float)(xyo & 0xFFFF) / 16.0f, oy = (float)((xyo >> 32) & 0xFFFF) / 16.0f;
+    const float sx0 = (float)(sc & 0x7FF), sx1 = (float)((sc >> 16) & 0x7FF) + 1.0f;
+    const float sy0 = (float)((sc >> 32) & 0x7FF), sy1 = (float)((sc >> 48) & 0x7FF) + 1.0f;
+    float bx0 = 1e30f, by0 = 1e30f, bx1 = -1e30f, by1 = -1e30f;
+    for (int q = 0; q < 8; q++) {
+        const float x = xs[q & 1], y = ys[(q >> 1) & 1], z = zs[q >> 2];
+        const float X = m[0] * x + m[4] * y + m[8] * z + m[12], Y = m[1] * x + m[5] * y + m[9] * z + m[13];
+        const float W = m[3] * x + m[7] * y + m[11] * z + m[15];
+        if (!(W > 1e-6f)) return 0;
+        const float px = X / W - ox, py = Y / W - oy;
+        if (px < bx0) bx0 = px;
+        if (px > bx1) bx1 = px;
+        if (py < by0) by0 = py;
+        if (py > by1) by1 = py;
+    }
+    return bx1 < sx0 - 1.0f || bx0 > sx1 + 1.0f || by1 < sy0 - 1.0f || by0 > sy1 + 1.0f;
+}
 
 int ff12_nwater_gpu(NfxVu *v, uint8_t *d, u32 pc, NfxKick kick, uint64_t img)
 {
@@ -582,6 +625,34 @@ int ff12_nwater_gpu(NfxVu *v, uint8_t *d, u32 pc, NfxKick kick, uint64_t img)
     } else { w3[0] = nv_c(vu[88]); w3[1] = nv_c(vu[89]); w3[2] = nv_c(vu[90]); w3[3] = nv_c(vu[91]); }
     w4[0] = wc(vu + 4, 0); w4[1] = wc(vu + 4, 1); w4[2] = wc(vu + 4, 2); w4[3] = scr ? 1.0f : 0.0f;
     wr->rows = (uint16_t)rows; wr->cols = (uint16_t)cols;
+    const int wg2 = ff12_wg2_want();
+    if (wg2 & 6) {                                 /* --wg2 2 / 4 (W2b / W2c): the height range here, the cull here */
+        float hmax = -1e30f;                       /* (as the GS side's scan of the wave words: the same floats) */
+        for (u32 i = 0; i < nv; i++) { float hh = nv_uf(nv_fb(nv_c(((const u32 *)(d + 16 * ((30 + i) & 0x3FF)))[0]))); if (hh > hmax) hmax = hh; }
+        memcpy(&wr->pad[0], &hmax, 4);
+        wr->pad[1] = 1;                            /* (pad[0] holds the height maximum) */
+        int cul = 0;
+        uint64_t xyo, sci;
+        if ((wg2 & 4) && (ff12_wgpu_want() & 2) && ff12_b2_cullregs(prim, &xyo, &sci)) {
+            cul = wg_off(wr->u.m, &wr->w, (int)rows, (int)cols, hmax, xyo, sci);
+            wg_st[3 + cul]++;
+#ifndef HLE_VITA
+            static int chk = -1;                   /* (host debug FF12_WG2CHK=1: not culled here; the GS side compares) */
+            if (chk < 0) chk = getenv("FF12_WG2CHK") != NULL;
+            if (chk) { wr->pad[2] = cul ? 1u : 2u; cul = 0; }
+#endif
+        }
+        if (cul) {                                 /* (W2c: only the item - the GS side's PRIM write - no wave words) */
+            wr->rows = wr->cols = 0;
+            const uint32_t nb = (uint32_t)((uint8_t *)hq - wg_buf);
+            h->nb = nb; h->nitem = 1; h->gsp = ff12_gsp_src; h->pad = 0;
+            ff12_to_e4(wg_buf, nb);
+            kick(0x12);
+            v->vi[1] = 0x25e; v->vi[15] = 0x12;
+            wg_st[0]++;
+            return 0x17a;
+        }
+    }
     for (u32 r = 0, i = 0; r < rows; r++)
         for (u32 c = 0; c < cols; c++, i++, hq += 4) {
             const u32 *p = (const u32 *)(d + 16 * ((30 + i) & 0x3FF));
@@ -618,8 +689,8 @@ int ff12_nwater_gpu(NfxVu *v, uint8_t *d, u32 pc, NfxKick kick, uint64_t img)
     wg_st[0]++; wg_st[2] += nv;
     if (hle_frame % 600 == 0) {
         static uint64_t lf;
-        if (hle_frame != lf) { lf = hle_frame; LOG("WGPU f%llu: calls on the GPU %llu, not %llu, vertices %llu\n", (unsigned long long)hle_frame,
-            (unsigned long long)wg_st[0], (unsigned long long)wg_st[1], (unsigned long long)wg_st[2]); }
+        if (hle_frame != lf) { lf = hle_frame; LOG("WGPU f%llu: calls on the GPU %llu, not %llu, vertices %llu; --wg2 4: kept %llu, culled here %llu\n", (unsigned long long)hle_frame,
+            (unsigned long long)wg_st[0], (unsigned long long)wg_st[1], (unsigned long long)wg_st[2], (unsigned long long)wg_st[3], (unsigned long long)wg_st[4]); }
     }
     return 0x17a;
 }

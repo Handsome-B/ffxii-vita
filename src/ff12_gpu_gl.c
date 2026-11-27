@@ -717,6 +717,43 @@ void be_draw_water(const BeDraw *d, const BeNative *u, const BeWater *w, const V
     draw_any(d, NULL, 0, v, idx, ni, u);
     dwat = NULL;
 }
+/* --wg2 1 (W2a): the sub-draws as kind 6's one draw (GL: the same vertices and indices as before, built here from the
+   16-byte wave words and each sub-draw's grid sums - the GS side's part is what is checked on the host) */
+int be_water2_ok(void) { return prog_w != 0; }
+void be_draw_water2(const BeDraw *d, const BeNative *u, const BeWater *w, const void *v, int nv, const BeWaterSub *s, int ns)
+{
+    static VtxN *vb;
+    static uint16_t *ib;
+    static int vcap, icap;
+    if (!prog_w || nv <= 0 || ns <= 0 || !u || !w) return;
+    int ni = 0;
+    for (int k = 0; k < ns; k++) ni += 6 * (s[k].rows - 1) * (s[k].cols - 1);
+    if (nv > vcap) { VtxN *n = realloc(vb, (size_t)nv * sizeof *vb); if (!n) return; vb = n; vcap = nv; }
+    if (ni > icap) { uint16_t *n = realloc(ib, (size_t)ni * sizeof *ib); if (!n) return; ib = n; icap = ni; }
+    const uint32_t *hq = v;
+    uint16_t *x = ib;
+    for (int k = 0; k < ns; k++) {
+        const int rows = s[k].rows, cols = s[k].cols, base = (int)s[k].v0;
+        for (int i = 0; i < rows * cols; i++) {
+            const uint32_t *q = hq + 4 * (base + i);
+            const int r = (int)(q[3] & 255), c = (int)((q[3] >> 8) & 255);
+            float hv[3];
+            memcpy(hv, q, 12);
+            VtxN *o = &vb[base + i];
+            o->x = s[k].g[r][0]; o->y = hv[0]; o->z = s[k].g[c][1]; o->w = 1.0f;
+            o->c[0] = (uint8_t)r; o->c[1] = (uint8_t)c; o->c[2] = o->c[3] = 0;
+            o->s = hv[1]; o->t = hv[2]; o->q = 1.0f;
+        }
+        for (int r = 0; r + 1 < rows; r++)
+            for (int c = 0; c + 1 < cols; c++) {
+                const uint16_t o0 = (uint16_t)(base + r * cols + c), n0 = (uint16_t)(o0 + cols);
+                x[0] = o0; x[1] = n0; x[2] = (uint16_t)(o0 + 1);
+                x[3] = n0; x[4] = (uint16_t)(o0 + 1); x[5] = (uint16_t)(n0 + 1);
+                x += 6;
+            }
+    }
+    be_draw_water(d, u, w, vb, nv, ib, ni);
+}
 void be_draw_native(const BeDraw *d, const BeNative *u, const VtxN *v, int nv, const uint16_t *idx, int ni)
 {
     if (prog_n && nv > 0 && ni > 0) draw_any(d, NULL, 0, v, idx, ni, u);

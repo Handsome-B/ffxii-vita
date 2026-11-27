@@ -5559,6 +5559,9 @@ static int nkind = 1;                              /* the native batch's shader:
                                                       characters from --cchar's arena (nib32, sub-draws ccs), 6 the
                                                       water surface (--wgpu: nwat's uniforms, vs_water) */
 static BeWater nwat;
+#define WSUB_MAX BE_WSUB_MAX                       /* --wg2 1: a kind-7 batch's sub-draws (one a water call) at most */
+static BeWaterSub *nws;                            /* (heap, made when --wg2 1 is on) */
+static int nnws;
 /* --cchar (ff12_cchar.h): the character arena (be_char_mem), each chunk's triangles as absolute arena vertex numbers;
    a kind-4 batch: its indices in nib32, its sub-draws (a chunk's pass each: index range, palette, skin) */
 typedef struct { uint32_t ni; uint32_t *idx, *gi; } CcMeshG;   /* gi: --charbatch 1, the same indices in the character
@@ -8796,6 +8799,8 @@ static void flush_body(void)
     memcpy(ebox, nbox, sizeof ebox);
     nrange_reset();
     int n_ccs = nccs;                              /* (--cchar: a kind-4 batch's sub-draws) */
+    const int n_ws = nnws;                         /* (--wg2 1: a kind-7 batch's sub-draws) */
+    nnws = 0;
     nnv = nni = 0;
     nccs = nccs_pal = 0; nbi_char = 0;
     ns0 = nt0 = 1e30f; ns1 = nt1 = -1e30f;
@@ -9547,6 +9552,7 @@ static void flush_body(void)
         else if (nkind == 5) be_draw_lit_s(&d, pun, &nlit, (const VtxL *)lm_base, nn_v, nib32, nn_i);   /* (--envgpu) */
         else if (nkind == 4) { if (ff12_charrec <= 0 || !(ff12_charrec & 8)) ch2_draw(&d, pun2, nn_c, n_ccs); else chr_n = 0; cnt_cc_flush++; }
         else if (nkind == 6) be_draw_water(&d, pun, &nwat, nvb, nn_v, nib, nn_i);   /* (--wgpu) */
+        else if (nkind == 7) be_draw_water2(&d, pun, &nwat, nvb, nn_v, nws, n_ws);   /* (--wg2 1) */
         else if (bv_placed) be_draw_batch(&d, nvb, nn_v, nib, nn_i, pun);
         else be_draw_native(&d, pun, nvb, nn_v, nib, nn_i);
         bb_x0 = bb_y0 = -1e9f;
@@ -12941,7 +12947,9 @@ static void gpu_native_tris_(uint32_t prim, int ctxt, const BeNative *u0, const 
    everything is the same. The texels sampled are not known here (the vertex shader computes S T): the batch's
    extents are the whole texture (0..1) */
 int ff12_gpu_water_ok(void) { return be_water_ok(); }
-void ff12_gpu_water(uint32_t prim, int ctxt, const BeNative *u0, const BeWater *w, const uint32_t *hq, int rows, int cols)
+unsigned ff12_wg2_vdec;                            /* (host FF12_WG2CHK, ff12_gs.c: the VIF1 side's cull of this call) */
+void ff12_gpu_water(uint32_t prim, int ctxt, const BeNative *u0, const BeWater *w, const uint32_t *hq, int rows, int cols,
+                    const float *hmx)
 {
     if (ff12_gsp_skipped(prim, gs_regs.tex0[ctxt])) return;   /* (--gspskip) */
     PK_SYNC();
@@ -12955,7 +12963,8 @@ void ff12_gpu_water(uint32_t prim, int ctxt, const BeNative *u0, const BeWater *
         static uint64_t wc_n[2];
         if (cul) {
             float hmax = -1e30f;
-            for (int i = 0; i < rows * cols; i++) { float h; memcpy(&h, hq + 4 * i, 4); if (h > hmax) hmax = h; }
+            if (hmx) hmax = *hmx;                  /* (--wg2 2: the VIF1 side's) */
+            else for (int i = 0; i < rows * cols; i++) { float h; memcpy(&h, hq + 4 * i, 4); if (h > hmax) hmax = h; }
             const float y0 = w->w[1][0], y1 = w->w[1][1] * hmax > y0 ? w->w[1][1] * hmax : y0;
             const float xs[2] = {w->w[0][0], w->w[0][0] + (float)(rows - 1) * w->w[0][1]};
             const float zs[2] = {w->w[0][2], w->w[0][2] + (float)(cols - 1) * w->w[0][3]};
@@ -12978,6 +12987,15 @@ void ff12_gpu_water(uint32_t prim, int ctxt, const BeNative *u0, const BeWater *
                 if (py > by1) by1 = py;
             }
             wc_n[1]++;
+            if (ff12_wg2_vdec) {                   /* (host FF12_WG2CHK: --wg2 4's VIF1-side decision vs this one) */
+                static uint64_t vc[2];
+                const int off = front && (bx1 < sx0 - 1.0f || bx0 > sx1 + 1.0f || by1 < sy0 - 1.0f || by0 > sy1 + 1.0f);
+                vc[off != (ff12_wg2_vdec == 1)]++;
+                if (off != (ff12_wg2_vdec == 1) || (vc[0] & 1023) == 0)
+                    LOG("WG2CHK f%llu: VIF1-side cull %s the GS side's (%d vs %d): agree %llu, differ %llu\n", (unsigned long long)hle_frame,
+                        off != (ff12_wg2_vdec == 1) ? "DIFFERS from" : "as", ff12_wg2_vdec == 1, off, (unsigned long long)vc[0], (unsigned long long)vc[1]);
+                ff12_wg2_vdec = 0;
+            }
             if (front && (bx1 < sx0 - 1.0f || bx0 > sx1 + 1.0f || by1 < sy0 - 1.0f || by0 > sy1 + 1.0f)) {
                 wc_n[0]++;
                 if ((wc_n[1] & 4095) == 0) LOG("WGPU: --wgpu 2: calls off the scissor %llu of %llu\n", (unsigned long long)wc_n[0], (unsigned long long)wc_n[1]);
@@ -12999,6 +13017,55 @@ void ff12_gpu_water(uint32_t prim, int ctxt, const BeNative *u0, const BeWater *
     u.xf[1] = (float)((gs_regs.xyoffset[ctxt] >> 32) & 0xFFFF) / 16.0f;
     u.xf[2] = 0.5f - 1.0f / 64.0f;                 /* as put() */
     u.xf[3] = zpsm == Z24 ? 1.0f / 16777216.0f : (zpsm == Z16 || zpsm == Z16S) ? 1.0f / 65536.0f : 1.0f / 4294967296.0f;
+    {   /* --wg2 bit 1 (W2a): a kind-7 batch - the record's wave words copied as they are (16-byte vertices, written
+           once into the batch's room), one sub-draw a call with its grid sums (the same sums as below, as uniforms) and
+           the back-end's static index list; the same state, joins and draw order as kind 6 */
+        static int w2a = -1;
+        if (w2a < 0) {
+            w2a = (ff12_wg2_want() & 1) && be_water2_ok();
+            if (w2a && !(nws = malloc(WSUB_MAX * sizeof *nws))) w2a = 0;
+            if (ff12_wg2_want() & 1) LOG("WG2: --wg2 1: record vertices %s\n", w2a ? "on" : "NOT available (kind 6 as before)");
+        }
+        if (w2a) {
+            const int cap = (int)(BATCH_V * sizeof(VtxN) / 16);   /* (room or nvb_own: 16-byte vertices) */
+            int go_on = !(nbv || !bkey_ok || nkind != 7 || !nnv || nnv + nv > cap || nnws >= WSUB_MAX || !kc_eq ||
+                          memcmp(&u, &nun, sizeof u) != 0 || memcmp(w->wc, nwat.wc, sizeof nwat.wc) != 0 ||
+                          memcmp(w->w[1], nwat.w[1], 4 * sizeof nwat.w[1]) != 0);   /* (w[0], the grid: a sub-draw's) */
+            if (go_on && keynorm_on()) key_soft();
+            if (!go_on) {
+                fr_nat(&k, 1, nnv + nv > cap || nnws >= WSUB_MAX, memcmp(u.m, nun.m, sizeof u.m) ? 0 : 3);
+                ff12_gpu_flush();
+                fr_newkey();
+                bkey = k; bk_raw();
+                kc_eq = 1;
+                bkey_ok = 1;
+                nun = u;
+                nwat = *w;
+                nkind = 7;
+                nnws = 0;
+            }
+            BeWaterSub *sb = &nws[nnws++];
+            sb->v0 = (uint32_t)nnv; sb->rows = (uint16_t)rows; sb->cols = (uint16_t)cols;
+            float gx = w->w[0][0], gz = w->w[0][2];   /* (the program's sums: x a row, z a column) */
+            for (int i = 0, nm = rows > cols ? rows : cols; i < nm; i++) {
+                sb->g[i][0] = gx; sb->g[i][1] = gz; sb->g[i][2] = sb->g[i][3] = 0.0f;
+                gx += w->w[0][1]; gz += w->w[0][3];
+            }
+            memcpy((uint8_t *)(void *)nvb + 16u * (size_t)nnv, hq, 16u * (size_t)nv);
+            nnv += nv;
+            nni += ni;
+            if (prim & 16) {                       /* (the texels: all of the texture) */
+                if (0.0f < ns0) ns0 = 0.0f;
+                if (1.0f > ns1) ns1 = 1.0f;
+                if (0.0f < nt0) nt0 = 0.0f;
+                if (1.0f > nt1) nt1 = 1.0f;
+            }
+            stat_draws += (uint64_t)(ni / 3);
+            if (ff12_gsp_act) gsp_nat(prim, ctxt, (uint64_t)(ni / 3));
+            else if (ff12_gpdbg) gsp_bnote();
+            return;
+        }
+    }
     int go_on = !(nbv || !bkey_ok || nkind != 6 || nnv + nv > BATCH_V || nni + ni > 3 * BATCH_V || !kc_eq ||
                   memcmp(&u, &nun, sizeof u) != 0 || memcmp(w->wc, nwat.wc, sizeof nwat.wc) != 0 ||
                   memcmp(w->w[1], nwat.w[1], 4 * sizeof nwat.w[1]) != 0);   /* (w[0], the grid: in the vertices) */
@@ -13252,7 +13319,7 @@ static int b2_fast(int why)
 {
     static int on = -1;
     if (on < 0) { const char *e = getenv("FF12_B2FAST"); on = !(e && *e == '0'); }
-    if (!on || !nnv || nbv || nkind == 6) return 0;   /* (--wgpu: a water batch takes the full flush) */
+    if (!on || !nnv || nbv || nkind == 6 || nkind == 7) return 0;   /* (--wgpu: a water batch takes the full flush) */
     B2C *c = &b2c;
     k4c_chk = NULL;
     if (nkind == 4 && charrec_on()) {              /* --charrec: the kept kind-4 state with this key */

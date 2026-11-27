@@ -290,6 +290,36 @@ static const char *const vs_water_gxm __attribute__((unused)) =
     "  v_position = float4(xh * u_scale.x - 1.0, yh * u_scale.y - 1.0, floor(sv.z) * u_xf.w * 2.0 - 1.0, 1.0);\n"
     "}\n";
 
+/* --wg2 1 (W2a, lane W2 2026-11-26): vs_water with the call's own 16-byte wave words as the vertex (a_w: the height, the
+   two texture offsets; a_rc: row, column) and the grid sums as uniforms (u_g[i].x: x of row i, .y: z of column i; the
+   GS side's sums) - the same inputs, the same maths as vs_water (Vita only; the GL back-end draws kind 6's form) */
+static const char *const vs_water2_gxm __attribute__((unused)) =
+    "void main(float3 a_w, float2 a_rc, uniform float2 u_scale, uniform float4 u_m0, uniform float4 u_m1,\n"
+    "          uniform float4 u_m2, uniform float4 u_m3, uniform float4 u_xf, uniform float4 u_wc,\n"
+    "          uniform float4 u_w1, uniform float4 u_w2, uniform float4 u_w3, uniform float4 u_w4, uniform float4 u_g[64],\n"
+    "          float4 out v_position : POSITION, float4 out v_col : TEXCOORD0, float3 out v_stq : TEXCOORD1,\n"
+    "          float3 out v_pix : TEXCOORD2, float out v_fog : TEXCOORD5, float out v_clip : CLP0) {\n"
+    "  float h = a_w.x;\n"
+    "  float x = u_g[(int)a_rc.x].x, z = u_g[(int)a_rc.y].y;\n"
+    "  float y = max(u_w1.x, u_w1.y * h);\n"
+    "  float b = max(min(1.0 + h * u_w1.z, u_w2.x), u_w2.y);\n"
+    "  float3 rgb = max(min(u_wc.xyz * b, u_w2.z), u_w2.w);\n"
+    "  v_col = float4(floor(clamp(rgb, 0.0, 255.0)), u_wc.w) + 1.0 / 32.0;\n"
+    "  float4 p = u_m0 * x + u_m1 * y + u_m2 * z + u_m3;\n"
+    "  float iw = p.w > 0.0 ? 1.0 / p.w : 0.0;\n"
+    "  float3 sv = p.xyz * iw;\n"
+    "  bool vin = p.w > 0.0 && sv.x >= 0.0 && sv.y >= 0.0 && sv.z >= 0.0 && sv.x <= u_w4.x && sv.y <= u_w4.y && sv.z <= u_w4.z;\n"
+    "  float2 st = u_w4.w > 0.5 ? (sv.xy - u_w3.xy) * u_w3.zw : u_w3.xy + a_rc.xy * u_w3.zw;\n"
+    "  st += a_w.yz * u_w1.w;\n"
+    "  v_stq = float3(st, 1.0);\n"
+    "  float xh = sv.x + u_xf.z - u_xf.x, yh = sv.y + u_xf.z - u_xf.y;\n"
+    "  if (!vin) { xh = 0.0; yh = 0.0; }\n"
+    "  v_pix = float3(xh, yh, 1.0);\n"
+    "  v_fog = 255.0;\n"
+    "  v_clip = vin ? 1.0 : -1.0e9;\n"
+    "  v_position = float4(xh * u_scale.x - 1.0, yh * u_scale.y - 1.0, floor(sv.z) * u_xf.w * 2.0 - 1.0, 1.0);\n"
+    "}\n";
+
 /* render mode 2's vertex shader (BeNative2): the transform, the lighting (two 4-direction light matrices, 6 light
    colours and an ambient, times the vertex colour, clamped, by a flag at least the vertex colour) - the strip loop's
    maths in float; S T 1 (the GS's S / Q, T / Q with Q = 1 / w) */
