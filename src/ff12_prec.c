@@ -321,7 +321,11 @@ static int prec_mode_get(void)
 {
     if (prec_mode < 0) {
         const char *e = getenv("FF12_PREC");
+        #ifdef HLE_VITA
+        prec_mode = ff12_prec_opt >= 0 ? ff12_prec_opt : e ? atoi(e) : 1;   /* Vita default 2026-11-27 (lane PREC P1b: exact, g9 +0.24) */
+#else
         prec_mode = ff12_prec_opt >= 0 ? ff12_prec_opt : e ? atoi(e) : 0;
+#endif
         if (prec_mode) LOG("PREC: --prec %d: the particle flush's DIRECT sprite packets as E4 records (bit 1)\n", prec_mode);
     }
     return prec_mode;
