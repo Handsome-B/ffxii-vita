@@ -8609,8 +8609,32 @@ static int crun_cut(const Key *kp)                 /* 1: the batch cut for kp's 
     crun_st[0]++;
     return 1;
 }
+/* --bbdbg N (lane BB, DEBUG bounds, default 0; the picture is wrong) from frame --bbdbgf F on: what batch breaks of the
+   GS-model path cost. 1: a GS-model flush whose key equals one of the last BBC_N GS-model flushes' keys (this frame)
+   takes that flush's BeDraw and target - its rt / zb / tex / state stages and their side work skipped (the back-end
+   draw and the marks stay); 2: GS-model batches flushed but not drawn by the back-end; 4: a GS-model batch is not
+   ended by a key change or a CLUT load (it goes on with the new key: no break at all). BBDBG line every 600 frames */
+int ff12_bbdbg, ff12_bbdbgf;
+#define BBC_N 8
+static struct { Key k; BeDraw d; Rt *r; } bbc[BBC_N];
+static int bbc_n, bbc_nx;
+static uint64_t bbc_fr, bb_cnt[6];                 /* hits, misses, breaks skipped, not drawn, stores */
+static inline int bb_on(int b) { return __builtin_expect(ff12_bbdbg & b, 0) && hle_frame >= (uint64_t)ff12_bbdbgf; }
+static void bb_report(void)
+{
+    static uint64_t said;
+    if (!ff12_bbdbg || hle_frame / 600 == said) return;
+    said = hle_frame / 600;
+    LOG("BBDBG f%llu: --bbdbg %d: state reuse hits %llu, misses %llu, stores %llu; breaks skipped %llu; batches not drawn %llu\n",
+        (unsigned long long)hle_frame, ff12_bbdbg, (unsigned long long)bb_cnt[0], (unsigned long long)bb_cnt[1],
+        (unsigned long long)bb_cnt[4], (unsigned long long)bb_cnt[2], (unsigned long long)bb_cnt[3]);
+}
 void ff12_gpu_flush(void)
 {
+    if (__builtin_expect(ff12_bbdbg & 4, 0) && !crun_n && !nnv && nbv && nbv < BATCH_V / 2 &&
+        (fr_cur == FR_KEY || fr_cur == FR_CLUT_PRE || fr_cur == FR_CLUT_CHG) && bb_on(4)) {
+        fr_cur = FR_OTHER; bb_cnt[2]++; bb_report(); return;   /* (--bbdbg 4: the batch goes on) */
+    }
     if (!crun_n) { flush_body(); return; }
     /* the runs, each as its own batch's flush: its state restored, its indices moved to the front (the vertices stay:
        the indices are absolute), the current run last */
@@ -8878,6 +8902,23 @@ static void flush_body(void)
         return;
     }
     Rt *r;
+    uint64_t sc;
+    int sx0, sx1, sy0, sy1;
+    int bbh = -1;                                  /* (--bbdbg 1: the kept state taken) */
+    if (__builtin_expect(ff12_bbdbg & 1, 0)) {
+        bb_report();
+        if (bbc_fr != hle_frame) { bbc_fr = hle_frame; bbc_n = 0; }
+        if (!native && bb_on(1) && !dofx && !c3x_rt && !c3_ov && !e4_cap && !crun_mid && !crun_rt_ok && !fl_hud) {
+            for (int i = 0; i < bbc_n; i++) if (!memcmp(&bbc[i].k, k, sizeof *k)) { bbh = i; break; }
+            bb_cnt[bbh >= 0 ? 0 : 1]++;
+            if (bbh >= 0) {
+                d = bbc[bbh].d; r = bbc[bbh].r;
+                sc = k->scissor;
+                sx0 = (int)(sc & 2047); sx1 = (int)((sc >> 16) & 2047); sy0 = (int)((sc >> 32) & 2047); sy1 = (int)((sc >> 48) & 2047);
+                goto bb_hit;
+            }
+        }
+    }
     const int crun_cont = crun_rt_ok && !c3x_rt;   /* (--uinat2 bit 6: a later run of a composite batch - its target found,
                                                       its deferred transfers and copies done by the first run's flush, and
                                                       nothing ran between) */
@@ -8914,8 +8955,8 @@ static void flush_body(void)
     d.zb = r && zte && !(zal && ztst == 1 && zmsk) ? zb_get(zbp, r->w, r->h) : NULL;
     d.depth = !d.zb ? DT_OFF : ztst == 0 ? DT_NEVER : ztst == 1 ? DT_ALWAYS : ztst == 2 ? DT_GEQUAL : DT_GREATER;
     d.zwrite = d.zb && !zmsk;
-    uint64_t sc = k->scissor;
-    int sx0 = (int)(sc & 2047), sx1 = (int)((sc >> 16) & 2047), sy0 = (int)((sc >> 32) & 2047), sy1 = (int)((sc >> 48) & 2047);
+    sc = k->scissor;
+    sx0 = (int)(sc & 2047); sx1 = (int)((sc >> 16) & 2047); sy0 = (int)((sc >> 32) & 2047); sy1 = (int)((sc >> 48) & 2047);
     d.sx = sx0; d.sy = sy0; d.sw = sx1 >= sx0 ? sx1 - sx0 + 1 : 0; d.sh = sy1 >= sy0 ? sy1 - sy0 + 1 : 0;
     if (c3x_rt) {                                  /* --c3 2: the scissor moved into the atlas slot, within it */
         int x0 = sx0 + c3x_dx, y0 = sy0 + c3x_dy, x1 = sx1 + c3x_dx, y1 = sy1 + c3x_dy;
@@ -9524,6 +9565,13 @@ static void flush_body(void)
         b2c_nok = native ? 7 : 6;                  /* (6: a GS-model batch, 7: a native one not from B2) */
 #endif
     }
+    if (__builtin_expect(ff12_bbdbg & 1, 0) && bbh < 0 && !native && bb_on(1) && !dofx && !c3x_rt && !c3_ov && !crun_mid &&
+        !crun_rt_ok && !fl_hud && !gcl_hit) {   /* (--bbdbg 1: this state kept) */
+        int i = bbc_n < BBC_N ? bbc_n++ : (bbc_nx++ % BBC_N);
+        bbc[i].k = *k; bbc[i].d = d; bbc[i].r = r;
+        bb_cnt[4]++;
+    }
+bb_hit:
     if (nrun) { d.nrun = nrun + 1; d.run = run_end; }
     if (ue) { d.runu = fl_ru; if (nkind == 5) d.runl = fl_rl; }
 #ifndef HLE_VITA
@@ -9566,6 +9614,7 @@ static void flush_body(void)
         if (fxm == 1) ;                            /* --fxmemo: drawn back from the kept copy */
         else if (fl_hud && ff12_hudcut == 4) ;     /* (--hudcut 4: no back-end draw; the placed room kept) */
         else if (pt_skipdraw(k)) ;                 /* (--ptskip 1 / 2 / 4: debug bound) */
+        else if (bb_on(2)) { bb_cnt[3]++; bb_report(); }   /* (--bbdbg 2: debug bound) */
         else {
 #ifdef HLE_VITA
             ff12_pt_cur = __builtin_expect(ff12_ptdbg | ff12_ptlayer, 0) && pt_class(k);   /* (batch 8 FX3: the back-end's
@@ -9605,7 +9654,7 @@ static void flush_body(void)
     }
     ff12_gsp_dtag = 0xFFFFu;
     FZ_NEXT(fz, fl_mark);
-    if (bv_placed && !crun_mid && !(fl_hud && ff12_hudcut == 4) && !(msv_hold && !native) && !(!native && pt_skipdraw(k))) batch_mem();   /* the back-end has that room
+    if (bv_placed && !crun_mid && !(fl_hud && ff12_hudcut == 4) && !(msv_hold && !native) && !(!native && (pt_skipdraw(k) || bb_on(2)))) batch_mem();   /* the back-end has that room
                                                       now: the next batch's (--msvown: a GS batch from bv_own left it) */
 #ifdef HLE_VITA
     if (msv_hold && !native) ff12_msv_cnt[1]++;

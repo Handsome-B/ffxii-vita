@@ -2937,8 +2937,67 @@ static uint64_t cnt_selfgpu;                       /* --selfcopy 1: copies drawn
 int ff12_gpu_fxfb = 1;                             /* (pack_main.c --fxfb; Vita default 1: g7 3+3 and user QA 2026-11-05) */
 static uint64_t cnt_fxfb[10];                       /* 0 caught, 1 not a candidate state, 2 no shown target / same / size,
                                                       3 too large, 4 samples outside its box, 5 no vertex box, 6 dropped (2) */
+/* --bbvbox 1 (lane BB, default 0; exact): a GS draw's vertex boxes - drawn (x / w) and sampled (texture space) - made
+   once per draw_any_ entry from one cached copy of its vertices, for fxfb_box (--fxfb / --tsself / --fblean) and
+   sc_track (--scshare, both phases). Before, each of those scanned the vertices again, with the divides, out of the
+   batch's room: GPU memory the CPU reads uncached (~139 MB/s): a self-sampling puff of golden 16's boss intro was
+   scanned four times, its other passes once. Same arithmetic in the same order: the same boxes */
+int ff12_bbvbox;
+static uint32_t vbm_gen;                           /* (draw_any_ entries: a memo of another entry is stale) */
+static struct {
+    uint32_t gen; const void *v; size_t vb; const uint16_t *idx; int n;
+    float k[5]; int f3;                            /* (the draw's fields the boxes use: mode[2] tsize[0..1] toff[0..1], fog 3) */
+    int ok, sbok; float db[4], sb[4];
+} vbm;
+static uint64_t cnt_vbm[2];                        /* scans, memo hits */
+static Vtx vbm_c[64];
+static int vb_get(const BeDraw *d, const void *v, size_t vbytes, const uint16_t *idx, int n)
+{
+    const int f3 = d->fog == 3;
+    if (vbm.gen == vbm_gen && vbm.v == v && vbm.vb == vbytes && vbm.idx == idx && vbm.n == n && vbm.f3 == f3 &&
+        vbm.k[0] == d->mode[2] && vbm.k[1] == d->tsize[0] && vbm.k[2] == d->tsize[1] && vbm.k[3] == d->toff[0] &&
+        vbm.k[4] == d->toff[1]) { cnt_vbm[1]++; return vbm.ok; }
+    cnt_vbm[0]++;
+    vbm.gen = vbm_gen; vbm.v = v; vbm.vb = vbytes; vbm.idx = idx; vbm.n = n; vbm.f3 = f3;
+    vbm.k[0] = d->mode[2]; vbm.k[1] = d->tsize[0]; vbm.k[2] = d->tsize[1]; vbm.k[3] = d->toff[0]; vbm.k[4] = d->toff[1];
+    int nv = idx ? (int)(vbytes / sizeof(Vtx)) : n;
+    vbm.ok = v && nv > 0 && (!idx || vbytes % sizeof(Vtx) == 0);
+    vbm.sbok = 0;
+    if (!vbm.ok) return 0;
+    const Vtx *q = (const Vtx *)v;
+    if (nv <= 64) { memcpy(vbm_c, v, (size_t)nv * sizeof(Vtx)); q = vbm_c; }   /* (one bulk read of the room) */
+    const int fst = d->mode[2] > 0.5f;
+    float *db = vbm.db, *sb = vbm.sb;
+    db[0] = db[1] = sb[0] = sb[1] = 1e9f; db[2] = db[3] = sb[2] = sb[3] = -1e9f;
+    int sok = 1;
+    for (int i = 0; i < nv; i++) {
+        float w = f3 || !(q[i].w > 0.0f) ? 1.0f : q[i].w, x = q[i].x / w, y = q[i].y / w;
+        if (x < db[0]) db[0] = x;
+        if (y < db[1]) db[1] = y;
+        if (x > db[2]) db[2] = x;
+        if (y > db[3]) db[3] = y;
+        if (!sok) continue;
+        float sx, sy;
+        if (fst) { sx = q[i].s / w + d->toff[0]; sy = q[i].t / w + d->toff[1]; }
+        else {
+            if (!(q[i].q > 0.0f)) { sok = 0; continue; }
+            sx = q[i].s / q[i].q * d->tsize[0] + d->toff[0]; sy = q[i].t / q[i].q * d->tsize[1] + d->toff[1];
+        }
+        if (sx < sb[0]) sb[0] = sx;
+        if (sy < sb[1]) sb[1] = sy;
+        if (sx > sb[2]) sb[2] = sx;
+        if (sy > sb[3]) sb[3] = sy;
+    }
+    vbm.sbok = sok;
+    return 1;
+}
 static int fxfb_box(const BeDraw *d, const void *v, size_t vbytes, const uint16_t *idx, int n, float *db, float *sb)
 {
+    if (ff12_bbvbox > 0) {
+        if (!vb_get(d, v, vbytes, idx, n) || !vbm.sbok) return 0;
+        memcpy(db, vbm.db, sizeof vbm.db); memcpy(sb, vbm.sb, sizeof vbm.sb);
+        return 1;
+    }
     int nv = idx ? (int)(vbytes / sizeof(Vtx)) : n;
     if (!v || nv <= 0 || (idx && vbytes % sizeof(Vtx))) return 0;
     const Vtx *q = (const Vtx *)v;
@@ -4220,6 +4279,12 @@ static void sc_track(const BeDraw *d, const BeRt *r, const void *v, size_t vbyte
     const Vtx *q = (const Vtx *)v;
     float b[4] = {1e9f, 1e9f, -1e9f, -1e9f};
     int fst = d->mode[2] > 0.5f;
+    if (ff12_bbvbox > 0) {                         /* (--bbvbox: the boxes of this draw, made once) */
+        (void)vb_get(d, v, vbytes, idx, n);
+        if (phase == 0 && !vbm.sbok) return;
+        memcpy(b, phase ? vbm.db : vbm.sb, sizeof b);
+        nv = 0;                                    /* (the loop below: skipped) */
+    }
     for (int i = 0; i < nv; i++) {
         float w = d->fog != 3 && q[i].w > 0.0f ? q[i].w : 1.0f, x, y;   /* (--fog 3: w is F, W 1) */
         if (phase) { x = q[i].x / w; y = q[i].y / w; }
@@ -5278,6 +5343,7 @@ static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint1
     ff12_bt_mark(BT_F_BE);                         /* (--bt: the flush's back-end call up to here) */
     int bt_dlast __attribute__((cleanup(ff12_bt_tail))) = BT_D_TAIL;
     dra_seq++;
+    vbm_gen++;                                     /* (--bbvbox: a new draw's boxes) */
     int mm_on __attribute__((cleanup(mm_leave))) = mm_enter();   /* (--bentry 2, --bprog 1: per-draw memos) */
     {   /* --fbprobe 1: once, before the first draw */
         static int probed;
@@ -7009,6 +7075,8 @@ void be_stats(void)
                          "copies made %llu; drawn outside the target (no copy) %llu\n", ff12_tsself, (unsigned long long)cnt_tss[0],
                          (unsigned long long)cnt_tss[1], (unsigned long long)cnt_tss[2], (unsigned long long)cnt_tss[4],
                          (unsigned long long)cnt_tss[3]);
+    if (ff12_bbvbox) LOG("GPU --bbvbox %d: vertex box scans %llu, taken again %llu\n", ff12_bbvbox, (unsigned long long)cnt_vbm[0],
+                         (unsigned long long)cnt_vbm[1]);
     if (ff12_zview) LOG("GPU --zview %d: depth-plane-only scenes with the load %llu, without (dead load) %llu; reopened for a "
                         "stencil draw %llu\n", ff12_zview, (unsigned long long)cnt_zv[0], (unsigned long long)cnt_zv[1],
                         (unsigned long long)cnt_zro[3]);
