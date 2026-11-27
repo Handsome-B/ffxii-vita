@@ -2498,7 +2498,7 @@ int ff12_cpdbg;                                    /* (lane COPY, debug bounds: 
      in the last 3 displays is queued as a guess (cp_spec). A guess that is read before it is overwritten is drawn at
      the next flush (a --gp4 late copy: counted, and the target guessed no more until it is found dead again).
    bit 1 (C2): see fd_take. Counted in the "GPU --cpd" stats line. */
-int ff12_cpd;
+int ff12_cpd = 1;   /* Vita default 2026-11-27 (lane COPY; user QA: indistinguishable) */
 static uint64_t cnt_cpd1[8];                       /* overwrites that found dead entries, entries dropped, guesses queued,
                                                       guesses dropped dead, guesses read (late), overwrite candidates
                                                       refused by shape, [6] flushes with a guess pending */
