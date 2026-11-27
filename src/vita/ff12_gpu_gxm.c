@@ -212,7 +212,11 @@ struct BeTex { SceGxmTexture tex; void *mem; int cls; int w, h, fmt, stride; uin
 struct BeRt { SceGxmTexture tex; SceGxmColorSurface surf; SceGxmRenderTarget *grt; void *mem; int cls, w, h; uint32_t use;
                SceGxmColorSurface surf_ms; SceGxmRenderTarget *grt_ms;   /* (--msaa: its multisampled scenes') */
                uint32_t gq_ep;                     /* (--gp4: the display epoch of the last draw drawn into it) */
-               uint32_t gq_xep, gq_lep; };         /* (--gp4 bit 1: epochs of its last exact / late frame copy) */   /* (--msaa: its multisampled scenes') */
+               uint32_t gq_xep, gq_lep;
+               uint32_t cp_ep;                     /* (lane COPY --cpdbg 2 / --cpd 1: the display epoch of its last frame copy) */
+               uint32_t cp_rd, cp_dep;             /* (--cpd 1: reads of it so far; the epoch its queued drawing was last
+                                                      found dead) */
+               uint8_t cp_spec; };                 /* (--cpd 1: a guessed-dead frame copy into it is queued) */         /* (--gp4 bit 1: epochs of its last exact / late frame copy) */   /* (--msaa: its multisampled scenes') */
 struct BeZb { SceGxmDepthStencilSurface ds; void *mem, *smem; int cls, scls, w, h;
               int ms; SceUID muid;              /* (--msaa: its samples, in a memory block of its own) */
               SceGxmDepthStencilSurface ds1; SceUID uid1; int has1, no1;      /* (--msaamenu: a multisampled one's 1x twin) */
@@ -860,6 +864,8 @@ int ff12_b4q_arg(const char *a, const char *v)
     if (!strcmp(a, "--zview")) { extern int ff12_zview; ff12_zview = atoi(v); return 1; }   /* (batch 13 GP2/3) */
     if (!strcmp(a, "--gp4")) { extern int ff12_gp4; ff12_gp4 = atoi(v); return 1; }   /* (batch 13 GP4) */
     if (!strcmp(a, "--gp4dbg")) { extern int ff12_gp4dbg; ff12_gp4dbg = atoi(v); return 1; }   /* (batch 13 GP4) */
+    if (!strcmp(a, "--cpdbg")) { extern int ff12_cpdbg; ff12_cpdbg = atoi(v); return 1; }   /* (lane COPY, debug) */
+    if (!strcmp(a, "--cpd")) { extern int ff12_cpd; ff12_cpd = atoi(v); return 1; }   /* (lane COPY) */
     if (!strcmp(a, "--zro")) { extern int ff12_zro; ff12_zro = atoi(v); return 1; }   /* (batch 13 GP1) */
     if (!strcmp(a, "--gpdbg")) { extern int ff12_gpdbg; ff12_gpdbg = atoi(v); if (ff12_gpdbg) ff12_gsp_on = 1; return 1; }   /* (batch 13 GP) */
     if (!strcmp(a, "--mdskip")) { ff12_mdskip = atoi(v); return 1; }   /* (batch 11 lane MD) */
@@ -2293,6 +2299,9 @@ static void *sh_take(size_t sz, int *cls)
 }
 /* (--gp4, the queue below draw_any_'s helpers) */
 static int gq_n, gq_flushing, gq_int;              /* draws queued; drawing them; a back-end draw of its own (never queued) */
+static int fd_n;                                   /* (--cpd 2: a feedback pass held back - fd_take) */
+static BeRt *fd_rt;
+static void fd_flush(int why);
 static void gq_flush(int why);
 static int gq_reft(const void *t);
 static int gq_blit(BeRt *r, int x, int y, int w, int h, const uint32_t *px);
@@ -2476,6 +2485,25 @@ static int sct_left = 600, sct_cur, sct_dr, sct_zd, sct_zt, sct_dl = 400;
    as --mdskip 1 for that scene alone). Census: the "GPU --gp4" stats line; SCT d lines (--gpdbg 16 + --fscen) for the
    draws into 1x targets */
 int ff12_gp4dbg;
+int ff12_cpdbg;                                    /* (lane COPY, debug bounds: draw_any_) */
+/* --cpd N (lane COPY 2026-11-26, default 0): frame copies.
+   bit 0 (C1, exact where it holds): dead drawing in the --gp4 queue. A draw into a 1x target that writes every channel
+     of an axis-aligned rectangle unconditionally (a sprite's two triangles, no blend / alpha test / depth / DATE, not
+     sampling that target) makes the queued drawing into the same target inside that rectangle dead when nothing has
+     read the target since it was queued: those queue entries are dropped, not drawn. The game copies its frame into
+     the 256 x 512 work target twice a present (E3's stage-11 and stage-14 post copies, after 33 rectangles of GS memory
+     uploaded into it), and only the second copy is ever sampled (the water / haze in g9, nothing in g2): the first
+     copy's break (4x frame end, copy scene, 4x depth reopen) goes. --gp4 bit 1 queues that first copy on every other
+     present only; on the others the first frame copy of a present into a target whose queued drawing was found dead
+     in the last 3 displays is queued as a guess (cp_spec). A guess that is read before it is overwritten is drawn at
+     the next flush (a --gp4 late copy: counted, and the target guessed no more until it is found dead again).
+   bit 1 (C2): see fd_take. Counted in the "GPU --cpd" stats line. */
+int ff12_cpd;
+static uint64_t cnt_cpd1[8];                       /* overwrites that found dead entries, entries dropped, guesses queued,
+                                                      guesses dropped dead, guesses read (late), overwrite candidates
+                                                      refused by shape, [6] flushes with a guess pending */
+static uint64_t cnt_cpd[2];
+static BeRt *cpd_brk;                              /* (--cpdbg 1: the open multisampled frame a self / half copy ended) */
 static BeRt *gp_rt;                                /* the last multisampled depth scene's target, depth (0: none since) */
 static BeZb *gp_zb;
 static int gp_cls, gp_insc;                        /* what was drawn elsewhere since it ended; in self_copy's copy */
@@ -2553,6 +2581,7 @@ void be_rt_free(BeRt *r)
 {
     if (!r) return;
     if (md_lr == r) md_lr = NULL;                  /* (batch 14 MZ1b: md_boxq's last box) */
+    if (fd_n) fd_flush(4);                         /* (--cpd 2) */
     if (gq_n) gq_flush(4);                         /* (--gp4: before any target goes) */
     if (sq_rt == r) { sq_why = 1; sq_flush(); }
     se_why = SE_FREE;
@@ -2573,6 +2602,7 @@ static uint64_t cnt_rtblit;
 void be_rt_write_begin(BeRt *r) { if (gq_n && ff12_gpu_rtsync == 2) gq_flush(3); if (ff12_gpu_rtsync == 2 && busy(r->use)) finish(FW_RTWRITE); }
 void be_rt_write(BeRt *r, int x, int y, int w, int h, const uint32_t *px)
 {
+    if (fd_n && r == fd_rt) fd_flush(3);           /* (--cpd 2) */
     if (gq_blit(r, x, y, w, h, px)) return;        /* (--gp4: queued - the GS memory's pixels drawn in order later) */
     if (gq_n) gq_flush(3);                         /* (--gp4) */
     if (sq_rt == r) { sq_why = 2; sq_flush(); }    /* (--scshare 2) */
@@ -2616,6 +2646,8 @@ static uint64_t dr_us[2], dr_n;                    /* draws since the last stats
 int be_rt_busy(BeRt *r) { return r && busy(r->use); }
 void be_rt_read(BeRt *r, int x, int y, int w, int h, uint32_t *px)
 {
+    r->cp_rd++;                                    /* (--cpd 1) */
+    if (fd_n && r == fd_rt) fd_flush(3);           /* (--cpd 2) */
     if (gq_n) gq_flush(3);                         /* (--gp4) */
     if (sq_rt == r) { sq_why = 3; sq_flush(); }    /* (--scshare 2) */
     if (busy(r->use)) finish(FW_RTREAD);
@@ -2629,10 +2661,13 @@ void be_rt_read(BeRt *r, int x, int y, int w, int h, uint32_t *px)
 
 uintptr_t be_rt_handle(BeRt *r)
 {
+    r->cp_rd++;                                    /* (--cpd 1) */
+    if (fd_n) fd_flush(0);                         /* (--cpd 2: before the display) */
     if (gq_n) gq_flush(0);                         /* (--gp4: before the display) */
     sq_flush();                                    /* (--scshare 2: before the display) */
     se_why = SE_DISPLAY;
     if (++sc_epoch == 0) sc_epoch = 1;             /* (--scshare: a new frame) */
+    cpd_brk = NULL;                                /* (--cpdbg 1) */
     if (srt == r) hle_gxm_close_scene();           /* the screen's scene samples it next */
     cnt_md_pres++;                                 /* (MD census: presents) */
     if (ff12_msaamenu > 0 && ff12_gpu_msaa >= 2) { /* --msaamenu (MZ1): this frame's mode decides the next one's */
@@ -3407,6 +3442,7 @@ static BeRt *fbl_half, *fbl_hk[2];                 /* (the copy in use; kept per
 static BeRt *fbl_half_copy(BeRt *r)
 {
     if (gq_n) gq_flush(6);                         /* (--gp4) */
+    if (srt == r && s_ms) cpd_brk = r;            /* (--cpdbg 1) */
     int w = r->w / 2, h = r->h / 2, k = 0;
     if (fbl_hk[0] && (fbl_hk[0]->w != w || fbl_hk[0]->h != h)) k = 1;
     if (k && fbl_hk[1] && (fbl_hk[1]->w != w || fbl_hk[1]->h != h)) {   /* (a third size: the older slot replaced) */
@@ -3581,6 +3617,7 @@ static BeRt *self_copy(BeRt *r)
         (sc_dirty[2] <= sc_dirty[0] || sc_smp[2] <= sc_dirty[0] || sc_smp[0] >= sc_dirty[2] || sc_smp[3] <= sc_dirty[1] ||
          sc_smp[1] >= sc_dirty[3])) { cnt_scshare++; return scratch; }
     if (gq_n) gq_flush(6);                         /* (--gp4: the copy below is a break of its own - the queue first) */
+    if (srt == r && s_ms) cpd_brk = r;            /* (--cpdbg 1) */
     sc_ep = 0;
     sc_dirty[0] = sc_dirty[1] = 1e9f; sc_dirty[2] = sc_dirty[3] = -1e9f;   /* (the copy below: nothing drawn since) */
     if (ff12_gpu_selfcopy) {                       /* --selfcopy 1: drawn by the GPU in order, no wait */
@@ -4320,7 +4357,9 @@ int ff12_gp4 = 3;   /* Vita default 3 (lane GP4, user OK 2026-11-24; effect wind
 #define GQ_VB (640 * 1024)
 #define GQ_RT 8
 #define GQ_TX 64
-static struct { BeDraw d; uint32_t vo, vb, io; int n, idx; int blit, bx, by, bw, bh; } gq[GQ_MAX];   /* (blit: be_rt_write's
+static struct { BeDraw d; uint32_t vo, vb, io; int n, idx; int blit, bx, by, bw, bh;
+                float cb[4]; uint8_t spec; uint32_t rd; } gq[GQ_MAX];   /* (--cpd 1: the region it may write x0 y0 x1 y1 - its
+                                                      vertices' box in its scissor; a guessed-dead copy; its target's reads when queued) */   /* (blit: be_rt_write's
                                                       pixels at vo, a rectangle of d.rt) */
 static uint8_t gq_v[GQ_VB];
 static uint32_t gq_top;
@@ -4352,6 +4391,8 @@ static void gq_flush(int why)
     dr_save(&ds);
     const int fbc = ff12_fb_cur, ins = gp_insc, gi = gq_int;
     ff12_fb_cur = 0; gp_insc = 0; gq_int = 0;
+    for (int k = 0; k < gq_n; k++) if (gq[k].spec) { gq[k].d.rt->cp_spec = 0; cnt_cpd1[6]++; }   /* (--cpd 1: a guess
+                                                      drawn late) */
     for (int k = 0; k < gq_n; k++)
         if (gq[k].blit) be_rt_write(gq[k].d.rt, gq[k].bx, gq[k].by, gq[k].bw, gq[k].bh, (const uint32_t *)(const void *)(gq_v + gq[k].vo));
         else draw_any_(&gq[k].d, gq_v + gq[k].vo, gq[k].vb, gq[k].idx ? (const uint16_t *)(const void *)(gq_v + gq[k].io) : NULL,
@@ -4382,6 +4423,84 @@ static int gq_why(const BeDraw *d, int gs, size_t vbytes, const uint16_t *idx)
     if (d->tex_rt && d->tex_rt != srt) return 7;
     return 8;
 }
+/* --cpd 1: the region a GS draw may write: its vertices' box inside its scissor (pixel i: [i, i + 1)) */
+static void cpd_box(const BeDraw *d, const Vtx *q, const uint16_t *idx, int n, float *b)
+{
+    float x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f;
+    for (int i = 0; i < n; i++) {
+        const Vtx *p = &q[idx ? idx[i] : i];
+        if (p->x < x0) x0 = p->x;
+        if (p->x > x1) x1 = p->x;
+        if (p->y < y0) y0 = p->y;
+        if (p->y > y1) y1 = p->y;
+    }
+    b[0] = fmaxf(x0, (float)d->sx); b[1] = fmaxf(y0, (float)d->sy);
+    b[2] = fminf(x1, (float)(d->sx + d->sw)); b[3] = fminf(y1, (float)(d->sy + d->sh));
+}
+/* --cpd 1: the draw writes every channel of every pixel of an axis-aligned rectangle (b: that rectangle inside its
+   scissor; a drawing whose region lies inside it covers a subset of its pixels: the same edges rasterise the same);
+   0 if not such a draw */
+static int cpd_over(const BeDraw *d, const BeRt *r, const void *v, const uint16_t *idx, int n, int gs, float *b)
+{
+    if (!gs || idx || n != 6 || d->zb || d->blend || (d->cmask & 15) != 15 || d->atest[0] > 0.5f || d->pass2 || d->date ||
+        d->shuf || d->dof || d->nrun > 1 || d->tex_rt == r || d->pal_rt == r || d->rv) return 0;
+    const Vtx *q = (const Vtx *)v;
+    float x0 = q[0].x, x1 = q[0].x, y0 = q[0].y, y1 = q[0].y;
+    for (int i = 1; i < 6; i++) {
+        if (q[i].x < x0) x0 = q[i].x;
+        if (q[i].x > x1) x1 = q[i].x;
+        if (q[i].y < y0) y0 = q[i].y;
+        if (q[i].y > y1) y1 = q[i].y;
+    }
+    if (!(x1 > x0 && y1 > y0)) return 0;
+    int miss[2] = {-1, -1};                        /* each triangle: three corners, the corner it lacks */
+    for (int t = 0; t < 2; t++) {
+        int seen = 0;
+        for (int i = 0; i < 3; i++) {
+            const Vtx *p = &q[3 * t + i];
+            int cx = p->x == x0 ? 0 : p->x == x1 ? 1 : -1, cy = p->y == y0 ? 0 : p->y == y1 ? 1 : -1;
+            if (cx < 0 || cy < 0) return 0;
+            seen |= 1 << (cy * 2 + cx);
+        }
+        if (seen == 7) miss[t] = 3; else if (seen == 11) miss[t] = 2; else if (seen == 13) miss[t] = 1; else if (seen == 14) miss[t] = 0;
+        else return 0;
+    }
+    if ((miss[0] ^ miss[1]) != 3) return 0;        /* (the two must lack opposite corners: they share a diagonal) */
+    (void)r;
+    b[0] = fmaxf(x0, (float)d->sx); b[1] = fmaxf(y0, (float)d->sy);
+    b[2] = fminf(x1, (float)(d->sx + d->sw)); b[3] = fminf(y1, (float)(d->sy + d->sh));
+    return b[2] > b[0] && b[3] > b[1];
+}
+/* --cpd 1: queue entries into r inside b, unread since queued: dropped */
+static void cpd_kill(BeRt *r, const float *b)
+{
+    int o = 0, nk = 0, ns = 0;
+    for (int k = 0; k < gq_n; k++) {
+        const int into = gq[k].d.rt == r, in = gq[k].cb[0] >= b[0] && gq[k].cb[1] >= b[1] && gq[k].cb[2] <= b[2] &&
+                                                gq[k].cb[3] <= b[3];
+        if (into && (in || gq[k].cb[0] >= gq[k].cb[2] || gq[k].cb[1] >= gq[k].cb[3]) && gq[k].rd == r->cp_rd) {
+            nk++; ns += gq[k].spec;
+            continue;
+        }
+        if (into) {                                /* (census: a live entry left) */
+            static int nlog;
+            if (nlog++ < 8) LOG("CPD f%llu: entry %d into %dx%d kept: box %.2f %.2f %.2f %.2f over %.2f %.2f %.2f %.2f rd %u/%u "
+                                "spec %d blit %d\n", (unsigned long long)hle_frame, k, r->w, r->h, (double)gq[k].cb[0],
+                                (double)gq[k].cb[1], (double)gq[k].cb[2], (double)gq[k].cb[3], (double)b[0], (double)b[1],
+                                (double)b[2], (double)b[3], gq[k].rd, r->cp_rd, gq[k].spec, gq[k].blit);
+        }
+        if (o != k) gq[o] = gq[k];
+        o++;
+    }
+    if (!nk) return;
+    gq_n = o;
+    gq_ncp = 0;
+    for (int k = 0; k < gq_n; k++) gq_ncp += !gq[k].blit && gq[k].d.tex_rt != NULL && gq[k].d.tex_rt != gq[k].d.rt;
+    if (ns) r->cp_spec = 0;
+    if (!gq_n) { gq_top = 0; gq_nrt = 0; gq_ntx = 0; }
+    r->cp_dep = sc_epoch;
+    cnt_cpd1[0]++; cnt_cpd1[1] += (uint64_t)nk; cnt_cpd1[3] += (uint64_t)ns;
+}
 /* 1: the draw is queued (not drawn now) */
 static int gq_take(const BeDraw *d, BeRt *r, const void *v, size_t vbytes, const uint16_t *idx, int n,
                    const BeNative *u, int placed)
@@ -4393,11 +4512,21 @@ static int gq_take(const BeDraw *d, BeRt *r, const void *v, size_t vbytes, const
     int ok = open && gs && !d->zb && !ff12_fb_cur && !d->pal_rt && d->nrun <= 1 && !d->dof &&
              !d->shuf && !d->date && (!idx || vbytes % sizeof(Vtx) == 0) && (!d->tex_rt || d->tex_rt == srt);
     int copy = ok && d->tex_rt == srt;             /* (bit 1: a copy of the open frame) */
-    if (copy && (!(ff12_gp4 & 2) || !gq_prev(r) || (r->gq_lep >= r->gq_xep && r->gq_lep != sc_epoch))) ok = 0;   /* (bit 1:
+    int spec = 0;
+    if (ff12_cpd & 1) {                            /* --cpd 1: drawing into r found dead; a guess */
+        float ob[4];
+        if (gq_n && r != srt && gq_isrt(r)) {
+            if (cpd_over(d, r, v, idx, n, gs, ob)) cpd_kill(r, ob);
+            else cnt_cpd1[5]++;
+        }
+        if (copy && r->cp_ep != sc_epoch && r->cp_dep && sc_epoch - r->cp_dep <= 3u && !r->cp_spec) spec = 1;
+        if (copy) r->cp_ep = sc_epoch;
+    }
+    if (copy && !spec && (!(ff12_gp4 & 2) || !gq_prev(r) || (r->gq_lep >= r->gq_xep && r->gq_lep != sc_epoch))) ok = 0;   /* (bit 1:
                                                       every other present - the one after an exact copy; a late copy
                                                       samples the frame with its effects, and sampled again by them
                                                       it would feed back: the fog went white, device 1124-0108) */
-    if (copy && ok) r->gq_lep = sc_epoch;
+    if (copy && ok && !spec) r->gq_lep = sc_epoch;
     if (d->tex_rt && d->tex_rt == srt && open && !ok && (ff12_gp4 & 2)) r->gq_xep = sc_epoch;   /* (an exact copy) */
     if (open && !ok) {                             /* (census: why not) */
         int w = gq_why(d, gs, vbytes, idx);
@@ -4410,7 +4539,9 @@ static int gq_take(const BeDraw *d, BeRt *r, const void *v, size_t vbytes, const
     }
     if (gq_n) {                                    /* the queue's flush points */
         int smp = (d->tex_rt && gq_isrt(d->tex_rt)) || (d->pal_rt && gq_isrt(d->pal_rt));
-        if (smp && (ff12_gp4 & 2) && r == srt && !d->pal_rt && gq_prev(d->tex_rt)) { cnt_gq[3]++; smp = 0; }   /* (bit 1:
+        if (smp && d->tex_rt && d->tex_rt->cp_spec) {   /* (--cpd 1: a guess read - drawn first, late; no more guesses) */
+            cnt_cpd1[4]++; d->tex_rt->cp_dep = 0;
+        } else if (smp && (ff12_gp4 & 2) && r == srt && !d->pal_rt && gq_prev(d->tex_rt)) { cnt_gq[3]++; smp = 0; }   /* (bit 1:
                                                       the previous present's content, sampled as it is) */
         if (smp) gq_flush(1);
         else if (!ok && r != srt) gq_flush(2);     /* (a queued target's or a third target's draw that cannot wait) */
@@ -4444,6 +4575,11 @@ static int gq_take(const BeDraw *d, BeRt *r, const void *v, size_t vbytes, const
     gq[gq_n].idx = idx != NULL;
     if (idx) { gq[gq_n].io = gq_top; memcpy(gq_v + gq_top, idx, ib); gq_top += (uint32_t)((ib + 15) & ~(size_t)15); }
     gq[gq_n].n = n;
+    gq[gq_n].spec = (uint8_t)spec;
+    gq[gq_n].rd = r->cp_rd;
+    if (ff12_cpd & 1) cpd_box(d, (const Vtx *)v, idx, n, gq[gq_n].cb);
+    else gq[gq_n].cb[0] = gq[gq_n].cb[2] = 0;
+    if (spec) { r->cp_spec = 1; cnt_cpd1[2]++; }
     gq_n++;
     gq_ncp += copy;
     cnt_gq[copy ? 1 : 0]++;
@@ -4465,6 +4601,8 @@ static int gq_blit(BeRt *r, int x, int y, int w, int h, const uint32_t *px)
     memset(&gq[gq_n].d, 0, sizeof gq[gq_n].d);
     gq[gq_n].d.rt = r;
     gq[gq_n].blit = 1; gq[gq_n].bx = x; gq[gq_n].by = y; gq[gq_n].bw = w; gq[gq_n].bh = h;
+    gq[gq_n].cb[0] = (float)x; gq[gq_n].cb[1] = (float)y; gq[gq_n].cb[2] = (float)(x + w); gq[gq_n].cb[3] = (float)(y + h);
+    gq[gq_n].spec = 0; gq[gq_n].rd = r->cp_rd;
     gq[gq_n].vo = gq_top;
     memcpy(gq_v + gq_top, px, (size_t)w * h * 4);
     gq_top += (uint32_t)need;
@@ -5079,6 +5217,61 @@ static void draw_any(const BeDraw *d, const void *v, size_t vbytes, const uint16
     ff12_bt_mark(bt_out ? (ff12_btnof > 0 ? BT_N + 1 : BT_D_OUT) : BT_D_RET);   /* (--btnof 1, P1: "(no flush)"; G0, --rtprof 1: d_ret the flush after its back-end call, d_out the
                                                       GS thread after a draw made outside a flush, up to the next flush) */
 }
+/* --cpd bit 1 (C2, lane COPY; exact but for MSAA edge samples of the alpha, as --gp4 bit 0): the --fblean class's merged
+   pass (its half copy of the frame + one 1x pass) is held back while the frame's multisampled scene is open, and the
+   draws after it that cannot interact with it join that scene instead of reopening it at 4x: draws into the frame
+   with its depth buffer that write no colour channel but alpha (cmask & 7 == 0) and do not sample it. The pass (modes
+   2 / 3) reads the copy's colour only and writes the frame's colour only (alpha not written), so the two commute; the
+   pass is drawn before anything else (another draw, a read / write / free of the frame, the display). g9's effect
+   frames end with such a draw - depth-tested, alpha only, after the glow - which reopened the 4x frame (its DF32
+   depth force-loaded and stored) for one draw a present. Counted in the "GPU --cpd" stats line. */
+static BeDraw fd_d;
+static uint8_t fd_v[16384] __attribute__((aligned(16)));
+static uint16_t fd_i[2048];
+static size_t fd_vb;
+static int fd_cnt, fd_hasi, fd_fbc, fd_replay;
+static uint64_t cnt_fd[8];                         /* held, drawn (flushed), joined draws; flushes: 0 display, 1 a draw, 2 -,
+                                                      3 rt read / write, 4 rt free */
+static int fd_take(const BeDraw *d, const void *v, size_t vbytes, const uint16_t *idx, int n, const BeNative *u, int placed)
+{
+    if (!(ff12_cpd & 2) || fd_replay || fd_n || u || (placed != 0 && placed != 1) || !v || du2 || dr_char || dr_i32 ||
+        dr_lit || dr_w || d->nrun > 1 || d->run || vbytes > sizeof fd_v || (idx && (size_t)n > sizeof fd_i / 2) ||
+        !(ff12_fblean == 2 || ff12_fblean == 3) || !srt || srt != d->rt || !s_ms || !szb)
+        return 0;
+    fd_d = *d;
+    memcpy(fd_v, v, vbytes);
+    fd_vb = vbytes;
+    fd_hasi = idx != NULL;
+    if (idx) memcpy(fd_i, idx, (size_t)n * 2);
+    fd_cnt = n;
+    fd_fbc = ff12_fb_cur;
+    fd_rt = d->rt;
+    fd_n = 1;
+    cnt_fd[0]++;
+    return 1;
+}
+static void fd_flush(int why)
+{
+    if (!fd_n || fd_replay) return;
+    fd_replay = 1;
+    DrSave ds;
+    dr_save(&ds);
+    const int fbc = ff12_fb_cur;
+    ff12_fb_cur = fd_fbc;
+    draw_any_(&fd_d, fd_v, fd_vb, fd_hasi ? fd_i : NULL, fd_cnt, NULL, 0);
+    ff12_fb_cur = fbc;
+    dr_restore(&ds);
+    fd_n = 0; fd_rt = NULL;
+    fd_replay = 0;
+    cnt_fd[1]++;
+    cnt_fd[why == 4 ? 7 : 3 + (why & 3)]++;
+}
+/* --cpd 2: the draw may join the open multisampled frame with the pass held back */
+static inline int fd_pass(const BeDraw *d, const BeRt *r)
+{
+    return r == fd_rt && srt == r && s_ms && d->zb && (d->cmask & 7) == 0 && d->tex_rt != r && d->pal_rt != r && !ff12_fb_cur &&
+           !d->shuf;
+}
 static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint16_t *idx, int n, const BeNative *u,
                       int placed)
 {
@@ -5095,6 +5288,15 @@ static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint1
     }
     BeRt *r = d->rt;
     if (!r || n <= 0) return;
+    if (__builtin_expect(fd_n, 0) && !fd_replay) { /* --cpd 2: the held pass first, unless this draw commutes with it */
+        if (fd_pass(d, r)) cnt_fd[2]++;
+        else fd_flush(1);
+    }
+    const BeDraw *d_in = d;                        /* (--cpd 2: the draw as it came) */
+    const void *v_in = v;
+    const size_t vb_in = vbytes;
+    const uint16_t *idx_in = idx;
+    const int n_in = n, pl_in = placed;
     if (__builtin_expect(ff12_fscen_f0 >= 0, 0))   /* (--fscen: the census window) */
         fsc_on = (long long)hle_frame >= ff12_fscen_f0 && (long long)hle_frame < ff12_fscen_f1;
     mz_nat |= u != NULL || du2 != NULL;            /* (--msaamenu: a native - env / char - draw this frame) */
@@ -5111,6 +5313,18 @@ static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint1
         draw_any_(d, v, vbytes, idx, n, u, placed);
         dr_restore(&ds);
         return;
+    }
+    if (__builtin_expect(ff12_cpdbg, 0)) {         /* --cpdbg N (lane COPY, DEBUG bounds, wrong picture) */
+        if ((ff12_cpdbg & 1) && cpd_brk == r && d->zb) { cnt_cpd[0]++; return; }   /* 1: a depth draw into the frame after
+                                                      a self / half copy ended its multisampled scene (no 4x reopen) */
+        if ((ff12_cpdbg & 2) && !gq_int && srt && s_ms && szb && r != srt && d->tex_rt == srt && !d->zb && r->cp_ep != sc_epoch) {
+            r->cp_ep = sc_epoch; cnt_cpd[1]++; return;   /* 2: the present's first copy of the open multisampled frame into
+                                                      a target not drawn (its break) */
+        }
+    }
+    if (__builtin_expect(ff12_cpd & 1, 0)) {       /* (--cpd 1: reads of targets) */
+        if (d->tex_rt) d->tex_rt->cp_rd++;
+        if (d->pal_rt) d->pal_rt->cp_rd++;
     }
     if (__builtin_expect(ff12_gp4 & 3, 0) && gq_take(d, r, v, vbytes, idx, n, u, placed)) return;   /* (--gp4: queued) */
     if (ff12_gpu_fxfb == 3 && r == fxfb_cur) {     /* --fxfb 3: the frame's 3D gives way to a draw with no depth buffer */
@@ -5198,6 +5412,8 @@ static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint1
             (fbl_parse(d, r, v, vbytes, idx, n) || ((ff12_fxg & 1) && fbl_parse_box(d, r, v, vbytes, idx, n)))) {   /* (--fblean
                                                       1 / 2 / 3: one pass; 13 DEBUG: 3 without the pass's draw) */
             fbl_mode = ff12_fblean == 13 ? 3 : ff12_fblean;
+            if (__builtin_expect(ff12_cpd & 2, 0) && fd_take(d_in, v_in, vb_in, idx_in, n_in, u, pl_in)) return;   /* (--cpd 2:
+                                                      held back) */
             if (ff12_fblean >= 2) cp = fbl_half_copy(r);
             if (cp || fbl_nl <= 8) {               /* (no half copy and too many layers for 1: drawn as before) */
                 if (!cp) cp = self_copy(r);       /* (2 without its half copy: the full one, drawn as 1) */
@@ -6810,6 +7026,17 @@ void be_stats(void)
                       (unsigned long long)cnt_gq_why[3], (unsigned long long)cnt_gq_why[4], (unsigned long long)cnt_gq_why[5],
                       (unsigned long long)cnt_gq_why[6], (unsigned long long)cnt_gq_why[7], (unsigned long long)cnt_gq[3],
                       (unsigned long long)cnt_gq[4], (unsigned long long)cnt_gq[6], (unsigned long long)cnt_gq[7]);
+    if (ff12_cpd & 2) LOG("GPU --cpd %d: feedback passes held back %llu, drawn %llu; draws joined %llu; flushed by the display "
+                          "%llu, a draw %llu, rt read / write %llu, rt free %llu\n", ff12_cpd, (unsigned long long)cnt_fd[0],
+                          (unsigned long long)cnt_fd[1], (unsigned long long)cnt_fd[2], (unsigned long long)cnt_fd[3],
+                          (unsigned long long)cnt_fd[4], (unsigned long long)cnt_fd[6], (unsigned long long)cnt_fd[7]);
+    if (ff12_cpd & 1) LOG("GPU --cpd %d: dead queue drawing: overwrites %llu, entries dropped %llu; guesses queued %llu, dropped "
+                          "dead %llu, read (drawn late) %llu, flushed late %llu; overwrite candidates refused %llu\n", ff12_cpd,
+                          (unsigned long long)cnt_cpd1[0], (unsigned long long)cnt_cpd1[1], (unsigned long long)cnt_cpd1[2],
+                          (unsigned long long)cnt_cpd1[3], (unsigned long long)cnt_cpd1[4], (unsigned long long)cnt_cpd1[6],
+                          (unsigned long long)cnt_cpd1[5]);
+    if (ff12_cpdbg) LOG("GPU --cpdbg %d: depth draws after a self / half copy dropped %llu, first frame copies dropped %llu\n",
+                        ff12_cpdbg, (unsigned long long)cnt_cpd[0], (unsigned long long)cnt_cpd[1]);
     if (ff12_gp4) LOG("GPU --gp4 not queued: not GS %llu, depth %llu, fb class %llu, pal_rt %llu, runs %llu, dof/shuf/date %llu, "
                       "indices %llu, samples another target %llu, copy %llu, back-end's own %llu\n",
                       (unsigned long long)cnt_gqr[0], (unsigned long long)cnt_gqr[1], (unsigned long long)cnt_gqr[2],
