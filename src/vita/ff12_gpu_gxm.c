@@ -2929,7 +2929,7 @@ static BeRt *fxfb_src(const BeDraw *d, const BeRt *r, const void *v, size_t vbyt
    bit 4 (exact): a self-sampling GS draw whose drawn box lies wholly outside the target takes no copy (nothing of it
       is drawn; it samples the scratch as it is).
    The "GPU --tsself" stats line counts them. */
-int ff12_tsself = 0;
+int ff12_tsself = 5;   /* Vita default 2026-11-27 (lane INTRO: g16 boss intro 25.8 -> 43.9 %, looks the same) */
 static int tss_blind;                              /* (self_copy: 1 share the epoch's copy whatever was drawn since,
                                                       2 the scratch as it is) */
 static uint64_t cnt_tss[8];                        /* 0 class draws, 1 sampled the epoch's copy, 2 the previous frame,

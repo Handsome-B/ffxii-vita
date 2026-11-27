@@ -10315,7 +10315,11 @@ static uint64_t cnt_uicull, cnt_uicull_all;
    wholly outside the context's SCISSOR on one side draws nothing - dropped before the batch (no key change, no CLUT row,
    no flush, no self copy). Golden 16's boss intro kicks ~2/3 of its ~950 smoke-puff batches a present off the frame
    (x up to ~2150), each a key / CLUT flush and a back-end draw (~100 us of GS thread on the device apiece) */
+#ifdef HLE_VITA
+int ff12_gscull = 1;   /* Vita default 2026-11-27 (lane INTRO, exact; with --tsself 5 g16 intro 62.4 %) */
+#else
 int ff12_gscull = 0;
+#endif
 static uint64_t cnt_gscull, cnt_gscull_all;
 extern int gs_ui_kick;
 static int ui_culled(int ctxt, const GsVertex *v, int nv)
