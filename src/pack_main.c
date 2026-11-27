@@ -865,6 +865,13 @@ void hle_pack_gfx(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n)
     ICW(ff12_ic_pg, ff12_ic_n_pg, pack_gfx(ch, tag, data, n));   /* (host FF12_ICOUNT: the DMA model's calls here) */
 }
 static int di = -1;                                /* --dmaimg's mode (pack_gfx) */
+static int prec_raw;                               /* (--prec: a piece ff12_prec hands on: not back to it) */
+void ff12_pack_gfx_raw(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n)
+{
+    prec_raw = 1;
+    pack_gfx(ch, tag, data, n);
+    prec_raw = 0;
+}
 static uint64_t di_next_log;
 static void pack_gfx(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n)
 {
@@ -900,6 +907,8 @@ static void pack_gfx(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n
         }
     }
 #endif
+    { extern int ff12_prec_in; if (__builtin_expect(ff12_prec_in, 0) && ch == 1 && !prec_raw) { int ff12_prec_gfx(const uint8_t *, const uint8_t *, uint32_t);
+      if (ff12_prec_gfx(tag, data, n)) return; } }   /* (--prec, ff12_prec.c: the particle flush's sprite packets) */
     if (ff12_uiskip == 2 && ch == 1 && ff12_prod_g == PR_UI) return;   /* (--uiskip 2) */
     if (ff12_pinkfb) ff12_pink_pend = 0;           /* (--pinkfb: a mark is for this transfer alone) */
     if (di < 0) di = ff12_dmaimg_on();
@@ -2172,6 +2181,7 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     if (!strcmp(argv[*i], "--e4rings") && *i + 1 < argc) { extern int ff12_e4rings; ff12_e4rings = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--e3skip") && *i + 1 < argc) { extern int ff12_e3skip; ff12_e3skip = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--n2b4") && *i + 1 < argc) { extern int ff12_n2b4_opt; ff12_n2b4_opt = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--prec") && *i + 1 < argc) { extern int ff12_prec_opt; ff12_prec_opt = atoi(argv[++*i]); return 1; }   /* (lane PREC, ff12_prec.c) */
     if (!strcmp(argv[*i], "--e4rec") && *i + 1 < argc) { extern int ff12_e4rec; ff12_e4rec = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--texloop") && *i + 1 < argc) { extern int ff12_texloop; ff12_texloop = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--gspath") && *i + 1 < argc) { extern int ff12_gspath; ff12_gspath = atoi(argv[++*i]); return 1; }

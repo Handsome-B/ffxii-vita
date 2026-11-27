@@ -1,0 +1,4 @@
+# lane PREC (src/ff12_prec.c): the particle packet flush fn_0028a7c8 reached through ff12_prec_flush
+fn_002dcb80	fn_0028a7c8(c);	{ void ff12_prec_flush(R5900Ctx *); ff12_prec_flush(c); }
+fn_002dcc18	fn_0028a7c8(c);	{ void ff12_prec_flush(R5900Ctx *); ff12_prec_flush(c); }
+fn_002e1190	fn_0028a7c8(c);	{ void ff12_prec_flush(R5900Ctx *); ff12_prec_flush(c); }

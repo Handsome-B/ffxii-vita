@@ -31,9 +31,10 @@ enum {
     PR_FX,          /* fn_002c9a80 an effect's draw (particles / sprites, their texture uploads) */
     PR_CPASS,       /* fn_001a3d50 the character pass outside its objects (GS context, pool walk) */
     PR_ENVCULL,     /* fn_00267ad8 env cull (game update; VU0, no kicks expected) */
+    PR_PFLUSH,      /* fn_0028a7c8 the effects' particle packet flush (lane PREC census only: FF12_PRECCEN, ff12_prec.c) */
     PR_N
 };
-#define FF12_PROD_NAMES { "other", "env0", "env1", "char", "lmask", "caster", "proj", "ui", "fx", "cpass", "envcull" }
+#define FF12_PROD_NAMES { "other", "env0", "env1", "char", "lmask", "caster", "proj", "ui", "fx", "cpass", "envcull", "pflush" }
 
 extern volatile uint8_t ff12_prod_g;               /* the game's thread: the innermost hooked builder now */
 extern volatile uint8_t ff12_prod_v;               /* Vita: the VIF1 thread's record's producer */

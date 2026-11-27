@@ -45,7 +45,8 @@
 extern int ff12_gq_ahead;                          /* --gqahead N (pack_main.c; default 2) */
 #define GQ_AHEAD ff12_gq_ahead                     /* presents the game may queue before it waits */
 enum { R_WRAP, R_DATA, R_TAG, R_PRESENT, R_GIF, R_PATH1, R_NVS, R_FRAME, R_NVS2, R_BATCH, R_GIFREF, R_B2, R_STORE, R_CENV,
-       R_CENV2, R_E4, R_SWEEP, R_SWEEP1, R_DREF, R_DCHK, R_P1C, R_UIN, R_UIS, R_UIP };
+       R_CENV2, R_E4, R_SWEEP, R_SWEEP1, R_DREF, R_DCHK, R_P1C, R_UIN, R_UIS, R_UIP, R_PREC };
+/* R_PREC (ring 1, --prec): the particle flush's sprite packets as an E4 record (ff12_prec.c), for the VIF1 side in DMA order */
 /* R_UIP (ring 2, --uinat2 bit 2): a UI-family packet pre-walked (ff12_gs.c gs_uip_build; a: gs_hud << 1) for gs_uip_rec */
 /* R_UIS (ring 2, --uinat2 bit 0): a native sprite batch's record (ff12_gs.h GsUisHdr; a: gs_hud << 1) for gs_uis_rec */
 /* R_UIN (ring 1, --uinat): the 2D module's native items (ff12_uinat.c), for the VIF1 side in DMA order */
@@ -223,9 +224,20 @@ static void uin_end_(int other)
     uin_it = NULL;
     ff12_gfxq_uin_live = 0;
 }
+static Item *prec_it;                              /* (--prec: the open R_PREC item, as uin_it) */
+static uint32_t prec_used;
+static void prec_end_(void)
+{
+    if (!prec_it) return;
+    b1.used -= item_bytes(prec_it->nb) - item_bytes(prec_used);
+    prec_it->nb = prec_used;
+    prec_it->frame = hle_frame;
+    prec_it = NULL;
+}
 static void bat_flush(Q *q, Bat *bt)
 {
     if (__builtin_expect(uin_it != NULL, 0) && bt == &b1) uin_end_(1);
+    if (__builtin_expect(prec_it != NULL, 0) && bt == &b1) prec_end_();
     if (!bt->r) return;
     bt->r->kind = R_BATCH;
     bt->r->a = 0;
@@ -243,6 +255,7 @@ static void bat_flush(Q *q, Bat *bt)
 FF12_HOT static uint8_t *bat_item(Q *q, Bat *bt, uint32_t kind, uint32_t a, uint32_t nb, uint64_t b, uint64_t frame)
 {
     if (__builtin_expect(uin_it != NULL, 0) && bt == &b1) uin_end_(1);
+    if (__builtin_expect(prec_it != NULL, 0) && bt == &b1) prec_end_();
     uint32_t ib = item_bytes(nb);
     if (!ff12_gfxq_batch || ib > B_CAP / 4) { bat_flush(q, bt); return NULL; }
     if (bt->r && bt->used + ib > B_CAP) bat_flush(q, bt);
@@ -695,6 +708,7 @@ FF12_HOT static int vif_main(SceSize args, void *argp)
         case R_DREF: case R_DCHK: run_dref(r->kind, r->a, r->b, r->frame, (const uint8_t *)(r + 1)); break;
         case R_CENV: ff12_prod_v = (uint8_t)(r->a >> 16); ff12_cenv_do(r + 1, r->nb, r->frame); break;
         case R_UIN: { void ff12_uin_do(const void *rec, uint32_t nb, uint64_t frame); ff12_prod_v = (uint8_t)(r->a >> 16); ff12_uin_do(r + 1, r->nb, r->frame); break; }
+        case R_PREC: { void ff12_prec_do(const void *rec, uint32_t nb, uint64_t frame); ff12_prod_v = (uint8_t)(r->a >> 16); ff12_prec_do(r + 1, r->nb, r->frame); break; }
         case R_PRESENT:
             if (ff12_v1p_act) ff12_v1p_switch(V1P_FRAME);
             if (ff12_b2_live) ff12_b2_sync();      /* --b2: the queued batch before the present */
@@ -721,6 +735,7 @@ FF12_HOT static int vif_main(SceSize args, void *argp)
                 else if (it->kind == R_DREF || it->kind == R_DCHK) run_dref(it->kind, it->a, it->b, it->frame, d);
                 else if (it->kind == R_CENV) { ff12_prod_v = (uint8_t)(it->a >> 16); ff12_cenv_do(d, it->nb, it->frame); }
                 else if (it->kind == R_UIN) { void ff12_uin_do(const void *rec, uint32_t nb, uint64_t frame); ff12_prod_v = (uint8_t)(it->a >> 16); ff12_uin_do(d, it->nb, it->frame); }
+                else if (it->kind == R_PREC) { void ff12_prec_do(const void *rec, uint32_t nb, uint64_t frame); ff12_prod_v = (uint8_t)(it->a >> 16); ff12_prec_do(d, it->nb, it->frame); }
                 else {                             /* (the data's EE address, as R_DATA's: the --intake 2 key) */
                     extern ptrdiff_t ff12_gfx_src_delta;
                     ff12_gfx_src_delta = (ptrdiff_t)((intptr_t)it->b - (intptr_t)d);
@@ -1403,6 +1418,25 @@ void ff12_gfxq_uin_stats(void)
     if (uin_st[0]) LOG("UINRING f%llu: items %llu (%llu KB written in place), closed by another writer %llu\n", (unsigned long long)hle_frame,
                        (unsigned long long)uin_st[0], (unsigned long long)(uin_st[1] >> 10), (unsigned long long)uin_st[2]);
 }
+/* --prec (ff12_prec.c): the particle flush's sprite packets written straight into an R_PREC item of ring 1's open
+   batch (prec_it, prec_used bytes so far; closed by ff12_gfxq_prec_end, or by any other ring-1 writer: bat_item /
+   bat_flush), for the VIF1 side in DMA order. NULL: not possible (the caller keeps them itself) */
+#define PREC_CAP (B_CAP / 4 - 64u)
+uint8_t *ff12_gfxq_prec_alloc(uint32_t need)
+{
+    if (!ff12_gfxq_on || !started || need > PREC_CAP) return NULL;
+    if (prec_it && prec_used + need > PREC_CAP) prec_end_();
+    if (!prec_it) {
+        uint8_t *d = bat_item(&q1, &b1, R_PREC, (uint32_t)ff12_prod_g << 16, PREC_CAP, 0, hle_frame);
+        if (!d) return NULL;
+        prec_it = (Item *)d - 1;
+        prec_used = 0;
+    }
+    uint8_t *p = (uint8_t *)(prec_it + 1) + prec_used;
+    prec_used += need;
+    return p;
+}
+void ff12_gfxq_prec_end(void) { prec_end_(); }
 /* --uinat: the 2D module's items for the VIF1 side, behind the transfers before it; 1 = queued */
 int ff12_gfxq_uin(const void *rec, uint32_t nb)
 {

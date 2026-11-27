@@ -5001,6 +5001,39 @@ static int e4g_same(uint64_t r, uint64_t v)        /* an A+D write that changes 
     default: return 0;
     }
 }
+/* --prec (ff12_prec.c): an A+D write of the record that changes nothing - a CLAMP equal to the register; a TEX0 equal to
+   the register whose CLUT load (if CLD asks) would load the same palette: the last load was of this TEX0 with a plain
+   outcome and the CLUT buffer is as it left it (tl_*, as --texloop), and GS memory at CBP is unchanged since: no queued
+   strip of this record (they draw into FRAME / ZBUF) and no pending GPU draw can write the CLUT's pages */
+uint64_t gs_prec_st[2];                            /* writes left out, strip groups ended by a write */
+static int prec_pages(uint32_t pg, uint64_t frame_or_zbuf, int z)   /* CLUT page pg inside the buffer's first pages? */
+{
+    const uint32_t bp = (uint32_t)(frame_or_zbuf & 0x1FF);
+    const uint32_t bw = z ? (uint32_t)((gs_regs.frame[0] >> 16) & 0x3F) : (uint32_t)((frame_or_zbuf >> 16) & 0x3F);
+    const uint32_t np = (bw ? bw : 10u) * 16u;     /* (a 512-line buffer of 32-bit pages, more than any target here) */
+    return pg >= bp && pg < bp + np;
+}
+static int prec_same(uint64_t r, uint64_t v)
+{
+    switch (r) {
+    case 0x08: case 0x09: return gs_regs.clamp[r - 8] == v;
+    case 0x06: case 0x07: {
+        const int k = (int)r - 6;
+        if (gs_regs.tex0[k] != v) return 0;
+        const uint32_t cld = (uint32_t)(v >> 61) & 7, cbp = (uint32_t)(v >> 37) & 0x3FFF;
+        if (cld == 0) return 1;
+        if (!(v == tl_tex0 && tl_ok && tl_ver == gs_clut_ver)) return 0;
+        if ((cld == 4 || cld == 5) && clut_tex0_cbp == cbp) return 1;
+        extern int ff12_gpu_pending_overlaps(uint32_t page, int npages);
+        extern int ff12_gpu_soft_noop(void);
+        const uint32_t pg = cbp >> 5;
+        if (e4g_ns) for (int c = 0; c < 2; c++) if (prec_pages(pg, gs_regs.frame[c], 0) || prec_pages(pg, gs_regs.zbuf[c], 1)) return 0;
+        if (ff12_gpu_on && (ff12_gpu_pending_overlaps(pg, 2) || !ff12_gpu_soft_noop())) return 0;
+        return 1;
+    }
+    default: return 0;
+    }
+}
 void gs_e4_rec(const void *rec)
 {
     gs_b3_rec++;                                   /* (--usk1chk) */
@@ -5009,10 +5042,24 @@ void gs_e4_rec(const void *rec)
     const int fxcen = ff12_fxbox & 16, fxlz = (ff12_fxbox & 3) == 3 && ff12_gpu_on;
     if (fxcen) ff12_fxbox_gs[0]++;
     const E4RHdr *h = (const E4RHdr *)rec;
+    const int prec = h->pad == 1;                  /* (--prec, ff12_prec.c: the particle flush's sprite packets) */
     const uint8_t *p = (const uint8_t *)rec + sizeof *h, *end = (const uint8_t *)rec + h->nb;
     for (uint32_t it = 0; it < h->nitem && p + sizeof(E4RItem) <= end; it++) {
         const E4RItem *x = (const E4RItem *)p;
         p += sizeof *x;
+        if (x->type == E4R_AD && prec) {           /* (--prec: write by write - a TEX0 that is the same CLUT load again and
+                                                      a CLAMP equal to the register are left out; a write that changes
+                                                      what the queued strips draw with draws them first) */
+            const uint64_t *pr = (const uint64_t *)p;
+            p += 16u * x->n;
+            for (int j = 0; j < x->n; j++) {
+                const uint64_t r = pr[2 * j], v = pr[2 * j + 1];
+                if (prec_same(r, v)) { gs_prec_st[0]++; continue; }
+                if (e4g_ns && !e4g_same(r, v)) { gs_prec_st[1]++; e4g_draw(); }
+                reg_write((int)r, v);
+            }
+            continue;
+        }
         if (x->type == E4R_AD) {
             const uint64_t *pr = (const uint64_t *)p;
             p += 16u * x->n;
