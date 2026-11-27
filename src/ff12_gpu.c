@@ -160,11 +160,12 @@ static void sct_rt_write(BeRt *r, int x, int y, int w, int h);
 static void sct_rt_read(BeRt *r, int x, int y, int w, int h);
 static void sct_rt_free(BeRt *r);
 static void sct_key(const void *k);               /* the batch's Key (flush) */
-#define be_draw(d, v, n) (SHUF_SYNC(), sct_draw((d), 0, (n)), icb_begin(), be_draw((d), (v), (n)), icb_end())
-#define be_draw_i(d, v, nv, idx, ni) (SHUF_SYNC(), sct_draw((d), 0, (ni)), icb_begin(), be_draw_i((d), (v), (nv), (idx), (ni)), icb_end())
+static void sct_vbox(const BeDraw *d, const void *v, int nv);
+#define be_draw(d, v, n) (SHUF_SYNC(), sct_vbox((d), (v), (n)), sct_draw((d), 0, (n)), icb_begin(), be_draw((d), (v), (n)), icb_end())
+#define be_draw_i(d, v, nv, idx, ni) (SHUF_SYNC(), sct_vbox((d), (v), (nv)), sct_draw((d), 0, (ni)), icb_begin(), be_draw_i((d), (v), (nv), (idx), (ni)), icb_end())
 #define be_draw_native(d, u, v, nv, idx, ni) (SHUF_SYNC(), sct_draw((d), 1, (ni)), icb_begin(), be_draw_native((d), (u), (v), (nv), (idx), (ni)), icb_end())
 /* (indexed GS batches are the model's draws too: 8f77514's model did not count them - the shadow projection's) */
-#define be_draw_batch(d, v, nv, idx, ni, u)                                                                               (SHUF_SYNC(), sct_draw((d), (u) != NULL, (u) || (idx) ? (ni) : (nv)), icb_begin(), be_draw_batch((d), (v), (nv), (idx), (ni), (u)), icb_end())
+#define be_draw_batch(d, v, nv, idx, ni, u)                                                                               (SHUF_SYNC(), ((u) ? (void)0 : sct_vbox((d), (v), (nv))), sct_draw((d), (u) != NULL, (u) || (idx) ? (ni) : (nv)), icb_begin(), be_draw_batch((d), (v), (nv), (idx), (ni), (u)), icb_end())
 #define be_draw_native2(d, u, v, nv, idx, ni) (SHUF_SYNC(), sct_draw((d), 1, (ni)), icb_begin(), be_draw_native2((d), (u), (v), (nv), (idx), (ni)), icb_end())
 #define be_draw_native_s(d, u, v, nv, idx, ni) (SHUF_SYNC(), sct_draw((d), 1, (ni)), icb_begin(), be_draw_native_s((d), (u), (v), (nv), (idx), (ni)), icb_end())
 #define be_draw_char(d, u, v, idx, ni, sb, ns) (SHUF_SYNC(), sct_draw((d), 1, (ni)), icb_begin(), be_draw_char((d), (u), (v), (idx), (ni), (sb), (ns)), icb_end())
@@ -10310,11 +10311,20 @@ int ff12_uicull = 1;                           /* licboard 2026-11-01: Vita defa
 int ff12_uicull = 0;
 #endif
 static uint64_t cnt_uicull, cnt_uicull_all;
+/* --gscull 1 (lane INTRO, default 0; exact): the same test for every GS primitive, not only the UI expander's: a primitive
+   wholly outside the context's SCISSOR on one side draws nothing - dropped before the batch (no key change, no CLUT row,
+   no flush, no self copy). Golden 16's boss intro kicks ~2/3 of its ~950 smoke-puff batches a present off the frame
+   (x up to ~2150), each a key / CLUT flush and a back-end draw (~100 us of GS thread on the device apiece) */
+int ff12_gscull = 0;
+static uint64_t cnt_gscull, cnt_gscull_all;
 extern int gs_ui_kick;
 static int ui_culled(int ctxt, const GsVertex *v, int nv)
 {
-    if (!ff12_uicull || !gs_ui_kick || nv <= 0) return 0;
-    cnt_uicull_all++;
+    if (nv <= 0) return 0;
+    const int ui = ff12_uicull && gs_ui_kick;
+    if (!ui && !ff12_gscull) return 0;
+    if (ui) cnt_uicull_all++;
+    else cnt_gscull_all++;
     uint64_t sc = gs_regs.scissor[ctxt];
     int32_t x0 = (int32_t)(sc & 2047) * 16, x1 = (int32_t)((sc >> 16) & 2047) * 16;
     int32_t y0 = (int32_t)((sc >> 32) & 2047) * 16, y1 = (int32_t)((sc >> 48) & 2047) * 16;
@@ -10327,7 +10337,7 @@ static int ui_culled(int ctxt, const GsVertex *v, int nv)
     }
     /* (a pixel's sample is at its integer position: nothing inside when the extent ends before the first column / row
        or begins a whole pixel after the last) */
-    if (bx < x0 || ax > x1 + 16 || by < y0 || ay > y1 + 16) { cnt_uicull++; return 1; }
+    if (bx < x0 || ax > x1 + 16 || by < y0 || ay > y1 + 16) { if (ui) cnt_uicull++; else cnt_gscull++; return 1; }
 #ifndef HLE_VITA
     {   static int nd = -1; if (nd < 0) { const char *e = getenv("FF12_UICULLDBG"); nd = e ? atoi(e) : 0; }
         if (nd > 0 && hle_frame >= 2500) { nd--; LOG("UICULL f%llu kept: x %d..%d y %d..%d scissor %d..%d %d..%d nv %d\n",
@@ -15073,6 +15083,8 @@ void ff12_gpu_stats(void)
             (unsigned long long)tf_why[3], (unsigned long long)tf_why[4], (unsigned long long)tf_why[5],
             (unsigned long long)tf_why[6]);
         memset(tf_why, 0, sizeof tf_why);
+        if (ff12_gscull) LOG("GPU --gscull: other GS primitives outside the scissor dropped %llu of %llu\n",
+                             (unsigned long long)cnt_gscull, (unsigned long long)cnt_gscull_all);
         if (ff12_uicull) LOG("GPU --uicull: UI primitives outside the scissor dropped %llu of %llu\n",
                              (unsigned long long)cnt_uicull, (unsigned long long)cnt_uicull_all);
         if (tfrows_on())
@@ -15559,6 +15571,23 @@ static void sct_open(BeRt *r, BeZb *z)
     sct_scene++;
 }
 static void sct_key(const void *k) { sct_kp = (const Key *)k; }
+static void sct_vbox(const BeDraw *d, const void *v, int nv)   /* (intro debug: a self-sampling draw's drawn / sampled boxes) */
+{
+    sct_init();
+    if (!sct_on || !sct_win() || !d->rt || d->tex_rt != d->rt || !v || nv <= 0) return;
+    const Vtx *q = (const Vtx *)v;
+    int fst = d->mode[2] > 0.5f;
+    float db[4] = {1e9f, 1e9f, -1e9f, -1e9f}, sb[4] = {1e9f, 1e9f, -1e9f, -1e9f};
+    for (int i = 0; i < nv; i++) {
+        float w = d->fog == 3 || !(q[i].w > 0.0f) ? 1.0f : q[i].w, x = q[i].x / w, y = q[i].y / w, sx, sy;
+        if (fst) { sx = q[i].s / w + d->toff[0]; sy = q[i].t / w + d->toff[1]; }
+        else { sx = q[i].s / q[i].q * d->tsize[0] + d->toff[0]; sy = q[i].t / q[i].q * d->tsize[1] + d->toff[1]; }
+        if (x < db[0]) db[0] = x; if (y < db[1]) db[1] = y; if (x > db[2]) db[2] = x; if (y > db[3]) db[3] = y;
+        if (sx < sb[0]) sb[0] = sx; if (sy < sb[1]) sb[1] = sy; if (sx > sb[2]) sb[2] = sx; if (sy > sb[3]) sb[3] = sy;
+    }
+    fprintf(sct_f, "S fst=%d nv=%d drawn %.1f,%.1f-%.1f,%.1f sampled %.1f,%.1f-%.1f,%.1f tsize %.0f %.0f toff %.1f %.1f q0 %.4f w0 %.4f\n",
+            fst, nv, db[0], db[1], db[2], db[3], sb[0], sb[1], sb[2], sb[3], d->tsize[0], d->tsize[1], d->toff[0], d->toff[1], q[0].q, q[0].w);
+}
 static void sct_draw(const BeDraw *d, int native, int nv)
 {
     sct_init();

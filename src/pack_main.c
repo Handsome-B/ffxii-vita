@@ -2237,6 +2237,7 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     if (!strcmp(argv[*i], "--uifam2") && *i + 1 < argc) { extern int ff12_uifam2; ff12_uifam2 = atoi(argv[++*i]); return 1; }   /* (ff12_ui.c) */
     if (!strcmp(argv[*i], "--uifam3") && *i + 1 < argc) { extern int ff12_uifam3; ff12_uifam3 = atoi(argv[++*i]); LOG("UI: --uifam3 %d: the menu expander's kicks known by program unit\n", ff12_uifam3); return 1; }   /* (lboard2: ff12_ui.c) */
     if (!strcmp(argv[*i], "--uicull") && *i + 1 < argc) { extern int ff12_uicull; ff12_uicull = atoi(argv[++*i]); return 1; }   /* (ff12_gpu.c) */
+    if (!strcmp(argv[*i], "--gscull") && *i + 1 < argc) { extern int ff12_gscull; ff12_gscull = atoi(argv[++*i]); return 1; }   /* (lane INTRO, ff12_gpu.c; exact) */
     if (!strcmp(argv[*i], "--direct0") && *i + 1 < argc) { extern int ff12_direct0; ff12_direct0 = atoi(argv[++*i]); return 1; }   /* (ff12_vif1.c) */
     if (!strcmp(argv[*i], "--ui6") && *i + 1 < argc) { extern int ff12_ui6; ff12_ui6 = atoi(argv[++*i]); return 1; }   /* (lane UI6, ff12_gpu.c) */
     if (!strcmp(argv[*i], "--tf4") && *i + 1 < argc) { extern int ff12_tf4; ff12_tf4 = atoi(argv[++*i]); return 1; }   /* (ff12_gpu.c, ff12_tf4.h) */
@@ -2319,6 +2320,8 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     if (!strcmp(argv[*i], "--gpuprof") && *i + 1 < argc) { ff12_gsp_gpuprof = atoi(argv[++*i]); return 1; }
 #ifdef HLE_VITA                                    /* (--fxfb: the GXM back-end only; the host GL one has none) */
     if (!strcmp(argv[*i], "--fxfb") && *i + 1 < argc) { extern int ff12_gpu_fxfb; ff12_gpu_fxfb = atoi(argv[++*i]); return 1; }
+    /* --tsself N (lane INTRO, default 0; NOT exact, effects only): texture-space self-sampling draws share a copy (vita/ff12_gpu_gxm.c) */
+    if (!strcmp(argv[*i], "--tsself") && *i + 1 < argc) { extern int ff12_tsself; ff12_tsself = atoi(argv[++*i]); return 1; }
     /* --du2test N (debug, default 0; ff12_gpu_gxm.c): bit 1 every character batch takes a self copy first (the path of
        the tester's crash 1116), bit 2 that copy with the old save (du2 only: the guard's DU2 line, no crash) */
     if (!strcmp(argv[*i], "--du2test") && *i + 1 < argc) { extern int ff12_du2test; ff12_du2test = atoi(argv[++*i]); return 1; }

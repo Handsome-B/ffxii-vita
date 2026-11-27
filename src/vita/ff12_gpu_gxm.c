@@ -2916,6 +2916,48 @@ static BeRt *fxfb_src(const BeDraw *d, const BeRt *r, const void *v, size_t vbyt
     }
     return fxfb_prev;
 }
+/* --tsself N (lane INTRO, 2026-11-26; NOT exact, effects only; default 0): the texture-space self-sampling class - a
+   small blended GS draw into the current 3D frame target that uses that target as a texture with coordinates of its
+   own (the sampled box is not around the drawn one: --fxfb's "samples outside its box" refusal), e.g. smoke / cloud
+   puffs textured with pieces of the frame (golden 16's boss intro: ~300 puffs a present, each a self copy - a copy scene
+   and a reopened 4x frame scene, ~1 ms of GPU apiece - 18 % speed). What it samples is a jumble of the frame, so
+   which moment of the frame it is taken from does not show:
+   1: every such draw of a display epoch samples the epoch's first copy of the target (self_copy's scratch, made once;
+      the puffs drawn in between are missing from what later ones sample);
+   2: it samples the previous present's frame target (--fxfb's fxfb_prev, no copy at all; falls back to 1 when there is
+      none of the same size);
+   bit 4 (exact): a self-sampling GS draw whose drawn box lies wholly outside the target takes no copy (nothing of it
+      is drawn; it samples the scratch as it is).
+   The "GPU --tsself" stats line counts them. */
+int ff12_tsself = 0;
+static int tss_blind;                              /* (self_copy: 1 share the epoch's copy whatever was drawn since,
+                                                      2 the scratch as it is) */
+static uint64_t cnt_tss[8];                        /* 0 class draws, 1 sampled the epoch's copy, 2 the previous frame,
+                                                      3 outside the target (4), 4 copies made for the class */
+static BeRt *tss_src(const BeDraw *d, BeRt *r, const void *v, size_t vbytes, const uint16_t *idx, int n,
+                     const BeNative *u, int placed)
+{
+    if (u || du2 || (placed != 0 && placed != 1) || !v || d->tex || d->pal || d->pidx || d->pal_rt || d->run || d->runu ||
+        d->nrun > 1 || d->pass2 || d->date || d->shuf || d->dof || d->rv || d->atl)
+        return NULL;
+    float db[4], sb[4];
+    if (!fxfb_box(d, v, vbytes, idx, n, db, sb)) return NULL;
+    if ((ff12_tsself & 4) && (db[0] >= (float)r->w || db[1] >= (float)r->h || db[2] <= 0.0f || db[3] <= 0.0f)) {
+        cnt_tss[3]++; tss_blind = 2; return NULL;  /* (drawn nowhere: self_copy gives the scratch as it is) */
+    }
+    int m = ff12_tsself & 3;
+    if (!m || !d->blend || d->zwrite || r != fxfb_cur) return NULL;
+    float x0 = db[0] < 0.0f ? 0.0f : db[0], y0 = db[1] < 0.0f ? 0.0f : db[1];
+    float x1 = db[2] > (float)r->w ? (float)r->w : db[2], y1 = db[3] > (float)r->h ? (float)r->h : db[3];
+    if ((x1 - x0) * (y1 - y0) > 0.25f * (float)r->w * (float)r->h) return NULL;   /* (full-screen passes: exact / --fblean) */
+    if (!(sb[0] < db[0] - 48.0f || sb[1] < db[1] - 48.0f || sb[2] > db[2] + 48.0f || sb[3] > db[3] + 48.0f))
+        return NULL;                               /* (a local warp: --fxfb's class) */
+    cnt_tss[0]++;
+    if (m == 2 && fxfb_prev && fxfb_prev != r && fxfb_prev->w == r->w && fxfb_prev->h == r->h) { cnt_tss[2]++; return fxfb_prev; }
+    tss_blind = 1;
+    return NULL;
+}
+
 /* --fxfb 3: while the class was drawn in the last 8 frames, the frame target is copied into fxs_snap where its 3D gives
    way to a draw with no depth buffer (the HUD, damage numbers): the last such copy before the HUD holds the frame's 3D,
    effects included, without its HUD - what the next self-sampling draws sample (one copy a 3D -> HUD change instead of
@@ -3478,6 +3520,13 @@ static BeRt *self_copy(BeRt *r)
     if (!scratch) { scratch = be_rt_new(r->w, r->h); sc_ep = 0; }
     if (!scratch) return NULL;
     if (sq_flushing && sc_ep == sc_epoch && sc_of == r) { cnt_scshare++; return scratch; }   /* (--scshare 2's queue) */
+    if (tss_blind) {                               /* (--tsself 1: the epoch's copy, whatever was drawn since; 4: none) */
+        const int b = tss_blind;
+        tss_blind = 0;
+        if (b == 2) return scratch;
+        if (sc_ep == sc_epoch && sc_of == r) { cnt_tss[1]++; return scratch; }
+        cnt_tss[4]++;
+    }
     if (ff12_gpu_scshare && sc_ep == sc_epoch && sc_of == r && sc_smp_ok &&
         (sc_dirty[2] <= sc_dirty[0] || sc_smp[2] <= sc_dirty[0] || sc_smp[0] >= sc_dirty[2] || sc_smp[3] <= sc_dirty[1] ||
          sc_smp[1] >= sc_dirty[3])) { cnt_scshare++; return scratch; }
@@ -5103,10 +5152,12 @@ static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint1
             }
         }
     }
+    if (__builtin_expect(ff12_tsself, 0) && !cp && d->tex_rt == r) cp = tss_src(d, r, v, vbytes, idx, n, u, placed);
     if ((ff12_gp4 & 4) && !cp && d->tex_rt == r && srt == r && s_ms && !ff12_fb_cur && fxfb_prev && fxfb_prev != r &&
         fxfb_prev->w == r->w && fxfb_prev->h == r->h && gq_prev(fxfb_prev)) { cp = fxfb_prev; cnt_gq[4]++; }   /* (--gp4 bit 2:
                                                       the previous present's frame, no copy) */
     if (!cp && d->tex_rt == r) cp = self_copy(r);  /* the waits first (they end the scene) */
+    tss_blind = 0;                                 /* (--tsself: taken by self_copy, or not wanted) */
     if (ff12_gpu_scshare && (!(b2b_entry & 1) || (r == sc_of && sc_ep == sc_epoch)))
         sc_track(d, r, v, vbytes, idx, n, u, placed, 1);   /* (--scshare: what it draws) */
     else if (ff12_gpu_scshare) cnt_b2b[8]++;
@@ -6562,6 +6613,10 @@ void be_stats(void)
                            (unsigned long long)cnt_fxfb[0], (unsigned long long)cnt_fxfb[6], (unsigned long long)cnt_fxfb[1],
                            (unsigned long long)cnt_fxfb[2], (unsigned long long)cnt_fxfb[3], (unsigned long long)cnt_fxfb[4],
                            (unsigned long long)cnt_fxfb[5], (unsigned long long)cnt_fxfb[7], (unsigned long long)cnt_fxfb[8]);
+    if (ff12_tsself) LOG("GPU --tsself %d: texture-space self-sampling draws %llu: the epoch's copy %llu, the previous frame %llu, "
+                         "copies made %llu; drawn outside the target (no copy) %llu\n", ff12_tsself, (unsigned long long)cnt_tss[0],
+                         (unsigned long long)cnt_tss[1], (unsigned long long)cnt_tss[2], (unsigned long long)cnt_tss[4],
+                         (unsigned long long)cnt_tss[3]);
     if (ff12_zview) LOG("GPU --zview %d: depth-plane-only scenes with the load %llu, without (dead load) %llu; reopened for a "
                         "stencil draw %llu\n", ff12_zview, (unsigned long long)cnt_zv[0], (unsigned long long)cnt_zv[1],
                         (unsigned long long)cnt_zro[3]);
