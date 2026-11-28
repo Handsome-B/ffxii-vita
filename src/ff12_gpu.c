@@ -557,6 +557,7 @@ int ff12_gpu_b1a_arg(const char *a, const char *v)
     else if (!strcmp(a, "--tfcensus")) b4m_tfcensus = atoi(v);
     else if (!strcmp(a, "--atlasame")) k6_ame = atoi(v);   /* (batch 6 K2) */
     else if (!strcmp(a, "--uicamemo")) k6_ucm = atoi(v);   /* (batch 6 K1) */
+    else if (!strcmp(a, "--rvrows")) { extern int ff12_rvrows; ff12_rvrows = atoi(v); }   /* (lane MENU MN3) */
     else if (!strcmp(a, "--bigcen")) b5b_bigcen = atoi(v);
     else if (!strcmp(a, "--bigsame")) b5b_bigsame = atoi(v);
     else if (!strcmp(a, "--tfcen")) b6f_tfcen = atoi(v);
@@ -7203,6 +7204,16 @@ static int tfrows_on(void)
     if (ff12_tfrows > 4) ff12_tfrows = 4;
     return ff12_tfrows >= 2 ? ff12_tfrows : 0;
 }
+/* --rvrows 1 (MN3, lane MENU; default 0): glyph / rectangle batches (CLAMP_RV keys, kpad TF_ON alone: each draw's filter
+   in its vertices) are held to --tfrows' N palette rows as bilinear atlas batches are (a new row past N ends the
+   batch), so the back-end samples them through N P8 views (sampler bilinear) instead of the 4 shader taps through the
+   palette atlas it takes for a batch of more rows (census: board f2460 38f0 glyph batches, 132 of 594 draws). The
+   P8-view path is the one these batches already take with 1..N rows */
+int ff12_rvrows;
+static inline int tr_keyed(const Key *k)
+{
+    return ((k->kpad & TF_LIN) || (ff12_rvrows > 0 && (k->clamp & CLAMP_RV))) && tfrows_on();
+}
 static int tr_has(int row) { for (int i = 0; i < tr_n && i < 4; i++) if (tr_rows[i] == row) return 1; return 0; }
 /* the draw being put (ca_key): uses the atlas, its row (as Vtx.w); the row of the last lookup and its CLUT state */
 static int ca_cur;
@@ -7485,7 +7496,7 @@ static int ca_key(Key *k)
     if (!ca_lok) return 0;
     k->clut_ver = CA_MARK;
     tr_ptag = -1;
-    if ((k->kpad & TF_LIN) && tfrows_on()) {       /* --tfrows: up to N rows; a new row past them flips the tag */
+    if (tr_keyed(k)) {                             /* --tfrows: up to N rows; a new row past them flips the tag */
         int tag = tr_tag;
         if (!tr_has(ca_lrow) && tr_n >= ff12_tfrows) { tag ^= 1; cnt_tr_split++; }
         tr_ptag = tag;
@@ -10635,7 +10646,7 @@ static void gpu_draw_(uint32_t prim, int ctxt, const GsVertex *v, int nv)
         else if (stab && ca_cur && km_uichk < 0 && ff12_gpu_ui_row < 0 && !c3_in && bkey_ok && !memcmp(&k, &bkey, sizeof k)) {
             km.ok = 2;                             /* (the atlas memo: as this draw left the lookup and the batch) */
             km.k = k; km.ev = ff12_gs_ev; km.bser = ca_bser; km.row = ca_lrow; km.w = ca_w; km.tag = tr_ptag;
-            km.tfr = (kc.kpad & TF_LIN) && tfrows_on();
+            km.tfr = tr_keyed(&kc);
         }
         km.prim = prim; km.seq = kc_seq; km.gf = gf_cur;
         km_cnt[1] += (uint64_t)(km.ok != 0);
@@ -11180,7 +11191,7 @@ static int uism_take(TrisRun *r, uint32_t prim, int ctxt, int nv, int dry)   /* 
     const int row = ff12_gpu_ui_row;
     int tag = -1;
     const int klin = (uism.r.k.kpad & TF_LIN) != 0;   /* (ca_key's filter class: a rectangle key's is TF_ON alone - never) */
-    if (klin && tfrows_on()) {
+    if (tr_keyed(&uism.r.k)) {
         tag = tr_tag;
         if (!tr_has(row) && tr_n >= ff12_tfrows) tag ^= 1;
         if (tag != uism.tag) return 0;             /* (another --tfrows tag: another key) */
@@ -11401,7 +11412,7 @@ static void tris_key_(TrisRun *r, uint32_t prim, int ctxt, const GsVertex *v, in
         if (ca_cur && !rv_cur && ucm_nb && !dbg && ff12_gpu_ui_chk < 0 && !c3_in && bkey_ok && !ucm_ci(prim, type) &&
             (ff12_c3 != 2 || !c3b_kind(kc.frame)) && !memcmp(&r->k, &bkey, sizeof bkey) && !(ff12_gpu_ui_row < 0 && !ca_lok)) {
             ucm.ok = 1; ucm.hud = gs_hud; ucm.uik = gs_ui_kick; ucm.urow = ff12_gpu_ui_row; ucm.row = ca_lrow; ucm.w = ca_w; ucm.k = r->k;
-            ucm.tfr = (kc.kpad & TF_LIN) && tfrows_on(); ucm.tag = tr_ptag;
+            ucm.tfr = tr_keyed(&kc); ucm.tag = tr_ptag;
             ucm.prim = prim; ucm.seq = kc_seq; ucm.ev = ff12_gs_ev; ucm.rec = gs_b3_rec; ucm.bser = ca_bser;
             ucm_cnt[1]++;
         }
@@ -11848,7 +11859,7 @@ static int pkm_can(uint32_t prim, int ctxt, int *keq, int *tag)
     int tg = -1;
     if (pkm.ca) {
         if (ca_lver != gs_clut_ver || ca_lrow != pkm.row || !ca_lok) return 0;   /* (ca_key's cached lookup: that row) */
-        if ((kc.kpad & TF_LIN) && tfrows_on()) {   /* (as ca_key: the tag, and the key's kpad with it) */
+        if (tr_keyed(&kc)) {                       /* (as ca_key: the tag, and the key's kpad with it) */
             tg = tr_tag;
             if (!tr_has(ca_lrow) && tr_n >= ff12_tfrows) tg ^= 1;
         }
