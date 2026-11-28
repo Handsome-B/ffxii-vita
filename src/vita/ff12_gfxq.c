@@ -660,7 +660,7 @@ static void vm_done(void)
 /* (lane MEM) the VIF1 and GS threads' stacks: --gfxstack KB (default 4096; the kernel takes all of it from main memory
    at once). Each thread paints the part of its stack below its first frame at start (once, ~10 ms for 4 MB); the
    every-600-presents line reports how deep each has been ("GS threads: stacks used") */
-int ff12_gfxstack_kb = 4096;
+int ff12_gfxstack_kb = 1024;   /* (lane MEM 2026-11-28 default: was 4096; neither thread uses more than 16 KB) */
 typedef struct { uint8_t *lo; uint32_t n; } StkPaint;
 static StkPaint stk_vif, stk_gs;
 static void stk_paint(StkPaint *k)
