@@ -2316,7 +2316,7 @@ static int gq_blit(BeRt *r, int x, int y, int w, int h, const uint32_t *px);
    t->mem holds) and the bytes written equal the copy's there, is not made: no new memory, no copy of the old contents
    (the menu's 1024x1024 font atlas: two parts of ~145 KB a present, each the same data as last time, each costing a
    1 MB orphan copy into CDRAM: ~6-9 ms a write on the device). The comparison reads main memory only */
-int ff12_twsame;
+int ff12_twsame = 1;   /* Vita default 2026-11-28 (lane MENU MN1: exact; menu +2.8, board +2.6, g13 +0.23) */
 static uint64_t cnt_tws[4];                        /* compared, same (not written), differed, their KB compared */
 void be_tex_write(BeTex *t, int x, int y, int w, int h, const void *px)
 {
