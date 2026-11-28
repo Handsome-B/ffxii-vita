@@ -2379,6 +2379,7 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     if (!strcmp(argv[*i], "--vu0cull") && *i + 1 < argc) { extern int ff12_vu0cull_on; ff12_vu0cull_on = atoi(argv[++*i]); return 1; }   /* (ff12_vu0cull.c) */
     if (!strcmp(argv[*i], "--ncull") && *i + 1 < argc) { extern int ff12_ncull_on; ff12_ncull_on = atoi(argv[++*i]); return 1; }   /* (ff12_ncull.c) */
     if (!strcmp(argv[*i], "--dmaoff") && *i + 1 < argc) { ff12_dmaoff = atoi(argv[++*i]); return 1; }   /* (ff12_cenv.h) */
+    if (!strcmp(argv[*i], "--cpycen") && *i + 1 < argc) { extern int ff12_cpycen; ff12_cpycen = atoi(argv[++*i]); return 1; }   /* (lane MENU census) */
     if (!strcmp(argv[*i], "--gspskip") && *i + 1 < argc) {
         if (!ff12_gsp_parse_skip(argv[++*i])) LOG("--gspskip %s: not understood (<img hex>@<entry hex>[,...])\n", argv[*i]);
         return 1;
@@ -2415,6 +2416,8 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     { extern int ff12_b2b_arg(const char *, const char *); if (*i + 1 < argc && ff12_b2b_arg(argv[*i], argv[*i + 1])) { ++*i; return 1; } }   /* (batch 2 lane B switches, vita/ff12_gpu_gxm.c) */
     if (!strcmp(argv[*i], "--gxmcache") && *i + 1 < argc) { extern int ff12_gpu_gxmcache; ff12_gpu_gxmcache = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--hwpal") && *i + 1 < argc) { extern int ff12_hwpal_opt; ff12_hwpal_opt = atoi(argv[++*i]); return 1; }
+    /* --twsame 1 (MN1, lane MENU; default 0): a busy texture part write equal to the texture's copy is not made (ff12_gpu_gxm.c) */
+    if (!strcmp(argv[*i], "--twsame") && *i + 1 < argc) { extern int ff12_twsame; ff12_twsame = atoi(argv[++*i]); return 1; }
     /* --gspbe 1 (debug, with --gsprog): the back-end's time by part per source (sceGxm waits; ff12_gpu_gxm.c) */
     if (!strcmp(argv[*i], "--gspbe") && *i + 1 < argc) { extern int ff12_gspbe; ff12_gspbe = atoi(argv[++*i]); return 1; }
     /* --rclip N (default 0): scissors aligned to N pixels by the region clip, not the shader's discard (ff12_gpu_gxm.c) */

@@ -2311,9 +2311,26 @@ static void fd_flush(int why);
 static void gq_flush(int why);
 static int gq_reft(const void *t);
 static int gq_blit(BeRt *r, int x, int y, int w, int h, const uint32_t *px);
+/* --twsame 1 (MN1, lane MENU; default 0; exact): a part write into a texture the GPU may still read, when the texture
+   has its copy in main memory (t->sh: made at its first such write, it follows every write since, so it holds what
+   t->mem holds) and the bytes written equal the copy's there, is not made: no new memory, no copy of the old contents
+   (the menu's 1024x1024 font atlas: two parts of ~145 KB a present, each the same data as last time, each costing a
+   1 MB orphan copy into CDRAM: ~6-9 ms a write on the device). The comparison reads main memory only */
+int ff12_twsame;
+static uint64_t cnt_tws[4];                        /* compared, same (not written), differed, their KB compared */
 void be_tex_write(BeTex *t, int x, int y, int w, int h, const void *px)
 {
     if (!t || !t->mem) return;
+    if (ff12_twsame > 0 && t->sh && t->mips <= 1 && busy(t->use) && !(x == 0 && y == 0 && w == t->w && h == t->h)) {
+        int bpp_ = t->fmt == BE_RGBA8 ? 4 : 1, same = 1;
+        const uint8_t *s_ = px, *e_ = t->sh + ((size_t)y * t->stride + x) * bpp_;
+        size_t rb = (size_t)w * bpp_;
+        for (int r = 0; r < h && same; r++) same = !memcmp(e_ + (size_t)r * t->stride * bpp_, s_ + (size_t)r * rb, rb);
+        cnt_tws[0]++;
+        cnt_tws[3] += ((uint64_t)w * h * bpp_) >> 10;
+        if (same) { cnt_tws[1]++; return; }
+        cnt_tws[2]++;
+    }
     if (gq_n && gq_reft(t)) gq_flush(5);           /* (--gp4: queued draws sample it - drawn first) */
     { static uint32_t g; t->wgen = ++g; }          /* (unique over all textures: --tf4sc's key) */
     if (t->mips > 1) {                             /* (be_tex_new_mip's: not written; a caller's mistake) */
@@ -7066,6 +7083,9 @@ void be_stats(void)
                 (unsigned long long)cnt_msm[3], (unsigned long long)cnt_msm[4], (unsigned long long)cnt_msm[5],
                 (unsigned long long)cnt_msm_big, (unsigned long long)cnt_msm[6], (unsigned long long)(cnt_msm[7] >> 10), (unsigned)(msm_tot >> 10));
     }
+    if (ff12_twsame > 0) LOG("GPU --twsame %d: busy part writes compared %llu (%llu KB), the same (not written) %llu, differed %llu\n",
+                             ff12_twsame, (unsigned long long)cnt_tws[0], (unsigned long long)cnt_tws[3],
+                             (unsigned long long)cnt_tws[1], (unsigned long long)cnt_tws[2]);
     LOG("GPU texture writes: %llu KB in %llu ms; busy textures given new memory: %llu KB of the old contents copied in %llu ms (from a copy in main memory "
         "%llu times; copies made %llu, %u KB now)\n",
         (unsigned long long)tw_kb, (unsigned long long)(tw_us / 1000), (unsigned long long)orph_kb,

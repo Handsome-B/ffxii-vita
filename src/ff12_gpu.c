@@ -2795,9 +2795,20 @@ static int gpu_shuffle(uint32_t bp)
     return 1;
 }
 
+int ff12_cpycen;                                   /* --cpycen F (MN census, lane MENU; debug): local -> local copies
+                                                      from frame F logged (CPYCEN lines, the first 300) */
 int ff12_gpu_copy(uint32_t sbp, uint32_t sbw, int spsm, int sx, int sy, uint32_t dbp, uint32_t dbw, int dpsm, int dx,
                   int dy, int w, int h)
 { MK_SYNC();
+    if (__builtin_expect(ff12_cpycen > 0, 0) && hle_frame >= (uint64_t)ff12_cpycen) {
+        static int lim = 300;
+        if (lim > 0) {
+            lim--;
+            LOG("CPYCEN f%llu: src %04x bw %u psm %d (%d,%d) -> dst %04x bw %u psm %d (%d,%d) %dx%d; src target %d, dst target %d\n",
+                (unsigned long long)hle_frame, sbp, sbw, spsm, sx, sy, dbp, dbw, dpsm, dx, dy, w, h,
+                page_rt[(sbp >> 5) & 511], page_rt[(dbp >> 5) & 511]);
+        }
+    }
     CH0_EV();                                  /* (B2: GS-side work) */
     c3_before_page(sbp); c3_before_page(dbp);     /* (--c3) */
     if (ff12_c3 == 2 && spsm == CT16 && dpsm == CT16 && sbp == dbp && c3b_shuf_copy(dbp)) return 1;   /* (--c3 2) */

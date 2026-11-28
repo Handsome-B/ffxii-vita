@@ -51,6 +51,8 @@ static int nwin, wcur;
 #define SKMAX 16
 static struct { uint64_t img; uint32_t addr; } sk[SKMAX];
 static int nsk, sk_direct, sk_path3, sk_ntbp;
+int ff12_gsp_skimg;                                /* --gspskip I[:<KB>] (MN0 bound; debug): host -> local transfers
+                                                      (PATH2 / PATH3) of >= that many KB (default 64) go nowhere */
 static uint32_t sk_tbp[SKMAX][2];
 static uint8_t skip_slot[GSP_SLOTS];
 
@@ -81,6 +83,7 @@ int ff12_gsp_parse_skip(const char *s)
         unsigned long long h;
         unsigned a, b;
         if (s[0] == 'D' && (s[1] == ',' || !s[1])) sk_direct = 1;
+        else if (s[0] == 'I' && (s[1] == ',' || s[1] == ':' || !s[1])) ff12_gsp_skimg = s[1] == ':' ? atoi(s + 2) : 64;
         else if (s[0] == 'P' && s[1] == '3' && (s[2] == ',' || !s[2])) sk_path3 = 1;
         else if (!strncmp(s, "tbp:", 4) && sscanf(s + 4, "%x-%x", &a, &b) == 2 && sk_ntbp < SKMAX) {
             sk_tbp[sk_ntbp][0] = a; sk_tbp[sk_ntbp++][1] = b;
@@ -89,7 +92,7 @@ int ff12_gsp_parse_skip(const char *s)
         s = strchr(s, ',');
         if (s) s++;
     }
-    if (nsk || sk_direct || sk_path3 || sk_ntbp) ff12_gsp_on = 1;
+    if (nsk || sk_direct || sk_path3 || sk_ntbp || ff12_gsp_skimg) ff12_gsp_on = 1;
     ff12_gsp_skipany = sk_direct || sk_path3 || sk_ntbp;   /* (programs: once their slot is made) */
     return ff12_gsp_on;
 }
@@ -105,8 +108,9 @@ void ff12_gsp_init(void)
     e = getenv("FF12_GSPSKIP");
     if (e && !nsk && !ff12_gsp_parse_skip(e)) LOG("FF12_GSPSKIP %s: not understood\n", e);
     if (ff12_gsp_on)
-        LOG("GSPROG: %d windows; draws skipped: %d programs%s%s, %d texture ranges (--gsprog / --gspskip; debug)\n", nwin,
-            nsk, sk_direct ? ", DIRECT draws" : "", sk_path3 ? ", PATH3 draws" : "", sk_ntbp);
+        LOG("GSPROG: %d windows; draws skipped: %d programs%s%s, %d texture ranges; IMAGE transfers >= %d KB dropped "
+            "(0: none) (--gsprog / --gspskip; debug)\n", nwin,
+            nsk, sk_direct ? ", DIRECT draws" : "", sk_path3 ? ", PATH3 draws" : "", sk_ntbp, ff12_gsp_skimg);
 }
 
 /* ------------------------------------------------------------------ programs (the VIF1 side) */

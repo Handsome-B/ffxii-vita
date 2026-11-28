@@ -2999,6 +2999,27 @@ static void trx_start(void)
         ff12_gpu_dof_trx(gs_regs.bitbltbuf, pos, gs_regs.trxreg);
     }
     if (gs_dofchk > 0 || (gs_dofchk < 0 && gs_dofchk_on())) dck_trx(dir, gs_regs.bitbltbuf, pos, gs_regs.trxreg);
+    {   /* --gspskip I[:KB] (MN0 bound; debug, wrong picture): a big host -> local transfer goes nowhere */
+        extern int ff12_gsp_skimg;
+        static uint64_t n_skimg, kb_skimg;
+        if (__builtin_expect(ff12_gsp_skimg, 0) && dir == 0 && (tpath == 2 || tpath == 3)) {
+            uint64_t rg = gs_regs.trxreg;
+            uint64_t nb = ((uint64_t)(rg & 4095) * ((rg >> 32) & 4095) * (uint64_t)psm_bits((int)((gs_regs.bitbltbuf >> 56) & 63)) + 7) / 8;
+            if (nb >= (uint64_t)ff12_gsp_skimg * 1024u) {
+                n_skimg++; kb_skimg += nb >> 10;
+                if ((n_skimg & (n_skimg - 1)) == 0)
+                    LOG("GSPSKIP I f%llu: IMAGE transfers dropped %llu (%llu KB); this one dst %04x bw %u psm %u %ux%u\n",
+                        (unsigned long long)hle_frame, (unsigned long long)n_skimg, (unsigned long long)kb_skimg,
+                        (unsigned)((gs_regs.bitbltbuf >> 32) & 0x3FFF), (unsigned)((gs_regs.bitbltbuf >> 48) & 63),
+                        (unsigned)((gs_regs.bitbltbuf >> 56) & 63), (unsigned)(rg & 4095), (unsigned)((rg >> 32) & 4095));
+                trx_active = 0;
+                src_pending = 0;
+                cap_len = 0;
+                cap_defer = 0;
+                return;
+            }
+        }
+    }
     if (dir == 0 && b2t_defer(tpath, tord)) return;   /* --b2tex: kept as it came (B2TEX.md) */
     if (gs_b2t_ndef && !b2t_busy) {                /* --b2tex: deferred transfers where this one reads or writes first */
         uint64_t bb = gs_regs.bitbltbuf, rg = gs_regs.trxreg;
