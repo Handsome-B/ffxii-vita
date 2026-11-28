@@ -656,10 +656,37 @@ static void vm_done(void)
     for (int k = 0; k < FF12_PMU_NEV; k++) vm.pmu[k] += (uint32_t)(e[k] - vm.e0[k]);
 }
 
+
+/* (lane MEM) the VIF1 and GS threads' stacks: --gfxstack KB (default 4096; the kernel takes all of it from main memory
+   at once). Each thread paints the part of its stack below its first frame at start (once, ~10 ms for 4 MB); the
+   every-600-presents line reports how deep each has been ("GS threads: stacks used") */
+int ff12_gfxstack_kb = 4096;
+typedef struct { uint8_t *lo; uint32_t n; } StkPaint;
+static StkPaint stk_vif, stk_gs;
+static void stk_paint(StkPaint *k)
+{
+    SceKernelThreadInfo ti;
+    memset(&ti, 0, sizeof ti);
+    ti.size = sizeof ti;
+    if (sceKernelGetThreadInfo(sceKernelGetThreadId(), &ti) < 0 || !ti.stack) return;
+    uint8_t *lo = (uint8_t *)ti.stack, *sp = (uint8_t *)__builtin_frame_address(0);
+    if (sp <= lo + (32u << 10) || sp > lo + ti.stackSize) return;
+    uint32_t n = (uint32_t)(sp - lo) - (16u << 10);   /* (16 KB under this frame left alone) */
+    memset(lo, 0x5A, n);
+    k->lo = lo, k->n = n;
+}
+static unsigned stk_used_kb(const StkPaint *k)       /* the deepest the thread went, KB from its stack's top */
+{
+    if (!k->lo) return 0;
+    uint32_t i = 0;
+    while (i < k->n && k->lo[i] == 0x5A) i++;
+    return (unsigned)(((uint32_t)ff12_gfxstack_kb << 10) - i) >> 10;
+}
 static void sweep1_do(uint32_t a, const uint8_t *d, uint32_t nb, uint64_t frame);   /* (--sweepfast 4, below) */
 FF12_HOT static int vif_main(SceSize args, void *argp)
 {
     (void)args; (void)argp;
+    stk_paint(&stk_vif);
     LOG("GS threads: VIF1 / VU1%s on core 1\n", ff12_gs_fwd ? "" : " / GS / GPU");
     if (ff12_v1mem) LOG("V1MEM: --v1mem %d, PMUSERENR %x\n", ff12_v1mem, ff12_pmu_init());
     const Rec *r;
@@ -811,6 +838,7 @@ uint64_t ff12_present_frame;                       /* the game frame of the pres
 static int gs_main(SceSize args, void *argp)
 {
     (void)args; (void)argp;
+    stk_paint(&stk_gs);
     LOG("GS threads: GS / GPU on core 2\n");
     extern int ff12_gsprof_opt;
     ff12_gz_on = ff12_gsprof_opt;                  /* --gsprof 1: the GS-side zones on this thread */
@@ -1043,11 +1071,11 @@ static int gq_start(void)
     int ok = q_init(&q1, "ff12_q1", q1b) && (!split || q_init(&q2, "ff12_q2", q2b));
     sem_present = sceKernelCreateSema("ff12_present", 0, 0, 1, NULL);
     if (ok && split) {
-        th_gs = sceKernelCreateThread("ff12_gs", gs_main, ff12_gfxprio, 4 << 20, 0, SCE_KERNEL_CPU_MASK_USER_2, NULL);
+        th_gs = sceKernelCreateThread("ff12_gs", gs_main, ff12_gfxprio, (SceSize)ff12_gfxstack_kb << 10, 0, SCE_KERNEL_CPU_MASK_USER_2, NULL);
         ok = th_gs >= 0;
         if (ok) ff12_gs_fwd = 1;                   /* before either thread runs */
     }
-    if (ok) th_vif = sceKernelCreateThread("ff12_vif", vif_main, ff12_gfxprio, 4 << 20, 0, SCE_KERNEL_CPU_MASK_USER_1, NULL);
+    if (ok) th_vif = sceKernelCreateThread("ff12_vif", vif_main, ff12_gfxprio, (SceSize)ff12_gfxstack_kb << 10, 0, SCE_KERNEL_CPU_MASK_USER_1, NULL);
     {   /* (the core's thread list: --eeprof's cpu line) */
         extern void hle_vita_thr_note(const char *, SceUID) __attribute__((weak));
         if (hle_vita_thr_note) { hle_vita_thr_note("gs", th_gs); hle_vita_thr_note("vif1", th_vif); }
@@ -1547,6 +1575,8 @@ int hle_pack_present_async(void (*fn)(void))
     if (__builtin_expect(pe != NULL, 0)) pe->g1 = sceKernelGetProcessTimeWide();
     static unsigned np;
     if (++np % 600 == 0) {                         /* every 600 presents: who waited for whom */
+        LOG("GS threads: stacks used: VIF1 %u KB, GS %u KB of %u KB (--gfxstack)\n", stk_used_kb(&stk_vif),
+            stk_used_kb(&stk_gs), (unsigned)ff12_gfxstack_kb);
         LOG("GS threads: the game waited for the drawing %llu times, %llu ms; queued %llu MB in %llu records; VIF1 "
             "thread -> GS thread %llu MB in %llu records, the VIF1 thread waited for room %llu times, %llu ms\n",
             (unsigned long long)waits, (unsigned long long)(wait_us / 1000), (unsigned long long)(q1.bytes >> 20),

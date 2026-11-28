@@ -257,12 +257,31 @@ int ff12_gsp_skip_draw(uint32_t prim, uint64_t tex0)
 
 /* ------------------------------------------------------------------ rows (the GS side) */
 #define RMAX 400
-static GspRow rows[RMAX + 1];                      /* [RMAX]: the rest */
-static uint16_t rtag[RMAX + 1];
-static uint16_t rmap[GSP_NTAG];                    /* tag -> row + 1 */
+/* (lane MEM, 2026-11-27: the tables below, 1.1 MB, come from the heap when the first window opens - they were static
+   main memory in every run; every use is behind ff12_gsp_act or after a window) */
+static GspRow *rows;                               /* [RMAX + 1]; [RMAX]: the rest */
+static uint16_t *rtag;                             /* [RMAX + 1] */
+static uint16_t *rmap;                             /* [GSP_NTAG]: tag -> row + 1 */
 static int nrow;
-static uint64_t gpu_us[GSP_NTAG];                  /* (Vita: written by the GPU monitor's thread) */
-static uint64_t gpu_us_s[GSP_NTAG];                /* (--gpuprof) the split frames' scenes only */
+static uint64_t *gpu_us;                           /* [GSP_NTAG] (Vita: written by the GPU monitor's thread) */
+static uint64_t *gpu_us_s;                         /* [GSP_NTAG] (--gpuprof) the split frames' scenes only */
+static int gsp_tables(void)                        /* 1: the tables are there */
+{
+    if (rows) return 1;
+    GspRow *r = calloc(RMAX + 1, sizeof *r);
+    uint16_t *t = calloc(RMAX + 1, sizeof *t), *m = calloc(GSP_NTAG, sizeof *m);
+    uint64_t *g = calloc(GSP_NTAG, sizeof *g), *gs = calloc(GSP_NTAG, sizeof *gs);
+    if (!r || !t || !m || !g || !gs) {
+        free(r); free(t); free(m); free(g); free(gs);
+        LOG("GSPROG: no memory for the tables (%u KB): no window\n",
+            (unsigned)(((RMAX + 1) * (sizeof *r + 2) + GSP_NTAG * 18u) >> 10));
+        return 0;
+    }
+    rtag = t, rmap = m, gpu_us = g, gpu_us_s = gs;
+    __sync_synchronize();
+    rows = r;
+    return 1;
+}
 static uint64_t gpu_cls[3], gpu_alone, gpu_shared; /* (--gpuprof) GPU us by frame class; split scenes timed alone / shared */
 static uint64_t fr_cnt[3];                         /* (--gpuprof) frames presented in the window by class */
 static uint64_t fs_open[10];                       /* (Vita) the threads' times at the window's open (FRAMESPLIT) */
@@ -712,13 +731,14 @@ void ff12_gsp_tick(uint64_t frame)
         end = from + win[wcur].n;
     }
     if (f < from || f >= end) return;
+    if (!gsp_tables()) { wcur = nwin; return; }
     for (int i = 0; i < nrow; i++) rmap[rtag[i]] = 0;   /* a window opens */
     nrow = 0;
     memset(&rows[RMAX], 0, sizeof rows[RMAX]);
     ngst = 0;
     memset(&gst[SMAX], 0, sizeof gst[SMAX]);
-    memset(gpu_us, 0, sizeof gpu_us);
-    memset(gpu_us_s, 0, sizeof gpu_us_s);
+    memset(gpu_us, 0, GSP_NTAG * sizeof *gpu_us);
+    memset(gpu_us_s, 0, GSP_NTAG * sizeof *gpu_us_s);
     memset(gpu_cls, 0, sizeof gpu_cls);
     memset(fr_cnt, 0, sizeof fr_cnt);
     gpu_alone = gpu_shared = ff12_gsp_nsplit = 0;

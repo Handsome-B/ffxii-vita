@@ -63,6 +63,9 @@ int ff12_fmv_alloc = 2;                            /* --fmvalloc N: 2 as 1, and 
                                                       from the newlib heap */
 int ff12_fmv_kill;                                 /* --fmvkill N (test): at the N-th video frame of a movie the
                                                       watchdog takes the player for dead once (the reopen path) */
+int ff12_fmv_phy;                                  /* --fmvphy N (lane MEM): 1 a frame block's phycont attempt without the
+                                                      alignment option (phycont refuses it: the frames went to main
+                                                      memory, 7-12 MB a movie); taken when it comes aligned */
 int ff12_fmv_prio = 0xA0;                          /* --fmvprio P: the player's base priority (its threads ran at 185) */
 /* --fmvhold N (default 1; bug 1118-4, 2026-11-18): each decoded frame is copied (sceGxmTransferCopy, finished at once)
    into one of FMV_COPIES buffers of ours, and the game's draws sample the copy, never the decoder's memory. The
@@ -376,6 +379,17 @@ static void fm_free(void *arg, void *p)
 }
 /* a frame block: aligned as the decoder asks (it asks 1 MB; device 1102-2212 got 256 KB-aligned CDRAM blocks and its
    second movie decoded nothing), GPU-mapped. CDRAM, else phycont, else main memory (uncached) */
+/* (--fmvphy) phycont for a frame block only while the texture copies' block (ff12_gpu_gxm.c, made at the first busy
+   texture write) still finds its room after it: without phycont it would take main memory instead (16-24 MB) */
+static int fmv_phy_room(uint32_t sz)
+{
+    extern size_t ff12_sh_pending(void);
+    SceKernelFreeMemorySizeInfo fm;
+    memset(&fm, 0, sizeof fm);
+    fm.size = sizeof fm;
+    if (sceKernelGetFreeMemorySize(&fm) < 0 || fm.size_phycont < 0) return 0;
+    return (size_t)fm.size_phycont >= (size_t)sz + ff12_sh_pending();
+}
 static void *frame_block(unsigned type, uint32_t sz, uint32_t al, SceUID *uid)
 {
     SceKernelAllocMemBlockOpt o;
@@ -385,6 +399,14 @@ static void *frame_block(unsigned type, uint32_t sz, uint32_t al, SceUID *uid)
     o.alignment = al;
     *uid = sceKernelAllocMemBlock("ff12_fmv_frame", type, sz, &o);
     void *p = NULL;
+    if (*uid < 0 && ff12_fmv_phy && type == SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_PHYCONT_NC_RW && al <= (1u << 20)
+        && fmv_phy_room(sz)) {
+        /* --fmvphy 1: phycont refuses the alignment option (80020005, every movie); its blocks come 1 MB-aligned */
+        SceUID u = sceKernelAllocMemBlock("ff12_fmv_frame", type, sz, NULL);
+        if (u >= 0 && (sceKernelGetMemBlockBase(u, &p) < 0 || ((uintptr_t)p & (al - 1)))) { sceKernelFreeMemBlock(u); u = -1; }
+        p = NULL;
+        if (u >= 0) *uid = u;
+    }
     if (*uid < 0) return NULL;
     if (sceKernelGetMemBlockBase(*uid, &p) < 0 || !p || sceGxmMapMemory(p, sz, SCE_GXM_MEMORY_ATTRIB_RW) < 0) {
         sceKernelFreeMemBlock(*uid);
@@ -409,7 +431,11 @@ static void *fm_tex_alloc(void *arg, uint32_t al, uint32_t sz)
         uint32_t bsz = (sz + where[k].gran - 1) & ~(where[k].gran - 1);
         SceUID u;
         void *p = frame_block(where[k].type, bsz, a, &u);
-        if (!p) continue;
+        if (!p) {
+            if (n_frame <= 24) TLOG("FMV mem: frame block %u KB (align %u KB) not in %s (%08x)\n", (unsigned)(bsz >> 10),
+                                    (unsigned)(a >> 10), where[k].name, (unsigned)u);
+            continue;
+        }
         b->p = p; b->uid = u; b->sz = bsz; b->kind = 2;
         m_frame += bsz;
         PEAK(m_frame, pk_frame);
@@ -1048,6 +1074,7 @@ void ff12_fmv_present(void)
             if (!fr_movie) LOG("FMV f%llu: first frame %dx%d (aspect %.3f) at +%llu frames\n",
                                (unsigned long long)ff12_present_frame, w, h, fi.details.video.aspectRatio,
                                (unsigned long long)(ff12_present_frame - req_frame));
+            if (!fr_movie) hle_vita_mem_log("FMV first frame");   /* (the movie's memory peak: its frame blocks made) */
             fr_movie++;
             fr_shown++;
             if (mv_stall && !reopen_said) {

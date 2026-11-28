@@ -2269,9 +2269,13 @@ BeTex *be_tex_new_mip(int w, int h, int fmt, int levels, const void *const *lv)
    the old contents into the new memory from it, not from CDRAM (~64 MB/s for the CPU to read; a 1 MB atlas: ~16 ms).
    The block comes from the physically contiguous pool first (cached like main memory, otherwise unused): taken from
    main memory it left 7 MB of that after the first map load, and the system's own allocations then failed */
-#define SHADOW_HEAP (24u << 20)                    /* their own block of cached memory (a buddy heap) */
+#define SHADOW_HEAP ((unsigned)ff12_shheapmb << 20)   /* their own block of cached memory (a buddy heap) */
+int ff12_shheapmb = 24;                            /* --shheapmb N (lane MEM; 8, 16 or 24 MB, default 24): the block's size.
+                                                      Device peaks 9.6 MB live (soak 1127, 3 h); 16 leaves 8 MB of phycont
+                                                      for the movies' frame blocks, which otherwise go to main memory */
 static size_t sh_bytes;
 static int sh_state;                               /* 0 not yet, 1 there, -1 no memory for it */
+size_t ff12_sh_pending(void) { return sh_state ? 0 : (size_t)SHADOW_HEAP; }   /* (ff12_fmv.c --fmvphy) */
 static void *sh_take(size_t sz, int *cls)
 {
     if (!sh_state) {
@@ -2283,14 +2287,16 @@ static void *sh_take(size_t sz, int *cls)
             void *b = NULL;
             id = sceKernelAllocMemBlock("ff12_texcopies", types[k], SHADOW_HEAP, NULL);
             if (id >= 0 && sceKernelGetMemBlockBase(id, &b) >= 0 && b) { shheap.base = b; shheap.size = SHADOW_HEAP; break; }
-            LOG("GPU: texture copies: no 24 MB of %s memory (%08x)\n", tname[k], (unsigned)id);
+            LOG("GPU: texture copies: no %u MB of %s memory (%08x)\n", (unsigned)ff12_shheapmb, tname[k], (unsigned)id);
             if (id >= 0) sceKernelFreeMemBlock(id);
         }
         sh_state = shheap.base ? 1 : -1;
-        if (sh_state > 0) LOG("GPU: texture copies: 24 MB of %s memory (%08x)\n", tname[k], (unsigned)id);
+        if (sh_state > 0) LOG("GPU: texture copies: %u MB of %s memory (%08x)\n", (unsigned)ff12_shheapmb, tname[k], (unsigned)id);
         else LOG("GPU: texture copies: no memory (copied from CDRAM)\n");
-        hle_vita_mem_log(sh_state < 0 ? "texture copies NOT made" : k == 0 ? "texture copies (24 MB, phycont) made"
-                                                                          : "texture copies (24 MB, main) made");
+        static char why[48];
+        snprintf(why, sizeof why, sh_state < 0 ? "texture copies NOT made" : "texture copies (%u MB, %s) made",
+                 (unsigned)ff12_shheapmb, tname[k < 2 ? k : 1]);
+        hle_vita_mem_log(why);
     }
     if (sh_state < 0) return NULL;
     void *q = heap_take(&shheap, sz, cls);
