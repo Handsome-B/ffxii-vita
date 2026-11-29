@@ -7209,7 +7209,11 @@ static int tfrows_on(void)
    batch), so the back-end samples them through N P8 views (sampler bilinear) instead of the 4 shader taps through the
    palette atlas it takes for a batch of more rows (census: board f2460 38f0 glyph batches, 132 of 594 draws). The
    P8-view path is the one these batches already take with 1..N rows */
+#ifdef HLE_VITA
+int ff12_rvrows = 1;   /* Vita default 2026-11-28 (lane MENU MN3: board f2460 +23.4, menu +1.5; user QA acceptable) */
+#else
 int ff12_rvrows;
+#endif
 static inline int tr_keyed(const Key *k)
 {
     return ((k->kpad & TF_LIN) || (ff12_rvrows > 0 && (k->clamp & CLAMP_RV))) && tfrows_on();
