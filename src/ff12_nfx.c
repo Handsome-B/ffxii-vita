@@ -2359,7 +2359,12 @@ static int p742_gpu(NfxVu *restrict v, uint8_t *restrict d, u32 pc, NfxKick kick
    truncated, and the box test (a vertex outside 0 < v < box in x, y, z: its triangles not drawn - the program's ADC on
    it and the next two - by the clip distance, as the water's). Window coordinates, W 1 (screen-linear as the GS).
    Calls of another shape: the program (p742_gpu's checks) */
-int ff12_sv7;                                      /* --sv7 (pack_main.c) */
+#ifdef HLE_VITA
+int ff12_sv7 = 1;   /* Vita default 2026-11-29 (lane SV7: g16 boss fight +3.7, effects rule, shafts max diff 35) */
+#else
+int ff12_sv7;
+#endif
+//                                      /* --sv7 (pack_main.c) */
 static uint64_t s7_st[8];                          /* calls as records, fallbacks, vertices, triangles, bytes */
 int ff12_gpu_strip7_ok(void);                      /* (ff12_gpu.c: the back-end has vs_strip7) */
 extern uint16_t ff12_gsp_src;
