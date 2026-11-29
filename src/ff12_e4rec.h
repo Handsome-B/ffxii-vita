@@ -27,7 +27,7 @@
 extern int ff12_e4rec;                             /* --e4rec N (pack_main.c; -1: FF12_E4REC / FF12_DEF_E4REC) */
 int ff12_e4rec_on(void);                           /* the mode (0 off) */
 
-enum { E4R_AD = 1, E4R_STRIP = 2, E4R_STRIPT = 3, E4R_WATER = 4 };   /* STRIPT (water 2026-11-04, --v1rec): a strip with
+enum { E4R_AD = 1, E4R_STRIP = 2, E4R_STRIPT = 3, E4R_WATER = 4, E4R_STRIP7 = 5 };   /* STRIPT (water 2026-11-04, --v1rec): a strip with
                                                       ST per vertex; WATER (--wgpu 1, ff12_nwater.c): a water surface call
                                                       for the GPU (E4RWater, then rows x cols vertices of 4 words) */
 typedef struct { uint32_t nb, nitem, gsp, pad; } E4RHdr;                 /* nb: the whole record, 16-byte aligned */
@@ -42,6 +42,13 @@ typedef struct { uint32_t xy, z, rgba, fl; float s, t, q; uint32_t pad; } E4RVtx
 
 typedef struct { BeNative u; BeWater w; uint16_t rows, cols; uint32_t pad[3]; } E4RWater;   /* (WATER: the item's
                                                       prim is the strips' tag PRIM; u: the transform, w: vs_water's) */
+/* STRIP7 (--sv7 1, lane SV7 2026-11-29, ff12_nfx.c p742_rec; effects rule): one call of VU1 unit 7429be93 (strip
+   vertices) for the GPU - the item's n = the call's vertices, adc = its triangle indices (u16, call-local), prim the strip
+   tag's PRIM; then E4RStrip7 (the call's constants), the raw vertex block as VU memory holds it (3 qw a vertex: ST (S T,
+   Q in the third word), RGBA floats, XYZ floats + the XYZF2 w word), then the indices (padded to 16 bytes) */
+typedef struct { float m[16], cs[4], par[4], box[4]; } E4RStrip7;   /* m: VF28-31 (4 columns), cs: VF27 (the colour scale,
+                                                      ITOF0 of VU 2), par: VF26 x y (the ST offset), box: VU 8 x y z */
+#define E4R_S7_VB 48                               /* (bytes a raw vertex) */
 
 /* --v1rec N (water 2026-11-04; FF12_DEF_V1REC, host FF12_V1REC): the XGKICKs of chosen translated VU1 programs taken as
    E4 records (above) instead of GIF packets when they have the record's shape (A+D state without kicks / transfers /

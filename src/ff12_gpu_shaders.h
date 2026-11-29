@@ -320,6 +320,32 @@ static const char *const vs_water2_gxm __attribute__((unused)) =
     "  v_position = float4(xh * u_scale.x - 1.0, yh * u_scale.y - 1.0, floor(sv.z) * u_xf.w * 2.0 - 1.0, 1.0);\n"
     "}\n";
 
+/* --sv7 1 (lane SV7 2026-11-29): VU1 unit 7429be93 (strip vertices) on the GPU from the call's raw vertex block (48 bytes
+   a vertex: a_st S T Q, a_col RGBA floats, a_pos XYZ) with the call's constants as uniforms (BeS7Sub: u_m0-3 VF28-31,
+   u_cs VF27, u_par VF26 xy the ST offset, u_box VU 8): the program's maths - transform, 1 / w, x y z / w, S T Q / w
+   (S T plus the offset), the colour times the scale clamped to 0..255 and truncated - in window coordinates with W 1
+   (screen-linear as the GS). Its box test (inside: 0 < v < box in x, y and z) by the clip distance: a vertex outside
+   kills its triangles (the program's ADC on it and the next two), as vs_water's. The same outputs as vs_native */
+static const char *const vs_strip7_gxm __attribute__((unused)) =
+    "void main(float3 a_st, float4 a_col, float3 a_pos, uniform float2 u_scale, uniform float4 u_m0, uniform float4 u_m1,\n"
+    "          uniform float4 u_m2, uniform float4 u_m3, uniform float4 u_cs, uniform float4 u_par, uniform float4 u_box,\n"
+    "          uniform float4 u_xf,\n"
+    "          float4 out v_position : POSITION, float4 out v_col : TEXCOORD0, float3 out v_stq : TEXCOORD1,\n"
+    "          float3 out v_pix : TEXCOORD2, float out v_fog : TEXCOORD5, float out v_clip : CLP0) {\n"
+    "  float4 p = u_m0 * a_pos.x + u_m1 * a_pos.y + u_m2 * a_pos.z + u_m3;\n"
+    "  float iw = p.w != 0.0 ? 1.0 / p.w : 0.0;\n"
+    "  float3 sv = p.xyz * iw;\n"
+    "  bool vin = p.w != 0.0 && sv.x > 0.0 && sv.y > 0.0 && sv.z > 0.0 && sv.x < u_box.x && sv.y < u_box.y && sv.z < u_box.z;\n"
+    "  v_col = floor(clamp(a_col * u_cs, 0.0, 255.0)) + 1.0 / 32.0;\n"
+    "  v_stq = float3(a_st.x + u_par.x, a_st.y + u_par.y, a_st.z) * iw;\n"
+    "  float xh = sv.x + u_xf.z - u_xf.x, yh = sv.y + u_xf.z - u_xf.y;\n"
+    "  if (!vin) { xh = 0.0; yh = 0.0; }\n"
+    "  v_pix = float3(xh, yh, 1.0);\n"
+    "  v_fog = 255.0;\n"
+    "  v_clip = vin ? 1.0 : -1.0e9;\n"
+    "  v_position = float4(xh * u_scale.x - 1.0, yh * u_scale.y - 1.0, floor(sv.z) * u_xf.w * 2.0 - 1.0, 1.0);\n"
+    "}\n";
+
 /* render mode 2's vertex shader (BeNative2): the transform, the lighting (two 4-direction light matrices, 6 light
    colours and an ambient, times the vertex colour, clamped, by a flag at least the vertex colour) - the strip loop's
    maths in float; S T 1 (the GS's S / Q, T / Q with Q = 1 / w) */

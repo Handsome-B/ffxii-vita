@@ -5124,6 +5124,26 @@ void gs_e4_rec(const void *rec)
             }
             continue;
         }
+        if (x->type == E4R_STRIP7) {               /* --sv7 1: a call of unit 7429 (strip vertices) for the GPU (ff12_nfx.c) */
+            const E4RStrip7 *c7 = (const E4RStrip7 *)p;
+            const int nv = x->n, ni = (int)x->adc;
+            const uint8_t *v7 = (const uint8_t *)(c7 + 1);
+            const uint16_t *i7 = (const uint16_t *)(const void *)(v7 + (size_t)E4R_S7_VB * (size_t)nv);
+            p += sizeof *c7 + (size_t)E4R_S7_VB * (size_t)nv + ((2u * (size_t)ni + 15u) & ~(size_t)15u);
+            if (e4g_ns) e4g_draw();
+            uint64_t prim = x->prim;
+            int ctxt = (gs_regs.prmodecont & 1) ? (int)((prim >> 9) & 1) : (int)((gs_regs.prmode >> 9) & 1);
+            uint32_t type = (uint32_t)prim & 7;
+            uint32_t attr = (gs_regs.prmodecont & 1) ? (uint32_t)prim : (((uint32_t)gs_regs.prmode & ~7u) | type);
+            gs_regs.prim = prim;
+            vn = 0;
+            if (ni > 0 && ff12_gpu_on) {
+                PZ_SCOPE(gsdraw);
+                ff12_gpu_strip7(attr | type, ctxt, c7, v7, nv, i7, ni);
+                gs_stats[0] += (uint64_t)(ni / 3);
+            } else ff12_gs_ev++;                   /* (nothing drawn: the entry as its GS-side work) */
+            continue;
+        }
         const E4RVtx *vx = (const E4RVtx *)p;
         const E4RVtxT *vt = x->type == E4R_STRIPT ? (const E4RVtxT *)p : NULL;   /* (--v1rec: S T Q a vertex) */
         int nv = x->n;

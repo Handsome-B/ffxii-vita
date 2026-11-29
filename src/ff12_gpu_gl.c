@@ -754,6 +754,49 @@ void be_draw_water2(const BeDraw *d, const BeNative *u, const BeWater *w, const 
     }
     be_draw_water(d, u, w, vb, nv, ib, ni);
 }
+/* --sv7 1: the sub-draws converted here, as vs_strip7 makes them (the GS path's window-coordinate vertices, W 1; the box
+   test's dropped triangles left out of the list), and drawn as one GS-vertex draw (the host checks the GS side's part) */
+int be_strip7_ok(void) { return prog != 0; }
+void be_draw_strip7(const BeDraw *d, const BeNative *u, const void *v, int nv, const uint16_t *idx, int ni, const BeS7Sub *s, int ns)
+{
+    static Vtx *vb;
+    static uint8_t *vin;
+    static uint16_t *ib;
+    static int vcap, icap;
+    if (!prog || nv <= 0 || ni <= 0 || ns <= 0 || !u || !idx) return;
+    if (nv > vcap) { Vtx *n = realloc(vb, (size_t)nv * sizeof *vb); uint8_t *m = realloc(vin, (size_t)nv); if (!n || !m) return; vb = n; vin = m; vcap = nv; }
+    if (ni > icap) { uint16_t *n = realloc(ib, (size_t)ni * sizeof *ib); if (!n) return; ib = n; icap = ni; }
+    int no = 0;
+    for (int k = 0; k < ns; k++) {
+        const BeS7Sub *b = &s[k];
+        for (uint32_t i = 0; i < b->nv; i++) {
+            const float *r = (const float *)(const void *)((const uint8_t *)v + 48u * (b->v0 + i));   /* (st 0-2, col 4-7, xyz 8-10) */
+            float p[4];
+            for (int l = 0; l < 4; l++) p[l] = b->m[l] * r[8] + b->m[4 + l] * r[9] + b->m[8 + l] * r[10] + b->m[12 + l];
+            const float iw = p[3] != 0.0f ? 1.0f / p[3] : 0.0f;
+            const float sx = p[0] * iw, sy = p[1] * iw, sz = p[2] * iw;
+            const int in = p[3] != 0.0f && sx > 0.0f && sy > 0.0f && sz > 0.0f && sx < b->box[0] && sy < b->box[1] && sz < b->box[2];
+            Vtx *o = &vb[b->v0 + i];
+            vin[b->v0 + i] = (uint8_t)in;
+            o->x = sx + u->xf[2] - u->xf[0]; o->y = sy + u->xf[2] - u->xf[1];
+            o->z = floorf(sz) * u->xf[3];
+            for (int l = 0; l < 4; l++) {
+                float c = r[4 + l] * b->cs[l];
+                c = c > 0.0f ? c : 0.0f;
+                c = c < 255.0f ? c : 255.0f;
+                o->c[l] = (uint8_t)c;
+            }
+            o->s = (r[0] + b->par[0]) * iw; o->t = (r[1] + b->par[1]) * iw; o->q = r[2] * iw; o->w = 1.0f;
+        }
+        for (uint32_t t = 0; t + 2 < b->ni + 0u; t += 3) {
+            const uint16_t *x = idx + b->i0 + t;
+            const uint32_t a0 = b->v0 + x[0], a1 = b->v0 + x[1], a2 = b->v0 + x[2];
+            if (!vin[a0] || !vin[a1] || !vin[a2]) continue;
+            ib[no++] = (uint16_t)a0; ib[no++] = (uint16_t)a1; ib[no++] = (uint16_t)a2;
+        }
+    }
+    if (no) be_draw_i(d, vb, nv, ib, no);
+}
 void be_draw_native(const BeDraw *d, const BeNative *u, const VtxN *v, int nv, const uint16_t *idx, int ni)
 {
     if (prog_n && nv > 0 && ni > 0) draw_any(d, NULL, 0, v, idx, ni, u);

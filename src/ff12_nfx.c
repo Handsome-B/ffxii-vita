@@ -2112,10 +2112,327 @@ static void p742_loop(NfxVu *restrict v, uint8_t *restrict d)
     v->mset = 1;
 }
 
+/* --b16v bit 1 (lane B16V, 2026-11-28): p742_loop in a float-local form (the same results, bit for bit: the operations
+   in the same order, round-toward-zero + flush-to-zero; an operand clamped only where it came from memory, as
+   p742_loop's F() is the identity on computed values). p742_loop keeps the registers as raw words (each read an
+   integer -> VFP move and a clamp), which made it slower than the translation on the Cortex-A9 (STAGEFX s5); here the
+   computed values stay floats for the whole call and the register file is written once at the end. */
+int ff12_b16v;                                     /* --b16v (pack_main.c) */
+static inline float p7_rcpq(float t)               /* DIV Q, vf00w / t (0 -> +-FLT_MAX) */
+{
+    u32 b = nv_fb(t);
+    return (b & 0x7FFFFFFFu) == 0 ? nv_uf((b & 0x80000000u) | 0x7F7FFFFFu) : 1.0f / t;
+}
+static inline u32 p7_ftoi(float x, float sc)       /* FTOI0 / FTOI4 of a computed (finite) value */
+{
+    float f = x * sc;
+    const u32 b = nv_fb(f);
+    if ((b & 0x7FFFFFFFu) >= 0x4F000000u) return (b >> 31) ? 0x80000000u : 0x7FFFFFFFu;
+    return (u32)(int32_t)f;
+}
+static inline float p7_col(float c)                /* MAX 0 then MINI 255.0 on the raw bits */
+{
+    float b = (nv_fb(c) >> 31) ? 0.0f : c;
+    return b < 255.0f ? b : 255.0f;
+}
+static void p742_loop2(NfxVu *restrict v, uint8_t *restrict d)
+{
+    u32 *vi = v->vi;
+    float M[4][4], scl[4], off[2], box[3];
+    for (int j = 0; j < 4; j++) for (int l = 0; l < 4; l++) M[j][l] = nv_c(v->vf[28 + j][l]);
+    for (int l = 0; l < 4; l++) scl[l] = nv_c(v->vf[27][l]);
+    off[0] = nv_c(v->vf[26][0]); off[1] = nv_c(v->vf[26][1]);
+    for (int l = 0; l < 3; l++) box[l] = nv_c(v->vf[1][l]);
+    const u32 adcw = nv_ftoi1(v->vf[26][3], 15);
+    const u32 d1w = nv_m(d, 1)[3];
+    /* the loop-carried registers: P0 / P1 = vf14 / vf15 (transformed), r16 / r17 raw xyz, st[k] = vf18+k (xy offset
+       floats, z raw) */
+    float P0[4], P1[4], acc[4] = {0, 0, 0, 0};
+    for (int l = 0; l < 4; l++) { P0[l] = nv_c(v->vf[14][l]); P1[l] = nv_c(v->vf[15][l]); }
+    u32 r16[3], r17[3], stz[4];
+    float stx[4], sty[4];
+    memcpy(r16, v->vf[16], 12); memcpy(r17, v->vf[17], 12);
+    for (int k = 0; k < 4; k++) { stx[k] = nv_c(v->vf[18 + k][0]); sty[k] = nv_c(v->vf[18 + k][1]); stz[k] = v->vf[18 + k][2]; }
+    /* the last turn's values (the register file at the end) */
+    float o2[3], o5[3], o8[3], o11[3], pnf = 0.0f;
+    u32 o3[4], o6[4], o9[4], o12[4], o4[4], o7[4], o10[4], o13[4];
+    u32 q = v->q, mac0 = 0, mac1 = 0;
+    int turns = 0;
+    for (;;) {
+        const u32 base = vi[4];
+#define GM(k) nv_m(d, base + (k))
+        float x = P0[3];
+        float pn = x != 0.0f ? 1.0f / x : 0.0f;
+        float t2[4], t3[4], a;
+        float f16[3] = {nv_c(r16[0]), nv_c(r16[1]), nv_c(r16[2])}, f17[3] = {nv_c(r17[0]), nv_c(r17[1]), nv_c(r17[2])};
+        for (int l = 0; l < 4; l++) { a = M[0][l] * f16[0]; a = a + M[1][l] * f16[1]; a = a + M[2][l] * f16[2]; t2[l] = a + M[3][l]; }
+        float q1 = p7_rcpq(P1[3]);
+        for (int l = 0; l < 4; l++) { a = M[0][l] * f17[0]; a = a + M[1][l] * f17[1]; a = a + M[2][l] * f17[2]; t3[l] = a + M[3][l]; }
+        const u32 *g1 = GM(1), *g4 = GM(4), *g7 = GM(7), *g10 = GM(10);
+        float c3[4], c6[4], c9[4], c12[4];
+        for (int l = 0; l < 4; l++) { c3[l] = nv_c(g1[l]) * scl[l]; c6[l] = nv_c(g4[l]) * scl[l]; }
+        float s7[3], s5[3], s4[3], s2[3], s10[3], s8[3], s13[3], s11[3];
+        for (int l = 0; l < 3; l++) s7[l] = P1[l] * q1;
+        s5[0] = stx[1] * q1; s5[1] = sty[1] * q1; s5[2] = nv_c(stz[1]) * q1;
+        float q2 = p7_rcpq(t2[3]);
+        for (int l = 0; l < 4; l++) c9[l] = nv_c(g7[l]) * scl[l];
+        for (int l = 0; l < 4; l++) c12[l] = nv_c(g10[l]) * scl[l];
+        vi[1] = (vi[1] - 4) & 0xFFFFu;
+        u32 r15n[3], r16n[3], r17n[3], r14n[3];
+        memcpy(r15n, GM(17), 12); memcpy(r16n, GM(20), 12); memcpy(r17n, GM(23), 12); memcpy(r14n, GM(14), 12);
+        for (int l = 0; l < 3; l++) s4[l] = P0[l] * pn;
+        s2[0] = stx[0] * pn; s2[1] = sty[0] * pn; s2[2] = nv_c(stz[0]) * pn;
+        for (int l = 0; l < 3; l++) s10[l] = t2[l] * q2;
+        s8[0] = stx[2] * q2; s8[1] = sty[2] * q2; s8[2] = nv_c(stz[2]) * q2;
+        float q3 = p7_rcpq(t3[3]);
+        u32 w4 = GM(2)[3], w7 = GM(5)[3], w10 = GM(8)[3], w13 = GM(11)[3];
+        for (int l = 0; l < 3; l++) s13[l] = t3[l] * q3;
+        s11[0] = stx[3] * q3; s11[1] = sty[3] * q3; s11[2] = nv_c(stz[3]) * q3;
+        memcpy(GM(0), s2, 12);
+        memcpy(GM(3), s5, 12);
+        /* the box tests: inside = 0 < v < box in x, y and z (the MACs' sign bits) */
+        u32 mk0 = 0, mk1 = 0, mk2 = 0, mk3 = 0;      /* (vi07 .. vi10: the lanes inside, bits 7 .. 5) */
+        for (int l = 0; l < 3; l++) {
+            mk0 |= ((nv_fb(s4[l] - box[l]) & nv_fb(0.0f - s4[l])) >> 31) << (7 - l);
+            mk1 |= ((nv_fb(s7[l] - box[l]) & nv_fb(0.0f - s7[l])) >> 31) << (7 - l);
+            mk2 |= ((nv_fb(s10[l] - box[l]) & nv_fb(0.0f - s10[l])) >> 31) << (7 - l);
+            mk3 |= ((nv_fb(s13[l] - box[l]) & nv_fb(0.0f - s13[l])) >> 31) << (7 - l);
+        }
+        const int in0 = mk0 == 0xe0, in1 = mk1 == 0xe0, in2 = mk2 == 0xe0, in3 = mk3 == 0xe0;
+        vi[7] = mk0; vi[8] = mk1; vi[9] = mk2; vi[10] = mk3; vi[11] = 0xe0;
+        for (int l = 0; l < 3; l++) {
+            o4[l] = p7_ftoi(s4[l], 16.0f); o7[l] = p7_ftoi(s7[l], 16.0f);
+            o10[l] = p7_ftoi(s10[l], 16.0f); o13[l] = p7_ftoi(s13[l], 16.0f);
+        }
+        for (int l = 0; l < 4; l++) {
+            o3[l] = (u32)(int32_t)p7_col(c3[l]); o6[l] = (u32)(int32_t)p7_col(c6[l]);
+            o9[l] = (u32)(int32_t)p7_col(c9[l]); o12[l] = (u32)(int32_t)p7_col(c12[l]);
+        }
+        o4[3] = w4; o7[3] = w7; o10[3] = w10; o13[3] = w13;
+        memcpy(GM(6), s8, 12);
+        if (!in0) { o4[3] = adcw; o7[3] = d1w; o10[3] = d1w; }
+        memcpy(GM(9), s11, 12);
+        if (!in1) { o7[3] = adcw; o10[3] = d1w; o13[3] = d1w; }
+        memcpy(GM(2), o4, 16);
+        if (!in2) { o10[3] = adcw; o13[3] = d1w; GM(14)[3] = vi[14]; }
+        memcpy(GM(5), o7, 16);
+        if (!in3) { o13[3] = adcw; GM(14)[3] = vi[14]; GM(17)[3] = vi[14]; }
+        /* the next group's vertices 0 and 1 transformed, its STs */
+        float n0[3] = {nv_c(r14n[0]), nv_c(r14n[1]), nv_c(r14n[2])}, n1[3] = {nv_c(r15n[0]), nv_c(r15n[1]), nv_c(r15n[2])};
+        for (int l = 0; l < 4; l++) { a = M[0][l] * n0[0]; a = a + M[1][l] * n0[1]; a = a + M[2][l] * n0[2]; P0[l] = a + M[3][l]; }
+        for (int l = 0; l < 4; l++) { a = M[0][l] * n1[0]; a = a + M[1][l] * n1[1]; a = a + M[2][l] * n1[2]; acc[l] = a; P1[l] = a + M[3][l]; }
+        memcpy(GM(8), o10, 16);
+        memcpy(GM(1), o3, 16);
+        memcpy(GM(11), o13, 16);
+        memcpy(GM(4), o6, 16);
+        memcpy(r16, r16n, 12); memcpy(r17, r17n, 12);
+        for (int k = 0; k < 4; k++) {
+            const u32 *s = GM(12 + 3 * k);
+            stx[k] = nv_c(s[0]) + off[0]; sty[k] = nv_c(s[1]) + off[1]; stz[k] = s[2];
+        }
+        memcpy(GM(7), o9, 16);
+        memcpy(GM(10), o12, 16);
+        mac0 = nv_fb(stx[3]); mac1 = nv_fb(sty[3]);
+        q = nv_fb(q3);
+        pnf = pn;
+        memcpy(o2, s2, 12); memcpy(o5, s5, 12); memcpy(o8, s8, 12); memcpy(o11, s11, 12);
+        turns++;
+        vi[4] = (vi[4] + 12) & 0xFFFFu;
+#undef GM
+        if (!((int16_t)vi[1] > 0)) break;
+    }
+    /* the register file as p742_loop leaves it */
+    if (turns) {
+        memcpy(v->vf[2], o2, 12); memcpy(v->vf[5], o5, 12); memcpy(v->vf[8], o8, 12); memcpy(v->vf[11], o11, 12);
+        memcpy(v->vf[3], o3, 16); memcpy(v->vf[6], o6, 16); memcpy(v->vf[9], o9, 16); memcpy(v->vf[12], o12, 16);
+        memcpy(v->vf[4], o4, 16); memcpy(v->vf[7], o7, 16); memcpy(v->vf[10], o10, 16); memcpy(v->vf[13], o13, 16);
+    }
+    for (int l = 0; l < 4; l++) { v->vf[14][l] = nv_fb(P0[l]); v->vf[15][l] = nv_fb(P1[l]); }
+    memcpy(v->vf[16], r16, 12); memcpy(v->vf[17], r17, 12);
+    for (int k = 0; k < 4; k++) { v->vf[18 + k][0] = nv_fb(stx[k]); v->vf[18 + k][1] = nv_fb(sty[k]); v->vf[18 + k][2] = stz[k]; }
+    for (int l = 0; l < 4; l++) v->acc[l] = nv_fb(acc[l]);
+    v->q = q; v->qset = 1;
+    v->p = nv_fb(pnf); v->pset = 1;
+    v->ireg = 0x437F0000u;
+    v->mlast[0] = mac0; v->mlast[1] = mac1;
+    v->mmask = NXY;
+    v->mset = 1;
+}
+
+/* --b16v bit 2 (lane B16V, 2026-11-28; effects rule, not exact): unit 7429 (strip vertices) on the GPU. The program is
+   not run: its call's A+D header (VU 13-15: TEX0 / CLAMP ...) is kicked as a packet of its own, and its vertices go to
+   the GS side as one render mode 1 native call (ff12_to_native_m1: B2 / the native vertex shader vs_native) - the raw
+   inputs (XYZ, ST, the colour times VF27 clamped as the program makes it) with the call's transform (VF28-31) and ST
+   offset (VF26 xy) as BeNative: the GPU does the transform, the divide and the perspective ST. Differences: the
+   program's box test (a vertex outside 0 < x, y < VU 8, 0 < z < VU 8.z drops the three triangles that use it) becomes
+   the GPU's clipping (the visible part is drawn); input ADC (XYZ w bit 15: strip breaks) is kept (those triangles left
+   out of a list). Calls of another shape (header not one A+D tag of 2 before the strip tag, a tag other than PACKED
+   ST / RGBAQ / XYZF2 with PRE, not a triangle strip, fog on, too many vertices): the program as before */
+static uint64_t p7g_st[8];                         /* calls on the GPU, fallbacks (header, strip tag, prim, count),
+                                                      vertices, calls with ADC, triangles */
+static void p7g_report(void)
+{
+    static uint64_t lf;
+    if (hle_frame - lf < 600) return;
+    lf = hle_frame;
+    LOG("B16V f%llu: --b16v 2 strip vertices on the GPU: calls %llu (vertices %llu, with ADC %llu, triangles %llu); "
+        "as before: header %llu, strip tag %llu, prim %llu, count %llu\n", (unsigned long long)hle_frame,
+        (unsigned long long)p7g_st[0], (unsigned long long)p7g_st[5], (unsigned long long)p7g_st[6], (unsigned long long)p7g_st[7],
+        (unsigned long long)p7g_st[1], (unsigned long long)p7g_st[2], (unsigned long long)p7g_st[3], (unsigned long long)p7g_st[4]);
+}
+void ff12_to_native_m1(uint64_t prim, const void *u, const void *v, int nv);
+#define P7G_MAXV 340
+static int p742_gpu(NfxVu *restrict v, uint8_t *restrict d, u32 pc, NfxKick kick)
+{
+    if (pc != 0) return -1;
+    const u32 top = rt_vu1_top & 0x3FFu;
+    const u32 n = nv_m(d, top)[0] & 0xFFFFu;
+    const u32 *h = nv_m(d, 13), *st = nv_m(d, 16);
+    /* the header: PACKED, NREG 1, A+D, NLOOP 2, no EOP (then the strip tag at 16) */
+    if ((h[0] & 0xFFFFu) != 2 || ((h[1] >> 26) & 3) != 0 || ((h[1] >> 28) & 15) != 1 || (h[2] & 15) != 0xE) { p7g_st[1]++; p7g_report(); return -1; }
+    /* the strip tag: PRE, PACKED, NREG 3, ST RGBAQ XYZF2 */
+    if (!((st[1] >> 14) & 1) || ((st[1] >> 26) & 3) != 0 || ((st[1] >> 28) & 15) != 3 || (st[2] & 0xFFFu) != 0x412) { p7g_st[2]++; p7g_report(); return -1; }
+    const uint64_t prim = (st[1] >> 15) & 0x7FFu;
+    if ((prim & 7) != 4 || (prim & 0x20)) { p7g_st[3]++; p7g_report(); return -1; }
+    if (n < 3 || n > P7G_MAXV || top + 6 + 3 * n > 0x400) { p7g_st[4]++; p7g_report(); return -1; }
+    {
+        static int said;
+        if (!said++) LOG("B16V: --b16v 2: strip vertices on the GPU (render mode 1 native calls)\n");
+    }
+    /* the state: the header as a packet of its own (EOP set), where the program's packet starts */
+    u32 *k = nv_m(d, top + 2);
+    memcpy(k, h, 16); k[0] |= 0x8000u;
+    memcpy(nv_m(d, top + 3), nv_m(d, 14), 16);
+    memcpy(nv_m(d, top + 4), nv_m(d, 15), 16);
+    kick(top + 2);
+    static BeNative u;
+    memset(&u, 0, sizeof u);
+    for (int r = 0; r < 4; r++) for (int l = 0; l < 4; l++) u.m[4 * r + l] = nv_c(nv_m(d, 9 + r)[l]);
+    u.cs[0] = u.cs[1] = u.cs[2] = u.cs[3] = 1.0f;
+    u.par[0] = 255.0f; u.par[1] = nv_c(nv_m(d, 3)[0]); u.par[2] = nv_c(nv_m(d, 3)[1]);
+    float scl[4];
+    for (int l = 0; l < 4; l++) scl[l] = (float)(int32_t)nv_m(d, 2)[l];
+    static VtxN sv[P7G_MAXV], lv[3 * P7G_MAXV];
+    uint8_t adc[P7G_MAXV];
+    int nadc = 0;
+    for (u32 i = 0; i < n; i++) {
+        const u32 b = top + 6 + 3 * i;
+        const float *s = (const float *)(const void *)nv_m(d, b), *c = (const float *)(const void *)nv_m(d, b + 1);
+        const u32 *x = nv_m(d, b + 2);
+        VtxN *o = &sv[i];
+        memcpy(&o->x, x, 12); o->w = 1.0f;
+        o->s = s[0]; o->t = s[1]; o->q = s[2];
+        for (int l = 0; l < 4; l++) {
+            float f = c[l] * scl[l];
+            f = f > 0.0f ? f : 0.0f;
+            f = f < 255.0f ? f : 255.0f;
+            o->c[l] = (uint8_t)(int)f;
+        }
+        adc[i] = (uint8_t)((x[3] >> 15) & 1);
+        if (i >= 2) nadc += adc[i];
+    }
+    p7g_st[0]++; p7g_st[5] += n;
+    if (!nadc) {
+        ff12_to_native_m1(prim, &u, sv, (int)n);
+        p7g_st[7] += n - 2;
+    } else {                                       /* (strip breaks: a list of the triangles drawn) */
+        u32 m = 0;
+        for (u32 i = 2; i < n; i++) {
+            if (adc[i]) continue;
+            lv[m++] = sv[i - 2]; lv[m++] = sv[i - 1]; lv[m++] = sv[i];
+        }
+        p7g_st[6]++; p7g_st[7] += m / 3;
+        if (m) ff12_to_native_m1((prim & ~7u) | 3u, &u, lv, (int)m);
+    }
+    p7g_report();
+    v->vi[1] = 0; v->vi[4] = (top + 6 + 3 * ((n + 3) & ~3u)) & 0xFFFFu;
+    return 0x68;
+}
+
+/* --sv7 1 (lane SV7, 2026-11-29; effects rule, not exact): unit 7429 (strip vertices) as the water's kind-7 shape (lane
+   W2). The program is not run: its call's A+D header (VU 13-15) is kicked as a packet of its own (as --b16v 2), and the
+   call goes to the GS side as one E4R_STRIP7 record item - its constants (the transform VF28-31 = VU 9-12, the colour
+   scale VF27 = ITOF0 of VU 2, the ST offset VF26 xy = VU 3, the box VU 8), the raw vertex block memcpy'd as it lies (3 qw
+   a vertex) and the triangle list of the input ADC (XYZ w bit 15: integer tests only). The GS side copies the vertices
+   into the batch room, one sub-draw a call with these as its uniforms (ff12_gpu.c kind 8); vs_strip7 makes the
+   program's per-vertex maths: transform, divide, perspective ST (S T Q / w), colour times the scale clamped and
+   truncated, and the box test (a vertex outside 0 < v < box in x, y, z: its triangles not drawn - the program's ADC on
+   it and the next two - by the clip distance, as the water's). Window coordinates, W 1 (screen-linear as the GS).
+   Calls of another shape: the program (p742_gpu's checks) */
+int ff12_sv7;                                      /* --sv7 (pack_main.c) */
+static uint64_t s7_st[8];                          /* calls as records, fallbacks, vertices, triangles, bytes */
+int ff12_gpu_strip7_ok(void);                      /* (ff12_gpu.c: the back-end has vs_strip7) */
+extern uint16_t ff12_gsp_src;
+void *ff12_to_e4_begin(uint32_t nb);               /* (pack_main.c: room for a record in place, in order) */
+void ff12_to_e4_end(void);
+static int p742_rec(NfxVu *restrict v, uint8_t *restrict d, u32 pc, NfxKick kick)
+{
+    if (pc != 0) return -1;
+    {
+        static int ok = -1;
+        if (ok < 0) { ok = ff12_gpu_strip7_ok(); LOG("SV7: --sv7 1: strip vertices as records, the vertex shader %s\n", ok ? "ready" : "NOT available (the program)"); }
+        if (!ok) return -1;
+    }
+    const u32 top = rt_vu1_top & 0x3FFu;
+    const u32 n = nv_m(d, top)[0] & 0xFFFFu;
+    const u32 *h = nv_m(d, 13), *st = nv_m(d, 16);
+    /* the header: PACKED, NREG 1, A+D, NLOOP 2, no EOP; the strip tag: PRE, PACKED, NREG 3, ST RGBAQ XYZF2; a triangle
+       strip without fog or FST; the vertices in one piece of VU memory */
+    if ((h[0] & 0xFFFFu) != 2 || ((h[1] >> 26) & 3) != 0 || ((h[1] >> 28) & 15) != 1 || (h[2] & 15) != 0xE ||
+        !((st[1] >> 14) & 1) || ((st[1] >> 26) & 3) != 0 || ((st[1] >> 28) & 15) != 3 || (st[2] & 0xFFFu) != 0x412) { s7_st[1]++; return -1; }
+    const uint64_t prim = (st[1] >> 15) & 0x7FFu;
+    if ((prim & 7) != 4 || (prim & 0x120) || n < 3 || n > P7G_MAXV || top + 6 + 3 * n > 0x400) { s7_st[1]++; return -1; }
+    /* the triangles the input ADC leaves (the box test is the vertex shader's) */
+    uint16_t ix[3 * P7G_MAXV];
+    u32 ni = 0;
+    const u32 *xw = nv_m(d, top + 8) + 3;          /* (vertex 0's XYZ w; 12 words a vertex) */
+    for (u32 i = 2; i < n; i++)
+        if (!(xw[12 * i] & 0x8000u)) { ix[ni] = (uint16_t)(i - 2); ix[ni + 1] = (uint16_t)(i - 1); ix[ni + 2] = (uint16_t)i; ni += 3; }
+    /* the state: the header as a packet of its own (EOP set), where the program's packet starts */
+    u32 *k = nv_m(d, top + 2);
+    memcpy(k, h, 16); k[0] |= 0x8000u;
+    memcpy(nv_m(d, top + 3), nv_m(d, 14), 16);
+    memcpy(nv_m(d, top + 4), nv_m(d, 15), 16);
+    kick(top + 2);
+    if (ff12_b2_live) ff12_b2_native_other(prim);  /* (B2: the PRIM write and the vertex kicks: a barrier) */
+    const u32 vb = E4R_S7_VB * n, ib = (2 * ni + 15) & ~15u;
+    const u32 nb = (u32)(sizeof(E4RHdr) + sizeof(E4RItem) + sizeof(E4RStrip7)) + vb + ib;
+    uint8_t *b = ff12_to_e4_begin(nb);
+    E4RHdr *hd = (E4RHdr *)(void *)b;
+    hd->nb = nb; hd->nitem = 1; hd->gsp = ff12_gsp_src; hd->pad = 0;
+    E4RItem *it = (E4RItem *)(hd + 1);
+    it->type = E4R_STRIP7; it->n = (uint16_t)n; it->prim = (uint32_t)prim; it->adc = ni; it->pad = 0;
+    E4RStrip7 *c = (E4RStrip7 *)(it + 1);
+    for (int r = 0; r < 4; r++) for (int l = 0; l < 4; l++) c->m[4 * r + l] = nv_c(nv_m(d, 9 + r)[l]);
+    for (int l = 0; l < 4; l++) c->cs[l] = (float)(int32_t)nv_m(d, 2)[l];
+    c->par[0] = nv_c(nv_m(d, 3)[0]); c->par[1] = nv_c(nv_m(d, 3)[1]); c->par[2] = c->par[3] = 0.0f;
+    for (int l = 0; l < 3; l++) c->box[l] = nv_c(nv_m(d, 8)[l]);
+    c->box[3] = 0.0f;
+    uint8_t *o = (uint8_t *)(c + 1);
+    memcpy(o, nv_m(d, top + 6), vb);
+    memcpy(o + vb, ix, 2 * ni);
+    if (ib > 2 * ni) memset(o + vb + 2 * ni, 0, ib - 2 * ni);
+    ff12_to_e4_end();
+    s7_st[0]++; s7_st[2] += n; s7_st[3] += ni / 3; s7_st[4] += nb;
+    {
+        static uint64_t lf;
+        if (hle_frame >= lf + 600) {
+            lf = hle_frame;
+            LOG("SV7 f%llu: --sv7 1 strip vertices as records: calls %llu (vertices %llu, triangles %llu, bytes %llu); the program: %llu\n",
+                (unsigned long long)hle_frame, (unsigned long long)s7_st[0], (unsigned long long)s7_st[2], (unsigned long long)s7_st[3],
+                (unsigned long long)s7_st[4], (unsigned long long)s7_st[1]);
+        }
+    }
+    v->vi[1] = 0; v->vi[4] = (top + 6 + 3 * ((n + 3) & ~3u)) & 0xFFFFu;
+    return 0x68;
+}
+
 static int p742_run(NfxVu *restrict v, uint8_t *restrict d, u32 pc, NfxKick kick)
 {
     u32 *vi = v->vi;
     if (pc != 0) return -1;
+    if (ff12_sv7 & 1) { int r = p742_rec(v, d, pc, kick); if (r >= 0) return r; }   /* (--sv7 1) */
+    if (ff12_b16v & 2) { int r = p742_gpu(v, d, pc, kick); if (r >= 0) return r; }
     nv_lq(v, 27, NXYZW, d, 2);
     vi[4] = rt_vu1_top & 0x3FFu;
     vi[14] = nv_ilw(d, 1, 3);
@@ -2143,7 +2460,7 @@ static int p742_run(NfxVu *restrict v, uint8_t *restrict d, u32 pc, NfxKick kick
     nv_fmac(v, NV_MADD, NV_ACC, 29, 15, 1, NXYZW); nv_sq(v, 11, NXYZW, d, vi[4] - 3);
     nv_fmac(v, NV_MADD, NV_ACC, 30, 15, 2, NXYZW); nv_sq(v, 10, NXYZW, d, vi[4] - 2);
     nv_fmac(v, NV_MADD, 15, 31, 0, 3, NXYZW); nv_sq(v, 9, NXYZW, d, vi[4] - 1);
-    if (!e4_ref) p742_loop(v, d);
+    if (!e4_ref) { if (ff12_b16v & 1) p742_loop2(v, d); else p742_loop(v, d); }
     else do {                                      /* 0x01b: four vertices */
         u32 m37, m38, m39, m3a, m3b, m3c, m3d, m3e;
         u32 pnew;
@@ -3963,6 +4280,7 @@ static void nfx_init(void)
     if (e && !strncmp(e, "check", 5)) { nfx_chk = 1; nfx_mode = e[5] == ':' ? atoi(e + 6) : 0xFFFF; return; }
 #endif
     nfx_mode = ff12_nfx_opt >= 0 ? ff12_nfx_opt : e ? atoi(e) : FF12_DEF_NFX;
+    if ((ff12_b16v & 3) || ff12_sv7) nfx_mode |= 8;              /* (--b16v 1: unit 7429 natively, the float-local loop) */
     if (nfx_mode) {
         LOG("NFX: native effect VU1 programs (--nfx %d%s):", nfx_mode, nfx_chk ? ", checked against the translation" : "");
         for (int k = 0; k < NPROGS; k++) if (nfx_mode & progs[k].bit) LOG(" [%s]", progs[k].what);

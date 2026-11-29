@@ -811,6 +811,24 @@ FF12_HOT void ff12_to_e4(const void *rec, uint32_t nb)
     else GSW(gs_e4_rec(rec));
 }
 void ff12_to_frame(uint64_t prev, uint64_t frame) { ff12_gsq_frame(prev, frame); }
+/* --sv7 (ff12_nfx.c p742_rec): room for an E4 record written in place (the Vita: in the GS ring; else a buffer of its
+   own), handed on by ff12_to_e4_end in order with everything handed on */
+void *ff12_gsq_e4_begin(uint32_t nb) __attribute__((weak));
+void ff12_gsq_e4_end(void) __attribute__((weak));
+static uint8_t e4b_buf[24u << 10] __attribute__((aligned(16)));
+static int e4b_q;
+void *ff12_to_e4_begin(uint32_t nb)
+{
+    e4b_q = ff12_gs_fwd && ff12_gsq_e4_begin && nb > 0;
+    if (e4b_q) return ff12_gsq_e4_begin(nb);
+    return e4b_buf;
+}
+void ff12_to_e4_end(void)
+{
+    if (e4b_q) { V1P_SCOPE(V1P_PATH1); ff12_gsq_e4_end(); e4b_q = 0; return; }
+    uint32_t nb; memcpy(&nb, e4b_buf, 4);          /* (E4RHdr.nb) */
+    ff12_to_e4(e4b_buf, nb);
+}
 /* render mode 1's strips (ff12_native.c): --b2 batches them on this side (B2), else as any native call */
 void ff12_to_native_m1(uint64_t prim, const void *u, const void *v, int nv)
 {
@@ -909,6 +927,7 @@ static void pack_gfx(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n
 #endif
     { extern int ff12_prec_in; if (__builtin_expect(ff12_prec_in, 0) && ch == 1 && !prec_raw) { int ff12_prec_gfx(const uint8_t *, const uint8_t *, uint32_t);
       if (ff12_prec_gfx(tag, data, n)) return; } }   /* (--prec, ff12_prec.c: the particle flush's sprite packets) */
+    { extern int ff12_prec_in, ff12_btldrop; if (__builtin_expect(ff12_btldrop, 0) && ff12_prec_in && ch == 1) return; }   /* (--btldrop 1, lane B16V DEBUG bound) */
     if (ff12_uiskip == 2 && ch == 1 && ff12_prod_g == PR_UI) return;   /* (--uiskip 2) */
     if (ff12_pinkfb) ff12_pink_pend = 0;           /* (--pinkfb: a mark is for this transfer alone) */
     if (di < 0) di = ff12_dmaimg_on();
@@ -2161,6 +2180,10 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     { extern int ff12_ap_arg(int, char **, int *); if (ff12_ap_arg(argc, argv, i)) return 1; }   /* (--autopilot, ff12_autopilot.c) */
     { extern int ff12_credit_arg(int, char **, int *); if (ff12_credit_arg(argc, argv, i)) return 1; }   /* (--credit, ff12_credit.c) */
     if (!strcmp(argv[*i], "--vu1prof") && *i + 1 < argc) { ff12_vu1prof_opt = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--b16v") && *i + 1 < argc) { extern int ff12_b16v; ff12_b16v = atoi(argv[++*i]); return 1; }   /* (lane B16V levers, ff12_nfx.c) */
+    if (!strcmp(argv[*i], "--sv7") && *i + 1 < argc) { extern int ff12_sv7; ff12_sv7 = atoi(argv[++*i]); return 1; }   /* (lane SV7: unit 7429 as records, ff12_nfx.c) */
+    if (!strcmp(argv[*i], "--btldrop") && *i + 1 < argc) { extern int ff12_btldrop; ff12_btldrop = atoi(argv[++*i]); return 1; }   /* (lane B16V DEBUG bound) */
+    if (!strcmp(argv[*i], "--v1uskip") && *i + 1 < argc) { void ff12_v1uskip_parse(const char *); ff12_v1uskip_parse(argv[++*i]); return 1; }   /* (lane B16V DEBUG bound) */
     if (!strcmp(argv[*i], "--rtsync") && *i + 1 < argc) { ff12_gpu_rtsync = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--gpu") && *i + 1 < argc) { ff12_gpu_disable = !atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--rtmem") && *i + 1 < argc) { ff12_gpu_rtmem = atoi(argv[++*i]); return 1; }

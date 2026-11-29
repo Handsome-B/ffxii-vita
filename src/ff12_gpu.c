@@ -5574,6 +5574,8 @@ static BeWater nwat;
 #define WSUB_MAX BE_WSUB_MAX                       /* --wg2 1: a kind-7 batch's sub-draws (one a water call) at most */
 static BeWaterSub *nws;                            /* (heap, made when --wg2 1 is on) */
 static int nnws;
+static BeS7Sub *nss;                               /* --sv7 1: a kind-8 batch's sub-draws (heap, made when it is on) */
+static int nnss;
 /* --cchar (ff12_cchar.h): the character arena (be_char_mem), each chunk's triangles as absolute arena vertex numbers;
    a kind-4 batch: its indices in nib32, its sub-draws (a chunk's pass each: index range, palette, skin) */
 typedef struct { uint32_t ni; uint32_t *idx, *gi; } CcMeshG;   /* gi: --charbatch 1, the same indices in the character
@@ -8851,6 +8853,8 @@ static void flush_body(void)
     int n_ccs = nccs;                              /* (--cchar: a kind-4 batch's sub-draws) */
     const int n_ws = nnws;                         /* (--wg2 1: a kind-7 batch's sub-draws) */
     nnws = 0;
+    const int n_ss = nnss;                         /* (--sv7 1: a kind-8 batch's sub-draws) */
+    nnss = 0;
     nnv = nni = 0;
     nccs = nccs_pal = 0; nbi_char = 0;
     ns0 = nt0 = 1e30f; ns1 = nt1 = -1e30f;
@@ -9627,6 +9631,7 @@ bb_hit:
         else if (nkind == 4) { if (ff12_charrec <= 0 || !(ff12_charrec & 8)) ch2_draw(&d, pun2, nn_c, n_ccs); else chr_n = 0; cnt_cc_flush++; }
         else if (nkind == 6) be_draw_water(&d, pun, &nwat, nvb, nn_v, nib, nn_i);   /* (--wgpu) */
         else if (nkind == 7) be_draw_water2(&d, pun, &nwat, nvb, nn_v, nws, n_ws);   /* (--wg2 1) */
+        else if (nkind == 8) be_draw_strip7(&d, pun, nvb, nn_v, nib, nn_i, nss, n_ss);   /* (--sv7 1) */
         else if (bv_placed) be_draw_batch(&d, nvb, nn_v, nib, nn_i, pun);
         else be_draw_native(&d, pun, nvb, nn_v, nib, nn_i);
         bb_x0 = bb_y0 = -1e9f;
@@ -13191,6 +13196,62 @@ void ff12_gpu_water(uint32_t prim, int ctxt, const BeNative *u0, const BeWater *
     else if (ff12_gpdbg) gsp_bnote();
 }
 
+/* --sv7 1 (lane SV7 2026-11-29; ff12_nfx.c p742_rec): one call of unit 7429 (strip vertices) - its raw vertices copied
+   once into the batch's room (48 bytes each), its triangles (call-local indices) into the index list, its constants as
+   a sub-draw's uniforms (vs_strip7): a kind-8 native batch, joined with the one before while the GS state (key) and
+   XYOFFSET / the Z format are the same (the calls' own transforms are per sub-draw). The texels sampled are not known
+   here (the vertex shader computes S T Q): the batch's extents are the whole texture (0..1), as the water's */
+int ff12_gpu_strip7_ok(void) { return be_strip7_ok(); }
+void ff12_gpu_strip7(uint32_t prim, int ctxt, const void *c0, const void *v, int nv, const uint16_t *idx, int ni)
+{
+    if (ff12_gsp_skipped(prim, gs_regs.tex0[ctxt])) return;   /* (--gspskip) */
+    PK_SYNC();
+    CH0_EV();
+    const int cap = (int)(BATCH_V * sizeof(VtxN) / 48);   /* (room or nvb_own: 48-byte vertices) */
+    if (nv <= 0 || ni <= 0 || nv > cap || ni > 3 * BATCH_V) return;
+    if (!nss && !(nss = malloc(BE_S7SUB_MAX * sizeof *nss))) return;
+    const float *c = (const float *)c0;            /* (E4RStrip7: m[16], cs[4], par[4], box[4]) */
+    Key k;
+    key_cur(&k, prim, ctxt);
+    BeNative u;
+    memset(&u, 0, sizeof u);
+    int zpsm = (int)((k.zbuf >> 24) & 15) | 0x30;
+    u.xf[0] = (float)(gs_regs.xyoffset[ctxt] & 0xFFFF) / 16.0f;
+    u.xf[1] = (float)((gs_regs.xyoffset[ctxt] >> 32) & 0xFFFF) / 16.0f;
+    u.xf[2] = 0.5f - 1.0f / 64.0f;                 /* as put() */
+    u.xf[3] = zpsm == Z24 ? 1.0f / 16777216.0f : (zpsm == Z16 || zpsm == Z16S) ? 1.0f / 65536.0f : 1.0f / 4294967296.0f;
+    int go_on = !(nbv || !bkey_ok || nkind != 8 || !nnv || nnv + nv > cap || nni + ni > 3 * BATCH_V || nnss >= BE_S7SUB_MAX ||
+                  !kc_eq || memcmp(u.xf, nun.xf, sizeof u.xf) != 0);
+    if (go_on && keynorm_on()) key_soft();
+    if (!go_on) {
+        fr_nat(&k, 1, nnv + nv > cap || nni + ni > 3 * BATCH_V || nnss >= BE_S7SUB_MAX, 3);
+        ff12_gpu_flush();
+        fr_newkey();
+        bkey = k; bk_raw();
+        kc_eq = 1;
+        bkey_ok = 1;
+        nun = u;
+        nkind = 8;
+        nnss = 0;
+    }
+    BeS7Sub *sb = &nss[nnss++];
+    sb->v0 = (uint32_t)nnv; sb->i0 = (uint32_t)nni; sb->ni = (uint32_t)ni; sb->nv = (uint32_t)nv;
+    memcpy(sb->m, c, 28 * sizeof(float));
+    memcpy((uint8_t *)(void *)nvb + 48u * (size_t)nnv, v, 48u * (size_t)nv);
+    memcpy(nib + nni, idx, 2u * (size_t)ni);
+    nnv += nv;
+    nni += ni;
+    if (prim & 16) {                               /* (the texels: all of the texture) */
+        if (0.0f < ns0) ns0 = 0.0f;
+        if (1.0f > ns1) ns1 = 1.0f;
+        if (0.0f < nt0) nt0 = 0.0f;
+        if (1.0f > nt1) nt1 = 1.0f;
+    }
+    stat_draws += (uint64_t)(ni / 3);
+    if (ff12_gsp_act) gsp_nat(prim, ctxt, (uint64_t)(ni / 3));
+    else if (ff12_gpdbg) gsp_bnote();
+}
+
 /* B2 (ff12_b2.h): a batch of render mode 1's calls made on the VIF1 side - the key from its register shadow, the
    uniforms, vertices, indices, extents and soft boundaries ff12_gpu_native_tris would have made - drawn now, after the
    GS model's queued batch (one submission order). The key's CLUT version is the GS model's now: nothing between the
@@ -13394,7 +13455,7 @@ static int b2_fast(int why)
 {
     static int on = -1;
     if (on < 0) { const char *e = getenv("FF12_B2FAST"); on = !(e && *e == '0'); }
-    if (!on || !nnv || nbv || nkind == 6 || nkind == 7) return 0;   /* (--wgpu: a water batch takes the full flush) */
+    if (!on || !nnv || nbv || nkind == 6 || nkind == 7 || nkind == 8) return 0;   /* (--wgpu: a water batch takes the full flush) */
     B2C *c = &b2c;
     k4c_chk = NULL;
     if (nkind == 4 && charrec_on()) {              /* --charrec: the kept kind-4 state with this key */

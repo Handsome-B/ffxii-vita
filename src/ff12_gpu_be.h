@@ -251,6 +251,14 @@ int be_water_ok(void);                             /* the water vertex shader is
 typedef struct { uint32_t v0; uint16_t rows, cols; float g[BE_WG_MAX][4]; } BeWaterSub;   /* v0: its first vertex */
 void be_draw_water2(const BeDraw *d, const BeNative *u, const BeWater *w, const void *v, int nv, const BeWaterSub *s, int ns);
 int be_water2_ok(void);                            /* vs_water2 is there (0: kind 6 as before) */
+/* --sv7 1 (lane SV7 2026-11-29): unit 7429's calls (strip vertices) as their raw vertex blocks (48 bytes a vertex: ST (S
+   T Q), RGBA floats, XYZ floats + a word), one sub-draw a call: its vertices from v0, its triangles (indices into its
+   vertices, i0.. in the batch's list), its uniforms (the transform, colour scale, ST offset, box) for vs_strip7; the
+   batch's BeNative gives xf only */
+#define BE_S7SUB_MAX 64
+typedef struct { uint32_t v0, i0, ni, nv; float m[16], cs[4], par[4], box[4]; } BeS7Sub;
+void be_draw_strip7(const BeDraw *d, const BeNative *u, const void *v, int nv, const uint16_t *idx, int ni, const BeS7Sub *s, int ns);
+int be_strip7_ok(void);                            /* vs_strip7 is there (0: the program) */
 int ff12_wg2_want(void);                           /* ff12_nwater.c: --wg2 N */
 int ff12_wgpu_want(void);                          /* ff12_nwater.c: --wgpu asked (the back-ends make its program then) */
 /* --cenv (ff12_cenv.h): a static geometry arena - be_static_mem gives `bytes` of memory the GPU reads (kept; the caller

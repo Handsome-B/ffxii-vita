@@ -61,6 +61,10 @@ void ff12_gpu_native_tris(uint32_t prim, int ctxt, const BeNative *u, const VtxN
 int ff12_gpu_water_ok(void);                       /* --wgpu: the back-end has the water vertex shader */
 void ff12_gpu_water(uint32_t prim, int ctxt, const BeNative *u, const BeWater *w, const uint32_t *hq, int rows, int cols,
                     const float *hmax);            /* (hmax: --wg2 2's height maximum, NULL: scanned here) */
+/* --sv7 1 (ff12_nfx.c p742_rec, ff12_e4rec.h E4R_STRIP7): one call of unit 7429 (strip vertices): its constants (c: an
+   E4RStrip7), raw vertices (48 bytes each), triangle indices (call-local) - a sub-draw of a kind-8 native batch */
+void ff12_gpu_strip7(uint32_t prim, int ctxt, const void *c, const void *v, int nv, const uint16_t *idx, int ni);
+int ff12_gpu_strip7_ok(void);
 int ff12_gpu_native_ok(void);
 void ff12_gpu_native2_tris(uint32_t prim, int ctxt, const BeNative2 *u, const VtxN2 *v, int nv, const uint16_t *idx, int ni);
 int ff12_gpu_native2_ok(void);

@@ -603,6 +603,14 @@ static int vfast_w2;
 static const BeWaterSub *dr_ws, *dr_wsub;          /* (W2a) draw_any's sub-draws; the one whose uniforms are written */
 static int dr_nws;
 static int wr_n = 1, wr_end[64];                   /* (W2a) the batch's runs: their index ends (be_draw_water2) */
+static SceGxmProgram *vss_prog;                    /* --sv7 1: vs_strip7 (NULL: none) */
+static SceGxmVertexProgram *vprog_s7;
+static const SceGxmProgramParameter *ps7_q[9];     /* u_scale, u_m0-3, u_cs, u_par, u_box, u_xf */
+static int16_t vo_s7[9];
+static int vfast_s7;
+static const BeS7Sub *dr_s7, *dr_s7sub;            /* (--sv7) draw_any's sub-draws; the one whose uniforms are written */
+static int dr_ns7;
+extern int ff12_sv7;                               /* (ff12_nfx.c: --sv7) */
 static const uint16_t *wr_ix[BE_WSUB_MAX];         /* (W2a) each sub-draw's index list (before the draw: an arena wait
                                                       ends scenes) */
 static const BeLit *dr_l0, *dr_lk;                 /* its light: the draw's own, the run's being drawn */
@@ -643,12 +651,14 @@ typedef struct {
     const BeLit *l0, *lk;
     const BeWater *w;
     const BeWaterSub *ws;
-    int ch, cmix, nsub, lit, i32, vp1, nws;
+    const BeS7Sub *s7;
+    int ch, cmix, nsub, lit, i32, vp1, nws, ns7;
 } DrSave;
 static void dr_save(DrSave *s)
 {
     s->u2 = du2; s->subs = dr_subs; s->sub = dr_sub; s->l0 = dr_l0; s->lk = dr_lk; s->w = dr_w; dr_w = NULL;
     s->ws = dr_ws; s->nws = dr_nws; dr_ws = dr_wsub = NULL; dr_nws = 0;
+    s->s7 = dr_s7; s->ns7 = dr_ns7; dr_s7 = dr_s7sub = NULL; dr_ns7 = 0;
     s->ch = dr_char; s->cmix = dr_cmix; s->nsub = dr_nsub; s->lit = dr_lit; s->i32 = dr_i32; s->vp1 = dr_vp1;
     du2 = NULL; dr_subs = dr_sub = NULL; dr_l0 = dr_lk = NULL;
     dr_char = dr_cmix = dr_nsub = dr_lit = dr_i32 = dr_vp1 = 0;
@@ -656,6 +666,7 @@ static void dr_save(DrSave *s)
 static void dr_restore(const DrSave *s)
 {
     du2 = s->u2; dr_subs = s->subs; dr_sub = s->sub; dr_l0 = s->l0; dr_lk = s->lk; dr_w = s->w; dr_ws = s->ws; dr_nws = s->nws;
+    dr_s7 = s->s7; dr_ns7 = s->ns7;
     dr_char = s->ch; dr_cmix = s->cmix; dr_nsub = s->nsub; dr_lit = s->lit; dr_i32 = s->i32; dr_vp1 = s->vp1;
 }
 static unsigned cnt_du2_lost;                      /* (never: draw_any_ with dr_char set and du2 NULL - the guard below) */
@@ -1868,6 +1879,35 @@ int be_init(void)
         }
         LOG("GPU: water surface W2 vertex shader (--wg2 1) %s\n", vprog_w2 ? "ready" : "NOT available (kind 6 as before)");
     }
+    if (vprog_n && (ff12_sv7 & 1)) {               /* --sv7 1: optional (without it the program runs) */
+        vss_prog = hle_gxm_compile(vs_strip7_gxm, 0, "strip vertices SV7");
+        SceGxmShaderPatcherId vss_id = vss_prog ? hle_gxm_register(vss_prog) : 0;
+        if (vss_id) {
+            SceGxmVertexAttribute as[3];
+            memset(as, 0, sizeof as);
+            const char *nn[3] = {"a_st", "a_col", "a_pos"};
+            uint16_t soff[3] = {0, 16, 32};
+            uint8_t scnt[3] = {3, 4, 3};
+            int na = 0;
+            for (int i = 0; i < 3; i++) {
+                const SceGxmProgramParameter *q = sceGxmProgramFindParameterByName(vss_prog, nn[i]);
+                if (!q) continue;
+                as[na].offset = soff[i]; as[na].format = SCE_GXM_ATTRIBUTE_FORMAT_F32; as[na].componentCount = scnt[i];
+                as[na].regIndex = (uint16_t)sceGxmProgramParameterGetResourceIndex(q);
+                na++;
+            }
+            SceGxmVertexStream sst = {48, SCE_GXM_INDEX_SOURCE_INDEX_16BIT};
+            if (na < 3 || sceGxmShaderPatcherCreateVertexProgram(hle_gxm_patcher, vss_id, as, (unsigned)na, &sst, 1, &vprog_s7) < 0)
+                { LOG("GPU: SV7 vertex program not made (%d attributes)\n", na); vprog_s7 = NULL; }
+            static const char *const sn[9] = {"u_scale", "u_m0", "u_m1", "u_m2", "u_m3", "u_cs", "u_par", "u_box", "u_xf"};
+            for (int i = 0; vprog_s7 && i < 9; i++)
+                if (!(ps7_q[i] = sceGxmProgramFindParameterByName(vss_prog, sn[i]))) {
+                    LOG("GPU: SV7 vertex shader: no parameter %s\n", sn[i]);
+                    vprog_s7 = NULL;
+                }
+        }
+        LOG("GPU: SV7 strip vertices vertex shader (--sv7 1) %s\n", vprog_s7 ? "ready" : "NOT available (the program)");
+    }
     vsn2_prog = hle_gxm_compile(vs_native2_gxm, 0, "render mode 2");   /* optional, as the native one */
     SceGxmShaderPatcherId vsn2_id = vsn2_prog ? hle_gxm_register(vsn2_prog) : 0;
     if (vsn2_id) {
@@ -2086,6 +2126,11 @@ int be_init(void)
         vo_w2[11] = (int16_t)uf_off_arr(vsw2_prog, pw2_q[11], 4 * BE_WG_MAX);
         vfast_w2 &= vo_w2[11] >= 0;
         LOG("GPU: water surface W2 uniforms by offset %s\n", vfast_w2 ? "yes" : "no (by name)");
+    }
+    if (vprog_s7) {                                /* --sv7 1 */
+        vfast_s7 = 1;
+        for (int i = 0; i < 9; i++) { vo_s7[i] = (int16_t)uf_off(vss_prog, ps7_q[i], i ? 4 : 2); vfast_s7 &= vo_s7[i] >= 0; }
+        LOG("GPU: SV7 uniforms by offset %s\n", vfast_s7 ? "yes" : "no (by name)");
     }
     if (vprog_nl) {                                /* --envgpu */
         vfast_l = 1;
@@ -3798,6 +3843,26 @@ static void wat_uw(void *vb, const float *sc, const BeNative *u)   /* --wgpu: th
     for (int i = 0; i < 4; i++) UW(vb, o[7 + i], dr_w->w[1 + i], 4);
     if (dr_wsub) UW(vb, o[11], dr_wsub->g, 4 * (dr_wsub->rows > dr_wsub->cols ? dr_wsub->rows : dr_wsub->cols));
 }
+static void s7_uw(void *vb, const float *sc, const BeNative *u)   /* --sv7: the sub-draw's uniforms (offsets) */
+{
+    const BeS7Sub *b = dr_s7sub;
+    UW(vb, vo_s7[0], sc, 2);
+    for (int i = 0; i < 4; i++) UW(vb, vo_s7[1 + i], b->m + 4 * i, 4);
+    UW(vb, vo_s7[5], b->cs, 4);
+    UW(vb, vo_s7[6], b->par, 4);
+    UW(vb, vo_s7[7], b->box, 4);
+    UW(vb, vo_s7[8], u->xf, 4);
+}
+static void s7_us(void *vb, const float *sc, const BeNative *u)   /* (the same by name) */
+{
+    const BeS7Sub *b = dr_s7sub;
+    sceGxmSetUniformDataF(vb, ps7_q[0], 0, 2, sc);
+    for (int i = 0; i < 4; i++) sceGxmSetUniformDataF(vb, ps7_q[1 + i], 0, 4, b->m + 4 * i);
+    sceGxmSetUniformDataF(vb, ps7_q[5], 0, 4, b->cs);
+    sceGxmSetUniformDataF(vb, ps7_q[6], 0, 4, b->par);
+    sceGxmSetUniformDataF(vb, ps7_q[7], 0, 4, b->box);
+    sceGxmSetUniformDataF(vb, ps7_q[8], 0, 4, u->xf);
+}
 static void wat_us(void *vb, const float *sc, const BeNative *u)   /* (the same by name) */
 {
     const SceGxmProgramParameter *const *q = dr_wsub ? pw2_q : pw_q;
@@ -3831,7 +3896,7 @@ static void set_uniforms_fast(const BeDraw *d, const float *atest, const Fs *f, 
         if (d->rt->w != sw_ || d->rt->h != sh_) { s2[0] = 2.0f / (float)d->rt->w; s2[1] = 2.0f / (float)d->rt->h; sw_ = d->rt->w; sh_ = d->rt->h; }
         sc[0] = s2[0]; sc[1] = s2[1];
     } else { sc[0] = 2.0f / (float)d->rt->w; sc[1] = 2.0f / (float)d->rt->h; }
-    const int bv = (b2b_uni & 1) && !dr_lit && !dr_char && !du2 && !dr_w;   /* (a scale-only or native program's block) */
+    const int bv = (b2b_uni & 1) && !dr_lit && !dr_char && !du2 && !dr_w && !dr_s7sub;   /* (a scale-only or native program's block) */
     if (bv && bu_v.ok && bu_v.vp == vp_cur && bu_vseq - bu_v.seq < BU_AGE && bu_v.isu == (u != NULL) &&
         bu_v.sc[0] == sc[0] && bu_v.sc[1] == sc[1] && (!u || !memcmp(u, &bu_v.u, sizeof *u))) {
         sceGxmSetVertexDefaultUniformBuffer(CTX, bu_v.vb);
@@ -3844,7 +3909,8 @@ static void set_uniforms_fast(const BeDraw *d, const float *atest, const Fs *f, 
     if (bv) { cnt_b2b[5]++; bu_v.vb = vb; bu_v.vp = vp_cur; bu_v.sc[0] = sc[0]; bu_v.sc[1] = sc[1]; bu_v.isu = u != NULL;
               if (u) bu_v.u = *u; bu_v.seq = bu_vseq; bu_v.ok = 1; }
     else if (b2b_uni & 1) bu_v.ok = 0;
-    if (dr_w && u) wat_uw(vb, sc, u);              /* (--wgpu) */
+    if (dr_s7sub && u) s7_uw(vb, sc, u);           /* (--sv7) */
+    else if (dr_w && u) wat_uw(vb, sc, u);         /* (--wgpu) */
     else if (dr_lit && u) lit_uw(vb, sc, u);       /* (--envgpu) */
     else if (dr_char) {                            /* --cchar: the batch's mode-2 uniforms, the sub-draw's skin, palette */
         const int16_t *o = vo_c[dr_char - 1];
@@ -3914,13 +3980,14 @@ vdone:
 }
 static void set_uniforms(const BeDraw *d, const float *atest, const Fs *f, const BeNative *u)
 {
-    if (ff12_gpu_gxmcache && f->fast && (dr_w ? (dr_wsub ? vfast_w2 : vfast_w) : dr_lit ? vfast_l : vfast[dr_char ? (dr_char == 2 ? 7 : 5) : du2 ? 2 : u ? 1 : dr_ra ? 6 : dr_rv ? 3 : dr_atl ? 4 : dr_gf ? 8 : 0])) { uf_fast++; set_uniforms_fast(d, atest, f, u); return; }
+    if (ff12_gpu_gxmcache && f->fast && (dr_s7sub ? vfast_s7 : dr_w ? (dr_wsub ? vfast_w2 : vfast_w) : dr_lit ? vfast_l : vfast[dr_char ? (dr_char == 2 ? 7 : 5) : du2 ? 2 : u ? 1 : dr_ra ? 6 : dr_rv ? 3 : dr_atl ? 4 : dr_gf ? 8 : 0])) { uf_fast++; set_uniforms_fast(d, atest, f, u); return; }
     uf_slow++;
     void *vb, *fb;
     sceGxmReserveVertexDefaultUniformBuffer(CTX, &vb);
     bu_vseq++; bu_v.ok = bu_f.ok = 0;
     float sc[2] = {2.0f / (float)d->rt->w, 2.0f / (float)d->rt->h};
-    if (dr_w && u) wat_us(vb, sc, u);              /* (--wgpu) */
+    if (dr_s7sub && u) s7_us(vb, sc, u);           /* (--sv7) */
+    else if (dr_w && u) wat_us(vb, sc, u);         /* (--wgpu) */
     else if (dr_lit && u) lit_us(vb, sc, u);       /* (--envgpu) */
     else if (dr_char) {                            /* --cchar */
         const SceGxmProgramParameter *const *q = pcq[dr_char - 1];
@@ -5671,10 +5738,10 @@ static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint1
     dr_ra = dr_rv && d->atl && vprog_ra;           /* (--glyphbatch 2: only when be_rvatl_ok said so) */
     dr_gf = !du2 && !u && !dr_rv && !dr_atl && d->fog == 3 && vprog_gf;   /* (--fog 3) */
     int native = dr_char ? (dr_char == 2 ? 8 : 6) : du2 ? 2 : u ? 1 : dr_ra ? 7 : dr_rv ? 3 : dr_atl ? 5 : dr_gf ? 9 : 0;
-    int vpc = dr_w && dr_ws && native == 1 ? 14 : dr_w && native == 1 ? 13 : dr_lit && native == 1 ? 10 : native == 1 && dr_i32 ? 4 : native;   /* (10: --envgpu's lit program) */  /* (4: u32 indices, the native program indexed by 32 bits; 6: characters,
+    int vpc = dr_s7 && native == 1 ? 15 : dr_w && dr_ws && native == 1 ? 14 : dr_w && native == 1 ? 13 : dr_lit && native == 1 ? 10 : native == 1 && dr_i32 ? 4 : native;   /* (10: --envgpu's lit program) */  /* (4: u32 indices, the native program indexed by 32 bits; 6: characters,
                                                       also u32) */
     if (vp_cur != vpc) {
-        sceGxmSetVertexProgram(CTX, vpc == 14 ? vprog_w2 : vpc == 13 ? vprog_w : vpc == 10 ? vprog_nl : vpc == 9 ? vprog_gf : vpc == 8 ? vprog_cs[1] : vpc == 7 ? vprog_ra : vpc == 6 ? vprog_c : vpc == 4 ? vprog_n32 : native == 5 ? vprog_a : native == 3 ? vprog_r :
+        sceGxmSetVertexProgram(CTX, vpc == 15 ? vprog_s7 : vpc == 14 ? vprog_w2 : vpc == 13 ? vprog_w : vpc == 10 ? vprog_nl : vpc == 9 ? vprog_gf : vpc == 8 ? vprog_cs[1] : vpc == 7 ? vprog_ra : vpc == 6 ? vprog_c : vpc == 4 ? vprog_n32 : native == 5 ? vprog_a : native == 3 ? vprog_r :
                                native == 2 ? vprog_n2 : native ? vprog_n : vprog);
         vp_cur = vpc; gc.fp = NULL;
         if (__builtin_expect(fsc_on, 0)) fsc_vp_set++;
@@ -6021,6 +6088,47 @@ static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint1
                 dr_wsub = NULL;
             }
             ks = ke; acc = a1;
+        }
+        ff12_bt_mark(BT_D_END);
+        return;
+    }
+    if (dr_s7) {                                   /* --sv7 1: unit 7429's calls - per run (soft boundaries, by index
+                                                      count), pass 1 of its sub-draws, then the alpha test's second pass
+                                                      of them (as the water's) */
+        const uint8_t *vbase = (const uint8_t *)vd;
+        const uint16_t *ib = (const uint16_t *)id;
+        int ks = 0;
+        for (int kr = 0; kr < wr_n && ks < dr_ns7; kr++) {
+            const int i1 = kr < wr_n - 1 ? wr_end[kr] : n;
+            int ke = ks;
+            while (ke < dr_ns7 && (int)dr_s7[ke].i0 < i1) ke++;
+            if (ke == ks) continue;
+            if (kr && (tp == 8 || df2 != df1)) gc_depth(df1, zw);   /* (the first pass's state again) */
+            else if (kr) gc_dwrite(zw);
+            for (int pass = 0; pass < (fp2 ? 2 : 1); pass++) {
+                const Fs *ff = pass ? f2 : f;
+                if (pass) {
+                    gc_fp(fp2);
+                    if (tp == 8) gc_depth(SCE_GXM_DEPTH_FUNC_NEVER, d->pass2 != 1 ? SCE_GXM_DEPTH_WRITE_DISABLED : zw);
+                    else if (df2 != df1) gc_depth(df2, d->pass2 != 1 ? SCE_GXM_DEPTH_WRITE_DISABLED : zw);
+                    else if (d->pass2 != 1) gc_dwrite(SCE_GXM_DEPTH_WRITE_DISABLED);
+                } else gc_fp(fp);
+                if (ff->s_tex >= 0) gc_tex((unsigned)ff->s_tex, is_uber(ff) ? tx0 : tx);
+                if (ff->s_pal >= 0) gc_tex((unsigned)ff->s_pal, d->pal ? &d->pal->tex : &dummy_tex);
+                gpal_bind(d, ff);
+                for (int k = ks; k < ke; k++) {
+                    const BeS7Sub *sb = &dr_s7[k];
+                    if (!sb->ni) continue;
+                    dr_s7sub = sb;
+                    sceGxmSetVertexStream(CTX, 0, vbase + 48u * sb->v0);
+                    set_uniforms(d, pass ? at : d->atest, ff, u);
+                    if (!gnull) sceGxmDraw(CTX, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U16, ib + sb->i0, sb->ni);
+                    dr_n++;
+                    se_draws++;
+                }
+                dr_s7sub = NULL;
+            }
+            ks = ke;
         }
         ff12_bt_mark(BT_D_END);
         return;
@@ -6605,6 +6713,36 @@ void be_draw_water2(const BeDraw *d, const BeNative *u, const BeWater *w, const 
     cnt_w2_draws++; cnt_w2_subs += (uint64_t)ns;
     if ((cnt_w2_draws & 4095) == 1) LOG("WG2: batches %llu, sub-draws %llu, index lists made %llu, from the arena %llu\n",
         (unsigned long long)cnt_w2_draws, (unsigned long long)cnt_w2_subs, (unsigned long long)cnt_wib[0], (unsigned long long)cnt_wib[1]);
+}
+
+/* --sv7 1: a kind-8 batch (ff12_gpu.c ff12_gpu_strip7): the calls' raw vertices (48 bytes, in be_batch_mem's room or
+   copied), the indices (call-local, copied to the arena once), one sub-draw a call */
+static uint64_t cnt_s7_draws, cnt_s7_subs;
+int be_strip7_ok(void) { return vprog_s7 != NULL; }
+void be_draw_strip7(const BeDraw *d, const BeNative *u, const void *v, int nv, const uint16_t *idx, int ni, const BeS7Sub *s, int ns)
+{
+    if (!vprog_s7 || nv <= 0 || ni <= 0 || ns <= 0 || !u || !idx) return;
+    const size_t vb = (size_t)nv * 48u;
+    int placed = 0;
+    if (bm_room && (const uint8_t *)v == bm_room && vb <= bm_size) {   /* (be_batch_mem's room: kept, no copy) */
+        ring_v.top = (size_t)(bm_room - arena) + ALIGN(vb, 16);
+        chunk_ep[ring_v.cur] = ep_cur;
+        bm_room = NULL;
+        bm_size = 0;
+        cnt_bm++;
+        placed = 1;
+    } else cnt_bm_copy++;
+    if (ns > BE_S7SUB_MAX) ns = BE_S7SUB_MAX;
+    BeDraw dd = *d;                                /* (the runs drawn by the sub-draw loop, not as index copies) */
+    wr_n = (d->pass2 || d->runu) && d->nrun > 1 && d->nrun <= 64 ? d->nrun : 1;
+    for (int k = 0; k + 1 < wr_n; k++) wr_end[k] = d->run[k];
+    dd.nrun = 0; dd.run = NULL;
+    dr_s7 = s; dr_ns7 = ns;
+    draw_any(&dd, v, vb, idx, ni, u, placed);
+    dr_s7 = dr_s7sub = NULL; dr_ns7 = 0;
+    wr_n = 1;
+    cnt_s7_draws++; cnt_s7_subs += (uint64_t)ns;
+    if ((cnt_s7_draws & 4095) == 1) LOG("SV7: batches %llu, sub-draws %llu\n", (unsigned long long)cnt_s7_draws, (unsigned long long)cnt_s7_subs);
 }
 
 /* --cenv: the static geometry arena (one memory block, kept; its own epoch of last use) */

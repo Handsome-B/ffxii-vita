@@ -1976,6 +1976,24 @@ FF12_HOT void ff12_gsq_b2(const void *rec, uint32_t nb)
     q_publish(&q2, rec_bytes(nb));
 }
 
+/* --sv7 (pack_main.c ff12_to_e4_begin): an E4 record written in place - in the open batch when small, else alone */
+static Rec *e4_lone;
+FF12_HOT void *ff12_gsq_e4_begin(uint32_t nb)
+{
+    uint8_t *bd = bat_item(&q2, &b2, R_E4, 0, nb, 0, 0);
+    e4_lone = NULL;
+    if (bd) return bd;
+    Rec *r = q_reserve(&q2, rec_bytes(nb));
+    r->kind = R_E4; r->a = 0; r->nb = nb; r->b = 0; r->pad = ff12_gsp_src;
+    e4_lone = r;
+    return r + 1;
+}
+FF12_HOT void ff12_gsq_e4_end(void)
+{
+    if (!e4_lone) return;
+    q_publish(&q2, rec_bytes(e4_lone->nb));
+    e4_lone = NULL;
+}
 /* --e4rec: an E4 record (ff12_e4rec.h): in the open batch when small, else alone */
 FF12_HOT void ff12_gsq_e4(const void *rec, uint32_t nb)
 {

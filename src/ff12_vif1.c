@@ -320,6 +320,27 @@ FF12_HOT static void img_rehash(void)
     mpg_chain_ok = 0;
 }
 
+/* --v1uskip <unit hex>[@<entry hex>][,...] (lane B16V, DEBUG bound, wrong picture): the calls of those translated
+   units (at that entry, or any) are not run - no VU1 work, no XGKICKs */
+int ff12_btldrop;                                  /* (--btldrop, pack_main.c pack_gfx) */
+static uint64_t v1uskip_u[8];
+static int v1uskip_from[8], v1uskip_n;
+static uint64_t v1uskip_cnt;
+void ff12_v1uskip_parse(const char *e)
+{
+    while (e && *e && v1uskip_n < 8) {
+        unsigned long long u; unsigned a; int n = 0;
+        if (sscanf(e, "%llx%n", &u, &n) != 1) break;
+        v1uskip_u[v1uskip_n] = u; v1uskip_from[v1uskip_n] = -1;
+        if (e[n] == '@' && sscanf(e + n + 1, "%x", &a) == 1) v1uskip_from[v1uskip_n] = (int)a;
+        LOG("--v1uskip: unit %016llx entry %d skipped (DEBUG bound)\n", u, v1uskip_from[v1uskip_n]);
+        v1uskip_n++;
+        e = strchr(e, ',');
+        if (e) e++;
+    }
+}
+uint64_t ff12_v1uskip_count(void) { return v1uskip_cnt; }
+
 /* the translation of an entry on the current micro memory: the first unit of that entry (most specific first) whose
    requirements micro memory holds. Memoised by (image hash, entry) - the image hash names the whole of micro memory,
    so a memo entry stays true for good - and each requirement's result by the image it was checked on: an MSCAL
@@ -547,6 +568,26 @@ FF12_HOT static void mscal_body(uint32_t addr)
     if (capturing) { memcpy(cap_data, data, sizeof cap_data); cap_regs = vu1.vu0; cap_kick3c = 0; }
     const Ff12Vu1Unit *lp = vu1_find(addr);        /* the translation of this entry on this micro memory */
     kp_unit = lp ? lp->id : 0;
+#ifndef HLE_VITA
+    {   /* host debug FF12_UCEN=1 (lane B16V census): calls of the strip-family units per 300 frames */
+        static int on = -1; static uint64_t cnt[5], b0;
+        static const uint64_t uu[4] = {0x7429be93ae017716ull, 0x66fa02c6e8e24dfdull, 0xf42fc409326647a5ull, 0xcbec3854be3b506dull};
+        if (on < 0) on = getenv("FF12_UCEN") != NULL;
+        if (on) {
+            if (hle_frame >= b0 + 300) {
+                if (cnt[0] | cnt[1] | cnt[2] | cnt[3]) LOG("UCEN f%llu-%llu 7429 %llu 66fa %llu f42f %llu cbec %llu (all MSCAL %llu)\n", (unsigned long long)b0, (unsigned long long)(b0 + 300),
+                    (unsigned long long)cnt[0], (unsigned long long)cnt[1], (unsigned long long)cnt[2], (unsigned long long)cnt[3], (unsigned long long)cnt[4]);
+                memset(cnt, 0, sizeof cnt); b0 = hle_frame - hle_frame % 300;
+            }
+            cnt[4]++;
+            for (int k = 0; k < 4; k++) if (lp && lp->id == uu[k]) cnt[k]++;
+        }
+    }
+#endif
+    if (__builtin_expect(v1uskip_n, 0) && lp) {   /* (--v1uskip, DEBUG bound: these units' calls not run) */
+        for (int k = 0; k < v1uskip_n; k++)
+            if (v1uskip_u[k] == lp->id && (v1uskip_from[k] < 0 || v1uskip_from[k] == (int)addr)) { if (!(++v1uskip_cnt & (v1uskip_cnt - 1))) LOG("--v1uskip: %llu calls skipped (f%llu)\n", (unsigned long long)v1uskip_cnt, (unsigned long long)hle_frame); return; }
+    }
 #ifndef HLE_VITA
     {   /* host debug FF12_V1DUMP=<img hex>@<entry hex>:<calls>[:<from frame>]: VU 0..23 and VF01..31 at those calls (water) */
         static uint64_t dimg; static uint32_t dent, dn; static long long df; static int di;
