@@ -18,7 +18,9 @@
 #include "ff12_tf4.h"
 static int st_on = -1;                             /* --dstencil: depth buffers have a stencil (be_stencil_ok) */
 
-struct BeTex { GLuint tex; int w, h, fmt; void *sim; int scls; uint64_t suse; };
+struct BeTex { GLuint tex; int w, h, fmt; void *sim; int scls; uint64_t suse;
+               uint32_t wgen, pgen; uint64_t chash, phash; uint8_t *dc; };   /* (--dronce census, ff12_dronce.h; dc: a
+                                                      copy of its texels, as the sceGxm back-end's main-memory copy) */
 
 /* debug (host, flick): FF12_HEAPSIM=<twoend> - the Vita's textures heap (ff12_buddy.h, 40 MB) run on this back-end's
    texture calls: be_tex_new / be_tex_free as the sceGxm back-end's, a write into a texture a draw used in the last 2
@@ -93,8 +95,40 @@ static void hs_tick(void)
         (unsigned)(lg >> 10), (unsigned)(hs_min_largest >> 10), (unsigned long long)hs_new, (unsigned long long)hs_orph,
         (unsigned long long)hs_fail, (unsigned long long)hs_fail_big);
 }
-struct BeRt { GLuint tex, fbo; int w, h; };
+struct BeRt { GLuint tex, fbo; int w, h; uint32_t do_wg; };
 struct BeZb { GLuint rb; };
+
+/* --dronce (lane MENU3): the host runs ff12_dronce.h as a census only (DO_SIM: nothing held, copied or replayed;
+   each hold's would-be end, copies and strips counted in the "GPU --dronce" stats line, --droncelog / DRSEQ lines) */
+#include <time.h>
+#ifndef ALIGN
+#define ALIGN(x, a) (((x) + ((a) - 1)) & ~(size_t)((a) - 1))
+#endif
+static uint32_t tex_gen_ctr;
+static int do_act, do_gl_plain, do_gl_in;
+static int do_cool;                                /* (--dronce: displays left of a back-off; ff12_dronce.h) */
+enum { DOW_DIFF, DOW_NOGS, DOW_A, DOW_RD, DOW_WR, DOW_FREE, DOW_DISP, DOW_TEX, DOW_SMP, DOW_OFF, DOW_Z, DOW_N };
+static uint64_t do_hash(const void *p, size_t n)
+{
+    const uint8_t *b = p;
+    uint64_t h = 0x9E3779B97F4A7C15ull ^ n;
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        uint64_t w;
+        memcpy(&w, b + i, 8);
+        h ^= w; h *= 0xFF51AFD7ED558CCDull; h ^= h >> 32;
+    }
+    for (; i < n; i++) { h ^= b[i]; h *= 0x100000001B3ull; }
+    h ^= h >> 29; h *= 0xC4CEB9FE1A85EC53ull; h ^= h >> 32;
+    return h | 1;
+}
+static uint64_t do_now_us(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (uint64_t)ts.tv_sec * 1000000u + (uint64_t)ts.tv_nsec / 1000u; }
+#define DO_NOW() do_now_us()
+#define DO_PLAIN() (do_gl_plain)
+#define DO_FLUSHQ() do { } while (0)
+#define DO_WANT() 1
+#define DO_TPAL(t) ((void)(t), (void *)0)
+#include "ff12_dronce.h"
 
 #ifdef HLE_VITA
 #define VS_TYPE GL_CG_VERTEX_SHADER_EXT
@@ -491,6 +525,15 @@ BeTex *be_tex_new(int w, int h, int fmt, const void *px)
     tex_params();
     GLenum f = fmt == BE_L8 ? GL_LUMINANCE : GL_RGBA;
     glTexImage2D(GL_TEXTURE_2D, 0, f, w, h, 0, f, GL_UNSIGNED_BYTE, px);
+    if (DO_LOGW) LOG("DRONCE f%llu: texture new %dx%d fmt %d px %d from %p\n", (unsigned long long)hle_frame, w, h, fmt, px != NULL,
+                     __builtin_return_address(0));
+    if (ff12_dronce) {                             /* (--dronce census: identity, a copy of the texels, their hash) */
+        const size_t tb = (size_t)w * h * (fmt == BE_RGBA8 ? 4 : 1);
+        t->wgen = ++tex_gen_ctr;
+        t->dc = calloc(1, tb);
+        if (t->dc && px) memcpy(t->dc, px, tb);
+        if (do_act && t->dc && tb <= (1u << 20)) t->chash = do_hash(t->dc, tb);
+    }
     if (hs_init()) { t->sim = hs_take(BUDDY_ALIGN((size_t)w, 8) * h * (fmt == BE_RGBA8 ? 4 : 1), &t->scls); hs_new++; }
     return t;
 }
@@ -503,6 +546,20 @@ BeTex *be_tex_new_mip(int w, int h, int fmt, int levels, const void *const *lv)
 
 void be_tex_write(BeTex *t, int x, int y, int w, int h, const void *px)
 {
+    if (ff12_dronce && t->dc) {                    /* (--dronce census: a write of the same texels changes nothing - the
+                                                      sceGxm back-end's --twsame; else the copy follows, its hash anew) */
+        const int bpp = t->fmt == BE_RGBA8 ? 4 : 1;
+        int same = 1;
+        for (int r = 0; r < h && same; r++)
+            same = !memcmp(t->dc + ((size_t)(y + r) * t->w + x) * bpp, (const uint8_t *)px + (size_t)r * w * bpp, (size_t)w * bpp);
+        if (same) return;
+        if (do_act) do_tex_ev(t);
+        for (int r = 0; r < h; r++)
+            memcpy(t->dc + ((size_t)(y + r) * t->w + x) * bpp, (const uint8_t *)px + (size_t)r * w * bpp, (size_t)w * bpp);
+        const size_t tb = (size_t)t->w * t->h * bpp;
+        t->chash = do_act && tb <= (1u << 20) ? do_hash(t->dc, tb) : 0;
+    } else if (do_act) { do_tex_ev(t); t->chash = 0; }
+    t->wgen = ++tex_gen_ctr;
     if (hs_on > 0 && t->sim && t->suse + 2 > hle_frame && t->suse) {   /* (a draw may still read it: new memory) */
         int c;
         void *n = hs_take(BUDDY_ALIGN((size_t)t->w, 8) * t->h * (t->fmt == BE_RGBA8 ? 4 : 1), &c);
@@ -516,6 +573,8 @@ int be_tex_ok(const BeTex *t) { return t != NULL; }
 void be_tex_free(BeTex *t)
 {
     if (!t) return;
+    if (do_act && !do_tex_free(t)) do_tex_ev(t);   /* (--dronce census) */
+    free(t->dc);
     if (hs_on > 0) hs_free(t->sim, t->scls, t->suse);
     glDeleteTextures(1, &t->tex);
     free(t);
@@ -545,12 +604,19 @@ void be_rt_free(BeRt *r)
 {
     if (sc_of == r) sc_of = NULL;
     if (!r) return;
+    if (do_act) do_rt_ev(r, DOW_FREE);
     glDeleteFramebuffers(1, &r->fbo);
     glDeleteTextures(1, &r->tex);
     free(r);
 }
 
-uintptr_t be_rt_handle(BeRt *r) { if (++sc_epoch == 0) sc_epoch = 1; return r->tex; }
+uintptr_t be_rt_handle(BeRt *r)
+{
+    if (do_act) do_rt_ev(r, DOW_DISP);
+    if (++sc_epoch == 0) sc_epoch = 1;
+    if (ff12_dronce) do_frame();
+    return r->tex;
+}
 
 static void set_attribs(const Vtx *v)
 {
@@ -617,6 +683,7 @@ void be_rt_write_begin(BeRt *r) { (void)r; wr_direct = 0; }
 
 void be_rt_write(BeRt *r, int x, int y, int w, int h, const uint32_t *px)
 {
+    if (do_act) do_rt_ev(r, DOW_WR);
     if (sc_of == r) { sc_dirty[0] = sc_dirty[1] = 0.0f; sc_dirty[2] = (float)r->w; sc_dirty[3] = (float)r->h; }   /* (--scshare) */
     if (ff12_gpu_rtsync == 0) { rt_blit(r, x, y, w, h, px); return; }
     if (!wr_direct) {
@@ -639,6 +706,7 @@ int be_rt_busy(BeRt *r) { (void)r; return 0; }
 
 void be_rt_read(BeRt *r, int x, int y, int w, int h, uint32_t *px)
 {
+    if (do_act) do_rt_ev(r, DOW_RD);
     glBindFramebuffer(GL_FRAMEBUFFER, r->fbo);
     glReadPixels(x, y, w, h, GL_RGBA, GL_UNSIGNED_BYTE, px);
 }
@@ -690,6 +758,7 @@ static GLenum bf(int f)
 
 void be_stats(void)
 {
+    do_stats();
     if (tf4_n[0]) LOG("GPU GL --tf4 %d: filtered draws with a wrapping axis %llu: clamped (no wrap proven) %llu, range unknown %llu, two periods %llu\n",
                       ff12_tf4_on(), (unsigned long long)tf4_n[0], (unsigned long long)tf4_n[1], (unsigned long long)tf4_n[2],
                       (unsigned long long)tf4_n[3]);
@@ -706,8 +775,40 @@ static const BeLit *dlit;
 static const VtxC *dvc;                            /* --cchar: draw_any's character batch (with du2): the arena, */
 static const BeCharSub *dsub;                      /* its sub-draws */
 static int dnsub;
-void be_draw(const BeDraw *d, const Vtx *v, int n) { draw_any(d, v, n, NULL, NULL, 0, NULL); }
-void be_draw_i(const BeDraw *d, const Vtx *v, int nv, const uint16_t *idx, int ni) { (void)nv; draw_any(d, v, 0, NULL, idx, ni, NULL); }
+static uint64_t do_gl_f = ~0ull;
+static void do_gl_tick(const BeDraw *d, const void *v, int nv, const uint16_t *idx, int n)   /* (--dronce census: the host
+                                                      shows no frames - the first rectangle overwrite after a new vblank
+                                                      stands for the display before it) */
+{
+    if (hle_frame == do_gl_f) return;
+    if (do_act) {
+        BeDraw nd;
+        int16_t g[4];
+        if (!v || !d->rt || !do_norm(d, &nd) || !do_over(&nd, d->rt, (const Vtx *)v, nv, idx, n, g)) return;
+        do_rt_ev(NULL, DOW_DISP);
+    }
+    do_gl_f = hle_frame;
+    do_frame();
+}
+static void do_gl_hook(const BeDraw *d, const void *v, int nv, const uint16_t *idx, int n)   /* (--dronce census) */
+{
+    const BeDraw *dp = d;
+    do_gl_plain = 1;
+    (void)do_hook(&dp, v, (size_t)(nv > 0 ? nv : 0) * sizeof(Vtx), idx, n, NULL, 0);
+    do_gl_plain = 0;
+}
+void be_draw(const BeDraw *d, const Vtx *v, int n)
+{
+    if (__builtin_expect(ff12_dronce, 0)) do_gl_tick(d, v, n, NULL, n);
+    if (do_act && n > 0) do_gl_hook(d, v, n, NULL, n);
+    do_gl_in++; draw_any(d, v, n, NULL, NULL, 0, NULL); do_gl_in--;
+}
+void be_draw_i(const BeDraw *d, const Vtx *v, int nv, const uint16_t *idx, int ni)
+{
+    if (__builtin_expect(ff12_dronce, 0)) do_gl_tick(d, v, nv, idx, ni);
+    if (do_act && ni > 0) do_gl_hook(d, v, nv, idx, ni);
+    do_gl_in++; draw_any(d, v, 0, NULL, idx, ni, NULL); do_gl_in--;
+}
 int be_native_ok(void) { return prog_n != 0; }
 int be_water_ok(void) { return prog_w != 0; }
 void be_draw_water(const BeDraw *d, const BeNative *u, const BeWater *w, const VtxN *v, int nv, const uint16_t *idx, int ni)
@@ -966,6 +1067,7 @@ void be_draw_native2(const BeDraw *d, const BeNative2 *u, const VtxN2 *v, int nv
 static void draw_any(const BeDraw *d, const Vtx *v, int n, const VtxN *vn, const uint16_t *idx, int ni, const BeNative *u)
 {
     extern int ff12_gpu_null;                      /* --gpunull 1: no GL work per batch (profiling the CPU side) */
+    if (do_act && !do_gl_in) { const BeDraw *dp = d; (void)do_hook(&dp, NULL, 0, idx, ni > 0 ? ni : 1, u, 2); }   /* (--dronce: a draw it cannot record) */
     if (ff12_gpu_null) return;
     if (hs_on > 0) {                               /* (FF12_HEAPSIM: the textures this draw reads) */
         if (d->tex) d->tex->suse = hle_frame ? hle_frame : 1;

@@ -2435,6 +2435,10 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     if (!strcmp(argv[*i], "--fsvar") && *i + 1 < argc) { extern int ff12_gpu_fsvar; ff12_gpu_fsvar = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--keynorm") && *i + 1 < argc) { extern int ff12_gpu_keynorm; ff12_gpu_keynorm = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--clutrun") && *i + 1 < argc) { extern int ff12_gpu_clutrun; ff12_gpu_clutrun = atoi(argv[++*i]); return 1; }
+    /* --dronce N (lane MENU3; default 0): a target's draws equal to another's replaced by one copy of it (ff12_gpu_gxm.c,
+       ff12_dronce.h; the host GL back-end: a census only) */
+    if (!strcmp(argv[*i], "--dronce") && *i + 1 < argc) { extern int ff12_dronce; ff12_dronce = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--droncelog") && *i + 1 < argc) { extern int ff12_dronce_lf; ff12_dronce_lf = atoi(argv[++*i]); return 1; }
 #ifdef HLE_VITA
     { extern int ff12_b2b_arg(const char *, const char *); if (*i + 1 < argc && ff12_b2b_arg(argv[*i], argv[*i + 1])) { ++*i; return 1; } }   /* (batch 2 lane B switches, vita/ff12_gpu_gxm.c) */
     if (!strcmp(argv[*i], "--gxmcache") && *i + 1 < argc) { extern int ff12_gpu_gxmcache; ff12_gpu_gxmcache = atoi(argv[++*i]); return 1; }

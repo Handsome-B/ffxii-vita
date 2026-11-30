@@ -208,7 +208,10 @@ struct BeTex { SceGxmTexture tex; void *mem; int cls; int w, h, fmt, stride; uin
                SceUID ouid;                     /* (> 0: mem is a memory block of its own - the heap had no room, tex_ov) */
                void *pal; int pcls; uint32_t puse;      /* (BE_P8: its palette, 1 KB of texheap; puse: its last draw) */
                SceGxmTexture texm; int mips;            /* (--envmip: be_tex_new_mip's, all its levels; mips > 1) */
-               uint32_t wgen; };                         /* (--tf4sc: bumped by every be_tex_write) */
+               uint32_t wgen;                            /* (--tf4sc: bumped by every be_tex_write; --dronce: given at creation too) */
+               uint32_t pgen;                            /* (--dronce: bumped by every be_tex_pal) */
+               uint64_t chash, phash; };                 /* (--dronce: its texels' hash after a whole write while on, 0
+                                                            unknown; its palette's after be_tex_pal while on) */
 struct BeRt { SceGxmTexture tex; SceGxmColorSurface surf; SceGxmRenderTarget *grt; void *mem; int cls, w, h; uint32_t use;
                SceGxmColorSurface surf_ms; SceGxmRenderTarget *grt_ms;   /* (--msaa: its multisampled scenes') */
                uint32_t gq_ep;                     /* (--gp4: the display epoch of the last draw drawn into it) */
@@ -216,7 +219,33 @@ struct BeRt { SceGxmTexture tex; SceGxmColorSurface surf; SceGxmRenderTarget *gr
                uint32_t cp_ep;                     /* (lane COPY --cpdbg 2 / --cpd 1: the display epoch of its last frame copy) */
                uint32_t cp_rd, cp_dep;             /* (--cpd 1: reads of it so far; the epoch its queued drawing was last
                                                       found dead) */
-               uint8_t cp_spec; };                 /* (--cpd 1: a guessed-dead frame copy into it is queued) */         /* (--gp4 bit 1: epochs of its last exact / late frame copy) */   /* (--msaa: its multisampled scenes') */
+               uint8_t cp_spec;
+               uint32_t do_wg; };                  /* (--dronce: draws / writes into it so far, while it is on) */                 /* (--cpd 1: a guessed-dead frame copy into it is queued) */         /* (--gp4 bit 1: epochs of its last exact / late frame copy) */   /* (--msaa: its multisampled scenes') */
+/* --dronce (lane MENU3, ff12_dronce.h): its hooks */
+extern int ff12_dronce;
+static uint32_t tex_gen_ctr;                       /* (BeTex.wgen: unique over all textures) */
+static int do_act;                                 /* (--dronce on now: the scenes are 1x) */
+static int do_cool;                                /* (--dronce: displays left of a back-off; ff12_dronce.h) */
+static uint64_t do_hash(const void *p, size_t n)   /* (--dronce: textures' contents, 64 bits, never 0) */
+{
+    const uint8_t *b = p;
+    uint64_t h = 0x9E3779B97F4A7C15ull ^ n;
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        uint64_t w;
+        memcpy(&w, b + i, 8);
+        h ^= w; h *= 0xFF51AFD7ED558CCDull; h ^= h >> 32;
+    }
+    for (; i < n; i++) { h ^= b[i]; h *= 0x100000001B3ull; }
+    h ^= h >> 29; h *= 0xC4CEB9FE1A85EC53ull; h ^= h >> 32;
+    return h | 1;
+}
+enum { DOW_DIFF, DOW_NOGS, DOW_A, DOW_RD, DOW_WR, DOW_FREE, DOW_DISP, DOW_TEX, DOW_SMP, DOW_OFF, DOW_Z, DOW_N };
+static void do_rt_ev(BeRt *r, int why);
+static void do_tex_ev(const BeTex *t);
+static int do_tex_free(BeTex *t);
+static void do_frame(void);
+static void do_stats(void);
 struct BeZb { SceGxmDepthStencilSurface ds; void *mem, *smem; int cls, scls, w, h;
               int ms; SceUID muid;              /* (--msaa: its samples, in a memory block of its own) */
               SceGxmDepthStencilSurface ds1; SceUID uid1; int has1, no1;      /* (--msaamenu: a multisampled one's 1x twin) */
@@ -337,7 +366,12 @@ static int ms_next(const BeDraw *d) { return d->zb ? zb_ms(d->zb) : (srt == d->r
 /* --msvown (V1): a draw without a depth buffer into r now would join r's open multisampled scene and be compensated
    (ms_next, --msaavp 4): ff12_gpu.c's msv_pick asks at a batch's start which memory to build it in */
 extern uint64_t ff12_msv_cnt[4];
-int be_msv_open(const BeRt *r) { return ff12_msaavp == 4 && s_ms && srt == r && r; }
+int be_msv_open(const BeRt *r)
+{
+    return (ff12_msaavp == 4 && s_ms && srt == r && r) || (__builtin_expect(do_act, 0) && (ff12_dronce & 16) && !do_cool && r);   /* (--dronce
+                                                      bit 4: depth-less GS batches built in cached memory - its compares
+                                                      and records read no vertex memory) */
+}
 static uint64_t cnt_mscomp_draws, cnt_mscomp_tris;  /* --msaavp 4: draws / triangles whose attributes were taken back */
 static uint64_t cnt_msv_scan, cnt_msv_scanv, cnt_msv_copyb, cnt_msv_walk, cnt_msv_walkt;   /* (cost census: draws
                                                       scanned, vertices scanned, bytes copied, draws / triangles walked) */
@@ -2268,6 +2302,7 @@ BeTex *be_tex_new(int w, int h, int fmt, const void *px)
     }
     if (t->mem) tex_setup(&t->tex, t->mem, fmt, w, h);
     else t->tex = dummy_tex;
+    if (ff12_dronce) t->wgen = ++tex_gen_ctr;     /* (--dronce: never two textures at one address with one generation) */
     if (px) be_tex_write(t, 0, 0, w, h, px);
     return t;
 }
@@ -2288,6 +2323,7 @@ BeTex *be_tex_new_mip(int w, int h, int fmt, int levels, const void *const *lv)
     BeTex *t = calloc(1, sizeof *t);
     if (!t) return NULL;
     t->w = w; t->h = h; t->fmt = fmt; t->stride = (int)ALIGN(w, 8);
+    if (ff12_dronce) t->wgen = ++tex_gen_ctr;     /* (--dronce) */
     t->mem = alloc_or_wait(&texheap, sz, &t->cls);
     if (!t->mem) { t->tex = t->texm = dummy_tex; return t; }
     uint8_t *m = t->mem;
@@ -2376,8 +2412,14 @@ void be_tex_write(BeTex *t, int x, int y, int w, int h, const void *px)
         if (same) { cnt_tws[1]++; return; }
         cnt_tws[2]++;
     }
+    if (__builtin_expect(do_act, 0)) do_tex_ev(t);   /* (--dronce: held draws sampling it drawn first) */
     if (gq_n && gq_reft(t)) gq_flush(5);           /* (--gp4: queued draws sample it - drawn first) */
-    { static uint32_t g; t->wgen = ++g; }          /* (unique over all textures: --tf4sc's key) */
+    t->wgen = ++tex_gen_ctr;                       /* (unique over all textures: --tf4sc's key, --dronce's) */
+    if (__builtin_expect(do_act, 0)) {             /* (--dronce: a whole write's texels hashed - textures made anew with the
+                                                      same contents match) */
+        const size_t tb = (size_t)w * h * (t->fmt == BE_RGBA8 ? 4 : 1);
+        t->chash = x == 0 && y == 0 && w == t->w && h == t->h && tb <= (1u << 20) ? do_hash(px, tb) : 0;
+    } else t->chash = 0;
     if (t->mips > 1) {                             /* (be_tex_new_mip's: not written; a caller's mistake) */
         static int warned;
         if (warned++ < 4) LOG("GPU: be_tex_write on a mip-mapped texture ignored\n");
@@ -2429,6 +2471,8 @@ static uint64_t cnt_pal_set, cnt_pal_orphan;
 int be_tex_pal(BeTex *t, const uint32_t *pal)
 {
     if (!t || !t->mem || t->fmt != BE_P8) return 0;
+    if (__builtin_expect(do_act, 0)) do_tex_ev(t);   /* (--dronce) */
+    t->pgen++;
     if (gq_n && gq_reft(t)) gq_flush(5);           /* (--gp4) */
     if (!t->pal || busy(t->puse)) {
         int c;
@@ -2441,6 +2485,7 @@ int be_tex_pal(BeTex *t, const uint32_t *pal)
         else return 0;
     }
     memcpy(t->pal, pal, 256 * 4);
+    t->phash = __builtin_expect(do_act, 0) ? do_hash(pal, 256 * 4) : 0;   /* (--dronce) */
     sceGxmTextureSetPalette(&t->tex, t->pal);
     if (t->mips > 1) sceGxmTextureSetPalette(&t->texm, t->pal);
     cnt_pal_set++;
@@ -2449,6 +2494,7 @@ int be_tex_pal(BeTex *t, const uint32_t *pal)
 void be_tex_free(BeTex *t)
 {
     if (!t) return;
+    if (__builtin_expect(do_act, 0) && do_tex_free(t)) return;   /* (--dronce: a held draw samples it - freed after) */
     if (gq_n && gq_reft(t)) gq_flush(5);           /* (--gp4) */
     heap_free(&texheap, t->pal, t->pcls, t->puse);
     tex_mem_free(t->mem, t->cls, t->ouid, t->use);
@@ -2465,6 +2511,9 @@ BeTex *be_tex_yuv(BeTex *t, void *mem, int w, int h, int sel)
     static const SceGxmTextureFormat f[4] = {SCE_GXM_TEXTURE_FORMAT_YVU420P2_CSC1, SCE_GXM_TEXTURE_FORMAT_YUV420P2_CSC1,
                                              SCE_GXM_TEXTURE_FORMAT_YVU420P2_CSC0, SCE_GXM_TEXTURE_FORMAT_YUV420P2_CSC0};
     if (!t && !(t = calloc(1, sizeof *t))) return NULL;
+    if (__builtin_expect(do_act, 0)) do_tex_ev(t);   /* (--dronce) */
+    if (ff12_dronce) t->wgen = ++tex_gen_ctr;
+    t->chash = 0;
     t->w = w; t->h = h; t->fmt = BE_RGBA8; t->stride = w; t->mem = mem;
     if (sceGxmTextureInitLinear(&t->tex, mem, f[sel & 3], (unsigned)w, (unsigned)h, 0) < 0) return NULL;
     sceGxmTextureSetMinFilter(&t->tex, SCE_GXM_TEXTURE_FILTER_LINEAR);
@@ -2648,6 +2697,7 @@ BeRt *be_rt_new(int w, int h)
 void be_rt_free(BeRt *r)
 {
     if (!r) return;
+    if (__builtin_expect(do_act, 0)) do_rt_ev(r, DOW_FREE);   /* (--dronce) */
     if (md_lr == r) md_lr = NULL;                  /* (batch 14 MZ1b: md_boxq's last box) */
     if (fd_n) fd_flush(4);                         /* (--cpd 2) */
     if (gq_n) gq_flush(4);                         /* (--gp4: before any target goes) */
@@ -2670,6 +2720,7 @@ static uint64_t cnt_rtblit;
 void be_rt_write_begin(BeRt *r) { if (gq_n && ff12_gpu_rtsync == 2) gq_flush(3); if (ff12_gpu_rtsync == 2 && busy(r->use)) finish(FW_RTWRITE); }
 void be_rt_write(BeRt *r, int x, int y, int w, int h, const uint32_t *px)
 {
+    if (__builtin_expect(do_act, 0)) do_rt_ev(r, DOW_WR);   /* (--dronce) */
     if (fd_n && r == fd_rt) fd_flush(3);           /* (--cpd 2) */
     if (gq_blit(r, x, y, w, h, px)) return;        /* (--gp4: queued - the GS memory's pixels drawn in order later) */
     if (gq_n) gq_flush(3);                         /* (--gp4) */
@@ -2714,6 +2765,7 @@ static uint64_t dr_us[2], dr_n;                    /* draws since the last stats
 int be_rt_busy(BeRt *r) { return r && busy(r->use); }
 void be_rt_read(BeRt *r, int x, int y, int w, int h, uint32_t *px)
 {
+    if (__builtin_expect(do_act, 0)) do_rt_ev(r, DOW_RD);   /* (--dronce) */
     r->cp_rd++;                                    /* (--cpd 1) */
     if (fd_n && r == fd_rt) fd_flush(3);           /* (--cpd 2) */
     if (gq_n) gq_flush(3);                         /* (--gp4) */
@@ -2729,6 +2781,7 @@ void be_rt_read(BeRt *r, int x, int y, int w, int h, uint32_t *px)
 
 uintptr_t be_rt_handle(BeRt *r)
 {
+    if (__builtin_expect(do_act, 0)) do_rt_ev(r, DOW_DISP);   /* (--dronce: a hold ends at a display) */
     r->cp_rd++;                                    /* (--cpd 1) */
     if (fd_n) fd_flush(0);                         /* (--cpd 2: before the display) */
     if (gq_n) gq_flush(0);                         /* (--gp4: before the display) */
@@ -2755,6 +2808,7 @@ uintptr_t be_rt_handle(BeRt *r)
     }
     se_why = SE_PRESENT;
     r->use = ep_cur;
+    if (__builtin_expect(ff12_dronce, 0)) do_frame();   /* (--dronce: on while the scenes are 1x) */
     return (uintptr_t)&r->tex;
 }
 
@@ -5361,9 +5415,12 @@ static void fs_census_log(void)
                       fc_sc[j].h, fc_sc[j].rw, fc_sc[j].rh, (unsigned long long)fc_sc[j].n, fc_sc[j].px);
     LOG("FSCEN scissor-test rectangles (x,y wxh in the target: draws / pixels):%s\n", b);
 }
+#define DO_GXM 1
+#include "ff12_dronce.h"
 static void draw_any(const BeDraw *d, const void *v, size_t vbytes, const uint16_t *idx, int n, const BeNative *u,
                      int placed)
 {
+    if (__builtin_expect(do_act, 0) && do_hook(&d, v, vbytes, idx, n, u, placed)) return;   /* (--dronce: held) */
     uint64_t bt = bx_t0();
     const int bt_out = ff12_bt_samp && (ff12_bt_sl == BT_N + 1 || ff12_bt_sl == BT_D_OUT);   /* (G0: a draw outside a flush) */
     draw_any_(d, v, vbytes, idx, n, u, placed);
@@ -7081,6 +7138,7 @@ void be_draw_native2(const BeDraw *d, const BeNative2 *u, const VtxN2 *v, int nv
 
 void be_stats(void)
 {
+    do_stats();
     env_census_log();
     fs_census_log();
     LOG("GPU sceGxm textures heap: %u KB used of %u KB, largest free block %u KB (--texheap2 %d)\n",
