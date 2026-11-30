@@ -34,7 +34,11 @@
  * (DEBUG check, slow): a hold that would copy draws B normally instead and, for the first 48, reads A, B and a copy
  * draw's result back and counts differing pixels in G ("DRONCE check" lines: A==B and copy==B must be 0). bit 3: census
  * lines (DRONCE ... first events) and the hook's own time in the stats line. Counted in the "GPU --dronce" stats line. */
+#ifdef HLE_VITA
+int ff12_dronce = 17;
+#else
 int ff12_dronce;
+#endif
 /* the back-end's part (ff12_gpu_gxm.c defines DO_GXM; the host GL back-end includes this file as a census only: DO_SIM,
    nothing held, copied or replayed - each hold's would-be end and the copies it would make are counted) */
 #ifdef DO_GXM
