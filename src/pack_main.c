@@ -2457,6 +2457,9 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     if (!strcmp(argv[*i], "--fmvphy") && *i + 1 < argc) { extern int ff12_fmv_phy; ff12_fmv_phy = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--gfxstack") && *i + 1 < argc) { extern int ff12_gfxstack_kb; int v = atoi(argv[++*i]); if (v >= 256 && v <= 4096) ff12_gfxstack_kb = v; return 1; }
     if (!strcmp(argv[*i], "--shheapmb") && *i + 1 < argc) { extern int ff12_shheapmb; int v = atoi(argv[++*i]); if (v == 8 || v == 16 || v == 24) ff12_shheapmb = v; return 1; }
+    /* --texheapmb N (TEST, default 0 = 40): the textures heap's size in MB (4-40); a small one fills on a short golden
+       the way a long stay in one area fills the full one (heads 2026-11-30: the overflow paths tested on replays) */
+    if (!strcmp(argv[*i], "--texheapmb") && *i + 1 < argc) { extern int ff12_texheapmb; int v = atoi(argv[++*i]); if (v >= 4 && v <= 40) ff12_texheapmb = v; return 1; }
     if (!strcmp(argv[*i], "--texheap2") && *i + 1 < argc) { extern int ff12_texheap2; ff12_texheap2 = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--drawlog") && *i + 1 < argc) { extern long long ff12_dl_f0, ff12_dl_f1; sscanf(argv[++*i], "%lld:%lld", &ff12_dl_f0, &ff12_dl_f1); return 1; }
     if (!strcmp(argv[*i], "--flickmon") && *i + 1 < argc) { sscanf(argv[++*i], "%lld:%lld", &fm_f0, &fm_f1); return 1; }

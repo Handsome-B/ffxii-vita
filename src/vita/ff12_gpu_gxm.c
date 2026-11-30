@@ -78,6 +78,7 @@ static SceGxmProgram *gxm_compile_seam(const char *src, int fragment, const char
    Drop it once the core's pad works; any later text change may need it again or not) */
 __asm__(".text\n.balign 4\n.space 4096\n");
 static Heap texheap = {"textures"}, rtheap = {"render targets"}, shheap = {"texture copies"};
+int ff12_texheapmb;                                 /* --texheapmb N (TEST; 0: 40 MB) */
 int ff12_texheap2 = 1;                             /* --texheap2 N (pack_main.c): small and large textures kept apart */
 
 /* GPU progress: epochs (one per scene) and the last one the GPU has finished, from its notification word */
@@ -2203,7 +2204,7 @@ int be_init(void)
     fence = sceGxmGetNotificationRegion();         /* word 0: the last epoch the GPU has finished */
     if (fence) *fence = 0;
     Heap *hs[2] = {&texheap, &rtheap};
-    size_t want[2] = {40u << 20, 24u << 20};
+    size_t want[2] = {(size_t)(ff12_texheapmb > 0 ? ff12_texheapmb : 40) << 20, 24u << 20};
     for (int i = 0; i < 2; i++) {
         unsigned type = (i == 1 && ff12_gpu_rtmem) ? SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_NC_RW
                                                     : SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW;
@@ -2243,17 +2244,28 @@ static size_t ov_bytes, ov_peak;
 static uint64_t cnt_ov, cnt_ov_fail;
 FF12_FB(ov, "textures heap: no room (own block)", cnt_ov)
 FF12_FB(ovfail, "textures heap: NO MEMORY (not drawn)", cnt_ov_fail)
-static struct { SceUID uid; size_t sz; } ov_tab[64];
+/* heads 2026-11-30: 64 -> 256 blocks. A long stay in one area (the tester's Archades cutscenes, f228500-f241250 of a
+   65-minute session) kept the heap full for minutes: every texture made then needs a block of its own, and with
+   --envmip 2 they came from be_tex_new_mip, which had no such fallback (faces drawn with the dummy: heads missing).
+   Main memory only while OV_MAIN_KEEP_KB stays free after it (the mid-game movies' frame block is 7-12 MB) */
+#define OV_SLOTS 256
+#define OV_MAIN_KEEP_KB (16u << 10)
+static struct { SceUID uid; size_t sz; } ov_tab[OV_SLOTS];
 static void *tex_ov(size_t sz, SceUID *uid)
 {
     *uid = 0;
     size_t asz = ALIGN(sz, 256 * 1024);
     int slot = -1;
-    for (int i = 0; i < 64 && slot < 0; i++) if (!ov_tab[i].uid) slot = i;
-    if (slot < 0 || ov_bytes + asz > OV_MAX) { cnt_ov_fail++; return NULL; }
+    for (int i = 0; i < OV_SLOTS && slot < 0; i++) if (!ov_tab[i].uid) slot = i;
+    if (slot < 0 || ov_bytes + ALIGN(sz, 4096) > OV_MAX) { cnt_ov_fail++; return NULL; }
     SceUID u = -1;
-    void *m = hle_gxm_mem_alloc_named(SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW, asz, &u, "ff12_texov");
-    if (!m) m = hle_gxm_mem_alloc_named(SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_NC_RW, ALIGN(sz, 4096), &u, "ff12_texov");
+    void *m = ov_bytes + asz <= OV_MAX ? hle_gxm_mem_alloc_named(SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW, asz, &u, "ff12_texov")
+                                       : NULL;
+    if (!m) {
+        asz = ALIGN(sz, 4096);
+        if (hle_vita_free_main_kb() >= (unsigned)(asz >> 10) + OV_MAIN_KEEP_KB)
+            m = hle_gxm_mem_alloc_named(SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_NC_RW, asz, &u, "ff12_texov");
+    }
     if (!m) { cnt_ov_fail++; return NULL; }
     ov_tab[slot].uid = u; ov_tab[slot].sz = asz;
     ov_bytes += asz;
@@ -2267,7 +2279,7 @@ static void *tex_ov(size_t sz, SceUID *uid)
 }
 static void ov_release(SceUID uid)
 {
-    for (int i = 0; i < 64; i++)
+    for (int i = 0; i < OV_SLOTS; i++)
         if (ov_tab[i].uid == uid) { ov_bytes -= ov_tab[i].sz; ov_tab[i].uid = 0; break; }
     hle_gxm_mem_free(uid);
 }
@@ -2311,7 +2323,8 @@ BeTex *be_tex_new(int w, int h, int fmt, const void *px)
    rows). GXM's linear mip layout: the levels one after the other in one block, each row ALIGN(level width, 8) texels.
    BeTex.tex samples level 0 alone (as be_tex_new's: point, CLAMP), texm all the levels (point, the nearest level - no
    mip filter -, REPEAT: see V_MIP). Never written again (be_tex_write ignores it): made anew instead */
-static uint64_t cnt_mip_tex, cnt_mip_kb;
+static uint64_t cnt_mip_tex, cnt_mip_kb, cnt_mip_nomem;
+FF12_FB(mipnomem, "envmip: no memory for a mip chain (level 0 alone)", cnt_mip_nomem)
 extern int ff12_envtri;
 BeTex *be_tex_new_mip(int w, int h, int fmt, int levels, const void *const *lv)
 {
@@ -2325,7 +2338,13 @@ BeTex *be_tex_new_mip(int w, int h, int fmt, int levels, const void *const *lv)
     t->w = w; t->h = h; t->fmt = fmt; t->stride = (int)ALIGN(w, 8);
     if (ff12_dronce) t->wgen = ++tex_gen_ctr;     /* (--dronce) */
     t->mem = alloc_or_wait(&texheap, sz, &t->cls);
-    if (!t->mem) { t->tex = t->texm = dummy_tex; return t; }
+    if (!t->mem) t->mem = tex_ov(sz, &t->ouid);   /* (heads: the heap full - a block of its own, as be_tex_new's) */
+    if (!t->mem) {                                 /* (no block either: level 0 alone, be_tex_new's own rules; never the
+                                                      dummy in silence) */
+        cnt_mip_nomem++;
+        free(t);
+        return be_tex_new(w, h, fmt, lv[0]);
+    }
     uint8_t *m = t->mem;
     for (int l = 0, lw = w, lh = h; l < levels; l++, lw = lw > 1 ? lw / 2 : 1, lh = lh > 1 ? lh / 2 : 1) {
         size_t st = (size_t)ALIGN(lw, 8) * bpp;
