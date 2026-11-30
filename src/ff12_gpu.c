@@ -13210,7 +13210,7 @@ void ff12_gpu_strip7(uint32_t prim, int ctxt, const void *c0, const void *v, int
     const int cap = (int)(BATCH_V * sizeof(VtxN) / 48);   /* (room or nvb_own: 48-byte vertices) */
     if (nv <= 0 || ni <= 0 || nv > cap || ni > 3 * BATCH_V) return;
     if (!nss && !(nss = malloc(BE_S7SUB_MAX * sizeof *nss))) return;
-    const float *c = (const float *)c0;            /* (E4RStrip7: m[16], cs[4], par[4], box[4]) */
+    const float *c = (const float *)c0;            /* (E4RStrip7: m[16], cs[4], par[4], box[4], ext[4]) */
     Key k;
     key_cur(&k, prim, ctxt);
     BeNative u;
@@ -13236,16 +13236,19 @@ void ff12_gpu_strip7(uint32_t prim, int ctxt, const void *c0, const void *v, int
     }
     BeS7Sub *sb = &nss[nnss++];
     sb->v0 = (uint32_t)nnv; sb->i0 = (uint32_t)nni; sb->ni = (uint32_t)ni; sb->nv = (uint32_t)nv;
-    memcpy(sb->m, c, 28 * sizeof(float));
+    memcpy(sb->m, c, 32 * sizeof(float));         /* (m cs par box ext) */
+    sb->bb[0] = c[32] - u.xf[0] + u.xf[2]; sb->bb[1] = c[33] - u.xf[1] + u.xf[2];   /* (window -> target pixels, as vs_strip7) */
+    sb->bb[2] = c[34] - u.xf[0] + u.xf[2]; sb->bb[3] = c[35] - u.xf[1] + u.xf[2];
     memcpy((uint8_t *)(void *)nvb + 48u * (size_t)nnv, v, 48u * (size_t)nv);
     memcpy(nib + nni, idx, 2u * (size_t)ni);
     nnv += nv;
     nni += ni;
-    if (prim & 16) {                               /* (the texels: all of the texture) */
-        if (0.0f < ns0) ns0 = 0.0f;
-        if (1.0f > ns1) ns1 = 1.0f;
-        if (0.0f < nt0) nt0 = 0.0f;
-        if (1.0f > nt1) nt1 = 1.0f;
+    if (prim & 16) {                               /* (the texels: the record's S T extents; --sv7 / cbec: all of the texture) */
+        const float *x = c + 28;                   /* (E4RStrip7.ext: s0 t0 s1 t1) */
+        if (x[0] < ns0) ns0 = x[0];
+        if (x[2] > ns1) ns1 = x[2];
+        if (x[1] < nt0) nt0 = x[1];
+        if (x[3] > nt1) nt1 = x[3];
     }
     stat_draws += (uint64_t)(ni / 3);
     if (ff12_gsp_act) gsp_nat(prim, ctxt, (uint64_t)(ni / 3));

@@ -256,7 +256,8 @@ int be_water2_ok(void);                            /* vs_water2 is there (0: kin
    vertices, i0.. in the batch's list), its uniforms (the transform, colour scale, ST offset, box) for vs_strip7; the
    batch's BeNative gives xf only */
 #define BE_S7SUB_MAX 64
-typedef struct { uint32_t v0, i0, ni, nv; float m[16], cs[4], par[4], box[4]; } BeS7Sub;
+typedef struct { uint32_t v0, i0, ni, nv; float m[16], cs[4], par[4], box[4], ext[4], bb[4]; } BeS7Sub;   /* ext: S T
+                                                      sampled (normalised); bb: the target pixels drawn (--sv8; huge: all) */
 void be_draw_strip7(const BeDraw *d, const BeNative *u, const void *v, int nv, const uint16_t *idx, int ni, const BeS7Sub *s, int ns);
 int be_strip7_ok(void);                            /* vs_strip7 is there (0: the program) */
 int ff12_wg2_want(void);                           /* ff12_nwater.c: --wg2 N */

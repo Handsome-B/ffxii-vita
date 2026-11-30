@@ -2413,6 +2413,8 @@ static int p742_rec(NfxVu *restrict v, uint8_t *restrict d, u32 pc, NfxKick kick
     c->par[0] = nv_c(nv_m(d, 3)[0]); c->par[1] = nv_c(nv_m(d, 3)[1]); c->par[2] = c->par[3] = 0.0f;
     for (int l = 0; l < 3; l++) c->box[l] = nv_c(nv_m(d, 8)[l]);
     c->box[3] = 0.0f;
+    c->ext[0] = c->ext[1] = 0.0f; c->ext[2] = c->ext[3] = 1.0f;   /* (all of the texture) */
+    c->bb[0] = c->bb[1] = -1e30f; c->bb[2] = c->bb[3] = 1e30f;   /* (not known) */
     uint8_t *o = (uint8_t *)(c + 1);
     memcpy(o, nv_m(d, top + 6), vb);
     memcpy(o + vb, ix, 2 * ni);
@@ -3033,10 +3035,545 @@ static void pf42_part(NfxVu *restrict v, uint8_t *restrict d)
     vi[6] = nv_ilw(d, 23, 0);
 }
 
+#ifndef HLE_VITA
+/* host debug FF12_F42CEN=1 (lane SV8 census): the call shapes of unit f42f - particles (0.x), mode (0.y), the strip's
+   rows (24.x) and table sizes (24.yzw), the header (18-21), 1.w, the template rows' w words */
+static void pf42_cen(uint8_t *d)
+{
+    static int on = -1;
+    if (on < 0) on = getenv("FF12_F42CEN") != NULL;
+    if (!on) return;
+    static uint64_t calls, parts, verts, hn[9], hl[9], lf;
+    static struct { u32 h[16], l, m, w1, tw; uint64_t n; } sh[64];
+    static int nsh;
+    const u32 n = nv_ilw(d, 0, 0), m = nv_ilw(d, 0, 1), l = nv_ilw(d, 24, 0);
+    calls++; parts += n; verts += (uint64_t)n * l;
+    int b = 0; while (b < 8 && (1u << b) < n) b++; hn[b]++;
+    b = 0; while (b < 8 && (1u << b) < l) b++; hl[b]++;
+    u32 tw = 0;
+    for (u32 k = 0; k < l && k < 32; k++) if (nv_m(d, 0x1a + k)[3] & 0x8000u) tw |= 1u << k;
+    u32 h[16];
+    for (int k = 0; k < 4; k++) memcpy(h + 4 * k, nv_m(d, 18 + (u32)k), 16);
+    int s = 0;
+    while (s < nsh && !(sh[s].l == l && sh[s].m == m && sh[s].tw == tw && sh[s].w1 == nv_m(d, 1)[3] && !memcmp(sh[s].h, h, 64))) s++;
+    if (s == nsh && nsh < 64) {
+        memcpy(sh[s].h, h, 64); sh[s].l = l; sh[s].m = m; sh[s].tw = tw; sh[s].w1 = nv_m(d, 1)[3]; sh[s].n = 0; nsh++;
+        LOG("F42CEN f%llu shape %d: n %u mode %x rows %u tables %u %u %u (24) adc rows %08x 1.w %08x hdr", (unsigned long long)hle_frame,
+            s, n, m, l, nv_ilw(d, 24, 1), nv_ilw(d, 24, 2), nv_ilw(d, 24, 3), tw, nv_m(d, 1)[3]);
+        for (int k = 0; k < 16; k++) LOG(" %08x", h[k]);
+        LOG("\n");
+    }
+    if (s < nsh) sh[s].n++;
+    if (hle_frame >= lf + 1500) {
+        lf = hle_frame;
+        LOG("F42CEN f%llu calls %llu particles %llu vertices %llu; n<=2^k:", (unsigned long long)hle_frame, (unsigned long long)calls,
+            (unsigned long long)parts, (unsigned long long)verts);
+        for (int k = 0; k < 9; k++) LOG(" %llu", (unsigned long long)hn[k]);
+        LOG("; rows<=2^k:");
+        for (int k = 0; k < 9; k++) LOG(" %llu", (unsigned long long)hl[k]);
+        LOG("; shapes:");
+        for (int k = 0; k < nsh; k++) LOG(" %d:%llu", k, (unsigned long long)sh[k].n);
+        LOG("\n");
+    }
+}
+#endif
+/* --sv8 1 (lane SV8, 2026-11-29; effects rule, not exact): unit f42f (particle strips) as E4R_STRIP7 records - the
+   strip-vertices shape of --sv7 (kind 8, vs_strip7 with --sv8's screen term). The program is not run: its set-up (the
+   same as entry 0's, VU 6 / 23 / the two packet headers written as it does) and each particle's (the R sequence seeded
+   from 2.x, replayed exactly by pf42_part) on this side; then each strip vertex as (offset row + the particle's position,
+   the colour row times VU 6 (w: times the particle's fade), the corner row times 7.w as the ST's per-vertex part) - the
+   transform 14-17, divide, ST from the screen position ((x / w - 7.x) / 512, (y / w - 7.y) / 512: u_par), the colour
+   clamp and the box test (8) by the vertex shader. The header's A+D state kicked as a packet of its own (as --sv7); the
+   strip's triangles by the template rows' ADC (w bit 15) over the call's vertices in order (the program's packet breaks
+   re-send the last two: the same triangles), a record every P8_MAXV vertices (the next one re-sends the last two).
+   Calls of another shape: the translation (or the native program under --nfx 32) */
+#ifdef HLE_VITA
+int ff12_sv8 = 12;   /* Vita default (lane SV8 2026-11-29: f42f + cbec as exact STRIPT records, g16 boss fight +0.8, host frames identical) */
+#else
+int ff12_sv8;
+#endif
+                                                   /* --sv8 (pack_main.c) */
+static uint64_t s8_st[8];                          /* records' calls, fallbacks, vertices, triangles, bytes, records */
+#define P8_MAXV 336
+#define P8_MAXP 64
+#define P8_MAXR 128
+#define P8_MAXT 1024                               /* (vertices a call at most: the per-vertex scratch below) */
+static int pf42_rec(NfxVu *restrict v, uint8_t *restrict d, u32 pc, NfxKick kick)
+{
+    if (pc != 0) return -1;
+    {
+        static int ok = -1;
+        if (ok < 0) { ok = ff12_gpu_strip7_ok(); LOG("SV8: --sv8 1: particle strips as records, the vertex shader %s\n", ok ? "ready" : "NOT available (the program)"); }
+        if (!ok) return -1;
+    }
+    /* the checks first (the set-up below changes VU memory): the header PACKED NREG 1 A+D NLOOP 2 without EOP, the strip
+       tag PRE PACKED NREG 3 ST RGBAQ XYZF2, a triangle strip without fog / FST; particles and rows within the tables */
+    const u32 *h = nv_m(d, 18), *st = nv_m(d, 21);
+    const u32 np = nv_ilw(d, 0, 0), nr = nv_ilw(d, 24, 0);
+    if ((h[0] & 0xFFFFu) != 2 || ((h[1] >> 26) & 3) != 0 || ((h[1] >> 28) & 15) != 1 || (h[2] & 15) != 0xE ||
+        !((st[1] >> 14) & 1) || ((st[1] >> 26) & 3) != 0 || ((st[1] >> 28) & 15) != 3 || (st[2] & 0xFFFu) != 0x412 ||
+        (int16_t)np <= 0 || np > P8_MAXP || nr < 1 || nr > P8_MAXR || np * nr > P8_MAXT) { s8_st[1]++; return -1; }
+    const uint64_t prim = (st[1] >> 15) & 0x7FFu;
+    if ((prim & 7) != 4 || (prim & 0x120)) { s8_st[1]++; return -1; }
+    /* the program's set-up (pf42_run's, the same results) */
+    u32 *vi = v->vi;
+    for (int i = 1; i < 32; i++) memset(v->vf[i], 0, 16);
+    memset(v->mlast, 0, 16);
+    v->mmask = NXYZW;
+    v->mset = 1;
+    for (int i = 1; i < 16; i++) vi[i] = 0;
+    nv_lq(v, 6, NXYZW, d, 8);
+    nv_lq(v, 7, NXYZW, d, 3);
+    nv_lq(v, 8, NXYZW, d, 4);
+    nv_fmac(v, NV_MUL, 8, 8, 8, 1, NX);
+    for (int k = 0; k < 4; k++) { memcpy(nv_m(d, 0x39b + (u32)k), nv_m(d, 18 + (u32)k), 16); memcpy(nv_m(d, 0x3cd + (u32)k), nv_m(d, 18 + (u32)k), 16); }
+    const u32 t23[4] = {0x1a, 0x1a + nr, 0x1a + nr + nv_ilw(d, 24, 1), 0x1a + nr + nv_ilw(d, 24, 1) + nv_ilw(d, 24, 2)};
+    for (int l = 0; l < 4; l++) nv_isw(d, 23, l, t23[l]);
+    nv_lq(v, 31, NXYZW, d, 6);
+    nv_itof(v, 31, 31, 0, NXYZW);
+    v->ireg = 0x3B808080u;
+    nv_fmac(v, NV_MUL, 31, 31, NV_I, -1, NXYZW);
+    nv_sq(v, 31, NXYZW, d, 6);
+    nv_lq(v, 25, NX, d, 2);
+    nv_rinit(v, v->vf[25][0]);
+    nv_lq(v, 5, NXYZ, d, 7);
+    nv_lq(v, 4, NX | NZ, d, 9);
+    /* the particles: position (VF24 xyz after 10-13) and fade (VF5 w) */
+    float pc4[P8_MAXP][4];
+    for (u32 j = 0; j < np; j++) {
+        pf42_part(v, d);
+        for (int l = 0; l < 3; l++) pc4[j][l] = nv_c(v->vf[24][l]);
+        pc4[j][3] = nv_c(v->vf[5][3]);
+    }
+    /* the rows: offset, colour times VU 6 (w apart: times the fade), the corner's ST part, the ADC */
+    const u32 *m6 = nv_m(d, 6);
+    const float c7w = nv_c(v->vf[7][3]);
+    float rp[P8_MAXR][3], rc[P8_MAXR][4], rk[P8_MAXR][2];
+    u32 rw[P8_MAXR];
+    for (u32 k = 0; k < nr; k++) {
+        const u32 *row = nv_m(d, t23[0] + k);
+        const u32 *P = nv_m(d, (row[0] + t23[1]) & 0xFFFFu), *C = nv_m(d, (row[1] + t23[2]) & 0xFFFFu), *K = nv_m(d, (row[2] + t23[3]) & 0xFFFFu);
+        for (int l = 0; l < 3; l++) rp[k][l] = nv_c(P[l]);
+        for (int l = 0; l < 3; l++) rc[k][l] = nv_c(C[l]) * nv_c(m6[l]);
+        rc[k][3] = nv_c(C[3]) * nv_c(m6[3]);
+        rk[k][0] = -(nv_c(K[0]) * c7w);
+        rk[k][1] = nv_c(K[1]) * c7w;
+        rw[k] = row[3];
+    }
+    /* the header's state as a packet of its own (EOP), from the first buffer */
+    {
+        u32 *k = nv_m(d, 0x39b);
+        k[0] |= 0x8000u;
+        kick(0x39b);
+        k[0] &= ~0x8000u;
+    }
+    if (ff12_b2_live) ff12_b2_native_other(prim);  /* (B2: the PRIM write and the vertex kicks: a barrier) */
+    /* the records */
+    const u32 tot = np * nr;
+    E4RStrip7 cst;
+    for (int r = 0; r < 4; r++) for (int l = 0; l < 4; l++) cst.m[4 * r + l] = nv_c(nv_m(d, 14 + (u32)r)[l]);
+    for (int l = 0; l < 4; l++) cst.cs[l] = 1.0f;
+    cst.par[0] = -nv_c(v->vf[7][0]) * (1.0f / 512.0f); cst.par[1] = -nv_c(v->vf[7][1]) * (1.0f / 512.0f);
+    cst.par[2] = cst.par[3] = 1.0f / 512.0f;
+    for (int l = 0; l < 3; l++) cst.box[l] = nv_c(v->vf[6][l]);
+    cst.box[3] = 0.0f;
+    /* each vertex: its position, and whether it is inside the box (the vertex shader's test, made here too: the
+       triangles with a vertex outside are left out of the list, and the S T extents of the inside ones are the GS
+       side's texel range - the texture is the frame being drawn: a whole-texture range made a self copy of every call) */
+    static float vp[P8_MAXT][3], vst[P8_MAXT][2], vxy[P8_MAXT][2];
+    static uint8_t vin[P8_MAXT];
+    {
+        const float *m = cst.m;
+        u32 j = 0, k = 0;
+        for (u32 g = 0; g < tot; g++) {
+            const float *p = pc4[j];
+            const float x = rp[k][0] + p[0], y = rp[k][1] + p[1], z = rp[k][2] + p[2];
+            vp[g][0] = x; vp[g][1] = y; vp[g][2] = z;
+            const float pw = m[3] * x + m[7] * y + m[11] * z + m[15];
+            vin[g] = 0;
+            if (pw != 0.0f) {
+                const float iw = 1.0f / pw;
+                const float sx = (m[0] * x + m[4] * y + m[8] * z + m[12]) * iw;
+                const float sy = (m[1] * x + m[5] * y + m[9] * z + m[13]) * iw;
+                const float sz = (m[2] * x + m[6] * y + m[10] * z + m[14]) * iw;
+                if (sx > 0.0f && sy > 0.0f && sz > 0.0f && sx < cst.box[0] && sy < cst.box[1] && sz < cst.box[2]) {
+                    vin[g] = 1;
+                    vxy[g][0] = sx; vxy[g][1] = sy;
+                    vst[g][0] = rk[k][0] + cst.par[0] + cst.par[2] * sx;
+                    vst[g][1] = rk[k][1] + cst.par[1] + cst.par[3] * sy;
+                }
+            }
+            if (++k == nr) { k = 0; j++; }
+        }
+    }
+    uint16_t ix[3 * P8_MAXV];
+    for (u32 s = 0; s < tot; ) {
+        const u32 g0 = s ? s - 2 : 0;              /* (the first vertex of this record: the last two re-sent) */
+        u32 e = g0 + P8_MAXV;
+        if (e > tot) e = tot;
+        const u32 n = e - g0;
+        u32 ni = 0;
+        float s0 = 1e30f, t0 = 1e30f, s1 = -1e30f, t1 = -1e30f, x0 = 1e30f, y0 = 1e30f, x1 = -1e30f, y1 = -1e30f;
+        for (u32 g = (s > 2 ? s : 2); g < e; g++)
+            if (!(rw[g % nr] & 0x8000u) && vin[g] && vin[g - 1] && vin[g - 2]) {
+                const uint16_t i = (uint16_t)(g - g0);
+                ix[ni] = (uint16_t)(i - 2); ix[ni + 1] = (uint16_t)(i - 1); ix[ni + 2] = i; ni += 3;
+                for (u32 q = g - 2; q <= g; q++) {
+                    if (vst[q][0] < s0) s0 = vst[q][0];
+                    if (vst[q][0] > s1) s1 = vst[q][0];
+                    if (vst[q][1] < t0) t0 = vst[q][1];
+                    if (vst[q][1] > t1) t1 = vst[q][1];
+                    if (vxy[q][0] < x0) x0 = vxy[q][0];
+                    if (vxy[q][0] > x1) x1 = vxy[q][0];
+                    if (vxy[q][1] < y0) y0 = vxy[q][1];
+                    if (vxy[q][1] > y1) y1 = vxy[q][1];
+                }
+            }
+        s = e;
+        if (!ni) continue;
+        const u32 vb = E4R_S7_VB * n, ib = (2 * ni + 15) & ~15u;
+        const u32 nb = (u32)(sizeof(E4RHdr) + sizeof(E4RItem) + sizeof(E4RStrip7)) + vb + ib;
+        uint8_t *b = ff12_to_e4_begin(nb);
+        E4RHdr *hd = (E4RHdr *)(void *)b;
+        hd->nb = nb; hd->nitem = 1; hd->gsp = ff12_gsp_src; hd->pad = 0;
+        E4RItem *it = (E4RItem *)(hd + 1);
+        it->type = E4R_STRIP7; it->n = (uint16_t)n; it->prim = (uint32_t)prim; it->adc = ni; it->pad = 0;
+        E4RStrip7 *c = (E4RStrip7 *)(it + 1);
+        *c = cst;
+        c->ext[0] = s0; c->ext[1] = t0; c->ext[2] = s1; c->ext[3] = t1;
+        c->bb[0] = x0; c->bb[1] = y0; c->bb[2] = x1; c->bb[3] = y1;
+        float *o = (float *)(void *)(c + 1);
+        u32 j = g0 / nr, k = g0 % nr;
+        for (u32 g = g0; g < e; g++, o += 12) {
+            o[0] = rk[k][0]; o[1] = rk[k][1]; o[2] = 1.0f; o[3] = 0.0f;
+            o[4] = rc[k][0]; o[5] = rc[k][1]; o[6] = rc[k][2]; o[7] = rc[k][3] * pc4[j][3];
+            o[8] = vp[g][0]; o[9] = vp[g][1]; o[10] = vp[g][2];
+            memcpy(&o[11], &rw[k], 4);
+            if (++k == nr) { k = 0; j++; }
+        }
+        memcpy(o, ix, 2 * ni);
+        if (ib > 2 * ni) memset((uint8_t *)o + 2 * ni, 0, ib - 2 * ni);
+        ff12_to_e4_end();
+        s8_st[2] += n; s8_st[3] += ni / 3; s8_st[4] += nb; s8_st[5]++;
+    }
+    s8_st[0]++;
+    {
+        static uint64_t lf;
+        if (hle_frame >= lf + 600) {
+            lf = hle_frame;
+            LOG("SV8 f%llu: --sv8 1 particle strips as records: calls %llu (records %llu, vertices %llu, triangles %llu, bytes %llu); the program: %llu\n",
+                (unsigned long long)hle_frame, (unsigned long long)s8_st[0], (unsigned long long)s8_st[5], (unsigned long long)s8_st[2],
+                (unsigned long long)s8_st[3], (unsigned long long)s8_st[4], (unsigned long long)s8_st[1]);
+        }
+    }
+    return 0x11d;
+}
+/* --sv8 2 (lane SV8, 2026-11-29; effects rule, not exact): unit cbec3854 (strip vertices drawn twice) - 7429's shape
+   (--sv7) with two passes: the call's raw vertex block (3 qw a vertex at TOP + 7: S T Q, RGBA floats, XYZ + the XYZF2
+   w word) drawn with the transform VU 9-12 and the box VU 8, pass 1 with the ST offset VU 4 xy and the colour scale
+   ITOF0 of VU 2 under the header VU 13 + 14 16 18 20, pass 2 with VU 5 / VU 3 under VU 13 + 15 17 19 21 - each pass's
+   A+D state kicked as a packet of its own, then the vertices as an E4R_STRIP7 record (kind 8, vs_strip7's maths); the
+   triangles by the input ADC (XYZ w bit 15), the box test by the vertex shader. Other shapes: the translation */
+static uint64_t sc_st[4];                          /* calls, fallbacks, vertices, triangles */
+static int pcbec_rec(NfxVu *restrict v, uint8_t *restrict d, u32 pc, NfxKick kick)
+{
+    (void)v;
+    if (pc != 0) return -1;
+    {
+        static int ok = -1;
+        if (ok < 0) { ok = ff12_gpu_strip7_ok(); LOG("SV8: --sv8 2: unit cbec (strips drawn twice) as records, the vertex shader %s\n", ok ? "ready" : "NOT available (the program)"); }
+        if (!ok) return -1;
+    }
+    const u32 top = rt_vu1_top & 0x3FFu;
+    const u32 n = nv_m(d, top)[0] & 0xFFFFu;
+    const u32 *h = nv_m(d, 13), *st = nv_m(d, 22);
+    if ((h[0] & 0xFFFFu) != 4 || ((h[1] >> 26) & 3) != 0 || ((h[1] >> 28) & 15) != 1 || (h[2] & 15) != 0xE ||
+        !((st[1] >> 14) & 1) || ((st[1] >> 26) & 3) != 0 || ((st[1] >> 28) & 15) != 3 || (st[2] & 0xFFFu) != 0x412) { sc_st[1]++; return -1; }
+    const uint64_t prim = (st[1] >> 15) & 0x7FFu;
+    if ((prim & 7) != 4 || (prim & 0x120) || n < 3 || n > P7G_MAXV || top + 7 + 3 * n > 0x400 || top + 254 > 0x400) { sc_st[1]++; return -1; }
+    uint16_t ix[3 * P7G_MAXV];
+    u32 ni = 0;
+    const u32 *xw = nv_m(d, top + 9) + 3;          /* (vertex 0's XYZ w; 12 words a vertex) */
+    for (u32 i = 2; i < n; i++)
+        if (!(xw[12 * i] & 0x8000u)) { ix[ni] = (uint16_t)(i - 2); ix[ni + 1] = (uint16_t)(i - 1); ix[ni + 2] = (uint16_t)i; ni += 3; }
+    float cs[2][4];
+    for (int l = 0; l < 4; l++) { cs[0][l] = (float)(int32_t)nv_m(d, 2)[l]; cs[1][l] = (float)(int32_t)nv_m(d, 3)[l]; }
+    memcpy(nv_m(d, 24), cs[0], 16);                /* (the program's ITOF0 copies) */
+    memcpy(nv_m(d, 25), cs[1], 16);
+    for (int ps = 0; ps < 2; ps++) {
+        u32 *k = nv_m(d, ps ? top + 249 : top + 1);    /* (the pass's header where the program puts it) */
+        memcpy(k, h, 16); k[0] |= 0x8000u;
+        for (u32 r = 0; r < 4; r++) memcpy(nv_m(d, (ps ? top + 249 : top + 1) + 1 + r), nv_m(d, 14 + 2 * r + (u32)ps), 16);
+        kick(ps ? top + 249 : top + 1);
+        if (ff12_b2_live) ff12_b2_native_other(prim);
+        if (!ni) continue;
+        const u32 vb = E4R_S7_VB * n, ib = (2 * ni + 15) & ~15u;
+        const u32 nb = (u32)(sizeof(E4RHdr) + sizeof(E4RItem) + sizeof(E4RStrip7)) + vb + ib;
+        uint8_t *b = ff12_to_e4_begin(nb);
+        E4RHdr *hd = (E4RHdr *)(void *)b;
+        hd->nb = nb; hd->nitem = 1; hd->gsp = ff12_gsp_src; hd->pad = 0;
+        E4RItem *it = (E4RItem *)(hd + 1);
+        it->type = E4R_STRIP7; it->n = (uint16_t)n; it->prim = (uint32_t)prim; it->adc = ni; it->pad = 0;
+        E4RStrip7 *c = (E4RStrip7 *)(it + 1);
+        for (int r = 0; r < 4; r++) for (int l = 0; l < 4; l++) c->m[4 * r + l] = nv_c(nv_m(d, 9 + (u32)r)[l]);
+        for (int l = 0; l < 4; l++) c->cs[l] = cs[ps][l];
+        c->par[0] = nv_c(nv_m(d, 4 + (u32)ps)[0]); c->par[1] = nv_c(nv_m(d, 4 + (u32)ps)[1]); c->par[2] = c->par[3] = 0.0f;
+        for (int l = 0; l < 3; l++) c->box[l] = nv_c(nv_m(d, 8)[l]);
+        c->box[3] = 0.0f;
+        c->ext[0] = c->ext[1] = 0.0f; c->ext[2] = c->ext[3] = 1.0f;   /* (all of the texture) */
+    c->bb[0] = c->bb[1] = -1e30f; c->bb[2] = c->bb[3] = 1e30f;   /* (not known) */
+        uint8_t *o = (uint8_t *)(c + 1);
+        memcpy(o, nv_m(d, top + 7), vb);
+        memcpy(o + vb, ix, 2 * ni);
+        if (ib > 2 * ni) memset(o + vb + 2 * ni, 0, ib - 2 * ni);
+        ff12_to_e4_end();
+    }
+    sc_st[0]++; sc_st[2] += n; sc_st[3] += ni / 3;
+    {
+        static uint64_t lf;
+        if (hle_frame >= lf + 600) {
+            lf = hle_frame;
+            LOG("SV8 f%llu: --sv8 2 unit cbec as records: calls %llu (vertices %llu, triangles %llu a pass); the program: %llu\n",
+                (unsigned long long)hle_frame, (unsigned long long)sc_st[0], (unsigned long long)sc_st[2], (unsigned long long)sc_st[3],
+                (unsigned long long)sc_st[1]);
+        }
+    }
+    return 0xd2;
+}
+/* --sv8 4 (lane SV8, 2026-11-29): unit f42f (particle strips) as E4R_STRIPT records - the program not run, its outputs
+   made here: the set-up and the particles as --sv8 1 (pf42_part, the R sequence replayed exactly), then each strip
+   vertex as pf42_vtx makes it (the same arithmetic: transform 14-17, DIV, the screen-position ST, FTOI4 / FTOI0, the
+   box test's ADC with 1.w for it and the next two), written as the GS-path record of the vertex the packet would give
+   (X Y 12.4, Z, the FOG byte, RGBA, S T Q): the GS side batches them as the program's strips (its key joins, texel
+   boxes, the self-sampling classes all as before). The whole call is one strip (the packet breaks re-send the last two:
+   the same triangles); an item every P8_MAXV vertices re-sends the last two too. The same triangles as the program's
+   packets (host frames: identical expected) */
+static int pf42_rec2(NfxVu *restrict v, uint8_t *restrict d, u32 pc, NfxKick kick)
+{
+    if (pc != 0) return -1;
+    const u32 *h = nv_m(d, 18), *st = nv_m(d, 21);
+    const u32 np = nv_ilw(d, 0, 0), nr = nv_ilw(d, 24, 0);
+    if ((h[0] & 0xFFFFu) != 2 || ((h[1] >> 26) & 3) != 0 || ((h[1] >> 28) & 15) != 1 || (h[2] & 15) != 0xE ||
+        !((st[1] >> 14) & 1) || ((st[1] >> 26) & 3) != 0 || ((st[1] >> 28) & 15) != 3 || (st[2] & 0xFFFu) != 0x412 ||
+        (int16_t)np <= 0 || np > P8_MAXP || nr < 1 || nr > P8_MAXR || np * nr > P8_MAXT) { s8_st[1]++; return -1; }
+    const uint64_t prim = (st[1] >> 15) & 0x7FFu;
+    if ((prim & 7) != 4) { s8_st[1]++; return -1; }
+    u32 *vi = v->vi;
+    for (int i = 1; i < 32; i++) memset(v->vf[i], 0, 16);
+    memset(v->mlast, 0, 16);
+    v->mmask = NXYZW;
+    v->mset = 1;
+    for (int i = 1; i < 16; i++) vi[i] = 0;
+    nv_lq(v, 6, NXYZW, d, 8);
+    nv_lq(v, 7, NXYZW, d, 3);
+    nv_lq(v, 8, NXYZW, d, 4);
+    nv_fmac(v, NV_MUL, 8, 8, 8, 1, NX);
+    for (int k = 0; k < 4; k++) { memcpy(nv_m(d, 0x39b + (u32)k), nv_m(d, 18 + (u32)k), 16); memcpy(nv_m(d, 0x3cd + (u32)k), nv_m(d, 18 + (u32)k), 16); }
+    const u32 t23[4] = {0x1a, 0x1a + nr, 0x1a + nr + nv_ilw(d, 24, 1), 0x1a + nr + nv_ilw(d, 24, 1) + nv_ilw(d, 24, 2)};
+    for (int l = 0; l < 4; l++) nv_isw(d, 23, l, t23[l]);
+    nv_lq(v, 31, NXYZW, d, 6);
+    nv_itof(v, 31, 31, 0, NXYZW);
+    v->ireg = 0x3B808080u;
+    nv_fmac(v, NV_MUL, 31, 31, NV_I, -1, NXYZW);
+    nv_sq(v, 31, NXYZW, d, 6);
+    nv_lq(v, 25, NX, d, 2);
+    nv_rinit(v, v->vf[25][0]);
+    nv_lq(v, 5, NXYZ, d, 7);
+    nv_lq(v, 4, NX | NZ, d, 9);
+    {   /* the header's state as a packet of its own (EOP) */
+        u32 *k = nv_m(d, 0x39b);
+        k[0] |= 0x8000u;
+        kick(0x39b);
+        k[0] &= ~0x8000u;
+    }
+    if (ff12_b2_live) ff12_b2_native_other(prim);
+    const u32 *m6 = nv_m(d, 6), w1 = nv_m(d, 1)[3];
+    float M[4][4];
+    for (int j = 0; j < 4; j++) for (int l = 0; l < 4; l++) M[j][l] = nv_c(nv_m(d, 14u + (u32)j)[l]);
+    const float c7x = nv_c(v->vf[7][0]), c7y = nv_c(v->vf[7][1]), c7w = nv_c(v->vf[7][3]);
+    const float b6[3] = {nv_c(v->vf[6][0]), nv_c(v->vf[6][1]), nv_c(v->vf[6][2])};
+    const u32 tot = np * nr;
+    static E4RVtxT ov[P8_MAXT];
+    u32 vi4 = 0, any = 0, g = 0;
+    for (u32 j = 0; j < np; j++) {
+        pf42_part(v, d);
+        float c24[3];
+        for (int l = 0; l < 3; l++) c24[l] = nv_c(v->vf[24][l]);
+        const float w31 = nv_c(m6[3]) * nv_c(v->vf[5][3]);
+        for (u32 k = 0; k < nr; k++, g++) {
+            const u32 *row = nv_m(d, t23[0] + k);
+            const u32 *P = nv_m(d, (row[0] + t23[1]) & 0xFFFFu), *C = nv_m(d, (row[1] + t23[2]) & 0xFFFFu), *K = nv_m(d, (row[2] + t23[3]) & 0xFFFFu);
+            float p25[3];
+            for (int l = 0; l < 3; l++) p25[l] = nv_c(P[l]) + c24[l];
+            float c26[4];
+            for (int l = 0; l < 3; l++) c26[l] = nv_c(C[l]) * nv_c(m6[l]);
+            c26[3] = nv_c(C[3]) * w31;
+            float t[4];
+            for (int l = 0; l < 4; l++) {
+                float a = M[0][l] * p25[0];
+                a = a + M[1][l] * p25[1];
+                a = a + M[2][l] * p25[2];
+                t[l] = a + M[3][l];
+            }
+            nv_div(v, 0x3F800000u, nv_fb(t[3]));
+            const float q = nv_uf(v->q);
+            float sx = t[0] * q - c7x, sy = t[1] * q - c7y;
+            sx = sx * nv_uf(0x3B000000u); sy = sy * nv_uf(0x3B000000u);
+            const float k28x = nv_c(K[0]) * c7w, k28y = nv_c(K[1]) * c7w;
+            sx = sx - k28x; sy = sy + k28y;
+            float p[3];
+            for (int l = 0; l < 3; l++) p[l] = t[l] * q;
+            sx = sx * q; sy = sy * q;
+            const float sz = (0.0f + 1.0f) * q;
+            u32 w = row[3];
+            if (vi4 != 0) { w = w1; vi4--; }
+            u32 me2 = 0, me3 = 0;
+            for (int l = 0; l < 3; l++) {
+                me2 |= (nv_fb(0.0f - p[l]) >> 31) << (7 - l);
+                me3 |= (nv_fb(p[l] - b6[l]) >> 31) << (7 - l);
+            }
+            if ((0xe0u & me2 & me3) != 0xe0u) { vi4 = 2; w = w1; }
+            const u32 x = nv_ftoi1(nv_fb(p[0]), 4), y = nv_ftoi1(nv_fb(p[1]), 4), z = nv_ftoi1(nv_fb(p[2]), 4);
+            u32 cb[4];
+            for (int l = 0; l < 4; l++) cb[l] = nv_ftoi1(vu0_mini(vu0_max(nv_fb(c26[l]), 0u), 0x437F0000u), 0);
+            E4RVtxT *o = &ov[g];
+            const u32 adc = (w >> 15) & 1;
+            any |= adc;
+            o->xy = (x & 0xFFFF) | (y & 0xFFFF) << 16;
+            o->z = (z >> 4) & 0xFFFFFF;
+            o->fl = adc | 2 | ((w >> 4) & 0xFF) << 8;
+            o->rgba = (cb[0] & 255) | (cb[1] & 255) << 8 | (cb[2] & 255) << 16 | (cb[3] & 255) << 24;
+            o->s = sx; o->t = sy; o->q = sz; o->pad = 0;
+        }
+    }
+    for (u32 s = 0; s < tot; ) {
+        const u32 g0 = s ? s - 2 : 0;
+        u32 e = g0 + P8_MAXV;
+        if (e > tot) e = tot;
+        const u32 n = e - g0;
+        s = e;
+        const u32 nb = (u32)(sizeof(E4RHdr) + sizeof(E4RItem)) + (u32)sizeof(E4RVtxT) * n;
+        uint8_t *b = ff12_to_e4_begin(nb);
+        E4RHdr *hd = (E4RHdr *)(void *)b;
+        hd->nb = nb; hd->nitem = 1; hd->gsp = ff12_gsp_src; hd->pad = 0;
+        E4RItem *it = (E4RItem *)(hd + 1);
+        it->type = E4R_STRIPT; it->n = (uint16_t)n; it->prim = (uint32_t)prim; it->adc = any; it->pad = ov[e - 1].rgba;
+        memcpy(it + 1, &ov[g0], sizeof(E4RVtxT) * n);
+        ff12_to_e4_end();
+        s8_st[2] += n; s8_st[4] += nb; s8_st[5]++;
+    }
+    s8_st[0]++;
+    {
+        static uint64_t lf;
+        if (hle_frame >= lf + 600) {
+            lf = hle_frame;
+            LOG("SV8 f%llu: --sv8 4 particle strips as STRIPT records: calls %llu (records %llu, vertices %llu, bytes %llu); the program: %llu\n",
+                (unsigned long long)hle_frame, (unsigned long long)s8_st[0], (unsigned long long)s8_st[5], (unsigned long long)s8_st[2],
+                (unsigned long long)s8_st[4], (unsigned long long)s8_st[1]);
+        }
+    }
+    return 0x11d;
+}
+/* --sv8 8 (lane SV8, 2026-11-29): unit cbec3854 (strips drawn twice) as E4R_STRIPT records - the program not run, its two
+   passes' vertices made here as it makes them (transform VU 9-12 as its MULA / MADDA chain, 1 / w, S T Q (+ the pass's
+   offset VU 4 / VU 5 in S T) times 1 / w, XYZ times 1 / w by FTOI4, RGBA times the pass's ITOF0 scale VU 2 / VU 3 MINI
+   255 MAX 0 by FTOI0, the box test VU 8: outside -> 1.w for it and the next two) and handed over as the GS-path vertices
+   the packets would give, each pass after its A+D state (kicked alone); other shapes: the translation */
+static int pcbec_rec2(NfxVu *restrict v, uint8_t *restrict d, u32 pc, NfxKick kick)
+{
+    (void)v;
+    if (pc != 0) return -1;
+    const u32 top = rt_vu1_top & 0x3FFu;
+    const u32 n = nv_m(d, top)[0] & 0xFFFFu;
+    const u32 *h = nv_m(d, 13), *st = nv_m(d, 22);
+    if ((h[0] & 0xFFFFu) != 4 || ((h[1] >> 26) & 3) != 0 || ((h[1] >> 28) & 15) != 1 || (h[2] & 15) != 0xE ||
+        !((st[1] >> 14) & 1) || ((st[1] >> 26) & 3) != 0 || ((st[1] >> 28) & 15) != 3 || (st[2] & 0xFFFu) != 0x412) { sc_st[1]++; return -1; }
+    const uint64_t prim = (st[1] >> 15) & 0x7FFu;
+    if ((prim & 7) != 4 || n < 1 || n > P8_MAXV || top + 7 + 3 * n > 0x400 || top + 254 > 0x400) { sc_st[1]++; return -1; }
+    float cs[2][4];
+    for (int l = 0; l < 4; l++) { cs[0][l] = (float)(int32_t)nv_m(d, 2)[l]; cs[1][l] = (float)(int32_t)nv_m(d, 3)[l]; }
+    memcpy(nv_m(d, 24), cs[0], 16);
+    memcpy(nv_m(d, 25), cs[1], 16);
+    float M[4][4];
+    for (int j = 0; j < 4; j++) for (int l = 0; l < 4; l++) M[j][l] = nv_c(nv_m(d, 9u + (u32)j)[l]);
+    const float bx[3] = {nv_c(nv_m(d, 8)[0]), nv_c(nv_m(d, 8)[1]), nv_c(nv_m(d, 8)[2])};
+    const float of[2][2] = {{nv_c(nv_m(d, 4)[0]), nv_c(nv_m(d, 4)[1])}, {nv_c(nv_m(d, 5)[0]), nv_c(nv_m(d, 5)[1])}};
+    float csc[2][4];
+    for (int ps = 0; ps < 2; ps++) for (int l = 0; l < 4; l++) csc[ps][l] = nv_c(nv_fb(cs[ps][l]));
+    const u32 w1 = nv_m(d, 1)[3];
+    static E4RVtxT ov[2][P8_MAXV];
+    u32 vi4 = 0, any = 0;
+    for (u32 i = 0; i < n; i++) {
+        const u32 *S = nv_m(d, top + 7 + 3 * i), *C = S + 4, *X = S + 8;
+        const float x = nv_c(X[0]), y = nv_c(X[1]), z = nv_c(X[2]);
+        float t[4];
+        for (int l = 0; l < 4; l++) {
+            float a = M[0][l] * x;
+            a = a + M[1][l] * y;
+            a = a + M[2][l] * z;
+            t[l] = a + M[3][l] * 1.0f;
+        }
+        const float q = (nv_fb(t[3]) & 0x7FFFFFFFu) == 0 ? nv_uf((nv_fb(t[3]) & 0x80000000u) | 0x7F7FFFFFu) : 1.0f / t[3];
+        float p[3];
+        for (int l = 0; l < 3; l++) p[l] = t[l] * q;
+        u32 w = X[3];
+        if (vi4 != 0) { w = w1; vi4--; }
+        u32 me2 = 0, me3 = 0;
+        for (int l = 0; l < 3; l++) {
+            me2 |= (nv_fb(0.0f - p[l]) >> 31) << (7 - l);
+            me3 |= (nv_fb(p[l] - bx[l]) >> 31) << (7 - l);
+        }
+        if ((0xe0u & me2 & me3) != 0xe0u) { vi4 = 2; w = w1; }
+        const u32 xi = nv_ftoi1(nv_fb(p[0]), 4), yi = nv_ftoi1(nv_fb(p[1]), 4), zi = nv_ftoi1(nv_fb(p[2]), 4);
+        const u32 adc = (w >> 15) & 1;
+        any |= adc;
+        for (int ps = 0; ps < 2; ps++) {
+            u32 cb[4];
+            for (int l = 0; l < 4; l++) cb[l] = nv_ftoi1(vu0_max(vu0_mini(nv_fb(nv_c(C[l]) * csc[ps][l]), 0x437F0000u), 0u), 0);
+            E4RVtxT *o = &ov[ps][i];
+            o->xy = (xi & 0xFFFF) | (yi & 0xFFFF) << 16;
+            o->z = (zi >> 4) & 0xFFFFFF;
+            o->fl = adc | 2 | ((w >> 4) & 0xFF) << 8;
+            o->rgba = (cb[0] & 255) | (cb[1] & 255) << 8 | (cb[2] & 255) << 16 | (cb[3] & 255) << 24;
+            o->s = (nv_c(S[0]) + of[ps][0]) * q; o->t = (nv_c(S[1]) + of[ps][1]) * q; o->q = nv_c(S[2]) * q; o->pad = 0;
+        }
+    }
+    for (int ps = 0; ps < 2; ps++) {
+        u32 *k = nv_m(d, ps ? top + 249 : top + 1);
+        memcpy(k, h, 16); k[0] |= 0x8000u;
+        for (u32 r = 0; r < 4; r++) memcpy(nv_m(d, (ps ? top + 249 : top + 1) + 1 + r), nv_m(d, 14 + 2 * r + (u32)ps), 16);
+        kick(ps ? top + 249 : top + 1);
+        if (ff12_b2_live) ff12_b2_native_other(prim);
+        const u32 nb = (u32)(sizeof(E4RHdr) + sizeof(E4RItem)) + (u32)sizeof(E4RVtxT) * n;
+        uint8_t *b = ff12_to_e4_begin(nb);
+        E4RHdr *hd = (E4RHdr *)(void *)b;
+        hd->nb = nb; hd->nitem = 1; hd->gsp = ff12_gsp_src; hd->pad = 0;
+        E4RItem *it = (E4RItem *)(hd + 1);
+        it->type = E4R_STRIPT; it->n = (uint16_t)n; it->prim = (uint32_t)prim; it->adc = any; it->pad = ov[ps][n - 1].rgba;
+        memcpy(it + 1, ov[ps], sizeof(E4RVtxT) * n);
+        ff12_to_e4_end();
+    }
+    sc_st[0]++; sc_st[2] += n;
+    {
+        static uint64_t lf;
+        if (hle_frame >= lf + 600) {
+            lf = hle_frame;
+            LOG("SV8 f%llu: --sv8 8 unit cbec as STRIPT records: calls %llu (vertices %llu a pass); the program: %llu\n",
+                (unsigned long long)hle_frame, (unsigned long long)sc_st[0], (unsigned long long)sc_st[2], (unsigned long long)sc_st[1]);
+        }
+    }
+    return 0xd2;
+}
+static int nfx_sv8_own;                            /* (nfx_init: bit 32 is on for --sv8 only - other calls: the translation) */
 static int pf42_run(NfxVu *restrict v, uint8_t *restrict d, u32 pc, NfxKick kick)
 {
     u32 *vi = v->vi, mo;
     if (pc != 0) return -1;
+#ifndef HLE_VITA
+    pf42_cen(d);
+#endif
+    if (ff12_sv8 & 4) { int r = pf42_rec2(v, d, pc, kick); if (r >= 0 || nfx_sv8_own) return r; }   /* (--sv8 4) */
+    else if (ff12_sv8 & 1) { int r = pf42_rec(v, d, pc, kick); if (r >= 0 || nfx_sv8_own) return r; }   /* (--sv8 1) */
     for (int i = 1; i < 32; i++) memset(v->vf[i], 0, 16);
     memset(v->mlast, 0, 16);
     v->mmask = NXYZW;
@@ -4286,6 +4823,7 @@ static void nfx_init(void)
 #endif
     nfx_mode = ff12_nfx_opt >= 0 ? ff12_nfx_opt : e ? atoi(e) : FF12_DEF_NFX;
     if ((ff12_b16v & 3) || ff12_sv7) nfx_mode |= 8;              /* (--b16v 1: unit 7429 natively, the float-local loop) */
+    if ((ff12_sv8 & 5) && !(nfx_mode & 32)) { nfx_mode |= 32; nfx_sv8_own = 1; }   /* (--sv8 1: unit f42f's records; other calls translated) */
     if (nfx_mode) {
         LOG("NFX: native effect VU1 programs (--nfx %d%s):", nfx_mode, nfx_chk ? ", checked against the translation" : "");
         for (int k = 0; k < NPROGS; k++) if (nfx_mode & progs[k].bit) LOG(" [%s]", progs[k].what);
@@ -4418,6 +4956,40 @@ FF12_HOT int ff12_nfx_run(R5900Ctx *c, uint64_t unit, uint64_t img, uint32_t add
         }
     }
 #endif
+#ifndef HLE_VITA
+    if (unit == 0xcbec3854be3b506dull && getenv("FF12_CBCEN")) {   /* host debug FF12_CBCEN=1 (lane SV8): unit cbec's call shapes */
+        static struct { u32 h[44]; uint64_t n; } sh[64];
+        static int nsh;
+        static uint64_t calls, verts, adcin, lf;
+        const u32 top = rt_vu1_top & 0x3FFu, n = nv_m(data, top)[0] & 0xFFFFu;
+        calls++; verts += n;
+        for (u32 i = 0; i < n; i++) if (nv_m(data, top + 7 + 3 * i + 2)[3] & 0x8000u) adcin++;
+        u32 h[44];
+        for (int k = 0; k < 11; k++) memcpy(h + 4 * k, nv_m(data, 13 + (u32)k), 16);
+        int s = 0;
+        while (s < nsh && memcmp(sh[s].h, h, sizeof h)) s++;
+        if (s == nsh && nsh < 64) {
+            memcpy(sh[s].h, h, sizeof h); sh[s].n = 0; nsh++;
+            LOG("CBCEN f%llu shape %d: n %u top %03x 1.w %08x addr %x; 13-23:", (unsigned long long)hle_frame, s, n, top, nv_m(data, 1)[3], addr);
+            for (int k = 0; k < 44; k++) LOG("%s%08x", (k & 3) ? " " : " | ", h[k]);
+            LOG("\n");
+        }
+        if (s < nsh) sh[s].n++;
+        if (hle_frame >= lf + 1500) {
+            lf = hle_frame;
+            LOG("CBCEN f%llu calls %llu vertices %llu input-ADC %llu; shapes:", (unsigned long long)hle_frame, (unsigned long long)calls,
+                (unsigned long long)verts, (unsigned long long)adcin);
+            for (int k = 0; k < nsh; k++) LOG(" %d:%llu", k, (unsigned long long)sh[k].n);
+            LOG("\n");
+        }
+    }
+#endif
+    if (unit == 0xcbec3854be3b506dull && (ff12_sv8 & 10)) {   /* --sv8 2: unit cbec as records (else the translation) */
+        NfxVu fv;
+        nv_load(&fv, nfx_regs(c));
+        int tpc = (ff12_sv8 & 8) ? pcbec_rec2(&fv, data, addr >> 3, kick) : pcbec_rec(&fv, data, addr >> 3, kick);
+        if (tpc >= 0) { nv_store(&fv, nfx_regs(c), (u32)tpc); return 1; }
+    }
     if (unit == 0x76c395f2f1bf784bull && ff12_wgpu_want() && !(ff12_v1rec_opt > 0 && (ff12_v1rec_opt & 1))) {   /* --wgpu
                                                       (ff12_nwater.c): the water surface's waves on the GPU */
         NfxVu fv;
@@ -4779,8 +5351,207 @@ static const struct { uint64_t unit; int bit; } v1rec_units[] = {
     {0x76c395f2f1bf784bull, 1},                    /* the water surface (height grid, samples the frame copy) */
     {0xbda66cf833a25987ull, 2},                    /* the water's ripple ribbons */
 };
+/* --sv8 16 (lane SV8, 2026-11-29; near-exact): the GIF packets a chosen translated VU1 unit kicks (16: 66fa02c6, the
+   trail generator; 32: f42f; 64: cbec) taken on the VIF1 side into one E4 record a packet - its A+D writes as AD items,
+   its triangle strips / lists / fans (PACKED ST RGBAQ XYZF2 XYZ2) as STRIP7 items of window-space vertices (X Y / 16, Z,
+   W 1 by an identity transform; the triangles by ADC and the strip restarts at PRE), with their texel and pixel boxes:
+   the GS side copies them into a kind-8 batch (no GS vertices made). The program itself runs as before. Other packet
+   shapes: sent as they are */
+extern int ff12_sv8;
+static int s8k_cur;
+static uint64_t s8k_st[6];                         /* packets taken, refused, vertices, triangles, items, bytes */
+static uint8_t s8k_buf[24u << 10] __attribute__((aligned(16)));
+static uint16_t s8k_ix[3 * 512];
+static int s8k_kick(const uint8_t *data, uint32_t qw)
+{
+    /* pass 1: the shape */
+    uint32_t q = qw & 0x3FF, nq = 0, nvt = 0, nad = 0;
+    uint64_t prim = 0;
+    int have_prim = 0, eop = 0;
+    while (!eop) {
+        if (nq >= 0x400) return 0;
+        const uint32_t *t = (const uint32_t *)(data + 16 * ((q + nq) & 0x3FF));
+        const uint32_t nloop = t[0] & 0x7FFF, nreg0 = (t[1] >> 28) & 15, flg = (t[1] >> 26) & 3;
+        const uint32_t nreg = nreg0 ? nreg0 : 16;
+        const uint64_t regs = (uint64_t)t[2] | ((uint64_t)t[3] << 32);
+        eop = (t[0] >> 15) & 1;
+        if (flg != 0) return 0;
+        if ((t[1] >> 14) & 1) { prim = (t[1] >> 15) & 0x7FF; have_prim = 1; }
+        nq++;
+        if (nreg == 1 && (regs & 15) == 0xE) {
+            for (uint32_t i = 0; i < nloop; i++) {
+                const uint32_t *w = (const uint32_t *)(data + 16 * ((q + nq + i) & 0x3FF));
+                if ((w[2] & 0xFF) == 0x00 || (w[2] & 0xFF) >= 0x50) return 0;   /* (PRIM writes, transfers: not taken) */
+            }
+            nad += nloop; nq += nloop;
+            continue;
+        }
+        int nx = 0;
+        for (uint32_t j = 0; j < nreg; j++) {
+            const uint32_t r = (uint32_t)(regs >> (4 * j)) & 15;
+            if (r == 4 || r == 5) nx++;
+            else if (r != 1 && r != 2 && r != 6 && r != 0xF) return 0;   /* (6: TEX0_1 in the vertex data, 66fa's quads) */
+        }
+        if (nx && (!have_prim || ((prim & 7) != 3 && (prim & 7) != 4 && (prim & 7) != 5) || (prim & 0x120))) return 0;
+        nvt += nloop * (uint32_t)nx;
+        nq += nloop * nreg;
+    }
+    if (!nvt || nvt > 1024) return 0;
+    {
+        static int ok = -1;
+        if (ok < 0) { ok = ff12_gpu_strip7_ok(); LOG("SV8: --sv8 16/32/64: kicked packets as kind-8 records, the vertex shader %s\n", ok ? "ready" : "NOT available (the packets)"); }
+        if (!ok) return 0;
+    }
+    if (nq > 0x400) return 0;
+    /* pass 2: the record */
+    uint8_t *b = s8k_buf;
+    E4RHdr *hd = (E4RHdr *)(void *)b;
+    uint32_t o = sizeof *hd, nit = 0;
+    E4RItem *cur = NULL;                           /* (the open strip item) */
+    E4RStrip7 *cc = NULL;
+    float *vo = NULL;
+    uint32_t nv = 0, ni = 0, sn = 0;               /* (the item's vertices, indices; vertices since the strip began) */
+    float s = 0, tt = 0, qq = 1.0f;
+    uint32_t rgba = 0;
+    float s0 = 1e30f, t0 = 1e30f, s1 = -1e30f, t1 = -1e30f, x0 = 1e30f, y0 = 1e30f, x1 = -1e30f, y1 = -1e30f;
+    uint64_t iprim = 0, ltex = ~0ull;
+    uint32_t s8k_rs = 0;                           /* (vertices to re-send at the next item's start) */
+    float lastv[2][12];
+#define S8K_FLUSH() do { if (nit) { hd->nb = o; hd->nitem = nit; hd->gsp = ff12_gsp_src; hd->pad = 0; \
+        uint8_t *dst_ = ff12_to_e4_begin(o); memcpy(dst_, b, o); ff12_to_e4_end(); s8k_st[4] += nit; s8k_st[5] += o; \
+        o = sizeof *hd; nit = 0; } } while (0)
+#define S8K_CLOSE() do { if (cur) { \
+        cc->ext[0] = s0; cc->ext[1] = t0; cc->ext[2] = s1; cc->ext[3] = t1; cc->bb[0] = x0; cc->bb[1] = y0; cc->bb[2] = x1; cc->bb[3] = y1; \
+        cur->n = (uint16_t)nv; cur->adc = ni; \
+        uint32_t ib = (2 * ni + 15) & ~15u; memcpy(b + o + 48u * nv, s8k_ix, 2 * ni); if (ib > 2 * ni) memset(b + o + 48u * nv + 2 * ni, 0, ib - 2 * ni); \
+        o += 48u * nv + ib; s8k_st[3] += ni / 3; \
+        if (!ni) { o -= 48u * nv + ib + (uint32_t)(sizeof(E4RItem) + sizeof(E4RStrip7)); nit--; } \
+        cur = NULL; if (o > (8u << 10)) S8K_FLUSH(); } } while (0)
+    eop = 0;
+    uint32_t k = 0;
+    while (!eop) {
+        const uint32_t *t = (const uint32_t *)(data + 16 * ((q + k) & 0x3FF));
+        const uint32_t nloop = t[0] & 0x7FFF, nreg0 = (t[1] >> 28) & 15, nreg = nreg0 ? nreg0 : 16;
+        const uint64_t regs = (uint64_t)t[2] | ((uint64_t)t[3] << 32);
+        eop = (t[0] >> 15) & 1;
+        const int pre = (t[1] >> 14) & 1;
+        k++;
+        if (nreg == 1 && (regs & 15) == 0xE) {
+            if (!nloop) continue;
+            S8K_CLOSE();
+            E4RItem *it = (E4RItem *)(void *)(b + o);
+            uint64_t *ad = (uint64_t *)(it + 1);
+            for (uint32_t i = 0; i < nloop; i++) {
+                const uint32_t *w = (const uint32_t *)(data + 16 * ((q + k + i) & 0x3FF));
+                const uint64_t v = (uint64_t)w[0] | ((uint64_t)w[1] << 32), r = w[2] & 0xFF;
+                ad[2 * i] = r; ad[2 * i + 1] = v;
+                if (ff12_b2_live) ff12_b2_reg((int)r, v);
+            }
+            it->type = E4R_AD; it->n = (uint16_t)nloop; it->prim = 0; it->adc = 0; it->pad = 0;
+            o += (uint32_t)sizeof *it + 16 * nloop;
+            nit++;
+            k += nloop;
+            continue;
+        }
+        if (pre) {
+            const uint64_t np = (t[1] >> 15) & 0x7FF;
+            if (cur && np != iprim) S8K_CLOSE();
+            iprim = np; sn = 0; s8k_rs = 0;
+            if (ff12_b2_live) ff12_b2_native_other(np);
+        }
+        for (uint32_t i = 0; i < nloop; i++)
+            for (uint32_t j = 0; j < nreg; j++, k++) {
+                const uint32_t r = (uint32_t)(regs >> (4 * j)) & 15;
+                const uint32_t *w = (const uint32_t *)(data + 16 * ((q + k) & 0x3FF));
+                if (r == 2) { memcpy(&s, &w[0], 4); memcpy(&tt, &w[1], 4); memcpy(&qq, &w[2], 4); continue; }
+                if (r == 1) { rgba = (w[0] & 255) | (w[1] & 255) << 8 | (w[2] & 255) << 16 | (w[3] & 255) << 24; continue; }
+                if (r == 6) {                      /* (TEX0_1 in the data: an AD item when it changes; the strip goes on) */
+                    const uint64_t tv = (uint64_t)w[0] | ((uint64_t)w[1] << 32);
+                    if (tv == ltex) continue;
+                    ltex = tv;
+                    const uint32_t keep = sn;
+                    S8K_CLOSE();
+                    E4RItem *it = (E4RItem *)(void *)(b + o);
+                    uint64_t *ad = (uint64_t *)(it + 1);
+                    ad[0] = 6; ad[1] = tv;
+                    if (ff12_b2_live) ff12_b2_reg(6, tv);
+                    it->type = E4R_AD; it->n = 1; it->prim = 0; it->adc = 0; it->pad = 0;
+                    o += (uint32_t)sizeof *it + 16;
+                    nit++;
+                    s8k_rs = keep > 2 ? 2 : keep;  /* (the next item re-sends the strip's last two: the same triangles) */
+                    continue;
+                }
+                if (r != 4 && r != 5) continue;
+                if (!cur) {
+                    cur = (E4RItem *)(void *)(b + o);
+                    cur->type = E4R_STRIP7; cur->prim = (uint32_t)iprim; cur->pad = 0;
+                    cc = (E4RStrip7 *)(cur + 1);
+                    memset(cc, 0, sizeof *cc);
+                    cc->m[0] = 1.0f; cc->m[5] = 1.0f; cc->m[10] = 1.0f;
+                    cc->m[12] = 1.0f / 4096.0f; cc->m[13] = 1.0f / 4096.0f; cc->m[14] = 0.5f; cc->m[15] = 1.0f;
+                    for (int l = 0; l < 4; l++) cc->cs[l] = 1.0f;
+                    cc->box[0] = cc->box[1] = cc->box[2] = 1e30f;
+                    o += (uint32_t)(sizeof(E4RItem) + sizeof(E4RStrip7));
+                    vo = (float *)(void *)(b + o);
+                    nv = ni = 0;
+                    s0 = t0 = x0 = y0 = 1e30f; s1 = t1 = x1 = y1 = -1e30f;
+                    nit++;
+                    if (s8k_rs) {                  /* (the strip's last two, again: they make no triangle here) */
+                        memcpy(vo, lastv[2 - s8k_rs], 48u * s8k_rs);
+                        nv = sn = s8k_rs;
+                        s8k_rs = 0;
+                    }
+                }
+                const uint32_t X = w[0] & 0xFFFF, Y = w[1] & 0xFFFF, adc = (w[3] >> 15) & 1;
+                const uint32_t Z = r == 4 ? (w[2] >> 4) & 0xFFFFFF : w[2];
+                float *v = vo + 12 * nv;
+                v[0] = s; v[1] = tt; v[2] = qq; v[3] = 0.0f;
+                v[4] = (float)(rgba & 255); v[5] = (float)((rgba >> 8) & 255); v[6] = (float)((rgba >> 16) & 255); v[7] = (float)(rgba >> 24);
+                v[8] = (float)X * (1.0f / 16.0f); v[9] = (float)Y * (1.0f / 16.0f); v[10] = (float)Z; v[11] = 0.0f;
+                if (v[8] < x0) x0 = v[8];
+                if (v[8] > x1) x1 = v[8];
+                if (v[9] < y0) y0 = v[9];
+                if (v[9] > y1) y1 = v[9];
+                if (qq > 0.0f) {
+                    const float ss = s / qq, ts = tt / qq;
+                    if (ss < s0) s0 = ss;
+                    if (ss > s1) s1 = ss;
+                    if (ts < t0) t0 = ts;
+                    if (ts > t1) t1 = ts;
+                } else { s0 = t0 = 0.0f; s1 = t1 = 1.0f; }
+                const uint32_t ty = (uint32_t)iprim & 7;
+                sn++;
+                if (!adc) {
+                    if (ty == 4 && sn >= 3) { s8k_ix[ni] = (uint16_t)(nv - 2); s8k_ix[ni + 1] = (uint16_t)(nv - 1); s8k_ix[ni + 2] = (uint16_t)nv; ni += 3; }
+                    else if (ty == 3 && sn % 3 == 0) { s8k_ix[ni] = (uint16_t)(nv - 2); s8k_ix[ni + 1] = (uint16_t)(nv - 1); s8k_ix[ni + 2] = (uint16_t)nv; ni += 3; }
+                    else if (ty == 5 && sn >= 3) { s8k_ix[ni] = (uint16_t)(nv - (sn - 1)); s8k_ix[ni + 1] = (uint16_t)(nv - 1); s8k_ix[ni + 2] = (uint16_t)nv; ni += 3; }
+                }
+                memcpy(lastv[0], lastv[1], 48); memcpy(lastv[1], v, 48);
+                nv++;
+                if (nv >= 240) { s8k_rs = sn > 2 ? 2 : sn; S8K_CLOSE(); }   /* (an item's size: the next re-sends the last two) */
+            }
+    }
+    S8K_CLOSE();
+    S8K_FLUSH();
+#undef S8K_CLOSE
+#undef S8K_FLUSH
+    s8k_st[0]++; s8k_st[2] += nvt;
+    {
+        static uint64_t lf;
+        if (hle_frame >= lf + 600) {
+            lf = hle_frame;
+            LOG("SV8 f%llu: --sv8 16/32/64 packets as kind-8 records: %llu (vertices %llu, triangles %llu, items %llu, bytes %llu); refused %llu\n",
+                (unsigned long long)hle_frame, (unsigned long long)s8k_st[0], (unsigned long long)s8k_st[2], (unsigned long long)s8k_st[3],
+                (unsigned long long)s8k_st[4], (unsigned long long)s8k_st[5], (unsigned long long)s8k_st[1]);
+        }
+    }
+    return 1;
+}
 int ff12_v1rec_unit(uint64_t unit)
 {
+    s8k_cur = (unit == 0x66fa02c6e8e24dfdull && (ff12_sv8 & 16)) || (unit == 0xf42fc409326647a5ull && (ff12_sv8 & 32)) ||
+              (unit == 0xcbec3854be3b506dull && (ff12_sv8 & 64));   /* (--sv8 16/32/64: this call's packets as kind-8 records) */
+    if (s8k_cur) return 1;
     if (v1rec_mode < 0) {
         const char *e = getenv("FF12_V1REC");
         v1rec_mode = ff12_v1rec_opt >= 0 ? ff12_v1rec_opt : e ? atoi(e) : FF12_DEF_V1REC;
@@ -4793,6 +5564,27 @@ int ff12_v1rec_unit(uint64_t unit)
 }
 FF12_HOT int ff12_v1rec_kick(const uint8_t *data, uint32_t qw)
 {
+    if (s8k_cur) {
+        if (s8k_kick(data, qw)) return 1;
+        s8k_st[1]++;
+#ifndef HLE_VITA
+        static int nlog;                           /* (host: the first refused packets' tags) */
+        if (nlog < 6) {
+            nlog++;
+            LOG("SV8 refused packet f%llu at %03x:", (unsigned long long)hle_frame, qw & 0x3FF);
+            uint32_t qq = qw & 0x3FF;
+            for (int n = 0; n < 6 && qq < 0x400; n++) {
+                const uint32_t *t = (const uint32_t *)(data + 16 * qq);
+                uint32_t nl = t[0] & 0x7FFF, nr = (t[1] >> 28) & 15;
+                LOG(" [%08x %08x %08x %08x]", t[0], t[1], t[2], t[3]);
+                if ((t[0] >> 15) & 1) break;
+                qq += 1 + nl * (nr ? nr : 16);
+            }
+            LOG("\n");
+        }
+#endif
+        return 0;
+    }
     e4r_data = data;
     e4r_st_ok = 1;
     uint32_t nq;
@@ -4810,6 +5602,7 @@ FF12_HOT int ff12_v1rec_kick(const uint8_t *data, uint32_t qw)
 }
 void ff12_v1rec_end(void)
 {
+    if (s8k_cur) { s8k_cur = 0; return; }
     if (e4r_items) v1rec_st[2]++;
     e4r_flush();
     e4r_rgba = 0; e4r_s = e4r_t = 0.0f; e4r_q0 = 1.0f;

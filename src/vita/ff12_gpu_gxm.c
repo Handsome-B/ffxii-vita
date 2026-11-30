@@ -646,6 +646,7 @@ static int vfast_s7;
 static const BeS7Sub *dr_s7, *dr_s7sub;            /* (--sv7) draw_any's sub-draws; the one whose uniforms are written */
 static int dr_ns7;
 extern int ff12_sv7;                               /* (ff12_nfx.c: --sv7) */
+extern int ff12_sv8;                               /* (ff12_nfx.c: --sv8: vs_strip8 for both units' records) */
 static const uint16_t *wr_ix[BE_WSUB_MAX];         /* (W2a) each sub-draw's index list (before the draw: an arena wait
                                                       ends scenes) */
 static const BeLit *dr_l0, *dr_lk;                 /* its light: the draw's own, the run's being drawn */
@@ -1914,8 +1915,9 @@ int be_init(void)
         }
         LOG("GPU: water surface W2 vertex shader (--wg2 1) %s\n", vprog_w2 ? "ready" : "NOT available (kind 6 as before)");
     }
-    if (vprog_n && (ff12_sv7 & 1)) {               /* --sv7 1: optional (without it the program runs) */
-        vss_prog = hle_gxm_compile(vs_strip7_gxm, 0, "strip vertices SV7");
+    if (vprog_n && ((ff12_sv7 & 1) || (ff12_sv8 & 0x73))) {   /* --sv7 1 / --sv8 1: optional (without it the program runs) */
+        vss_prog = (ff12_sv8 & 0x73) ? hle_gxm_compile(vs_strip8_gxm, 0, "strip vertices SV8")
+                                  : hle_gxm_compile(vs_strip7_gxm, 0, "strip vertices SV7");
         SceGxmShaderPatcherId vss_id = vss_prog ? hle_gxm_register(vss_prog) : 0;
         if (vss_id) {
             SceGxmVertexAttribute as[3];
@@ -3134,6 +3136,26 @@ static int vb_get(const BeDraw *d, const void *v, size_t vbytes, const uint16_t 
 }
 static int fxfb_box(const BeDraw *d, const void *v, size_t vbytes, const uint16_t *idx, int n, float *db, float *sb)
 {
+    if (ff12_sv8 && dr_s7 && dr_ns7 > 0) {         /* (--sv8: a kind-8 batch - the boxes its records carry) */
+        int any = 0;
+        db[0] = db[1] = sb[0] = sb[1] = 1e9f; db[2] = db[3] = sb[2] = sb[3] = -1e9f;
+        for (int k = 0; k < dr_ns7; k++) {
+            const BeS7Sub *b = &dr_s7[k];
+            if (!b->ni) continue;
+            any = 1;
+            const float sx0 = b->ext[0] * d->tsize[0] + d->toff[0], sy0 = b->ext[1] * d->tsize[1] + d->toff[1];
+            const float sx1 = b->ext[2] * d->tsize[0] + d->toff[0], sy1 = b->ext[3] * d->tsize[1] + d->toff[1];
+            if (b->bb[0] < db[0]) db[0] = b->bb[0];
+            if (b->bb[1] < db[1]) db[1] = b->bb[1];
+            if (b->bb[2] > db[2]) db[2] = b->bb[2];
+            if (b->bb[3] > db[3]) db[3] = b->bb[3];
+            if (sx0 < sb[0]) sb[0] = sx0;
+            if (sy0 < sb[1]) sb[1] = sy0;
+            if (sx1 > sb[2]) sb[2] = sx1;
+            if (sy1 > sb[3]) sb[3] = sy1;
+        }
+        return any;
+    }
     if (ff12_bbvbox > 0) {
         if (!vb_get(d, v, vbytes, idx, n) || !vbm.sbok) return 0;
         memcpy(db, vbm.db, sizeof vbm.db); memcpy(sb, vbm.sb, sizeof vbm.sb);
@@ -3168,7 +3190,7 @@ static BeRt *fxfb_src(const BeDraw *d, const BeRt *r, const void *v, size_t vbyt
 {
     *drop = 0;
     if (ff12_gpu_fxfb <= 0) return NULL;
-    if (u || du2 || (placed != 0 && placed != 1) || !v || d->tex || d->pal || d->pidx || d->pal_rt || d->run || d->runu ||
+    if ((u && !(ff12_sv8 && dr_s7)) || du2 || (placed != 0 && placed != 1) || !v || d->tex || d->pal || d->pidx || d->pal_rt || d->run || d->runu ||
         d->nrun > 1 || !d->blend || d->zwrite || d->pass2 || d->date || d->shuf || d->dof || d->rv || d->atl) {
         cnt_fxfb[1]++; return NULL;
     }
@@ -3222,9 +3244,9 @@ static uint64_t cnt_tss[8];                        /* 0 class draws, 1 sampled t
 static BeRt *tss_src(const BeDraw *d, BeRt *r, const void *v, size_t vbytes, const uint16_t *idx, int n,
                      const BeNative *u, int placed)
 {
-    if (u || du2 || (placed != 0 && placed != 1) || !v || d->tex || d->pal || d->pidx || d->pal_rt || d->run || d->runu ||
-        d->nrun > 1 || d->pass2 || d->date || d->shuf || d->dof || d->rv || d->atl)
-        return NULL;
+    if ((u && !(ff12_sv8 && dr_s7)) || du2 || (placed != 0 && placed != 1) || !v || d->tex || d->pal || d->pidx || d->pal_rt ||
+        d->run || d->runu || d->nrun > 1 || d->pass2 || d->date || d->shuf || d->dof || d->rv || d->atl)
+        return NULL;                               /* (--sv8: kind-8 batches by their records' boxes, fxfb_box) */
     float db[4], sb[4];
     if (!fxfb_box(d, v, vbytes, idx, n, db, sb)) return NULL;
     if ((ff12_tsself & 4) && (db[0] >= (float)r->w || db[1] >= (float)r->h || db[2] <= 0.0f || db[3] <= 0.0f)) {
@@ -4433,6 +4455,25 @@ static void sc_track(const BeDraw *d, const BeRt *r, const void *v, size_t vbyte
     if (phase == 0) sc_smp_ok = 0;
     if (r != sc_of || sc_ep != sc_epoch) return;
     if (phase == 0 && d->tex_rt != r) return;
+    float b[4] = {1e9f, 1e9f, -1e9f, -1e9f};
+    if (ff12_sv8 && dr_s7 && dr_ns7 > 0) {         /* (--sv8: kind-8 sub-draws by the boxes their records carry -
+                                                      the S T sampled, the pixels drawn; unknown ones are all) */
+        for (int k = 0; k < dr_ns7; k++) {
+            const BeS7Sub *sb = &dr_s7[k];
+            if (!sb->ni) continue;
+            float x0, y0, x1, y1;
+            if (phase) { x0 = sb->bb[0]; y0 = sb->bb[1]; x1 = sb->bb[2]; y1 = sb->bb[3]; }
+            else {
+                x0 = sb->ext[0] * d->tsize[0] + d->toff[0]; y0 = sb->ext[1] * d->tsize[1] + d->toff[1];
+                x1 = sb->ext[2] * d->tsize[0] + d->toff[0]; y1 = sb->ext[3] * d->tsize[1] + d->toff[1];
+            }
+            if (x0 < b[0]) b[0] = x0;
+            if (y0 < b[1]) b[1] = y0;
+            if (x1 > b[2]) b[2] = x1;
+            if (y1 > b[3]) b[3] = y1;
+        }
+        goto boxed;
+    }
     int nv = idx ? (int)(vbytes / sizeof(Vtx)) : n;
     int gs = !u && !du2 && (placed == 0 || placed == 1) && v && nv > 0 && (!idx || vbytes % sizeof(Vtx) == 0);
     if (!gs) {
@@ -4440,7 +4481,6 @@ static void sc_track(const BeDraw *d, const BeRt *r, const void *v, size_t vbyte
         return;
     }
     const Vtx *q = (const Vtx *)v;
-    float b[4] = {1e9f, 1e9f, -1e9f, -1e9f};
     int fst = d->mode[2] > 0.5f;
     if (ff12_bbvbox > 0) {                         /* (--bbvbox: the boxes of this draw, made once) */
         (void)vb_get(d, v, vbytes, idx, n);
@@ -4461,6 +4501,7 @@ static void sc_track(const BeDraw *d, const BeRt *r, const void *v, size_t vbyte
         if (x > b[2]) b[2] = x;
         if (y > b[3]) b[3] = y;
     }
+boxed:
     if (phase == 0) {
         sc_smp[0] = b[0] - 2.0f; sc_smp[1] = b[1] - 2.0f; sc_smp[2] = b[2] + 2.0f; sc_smp[3] = b[3] + 2.0f;
         sc_smp_ok = 1;

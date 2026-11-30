@@ -888,6 +888,9 @@ void be_draw_strip7(const BeDraw *d, const BeNative *u, const void *v, int nv, c
                 o->c[l] = (uint8_t)c;
             }
             o->s = (r[0] + b->par[0]) * iw; o->t = (r[1] + b->par[1]) * iw; o->q = r[2] * iw; o->w = 1.0f;
+            if (b->par[2] != 0.0f || b->par[3] != 0.0f) {   /* (--sv8: unit f42f's ST from the screen position) */
+                o->s = (r[0] + b->par[0] + b->par[2] * sx) * iw; o->t = (r[1] + b->par[1] + b->par[3] * sy) * iw;
+            }
         }
         for (uint32_t t = 0; t + 2 < b->ni + 0u; t += 3) {
             const uint16_t *x = idx + b->i0 + t;

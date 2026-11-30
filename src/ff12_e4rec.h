@@ -46,7 +46,10 @@ typedef struct { BeNative u; BeWater w; uint16_t rows, cols; uint32_t pad[3]; } 
    vertices) for the GPU - the item's n = the call's vertices, adc = its triangle indices (u16, call-local), prim the strip
    tag's PRIM; then E4RStrip7 (the call's constants), the raw vertex block as VU memory holds it (3 qw a vertex: ST (S T,
    Q in the third word), RGBA floats, XYZ floats + the XYZF2 w word), then the indices (padded to 16 bytes) */
-typedef struct { float m[16], cs[4], par[4], box[4]; } E4RStrip7;   /* m: VF28-31 (4 columns), cs: VF27 (the colour scale,
+typedef struct { float m[16], cs[4], par[4], box[4], ext[4], bb[4]; } E4RStrip7;   /* ext (--sv8): the S T the drawn
+                                                      triangles sample, s0 t0 s1 t1 (0 0 1 1: all of the texture); bb: their
+                                                      window x0 y0 x1 y1 (-1e30 -1e30 1e30 1e30: not known) */
+   /* m: VF28-31 (4 columns), cs: VF27 (the colour scale,
                                                       ITOF0 of VU 2), par: VF26 x y (the ST offset), box: VU 8 x y z */
 #define E4R_S7_VB 48                               /* (bytes a raw vertex) */
 
