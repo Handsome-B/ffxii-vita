@@ -393,7 +393,11 @@
    bits 1 surface, 2 ripples; exact */
 #define FF12_DEF_V1REC        0
 /* --e4n N FF12_E4N (lane RIBE4 2026-12-01, ff12_nfx.c; effects rule, not exact): E4 soft shadows with at most N rings in the record build; 0 off */
+#ifdef HLE_VITA                    /* (Vita default 2026-12-01: g14 +1.7 pt 3/3, g13 +0.6, device shots indistinguishable, max 41 levels on shadow edges) */
+#define FF12_DEF_E4N          2
+#else
 #define FF12_DEF_E4N          0
+#endif
 /* --rib N FF12_RIB (lane RIBE4, ff12_nrib.c; effects rule): the fire ribbons' strip program as STRIPT records; 0 off */
 #define FF12_DEF_RIB          0
 #ifdef HLE_VITA
