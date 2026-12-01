@@ -8612,7 +8612,11 @@ static uint64_t ch0_t_rec, ch0_t_fl, ch0_n_rec, ch0_n_fl, ch0_n_sub, ch0_n_skip,
 static int chdirect(void);                         /* (CH1, below) */
 static int pf_cut(const Key *kp);
 static int crun_puff;                              /* (--puff, below: the kept runs are a puff run) */
+#ifdef HLE_VITA
+int ff12_puff = 1;   /* Vita default (lane PUFF 2026-12-01: g16 intro +4.3 pt 3/3; effects rule, user OK on the ice-pillar tint) */
+#else
 int ff12_puff;
+#endif
 static int crun_cut(const Key *kp)                 /* 1: the batch cut for kp's run (the caller goes on as after a flush) */
 {
     if (ff12_puff) { if (pf_cut(kp)) return 1; if (crun_puff) return 0; }   /* (--puff: a puff run's cut) */
