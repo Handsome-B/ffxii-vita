@@ -8477,7 +8477,7 @@ static void fog_setup(BeDraw *d, const Key *k, int native)
    memory write flushes them all (lzu_keep), the rest flush as before. */
 #define CRUN_MAX 32
 typedef struct { Key k; float bb[4], ex[4]; int rvb[4]; uint64_t rvb_pm[8]; int rvb_pm_ok, cab0, cab1, trn, trr[4], hud, v1, i0, i1; } CRun;
-static CRun crun[CRUN_MAX];
+static CRun crun[96];                              /* (CRUN_MAX for composite runs; --puff runs up to PF_RUNS) */
 static int crun_i0, crun_on = -1, crun_mid, crun_room, crun_rt_ok;
 static Rt *crun_rt;                                /* (the composite batch's target, found by its first run's flush) */
 #ifndef HLE_VITA
@@ -8610,8 +8610,12 @@ static uint64_t ch0_ip[4], ch0_isp[4], ch0_imax;   /* (CH0: intake parts - befor
 static uint64_t ch0_ie;                            /* (the record's entry time) */
 static uint64_t ch0_t_rec, ch0_t_fl, ch0_n_rec, ch0_n_fl, ch0_n_sub, ch0_n_skip, ch0_t_c3, ch0_n_c3, ch0_t_sub;   /* (CH0) */
 static int chdirect(void);                         /* (CH1, below) */
+static int pf_cut(const Key *kp);
+static int crun_puff;                              /* (--puff, below: the kept runs are a puff run) */
+int ff12_puff;
 static int crun_cut(const Key *kp)                 /* 1: the batch cut for kp's run (the caller goes on as after a flush) */
 {
+    if (ff12_puff) { if (pf_cut(kp)) return 1; if (crun_puff) return 0; }   /* (--puff: a puff run's cut) */
     if (crun_on < 0) { extern int ff12_uinat2(void); crun_on = (ff12_uinat2() & 64) != 0; }
     if (!crun_on) return 0;
     /* (the flushes happen in the order and with the state they had: only front-end work between the runs that reads what
@@ -8637,11 +8641,326 @@ static int crun_cut(const Key *kp)                 /* 1: the batch cut for kp's 
     crun_st[0]++;
     return 1;
 }
+/* --puff N (lane PUFF 2026-12-01, default 0; NOT exact where puffs overlap: effects rule). Golden 16's boss-intro smoke
+   draws ~300 puffs a present as a cycle of 2-3 small GS draws each (T8 cloud pass, ALPHA 0x44, and its additive twin
+   0x48 on the same texture through the CLUT atlas; a pass sampling the frame target in texture space, 0x44, the
+   --tsself class), every draw its own batch: ~130 us of GS work apiece on the device. bit 1: such a cycle is kept as
+   runs (the --uinat2 bit 6 machinery: crun) and the flush draws the runs grouped by pass key - all the runs of the first
+   key, then of the second, ... - one back-end draw a key instead of one a puff. Grouping changes the blend order where
+   puffs of a run overlap (the additive pass commutes, the 0x44 passes do not); the frame-sampling pass samples the
+   display epoch's copy under --tsself 1 anyway, so the group takes that class as its runs would have one by one
+   (ff12_puff_grp: tss_src skips its union-box tests). The run's keys: GS-model, textured, ABE with ALPHA 0x44 / 0x48,
+   no depth write (ZMSK), not two-pass; a CLUT-atlas or no-CLUT texture, or the target itself (then each run must be in
+   the --tsself class by its own box: drawn box <= 1/4 of the target, sampled box not around it); FRAME / ZBUF / TEST /
+   SCISSOR / FBA / PABE / COLCLAMP / PRIM bits / fog equal; at most PF_G distinct keys (the atlas-row tag of --tfrows
+   left out). While the batch is cut into such runs it is built in cached memory (bv_own; the room copy of the first run
+   is read back once); each group's vertices are gathered contiguous at the flush (the back-end's boxes and copies see
+   only the group's own) and drawn by copy; a run starts only where the cycle reaches its frame-sampling key (so the
+   class stays this one: --tsself's draws are 0 in goldens 13 / 9 and the calm shots); an atlas group of more rows than 4 is drawn in parts of <= 4 rows (P8 views).
+   Events a queued batch must be drawn before see every run (as crun's); a CLUT load does not draw a frame-sampling run
+   first only because it samples its target (the CLUT pages under any run's box still do). "PUFF" line every 600 frames.
+   bit 2 (debug): runs kept and drawn in order (no grouping) - the cost of the machinery alone. bit 4 (exact): a run
+   joins only if no kept run it would be moved past overlaps its box (additive pairs commute) - golden 16: 27,754 groups
+   of 27,770 runs, i.e. the puffs overlap their predecessors and nothing groups. bit 8: the frame-sampling group(s) drawn
+   first (their pieces of the frame under the clouds, not over the later puffs' clouds as with bit 1 alone) */
+#define PF_G 6
+#define PF_RUNS 96                                 /* (<= crun[]'s size) */
+static Key pf_k[PF_G];                             /* its distinct pass keys (tag left out), first appearance order */
+static int pf_ng;
+static int8_t pf_rg[PF_RUNS + 1];                  /* each run's group */
+static uint8_t pf_ss[PF_RUNS + 1];                 /* each run's key samples its target */
+static Vtx *pf_v;                                  /* (heap, when on: a group's gathered vertices) */
+static uint16_t *pf_bi;                            /* (heap: the batch's indices while the groups are gathered) */
+static int16_t *pf_map;                            /* (heap: old vertex -> the group's) */
+int ff12_puff_grp;                                 /* (vita/ff12_gpu_gxm.c tss_src: a group of --tsself-class runs) */
+static uint64_t pf_st[16];                         /* 0 cuts, 1 puff flushes, 2 groups drawn, 3 runs, 4 refused: key, 5 refused: no
+                                                      tss class, 6 refused: too many keys / runs, 7 refused: state, 8 room
+                                                      read back, 9 parts (rows), 10 vertices gathered, 11 rows > 4 groups */
+static uint64_t pf_why[FR_N];                      /* (puff flushes by reason) */
+static inline Key pf_norm(const Key *k)
+{
+    Key x = *k;
+    if (x.clut_ver == CA_MARK) x.kpad &= 0xFFu;    /* (the atlas row tag / row: the group's rows are its runs') */
+    return x;
+}
+static int pf_samples_rt(const Key *k)
+{
+    uint32_t fbp = (uint32_t)(k->frame & 511), fbw = (uint32_t)((k->frame >> 16) & 63), span = (fbw ? fbw : 1) * (RT_H / 32);
+    return (k->prim_bits & 16) && ((((uint32_t)(k->tex0 & 0x3FFF) >> 5) - fbp) & 511) < span;
+}
+static int pf_key_ok(const Key *k)
+{
+    if ((k->prim_bits & (16 | 64)) != (16 | 64)) return 0;
+    uint32_t a = (uint32_t)k->alpha & 0xFFu;
+    if (a != 0x44 && a != 0x48) return 0;
+    {   /* no depth write (the order between passes keeps the depth): ZMSK, or the alpha test NEVER with FB_ONLY / RGB_ONLY */
+        uint32_t t = (uint32_t)k->test, af = (t >> 12) & 3;
+        if (!((k->zbuf >> 32) & 1) && !((t & 1) && ((t >> 1) & 7) == 0 && (af == 1 || af == 3))) return 0;
+    }
+    if (two_pass(k)) return 0;
+    if (pf_samples_rt(k)) {
+        int psm = (int)((k->tex0 >> 20) & 63);
+        return k->clut_ver == 0 && (psm == CT32 || psm == CT24);
+    }
+    return k->clut_ver == 0 || k->clut_ver == CA_MARK;
+}
+static int pf_same_state(const Key *a, const Key *b)
+{
+    return a->frame == b->frame && a->zbuf == b->zbuf && a->test == b->test && a->scissor == b->scissor && a->fba == b->fba &&
+           a->pabe == b->pabe && a->colclamp == b->colclamp && a->prim_bits == b->prim_bits && a->fogc == b->fogc &&
+           a->fogf == b->fogf;
+}
+static int pf_group(const Key *k)                  /* its group (a new one when room), -1: none */
+{
+    Key x = pf_norm(k);
+    for (int g = 0; g < pf_ng; g++) if (!memcmp(&x, &pf_k[g], sizeof x)) return g;
+    if (pf_ng >= PF_G) return -1;
+    pf_k[pf_ng] = x;
+    return pf_ng++;
+}
+/* the queued run (bkey's, bb / ex now) in --tsself 1's class by its own boxes (as tss_src: target W x RT_H) */
+static int pf_tss_ok(void)
+{
+    if (!(bb_x0 < bb_x1) || !(ex_s0 <= ex_s1) || !(ex_t0 <= ex_t1) || (bkey.prim_bits & 256)) return 0;
+    float W = (float)((((bkey.frame >> 16) & 63) ? ((bkey.frame >> 16) & 63) : 1) * 64), H = (float)RT_H;
+    float x0 = bb_x0 < 0.0f ? 0.0f : bb_x0, y0 = bb_y0 < 0.0f ? 0.0f : bb_y0;
+    float x1 = bb_x1 > W ? W : bb_x1, y1 = bb_y1 > H ? H : bb_y1;
+    if (x1 > x0 && y1 > y0 && (x1 - x0) * (y1 - y0) > 0.25f * W * H) return 0;
+    float tw = (float)(1 << ((bkey.tex0 >> 26) & 15)), th = (float)(1 << ((bkey.tex0 >> 30) & 15));
+    float s0 = ex_s0 * tw, s1 = ex_s1 * tw, t0 = ex_t0 * th, t1 = ex_t1 * th;
+    return s0 < bb_x0 - 48.0f || t0 < bb_y0 - 48.0f || s1 > bb_x1 + 48.0f || t1 > bb_y1 + 48.0f;
+}
+static void puff_report(void);
+/* --puff bit 4 (exact): run s (group gs, box b, additive add) may be drawn at its group's place only if no kept run of a
+   later group (drawn after it now, before it then) overlaps its box - pairs of additive (0x48) runs commute */
+static int pf_conflict(int gs, const float *b, int add, int nr)
+{
+    for (int r = 0; r < nr; r++) {
+        if (pf_rg[r] <= gs) continue;
+        const CRun *c = &crun[r];
+        if (add && ((uint32_t)c->k.alpha & 0xFFu) == 0x48) continue;
+        if (c->bb[0] < b[2] && b[0] < c->bb[2] && c->bb[1] < b[3] && b[1] < c->bb[3]) return 1;
+    }
+    return 0;
+}
+static int pf_cut(const Key *kp)                   /* 1: the batch cut for kp's run (a puff run) */
+{
+    if (!ff12_puff || (crun_n && !crun_puff)) return 0;
+    pf_st[13]++;
+    puff_report();
+    if (!bkey_ok || nnv || !nbv || sb_on || sg_n || dst_run || e4_cap || c3x_rt || c3_ov || c3_in || gcl_n || b2_q ||
+        nbi == crun_i0 || (ff12_c3 == 2 && c3b_kind(bkey.frame))) { pf_st[7]++; return 0; }
+    if (!pf_key_ok(&bkey) || !pf_key_ok(kp) || !pf_same_state(&bkey, kp)) {
+        pf_st[4]++;
+#ifndef HLE_VITA
+        static int lg = -1; if (lg < 0) { const char *e = getenv("FF12_PUFFLOG"); lg = e ? atoi(e) : 0; }
+        if (lg > 0 && crun_puff && hle_frame >= 30200) { lg--;
+            LOG("PUFFLOG f%llu: run of %d ends: ok %d/%d same %d; new FRAME %llx ZBUF %llx TEST %llx ALPHA %llx TEX0 %llx CLAMP %llx SCISSOR %llx prim %x cv %x fba %llx pabe %llx; old TEST %llx ALPHA %llx ZBUF %llx SCISSOR %llx prim %x\n",
+                (unsigned long long)hle_frame, crun_n, pf_key_ok(&bkey), pf_key_ok(kp), pf_same_state(&bkey, kp), (unsigned long long)kp->frame,
+                (unsigned long long)kp->zbuf, (unsigned long long)kp->test, (unsigned long long)kp->alpha, (unsigned long long)kp->tex0,
+                (unsigned long long)kp->clamp, (unsigned long long)kp->scissor, kp->prim_bits, kp->clut_ver, (unsigned long long)kp->fba,
+                (unsigned long long)kp->pabe, (unsigned long long)bkey.test, (unsigned long long)bkey.alpha, (unsigned long long)bkey.zbuf,
+                (unsigned long long)bkey.scissor, bkey.prim_bits); }
+#endif
+        return 0;
+    }
+    if (!crun_n && !pf_samples_rt(&bkey) && !pf_samples_rt(kp)) { pf_st[14]++; return 0; }   /* (a run starts at a frame-sampling key) */
+    if (crun_n >= PF_RUNS - 1) { pf_st[6]++; return 0; }
+    const int ss = pf_samples_rt(&bkey);
+    if (ss && !pf_tss_ok()) { pf_st[5]++; return 0; }
+    if (!crun_n) pf_ng = 0;
+    const int ng0 = pf_ng;
+    int g = pf_group(&bkey), g2 = g >= 0 ? pf_group(kp) : -1;
+    if (g < 0 || g2 < 0) { pf_ng = ng0; pf_st[6]++; return 0; }
+    if (ff12_puff & 4) {                           /* (exact: the closing run moved past nothing it overlaps) */
+        const float b[4] = {bb_x0, bb_y0, bb_x1, bb_y1};
+        if (pf_conflict(g, b, ((uint32_t)bkey.alpha & 0xFFu) == 0x48, crun_n)) { pf_ng = ng0; pf_st[15]++; return 0; }
+    }
+    if (!pf_v) {
+        pf_v = malloc((size_t)BATCH_ROOM * sizeof *pf_v); pf_bi = malloc((size_t)BATCH_ROOM * sizeof *pf_bi);
+        pf_map = malloc((size_t)BATCH_ROOM * sizeof *pf_map);
+        if (!pf_v || !pf_bi || !pf_map) { free(pf_v); free(pf_bi); free(pf_map); pf_v = NULL; pf_bi = NULL; pf_map = NULL;
+                                           ff12_puff = 0; LOG("PUFF: no memory: off\n"); return 0; }
+        memset(pf_map, 0xFF, (size_t)BATCH_ROOM * sizeof *pf_map);
+    }
+    if (!crun_n && bv != bv_own) {                 /* (the first run: out of the room into cached memory) */
+        memcpy(bv_own, bv, (size_t)nbv * sizeof *bv);
+        bv = bv_own;
+        pf_st[8]++;
+    }
+    pf_rg[crun_n] = (int8_t)g; pf_ss[crun_n] = (uint8_t)ss;
+    CRun *c = &crun[crun_n++];
+    c->k = bkey; c->hud = bk_hud;
+    c->bb[0] = bb_x0; c->bb[1] = bb_y0; c->bb[2] = bb_x1; c->bb[3] = bb_y1;
+    c->ex[0] = ex_s0; c->ex[1] = ex_s1; c->ex[2] = ex_t0; c->ex[3] = ex_t1;
+    memcpy(c->rvb, rvb, sizeof c->rvb); memcpy(c->rvb_pm, rvb_pm, sizeof c->rvb_pm); c->rvb_pm_ok = rvb_pm_ok;
+    c->cab0 = ca_brow0; c->cab1 = ca_brow1; c->trn = tr_n; memcpy(c->trr, tr_rows, sizeof c->trr);
+    c->v1 = nbv; c->i0 = crun_i0; c->i1 = nbi;
+    crun_i0 = nbi;
+    crun_puff = 1;
+    bb_x0 = bb_y0 = 1e9f; bb_x1 = bb_y1 = -1e9f;
+    ex_s0 = ex_t0 = INFINITY; ex_s1 = ex_t1 = -INFINITY;
+    rvb_reset();
+    ca_brow0 = CA_ROWS; ca_brow1 = -1;
+    tr_n = 0;
+    bk_hud = 0;
+    pf_st[0]++;
+    return 1;
+}
+static void puff_report(void)
+{
+    static uint64_t said;
+    if (!ff12_puff || hle_frame / 600 == said) return;
+    said = hle_frame / 600;
+    LOG("PUFF f%llu: --puff %d: cuts %llu, flushes %llu (runs %llu), groups drawn %llu (parts by rows %llu, groups of > 4 rows %llu), "
+        "vertices gathered %llu, room read back %llu; refused: key %llu, not --tsself class %llu, keys / runs %llu, state %llu; asked %llu, no frame-sampling start %llu, CLUT loads by box %llu, overlap (bit 4) %llu\n",
+        (unsigned long long)hle_frame, ff12_puff, (unsigned long long)pf_st[0], (unsigned long long)pf_st[1],
+        (unsigned long long)pf_st[3], (unsigned long long)pf_st[2], (unsigned long long)pf_st[9], (unsigned long long)pf_st[11],
+        (unsigned long long)pf_st[10], (unsigned long long)pf_st[8], (unsigned long long)pf_st[4], (unsigned long long)pf_st[5],
+        (unsigned long long)pf_st[6], (unsigned long long)pf_st[7], (unsigned long long)pf_st[13], (unsigned long long)pf_st[14], (unsigned long long)pf_st[12], (unsigned long long)pf_st[15]);
+    char line[512]; int o = snprintf(line, sizeof line, "PUFF f%llu: puff flushes by reason:", (unsigned long long)hle_frame);
+    for (int i = 0; i < FR_N && o < (int)sizeof line - 64; i++)
+        if (pf_why[i]) o += snprintf(line + o, sizeof line - (size_t)o, " %s %llu,", fr_name[i], (unsigned long long)pf_why[i]);
+    LOG("%s\n", line);
+}
+static int pf_rows4;                               /* (flush_body: a puff part's rows, up to 4 P8 views) */
+static void pf_part(const CRun *const *rs, int nrs, int why, int ss, int last)
+{
+    int nv = 0, ni = 0;
+    float b[4] = {1e9f, 1e9f, -1e9f, -1e9f}, e[4] = {INFINITY, -INFINITY, INFINITY, -INFINITY};
+    int rv[4] = {1 << 30, -1, 1 << 30, -1}, rvok = 1, cab0 = CA_ROWS, cab1 = -1, trn = 0, trr[4] = {0, 0, 0, 0}, hud = 0;
+    uint64_t rvpm[8] = {0};
+    for (int q = 0; q < nrs; q++) {
+        const CRun *c = rs[q];
+        for (int i = c->i0; i < c->i1; i++) {
+            int ov = pf_bi[i];
+            if (pf_map[ov] < 0) { pf_map[ov] = (int16_t)nv; pf_v[nv++] = bv_own[ov]; }
+            bi[ni++] = (uint16_t)pf_map[ov];
+        }
+        if (c->bb[0] < b[0]) b[0] = c->bb[0];
+        if (c->bb[1] < b[1]) b[1] = c->bb[1];
+        if (c->bb[2] > b[2]) b[2] = c->bb[2];
+        if (c->bb[3] > b[3]) b[3] = c->bb[3];
+        if (c->ex[0] < e[0]) e[0] = c->ex[0];
+        if (c->ex[1] > e[1]) e[1] = c->ex[1];
+        if (c->ex[2] < e[2]) e[2] = c->ex[2];
+        if (c->ex[3] > e[3]) e[3] = c->ex[3];
+        if (c->rvb[0] < rv[0]) rv[0] = c->rvb[0];
+        if (c->rvb[1] > rv[1]) rv[1] = c->rvb[1];
+        if (c->rvb[2] < rv[2]) rv[2] = c->rvb[2];
+        if (c->rvb[3] > rv[3]) rv[3] = c->rvb[3];
+        for (int w = 0; w < 8; w++) rvpm[w] |= c->rvb_pm[w];
+        rvok &= c->rvb_pm_ok;
+        if (c->cab0 < cab0) cab0 = c->cab0;
+        if (c->cab1 > cab1) cab1 = c->cab1;
+        if (c->trn > 4) trn = 5;
+        else for (int j = 0; j < c->trn && trn <= 4; j++) {
+            int h = 0;
+            for (int m = 0; m < trn && m < 4; m++) h |= trr[m] == c->trr[j];
+            if (!h) { if (trn < 4) trr[trn] = c->trr[j]; trn++; }
+        }
+        hud |= c->hud;
+    }
+    for (int q = 0; q < nrs; q++)                  /* (the map back to -1 for the next part) */
+        for (int i = rs[q]->i0; i < rs[q]->i1; i++) pf_map[pf_bi[i]] = -1;
+    if (!ni) return;
+    bv = pf_v; nbv = nv; nbi = ni; bseq = 0;
+    bkey = rs[0]->k; bkey_ok = 1; bk_hud = hud;
+    bb_x0 = b[0]; bb_y0 = b[1]; bb_x1 = b[2]; bb_y1 = b[3];
+    ex_s0 = e[0]; ex_s1 = e[1]; ex_t0 = e[2]; ex_t1 = e[3];
+    memcpy(rvb, rv, sizeof rvb); memcpy(rvb_pm, rvpm, sizeof rvb_pm); rvb_pm_ok = rvok;
+    ca_brow0 = cab0; ca_brow1 = cab1;
+    tr_n = trn > 5 ? 5 : trn; memcpy(tr_rows, trr, sizeof tr_rows);
+    fr_cur = why;
+    crun_mid = !last && !(ff12_puff & 16);         /* (bit 16, debug: each part finds its target itself) */
+    ff12_puff_grp = ss && !(ff12_puff & 32);       /* (bit 32, debug: the back-end's own --tsself tests) */
+    pf_rows4 = 1;
+    pf_st[2]++; pf_st[10] += (uint64_t)nv;
+    flush_body();
+    pf_rows4 = 0;
+    ff12_puff_grp = 0;
+}
+static void puff_flush(void)
+{
+    const int why = fr_cur;
+    pf_why[why < FR_N ? why : 0]++;
+    const int nr = crun_n;
+    /* the current run as run nr */
+    CRun *cur = &crun[nr];
+    cur->k = bkey; cur->hud = bk_hud;
+    cur->bb[0] = bb_x0; cur->bb[1] = bb_y0; cur->bb[2] = bb_x1; cur->bb[3] = bb_y1;
+    cur->ex[0] = ex_s0; cur->ex[1] = ex_s1; cur->ex[2] = ex_t0; cur->ex[3] = ex_t1;
+    memcpy(cur->rvb, rvb, sizeof cur->rvb); memcpy(cur->rvb_pm, rvb_pm, sizeof cur->rvb_pm); cur->rvb_pm_ok = rvb_pm_ok;
+    cur->cab0 = ca_brow0; cur->cab1 = ca_brow1; cur->trn = tr_n; memcpy(cur->trr, tr_rows, sizeof cur->trr);
+    cur->v1 = nbv; cur->i0 = crun_i0; cur->i1 = nbi;
+    int cg = -1;                                   /* the current run's group; -1: drawn alone, last */
+    if (nbi > crun_i0 && bkey_ok && pf_key_ok(&bkey) && pf_same_state(&bkey, &crun[0].k) && (!pf_samples_rt(&bkey) || pf_tss_ok()))
+        cg = pf_group(&bkey);
+    if (cg >= 0 && (ff12_puff & 4)) {
+        const float b[4] = {bb_x0, bb_y0, bb_x1, bb_y1};
+        if (pf_conflict(cg, b, ((uint32_t)bkey.alpha & 0xFFu) == 0x48, nr)) { cg = -1; pf_st[15]++; }
+    }
+    pf_rg[nr] = (int8_t)cg; pf_ss[nr] = (uint8_t)pf_samples_rt(&bkey);
+    memcpy(pf_bi, bi, (size_t)nbi * sizeof *pf_bi);
+    crun_n = 0; crun_i0 = 0; crun_puff = 0;
+    pf_st[1]++; pf_st[3] += (uint64_t)nr + 1;
+    const int ord = ff12_puff & 2;                 /* (debug: the runs in order, one part each) */
+    const CRun *rs[PF_RUNS + 1];
+    const int alone = nbi > crun[nr].i0 && cg < 0;
+    if (ord) {
+        for (int r = 0; r <= nr; r++) { rs[0] = &crun[r]; pf_part(rs, 1, why, pf_ss[r] && (r < nr || cg >= 0), r == nr); }
+    } else {
+        int gord[PF_G], no = 0;                    /* (bit 8: the frame-sampling groups first) */
+        for (int pass = (ff12_puff & 8) ? 0 : 1; pass < 2; pass++)
+            for (int g = 0; g < pf_ng; g++) {
+                int ss = 0;
+                for (int r = 0; r <= nr; r++) if (pf_rg[r] == g) { ss = pf_ss[r]; break; }
+                if ((ff12_puff & 8) ? (pass == 0) == (ss != 0) : 1) gord[no++] = g;
+            }
+        for (int gi = 0; gi < no; gi++) {
+            const int g = gord[gi];
+            int n = 0, rows = 0, rw[4];
+            const int lastg = gi == no - 1 && !alone;
+            for (int r = 0; r <= nr; r++) {
+                if (pf_rg[r] != g) continue;
+                const CRun *c = &crun[r];
+                if (c->k.clut_ver == CA_MARK) {    /* (parts of <= 4 rows: P8 views) */
+                    int add = 0, nw[4], nn = 0;
+                    if (c->trn > 4) add = 5;
+                    else for (int j = 0; j < c->trn; j++) {
+                        int h = 0;
+                        for (int m = 0; m < rows; m++) h |= rw[m] == c->trr[j];
+                        for (int m = 0; m < nn; m++) h |= nw[m] == c->trr[j];
+                        if (!h) { if (nn < 4) nw[nn] = c->trr[j]; nn++; }
+                    }
+                    if (add || rows + nn > ((ff12_puff & 64) ? 1 : 4)) {   /* (bit 64, debug: one row a part) */
+                        if (n) { pf_part(rs, n, why, pf_ss[r], 0); pf_st[9]++; n = 0; }
+                        rows = 0; nn = 0;
+                        if (c->trn > 4) { rs[0] = c; pf_part(rs, 1, why, 0, 0); pf_st[11]++; continue; }
+                        for (int j = 0; j < c->trn && nn < 4; j++) nw[nn++] = c->trr[j];
+                    }
+                    for (int m = 0; m < nn && rows < 4; m++) rw[rows++] = nw[m];
+                }
+                rs[n++] = c;
+            }
+            int ss = 0;
+            for (int r = 0; r <= nr; r++) if (pf_rg[r] == g) { ss = pf_ss[r]; break; }
+            if (n) pf_part(rs, n, why, ss, lastg);
+        }
+        if (alone) { rs[0] = &crun[nr]; pf_part(rs, 1, why, 0, 1); }
+    }
+    crun_mid = 0; crun_room = 0; crun_rt_ok = 0;
+    if (bv_placed) batch_mem();                    /* (a fresh room: the copies' ring use may have passed the old one) */
+    else bv = bv_own;
+    nbv = 0; nbi = 0; bseq = 1;
+    puff_report();
+}
 /* --bbdbg N (lane BB, DEBUG bounds, default 0; the picture is wrong) from frame --bbdbgf F on: what batch breaks of the
    GS-model path cost. 1: a GS-model flush whose key equals one of the last BBC_N GS-model flushes' keys (this frame)
    takes that flush's BeDraw and target - its rt / zb / tex / state stages and their side work skipped (the back-end
    draw and the marks stay); 2: GS-model batches flushed but not drawn by the back-end; 4: a GS-model batch is not
-   ended by a key change or a CLUT load (it goes on with the new key: no break at all). BBDBG line every 600 frames */
+   ended by a key change or a CLUT load (it goes on with the new key: no break at all); 8 (lane PUFF): as 4 for the CLUT
+   breaks only (FR_CLUT_PRE / FR_CLUT_CHG; key breaks stay). BBDBG line every 600 frames */
 int ff12_bbdbg, ff12_bbdbgf;
 #define BBC_N 8
 static struct { Key k; BeDraw d; Rt *r; } bbc[BBC_N];
@@ -8659,11 +8978,13 @@ static void bb_report(void)
 }
 void ff12_gpu_flush(void)
 {
-    if (__builtin_expect(ff12_bbdbg & 4, 0) && !crun_n && !nnv && nbv && nbv < BATCH_V / 2 &&
-        (fr_cur == FR_KEY || fr_cur == FR_CLUT_PRE || fr_cur == FR_CLUT_CHG) && bb_on(4)) {
+    if (__builtin_expect(ff12_bbdbg & 12, 0) && !crun_n && !nnv && nbv && nbv < BATCH_V / 2 &&
+        (((fr_cur == FR_KEY || fr_cur == FR_CLUT_PRE || fr_cur == FR_CLUT_CHG) && bb_on(4)) ||
+         ((fr_cur == FR_CLUT_PRE || fr_cur == FR_CLUT_CHG) && bb_on(8)))) {
         fr_cur = FR_OTHER; bb_cnt[2]++; bb_report(); return;   /* (--bbdbg 4: the batch goes on) */
     }
     if (!crun_n) { flush_body(); return; }
+    if (crun_puff) { puff_flush(); return; }       /* (--puff: the runs grouped by pass key) */
     /* the runs, each as its own batch's flush: its state restored, its indices moved to the front (the vertices stay:
        the indices are absolute), the current run last */
     const int why = fr_cur;
@@ -9407,7 +9728,7 @@ static void flush_body(void)
             if (d.rv) d.filt = 2;                  /* (a glyph batch: each draw's class in its vertices) */
             if (d.filt && atl && ca_one >= 0) d.prow = ca_one + 1;   /* (one atlas row: the back-end's P8 view) */
             else if (d.filt && atl && tfrows_on() && tr_bn >= 2) {   /* (--tfrows: a P8 view per row) */
-                if (tr_bn <= ff12_tfrows) { d.nprow = tr_bn; memcpy(d.prows, tr_brows, sizeof d.prows); cnt_tr_multi++; }
+                if (tr_bn <= (pf_rows4 ? 4 : ff12_tfrows)) { d.nprow = tr_bn; memcpy(d.prows, tr_brows, sizeof d.prows); cnt_tr_multi++; }
                 else {
                     cnt_tr_over++;
 #ifndef HLE_VITA
@@ -10612,6 +10933,7 @@ static void gpu_draw_(uint32_t prim, int ctxt, const GsVertex *v, int nv)
         rc_log("draw", &k, prim, v, nv);
         fr_gs(&k, 1);
         int fzp = b2gz_in(B2GZ_FL);
+        if (!(ff12_puff && bkey_ok && !nnv && !eq && nbi - sg_nbi + 6 <= BATCH_V && pf_cut(&k)))   /* (--puff: a run instead) */
         ff12_gpu_flush();
         b2gz_out(fzp);
         fr_newkey();
@@ -10769,8 +11091,10 @@ uint64_t po_why[6];                                /* CLUT-load flushes: two-pas
 static uint32_t po_page;
 static int po_np, po_hit;
 static void po_acc(int p) { if ((((uint32_t)p - po_page) & 511) < (uint32_t)po_np) po_hit = 1; }
+int ff12_gpu_pending_overlaps_box(uint32_t page, int npages, int *why);
 int ff12_gpu_pending_overlaps(uint32_t page, int npages)
 {
+    if (crun_puff && crun_n) { int w; return ff12_gpu_pending_overlaps_box(page, npages, &w); }   /* (--puff: by the runs' boxes) */
     if (!nbv && !nnv) return 0;
     if (!bkey_ok) return 1;
     uint32_t fbp = (uint32_t)(bkey.frame & 511), fbw = (uint32_t)((bkey.frame >> 16) & 63);
@@ -10863,6 +11187,7 @@ static int pending_box_cur(uint32_t page, int npages, int *why)
     if (two_pass_ord(&bkey) && (nnv || bb_x0 < -1e8f) && !(nnv && clutrun_on() && sg_n < MAX_RUN - 1)) { *why = 1; return 1; }
     if ((bkey.prim_bits & 16) && ((((uint32_t)(bkey.tex0 & 0x3FFF) >> 5) - fbp) & 511) < span) {
         if (bkey_nat_tex()) cnt_cn_ovl++;          /* (--clutnat) */
+        else if (crun_puff && crun_n && !nnv && pf_key_ok(&bkey)) pf_st[12]++;   /* (--puff: a frame-sampling run - by its box) */
         else { *why = 2; return 1; }
     }
     int in = 0;

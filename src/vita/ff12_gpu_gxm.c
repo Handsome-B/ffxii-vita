@@ -3254,11 +3254,14 @@ static BeRt *tss_src(const BeDraw *d, BeRt *r, const void *v, size_t vbytes, con
     }
     int m = ff12_tsself & 3;
     if (!m || !d->blend || d->zwrite || r != fxfb_cur) return NULL;
+    extern int ff12_puff_grp;                      /* (--puff: a group of runs each in the class by its own boxes) */
+    if (ff12_puff_grp) goto tss_in;
     float x0 = db[0] < 0.0f ? 0.0f : db[0], y0 = db[1] < 0.0f ? 0.0f : db[1];
     float x1 = db[2] > (float)r->w ? (float)r->w : db[2], y1 = db[3] > (float)r->h ? (float)r->h : db[3];
     if ((x1 - x0) * (y1 - y0) > 0.25f * (float)r->w * (float)r->h) return NULL;   /* (full-screen passes: exact / --fblean) */
     if (!(sb[0] < db[0] - 48.0f || sb[1] < db[1] - 48.0f || sb[2] > db[2] + 48.0f || sb[3] > db[3] + 48.0f))
         return NULL;                               /* (a local warp: --fxfb's class) */
+tss_in:
     cnt_tss[0]++;
     if (m == 2 && fxfb_prev && fxfb_prev != r && fxfb_prev->w == r->w && fxfb_prev->h == r->h) { cnt_tss[2]++; return fxfb_prev; }
     tss_blind = 1;
