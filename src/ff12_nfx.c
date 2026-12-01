@@ -4823,6 +4823,7 @@ static void nfx_init(void)
 #endif
     nfx_mode = ff12_nfx_opt >= 0 ? ff12_nfx_opt : e ? atoi(e) : FF12_DEF_NFX;
     if ((ff12_b16v & 3) || ff12_sv7) nfx_mode |= 8;              /* (--b16v 1: unit 7429 natively, the float-local loop) */
+    { extern int ff12_rib_on(void), ff12_rib_own; if ((ff12_rib_on() & 1) && !(nfx_mode & 2048)) { nfx_mode |= 2048; ff12_rib_own = 1; } }   /* (--rib 1: the ribbon strips' records; the set-up and other calls: the translation) */
     if ((ff12_sv8 & 5) && !(nfx_mode & 32)) { nfx_mode |= 32; nfx_sv8_own = 1; }   /* (--sv8 1: unit f42f's records; other calls translated) */
     if (nfx_mode) {
         LOG("NFX: native effect VU1 programs (--nfx %d%s):", nfx_mode, nfx_chk ? ", checked against the translation" : "");
@@ -5173,9 +5174,171 @@ static NfxKick e4r_kick0;                          /* the call's own kick (the h
 static uint64_t e4r_st[8];                         /* records, AD items, strips, vertices, packets not taken, bytes,
                                                       strips dropped (--e4rec 9), calls */
 FF12_FB(e4rnt, "e4rec: packet not taken", e4r_st[4])
+/* --e4n N (lane RIBE4, 2026-12-01; effects rule, not exact; default 0 = off): the --e4rings filter in the record build.
+   E4's soft shadow per object is: mark (ALPHA 48, TEST ATST NEVER / FB_ONLY, vertex alpha >= 0x80, black: dest alpha := 1
+   inside the volume), then K pairs [unmark (ALPHA 42, alpha < 0x80), darken (DATE + DATM 1, RGB_ONLY, ALPHA 44, a small
+   vertex alpha toward black)] at shrinking scales (K = 4-5). With N > 0 the record keeps the mark and the first N pairs
+   of each object; the N-th darken's vertex alpha takes the dropped rings' darkness (1 - (1 - a)^(1 + R), R = K - N, K
+   the object's own pair count: a record is one object), so the core keeps its darkness and only the edge gets harder.
+   The A+D writes of ALPHA_1 / TEST_1 (and _2) are synchronised lazily: only before a kept strip, and at the record's end,
+   so a dropped pass leaves no item. Classified by the registers an A+D item set and the strip's first vertex (as
+   ff12_gpu.c e4_class does); a record with an item of another type is passed on whole */
+int ff12_e4n = -1;
+static uint64_t e4n_st[6];                         /* records filtered, objects, strips dropped, strips kept, darkens compensated, passes through */
+static int e4r_filt;                               /* the buffer holds ccf5's items (e4r_run) */
+static uint8_t e4n_out[3 * E4R_CAP + 4096] __attribute__((aligned(16)));   /* (at most 2.5 x the input more: 4 synchronised registers a kept strip) */
+static uint32_t e4n_tr[4], e4n_em[4] = {~0u, ~0u, ~0u, ~0u};              /* ALPHA_1 TEST_1 ALPHA_2 TEST_2: as the program wrote them; as kept items left them */
+static int e4n_reg(uint64_t r) { return r == 0x42 ? 0 : r == 0x47 ? 1 : r == 0x43 ? 2 : r == 0x48 ? 3 : -1; }
+static int e4n_class(int ctx, const E4RItem *it, const E4RVtx *v)   /* 1 mark, 2 unmark, 3 darken, 0 other */
+{
+    if ((it->prim & 64) == 0 || it->n == 0) return 0;
+    const uint32_t t = e4n_tr[2 * ctx + 1], a = e4n_tr[2 * ctx] & 0xFF;
+    if ((t & 0xF) != 1) return 0;
+    const int afail = (int)((t >> 12) & 3), date = (int)((t >> 14) & 1), datm = (int)((t >> 15) & 1);
+    if (date) return datm && afail == 3 && a == 0x44 ? 3 : 0;
+    if (afail != 1) return 0;
+    const uint32_t c = v[0].rgba, al = c >> 24;
+    if (a == 0x48 && al >= 0x80 && !(c & 0xFFFFFF)) return 1;
+    if (a == 0x42 && al < 0x80 && !(c & 0xFFFFFF)) return 2;
+    return 0;
+}
+/* the record in e4r_buf filtered into e4n_out (hands it on); returns 0 when it was not taken (the caller sends it as it is) */
+static int e4n_send(void)
+{
+    const int N = ff12_e4n;
+    uint8_t cls[2048], kk[2048];
+    uint16_t ob[2048];
+    uint8_t objk[2048];
+    uint32_t off = sizeof(E4RHdr), nit = e4r_items;
+    if (nit > 2048) return 0;
+    /* pass 1: classes, pair numbers, objects (the registers as the items set them) */
+    uint32_t tr0[4]; memcpy(tr0, e4n_tr, sizeof tr0);
+    int in = 0, r = 0, k = 0, no = 0;
+    for (uint32_t i = 0; i < nit; i++) {
+        const E4RItem *it = (const E4RItem *)(e4r_buf + off);
+        cls[i] = kk[i] = 0; ob[i] = 0;
+        if (it->type == E4R_AD) {
+            const uint64_t *o = (const uint64_t *)(const void *)(it + 1);
+            for (uint32_t j = 0; j < it->n; j++) { int x = e4n_reg(o[2 * j]); if (x >= 0) e4n_tr[x] = (uint32_t)o[2 * j + 1]; }
+            off += (uint32_t)sizeof *it + 16u * it->n;
+        } else if (it->type == E4R_STRIP) {
+            const int c = e4n_class((int)((it->prim >> 9) & 1), it, (const E4RVtx *)(const void *)(it + 1));
+            cls[i] = (uint8_t)c;
+            if (!c) in = 0;
+            else if (c == 1) { if (!in || r != 1) { in = 1; k = 0; if (no < 2047) no++; } r = 1; }
+            else if (in) {
+                if ((c == 2 && r != 2) || (c == 3 && r == 1)) k++;
+                r = c;
+            }
+            kk[i] = (uint8_t)(in ? (k > 255 ? 255 : k) : 0); ob[i] = (uint16_t)(in ? no : 0);
+            if (in) objk[no] = (uint8_t)(k > 255 ? 255 : k);
+            off += (uint32_t)sizeof *it + 16u * it->n;
+        } else { memcpy(e4n_tr, tr0, sizeof tr0); return 0; }   /* (another item type: untouched) */
+    }
+#ifndef HLE_VITA
+    {   /* host debug FF12_E4NDUMP=1: the first records' items, by class */
+        static int dn = -1;
+        if (dn < 0) dn = getenv("FF12_E4NDUMP") ? 3 : 0;
+        if (dn > 0) {
+            dn--;
+            LOG("E4NDUMP f%llu record: %u items, N %d\n", (unsigned long long)hle_frame, nit, N);
+            uint32_t o2 = sizeof(E4RHdr);
+            for (uint32_t i = 0; i < nit; i++) {
+                const E4RItem *it = (const E4RItem *)(e4r_buf + o2);
+                LOG("  %2u type %d n %u prim %x class %d k %d obj %d", i, it->type, it->n, it->prim, cls[i], kk[i], ob[i]);
+                if (it->type == E4R_AD) { const uint64_t *o = (const uint64_t *)(const void *)(it + 1); for (uint32_t j = 0; j < it->n; j++) LOG(" [%llx=%llx]", (unsigned long long)o[2 * j], (unsigned long long)o[2 * j + 1]); }
+                else LOG(" v0 rgba %08x", ((const E4RVtx *)(const void *)(it + 1))->rgba);
+                LOG("\n");
+                o2 += (uint32_t)sizeof *it + 16u * it->n;
+            }
+        }
+    }
+#endif
+    /* pass 2: the output (e4n_tr is back to the start's values and runs through the items again) */
+    uint32_t fin[4]; memcpy(fin, e4n_tr, sizeof fin);
+    memcpy(e4n_tr, tr0, sizeof tr0);
+    uint8_t *w = e4n_out + sizeof(E4RHdr);
+    uint64_t pend[2 * 64];
+    uint32_t np = 0, nout = 0, kept = 0, dropped = 0;
+    off = sizeof(E4RHdr);
+    for (uint32_t i = 0; i < nit; i++) {
+        const E4RItem *it = (const E4RItem *)(e4r_buf + off);
+        const uint32_t pl = 16u * it->n;
+        if (it->type == E4R_AD) {
+            const uint64_t *o = (const uint64_t *)(const void *)(it + 1);
+            for (uint32_t j = 0; j < it->n; j++) {
+                int x = e4n_reg(o[2 * j]);
+                if (x >= 0) e4n_tr[x] = (uint32_t)o[2 * j + 1];
+                else if (np < 64) { pend[2 * np] = o[2 * j]; pend[2 * np + 1] = o[2 * j + 1]; np++; }
+                else { memset(e4n_em, 0xFF, sizeof e4n_em); return 0; }   /* (more than the list holds: cannot happen in ccf5's packets) */
+            }
+        } else {
+            int drop = 0, comp = 0;
+            const int c = cls[i];
+            if (c && ob[i]) {
+                if (c != 1 && kk[i] > N) drop = 1;
+                else if (c == 3 && kk[i] == N && objk[ob[i]] > N) comp = 1;
+            }
+            if (drop) { dropped++; }
+            else {
+                uint64_t reg[2 * 70];
+                uint32_t nr = 0;
+                for (uint32_t j = 0; j < np; j++) { reg[2 * nr] = pend[2 * j]; reg[2 * nr + 1] = pend[2 * j + 1]; nr++; }
+                np = 0;
+                static const uint64_t rn[4] = {0x42, 0x47, 0x43, 0x48};
+                for (int x = 0; x < 4; x++) if (e4n_tr[x] != e4n_em[x]) { reg[2 * nr] = rn[x]; reg[2 * nr + 1] = e4n_tr[x]; nr++; e4n_em[x] = e4n_tr[x]; }
+                if (nr) {
+                    E4RItem *a = (E4RItem *)(void *)w;
+                    a->type = E4R_AD; a->n = (uint16_t)nr; a->prim = 0; a->adc = 0; a->pad = 0;
+                    memcpy(a + 1, reg, 16u * nr);
+                    w += sizeof *a + 16u * nr; nout++;
+                }
+                E4RItem *d = (E4RItem *)(void *)w;
+                memcpy(d, it, sizeof *it + pl);
+                if (comp) {
+                    const uint32_t Rn = (uint32_t)objk[ob[i]] - (uint32_t)N;
+                    E4RVtx *v = (E4RVtx *)(void *)(d + 1);
+                    for (uint32_t j = 0; j <= it->n; j++) {
+                        const uint32_t cc = j < it->n ? v[j].rgba : d->pad;
+                        const double f = 1.0 - (double)(cc >> 24) / 128.0;
+                        double g = 1.0;
+                        for (uint32_t m = 0; m <= Rn; m++) g *= f;
+                        int na = (int)(128.0 * (1.0 - g) + 0.5);
+                        na = na > 255 ? 255 : na < 0 ? 0 : na;
+                        const uint32_t nc = (cc & 0xFFFFFFu) | (uint32_t)na << 24;
+                        if (j < it->n) v[j].rgba = nc; else d->pad = nc;
+                    }
+                    e4n_st[4]++;
+                }
+                w += sizeof *d + pl; nout++; kept++;
+            }
+        }
+        off += (uint32_t)sizeof *it + pl;
+    }
+    (void)fin;
+    if (np || memcmp(e4n_tr, e4n_em, sizeof e4n_em)) {   /* the record's end: the registers as the program left them */
+        uint64_t reg[2 * 70];
+        uint32_t nr = 0;
+        for (uint32_t j = 0; j < np; j++) { reg[2 * nr] = pend[2 * j]; reg[2 * nr + 1] = pend[2 * j + 1]; nr++; }
+        static const uint64_t rn[4] = {0x42, 0x47, 0x43, 0x48};
+        for (int x = 0; x < 4; x++) if (e4n_tr[x] != e4n_em[x]) { reg[2 * nr] = rn[x]; reg[2 * nr + 1] = e4n_tr[x]; nr++; e4n_em[x] = e4n_tr[x]; }
+        E4RItem *a = (E4RItem *)(void *)w;
+        a->type = E4R_AD; a->n = (uint16_t)nr; a->prim = 0; a->adc = 0; a->pad = 0;
+        memcpy(a + 1, reg, 16u * nr);
+        w += sizeof *a + 16u * nr; nout++;
+    }
+    E4RHdr *h = (E4RHdr *)(void *)e4n_out;
+    h->nb = (uint32_t)(w - e4n_out); h->nitem = nout; h->gsp = ff12_gsp_src; h->pad = 0;
+    e4n_st[0]++; e4n_st[1] += (uint64_t)no; e4n_st[2] += dropped; e4n_st[3] += kept;
+    e4r_st[0]++; e4r_st[5] += h->nb;
+    ff12_to_e4(e4n_out, h->nb);
+    return 1;
+}
 static void e4r_flush(void)
 {
     if (!e4r_items) return;
+    if (e4r_filt && ff12_e4n > 0 && ff12_e4rec != 9 && e4n_send()) { e4r_n = sizeof(E4RHdr); e4r_items = 0; return; }
+    if (e4r_filt) e4n_st[5]++;
     E4RHdr *h = (E4RHdr *)e4r_buf;
     h->nb = e4r_n; h->nitem = e4r_items; h->gsp = ff12_gsp_src; h->pad = 0;
     e4r_st[0]++; e4r_st[5] += e4r_n;
@@ -5338,8 +5501,15 @@ static int e4r_run(const NfxProg *p, NfxVu *v, uint8_t *d, u32 pc, NfxKick kick)
     e4r_data = d;
     e4r_kick0 = kick;
     e4r_st[7]++;
+    if (ff12_e4n < 0) {
+        const char *e = getenv("FF12_E4N");
+        ff12_e4n = e ? atoi(e) : FF12_DEF_E4N;
+        if (ff12_e4n > 0) LOG("E4N: --e4n %d: E4 soft shadows with at most %d rings (record build; effects rule)\n", ff12_e4n, ff12_e4n);
+    }
+    e4r_filt = 1;
     int tpc = p->run(v, d, pc, e4r_kick);
     e4r_flush();
+    e4r_filt = 0;
     return tpc;
 }
 /* --v1rec (ff12_e4rec.h): translated programs' kicks as E4 records */
@@ -5620,6 +5790,10 @@ void ff12_e4rec_stats(void)
         "strips dropped %llu, packets not taken %llu\n", (unsigned long long)hle_frame, ff12_e4rec,
         (unsigned long long)e4r_st[7], (unsigned long long)e4r_st[0], e4r_st[5] / 1024.0, (unsigned long long)e4r_st[1],
         (unsigned long long)e4r_st[2], (unsigned long long)e4r_st[3], (unsigned long long)e4r_st[6], (unsigned long long)e4r_st[4]);
+    if (ff12_e4n > 0)
+        LOG("E4N f%llu (--e4n %d): records %llu, objects %llu, strips kept %llu dropped %llu, darkens compensated %llu, records untouched %llu\n",
+            (unsigned long long)hle_frame, ff12_e4n, (unsigned long long)e4n_st[0], (unsigned long long)e4n_st[1],
+            (unsigned long long)e4n_st[3], (unsigned long long)e4n_st[2], (unsigned long long)e4n_st[4], (unsigned long long)e4n_st[5]);
 }
 
 /* the retired units (the Vita: pack.toml [build] vita_ldflags --defsym's each converted unit's symbol to its wrapper

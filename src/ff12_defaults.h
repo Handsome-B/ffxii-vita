@@ -392,6 +392,10 @@
 /* --v1rec N (water 2026-11-04; ff12_e4rec.h): the water's translated programs' kicks as E4 records (GS side: no GIF walk);
    bits 1 surface, 2 ripples; exact */
 #define FF12_DEF_V1REC        0
+/* --e4n N FF12_E4N (lane RIBE4 2026-12-01, ff12_nfx.c; effects rule, not exact): E4 soft shadows with at most N rings in the record build; 0 off */
+#define FF12_DEF_E4N          0
+/* --rib N FF12_RIB (lane RIBE4, ff12_nrib.c; effects rule): the fire ribbons' strip program as STRIPT records; 0 off */
+#define FF12_DEF_RIB          0
 #ifdef HLE_VITA
 #define FF12_DEF_WGPU         3   /* --wgpu (2026-11-26, user asked for the Firemane waves back): GPU waves + off-screen cull; looks like the original; g9 fight -0.59 pt vs flat (original -2.76) */
 #else
