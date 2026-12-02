@@ -179,6 +179,7 @@ typedef struct {
        fogc: FOGCOL's R G B (0..255) */
     int fog;
     float fogc[4];
+    int fxp;                                       /* --fxp (lane FXP, ff12_fxp.h): the VU1 particle class 1..5 (0: none) */
 } BeDraw;
 extern int ff12_envdiag;                           /* --envdiag N (DIAGNOSTIC, default 0; changes the picture): one cost
                                                       removed from the env draws only (ff12_gpu.c) */

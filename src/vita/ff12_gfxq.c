@@ -29,6 +29,7 @@
 #include "ff12_intake.h"
 #include "ff12_v1p.h"
 #include "ff12_gsp.h"
+#include "ff12_fxp.h"
 #include "ff12_eep.h"
 #include "ff12_cenv.h"
 #include "ff12_texgen.h"
@@ -66,7 +67,7 @@ enum { R_WRAP, R_DATA, R_TAG, R_PRESENT, R_GIF, R_PATH1, R_NVS, R_FRAME, R_NVS2,
    reference passed on with the record (the GS side drops it) */
 typedef struct { uint64_t buf; uint32_t off, nq; } GifRef;
 #define PINK_A 0x200u                              /* (--pinkfb) a ring-1 data / tag record's `a`: in a marked DMA chain */
-#define GSRC() ((uint32_t)ff12_gsp_src | (uint32_t)(ff12_prod_v & 0x7Fu) << 16 | (ff12_pink_v ? 0x80000000u : 0u))   /* ring 2's
+#define GSRC() ((uint32_t)ff12_gsp_src | (uint32_t)(ff12_prod_v & 0x7Fu) << 16 | (uint32_t)(ff12_fxp_v & 15u) << 23 | (ff12_pink_v ? 0x80000000u : 0u))   /* ring 2's
                                                       pad: --gsprog's tag, (rthreads, --rtprof) the VIF1 side's producer
                                                       in bits 16-22, --pinkfb's bit 31 */
 typedef struct { uint32_t kind, a, nb, pad; uint64_t frame, b; uint8_t fill[32]; } Rec;   /* 64 bytes */
@@ -864,6 +865,7 @@ static int gs_main(SceSize args, void *argp)
         if (ff12_gsp_on)                           /* --gsprog: the record's source (batch items: each its own) */
             ff12_gsp_switch(r->kind == R_PRESENT ? GSP_PRESENT : r->kind == R_STORE || r->kind == R_FRAME ? GSP_FRAME
                             : r->kind == R_BATCH ? ff12_gsp_tag : (uint16_t)r->pad);
+        if (__builtin_expect(ff12_fxp, 0)) ff12_fxp_cur = (r->kind == R_PATH1 || r->kind == R_P1C || r->kind == R_B2 || r->kind == R_NVS || r->kind == R_NVS2) ? (uint8_t)((r->pad >> 23) & 15u) : 0;   /* (--fxp) */
         if (ff12_pinkfb) ff12_pink_cur = (r->kind == R_GIF || r->kind == R_GIFREF || r->kind == R_SWEEP || r->kind == R_PATH1 || r->kind == R_P1C || r->kind == R_UIS || r->kind == R_UIP || r->kind == R_NVS || r->kind == R_NVS2 ||
                                          r->kind == R_B2) && (r->pad >> 31);   /* (--pinkfb) */
         if (r->kind == R_PRESENT || r->kind == R_STORE) GS_UI_SETTLE();   /* (--uinative: owed CLUT loads done first) */
@@ -897,6 +899,7 @@ static int gs_main(SceSize args, void *argp)
                 RT_SET(ff12_rt_gs_kind, (uint8_t)it->kind);
                 RT_SET(ff12_rt_gs_prod, (uint8_t)((it->pad >> 16) & 0x7F));
                 if (ff12_gsp_on) ff12_gsp_switch(it->kind == R_FRAME ? GSP_FRAME : (uint16_t)it->pad);
+                if (__builtin_expect(ff12_fxp, 0)) ff12_fxp_cur = (it->kind == R_PATH1 || it->kind == R_P1C || it->kind == R_B2 || it->kind == R_NVS || it->kind == R_NVS2) ? (uint8_t)((it->pad >> 23) & 15u) : 0;   /* (--fxp) */
                 if (ff12_pinkfb) ff12_pink_cur = (it->kind == R_GIF || it->kind == R_GIFREF || it->kind == R_SWEEP || it->kind == R_PATH1 || it->kind == R_P1C || it->kind == R_UIS || it->kind == R_UIP || it->kind == R_NVS || it->kind == R_NVS2 ||
                                      it->kind == R_B2) && (it->pad >> 31);   /* (--pinkfb) */
                 gs_do(it->kind, it->a, it->nb, it->b, it->frame, (const uint8_t *)(it + 1));

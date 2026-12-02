@@ -15,6 +15,7 @@
 #include <stddef.h>
 #include "hle.h"
 #include "ff12_defaults.h"
+#include "ff12_fxp.h"
 #include "ff12_hot.h"
 #include "hle_prof.h"
 #include "ff12_gs.h"
@@ -182,11 +183,13 @@ extern int ff12_hudcut;
 int ff12_hud_prog(uint64_t img, uint32_t addr);
 static int vif_hud;                                /* (--hudcut) the call in progress is H's */
 static uint64_t hud_st[2];                         /* (--hudcut) H's calls, kicks */
+uint64_t ff12_fxp_kicks[8];                       /* (--fxp: VU1 kicks by class, the census) */
 FF12_HOT void rt_vu1_xgkick(R5900Ctx *c, uint32_t qw)
 {
     (void)c;
     if (ff12_vu1_kick_hook) { ff12_vu1_kick_hook(qw); return; }
     ff12_vu1_stats[3]++;
+    if (__builtin_expect(ff12_fxp_v, 0)) ff12_fxp_kicks[ff12_fxp_v & 7]++;   /* (--fxp census) */
     COBS(ff12_cobs_xgkick(data, qw));              /* (host FF12_COBS: the packet, with its builder) */
     if (kp_state) kp_kick(qw);
 #ifndef HLE_VITA
@@ -568,6 +571,7 @@ FF12_HOT static void mscal_body(uint32_t addr)
     if (capturing) { memcpy(cap_data, data, sizeof cap_data); cap_regs = vu1.vu0; cap_kick3c = 0; }
     const Ff12Vu1Unit *lp = vu1_find(addr);        /* the translation of this entry on this micro memory */
     kp_unit = lp ? lp->id : 0;
+    if (__builtin_expect(ff12_fxp, 0)) ff12_fxp_set_v(lp ? ff12_fxp_class(lp->id) : 0);   /* (--fxp: this unit's kicks) */
 #ifndef HLE_VITA
     {   /* host debug FF12_UCEN=1 (lane B16V census): calls of the strip-family units per 300 frames */
         static int on = -1; static uint64_t cnt[5], b0;

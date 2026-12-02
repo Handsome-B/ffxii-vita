@@ -22,6 +22,7 @@
 #include "ff12_gz.h"
 #include "ff12_gpu.h"
 #include "ff12_gpu_be.h"
+#include "ff12_fxp.h"
 #include "ff12_intake.h"
 #include "ff12_b2.h"
 #include "ff12_cenv.h"
@@ -563,6 +564,8 @@ int ff12_gpu_b1a_arg(const char *a, const char *v)
     else if (!strcmp(a, "--tfcen")) b6f_tfcen = atoi(v);
     else if (!strcmp(a, "--prlog")) b6w_prlog = atoi(v);
     else if (!strcmp(a, "--ptskip")) { extern int ff12_ptskip; ff12_ptskip = atoi(v); }   /* (batch 8 FX0 b) */
+    else if (!strcmp(a, "--fxp")) ff12_fxp = atoi(v);   /* (lane FXP, ff12_fxp.h) */
+    else if (!strcmp(a, "--fxpdbg")) ff12_fxpdbg = atoi(v);
     else if (!strcmp(a, "--ptcen")) { extern int ff12_gpu_ptcen_arg(const char *); ff12_gpu_ptcen_arg(v); }   /* (batch 8 FX0) */
 #ifdef HLE_VITA
     else { extern int ff12_b4q_arg(const char *, const char *); return ff12_b4q_arg(a, v); }   /* (lane Q, vita/ff12_gpu_gxm.c) */
@@ -5536,6 +5539,14 @@ static void pk_note(const BeDraw *d, int fl, int bat)
     static int lim = 40;
     if (d->pink && lim > 0) { lim--; LOG("PINKFB f%llu: a batch drawn marked (%s)\n", (unsigned long long)hle_frame, fl ? "GPU layer: FF12_PINK_BATCH" : "VIF1 side / transfer mark"); }
 }
+/* --fxp (lane FXP, ff12_fxp.h): the batch's VU1 particle class, kept as --pinkfb keeps its mark - the draws now arriving
+   (ff12_fxp_cur) end the batch when their class differs, the flush gives BeDraw.fxp. Off: a load and a branch */
+int ff12_fxp, ff12_fxpdbg;
+volatile uint8_t ff12_fxp_v, ff12_fxp_cur;
+static uint8_t fx_bat;
+static void fx_sync_(void) { uint8_t c = ff12_fxp_cur; if (c != fx_bat) { ff12_gpu_flush(); fx_bat = c; } }
+#define FX_SYNC() do { if (__builtin_expect(ff12_fxp, 0)) fx_sync_(); } while (0)
+#define FX_D(d) do { (d).fxp = fx_bat; } while (0)
 #define PK_D(d) do { if (ff12_pinkfb) { int fl_ = ff12_pink_fl, bat_ = (ff12_pinkfb & (PK_ORIG | PK_TEST)) ? pk_bat : 0; (d).pink = bat_ | fl_; ff12_pink_fl = 0; pk_note(&(d), fl_, bat_); } } while (0)
 /* the batch's vertices: in the back-end's memory (be_batch_mem: written in place, drawn without a copy), or here
    (bv_own, nvb_own: the back-end copies them; debug FF12_BATCHMEM=0). Written only: read back as little as possible
@@ -9206,6 +9217,7 @@ static void flush_body(void)
     BeDraw d;
     memset(&d, 0, sizeof d);
     PK_D(d);
+    FX_D(d);
     d.env = native && nkind == 3;                  /* (--cenv's env batch: the back-end's census, --envdiag) */
     d.hrep = ff12_hrep == 2 || (ff12_hrep == 1 && d.env);
     const int atl = !native && k->clut_ver == CA_MARK;   /* --clutatlas: Vtx.w is the palette's row (W = 1) */
@@ -10852,6 +10864,7 @@ static int km_ca0(const Key *k)                    /* ca_key returns 0 for k (wi
 static void gpu_draw_(uint32_t prim, int ctxt, const GsVertex *v, int nv)
 {
     PK_SYNC();
+    FX_SYNC();
     Key k;
     const Key *kq = &k;                            /* (the draw's key for the vertices: kc on --kickmemo's fast path) */
     int km_hit = 0;
@@ -11626,6 +11639,7 @@ static void tris_key_(TrisRun *r, uint32_t prim, int ctxt, const GsVertex *v, in
 {
     B2G_CEN(11);
     PK_SYNC();
+    FX_SYNC();
     int ucm_chk = 0;
     const int ucm_nb = nbv != 0 && !nnv;               /* (--uicamemo: a batch of this GS model was queued at the key: rv_key_'s join test) */
     if (__builtin_expect(k6_ucm > 0, 0) && ucm_hit(prim, ctxt)) {
@@ -12456,6 +12470,7 @@ void ff12_gpu_tris_h(uint32_t prim, int ctxt, const GsHVertex *v, int nv)
 static void gpu_tris_h_(uint32_t prim, int ctxt, const GsHVertex *v, int nv)
 {
     PK_SYNC();
+    FX_SYNC();
     CH0_EV();                                  /* (B2: GS-side work) */
     if ((prim & 32) && ff12_fog > 0) { prim &= ~32u; cnt_fog_h++; }   /* (--fog: clip space - W is the position's: no fog) */
     Key k;
@@ -13285,6 +13300,7 @@ void ff12_gpu_native_tris(uint32_t prim, int ctxt, const BeNative *u0, const Vtx
 static void gpu_native_tris_(uint32_t prim, int ctxt, const BeNative *u0, const VtxN *v, int nv)
 {
     PK_SYNC();
+    FX_SYNC();
     CH0_EV();                                  /* (B2: GS-side work) */
     int type = (int)(prim & 7), ntri = type == 3 ? nv / 3 : nv - 2;
     if (ntri <= 0 || nv > BATCH_V) return;
@@ -13362,6 +13378,7 @@ void ff12_gpu_water(uint32_t prim, int ctxt, const BeNative *u0, const BeWater *
 {
     if (ff12_gsp_skipped(prim, gs_regs.tex0[ctxt])) return;   /* (--gspskip) */
     PK_SYNC();
+    FX_SYNC();
     CH0_EV();
     const int nv = rows * cols, ni = 6 * (rows - 1) * (cols - 1);
     if (rows < 2 || cols < 2 || rows > 64 || cols > 64 || nv > BATCH_V || ni > 3 * BATCH_V) return;
@@ -13535,6 +13552,7 @@ void ff12_gpu_strip7(uint32_t prim, int ctxt, const void *c0, const void *v, int
 {
     if (ff12_gsp_skipped(prim, gs_regs.tex0[ctxt])) return;   /* (--gspskip) */
     PK_SYNC();
+    FX_SYNC();
     CH0_EV();
     const int cap = (int)(BATCH_V * sizeof(VtxN) / 48);   /* (room or nvb_own: 48-byte vertices) */
     if (nv <= 0 || ni <= 0 || nv > cap || ni > 3 * BATCH_V) return;
@@ -13862,6 +13880,7 @@ static int b2_fast(int why)
     BeDraw d = c->d;
     d.pink = 0;
     PK_D(d);
+    FX_D(d);
     if (swt) {                                     /* --b2swap: the texture's part as the full flush makes it (nt) */
         b2_swap_apply(&d, k, swt);
         c->key = *k; c->d = d;                   /* (the next batch's state: this one's, before env_proofs) */
@@ -14797,6 +14816,7 @@ static void gpu_b2_native_(const B2Hdr *h, const B2Soft *s, const void *vv, cons
     static int evz_s1 = -1;
     int evz_p __attribute__((cleanup(ff12_gz_end))) = ff12_gz_enter(&evz_s1, "ev_rk");
     PK_SYNC();
+    FX_SYNC();
     if (ff12_c3 == 2 && c3h_n > 1 && c3b_kind(h->frame) > 0) {   /* (--c3half: a kept mask's silhouettes) */
         c3b_note(h->frame);
         if (c3h_dropping(h->frame) && c3b_kind(h->frame) == c3b_s[c3b_cur].sz) { c3h_st[3]++; return; }
@@ -15176,6 +15196,7 @@ void ff12_gpu_native2_tris(uint32_t prim, int ctxt, const BeNative2 *u0, const V
 static void gpu_native2_tris_(uint32_t prim, int ctxt, const BeNative2 *u0, const VtxN2 *v, int nv, const uint16_t *idx, int ni)
 {
     PK_SYNC();
+    FX_SYNC();
     CH0_EV();                                  /* (B2: GS-side work) */
     if (nv <= 0 || ni < 3 || nv > BATCH_V || ni > 3 * BATCH_V) return;
     Key k;

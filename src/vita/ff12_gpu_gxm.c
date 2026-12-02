@@ -14,6 +14,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include "ff12_fxp.h"
 #include <stddef.h>
 #include <psp2/gxm.h>
 #include <psp2/kernel/sysmem.h>
@@ -1078,6 +1079,8 @@ static uint64_t variant_of(const BeDraw *d, const float *atest, int op, int cmas
     if (d->shuf) return V_OP(3);                   /* the channel shuffle in place (nothing else of the state) */
     if (d->dof) return V_DOF((uint64_t)(d->dof & 3));   /* (--dofrt 2: its shader; no scissor test, no alpha test) */
     if (d->env && ff12_envdiag == 3) return V_MIN; /* (diagnostic) */
+    if (__builtin_expect(d->fxp && (ff12_fxpdbg & 1), 0)) return V_MIN;   /* (--fxpdbg 1, lane FXP DEBUG bound: the class's
+                                                      draws the vertex colour only; pixels, blending, draws kept) */
     if (b4q_varmemo > 0 && mm_chk(d, 4)) { v = mm_vb; cnt_b4q[0]++; }
     else {
         v = variant_base(d);
@@ -1560,7 +1563,8 @@ static SceGxmShaderPatcherId fspt_id[2];
 static const SceGxmProgramParameter *ppt_scale, *ppt_tc, *ppt_ka;
 static int fspt_tex[2] = {-1, -1};
 static int pt_ready;                               /* 0 not tried, 1 ready, -1 not available */
-static uint64_t cnt_ptl[6];                        /* drawn lean; not: state, texture size / offset / region, program */
+static uint64_t cnt_ptl[6];
+static uint64_t cnt_fxl;                           /* (--fxp 258: fan-class draws drawn lean) */                        /* drawn lean; not: state, texture size / offset / region, program */
 static int pt_init(void)
 {
     if (pt_ready) return pt_ready > 0;
@@ -5547,6 +5551,54 @@ static inline int fd_pass(const BeDraw *d, const BeRt *r)
     return r == fd_rt && srt == r && s_ms && d->zb && (d->cmask & 7) == 0 && d->tex_rt != r && d->pal_rt != r && !ff12_fb_cur &&
            !d->shuf;
 }
+/* --fxp (lane FXP, ff12_fxp.h): the VU1 particle classes' draws. --fxpdbg 8: their census, logged every 500 frames -
+   draws, indices, approximate pixels (triangle areas of GS vertices), in a multisampled scene, depth-tested, blended,
+   textured, lean (--ptlayer), by native kind, the most frequent variants; skipped (--fxpdbg 4) */
+static struct { uint64_t draws, idx, ms, zt, bl, tex, lean, uber, skip, nat[10], vv[6], vn[6]; double px; } fxc[8];
+static double fxp_area(const void *v, const uint16_t *idx, int n, int native)
+{
+    if (native != 0 && native != 5) return -1.0;
+    const Vtx *w = (const Vtx *)v;
+    double a = 0.0;
+    for (int i = 0; i + 2 < n; i += 3) {
+        int i0 = idx ? idx[i] : i, i1 = idx ? idx[i + 1] : i + 1, i2 = idx ? idx[i + 2] : i + 2;
+        float ax = w[i1].x - w[i0].x, ay = w[i1].y - w[i0].y, bx = w[i2].x - w[i0].x, by = w[i2].y - w[i0].y;
+        a += fabs((double)(ax * by - ay * bx)) * 0.5;
+    }
+    return a;
+}
+static void fxp_cen(const BeDraw *d, const void *v, const uint16_t *idx, int n, int native, int lean, const Fs *f)
+{
+    if (!(ff12_fxpdbg & 8)) return;
+    int c = d->fxp & 7;
+    fxc[c].draws++; fxc[c].idx += (uint64_t)n; fxc[c].ms += (uint64_t)(s_ms != 0); fxc[c].zt += (uint64_t)(d->zb && d->depth != DT_ALWAYS && d->depth != DT_OFF);
+    fxc[c].bl += (uint64_t)(d->blend != 0); fxc[c].tex += (uint64_t)(d->toff[3] > 0.5f); fxc[c].lean += (uint64_t)lean;
+    fxc[c].uber += (uint64_t)is_uber(f); fxc[c].nat[native < 10 ? native : 9]++;
+    double a = fxp_area(v, idx, n, native);
+    if (a > 0.0) fxc[c].px += a;
+    uint64_t var = variant_of(d, d->atest, 0, d->cmask);
+    int k;
+    for (k = 0; k < 6 && fxc[c].vn[k] && fxc[c].vv[k] != var; k++) {}
+    if (k < 6) { if (!fxc[c].vn[k]) fxc[c].vv[k] = var; fxc[c].vn[k]++; }
+    static uint64_t lastf;
+    if (hle_frame / 500 != lastf / 500) {
+        lastf = hle_frame;
+        for (int q = 1; q < 6; q++) {
+            if (!fxc[q].draws && !fxc[q].skip) continue;
+            LOG("FXPCEN f%llu class %d: draws %llu idx %llu px %.0f ms %llu zt %llu blend %llu tex %llu lean %llu uber %llu skip %llu "
+                "nat0/1/3/5 %llu/%llu/%llu/%llu kicks %llu var", (unsigned long long)hle_frame, q, (unsigned long long)fxc[q].draws,
+                (unsigned long long)fxc[q].idx, fxc[q].px, (unsigned long long)fxc[q].ms, (unsigned long long)fxc[q].zt,
+                (unsigned long long)fxc[q].bl, (unsigned long long)fxc[q].tex, (unsigned long long)fxc[q].lean,
+                (unsigned long long)fxc[q].uber, (unsigned long long)fxc[q].skip, (unsigned long long)fxc[q].nat[0],
+                (unsigned long long)fxc[q].nat[1], (unsigned long long)fxc[q].nat[3], (unsigned long long)fxc[q].nat[5],
+                (unsigned long long)ff12_fxp_kicks[q]);
+            for (int j = 0; j < 6 && fxc[q].vn[j]; j++) LOG(" %llx:%llu", (unsigned long long)fxc[q].vv[j], (unsigned long long)fxc[q].vn[j]);
+            LOG("\n");
+        }
+        memset(fxc, 0, sizeof fxc);
+        memset(ff12_fxp_kicks, 0, sizeof ff12_fxp_kicks);
+    }
+}
 static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint16_t *idx, int n, const BeNative *u,
                       int placed)
 {
@@ -5564,6 +5616,7 @@ static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint1
     }
     BeRt *r = d->rt;
     if (!r || n <= 0) return;
+    if (__builtin_expect(d->fxp && (ff12_fxpdbg & 4), 0)) { fxc[d->fxp & 7].skip++; return; }   /* (--fxpdbg 4: not drawn) */
     if (__builtin_expect(fd_n, 0) && !fd_replay) { /* --cpd 2: the held pass first, unless this draw commutes with it */
         if (fd_pass(d, r)) cnt_fd[2]++;
         else fd_flush(1);
@@ -6044,7 +6097,9 @@ static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint1
     ff12_bt_mark(BT_D_TXS);
     SceGxmFragmentProgram *ptfp = NULL;            /* (--ptlayer 1: the lean program; NULL: drawn as before) */
     int pttex = -1;
-    if (__builtin_expect(ff12_pt_cur && ff12_ptlayer == 1, 0) && native == 5 && !op && !rd && !d->pass2 && !d->date &&
+    const int fxl = __builtin_expect(d->fxp, 0) && (ff12_fxp & 256) && d->fxp == 2;   /* (--fxp 258, lane FXP: the VU1 fan class -
+                                                      depth-less palette-atlas layers - on --ptlayer's lean shaders too) */
+    if (__builtin_expect((ff12_pt_cur || fxl) && ff12_ptlayer == 1, 0) && native == 5 && !op && !rd && !d->pass2 && !d->date &&
         f != NULL && !is_uber(f) && tx == &txr && pt_init()) {
         int tcc = 0;
         if (pt_lean(d, &txr, &tcc)) {
@@ -6359,7 +6414,11 @@ static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint1
         sceGxmSetVertexProgram(CTX, vprog_pt);
         vp_cur = 11; gc.fp = NULL;
         cnt_ptl[0]++;
+        cnt_fxl += (uint64_t)fxl;
     }
+    if (__builtin_expect(d->fxp, 0)) fxp_cen(d, v, idx, n, native, ptfp != NULL, f);   /* (--fxp: the class's census) */
+    const int fxq = d->fxp && (ff12_fxpdbg & 2);   /* (--fxpdbg 2: a 1x1 viewport - the class's pixels gone) */
+    if (__builtin_expect(fxq, 0)) sceGxmSetViewport(CTX, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f);
     const int ptq = ff12_pt_cur && (ff12_ptdbg & 4);   /* (--ptdbg 4: a quarter of the pixels) */
     if (ptq) {
         float bq = s_ms && (ff12_msaavp == 1 || ff12_msaavp == 4) ? -(0.5f - 1.0f / 64.0f) : 0.0f;
@@ -6430,7 +6489,7 @@ static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint1
             ff12_bt_mark(BT_D_P2);
         }
     }
-    if (ptq) vp_set(r);
+    if (ptq || fxq) vp_set(r);
     if (gpd_vp) { gpd_vp = 0; vp_set(r); }
     ff12_bt_mark(BT_D_END);
 }
@@ -7279,6 +7338,7 @@ void be_stats(void)
         LOG("GPU --ptdbg %d --ptlayer %d: class draws with the lean / vertex-colour shader %llu, not lean (state) %llu, shaders "
             "failed %llu, quarter viewport %llu\n", ff12_ptdbg, ff12_ptlayer, (unsigned long long)cnt_pt[0],
             (unsigned long long)cnt_pt[1], (unsigned long long)cnt_pt[2], (unsigned long long)cnt_pt[3]);
+    if (ff12_fxp) LOG("GPU --fxp %d: fan-class draws lean %llu\n", ff12_fxp, (unsigned long long)cnt_fxl);
     if (ff12_ptlayer)
         LOG("GPU --ptlayer %d: class draws lean %llu; not: state %llu, texture size / offset / region %llu, program %llu\n",
             ff12_ptlayer, (unsigned long long)cnt_ptl[0], (unsigned long long)cnt_ptl[1], (unsigned long long)cnt_ptl[2],
