@@ -394,7 +394,7 @@
 #define FF12_DEF_V1REC        0
 /* --e4n N FF12_E4N (lane RIBE4 2026-12-01, ff12_nfx.c; effects rule, not exact): E4 soft shadows with at most N rings in the record build; 0 off */
 #ifdef HLE_VITA                    /* (Vita default 2026-12-01: g14 +1.7 pt 3/3, g13 +0.6, device shots indistinguishable, max 41 levels on shadow edges) */
-#define FF12_DEF_E4N          0   /* 2026-12-02: back to 0 - --e4n 2 draws a black bar under characters (user report; King Bomb f5400: 601 black px with 2, 0 with 0) */
+#define FF12_DEF_E4N          2   /* re-enabled 2026-12-02 after lane E4NFIX (per-record state resync): device shots King Bomb x6 / g13 x6 no bar, diff max 7-16 vs --e4n 0; g14 77.0 -> 77.9 */
 #else
 #define FF12_DEF_E4N          0
 #endif
