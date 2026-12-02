@@ -5541,7 +5541,12 @@ static void pk_note(const BeDraw *d, int fl, int bat)
 }
 /* --fxp (lane FXP, ff12_fxp.h): the batch's VU1 particle class, kept as --pinkfb keeps its mark - the draws now arriving
    (ff12_fxp_cur) end the batch when their class differs, the flush gives BeDraw.fxp. Off: a load and a branch */
-int ff12_fxp, ff12_fxpdbg;
+#ifdef HLE_VITA
+int ff12_fxp = 258;   /* Vita default (lane FXP 2026-12-02: fan particle class lean; g9 effects 64.0 -> 79.6, g2 f12525 93.2 -> 97.9; user QA "fans indistinguishable") */
+#else
+int ff12_fxp;
+#endif
+int ff12_fxpdbg;
 volatile uint8_t ff12_fxp_v, ff12_fxp_cur;
 static uint8_t fx_bat;
 static void fx_sync_(void) { uint8_t c = ff12_fxp_cur; if (c != fx_bat) { ff12_gpu_flush(); fx_bat = c; } }
