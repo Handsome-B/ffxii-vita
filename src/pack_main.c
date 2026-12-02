@@ -2474,6 +2474,7 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     /* --msaavp N (default 4): a multisampled scene: 4 the viewport moved and the GS-vertex draws' attributes taken back (UI as 1x), 1 the viewport moved, 3 edge triangles carried (ff12_gpu_gxm.c; 0: none) */
     if (!strcmp(argv[*i], "--msaavp4") && *i + 1 < argc) { extern int ff12_msaavp4; ff12_msaavp4 = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--msaavp") && *i + 1 < argc) { extern int ff12_msaavp; ff12_msaavp = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--gscol") && *i + 1 < argc) { extern int ff12_gscol; ff12_gscol = atoi(argv[++*i]); return 1; }   /* (batch 19 GSCOL, ff12_gpu_gxm.c) */
     /* --seamcen N (default 1): MSAA edge pixels' texture coordinates at the centroid (bit 2: colour too; ff12_gpu_gxm.c) */
     if (!strcmp(argv[*i], "--seamcen") && *i + 1 < argc) { extern int ff12_seamcen; ff12_seamcen = atoi(argv[++*i]); return 1; }
 #endif

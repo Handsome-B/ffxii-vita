@@ -44,8 +44,33 @@
    half took the far side's texels). The PS2 GS samples pixel centres only, which are always inside. In a 1x scene a
    pixel is drawn only when its centre is inside, so the centroid is the centre: unchanged. 0: centre interpolation */
 int ff12_seamcen = 1;
+/* --gscol N (lane GSCOL, default 0; Vita): the GS vertex programs write v_col = a_col * 255.0, which on the device comes out
+   just under the integer for some bytes (128: 127.99..), and the fragment's c = floor(v_col) then takes 127: every modulated
+   texel floor(t * c / 128) ~1 level too dark (the native programs add 1/32: floor(...) + 1.0 / 32.0). 1: every GS vertex
+   program (vs_gxm, fog, per-vertex clamp, palette atlas, both) writes a_col * 255.0 + 1.0 / 32.0 - all four channels (alpha has
+   the same rounding: byte 128 -> floor 127 -> alpha 127/128 and a darker/lighter alpha blend), so the colour and alpha are the
+   GS vertex bytes. The vertex programs are made over at compile (the wrapper below; the source's hash differs: a new shader) */
+int ff12_gscol;
 static SceGxmProgram *gxm_compile_seam(const char *src, int fragment, const char *what)
 {
+    static const char gc_from[] = "v_col = a_col * 255.0;", gc_to[] = "v_col = a_col * 255.0 + 1.0 / 32.0;";
+    if (!fragment && ff12_gscol && strstr(src, gc_from)) {
+        size_t n = strlen(src);
+        char *a = malloc(n + 16 * (sizeof gc_to) + 1);
+        if (a) {
+            char *o = a;
+            const char *q = src, *p;
+            while ((p = strstr(q, gc_from))) {
+                memcpy(o, q, (size_t)(p - q)); o += p - q;
+                memcpy(o, gc_to, sizeof gc_to - 1); o += sizeof gc_to - 1;
+                q = p + sizeof gc_from - 1;
+            }
+            strcpy(o, q);
+            SceGxmProgram *r = hle_gxm_compile(a, 0, what);
+            free(a);
+            return r;
+        }
+    }
     static const char *const from[2] = {"v_stq : TEXCOORD1", "v_col : TEXCOORD0"};
     static const char *const to[2] = {"v_stq : TEXCOORD1_CENTROID", "v_col : TEXCOORD0_CENTROID"};
     if (!fragment || !(ff12_seamcen & 3)) return hle_gxm_compile(src, fragment, what);
