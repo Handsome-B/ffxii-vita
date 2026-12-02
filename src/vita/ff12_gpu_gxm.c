@@ -50,7 +50,11 @@ int ff12_seamcen = 1;
    program (vs_gxm, fog, per-vertex clamp, palette atlas, both) writes a_col * 255.0 + 1.0 / 32.0 - all four channels (alpha has
    the same rounding: byte 128 -> floor 127 -> alpha 127/128 and a darker/lighter alpha blend), so the colour and alpha are the
    GS vertex bytes. The vertex programs are made over at compile (the wrapper below; the source's hash differs: a new shader) */
+#ifdef HLE_VITA
+int ff12_gscol = 1;   /* Vita default (lane GSCOL 2026-12-02: GS vertex colour +1/32, texels/alpha no longer 1 level dark; speed flat; user OK) */
+#else
 int ff12_gscol;
+#endif
 static SceGxmProgram *gxm_compile_seam(const char *src, int fragment, const char *what)
 {
     static const char gc_from[] = "v_col = a_col * 255.0;", gc_to[] = "v_col = a_col * 255.0 + 1.0 / 32.0;";
@@ -847,6 +851,10 @@ static uint64_t cnt_tvm[2];
 /* --fsdiag N (batch 11 lane FS, DIAGNOSTIC bounds, default 0; the picture is wrong): 1 every STQ variant's texel
    coordinate without the per-pixel division (V_NOQ: v_stq.xy * u_tsize.xy); 2 no scissor test in any variant */
 #define V_NOQ (1ull << 51)
+#define V_BSF (1ull << 53)                         /* --bshade 1 (lane BSHADE): a textured MODULATE draw whose vertices all have RGB 128: the modulate is the
+                                                      identity (floor(t * 128 / 128) = t for a byte t), so the texel goes out unrounded (the target's
+                                                      store rounds it to the byte) and only the alpha keeps its floors; no clamp but the alpha's */
+#define V_TMIN (1ull << 52)                        /* --fsdiag 131072 / 262144 (BSHADE DEBUG): the texel straight out, no function / clamp maths */
 int ff12_fsdiag;
 static uint64_t cnt_fog_lost;
 FF12_FB(foglost, "fog: variant failed (no fog)", cnt_fog_lost)
@@ -1097,6 +1105,31 @@ static uint64_t variant_base(const BeDraw *d)
     if (ff12_fsdiag & 2) v &= ~(uint64_t)V_SC;     /* (--fsdiag 2, diagnostic) */
     return v;
 }
+#ifdef HLE_VITA
+int ff12_bshade = 3;   /* Vita default (lane BSHADE: flat-128 MODULATE fast path, byte-identical with --gscol 1; board slow stretch +5) */
+#else
+int ff12_bshade;
+#endif
+//                                  /* (bit 0 the fast path; bit 1: with the texel rounded, bit-exact) */
+/* --bshade 1 (lane BSHADE, default 0): per draw (draw_any_), bs_flat = a textured MODULATE batch of GS vertices (Vtx) all with RGB 128 (and no fog):
+   variant_of adds V_BSF (the identity modulate, unrounded texel). Counted: draws / vertices of such batches. */
+static int bs_flat;
+static uint64_t cnt_bs[3];                         /* batches scanned, flat 128 batches, their vertices */
+FF12_FB(bshade, "bshade: flat-128 textured batches on the fast fragment program", cnt_bs[1])
+static void bs_leave(int *x) { (void)x; bs_flat = 0; }
+static void bs_scan(const BeDraw *d, const void *v, size_t vbytes, const BeNative *u)
+{
+    if (!ff12_bshade || u || du2 || !(d->toff[3] > 0.5f) || d->env || d->dof || d->shuf || (int)d->mode[0] != 0 || d->fog ||
+        vbytes < 32 || (vbytes & 31))
+        return;
+    const uint8_t *p = (const uint8_t *)v + 12;    /* Vtx.c */
+    size_t nv = vbytes / 32;
+    cnt_bs[0]++;
+    for (size_t i = 0; i < nv; i++, p += 32)
+        if (p[0] != 128 || p[1] != 128 || p[2] != 128) return;
+    bs_flat = 1;
+    cnt_bs[1]++; cnt_bs[2] += nv;
+}
 /* op: 0 none, 1 the back-end's one pass (--onepass), 3 the channel shuffle, 4 a second pass reading the target */
 static uint64_t variant_of(const BeDraw *d, const float *atest, int op, int cmask)
 {
@@ -1111,6 +1144,10 @@ static uint64_t variant_of(const BeDraw *d, const float *atest, int op, int cmas
         v = variant_base(d);
         if (b4q_varmemo > 0 && mm_in) { mm_vb = v; mm_ok |= 4; cnt_b4q[1]++; }
     }
+    if (__builtin_expect(bs_flat, 0) && (v & V_TEX) && !((v >> 9) & 3) && !(v & (V_FL4 | V_FOG | V_FOGV | V_MIN | V_TMIN))) {
+        const uint64_t lean = V_TEX | V_FST | V_WS(3) | V_WT(3) | V_FLH | V_TCC | V_SC;   /* (the --ptlayer lean draws keep their own shader) */
+        if (!(ff12_pt_cur && ff12_ptlayer == 1 && !(v & ~lean))) v |= V_BSF;
+    }
     if (atest[0] > 0.5f) {
         v |= V_ATE | V_ATST((uint32_t)((int)atest[1] & 7));
         if (atest[3] > 0.5f) v |= V_AINV;
@@ -1120,6 +1157,21 @@ static uint64_t variant_of(const BeDraw *d, const float *atest, int op, int cmas
         else if (op) v |= V_OP(d->pass2 == 1 ? 1 : 2);
         v |= V_CM((unsigned)cmask & 15);
         if (d->blend) v |= V_BL | (d->beq == BE_REVSUB ? V_BREV : 0) | V_BS((unsigned)d->bsrc & 7) | V_BD((unsigned)d->bdst & 7);
+    }
+    if (__builtin_expect(ff12_fsdiag & 0x7fff8, 0)) {   /* (--fsdiag 8..512, batch-19 BSHADE DEBUG bound: the minimal program for the draws of
+                                                      these classes only (an OR of the bits; wrong picture): 8 V_PAL (the shader's palette
+                                                      lookup), 16 V_FL4 (4 taps), 32 V_FLH (sampler bilinear), 64 V_ATL (atlas row per
+                                                      vertex), 128 V_RV (glyph / rectangle batch), 256 V_ATE (alpha test), 512 V_TEX with
+                                                      no V_PAL (RGBA8 / hardware P8)) */
+        int c = ((v & V_PAL) ? 8 : 0) | ((v & V_FL4) ? 16 : 0) | ((v & V_FLH) ? 32 : 0) | ((v & V_ATL) ? 64 : 0) |
+                ((v & V_RV) ? 128 : 0) | ((v & V_ATE) ? 256 : 0) | (((v & V_TEX) && !(v & V_PAL)) ? 512 : 0);
+        c |= ((v & V_P8M(3)) ? 1024 : 0) | ((v & V_FLV) ? 2048 : 0) | (((v & V_TEX) && !(v & V_FST)) ? 4096 : 0) |
+             (((v & V_FLH) && !(v & V_RV) && !(v & V_P8M(3))) ? 8192 : 0);   /* (1024 two or more views, 2048 per-vertex point / bilinear,
+                                                      4096 per-pixel division, 8192 one view; then by the texture's area: 16384 >= 512 x 512,
+                                                      65536 in between, 32768 <= 128 x 128) */
+        if ((v & V_TEX) && d->tex) { unsigned ar = (unsigned)(d->tex->w * d->tex->h); c |= ar >= 262144u ? 16384 : ar <= 16384u ? 32768 : 65536; }
+        if ((v & V_TEX) && (((ff12_fsdiag & 131072) && (v & V_FLH)) || (ff12_fsdiag & 262144))) v |= V_TMIN;   /* (131072: sampler-bilinear draws; 262144: every textured one) */
+        if (c & ff12_fsdiag & 0x1fff8) return V_MIN;
     }
     return v;
 }
@@ -1230,9 +1282,17 @@ static void variant_src(char *buf, uint64_t v)
             }
             if (taps == 4) cat(&o, "  float4 t = ta;\n");
         }
+    if (v & V_TMIN) cat(&o, "  c = float4(t.rgb * 255.0, c.a);\n");
+    else {
+        int tfx = (int)((v >> 9) & 3), tcc = (v & V_TCC) != 0;
+        if (v & V_BSF) {                           /* (--bshade 1: see V_BSF; tfx 0 only, the variant_of test) */
+            cat(&o, (v & V_CT24) ? "  float ta = -u_toff.z - 1.0;\n" : "  float ta = floor(t.a * u_toff.z + 0.5);\n");
+            const char *rg = (ff12_bshade & 4) ? "floor(floor(t.rgb * 255.0 + 0.5) * 0.9921875)" : (ff12_bshade & 2) ? "floor(t.rgb * 255.0 + 0.5)" : "t.rgb * 255.0";   /* (bit 2: --bshade 7, the colour as the device's a_col * 255 gives 128: 127.99998, floor 127 - the old path's) */   /* (--bshade 3: the texel rounded to its byte as before: bit-exact) */
+            cat(&o, "  c.rgb = "); cat(&o, rg); cat(&o, ";\n");
+            if (tcc) cat(&o, "  c.a = clamp(floor(ta * c.a / 128.0), 0.0, 255.0);\n");
+        } else {
         cat(&o, (v & V_CT24) ? "  t = floor(float4(t.rgb * 255.0, -u_toff.z - 1.0) + 0.5);\n"
                              : "  t = floor(float4(t.rgb * 255.0, t.a * u_toff.z) + 0.5);\n");
-        int tfx = (int)((v >> 9) & 3), tcc = (v & V_TCC) != 0;
         if (tfx == 0) cat(&o, tcc ? "  c.rgb = floor(t.rgb * c.rgb / 128.0); c.a = floor(t.a * c.a / 128.0);\n"
                                   : "  c.rgb = floor(t.rgb * c.rgb / 128.0);\n");
         else if (tfx == 1) cat(&o, tcc ? "  c = t;\n" : "  c.rgb = t.rgb;\n");
@@ -1240,6 +1300,8 @@ static void variant_src(char *buf, uint64_t v)
                           : tfx == 2 ? "  c.rgb = floor(t.rgb * c.rgb / 128.0) + c.a; c.a = t.a + c.a;\n"
                                      : "  c.rgb = floor(t.rgb * c.rgb / 128.0) + c.a; c.a = t.a;\n");
         cat(&o, "  c = clamp(c, 0.0, 255.0);\n");
+        }
+    }
     }
     if (v & V_FOGV) cat(&o, FS_FOG_CG("floor(v_fog / v_pix.z)"));   /* (--fog) */
     else if (v & V_FOG) cat(&o, FS_FOG_CG("u_fogc.w"));
@@ -5642,6 +5704,8 @@ static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint1
     BeRt *r = d->rt;
     if (!r || n <= 0) return;
     if (__builtin_expect(d->fxp && (ff12_fxpdbg & 4), 0)) { fxc[d->fxp & 7].skip++; return; }   /* (--fxpdbg 4: not drawn) */
+    int bs_g __attribute__((cleanup(bs_leave))) = 0;
+    if (__builtin_expect(ff12_bshade, 0)) bs_scan(d, v, vbytes, u);
     if (__builtin_expect(fd_n, 0) && !fd_replay) { /* --cpd 2: the held pass first, unless this draw commutes with it */
         if (fd_pass(d, r)) cnt_fd[2]++;
         else fd_flush(1);
