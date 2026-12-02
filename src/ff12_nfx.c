@@ -5211,6 +5211,18 @@ static int e4n_send(void)
     uint8_t objk[2048];
     uint32_t off = sizeof(E4RHdr), nit = e4r_items;
     if (nit > 2048) return 0;
+    /* (lane E4NFIX 2026-12-02) the GS side's ALPHA / TEST are not ours between records: other draws (characters, the
+       records of other units, a record of ccf5's sent whole) write them, so what the last kept item left (e4n_em) is
+       unknown at a record's start - the first kept strip writes again each of the four the record has written so far (one it
+       has not written stays as the GS side holds it, as with the record sent whole). Without this a kept mark / unmark
+       strip drew in another draw's state: the black shadow volume from the feet down (Barheim, King Bomb) */
+    static int e4n_old = -1;
+#ifndef HLE_VITA
+    if (e4n_old < 0) e4n_old = getenv("FF12_E4NOLD") ? 1 : 0;   /* (host debug: the bug as it was) */
+#else
+    e4n_old = 0;
+#endif
+    if (!e4n_old) memset(e4n_em, 0xFF, sizeof e4n_em);
     /* pass 1: classes, pair numbers, objects (the registers as the items set them) */
     uint32_t tr0[4]; memcpy(tr0, e4n_tr, sizeof tr0);
     int in = 0, r = 0, k = 0, no = 0;
@@ -5238,8 +5250,9 @@ static int e4n_send(void)
 #ifndef HLE_VITA
     {   /* host debug FF12_E4NDUMP=1: the first records' items, by class */
         static int dn = -1;
-        if (dn < 0) dn = getenv("FF12_E4NDUMP") ? 3 : 0;
-        if (dn > 0) {
+        static long long df = 0;
+        if (dn < 0) { const char *e = getenv("FF12_E4NDUMP"); dn = e ? 3 : 0; if (e) df = atoll(e); if (getenv("FF12_E4NDUMPN")) dn = atoi(getenv("FF12_E4NDUMPN")); }
+        if (dn > 0 && (long long)hle_frame >= df) {
             dn--;
             LOG("E4NDUMP f%llu record: %u items, N %d\n", (unsigned long long)hle_frame, nit, N);
             uint32_t o2 = sizeof(E4RHdr);
@@ -5247,7 +5260,12 @@ static int e4n_send(void)
                 const E4RItem *it = (const E4RItem *)(e4r_buf + o2);
                 LOG("  %2u type %d n %u prim %x class %d k %d obj %d", i, it->type, it->n, it->prim, cls[i], kk[i], ob[i]);
                 if (it->type == E4R_AD) { const uint64_t *o = (const uint64_t *)(const void *)(it + 1); for (uint32_t j = 0; j < it->n; j++) LOG(" [%llx=%llx]", (unsigned long long)o[2 * j], (unsigned long long)o[2 * j + 1]); }
-                else LOG(" v0 rgba %08x", ((const E4RVtx *)(const void *)(it + 1))->rgba);
+                else {
+                    const E4RVtx *vv = (const E4RVtx *)(const void *)(it + 1);
+                    int x0 = 99999, y0 = 99999, x1 = -1, y1 = -1;
+                    for (uint32_t j = 0; j < it->n; j++) { int x = (int)(vv[j].xy & 0xFFFF), y = (int)(vv[j].xy >> 16); if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; }
+                    LOG(" v0 rgba %08x box %d,%d-%d,%d", vv[0].rgba, x0 / 16, y0 / 16, x1 / 16, y1 / 16);
+                }
                 LOG("\n");
                 o2 += (uint32_t)sizeof *it + 16u * it->n;
             }
@@ -5259,7 +5277,7 @@ static int e4n_send(void)
     memcpy(e4n_tr, tr0, sizeof tr0);
     uint8_t *w = e4n_out + sizeof(E4RHdr);
     uint64_t pend[2 * 64];
-    uint32_t np = 0, nout = 0, kept = 0, dropped = 0;
+    uint32_t np = 0, nout = 0, kept = 0, dropped = 0, wm = e4n_old ? 15u : 0u;   /* wm: the registers this record wrote */
     off = sizeof(E4RHdr);
     for (uint32_t i = 0; i < nit; i++) {
         const E4RItem *it = (const E4RItem *)(e4r_buf + off);
@@ -5268,7 +5286,7 @@ static int e4n_send(void)
             const uint64_t *o = (const uint64_t *)(const void *)(it + 1);
             for (uint32_t j = 0; j < it->n; j++) {
                 int x = e4n_reg(o[2 * j]);
-                if (x >= 0) e4n_tr[x] = (uint32_t)o[2 * j + 1];
+                if (x >= 0) { e4n_tr[x] = (uint32_t)o[2 * j + 1]; wm |= 1u << x; }
                 else if (np < 64) { pend[2 * np] = o[2 * j]; pend[2 * np + 1] = o[2 * j + 1]; np++; }
                 else { memset(e4n_em, 0xFF, sizeof e4n_em); return 0; }   /* (more than the list holds: cannot happen in ccf5's packets) */
             }
@@ -5286,7 +5304,7 @@ static int e4n_send(void)
                 for (uint32_t j = 0; j < np; j++) { reg[2 * nr] = pend[2 * j]; reg[2 * nr + 1] = pend[2 * j + 1]; nr++; }
                 np = 0;
                 static const uint64_t rn[4] = {0x42, 0x47, 0x43, 0x48};
-                for (int x = 0; x < 4; x++) if (e4n_tr[x] != e4n_em[x]) { reg[2 * nr] = rn[x]; reg[2 * nr + 1] = e4n_tr[x]; nr++; e4n_em[x] = e4n_tr[x]; }
+                for (int x = 0; x < 4; x++) if (((wm >> x) & 1) && e4n_tr[x] != e4n_em[x]) { reg[2 * nr] = rn[x]; reg[2 * nr + 1] = e4n_tr[x]; nr++; e4n_em[x] = e4n_tr[x]; }
                 if (nr) {
                     E4RItem *a = (E4RItem *)(void *)w;
                     a->type = E4R_AD; a->n = (uint16_t)nr; a->prim = 0; a->adc = 0; a->pad = 0;
@@ -5316,12 +5334,14 @@ static int e4n_send(void)
         off += (uint32_t)sizeof *it + pl;
     }
     (void)fin;
-    if (np || memcmp(e4n_tr, e4n_em, sizeof e4n_em)) {   /* the record's end: the registers as the program left them */
+    int endsync = np != 0;
+    for (int x = 0; x < 4; x++) if (((wm >> x) & 1) && e4n_tr[x] != e4n_em[x]) endsync = 1;
+    if (endsync) {   /* the record's end: the registers as the program left them */
         uint64_t reg[2 * 70];
         uint32_t nr = 0;
         for (uint32_t j = 0; j < np; j++) { reg[2 * nr] = pend[2 * j]; reg[2 * nr + 1] = pend[2 * j + 1]; nr++; }
         static const uint64_t rn[4] = {0x42, 0x47, 0x43, 0x48};
-        for (int x = 0; x < 4; x++) if (e4n_tr[x] != e4n_em[x]) { reg[2 * nr] = rn[x]; reg[2 * nr + 1] = e4n_tr[x]; nr++; e4n_em[x] = e4n_tr[x]; }
+        for (int x = 0; x < 4; x++) if (((wm >> x) & 1) && e4n_tr[x] != e4n_em[x]) { reg[2 * nr] = rn[x]; reg[2 * nr + 1] = e4n_tr[x]; nr++; e4n_em[x] = e4n_tr[x]; }
         E4RItem *a = (E4RItem *)(void *)w;
         a->type = E4R_AD; a->n = (uint16_t)nr; a->prim = 0; a->adc = 0; a->pad = 0;
         memcpy(a + 1, reg, 16u * nr);
