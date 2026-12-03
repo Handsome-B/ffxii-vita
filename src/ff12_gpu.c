@@ -16142,14 +16142,24 @@ static void sct_vbox(const BeDraw *d, const void *v, int nv)   /* (intro debug: 
     if (!sct_on || !sct_win() || !d->rt || d->tex_rt != d->rt || !v || nv <= 0) return;
     const Vtx *q = (const Vtx *)v;
     int fst = d->mode[2] > 0.5f;
-    float db[4] = {1e9f, 1e9f, -1e9f, -1e9f}, sb[4] = {1e9f, 1e9f, -1e9f, -1e9f};
+    float db[4] = {1e9f, 1e9f, -1e9f, -1e9f}, sb[4] = {1e9f, 1e9f, -1e9f, -1e9f}, dd[4] = {1e9f, 1e9f, -1e9f, -1e9f};
     for (int i = 0; i < nv; i++) {
         float w = d->fog == 3 || !(q[i].w > 0.0f) ? 1.0f : q[i].w, x = q[i].x / w, y = q[i].y / w, sx, sy;
         if (fst) { sx = q[i].s / w + d->toff[0]; sy = q[i].t / w + d->toff[1]; }
         else { sx = q[i].s / q[i].q * d->tsize[0] + d->toff[0]; sy = q[i].t / q[i].q * d->tsize[1] + d->toff[1]; }
         if (x < db[0]) db[0] = x; if (y < db[1]) db[1] = y; if (x > db[2]) db[2] = x; if (y > db[3]) db[3] = y;
         if (sx < sb[0]) sb[0] = sx; if (sy < sb[1]) sb[1] = sy; if (sx > sb[2]) sb[2] = sx; if (sy > sb[3]) sb[3] = sy;
+        if (sx - x < dd[0]) dd[0] = sx - x; if (sy - y < dd[1]) dd[1] = sy - y;
+        if (sx - x > dd[2]) dd[2] = sx - x; if (sy - y > dd[3]) dd[3] = sy - y;
     }
+    fprintf(sct_f, "SV dx %.3f..%.3f dy %.3f..%.3f", dd[0], dd[2], dd[1], dd[3]);   /* (lane DREAD: per vertex sampled - drawn) */
+    for (int i = 0; i < nv && i < 6; i++) {
+        float w = d->fog == 3 || !(q[i].w > 0.0f) ? 1.0f : q[i].w;
+        fprintf(sct_f, " [%.2f,%.2f s%.2f,%.2f q%.4f]", q[i].x / w, q[i].y / w,
+                fst ? q[i].s / w + d->toff[0] : q[i].s / q[i].q * d->tsize[0] + d->toff[0],
+                fst ? q[i].t / w + d->toff[1] : q[i].t / q[i].q * d->tsize[1] + d->toff[1], q[i].q);
+    }
+    fprintf(sct_f, "\n");
     fprintf(sct_f, "S fst=%d nv=%d drawn %.1f,%.1f-%.1f,%.1f sampled %.1f,%.1f-%.1f,%.1f tsize %.0f %.0f toff %.1f %.1f q0 %.4f w0 %.4f\n",
             fst, nv, db[0], db[1], db[2], db[3], sb[0], sb[1], sb[2], sb[3], d->tsize[0], d->tsize[1], d->toff[0], d->toff[1], q[0].q, q[0].w);
 }

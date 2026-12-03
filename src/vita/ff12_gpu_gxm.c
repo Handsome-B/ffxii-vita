@@ -356,6 +356,16 @@ int ff12_msaamenu = 8;                         /* default 8 since 2026-11-21 (us
 static int mz_on = 1, mz_nat, mz_quiet;            /* MSAA in use now; a native draw since the last present; presents without */
 static uint64_t cnt_mz_pres1, cnt_mz_sw[2], cnt_mz_scenes1;   /* presents in 1x, switches to 1x / back to MSAA, 1x twin scenes */
 static inline int zb_ms(const BeZb *z) { return z->ms && (mz_on || z->no1); }
+/* --dread N (lane DREAD, default 0; NOT exact: the MSAA edges of the frames it takes are 1x). Bit 0: a present whose 3D
+   frame had >= --dreadt T (default 12) draws sampling their own multisampled-depth target (the Mateus burst: ~46 a
+   present; elsewhere 0-2) makes the next presents 1x scenes (--msaamenu's switch and 1x depth twin), held for --dreadh H
+   (default 30) presents after the last such present. Bit 1 (with bit 0): in those 1x scenes the class's GS draws read
+   the target's pixel (V_DST) instead of taking a copy + scene end + depth reload each. */
+int ff12_dread, ff12_dreadt = 12, ff12_dreadh = 30;
+static unsigned dr_pc, dr_pk[4];                   /* this present's class draws; (--dreadcen) GS / char / native, had a copy already */
+static int dr_hold;                                /* presents still forced 1x */
+static uint64_t cnt_dr[8];                         /* burst presents, 1x presents forced, class draws, read the pixel,
+                                                      variant failed, class draws copied at 1x, at 4x, switches */
 /* batch 11 lane MD (default 0; args.txt, ff12_b4q_arg): a depth buffer is force loaded at each scene's start and force
    stored at its end (be_zb_new: kept between scenes); a multisampled one is 4 MB of DF32 samples at 512x512 - vitabench
    v2 (VITA_PERF_FACTS 11.6): ~2.1 ms of GPU per full-coverage 4x scene, paid per tile touched.
@@ -851,6 +861,10 @@ static uint64_t cnt_tvm[2];
 /* --fsdiag N (batch 11 lane FS, DIAGNOSTIC bounds, default 0; the picture is wrong): 1 every STQ variant's texel
    coordinate without the per-pixel division (V_NOQ: v_stq.xy * u_tsize.xy); 2 no scissor test in any variant */
 #define V_NOQ (1ull << 51)
+/* --dread 2 (lane DREAD): a draw that samples its own target where it draws reads the target's pixel (FRAGCOLOR)
+   instead of a copy of it (1x scenes only: sceGxm refuses target-reading programs in 2X / 4X scenes, 805b0003); it blends
+   and masks in the shader (V_BL..V_CM) as the one-pass variants */
+#define V_DST (1ull << 54)
 #define V_BSF (1ull << 53)                         /* --bshade 1 (lane BSHADE): a textured MODULATE draw whose vertices all have RGB 128: the modulate is the
                                                       identity (floor(t * 128 / 128) = t for a byte t), so the texel goes out unrounded (the target's
                                                       store rounds it to the byte) and only the alpha keeps its floors; no clamp but the alpha's */
@@ -944,6 +958,10 @@ int ff12_b4q_arg(const char *a, const char *v)
     if (!strcmp(a, "--fbldbg")) { extern int ff12_fbldbg; ff12_fbldbg = atoi(v); return 1; }   /* (FXG, debug) */
     if (!strcmp(a, "--zview")) { extern int ff12_zview; ff12_zview = atoi(v); return 1; }   /* (batch 13 GP2/3) */
     if (!strcmp(a, "--gp4")) { extern int ff12_gp4; ff12_gp4 = atoi(v); return 1; }   /* (batch 13 GP4) */
+    if (!strcmp(a, "--dread")) { extern int ff12_dread; ff12_dread = atoi(v); return 1; }   /* (lane DREAD) */
+    if (!strcmp(a, "--dreadt")) { extern int ff12_dreadt; ff12_dreadt = atoi(v); return 1; }
+    if (!strcmp(a, "--dreadh")) { extern int ff12_dreadh; ff12_dreadh = atoi(v); return 1; }
+    if (!strcmp(a, "--dreadcen")) { extern int ff12_dreadcen; ff12_dreadcen = atoi(v); return 1; }   /* (lane DREAD census) */
     if (!strcmp(a, "--gp4dbg")) { extern int ff12_gp4dbg; ff12_gp4dbg = atoi(v); return 1; }   /* (batch 13 GP4) */
     if (!strcmp(a, "--cpdbg")) { extern int ff12_cpdbg; ff12_cpdbg = atoi(v); return 1; }   /* (lane COPY, debug) */
     if (!strcmp(a, "--cpd")) { extern int ff12_cpd; ff12_cpd = atoi(v); return 1; }   /* (lane COPY) */
@@ -1195,7 +1213,7 @@ static void variant_src(char *buf, uint64_t v)
                 "  return unsigned char4(float4(d.r, d.g, d.r, a));\n}\n");
         return;
     }
-    int date = (int)((v >> 34) & 3), p2 = (v & V_P2) != 0, rd = op || date || p2;   /* rd: it reads the target */
+    int date = (int)((v >> 34) & 3), p2 = (v & V_P2) != 0, rd = op || date || p2 || (v & V_DST) != 0;   /* rd: it reads the target */
     cat(&o, "float wrapc(float x, float n) { return x - n * floor(x / n); }\n");
     cat(&o, rd ? "__nativecolor __regformat unsigned char4 main(" : "float4 main(");
     cat(&o, "float4 v_col : TEXCOORD0, float3 v_stq : TEXCOORD1, float3 v_pix : TEXCOORD2,\n");
@@ -1223,6 +1241,8 @@ static void variant_src(char *buf, uint64_t v)
     if (date) cat(&o, date == 1 ? "  if (float4(dst).a > 254.5) discard;\n" : "  if (float4(dst).a < 254.5) discard;\n");
     cat(&o, "  float4 c = floor(v_col);\n");
     if (v & V_TEX) {
+        if (v & V_DST) cat(&o, "  float4 t = float4(dst) / 255.0;\n");   /* (--dread 2: the pixel itself, not a copy) */
+        else {
         if (v & V_RV) cat(&o, (v & V_FLV) ? RV_LOCAL_FLV_CG : RV_LOCAL_CG);
         static const char *const ws[4] = {"  uv.x = wrapc(uv.x, u_tsize.x);\n", "  uv.x = clamp(uv.x, 0.0, u_tsize.x - 1.0);\n",
                                           "  uv.x = clamp(uv.x, u_clamp.x, u_clamp.y);\n",
@@ -1281,6 +1301,7 @@ static void variant_src(char *buf, uint64_t v)
                 if (taps == 4) { cat(&o, "  ta += t * ("); cat(&o, wgt[k]); cat(&o, "); }\n"); }
             }
             if (taps == 4) cat(&o, "  float4 t = ta;\n");
+        }
         }
     if (v & V_TMIN) cat(&o, "  c = float4(t.rgb * 255.0, c.a);\n");
     else {
@@ -3014,10 +3035,25 @@ uintptr_t be_rt_handle(BeRt *r)
         int want = mz_nat ? 1 : (++mz_quiet >= ff12_msaamenu ? 0 : mz_on);
         if (mz_nat) mz_quiet = 0;
         mz_nat = 0;
+        if (__builtin_expect(ff12_dread & 1, 0)) {   /* --dread: the burst's presents 1x */
+            extern int ff12_dreadcen;
+            static int nl;
+            if (ff12_dreadcen > 0 && hle_frame >= (uint64_t)ff12_dreadcen && nl < 400 && (dr_pc || dr_hold)) {
+                nl++;
+                LOG("DREADP f%llu: class %u (gs %u char %u nat %u, copy before %u) hold %d mode %s\n", (unsigned long long)hle_frame,
+                    dr_pc, dr_pk[0], dr_pk[1], dr_pk[2], dr_pk[3], dr_hold, mz_on ? "4x" : "1x");
+            }
+            memset(dr_pk, 0, sizeof dr_pk);
+            if (dr_pc >= (unsigned)ff12_dreadt) { cnt_dr[0]++; dr_hold = ff12_dreadh > 0 ? ff12_dreadh : 1; }
+            else if (dr_hold > 0) dr_hold--;
+            dr_pc = 0;
+            if (dr_hold > 0) { want = 0; cnt_dr[1]++; }
+        }
         if (want != mz_on) {
             if (srt) hle_gxm_close_scene();       /* (no scene spans the change) */
             mz_on = want;
             cnt_mz_sw[want]++;
+            cnt_dr[7] += (uint64_t)(ff12_dread != 0);
             static int nlog;
             extern uint64_t ff12_present_frame;
             if (nlog++ < 64) LOG("GPU --msaamenu: f%llu pf%llu scenes now %s\n", (unsigned long long)hle_frame,
@@ -5807,6 +5843,42 @@ static void fxp_cen(const BeDraw *d, const void *v, const uint16_t *idx, int n, 
         memset(ff12_fxp_kicks, 0, sizeof ff12_fxp_kicks);
     }
 }
+/* --dreadcen F (lane DREAD, debug census, default 0): from frame F, the first 600 draws that sample their own target
+   (the copy path): per vertex, where it samples minus where it is drawn (pixels). Identity + rounding means a
+   destination read would be the same pixel; a spread of several pixels is a real offset (refraction). */
+int ff12_dreadcen;
+static void dread_cen(const BeDraw *d, const BeRt *r, const void *v, size_t vbytes, const uint16_t *idx, int n,
+                      const BeNative *u, int placed)
+{
+    static int nlog;
+    if (nlog >= 600) return;
+    nlog++;
+    if (u || du2 || dr_char || !v) {
+        LOG("DREAD f%llu: native %d du2 %d char %d n %d zw %d dt %d bl %d bsrc %d bdst %d ms %d (no GS vertices)\n",
+            (unsigned long long)hle_frame, u != NULL, du2 != NULL, dr_char, n, d->zwrite, d->depth, d->blend, (int)d->bsrc,
+            (int)d->bdst, s_ms && srt == r);
+        return;
+    }
+    int nv = idx ? (int)(vbytes / sizeof(Vtx)) : n, fst = d->mode[2] > 0.5f;
+    const Vtx *q = (const Vtx *)v;
+    float dd[4] = {1e9f, 1e9f, -1e9f, -1e9f};
+    char ex[200] = "";
+    int el = 0;
+    for (int i = 0; i < nv; i++) {
+        float w = d->fog == 3 || !(q[i].w > 0.0f) ? 1.0f : q[i].w, x = q[i].x / w, y = q[i].y / w, sx, sy;
+        if (fst) { sx = q[i].s / w + d->toff[0]; sy = q[i].t / w + d->toff[1]; }
+        else { if (!(q[i].q > 0.0f)) return; sx = q[i].s / q[i].q * d->tsize[0] + d->toff[0]; sy = q[i].t / q[i].q * d->tsize[1] + d->toff[1]; }
+        if (sx - x < dd[0]) dd[0] = sx - x;
+        if (sy - y < dd[1]) dd[1] = sy - y;
+        if (sx - x > dd[2]) dd[2] = sx - x;
+        if (sy - y > dd[3]) dd[3] = sy - y;
+        if (i < 4 && el < (int)sizeof ex - 48) el += snprintf(ex + el, sizeof ex - (size_t)el, " [%.2f,%.2f s%.2f,%.2f]", (double)x, (double)y, (double)sx, (double)sy);
+    }
+    LOG("DREAD f%llu: n %d nv %d placed %d zw %d dt %d bl %d bsrc %d bdst %d fst %d tsize %.0f %.0f toff %.1f %.1f ms %d dx %.3f..%.3f dy %.3f..%.3f%s\n",
+        (unsigned long long)hle_frame, n, nv, placed, d->zwrite, d->depth, d->blend, (int)d->bsrc, (int)d->bdst, fst,
+        (double)d->tsize[0], (double)d->tsize[1], (double)d->toff[0], (double)d->toff[1], s_ms && srt == r,
+        (double)dd[0], (double)dd[2], (double)dd[1], (double)dd[3], ex);
+}
 static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint16_t *idx, int n, const BeNative *u,
                       int placed)
 {
@@ -5965,7 +6037,26 @@ static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint1
     if ((ff12_gp4 & 4) && !cp && d->tex_rt == r && srt == r && s_ms && !ff12_fb_cur && fxfb_prev && fxfb_prev != r &&
         fxfb_prev->w == r->w && fxfb_prev->h == r->h && gq_prev(fxfb_prev)) { cp = fxfb_prev; cnt_gq[4]++; }   /* (--gp4 bit 2:
                                                       the previous present's frame, no copy) */
-    if (!cp && d->tex_rt == r) cp = self_copy(r);  /* the waits first (they end the scene) */
+    if (__builtin_expect(ff12_dreadcen > 0, 0) && !cp && d->tex_rt == r && hle_frame >= (uint64_t)ff12_dreadcen)
+        dread_cen(d, r, v, vbytes, idx, n, u, placed);   /* (lane DREAD: per-vertex sampled - drawn) */
+    int dr_dst = 0;                                /* (--dread 2: this draw reads the target's pixel, no copy) */
+    const Fs *dr_f = NULL;
+    if (__builtin_expect(ff12_dread, 0) && d->tex_rt == r && d->zb && d->zb->ms) {
+        dr_pc++; cnt_dr[2]++;
+        dr_pk[dr_char || du2 ? 1 : u ? 2 : 0]++; dr_pk[3] += (uint64_t)(cp != NULL);
+        if ((ff12_dread & 2) && !cp && !mz_on && !d->zb->no1 && !u && !du2 && !dr_char && !d->pass2 && !d->date &&
+            !d->shuf && !d->dof && !d->pal_rt && !d->rv && !d->atl) {
+            uint64_t vv = variant_of(d, d->atest, 0, d->cmask);
+            if ((vv & V_TEX) && !(vv & (V_PAL | V_GPAL | V_P8M(3) | V_MIN | V_OP(3) | V_P2 | V_DATE(3)))) {
+                vv |= V_DST | V_CM((unsigned)d->cmask & 15);
+                if (d->blend) vv |= V_BL | (d->beq == BE_REVSUB ? V_BREV : 0) | V_BS((unsigned)d->bsrc & 7) | V_BD((unsigned)d->bdst & 7);
+                dr_f = fs_for(vv);
+                if (!is_uber(dr_f)) { dr_dst = 1; cnt_dr[3]++; } else cnt_dr[4]++;
+            }
+        }
+        if (!dr_dst && !cp) cnt_dr[mz_on || d->zb->no1 ? 6 : 5]++;
+    }
+    if (!cp && d->tex_rt == r && !dr_dst) cp = self_copy(r);  /* the waits first (they end the scene) */
     tss_blind = 0;                                 /* (--tsself: taken by self_copy, or not wanted) */
     if (ff12_gpu_scshare && (!(b2b_entry & 1) || (r == sc_of && sc_ep == sc_epoch)))
         sc_track(d, r, v, vbytes, idx, n, u, placed, 1);   /* (--scshare: what it draws) */
@@ -6197,6 +6288,7 @@ static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint1
     }
     cnt_op += (uint64_t)op;
     int rd = (op || d->date) && !is_uber(f);   /* (DATE: the uber shader draws without it) */
+    if (dr_dst && !op && !s_ms) { f = dr_f; rd = 1; }   /* (--dread 2: chosen above; the scene is 1x) */
     if (d->date && !rd) cnt_date_lost++;
     int tp = d->pass2 && !op ? ff12_gpu_twopass : 0;
     if (tp == 7) {                                 /* (diagnostic) the first pass without its alpha test */
@@ -7618,6 +7710,11 @@ void be_stats(void)
         LOG("GPU --msaamenu %d: presents drawn 1x %llu, switches to 1x %llu / back %llu, 1x twin scenes %llu, now %s\n",
             ff12_msaamenu, (unsigned long long)cnt_mz_pres1, (unsigned long long)cnt_mz_sw[0], (unsigned long long)cnt_mz_sw[1],
             (unsigned long long)cnt_mz_scenes1, mz_on ? "multisampled" : "1x");
+    if (ff12_dread)
+        LOG("GPU --dread %d (t %d h %d): burst presents %llu, presents forced 1x %llu, switches %llu; class draws %llu: read the "
+            "pixel %llu, variant failed %llu, copied in 1x %llu, copied in 4x %llu\n", ff12_dread, ff12_dreadt, ff12_dreadh,
+            (unsigned long long)cnt_dr[0], (unsigned long long)cnt_dr[1], (unsigned long long)cnt_dr[7], (unsigned long long)cnt_dr[2],
+            (unsigned long long)cnt_dr[3], (unsigned long long)cnt_dr[4], (unsigned long long)cnt_dr[5], (unsigned long long)cnt_dr[6]);
     if (ff12_mdcen | ff12_mdload | ff12_mdskip) {
         char b[256];
         int o = 0;
