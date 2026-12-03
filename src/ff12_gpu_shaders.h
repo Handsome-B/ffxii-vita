@@ -898,4 +898,47 @@ static const char *const fs_pt_gxm[2] __attribute__((unused)) = {   /* [tcc]: th
     "  return tex2D(u_tex, v_tc) * v_col - half4(0.5 / 255.0, 0.5 / 255.0, 0.5 / 255.0, 0.5 / 128.0);\n"
     "}\n"};
 
+/* lane FXP2 (batch 20) --fxp 512 / 1024 (NOT exact, effects only): the lean particle shaders for NATIVE render mode 1
+   draws (BeNative / VtxN vertices: the VU program's inputs, transformed in the vertex shader) of the fan class - the
+   STQ, depth-tested, alpha-tested (GEQUAL) blended fans. The vertex shader is the native one up to the window position
+   (xh yh over w, z), then as vs_pt_gxm: the texture mapping per vertex (S / Q, T / Q: the GS's per-pixel division is
+   the same where Q is the 1 / clip w of --ptlayer's own trick) and the clip w = 1 / Q (position times it: the same
+   pixel and depth). The fragment shader keeps the alpha test as a discard (the depth write, if any, stays right) or
+   leaves it out (--fxp 1024 where the draw writes no depth). u_ka.x: alpha scale (TA / 16384 or 1 / 128) */
+static const char *const vs_ptn_gxm __attribute__((unused)) =
+    "void main(float4 a_pos, float4 a_col, float3 a_st, uniform float2 u_scale, uniform float4 u_m0, uniform float4 u_m1,\n"
+    "          uniform float4 u_m2, uniform float4 u_m3, uniform float4 u_cs, uniform float4 u_par, uniform float4 u_xf,\n"
+    "          uniform float4 u_tc, uniform float2 u_ka, float4 out v_position : POSITION, float4 out v_col : TEXCOORD0,\n"
+    "          float2 out v_tc : TEXCOORD1) {\n"
+    "  float4 p = u_m0 * a_pos.x + u_m1 * a_pos.y + u_m2 * a_pos.z + u_m3 * a_pos.w;\n"
+    "  float4 cc = floor(clamp(u_cs * a_col, 0.0, u_par.x)) + 1.0 / 32.0;\n"
+    "  v_col = cc * float4(1.0 / 128.0, 1.0 / 128.0, 1.0 / 128.0, u_ka.x);\n"
+    "  float q = a_st.z;\n"
+    "  float w = q > 0.0 ? 1.0 / q : 1.0;\n"
+    "  if (!(q > 0.0)) q = 1.0;\n"
+    "  v_tc = float2(a_st.x + u_par.y, a_st.y + u_par.z) / q * u_tc.xy + u_tc.zw;\n"
+    "  float xh = p.x + (u_xf.z - u_xf.x) * p.w;\n"
+    "  float yh = p.y + (u_xf.z - u_xf.y) * p.w;\n"
+    "  float iw = p.w > 0.0 ? 1.0 / p.w : 0.0;\n"
+    "  v_position = float4(xh * u_scale.x * iw - 1.0, yh * u_scale.y * iw - 1.0, p.z * u_xf.w * 2.0 * iw - 1.0, 1.0) * w;\n"
+    "}\n";
+static const char *const fs_ptn_gxm[4] __attribute__((unused)) = {   /* [tcc * 2 + ate]: the texture's alpha used, GEQUAL test */
+    "half4 main(half4 v_col : TEXCOORD0, float2 v_tc : TEXCOORD1, uniform sampler2D u_tex) : COLOR {\n"
+    "  half4 t = tex2D(u_tex, v_tc);\n"
+    "  return half4(t.rgb * v_col.rgb - 0.5 / 255.0, v_col.a);\n"
+    "}\n",
+    "half4 main(half4 v_col : TEXCOORD0, float2 v_tc : TEXCOORD1, uniform sampler2D u_tex, uniform float4 u_at) : COLOR {\n"
+    "  half4 t = tex2D(u_tex, v_tc);\n"
+    "  if (v_col.a * 128.0 < u_at.z) discard;\n"
+    "  return half4(t.rgb * v_col.rgb - 0.5 / 255.0, v_col.a);\n"
+    "}\n",
+    "half4 main(half4 v_col : TEXCOORD0, float2 v_tc : TEXCOORD1, uniform sampler2D u_tex) : COLOR {\n"
+    "  return tex2D(u_tex, v_tc) * v_col - half4(0.5 / 255.0, 0.5 / 255.0, 0.5 / 255.0, 0.5 / 128.0);\n"
+    "}\n",
+    "half4 main(half4 v_col : TEXCOORD0, float2 v_tc : TEXCOORD1, uniform sampler2D u_tex, uniform float4 u_at) : COLOR {\n"
+    "  half4 c = tex2D(u_tex, v_tc) * v_col;\n"
+    "  if (c.a * 128.0 < u_at.z) discard;\n"
+    "  return c - half4(0.5 / 255.0, 0.5 / 255.0, 0.5 / 255.0, 0.5 / 128.0);\n"
+    "}\n"};
+
 #endif

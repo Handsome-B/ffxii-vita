@@ -7,7 +7,10 @@
 #include <stdint.h>
 extern int ff12_fxp;                               /* --fxp N: bits 0..4 the classes tagged (units below), 0 off; bit 8 (256):
                                                       class 2 (the fans: depth-less blended palette-atlas layers) drawn with
-                                                      --ptlayer's lean shaders (effects rule: not exact) - the lever is --fxp 258 */
+                                                      --ptlayer's lean shaders (effects rule: not exact) - the lever is --fxp 258;
+                                                      bit 9 (512, lane FXP2): class 2's NATIVE render mode 1 draws (STQ, alpha test
+                                                      GEQUAL, depth-tested) on the lean native shaders, the test a discard; bit 10
+                                                      (1024) the same with the test dropped where the draw writes no depth */
 extern int ff12_fxpdbg;                            /* --fxpdbg N (DEBUG, wrong picture for 1/2/4): what the back-end does
                                                       with a tagged draw - 1 the vertex colour only (no texture: pixels kept,
                                                       shading gone), 2 a 1x1 viewport (pixels gone, draws kept), 4 not drawn,
