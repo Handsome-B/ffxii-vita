@@ -192,3 +192,6 @@ HOOK(001af1a8, ff12_c2_bonerec)                     /* one record's families + b
 HOOK(001f9ff0, ff12_c2_npcai)                       /* an NPC's behaviour step */
 HOOK(003da670, ff12_c2_3da670)                      /* (fn_003da340 / fn_003daa08's caller) */
 HOOK(002633d0, ff12_c2_animpass)                    /* the animation pass */
+/* ---- donut (work/bug_venat/DONUT.md): the effect-data parser that rewrites the effects' REF'd texture buffers with game
+   stores (no --texgen stamp sees them): after it, every texgen stamp is void (src/ff12_texgen.c) */
+HOOK(002c9ee8, ff12_fxparse)

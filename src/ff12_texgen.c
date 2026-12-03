@@ -47,3 +47,17 @@ int ff12_texgen_on(void)
     }
     return tg_state;
 }
+
+/* lane DONUT (2026-12-03): fn_002c9ee8, the effect-data parser, stores the effects' texture data (the three 16 KB REF'd
+   buffers the Undying cutscene's particles upload every frame, EE 01c8ec80 / 01c93200 / 01c97780) with plain game
+   stores, which no stamp sees: --texgen then took the next uploads as unchanged and the Vita kept sending the old
+   texture into the particles' slot (the black rings; the host checker --texgen 2: "CHANGED WITHOUT A STAMPED WRITE").
+   After each call every stamp is void (ff12_tg_wrote_all): the next upload of every key is compared once. Exact. */
+void GUEST_FN(ff12_fxparse)(R5900Ctx *c);
+uint64_t ff12_fxparse_n;
+HLE_FN(ff12_fxparse)                               /* fn_002c9ee8 */
+{
+    GUEST_FN(ff12_fxparse)(c);
+    ff12_fxparse_n++;
+    if (tg_state > 0) ff12_tg_wrote_all();
+}
