@@ -361,7 +361,7 @@ static inline int zb_ms(const BeZb *z) { return z->ms && (mz_on || z->no1); }
    present; elsewhere 0-2) makes the next presents 1x scenes (--msaamenu's switch and 1x depth twin), held for --dreadh H
    (default 30) presents after the last such present. Bit 1 (with bit 0): in those 1x scenes the class's GS draws read
    the target's pixel (V_DST) instead of taking a copy + scene end + depth reload each. */
-int ff12_dread, ff12_dreadt = 12, ff12_dreadh = 30;
+int ff12_dread = 3, ff12_dreadt = 12, ff12_dreadh = 30;   /* --dread 3 default (2026-12-03, user OK: "I can deal with the dread visual change"; roll back if a big lever makes it unnecessary) - this file is Vita-only */
 static unsigned dr_pc, dr_pk[4];                   /* this present's class draws; (--dreadcen) GS / char / native, had a copy already */
 static int dr_hold;                                /* presents still forced 1x */
 static uint64_t cnt_dr[8];                         /* burst presents, 1x presents forced, class draws, read the pixel,
