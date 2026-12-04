@@ -4774,6 +4774,282 @@ L18a:                                              /* the last packet */
     return 0x19c;
 }
 
+/* ================================================================== unit b78e3c168f8e977c (fd1f72ae, 808dc135) -
+ * --mflush (lane MFLUSH 2026-12-04): two-pass lit strips (the Mateus fight's f7500-8000 burst: 47 % of the VIF1 wall,
+ * 435 us a call translated). Per call n vertices of 4 qw at TOP+7 (S T Q / RGBA floats / XYZ + the XYZF2 w word / a
+ * normal); the transform VU 12-15 (4x4, 1 / w), S T + VU 4 xy (pass 1) or VU 5 xy (pass 2) times 1 / w, Q = the input
+ * Q / w; the winding test (the screen cross product of the last three positions; its sign against 1.x bit 1, the MAC
+ * of 0x0b1) and the box test VU 8 (0 < p < box, the MACs of 0x0bc / 0x0bd; outside: the ADC word 1.w for it and, by
+ * ISW, the next two inputs' w); the normal by VU 9-11, then each pass's alpha factor from |n.z| by mode bits 0.x /
+ * 0.y (1: (1 - z)^(k+1), 2: z^(2^k), 4: (1 - z)^(k+1) + VU 4.w / 5.w, 8: z^(k+1) + 4.w / 5.w, else 1; k = 0.z / 0.w)
+ * times the input alpha, the colour times ITOF0 VU 2 / VU 3, MAX 0 MINI 255 FTOI0. Outputs 3 qw a vertex at TOP+7 /
+ * TOP+0x125, headers (16, 17 19 21 23, 25 / 16, 18 20 22 24, 25) at TOP+1 / TOP+0x11f, two kicks.
+ * --mflush 1: the program natively, float-local, exact (VU memory, packets, registers and TPC as the translation's;
+ * host check FF12_NFX=check:4096). --mflush 3 (bit 2): each pass's strip handed over as an E4R_STRIPT record of the
+ * same vertices (the header kicked alone), as SV8d. Calls outside the shapes it knows: the translation. */
+#ifdef HLE_VITA
+int ff12_mflush = 1;   /* Vita default (lane MFLUSH 2026-12-04: Mateus f6000-8000 +10.7, f7400-8100 +20.7, 3/3 rounds; records
+                          (3) +8.5 - the GS path's joins beat them; g16 / g9 / g13 / Daedalus flat; exact) */
+#else
+int ff12_mflush;                                   /* --mflush (pack_main.c) */
+#endif
+static uint64_t mf_st[5];                          /* calls, records, refused, vertices, native packets */
+static inline float mf_alpha(u32 bits, u32 k, float *nz, float *nw, float add)
+{
+    float a;
+    if (bits & 1) {
+        *nz = nv_uf(nv_fb(*nz) & 0x7FFFFFFFu);
+        *nw = 1.0f - *nz;
+        a = *nw + 0.0f;
+        if (k) do { k = (k - 1u) & 0xFFFFu; a = a * *nw; } while ((int16_t)k > 0);
+    } else if (bits & 2) {
+        *nz = nv_uf(nv_fb(*nz) & 0x7FFFFFFFu);
+        a = 1.0f * *nz;
+        if (k) do { k = (k - 1u) & 0xFFFFu; a = a * a; } while ((int16_t)k > 0);
+    } else if (bits & 4) {
+        *nz = nv_uf(nv_fb(*nz) & 0x7FFFFFFFu);
+        *nw = 1.0f - *nz;
+        a = *nw + 0.0f;
+        if (k) do { k = (k - 1u) & 0xFFFFu; a = a * *nw; } while ((int16_t)k > 0);
+        a = a + add;
+    } else if (bits & 8) {
+        *nz = nv_uf(nv_fb(*nz) & 0x7FFFFFFFu);
+        a = 1.0f * *nz;
+        if (k) do { k = (k - 1u) & 0xFFFFu; a = a * *nz; } while ((int16_t)k > 0);
+        a = a + add;
+    } else a = 1.0f * 1.0f;
+    return a;
+}
+static inline u32 mf_k(u32 bits, u32 k)            /* the backward jumps a mode's loop takes (k iterations) */
+{
+    if (!(bits & 15) || !k) return 0;
+    return (int16_t)k > 0 ? k - 1u : 0xFFFFu;
+}
+static int pb78_run(NfxVu *restrict v, uint8_t *restrict d, u32 pc, NfxKick kick)
+{
+    if (pc != 0) return -1;
+    u32 *vi = v->vi;
+    const u32 top = rt_vu1_top & 0x3FFu;
+    const u32 n0 = nv_m(d, top)[0] & 0xFFFFu;
+    const u32 *P0 = nv_m(d, 0);
+    const u32 bx = P0[0] & 0xFFFFu, by = P0[1] & 0xFFFFu, kx = P0[2] & 0xFFFFu, ky = P0[3] & 0xFFFFu;
+    /* the shapes taken: no wrap of the outputs past 0x3FF, the constants (0..28) untouched by the headers / outputs,
+       the translation's runaway guard (65536 backward jumps / JR hops) not reached */
+    if (n0 < 1 || n0 > 93 || top < 29 || top + 0x125 + 3 * n0 + 3 > 0x400 ||
+        (uint64_t)n0 * (4u + mf_k(bx, kx) + mf_k(by, ky)) > 60000u) { mf_st[2]++; return -1; }
+    int rec = (ff12_mflush & 2) && n0 <= 70 && n0 <= P8_MAXV;   /* (records: the inputs not overwritten by pass 2) */
+    if (rec) {
+        const u32 *h = nv_m(d, 16), *st = nv_m(d, 25);
+        if ((h[0] & 0xFFFFu) != 4 || ((h[1] >> 26) & 3) != 0 || ((h[1] >> 28) & 15) != 1 || (h[2] & 15) != 0xE ||
+            !((st[1] >> 14) & 1) || ((st[1] >> 26) & 3) != 0 || ((st[1] >> 28) & 15) != 3 || (st[2] & 0xFFFu) != 0x412 ||
+            (((st[1] >> 15) & 7) != 4)) rec = 0;
+    }
+    /* 0x000-0x01f: every register zeroed */
+    memset(v->vf[1], 0, 31 * 16);
+    memset(v->acc, 0, 16);
+    for (int i = 1; i < 16; i++) vi[i] = 0;
+    /* 0x020-0x073: the set-up */
+    vi[4] = top;
+    vi[1] = nv_m(d, vi[4])[0] & 0xFFFFu;
+    vi[2] = (vi[4] + 1u) & 0xFFFFu;
+    vi[3] = (vi[2] + 0x11eu) & 0xFFFFu;
+    vi[4] = (vi[4] + 7u) & 0xFFFFu;
+    vi[14] = nv_m(d, 1)[3] & 0xFFFFu;
+    vi[7] = nv_m(d, 1)[0] & 0xFFFFu;
+    vi[8] = 2;
+    vi[7] &= vi[8];
+    vi[13] = vi[7] == vi[8] ? 0x80u : 0u;
+    static const uint16_t j1[5] = {0xcf, 0xdd, 0xea, 0xf9, 0x107}, j2[5] = {0x10a, 0x118, 0x125, 0x134, 0x142};
+    vi[7] = bx;
+    int m = 4;
+    for (int b = 0; b < 4; b++) { vi[8] = 1u << b; vi[9] = vi[8] & vi[7]; if (vi[9] == vi[8]) { m = b; break; } }
+    vi[12] = j1[m];
+    vi[7] = by;
+    m = 4;
+    for (int b = 0; b < 4; b++) { vi[8] = 1u << b; vi[9] = vi[8] & vi[7]; if (vi[9] == vi[8]) { m = b; break; } }
+    vi[15] = j2[m];
+    /* 0x074-0x093: the colour scales (ITOF0 2 / 3 -> 27 / 28), the two headers, 4.w / 5.w */
+    {
+        u32 *s27 = nv_m(d, 27), *s28 = nv_m(d, 28);
+        u32 a2[4], a3[4];
+        memcpy(a2, nv_m(d, 2), 16); memcpy(a3, nv_m(d, 3), 16);
+        for (int l = 0; l < 4; l++) { s27[l] = nv_fb((float)(int32_t)a2[l]); s28[l] = nv_fb((float)(int32_t)a3[l]); }
+        static const uint8_t r1[6] = {16, 17, 19, 21, 23, 25}, r2[6] = {16, 18, 20, 22, 24, 25};
+        for (int k = 0; k < 6; k++) { memcpy(nv_m(d, vi[2]), nv_m(d, r1[k]), 16); vi[2] = (vi[2] + 1u) & 0xFFFFu; }
+        for (int k = 0; k < 6; k++) { memcpy(nv_m(d, vi[3]), nv_m(d, r2[k]), 16); vi[3] = (vi[3] + 1u) & 0xFFFFu; }
+    }
+    u32 pv[3], pv2[3];                             /* VF26 / VF27 xyz: the last two positions (25 / 24 at first) */
+    memcpy(pv, nv_m(d, 25), 12);
+    memcpy(pv2, nv_m(d, 24), 12);
+    const u32 w26 = nv_m(d, 4)[3], w27 = nv_m(d, 5)[3];
+    /* the constants the loop reloads (untouched by its stores: the guard above) */
+    const float o1x = nv_c(nv_m(d, 4)[0]), o1y = nv_c(nv_m(d, 4)[1]), o2x = nv_c(nv_m(d, 5)[0]), o2y = nv_c(nv_m(d, 5)[1]);
+    float M[4][4], R[3][3], cs1[4], cs2[4];
+    for (int j = 0; j < 4; j++) for (int l = 0; l < 4; l++) M[j][l] = nv_c(nv_m(d, 12u + (u32)j)[l]);
+    for (int j = 0; j < 3; j++) for (int l = 0; l < 3; l++) R[j][l] = nv_c(nv_m(d, 9u + (u32)j)[l]);
+    for (int l = 0; l < 4; l++) { cs1[l] = nv_c(nv_m(d, 27)[l]); cs2[l] = nv_c(nv_m(d, 28)[l]); }
+    const float bxv = nv_c(nv_m(d, 8)[0]), byv = nv_c(nv_m(d, 8)[1]), bzv = nv_c(nv_m(d, 8)[2]);
+    const float add1 = nv_c(w26), add2 = nv_c(w27);
+    const u32 wout = nv_m(d, 1)[3];
+    static E4RVtxT ov[2][P8_MAXV];
+    u32 any = 0;
+    float nz = 0.0f, nw = 0.0f, n0x = 0.0f, n0y = 0.0f, a1 = 0.0f, a2 = 0.0f, q = 0.0f, ax = 0.0f, ay = 0.0f, az = 0.0f, aw = 0.0f;
+    float s1 = 0, t1 = 0, q1 = 0, s2 = 0, t2 = 0, q2 = 0, aa = 0, c2 = 0;
+    u32 x1[4] = {0}, rg1[4] = {0}, rg2[4] = {0}, mac[4] = {0};
+    u32 i = 0;
+    do {                                           /* 0x094: a vertex */
+        const u32 *I0 = nv_m(d, vi[4]), *I1 = nv_m(d, vi[4] + 1u), *I2 = nv_m(d, vi[4] + 2u), *I3 = nv_m(d, vi[4] + 3u);
+        const float px = nv_c(I2[0]), py = nv_c(I2[1]), pz = nv_c(I2[2]);
+        const float in0x = nv_c(I0[0]), in0y = nv_c(I0[1]), in0z = nv_c(I0[2]);
+        const float nx = nv_c(I3[0]), ny = nv_c(I3[1]), nzi = nv_c(I3[2]);
+        u32 cin[4];
+        memcpy(cin, I1, 16);
+        s1 = in0x + o1x; t1 = in0y + o1y;
+        s2 = in0x + o2x; t2 = in0y + o2y;
+        float tv[4];
+        for (int l = 0; l < 4; l++) {
+            float a = M[0][l] * px;
+            a = a + (M[1][l] * py);
+            a = a + (M[2][l] * pz);
+            if (l == 3) aw = a;
+            tv[l] = a + (M[3][l] * 1.0f);
+        }
+        q = (nv_fb(tv[3]) & 0x7FFFFFFFu) == 0 ? nv_uf((nv_fb(tv[3]) & 0x80000000u) | 0x7F7FFFFFu) : 1.0f / tv[3];
+        const float x = tv[0] * q, y = tv[1] * q, z = tv[2] * q;
+        s1 = s1 * q; t1 = t1 * q; q1 = in0z * q;
+        s2 = s2 * q; t2 = t2 * q; q2 = in0z * q;
+        u32 w = I2[3];
+        {                                          /* 0x0ab: the winding */
+            const float e1 = nv_c(pv[0]) - x;
+            c2 = nv_c(pv2[1]) - y;
+            const float e3 = nv_c(pv[1]) - y;
+            const float e4 = nv_c(pv2[0]) - x;
+            aa = e1 * c2;
+            const float bb = e3 * e4;
+            const float dd = aa - bb;
+            vi[11] = 0x80;
+            vi[7] = vi[11] & ((nv_fb(dd) >> 31) << 7);
+            if (vi[7] != vi[13]) w = wout;
+        }
+        memcpy(pv2, pv, 12);
+        pv[0] = nv_fb(x); pv[1] = nv_fb(y); pv[2] = nv_fb(z);
+        {                                          /* 0x0bc: the box */
+            const u32 me2 = (nv_fb(x - bxv) >> 31) << 7 | (nv_fb(y - byv) >> 31) << 6 | (nv_fb(z - bzv) >> 31) << 5;
+            const u32 me3 = (nv_fb(0.0f - x) >> 31) << 7 | (nv_fb(0.0f - y) >> 31) << 6 | (nv_fb(0.0f - z) >> 31) << 5;
+            vi[11] = 0xe0;
+            vi[7] = vi[11] & me2;
+            vi[7] = vi[7] & me3;
+            if (vi[7] != vi[11]) {
+                w = wout;
+                nv_m(d, vi[4] + 6u)[3] = vi[14];
+                nv_m(d, vi[4] + 10u)[3] = vi[14];
+            }
+        }
+        x1[0] = nv_ftoi1(nv_fb(x), 4); x1[1] = nv_ftoi1(nv_fb(y), 4); x1[2] = nv_ftoi1(nv_fb(z), 4); x1[3] = w;
+        {                                          /* 0x0ca: the normal */
+            float a0 = R[0][0] * nx, b0 = R[0][1] * nx, e0 = R[0][2] * nx;
+            a0 = a0 + (R[1][0] * ny); b0 = b0 + (R[1][1] * ny); e0 = e0 + (R[1][2] * ny);
+            ax = a0; ay = b0; az = e0;
+            n0x = a0 + (R[2][0] * nzi); n0y = b0 + (R[2][1] * nzi); nz = e0 + (R[2][2] * nzi);
+        }
+        a1 = mf_alpha(bx, kx, &nz, &nw, add1);
+        a2 = mf_alpha(by, ky, &nz, &nw, add2);
+        {                                          /* 0x143: the colours */
+            float cw = nv_c(cin[3]) * a1;
+            float c0 = nv_c(cin[0]) * cs1[0], c1 = nv_c(cin[1]) * cs1[1], cc = nv_c(cin[2]) * cs1[2];
+            cw = cw * cs1[3];
+            const float f1[4] = {c0, c1, cc, cw};
+            for (int l = 0; l < 4; l++) rg1[l] = nv_ftoi1(vu0_mini(vu0_max(nv_fb(f1[l]), 0u), 0x437F0000u), 0);
+            float dw = nv_c(cin[3]) * a2;
+            float d0 = nv_c(cin[0]) * cs2[0], d1 = nv_c(cin[1]) * cs2[1], dc = nv_c(cin[2]) * cs2[2];
+            dw = dw * cs2[3];
+            const float f2[4] = {d0, d1, dc, dw};
+            for (int l = 0; l < 4; l++) { mac[l] = nv_fb(f2[l]); rg2[l] = nv_ftoi1(vu0_mini(vu0_max(mac[l], 0u), 0x437F0000u), 0); }
+        }
+        {                                          /* 0x151: the stores */
+            u32 *o = nv_m(d, vi[2]);
+            o[0] = nv_fb(s1); o[1] = nv_fb(t1); o[2] = nv_fb(q1);
+            o = nv_m(d, vi[3]);
+            o[0] = nv_fb(s2); o[1] = nv_fb(t2); o[2] = nv_fb(q2);
+            memcpy(nv_m(d, vi[2] + 1u), rg1, 16);
+            memcpy(nv_m(d, vi[3] + 1u), rg2, 16);
+            memcpy(nv_m(d, vi[2] + 2u), x1, 16);
+            memcpy(nv_m(d, vi[3] + 2u), x1, 16);
+        }
+        if (rec) {
+            const u32 adc = (w >> 15) & 1, fl = adc | 2 | ((w >> 4) & 0xFFu) << 8;
+            const u32 xy = (x1[0] & 0xFFFFu) | (x1[1] & 0xFFFFu) << 16, zz = (x1[2] >> 4) & 0xFFFFFFu;
+            any |= adc;
+            E4RVtxT *o = &ov[0][i];
+            o->xy = xy; o->z = zz; o->fl = fl; o->rgba = (rg1[0] & 255) | (rg1[1] & 255) << 8 | (rg1[2] & 255) << 16 | (rg1[3] & 255) << 24;
+            o->s = s1; o->t = t1; o->q = q1; o->pad = 0;
+            o = &ov[1][i];
+            o->xy = xy; o->z = zz; o->fl = fl; o->rgba = (rg2[0] & 255) | (rg2[1] & 255) << 8 | (rg2[2] & 255) << 16 | (rg2[3] & 255) << 24;
+            o->s = s2; o->t = t2; o->q = q2; o->pad = 0;
+        }
+        i++;
+        vi[2] = (vi[2] + 3u) & 0xFFFFu;
+        vi[3] = (vi[3] + 3u) & 0xFFFFu;
+        vi[4] = (vi[4] + 4u) & 0xFFFFu;
+        vi[1] = (vi[1] - 1u) & 0xFFFFu;
+    } while ((int16_t)vi[1] > 0);
+    /* 0x15e: the two packets */
+    vi[11] = top;
+    vi[10] = nv_m(d, vi[11])[0] & 0xFFFFu;
+    vi[7] = 0x8000u | vi[10];
+    for (int ps = 0; ps < 2; ps++) {
+        if (ps) vi[11] = (vi[11] + 0x11eu) & 0xFFFFu;
+        vi[10] = (vi[11] + 6u) & 0xFFFFu;
+        nv_m(d, vi[10])[0] = vi[7];
+        vi[2] = (vi[11] + 1u) & 0xFFFFu;
+        if (!rec) { kick(vi[2] & 0x3FFu); mf_st[4]++; continue; }
+        u32 *k = nv_m(d, vi[2]);
+        const u32 k0 = k[0];
+        k[0] |= 0x8000u;                           /* (the header alone) */
+        kick(vi[2] & 0x3FFu);
+        k[0] = k0;
+        const uint64_t prim = (nv_m(d, vi[10])[1] >> 15) & 0x7FFu;
+        if (ff12_b2_live) ff12_b2_native_other(prim);
+        const u32 nb = (u32)(sizeof(E4RHdr) + sizeof(E4RItem)) + (u32)sizeof(E4RVtxT) * n0;
+        uint8_t *b = ff12_to_e4_begin(nb);
+        E4RHdr *hd = (E4RHdr *)(void *)b;
+        hd->nb = nb; hd->nitem = 1; hd->gsp = ff12_gsp_src; hd->pad = 0;
+        E4RItem *it = (E4RItem *)(hd + 1);
+        it->type = E4R_STRIPT; it->n = (uint16_t)n0; it->prim = (uint32_t)prim; it->adc = any; it->pad = ov[ps][n0 - 1].rgba;
+        memcpy(it + 1, ov[ps], sizeof(E4RVtxT) * n0);
+        ff12_to_e4_end();
+        mf_st[1]++;
+    }
+    /* the registers as the program leaves them */
+    memcpy(v->vf[1], x1, 16);
+    v->vf[2][0] = nv_fb(s1); v->vf[2][1] = nv_fb(t1); v->vf[2][2] = nv_fb(q1); v->vf[2][3] = nv_fb(a1);
+    v->vf[3][0] = nv_fb(s2); v->vf[3][1] = nv_fb(t2); v->vf[3][2] = nv_fb(q2); v->vf[3][3] = nv_fb(a2);
+    v->vf[4][0] = nv_fb(n0x); v->vf[4][1] = nv_fb(n0y); v->vf[4][2] = nv_fb(nz); v->vf[4][3] = nv_fb(nw);
+    memcpy(v->vf[5], rg1, 16);
+    memcpy(v->vf[6], rg2, 16);
+    memcpy(v->vf[26], pv, 12); v->vf[26][3] = w26;
+    memcpy(v->vf[27], pv2, 12); v->vf[27][3] = w27;
+    v->vf[28][0] = nv_fb(aa); v->vf[28][1] = nv_fb(c2); v->vf[28][2] = nv_m(d, 12)[2]; v->vf[28][3] = nv_m(d, 12)[3];
+    memcpy(v->vf[29], nv_m(d, 9), 16);
+    memcpy(v->vf[30], nv_m(d, 10), 16);
+    memcpy(v->vf[31], nv_m(d, 28), 16);
+    v->acc[0] = nv_fb(ax); v->acc[1] = nv_fb(ay); v->acc[2] = nv_fb(az); v->acc[3] = nv_fb(aw);
+    memcpy(v->mlast, mac, 16); v->mmask = 15; v->mset = 1;
+    v->q = nv_fb(q); v->qset = 1;
+    v->ireg = 0x437F0000u;
+    mf_st[0]++; mf_st[3] += i;
+    {
+        static uint64_t lf;
+        if (hle_frame >= lf + 600) {
+            lf = hle_frame;
+            LOG("MFLUSH f%llu: --mflush %d unit b78e natively: calls %llu (vertices %llu, packets %llu, STRIPT records %llu); the translation: %llu\n",
+                (unsigned long long)hle_frame, ff12_mflush, (unsigned long long)mf_st[0], (unsigned long long)mf_st[3],
+                (unsigned long long)mf_st[4], (unsigned long long)mf_st[1], (unsigned long long)mf_st[2]);
+        }
+    }
+    return 0x16f;
+}
+
 /* ================================================================== the table, the option, the check */
 typedef struct {
     uint64_t unit;                                 /* the translated unit's id (ff12_vu1.c) */
@@ -4801,6 +5077,7 @@ static const NfxProg progs[] = {
     {0x76c395f2f1bf784bull, 512, ff12_nwater_run, "water surface grid (5025a86f, f6f53240, 25ae8ed4 ...)", NULL},
     {0x50d371ec11eb1310ull, 1024, ff12_nrib_run, "fire ribbon set-up (44041f49, 87d36fad, f02bd08b ...)", NULL},
     {0x7332513262b3e432ull, 2048, ff12_nribd_run, "fire ribbon strips (44041f49, 87d36fad, f02bd08b ... @628)", NULL},
+    {0xb78e3c168f8e977cull, 4096, pb78_run, "two-pass lit strips (fd1f72ae, 808dc135: Mateus f7500-8000)", NULL},
 };
 #define NPROGS (int)(sizeof progs / sizeof progs[0])
 _Static_assert(sizeof progs / sizeof progs[0] <= 16, "the stats arrays hold 16 programs");
@@ -4825,6 +5102,7 @@ static void nfx_init(void)
     if ((ff12_b16v & 3) || ff12_sv7) nfx_mode |= 8;              /* (--b16v 1: unit 7429 natively, the float-local loop) */
     { extern int ff12_rib_on(void), ff12_rib_own; if ((ff12_rib_on() & 1) && !(nfx_mode & 2048)) { nfx_mode |= 2048; ff12_rib_own = 1; } }   /* (--rib 1: the ribbon strips' records; the set-up and other calls: the translation) */
     if ((ff12_sv8 & 5) && !(nfx_mode & 32)) { nfx_mode |= 32; nfx_sv8_own = 1; }   /* (--sv8 1: unit f42f's records; other calls translated) */
+    if (ff12_mflush && !(nfx_mode & 4096)) nfx_mode |= 4096;   /* (--mflush: unit b78e natively, lane MFLUSH) */
     if (nfx_mode) {
         LOG("NFX: native effect VU1 programs (--nfx %d%s):", nfx_mode, nfx_chk ? ", checked against the translation" : "");
         for (int k = 0; k < NPROGS; k++) if (nfx_mode & progs[k].bit) LOG(" [%s]", progs[k].what);

@@ -2184,6 +2184,7 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     if (!strcmp(argv[*i], "--sv7") && *i + 1 < argc) { extern int ff12_sv7; ff12_sv7 = atoi(argv[++*i]); return 1; }   /* (lane SV7: unit 7429 as records, ff12_nfx.c) */
     if (!strcmp(argv[*i], "--e4n") && *i + 1 < argc) { extern int ff12_e4n; ff12_e4n = atoi(argv[++*i]); return 1; }   /* (lane RIBE4: E4 rings kept, ff12_nfx.c) */
     if (!strcmp(argv[*i], "--rib") && *i + 1 < argc) { extern int ff12_rib; ff12_rib = atoi(argv[++*i]); return 1; }   /* (lane RIBE4: fire ribbons as records, ff12_nrib.c) */
+    if (!strcmp(argv[*i], "--mflush") && *i + 1 < argc) { extern int ff12_mflush; ff12_mflush = atoi(argv[++*i]); return 1; }   /* (lane MFLUSH: unit b78e natively / as records, ff12_nfx.c) */
     if (!strcmp(argv[*i], "--sv8") && *i + 1 < argc) { extern int ff12_sv8; ff12_sv8 = atoi(argv[++*i]); return 1; }   /* (lane SV8: unit f42f as records, ff12_nfx.c) */
     if (!strcmp(argv[*i], "--btldrop") && *i + 1 < argc) { extern int ff12_btldrop; ff12_btldrop = atoi(argv[++*i]); return 1; }   /* (lane B16V DEBUG bound) */
     if (!strcmp(argv[*i], "--v1uskip") && *i + 1 < argc) { void ff12_v1uskip_parse(const char *); ff12_v1uskip_parse(argv[++*i]); return 1; }   /* (lane B16V DEBUG bound) */
