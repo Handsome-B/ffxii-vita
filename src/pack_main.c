@@ -2470,6 +2470,7 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     if (!strcmp(argv[*i], "--shottag") && *i + 1 < argc) { snprintf(shot_tag, sizeof shot_tag, "%s", argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--rclip") && *i + 1 < argc) { extern int ff12_rclip; ff12_rclip = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--bshade") && *i + 1 < argc) { extern int ff12_bshade; ff12_bshade = atoi(argv[++*i]); return 1; }   /* (batch 19 BSHADE, ff12_gpu_gxm.c) */
+    if (!strcmp(argv[*i], "--ustq") && *i + 1 < argc) { extern int ff12_ustq; ff12_ustq = atoi(argv[++*i]); return 1; }   /* (batch 20 USTQ, ff12_gpu.c / ff12_gpu_gxm.c) */
     if (!strcmp(argv[*i], "--fsdiag") && *i + 1 < argc) { extern int ff12_fsdiag; ff12_fsdiag = atoi(argv[++*i]); return 1; }   /* (batch 11 FS, ff12_gpu_gxm.c) */
     if (!strcmp(argv[*i], "--fscen") && *i + 1 < argc) { extern long long ff12_fscen_f0, ff12_fscen_f1; sscanf(argv[++*i], "%lld:%lld", &ff12_fscen_f0, &ff12_fscen_f1); return 1; }
     /* --msaavp N (default 4): a multisampled scene: 4 the viewport moved and the GS-vertex draws' attributes taken back (UI as 1x), 1 the viewport moved, 3 edge triangles carried (ff12_gpu_gxm.c; 0: none) */

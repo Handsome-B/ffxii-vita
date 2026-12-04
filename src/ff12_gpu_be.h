@@ -180,6 +180,9 @@ typedef struct {
     int fog;
     float fogc[4];
     int fxp;                                       /* --fxp (lane FXP, ff12_fxp.h): the VU1 particle class 1..5 (0: none) */
+    int q1;                                        /* --ustq 1 (lane USTQ): every vertex's Q is exactly 1.0 (a native batch:
+                                                      VtxN.q; the GPU's perspective interpolation of a constant 1 is 1, so
+                                                      S / Q is S: no per-pixel division needed) */
 } BeDraw;
 extern int ff12_envdiag;                           /* --envdiag N (DIAGNOSTIC, default 0; changes the picture): one cost
                                                       removed from the env draws only (ff12_gpu.c) */

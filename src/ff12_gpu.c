@@ -5628,7 +5628,8 @@ static uint64_t cnt_cc_def, cnt_cc_reset, cnt_cc_rec, cnt_cc_sub, cnt_cc_miss, c
 static uint32_t nib32[3 * BATCH_V];
 typedef struct { uint32_t nb; uint32_t (*rng)[2]; uint32_t *idx; uint8_t (*arng)[2]; float (*box)[8];
                  int wok; uint8_t wa[2]; float wbox[8];
-                 int pok; uint32_t pb0, pnb; uint8_t pa[2]; float pbox[8]; } CsMesh;   /* (--partbox: pa / pbox = the aggregate
+                 int pok; uint32_t pb0, pnb; uint8_t pa[2]; float pbox[8]; uint8_t qn1; } CsMesh;   /* (qn1: --ustq, a vertex
+                                                      with Q != 1.0) */   /* (--partbox: pa / pbox = the aggregate
                                                       over batches pb0 .. pb0 + pnb - 1, the last part-mesh ref's) */
 static uint64_t cnt_pbox[3];                       /* --partbox: part-mesh refs from the memo, aggregates made, (2) MISMATCHES */   /* (wok: wa / wbox = the aggregate over all batches, made at the first whole-mesh ref) */
 /* (arng: per mesh batch its vertices' alpha min, max; box: their x y z w minima, then maxima - --envate / --envsc) */
@@ -5639,6 +5640,12 @@ static uint64_t cnt_cs_def, cnt_cs_reset, cnt_cs_rec, cnt_cs_miss, cnt_cs_full;
 /* --envate / --envsc: the queued kind-3 batch's vertex alpha range and position box (x y z w minima, maxima; an
    unknown mesh batch: alpha 0..255, the box infinite) */
 static int na0 = 256, na1 = -1;
+/* --ustq 2 / 4 (lane USTQ): the sceGxm back-end's lean MODULATE combine (V_LENV) for the env's / the other STQ draws.
+   --ustq 1 (lane USTQ, batch 20; default 0; measured 0: --fsdiag 1 bound <= 0): the queued kind-3 batch has a vertex whose Q is not exactly 1.0 (its meshes'
+   CsMesh.qn1); 0: BeDraw.q1 - the env's S / Q per pixel is S (V_NOQ in the sceGxm back-end) */
+int ff12_ustq;
+static int nqn1;
+static uint64_t cnt_ustq[2];                       /* kind-3 batches flushed with every Q 1 / with some other Q */
 static float nbox[8] = {INFINITY, INFINITY, INFINITY, INFINITY, -INFINITY, -INFINITY, -INFINITY, -INFINITY};
 /* --envsub: a kind-3 batch's runs, each with its own uniforms (env items differing from the queued batch only in their
    uniforms - mostly the object matrix: 70 % of golden 6's env records - join it as a run instead of flushing it):
@@ -5677,6 +5684,7 @@ int ff12_envgpu_mb = FF12_DEF_ENVGPUMB;
 int ff12_gpu_lit_ok(void) { return ff12_gpu_on && be_lit_ok() && !lm_dead; }
 static void nrange_reset(void)
 {
+    nqn1 = 0;
     na0 = 256; na1 = -1;
     for (int i = 0; i < 4; i++) { nbox[i] = INFINITY; nbox[4 + i] = -INFINITY; }
     rna0 = 256; rna1 = -1;
@@ -9187,7 +9195,8 @@ static void flush_body(void)
     int native = nnv > 0, nn_v = nnv, nn_i = nni;  /* a native batch instead (never both) */
     int nn_c = nbi_char;                           /* (--cchar: a kind-4 batch's sub-draw indices, nib32's or not) */
     float es0 = ns0, es1 = ns1, et0 = nt0, et1 = nt1;
-    int ea0 = na0, ea1 = na1, eta0 = -1, eta1 = -1;   /* (--envate: the vertex and texture alpha ranges, --envsc: the box) */
+    int ea0 = na0, ea1 = na1, eta0 = -1, eta1 = -1;
+    const int eqn1 = nqn1;                         /* (--ustq) */   /* (--envate: the vertex and texture alpha ranges, --envsc: the box) */
     float ebox[8];
     memcpy(ebox, nbox, sizeof ebox);
     nrange_reset();
@@ -9224,6 +9233,7 @@ static void flush_body(void)
     PK_D(d);
     FX_D(d);
     d.env = native && nkind == 3;                  /* (--cenv's env batch: the back-end's census, --envdiag) */
+    if (d.env && (ff12_ustq & 1)) { d.q1 = !eqn1; cnt_ustq[eqn1 != 0]++; }   /* (--ustq 1) */
     d.hrep = ff12_hrep == 2 || (ff12_hrep == 1 && d.env);
     const int atl = !native && k->clut_ver == CA_MARK;   /* --clutatlas: Vtx.w is the palette's row (W = 1) */
     d.atl = atl;
@@ -13878,6 +13888,7 @@ static int b2_fast(int why)
     nccs = nccs_pal = 0; nbi_char = 0;
     ns0 = nt0 = 1e30f; ns1 = nt1 = -1e30f;
     int ea0 = na0, ea1 = na1;
+    const int eqn1 = nqn1;                         /* (--ustq) */
     float ebox[8];
     memcpy(ebox, nbox, sizeof ebox);
     nrange_reset();
@@ -13896,6 +13907,8 @@ static int b2_fast(int why)
     }
     d.nrun = 0; d.run = NULL; d.runu = NULL; d.runl = NULL;
     d.env = nkind == 3;
+    d.q1 = 0;
+    if (d.env && (ff12_ustq & 1)) { d.q1 = !eqn1; cnt_ustq[eqn1 != 0]++; }   /* (--ustq 1: this batch's, not the kept BeDraw's) */
     {
     GZ_SCOPE(ev_proof);
     if (d.env && ue) env_proofs_runs(&d, k, nrun + 1, c->eta[0], c->eta[1]);   /* (--envsub: each run's ranges) */
@@ -14925,6 +14938,7 @@ static void gpu_b2_native_(const B2Hdr *h, const B2Soft *s, const void *vv, cons
             if (!m || !m->idx || (uint32_t)ref[j].b0 + ref[j].nb > m->nb) { cnt_cs_miss++; continue; }
             uint32_t i0 = m->rng[ref[j].b0][0], i1 = m->rng[ref[j].b0 + ref[j].nb - 1][0] + m->rng[ref[j].b0 + ref[j].nb - 1][1];
             if (nni + (int)(i1 - i0) > 3 * BATCH_V) { cnt_cs_miss++; continue; }
+            nqn1 |= m->qn1;                       /* (--ustq) */
             memcpy(nib32 + nni, m->idx + i0, (size_t)(i1 - i0) * 4);
             nni += (int)(i1 - i0);
             if (m->arng && m->box && ff12_envbatch > 0 && ref[j].b0 == 0 && ref[j].nb == m->nb && m->nb > 1) {   /* the whole mesh: its aggregate (the same minima and maxima) */
@@ -15158,6 +15172,8 @@ void ff12_gpu_cenv_rec(const void *rec)
     if (!m->idx || !m->rng) { free(m->idx); free(m->rng); memset(m, 0, sizeof *m); cnt_cs_full++; return; }
     memcpy(cs_base + (size_t)g->voff * sizeof(VtxN), v, (size_t)g->nv * sizeof(VtxN));
     for (uint32_t k = 0; k < g->ni; k++) m->idx[k] = g->voff + ix[k];
+    m->qn1 = 0;
+    for (uint32_t k = 0; k < g->nv; k++) if (v[k].q != 1.0f) { m->qn1 = 1; break; }   /* (--ustq: once per mesh) */
     memcpy(m->rng, rg, (size_t)g->nb * 8);
     m->nb = g->nb;
     if (ff12_envate > 0 || ff12_envsc > 0) {      /* per mesh batch: its vertices' alpha range and position box */
@@ -15467,6 +15483,9 @@ void ff12_gpu_stats(void)
         LOG("GPU --cenv: meshes defined %llu, resets %llu, kind-3 records %llu, refs missing %llu, arena full %llu\n",
             (unsigned long long)cnt_cs_def, (unsigned long long)cnt_cs_reset, (unsigned long long)cnt_cs_rec,
             (unsigned long long)cnt_cs_miss, (unsigned long long)cnt_cs_full);
+    if (cnt_ustq[0] || cnt_ustq[1])
+        LOG("GPU --ustq %d: env batches with every Q 1.0 (no per-pixel S / Q) %llu, with another Q %llu\n", ff12_ustq,
+            (unsigned long long)cnt_ustq[0], (unsigned long long)cnt_ustq[1]);
     if (cnt_pbox[0] || cnt_pbox[1])
         LOG("GPU --partbox %d: part-mesh refs from the memo %llu, aggregates made %llu; check (2) MISMATCHES %llu\n", ff12_partbox,
             (unsigned long long)cnt_pbox[0], (unsigned long long)cnt_pbox[1], (unsigned long long)cnt_pbox[2]);

@@ -868,6 +868,11 @@ static uint64_t cnt_tvm[2];
 #define V_BSF (1ull << 53)                         /* --bshade 1 (lane BSHADE): a textured MODULATE draw whose vertices all have RGB 128: the modulate is the
                                                       identity (floor(t * 128 / 128) = t for a byte t), so the texel goes out unrounded (the target's
                                                       store rounds it to the byte) and only the alpha keeps its floors; no clamp but the alpha's */
+#define V_LENV (1ull << 54)                        /* --ustq 2 / 4 (lane USTQ): a MODULATE draw's lean combine - the texel times the vertex
+                                                      colour * 255 / 128 unrounded, out as (x - 0.49) / 255 (the store's rounding ~ the
+                                                      floor; up to ~1-2 levels off the GS's floors), the store saturating (no clamp); the
+                                                      alpha exact (its floors kept) */
+extern int ff12_ustq;
 #define V_TMIN (1ull << 52)                        /* --fsdiag 131072 / 262144 (BSHADE DEBUG): the texel straight out, no function / clamp maths */
 int ff12_fsdiag;
 static uint64_t cnt_fog_lost;
@@ -1093,7 +1098,8 @@ static uint64_t variant_base(const BeDraw *d)
     if (d->toff[3] > 0.5f) {
         v |= V_TEX;
         if (d->mode[2] > 0.5f) v |= V_FST;
-        else if (ff12_fsdiag & 1) v |= V_NOQ;     /* (--fsdiag 1, diagnostic) */
+        else if ((ff12_fsdiag & 1) || d->q1) v |= V_NOQ;   /* (--fsdiag 1, diagnostic; --ustq 1: BeDraw.q1, every Q 1.0 - the
+                                                      GPU's interpolation of a constant 1 is 1, S / Q = S: exact up to rounding) */
         int m = (int)d->mode[3];
         v |= V_WS((uint32_t)(m & 3)) | V_WT((uint32_t)((m >> 2) & 3));
         int p8v, fl = tf_mode(d, &p8v);           /* (--texfilt) */
@@ -1166,6 +1172,9 @@ static uint64_t variant_of(const BeDraw *d, const float *atest, int op, int cmas
         const uint64_t lean = V_TEX | V_FST | V_WS(3) | V_WT(3) | V_FLH | V_TCC | V_SC;   /* (the --ptlayer lean draws keep their own shader) */
         if (!(ff12_pt_cur && ff12_ptlayer == 1 && !(v & ~lean))) v |= V_BSF;
     }
+    if (__builtin_expect(ff12_ustq & 6, 0) && (v & V_TEX) && !(v & V_FST) && !((v >> 9) & 3) && !op && !d->date &&
+        !(v & (V_PAL | V_GPAL | V_FL4 | V_TMIN | V_BSF | V_MIN | V_AFIX(3u))) && (d->env ? (ff12_ustq & 2) : (ff12_ustq & 4)))
+        v |= V_LENV;                               /* (--ustq 2: the env's STQ modulate draws; 4: the other STQ ones) */
     if (atest[0] > 0.5f) {
         v |= V_ATE | V_ATST((uint32_t)((int)atest[1] & 7));
         if (atest[3] > 0.5f) v |= V_AINV;
@@ -1239,7 +1248,9 @@ static void variant_src(char *buf, uint64_t v)
     else if (v & V_SC)
         cat(&o, "  { float2 p = floor(v_pix.xy / v_pix.z); if (p.x < u_sc.x || p.y < u_sc.y || p.x >= u_sc.z || p.y >= u_sc.w) discard; }\n");
     if (date) cat(&o, date == 1 ? "  if (float4(dst).a > 254.5) discard;\n" : "  if (float4(dst).a < 254.5) discard;\n");
-    cat(&o, "  float4 c = floor(v_col);\n");
+    cat(&o, ((v & V_LENV) && (ff12_ustq & 16)) ? "  float4 c = float4(v_col.rgb, floor(v_col.a));\n"   /* (--ustq +16: the lean combine's
+                                                      colour unfloored) */
+                                               : "  float4 c = floor(v_col);\n");
     if (v & V_TEX) {
         if (v & V_DST) cat(&o, "  float4 t = float4(dst) / 255.0;\n");   /* (--dread 2: the pixel itself, not a copy) */
         else {
@@ -1304,7 +1315,14 @@ static void variant_src(char *buf, uint64_t v)
         }
         }
     if (v & V_TMIN) cat(&o, "  c = float4(t.rgb * 255.0, c.a);\n");
-    else {
+    else if (v & V_LENV) {                         /* (--ustq 2 / 4: see V_LENV; tfx 0 only) */
+        cat(&o, (v & V_CT24) ? "  float ta = -u_toff.z - 1.0;\n" : "  float ta = floor(t.a * u_toff.z + 0.5);\n");
+        cat(&o, (ff12_ustq & 8) ? "  c.rgb = floor(t.rgb * 255.0 + 0.5) * (c.rgb / 128.0);\n"   /* (--ustq +8: the texel rounded to its byte first) */
+                                : "  c.rgb = t.rgb * (c.rgb * (255.0 / 128.0));\n");
+        if (v & V_TCC) cat(&o, "  c.a = min(floor(ta * c.a / 128.0), 255.0);\n");   /* (clamped as the exact path: the alpha test) */
+        if (v & (V_FOG | V_FOGV)) cat(&o, "  c.rgb = min(c.rgb, 255.0);\n");   /* (the fog mixes the clamped colour: unclamped, a bright
+                                                      texel under fog came out up to ~40 levels too bright - g14 f4600 foliage) */
+    } else {
         int tfx = (int)((v >> 9) & 3), tcc = (v & V_TCC) != 0;
         if (v & V_BSF) {                           /* (--bshade 1: see V_BSF; tfx 0 only, the variant_of test) */
             cat(&o, (v & V_CT24) ? "  float ta = -u_toff.z - 1.0;\n" : "  float ta = floor(t.a * u_toff.z + 0.5);\n");
@@ -1349,7 +1367,8 @@ static void variant_src(char *buf, uint64_t v)
     else if (af == 3) cat(&o, "  c.b = c.r; c.a = c.g;\n");
     if (v & V_PINK) cat(&o, "  c.rgb = c.rgb * 0.35 + float3(255.0, 0.0, 255.0) * 0.65;\n");   /* --pinkfb */
     if (!rd) {
-        cat(&o, "  return float4(c.rgb / 255.0, min(c.a / 128.0, 1.0));\n}\n");
+        cat(&o, (v & V_LENV) ? "  return float4((c.rgb - 0.49) / 255.0, min(c.a / 128.0, 1.0));\n}\n"
+                             : "  return float4(c.rgb / 255.0, min(c.a / 128.0, 1.0));\n}\n");
         return;
     }
     /* one pass: the colour as the UCHAR4 output register would hold it (alpha in the / 128 domain), the blend unit's
