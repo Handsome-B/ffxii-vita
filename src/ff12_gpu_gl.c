@@ -9,6 +9,7 @@
 #else
 #include <GLES2/gl2.h>
 #include <GLES2/gl2ext.h>
+#include <EGL/egl.h>
 #endif
 #include "hle.h"
 #include "hle_prof.h"
@@ -105,6 +106,80 @@ static void cz_stats(void);
 static GLuint cz_prog;                             /* (--cutz census: the probe program and its locations) */
 static GLint cz_loc[18], cz_um[4], cz_uo[4];
 static uint64_t cz_dbg[4], cz_nev;
+/* FF12_ATQCEN=f0:f1 (host census, lane CUTZ2): every alpha-tested draw's FIRST pass under an occlusion query (boolean):
+   runs whose first pass wrote nothing (no fragment passed depth and alpha) - what a perfect "cannot pass" proof could
+   leave out - by kind (char, render mode 2, native non-env, GS, env) x blend x depth write x pass2; weighted by triangles */
+static int aq_on = -1;
+static long long aq_f0, aq_f1;
+static GLuint aq_q;
+static PFNGLGENQUERIESEXTPROC aq_gen;
+static PFNGLBEGINQUERYEXTPROC aq_begin_;
+static PFNGLENDQUERYEXTPROC aq_end_;
+static PFNGLGETQUERYOBJECTUIVEXTPROC aq_get;
+static uint64_t aq_n[96][7];                       /* class: draws, runs, runs nothing, triangles, triangles nothing, runs nothing
+                                                      even with the depth test off (the alpha test alone), their triangles */
+static int aq_cls = -1, aq_any;
+static int aq_start(const BeDraw *d, int kind)
+{
+    if (aq_on < 0) {
+        const char *e = getenv("FF12_ATQCEN");
+        aq_on = 0;
+        if (e && sscanf(e, "%lld:%lld", &aq_f0, &aq_f1) == 2) {
+            aq_gen = (PFNGLGENQUERIESEXTPROC)eglGetProcAddress("glGenQueriesEXT");
+            aq_begin_ = (PFNGLBEGINQUERYEXTPROC)eglGetProcAddress("glBeginQueryEXT");
+            aq_end_ = (PFNGLENDQUERYEXTPROC)eglGetProcAddress("glEndQueryEXT");
+            aq_get = (PFNGLGETQUERYOBJECTUIVEXTPROC)eglGetProcAddress("glGetQueryObjectuivEXT");
+            if (aq_gen && aq_begin_ && aq_end_ && aq_get) { aq_gen(1, &aq_q); aq_on = 1; }
+            LOG("ATQCEN: occlusion queries %s\n", aq_on ? "ready" : "NOT available");
+        }
+    }
+    if (aq_on <= 0 || cz_pr || d->atest[0] <= 0.5f || (long long)hle_frame < aq_f0 || (long long)hle_frame > aq_f1) return 0;
+    aq_cls = kind * 16 + (d->blend ? 8 : 0) + (d->zwrite ? 4 : 0) + (d->pass2 & 3);
+    aq_n[aq_cls][0]++;
+    return 1;
+}
+static void aq_run_begin(void) { if (aq_cls >= 0) aq_begin_(GL_ANY_SAMPLES_PASSED_EXT, aq_q); }
+static void aq_run_end(int tris)
+{
+    if (aq_cls < 0) return;
+    aq_end_(GL_ANY_SAMPLES_PASSED_EXT);
+    GLuint r = 1;
+    aq_get(aq_q, GL_QUERY_RESULT_EXT, &r);
+    aq_n[aq_cls][1]++; aq_n[aq_cls][3] += (uint64_t)tris;
+    if (!r) { aq_n[aq_cls][2]++; aq_n[aq_cls][4] += (uint64_t)tris; }
+    aq_any = !r;                                   /* (the caller redraws it with the depth test off: aq_alpha_*) */
+}
+static GLint aq_df; static GLboolean aq_dm, aq_dt, aq_cm[4];
+static int aq_alpha_begin(void)                    /* 1: redraw the run now (depth test off, nothing written) */
+{
+    if (aq_cls < 0 || !aq_any) return 0;
+    glGetIntegerv(GL_DEPTH_FUNC, &aq_df); glGetBooleanv(GL_DEPTH_WRITEMASK, &aq_dm); aq_dt = glIsEnabled(GL_DEPTH_TEST);
+    glGetBooleanv(GL_COLOR_WRITEMASK, aq_cm);
+    glDisable(GL_DEPTH_TEST); glDepthMask(GL_FALSE); glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+    aq_begin_(GL_ANY_SAMPLES_PASSED_EXT, aq_q);
+    return 1;
+}
+static void aq_alpha_end(int tris)
+{
+    aq_end_(GL_ANY_SAMPLES_PASSED_EXT);
+    GLuint r = 1;
+    aq_get(aq_q, GL_QUERY_RESULT_EXT, &r);
+    if (!r) { aq_n[aq_cls][5]++; aq_n[aq_cls][6] += (uint64_t)tris; }
+    if (aq_dt) glEnable(GL_DEPTH_TEST);
+    glDepthFunc((GLenum)aq_df); glDepthMask(aq_dm); glColorMask(aq_cm[0], aq_cm[1], aq_cm[2], aq_cm[3]);
+    aq_any = 0;
+}
+static void aq_report(void)
+{
+    static const char *kn[6] = {"char", "mode2", "lit", "GS", "env", "native"};
+    for (int c = 0; c < 96; c++) if (aq_n[c][0])
+        LOG("ATQCEN f%lld-%lld %-6s blend %d zwrite %d pass2 %d: draws %llu runs %llu, first pass wrote nothing %llu (%.1f %%); triangles %llu, nothing %llu (%.1f %%); "
+            "alpha alone never passes: runs %llu, triangles %llu (%.1f %%)\n",
+            aq_f0, aq_f1, kn[c / 16], (c >> 3) & 1, (c >> 2) & 1, c & 3, (unsigned long long)aq_n[c][0], (unsigned long long)aq_n[c][1],
+            (unsigned long long)aq_n[c][2], aq_n[c][1] ? 100.0 * aq_n[c][2] / aq_n[c][1] : 0.0, (unsigned long long)aq_n[c][3],
+            (unsigned long long)aq_n[c][4], aq_n[c][3] ? 100.0 * aq_n[c][4] / aq_n[c][3] : 0.0, (unsigned long long)aq_n[c][5],
+            (unsigned long long)aq_n[c][6], aq_n[c][3] ? 100.0 * aq_n[c][6] / aq_n[c][3] : 0.0);
+}
 
 /* --dronce (lane MENU3): the host runs ff12_dronce.h as a census only (DO_SIM: nothing held, copied or replayed;
    each hold's would-be end, copies and strips counted in the "GPU --dronce" stats line, --droncelog / DRSEQ lines) */
@@ -307,6 +382,7 @@ int be_init(void)
             }
         }
         LOG("GPU: native vertex shader %s\n", prog_n ? "ready" : "NOT available");
+        { const char *ex = (const char *)glGetString(GL_EXTENSIONS); LOG("GPU GL: occlusion query boolean %s (renderer %s)\n", ex && strstr(ex, "GL_EXT_occlusion_query_boolean") ? "yes" : "no", (const char *)glGetString(GL_RENDERER)); }
     }
     {   /* --envgpu: the lit env vertex shader with the same fragment shader (optional) */
         GLuint vl = prog_n ? compile(VS_TYPE, vs_nlit_src) : 0;
@@ -796,6 +872,7 @@ static GLenum bf(int f)
 void be_stats(void)
 {
     do_stats();
+    if (aq_on > 0) aq_report();
     cz_stats();
     if (tf4_n[0]) LOG("GPU GL --tf4 %d: filtered draws with a wrapping axis %llu: clamped (no wrap proven) %llu, range unknown %llu, two periods %llu\n",
                       ff12_tf4_on(), (unsigned long long)tf4_n[0], (unsigned long long)tf4_n[1], (unsigned long long)tf4_n[2],
@@ -1360,6 +1437,18 @@ void be_draw_lit_s(const BeDraw *d, const BeNative *u, const BeLit *l, const Vtx
         if (gen[k] != g) { if (n == 65536) return; gen[k] = g; at[k] = (uint16_t)n; cv[n++] = v[k]; }
         ci[i] = at[k];
     }
+    {   /* (lane CUTZ2 debug, FF12_LITLOG=f0: lit alpha-tested draws' light alpha terms and vertex alphas) */
+        static long long lf = -2; static int nl;
+        if (lf == -2) { const char *e = getenv("FF12_LITLOG"); lf = e ? atoll(e) : -1; }
+        if (lf >= 0 && (long long)hle_frame >= lf && nl < 40 && d->atest[0] > 0.5f) {
+            int a0 = 99999, a1 = -99999;
+            for (int i = 0; i < n; i++) { if (cv[i].c[3] < a0) a0 = cv[i].c[3]; if (cv[i].c[3] > a1) a1 = cv[i].c[3]; }
+            nl++;
+            LOG("LITLOG f%llu blend %d pass2 %d atst %.0f aref %.0f runs %d: lw %.3f %.3f %.3f %.3f lp.w %.0f cs.w %.3f par.x %.0f valpha %d..%d tex %dx%d\n",
+                (unsigned long long)hle_frame, d->blend, d->pass2, (double)d->atest[1], (double)d->atest[2], d->nrun, (double)l->l[0][3], (double)l->l[1][3],
+                (double)l->l[2][3], (double)l->l[3][3], (double)l->lp[3], (double)u->cs[3], (double)u->par[0], a0, a1, d->tex ? d->tex->w : 0, d->tex ? d->tex->h : 0);
+        }
+    }
     dvl = cv; dlit = l;
     draw_any(d, NULL, 0, NULL, ci, ni, u);
     dvl = NULL; dlit = NULL;
@@ -1775,6 +1864,8 @@ static void draw_any(const BeDraw *d, const Vtx *v, int n, const VtxN *vn, const
         glVertexAttribPointer(3, 4, GL_UNSIGNED_SHORT, GL_FALSE, sizeof(Vtx), &v[0].q);
     } else set_attribs(v);
     PZ_SCOPE(gpudraw);
+    aq_cls = -1;
+    if (__builtin_expect(aq_on != 0, 1)) aq_start(d, dvc ? 0 : du2 ? 1 : d->env ? 4 : dvl ? 2 : u ? 5 : 3);
     if (dvc) {                                     /* --cchar: per sub-draw its palette (pass 1 of all, then pass 2) */
         const uint32_t *ix32 = (const uint32_t *)(const void *)idx;
         for (int pass = 0; pass < (d->pass2 ? 2 : 1); pass++) {
@@ -1798,9 +1889,18 @@ static void draw_any(const BeDraw *d, const Vtx *v, int n, const VtxN *vn, const
                     glFrontFace(GL_CCW);
                     glCullFace(s->cull == 1 ? GL_FRONT : GL_BACK);
                 }
+                if (!pass) aq_run_begin();         /* (ATQCEN: per sub-draw) */
                 glDrawElements(GL_TRIANGLES, (GLsizei)s->ni, GL_UNSIGNED_INT, s->gi ? s->gi : ix32 + s->i0);
+                if (!pass) {
+                    aq_run_end((int)s->ni / 3);
+                    if (aq_alpha_begin()) {
+                        glDrawElements(GL_TRIANGLES, (GLsizei)s->ni, GL_UNSIGNED_INT, s->gi ? s->gi : ix32 + s->i0);
+                        aq_alpha_end((int)s->ni / 3);
+                    }
+                }
                 if (s->cull) glDisable(GL_CULL_FACE);
             }
+            if (!pass) { aq_any = 0; aq_cls = -1; }
         }
         for (int i = 4; i < 6; i++) glDisableVertexAttribArray((GLuint)i);
         return;
@@ -1834,12 +1934,21 @@ static void draw_any(const BeDraw *d, const Vtx *v, int n, const VtxN *vn, const
         }
         if (cz_pr) glUniform4f(u_atest, 0.0f, 0.0f, 0.0f, 0.0f);
         else glUniform4fv(u_atest, 1, d->atest);
-        const int nev = (ff12_cutz & 128) && !cz_pr && d->env && d->atest[0] > 0.5f &&   /* (--cutz 128: a run whose test can never pass:
+        const int nev = (ff12_cutz & 128) && !cz_pr && d->nevm && d->atest[0] > 0.5f &&   /* (--cutz 128: a run whose test can never pass:
                                                       its first pass draws nothing) */
                         (nrun > 1 ? k < 64 && (d->nevm >> k & 1) : d->nrun <= 1 ? (d->nevm & 1) : d->nevm == ~0ull);
         if (nev) cz_nev++;
-        else if (idx) glDrawElements(GL_TRIANGLES, i1 - i0, GL_UNSIGNED_SHORT, idx + i0);
-        else glDrawArrays(GL_TRIANGLES, i0, i1 - i0);
+        else {
+            aq_run_begin();
+            if (idx) glDrawElements(GL_TRIANGLES, i1 - i0, GL_UNSIGNED_SHORT, idx + i0);
+            else glDrawArrays(GL_TRIANGLES, i0, i1 - i0);
+            aq_run_end((i1 - i0) / 3);
+            if (aq_alpha_begin()) {
+                if (idx) glDrawElements(GL_TRIANGLES, i1 - i0, GL_UNSIGNED_SHORT, idx + i0);
+                else glDrawArrays(GL_TRIANGLES, i0, i1 - i0);
+                aq_alpha_end((i1 - i0) / 3);
+            }
+        }
         if (d->pass2 && !cz_pr) {                            /* the pixels that failed the alpha test */
             if (d->pass2 == 1) glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
             else glDepthMask(GL_FALSE);

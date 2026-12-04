@@ -5338,7 +5338,7 @@ extern int ff12_cutz;
 static uint64_t cnt_cznev[2];                      /* first passes not drawn: two-pass runs, whole KEEP draws */
 static inline int cz_nev(const BeDraw *d, int nrun, int k)
 {
-    return (ff12_cutz & 128) && d->env && d->atest[0] > 0.5f &&
+    return (ff12_cutz & 128) && d->nevm && d->atest[0] > 0.5f &&
            (nrun > 1 ? k < 64 && (d->nevm >> k & 1) : d->nrun <= 1 ? (int)(d->nevm & 1) : d->nevm == ~0ull);
 }
 static void eb_draw(const BeDraw *d, const Fs *f, const Fs *f2, SceGxmFragmentProgram *fp, SceGxmFragmentProgram *fp2,
@@ -5915,9 +5915,31 @@ static void dread_cen(const BeDraw *d, const BeRt *r, const void *v, size_t vbyt
         (double)d->tsize[0], (double)d->tsize[1], (double)d->toff[0], (double)d->toff[1], s_ms && srt == r,
         (double)dd[0], (double)dd[2], (double)dd[1], (double)dd[3], ex);
 }
+static uint64_t cnt_czd[8];                         /* --cutz 512 / 1024 DEBUG: converted two-pass draws by kind (char, native i32,
+                                                      native, render mode 2, GS), KEEP draws dropped by kind */
+static int cz_kind(const void *u);
 static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint16_t *idx, int n, const BeNative *u,
                       int placed)
 {
+    BeDraw czd;                                    /* --cutz 512 / 1024 (lane CUTZ2, DEBUG bound, wrong picture): every NON-env
+                                                      alpha-tested draw's first pass left out - 512 a two-pass draw (plain strict
+                                                      second pass, --twopass2 7) drawn as its second pass only; 1024 a KEEP
+                                                      test (no second pass) not drawn: the ceiling of any "cannot pass"
+                                                      proof outside the env */
+    if (__builtin_expect(ff12_cutz & 1536, 0) && !d->env && d->atest[0] > 0.5f && !d->onepass && !d->date && !d->shuf) {
+        if (ff12_twopass2 < 0) ff12_gpu_twopass2_on();
+        const int kd = cz_kind(u);                 /* (2048: only the lit env items' (i32) passes; 4096: only the characters') */
+        const int kok = !(ff12_cutz & 6144) || ((ff12_cutz & 2048) && kd == 1) || ((ff12_cutz & 4096) && kd == 0);
+        if (kok && (ff12_cutz & 512) && (d->pass2 == 2 || d->pass2 == 3) && d->zb && d->zwrite && (ff12_twopass2 & 5) == 5 &&
+            (d->depth == DT_GEQUAL || d->depth == DT_GREATER)) {
+            czd = *d;
+            czd.atest[0] = 0.0f; czd.zwrite = 0; czd.depth = DT_GREATER;
+            if (d->pass2 == 3) czd.cmask &= 7;
+            czd.pass2 = 0; czd.nrun = d->runu ? d->nrun : 0; if (!czd.nrun) czd.run = NULL;
+            d = &czd;
+            cnt_czd[kd]++;
+        } else if (kok && (ff12_cutz & 1024) && !d->pass2) { cnt_czd[4 + (kd > 3 ? 3 : kd)]++; return; }
+    }
     ff12_bt_mark(BT_F_BE);                         /* (--bt: the flush's back-end call up to here) */
     int bt_dlast __attribute__((cleanup(ff12_bt_tail))) = BT_D_TAIL;
     dra_seq++;
@@ -7659,9 +7681,14 @@ void be_draw_native2(const BeDraw *d, const BeNative2 *u, const VtxN2 *v, int nv
     du2 = NULL;
 }
 
+static int cz_kind(const void *u) { return dr_char ? 0 : dr_i32 ? 1 : u ? 2 : 3; }
 void be_stats(void)
 {
     do_stats();
+    if (ff12_cutz & 1536)
+        LOG("GPU --cutz %d DEBUG: non-env first passes left out: two-pass char %llu, native i32 %llu, native %llu, other %llu; KEEP draws dropped char %llu, i32 %llu, native %llu, other %llu\n",
+            ff12_cutz, (unsigned long long)cnt_czd[0], (unsigned long long)cnt_czd[1], (unsigned long long)cnt_czd[2], (unsigned long long)cnt_czd[3],
+            (unsigned long long)cnt_czd[4], (unsigned long long)cnt_czd[5], (unsigned long long)cnt_czd[6], (unsigned long long)cnt_czd[7]);
     if (ff12_cutz & 128)
         LOG("GPU --cutz 128: first passes not drawn (alpha test can never pass): two-pass runs %llu, KEEP draws %llu\n",
             (unsigned long long)cnt_cznev[0], (unsigned long long)cnt_cznev[1]);

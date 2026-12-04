@@ -5673,13 +5673,15 @@ FF12_FB(csfull, "cenv: arena full (not stored)", cnt_cs_full)
 /* --envgpu (ff12_cenv.h, envgpu2 2026-11-12): the lit env items' kept meshes - their vertices (VtxL) in the back-end's
    lit arena, each batch's triangles here (absolute arena vertex numbers); a kind-5 batch's indices go to nib32 as kind
    3's, its runs' uniforms to sg_u and their lights to sg_l (the current run's: nun, nlit) */
-typedef struct { uint32_t nb; uint32_t (*rng)[2]; uint32_t *idx; } LmMesh;
+typedef struct { uint32_t nb; uint32_t (*rng)[2]; uint32_t *idx; int16_t (*la)[3]; } LmMesh;   /* (la: --cutz 256, each batch's
+                                                      vertex alpha min / max and normal w max) */
 static LmMesh lm_mesh[CENV_LIT_IDS];
 static uint8_t *lm_base;
 static size_t lm_bytes;
 static volatile int lm_dead;                       /* the arena could not be made: the VIF1 side stops naming lit meshes */
 static uint64_t cnt_lm_def, cnt_lm_reset, cnt_lm_rec, cnt_lm_miss, cnt_lm_full;
 static BeLit nlit, sg_l[MAX_RUN], fl_rl[MAX_RUN];
+static int rla[3] = {32767, -32768, -32768}, sg_la[MAX_RUN][3], fl_la[MAX_RUN][3];   /* (--cutz 256: kind 5's run alpha min / max, nw max) */
 FF12_FB(lmmiss, "envgpu: kind-5 ref missing (not drawn)", cnt_lm_miss)
 FF12_FB(lmfull, "envgpu: lit arena full or not made (not stored)", cnt_lm_full)
 int ff12_envgpu_mb = FF12_DEF_ENVGPUMB;
@@ -5691,6 +5693,7 @@ static void nrange_reset(void)
     for (int i = 0; i < 4; i++) { nbox[i] = INFINITY; nbox[4 + i] = -INFINITY; }
     rna0 = 256; rna1 = -1;
     for (int i = 0; i < 4; i++) { rnbox[i] = INFINITY; rnbox[4 + i] = -INFINITY; }
+    rla[0] = 32767; rla[1] = rla[2] = -32768;
 }
 /* --envsub (kind 3): the queued run ends here (its env ranges kept); the next one begins with the current uniforms */
 static void env_run_cut(void)
@@ -5705,6 +5708,8 @@ static void env_run_cut(void)
     cnt_nrun++;
     sg_u[sg_n] = nun;
     sg_l[sg_n] = nlit;                             /* (--envgpu: kind 5's runs keep their light too) */
+    sg_la[sg_n - 1][0] = rla[0]; sg_la[sg_n - 1][1] = rla[1]; sg_la[sg_n - 1][2] = rla[2];
+    rla[0] = 32767; rla[1] = rla[2] = -32768;
     rna0 = 256; rna1 = -1;
     for (int i = 0; i < 4; i++) { rnbox[i] = INFINITY; rnbox[4 + i] = -INFINITY; }
 }
@@ -5718,7 +5723,11 @@ static int env_runs_take(int nrun)                 /* 1: the batch has runs with
     sg_ue = 0;
     if (!ue) return 0;
     memcpy(fl_ru, sg_u, (size_t)(nrun + 1) * sizeof *fl_ru);
-    if (nkind == 5) memcpy(fl_rl, sg_l, (size_t)(nrun + 1) * sizeof *fl_rl);   /* (--envgpu) */
+    if (nkind == 5) {                              /* (--envgpu) */
+        memcpy(fl_rl, sg_l, (size_t)(nrun + 1) * sizeof *fl_rl);
+        memcpy(fl_la, sg_la, (size_t)nrun * sizeof *fl_la);
+        fl_la[nrun][0] = rla[0]; fl_la[nrun][1] = rla[1]; fl_la[nrun][2] = rla[2];
+    }
     memcpy(fl_ea, sg_ea, (size_t)nrun * sizeof *fl_ea);
     memcpy(fl_eb, sg_eb, (size_t)nrun * sizeof *fl_eb);
     fl_ea[nrun][0] = rna0; fl_ea[nrun][1] = rna1;
@@ -8022,6 +8031,48 @@ static void env_proofs(BeDraw *d, const Key *k, const BeNative *u, int ta0, int 
 }
 /* --envsub: the same for a batch in runs with their own uniforms (fl_ru, fl_ea, fl_eb): a proof holds if it holds for
    every run (cnt_esub_ate / _sc: proofs some runs had but the batch lost by the join) */
+/* --cutz 256 (lane CUTZ2, exact): kind 5's (--envgpu lit env items) runs whose alpha test can never pass. The lit vertex
+   shader's alpha is floor(clamp((l0.w lt.x + l1.w lt.y + l2.w lt.z + l3.w lw) a, 0, 255)) (VS_LIT_*): with l0..l2's w
+   exactly 0 and the vertex alphas a >= 0, it is at most floor(l3.w lw_max a_max), lw = nw (n[3] / 32768 < 1) for the
+   point light, (nw |nl.x|)^2 <= (nw (|n0.x| + |n1.x| + |n2.x|))^2 for the other module; that bound goes into
+   env_ate_free's inverse as the vertex alpha (the native shaders' a). -1: not provable */
+static int lit_vmax(const BeLit *l, const int *la)
+{
+    if (la[0] < 0 || la[1] < 0 || la[2] < -32767) return -1;
+    if (l->l[0][3] != 0.0f || l->l[1][3] != 0.0f || l->l[2][3] != 0.0f || !isfinite(l->l[3][3])) return -1;
+    if (l->l[3][3] <= 0.0f || la[2] <= 0 || la[1] == 0) return 0;
+    float nw = (float)la[2] * (1.0f / 32768.0f), lw;
+    if (l->lp[3] > 0.5f) lw = nw;
+    else {
+        float sx = fabsf(l->n[0][0]) + fabsf(l->n[1][0]) + fabsf(l->n[2][0]);
+        if (!isfinite(sx)) return -1;
+        lw = nw * sx; lw = lw * lw;
+    }
+    float x = l->l[3][3] * lw * (float)la[1];
+    if (!(x < 1e6f)) return -1;
+    int v = (int)floorf(x * 1.0001f + 0.01f);
+    return v > 255 ? 255 : v;
+}
+static uint64_t cnt_lnev[3];                        /* lit two-pass / KEEP batches looked at, runs never, runs */
+static void lit_proofs(BeDraw *d, const Key *k, int ue, int nr, const BeNative *u, const BeLit *l, int ta0, int ta1)
+{
+    d->nevm = 0;
+    if (!(ff12_cutz & 256) || d->atest[0] <= 0.5f) return;
+    cnt_lnev[0]++;
+    env_ate_inv = 1;
+    if (!ue) {
+        int vm = lit_vmax(l, rla);
+        cnt_lnev[2]++;
+        if (vm >= 0 && env_ate_free(k, u, ta0, ta1, 0, vm)) { d->nevm = ~0ull; cnt_lnev[1]++; }
+    } else {
+        for (int r = 0; r < nr && r < 64; r++) {
+            int vm = lit_vmax(&fl_rl[r], fl_la[r]);
+            cnt_lnev[2]++;
+            if (vm >= 0 && env_ate_free(k, &fl_ru[r], ta0, ta1, 0, vm)) { d->nevm |= 1ull << r; cnt_lnev[1]++; }
+        }
+    }
+    env_ate_inv = 0;
+}
 static void env_proofs_runs(BeDraw *d, const Key *k, int nr, int ta0, int ta1)
 {
     d->nevm = 0;
@@ -8046,6 +8097,127 @@ static void env_proofs_runs(BeDraw *d, const Key *k, int nr, int ta0, int ta1)
         for (int r = 0; r < nr; r++) ni += env_sc_inside(k, &fl_ru[r], fl_eb[r]);
         d->scin = ni == nr;
         if (d->scin) cnt_esc_in++; else { cnt_esc_out++; if (ni) cnt_esub_sc++; }
+    }
+}
+
+/* FF12_NEVCEN=f0:f1 (host census, lane CUTZ2, default off): the env blended two-pass / KEEP batches' triangles whose
+   alpha test provably can never PASS (per-triangle texel box of S/Q T/Q one texel wider for the bilinear taps, wrapped /
+   clamped as CLAMP says, through env_ate_free's inverse with the triangle's vertex alphas), weighted by the triangle's
+   window area (scissor-clamped corners, no occlusion). Splits: runs --cutz 128 skips already (run-level proof), and in
+   the other runs the never-pass triangles; extra draws = never / other changes in index order inside those runs. */
+static long long nc_f0 = -2, nc_f1;
+static double nc_area[2][3];                       /* class: [0] all, [1] in runs already skipped, [2] never triangles elsewhere */
+static uint64_t nc_cnt[2][6];                      /* runs, runs skipped, runs mixed, triangles never elsewhere, extra draws, triangles */
+static uint64_t nc_skip[4];
+static const CsTex *nc_t;
+static uint64_t nc_ta;
+static uint32_t nc_ver;
+static uint8_t *nc_a;
+static int nc_alpha_plane(const CsTex *t, uint64_t ta)
+{
+    if (t == nc_t && ta == nc_ta && t->ver == nc_ver && nc_a) return 1;
+    free(nc_a); nc_a = NULL; nc_t = NULL;
+    if (!t->px || t->tw <= 0 || t->th <= 0) return 0;
+    nc_a = calloc((size_t)t->tw * t->th, 1);
+    if (!nc_a) return 0;
+    if (t->psm == T8 || t->psm == T4) {
+        uint32_t pal[256];
+        ct_pal_rgba(t, ta, pal);
+        for (size_t i = 0; i < (size_t)t->tw * t->th; i++) nc_a[i] = (uint8_t)(pal[t->px[i]] >> 24);
+    } else {
+        for (int y = 0; y < t->h && y < t->th; y++)
+            for (int x = 0; x < t->w && x < t->tw; x++) nc_a[(size_t)y * t->tw + x] = (uint8_t)(ct_conv(t->psm, ct_raw(t, y * t->w + x), ta) >> 24);
+    }
+    nc_t = t; nc_ta = ta; nc_ver = t->ver;
+    return 1;
+}
+static void nc_report(void)
+{
+    for (int c = 0; c < 2; c++) {
+        double a = nc_area[c][0];
+        LOG("NEVCEN f%lld-%lld %s: window px %.0f; in runs --cutz 128 skips %.0f (%.1f %%); never-pass triangles in other runs %.0f (%.1f %%); "
+            "runs %llu, skipped %llu, mixed %llu; triangles %llu, never elsewhere %llu; extra draws for a split %llu\n", nc_f0, nc_f1,
+            c ? "opaque cut-outs" : "blended two-pass", a, nc_area[c][1], a > 0 ? 100.0 * nc_area[c][1] / a : 0.0, nc_area[c][2],
+            a > 0 ? 100.0 * nc_area[c][2] / a : 0.0, (unsigned long long)nc_cnt[c][0], (unsigned long long)nc_cnt[c][1],
+            (unsigned long long)nc_cnt[c][2], (unsigned long long)nc_cnt[c][5], (unsigned long long)nc_cnt[c][3], (unsigned long long)nc_cnt[c][4]);
+    }
+    LOG("NEVCEN skipped: FST batches %llu, triangles with w <= 0 %llu, batches without texture data %llu, region-wrap batches %llu\n",
+        (unsigned long long)nc_skip[0], (unsigned long long)nc_skip[1], (unsigned long long)nc_skip[2], (unsigned long long)nc_skip[3]);
+}
+static void nev_census(const BeDraw *d, const Key *k, const BeNative *u, const VtxN *vb, const uint32_t *ix, int ni)
+{
+    if (nc_f0 == -2) {
+        const char *e = getenv("FF12_NEVCEN");
+        nc_f0 = -1;
+        if (e) { nc_f0 = atoll(e); const char *c = strchr(e, ':'); nc_f1 = c ? atoll(c + 1) : nc_f0 + 600; }
+    }
+    if (nc_f0 < 0 || !d->env || d->atest[0] <= 0.5f || !d->zwrite || !vb) return;
+    long long f = (long long)hle_frame;
+    if (f < nc_f0) return;
+    if (f >= nc_f1) { nc_report(); nc_f0 = -1; return; }
+    int c = d->blend && d->pass2 ? 0 : (!d->blend && !d->pass2) ? 1 : -1;
+    if (c < 0) return;
+    if (k->prim_bits & 256) { nc_skip[0]++; return; }
+    const CsTex *t = k->ntex > 0 && k->ntex - 1 < CENV_MAX_TEX ? cs_tex[k->ntex - 1] : NULL;
+    if (!t || !nc_alpha_plane(t, k->texa)) { nc_skip[2]++; return; }
+    int wms = (int)(k->clamp & 3), wmt = (int)((k->clamp >> 2) & 3);
+    if (wms >= 2 || wmt >= 2) { nc_skip[3]++; return; }
+    const int TW = 1 << ((k->tex0 >> 26) & 15), TH = 1 << ((k->tex0 >> 30) & 15), tw = t->tw, th = t->th;
+    float sx0 = (float)d->sx, sy0 = (float)d->sy, sx1 = (float)(d->sx + d->sw), sy1 = (float)(d->sy + d->sh);
+    const int nr = d->nrun > 1 && d->run ? d->nrun : 1;
+    for (int r = 0; r < nr; r++) {
+        const int i0 = r ? d->run[r - 1] : 0, i1 = r < nr - 1 ? d->run[r] : ni;
+        const BeNative *uk = d->runu ? &d->runu[r] : u;
+        const int skipped = nr > 1 ? r < 64 && (d->nevm >> r & 1) : d->nrun <= 1 ? (int)(d->nevm & 1) : d->nevm == ~0ull;
+        const float *m = uk->m, ox = uk->xf[2] - uk->xf[0], oy = uk->xf[2] - uk->xf[1];
+        int prev = -1, nnev = 0, nall = 0;
+        nc_cnt[c][0]++;
+        if (skipped) nc_cnt[c][1]++;
+        for (int i = i0; i + 2 < i1 && i + 2 < ni; i += 3) {
+            float X[3], Y[3], U[3], V[3];
+            int va0 = 255, va1 = 0, bad = 0;
+            for (int j = 0; j < 3; j++) {
+                const VtxN *p = &vb[ix[i + j]];
+                float px = m[0] * p->x + m[4] * p->y + m[8] * p->z + m[12] * p->w;
+                float py = m[1] * p->x + m[5] * p->y + m[9] * p->z + m[13] * p->w;
+                float pw = m[3] * p->x + m[7] * p->y + m[11] * p->z + m[15] * p->w;
+                if (!(pw > 1e-6f) || !(p->q != 0.0f)) { bad = 1; break; }
+                X[j] = fminf(fmaxf(px / pw + ox, sx0), sx1); Y[j] = fminf(fmaxf(py / pw + oy, sy0), sy1);
+                U[j] = (p->s + uk->par[1]) / p->q * (float)TW; V[j] = (p->t + uk->par[2]) / p->q * (float)TH;
+                if (p->c[3] < va0) va0 = p->c[3];
+                if (p->c[3] > va1) va1 = p->c[3];
+            }
+            if (bad) { nc_skip[1]++; prev = 0; continue; }
+            double area = 0.5 * fabs((double)(X[1] - X[0]) * (Y[2] - Y[0]) - (double)(X[2] - X[0]) * (Y[1] - Y[0]));
+            nc_area[c][0] += area;
+            nc_cnt[c][5]++;
+            if (skipped) { nc_area[c][1] += area; continue; }
+            float u0 = fminf(U[0], fminf(U[1], U[2])), u1 = fmaxf(U[0], fmaxf(U[1], U[2]));
+            float v0 = fminf(V[0], fminf(V[1], V[2])), v1 = fmaxf(V[0], fmaxf(V[1], V[2]));
+            long long x0 = (long long)floorf(u0 - 0.5f), x1 = (long long)floorf(u1 - 0.5f) + 1;
+            long long y0 = (long long)floorf(v0 - 0.5f), y1 = (long long)floorf(v1 - 0.5f) + 1;
+            if (wms == 1) { if (x0 < 0) x0 = 0; if (x1 > tw - 1) x1 = tw - 1; if (x0 > x1) x0 = x1; }
+            else if (x1 - x0 + 1 >= tw) { x0 = 0; x1 = tw - 1; }
+            if (wmt == 1) { if (y0 < 0) y0 = 0; if (y1 > th - 1) y1 = th - 1; if (y0 > y1) y0 = y1; }
+            else if (y1 - y0 + 1 >= th) { y0 = 0; y1 = th - 1; }
+            int amin = 255, amax = 0;
+            for (long long y = y0; y <= y1 && amax < 255; y++) {
+                int yy = (int)(((y % th) + th) % th);
+                for (long long x = x0; x <= x1; x++) {
+                    int a = nc_a[(size_t)yy * tw + (int)(((x % tw) + tw) % tw)];
+                    if (a < amin) amin = a;
+                    if (a > amax) amax = a;
+                }
+            }
+            env_ate_inv = 1;
+            int nv = env_ate_free(k, uk, amin, amax, va0, va1);
+            env_ate_inv = 0;
+            if (nv) { nc_area[c][2] += area; nc_cnt[c][3]++; nnev++; }
+            nall++;
+            if (prev >= 0 && nv != prev) nc_cnt[c][4]++;
+            prev = nv;
+        }
+        if (nnev && nnev < nall) nc_cnt[c][2]++;
     }
 }
 
@@ -9860,6 +10032,7 @@ static void flush_body(void)
     int e_p2 = d.pass2, e_op = d.onepass;
     if (d.env && ue) env_proofs_runs(&d, k, nrun + 1, eta0, eta1);
     else if (d.env) env_proofs(&d, k, &nun, eta0, eta1, ea0, ea1, ebox);
+    else if (native && nkind == 5 && (ff12_cutz & 256)) lit_proofs(&d, k, ue, nrun + 1, &nun, &nlit, eta0, eta1);   /* (--cutz 256) */
     /* the destination alpha test: the back-end reads the target's alpha MSB (the light masks: a silhouette drawn
        only where no other was (DATM 0), then a sprite only over the silhouettes (DATM 1)) */
     if (((k->test >> 14) & 1) && fpsm != CT24) d.date = 1 + (int)((k->test >> 15) & 1);
@@ -10006,7 +10179,7 @@ bb_hit:
     FZ_NEXT(fz, fl_be);
     if (native) {                                  /* clip space: drawn within the scissor */
         if (nkind == 2) { if (bv_placed && nvb2 != nvb2_own) be_draw_batch2(&d, nvb2, nn_v, nib, nn_i, pun2); else be_draw_native2(&d, pun2, nvb2, nn_v, nib, nn_i); }
-        else if (nkind == 3) be_draw_native_s(&d, pun, (const VtxN *)cs_base, nn_v, nib32, nn_i);
+        else if (nkind == 3) { nev_census(&d, k, pun, (const VtxN *)cs_base, nib32, nn_i); be_draw_native_s(&d, pun, (const VtxN *)cs_base, nn_v, nib32, nn_i); }
         else if (nkind == 5) be_draw_lit_s(&d, pun, &nlit, (const VtxL *)lm_base, nn_v, nib32, nn_i);   /* (--envgpu) */
         else if (nkind == 4) { if (ff12_charrec <= 0 || !(ff12_charrec & 8)) ch2_draw(&d, pun2, nn_c, n_ccs); else chr_n = 0; cnt_cc_flush++; }
         else if (nkind == 6) be_draw_water(&d, pun, &nwat, nvb, nn_v, nib, nn_i);   /* (--wgpu) */
@@ -13941,6 +14114,7 @@ static int b2_fast(int why)
     GZ_SCOPE(ev_proof);
     if (d.env && ue) env_proofs_runs(&d, k, nrun + 1, c->eta[0], c->eta[1]);   /* (--envsub: each run's ranges) */
     else if (d.env) env_proofs(&d, k, &nun, c->eta[0], c->eta[1], ea0, ea1, ebox);   /* (this batch's ranges) */
+    else if (nkind == 5 && (ff12_cutz & 256)) lit_proofs(&d, k, ue, nrun + 1, &nun, &nlit, c->eta[0], c->eta[1]);   /* (--cutz 256) */
     }
     cnt_date += d.date != 0;
     uint64_t sc = k->scissor;
@@ -13957,7 +14131,7 @@ static int b2_fast(int why)
 #endif
     lz_pre(&d);
     if (nkind == 2) { if (bv_placed && nvb2 != nvb2_own) be_draw_batch2(&d, nvb2, nn_v, nib, nn_i, &nun2); else be_draw_native2(&d, &nun2, nvb2, nn_v, nib, nn_i); }
-    else if (nkind == 3) be_draw_native_s(&d, &nun, (const VtxN *)cs_base, nn_v, nib32, nn_i);
+    else if (nkind == 3) { nev_census(&d, k, &nun, (const VtxN *)cs_base, nib32, nn_i); be_draw_native_s(&d, &nun, (const VtxN *)cs_base, nn_v, nib32, nn_i); }
     else if (nkind == 5) be_draw_lit_s(&d, &nun, &nlit, (const VtxL *)lm_base, nn_v, nib32, nn_i);   /* (--envgpu) */
     else if (nkind == 4) { if (ff12_charrec <= 0 || !(ff12_charrec & 8)) ch2_draw(&d, &nun2, nn_c, n_ccs); else chr_n = 0; cnt_cc_flush++; }
     else if (nkind == 6) be_draw_water(&d, &nun, &nwat, nvb, nn_v, nib, nn_i);   /* (--wgpu) */
@@ -14799,6 +14973,12 @@ static void gpu_b2_lit(const B2Hdr *h, const uint8_t *p, const Key *kp, const Ke
         for (; ri < nrr && rr[ri].ref0 <= j; ri++) lit_run(&rr[ri], &k, &k0);
         const LmMesh *m = ref[j].id < CENV_LIT_IDS ? &lm_mesh[ref[j].id] : NULL;
         if (!m || !m->idx || (uint32_t)ref[j].b0 + ref[j].nb > m->nb) { cnt_lm_miss++; continue; }
+        if (ff12_cutz & 256) for (uint32_t b = ref[j].b0; b < (uint32_t)ref[j].b0 + ref[j].nb; b++) {   /* (--cutz 256) */
+            if (!m->la) { rla[0] = -32768; rla[1] = rla[2] = 32767; break; }
+            if (m->la[b][0] < rla[0]) rla[0] = m->la[b][0];
+            if (m->la[b][1] > rla[1]) rla[1] = m->la[b][1];
+            if (m->la[b][2] > rla[2]) rla[2] = m->la[b][2];
+        }
         uint32_t i0 = m->rng[ref[j].b0][0], i1 = m->rng[ref[j].b0 + ref[j].nb - 1][0] + m->rng[ref[j].b0 + ref[j].nb - 1][1];
         if (nni + (int)(i1 - i0) > 3 * BATCH_V) { cnt_lm_miss++; continue; }
         memcpy(nib32 + nni, m->idx + i0, (size_t)(i1 - i0) * 4);
@@ -14828,7 +15008,7 @@ static void gpu_lit_rec(const CenvGsDef *g)
         if (nnv && nkind == 5) { fr_cur = FR_OTHER; ff12_gpu_flush(); }
         CH0_EV();
         if (lm_base) be_lit_reset();
-        for (uint32_t k = 0; k < CENV_LIT_IDS; k++) { free(lm_mesh[k].idx); free(lm_mesh[k].rng); memset(&lm_mesh[k], 0, sizeof lm_mesh[k]); }
+        for (uint32_t k = 0; k < CENV_LIT_IDS; k++) { free(lm_mesh[k].idx); free(lm_mesh[k].rng); free(lm_mesh[k].la); memset(&lm_mesh[k], 0, sizeof lm_mesh[k]); }
         cnt_lm_reset++;
         return;
     }
@@ -14846,6 +15026,7 @@ static void gpu_lit_rec(const CenvGsDef *g)
     LmMesh *m = &lm_mesh[g->id];
     free(m->idx);
     free(m->rng);
+    free(m->la); m->la = NULL;
     m->idx = malloc((size_t)g->ni * 4 + 4);
     m->rng = malloc((size_t)g->nb * 8 + 8);
     if (!m->idx || !m->rng) { free(m->idx); free(m->rng); memset(m, 0, sizeof *m); cnt_lm_full++; return; }
@@ -14853,6 +15034,18 @@ static void gpu_lit_rec(const CenvGsDef *g)
     for (uint32_t k = 0; k < g->ni; k++) m->idx[k] = g->voff + ix[k];
     memcpy(m->rng, rg, (size_t)g->nb * 8);
     m->nb = g->nb;
+    if ((ff12_cutz & 256) && (m->la = malloc((size_t)g->nb * sizeof *m->la + 8)) != NULL)   /* (--cutz 256: per batch) */
+        for (uint32_t b = 0; b < g->nb; b++) {
+            int a0 = 32767, a1 = -32768, w1 = -32768;
+            for (uint32_t k = rg[2 * b]; k < rg[2 * b] + rg[2 * b + 1] && k < g->ni; k++) {
+                if (ix[k] >= g->nv) { a0 = -32768; a1 = w1 = 32767; break; }
+                const VtxL *q = &v[ix[k]];
+                if (q->c[3] < a0) a0 = q->c[3];
+                if (q->c[3] > a1) a1 = q->c[3];
+                if (q->n[3] > w1) w1 = q->n[3];
+            }
+            m->la[b][0] = (int16_t)a0; m->la[b][1] = (int16_t)a1; m->la[b][2] = (int16_t)w1;
+        }
     cnt_lm_def++;
 }
 static void gpu_b2_native_(const B2Hdr *h, const B2Soft *s, const void *vv, const uint16_t *idx)
@@ -15528,9 +15721,10 @@ void ff12_gpu_stats(void)
             (unsigned long long)c3j[8], (unsigned long long)c3j[9], (unsigned long long)c3j[10]);
     if (ff12_envate > 0 || ff12_envsc > 0)
         LOG("GPU --envate %d: env alpha tests left out %llu, kept %llu; --envsc %d: env batches inside the scissor %llu, "
-            "not proven %llu; --hrep %d; --cutz census: never passing batches %llu, runs %llu of %llu\n", ff12_envate, (unsigned long long)cnt_eate_free, (unsigned long long)cnt_eate_kept,
+            "not proven %llu; --hrep %d; --cutz census: never passing batches %llu, runs %llu of %llu; lit (256): batches %llu, runs never %llu of %llu\n", ff12_envate, (unsigned long long)cnt_eate_free, (unsigned long long)cnt_eate_kept,
             ff12_envsc, (unsigned long long)cnt_esc_in, (unsigned long long)cnt_esc_out, ff12_hrep, (unsigned long long)cnt_nev[0],
-            (unsigned long long)cnt_nev[1], (unsigned long long)cnt_nev[2]);
+            (unsigned long long)cnt_nev[1], (unsigned long long)cnt_nev[2], (unsigned long long)cnt_lnev[0], (unsigned long long)cnt_lnev[1],
+            (unsigned long long)cnt_lnev[2]);
     if (ff12_gpu_clutnat > 0)
         LOG("GPU --clutnat %d: native env batches kept over CLUT loads %llu (\"samples its target\" by key_norm's TBP 0), "
             "over CLUT changes %llu (two-pass: a soft boundary %llu)\n", ff12_gpu_clutnat, (unsigned long long)cnt_cn_ovl,

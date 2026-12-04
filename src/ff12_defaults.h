@@ -323,7 +323,8 @@
    original paths as the exact reference): */
 #define FF12_DEF_RCLIP       32    /* --rclip   (scissors on 32-pixel edges by the region clip; golden 3 f7000 -28 %) */
 #define FF12_DEF_ENVATE       1    /* --envate  (env alpha tests that cannot fail left out; f7000 -10 %) */
-#define FF12_DEF_CUTZ       128    /* --cutz 128 (lane CUTZ 2026-12-04: first passes of env runs whose alpha test can never
+#define FF12_DEF_CUTZ       384    /* --cutz 384 (+256 lane CUTZ2 2026-12-04: the lit env items' never-passing first passes too; exact, g9 shots
+                                      identical; g9 effects +0.8 3/3, fight +0.2, Mateus / g14 / g13 flat) --cutz 128 (lane CUTZ 2026-12-04: first passes of env runs whose alpha test can never
                                       pass not drawn; exact, shots identical; Nabudis +4.0 / +5.7, King Bomb +1.8 / +3.3, 3/3) */
 #define FF12_DEF_HREP         1    /* --hrep    (REPEAT by the sampler for env batches; f7000 -9 %) */
 #define FF12_DEF_CLUTATLAS    2    /* --clutatlas FF12_CLUTATLAS (license board 14.8 -> 41.9 %, with --upskip 2) */
