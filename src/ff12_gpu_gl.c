@@ -97,6 +97,14 @@ static void hs_tick(void)
 }
 struct BeRt { GLuint tex, fbo; int w, h; uint32_t do_wg; };
 struct BeZb { GLuint rb; };
+static int cz_n, cz_in, cz_pr;                     /* --cutz (lane CUTZ): held cut-outs, flushing, census probe channel */
+static void cz_flush(int why);
+static void cz_frame(void);
+static void cz_bind(BeRt *r, BeZb *z);
+static void cz_stats(void);
+static GLuint cz_prog;                             /* (--cutz census: the probe program and its locations) */
+static GLint cz_loc[18], cz_um[4], cz_uo[4];
+static uint64_t cz_dbg[4], cz_nev;
 
 /* --dronce (lane MENU3): the host runs ff12_dronce.h as a census only (DO_SIM: nothing held, copied or replayed;
    each hold's would-be end, copies and strips counted in the "GPU --dronce" stats line, --droncelog / DRSEQ lines) */
@@ -274,6 +282,28 @@ int be_init(void)
                 un_par = glGetUniformLocation(prog_n, "u_par");
                 un_xf = glGetUniformLocation(prog_n, "u_xf");
                 un_fog = glGetUniformLocation(prog_n, "u_fog");
+            }
+            GLuint fz = prog_n ? compile(GL_FRAGMENT_SHADER, "precision mediump float;\nvoid main() { gl_FragColor = vec4(1.5 / 255.0); }\n") : 0;
+            if (fz) {                              /* (--cutz census: the native vertex shader, +1/255 out) */
+                cz_prog = glCreateProgram();
+                glAttachShader(cz_prog, vn);
+                glAttachShader(cz_prog, fz);
+                glBindAttribLocation(cz_prog, 0, "a_pos");
+                glBindAttribLocation(cz_prog, 1, "a_col");
+                glBindAttribLocation(cz_prog, 2, "a_st");
+                glLinkProgram(cz_prog);
+                GLint okz = 0;
+                glGetProgramiv(cz_prog, GL_LINK_STATUS, &okz);
+                if (!okz) cz_prog = 0;
+                else {
+                    get_locs(cz_prog, cz_loc);
+                    const char *mn[4] = {"u_m0", "u_m1", "u_m2", "u_m3"};
+                    for (int i = 0; i < 4; i++) cz_um[i] = glGetUniformLocation(cz_prog, mn[i]);
+                    cz_uo[0] = glGetUniformLocation(cz_prog, "u_cs");
+                    cz_uo[1] = glGetUniformLocation(cz_prog, "u_par");
+                    cz_uo[2] = glGetUniformLocation(cz_prog, "u_xf");
+                    cz_uo[3] = glGetUniformLocation(cz_prog, "u_fog");
+                }
             }
         }
         LOG("GPU: native vertex shader %s\n", prog_n ? "ready" : "NOT available");
@@ -546,6 +576,7 @@ BeTex *be_tex_new_mip(int w, int h, int fmt, int levels, const void *const *lv)
 
 void be_tex_write(BeTex *t, int x, int y, int w, int h, const void *px)
 {
+    if (cz_n) cz_flush(2);                         /* (--cutz) */
     if (ff12_dronce && t->dc) {                    /* (--dronce census: a write of the same texels changes nothing - the
                                                       sceGxm back-end's --twsame; else the copy follows, its hash anew) */
         const int bpp = t->fmt == BE_RGBA8 ? 4 : 1;
@@ -573,6 +604,7 @@ int be_tex_ok(const BeTex *t) { return t != NULL; }
 void be_tex_free(BeTex *t)
 {
     if (!t) return;
+    if (cz_n) cz_flush(2);                         /* (--cutz) */
     if (do_act && !do_tex_free(t)) do_tex_ev(t);   /* (--dronce census) */
     free(t->dc);
     if (hs_on > 0) hs_free(t->sim, t->scls, t->suse);
@@ -602,6 +634,7 @@ static uint32_t sc_ep;
 static float sc_dirty[4] = {1e9f, 1e9f, -1e9f, -1e9f};   /* (--scshare: drawn into sc_of since its copy) */
 void be_rt_free(BeRt *r)
 {
+    if (cz_n) cz_flush(3);                         /* (--cutz) */
     if (sc_of == r) sc_of = NULL;
     if (!r) return;
     if (do_act) do_rt_ev(r, DOW_FREE);
@@ -612,6 +645,8 @@ void be_rt_free(BeRt *r)
 
 uintptr_t be_rt_handle(BeRt *r)
 {
+    if (cz_n) cz_flush(1);                         /* (--cutz: before the display) */
+    cz_frame();
     if (do_act) do_rt_ev(r, DOW_DISP);
     if (++sc_epoch == 0) sc_epoch = 1;
     if (ff12_dronce) do_frame();
@@ -679,11 +714,12 @@ static void rt_blit(BeRt *r, int x0, int y0, int w, int h, const uint32_t *px)
 }
 
 static int wr_direct;                              /* methods 1 / 2: the texture written, then attached again */
-void be_rt_write_begin(BeRt *r) { (void)r; wr_direct = 0; }
+void be_rt_write_begin(BeRt *r) { (void)r; wr_direct = 0; if (cz_n) cz_flush(3); }
 
 void be_rt_write(BeRt *r, int x, int y, int w, int h, const uint32_t *px)
 {
     if (do_act) do_rt_ev(r, DOW_WR);
+    if (cz_n) cz_flush(3);                         /* (--cutz) */
     if (sc_of == r) { sc_dirty[0] = sc_dirty[1] = 0.0f; sc_dirty[2] = (float)r->w; sc_dirty[3] = (float)r->h; }   /* (--scshare) */
     if (ff12_gpu_rtsync == 0) { rt_blit(r, x, y, w, h, px); return; }
     if (!wr_direct) {
@@ -707,6 +743,7 @@ int be_rt_busy(BeRt *r) { (void)r; return 0; }
 void be_rt_read(BeRt *r, int x, int y, int w, int h, uint32_t *px)
 {
     if (do_act) do_rt_ev(r, DOW_RD);
+    if (cz_n) cz_flush(3);                         /* (--cutz) */
     glBindFramebuffer(GL_FRAMEBUFFER, r->fbo);
     glReadPixels(x, y, w, h, GL_RGBA, GL_UNSIGNED_BYTE, px);
 }
@@ -759,6 +796,7 @@ static GLenum bf(int f)
 void be_stats(void)
 {
     do_stats();
+    cz_stats();
     if (tf4_n[0]) LOG("GPU GL --tf4 %d: filtered draws with a wrapping axis %llu: clamped (no wrap proven) %llu, range unknown %llu, two periods %llu\n",
                       ff12_tf4_on(), (unsigned long long)tf4_n[0], (unsigned long long)tf4_n[1], (unsigned long long)tf4_n[2],
                       (unsigned long long)tf4_n[3]);
@@ -939,6 +977,338 @@ void *be_static_mem(size_t bytes)
     return m;
 }
 void be_static_reset(void) {}
+/* --cutz N (lane CUTZ, default 0; the host model of vita/ff12_gpu_gxm.c's): the env cut-outs' alpha test (discard) drawn
+   in a depth-only pre-pass FRONT TO BACK, then their colour without the test, in game order.
+   Class C (bit 0): blended two-pass env alpha tests (blend, GEQUAL + depth write, pass2 2 / 3 with --twopass2 7's plain
+   strict second pass). Class K (bit 1): opaque KEEP cut-outs (no blend, GEQUAL / GREATER + write, no second pass).
+   A segment = consecutive class draws into one target and depth buffer; anything else (another draw, a texture write /
+   free, a target read / write / free, the display) ends it. At its end: (a) every run of every held draw, sorted by its
+   nearest vertex (largest z / w first), depth only with the alpha test; (b) in order, each draw's colour with no test and
+   no depth write: C pass2 2 one pass GEQUAL (the passing pixels' depth is their own, the failing ones' is older),
+   C pass2 3 EQUAL then GREATER RGB, K EQUAL. The final depth is the same as in game order (max over passing fragments,
+   order-free). The colour differs only where a fragment drawn EARLIER is covered by a nearer passing fragment drawn
+   LATER in the same segment (game order: the earlier one blended, then the later over it; here the earlier is rejected):
+   exact where the later one replaces what is under it (K, or C with source alpha >= 0x80).
+   bit 2: (a) in game order (no sort; the cost comparison). bit 3: DEBUG (a) not drawn (bound).
+   Census (host, FF12_CUTZCEN=f0:f1): per frame, fragments of the class's pass 1 that pass the depth test as drawn (R:
+   game order without --cutz, the sorted pre-pass with it), that pass against the segment's final depth (G: a perfect
+   per-pixel front-to-back order), all rasterised fragments (B); summed at each display. */
+extern int ff12_cutz, ff12_twopass2;
+int ff12_gpu_twopass2_on(void);
+#define CZ_MAX 512
+typedef struct { BeDraw d; BeNative u; int vo, nv, io, ni, ro, nr, cls; } CzE;
+typedef struct { int e, i0, i1; float key; } CzR;
+static CzE cz_e[CZ_MAX];
+static VtxN *cz_v; static uint16_t *cz_i; static int *cz_run; static BeNative *cz_ru; static CzR *cz_r;
+static int cz_vtop, cz_itop, cz_rtop, cz_vcap, cz_icap, cz_rcap, cz_rcap_run, cz_rucap;
+static BeRt *cz_rt; static BeZb *cz_zb;
+static uint64_t cz_cnt[16];                        /* segments, draws, runs, flush reasons 0..6 (at 3..9), full */
+static uint64_t cz_seg_h[8];                       /* draws per segment: 1, 2, 3-4, 5-8, 9-16, 17-32, 33-64, 65+ */
+static long long cz_f0 = -1, cz_f1 = -1;
+static int cz_cen = -1;
+static uint64_t cz_sum[4], cz_sat;                 /* census sums (R G B), saturated pixels */
+typedef struct { int w, h; GLuint tex, fbo; } CzT;
+static CzT cz_t[4];
+static int cz_on(void) { return cz_cen > 0 && (long long)hle_frame >= cz_f0 && (long long)hle_frame <= cz_f1; }
+static CzT *cz_tget(int w, int h)
+{
+    for (int k = 0; k < 4; k++) if (cz_t[k].tex && cz_t[k].w == w && cz_t[k].h == h) return &cz_t[k];
+    for (int k = 0; k < 4; k++) if (!cz_t[k].tex) {
+        CzT *t = &cz_t[k];
+        t->w = w; t->h = h;
+        glGenTextures(1, &t->tex);
+        glBindTexture(GL_TEXTURE_2D, t->tex);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+        tex_params();
+        glGenFramebuffers(1, &t->fbo);
+        glBindFramebuffer(GL_FRAMEBUFFER, t->fbo);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t->tex, 0);
+        glDisable(GL_SCISSOR_TEST);
+        GLfloat cc[4];
+        glGetFloatv(GL_COLOR_CLEAR_VALUE, cc);
+        glClearColor(0, 0, 0, 0);
+        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+        glClear(GL_COLOR_BUFFER_BIT);
+        glClearColor(cc[0], cc[1], cc[2], cc[3]);
+        return t;
+    }
+    return NULL;
+}
+static void cz_bind(BeRt *r, BeZb *z)
+{
+    CzT *t = cz_tget(r->w, r->h);
+    if (!t) return;
+    glBindFramebuffer(GL_FRAMEBUFFER, t->fbo);
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, z ? z->rb : 0);
+    cz_dbg[0]++;
+    GLenum st = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+    if (st != GL_FRAMEBUFFER_COMPLETE) { cz_dbg[1]++; static int nl; if (nl++ < 4) LOG("CUTZ census fbo %dx%d status %x\n", r->w, r->h, st); }
+}
+static void cz_frame(void)                         /* (at a display: the census targets summed and cleared) */
+{
+    if (cz_cen < 0) {
+        const char *e = getenv("FF12_CUTZCEN");
+        cz_cen = e && sscanf(e, "%lld:%lld", &cz_f0, &cz_f1) == 2;
+    }
+    if (cz_cen <= 0) return;
+    static uint8_t *px;
+    static size_t cap;
+    for (int k = 0; k < 4; k++) {
+        CzT *t = &cz_t[k];
+        if (!t->tex) continue;
+        size_t n = (size_t)t->w * t->h * 4;
+        if (n > cap) { free(px); px = malloc(n); cap = px ? n : 0; if (!px) return; }
+        glBindFramebuffer(GL_FRAMEBUFFER, t->fbo);
+        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, 0);
+        glReadPixels(0, 0, t->w, t->h, GL_RGBA, GL_UNSIGNED_BYTE, px);
+        uint64_t s[4] = {0, 0, 0, 0}, sat = 0;
+        for (size_t i = 0; i < n; i += 4) {
+            s[0] += px[i]; s[1] += px[i + 1]; s[2] += px[i + 2]; s[3] += px[i + 3];
+            sat += px[i] == 255 || px[i + 1] == 255 || px[i + 2] == 255;
+        }
+        if (s[0] | s[1] | s[2]) {
+            for (int c = 0; c < 4; c++) cz_sum[c] += s[c];
+            cz_sat += sat;
+            LOG("CUTZCEN f%llu %dx%d: game %llu sorted %llu raster %llu sat %llu\n", (unsigned long long)hle_frame, t->w, t->h,
+                (unsigned long long)s[0], (unsigned long long)s[1], (unsigned long long)s[2], (unsigned long long)sat);
+        }
+        glDisable(GL_SCISSOR_TEST);
+        GLfloat cc[4];
+        glGetFloatv(GL_COLOR_CLEAR_VALUE, cc);
+        glClearColor(0, 0, 0, 0);
+        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+        glClear(GL_COLOR_BUFFER_BIT);
+        glClearColor(cc[0], cc[1], cc[2], cc[3]);
+    }
+}
+static int cz_cls(const BeDraw *d)                 /* 1 class C, 2 class K, 0 neither (as --cutz selects) */
+{
+    if (!d->env || !d->rt || !d->zb || d->atest[0] <= 0.5f || !d->zwrite || d->onepass || d->date || d->sten || d->sten2 ||
+        d->shuf || d->dof || d->tex_rt || d->pal_rt || d->runl)
+        return 0;
+    if ((ff12_cutz & 1) && d->blend && (d->pass2 == 2 || d->pass2 == 3) && d->depth == DT_GEQUAL) {
+        if (ff12_twopass2 < 0) ff12_gpu_twopass2_on();
+        return (ff12_twopass2 & 5) == 5 ? 1 : 0;
+    }
+    if ((ff12_cutz & 2) && !d->blend && !d->pass2 && (d->depth == DT_GEQUAL || d->depth == DT_GREATER) && (d->cmask & 15) == 15)
+        return 2;
+    return 0;
+}
+static int cz_grow(void **p, int *cap, int need, size_t el)
+{
+    if (need <= *cap) return 1;
+    int nc = *cap ? *cap : 65536;
+    while (nc < need) nc *= 2;
+    void *n = realloc(*p, (size_t)nc * el);
+    if (!n) return 0;
+    *p = n; *cap = nc;
+    return 1;
+}
+static float cz_key(const BeNative *u, const VtxN *v, const uint16_t *ix, int n)   /* the run's nearest z / w */
+{
+    float best = -1e30f;
+    for (int i = 0; i < n; i++) {
+        const VtxN *p = &v[ix[i]];
+        float z = u->m[2] * p->x + u->m[6] * p->y + u->m[10] * p->z + u->m[14] * p->w;
+        float w = u->m[3] * p->x + u->m[7] * p->y + u->m[11] * p->z + u->m[15] * p->w;
+        if (w > 0.0f && z / w > best) best = z / w;
+    }
+    return best;
+}
+static int cz_rcmp(const void *a, const void *b)
+{
+    const CzR *x = a, *y = b;
+    if (x->key != y->key) return x->key > y->key ? -1 : 1;
+    return x->e != y->e ? x->e - y->e : x->i0 - y->i0;   /* (stable: game order among equals) */
+}
+static void cz_probe(const BeDraw *d, const BeNative *u, const VtxN *v, const uint16_t *ix, int n, int ch)
+{
+    if (!cz_prog) return;
+    GLuint pn = prog_n; GLint l1[18], m[4], o[4];
+    memcpy(l1, loc[1], sizeof l1); memcpy(m, un_m, sizeof m);
+    o[0] = un_cs; o[1] = un_par; o[2] = un_xf; o[3] = un_fog;
+    prog_n = cz_prog; memcpy(loc[1], cz_loc, sizeof l1); memcpy(un_m, cz_um, sizeof m);
+    un_cs = cz_uo[0]; un_par = cz_uo[1]; un_xf = cz_uo[2]; un_fog = cz_uo[3];
+    cz_pr = ch;
+    draw_any(d, NULL, 0, v, ix, n, u);
+    cz_pr = 0;
+    prog_n = pn; memcpy(loc[1], l1, sizeof l1); memcpy(un_m, m, sizeof m);
+    un_cs = o[0]; un_par = o[1]; un_xf = o[2]; un_fog = o[3];
+}
+static void cz_drawr(const BeDraw *d, const BeNative *u, const VtxN *v, int nv, const uint16_t *ix, int n, int probe)
+{
+    if (probe && cz_on()) cz_probe(d, u, v, ix, n, probe);
+    else if (!probe) draw_any(d, NULL, 0, v, ix, n, u);
+    (void)nv;
+}
+static void cz_flush(int why)
+{
+    if (!cz_n || cz_in) return;
+    cz_in = 1;
+    cz_cnt[0]++;
+    cz_cnt[1] += (uint64_t)cz_n;
+    cz_cnt[3 + (why & 7)]++;
+    int h = cz_n <= 1 ? 0 : cz_n <= 2 ? 1 : cz_n <= 4 ? 2 : cz_n <= 8 ? 3 : cz_n <= 16 ? 4 : cz_n <= 32 ? 5 : cz_n <= 64 ? 6 : 7;
+    cz_seg_h[h]++;
+    const int lever = (ff12_cutz & 1) || (ff12_cutz & 2) ? !(ff12_cutz & 16) : 0;   /* (bit 4: census only, drawn as today) */
+    int nr = 0;
+    for (int k = 0; k < cz_n; k++) {
+        CzE *e = &cz_e[k];
+        int runs = e->nr ? e->nr : 1;
+        if (!cz_grow((void **)&cz_r, &cz_rcap, nr + runs, sizeof *cz_r)) break;
+        for (int j = 0; j < runs; j++) {
+            int i0 = j ? cz_run[e->ro + j - 1] : 0, i1 = j < runs - 1 ? cz_run[e->ro + j] : e->ni;
+            CzR *r = &cz_r[nr++];
+            r->e = k; r->i0 = i0; r->i1 = i1;
+            const BeNative *uk = e->nr && e->d.runu ? &cz_ru[e->ro + j] : &e->u;
+            r->key = cz_key(uk, cz_v + e->vo, cz_i + e->io + i0, i1 - i0);
+        }
+    }
+    cz_cnt[2] += (uint64_t)nr;
+    if (lever && (ff12_cutz & 32)) {               /* bit 5: colour first (every fragment blended against the depth before
+                                                      the segment: exact while no fragment of the segment hides a later one
+                                                      of it), then the depth with the test, front to back */
+        for (int k = 0; k < cz_n; k++) {
+            CzE *e = &cz_e[k];
+            int runs = e->nr ? e->nr : 1;
+            for (int j = 0; j < runs; j++) {
+                int i0 = j ? cz_run[e->ro + j - 1] : 0, i1 = j < runs - 1 ? cz_run[e->ro + j] : e->ni;
+                if (i1 <= i0) continue;
+                const BeNative *uk = e->nr && e->d.runu ? &cz_ru[e->ro + j] : &e->u;
+                BeDraw b = e->d;
+                b.atest[0] = 0.0f; b.zwrite = 0; b.pass2 = 0; b.nrun = 0; b.run = NULL; b.runu = NULL;
+                if (e->d.pass2 == 3) {             /* (alpha written only where the test passes: that part after the depth) */
+                    b.cmask &= 7;
+                }
+                cz_drawr(&b, uk, cz_v + e->vo, e->nv, cz_i + e->io + i0, i1 - i0, 0);
+            }
+        }
+        if (ff12_cutz & 64) for (int j = 0; j < nr / 2; j++) { CzR t = cz_r[j]; cz_r[j] = cz_r[nr - 1 - j]; cz_r[nr - 1 - j] = t; }
+        else if (!(ff12_cutz & 4)) qsort(cz_r, (size_t)nr, sizeof *cz_r, cz_rcmp);   /* (bit 6: reverse game order) */
+        for (int j = 0; j < nr && !(ff12_cutz & 8); j++) {
+            CzR *r = &cz_r[j];
+            CzE *e = &cz_e[r->e];
+            int run = 0;
+            if (e->nr) for (run = 0; run < e->nr - 1 && cz_run[e->ro + run] <= r->i0; run++) {}
+            const BeNative *uk = e->nr && e->d.runu ? &cz_ru[e->ro + run] : &e->u;
+            BeDraw a = e->d;
+            a.cmask = e->d.pass2 == 3 ? (e->d.cmask & 8) : 0; a.blend = e->d.pass2 == 3 ? a.blend : 0; a.pass2 = 0;
+            a.nrun = 0; a.run = NULL; a.runu = NULL;
+            cz_drawr(&a, uk, cz_v + e->vo, e->nv, cz_i + e->io + r->i0, r->i1 - r->i0, 1);
+            cz_drawr(&a, uk, cz_v + e->vo, e->nv, cz_i + e->io + r->i0, r->i1 - r->i0, 0);
+        }
+    } else if (lever) {
+        if (!(ff12_cutz & 4)) qsort(cz_r, (size_t)nr, sizeof *cz_r, cz_rcmp);
+        for (int j = 0; j < nr && !(ff12_cutz & 8); j++) {   /* (a) depth only with the test */
+            CzR *r = &cz_r[j];
+            CzE *e = &cz_e[r->e];
+            int run = 0;
+            if (e->nr) for (run = 0; run < e->nr - 1 && cz_run[e->ro + run] <= r->i0; run++) {}
+            const BeNative *uk = e->nr && e->d.runu ? &cz_ru[e->ro + run] : &e->u;
+            BeDraw a = e->d;
+            a.cmask = 0; a.blend = 0; a.pass2 = 0; a.nrun = 0; a.run = NULL; a.runu = NULL;
+            cz_drawr(&a, uk, cz_v + e->vo, e->nv, cz_i + e->io + r->i0, r->i1 - r->i0, 1);
+            cz_drawr(&a, uk, cz_v + e->vo, e->nv, cz_i + e->io + r->i0, r->i1 - r->i0, 0);
+        }
+        for (int k = 0; k < cz_n; k++) {           /* (b) colour, no test, in order */
+            CzE *e = &cz_e[k];
+            int runs = e->nr ? e->nr : 1;
+            for (int j = 0; j < runs; j++) {
+                int i0 = j ? cz_run[e->ro + j - 1] : 0, i1 = j < runs - 1 ? cz_run[e->ro + j] : e->ni;
+                if (i1 <= i0) continue;
+                const BeNative *uk = e->nr && e->d.runu ? &cz_ru[e->ro + j] : &e->u;
+                BeDraw b = e->d;
+                b.atest[0] = 0.0f; b.zwrite = 0; b.pass2 = 0; b.nrun = 0; b.run = NULL; b.runu = NULL;
+                if (e->cls == 2) b.depth = DT_EQUAL;
+                else if (e->d.pass2 == 3) b.depth = DT_EQUAL;
+                else b.depth = DT_GEQUAL;
+                cz_drawr(&b, uk, cz_v + e->vo, e->nv, cz_i + e->io + i0, i1 - i0, 0);
+                if (e->cls == 1 && e->d.pass2 == 3) {
+                    b.depth = DT_GREATER; b.cmask &= 7;
+                    cz_drawr(&b, uk, cz_v + e->vo, e->nv, cz_i + e->io + i0, i1 - i0, 0);
+                }
+            }
+        }
+    }
+    if (cz_on()) for (int j = 0; j < nr; j++) {    /* census: against the final depth (G), all fragments (B) */
+        CzR *r = &cz_r[j];
+        CzE *e = &cz_e[r->e];
+        int run = 0;
+        if (e->nr) for (run = 0; run < e->nr - 1 && cz_run[e->ro + run] <= r->i0; run++) {}
+        const BeNative *uk = e->nr && e->d.runu ? &cz_ru[e->ro + run] : &e->u;
+        BeDraw a = e->d;
+        a.pass2 = 0; a.nrun = 0; a.run = NULL; a.runu = NULL;
+        cz_drawr(&a, uk, cz_v + e->vo, e->nv, cz_i + e->io + r->i0, r->i1 - r->i0, 2);
+        cz_drawr(&a, uk, cz_v + e->vo, e->nv, cz_i + e->io + r->i0, r->i1 - r->i0, 3);
+    }
+    cz_n = 0; cz_vtop = cz_itop = cz_rtop = 0;
+    cz_in = 0;
+}
+/* 1: taken (held, or drawn and recorded for the census) */
+static int cz_take(const BeDraw *d, const BeNative *u, const VtxN *v, int nv, const uint16_t *ix, int ni)
+{
+    static unsigned long long lastf = ~0ull;
+    if (cz_cen < 0 || (cz_cen > 0 && (unsigned long long)hle_frame != lastf)) { cz_frame(); lastf = (unsigned long long)hle_frame; }
+    int cls = cz_cls(d);
+    if (!cls) return 0;
+    if (cz_n && (d->rt != cz_rt || d->zb != cz_zb)) cz_flush(6);
+    if (cz_n == CZ_MAX) { cz_flush(7); }
+    const int nr = d->nrun > 1 && d->run ? d->nrun : 0;
+    if (!cz_grow((void **)&cz_v, &cz_vcap, cz_vtop + nv, sizeof *cz_v) ||
+        !cz_grow((void **)&cz_i, &cz_icap, cz_itop + ni, sizeof *cz_i) ||
+        !cz_grow((void **)&cz_run, &cz_rcap_run, cz_rtop + nr + 1, sizeof *cz_run) ||
+        !cz_grow((void **)&cz_ru, &cz_rucap, cz_rtop + nr + 1, sizeof *cz_ru))
+        return 0;
+    CzE *e = &cz_e[cz_n];
+    e->d = *d; e->u = *u; e->cls = cls;
+    if (cls == 1 && d->pass2 == 3) cz_cnt[11]++;
+    if (cls == 2) cz_cnt[12]++;
+    e->vo = cz_vtop; e->nv = nv; memcpy(cz_v + cz_vtop, v, sizeof *v * (size_t)nv); cz_vtop += nv;
+    e->io = cz_itop; e->ni = ni; memcpy(cz_i + cz_itop, ix, sizeof *ix * (size_t)ni); cz_itop += ni;
+    e->ro = cz_rtop; e->nr = nr;
+    if (nr) {
+        memcpy(cz_run + cz_rtop, d->run, sizeof(int) * (size_t)nr);
+        if (d->runu) memcpy(cz_ru + cz_rtop, d->runu, sizeof(BeNative) * (size_t)nr);
+        cz_rtop += nr;
+    }
+    e->d.run = NULL; e->d.runu = d->runu ? cz_ru : NULL;   /* (pointers into the hold: fixed up at the draw) */
+    cz_rt = d->rt; cz_zb = d->zb;
+    cz_n++;
+    const int lever = !(ff12_cutz & 16);
+    if (!lever) {                                  /* census only: drawn now, as today */
+        cz_in = 1;
+        if (cz_on()) {
+            BeDraw p = *d; p.pass2 = 0; p.nrun = 0; p.run = NULL; p.runu = NULL;
+            const int runs = nr ? nr : 1;
+            for (int k = 0; k < runs; k++) {
+                int i0 = k ? d->run[k - 1] : 0, i1 = k < runs - 1 ? d->run[k] : ni;
+                if (i1 > i0) cz_probe(&p, nr && d->runu ? &d->runu[k] : u, v, ix + i0, i1 - i0, 1);
+                if (i1 > i0 && k < 64 && (d->nevm >> k & 1))   /* (A: fragments of runs whose test can never pass) */
+                    cz_probe(&p, nr && d->runu ? &d->runu[k] : u, v, ix + i0, i1 - i0, 4);
+            }
+        }
+        draw_any(d, NULL, 0, v, ix, ni, u);
+        cz_in = 0;
+    }
+    return 1;
+}
+static void cz_stats(void)
+{
+    if (!ff12_cutz) return;
+    if (ff12_cutz & 128) LOG("GPU GL --cutz 128: first passes not drawn (the test can never pass) %llu\n", (unsigned long long)cz_nev);
+    LOG("GPU GL --cutz %d: segments %llu, draws %llu, runs %llu; ends: draw %llu display %llu texture %llu target %llu other target %llu full %llu; "
+        "C pass2 3 %llu, K %llu; draws a segment 1:%llu 2:%llu 3-4:%llu 5-8:%llu 9-16:%llu 17-32:%llu 33-64:%llu 65+:%llu\n", ff12_cutz,
+        (unsigned long long)cz_cnt[0], (unsigned long long)cz_cnt[1], (unsigned long long)cz_cnt[2], (unsigned long long)cz_cnt[3],
+        (unsigned long long)cz_cnt[4], (unsigned long long)cz_cnt[5], (unsigned long long)cz_cnt[6], (unsigned long long)cz_cnt[9],
+        (unsigned long long)cz_cnt[10], (unsigned long long)cz_cnt[11], (unsigned long long)cz_cnt[12], (unsigned long long)cz_seg_h[0], (unsigned long long)cz_seg_h[1], (unsigned long long)cz_seg_h[2],
+        (unsigned long long)cz_seg_h[3], (unsigned long long)cz_seg_h[4], (unsigned long long)cz_seg_h[5], (unsigned long long)cz_seg_h[6],
+        (unsigned long long)cz_seg_h[7]);
+    if (cz_cen > 0)
+        LOG("GPU GL --cutz census f%lld-%lld: pass-1 fragments passing the depth test as drawn %llu, against the final depth %llu, "
+            "rasterised %llu, as drawn in runs that can never pass %llu; saturated pixels %llu (probes %llu, fbo incomplete %llu, prog %u)\n", cz_f0, cz_f1, (unsigned long long)cz_sum[0], (unsigned long long)cz_sum[1],
+            (unsigned long long)cz_sum[2], (unsigned long long)cz_sum[3], (unsigned long long)cz_sat,
+            (unsigned long long)cz_dbg[0], (unsigned long long)cz_dbg[1], cz_prog);
+}
 void be_draw_native_s(const BeDraw *d, const BeNative *u, const VtxN *v, int nv, const uint32_t *idx, int ni)
 {
     static uint32_t *gen;                          /* per arena vertex: the draw that copied it, and where to */
@@ -957,6 +1327,7 @@ void be_draw_native_s(const BeDraw *d, const BeNative *u, const VtxN *v, int nv,
         if (gen[k] != g) { if (n == 65536) return; gen[k] = g; at[k] = (uint16_t)n; cv[n++] = v[k]; }
         ci[i] = at[k];
     }
+    if (ff12_cutz && !cz_in && cz_take(d, u, cv, n, ci, ni)) return;   /* (--cutz) */
     be_draw_native(d, u, cv, n, ci, ni);
 }
 /* --envgpu: the lit arena (host memory); a draw from it: the vertices it names copied out with u16 indices (as
@@ -1072,6 +1443,7 @@ static void draw_any(const BeDraw *d, const Vtx *v, int n, const VtxN *vn, const
     extern int ff12_gpu_null;                      /* --gpunull 1: no GL work per batch (profiling the CPU side) */
     if (do_act && !do_gl_in) { const BeDraw *dp = d; (void)do_hook(&dp, NULL, 0, idx, ni > 0 ? ni : 1, u, 2); }   /* (--dronce: a draw it cannot record) */
     if (ff12_gpu_null) return;
+    if (cz_n && !cz_in) cz_flush(0);               /* (--cutz: the held cut-outs first) */
     if (hs_on > 0) {                               /* (FF12_HEAPSIM: the textures this draw reads) */
         if (d->tex) d->tex->suse = hle_frame ? hle_frame : 1;
         if (d->pal) d->pal->suse = hle_frame ? hle_frame : 1;
@@ -1163,7 +1535,7 @@ static void draw_any(const BeDraw *d, const Vtx *v, int n, const VtxN *vn, const
     {
         extern int ff12_gpu_scshare;
         BeRt *r = d->rt;
-        if (ff12_gpu_scshare) {
+        if (ff12_gpu_scshare && !cz_pr) {          /* (--cutz census probes draw nothing into r) */
             int gs = !u && !du2 && !dvc && v, nv = idx ? ni : n;
             float sb[4] = {1e9f, 1e9f, -1e9f, -1e9f}, db[4] = {1e9f, 1e9f, -1e9f, -1e9f};
             int sok = gs && nv > 0, fst = d->mode[2] > 0.5f;
@@ -1213,11 +1585,12 @@ static void draw_any(const BeDraw *d, const Vtx *v, int n, const VtxN *vn, const
     BeRt *r = d->rt;
     glBindFramebuffer(GL_FRAMEBUFFER, r->fbo);
     glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, d->zb ? d->zb->rb : 0);
+    if (cz_pr) cz_bind(r, d->zb);                  /* (--cutz census probe: the count target, the same depth buffer) */
     GLenum df1 = GL_ALWAYS, df2 = GL_ALWAYS;      /* (--twopass2 1: the second pass's depth function) */
     int tp2plain = 0;
     if (d->zb && d->depth != DT_OFF) {
         glEnable(GL_DEPTH_TEST);
-        df1 = d->depth == DT_NEVER ? GL_NEVER : d->depth == DT_GEQUAL ? GL_GEQUAL : d->depth == DT_GREATER ? GL_GREATER
+        df1 = d->depth == DT_NEVER ? GL_NEVER : d->depth == DT_GEQUAL ? GL_GEQUAL : d->depth == DT_GREATER ? GL_GREATER : d->depth == DT_EQUAL ? GL_EQUAL
               : GL_ALWAYS;
         glDepthFunc(df1);
     } else glDisable(GL_DEPTH_TEST);
@@ -1256,6 +1629,15 @@ static void draw_any(const BeDraw *d, const Vtx *v, int n, const VtxN *vn, const
         glBlendEquationSeparate(d->beq == BE_REVSUB ? GL_FUNC_REVERSE_SUBTRACT : GL_FUNC_ADD, GL_FUNC_ADD);
         glBlendFuncSeparate(bf(d->bsrc), bf(d->bdst), GL_ONE, GL_ZERO);
     } else glDisable(GL_BLEND);
+    if (cz_pr) {                                   /* (--cutz census probe: +1/255 per fragment in one channel, no writes
+                                                      of depth, no alpha test; 3 = no depth test) */
+        glColorMask(cz_pr == 1, cz_pr == 2, cz_pr == 3, cz_pr == 4);
+        glDepthMask(GL_FALSE);
+        if (cz_pr == 3) glDisable(GL_DEPTH_TEST);
+        glEnable(GL_BLEND);
+        glBlendEquationSeparate(GL_FUNC_ADD, GL_FUNC_ADD);
+        glBlendFuncSeparate(GL_ONE, GL_ONE, GL_ONE, GL_ONE);
+    }
     glUniform1f(u_afix, d->afix);
     glUniform2f(u_scale, 2.0f / (float)r->w, 2.0f / (float)r->h);
     glUniform1i(u_tex, 0);
@@ -1445,15 +1827,20 @@ static void draw_any(const BeDraw *d, const Vtx *v, int n, const VtxN *vn, const
             glUniform4fv(un_xf, 1, uk->xf);
             glUniform4fv(un_fog, 1, uk->fog);
         }
-        if (k) {                                   /* the first pass's state again */
+        if (k && !cz_pr) {                         /* the first pass's state again */
             glColorMask(cm[0], cm[1], cm[2], cm[3]);
             glDepthMask(d->zb && d->zwrite ? GL_TRUE : GL_FALSE);
             if (df2 != df1) glDepthFunc(df1);
         }
-        glUniform4fv(u_atest, 1, d->atest);
-        if (idx) glDrawElements(GL_TRIANGLES, i1 - i0, GL_UNSIGNED_SHORT, idx + i0);
+        if (cz_pr) glUniform4f(u_atest, 0.0f, 0.0f, 0.0f, 0.0f);
+        else glUniform4fv(u_atest, 1, d->atest);
+        const int nev = (ff12_cutz & 128) && !cz_pr && d->env && d->atest[0] > 0.5f &&   /* (--cutz 128: a run whose test can never pass:
+                                                      its first pass draws nothing) */
+                        (nrun > 1 ? k < 64 && (d->nevm >> k & 1) : d->nrun <= 1 ? (d->nevm & 1) : d->nevm == ~0ull);
+        if (nev) cz_nev++;
+        else if (idx) glDrawElements(GL_TRIANGLES, i1 - i0, GL_UNSIGNED_SHORT, idx + i0);
         else glDrawArrays(GL_TRIANGLES, i0, i1 - i0);
-        if (d->pass2) {                            /* the pixels that failed the alpha test */
+        if (d->pass2 && !cz_pr) {                            /* the pixels that failed the alpha test */
             if (d->pass2 == 1) glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
             else glDepthMask(GL_FALSE);
             if (d->pass2 == 3) glColorMask((d->cmask & 1) != 0, (d->cmask & 2) != 0, (d->cmask & 4) != 0, GL_FALSE);

@@ -236,6 +236,8 @@ int ff12_envtri = FF12_DEF_ENVTRI;   /* --envtri (Vita default 1: ff12_defaults.
    --hrep N (default 0, sceGxm): REPEAT-wrapped axes wrapped by the sampler, not the shader (BeDraw.hrep; exact for a
    power-of-two texture of its own size): 1 the env batches, 2 every draw the back-end finds eligible */
 int ff12_envate = FF12_DEF_ENVATE, ff12_envsc, ff12_hrep = FF12_DEF_HREP;
+int ff12_cutz = FF12_DEF_CUTZ;                     /* --cutz N (lane CUTZ, default 0): env cut-out depth pre-pass drawn front to
+                                                      back (ff12_gpu_gl.c / vita/ff12_gpu_gxm.c cz_*) */
 static uint64_t cnt_eate_free, cnt_eate_kept, cnt_esc_in, cnt_esc_out;
 /* --keynorm 1 (host FF12_KEYNORM=1, default 0): the batch key holds only the GS state the draw uses (see key_norm), and
    a REGION_CLAMP whose primitive samples inside its region is a plain CLAMP (glyphs: one batch, not one per glyph) */
@@ -7925,9 +7927,12 @@ static void fxm_stats(void)
    passes ATST / AREF for every texel alpha in ta0..ta1 (-1: untextured) and vertex alpha va0..va1 (the native vertex
    shader's input; its output floor(clamp(cs.w * a, 0, par.x)), taken a little wider for the GPU's rounding). 1: it
    cannot fail */
+static int env_ate_inv;
+static uint64_t cnt_nev[4];                        /* (--cutz census: batches never passing, runs never passing, runs) */
 static int env_ate_free(const Key *k, const BeNative *u, int ta0, int ta1, int va0, int va1)
 {
     if (!(k->test & 1)) return 0;
+    if (env_ate_inv && ((k->test >> 1) & 7) <= 1) return 0;
     if (va0 > va1 || va0 < 0 || va1 > 255) return 0;
     int atst = (int)((k->test >> 1) & 7), aref = (int)((k->test >> 4) & 255);
     if (atst == 0) return 0;
@@ -7953,7 +7958,16 @@ static int env_ate_free(const Key *k, const BeNative *u, int ta0, int ta1, int v
     }
     if (clo > 255) clo = 255;
     if (chi > 255) chi = 255;
-    switch (atst) {
+    if (env_ate_inv) { clo = clo > 0 ? clo - 1 : 0; chi = chi < 255 ? chi + 1 : 255; }   /* (a level to spare) */
+    if (env_ate_inv) switch (atst) {                /* (--cutz 128: the test can never PASS) */
+    case 2: return clo >= aref;
+    case 3: return clo > aref;
+    case 4: return chi < aref || clo > aref;
+    case 5: return chi < aref;
+    case 6: return chi <= aref;
+    case 7: return clo == chi && clo == aref;
+    }
+    else switch (atst) {
     case 2: return chi < aref;
     case 3: return chi <= aref;
     case 4: return clo == chi && clo == aref;
@@ -7992,9 +8006,13 @@ static int env_sc_inside(const Key *k, const BeNative *u, const float *box)
    key: d->atest[0], pass2, onepass as the flush set them) */
 static void env_proofs(BeDraw *d, const Key *k, const BeNative *u, int ta0, int ta1, int va0, int va1, const float *box)
 {
+    d->nevm = 0;
     if (ff12_envate > 0 && d->atest[0] > 0.5f) {
         if (env_ate_free(k, u, ta0, ta1, va0, va1)) { d->atest[0] = 0.0f; d->pass2 = 0; d->onepass = 0; cnt_eate_free++; }
-        else cnt_eate_kept++;
+        else {
+            cnt_eate_kept++;
+            if (ff12_cutz) { env_ate_inv = 1; d->nevm = env_ate_free(k, u, ta0, ta1, va0, va1) ? ~0ull : 0; env_ate_inv = 0; cnt_nev[0] += d->nevm != 0; }
+        }
     }
     d->scin = 0;
     if (ff12_envsc > 0 && !c3x_rt) {
@@ -8006,11 +8024,21 @@ static void env_proofs(BeDraw *d, const Key *k, const BeNative *u, int ta0, int 
    every run (cnt_esub_ate / _sc: proofs some runs had but the batch lost by the join) */
 static void env_proofs_runs(BeDraw *d, const Key *k, int nr, int ta0, int ta1)
 {
+    d->nevm = 0;
     if (ff12_envate > 0 && d->atest[0] > 0.5f) {
         int nf = 0;
         for (int r = 0; r < nr; r++) nf += env_ate_free(k, &fl_ru[r], ta0, ta1, fl_ea[r][0], fl_ea[r][1]);
         if (nf == nr) { d->atest[0] = 0.0f; d->pass2 = 0; d->onepass = 0; cnt_eate_free++; }
-        else { cnt_eate_kept++; if (nf) cnt_esub_ate++; }
+        else {
+            cnt_eate_kept++; if (nf) cnt_esub_ate++;
+            if (ff12_cutz) {                       /* (census: runs whose test can never pass - pass 1 draws nothing) */
+                env_ate_inv = 1; d->nevm = 0;
+                int nn = 0;
+                for (int r = 0; r < nr; r++) if (env_ate_free(k, &fl_ru[r], ta0, ta1, fl_ea[r][0], fl_ea[r][1])) { nn++; if (r < 64) d->nevm |= 1ull << r; }
+                env_ate_inv = 0;
+                cnt_nev[0] += nn == nr; cnt_nev[1] += (uint64_t)nn; cnt_nev[2] += (uint64_t)nr;
+            }
+        }
     }
     d->scin = 0;
     if (ff12_envsc > 0 && !c3x_rt) {
@@ -15500,8 +15528,9 @@ void ff12_gpu_stats(void)
             (unsigned long long)c3j[8], (unsigned long long)c3j[9], (unsigned long long)c3j[10]);
     if (ff12_envate > 0 || ff12_envsc > 0)
         LOG("GPU --envate %d: env alpha tests left out %llu, kept %llu; --envsc %d: env batches inside the scissor %llu, "
-            "not proven %llu; --hrep %d\n", ff12_envate, (unsigned long long)cnt_eate_free, (unsigned long long)cnt_eate_kept,
-            ff12_envsc, (unsigned long long)cnt_esc_in, (unsigned long long)cnt_esc_out, ff12_hrep);
+            "not proven %llu; --hrep %d; --cutz census: never passing batches %llu, runs %llu of %llu\n", ff12_envate, (unsigned long long)cnt_eate_free, (unsigned long long)cnt_eate_kept,
+            ff12_envsc, (unsigned long long)cnt_esc_in, (unsigned long long)cnt_esc_out, ff12_hrep, (unsigned long long)cnt_nev[0],
+            (unsigned long long)cnt_nev[1], (unsigned long long)cnt_nev[2]);
     if (ff12_gpu_clutnat > 0)
         LOG("GPU --clutnat %d: native env batches kept over CLUT loads %llu (\"samples its target\" by key_norm's TBP 0), "
             "over CLUT changes %llu (two-pass: a soft boundary %llu)\n", ff12_gpu_clutnat, (unsigned long long)cnt_cn_ovl,

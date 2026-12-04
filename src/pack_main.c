@@ -2119,9 +2119,10 @@ static void ff12_config(void)
 #ifdef HLE_VITA
     extern int ff12_gpu_gxmcache, ff12_hwpal_opt, ff12_envdiag, ff12_envmip, ff12_rclip, ff12_envate, ff12_envsc, ff12_hrep;
     char gxm[160];
-    snprintf(gxm, sizeof gxm, " gxmcache=%d hwpal=%d envdiag=%d%s envmip=%d rclip=%d envate=%d envsc=%d hrep=%d",
+    extern int ff12_cutz;
+    snprintf(gxm, sizeof gxm, " gxmcache=%d hwpal=%d envdiag=%d%s envmip=%d rclip=%d envate=%d envsc=%d hrep=%d cutz=%d",
              ff12_gpu_gxmcache, ff12_hwpal_opt, ff12_envdiag, ff12_envdiag ? "(DIAGNOSTIC)" : "", ff12_envmip, ff12_rclip,
-             ff12_envate, ff12_envsc, ff12_hrep);
+             ff12_envate, ff12_envsc, ff12_hrep, ff12_cutz);
 #else
     const char *gxm = "";
 #endif
@@ -2523,6 +2524,7 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     /* --envate 1 / --envsc 1 / --hrep N (default 0, exact): env alpha tests that cannot fail and scissor tests of env
        batches inside the scissor left out; REPEAT by the sampler (ff12_gpu.c) */
     if (!strcmp(argv[*i], "--envate") && *i + 1 < argc) { extern int ff12_envate; ff12_envate = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--cutz") && *i + 1 < argc) { extern int ff12_cutz; ff12_cutz = atoi(argv[++*i]); return 1; }   /* (lane CUTZ: cz_* in the back-ends) */
     if (!strcmp(argv[*i], "--envsc") && *i + 1 < argc) { extern int ff12_envsc; ff12_envsc = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--m1list") && *i + 1 < argc) { extern int ff12_m1list_opt; ff12_m1list_opt = atoi(argv[++*i]); return 1; }   /* (water, ff12_nenv.c) */
     if (!strcmp(argv[*i], "--wg2") && *i + 1 < argc) { extern int ff12_wg2_opt; ff12_wg2_opt = atoi(argv[++*i]); return 1; }   /* (lane W2: the water's GS-side cost, ff12_nwater.c) */

@@ -323,6 +323,8 @@
    original paths as the exact reference): */
 #define FF12_DEF_RCLIP       32    /* --rclip   (scissors on 32-pixel edges by the region clip; golden 3 f7000 -28 %) */
 #define FF12_DEF_ENVATE       1    /* --envate  (env alpha tests that cannot fail left out; f7000 -10 %) */
+#define FF12_DEF_CUTZ       128    /* --cutz 128 (lane CUTZ 2026-12-04: first passes of env runs whose alpha test can never
+                                      pass not drawn; exact, shots identical; Nabudis +4.0 / +5.7, King Bomb +1.8 / +3.3, 3/3) */
 #define FF12_DEF_HREP         1    /* --hrep    (REPEAT by the sampler for env batches; f7000 -9 %) */
 #define FF12_DEF_CLUTATLAS    2    /* --clutatlas FF12_CLUTATLAS (license board 14.8 -> 41.9 %, with --upskip 2) */
 #define FF12_DEF_UPSKIP       2    /* --upskip    FF12_UPSKIP */
@@ -359,6 +361,7 @@
 #define FF12_DEF_DMAOFF       0
 #define FF12_DEF_RCLIP        0
 #define FF12_DEF_ENVATE       0
+#define FF12_DEF_CUTZ         0
 #define FF12_DEF_HREP         0
 #define FF12_DEF_C3           0
 #define FF12_DEF_NCULL        0

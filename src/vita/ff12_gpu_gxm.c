@@ -5329,6 +5329,18 @@ static int eb_ok(const Fs *f, const Fs *f2)
     if (!eb_tsz) { cnt_eb[5]++; return 0; }
     return 1;
 }
+/* --cutz 128 (lane CUTZ, default 0; exact): an env run whose alpha test can never pass (ff12_gpu.c env_ate_free's range of
+   texel alpha x vertex alpha, a level to spare, all below / outside AREF: BeDraw.nevm) draws nothing in its first pass -
+   every fragment is discarded, no colour, no depth - so that pass is not drawn (only the failing pixels' pass, or nothing
+   for a KEEP test). The census (host, Nabudis hall / King Bomb) put 51 % / 26 % of the env class's depth-passing
+   first-pass fragments in such runs: soft layers whose alpha never reaches 0x60 */
+extern int ff12_cutz;
+static uint64_t cnt_cznev[2];                      /* first passes not drawn: two-pass runs, whole KEEP draws */
+static inline int cz_nev(const BeDraw *d, int nrun, int k)
+{
+    return (ff12_cutz & 128) && d->env && d->atest[0] > 0.5f &&
+           (nrun > 1 ? k < 64 && (d->nevm >> k & 1) : d->nrun <= 1 ? (int)(d->nevm & 1) : d->nevm == ~0ull);
+}
 static void eb_draw(const BeDraw *d, const Fs *f, const Fs *f2, SceGxmFragmentProgram *fp, SceGxmFragmentProgram *fp2,
                     const SceGxmTexture *tx, const SceGxmTexture *tx0, const float *at, int tp, SceGxmDepthFunc df1,
                     SceGxmDepthFunc df2, SceGxmDepthWriteMode zw, int nrun, void *const *rid, const void *id, int n,
@@ -5369,18 +5381,22 @@ static void eb_draw(const BeDraw *d, const Fs *f, const Fs *f2, SceGxmFragmentPr
         } else cnt_eb[4]++;
         if (k && (tp == 8 || df2 != df1)) gc_depth(df1, zw);   /* (--twopass2 1: its function too) */
         else if (k) gc_dwrite(zw);                 /* the first pass's state again */
+        uint64_t bt;
+        if (__builtin_expect(ff12_cutz & 128, 0) && (fp2 ? 1 : !d->pass2 && !d->onepass) && cz_nev(d, nrun, k)) cnt_cznev[fp2 ? 0 : 1]++;   /* (--cutz 128) */
+        else {
         gc_fp(fp);
         if (f->s_tex >= 0) gc_tex((unsigned)f->s_tex, is_uber(f) ? tx0 : tx);
         if (f->s_pal >= 0) gc_tex((unsigned)f->s_pal, d->pal ? &d->pal->tex : &dummy_tex);
         gpal_bind(d, f);
         sceGxmSetVertexDefaultUniformBuffer(CTX, vb);
         if (fb[0]) sceGxmSetFragmentDefaultUniformBuffer(CTX, fb[0]);
-        uint64_t bt = bx_t0();
+        bt = bx_t0();
         if (!ff12_gpu_null) sceGxmDraw(CTX, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U32, ix, (unsigned)(i1 - i0));
         bx_add(1, bt);
         cnt_eb[1]++;
         dr_n++;
         se_draws++;
+        }
         if (fp2) {                                 /* the pixels that failed the alpha test */
             gc_fp(fp2);
             if (tp == 8) gc_depth(SCE_GXM_DEPTH_FUNC_NEVER, d->pass2 != 1 ? SCE_GXM_DEPTH_WRITE_DISABLED : zw);
@@ -6834,6 +6850,8 @@ static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint1
             se_draws++;
             continue;
         }
+        if (__builtin_expect(ff12_cutz & 128, 0) && (fp2 ? 1 : !d->pass2 && !d->onepass) && cz_nev(d, nrun, k)) cnt_cznev[fp2 ? 0 : 1]++;   /* (--cutz 128) */
+        else {
         gc_fp(fp);
         if (f->s_tex >= 0) gc_tex((unsigned)f->s_tex, is_uber(f) ? tx0 : tx);
         if (f->s_pal >= 0) gc_tex((unsigned)f->s_pal, d->pal ? &d->pal->tex : &dummy_tex);
@@ -6856,6 +6874,7 @@ static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint1
         }
         dr_n++;
         se_draws++;
+        }
         if (fp2) {                                 /* the pixels that failed the alpha test */
             gc_fp(fp2);
             if (tp == 8) gc_depth(SCE_GXM_DEPTH_FUNC_NEVER, d->pass2 != 1 ? SCE_GXM_DEPTH_WRITE_DISABLED : zw);
@@ -7643,6 +7662,9 @@ void be_draw_native2(const BeDraw *d, const BeNative2 *u, const VtxN2 *v, int nv
 void be_stats(void)
 {
     do_stats();
+    if (ff12_cutz & 128)
+        LOG("GPU --cutz 128: first passes not drawn (alpha test can never pass): two-pass runs %llu, KEEP draws %llu\n",
+            (unsigned long long)cnt_cznev[0], (unsigned long long)cnt_cznev[1]);
     env_census_log();
     fs_census_log();
     LOG("GPU sceGxm textures heap: %u KB used of %u KB, largest free block %u KB (--texheap2 %d)\n",
