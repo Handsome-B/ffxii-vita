@@ -4792,7 +4792,7 @@ L18a:                                              /* the last packet */
  * alpha-only pass after each fused batch (frame alpha As2 as the GS leaves it, not As1). Debug
  * bounds: 8 (pass 2 not kicked), 32 / 64 (pass 2 with pass 1's TEX0 / and ALPHA). */
 #ifdef HLE_VITA
-int ff12_mflush = 1;   /* Vita default (lane MFLUSH 2026-12-04: Mateus f6000-8000 +10.7, f7400-8100 +20.7, 3/3 rounds; records
+int ff12_mflush = 401; /* 2026-12-05: 401 = native b78e + two-texture fused passes incl. overlapping strips (lane MFUSE2: Mateus f6000-8000 +2.2, burst f7500-7800 +8.9, 3/3; burst ~3 levels darker in highlights, user OK "rounding error at worst"). Was 1: */   /* Vita default (lane MFLUSH 2026-12-04: Mateus f6000-8000 +10.7, f7400-8100 +20.7, 3/3 rounds; records
                           (3) +8.5 - the GS path's joins beat them; g16 / g9 / g13 / Daedalus flat; exact) */
 #else
 int ff12_mflush;                                   /* --mflush (pack_main.c) */
