@@ -9301,7 +9301,11 @@ void ff12_gpu_flush(void)
    geometry under another key is "the same strip drawn twice"; counted by class (native or GS, pass 1's ALPHA, pass 2's
    ALPHA, the rest of the key equal but TEX0 / CLAMP / CLUT / filter class, the source at pass 1's flush = pass 2's
    first draw's) with pass 2's pixels (its triangles' area) and the TEX0 pair last seen; GFCEN lines every 600 frames */
+#ifdef HLE_VITA
+int ff12_gfuse = 1;   /* 2026-12-06 Vita default (lane GFUSE: generic two-pass fusion; Daedalus f3300-7300 +1.07, f4300-5300 +2.7, 3/3; same fused draw the user accepted for MFUSE2; guards flat) */
+#else
 int ff12_gfuse;
+#endif
 #define GFC_N 128
 typedef struct { uint16_t tag; uint8_t nat, req; uint8_t a1, a2; uint64_t n, tris, px, t1, t2; } GfcCls;
 static GfcCls gfc[GFC_N + 1];                      /* [GFC_N]: the rest */
