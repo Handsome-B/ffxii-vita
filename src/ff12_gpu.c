@@ -5544,7 +5544,7 @@ static void pk_note(const BeDraw *d, int fl, int bat)
 /* --fxp (lane FXP, ff12_fxp.h): the batch's VU1 particle class, kept as --pinkfb keeps its mark - the draws now arriving
    (ff12_fxp_cur) end the batch when their class differs, the flush gives BeDraw.fxp. Off: a load and a branch */
 #ifdef HLE_VITA
-int ff12_fxp = 258;   /* Vita default (lane FXP 2026-12-02: fan particle class lean; g9 effects 64.0 -> 79.6, g2 f12525 93.2 -> 97.9; user QA "fans indistinguishable") */
+int ff12_fxp = 770;   /* 2026-12-05: 770 (FXP2 wider lean, with --ustq 18: Undying +2.4; user "indistinguishable"). Was: */   /* Vita default (lane FXP 2026-12-02: fan particle class lean; g9 effects 64.0 -> 79.6, g2 f12525 93.2 -> 97.9; user QA "fans indistinguishable") */
 #else
 int ff12_fxp;
 #endif
@@ -5655,7 +5655,11 @@ static int na0 = 256, na1 = -1;
 /* --ustq 2 / 4 (lane USTQ): the sceGxm back-end's lean MODULATE combine (V_LENV) for the env's / the other STQ draws.
    --ustq 1 (lane USTQ, batch 20; default 0; measured 0: --fsdiag 1 bound <= 0): the queued kind-3 batch has a vertex whose Q is not exactly 1.0 (its meshes'
    CsMesh.qn1); 0: BeDraw.q1 - the env's S / Q per pixel is S (V_NOQ in the sceGxm back-end) */
+#ifdef HLE_VITA
+int ff12_ustq = 18;   /* 2026-12-05 Vita default (lane USTQ lean env STQ combine, +1 level; with --fxp 770 Undying +2.4, f21000-22500 +7.1; user "indistinguishable") */
+#else
 int ff12_ustq;
+#endif
 static int nqn1;
 static uint64_t cnt_ustq[2];                       /* kind-3 batches flushed with every Q 1 / with some other Q */
 static float nbox[8] = {INFINITY, INFINITY, INFINITY, INFINITY, -INFINITY, -INFINITY, -INFINITY, -INFINITY};
