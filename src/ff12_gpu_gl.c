@@ -1016,6 +1016,75 @@ void be_draw_strip7(const BeDraw *d, const BeNative *u, const void *v, int nv, c
     }
     if (no) be_draw_i(d, vb, nv, ib, no);
 }
+/* --mflush 16 (lane MFUSE): the host twin draws each call's two passes in order (pass 1: ALPHA 0x44, (Cs - Cd) As + Cd;
+   pass 2: 0x48, Cs As + Cd) as GS-vertex draws - the GS path's picture exactly, so host frames check the VIF1 / GS /
+   batch plumbing; the fused blend itself is the sceGxm back-end's */
+int be_fuse_ok(void) { return prog != 0; }
+void be_draw_fuse(const BeDraw *d, const BeNative *u, const VtxF *v, int nv, const uint16_t *idx, int ni, const int *cend, int nc)
+{
+    static Vtx *vb[2];
+    static int vcap;
+    (void)u;
+    if (!prog || nv <= 0 || ni <= 0 || !idx || nc <= 0) return;
+    if (nv > vcap) {
+        for (int p = 0; p < 2; p++) { Vtx *n = realloc(vb[p], (size_t)nv * sizeof(Vtx)); if (!n) return; vb[p] = n; }
+        vcap = nv;
+    }
+    for (int i = 0; i < nv; i++) {
+        Vtx *a = &vb[0][i], *b = &vb[1][i];
+        a->x = b->x = v[i].x; a->y = b->y = v[i].y; a->z = b->z = v[i].z;
+        memcpy(a->c, v[i].c, 4); memcpy(b->c, v[i].c2, 4);
+        a->s = v[i].s; a->t = v[i].t; b->s = v[i].s2; b->t = v[i].t2;
+        a->q = b->q = v[i].q; a->w = b->w = 1.0f;
+    }
+    BeDraw d1 = *d, d2 = *d;
+    d1.bsrc = BF_SRC_ALPHA; d1.bdst = BF_INV_SRC_ALPHA;
+    d2.bsrc = BF_SRC_ALPHA; d2.bdst = BF_ONE;
+    int i0 = 0;
+    for (int k = 0; k < nc; k++) {
+        const int i1 = cend[k] < ni ? cend[k] : ni;
+        if (i1 > i0) { be_draw_i(&d1, vb[0], nv, idx + i0, i1 - i0); be_draw_i(&d2, vb[1], nv, idx + i0, i1 - i0); }
+        i0 = i1;
+    }
+}
+/* --mflush 128 (lane MFUSE2): the host twin again draws each call's two passes in order - pass 1 with its texture and
+   palette row, pass 2 with tex2 (whole) and its row, as atlas draws (Vtx.w the row, W 1): the GS path's picture exactly,
+   so host frames check the records, the palette rows, pass 2's CLUT load and texture lookup and the batch joins */
+int be_fuse2_ok(void) { return prog != 0 && prog_a != 0; }
+int be_tex_dims_ok(const BeTex *t, int w, int h) { return t && t->w == w && t->h == h; }
+void be_draw_fuse2(const BeDraw *d, const BeNative *u, const VtxF *v, int nv, const uint16_t *idx, int ni, const int *cend,
+                   int nc, const BeFu2 *f2)
+{
+    static Vtx *vb[2];
+    static int vcap;
+    (void)u;
+    if (!prog || !prog_a || nv <= 0 || ni <= 0 || !idx || nc <= 0 || !f2 || !f2->tex2 || !d->pal) return;
+    if (nv > vcap) {
+        for (int p = 0; p < 2; p++) { Vtx *n = realloc(vb[p], (size_t)nv * sizeof(Vtx)); if (!n) return; vb[p] = n; }
+        vcap = nv;
+    }
+    for (int i = 0; i < nv; i++) {
+        Vtx *a = &vb[0][i], *b = &vb[1][i];
+        a->x = b->x = v[i].x; a->y = b->y = v[i].y; a->z = b->z = v[i].z;
+        memcpy(a->c, v[i].c, 4); memcpy(b->c, v[i].c2, 4);
+        a->s = v[i].s; a->t = v[i].t; b->s = v[i].s2; b->t = v[i].t2;
+        a->q = b->q = v[i].q;
+        a->w = (float)f2->row1; b->w = (float)f2->row2;
+    }
+    BeDraw d1 = *d, d2 = *d;
+    d1.bsrc = BF_SRC_ALPHA; d1.bdst = BF_INV_SRC_ALPHA;
+    d2.bsrc = BF_SRC_ALPHA; d2.bdst = BF_ONE;
+    d1.atl = d2.atl = 1; d1.palon = d2.palon = 1.0f; d1.prow = d2.prow = 0; d1.nprow = d2.nprow = 0;
+    d2.tex = f2->tex2; d2.tex_rt = NULL;
+    memcpy(d2.tsize, f2->tsize2, sizeof d2.tsize);
+    d2.toff[0] = d2.toff[1] = 0.0f;
+    int i0 = 0;
+    for (int k = 0; k < nc; k++) {
+        const int i1 = cend[k] < ni ? cend[k] : ni;
+        if (i1 > i0) { be_draw_i(&d1, vb[0], nv, idx + i0, i1 - i0); be_draw_i(&d2, vb[1], nv, idx + i0, i1 - i0); }
+        i0 = i1;
+    }
+}
 void be_draw_native(const BeDraw *d, const BeNative *u, const VtxN *v, int nv, const uint16_t *idx, int ni)
 {
     if (prog_n && nv > 0 && ni > 0) draw_any(d, NULL, 0, v, idx, ni, u);

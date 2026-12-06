@@ -5144,6 +5144,68 @@ void gs_e4_rec(const void *rec)
             } else ff12_gs_ev++;                   /* (nothing drawn: the entry as its GS-side work) */
             continue;
         }
+        if (x->type == E4R_STRIPF || x->type == E4R_STRIPF2) {   /* --mflush 16: b78e's two passes as one strip (ff12_nfx.c pb78_run) */
+            const E4RFu2 *xb = NULL;
+            if (x->type == E4R_STRIPF2) { xb = (const E4RFu2 *)p; p += sizeof *xb; }   /* (--mflush 128: pass 2's TEX0) */
+            const E4RVtxF *vf = (const E4RVtxF *)p;
+            const int nv = x->n;
+            p += sizeof(E4RVtxF) * (size_t)nv;
+            if (e4g_ns) e4g_draw();
+            uint64_t prim = x->prim;
+            int ctxt = (gs_regs.prmodecont & 1) ? (int)((prim >> 9) & 1) : (int)((gs_regs.prmode >> 9) & 1);
+            uint32_t type = (uint32_t)prim & 7;
+            uint32_t attr = (gs_regs.prmodecont & 1) ? (uint32_t)prim : (((uint32_t)gs_regs.prmode & ~7u) | type);
+            gs_regs.prim = prim;
+            vn = 0;
+            if (nv < 3) continue;
+            int nt = 0;
+            for (int i = 2; i < nv; i++) nt += !(vf[i].fl & 1);
+            if (xb) {                              /* (--mflush 128) pass 1's palette row from the CLUT buffer now (pass 1's
+                                                      header loaded it), then pass 2's CLUT load - the one its header does
+                                                      right after this record (nothing between: that one then repeats it) -
+                                                      and its row; the fused draw takes both palettes per batch */
+                int g1 = 0, g2 = 0;
+                const int r1 = nt && ff12_gpu_on ? ff12_gpu_fuse2_row(gs_regs.tex0[ctxt], &g1) : -1;
+                clut_load(xb->tex0b);
+                const int r2 = r1 >= 0 ? ff12_gpu_fuse2_row(xb->tex0b, &g2) : -1;
+                if (nt && ff12_gpu_on) {
+                    PZ_SCOPE(gsdraw);
+                    ff12_gpu_fuse2(attr | type, ctxt, vf, nv, xb->tex0b, r1, g1, r2, g2);
+                    gs_stats[0] += (uint64_t)nt;
+                    gs_stats[1]++;
+                } else ff12_gs_ev++;
+            } else
+            if (nt && ff12_gpu_on) {
+                PZ_SCOPE(gsdraw);
+                ff12_gpu_fuse(attr | type, ctxt, vf, nv);   /* (with pass 1's registers: the header before this record) */
+                gs_stats[0] += (uint64_t)nt;
+                gs_stats[1]++;
+            } else ff12_gs_ev++;
+            /* the registers and the vertex queue as pass 2's strip leaves them (its header follows this record) */
+            int32_t ox = (int32_t)(gs_regs.xyoffset[ctxt] & 0xFFFF), oy = (int32_t)((gs_regs.xyoffset[ctxt] >> 32) & 0xFFFF);
+            uint64_t fog = gs_regs.fog;
+            for (int i = 0; i < nv - 2; i++) if (vf[i].fl & 2) fog = (vf[i].fl >> 8) & 0xFF;
+            E4RVtxT lt[2];
+            for (int i = 0; i < 2; i++) {
+                const E4RVtxF *e = &vf[nv - 2 + i];
+                lt[i].xy = e->xy; lt[i].z = e->z; lt[i].rgba = e->rgba2; lt[i].fl = e->fl;
+                lt[i].s = e->s2; lt[i].t = e->t2; lt[i].q = e->q; lt[i].pad = 0;
+            }
+            uint8_t adt[2];
+            e4g_conv(vq, adt, (const E4RVtx *)(const void *)lt, lt, 2, ox, oy, 0, 0, 0, (uint16_t)(gs_regs.uv & 0x3FFF),
+                     (uint16_t)((gs_regs.uv >> 16) & 0x3FFF), &fog);
+            vn = 2;
+            const E4RVtxF *e = &vf[nv - 1];
+            uint32_t su, tu, qr;
+            memcpy(&su, &e->s2, 4); memcpy(&tu, &e->t2, 4); memcpy(&qr, &e->q, 4);
+            gs_regs.st = (uint64_t)su | ((uint64_t)tu << 32);
+            memcpy(&gs_regs.q, &e->q, 4);
+            gs_regs.rgbaq = (uint64_t)x->pad | ((uint64_t)qr << 32);
+            gs_regs.fog = fog;
+            gs_xyz_cur = e->xy;
+            gs_z_cur = e->z;
+            continue;
+        }
         const E4RVtx *vx = (const E4RVtx *)p;
         const E4RVtxT *vt = x->type == E4R_STRIPT ? (const E4RVtxT *)p : NULL;   /* (--v1rec: S T Q a vertex) */
         int nv = x->n;

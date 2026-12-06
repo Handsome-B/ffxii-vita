@@ -4786,7 +4786,11 @@ L18a:                                              /* the last packet */
  * TOP+0x125, headers (16, 17 19 21 23, 25 / 16, 18 20 22 24, 25) at TOP+1 / TOP+0x11f, two kicks.
  * --mflush 1: the program natively, float-local, exact (VU memory, packets, registers and TPC as the translation's;
  * host check FF12_NFX=check:4096). --mflush 3 (bit 2): each pass's strip handed over as an E4R_STRIPT record of the
- * same vertices (the header kicked alone), as SV8d. Calls outside the shapes it knows: the translation. */
+ * same vertices (the header kicked alone), as SV8d. Calls outside the shapes it knows: the translation.
+ * --mflush 16 (lane MFUSE): both passes as one fused draw (E4R_STRIPF); 128 (lane MFUSE2): also calls whose pass 2 has
+ * its own texture (E4R_STRIPF2: Mateus' burst); 256: strips whose triangles overlap fused too (effects rule); 512: an
+ * alpha-only pass after each fused batch (frame alpha As2 as the GS leaves it, not As1). Debug
+ * bounds: 8 (pass 2 not kicked), 32 / 64 (pass 2 with pass 1's TEX0 / and ALPHA). */
 #ifdef HLE_VITA
 int ff12_mflush = 1;   /* Vita default (lane MFLUSH 2026-12-04: Mateus f6000-8000 +10.7, f7400-8100 +20.7, 3/3 rounds; records
                           (3) +8.5 - the GS path's joins beat them; g16 / g9 / g13 / Daedalus flat; exact) */
@@ -4825,9 +4829,179 @@ static inline u32 mf_k(u32 bits, u32 k)            /* the backward jumps a mode'
     if (!(bits & 15) || !k) return 0;
     return (int16_t)k > 0 ? k - 1u : 0xFFFFu;
 }
+#ifndef HLE_VITA
+/* host debug FF12_MFOVL=1 (lane MFLUSH2): do two drawn triangles of one strip overlap on screen (a fused two-pass draw is
+   exact only when they do not)? SAT on the 12.4 fixed-point positions, strict (shared edges / touching do not count). */
+static int mf_ovl_on = -1;
+static int32_t mf_ox[96], mf_oy[96];
+static u32 mf_ow[96];
+static uint64_t mf_ovl_st[6];                      /* calls, calls with an overlap, drawn tris, overlapping pairs, adjacent-pair overlaps, area */
+static int mf_sep(const int64_t *ax, const int64_t *ay, const int64_t *bx, const int64_t *by)
+{   /* 1: a separating axis among a's edges (strict: overlap needs positive area) */
+    for (int e = 0; e < 3; e++) {
+        int64_t ex = ax[(e + 1) % 3] - ax[e], ey = ay[(e + 1) % 3] - ay[e];
+        int64_t nx = -ey, ny = ex;
+        int64_t amin = INT64_MAX, amax = INT64_MIN, bmin = INT64_MAX, bmax = INT64_MIN;
+        for (int k = 0; k < 3; k++) {
+            int64_t pa = nx * ax[k] + ny * ay[k], pb = nx * bx[k] + ny * by[k];
+            if (pa < amin) amin = pa; if (pa > amax) amax = pa;
+            if (pb < bmin) bmin = pb; if (pb > bmax) bmax = pb;
+        }
+        if (amax <= bmin || bmax <= amin) return 1;
+    }
+    return 0;
+}
+static void mf_ovl_census(u32 n)
+{
+    int tri[96], nt = 0;
+    for (u32 i = 2; i < n; i++) {
+        if (mf_ow[i] & 0x8000u) continue;          /* ADC: no triangle */
+        int64_t a = (int64_t)(mf_ox[i - 1] - mf_ox[i - 2]) * (mf_oy[i] - mf_oy[i - 2]) -
+                    (int64_t)(mf_oy[i - 1] - mf_oy[i - 2]) * (mf_ox[i] - mf_ox[i - 2]);
+        if (a == 0) continue;                      /* degenerate: draws nothing */
+        tri[nt++] = (int)i;
+        mf_ovl_st[5] += (uint64_t)(a < 0 ? -a : a);
+    }
+    int any = 0;
+    for (int p = 0; p < nt; p++)
+        for (int q = p + 1; q < nt; q++) {
+            int64_t ax[3], ay[3], bx[3], by[3];
+            for (int k = 0; k < 3; k++) {
+                ax[k] = mf_ox[tri[p] - 2 + k]; ay[k] = mf_oy[tri[p] - 2 + k];
+                bx[k] = mf_ox[tri[q] - 2 + k]; by[k] = mf_oy[tri[q] - 2 + k];
+            }
+            if (mf_sep(ax, ay, bx, by) || mf_sep(bx, by, ax, ay)) continue;
+            any = 1; mf_ovl_st[3]++;
+            if (tri[q] - tri[p] == 1) mf_ovl_st[4]++;
+        }
+    mf_ovl_st[0]++; mf_ovl_st[1] += (uint64_t)any; mf_ovl_st[2] += (uint64_t)nt;
+    static uint64_t lf;
+    if (hle_frame >= lf + 300) {
+        lf = hle_frame;
+        LOG("MFOVL f%llu: b78e calls %llu, with overlapping triangles %llu; drawn triangles %llu, overlapping pairs %llu (adjacent %llu)\n",
+            (unsigned long long)hle_frame, (unsigned long long)mf_ovl_st[0], (unsigned long long)mf_ovl_st[1],
+            (unsigned long long)mf_ovl_st[2], (unsigned long long)mf_ovl_st[3], (unsigned long long)mf_ovl_st[4]);
+    }
+}
+#endif
+/* --mflush 16 (lane MFUSE 2026-12-05; with 1: --mflush 17): a call whose two passes differ only in ALPHA (0x44, then 0x48:
+   the same CLAMP / TEST / TEX0, the same strip tag, XYZ, ADC and Q) and whose drawn triangles do not overlap one another
+   goes to the GS side as ONE E4R_STRIPF record (both passes' RGBA and S T a vertex) between the two headers kicked alone:
+   the GS side draws it as one fused draw, blend ONE / ONE_MINUS_SRC_ALPHA, rgb = Cs1 * As1 + Cs2 * As2, alpha As1
+   (ff12_gpu.c ff12_gpu_fuse; consecutive calls join one batch). The GS's d1 = (Cs1 - d) As1 + d, d2 = d1 + Cs2 As2 is
+   d (1 - As1) + Cs1 As1 + Cs2 As2 (COLCLAMP 1: pass 1 cannot leave 0..255, pass 2's saturation is the target's), but
+   without pass 1's 8-bit rounding of d1 (up to ~1 level), and the frame's alpha left is As1 where the GS leaves As2 (a
+   reader census: work/batch22/MFUSE.md). NOT exact (effects rule). Other calls: two passes as before. The VU memory,
+   registers and both packets in VU memory stay as the program leaves them. */
+extern int ff12_gpu_fuse_ok(void);
+extern int ff12_gpu_fuse2_ok(void);
+static uint64_t mfu_st[6];                         /* calls fused, refused by the headers, by an overlap, too many triangles;
+                                                      two-texture calls refused (no back-end), two-texture calls seen */
+static int32_t mfu_x[96], mfu_y[96];
+static u32 mfu_w[96];
+static int mfu_sep(const int64_t *ax, const int64_t *ay, const int64_t *bx, const int64_t *by)
+{   /* 1: a separating axis among a's edges (strict: an overlap needs positive area) */
+    for (int e = 0; e < 3; e++) {
+        const int64_t nx = -(ay[(e + 1) % 3] - ay[e]), ny = ax[(e + 1) % 3] - ax[e];
+        int64_t amin = INT64_MAX, amax = INT64_MIN, bmin = INT64_MAX, bmax = INT64_MIN;
+        for (int k = 0; k < 3; k++) {
+            const int64_t pa = nx * ax[k] + ny * ay[k], pb = nx * bx[k] + ny * by[k];
+            if (pa < amin) amin = pa;
+            if (pa > amax) amax = pa;
+            if (pb < bmin) bmin = pb;
+            if (pb > bmax) bmax = pb;
+        }
+        if (amax <= bmin || bmax <= amin) return 1;
+    }
+    return 0;
+}
+/* 0: no two drawn triangles of the strip overlap on screen (the 12.4 positions; shared edges / touching do not count);
+   1: some do; 2: too many triangles to test */
+static int mfu_overlap(u32 n)
+{
+    int tri[96], nt = 0;
+    int32_t bb[96][4];
+    for (u32 i = 2; i < n; i++) {
+        if (mfu_w[i] & 0x8000u) continue;          /* (ADC: no triangle) */
+        const int64_t a = (int64_t)(mfu_x[i - 1] - mfu_x[i - 2]) * (mfu_y[i] - mfu_y[i - 2]) -
+                          (int64_t)(mfu_y[i - 1] - mfu_y[i - 2]) * (mfu_x[i] - mfu_x[i - 2]);
+        if (a == 0) continue;                      /* (no area: nothing drawn) */
+        int32_t *b = bb[nt];
+        b[0] = b[2] = mfu_x[i]; b[1] = b[3] = mfu_y[i];
+        for (u32 k = i - 2; k < i; k++) {
+            if (mfu_x[k] < b[0]) b[0] = mfu_x[k];
+            if (mfu_x[k] > b[2]) b[2] = mfu_x[k];
+            if (mfu_y[k] < b[1]) b[1] = mfu_y[k];
+            if (mfu_y[k] > b[3]) b[3] = mfu_y[k];
+        }
+        tri[nt++] = (int)i;
+    }
+    if (nt > 48) return 2;
+    for (int p = 0; p < nt; p++)
+        for (int q = p + 1; q < nt; q++) {
+            if (bb[p][2] <= bb[q][0] || bb[q][2] <= bb[p][0] || bb[p][3] <= bb[q][1] || bb[q][3] <= bb[p][1]) continue;
+            int64_t ax[3], ay[3], bx[3], by[3];
+            for (int k = 0; k < 3; k++) {
+                ax[k] = mfu_x[tri[p] - 2 + k]; ay[k] = mfu_y[tri[p] - 2 + k];
+                bx[k] = mfu_x[tri[q] - 2 + k]; by[k] = mfu_y[tri[q] - 2 + k];
+            }
+            if (!mfu_sep(ax, ay, bx, by) && !mfu_sep(bx, by, ax, ay)) return 1;
+        }
+    return 0;
+}
+/* the two passes' headers (qw 16: the A+D tag, 17 / 18, 19 / 20, 21 / 22, 23 / 24: pass 1's / pass 2's register writes,
+   25: the strip tag) as the fused draw needs them: 1 = fusable; 2 (--mflush 128, lane MFUSE2): fusable with pass 2's own
+   texture - TEX0 differs only in TBP / TBW / TW / TH / CBP / CSA / CLD, both CLUT textures (T8 / T4) with the same PSM,
+   TCC, TFX, CPSM and CSM 0 (the fused draw samples both through a P8 view of their own palette row); *tb: pass 2's TEX0 */
+static int mfu_tex2(uint64_t a, uint64_t b)
+{
+    const u32 psm = (u32)(a >> 20) & 63u;
+    if (psm != 0x13u && psm != 0x14u) return 0;    /* (T8, T4) */
+    const uint64_t same = 63ull << 20 | 1ull << 34 | 3ull << 35 | 15ull << 51 | 1ull << 55;   /* PSM TCC TFX CPSM CSM */
+    return !((a ^ b) & same) && !((a >> 55) & 1);
+}
+static int mfu_hdr(const uint8_t *d, uint64_t *tb)
+{
+    int two = 0;
+    const u32 *h = nv_m(d, 16), *st = nv_m(d, 25);
+    if ((h[0] & 0xFFFFu) != 4 || ((h[1] >> 26) & 3) != 0 || ((h[1] >> 28) & 15) != 1 || (h[2] & 15) != 0xE ||
+        !((st[1] >> 14) & 1) || ((st[1] >> 26) & 3) != 0 || ((st[1] >> 28) & 15) != 3 || (st[2] & 0xFFFu) != 0x412)
+        return 0;
+    const u32 prim = (st[1] >> 15) & 0x7FFu, ctxt = (prim >> 9) & 1;
+    if ((prim & 7) != 4 || !(prim & 0x40) || (prim & 0x20)) return 0;   /* (a strip, blended, no fog) */
+    int na = 0, nt = 0;
+    for (int k = 0; k < 4; k++) {
+        const u32 *a = nv_m(d, 17u + 2u * (u32)k), *b = nv_m(d, 18u + 2u * (u32)k);
+        const u32 r = a[2] & 0xFFu;
+        if ((b[2] & 0xFFu) != r) return 0;
+        if (r == 0x42u + ctxt) {                   /* ALPHA: 0x44 (Cs - Cd) As + Cd, then 0x48 Cs As + Cd */
+            if (a[0] != 0x44u || b[0] != 0x48u || a[1] != b[1]) return 0;
+            na++;
+        } else {
+            if ((a[0] != b[0] || a[1] != b[1]) && r == 0x06u + ctxt && (ff12_mflush & 128)) {   /* (TEX0: pass 2's own texture) */
+                const uint64_t ta = (uint64_t)a[0] | (uint64_t)a[1] << 32, tv = (uint64_t)b[0] | (uint64_t)b[1] << 32;
+                if (!mfu_tex2(ta, tv)) return 0;
+                *tb = tv;
+                two = 1;
+                continue;
+            }
+            if (a[0] != b[0] || a[1] != b[1]) return 0;
+            if (r == 0x47u + ctxt) {               /* TEST: no DATE; the alpha test NEVER + FB_ONLY (b78e's: no depth
+                                                      write by either pass, so one draw's depth test is both passes') */
+                if (a[0] & 0xC000u) return 0;
+                if (!(a[0] & 1) || (a[0] & 0x300Eu) != 0x1000u) return 0;
+                nt++;
+            }
+        }
+    }
+    return na == 1 && nt == 1 ? 1 + two : 0;
+}
 static int pb78_run(NfxVu *restrict v, uint8_t *restrict d, u32 pc, NfxKick kick)
 {
     if (pc != 0) return -1;
+#ifndef HLE_VITA
+    if (mf_ovl_on < 0) mf_ovl_on = getenv("FF12_MFOVL") != NULL;
+#endif
     u32 *vi = v->vi;
     const u32 top = rt_vu1_top & 0x3FFu;
     const u32 n0 = nv_m(d, top)[0] & 0xFFFFu;
@@ -4843,6 +5017,25 @@ static int pb78_run(NfxVu *restrict v, uint8_t *restrict d, u32 pc, NfxKick kick
         if ((h[0] & 0xFFFFu) != 4 || ((h[1] >> 26) & 3) != 0 || ((h[1] >> 28) & 15) != 1 || (h[2] & 15) != 0xE ||
             !((st[1] >> 14) & 1) || ((st[1] >> 26) & 3) != 0 || ((st[1] >> 28) & 15) != 3 || (st[2] & 0xFFFu) != 0x412 ||
             (((st[1] >> 15) & 7) != 4)) rec = 0;
+    }
+    int fu = !rec && (ff12_mflush & 16) && n0 >= 3 && !(ff12_mflush & 8) && ff12_gpu_fuse_ok();   /* (--mflush 16: fused, below) */
+    uint64_t fu_tb = 0;                            /* (--mflush 128: pass 2's TEX0 when fu is 2) */
+    if (fu) fu = mfu_hdr(d, &fu_tb);
+    if (fu == 2 && !ff12_gpu_fuse2_ok()) { fu = 0; mfu_st[4]++; }
+    if (fu == 2) mfu_st[5]++;
+    if (!fu && (ff12_mflush & 16) && n0 >= 3 && !(ff12_mflush & 8) && !rec && ff12_gpu_fuse_ok()) {
+        mfu_st[1]++;
+        static int nlog;                           /* (census: the first refused headers, pass 1 / pass 2 register writes) */
+        if (nlog < 12 && (nlog < 4 || (mfu_st[1] % 997) == 0)) {
+            nlog++;
+            char t[400]; int o = 0;
+            for (int k = 0; k < 4; k++) {
+                const u32 *a = nv_m(d, 17u + 2u * (u32)k), *b = nv_m(d, 18u + 2u * (u32)k);
+                o += snprintf(t + o, sizeof t - (size_t)o, " r%02x %08x%08x/r%02x %08x%08x", a[2] & 0xFFu, a[1], a[0], b[2] & 0xFFu, b[1], b[0]);
+            }
+            const u32 *st = nv_m(d, 25);
+            LOG("MFUSE f%llu refused n %u tag %08x%08x:%s\n", (unsigned long long)hle_frame, n0, st[1], st[0], t);
+        }
     }
     /* 0x000-0x01f: every register zeroed */
     memset(v->vf[1], 0, 31 * 16);
@@ -4892,6 +5085,7 @@ static int pb78_run(NfxVu *restrict v, uint8_t *restrict d, u32 pc, NfxKick kick
     const float add1 = nv_c(w26), add2 = nv_c(w27);
     const u32 wout = nv_m(d, 1)[3];
     static E4RVtxT ov[2][P8_MAXV];
+    static E4RVtxF fv[96];                         /* (--mflush 16) */
     u32 any = 0;
     float nz = 0.0f, nw = 0.0f, n0x = 0.0f, n0y = 0.0f, a1 = 0.0f, a2 = 0.0f, q = 0.0f, ax = 0.0f, ay = 0.0f, az = 0.0f, aw = 0.0f;
     float s1 = 0, t1 = 0, q1 = 0, s2 = 0, t2 = 0, q2 = 0, aa = 0, c2 = 0;
@@ -4946,6 +5140,9 @@ static int pb78_run(NfxVu *restrict v, uint8_t *restrict d, u32 pc, NfxKick kick
             }
         }
         x1[0] = nv_ftoi1(nv_fb(x), 4); x1[1] = nv_ftoi1(nv_fb(y), 4); x1[2] = nv_ftoi1(nv_fb(z), 4); x1[3] = w;
+#ifndef HLE_VITA
+        if (mf_ovl_on) { mf_ox[i] = (int32_t)x1[0]; mf_oy[i] = (int32_t)x1[1]; mf_ow[i] = w; }
+#endif
         {                                          /* 0x0ca: the normal */
             float a0 = R[0][0] * nx, b0 = R[0][1] * nx, e0 = R[0][2] * nx;
             a0 = a0 + (R[1][0] * ny); b0 = b0 + (R[1][1] * ny); e0 = e0 + (R[1][2] * ny);
@@ -4976,6 +5173,17 @@ static int pb78_run(NfxVu *restrict v, uint8_t *restrict d, u32 pc, NfxKick kick
             memcpy(nv_m(d, vi[2] + 2u), x1, 16);
             memcpy(nv_m(d, vi[3] + 2u), x1, 16);
         }
+        if (fu) {                                  /* (--mflush 16: both passes' colours and S T a vertex) */
+            const u32 adc = (w >> 15) & 1;
+            any |= adc;
+            mfu_x[i] = (int32_t)x1[0]; mfu_y[i] = (int32_t)x1[1]; mfu_w[i] = w;
+            E4RVtxF *o = &fv[i];
+            o->xy = (x1[0] & 0xFFFFu) | (x1[1] & 0xFFFFu) << 16; o->z = (x1[2] >> 4) & 0xFFFFFFu;
+            o->fl = adc | 2 | ((w >> 4) & 0xFFu) << 8;
+            o->rgba1 = (rg1[0] & 255) | (rg1[1] & 255) << 8 | (rg1[2] & 255) << 16 | (rg1[3] & 255) << 24;
+            o->rgba2 = (rg2[0] & 255) | (rg2[1] & 255) << 8 | (rg2[2] & 255) << 16 | (rg2[3] & 255) << 24;
+            o->s1 = s1; o->t1 = t1; o->q = q1; o->s2 = s2; o->t2 = t2; o->pad[0] = o->pad[1] = 0;
+        }
         if (rec) {
             const u32 adc = (w >> 15) & 1, fl = adc | 2 | ((w >> 4) & 0xFFu) << 8;
             const u32 xy = (x1[0] & 0xFFFFu) | (x1[1] & 0xFFFFu) << 16, zz = (x1[2] >> 4) & 0xFFFFFFu;
@@ -4993,6 +5201,35 @@ static int pb78_run(NfxVu *restrict v, uint8_t *restrict d, u32 pc, NfxKick kick
         vi[4] = (vi[4] + 4u) & 0xFFFFu;
         vi[1] = (vi[1] - 1u) & 0xFFFFu;
     } while ((int16_t)vi[1] > 0);
+#ifndef HLE_VITA
+    if (mf_ovl_on) mf_ovl_census(n0);
+#endif
+    if ((ff12_mflush & 16) && !fu) {               /* (census: S/Q T/Q of a few two-pass calls, both passes) */
+        static int nst;
+        if (nst < 8 && (mfu_st[1] % 1499) == 7) {
+            nst++;
+            float r[8] = {1e30f, -1e30f, 1e30f, -1e30f, 1e30f, -1e30f, 1e30f, -1e30f};
+            for (u32 j = 0; j < n0 && j < 93; j++) {
+                const u32 *a = nv_m(d, top + 7u + 0u + 0u), *x;
+                (void)a;
+                x = nv_m(d, (top + 1u + 6u + 3u * j) & 0x3FFu);          /* pass 1's ST at TOP+7+3j */
+                const float q1v = nv_c(x[2]) != 0.0f ? nv_c(x[2]) : 1.0f, s1v = nv_c(x[0]) / q1v, t1v = nv_c(x[1]) / q1v;
+                x = nv_m(d, (top + 0x11fu + 6u + 3u * j) & 0x3FFu);       /* pass 2's at TOP+0x125+3j */
+                const float q2v = nv_c(x[2]) != 0.0f ? nv_c(x[2]) : 1.0f, s2v = nv_c(x[0]) / q2v, t2v = nv_c(x[1]) / q2v;
+                if (s1v < r[0]) r[0] = s1v; if (s1v > r[1]) r[1] = s1v; if (t1v < r[2]) r[2] = t1v; if (t1v > r[3]) r[3] = t1v;
+                if (s2v < r[4]) r[4] = s2v; if (s2v > r[5]) r[5] = s2v; if (t2v < r[6]) r[6] = t2v; if (t2v > r[7]) r[7] = t2v;
+            }
+            LOG("MFUSE f%llu two-pass call n %u: pass 1 s %.3f..%.3f t %.3f..%.3f, pass 2 s %.3f..%.3f t %.3f..%.3f\n",
+                (unsigned long long)hle_frame, n0, r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]);
+        }
+    }
+    if (fu && !(ff12_mflush & 256)) {              /* (self-overlap: a pixel two triangles of the strip cover gets pass 1
+                                                      twice then pass 2 twice on the GS - two passes then; --mflush 256,
+                                                      effects rule: fused anyway - the earlier triangle's pass-2 term is
+                                                      then dimmed by the later one's pass 1 where they overlap) */
+        const int ov = mfu_overlap(n0);
+        if (ov) { fu = 0; mfu_st[ov == 1 ? 2 : 3]++; }
+    }
     /* 0x15e: the two packets */
     vi[11] = top;
     vi[10] = nv_m(d, vi[11])[0] & 0xFFFFu;
@@ -5002,6 +5239,42 @@ static int pb78_run(NfxVu *restrict v, uint8_t *restrict d, u32 pc, NfxKick kick
         vi[10] = (vi[11] + 6u) & 0xFFFFu;
         nv_m(d, vi[10])[0] = vi[7];
         vi[2] = (vi[11] + 1u) & 0xFFFFu;
+        if ((ff12_mflush & 8) && ps) continue;     /* (--mflush 9, debug bound, wrong picture: pass 2 not kicked - the
+                                                      ceiling of drawing both passes as one draw, lane MFLUSH2) */
+        if (fu) {                                  /* --mflush 16: the header alone, then (after pass 1's) the fused record */
+            u32 *k = nv_m(d, vi[2]);
+            const u32 k0 = k[0];
+            k[0] |= 0x8000u;
+            kick(vi[2] & 0x3FFu);
+            k[0] = k0;
+            const uint64_t prim = (nv_m(d, vi[10])[1] >> 15) & 0x7FFu;
+            if (ff12_b2_live) ff12_b2_native_other(prim);
+            if (ps) continue;
+            const u32 xb = fu == 2 ? (u32)sizeof(E4RFu2) : 0u;   /* (--mflush 128: pass 2's TEX0 before the vertices) */
+            const u32 nb = (u32)(sizeof(E4RHdr) + sizeof(E4RItem)) + xb + (u32)sizeof(E4RVtxF) * n0;
+            uint8_t *b = ff12_to_e4_begin(nb);
+            E4RHdr *hd = (E4RHdr *)(void *)b;
+            hd->nb = nb; hd->nitem = 1; hd->gsp = ff12_gsp_src; hd->pad = 0;
+            E4RItem *it = (E4RItem *)(hd + 1);
+            it->type = fu == 2 ? E4R_STRIPF2 : E4R_STRIPF; it->n = (uint16_t)n0; it->prim = (uint32_t)prim; it->adc = any; it->pad = fv[n0 - 1].rgba2;
+            uint8_t *vp = (uint8_t *)(it + 1);
+            if (fu == 2) { E4RFu2 *f2 = (E4RFu2 *)(void *)vp; f2->tex0b = fu_tb; f2->pad[0] = f2->pad[1] = 0; vp += sizeof *f2; }
+            memcpy(vp, fv, sizeof(E4RVtxF) * n0);
+            ff12_to_e4_end();
+            mfu_st[0]++;
+            continue;
+        }
+        if (ps && (ff12_mflush & 96)) {            /* (--mflush 32 / 64, DEBUG bounds, wrong picture: pass 2's packet with
+                                                      pass 1's TEX0 - no texture switch / CLUT reload; 64 also pass 1's
+                                                      ALPHA - the two passes one key, both drawn) */
+            for (u32 j = 1; j <= 4; j++) {
+                u32 *b2 = nv_m(d, (vi[2] + j) & 0x3FFu);
+                const u32 *b1 = nv_m(d, (top + 1u + j) & 0x3FFu);
+                const u32 r = b2[2] & 0xFFu;
+                if (r == 0x06u || r == 0x07u) { b2[0] = b1[0]; b2[1] = b1[1]; }
+                else if ((ff12_mflush & 64) && (r == 0x42u || r == 0x43u)) { b2[0] = b1[0]; b2[1] = b1[1]; }
+            }
+        }
         if (!rec) { kick(vi[2] & 0x3FFu); mf_st[4]++; continue; }
         u32 *k = nv_m(d, vi[2]);
         const u32 k0 = k[0];
@@ -5045,6 +5318,11 @@ static int pb78_run(NfxVu *restrict v, uint8_t *restrict d, u32 pc, NfxKick kick
             LOG("MFLUSH f%llu: --mflush %d unit b78e natively: calls %llu (vertices %llu, packets %llu, STRIPT records %llu); the translation: %llu\n",
                 (unsigned long long)hle_frame, ff12_mflush, (unsigned long long)mf_st[0], (unsigned long long)mf_st[3],
                 (unsigned long long)mf_st[4], (unsigned long long)mf_st[1], (unsigned long long)mf_st[2]);
+            if (ff12_mflush & 16)
+                LOG("MFUSE f%llu: fused calls %llu (two textures %llu); two passes: headers %llu, triangles overlap %llu, too many triangles %llu, two textures without the back-end %llu\n",
+                    (unsigned long long)hle_frame, (unsigned long long)mfu_st[0], (unsigned long long)mfu_st[5],
+                    (unsigned long long)mfu_st[1], (unsigned long long)mfu_st[2], (unsigned long long)mfu_st[3],
+                    (unsigned long long)mfu_st[4]);
         }
     }
     return 0x16f;

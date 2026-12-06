@@ -27,7 +27,7 @@
 extern int ff12_e4rec;                             /* --e4rec N (pack_main.c; -1: FF12_E4REC / FF12_DEF_E4REC) */
 int ff12_e4rec_on(void);                           /* the mode (0 off) */
 
-enum { E4R_AD = 1, E4R_STRIP = 2, E4R_STRIPT = 3, E4R_WATER = 4, E4R_STRIP7 = 5 };   /* STRIPT (water 2026-11-04, --v1rec): a strip with
+enum { E4R_AD = 1, E4R_STRIP = 2, E4R_STRIPT = 3, E4R_WATER = 4, E4R_STRIP7 = 5, E4R_STRIPF = 6, E4R_STRIPF2 = 7 };   /* STRIPT (water 2026-11-04, --v1rec): a strip with
                                                       ST per vertex; WATER (--wgpu 1, ff12_nwater.c): a water surface call
                                                       for the GPU (E4RWater, then rows x cols vertices of 4 words) */
 typedef struct { uint32_t nb, nitem, gsp, pad; } E4RHdr;                 /* nb: the whole record, 16-byte aligned */
@@ -40,6 +40,15 @@ typedef struct { uint32_t xy, z, rgba, fl; } E4RVtx;   /* X | Y << 16 (12.4, bef
 typedef struct { uint32_t xy, z, rgba, fl; float s, t, q; uint32_t pad; } E4RVtxT;   /* STRIPT: as E4RVtx, and S T Q as the
                                                           vertex's last PACKED ST wrote them (Q: its third word) */
 
+/* STRIPF (--mflush 16, lane MFUSE 2026-12-05, ff12_nfx.c pb78_run): the two passes of one call of VU1 unit b78e (ALPHA
+   0x44 then 0x48, the same XYZ / ADC / Q / TEX0 / CLAMP / TEST) as ONE strip - each vertex with both passes' RGBA and S T
+   (the item's prim: the strip tag's PRIM, adc 1 if any vertex has it, pad pass 2's last RGBA). The GS side draws it as one
+   fused draw (ff12_gpu.c ff12_gpu_fuse) with pass 1's state and leaves the registers as pass 2 leaves them */
+typedef struct { uint32_t xy, z, fl, rgba1, rgba2; float s1, t1, q, s2, t2; uint32_t pad[2]; } E4RVtxF;   /* (48 bytes) */
+/* STRIPF2 (--mflush 128, lane MFUSE2 2026-12-05): as STRIPF, but pass 2 samples its own texture: the item is followed by
+   E4RFu2 (pass 2's TEX0, whose CLUT load the GS side does before the draw, as pass 2's header would right after it),
+   then the vertices. The GS side draws pass 1's texture and palette and pass 2's in one fused draw (ff12_gpu_fuse2) */
+typedef struct { uint64_t tex0b; uint32_t pad[2]; } E4RFu2;   /* (16 bytes) */
 typedef struct { BeNative u; BeWater w; uint16_t rows, cols; uint32_t pad[3]; } E4RWater;   /* (WATER: the item's
                                                       prim is the strips' tag PRIM; u: the transform, w: vs_water's) */
 /* STRIP7 (--sv7 1, lane SV7 2026-11-29, ff12_nfx.c p742_rec; effects rule): one call of VU1 unit 7429be93 (strip
@@ -79,6 +88,12 @@ extern void (*ff12_e4_mat)(void);                  /* (census: records, groups, 
 void gs_e4_rec(const void *rec);                   /* ff12_gs.c */
 void ff12_gpu_e4(uint32_t prim, int ctxt, int ns, const GsVertex *const *sv, const int *snv, const uint8_t *const *sadc);   /* ff12_gpu.c */
 void ff12_gsq_e4(const void *rec, uint32_t nb) __attribute__((weak));   /* vita/ff12_gfxq.c (--gsthread 2) */
+void ff12_gpu_fuse(uint32_t prim, int ctxt, const E4RVtxF *v, int nv);   /* ff12_gpu.c (--mflush 16) */
+int ff12_gpu_fuse_ok(void);                        /* ff12_gpu.c: the back-end can draw them (read by the VIF1 side) */
+int ff12_gpu_fuse2_ok(void);                       /* ff12_gpu.c: two-texture fused draws possible (--mflush 128) */
+int ff12_gpu_fuse2_row(uint64_t tex0, int *gen);   /* ff12_gpu.c: the palette-atlas row of the CLUT buffer now as that
+                                                      texture looks it up (-1: none); gen: the row's generation */
+void ff12_gpu_fuse2(uint32_t prim, int ctxt, const E4RVtxF *v, int nv, uint64_t tex0b, int row1, int gen1, int row2, int gen2);
 void ff12_gpu_e4_end(void);                        /* ff12_gpu.c: the record's end (--e4rec 3: its pending draw) */
 void ff12_gpu_e4_report(void);                     /* ff12_gpu.c: the stats line */
 

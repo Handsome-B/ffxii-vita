@@ -265,6 +265,22 @@ typedef struct { uint32_t v0, i0, ni, nv; float m[16], cs[4], par[4], box[4], ex
                                                       sampled (normalised); bb: the target pixels drawn (--sv8; huge: all) */
 void be_draw_strip7(const BeDraw *d, const BeNative *u, const void *v, int nv, const uint16_t *idx, int ni, const BeS7Sub *s, int ns);
 int be_strip7_ok(void);                            /* vs_strip7 is there (0: the program) */
+/* --mflush 16 (lane MFUSE, ff12_gpu.c ff12_gpu_fuse): a kind-9 batch - VU1 unit b78e's two passes (ALPHA 0x44 then 0x48)
+   as one strip a call: VtxF (48 bytes) = the window position and depth as the GS path's Vtx (W 1), pass 1's RGBA and
+   S T Q, pass 2's RGBA and S T (the same Q); u: unused but for the native draw path (no uniforms of its own). d is the batch's state with pass 1's ALPHA made ONE / ONE_MINUS_SRC_ALPHA (no alpha test, no depth
+   write: b78e's NEVER + FB_ONLY); the back-end draws rgb = Cs1 * As1 + Cs2 * As2, alpha As1 (vs_fuse + the fused
+   fragment variant). cend[k]: call k's last index + 1 (the host twin draws each call's two passes in order: exact) */
+typedef struct { float x, y, z; uint8_t c[4]; float s, t, q; uint8_t c2[4]; float s2, t2, pad[2]; } VtxF;
+void be_draw_fuse(const BeDraw *d, const BeNative *u, const VtxF *v, int nv, const uint16_t *idx, int ni, const int *cend, int nc);
+int be_fuse_ok(void);                              /* the program is there (0: two passes) */
+/* --mflush 128 (lane MFUSE2): a kind-9 batch whose pass 2 samples its own texture - tex2 (the whole texture, its declared
+   size tsize2: VtxF.pad holds it too), each texture through a P8 view of its palette row of d->pal (the --clutatlas
+   atlas; row1 pass 1's, row2 pass 2's); d's texture, extents and state are pass 1's */
+typedef struct { BeTex *tex2; int row1, row2; float tsize2[4]; } BeFu2;
+void be_draw_fuse2(const BeDraw *d, const BeNative *u, const VtxF *v, int nv, const uint16_t *idx, int ni, const int *cend,
+                   int nc, const BeFu2 *f2);
+int be_fuse2_ok(void);                             /* the two-texture program is there */
+int be_tex_dims_ok(const BeTex *t, int w, int h);  /* t is w x h */
 int ff12_wg2_want(void);                           /* ff12_nwater.c: --wg2 N */
 int ff12_wgpu_want(void);                          /* ff12_nwater.c: --wgpu asked (the back-ends make its program then) */
 /* --cenv (ff12_cenv.h): a static geometry arena - be_static_mem gives `bytes` of memory the GPU reads (kept; the caller

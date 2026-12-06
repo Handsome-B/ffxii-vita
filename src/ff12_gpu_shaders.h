@@ -346,6 +346,22 @@ static const char *const vs_strip7_gxm __attribute__((unused)) =
     "  v_position = float4(xh * u_scale.x - 1.0, yh * u_scale.y - 1.0, floor(sv.z) * u_xf.w * 2.0 - 1.0, 1.0);\n"
     "}\n";
 
+/* --mflush 16 (lane MFUSE 2026-12-05): unit b78e's two passes in one draw - the GS vertex shader (W 1, window coordinates)
+   with pass 2's colour and S T beside pass 1's (VtxF: a_col2, a_st2; Q shared; a_st2.zw: --mflush 128's texture 2 size,
+   VtxF.pad, 0 otherwise); the fused fragment variant (V_FUSE,
+   vita/ff12_gpu_gxm.c variant_src) samples the texture at both and returns Cs1 * As1 + Cs2 * As2, As1 */
+static const char *const vs_fuse_gxm __attribute__((unused)) =
+    "void main(float3 a_pos, float4 a_col, float3 a_stq, float4 a_col2, float4 a_st2, uniform float2 u_scale,\n"
+    "          float4 out v_position : POSITION, float4 out v_col : TEXCOORD0, float3 out v_stq : TEXCOORD1,\n"
+    "          float3 out v_pix : TEXCOORD2, float4 out v_co2 : TEXCOORD3, float4 out v_st2 : TEXCOORD4) {\n"
+    "  v_col = a_col * 255.0;\n"
+    "  v_co2 = a_col2 * 255.0;\n"
+    "  v_stq = a_stq;\n"
+    "  v_st2 = a_st2;\n"
+    "  v_pix = float3(a_pos.xy, 1.0);\n"
+    "  v_position = float4(a_pos.x * u_scale.x - 1.0, a_pos.y * u_scale.y - 1.0, a_pos.z * 2.0 - 1.0, 1.0);\n"
+    "}\n";
+
 /* --sv8 1 (lane SV8 2026-11-29): vs_strip7 plus a screen term in S T (u_par zw times x / w, y / w: unit f42f's ST from
    the screen position; zero for unit 7429's calls, which then come out as vs_strip7's) - made instead of vs_strip7 when
    --sv8 is on */

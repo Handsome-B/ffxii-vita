@@ -5593,6 +5593,16 @@ static BeWater nwat;
 static BeWaterSub *nws;                            /* (heap, made when --wg2 1 is on) */
 static int nnws;
 static BeS7Sub *nss;                               /* --sv7 1: a kind-8 batch's sub-draws (heap, made when it is on) */
+#define FU_MAXC 1024                               /* --mflush 16: a kind-9 batch's calls at most */
+static int fu_end[FU_MAXC], nnfu;                  /* each call's last index + 1 (the host twin's two passes a call) */
+static uint64_t cnt_fu[3];                         /* calls, batches drawn, vertices */
+/* --mflush 128 (lane MFUSE2): the queued kind-9 batch takes two textures (fu_two): pass 2's TEX0 and both palette rows
+   (rows of the --clutatlas atlas, fixed for the batch: each texture is sampled through a P8 view of its row) */
+static int fu_two, fu_r1, fu_r2;
+static uint64_t fu_tb;
+static uint64_t cnt_fu2[8];                        /* calls, batches drawn, refused (no row), rows lost before the draw,
+                                                      texture 2 not found, joins (calls into an open batch), texture 2 not its
+                                                      declared size, palette lookups */
 static int nnss;
 /* --cchar (ff12_cchar.h): the character arena (be_char_mem), each chunk's triangles as absolute arena vertex numbers;
    a kind-4 batch: its indices in nib32, its sub-draws (a chunk's pass each: index range, palette, skin) */
@@ -7466,6 +7476,41 @@ static int ca_pre(const Key *k)                    /* ca_key's conditions before
 static int gf_ok(void);                           /* (--fog 3, below) */
 int ff12_gpu_uiz;                                  /* (K0: U0's flag and counters, defined with them below) */
 static uint64_t uz_cnt[32];
+/* the palette row of the CLUT buffer now as a texture of format ppsm (T8 / T4), TEXA texa and T4 slice off looks it up:
+   ca_lrow / ca_lok (ca_key's lookup; also --mflush 128's, ff12_gpu_fuse2_row) */
+static void ca_find(int ppsm, uint64_t texa, int off)
+{
+    int ne = ppsm == T4 ? 16 : 256, gpu = 0;
+    if (gcl_n) for (int i = 0; i < ne && !gpu; i++) gpu = gcl_on[(off + i) & 255];
+    ca_lok = !gpu;                             /* (--gpureint entries from a target: palon 2, flushed as before) */
+    if (gpu) cnt_ca_gcl++;
+    else if (ff12_gpu_clutatlas >= 2) {        /* --clutatlas 2: by the slices' names first */
+    uint64_t nk = tag_mix((uint64_t)ppsm << 8 | (uint64_t)off, texa);
+    for (int s = off >> 4, e = (off + ne - 1) >> 4; s <= e && nk; s++) nk = gs_clut_sname[s] ? tag_mix(nk, gs_clut_sname[s]) : 0;
+    int slot = nk ? (int)((nk ^ (nk >> 29) ^ (nk >> 47)) & (CA_NM - 1)) : -1;
+    if (slot >= 0 && ca_nm[slot].k == nk && ca_h[ca_nm[slot].row] && ca_rgen[ca_nm[slot].row] == ca_nm[slot].gen) {
+        ca_lrow = ca_nm[slot].row;
+        ca_used[ca_lrow] = 1;
+        cnt_ca_nhit++;
+        if (ff12_gpu_uiz) uz_cnt[21]++;
+        if (ff12_gpu_clutatlas == 3) {     /* (the check: converted as ca_row would) */
+            uint32_t pal[256];
+            gs_clut_off = off;
+            gs_clut_rgba(ppsm, texa, pal);
+            gs_clut_off = 0;
+            if (ne < 256) memset(pal + ne, 0, (size_t)(256 - ne) * sizeof pal[0]);
+            cnt_ca_nchk++;
+            if (ca_ne[ca_lrow] != ne || memcmp(pal, ca_pal[ca_lrow], sizeof pal)) cnt_ca_nbad++;
+        }
+    } else {
+        ca_lrow = ca_row(ppsm, texa, off);
+        cnt_ca_nmiss++;
+        if (ff12_gpu_uiz) uz_cnt[22]++;
+        if (slot >= 0) { ca_nm[slot].k = nk; ca_nm[slot].row = (int16_t)ca_lrow; ca_nm[slot].gen = ca_rgen[ca_lrow]; }
+    }
+    } else ca_lrow = ca_row(ppsm, texa, off);
+    ca_lver = gs_clut_ver; ca_ltexa = texa; ca_lpsm = ppsm; ca_loff = off;
+}
 static int ca_key(Key *k)
 {
     ca_cur = 0;
@@ -7486,36 +7531,7 @@ static int ca_key(Key *k)
         ca_lver = ~0u;                             /* (the next lookup by the buffer made anew) */
         cnt_ui_forced++;
     } else if (ca_lver != gs_clut_ver || ca_ltexa != k->texa || ca_lpsm != ppsm || ca_loff != off) {
-        int ne = ppsm == T4 ? 16 : 256, gpu = 0;
-        if (gcl_n) for (int i = 0; i < ne && !gpu; i++) gpu = gcl_on[(off + i) & 255];
-        ca_lok = !gpu;                             /* (--gpureint entries from a target: palon 2, flushed as before) */
-        if (gpu) cnt_ca_gcl++;
-        else if (ff12_gpu_clutatlas >= 2) {        /* --clutatlas 2: by the slices' names first */
-            uint64_t nk = tag_mix((uint64_t)ppsm << 8 | (uint64_t)off, k->texa);
-            for (int s = off >> 4, e = (off + ne - 1) >> 4; s <= e && nk; s++) nk = gs_clut_sname[s] ? tag_mix(nk, gs_clut_sname[s]) : 0;
-            int slot = nk ? (int)((nk ^ (nk >> 29) ^ (nk >> 47)) & (CA_NM - 1)) : -1;
-            if (slot >= 0 && ca_nm[slot].k == nk && ca_h[ca_nm[slot].row] && ca_rgen[ca_nm[slot].row] == ca_nm[slot].gen) {
-                ca_lrow = ca_nm[slot].row;
-                ca_used[ca_lrow] = 1;
-                cnt_ca_nhit++;
-                if (ff12_gpu_uiz) uz_cnt[21]++;
-                if (ff12_gpu_clutatlas == 3) {     /* (the check: converted as ca_row would) */
-                    uint32_t pal[256];
-                    gs_clut_off = off;
-                    gs_clut_rgba(ppsm, k->texa, pal);
-                    gs_clut_off = 0;
-                    if (ne < 256) memset(pal + ne, 0, (size_t)(256 - ne) * sizeof pal[0]);
-                    cnt_ca_nchk++;
-                    if (ca_ne[ca_lrow] != ne || memcmp(pal, ca_pal[ca_lrow], sizeof pal)) cnt_ca_nbad++;
-                }
-            } else {
-                ca_lrow = ca_row(ppsm, k->texa, off);
-                cnt_ca_nmiss++;
-                if (ff12_gpu_uiz) uz_cnt[22]++;
-                if (slot >= 0) { ca_nm[slot].k = nk; ca_nm[slot].row = (int16_t)ca_lrow; ca_nm[slot].gen = ca_rgen[ca_lrow]; }
-            }
-        } else ca_lrow = ca_row(ppsm, k->texa, off);
-        ca_lver = gs_clut_ver; ca_ltexa = k->texa; ca_lpsm = ppsm; ca_loff = off;
+        ca_find(ppsm, k->texa, off);
     }
     if (ff12_gpu_ui_chk >= 0) {                    /* --uinative 2: the named row against the buffer's */
         int bad = !ca_lok || ca_ne[ca_lrow] != ca_ne[ff12_gpu_ui_chk] ||
@@ -9405,6 +9421,12 @@ static void flush_body(void)
     nnws = 0;
     const int n_ss = nnss;                         /* (--sv7 1: a kind-8 batch's sub-draws) */
     nnss = 0;
+    const int n_fu = nnfu;                         /* (--mflush 16: a kind-9 batch's calls) */
+    nnfu = 0;
+    const int fu2 = nnv > 0 && nkind == 9 && fu_two;   /* (--mflush 128: two textures; the batch's) */
+    const uint64_t fu2_tb = fu_tb;
+    const int fu2_r1 = fu_r1, fu2_r2 = fu_r2;
+    fu_two = 0;
     nnv = nni = 0;
     nccs = nccs_pal = 0; nbi_char = 0;
     ns0 = nt0 = 1e30f; ns1 = nt1 = -1e30f;
@@ -9856,7 +9878,10 @@ static void flush_body(void)
         int tpsm = (int)((k->tex0 >> 20) & 63);
         int palon = !tr && !nt && (tpsm == T8 || tpsm == T8H || tpsm == T4 || tpsm == T4HL || tpsm == T4HH);
         if (nt && nt->pal) { d.pal = nt->pal; palon = 1; }   /* (--cenvn: its own palette) */
-        else if (palon && atl) {                   /* --clutatlas: each vertex's row of the atlas */
+        else if (palon && fu2) {                   /* --mflush 128: the batch's two rows of the atlas (BeFu2) */
+            ca_upload();
+            d.pal = ca_tex;
+        } else if (palon && atl) {                 /* --clutatlas: each vertex's row of the atlas */
             ca_upload();
             d.pal = ca_tex;
         } else if (palon) {                        /* the palette as the GS looks it up now (the batch's CLUT) */
@@ -9919,7 +9944,7 @@ static void flush_body(void)
         d.palon = palon ? 1.0f : 0.0f;
         if (k->ntex & CENV_NTEX_CHECK) ct_check(k->tex0, k->texa, (k->ntex & ~CENV_NTEX_CHECK) - 1);   /* (--cenvn 2) */
         if (nt) palon = 0;                         /* (no --gpureint entries from targets: its palette is its own) */
-        if (palon && gcl_n && pidx_tex && !atl) {  /* --gpureint: entries from a target (or the snapshot) */
+        if (palon && gcl_n && pidx_tex && !atl && !fu2) {  /* --gpureint: entries from a target (or the snapshot) */
             int ppsm = (tpsm == T4 || tpsm == T4HL || tpsm == T4HH) ? T4 : T8;
             int off = ppsm == T4 ? (int)((k->tex0 >> 56) & 31) * 16 : 0;
             int ne = ppsm == T4 ? 16 : 256, any = 0;
@@ -10185,6 +10210,30 @@ bb_hit:
         else if (nkind == 6) be_draw_water(&d, pun, &nwat, nvb, nn_v, nib, nn_i);   /* (--wgpu) */
         else if (nkind == 7) be_draw_water2(&d, pun, &nwat, nvb, nn_v, nws, n_ws);   /* (--wg2 1) */
         else if (nkind == 8) be_draw_strip7(&d, pun, nvb, nn_v, nib, nn_i, nss, n_ss);   /* (--sv7 1) */
+        else if (nkind == 9) {                     /* (--mflush 16: pass 1's state, the fused blend; one pass, no depth
+                                                      write - b78e's TEST NEVER + FB_ONLY) */
+            BeDraw df = d;
+            df.blend = 1; df.beq = BE_ADD; df.bsrc = BF_ONE; df.bdst = BF_INV_SRC_ALPHA;
+            df.atest[0] = 0.0f; df.pass2 = 0; df.onepass = 0; df.zwrite = 0; df.date = 0; df.nrun = 0; df.run = NULL;
+            if (fu2) {                             /* (--mflush 128: pass 2's texture, the whole of it - its S T repeat -
+                                                      looked up now; its palette row and pass 1's in the atlas) */
+                BeFu2 f2;
+                memset(&f2, 0, sizeof f2);
+                const int st0 = tfr_cols, st1 = tfr_rows, st2 = tfr_c0, st3 = tfr_r0;
+                tfr_cols = tfr_rows = tfr_c0 = tfr_r0 = 0;
+                int tw2 = 0, th2 = 0;
+                f2.tex2 = d.palon > 0.5f && d.pal == ca_tex ? tex_get(fu2_tb, k->texa, &tw2, &th2) : NULL;
+                tfr_cols = st0; tfr_rows = st1; tfr_c0 = st2; tfr_r0 = st3;
+                f2.row1 = fu2_r1; f2.row2 = fu2_r2;
+                f2.tsize2[0] = f2.tsize2[2] = (float)tw2; f2.tsize2[1] = f2.tsize2[3] = (float)th2;
+                if (!f2.tex2) cnt_fu2[4]++;
+                else if (f2.tex2 && !be_tex_dims_ok(f2.tex2, tw2, th2)) cnt_fu2[6]++;
+                if (f2.tex2) be_draw_fuse2(&df, pun, (const VtxF *)(const void *)nvb, nn_v, nib, nn_i, fu_end, n_fu, &f2);
+                cnt_fu2[1]++;
+            } else
+            be_draw_fuse(&df, pun, (const VtxF *)(const void *)nvb, nn_v, nib, nn_i, fu_end, n_fu);
+            cnt_fu[1]++;
+        }
         else if (bv_placed) be_draw_batch(&d, nvb, nn_v, nib, nn_i, pun);
         else be_draw_native(&d, pun, nvb, nn_v, nib, nn_i);
         bb_x0 = bb_y0 = -1e9f;
@@ -13818,6 +13867,189 @@ void ff12_gpu_strip7(uint32_t prim, int ctxt, const void *c0, const void *v, int
     else if (ff12_gpdbg) gsp_bnote();
 }
 
+/* --mflush 16 (lane MFUSE 2026-12-05; ff12_nfx.c pb78_run, ff12_gs.c gs_e4_rec): one call of unit b78e with both passes
+   in one strip (E4RVtxF) - a kind-9 native batch keyed by pass 1's GS state (the registers now: its header came first),
+   joined with the one before while that key is the same (consecutive calls: one draw); its vertices as the GS path's Vtx
+   (pk_vtx's window position and depth) with pass 2's colour and S T beside pass 1's. The flush draws it with pass 1's
+   state but blend ONE / ONE_MINUS_SRC_ALPHA, no alpha test and no depth write (b78e's TEST: NEVER + FB_ONLY) */
+int ff12_gpu_fuse_ok(void) { return ff12_gpu_on && be_fuse_ok(); }
+void ff12_gpu_fuse(uint32_t prim, int ctxt, const E4RVtxF *v, int nv)
+{
+    if (ff12_gsp_skipped(prim, gs_regs.tex0[ctxt])) return;   /* (--gspskip) */
+    PK_SYNC();
+    FX_SYNC();
+    CH0_EV();
+    const int cap = (int)(BATCH_V * sizeof(VtxN) / sizeof(VtxF));
+    int ni = 0;
+    for (int i = 2; i < nv; i++) ni += (v[i].fl & 1) ? 0 : 3;
+    if (nv < 3 || !ni || nv > cap || ni > 3 * BATCH_V) return;
+    Key k;
+    key_cur(&k, prim, ctxt);
+    BeNative u;
+    memset(&u, 0, sizeof u);
+    const int zpsm = (int)((k.zbuf >> 24) & 15) | 0x30;
+    int go_on = !(nbv || !bkey_ok || nkind != 9 || fu_two || !nnv || nnv + nv > cap || nni + ni > 3 * BATCH_V || nnfu >= FU_MAXC || !kc_eq);
+    if (go_on && keynorm_on()) key_soft();
+    if (!go_on) {
+        fr_nat(&k, 1, nnv + nv > cap || nni + ni > 3 * BATCH_V || nnfu >= FU_MAXC, 3);
+        ff12_gpu_flush();
+        fr_newkey();
+        bkey = k; bk_raw();
+        kc_eq = 1;
+        bkey_ok = 1;
+        nun = u;
+        nkind = 9;
+        nnfu = 0;
+        fu_two = 0;
+    }
+    const int32_t ox = (int32_t)(gs_regs.xyoffset[ctxt] & 0xFFFF), oy = (int32_t)((gs_regs.xyoffset[ctxt] >> 32) & 0xFFFF);
+    VtxF *o = (VtxF *)(void *)nvb + nnv;
+    const int fst = (prim & 256) != 0;
+    for (int i = 0; i < nv; i++) {
+        const E4RVtxF *e = &v[i];
+        VtxF w;
+        w.x = (float)((int32_t)(e->xy & 0xFFFF) - ox) / 16.0f + (0.5f - 1.0f / 64.0f);   /* (as pk_vtx) */
+        w.y = (float)((int32_t)(e->xy >> 16) - oy) / 16.0f + (0.5f - 1.0f / 64.0f);
+        w.z = ff12_gpu_zf(e->z, zpsm);
+        memcpy(w.c, &e->rgba1, 4); memcpy(w.c2, &e->rgba2, 4);
+        w.s = e->s1; w.t = e->t1; w.q = e->q; w.s2 = e->s2; w.t2 = e->t2; w.pad[0] = w.pad[1] = 0.0f;
+        memcpy(&o[i], &w, sizeof w);               /* (batch memory: written once) */
+        if (prim & 16) {                           /* (the texels: as put()'s extents, both passes') */
+            const float qq = fst ? 1.0f : e->q != 0.0f ? e->q : 1.0f;
+            const float sa = e->s1 / qq, ta = e->t1 / qq, sb = e->s2 / qq, tb = e->t2 / qq;
+            if (sa < ns0) ns0 = sa;
+            if (sa > ns1) ns1 = sa;
+            if (sb < ns0) ns0 = sb;
+            if (sb > ns1) ns1 = sb;
+            if (ta < nt0) nt0 = ta;
+            if (ta > nt1) nt1 = ta;
+            if (tb < nt0) nt0 = tb;
+            if (tb > nt1) nt1 = tb;
+        }
+    }
+    uint16_t *x = nib + nni;
+    for (int i = 2; i < nv; i++) {
+        if (v[i].fl & 1) continue;                 /* (ADC: no triangle) */
+        x[0] = (uint16_t)(nnv + i - 2); x[1] = (uint16_t)(nnv + i - 1); x[2] = (uint16_t)(nnv + i);
+        x += 3;
+    }
+    nnv += nv;
+    nni += ni;
+    fu_end[nnfu++] = nni;
+    cnt_fu[0]++; cnt_fu[2] += (uint64_t)nv;
+    stat_draws += (uint64_t)(ni / 3);
+    if (ff12_gsp_act) gsp_nat(prim, ctxt, (uint64_t)(ni / 3));
+    else if (ff12_gpdbg) gsp_bnote();
+}
+
+/* --mflush 128 (lane MFUSE2 2026-12-05; ff12_nfx.c pb78_run, ff12_gs.c gs_e4_rec): b78e's calls whose pass 2 samples its
+   own texture (Mateus' burst: T8 128 x 128 with CLUT 3b10, then T8 64 x 64 with CLUT 3b14, each pass reloading its CLUT).
+   The GS side finds pass 1's palette row (the CLUT buffer as pass 1's header left it), does pass 2's CLUT load (the one
+   pass 2's header does right after the record) and finds its row; the batch is keyed as an atlas batch (CA_MARK: a CLUT
+   load no longer ends it) by pass 1's state, with pass 2's TEX0 and both rows fixed for the batch - the next call's two
+   headers (TEX0 back and forth, the CLUTs reloaded) leave it open, so consecutive calls are one draw. The flush looks up
+   pass 2's texture whole (its S T repeat with a per-call offset) and the back-end samples each texture through a P8
+   view of its row (exact palettes: the entries the GS loads). Not exact as --mflush 16 (pass 1 not rounded to 8 bits,
+   the frame alpha As1). */
+int ff12_gpu_fuse2_ok(void) { return ff12_gpu_on && be_fuse_ok() && be_fuse2_ok() && ff12_gpu_ca_asked(); }
+int ff12_gpu_fuse2_row(uint64_t tex0, int *gen)
+{
+    if (!ca_on()) return -1;
+    const int psm = (int)((tex0 >> 20) & 63);
+    if (!(psm == T8 || psm == T8H || psm == T4 || psm == T4HL || psm == T4HH)) return -1;
+    const int ppsm = (psm == T4 || psm == T4HL || psm == T4HH) ? T4 : T8;
+    const int off = ppsm == T4 ? (int)((tex0 >> 56) & 31) * 16 : 0;
+    cnt_fu2[7]++;
+    if (ca_lver != gs_clut_ver || ca_ltexa != gs_regs.texa || ca_lpsm != ppsm || ca_loff != off) ca_find(ppsm, gs_regs.texa, off);
+    if (!ca_lok) return -1;
+    ca_used[ca_lrow] = 1;
+    *gen = (int)ca_rgen[ca_lrow];
+    return ca_lrow;
+}
+void ff12_gpu_fuse2(uint32_t prim, int ctxt, const E4RVtxF *v, int nv, uint64_t tex0b, int row1, int gen1, int row2, int gen2)
+{
+    if (ff12_gsp_skipped(prim, gs_regs.tex0[ctxt])) return;   /* (--gspskip) */
+    if (row1 < 0 || row2 < 0) {                    /* (never in the census: --gpureint entries from a target) */
+        if (cnt_fu2[2]++ < 8) LOG("MFUSE2 f%llu: a two-texture call without palette rows (%d %d): not drawn\n",
+                                  (unsigned long long)hle_frame, row1, row2);
+        return;
+    }
+    PK_SYNC();
+    FX_SYNC();
+    CH0_EV();
+    const int cap = (int)(BATCH_V * sizeof(VtxN) / sizeof(VtxF));
+    int ni = 0;
+    for (int i = 2; i < nv; i++) ni += (v[i].fl & 1) ? 0 : 3;
+    if (nv < 3 || !ni || nv > cap || ni > 3 * BATCH_V) return;
+    Key k;
+    key_cur(&k, prim, ctxt);
+    k.clut_ver = CA_MARK;                          /* (the palettes are the batch's own rows: CLUT loads leave it open) */
+    BeNative u;
+    memset(&u, 0, sizeof u);
+    const int zpsm = (int)((k.zbuf >> 24) & 15) | 0x30;
+    const int full = nnv + nv > cap || nni + ni > 3 * BATCH_V || nnfu >= FU_MAXC;
+    int go_on = !(nbv || !bkey_ok || nkind != 9 || !fu_two || !nnv || full || fu_tb != tex0b || fu_r1 != row1 ||
+                  fu_r2 != row2 || memcmp(&k, &bkey, sizeof k));
+    if (go_on && keynorm_on()) key_soft();
+    if (!go_on) {
+        fr_nat(&k, 1, full, 3);
+        ff12_gpu_flush();
+        fr_newkey();
+        bkey = k; bk_raw();
+        kc_eq = !memcmp(&kc, &bkey, sizeof kc);
+        bkey_ok = 1;
+        nun = u;
+        nkind = 9;
+        nnfu = 0;
+        fu_two = 1; fu_tb = tex0b; fu_r1 = row1; fu_r2 = row2;
+    } else cnt_fu2[5]++;
+    if (ca_rgen[row1] != (uint32_t)gen1 || ca_rgen[row2] != (uint32_t)gen2) cnt_fu2[3]++;   /* (must stay 0) */
+    ca_stamp[row1] = ca_stamp[row2] = ca_bser;     /* (the queued batch's rows: not replaced before it is drawn) */
+    const int32_t ox = (int32_t)(gs_regs.xyoffset[ctxt] & 0xFFFF), oy = (int32_t)((gs_regs.xyoffset[ctxt] >> 32) & 0xFFFF);
+    const float tw2 = (float)(1 << ((tex0b >> 26) & 15)), th2 = (float)(1 << ((tex0b >> 30) & 15));
+    VtxF *o = (VtxF *)(void *)nvb + nnv;
+    const int fst = (prim & 256) != 0;
+    for (int i = 0; i < nv; i++) {
+        const E4RVtxF *e = &v[i];
+        VtxF w;
+        w.x = (float)((int32_t)(e->xy & 0xFFFF) - ox) / 16.0f + (0.5f - 1.0f / 64.0f);   /* (as pk_vtx) */
+        w.y = (float)((int32_t)(e->xy >> 16) - oy) / 16.0f + (0.5f - 1.0f / 64.0f);
+        w.z = ff12_gpu_zf(e->z, zpsm);
+        memcpy(w.c, &e->rgba1, 4); memcpy(w.c2, &e->rgba2, 4);
+        w.s = e->s1; w.t = e->t1; w.q = e->q; w.s2 = e->s2; w.t2 = e->t2; w.pad[0] = tw2; w.pad[1] = th2;   /* (pad: texture 2's size) */
+        memcpy(&o[i], &w, sizeof w);               /* (batch memory: written once) */
+        if (prim & 16) {                           /* (texture 1's texels: pass 1's S T only) */
+            const float qq = fst ? 1.0f : e->q != 0.0f ? e->q : 1.0f;
+            const float sa = e->s1 / qq, ta = e->t1 / qq;
+            if (sa < ns0) ns0 = sa;
+            if (sa > ns1) ns1 = sa;
+            if (ta < nt0) nt0 = ta;
+            if (ta > nt1) nt1 = ta;
+        }
+    }
+    uint16_t *x = nib + nni;
+    for (int i = 2; i < nv; i++) {
+        if (v[i].fl & 1) continue;                 /* (ADC: no triangle) */
+        x[0] = (uint16_t)(nnv + i - 2); x[1] = (uint16_t)(nnv + i - 1); x[2] = (uint16_t)(nnv + i);
+        x += 3;
+    }
+    nnv += nv;
+    nni += ni;
+    fu_end[nnfu++] = nni;
+    cnt_fu[0]++; cnt_fu[2] += (uint64_t)nv; cnt_fu2[0]++;
+    stat_draws += (uint64_t)(ni / 3);
+    if (ff12_gsp_act) gsp_nat(prim, ctxt, (uint64_t)(ni / 3));
+    else if (ff12_gpdbg) gsp_bnote();
+    static uint64_t lf;
+    if (hle_frame >= lf + 300) {
+        lf = hle_frame;
+        LOG("MFUSE2 f%llu: two-texture calls %llu (joined %llu), batches %llu; no rows %llu, rows lost %llu, texture 2 missing %llu / not its size %llu; lookups %llu\n",
+            (unsigned long long)hle_frame, (unsigned long long)cnt_fu2[0], (unsigned long long)cnt_fu2[5],
+            (unsigned long long)cnt_fu2[1], (unsigned long long)cnt_fu2[2], (unsigned long long)cnt_fu2[3],
+            (unsigned long long)cnt_fu2[4], (unsigned long long)cnt_fu2[6], (unsigned long long)cnt_fu2[7]);
+    }
+}
+
 /* B2 (ff12_b2.h): a batch of render mode 1's calls made on the VIF1 side - the key from its register shadow, the
    uniforms, vertices, indices, extents and soft boundaries ff12_gpu_native_tris would have made - drawn now, after the
    GS model's queued batch (one submission order). The key's CLUT version is the GS model's now: nothing between the
@@ -14021,7 +14253,7 @@ static int b2_fast(int why)
 {
     static int on = -1;
     if (on < 0) { const char *e = getenv("FF12_B2FAST"); on = !(e && *e == '0'); }
-    if (!on || !nnv || nbv || nkind == 6 || nkind == 7 || nkind == 8) return 0;   /* (--wgpu: a water batch takes the full flush) */
+    if (!on || !nnv || nbv || nkind == 6 || nkind == 7 || nkind == 8 || nkind == 9) return 0;   /* (--wgpu: a water batch takes the full flush) */
     B2C *c = &b2c;
     k4c_chk = NULL;
     if (nkind == 4 && charrec_on()) {              /* --charrec: the kept kind-4 state with this key */

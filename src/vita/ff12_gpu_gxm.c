@@ -615,6 +615,7 @@ typedef struct {
     const SceGxmProgramParameter *dof;             /* (--dofrt 2's u_dof[9]) */
     int s_tex, s_pal, s_pidx, s_prt;               /* sampler resource indices (-1: unused) */
     int s_tx[3];                                   /* (--tfrows: u_tex1..3, the P8 views of rows 2..4) */
+    int s_texb;                                    /* (--mflush 128: u_texb, pass 2's texture) */
     int fast;                                      /* --gxmcache 1: the uniforms written directly (offsets checked) */
     int16_t o_tsize, o_toff, o_mode, o_clamp, o_atest, o_afix, o_palon, o_sc, o_fogc;   /* their offsets (floats; -1: unused) */
 } Fs;
@@ -683,6 +684,16 @@ static SceGxmVertexProgram *vprog_s7;
 static const SceGxmProgramParameter *ps7_q[9];     /* u_scale, u_m0-3, u_cs, u_par, u_box, u_xf */
 static int16_t vo_s7[9];
 static int vfast_s7;
+static SceGxmProgram *vsfu_prog;                   /* --mflush 16 (lane MFUSE): vs_fuse (NULL: none) */
+static SceGxmVertexProgram *vprog_fu;
+static const SceGxmProgramParameter *pfu_scale;
+static int16_t vo_fu;
+static int vfast_fu;
+static int dr_fu;                                  /* draw_any's batch is a kind-9 one (be_draw_fuse; 2: be_draw_fuse2) */
+static const BeFu2 *dr_fu2;                        /* (be_draw_fuse2: pass 2's texture, both rows) */
+static SceGxmTexture fu2_txb;                      /* (its P8 view, as drawn) */
+static uint64_t cnt_fu2_draws, cnt_fu2_odd;
+static uint64_t cnt_fu_draws, cnt_fu_odd;
 static const BeS7Sub *dr_s7, *dr_s7sub;            /* (--sv7) draw_any's sub-draws; the one whose uniforms are written */
 static int dr_ns7;
 extern int ff12_sv7;                               /* (ff12_nfx.c: --sv7) */
@@ -728,13 +739,14 @@ typedef struct {
     const BeWater *w;
     const BeWaterSub *ws;
     const BeS7Sub *s7;
-    int ch, cmix, nsub, lit, i32, vp1, nws, ns7;
+    int ch, cmix, nsub, lit, i32, vp1, nws, ns7, fu;
 } DrSave;
 static void dr_save(DrSave *s)
 {
     s->u2 = du2; s->subs = dr_subs; s->sub = dr_sub; s->l0 = dr_l0; s->lk = dr_lk; s->w = dr_w; dr_w = NULL;
     s->ws = dr_ws; s->nws = dr_nws; dr_ws = dr_wsub = NULL; dr_nws = 0;
     s->s7 = dr_s7; s->ns7 = dr_ns7; dr_s7 = dr_s7sub = NULL; dr_ns7 = 0;
+    s->fu = dr_fu; dr_fu = 0;
     s->ch = dr_char; s->cmix = dr_cmix; s->nsub = dr_nsub; s->lit = dr_lit; s->i32 = dr_i32; s->vp1 = dr_vp1;
     du2 = NULL; dr_subs = dr_sub = NULL; dr_l0 = dr_lk = NULL;
     dr_char = dr_cmix = dr_nsub = dr_lit = dr_i32 = dr_vp1 = 0;
@@ -743,6 +755,7 @@ static void dr_restore(const DrSave *s)
 {
     du2 = s->u2; dr_subs = s->subs; dr_sub = s->sub; dr_l0 = s->l0; dr_lk = s->lk; dr_w = s->w; dr_ws = s->ws; dr_nws = s->nws;
     dr_s7 = s->s7; dr_ns7 = s->ns7;
+    dr_fu = s->fu;
     dr_char = s->ch; dr_cmix = s->cmix; dr_nsub = s->nsub; dr_lit = s->lit; dr_i32 = s->i32; dr_vp1 = s->vp1;
 }
 static unsigned cnt_du2_lost;                      /* (never: draw_any_ with dr_char set and du2 NULL - the guard below) */
@@ -873,6 +886,23 @@ static uint64_t cnt_tvm[2];
                                                       floor; up to ~1-2 levels off the GS's floors), the store saturating (no clamp); the
                                                       alpha exact (its floors kept) */
 extern int ff12_ustq;
+/* --mflush 16 (lane MFUSE): a kind-9 batch's fused program - the texture block made twice (pass 1's colour and S T,
+   pass 2's v_co2 / v_st2 with the same Q), out Cs1 * As1 + Cs2 * As2 with alpha As1 (blend ONE / ONE_MINUS_SRC_ALPHA:
+   the GS's d (1 - As1) + Cs1 As1 + Cs2 As2 without pass 1's 8-bit rounding); each As as the UCHAR4 output register
+   would hold min(A / 128, 1) */
+#define V_FUSE (1ull << 56)
+/* --mflush 128 (lane MFUSE2): with V_FUSE, pass 2's block samples its own texture u_texb (a P8 view of its palette row,
+   the whole texture: its size in v_st2.zw, no offset), and pass 1's texture is a P8 view of its row (no palette lookup) */
+#define V_FUSE2 (1ull << 57)
+/* --mflush 512 (lane MFUSE2): after a fused batch, the same triangles again with only the alpha channel written, no blend:
+   alpha = pass 2's As2 (the GS leaves As2 - FB_ONLY writes RGBA - where the fused draw left As1) */
+#define V_FUA (1ull << 58)
+static int dr_fua;
+/* --mflush 1024 (DEBUG, lane MFUSE2): a two-texture batch drawn as each call's two passes (pass 1's term with blend
+   SRC_ALPHA / ONE_MINUS_SRC_ALPHA, then pass 2's with SRC_ALPHA / ONE), through the same fused programs: bisects the
+   fused draw's look (the single-draw blend vs the textures / palettes / plumbing) */
+#define V_FUP(x) ((uint64_t)(x) << 59)
+static int dr_fup;
 #define V_TMIN (1ull << 52)                        /* --fsdiag 131072 / 262144 (BSHADE DEBUG): the texel straight out, no function / clamp maths */
 int ff12_fsdiag;
 static uint64_t cnt_fog_lost;
@@ -1200,10 +1230,45 @@ static uint64_t variant_of(const BeDraw *d, const float *atest, int op, int cmas
         if ((v & V_TEX) && (((ff12_fsdiag & 131072) && (v & V_FLH)) || (ff12_fsdiag & 262144))) v |= V_TMIN;   /* (131072: sampler-bilinear draws; 262144: every textured one) */
         if (c & ff12_fsdiag & 0x1fff8) return V_MIN;
     }
+    if (dr_fu == 2) v = (v & ~(uint64_t)(V_LENV | V_BSF | V_PAL | V_ATL | V_GPAL | V_P8M(3))) | V_FUSE | V_FUSE2;   /* (--mflush 128) */
+    if (dr_fu && dr_fua) v |= V_FUA;               /* (--mflush 512: the alpha pass) */
+    if (dr_fu && dr_fup) v |= V_FUP((uint64_t)dr_fup);   /* (--mflush 1024) */
+    else if (dr_fu) v = (v & ~(uint64_t)(V_LENV | V_BSF)) | V_FUSE;   /* (--mflush 16: the exact combine, twice) */
     return v;
 }
 
 static void cat(char **o, const char *s) { size_t n = strlen(s); memcpy(*o, s, n); *o += n; **o = 0; }
+/* --mflush 16: the text made since b0 (the colour and texture block: c from v_col and v_stq) made into two scoped blocks -
+   c1 from v_col / v_stq.xy, c2 from v_co2 / v_st2.xy (Q: v_stq.z for both) - then c = c1 for what follows */
+static void fu_sub(char **o, const char *src, const char *const *from, const char *const *to, int n)
+{
+    for (const char *p = src; *p;) {
+        int k = 0;
+        while (k < n && strncmp(p, from[k], strlen(from[k]))) k++;
+        if (k < n) { cat(o, to[k]); p += strlen(from[k]); }
+        else { **o = *p++; (*o)++; **o = 0; }
+    }
+}
+static void fu_twice(char *b0, char **o, int two)
+{
+    static char blk[8192];
+    size_t n = (size_t)(*o - b0);
+    if (n >= sizeof blk) n = sizeof blk - 1;
+    memcpy(blk, b0, n); blk[n] = 0;
+    *o = b0; **o = 0;
+    cat(o, "  float4 c1, c2;\n  {\n");
+    cat(o, blk);
+    cat(o, "  c1 = c;\n  }\n  {\n");
+    /* (--mflush 128: pass 2's texture - u_texb, whole, its size in v_st2.zw: no offset; longest names first) */
+    static const char *const f1[2] = {"v_col", "v_stq.xy"}, *const t1[2] = {"v_co2", "v_st2.xy"};
+    static const char *const f2[8] = {"v_col", "v_stq.xy", "u_tex,", "u_tsize.xy", "u_tsize.zw", "u_tsize.x", "u_tsize.y",
+                                      "u_toff.xy"};
+    static const char *const t2[8] = {"v_co2", "v_st2.xy", "u_texb,", "v_st2.zw", "v_st2.zw", "v_st2.z", "v_st2.w",
+                                      "float2(0.0, 0.0)"};
+    if (two) fu_sub(o, blk, f2, t2, 8);
+    else fu_sub(o, blk, f1, t1, 2);
+    cat(o, "  c2 = c;\n  }\n  float4 c = c1;\n");
+}
 static void variant_src(char *buf, uint64_t v)
 {
     char *o = buf;
@@ -1226,6 +1291,7 @@ static void variant_src(char *buf, uint64_t v)
     cat(&o, "float wrapc(float x, float n) { return x - n * floor(x / n); }\n");
     cat(&o, rd ? "__nativecolor __regformat unsigned char4 main(" : "float4 main(");
     cat(&o, "float4 v_col : TEXCOORD0, float3 v_stq : TEXCOORD1, float3 v_pix : TEXCOORD2,\n");
+    if (v & V_FUSE) cat(&o, "            float4 v_co2 : TEXCOORD3, float4 v_st2 : TEXCOORD4,\n");   /* (--mflush 16) */
     if (v & V_FOGV) cat(&o, "            float v_fog : TEXCOORD5,\n");   /* (--fog: the native vertex shader's) */
     if (v & V_RV) cat(&o, "            float4 v_rc : TEXCOORD3,\n");
     if ((v & V_RV) && (v & V_ATL)) cat(&o, "            float4 v_pr : TEXCOORD4,\n");   /* (--glyphbatch 2) */
@@ -1237,6 +1303,7 @@ static void variant_src(char *buf, uint64_t v)
                        : "            uniform sampler2D u_tex, uniform float4 u_tsize, uniform float4 u_toff, uniform float4 u_clamp,\n");
     cat(&o, "            uniform float4 u_atest, uniform float u_afix, uniform sampler2D u_pal, uniform float4 u_sc");
     if (v & V_FOG) cat(&o, ", uniform float4 u_fogc");
+    if (v & V_FUSE2) cat(&o, ", uniform sampler2D u_texb");   /* (--mflush 128) */
     if (p8m >= 1) cat(&o, ", uniform sampler2D u_tex1");
     if (p8m >= 2) cat(&o, ", uniform sampler2D u_tex2");
     if (p8m >= 3) cat(&o, ", uniform sampler2D u_tex3");
@@ -1248,6 +1315,7 @@ static void variant_src(char *buf, uint64_t v)
     else if (v & V_SC)
         cat(&o, "  { float2 p = floor(v_pix.xy / v_pix.z); if (p.x < u_sc.x || p.y < u_sc.y || p.x >= u_sc.z || p.y >= u_sc.w) discard; }\n");
     if (date) cat(&o, date == 1 ? "  if (float4(dst).a > 254.5) discard;\n" : "  if (float4(dst).a < 254.5) discard;\n");
+    char *fu_b0 = o;                               /* (--mflush 16: the texture block, made twice below) */
     cat(&o, ((v & V_LENV) && (ff12_ustq & 16)) ? "  float4 c = float4(v_col.rgb, floor(v_col.a));\n"   /* (--ustq +16: the lean combine's
                                                       colour unfloored) */
                                                : "  float4 c = floor(v_col);\n");
@@ -1342,6 +1410,7 @@ static void variant_src(char *buf, uint64_t v)
         }
     }
     }
+    if (v & V_FUSE) fu_twice(fu_b0, &o, (v & V_FUSE2) != 0);
     if (v & V_FOGV) cat(&o, FS_FOG_CG("floor(v_fog / v_pix.z)"));   /* (--fog) */
     else if (v & V_FOG) cat(&o, FS_FOG_CG("u_fogc.w"));
     if (v & V_ATE) {                               /* pass when ok; the second pass (AINV) draws those that fail */
@@ -1366,6 +1435,17 @@ static void variant_src(char *buf, uint64_t v)
     else if (af == 2) cat(&o, "  c.a = u_afix;\n");
     else if (af == 3) cat(&o, "  c.b = c.r; c.a = c.g;\n");
     if (v & V_PINK) cat(&o, "  c.rgb = c.rgb * 0.35 + float3(255.0, 0.0, 255.0) * 0.65;\n");   /* --pinkfb */
+    if (!rd && (v & V_FUSE)) {                     /* (--mflush 16: both passes' terms, pass 1's alpha for the blend) */
+        cat(&o, "  float a1 = floor(min(c1.a / 128.0, 1.0) * 255.0 + 0.5) / 255.0;\n"
+                "  float a2 = floor(min(c2.a / 128.0, 1.0) * 255.0 + 0.5) / 255.0;\n"
+                "  return float4((c1.rgb * a1 + c2.rgb * a2) / 255.0, a1);\n}\n");
+        if (v & V_FUA) { char *e = strstr(buf, "  return float4((c1.rgb"); if (e) strcpy(e, "  return float4(0.0, 0.0, 0.0, a2);\n}\n"); }
+        else if ((v >> 59) & 3) {
+            char *e = strstr(buf, "  return float4((c1.rgb");
+            if (e) strcpy(e, ((v >> 59) & 3) == 1 ? "  return float4(c1.rgb / 255.0, a1);\n}\n" : "  return float4(c2.rgb / 255.0, a2);\n}\n");
+        }
+        return;
+    }
     if (!rd) {
         cat(&o, (v & V_LENV) ? "  return float4((c.rgb - 0.49) / 255.0, min(c.a / 128.0, 1.0));\n}\n"
                              : "  return float4(c.rgb / 255.0, min(c.a / 128.0, 1.0));\n}\n");
@@ -1538,6 +1618,8 @@ static void fs_params(Fs *f, const SceGxmProgram *p)
     const SceGxmProgramParameter *pi = param_opt(p, "u_pidx"), *pr = param_opt(p, "u_prt");
     f->s_pidx = pi ? (int)sceGxmProgramParameterGetResourceIndex(pi) : -1;
     f->s_prt = pr ? (int)sceGxmProgramParameterGetResourceIndex(pr) : -1;
+    {   const SceGxmProgramParameter *pb = param_opt(p, "u_texb");   /* (--mflush 128) */
+        f->s_texb = pb ? (int)sceGxmProgramParameterGetResourceIndex(pb) : -1; }
     for (int i = 0; i < 3; i++) {                  /* --tfrows */
         static const char *const nm[3] = {"u_tex1", "u_tex2", "u_tex3"};
         const SceGxmProgramParameter *px = param_opt(p, nm[i]);
@@ -1890,7 +1972,7 @@ static int pt_lean(const BeDraw *d, SceGxmTexture *txr, int *tcc)
 /* op: a one-pass variant (its own blend and colour mask: none here) */
 static SceGxmFragmentProgram *fprog(const BeDraw *d, int cmask, const Fs *f, int native, int op)
 {
-    uint64_t nk = native == 9 ? 1ull << 56 : native == 8 ? 1ull << 57 : native == 7 ? 1ull << 58 : native == 6 ? 1ull << 59 : native == 5 ? 1ull << 60 : (uint64_t)(native & 1) << 63 | (uint64_t)(native >> 1) << 61;
+    uint64_t nk = native == 17 ? 1ull << 52 : native == 9 ? 1ull << 56 : native == 8 ? 1ull << 57 : native == 7 ? 1ull << 58 : native == 6 ? 1ull << 59 : native == 5 ? 1ull << 60 : (uint64_t)(native & 1) << 63 | (uint64_t)(native >> 1) << 61;
     uint64_t key = op ? (uint64_t)1 << 62 | (uint64_t)(uintptr_t)f << 16 | nk :
                    (uint64_t)(d->blend ? 1 | d->beq << 1 | d->bsrc << 2 | d->bdst << 5 : 0) | (uint64_t)cmask << 8 |
                    (uint64_t)(uintptr_t)f << 16 | nk;
@@ -1916,7 +1998,7 @@ static SceGxmFragmentProgram *fprog(const BeDraw *d, int cmask, const Fs *f, int
     SceGxmFragmentProgram *fp = NULL;
     int e = sceGxmShaderPatcherCreateFragmentProgram(hle_gxm_patcher, f->id, SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4,
                                                      s_ms ? ms_mode() : SCE_GXM_MULTISAMPLE_NONE, op ? NULL : &bl,
-                                                     native == 9 ? vsf_prog : native == 8 ? vsc_progs[1] : native == 7 ? vsra_prog : native == 6 ? vsc_prog : native == 5 ? vsa_prog : native == 3 ? vsr_prog :
+                                                     native == 17 ? vsfu_prog : native == 9 ? vsf_prog : native == 8 ? vsc_progs[1] : native == 7 ? vsra_prog : native == 6 ? vsc_prog : native == 5 ? vsa_prog : native == 3 ? vsr_prog :
                                                      native == 2 ? vsn2_prog : native ? vsn_prog : vs_prog, &fp);
     if (e < 0 || !fp) {   /* loud: the draws of this key are lost (the patcher's heaps full: hle_gxm_patcher_usage) */
         nfp_fail++;
@@ -2183,6 +2265,47 @@ int be_init(void)
         }
         LOG("GPU: SV7 strip vertices vertex shader (--sv7 1) %s\n", vprog_s7 ? "ready" : "NOT available (the program)");
     }
+    {   extern int ff12_mflush;
+    if (ff12_mflush & 16) {                        /* --mflush 16 (lane MFUSE): optional (without it b78e's two passes stay) */
+        {   /* (--gscol: both colours + 1/32, as every GS vertex program - without it bytes 128 floor to 127 in the
+               fragment: both passes' texels and alphas a level dark, the burst ~3 levels darker over many layers) */
+            static char fsrc[2048];
+            const char *src = vs_fuse_gxm;
+            if (ff12_gscol && strlen(vs_fuse_gxm) + 64 < sizeof fsrc) {
+                char *o = fsrc;
+                for (const char *q = vs_fuse_gxm; *q;) {
+                    if (!strncmp(q, "a_col * 255.0;", 14)) { strcpy(o, "a_col * 255.0 + 1.0 / 32.0;"); o += strlen(o); q += 14; }
+                    else if (!strncmp(q, "a_col2 * 255.0;", 15)) { strcpy(o, "a_col2 * 255.0 + 1.0 / 32.0;"); o += strlen(o); q += 15; }
+                    else *o++ = *q++;
+                }
+                *o = 0;
+                src = fsrc;
+            }
+            vsfu_prog = hle_gxm_compile(src, 0, "b78e fused passes MFUSE");
+        }
+        SceGxmShaderPatcherId vfu_id = vsfu_prog ? hle_gxm_register(vsfu_prog) : 0;
+        if (vfu_id) {
+            SceGxmVertexAttribute af[5];
+            memset(af, 0, sizeof af);
+            const char *nn[5] = {"a_pos", "a_col", "a_stq", "a_col2", "a_st2"};
+            const uint16_t foff[5] = {0, 12, 16, 28, 32};
+            const uint8_t ffmt[5] = {SCE_GXM_ATTRIBUTE_FORMAT_F32, SCE_GXM_ATTRIBUTE_FORMAT_U8N, SCE_GXM_ATTRIBUTE_FORMAT_F32,
+                                     SCE_GXM_ATTRIBUTE_FORMAT_U8N, SCE_GXM_ATTRIBUTE_FORMAT_F32};
+            const uint8_t fcnt[5] = {3, 4, 3, 4, 4};   /* (a_st2: S2 T2 and VtxF.pad) */
+            int ok = 1;
+            for (int i = 0; i < 5; i++) {
+                const SceGxmProgramParameter *q = sceGxmProgramFindParameterByName(vsfu_prog, nn[i]);
+                if (!q) { ok = 0; break; }
+                af[i].offset = foff[i]; af[i].format = ffmt[i]; af[i].componentCount = fcnt[i];
+                af[i].regIndex = (uint16_t)sceGxmProgramParameterGetResourceIndex(q);
+            }
+            SceGxmVertexStream fst = {sizeof(VtxF), SCE_GXM_INDEX_SOURCE_INDEX_16BIT};
+            if (!ok || sceGxmShaderPatcherCreateVertexProgram(hle_gxm_patcher, vfu_id, af, 5, &fst, 1, &vprog_fu) < 0) vprog_fu = NULL;
+            pfu_scale = vprog_fu ? sceGxmProgramFindParameterByName(vsfu_prog, "u_scale") : NULL;
+            if (!pfu_scale) vprog_fu = NULL;
+        }
+        LOG("GPU: MFUSE fused b78e vertex shader (--mflush 16) %s\n", vprog_fu ? "ready" : "NOT available (two passes)");
+    } }
     vsn2_prog = hle_gxm_compile(vs_native2_gxm, 0, "render mode 2");   /* optional, as the native one */
     SceGxmShaderPatcherId vsn2_id = vsn2_prog ? hle_gxm_register(vsn2_prog) : 0;
     if (vsn2_id) {
@@ -2401,6 +2524,10 @@ int be_init(void)
         vo_w2[11] = (int16_t)uf_off_arr(vsw2_prog, pw2_q[11], 4 * BE_WG_MAX);
         vfast_w2 &= vo_w2[11] >= 0;
         LOG("GPU: water surface W2 uniforms by offset %s\n", vfast_w2 ? "yes" : "no (by name)");
+    }
+    if (vprog_fu) {                                /* --mflush 16 */
+        vo_fu = (int16_t)uf_off(vsfu_prog, pfu_scale, 2);
+        vfast_fu = vo_fu >= 0;
     }
     if (vprog_s7) {                                /* --sv7 1 */
         vfast_s7 = 1;
@@ -4261,7 +4388,8 @@ static void set_uniforms_fast(const BeDraw *d, const float *atest, const Fs *f, 
     if (bv) { cnt_b2b[5]++; bu_v.vb = vb; bu_v.vp = vp_cur; bu_v.sc[0] = sc[0]; bu_v.sc[1] = sc[1]; bu_v.isu = u != NULL;
               if (u) bu_v.u = *u; bu_v.seq = bu_vseq; bu_v.ok = 1; }
     else if (b2b_uni & 1) bu_v.ok = 0;
-    if (dr_s7sub && u) s7_uw(vb, sc, u);           /* (--sv7) */
+    if (dr_fu && u) UW(vb, vo_fu, sc, 2);          /* (--mflush 16) */
+    else if (dr_s7sub && u) s7_uw(vb, sc, u);      /* (--sv7) */
     else if (dr_w && u) wat_uw(vb, sc, u);         /* (--wgpu) */
     else if (dr_lit && u) lit_uw(vb, sc, u);       /* (--envgpu) */
     else if (dr_char) {                            /* --cchar: the batch's mode-2 uniforms, the sub-draw's skin, palette */
@@ -4332,13 +4460,14 @@ vdone:
 }
 static void set_uniforms(const BeDraw *d, const float *atest, const Fs *f, const BeNative *u)
 {
-    if (ff12_gpu_gxmcache && f->fast && (dr_s7sub ? vfast_s7 : dr_w ? (dr_wsub ? vfast_w2 : vfast_w) : dr_lit ? vfast_l : vfast[dr_char ? (dr_char == 2 ? 7 : 5) : du2 ? 2 : u ? 1 : dr_ra ? 6 : dr_rv ? 3 : dr_atl ? 4 : dr_gf ? 8 : 0])) { uf_fast++; set_uniforms_fast(d, atest, f, u); return; }
+    if (ff12_gpu_gxmcache && f->fast && (dr_fu && u ? vfast_fu : dr_s7sub ? vfast_s7 : dr_w ? (dr_wsub ? vfast_w2 : vfast_w) : dr_lit ? vfast_l : vfast[dr_char ? (dr_char == 2 ? 7 : 5) : du2 ? 2 : u ? 1 : dr_ra ? 6 : dr_rv ? 3 : dr_atl ? 4 : dr_gf ? 8 : 0])) { uf_fast++; set_uniforms_fast(d, atest, f, u); return; }
     uf_slow++;
     void *vb, *fb;
     sceGxmReserveVertexDefaultUniformBuffer(CTX, &vb);
     bu_vseq++; bu_v.ok = bu_f.ok = 0;
     float sc[2] = {2.0f / (float)d->rt->w, 2.0f / (float)d->rt->h};
-    if (dr_s7sub && u) s7_us(vb, sc, u);           /* (--sv7) */
+    if (dr_fu && u) sceGxmSetUniformDataF(vb, pfu_scale, 0, 2, sc);   /* (--mflush 16) */
+    else if (dr_s7sub && u) s7_us(vb, sc, u);      /* (--sv7) */
     else if (dr_w && u) wat_us(vb, sc, u);         /* (--wgpu) */
     else if (dr_lit && u) lit_us(vb, sc, u);       /* (--envgpu) */
     else if (dr_char) {                            /* --cchar */
@@ -4558,6 +4687,7 @@ static void gpal_bind(const BeDraw *d, const Fs *f)
     if (f->s_prt >= 0 && f->s_prt < 2) gc.txv[f->s_prt] = 0;
     for (int i = 0; i < 3; i++)                    /* --tfrows: the other rows' P8 views */
         if (f->s_tx[i] >= 0) gc_tex((unsigned)f->s_tx[i], i + 1 < p8m_n ? &p8m_tx[i + 1] : &dummy_tex);
+    if (f->s_texb >= 0) gc_tex((unsigned)f->s_texb, dr_fu == 2 ? &fu2_txb : &dummy_tex);   /* (--mflush 128) */
 }
 /* the env census (BeDraw.env: --cenv's batches as drawn), since the last stats: draws, indices; the scissor test in the
    shader (a discard), the alpha test (a discard), two passes, one pass (reading the target), blending, depth writes,
@@ -6269,11 +6399,11 @@ static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint1
     dr_atl = !du2 && !u && !dr_rv && d->atl && vprog_a;   /* (--clutatlas: only when be_atl_ok said so) */
     dr_ra = dr_rv && d->atl && vprog_ra;           /* (--glyphbatch 2: only when be_rvatl_ok said so) */
     dr_gf = !du2 && !u && !dr_rv && !dr_atl && d->fog == 3 && vprog_gf;   /* (--fog 3) */
-    int native = dr_char ? (dr_char == 2 ? 8 : 6) : du2 ? 2 : u ? 1 : dr_ra ? 7 : dr_rv ? 3 : dr_atl ? 5 : dr_gf ? 9 : 0;
+    int native = dr_char ? (dr_char == 2 ? 8 : 6) : du2 ? 2 : dr_fu && u ? 17 : u ? 1 : dr_ra ? 7 : dr_rv ? 3 : dr_atl ? 5 : dr_gf ? 9 : 0;
     int vpc = dr_s7 && native == 1 ? 15 : dr_w && dr_ws && native == 1 ? 14 : dr_w && native == 1 ? 13 : dr_lit && native == 1 ? 10 : native == 1 && dr_i32 ? 4 : native;   /* (10: --envgpu's lit program) */  /* (4: u32 indices, the native program indexed by 32 bits; 6: characters,
                                                       also u32) */
     if (vp_cur != vpc) {
-        sceGxmSetVertexProgram(CTX, vpc == 15 ? vprog_s7 : vpc == 14 ? vprog_w2 : vpc == 13 ? vprog_w : vpc == 10 ? vprog_nl : vpc == 9 ? vprog_gf : vpc == 8 ? vprog_cs[1] : vpc == 7 ? vprog_ra : vpc == 6 ? vprog_c : vpc == 4 ? vprog_n32 : native == 5 ? vprog_a : native == 3 ? vprog_r :
+        sceGxmSetVertexProgram(CTX, vpc == 17 ? vprog_fu : vpc == 15 ? vprog_s7 : vpc == 14 ? vprog_w2 : vpc == 13 ? vprog_w : vpc == 10 ? vprog_nl : vpc == 9 ? vprog_gf : vpc == 8 ? vprog_cs[1] : vpc == 7 ? vprog_ra : vpc == 6 ? vprog_c : vpc == 4 ? vprog_n32 : native == 5 ? vprog_a : native == 3 ? vprog_r :
                                native == 2 ? vprog_n2 : native ? vprog_n : vprog);
         vp_cur = vpc; gc.fp = NULL;
         if (__builtin_expect(fsc_on, 0)) fsc_vp_set++;
@@ -6298,6 +6428,11 @@ static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint1
             cnt_hrep++;
         }
         d->tex->use = d->tex->puse = ep_cur; arena_use(d->tex->mem);
+        if (dr_fu == 2 && dr_fu2 && d->pal && d->pal->mem && d->tex->fmt == BE_L8) {   /* (--mflush 128: a P8 view of row 1) */
+            if (tx != &txr) { txr = *tx; tx = &txr; }
+            sceGxmTextureSetFormat(&txr, SCE_GXM_TEXTURE_FORMAT_P8_ABGR);
+            sceGxmTextureSetPalette(&txr, (const uint8_t *)d->pal->mem + (size_t)dr_fu2->row1 * 1024u);
+        }
     }
     r->use = ep_cur;
     r->gq_ep = sc_epoch;                           /* (--gp4) */
@@ -6453,6 +6588,26 @@ static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint1
             if (tvm_slot >= 0) { tvm[tvm_slot].out = txr; tvm[tvm_slot].fk = tvm_fk; }   /* (--tvmemo: kept for the next) */
         }
     tvm_done:;
+    }
+    if (dr_fu == 2 && dr_fu2 && dr_fu2->tex2 && d->pal && d->pal->mem) {   /* (--mflush 128: pass 2's texture, a P8 view of row 2,
+                                                      sampled as texture 1 is: its filter and REPEAT axes) */
+        BeTex *t2 = dr_fu2->tex2;
+        fu2_txb = t2->tex;
+        if (t2->fmt == BE_L8) {
+            sceGxmTextureSetFormat(&fu2_txb, SCE_GXM_TEXTURE_FORMAT_P8_ABGR);
+            sceGxmTextureSetPalette(&fu2_txb, (const uint8_t *)d->pal->mem + (size_t)dr_fu2->row2 * 1024u);
+        } else cnt_fu2_odd++;
+        int p8x, flx = tf_mode(d, &p8x);
+        if (flx == 1) {
+            sceGxmTextureSetMinFilter(&fu2_txb, SCE_GXM_TEXTURE_FILTER_LINEAR);
+            sceGxmTextureSetMagFilter(&fu2_txb, SCE_GXM_TEXTURE_FILTER_LINEAR);
+            const int m = (int)d->mode[3];
+            if ((m & 3) == 0 || ((m >> 2) & 3) == 0) {
+                sceGxmTextureSetUAddrMode(&fu2_txb, SCE_GXM_TEXTURE_ADDR_REPEAT);
+                sceGxmTextureSetVAddrMode(&fu2_txb, SCE_GXM_TEXTURE_ADDR_REPEAT);
+            }
+        }
+        t2->use = t2->puse = ep_cur; arena_use(t2->mem);
     }
     ff12_bt_mark(BT_D_TXS);
     SceGxmFragmentProgram *ptfp = NULL;            /* (--ptlayer 1: the lean program; NULL: drawn as before) */
@@ -7345,6 +7500,102 @@ void be_draw_strip7(const BeDraw *d, const BeNative *u, const void *v, int nv, c
     wr_n = 1;
     cnt_s7_draws++; cnt_s7_subs += (uint64_t)ns;
     if ((cnt_s7_draws & 4095) == 1) LOG("SV7: batches %llu, sub-draws %llu\n", (unsigned long long)cnt_s7_draws, (unsigned long long)cnt_s7_subs);
+}
+
+/* --mflush 16: a kind-9 batch (ff12_gpu.c ff12_gpu_fuse): b78e's calls with both passes a vertex (VtxF, in be_batch_mem's
+   room or copied), one draw with vs_fuse and the fused fragment variant (cend / nc: the host twin's) */
+int be_fuse_ok(void) { return vprog_fu != NULL; }
+void be_draw_fuse(const BeDraw *d, const BeNative *u, const VtxF *v, int nv, const uint16_t *idx, int ni, const int *cend, int nc)
+{
+    (void)cend; (void)nc;
+    if (!vprog_fu || nv <= 0 || ni <= 0 || !u || !idx) return;
+    if (d->rv || d->atl || d->fog || d->date || d->shuf || d->dof || d->nprow) {   /* (states the fused program does not take) */
+        if (cnt_fu_odd++ < 8) LOG("MFUSE: a fused batch with rv %d atl %d fog %d date %d nprow %d (drawn as it comes)\n", d->rv,
+                                  d->atl, d->fog, d->date, d->nprow);
+    }
+    const size_t vb = (size_t)nv * sizeof(VtxF);
+    int placed = 0;
+    if (bm_room && (const uint8_t *)v == bm_room && vb <= bm_size) {   /* (be_batch_mem's room: kept, no copy) */
+        ring_v.top = (size_t)(bm_room - arena) + ALIGN(vb, 16);
+        chunk_ep[ring_v.cur] = ep_cur;
+        bm_room = NULL;
+        bm_size = 0;
+        cnt_bm++;
+        placed = 1;
+    } else cnt_bm_copy++;
+    dr_fu = 1;
+    draw_any(d, v, vb, idx, ni, u, placed);
+    {   extern int ff12_mflush;
+    if (ff12_mflush & 512) {                       /* (--mflush 512: the alpha pass) */
+        BeDraw da = *d;
+        da.blend = 0; da.cmask = 8;
+        dr_fua = 1;
+        draw_any(&da, v, vb, idx, ni, u, placed);
+        dr_fua = 0;
+    } }
+    dr_fu = 0;
+    cnt_fu_draws++;
+    if ((cnt_fu_draws & 4095) == 1) LOG("MFUSE: fused batches drawn %llu\n", (unsigned long long)cnt_fu_draws);
+}
+
+/* --mflush 128 (lane MFUSE2): a two-texture kind-9 batch - as be_draw_fuse, with pass 1's texture a P8 view of row 1 and
+   pass 2's (f2->tex2, whole) a P8 view of row 2 of the palette atlas d->pal (V_FUSE2: no palette lookup in the shader) */
+int be_fuse2_ok(void) { return vprog_fu != NULL; }
+int be_tex_dims_ok(const BeTex *t, int w, int h) { return t && t->w == w && t->h == h; }
+void be_draw_fuse2(const BeDraw *d, const BeNative *u, const VtxF *v, int nv, const uint16_t *idx, int ni, const int *cend,
+                   int nc, const BeFu2 *f2)
+{
+    if (!vprog_fu || nv <= 0 || ni <= 0 || !u || !idx || !f2 || !f2->tex2 || !d->pal || !d->pal->mem) return;
+    if (((uintptr_t)d->pal->mem & (SCE_GXM_PALETTE_ALIGNMENT - 1)) || !d->tex || d->tex->fmt != BE_L8 || d->tex_rt || d->rv ||
+        d->fog || d->date || d->shuf || d->dof) {   /* (states the program does not take) */
+        if (cnt_fu2_odd++ < 8) LOG("MFUSE2: a two-texture batch with tex %p fmt %d rt %p rv %d fog %d date %d (not drawn)\n",
+                                   (void *)d->tex, d->tex ? d->tex->fmt : -1, (void *)d->tex_rt, d->rv, d->fog, d->date);
+        return;
+    }
+    BeDraw dd = *d;
+    dd.palon = 0.0f; dd.atl = 0; dd.prow = 0; dd.nprow = 0;   /* (the palettes are the P8 views') */
+    const size_t vb = (size_t)nv * sizeof(VtxF);
+    int placed = 0;
+    if (bm_room && (const uint8_t *)v == bm_room && vb <= bm_size) {   /* (be_batch_mem's room: kept, no copy) */
+        ring_v.top = (size_t)(bm_room - arena) + ALIGN(vb, 16);
+        chunk_ep[ring_v.cur] = ep_cur;
+        bm_room = NULL;
+        bm_size = 0;
+        cnt_bm++;
+        placed = 1;
+    } else cnt_bm_copy++;
+    dr_fu = 2; dr_fu2 = f2;
+    {   extern int ff12_mflush;
+    if ((ff12_mflush & 1024) && cend && nc > 0) {  /* (DEBUG: each call's two passes) */
+        BeDraw d1 = dd, d2 = dd;
+        d1.bsrc = BF_SRC_ALPHA; d1.bdst = BF_INV_SRC_ALPHA;
+        d2.bsrc = BF_SRC_ALPHA; d2.bdst = BF_ONE;
+        int i0 = 0;
+        for (int k = 0; k < nc; k++) {
+            const int i1 = cend[k] < ni ? cend[k] : ni;
+            if (i1 > i0) {
+                dr_fup = 1; draw_any(&d1, v, vb, idx + i0, i1 - i0, u, placed);
+                dr_fup = 2; draw_any(&d2, v, vb, idx + i0, i1 - i0, u, placed);
+            }
+            i0 = i1;
+        }
+        dr_fup = 0;
+    } else
+    draw_any(&dd, v, vb, idx, ni, u, placed);
+    }
+    {   extern int ff12_mflush;
+    if (ff12_mflush & 512) {                       /* (the alpha pass: As2, as the GS leaves it) */
+        BeDraw da = dd;
+        da.blend = 0; da.cmask = 8;
+        dr_fua = 1;
+        draw_any(&da, v, vb, idx, ni, u, placed);
+        dr_fua = 0;
+    } }
+    dr_fu = 0; dr_fu2 = NULL;
+    d->pal->use = ep_cur;
+    cnt_fu2_draws++;
+    if ((cnt_fu2_draws & 4095) == 1) LOG("MFUSE2: two-texture batches drawn %llu (odd %llu)\n", (unsigned long long)cnt_fu2_draws,
+                                         (unsigned long long)cnt_fu2_odd);
 }
 
 /* --cenv: the static geometry arena (one memory block, kept; its own epoch of last use) */
