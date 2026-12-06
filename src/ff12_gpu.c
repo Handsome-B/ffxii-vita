@@ -5584,6 +5584,7 @@ static uint16_t nib[3 * BATCH_V];
 static int nnv, nni;
 static BeNative nun;
 static float ns0 = 1e30f, ns1 = -1e30f, nt0 = 1e30f, nt1 = -1e30f;
+static uint32_t nnp_cls, nnp_calls;                /* (--npart 1024: the queued kind-1 batch's frame-sampling class, its calls) */
 static int nkind = 1;                              /* the native batch's shader: 1 render mode 1's, 2 render mode 2's,
                                                       3 render mode 1's from --cenv's cached meshes (nib32), 4 the
                                                       characters from --cchar's arena (nib32, sub-draws ccs), 6 the
@@ -9516,6 +9517,8 @@ static void flush_body(void)
     const uint64_t fu2_tb = fu_tb;
     const int fu2_r1 = fu_r1, fu2_r2 = fu_r2;
     fu_two = 0;
+    const uint32_t e_npc = nnv && nkind == 1 ? nnp_cls : 0, e_npn = nnp_calls;   /* (--npart 1024) */
+    nnp_cls = nnp_calls = 0;
     nnv = nni = 0;
     nccs = nccs_pal = 0; nbi_char = 0;
     ns0 = nt0 = 1e30f; ns1 = nt1 = -1e30f;
@@ -10323,8 +10326,12 @@ bb_hit:
             be_draw_fuse(&df, pun, (const VtxF *)(const void *)nvb, nn_v, nib, nn_i, fu_end, n_fu);
             cnt_fu[1]++;
         }
-        else if (bv_placed) be_draw_batch(&d, nvb, nn_v, nib, nn_i, pun);
-        else be_draw_native(&d, pun, nvb, nn_v, nib, nn_i);
+        else {
+            if (e_npc) be_np_hint(e_npc, e_npn);   /* (--npart 1024) */
+            if (bv_placed) be_draw_batch(&d, nvb, nn_v, nib, nn_i, pun);
+            else be_draw_native(&d, pun, nvb, nn_v, nib, nn_i);
+            if (e_npc) be_np_hint(0, 0);
+        }
         bb_x0 = bb_y0 = -1e9f;
         bb_x1 = bb_y1 = 1e9f;
         if (c3_ov && c3_bbv) { bb_x0 = c3_bb[0]; bb_y0 = c3_bb[1]; bb_x1 = c3_bb[2]; bb_y1 = c3_bb[3]; }   /* (--c3) */
@@ -13115,6 +13122,7 @@ static inline void c3b_note(uint64_t frame)       /* a draw's FRAME (key_cur) */
 }
 static void c3b_reset_batch(void)                  /* the batch dropped (as a flush leaves it) */
 {
+    nnp_cls = nnp_calls = 0;
     nbv = 0; nbi = 0; bseq = 1; sg_n = 0; sg_nbi = 0; sg_ue = 0;
     ex_s0 = ex_t0 = INFINITY; ex_s1 = ex_t1 = -INFINITY;
     rvb_reset();
@@ -13658,6 +13666,10 @@ static int c3_add(uint32_t prim, int ctxt, const BeNative *u0, const VtxN *v, in
    neighbours of the same GS state and uniforms */
 int ff12_gpu_native_ok(void) { return be_native_ok(); }
 static void gpu_native_tris_(uint32_t prim, int ctxt, const BeNative *u0, const VtxN *v, int nv);
+/* --npart 1024 (ff12_vflush.c, ff12_gs.c ff12_np_tag): a tagged kind-1 batch - unit 7bae's frame-sampling C calls of one
+   class - joins only items of its class; the flush hands the class and the calls in it to the back-end (be_np_hint:
+   ff12_gpu_gxm.c draws it as the GS path draws such calls one by one: --fxfb / --tsself's previous frame, --dread's count) */
+extern uint32_t ff12_np_tag;
 void ff12_gpu_native_tris(uint32_t prim, int ctxt, const BeNative *u0, const VtxN *v, int nv)
 {
     if (ff12_gsp_skipped(prim, gs_regs.tex0[ctxt])) return;   /* (--gspskip) */
@@ -13681,8 +13693,9 @@ static void gpu_native_tris_(uint32_t prim, int ctxt, const BeNative *u0, const 
     u.xf[1] = (float)((gs_regs.xyoffset[ctxt] >> 32) & 0xFFFF) / 16.0f;
     u.xf[2] = 0.5f - 1.0f / 64.0f;                 /* as put() */
     u.xf[3] = zpsm == Z24 ? 1.0f / 16777216.0f : (zpsm == Z16 || zpsm == Z16S) ? 1.0f / 65536.0f : 1.0f / 4294967296.0f;
+    const uint32_t ntg = ff12_np_tag, ntc = ntg ? (ntg & 0xFFu) : 0;   /* (--npart 1024) */
     int go_on = !(nbv || !bkey_ok || nkind != 1 || nnv + nv > BATCH_V || nni + 3 * ntri > 3 * BATCH_V || !kc_eq ||
-                  memcmp(&u, &nun, sizeof u) != 0);
+                  memcmp(&u, &nun, sizeof u) != 0 || (nnv && ntc != nnp_cls));
     if (go_on && nnv && keynorm_on()) key_soft();
     if (!go_on) {
         {   /* debug: FF12_NVHIST=<from frame>: why native batches end (every 300 frames) */
@@ -13714,6 +13727,8 @@ static void gpu_native_tris_(uint32_t prim, int ctxt, const BeNative *u0, const 
         nun = u;
         nkind = 1;
     }
+    if (!nnv) { nnp_cls = ntc; nnp_calls = 0; }
+    if (ntg) nnp_calls += (ntg >> 8) & 0xFFFFu;
     uint16_t base = (uint16_t)nnv;
     memcpy(nvb + nnv, v, (size_t)nv * sizeof *v);
     nnv += nv;
@@ -14421,6 +14436,8 @@ static int b2_fast(int why)
     sg_n = 0; sg_nbi = 0;
     int ue = nkind == 3 || nkind == 5 ? env_runs_take(nrun) : (sg_ue = 0);   /* (--envsub: the runs' own uniforms) */
     int nn_v = nnv, nn_i = nni, n_ccs = nccs, nn_c = nbi_char;
+    const uint32_t e_npc = nnv && nkind == 1 ? nnp_cls : 0, e_npn = nnp_calls;   /* (--npart 1024) */
+    nnp_cls = nnp_calls = 0;
     nnv = nni = 0;
     nccs = nccs_pal = 0; nbi_char = 0;
     ns0 = nt0 = 1e30f; ns1 = nt1 = -1e30f;
@@ -14471,8 +14488,12 @@ static int b2_fast(int why)
     else if (nkind == 5) be_draw_lit_s(&d, &nun, &nlit, (const VtxL *)lm_base, nn_v, nib32, nn_i);   /* (--envgpu) */
     else if (nkind == 4) { if (ff12_charrec <= 0 || !(ff12_charrec & 8)) ch2_draw(&d, &nun2, nn_c, n_ccs); else chr_n = 0; cnt_cc_flush++; }
     else if (nkind == 6) be_draw_water(&d, &nun, &nwat, nvb, nn_v, nib, nn_i);   /* (--wgpu) */
-    else if (bv_placed) be_draw_batch(&d, nvb, nn_v, nib, nn_i, &nun);
-    else be_draw_native(&d, &nun, nvb, nn_v, nib, nn_i);
+    else {
+        if (e_npc) be_np_hint(e_npc, e_npn);       /* (--npart 1024) */
+        if (bv_placed) be_draw_batch(&d, nvb, nn_v, nib, nn_i, &nun);
+        else be_draw_native(&d, &nun, nvb, nn_v, nib, nn_i);
+        if (e_npc) be_np_hint(0, 0);
+    }
     if (bv_placed) batch_mem();
     {
         int nr = 1;

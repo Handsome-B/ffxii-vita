@@ -550,9 +550,13 @@ static void tst_log(const char *who, Tst *t)
     LOG("%s\n", line);
 }
 
+/* --npart (pack_main.c ff12_np_hook): the VIF1 side's pending native particle batches before any ring-2 record */
+extern void (*ff12_np_hook)(void);
+#define NP_PEND() do { if (__builtin_expect(ff12_np_hook != NULL, 0)) ff12_np_hook(); } while (0)
 /* a copy of a record into the GS thread's ring */
 static void fwd(const Rec *r)
 {
+    NP_PEND();
     bat_flush(&q2, &b2);
     uint32_t bytes = rec_bytes(r->nb);
     Rec *w = q_reserve(&q2, bytes);
@@ -713,6 +717,7 @@ FF12_HOT static int vif_main(SceSize args, void *argp)
     for (;;) {
         if (q1.head == q1.tail) {                  /* out of work: what is batched goes to the GS thread */
             V1P_SCOPE(V1P_REC);
+            NP_PEND();
             bat_flush(&q2, &b2);
         }
         RT_SET(ff12_rt_v1_kind, RT_IDLE);
@@ -756,12 +761,14 @@ FF12_HOT static int vif_main(SceSize args, void *argp)
         case R_UIN: { void ff12_uin_do(const void *rec, uint32_t nb, uint64_t frame); ff12_prod_v = (uint8_t)(r->a >> 16); ff12_uin_do(r + 1, r->nb, r->frame); break; }
         case R_PREC: { void ff12_prec_do(const void *rec, uint32_t nb, uint64_t frame); ff12_prod_v = (uint8_t)(r->a >> 16); ff12_prec_do(r + 1, r->nb, r->frame); break; }
         case R_PRESENT:
+            NP_PEND();
             if (ff12_v1p_act) ff12_v1p_switch(V1P_FRAME);
             if (ff12_b2_live) ff12_b2_sync();      /* --b2: the queued batch before the present */
             { Pst *pe = pst_at(pst_vseq++); if (__builtin_expect(pe != NULL, 0)) pe->v = sceKernelGetProcessTimeWide(); }   /* (--pstl) */
             if (ff12_gs_fwd) fwd(r); else do_present(r);
             break;
         case R_STORE:
+            NP_PEND();
             if (ff12_v1p_act) ff12_v1p_switch(V1P_FRAME);
             gs_store_split.t_vif = ff12_split_now();   /* (the STOREIMG line: the VIF1 thread's part of the wait) */
             if (ff12_b2_live) ff12_b2_sync();      /* --b2: the queued batch before the read */
@@ -1808,6 +1815,7 @@ void hle_pack_gfx_quiesce(void)
 /* ------------------------------------------------------------------ the VIF1 thread -> the GS thread (--gsthread 2) */
 FF12_HOT void ff12_gsq_gif(int path, const uint8_t *d, uint32_t nq)
 {
+    NP_PEND();
     while (nq) {
         uint32_t k = nq < Q_CHUNK / 16 ? nq : Q_CHUNK / 16;
         uint8_t *bd = bat_item(&q2, &b2, R_GIF, (uint32_t)path, 16 * k, 0, 0);
@@ -1825,6 +1833,7 @@ FF12_HOT void ff12_gsq_gif(int path, const uint8_t *d, uint32_t nq)
    one compact record: the first packet, then 16 bytes a copy */
 void ff12_gsq_sweep(const uint8_t *d, uint32_t n)
 {
+    NP_PEND();
     while (n) {
         uint32_t k = n < (Q_CHUNK - 112) / 16 ? n : (Q_CHUNK - 112) / 16;
         uint32_t nb = 112 + 16 * k;
@@ -1851,6 +1860,7 @@ void ff12_gsq_sweep(const uint8_t *d, uint32_t n)
 /* --texmgr 2: GIF data that are a cached copy's, by reference (the caller's reference goes with the record) */
 FF12_HOT void ff12_gsq_gifref(int path, TmBuf *b, uint32_t off, uint32_t nq)
 {
+    NP_PEND();
     GifRef x = {(uint64_t)(uintptr_t)b, off, nq};
     uint8_t *bd = bat_item(&q2, &b2, R_GIFREF, (uint32_t)path, sizeof x, 0, 0);
     if (bd) { memcpy(bd, &x, sizeof x); return; }
@@ -1868,6 +1878,7 @@ FF12_HOT void ff12_gsq_gifref(int path, TmBuf *b, uint32_t off, uint32_t nq)
    reach the GS thread as one item, not ~250 a vblank. Items up to P1C_MCAP bytes */
 FF12_HOT void ff12_gsq_path1(const uint8_t *vu1mem, uint32_t qw)
 {
+    NP_PEND();
     extern int ff12_vif1_ui_kick, ff12_vif1_hud;   /* (--uinative: a UI expander's kick; --hudcut: H's) */
     uint32_t n = 0, ra = (uint32_t)(ff12_vif1_ui_kick & 1) | (uint32_t)ff12_vif1_hud << 1 | (ff12_vif1_ui_kick == 2 ? 8u : 0u);   /* (bit 3: --hudfam3's) */
     if (!ff12_vif1_ui_kick && ff12_ring2_on() && gs_p1c_scan(vu1mem, qw, &n)) {   /* (--ring2: compact) */
@@ -1960,6 +1971,7 @@ FF12_HOT void ff12_gsq_path1(const uint8_t *vu1mem, uint32_t qw)
 /* --uinat2 bit 2 (uinat3 S2a): a pre-walked UI-family packet for gs_uip_rec (a: gs_hud << 1 | gs_ui_kick for the GPU layer) */
 FF12_HOT void ff12_gsq_uip(const uint8_t *rec, uint32_t nb, int a)
 {
+    NP_PEND();
     uint8_t *o = bat_item(&q2, &b2, R_UIP, (uint32_t)a, nb, 0, 0);
     if (o) { memcpy(o, rec, nb); return; }
     Rec *r = q_reserve(&q2, rec_bytes(nb));
@@ -1970,6 +1982,7 @@ FF12_HOT void ff12_gsq_uip(const uint8_t *rec, uint32_t nb, int a)
 /* --uinat2 bit 0 (uinat3 S1a): a native sprite batch's record for gs_uis_rec (hud: gs_hud's value, as R_PATH1's a) */
 FF12_HOT void ff12_gsq_uis(const uint8_t *rec, uint32_t nb, int hud)
 {
+    NP_PEND();
     uint8_t *o = bat_item(&q2, &b2, R_UIS, (uint32_t)hud << 1, nb, 0, 0);
     if (o) { memcpy(o, rec, nb); return; }
     Rec *r = q_reserve(&q2, rec_bytes(nb));
@@ -1980,6 +1993,7 @@ FF12_HOT void ff12_gsq_uis(const uint8_t *rec, uint32_t nb, int hud)
 
 FF12_HOT void ff12_gsq_native_vs(uint64_t prim, const void *u, const void *v, int nv)
 {
+    NP_PEND();
     uint32_t nb = (uint32_t)(sizeof(BeNative) + (size_t)nv * sizeof(VtxN));
     uint8_t *bd = bat_item(&q2, &b2, R_NVS, (uint32_t)nv, nb, prim, 0);
     if (bd) { memcpy(bd, u, sizeof(BeNative)); memcpy(bd + sizeof(BeNative), v, (size_t)nv * sizeof(VtxN)); return; }
@@ -1992,6 +2006,7 @@ FF12_HOT void ff12_gsq_native_vs(uint64_t prim, const void *u, const void *v, in
 
 FF12_HOT void ff12_gsq_native_vs2(uint64_t prim, const void *u, const void *v, int nv, const uint16_t *idx, int ni)
 {
+    NP_PEND();
     uint32_t nb = (uint32_t)(sizeof(BeNative2) + (size_t)nv * sizeof(VtxN2) + (size_t)ni * 2);
     uint8_t *p = bat_item(&q2, &b2, R_NVS2, (uint32_t)nv, nb, prim, 0);
     Rec *r = NULL;
@@ -2008,6 +2023,7 @@ FF12_HOT void ff12_gsq_native_vs2(uint64_t prim, const void *u, const void *v, i
 
 void ff12_gsq_frame(uint64_t prev, uint64_t frame)
 {
+    NP_PEND();
     if (bat_item(&q2, &b2, R_FRAME, 0, 0, prev, frame)) return;
     Rec *r = q_reserve(&q2, rec_bytes(0));
     r->kind = R_FRAME; r->a = 0; r->nb = 0; r->b = prev; r->frame = frame;
@@ -2018,6 +2034,7 @@ void ff12_gsq_frame(uint64_t prev, uint64_t frame)
 static Rec *b2_lone;
 FF12_HOT void *ff12_gsq_b2_begin(uint32_t nb)
 {
+    NP_PEND();
     uint8_t *bd = bat_item(&q2, &b2, R_B2, 0, nb, 0, 0);
     b2_lone = NULL;
     if (bd) return bd;
@@ -2036,6 +2053,7 @@ FF12_HOT void ff12_gsq_b2_end(void)
 /* --cenv: a cached mesh's definition (or the reset) for the GS side */
 void ff12_gsq_cenv(const void *rec, uint32_t nb)
 {
+    NP_PEND();
     uint8_t *bd = bat_item(&q2, &b2, R_CENV2, 0, nb, 0, 0);
     if (bd) { memcpy(bd, rec, nb); return; }
     Rec *r = q_reserve(&q2, rec_bytes(nb));
@@ -2047,6 +2065,7 @@ void ff12_gsq_cenv(const void *rec, uint32_t nb)
 /* --b2: a batch record of render mode 1's calls (ff12_b2.c): in the open batch when small, else alone */
 FF12_HOT void ff12_gsq_b2(const void *rec, uint32_t nb)
 {
+    NP_PEND();
     uint8_t *bd = bat_item(&q2, &b2, R_B2, 0, nb, 0, 0);
     if (bd) { memcpy(bd, rec, nb); return; }
     Rec *r = q_reserve(&q2, rec_bytes(nb));
@@ -2059,6 +2078,7 @@ FF12_HOT void ff12_gsq_b2(const void *rec, uint32_t nb)
 static Rec *e4_lone;
 FF12_HOT void *ff12_gsq_e4_begin(uint32_t nb)
 {
+    NP_PEND();
     uint8_t *bd = bat_item(&q2, &b2, R_E4, 0, nb, 0, 0);
     e4_lone = NULL;
     if (bd) return bd;
@@ -2076,6 +2096,7 @@ FF12_HOT void ff12_gsq_e4_end(void)
 /* --e4rec: an E4 record (ff12_e4rec.h): in the open batch when small, else alone */
 FF12_HOT void ff12_gsq_e4(const void *rec, uint32_t nb)
 {
+    NP_PEND();
     uint8_t *bd = bat_item(&q2, &b2, R_E4, 0, nb, 0, 0);
     if (bd) { memcpy(bd, rec, nb); return; }
     Rec *r = q_reserve(&q2, rec_bytes(nb));

@@ -3181,6 +3181,7 @@ uintptr_t be_rt_handle(BeRt *r)
         int want = mz_nat ? 1 : (++mz_quiet >= ff12_msaamenu ? 0 : mz_on);
         if (mz_nat) mz_quiet = 0;
         mz_nat = 0;
+        void np2_cen(void);
         if (__builtin_expect(ff12_dread & 1, 0)) {   /* --dread: the burst's presents 1x */
             extern int ff12_dreadcen;
             static int nl;
@@ -3189,6 +3190,7 @@ uintptr_t be_rt_handle(BeRt *r)
                 LOG("DREADP f%llu: class %u (gs %u char %u nat %u, copy before %u) hold %d mode %s\n", (unsigned long long)hle_frame,
                     dr_pc, dr_pk[0], dr_pk[1], dr_pk[2], dr_pk[3], dr_hold, mz_on ? "4x" : "1x");
             }
+            if (ff12_dreadcen > 0 && hle_frame >= (uint64_t)ff12_dreadcen) np2_cen();   /* (lane NPART2: the self-sampling classes) */
             memset(dr_pk, 0, sizeof dr_pk);
             if (dr_pc >= (unsigned)ff12_dreadt) { cnt_dr[0]++; dr_hold = ff12_dreadh > 0 ? ff12_dreadh : 1; }
             else if (dr_hold > 0) dr_hold--;
@@ -4202,6 +4204,30 @@ void ff12_fbl_precompile(int mode)
     }
 }
 
+/* --npart 1024 (ff12_gpu.c be_np_hint): the native draw now is unit 7bae's frame-sampling C calls of one class, classified
+   on the VIF1 side by fxfb_src / tss_src's box rules call by call (ff12_vflush.c np_cls) - drawn here as the GS path draws
+   those calls: class 1 samples the previous present's frame (--fxfb 1's / --tsself 2's source, with their state tests),
+   both classes count their calls towards --dread's burst, and class 2 reads the target's pixel in --dread's 1x presents */
+static uint32_t np_hc, np_hn;
+static uint64_t cnt_np2[8];                         /* class-1 draws, given the previous frame; class-2 draws, read the pixel;
+                                                      calls counted for --dread; self copies taken by tagged draws */
+void be_np_hint(uint32_t cls, uint32_t calls) { np_hc = cls; np_hn = calls; }
+static uint64_t cnt_scopies;                       /* (self_copy: exact copies made) */
+void np2_cen(void)                                 /* (--dreadcen F, lane NPART2: per present from F, 400 lines: the run's totals of
+                                                      the self-sampling decisions - diff two runs' lines to see the window's) */
+{
+    static int nl;
+    if (nl >= 400) return;
+    nl++;
+    LOG("NP2CEN f%llu: fxfb caught %llu (state %llu, no prev %llu, large %llu, outside %llu); tsself class %llu prev %llu; dread class %llu "
+        "pixel %llu copied 1x %llu 4x %llu; self copies %llu (gpu %llu); npart1024 c1 %llu prev %llu c2 %llu pixel %llu calls %llu copies %llu; %s\n",
+        (unsigned long long)hle_frame, (unsigned long long)cnt_fxfb[0], (unsigned long long)cnt_fxfb[1], (unsigned long long)cnt_fxfb[2],
+        (unsigned long long)cnt_fxfb[3], (unsigned long long)cnt_fxfb[4], (unsigned long long)cnt_tss[0], (unsigned long long)cnt_tss[2],
+        (unsigned long long)cnt_dr[2], (unsigned long long)cnt_dr[3], (unsigned long long)cnt_dr[5], (unsigned long long)cnt_dr[6],
+        (unsigned long long)cnt_scopies, (unsigned long long)cnt_selfgpu, (unsigned long long)cnt_np2[0], (unsigned long long)cnt_np2[1],
+        (unsigned long long)cnt_np2[2], (unsigned long long)cnt_np2[3], (unsigned long long)cnt_np2[4], (unsigned long long)cnt_np2[5],
+        mz_on ? "4x" : "1x");
+}
 extern int ff12_gpu_scshare;                       /* (ff12_gpu.c) */
 int ff12_du2test;                                  /* --du2test N (debug, pack_main.c; default 0) */
 static uint64_t cnt_scshare;                       /* --scshare: copies not made (the frame's copy taken) */
@@ -4222,6 +4248,7 @@ static BeRt *self_copy(BeRt *r)
     if (ff12_gpu_scshare && sc_ep == sc_epoch && sc_of == r && sc_smp_ok &&
         (sc_dirty[2] <= sc_dirty[0] || sc_smp[2] <= sc_dirty[0] || sc_smp[0] >= sc_dirty[2] || sc_smp[3] <= sc_dirty[1] ||
          sc_smp[1] >= sc_dirty[3])) { cnt_scshare++; return scratch; }
+    cnt_scopies++;
     if (gq_n) gq_flush(6);                         /* (--gp4: the copy below is a break of its own - the queue first) */
     if (srt == r && s_ms) cpd_brk = r;            /* (--cpdbg 1) */
     sc_ep = 0;
@@ -6222,6 +6249,14 @@ static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint1
         }
     }
     if (__builtin_expect(ff12_tsself, 0) && !cp && d->tex_rt == r) cp = tss_src(d, r, v, vbytes, idx, n, u, placed);
+    if (__builtin_expect(np_hc, 0) && d->tex_rt == r) {   /* (--npart 1024: a tagged batch of 7bae's frame samplers) */
+        if (np_hc == 1) {
+            cnt_np2[0]++;
+            if (!cp && d->blend && !d->zwrite && !d->pass2 && !d->date && !d->pal_rt && d->nrun <= 1 && r == fxfb_cur &&
+                (ff12_gpu_fxfb == 1 || (ff12_tsself & 3) == 2) && fxfb_prev && fxfb_prev != r && fxfb_prev->w == r->w &&
+                fxfb_prev->h == r->h) { cp = fxfb_prev; cnt_np2[1]++; }
+        } else cnt_np2[2]++;
+    }
     if ((ff12_gp4 & 4) && !cp && d->tex_rt == r && srt == r && s_ms && !ff12_fb_cur && fxfb_prev && fxfb_prev != r &&
         fxfb_prev->w == r->w && fxfb_prev->h == r->h && gq_prev(fxfb_prev)) { cp = fxfb_prev; cnt_gq[4]++; }   /* (--gp4 bit 2:
                                                       the previous present's frame, no copy) */
@@ -6230,9 +6265,10 @@ static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint1
     int dr_dst = 0;                                /* (--dread 2: this draw reads the target's pixel, no copy) */
     const Fs *dr_f = NULL;
     if (__builtin_expect(ff12_dread, 0) && d->tex_rt == r && d->zb && d->zb->ms) {
-        dr_pc++; cnt_dr[2]++;
+        if (np_hc) { dr_pc += np_hn; cnt_np2[4] += np_hn; } else dr_pc++;   /* (--npart 1024: its calls, as the GS path's draws) */
+        cnt_dr[2]++;
         dr_pk[dr_char || du2 ? 1 : u ? 2 : 0]++; dr_pk[3] += (uint64_t)(cp != NULL);
-        if ((ff12_dread & 2) && !cp && !mz_on && !d->zb->no1 && !u && !du2 && !dr_char && !d->pass2 && !d->date &&
+        if ((ff12_dread & 2) && !cp && !mz_on && !d->zb->no1 && (!u || np_hc == 2) && !du2 && !dr_char && !d->pass2 && !d->date &&
             !d->shuf && !d->dof && !d->pal_rt && !d->rv && !d->atl) {
             uint64_t vv = variant_of(d, d->atest, 0, d->cmask);
             if ((vv & V_TEX) && !(vv & (V_PAL | V_GPAL | V_P8M(3) | V_MIN | V_OP(3) | V_P2 | V_DATE(3)))) {
@@ -6244,6 +6280,7 @@ static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint1
         }
         if (!dr_dst && !cp) cnt_dr[mz_on || d->zb->no1 ? 6 : 5]++;
     }
+    if (__builtin_expect(np_hc, 0) && d->tex_rt == r) { if (dr_dst) cnt_np2[3]++; else if (!cp) cnt_np2[5]++; }
     if (!cp && d->tex_rt == r && !dr_dst) cp = self_copy(r);  /* the waits first (they end the scene) */
     tss_blind = 0;                                 /* (--tsself: taken by self_copy, or not wanted) */
     if (ff12_gpu_scshare && (!(b2b_entry & 1) || (r == sc_of && sc_ep == sc_epoch)))
@@ -8104,6 +8141,10 @@ void be_stats(void)
                            (unsigned long long)cnt_fxfb[0], (unsigned long long)cnt_fxfb[6], (unsigned long long)cnt_fxfb[1],
                            (unsigned long long)cnt_fxfb[2], (unsigned long long)cnt_fxfb[3], (unsigned long long)cnt_fxfb[4],
                            (unsigned long long)cnt_fxfb[5], (unsigned long long)cnt_fxfb[7], (unsigned long long)cnt_fxfb[8]);
+    if (cnt_np2[0] | cnt_np2[2]) LOG("GPU --npart 1024: frame-sampling batches class 1 %llu (the previous frame %llu), class 2 %llu "
+        "(read the pixel %llu); calls counted for --dread %llu; self copies %llu\n", (unsigned long long)cnt_np2[0],
+        (unsigned long long)cnt_np2[1], (unsigned long long)cnt_np2[2], (unsigned long long)cnt_np2[3],
+        (unsigned long long)cnt_np2[4], (unsigned long long)cnt_np2[5]);
     if (ff12_tsself) LOG("GPU --tsself %d: texture-space self-sampling draws %llu: the epoch's copy %llu, the previous frame %llu, "
                          "copies made %llu; drawn outside the target (no copy) %llu\n", ff12_tsself, (unsigned long long)cnt_tss[0],
                          (unsigned long long)cnt_tss[1], (unsigned long long)cnt_tss[2], (unsigned long long)cnt_tss[4],

@@ -1085,6 +1085,7 @@ void be_draw_fuse2(const BeDraw *d, const BeNative *u, const VtxF *v, int nv, co
         i0 = i1;
     }
 }
+void be_np_hint(uint32_t cls, uint32_t calls) { (void)cls; (void)calls; }   /* (--npart 1024: the Vita back-end's) */
 void be_draw_native(const BeDraw *d, const BeNative *u, const VtxN *v, int nv, const uint16_t *idx, int ni)
 {
     if (prog_n && nv > 0 && ni > 0) draw_any(d, NULL, 0, v, idx, ni, u);

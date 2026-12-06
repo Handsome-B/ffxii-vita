@@ -5513,6 +5513,31 @@ FF12_HOT int ff12_nfx_run(R5900Ctx *c, uint64_t unit, uint64_t img, uint32_t add
         }
     }
 #endif
+    {   /* lane VFLUSH (ff12_vflush.c): units 9db7 / 7bae - the census, --vfcap, --vflush 1 natively */
+        extern int ff12_vf_unit(uint64_t unit), ff12_vflush;
+        extern void ff12_vf_pre(const R5900VU0 *r, uint64_t unit, uint32_t addr, const uint8_t *d);
+        extern int ff12_vflush_run(NfxVu *v, uint8_t *d, uint32_t pc, void (*kick)(uint32_t qw), uint64_t unit);
+#ifndef HLE_VITA
+        { static int rp; if (!rp) { rp = 1; extern void ff12_vf_replay(R5900Ctx *c); ff12_vf_replay(c); } }   /* (host FF12_VFREPLAY) */
+#endif
+        if (ff12_vf_unit(unit)) {
+            ff12_vf_pre(&c->vu0, unit, addr, data);
+            {   /* --npart (lane NPART): 7bae's kick modes C / E as batched native triangles (ff12_vflush.c) */
+                extern int ff12_npart, ff12_npart_call(R5900Ctx *c, uint32_t addr, uint8_t *d);
+                if (ff12_npart && unit == 0x7bae602e14424516ull && ff12_npart_call(c, addr, data)) return 1;
+            }
+            if ((ff12_vflush & 3) == 2) {          /* --vflush 2: the translation, its kicks joined (ff12_vflush.c) */
+                extern int ff12_vflush_tr(R5900Ctx *c, uint64_t unit, uint32_t addr, uint8_t *data);
+                if (ff12_vflush_tr(c, unit, addr, data)) return 1;
+            }
+            if (ff12_vflush & 1) {
+                NfxVu fv;
+                nv_load(&fv, nfx_regs(c));
+                int tpc = ff12_vflush_run(&fv, data, addr >> 3, kick, unit);
+                if (tpc >= 0) { nv_store(&fv, nfx_regs(c), (u32)tpc); return 1; }
+            }
+        }
+    }
 #ifndef HLE_VITA
     if (unit == 0xcbec3854be3b506dull && getenv("FF12_CBCEN")) {   /* host debug FF12_CBCEN=1 (lane SV8): unit cbec's call shapes */
         static struct { u32 h[44]; uint64_t n; } sh[64];

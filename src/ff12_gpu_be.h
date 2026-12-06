@@ -222,6 +222,9 @@ void be_draw(const BeDraw *d, const Vtx *v, int n);   /* n vertices, triangles *
 void be_draw_i(const BeDraw *d, const Vtx *v, int nv, const uint16_t *idx, int ni);   /* triangles: ni indices into v */
 /* triangles of native vertices (indices into v, 3 per triangle), transformed by the native vertex shader */
 void be_draw_native(const BeDraw *d, const BeNative *u, const VtxN *v, int nv, const uint16_t *idx, int ni);
+/* --npart 1024 (ff12_gpu.c): the next native draw is unit 7bae's frame-sampling C calls of class cls (1: --fxfb / --tsself's
+   previous-frame classes, 2: the rest), calls of them; (0, 0) after it. The GL back-end ignores it */
+void be_np_hint(uint32_t cls, uint32_t calls);
 int be_native_ok(void);                            /* the native vertex shader is there */
 /* a batch's vertices written in place: be_batch_mem gives room for `bytes` of vertex data (Vtx, or VtxN for the native
    vertex shader) in the back-end's own memory, the caller fills it and draws it with be_draw_batch, which takes it

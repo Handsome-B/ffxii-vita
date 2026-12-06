@@ -4877,10 +4877,15 @@ int gs_native_tris_h(uint64_t prim, const GsHVertex *v, int nv)
 }
 
 /* a run of a native render mode's vertices for the native vertex shader (PRIM written first); 0 = not possible */
+uint32_t ff12_np_tag;                              /* --npart 1024 (ff12_vflush.c np_flush): a tag in PRIM's high word - bit 31
+                                                      set, the frame-sampling class in bits 0-7, the 7bae calls in the item
+                                                      in bits 8-23; ff12_gpu.c gpu_native_tris_ reads it */
 int gs_native_vs(uint64_t prim, const void *u, const void *v, int nv)
 {
     GS_UI_SETTLE();
-    if (!ff12_gpu_on || !ff12_gpu_native_ok()) return 0;
+    ff12_np_tag = (uint32_t)(prim >> 32);
+    prim &= 0xFFFFFFFFull;
+    if (!ff12_gpu_on || !ff12_gpu_native_ok()) { ff12_np_tag = 0; return 0; }
     gs_regs.prim = prim;
     vn = 0;
     int ctxt = (gs_regs.prmodecont & 1) ? (int)((prim >> 9) & 1) : (int)((gs_regs.prmode >> 9) & 1);
@@ -4891,6 +4896,7 @@ int gs_native_vs(uint64_t prim, const void *u, const void *v, int nv)
         ff12_gpu_native_tris(attr | type, ctxt, (const BeNative *)u, (const VtxN *)v, nv);
         gs_stats[0] += (uint64_t)(type == 3 ? nv / 3 : nv - 2);
     }
+    ff12_np_tag = 0;
     return 1;
 }
 
