@@ -24,7 +24,11 @@ int ff12_prefcen;                                  /* --prefcen N (Vita census, 
    bit 2 the UI paths' (--uiup / --upall, ff12_uinat.c) by-reference ranges go on --dmaimgres's rescue list whenever it has room,
    so a vblank deadline copies them instead of waiting for the VIF1 thread to reach an unlisted serial; bit 3 the deadline
    rescue passes over a record the VIF1 thread is running, copies the later ones, then waits (vita/ff12_gfxq.c) */
+#ifdef HLE_VITA
+int ff12_pref = 13;   /* 2026-12-06 Vita default (lane PREF: deadline rescue copies instead of waits; g9 fight +0.74, Mateus f4500-6000 +1.6, Undying +1.2, g16 fight +1.4, g13 +0.2; exact, shots byte-identical, verify 0 mismatches) */
+#else
 int ff12_pref;
+#endif
 
 #ifndef HLE_VITA
 #include <signal.h>
