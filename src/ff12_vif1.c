@@ -176,6 +176,10 @@ static int v1rec_cur;                              /* (--v1rec: this translated 
 int ff12_v1rec_kick(const uint8_t *data, uint32_t qw);
 void ff12_v1rec_end(void);
 int ff12_v1rec_unit(uint64_t unit);
+extern int ff12_gfuse;                             /* (--gfuse, ff12_gpu.c / ff12_gfuse.c) */
+int ff12_gfu_kick(const uint8_t *d, uint32_t qw);
+void ff12_gfu_end(void);
+static int gfu_call;                               /* (--gfuse 1: a translated call is running - natives' kicks are not held) */
 int ff12_vifjt = -1;                               /* --vifjt N (R2, batch 1 lane C; switch block in ff12_gs.c) */
 int ff12_vif1_ui_kick;                             /* the kick being handed on is a UI expander's (--uinative) */
 int ff12_vif1_hud;                                 /* ... and of the battle HUD's sheets (--hudcut: ff12_ui.c) */
@@ -244,6 +248,10 @@ FF12_HOT void rt_vu1_xgkick(R5900Ctx *c, uint32_t qw)
 #ifndef HLE_VITA
     if (uit_on()) { LOG("UIT xgkick qw %03x entry %x img %016llx\n", qw, kp_addr, (unsigned long long)img_hash); uit_gif("K", data, qw, 0x3FF, 1024); }
 #endif
+    if (__builtin_expect(gfu_call, 0)) {           /* --gfuse 1 (lane GFUSE): pass-1 / pass-2 twins of translated calls fused (ff12_gfuse.c) */
+        if (ff12_vif1_ui_kick || vif_hud) ff12_gfu_end();
+        else if (ff12_gfu_kick(data, qw)) { ff12_vif1_ui_kick = 0; ff12_vif1_hud = 0; return; }
+    }
     ff12_to_path1(data, qw);
     ff12_vif1_ui_kick = 0;
     ff12_vif1_hud = 0;
@@ -635,6 +643,7 @@ FF12_HOT static void mscal_body(uint32_t addr)
         PZ_SCOPE(native);
         extern int ff12_nfx_run(R5900Ctx *c, uint64_t unit, uint64_t img, uint32_t addr, uint8_t *data, void (*kick)(uint32_t qw));
         v1rec_cur = lp && ff12_v1rec_unit(lp->id);   /* (--v1rec: a native run's kicks too) */
+        gfu_call = (ff12_gfuse & 1) && !(ff12_gfuse & 8);   /* (--gfuse: natives' kicks too; 8: translated calls only) */
         extern int ff12_v1bench_call(R5900Ctx *c, uint64_t unit, int (*run)(R5900Ctx *, uint32_t), uint32_t addr, uint8_t *data,
                                      void (*kick)(uint32_t qw));
         nat = lp && ff12_v1bench_call(&vu1, lp->id, lp->run, addr, data, native_kick);   /* (--v1bench: debug timing) */
@@ -644,6 +653,7 @@ FF12_HOT static void mscal_body(uint32_t addr)
         if (!nat) nat = ff12_native2_run(&vu1.vu0, micro, data, img_hash, addr, native_kick);   /* --native2 */
         if (!nat) nat = ff12_native6e8_run(&vu1, micro, data, img_hash, addr, top, native_kick, lp ? lp->run : NULL);
     }
+    if (gfu_call) { gfu_call = 0; ff12_gfu_end(); }   /* (--gfuse: a held kick at the native call's end) */
     if (nat) {                                     /* a native render mode (FF12_NATIVE) */
         ff12_vu1_stats[1]++;
         kp_last_nat = 1;                           /* b4diag */
@@ -678,9 +688,11 @@ FF12_HOT static void mscal_body(uint32_t addr)
     int skip = 0;
     for (int k = 0; k < nskip; k++) if (skip_img[k] == img_hash && skip_addr[k] == addr) skip = 1;
     if (v1rec_cur && skip) { v1rec_cur = 0; ff12_v1rec_end(); }   /* (v1rec_cur: set above for this unit) */
+    gfu_call = (ff12_gfuse & 1) && lp && !skip;
     if (lp && !skip)
         for (const Ff12Vu1Unit *p = lp; p == lp; p++)
             if (vu1_ran(vprof ? vu1_prof_run(p, addr, &vt0) : p->run(&vu1, addr), addr)) {
+                if (gfu_call) { gfu_call = 0; ff12_gfu_end(); }   /* (--gfuse: a held pass-1 kick at the call's end) */
                 if (v1rec_cur) { v1rec_cur = 0; ff12_v1rec_end(); }
                 ff12_vu1_stats[1]++;
                 if (nchk) ff12_native_post(data);
@@ -705,6 +717,7 @@ FF12_HOT static void mscal_body(uint32_t addr)
                 }
                 return;
             }
+    if (gfu_call) { gfu_call = 0; ff12_gfu_end(); }
     if (v1rec_cur) { v1rec_cur = 0; ff12_v1rec_end(); }
     ff12_vu1_stats[2]++;
     static uint64_t seen[256][2];

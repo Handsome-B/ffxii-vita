@@ -9295,6 +9295,86 @@ void ff12_gpu_flush(void)
     if (bv == base + (nr ? crun[nr - 1].v1 : 0)) bv = base;   /* (no room taken by the last run's flush: the batch memory's start) */
     bkey = kcur;                                   /* (the batch's key, as a plain flush leaves it) */
 }
+/* --gfuse N (lane GFUSE 2026-12-06): generic two-pass fusion on the GS side. Bit 16: census only (record mode, nothing
+   drawn differently): each flushed batch's geometry signature (the GS-model batch's triangles' x y z in index order;
+   a kind-1 native batch's vertex positions and its transform) compared with the batch flushed just before it - equal
+   geometry under another key is "the same strip drawn twice"; counted by class (native or GS, pass 1's ALPHA, pass 2's
+   ALPHA, the rest of the key equal but TEX0 / CLAMP / CLUT / filter class, the source at pass 1's flush = pass 2's
+   first draw's) with pass 2's pixels (its triangles' area) and the TEX0 pair last seen; GFCEN lines every 600 frames */
+int ff12_gfuse;
+#define GFC_N 128
+typedef struct { uint16_t tag; uint8_t nat, req; uint8_t a1, a2; uint64_t n, tris, px, t1, t2; } GfcCls;
+static GfcCls gfc[GFC_N + 1];                      /* [GFC_N]: the rest */
+static struct { int ok, nat, ntri; uint16_t tag; uint64_t h; Key k; } gfc_prev;
+static uint64_t gfc_fl, gfc_gs, gfc_nat, gfc_pairs, gfc_said, gfb_drop;
+extern const char *ff12_gsp_tag_name(uint16_t tag, char *b, size_t n);
+static void gf_census(int n, int ni, int seq)
+{
+    int nat = nnv > 0;
+    gfc_fl++;
+    if (nat && nkind != 1) { gfc_prev.ok = 0; return; }
+    uint64_t h = 0xCBF29CE484222325ull;
+    double px = 0.0;
+    int ntri;
+    if (!nat) {
+        gfc_gs++;
+        const int m = seq ? n : ni;
+        ntri = m / 3;
+        for (int j = 0; j + 2 < m; j += 3) {
+            const Vtx *p[3];
+            for (int c = 0; c < 3; c++) {
+                p[c] = &bv[seq ? j + c : bi[j + c]];
+                uint32_t w[3]; memcpy(w, &p[c]->x, 12);
+                h = (h ^ w[0]) * 0x100000001B3ull; h = (h ^ w[1]) * 0x100000001B3ull; h = (h ^ w[2]) * 0x100000001B3ull;
+            }
+            px += fabs((double)((p[1]->x - p[0]->x) * (p[2]->y - p[0]->y) - (p[2]->x - p[0]->x) * (p[1]->y - p[0]->y))) * 0.5;
+        }
+    } else {
+        gfc_nat++;
+        ntri = nni / 3;
+        for (int i = 0; i < nnv; i++) {
+            uint32_t w[4]; memcpy(w, &nvb[i].x, 16);
+            for (int c = 0; c < 4; c++) h = (h ^ w[c]) * 0x100000001B3ull;
+        }
+        for (int i = 0; i < nni; i++) h = (h ^ nib[i]) * 0x100000001B3ull;
+        const uint8_t *ub = (const uint8_t *)&nun;
+        for (size_t i = 0; i < sizeof nun; i++) h = (h ^ ub[i]) * 0x100000001B3ull;
+    }
+    if (gfc_prev.ok && gfc_prev.nat == nat && gfc_prev.ntri == ntri && gfc_prev.h == h && ntri) {
+        Key a = gfc_prev.k, b = bkey;
+        const uint8_t a1 = (uint8_t)a.alpha, a2 = (uint8_t)b.alpha;
+        const uint64_t t1 = a.tex0, t2 = b.tex0;
+        int same = !memcmp(&a, &b, sizeof a);
+        a.alpha = b.alpha = 0; a.tex0 = b.tex0 = 0; a.clamp = b.clamp = 0; a.clut_ver = b.clut_ver = 0; a.kpad = b.kpad = 0;
+        a.texa = b.texa = 0; a.ntex = b.ntex = 0;
+        const uint8_t req = (uint8_t)(same ? 2 : !memcmp(&a, &b, sizeof a));
+        const uint16_t tag = gfc_prev.tag;
+        int c = 0;
+        while (c < GFC_N && gfc[c].n && !(gfc[c].tag == tag && gfc[c].nat == nat && gfc[c].req == req && gfc[c].a1 == a1 && gfc[c].a2 == a2)) c++;
+        GfcCls *g = &gfc[c];
+        if (!g->n) { g->tag = tag; g->nat = (uint8_t)nat; g->req = req; g->a1 = a1; g->a2 = a2; }
+        g->n++; g->tris += (uint64_t)ntri; g->px += (uint64_t)px; g->t1 = t1; g->t2 = t2;
+        gfc_pairs++;
+        gfc_prev.ok = 0;                           /* (a third equal batch starts a new pair) */
+    } else {
+        gfc_prev.ok = 1; gfc_prev.nat = nat; gfc_prev.ntri = ntri; gfc_prev.h = h; gfc_prev.k = bkey; gfc_prev.tag = ff12_gsp_on ? ff12_gsp_tag : 0;
+    }
+    if (hle_frame / 600 != gfc_said) {
+        gfc_said = hle_frame / 600;
+        LOG("GFCEN f%llu: flushes %llu (GS %llu, native kind 1 %llu), equal-geometry pairs %llu\n", (unsigned long long)hle_frame,
+            (unsigned long long)gfc_fl, (unsigned long long)gfc_gs, (unsigned long long)gfc_nat, (unsigned long long)gfc_pairs);
+        for (int i = 0; i <= GFC_N && gfc[i].n; i++) {
+            if (i < GFC_N && gfc[i].px < 200000 && gfc[i].n < 1000) continue;   /* (small classes not listed) */
+            char nm[128] = "-";
+            if (gfc[i].tag && i < GFC_N) ff12_gsp_tag_name(gfc[i].tag, nm, sizeof nm);
+            LOG("GFCEN f%llu c%d %s ALPHA %02x -> %02x rest %s: pairs %llu tris %llu px %llu tex0 %016llx / %016llx src %s\n",
+                (unsigned long long)hle_frame, i, gfc[i].nat ? "NAT" : "GS", gfc[i].a1, gfc[i].a2,
+                gfc[i].req == 2 ? "same-key" : gfc[i].req ? "equal" : "DIFF", (unsigned long long)gfc[i].n,
+                (unsigned long long)gfc[i].tris, (unsigned long long)gfc[i].px, (unsigned long long)gfc[i].t1,
+                (unsigned long long)gfc[i].t2, i == GFC_N ? "(rest)" : nm);
+        }
+    }
+}
 static void flush_body(void)
 {
     int why = fr_cur;
@@ -9394,6 +9474,7 @@ static void flush_body(void)
         }
     }
     int n = nbv, ni = nbi, seq = bseq;
+    if (__builtin_expect(ff12_gfuse & 16, 0)) gf_census(n, ni, seq);   /* (--gfuse 16: census) */
     nbv = 0; nbi = 0; bseq = 1;
     int nrun = sg_n, run_end[MAX_RUN];             /* the two-pass batch's runs (sb_split) */
     float run_box[MAX_RUN][4];
@@ -11041,9 +11122,24 @@ static int ui_culled(int ctxt, const GsVertex *v, int nv)
 #endif
     return 0;
 }
+/* --gfuse 32 / 64 (DEBUG bounds, wrong picture): 1 = this GS draw / strip is not drawn. 32: --gspskip's sources only on
+   their ALPHA 0x48 draws; 64 (any source): a textured ALPHA 0x48 draw while the queued GS batch is ALPHA 0x44 (pass 2
+   after its pass 1: the pass-1 batches of consecutive calls then join, as one fused draw would leave them) */
+static int gf_bound(uint32_t prim, int ctxt)
+{
+    if (ff12_gsp_skipped(prim, gs_regs.tex0[ctxt]) && (!(ff12_gfuse & 32) || (uint8_t)gs_regs.alpha[ctxt] == 0x48)) return 1;
+    if ((ff12_gfuse & 64) && (prim & 16) && (uint8_t)gs_regs.alpha[ctxt] == 0x48 && bkey_ok && nbv && !nnv &&
+        (uint8_t)bkey.alpha == 0x44) {
+        gfb_drop++;
+        static uint64_t lf;
+        if (hle_frame >= lf + 600) { lf = hle_frame; LOG("GFUSE f%llu: --gfuse 64 bound: pass-2 draws dropped %llu\n", (unsigned long long)hle_frame, (unsigned long long)gfb_drop); }
+        return 1;
+    }
+    return 0;
+}
 void ff12_gpu_draw(uint32_t prim, int ctxt, const GsVertex *v, int nv)
 {
-    if (ff12_gsp_skipped(prim, gs_regs.tex0[ctxt])) return;   /* (--gspskip) */
+    if (__builtin_expect(ff12_gfuse & 96, 0) ? gf_bound(prim, ctxt) : ff12_gsp_skipped(prim, gs_regs.tex0[ctxt])) return;   /* (--gspskip; --gfuse 32 / 64) */
     if (ui_culled(ctxt, v, nv)) return;            /* (--uicull) */
     CH0_EV();                                  /* (B2: GS-side work) */
     int zp = b2gz_in(B2GZ_KEY);
@@ -11672,7 +11768,7 @@ static int e4_filter(uint32_t prim, int ctxt, const GsVertex *v, int nv, const G
 }
 void ff12_gpu_tris(uint32_t prim, int ctxt, const GsVertex *v, int nv, const uint8_t *adc)
 {
-    if (ff12_gsp_skipped(prim, gs_regs.tex0[ctxt])) return;   /* (--gspskip) */
+    if (__builtin_expect(ff12_gfuse & 96, 0) ? gf_bound(prim, ctxt) : ff12_gsp_skipped(prim, gs_regs.tex0[ctxt])) return;   /* (--gspskip; --gfuse 32 / 64) */
     if (__builtin_expect(ff12_gpu_uiz, 0)) {       /* (U0: the run counted, its cull test a zone) */
         uz_cnt[0]++; uz_cnt[1] += (uint64_t)nv; uz_cnt[2] += (prim & (16 | 256)) == (16 | 256); uz_cnt[5] += adc != NULL;
         int zp = uz_in(0), c = ui_culled(ctxt, v, nv);

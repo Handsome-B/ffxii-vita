@@ -667,8 +667,13 @@ FF12_HOT static void to_gif_copy(int path, const uint8_t *d, uint32_t nq)
     else GSW(gs_gif(path, d, nq));
 }
 static void to_gif_(int path, const uint8_t *d, uint32_t nq);
+/* --gfuse 1 (ff12_gfuse.c): a held pass-1 kick goes before any other hand-off to the GS side */
+extern int ff12_gfu_held;
+void ff12_gfu_end(void);
+#define GFU_REL() do { if (__builtin_expect(ff12_gfu_held, 0)) ff12_gfu_end(); } while (0)
 FF12_HOT void ff12_to_gif(int path, const uint8_t *d, uint32_t nq)
 {
+    GFU_REL();
     V1P_SCOPE_N(gif, path == 2 ? V1P_DIRECT : path == 3 ? V1P_GIF3 : V1P_PATH1);   /* (--vif1prof) */
     uint16_t gsp_was = ff12_gsp_src;               /* (--gsprog: DIRECT / PATH3 named after the last program) */
     if (path >= 2 && ff12_gsp_on) ff12_gsp_src = ff12_gsp_gif_tag(path, d, nq);
@@ -756,6 +761,7 @@ void ff12_gsq_uis(const uint8_t *rec, uint32_t nb, int hud) __attribute__((weak)
 void ff12_b2_uis(const uint8_t *rec);              /* ff12_b2.c: the packet's register writes and kicks in the shadow */
 FF12_HOT void ff12_to_uis(const uint8_t *rec, uint32_t nb, int hud)
 {
+    GFU_REL();
     if (ff12_uiskip == 6 && FF12_PROD_V == PR_UI && hle_frame > 2000) return;   /* (--uiskip 6) */
     if (ff12_b2_live) ff12_b2_uis(rec);
     if (ff12_gs_fwd) ff12_gsq_uis(rec, nb, hud);
@@ -763,6 +769,7 @@ FF12_HOT void ff12_to_uis(const uint8_t *rec, uint32_t nb, int hud)
 }
 FF12_HOT void ff12_to_native_vs(uint64_t prim, const void *u, const void *v, int nv)
 {
+    GFU_REL();
     V1P_SCOPE(V1P_NATSUB);
     COBS(ff12_cobs_draw(1, prim, nv, 0));         /* (host FF12_COBS: the native draw, with its builder) */
     if (ff12_b2_live) ff12_b2_native_other(prim);
@@ -773,6 +780,7 @@ FF12_HOT void ff12_to_native_vs(uint64_t prim, const void *u, const void *v, int
 }
 FF12_HOT void ff12_to_native_vs2(uint64_t prim, const void *u, const void *v, int nv, const uint16_t *idx, int ni)
 {
+    GFU_REL();
 #ifndef HLE_VITA
     {   /* debug FF12_B2CDBG=from:to: each render mode 2 GPU-form call (chars) */
         static long long f0 = -2, f1;
@@ -806,6 +814,7 @@ void ff12_gsq_e4(const void *rec, uint32_t nb) __attribute__((weak));
 void gs_e4_rec(const void *rec);
 FF12_HOT void ff12_to_e4(const void *rec, uint32_t nb)
 {
+    GFU_REL();
     V1P_SCOPE(V1P_PATH1);
     if (ff12_gs_fwd && ff12_gsq_e4) ff12_gsq_e4(rec, nb);
     else GSW(gs_e4_rec(rec));
@@ -819,6 +828,7 @@ static uint8_t e4b_buf[24u << 10] __attribute__((aligned(16)));
 static int e4b_q;
 void *ff12_to_e4_begin(uint32_t nb)
 {
+    GFU_REL();
     e4b_q = ff12_gs_fwd && ff12_gsq_e4_begin && nb > 0;
     if (e4b_q) return ff12_gsq_e4_begin(nb);
     return e4b_buf;
@@ -832,6 +842,7 @@ void ff12_to_e4_end(void)
 /* render mode 1's strips (ff12_native.c): --b2 batches them on this side (B2), else as any native call */
 void ff12_to_native_m1(uint64_t prim, const void *u, const void *v, int nv)
 {
+    GFU_REL();
     if (ff12_cenv_chk_n) ff12_cenv_chk_m1(prim, (const BeNative *)u, (const VtxN *)v, nv);   /* (--cenv 2) */
     if (ff12_b2_live) {
         int took;
@@ -2185,6 +2196,7 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     if (!strcmp(argv[*i], "--sv7") && *i + 1 < argc) { extern int ff12_sv7; ff12_sv7 = atoi(argv[++*i]); return 1; }   /* (lane SV7: unit 7429 as records, ff12_nfx.c) */
     if (!strcmp(argv[*i], "--e4n") && *i + 1 < argc) { extern int ff12_e4n; ff12_e4n = atoi(argv[++*i]); return 1; }   /* (lane RIBE4: E4 rings kept, ff12_nfx.c) */
     if (!strcmp(argv[*i], "--rib") && *i + 1 < argc) { extern int ff12_rib; ff12_rib = atoi(argv[++*i]); return 1; }   /* (lane RIBE4: fire ribbons as records, ff12_nrib.c) */
+    if (!strcmp(argv[*i], "--gfuse") && *i + 1 < argc) { extern int ff12_gfuse; ff12_gfuse = atoi(argv[++*i]); return 1; }   /* (lane GFUSE: generic two-pass fusion, ff12_gpu.c) */
     if (!strcmp(argv[*i], "--mflush") && *i + 1 < argc) { extern int ff12_mflush; ff12_mflush = atoi(argv[++*i]); return 1; }   /* (lane MFLUSH: unit b78e natively / as records, ff12_nfx.c) */
     if (!strcmp(argv[*i], "--sv8") && *i + 1 < argc) { extern int ff12_sv8; ff12_sv8 = atoi(argv[++*i]); return 1; }   /* (lane SV8: unit f42f as records, ff12_nfx.c) */
     if (!strcmp(argv[*i], "--btldrop") && *i + 1 < argc) { extern int ff12_btldrop; ff12_btldrop = atoi(argv[++*i]); return 1; }   /* (lane B16V DEBUG bound) */

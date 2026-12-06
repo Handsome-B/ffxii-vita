@@ -183,6 +183,7 @@ static int g_any;
 static void to_gs(const void *rec, uint32_t nb)
 {
     extern int ff12_gs_fwd;
+    { extern int ff12_gfu_held; void ff12_gfu_end(void); if (ff12_gfu_held) ff12_gfu_end(); }   /* (--gfuse: a held kick first) */
     if (ff12_gs_fwd && ff12_gsq_cenv) ff12_gsq_cenv(rec, nb);
     else ff12_gpu_cenv_rec(rec);
 }

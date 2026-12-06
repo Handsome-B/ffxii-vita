@@ -5055,6 +5055,91 @@ static int prec_same(uint64_t r, uint64_t v)
     default: return 0;
     }
 }
+extern int ff12_gfuse;                             /* (ff12_gpu.c, lane GFUSE) */
+/* --gfuse 128 (census): E4 records whose A+D items write ALPHA 0x44 / 0x48 - their items (type, n, prim, A+D writes), once
+   per source tag (60 at most) */
+const char *ff12_gsp_tag_name(uint16_t tag, char *b, size_t n);
+static void gf_e4_diag(const E4RHdr *h)
+{
+    static uint16_t seen[60]; static int ns;
+    const uint8_t *p = (const uint8_t *)h + sizeof *h, *end = (const uint8_t *)h + h->nb;
+    int has = 0;
+    for (uint32_t it = 0; it < h->nitem && p + sizeof(E4RItem) <= end; it++) {
+        const E4RItem *x = (const E4RItem *)p;
+        if (x->type != E4R_AD) break;
+        const uint64_t *pr = (const uint64_t *)(x + 1);
+        for (int j = 0; j < x->n; j++) if ((pr[2 * j] & 0xFE) == 0x42 && ((pr[2 * j + 1] & 0xFF) == 0x44 || (pr[2 * j + 1] & 0xFF) == 0x48)) has = 1;
+        p += sizeof *x + 16u * x->n;
+    }
+    if (!has && h->nitem > 1) {                    /* (only leading A+D items are walked cheaply; else the first item's type) */
+        const E4RItem *x = (const E4RItem *)((const uint8_t *)h + sizeof *h);
+        has = x->type != E4R_AD && (x->prim & 0x50) == 0x50;
+    }
+    if (!has) return;
+    for (int i = 0; i < ns; i++) if (seen[i] == (uint16_t)h->gsp) return;
+    if (ns >= 60) return;
+    seen[ns++] = (uint16_t)h->gsp;
+    char b[1000], nm[96]; int o = 0;
+    p = (const uint8_t *)h + sizeof *h;
+    for (uint32_t it = 0; it < h->nitem && it < 10 && p + sizeof(E4RItem) <= end && o < 900; it++) {
+        const E4RItem *x = (const E4RItem *)p;
+        o += snprintf(b + o, sizeof b - (size_t)o, " [t%u n%u prim %03x", x->type, x->n, x->prim);
+        if (x->type == E4R_AD) {
+            const uint64_t *pr = (const uint64_t *)(x + 1);
+            for (int j = 0; j < x->n && j < 8 && o < 900; j++) o += snprintf(b + o, sizeof b - (size_t)o, " r%02x=%llx", (unsigned)pr[2 * j], (unsigned long long)pr[2 * j + 1]);
+            p += sizeof *x + 16u * x->n;
+        } else if (x->type == E4R_STRIP) p += sizeof *x + sizeof(E4RVtx) * x->n;
+        else if (x->type == E4R_STRIPT) p += sizeof *x + sizeof(E4RVtxT) * x->n;
+        else { o += snprintf(b + o, sizeof b - (size_t)o, " ...]"); break; }
+        o += snprintf(b + o, sizeof b - (size_t)o, "]");
+    }
+    LOG("GFUSE f%llu e4 record src %s items %u:%s\n", (unsigned long long)hle_frame,
+        ff12_gsp_on ? ff12_gsp_tag_name((uint16_t)h->gsp, nm, sizeof nm) : "-", h->nitem, b);
+}
+void gs_e4_rec(const void *rec);
+/* --gfuse 1 (ff12_gfuse.c gfu_loops): a fused strip whose TEST was not checked on the VIF1 side (E4RHdr.pad 2). Under a TEST
+   where one draw is not both passes (DATE, an alpha test other than NEVER + FB_ONLY, depth GREATER) it is drawn as the two
+   passes' strips (pass 2's ALPHA in vertex 0's pad): exact. 1 = drawn so */
+static uint8_t gf_fb_buf[48u << 10] __attribute__((aligned(16)));
+static uint64_t gf_fb_n[2];
+static int gf_fallback(const E4RItem *x, const E4RVtxF *vf, int nv)
+{
+    const uint64_t prim = x->prim;
+    const int ctxt = (gs_regs.prmodecont & 1) ? (int)((prim >> 9) & 1) : (int)((gs_regs.prmode >> 9) & 1);
+    const uint64_t te = gs_regs.test[ctxt];
+    gf_fb_n[0]++;
+    const int ok = !(te & 0xC000u) && (!(te & 1) ? !(((te >> 16) & 1) && ((te >> 17) & 3) == 3) : (te & 0x300Eu) == 0x1000u);
+    if (ok) return 0;
+    gf_fb_n[1]++;
+    static uint64_t lf;
+    if (hle_frame >= lf + 600) { lf = hle_frame; LOG("GFUSE f%llu: loop-form strips %llu, drawn as two passes (TEST %llx) %llu\n",
+                                                     (unsigned long long)hle_frame, (unsigned long long)gf_fb_n[0], (unsigned long long)te,
+                                                     (unsigned long long)gf_fb_n[1]); }
+    const size_t need = sizeof(E4RHdr) + 2 * (sizeof(E4RItem) + sizeof(E4RVtxT) * (size_t)nv) + sizeof(E4RItem) + 16;
+    if (need > sizeof gf_fb_buf) return 0;
+    E4RHdr *hd = (E4RHdr *)(void *)gf_fb_buf;
+    hd->nb = (uint32_t)need; hd->nitem = 3; hd->gsp = 0; hd->pad = 0;
+    uint8_t *o = gf_fb_buf + sizeof *hd;
+    for (int ps = 0; ps < 2; ps++) {
+        if (ps) {
+            E4RItem *a = (E4RItem *)(void *)o;
+            a->type = E4R_AD; a->n = 1; a->prim = 0; a->adc = 0; a->pad = 0;
+            uint64_t *ad = (uint64_t *)(a + 1); ad[0] = 0x42u + (uint64_t)ctxt; ad[1] = (uint64_t)vf[0].pad[0] | (uint64_t)vf[0].pad[1] << 32;
+            o += sizeof *a + 16;
+        }
+        E4RItem *it = (E4RItem *)(void *)o;
+        it->type = E4R_STRIPT; it->n = (uint16_t)nv; it->prim = (uint32_t)prim; it->adc = x->adc;
+        it->pad = ps ? vf[nv - 1].rgba2 : vf[nv - 1].rgba1;
+        E4RVtxT *v = (E4RVtxT *)(it + 1);
+        for (int i = 0; i < nv; i++) {
+            v[i].xy = vf[i].xy; v[i].z = vf[i].z; v[i].fl = vf[i].fl; v[i].rgba = ps ? vf[i].rgba2 : vf[i].rgba1;
+            v[i].s = ps ? vf[i].s2 : vf[i].s1; v[i].t = ps ? vf[i].t2 : vf[i].t1; v[i].q = vf[i].q; v[i].pad = 0;
+        }
+        o += sizeof *it + sizeof(E4RVtxT) * (size_t)nv;
+    }
+    gs_e4_rec(gf_fb_buf);
+    return 1;
+}
 void gs_e4_rec(const void *rec)
 {
     gs_b3_rec++;                                   /* (--usk1chk) */
@@ -5064,6 +5149,7 @@ void gs_e4_rec(const void *rec)
     if (fxcen) ff12_fxbox_gs[0]++;
     const E4RHdr *h = (const E4RHdr *)rec;
     const int prec = h->pad == 1;                  /* (--prec, ff12_prec.c: the particle flush's sprite packets) */
+    if (__builtin_expect(ff12_gfuse & 128, 0)) gf_e4_diag(h);   /* (--gfuse 128: records writing ALPHA 0x44 / 0x48, once a source) */
     const uint8_t *p = (const uint8_t *)rec + sizeof *h, *end = (const uint8_t *)rec + h->nb;
     for (uint32_t it = 0; it < h->nitem && p + sizeof(E4RItem) <= end; it++) {
         const E4RItem *x = (const E4RItem *)p;
@@ -5151,6 +5237,7 @@ void gs_e4_rec(const void *rec)
             const int nv = x->n;
             p += sizeof(E4RVtxF) * (size_t)nv;
             if (e4g_ns) e4g_draw();
+            if (h->pad == 2 && !xb && gf_fallback(x, vf, nv)) continue;   /* (--gfuse 1's loop form under an unsafe TEST) */
             uint64_t prim = x->prim;
             int ctxt = (gs_regs.prmodecont & 1) ? (int)((prim >> 9) & 1) : (int)((gs_regs.prmode >> 9) & 1);
             uint32_t type = (uint32_t)prim & 7;
