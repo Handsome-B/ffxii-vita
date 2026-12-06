@@ -1162,7 +1162,12 @@ void ff12_vf_replay(R5900Ctx *c)
  * the effects rule's divergence. Not exact: VU memory / registers are not written (only TPC), floats in C order.
  * Other modes (A, B, D) and other shapes: the pending batches flushed, then the translation. */
 #include "ff12_gpu_be.h"
-int ff12_npart;                                    /* --npart N (pack_main.c): bit 1 the batched native kicks (DEBUG) */
+#ifdef HLE_VITA
+int ff12_npart = 1025;   /* 2026-12-06 Vita default (lane NPART2: Vayne f15600-17000 58.9 -> 77.0, +18.1, 3/3; flash kept; qc 26/26) */
+#else
+int ff12_npart;
+#endif
+//                                    /* --npart N (pack_main.c): bit 1 the batched native kicks (DEBUG) */
 extern void (*ff12_np_hook)(void);                 /* pack_main.c: set while batches are pending */
 void ff12_to_native_vs(uint64_t prim, const void *u, const void *v, int nv);   /* pack_main.c */
 #define NP_NB 4
