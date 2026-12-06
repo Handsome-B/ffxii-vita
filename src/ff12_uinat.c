@@ -640,6 +640,10 @@ static int uin_refchunk(uint32_t start, uint32_t qwc, int okref)
     /* (uinat5 S4b, --uinat2 bit 8: when the plain rule says no, DIRECT data by reference on --dmaimgres's rescue list -
        as the kick's own path would take it after the DMA model - instead of refusing a large REF / copying a small one) */
     const int rsv = !okref && thr && (ff12_uinat2() & 256) && ff12_dmaimg_on() == 1 && ff12_gfxq_res_now && ff12_gfxq_res_now(qwc);
+    /* (lane PREF --pref bit 2: by-reference ranges on the rescue list too when the plain rule says yes - a vblank deadline
+       then copies them instead of waiting for the VIF1 thread to reach an unlisted serial) */
+    extern int ff12_pref;
+    const int lst = (ff12_pref & 4) && okref && thr && ff12_dmaimg_on() == 1 && ff12_gfxq_res_now && ff12_gfxq_res_now(qwc);
     int refs = 0;
     for (u32 q = 0; q < qwc;) {                    /* (the walk first: refuse before writing anything) */
         const u32 w0 = gw(start + 16 * q), w1 = gw(start + 16 * q + 4), id = (w0 >> 28) & 7, n = w0 & 0xFFFFu;
@@ -680,7 +684,7 @@ static int uin_refchunk(uint32_t start, uint32_t qwc, int okref)
         const u32 w2 = gw(start + 16 * q + 8), w3 = gw(start + 16 * q + 12);
         const u32 cv = ((w3 >> 24) & 0x7Fu) ? (w3 >> 24) & 0x7Fu : (w2 >> 24) & 0x7Fu;
         const int dir = n && (cv == 0x50 || cv == 0x51) && nb >= (u32)ff12_dmaimg_min;
-        const int byref = okref && dir, res = rsv && dir;
+        const int byref = okref && dir && !lst, res = (rsv || lst) && dir;
         uint8_t *d = rec_item(UI_REF, 32 + (byref ? 0 : res ? 16 : nb));
         u32 x[8] = {w2, w3, nb, 0, pa, n && tg ? (u32)hle_frame + 2u : 0u, byref ? 0u : res ? 2u : 1u, 0};
         if (byref) { x[3] = thr ? ff12_di_mark(pa, nb) : 0; uu_st[3]++; uu_st[4] += nb; }
@@ -776,6 +780,8 @@ int ff12_upall_chunk(uint32_t start, uint32_t qwc)
     if (qwc >= 512 || !qwc || (start & 15)) { ua_g[0]++; return 0; }
     const int thr = ff12_gfxq_on && ff12_gfxq_uin;
     const int okref = uu_okref(), anyc = (ua_mode & 32) != 0 || ff12_upallnd > 0;   /* (H5: --upallnd as bit 32) */
+    extern int ff12_pref;                          /* (lane PREF --pref bit 2: on the rescue list, as uin_refchunk) */
+    const int lst = (ff12_pref & 4) && okref && thr && ff12_dmaimg_on() == 1 && ff12_gfxq_res_now && ff12_gfxq_res_now(qwc);
     int refs = 0;
     for (u32 q = 0; q < qwc;) {                    /* (the walk first: refuse before writing anything) */
         const u32 w0 = gw(start + 16 * q), w1 = gw(start + 16 * q + 4), id = (w0 >> 28) & 7, n = w0 & 0xFFFFu;
@@ -803,12 +809,13 @@ int ff12_upall_chunk(uint32_t start, uint32_t qwc)
         const u32 pa = gw(ta + 4) & 0x0FFFFFF0u, nb = 16 * n, w2 = gw(ta + 8), w3 = gw(ta + 12);
         const u32 cv = ((w3 >> 24) & 0x7Fu) ? (w3 >> 24) & 0x7Fu : (w2 >> 24) & 0x7Fu;
         const int byref = okref && n && (anyc || cv == 0x50 || cv == 0x51) && nb >= (u32)ff12_dmaimg_min;
-        uint8_t *d = rec_item(UI_REFX, 48 + (byref ? 0 : nb));
+        uint8_t *d = rec_item(UI_REFX, 48 + (byref ? (lst ? 16 : 0) : nb));
         u32 x[8] = {nb, 0, n && tg ? (u32)hle_frame + 2u : 0u, byref ? 0u : 1u, 0, 0, 0, pa};
         memcpy(d, hle_ram + ta, 16);
         if (byref) {
             if (ua_chk) { const uint64_t h = ua_hash(hle_ram + pa, nb); x[4] = (u32)h; x[5] = (u32)(h >> 32); x[6] = 1; }
-            if (thr) x[1] = ff12_di_mark(pa, nb);
+            if (thr && lst && rec_ring) { x[1] = ff12_gfxq_res_add(pa, nb, (uint32_t *)(void *)(d + 48)); x[3] = 2u; }
+            else if (thr) { x[1] = ff12_di_mark(pa, nb); if (lst) memset(d + 48, 0, 16); }
 #ifndef HLE_VITA
             else ff12_di_host_put(hle_ram + pa, nb);   /* (--dmaimg's host checker: the simulated VIF1 lag) */
 #endif
@@ -836,7 +843,14 @@ static void ua_do_ref(const uint8_t *d, uint64_t frame)   /* (the VIF1 side: a U
     ff12_gfx_src_delta = 0;
     ff12_gfx_do(1, d, NULL, 0, frame);
     if (x[0]) {
-        const uint8_t *ee = hle_ram + x[7], *src = x[3] ? d + 48 : ee;
+        const uint8_t *ee = hle_ram + x[7], *src = x[3] == 1u ? d + 48 : ee;
+        if (x[3] == 2u) {                          /* (--pref bit 2: on the rescue list - taken 0 -> 1, or the game thread's copy 3) */
+            uint32_t *st = (uint32_t *)(void *)(d + 48) + 2, v = 0;
+            if (!__atomic_compare_exchange_n(st, &v, 1u, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                while (v != 3u) { ff12_uin_yield(); v = __atomic_load_n(st, __ATOMIC_ACQUIRE); }
+                src = (const uint8_t *)(uintptr_t)st[1];
+            }
+        }
         if (x[6]) {                                /* (--upallchk: the range as it was handed on) */
             const uint64_t h = ua_hash(ee, x[0]);
             ua_g[4]++;

@@ -580,13 +580,37 @@ void ff12_prec_do(const void *rec, uint32_t nb, uint64_t frame)
     pr_close();
 }
 
+/* --pftime 1 (lane PFLUSH, DEBUG): the flush's game-thread wall time (fn_0028a7c8 + the DMA model + pack_gfx + pr_end),
+   its calls and channel-1 pieces, as us / vblank every 600 vblanks ("PFTIME" line; 2 clock reads a flush call) */
+int ff12_pftime;
+uint64_t ff12_pf_pieces[3];                        /* (pack_main.c pack_gfx: tags, data pieces, data bytes while ff12_prec_in) */
+#ifdef HLE_VITA
+#include <psp2/kernel/processmgr.h>
+static inline u64 pf_us(void) { return sceKernelGetProcessTimeWide(); }
+#else
+#include <time.h>
+static inline u64 pf_us(void) { struct timespec ts; clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts); return (u64)ts.tv_sec * 1000000ull + (u64)ts.tv_nsec / 1000; }
+#endif
+static u64 pf_t, pf_n, pf_f0, pf_last, pf_p0[3];
+static void pf_report(void)
+{
+    if (hle_frame / 600 == pf_last) return;
+    pf_last = hle_frame / 600;
+    const double vb = (double)(hle_frame - pf_f0);
+    if (vb > 0) LOG("PFTIME f%llu: flush calls %.2f/vb, game-thread %.1f us/vb; channel-1 pieces: tags %.1f, data %.1f (%.1f KB)/vb\n",
+                    (unsigned long long)hle_frame, pf_n / vb, pf_t / vb, (ff12_pf_pieces[0] - pf_p0[0]) / vb,
+                    (ff12_pf_pieces[1] - pf_p0[1]) / vb, (ff12_pf_pieces[2] - pf_p0[2]) / 1024.0 / vb);
+    pf_t = pf_n = 0; pf_f0 = hle_frame; memcpy(pf_p0, ff12_pf_pieces, sizeof pf_p0);
+}
 void ff12_prec_flush(R5900Ctx *c)
 {
     if (prec_mode_get() & 1) {
+        const u64 t0 = ff12_pftime ? pf_us() : 0;
         ff12_prec_in = 1;
         fn_0028a7c8(c);
         ff12_prec_in = 0;
         pr_end();
+        if (ff12_pftime) { pf_t += pf_us() - t0; pf_n++; pf_report(); }
         return;
     }
 #ifndef HLE_VITA

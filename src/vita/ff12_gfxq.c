@@ -124,10 +124,17 @@ static int q_init(Q *q, const char *name, uint32_t size)
     return q->buf && q->sem_data >= 0 && q->sem_space >= 0;
 }
 static int q_room(const Q *q, uint32_t need) { return q->size - (q->head - q->tail) >= need; }
+/* --prefcen 1 (lane PREF census, ff12_pref.c; DEBUG): the VIF1 thread's state for the game thread's rescue waits, its lag
+   behind the flush's by-reference records, the rescue split */
+extern int ff12_prefcen;
+static volatile uint8_t pc_v1r2, pc_v1dref;        /* the VIF1 thread: in a ring-2 room wait / inside run_dref */
+static uint64_t pc_v1lag[41], pc_v1resc;           /* (VIF1 thread) flush records run: lag in quarter vblanks; of them from a rescue copy */
+static uint64_t pc_st[2][24];                      /* (game thread) [0] deadline, [1] writers: see ff12_pref_log */
 static void q_wait_room(Q *q, uint32_t need)
 {
     if (q_room(q, need)) return;
     int vp = ff12_v1p_act && q == &q2 ? ff12_v1p_enter(V1P_RINGWAIT) : -1;   /* (--vif1prof: the VIF1 thread's waits) */
+    if (ff12_prefcen && q == &q2) pc_v1r2 = 1;
     SceUInt64 t0 = sceKernelGetProcessTimeWide();
     q->waits++;
     if (q == &q1) ff12_eep_wait = EEP_W_RING1;    /* (--eeprof) */
@@ -142,6 +149,7 @@ static void q_wait_room(Q *q, uint32_t need)
     q->wait_us += dt;
     q->wait_all += dt;
     if (q == &q1) ff12_eep_wait = 0;
+    if (q == &q2) pc_v1r2 = 0;
     if (vp >= 0) ff12_v1p_leave(vp);
 }
 FF12_HOT static void q_wake(Q *q)
@@ -321,8 +329,9 @@ FF12_HOT static void q_done(Q *q, const Rec *r)
 
 /* --dmaimg: a transfer by reference (R_DREF) or by reference and copy (R_DCHK) run on the VIF1 thread; its serial
    published as done after it */
-static void run_dref(uint32_t kind, uint32_t a, uint64_t b, uint64_t frame, const uint8_t *d)
+static void run_dref(uint32_t kind, uint32_t a, uint64_t b, uint64_t frame, const uint8_t *d, uint32_t pad)
 {
+    if (ff12_prefcen) pc_v1dref = 1;
     uint32_t hdr[4];
     memcpy(hdr, d, 16);
     const uint8_t *ee = (const uint8_t *)(uintptr_t)b, *src = ee, *cmp = ee;
@@ -349,6 +358,15 @@ static void run_dref(uint32_t kind, uint32_t a, uint64_t b, uint64_t frame, cons
     ff12_gfx_src_delta = 0;
     mb();                                          /* (the reads before the serial) */
     ff12_di_done = hdr[1];
+    if (ff12_prefcen) {
+        pc_v1dref = 0;
+        if (pad & 1u) {                            /* (a flush record: guest cycles >> 6 at its hand-on) */
+            const uint32_t lag = (uint32_t)(hle_vtime >> 6) - (pad & ~1u);
+            uint32_t q = lag / (76800u / 4u); if (q > 40) q = 40;
+            pc_v1lag[q]++;
+            if (src != ee) pc_v1resc++;
+        }
+    }
 }
 
 /* ------------------------------------------------------------------ the threads */
@@ -733,7 +751,7 @@ FF12_HOT static int vif_main(SceSize args, void *argp)
         }
         case R_TAG: ff12_gfx_do((int)(r->a & 0xFF), (const uint8_t *)(r + 1), NULL, 0, r->frame); break;
         case R_SWEEP1: sweep1_do(r->a, (const uint8_t *)(r + 1), r->nb, r->frame); break;
-        case R_DREF: case R_DCHK: run_dref(r->kind, r->a, r->b, r->frame, (const uint8_t *)(r + 1)); break;
+        case R_DREF: case R_DCHK: run_dref(r->kind, r->a, r->b, r->frame, (const uint8_t *)(r + 1), r->pad); break;
         case R_CENV: ff12_prod_v = (uint8_t)(r->a >> 16); ff12_cenv_do(r + 1, r->nb, r->frame); break;
         case R_UIN: { void ff12_uin_do(const void *rec, uint32_t nb, uint64_t frame); ff12_prod_v = (uint8_t)(r->a >> 16); ff12_uin_do(r + 1, r->nb, r->frame); break; }
         case R_PREC: { void ff12_prec_do(const void *rec, uint32_t nb, uint64_t frame); ff12_prod_v = (uint8_t)(r->a >> 16); ff12_prec_do(r + 1, r->nb, r->frame); break; }
@@ -760,7 +778,7 @@ FF12_HOT static int vif_main(SceSize args, void *argp)
                                                   it->kind == R_DREF || it->kind == R_DCHK) && (it->a & PINK_A));
                 if (it->kind == R_TAG) ff12_gfx_do((int)(it->a & 0xFF), d, NULL, 0, it->frame);
                 else if (it->kind == R_SWEEP1) sweep1_do(it->a, d, it->nb, it->frame);
-                else if (it->kind == R_DREF || it->kind == R_DCHK) run_dref(it->kind, it->a, it->b, it->frame, d);
+                else if (it->kind == R_DREF || it->kind == R_DCHK) run_dref(it->kind, it->a, it->b, it->frame, d, it->pad);
                 else if (it->kind == R_CENV) { ff12_prod_v = (uint8_t)(it->a >> 16); ff12_cenv_do(d, it->nb, it->frame); }
                 else if (it->kind == R_UIN) { void ff12_uin_do(const void *rec, uint32_t nb, uint64_t frame); ff12_prod_v = (uint8_t)(it->a >> 16); ff12_uin_do(d, it->nb, it->frame); }
                 else if (it->kind == R_PREC) { void ff12_prec_do(const void *rec, uint32_t nb, uint64_t frame); ff12_prod_v = (uint8_t)(it->a >> 16); ff12_prec_do(d, it->nb, it->frame); }
@@ -1144,7 +1162,7 @@ int ff12_gfxq_di_room(void) { return di_room(); }   /* (--uiup, ff12_uinat.c) */
    the fourth word then the copy's address), and the arena the copies go to (a byte ring; a copy freed when its record
    has run, in allocation order). A record's ring bytes stay put until the VIF1 thread has run it (only this thread
    reserves ring 1, and the tail passes a record only after its serial is published), so the list may point into them */
-typedef struct { uint32_t ser, pa, nb; uint32_t *h; } ResEnt;
+typedef struct { uint32_t ser, pa, nb; uint32_t *h; uint32_t fl; } ResEnt;   /* (fl: --prefcen, a flush record) */
 #define RES_N 8192u
 static ResEnt *res_q;
 static uint32_t res_h, res_t, res_dl;              /* the list: head, tail, the deadline's scan position */
@@ -1226,7 +1244,7 @@ uint32_t ff12_gfxq_res_add(uint32_t pa, uint32_t nb, uint32_t *h)
 {
     const uint32_t s = ff12_di_mark_listed(pa, nb);
     h[0] = nb; h[1] = s; h[2] = 0; h[3] = 0;
-    res_q[res_h++ & (RES_N - 1)] = (ResEnt){s, pa, nb, h};
+    res_q[res_h++ & (RES_N - 1)] = (ResEnt){s, pa, nb, h, 0};
     return s;
 }
 void ff12_gfxq_di_rescue(uint32_t need, uint32_t pa, uint32_t n)
@@ -1234,19 +1252,46 @@ void ff12_gfxq_di_rescue(uint32_t need, uint32_t pa, uint32_t n)
     if (!res_q) { ff12_gfxq_di_wait(need); return; }
     uint64_t t0 = now_us();
     res_retire();
+    const int pc = ff12_prefcen;                   /* (--prefcen: the split) */
+    uint64_t *P = pc_st[n ? 1 : 0];
+    const uint64_t c25 = ff12_di_st[25], c26 = ff12_di_st[26];
+    if (pc) { P[0]++; P[19] += need - ff12_di_done; }
     const uint32_t b0 = pa >> DI_SHIFT, b1e = n ? (pa + n - 1) >> DI_SHIFT : 0;
     uint32_t wait = 0;                             /* the newest serial still to wait for */
+    extern int ff12_pref;                          /* (lane PREF --pref bit 3: a record the VIF1 thread is running is not
+                                                      waited for at once; the later ones are copied first, then the wait) */
+    const int defer = (ff12_pref & 8) != 0;
+    uint32_t tk = 0;                               /* (defer: the newest taken serial passed over) */
     uint32_t i = n ? res_t : res_dl;
     for (; i != res_h; i++) {
         const ResEnt *e = &res_q[i & (RES_N - 1)];
         if ((int32_t)(e->ser - need) > 0) break;
         if (n && (b1e < e->pa >> DI_SHIFT || b0 > (e->pa + e->nb - 1) >> DI_SHIFT)) continue;   /* (not this writer's) */
+        if (pc) {
+            const uint32_t v = __atomic_load_n(&e->h[2], __ATOMIC_ACQUIRE);
+            if (v == 0u) {
+                if (e->fl) { P[5]++; P[6] += e->nb; }
+                if (b1.r && (const uint8_t *)e->h >= (const uint8_t *)(b1.r + 1) && (const uint8_t *)e->h < (const uint8_t *)(b1.r + 1) + b1.used) P[7]++;
+            }
+        }
         if (res_one(e)) continue;
+        if (defer && __atomic_load_n(&e->h[2], __ATOMIC_ACQUIRE) == 1u) { tk = e->ser; if (pc) P[23]++; continue; }
         if (__atomic_load_n(&e->h[2], __ATOMIC_ACQUIRE) == 1u) ff12_di_st[27]++;
+        uint64_t tw = 0;
+        if (pc) { tw = now_us(); P[8]++; if (pc_v1r2) P[10]++; if (pc_v1dref) P[11]++; if (e->fl) P[21]++; }
         ff12_gfxq_di_wait(e->ser);                 /* (it runs now, or the arena is full: then every record before it
                                                       has run when this returns) */
+        if (pc) { tw = now_us() - tw; P[9] += tw; P[tw < 50 ? 12 : tw < 200 ? 13 : tw < 1000 ? 14 : tw < 4000 ? 15 : 16]++; }
         res_retire();
         if ((int32_t)(i - res_t) < 0) i = res_t - 1;
+    }
+    if (tk && (int32_t)(tk - ff12_di_done) > 0) {  /* (defer: the taken ones run by now, or waited for here) */
+        ff12_di_st[27]++;
+        uint64_t tw = 0;
+        if (pc) { tw = now_us(); P[8]++; if (pc_v1r2) P[10]++; if (pc_v1dref) P[11]++; }
+        ff12_gfxq_di_wait(tk);
+        if (pc) { tw = now_us() - tw; P[9] += tw; P[tw < 50 ? 12 : tw < 200 ? 13 : tw < 1000 ? 14 : tw < 4000 ? 15 : 16]++; }
+        res_retire();
     }
     if (!n) res_dl = i;                            /* (every record up to need handled: the next deadline starts here) */
     {   /* the serials that are not on the list (the UI's references): waited for as before */
@@ -1259,8 +1304,36 @@ void ff12_gfxq_di_rescue(uint32_t need, uint32_t pa, uint32_t n)
         }
         if (k == m && m == DI_FS && ff12_di_fs_n > DI_FS) wait = need;   /* (older ones not kept: the whole range) */
     }
-    if (wait && (int32_t)(wait - ff12_di_done) > 0) ff12_gfxq_di_wait(wait);
-    ff12_di_st[30] += now_us() - t0;
+    if (wait && (int32_t)(wait - ff12_di_done) > 0) {
+        uint64_t tw = pc ? now_us() : 0;
+        if (pc) { P[17]++; if (pc_v1r2) P[22]++; }
+        ff12_gfxq_di_wait(wait);
+        if (pc) P[18] += now_us() - tw;
+    }
+    const uint64_t dt = now_us() - t0;
+    ff12_di_st[30] += dt;
+    if (pc) { P[1] += dt; P[3] += ff12_di_st[25] - c25; P[4] += ff12_di_st[26] - c26; }
+}
+/* --prefcen 1: the census lines (ff12_dmaimg.c ff12_di_log, every 600 vblanks) */
+void ff12_pref_log(void)
+{
+    if (!ff12_prefcen) return;
+    for (int k = 0; k < 2; k++) {
+        const uint64_t *P = pc_st[k];
+        LOG("PREFCEN f%llu %s: calls %llu, %llu ms (waits for a taken record %llu = %llu ms [VIF1 in a ring-2 wait %llu, inside a "
+            "by-ref record %llu, flush record %llu; <50us %llu <200 %llu <1ms %llu <4ms %llu more %llu], unlisted waits %llu = %llu ms "
+            "[ring-2 %llu], taken passed over %llu); copied %llu (%llu KB), of them flush records seen unrun %llu (%llu KB), in the open batch %llu; serials behind at the call %.1f\n",
+            (unsigned long long)hle_frame, k ? "writers" : "deadline", (unsigned long long)P[0], (unsigned long long)(P[1] / 1000),
+            (unsigned long long)P[8], (unsigned long long)(P[9] / 1000), (unsigned long long)P[10], (unsigned long long)P[11],
+            (unsigned long long)P[21], (unsigned long long)P[12], (unsigned long long)P[13], (unsigned long long)P[14],
+            (unsigned long long)P[15], (unsigned long long)P[16], (unsigned long long)P[17], (unsigned long long)(P[18] / 1000),
+            (unsigned long long)P[22], (unsigned long long)P[23], (unsigned long long)P[3], (unsigned long long)(P[4] >> 10), (unsigned long long)P[5],
+            (unsigned long long)(P[6] >> 10), (unsigned long long)P[7], P[0] ? (double)P[19] / (double)P[0] : 0.0);
+    }
+    char b[700]; int m = snprintf(b, sizeof b, "PREFCEN f%llu VIF1 lag of the flush's by-ref records (quarter vblanks 0..9.75, 10+; rescued %llu):",
+                                  (unsigned long long)hle_frame, (unsigned long long)pc_v1resc);
+    for (int q = 0; q < 41; q++) m += snprintf(b + m, sizeof b - (size_t)m, " %llu", (unsigned long long)pc_v1lag[q]);
+    LOG("%s\n", b);
 }
 int ff12_gfxq_put(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n)
 {
@@ -1319,7 +1392,10 @@ int ff12_gfxq_put(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n)
                 bd = (uint8_t *)(r + 1);
             }
             memcpy(bd, hdr, 16);
-            if (res) res_q[res_h++ & (RES_N - 1)] = (ResEnt){hdr[1], pa, nb, (uint32_t *)(void *)bd};
+            if (res) { extern int ff12_prec_in; res_q[res_h++ & (RES_N - 1)] = (ResEnt){hdr[1], pa, nb, (uint32_t *)(void *)bd, (uint32_t)ff12_prec_in}; }
+            if (ff12_prefcen) { extern int ff12_prec_in;   /* (--prefcen: the flush's records carry their hand-on time) */
+                const uint32_t pv = ff12_prec_in ? ((uint32_t)(hle_vtime >> 6) & ~1u) | 1u : 0u;
+                if (r) r->pad = pv; else ((Item *)(void *)bd - 1)->pad = pv; }
             if (cp) {
                 uint8_t es = ff12_eep_sub;
                 ff12_eep_sub = EEP_S_COPY;

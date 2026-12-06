@@ -936,10 +936,16 @@ static void pack_gfx(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n
         }
     }
 #endif
+    { extern int ff12_prec_in, ff12_pftime; extern uint64_t ff12_pf_pieces[3]; if (__builtin_expect(ff12_pftime && ff12_prec_in && ch == 1, 0)) { if (tag) ff12_pf_pieces[0]++; else { ff12_pf_pieces[1]++; ff12_pf_pieces[2] += 16ull * n; } } }
+    { extern int ff12_prec_in, ff12_btldrop; if (__builtin_expect(ff12_btldrop >= 2, 0) && ff12_prec_in && ch == 1) return; }   /* (--btldrop 2, b19 8678f37: the whole flush incl. the sprites dropped before the --prec take) */
     { extern int ff12_prec_in; if (__builtin_expect(ff12_prec_in, 0) && ch == 1 && !prec_raw) { int ff12_prec_gfx(const uint8_t *, const uint8_t *, uint32_t);
       if (ff12_prec_gfx(tag, data, n)) return; } }   /* (--prec, ff12_prec.c: the particle flush's sprite packets) */
     { extern int ff12_prec_in, ff12_btldrop; if (__builtin_expect(ff12_btldrop, 0) && ff12_prec_in && ch == 1) return; }   /* (--btldrop 1, lane B16V DEBUG bound) */
     if (ff12_uiskip == 2 && ch == 1 && ff12_prod_g == PR_UI) return;   /* (--uiskip 2) */
+#ifndef HLE_VITA
+    { extern int ff12_prec_in; void ff12_pref_handon(const uint8_t *, uint32_t);
+      if (ff12_prec_in && ch == 1 && !tag && hle_pack_gfx_ref) ff12_pref_handon(data, 16u * n); }   /* (host FF12_PREFCEN, ff12_pref.c) */
+#endif
     if (ff12_pinkfb) ff12_pink_pend = 0;           /* (--pinkfb: a mark is for this transfer alone) */
     if (di < 0) di = ff12_dmaimg_on();
     if (di && ch == 1 && tag) {                    /* (--dmaimg: the tag's VIF code, the last one if not a NOP) */
@@ -1001,12 +1007,14 @@ static void pack_gfx(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n
 #endif
     if (ff12_pinkfb) ff12_pink_this = (uint8_t)ff12_pink_xfer(ch, tag);   /* (--pinkfb: this transfer is in a marked chain) */
     extern int ff12_upallnd;                       /* (--upallnd, batch 3 H5: REF data of any VIF code by reference) */
+    extern int ff12_pref, ff12_prec_in;
     extern int ff12_g9;                            /* (lane G9 --g9 bit 0, G9a: the "other" producer's REF data of any VIF code, 64
                                                       bytes or more, by reference too - g9's particle / effect vertex REFs, ~140 KB a
                                                       vblank copied otherwise; the --dmaimg rules keep the reads before any write) */
     int di_ok = di && ch == 1 && !tag && hle_pack_gfx_ref &&
                 (((ff12_di_tagdirect || ff12_upallnd > 0) && 16u * n >= (uint32_t)ff12_dmaimg_min) ||
-                 ((ff12_g9 & 1) && ff12_prod_g == PR_NONE && n >= 4u)) &&
+                 ((ff12_g9 & 1) && ff12_prod_g == PR_NONE && n >= 4u) ||
+                 ((ff12_pref & 1) && ff12_prec_in && !((ff12_pref & 2) && ff12_di_tagdirect))) &&   /* (--pref, ff12_pref.c) */
                 data >= hle_ram && (size_t)(data - hle_ram) + 16u * (size_t)n <= hle_ram_end;   /* (--dmaimg) */
     if (di && hle_frame >= di_next_log) { di_next_log = hle_frame + 600; ff12_di_log(); }
     if (ch != 0 && ff12_gfxq_on && ff12_gfxq_put) {
@@ -2177,6 +2185,7 @@ static void ff12_config(void)
         cfg_o(ff12_texsnap, "FF12_TEXSNAP", FF12_DEF_TEXSNAP), ff12_texgen_on(), ff12_bcext, ff12_ncsp, ff12_nat_on, gs_eff, gs_from, cu_eff,
         (ff12_gpu_texfilt_on(), ff12_texfilt), ff12_nfx_mode(), ff12_e4rec_on(), ff12_tf4_on());
     { extern int ff12_fog; LOG("CONFIG: fog=%d\n", ff12_fog); }
+    { extern int ff12_pref, ff12_prefcen; if (ff12_pref || ff12_prefcen) LOG("CONFIG: pref=%d prefcen=%d\n", ff12_pref, ff12_prefcen); }   /* (lane PREF) */
     { extern int ff12_gspath; extern int ff12_gspath_on(void); ff12_gspath_on(); LOG("CONFIG: gspath=%d (PACKED vertex triples straight into the GPU batch)\n", ff12_gspath); }
     { ff12_ring2_on(); LOG("CONFIG: ring2=%d (PATH1 vertex triples compact VIF1 -> GS)\n", ff12_ring2); }
     { extern int ff12_ncunk_on(void); LOG("CONFIG: ncunk=%d (NCUNK root-flag strip loop native)\n", ff12_ncunk_on()); }
@@ -2247,6 +2256,9 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     if (!strcmp(argv[*i], "--upall") && *i + 1 < argc) { extern int ff12_upall_opt; ff12_upall_opt = atoi(argv[++*i]); return 1; }   /* (D9, ff12_uinat.c) */
     if (!strcmp(argv[*i], "--upallchk") && *i + 1 < argc) { extern int ff12_upallchk_opt; ff12_upallchk_opt = atoi(argv[++*i]); return 1; }   /* (D9) */
     if (!strcmp(argv[*i], "--u5t") && *i + 1 < argc) { extern int ff12_u5t; ff12_u5t = atoi(argv[++*i]); return 1; }   /* (uinat5 debug time split, ff12_u5t.h) */
+    if (!strcmp(argv[*i], "--pref") && *i + 1 < argc) { extern int ff12_pref; ff12_pref = atoi(argv[++*i]); return 1; }   /* (lane PREF, ff12_pref.c) */
+    if (!strcmp(argv[*i], "--prefcen") && *i + 1 < argc) { extern int ff12_prefcen; ff12_prefcen = atoi(argv[++*i]); return 1; }   /* (lane PREF census, ff12_pref.c) */
+    if (!strcmp(argv[*i], "--pftime") && *i + 1 < argc) { extern int ff12_pftime; ff12_pftime = atoi(argv[++*i]); return 1; }   /* (lane PFLUSH DEBUG timer, ff12_prec.c) */
     if (!strcmp(argv[*i], "--uix2") && *i + 1 < argc) { extern int ff12_uix2; ff12_uix2 = atoi(argv[++*i]); return 1; }   /* (uinat5 debug cost bound, ff12_uin5.c) */
     if (!strcmp(argv[*i], "--uiskipm") && *i + 1 < argc) { extern int ff12_uiskipm; ff12_uiskipm = atoi(argv[++*i]); return 1; }   /* (uinat census) */
     if (!strcmp(argv[*i], "--btlist") && *i + 1 < argc) { extern int ff12_btlist; ff12_btlist = atoi(argv[++*i]); return 1; }   /* (ff12_gpu.c) */

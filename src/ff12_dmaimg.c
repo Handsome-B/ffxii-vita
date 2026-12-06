@@ -307,6 +307,7 @@ int ff12_di_behind(void)
 int ff12_eespin_us, ff12_gsspin_us;                /* (gthread) --eespin US / --gsspin US (pack_main.c; gsspin: vita/ff12_gfxq.c) */
 void hle_pack_vblank(void)
 {
+    { void ff12_pref_vblank(void); ff12_pref_vblank(); }   /* (lane PREF census, ff12_pref.c) */
 #ifdef HLE_VITA
     if (ff12_eespin_us > 0) {                      /* (gthread) --eespin US: a measurement, the game thread made slower by
                                                       US a vblank (virtual time does not move: same route) */
@@ -356,6 +357,9 @@ void ff12_di_check(const uint8_t *copy, const uint8_t *ee, uint32_t nb, uint32_t
 void ff12_di_log(void)
 {
     if (!di_state) return;
+#ifdef HLE_VITA
+    { void ff12_pref_log(void); ff12_pref_log(); }   /* (--prefcen, vita/ff12_gfxq.c) */
+#endif
     uint64_t *s = ff12_di_st;
     LOG("DMAIMG f%llu: by reference %llu (%llu MB), copied (VIF1 behind) %llu; vblank waits %llu (%llu ms); writers %llu, waited %llu (%llu ms, max %llu us), off-thread %llu; "
         "compared %llu (%llu MB), MISMATCHES %llu; lag 0/1/2/3-4/5-8/9-16/more %llu/%llu/%llu/%llu/%llu/%llu/%llu, max %llu\n",
