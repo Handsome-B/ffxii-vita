@@ -29,7 +29,12 @@
 #include "ff12_gpu_be.h"
 #include "ff12_fxp.h"
 
-int ff12_nrot;                                     /* --nrot N (pack_main.c) */
+#ifdef HLE_VITA
+int ff12_nrot = 1;   /* 2026-12-06 Vita default (lane NROT: Wroth God +3.4, Mateus +1.1, Daedalus +0.7, 3/3; exact sprites) */
+#else
+int ff12_nrot;
+#endif
+//                                     /* --nrot N (pack_main.c) */
 extern void (*ff12_np_hook)(void);                 /* pack_main.c: set while native batches are pending (NPART's hook) */
 void ff12_to_native_vs(uint64_t prim, const void *u, const void *v, int nv);   /* pack_main.c */
 void ff12_to_path1(const uint8_t *vu1mem, uint32_t qw);                        /* pack_main.c */
