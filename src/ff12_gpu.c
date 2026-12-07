@@ -2494,7 +2494,11 @@ static void cpy_need_rt(const Rt *r) { if (ncpy_live) cpy_need(r->fbp * 32, r->f
    (page_cpy, kept by cpy_mark / cpy_unmark over each copy's blocks' pages; for_pages names a superset of ct32_blocks'
    pages) touches no copy's block: the per-copy block walks below change nothing then and are left out (cpy_need has
    the same test). Garuda f5100-7800 +2.1 (3/3), ~0.76 ms/vb of GS work */
+#ifdef HLE_VITA
+int ff12_bui = 1;   /* 2026-12-07 Vita default (lane BUI: page check before the CT32 copy-range walk; Garuda +2.1 3/3; exact: qc 26/26, 16 shot pairs identical) */
+#else
 int ff12_bui;
+#endif
 static void cpy_written_ct32(uint32_t bp, uint32_t bw, int x, int y, int w, int h)
 {
     if (!ncpy_live || w <= 0 || h <= 0) return;
