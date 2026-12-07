@@ -5566,6 +5566,10 @@ FF12_HOT int ff12_nfx_run(R5900Ctx *c, uint64_t unit, uint64_t img, uint32_t add
         }
     }
 #endif
+    if (unit == 0xe1149e2d206fe36full) {           /* --nrot (lane NROT, ff12_nrot.c): the rotated sprites as batched native triangles */
+        extern int ff12_nrot, ff12_nrot_call(R5900Ctx *c, uint32_t addr, uint8_t *d);
+        if ((ff12_nrot & 1) && ff12_nrot_call(c, addr, data)) return 1;
+    }
     if (unit == 0xcbec3854be3b506dull && (ff12_sv8 & 10)) {   /* --sv8 2: unit cbec as records (else the translation) */
         NfxVu fv;
         nv_load(&fv, nfx_regs(c));

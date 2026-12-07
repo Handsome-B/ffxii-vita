@@ -675,10 +675,13 @@ static void to_gif_(int path, const uint8_t *d, uint32_t nq);
 extern int ff12_gfu_held;
 void ff12_gfu_end(void);
 #define GFU_REL() do { if (__builtin_expect(ff12_gfu_held, 0)) ff12_gfu_end(); } while (0)
+/* --nrot 32 (ff12_nrot.c): a DIRECT / PATH3 packet that only repeats the register writes made before the pending run
+   passes without ending it */
+int (*ff12_np_gifok)(int path, const uint8_t *d, uint32_t nq);
 FF12_HOT void ff12_to_gif(int path, const uint8_t *d, uint32_t nq)
 {
     GFU_REL();
-    NP_PEND();
+    if (__builtin_expect(ff12_np_hook != NULL, 0) && !(ff12_np_gifok && ff12_np_gifok(path, d, nq))) ff12_np_hook();
     V1P_SCOPE_N(gif, path == 2 ? V1P_DIRECT : path == 3 ? V1P_GIF3 : V1P_PATH1);   /* (--vif1prof) */
     uint16_t gsp_was = ff12_gsp_src;               /* (--gsprog: DIRECT / PATH3 named after the last program) */
     if (path >= 2 && ff12_gsp_on) ff12_gsp_src = ff12_gsp_gif_tag(path, d, nq);
@@ -2218,6 +2221,7 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     if (!strcmp(argv[*i], "--sv7") && *i + 1 < argc) { extern int ff12_sv7; ff12_sv7 = atoi(argv[++*i]); return 1; }   /* (lane SV7: unit 7429 as records, ff12_nfx.c) */
     if (!strcmp(argv[*i], "--e4n") && *i + 1 < argc) { extern int ff12_e4n; ff12_e4n = atoi(argv[++*i]); return 1; }   /* (lane RIBE4: E4 rings kept, ff12_nfx.c) */
     if (!strcmp(argv[*i], "--rib") && *i + 1 < argc) { extern int ff12_rib; ff12_rib = atoi(argv[++*i]); return 1; }   /* (lane RIBE4: fire ribbons as records, ff12_nrib.c) */
+    if (!strcmp(argv[*i], "--nrot") && *i + 1 < argc) { extern int ff12_nrot; ff12_nrot = atoi(argv[++*i]); return 1; }   /* (lane NROT: unit e114's rotated sprites as batched native triangles, ff12_nrot.c) */
     if (!strcmp(argv[*i], "--gfuse") && *i + 1 < argc) { extern int ff12_gfuse; ff12_gfuse = atoi(argv[++*i]); return 1; }   /* (lane GFUSE: generic two-pass fusion, ff12_gpu.c) */
     if (!strcmp(argv[*i], "--vflush") && *i + 1 < argc) { extern int ff12_vflush; ff12_vflush = atoi(argv[++*i]); return 1; }   /* (lane VFLUSH: units 9db7 / 7bae natively, ff12_vflush.c) */
     if (!strcmp(argv[*i], "--npart") && *i + 1 < argc) { extern int ff12_npart; ff12_npart = atoi(argv[++*i]); return 1; }   /* (lane NPART DEBUG: 7bae modes C / E as batched native triangles, ff12_vflush.c) */
