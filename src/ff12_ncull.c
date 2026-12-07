@@ -256,6 +256,15 @@ static inline void nsub(uint8_t x)
    + VF07·1 (vf0 broadcasts), of which the caller compares VF01.w. Pending (lz) until something else touches the
    registers: then the full sequence runs on the saved matrix. */
 static struct { int on; R5900Reg128 m[4]; } lz;
+/* --xfdefer 1 (lane FGAME): an animated item's micro call (VCALLMSR 0x117, done natively by --animvu: reads VF16-VF23,
+   writes VF20-VF23, ACC, VI17, VI26; VI27 set before it) no longer forces the pending transform out first: the
+   transform writes only VF01, VF04-VF11 and ACC, which entry 0x117 neither reads nor (but ACC) writes. The pending
+   transform stays pending (the next item's xf_w replaces it, as it replaces any pending one); lz_acc notes that ACC
+   now holds the micro call's result, so a later flush keeps that ACC. Same final VU0 state (no flags are modelled).
+   When the micro call is not done natively (another image), the flush happens before it as before. */
+int ff12_xfdefer;
+static int lz_acc;
+static uint64_t st_xfdef;
 static void xf_full(R5900Ctx *c, const R5900Reg128 *m)
 {
     for (int k = 0; k < 4; k++) c->vu0.vf[8 + k] = m[k];
@@ -275,9 +284,24 @@ static inline void lz_flush(R5900Ctx *c)
     if (lz.on) {
         const uint8_t sub = ff12_eep_sub;
         NSUB(EEP_S_NC_XF);
-        lz.on = 0; st_lazy_full++; xf_full(c, lz.m);
+        lz.on = 0; st_lazy_full++;
+        if (lz_acc) { const R5900Reg128 a = c->vu0.acc; xf_full(c, lz.m); c->vu0.acc = a; lz_acc = 0; }
+        else xf_full(c, lz.m);
         NSUB(sub);
     }
+}
+/* --xfdefer 1: the animated item's micro call (callms) with the pending transform kept across a native 0x117 */
+static void callms_def(R5900Ctx *c, uint32_t pc, uint32_t m, uint32_t x)
+{
+    vu0_ctc2(c, 27, 2232u >> 3);
+    lq4(c, 16, m);
+    lq4(c, 20, x);
+    extern int ff12_animvu, ff12_ncull_vu117(R5900Ctx *, uint32_t);
+    if (ff12_animvu && ff12_ncull_vu117(c, pc)) { if (lz.on) { lz_acc = 1; st_xfdef++; } return; }
+    const uint8_t sub = ff12_eep_sub;
+    lz_flush(c);                                   /* (not native: the micro program may read anything) */
+    ff12_eep_sub = sub;
+    rt_vu0_callms(c, pc, (c->vu0.vi[27] & 0xFFFFu) * 8u);
 }
 static uint32_t xf_w(R5900Ctx *c, uint32_t ma)
 {
@@ -285,7 +309,7 @@ static uint32_t xf_w(R5900Ctx *c, uint32_t ma)
     NSUB(EEP_S_NC_XF);
     R5900Reg128 *m = lz.m;
     for (int k = 0; k < 4; k++) LQ(ma + 16 * k, &m[k]);
-    lz.on = 1;
+    lz.on = 1; lz_acc = 0;
     st_lazy++;
     const uint32_t w24 = c->vu0.vf[24].w[3], w25 = c->vu0.vf[25].w[3], w26 = c->vu0.vf[26].w[3], w27 = c->vu0.vf[27].w[3];
     uint32_t r[4];
@@ -1746,7 +1770,7 @@ static uint32_t xf_w_memo(R5900Ctx *c, uint32_t ma, uint32_t nodes)
         const uint8_t *p = hptr(ma & ~15u, 64);   /* (the pending transform: this matrix, as xf_w leaves it) */
         if (p) {
             memcpy(lz.m, p, 64);
-            lz.on = 1;
+            lz.on = 1; lz_acc = 0;
             st_lazy++; st_nw_hit++;
             return nw_w[k];
         }
@@ -2152,7 +2176,7 @@ static void ncull_run_(R5900Ctx *c)
     const uint8_t eep_prev = ff12_eep_sub;         /* (--eeprof: the parts below as sub-zones of the game thread) */
     NSUB(EEP_S_NC_SETUP);
     setr(c, 29, sp);
-    lz.on = 0;
+    lz.on = 0; lz_acc = 0;
     if (LW(obj + 276) == 0) goto done;
     const int32_t n = (int32_t)LW(obj + 296);
     const int32_t nviews = (int32_t)LW(0x004a70b0u);
@@ -2590,10 +2614,11 @@ static void ncull_run_(R5900Ctx *c)
                 wcur = nm; isnode = 1;
                 STG(8);
                 if (loc) {
-                    lz_flush(c);
+                    if (!ff12_xfdefer) lz_flush(c);
                     s5flush(c, s5);
                     s5 = in;
                     NSUB(EEP_S_NC_ANIM);
+                    if (ff12_xfdefer) callms_def(c, 0x00268864u, nm, loc); else
                     callms(c, 0x00268864u, nm, loc);
                     if (ff12_ncdbg & 2) callms(c, 0x00268864u, nm, loc);   /* (--ncdbg 2: the same inputs again) */
                     NSUB(szon ? EEP_S_NC_IINST : EEP_S_NC_ITEM);
@@ -3464,6 +3489,7 @@ void ff12_ncull_report(void)
         (unsigned long long)st_groups, (unsigned long long)st_lazy, (unsigned long long)st_lazy_full,
         (unsigned long long)st_check, (unsigned long long)st_fuzz,
         (unsigned long long)st_bad, (unsigned long long)st_badcalls);
+    if (ff12_xfdefer) LOG("NCULL --xfdefer %d: pending depth transforms kept across a native animated micro call %llu\n", ff12_xfdefer, (unsigned long long)st_xfdef);
     LOG("NCULL paths: dirty views %llu, fade steps %llu, range materials (type 3) %llu, animated instances %llu, "
         "LOD picks %llu, kinds 1-4 %llu %llu %llu %llu; box-test groups with VI01 computed here (not run on VU0) %llu (box codes from the cache %llu, computed %llu, of which not looked up: material changed %llu)\n",
         (unsigned long long)cv_dirty, (unsigned long long)cv_fade,

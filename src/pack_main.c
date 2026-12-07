@@ -2224,6 +2224,7 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     if (!strcmp(argv[*i], "--vfcap") && *i + 1 < argc) { void ff12_vfcap_parse(const char *); ff12_vfcap_parse(argv[++*i]); return 1; }   /* (lane VFLUSH DEBUG: capture for the host replay) */
     if (!strcmp(argv[*i], "--mflush") && *i + 1 < argc) { extern int ff12_mflush; ff12_mflush = atoi(argv[++*i]); return 1; }   /* (lane MFLUSH: unit b78e natively / as records, ff12_nfx.c) */
     if (!strcmp(argv[*i], "--sv8") && *i + 1 < argc) { extern int ff12_sv8; ff12_sv8 = atoi(argv[++*i]); return 1; }   /* (lane SV8: unit f42f as records, ff12_nfx.c) */
+    if (!strcmp(argv[*i], "--xfdefer") && *i + 1 < argc) { extern int ff12_xfdefer; ff12_xfdefer = atoi(argv[++*i]); return 1; }   /* (lane FGAME, ff12_ncull.c) */
     if (!strcmp(argv[*i], "--btldrop") && *i + 1 < argc) { extern int ff12_btldrop; ff12_btldrop = atoi(argv[++*i]); return 1; }   /* (lane B16V DEBUG bound) */
     if (!strcmp(argv[*i], "--v1uskip") && *i + 1 < argc) { void ff12_v1uskip_parse(const char *); ff12_v1uskip_parse(argv[++*i]); return 1; }   /* (lane B16V DEBUG bound) */
     if (!strcmp(argv[*i], "--rtsync") && *i + 1 < argc) { ff12_gpu_rtsync = atoi(argv[++*i]); return 1; }
