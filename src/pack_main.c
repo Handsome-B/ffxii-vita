@@ -2288,6 +2288,7 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     if (!strcmp(argv[*i], "--hudrv") && *i + 1 < argc) { extern int ff12_hudrv; ff12_hudrv = atoi(argv[++*i]); return 1; }   /* (ff12_gpu.c) */
     if (!strcmp(argv[*i], "--chdbg") && *i + 1 < argc) { extern int ff12_chdbg; ff12_chdbg = atoi(argv[++*i]); return 1; }   /* (lane CH bounds) */
     if (!strcmp(argv[*i], "--chdirect") && *i + 1 < argc) { extern int ff12_chdirect; ff12_chdirect = atoi(argv[++*i]); return 1; }   /* (lane CH, ff12_gpu.c) */
+    if (!strcmp(argv[*i], "--bui") && *i + 1 < argc) { extern int ff12_bui; ff12_bui = atoi(argv[++*i]); return 1; }   /* (lane BUI, ff12_gpu.c; exact) */
     if (!strcmp(argv[*i], "--bt") && *i + 1 < argc) { extern int ff12_bt; ff12_bt = atoi(argv[++*i]); return 1; }   /* (ff12_bt.h) */
     if (!strcmp(argv[*i], "--hudfam") && *i + 1 < argc) { extern int ff12_hudfam; ff12_hudfam = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--uinative") && *i + 1 < argc) { extern int ff12_uinative; ff12_uinative = atoi(argv[++*i]); return 1; }

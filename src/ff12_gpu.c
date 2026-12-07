@@ -2490,9 +2490,19 @@ static void cpy_need(uint32_t bp, uint32_t bw, int psm, int x, int y, int w, int
 static void cpy_need_rt(const Rt *r) { if (ncpy_live) cpy_need(r->fbp * 32, r->fbw, r->psm, 0, 0, r->w, r->h); }
 /* a CT32 write about to happen: the copies' blocks it writes whole die (a copy all dead is dropped); one whose block
    it writes in part goes into memory first */
+/* --bui N (lane BUI 2026-12-07; default 0; exact): bit 0 - a CT32 transfer none of whose pages a pending copy writes
+   (page_cpy, kept by cpy_mark / cpy_unmark over each copy's blocks' pages; for_pages names a superset of ct32_blocks'
+   pages) touches no copy's block: the per-copy block walks below change nothing then and are left out (cpy_need has
+   the same test). Garuda f5100-7800 +2.1 (3/3), ~0.76 ms/vb of GS work */
+int ff12_bui;
 static void cpy_written_ct32(uint32_t bp, uint32_t bw, int x, int y, int w, int h)
 {
     if (!ncpy_live || w <= 0 || h <= 0) return;
+    if (ff12_bui & 1) {
+        cpy_hit = 0;
+        for_pages(bp, bw, CT32, x, y, w, h, cpy_acc);
+        if (!cpy_hit) return;
+    }
     static uint32_t full[512], touch[512];
     ct32_blocks(bp, bw, x, y, w, h);
     memset(full, 0, sizeof full);
