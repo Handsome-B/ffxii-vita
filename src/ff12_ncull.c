@@ -262,7 +262,12 @@ static struct { int on; R5900Reg128 m[4]; } lz;
    transform stays pending (the next item's xf_w replaces it, as it replaces any pending one); lz_acc notes that ACC
    now holds the micro call's result, so a later flush keeps that ACC. Same final VU0 state (no flags are modelled).
    When the micro call is not done natively (another image), the flush happens before it as before. */
+#ifdef HLE_VITA
+int ff12_xfdefer = 1;   /* 2026-12-06 Vita default (lane FGAME: Bellwyverns +4.2, Cerobi field +3.9/+7.8; exact: RAMHASH, qc 26/26, shots identical) */
+#else
 int ff12_xfdefer;
+#endif
+// 
 static int lz_acc;
 static uint64_t st_xfdef;
 static void xf_full(R5900Ctx *c, const R5900Reg128 *m)
