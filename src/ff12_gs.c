@@ -894,6 +894,7 @@ typedef struct {
     uint64_t pgm[8];                               /* --gsmem: its pages as a bit set */
     struct PNode *pn;                              /* --pendix: its nodes in the page lists (one per pg[i]; NULL: none) */
     uint32_t mark;                                 /* --pendix: the scan stamp it was found with */
+    uint32_t gmark;                                /* --bui bit 2: gsm_flush's stamp it was found with */
     int slab;                                      /* --pendslab: a PendSlab's (pg, pn its arrays) */
     size_t dsz;                                    /* --pendslab: data's allocation (0: not known) */
     uint64_t H;                                    /* --sighash 2: the producer's hash of data (hok) */
@@ -1140,6 +1141,11 @@ static uint16_t blk_owed[16384];
 static uint8_t ow_b[16384];
 static uint16_t ow_l[16384];
 static uint64_t ow_pm[8];
+extern int ff12_bui;                               /* (lane BUI / BUI2 levers, ff12_gpu.c) */
+extern int ff12_pendix;
+static int pend_at(uint32_t seq);
+static Pend *gsm_cand[MAX_PEND];
+static uint32_t gsm_stamp;
 static int gsm_flush(void)                         /* 1 if something was owed there */
 {
     int no = 0;
@@ -1156,12 +1162,35 @@ static int gsm_flush(void)                         /* 1 if something was owed th
     if (dw_on) gs_gsmem_stats[5]++;
     gs_pend_scan[1]++;
     int w = gs_need_why < 9 ? gs_need_why : 0;
-    for (int k = 0; k < npend && owed; k++) {
-        Pend *e = pend[k];
+    /* --bui bit 2 (lane BUI2): the pending transfers on the owed blocks' pages from the page index (--pendix), oldest
+       first - the same transfers in the same order as the scan of pend[] takes (those whose page set meets ow_pm: pgm and
+       the page lists are both made from pg[]), without reading every pending transfer (~89 cold ones a call in Garuda for
+       ~3 that touch the owed pages); the full scan when a transfer is outside the index */
+    const int gix = (ff12_bui & 4) && ff12_pendix > 0 && !pend_nopg;
+    int ncand = 0;
+    if (gix) {
+        uint32_t st = ++gsm_stamp;
+        for (int i = 0; i < 8; i++)
+            for (uint64_t m = ow_pm[i]; m; m &= m - 1) {
+                const int p = i * 64 + __builtin_ctzll(m);
+                for (PNode *d = page_head[p]; d; d = d->next)
+                    if (d->e->gmark != st) { d->e->gmark = st; gsm_cand[ncand++] = d->e; }
+            }
+        for (int a = 1; a < ncand; a++) {          /* (by seq, ascending: few) */
+            Pend *x = gsm_cand[a];
+            int b = a - 1;
+            while (b >= 0 && gsm_cand[b]->seq > x->seq) { gsm_cand[b + 1] = gsm_cand[b]; b--; }
+            gsm_cand[b + 1] = x;
+        }
+    }
+    for (int k = 0, c = 0; gix ? c < ncand && owed : k < npend && owed; k++) {
+        Pend *e = gix ? gsm_cand[c++] : pend[k];
         gs_pend_scan[0]++;
-        uint64_t hit = 0;
-        for (int i = 0; i < 8; i++) hit |= e->pgm[i] & ow_pm[i];
-        if (!hit) continue;
+        if (!gix) {
+            uint64_t hit = 0;
+            for (int i = 0; i < 8; i++) hit |= e->pgm[i] & ow_pm[i];
+            if (!hit) continue;
+        }
         BGeo g;
         pend_bgeo(e, &g);
         size_t bytes = 0;
@@ -1197,7 +1226,11 @@ static int gsm_flush(void)                         /* 1 if something was owed th
             gs_gsmem_stats[2]++;
             if (ff12_gspbe & 2) { GSP_ADD(pend_n, 1); GSP_ADD(pend_bytes, bytes); }   /* (--gspbe 2) */
         }
-        if (e->nlb <= 0) { pend_remove(k); k--; gs_lazy_stats[1]++; }
+        if (e->nlb <= 0) {
+            if (gix) pend_remove(pend_at(e->seq));
+            else { pend_remove(k); k--; }
+            gs_lazy_stats[1]++;
+        }
     }
     for (int i = 0; i < no; i++) {
         uint32_t a = ow_l[i];
@@ -1647,12 +1680,22 @@ const uint8_t *gs_pending_rect(uint32_t bp, uint32_t bw, int psm, int w, int h, 
     int n = rect_pages(bp, bw, psm, 0, 0, w, h, pg, NULL, 1024), hit = 0;
     for (int i = 0; i < n && !hit; i++) hit = page_pend[pg[i]] != 0;
     if (!hit) return NULL;
-    for (int i = 0; i < n; i++) mine[pg[i]] = 1;
     const uint8_t *r = NULL;
     int found = 0;
+    const Pend *ix = NULL;                         /* --bui bit 3: the newest pending transfer on its pages, by the page
+                                                      index (--pendix) - the one the scan below stops at */
+    const int pix = (ff12_bui & 8) && ff12_pendix > 0 && !pend_nopg;
+    if (pix) {
+        for (int i = 0; i < n; i++)
+            for (PNode *d = page_head[pg[i]]; d; d = d->next)
+                if (!ix || d->e->seq > ix->seq) ix = d->e;
+    } else {
+        for (int i = 0; i < n; i++) mine[pg[i]] = 1;
+    }
     for (int k = npend - 1; k >= 0 && !found; k--) {
-        const Pend *e = pend[k];
-        for (int i = 0; i < e->npg && !found; i++) found = mine[e->pg[i]];
+        const Pend *e = pix ? ix : pend[k];
+        if (pix) found = 1;
+        else for (int i = 0; i < e->npg && !found; i++) found = mine[e->pg[i]];
         if (!found) continue;
         uint32_t ebp = (uint32_t)((e->bb >> 32) & 0x3FFF), ebw = (uint32_t)((e->bb >> 48) & 63);
         int epsm = (int)((e->bb >> 56) & 63), ex = (int)((e->pos >> 32) & 2047), ey = (int)((e->pos >> 48) & 2047);
@@ -1670,7 +1713,7 @@ const uint8_t *gs_pending_rect(uint32_t bp, uint32_t bw, int psm, int w, int h, 
             }
         }
     }
-    for (int i = 0; i < n; i++) mine[pg[i]] = 0;
+    if (!pix) for (int i = 0; i < n; i++) mine[pg[i]] = 0;
     gs_lazyrd_stats[r ? 0 : 1]++;
     if (r) { gs_plin[0]++; gs_plin[1] += (uint64_t)w * (uint64_t)h * (uint64_t)psm_bits(psm) / 8; }
     return r;
@@ -1688,21 +1731,27 @@ static Pend *pix_cand[MAX_PEND];
 uint64_t gs_pix_st[4];                             /* --pendix: adds scanned through the index, full scans, transfers
                                                       visited through the index, misses (2) */
 /* one older transfer pend[k] against the new one: 1 if it changed (dropped or pages taken) */
-static int pend_older(int k, uint64_t bb, int lzr, int nx, int ny, int nw, int nh, const uint8_t *fullpage)
+/* (k < 0: o's index in pend[] found only when it is dropped - --bui bit 1) */
+static int pend_older_(int k, Pend *o, uint64_t bb, int lzr, int nx, int ny, int nw, int nh, const uint8_t *fullpage)
 {
     const uint64_t DST = 0x3FFFFFFFull << 32;     /* DBP DBW DPSM */
-    Pend *o = pend[k];
     if (lzr && ((o->bb ^ bb) & DST) == 0) {       /* (--lazyrd) a rectangle of the same buffer this one covers: replaced */
         int ox = (int)((o->pos >> 32) & 2047), oy = (int)((o->pos >> 48) & 2047);
         int ow = (int)(o->rg & 4095), oh = (int)((o->rg >> 32) & 4095);
-        if (nx <= ox && ny <= oy && nx + nw >= ox + ow && ny + nh >= oy + oh) { pend_remove(k); gs_lazy_stats[2]++; return 1; }
+        if (nx <= ox && ny <= oy && nx + nw >= ox + ow && ny + nh >= oy + oh) {
+            pend_remove(k >= 0 ? k : pend_at(o->seq)); gs_lazy_stats[2]++; return 1;
+        }
     }
     if (o->nleft <= 0) return 0;
     int w = 0, n0 = o->nleft;
     for (int i = 0; i < o->nleft; i++) if (!fullpage[o->left[i]]) o->left[w++] = o->left[i];
     o->nleft = w;
-    if (!w) { pend_remove(k); gs_lazy_stats[2]++; return 1; }
+    if (!w) { pend_remove(k >= 0 ? k : pend_at(o->seq)); gs_lazy_stats[2]++; return 1; }
     return w != n0;
+}
+static int pend_older(int k, uint64_t bb, int lzr, int nx, int ny, int nw, int nh, const uint8_t *fullpage)
+{
+    return pend_older_(k, pend[k], bb, lzr, nx, ny, nw, nh, fullpage);
 }
 static int pend_at(uint32_t seq)                   /* (--pendix) pend[]'s index of the transfer with this seq */
 {
@@ -1727,7 +1776,7 @@ static void pend_add(uint64_t bb, uint64_t pos, uint64_t rg, uint8_t *data, size
     pend_hok = 0;
     if (pix > 0) {                                 /* (the fields pend_rect_pages / pend_bgeo read; the rest below) */
         e.bb = bb; e.pos = pos; e.rg = rg; e.data = data; e.len = len; e.ref = ref;
-        e.pg = NULL; e.npg = 0; e.seq = 0; e.nlb = 0; e.pn = NULL; e.mark = 0;
+        e.pg = NULL; e.npg = 0; e.seq = 0; e.nlb = 0; e.pn = NULL; e.mark = 0; e.gmark = 0;
         e.slab = 0; e.dsz = 0; e.H = 0; e.hok = 0;
         memset(e.pgm, 0, sizeof e.pgm);
     } else {
@@ -1764,7 +1813,10 @@ static void pend_add(uint64_t bb, uint64_t pos, uint64_t rg, uint8_t *data, size
     if (idx && pix == 1) {
         gs_pix_st[0]++;
         gs_pix_st[2] += (uint64_t)nc;
-        for (int c = 0; c < nc; c++) pend_older(pend_at(pix_cand[c]->seq), bb, lzr, nx, ny, nw, nh, fullpage);
+        if (ff12_bui & 2)                          /* --bui bit 1 (lane BUI2): pend[]'s index looked up only for a transfer
+                                                      dropped (a binary search of cold transfers per candidate before) */
+            for (int c = 0; c < nc; c++) pend_older_(-1, pix_cand[c], bb, lzr, nx, ny, nw, nh, fullpage);
+        else for (int c = 0; c < nc; c++) pend_older(pend_at(pix_cand[c]->seq), bb, lzr, nx, ny, nw, nh, fullpage);
     } else {
         if (pix == 1) gs_pix_st[1]++;
         for (int k = npend - 1; k >= 0; k--) {

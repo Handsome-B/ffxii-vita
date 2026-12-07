@@ -2493,7 +2493,11 @@ static void cpy_need_rt(const Rt *r) { if (ncpy_live) cpy_need(r->fbp * 32, r->f
 /* --bui N (lane BUI 2026-12-07; default 0; exact): bit 0 - a CT32 transfer none of whose pages a pending copy writes
    (page_cpy, kept by cpy_mark / cpy_unmark over each copy's blocks' pages; for_pages names a superset of ct32_blocks'
    pages) touches no copy's block: the per-copy block walks below change nothing then and are left out (cpy_need has
-   the same test). Garuda f5100-7800 +2.1 (3/3), ~0.76 ms/vb of GS work */
+   the same test). Garuda f5100-7800 +2.1 (3/3), ~0.76 ms/vb of GS work.
+   Bits 1-3 (lane BUI2, default off, exact by construction; ff12_gs.c, need --pendix's page index): bit 1 (2) pend_add's
+   index candidates handled by pointer, pend[]'s index searched only for one dropped; bit 2 (4) gsm_flush (a reader's
+   owed blocks) takes the pending transfers on the owed pages from the page index, oldest first, instead of reading
+   every pending transfer; bit 3 (8) gs_pending_rect takes the newest transfer on its pages from the index */
 #ifdef HLE_VITA
 int ff12_bui = 1;   /* 2026-12-07 Vita default (lane BUI: page check before the CT32 copy-range walk; Garuda +2.1 3/3; exact: qc 26/26, 16 shot pairs identical) */
 #else
