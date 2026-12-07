@@ -2221,6 +2221,7 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     if (!strcmp(argv[*i], "--sv7") && *i + 1 < argc) { extern int ff12_sv7; ff12_sv7 = atoi(argv[++*i]); return 1; }   /* (lane SV7: unit 7429 as records, ff12_nfx.c) */
     if (!strcmp(argv[*i], "--e4n") && *i + 1 < argc) { extern int ff12_e4n; ff12_e4n = atoi(argv[++*i]); return 1; }   /* (lane RIBE4: E4 rings kept, ff12_nfx.c) */
     if (!strcmp(argv[*i], "--rib") && *i + 1 < argc) { extern int ff12_rib; ff12_rib = atoi(argv[++*i]); return 1; }   /* (lane RIBE4: fire ribbons as records, ff12_nrib.c) */
+    if (!strcmp(argv[*i], "--x6lean") && *i + 1 < argc) { extern int ff12_x6lean; ff12_x6lean = atoi(argv[++*i]); return 1; }   /* (lane WROTH: the shadow projection's lean vertices, ff12_native6e8.c) */
     if (!strcmp(argv[*i], "--nrot") && *i + 1 < argc) { extern int ff12_nrot; ff12_nrot = atoi(argv[++*i]); return 1; }   /* (lane NROT: unit e114's rotated sprites as batched native triangles, ff12_nrot.c) */
     if (!strcmp(argv[*i], "--gfuse") && *i + 1 < argc) { extern int ff12_gfuse; ff12_gfuse = atoi(argv[++*i]); return 1; }   /* (lane GFUSE: generic two-pass fusion, ff12_gpu.c) */
     if (!strcmp(argv[*i], "--vflush") && *i + 1 < argc) { extern int ff12_vflush; ff12_vflush = atoi(argv[++*i]); return 1; }   /* (lane VFLUSH: units 9db7 / 7bae natively, ff12_vflush.c) */

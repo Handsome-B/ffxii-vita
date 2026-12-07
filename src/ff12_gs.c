@@ -4935,7 +4935,8 @@ uint32_t ff12_np_tag;                              /* --npart 1024 (ff12_vflush.
 int gs_native_vs(uint64_t prim, const void *u, const void *v, int nv)
 {
     GS_UI_SETTLE();
-    ff12_np_tag = (uint32_t)(prim >> 32);
+    const int quads = (int)((prim >> 62) & 1);     /* (--nrot 2048: a quad list, 4 vertices a quad) */
+    ff12_np_tag = (uint32_t)(prim >> 32) & ~0x40000000u;
     prim &= 0xFFFFFFFFull;
     if (!ff12_gpu_on || !ff12_gpu_native_ok()) { ff12_np_tag = 0; return 0; }
     gs_regs.prim = prim;
@@ -4945,8 +4946,11 @@ int gs_native_vs(uint64_t prim, const void *u, const void *v, int nv)
     uint32_t attr = (gs_regs.prmodecont & 1) ? (uint32_t)prim : (((uint32_t)gs_regs.prmode & ~7u) | type);
     if (nv >= 3) {
         PZ_SCOPE(gsdraw);
+        extern int ff12_gpu_nq;
+        ff12_gpu_nq = quads;
         ff12_gpu_native_tris(attr | type, ctxt, (const BeNative *)u, (const VtxN *)v, nv);
-        gs_stats[0] += (uint64_t)(type == 3 ? nv / 3 : nv - 2);
+        ff12_gpu_nq = 0;
+        gs_stats[0] += (uint64_t)(type == 3 ? (quads ? nv / 2 : nv / 3) : nv - 2);
     }
     ff12_np_tag = 0;
     return 1;

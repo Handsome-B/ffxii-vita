@@ -587,6 +587,18 @@ static inline int x6_out(const VtxN *a, const VtxN *b, const VtxN *c)
     }
     return lo_s == 3 || hi_s == 3 || lo_t == 3 || hi_t == 3;
 }
+static inline int x6_outh(const VtxN *a, const VtxN *b, const VtxN *c)   /* (--x6lean 1: x6_out without the divisions) */
+{
+    const VtxN *tv[3] = {a, b, c};
+    int lo_s = 0, hi_s = 0, lo_t = 0, hi_t = 0;
+    for (int i = 0; i < 3; i++) {
+        const float q = tv[i]->q;
+        if ((int32_t)fb(q) <= 0) return 0;         /* (!(q > 0)) */
+        lo_s += (int32_t)fb(tv[i]->s) < 0 && (fb(tv[i]->s) & 0x7FFFFFFFu); hi_s += tv[i]->s > q;
+        lo_t += (int32_t)fb(tv[i]->t) < 0 && (fb(tv[i]->t) & 0x7FFFFFFFu); hi_t += tv[i]->t > q;
+    }
+    return lo_s == 3 || hi_s == 3 || lo_t == 3 || hi_t == 3;
+}
 static int x6_reject(R5900VU0 *r, uint8_t *d, u32 T, u32 n, int ntag)
 {
     if (!x6_c3mask(d, T, ntag)) return 0;
@@ -605,6 +617,60 @@ static int x6_reject(R5900VU0 *r, uint8_t *d, u32 T, u32 n, int ntag)
         if (!(ls | hs | lt | ht)) return 0;
     }
     return 1;
+}
+/* --x6lean N (lane WROTH 2026-12-07; with --c3, effects rule): bit 1, the GPU form's vertices without the transform loop - per vertex only
+   what the GPU form hands on: the position (w 1), the light coordinates (VF08..11 times it, the loop's order), the colour
+   (VF12, alpha times the position's w) and the winding cull of the triangle it ends (light-space x y, alternating along
+   the strip, times VF18.y); no VU memory written, no packet, no camera transform / DIV / FTOI / clip flags (the GPU
+   clips; nothing reads the loop's registers: as --x6cull's rejected calls, the call ends with clip_none). The footprint
+   test (--x6cull) on the homogeneous coordinates (no divisions). Bit 2: the GS side's c3_add footprint test without the
+   divisions (ff12_gpu.c). Exact GS-side trims (ff12_gpu.c): bit 4, a native list's texel extents without the division
+   for Q = 1 vertices; bit 8, c3_add compares a call's key / uniforms with the open segment once, not once a triangle. Bit 64 (host check): the loop runs too, its vertices / culls compared. */
+#ifdef HLE_VITA
+int ff12_x6lean = 15;                              /* (2026-12-07 Vita default, lane WROTH) */
+#else
+int ff12_x6lean;
+#endif
+static uint64_t xl_st[6];                          /* lean calls, vertices; check: calls, vertex words differing, culls differing, calls */
+static void x6_lean(R5900VU0 *r, uint8_t *d, u32 T, u32 n, int ntag, float h, Gpu6 *g)
+{
+    float L[4][4];
+    for (int c = 0; c < 4; c++) for (int l = 0; l < 4; l++) L[c][l] = cf(r->vf[8 + c].w[l]);
+    u32 c12[4];
+    memcpy(c12, r->vf[12].w, 16);
+    uint8_t col[4];
+    for (int l = 0; l < 3; l++) col[l] = (uint8_t)ftoi_((float)(int32_t)c12[l], 1.0f);
+    const float a3 = (float)(int32_t)c12[3];
+    g->n = (int)n; g->ns = ntag;
+    int f = 0;
+    for (int k = 0; k < ntag; k++) {
+        const u32 *t = qa(d, T + (u32)k);
+        memcpy(g->tag[k], t, 16);
+        g->sfirst[k] = f; g->slen[k] = (int)(t[0] & 0x7FFF);
+        const int e = f + g->slen[k];
+        for (int j = f; j < e; j++) {
+            const u32 *q = qa(d, T + 40 + (u32)j);
+            const float x = cf(q[0]), y = cf(q[1]), z = cf(q[2]), w = cf(q[3]);
+            VtxN *o = &g->v[j];
+            float a[3];
+            for (int l = 0; l < 3; l++) a[l] = L[0][l] * x;
+            for (int l = 0; l < 3; l++) a[l] = a[l] + L[1][l] * y;
+            for (int l = 0; l < 3; l++) a[l] = a[l] + L[2][l] * z;
+            o->x = x; o->y = y; o->z = z; o->w = 1.0f;
+            o->s = a[0] + L[3][0] * 1.0f; o->t = a[1] + L[3][1] * 1.0f; o->q = a[2] + L[3][2] * 1.0f;
+            o->c[0] = col[0]; o->c[1] = col[1]; o->c[2] = col[2]; o->c[3] = (uint8_t)ftoi_(a3 * w, 1.0f);
+            g->cull[j] = 0;
+            if (j - f >= 2) {                      /* (the loop's OPMULA / OPMSUB z lane: e1 = previous edge times +-h) */
+                const VtxN *p2 = &g->v[j - 2], *p1 = &g->v[j - 1];
+                const float sg = ((j - f) & 1) ? h : 0.0f - h;
+                const float e1x = (p1->s - p2->s) * sg, e1y = (p1->t - p2->t) * sg, e2x = o->s - p1->s, e2y = o->t - p1->t;
+                const float m2 = e1x * e2y - e2x * e1y;
+                g->cull[j] = (uint8_t)(fb(m2) >> 31);
+            }
+        }
+        f = e;
+    }
+    xl_st[0]++; xl_st[1] += n;
 }
 /* the GPU form: 1 = done; 0 = not taken (nothing changed) */
 static int x6_gpu(R5900Ctx *c, uint8_t *d, u32 top, void (*kick)(uint32_t qw), int (*prog)(R5900Ctx *, uint32_t))
@@ -642,10 +708,48 @@ static int x6_gpu(R5900Ctx *c, uint8_t *d, u32 top, void (*kick)(uint32_t qw), i
     g.n = 0; g.ns = 0;
     float h = (r->vi[1] & 0xFFFF) == 0x110 ? 1.0f : -1.0f;
     St s;
+    const int lean = (ff12_x6lean & 1) && ff12_gpu_c3_on() && n <= XV_MAX;
+    Scan sc;
+    int ok, need;
+    if (lean) {                                    /* (--x6lean 1: the vertices without the loop; the GPU clips) */
+        x6_lean(r, d, T, n, ntag, h, &g);
+#ifndef HLE_VITA
+        if (ff12_x6lean & 64) {                     /* (host check: the loop on a copy of VU memory, its vertices compared) */
+            static uint8_t cm[16384];
+            static Gpu6 ge;
+            static R5900VU0 cr;
+            memcpy(cm, d, sizeof cm); cr = *r;
+            ge.n = 0; ge.ns = 0;
+            St s2;
+            x6_loop(&cr, cm, top, h, 1, &s2, &ge);
+            xl_st[2]++;
+            int bad = 0;
+            if (ge.n != g.n) bad = 1;
+            for (int j = 0; j < g.n && j < ge.n; j++) {
+                if (memcmp(&ge.v[j], &g.v[j], sizeof g.v[j])) { xl_st[3]++; bad = 1;
+                    if (xl_st[3] <= 6) LOG("X6LEAN f%llu v%d: loop %g %g %g %g c %02x%02x%02x%02x stq %g %g %g lean %g %g %g %g c %02x%02x%02x%02x stq %g %g %g\n",
+                        (unsigned long long)hle_frame, j, ge.v[j].x, ge.v[j].y, ge.v[j].z, ge.v[j].w, ge.v[j].c[0], ge.v[j].c[1], ge.v[j].c[2], ge.v[j].c[3],
+                        ge.v[j].s, ge.v[j].t, ge.v[j].q, g.v[j].x, g.v[j].y, g.v[j].z, g.v[j].w, g.v[j].c[0], g.v[j].c[1], g.v[j].c[2], g.v[j].c[3],
+                        g.v[j].s, g.v[j].t, g.v[j].q); }
+            }
+            for (int k = 0; k < g.ns && k < ge.ns; k++)
+                for (int j = g.sfirst[k] + 2; j < g.sfirst[k] + g.slen[k] && j < ge.n; j++)
+                    if (ge.cull[j] != g.cull[j]) { xl_st[4]++; bad = 1; }
+            xl_st[5] += (uint64_t)bad;
+            if ((xl_st[2] & 8191) == 0)
+                LOG("X6LEAN f%llu: checked calls %llu (differing %llu): vertices differing %llu, culls differing %llu\n", (unsigned long long)hle_frame,
+                    (unsigned long long)xl_st[2], (unsigned long long)xl_st[5], (unsigned long long)xl_st[3], (unsigned long long)xl_st[4]);
+        }
+#endif
+        ok = 1; need = 0;
+        memset(&sc, 0, sizeof sc);
+        memset(&s, 0, sizeof s);
+        s.vi12 = (T + 0x88) & 0xFFFF;              /* (as the rejected calls: the end kick's address) */
+    } else {
     x6_loop(r, d, top, h, 1, &s, &g);              /* (the packet written too: a call the GPU form does not take is
                                                       then form 1's, without running the loop again) */
-    Scan sc;
-    int ok = g.ns == ntag && g.n == (int)n, need = ok ? clip_scan(d, top, r->vi[13] & 0xFFFF, &sc) : 1;
+    ok = g.ns == ntag && g.n == (int)n; need = ok ? clip_scan(d, top, r->vi[13] & 0xFFFF, &sc) : 1;
+    }
     if (need && (mode == 3 || ff12_gpu_c3_on()) && ok) {   /* --native6e8 3 (or --c3 1): the GPU clips them too */
         memset(&sc, 0, sizeof sc);                 /* (the scan's VI registers: not as the microcode leaves them) */
         n_gpu_clip++;
@@ -657,7 +761,7 @@ static int x6_gpu(R5900Ctx *c, uint8_t *d, u32 top, void (*kick)(uint32_t qw), i
         x6_tail(c, d, top, &s, h, kick, prog);
         return 1;
     }
-    st_regs(r, &s, h);
+    if (!lean) st_regs(r, &s, h);
     BeNative u;
     for (int i = 0; i < 4; i++)
         for (int q = 0; q < 4; q++) u.m[4 * i + q] = cf(r->vf[i + 1].w[q]);
@@ -687,7 +791,7 @@ static int x6_gpu(R5900Ctx *c, uint8_t *d, u32 top, void (*kick)(uint32_t qw), i
             tl[3 * nt] = (sp & 7) == 5 ? g.v[f] : g.v[v - 2];
             tl[3 * nt + 1] = g.v[v - 1];
             tl[3 * nt + 2] = g.v[v];
-            if (c3m && x6_out(&tl[3 * nt], &tl[3 * nt + 1], &tl[3 * nt + 2])) { n_x6tri++; continue; }   /* (--x6cull) */
+            if (c3m && (lean ? x6_outh(&tl[3 * nt], &tl[3 * nt + 1], &tl[3 * nt + 2]) : x6_out(&tl[3 * nt], &tl[3 * nt + 1], &tl[3 * nt + 2]))) { n_x6tri++; continue; }   /* (--x6cull) */
             nt++;
         }
     }

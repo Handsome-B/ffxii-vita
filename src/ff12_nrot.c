@@ -18,7 +18,13 @@
  * --nrot N: 1 on; 2 census (NRCEN every 600 frames); 4 DEBUG each call flushed alone (no joining); 8 host check (the
  * translation also runs, its kicked packets compared with the native sprites, then dropped: VU state exact);
  * 16 frame-sampling calls (TEX0 CT32 / 24 / 16) NOT drawn alone (default: alone, in order); 32 joining across repeated DIRECT
- * writes (no gain on the device: other sprites are drawn between calls); 64 TRY the batches as --fxp class 2 (lean shaders).
+ * writes (no gain on the device: other sprites are drawn between calls); 64 TRY the batches as --fxp class 2 (lean shaders);
+ * 256 (lane WROTH, NROT2; effects rule, not bit-exact) the corners' lean form: the two matrices multiplied once a call (the
+ * sprite's centre = (P M) v, one 4x3 product), the corners = centre + ox A + oy B (A, B: the rotated / scaled columns of P),
+ * one 1/w a sprite where P's w and z rows ignore the offsets (a view-space billboard: then the four corners share w and z
+ * exactly), the box test on the floats' bits, FTOI by a plain conversion (the values are inside the box); with 8 the host
+ * check reports the position drift (1/16 px) instead of word equality; 2048 a sprite's four corners
+ * handed on as a quad (PRIM bit 62: the GS side's native path makes the indices 0 1 2, 1 2 3) instead of six vertices.
  * Effects rule: not bit-exact by contract (VU memory / registers not written), the picture should be. */
 #include <stdio.h>
 #include <stdlib.h>
@@ -30,7 +36,8 @@
 #include "ff12_fxp.h"
 
 #ifdef HLE_VITA
-int ff12_nrot = 1;   /* 2026-12-06 Vita default (lane NROT: Wroth God +3.4, Mateus +1.1, Daedalus +0.7, 3/3; exact sprites) */
+int ff12_nrot = 2305;   /* 2026-12-06 Vita default 1 (lane NROT: Wroth God +3.4, Mateus +1.1, Daedalus +0.7, 3/3; exact sprites);
+                           2026-12-07 + 256 + 2048 (lane WROTH: lean corners, quads; positions within 1/16 px) */
 #else
 int ff12_nrot;
 #endif
@@ -92,7 +99,7 @@ static void nr_flush(int why)
         }
         for (int o = 0; o < p->n; o += NR_ITEM) {
             const int k = p->n - o < NR_ITEM ? p->n - o : NR_ITEM;
-            ff12_to_native_vs((p->prim & ~7u) | 3u, &nr_u, p->v + o, k);
+            ff12_to_native_vs(((p->prim & ~7u) | 3u) | ((ff12_nrot & 2048) ? 1ull << 62 : 0), &nr_u, p->v + o, k);   /* (--nrot 2048: quads) */
             nr_st[12]++;
         }
         nr_st[14]++;
@@ -314,11 +321,23 @@ static u32 *nrc_img;                               /* (40 words a sprite) */
 static int nrc_n, nrc_at;
 static uint8_t *nrc_d;
 static uint64_t nrc_ok, nrc_bad, nrc_cnt_bad, nrc_calls;
+static u32 *nrc_tr;                                /* (--nrot 8 + 256: the translation's sprites, compared at the call's end) */
+static int nrc_trn;
+static uint64_t nrd_spr, nrd_diff, nrd_hist[6], nrd_cullcalls, nrd_other;
+static int nrd_max[3];
 static void nrc_kick(uint32_t qw)
 {
     const u32 *t0 = nv_m(nrc_d, qw), *t1 = nv_m(nrc_d, qw + 2);
     const u32 n = t1[0] & 0x7FFFu;
     (void)t0;
+    if (ff12_nrot & 256) {
+        for (u32 i = 0; i < n; i++) {
+            if (nrc_trn >= NRC_MAX) { nrc_cnt_bad++; return; }
+            u32 *e = nrc_tr + 40 * nrc_trn++;
+            for (u32 k = 0; k < 10; k++) memcpy(e + 4 * k, nv_m(nrc_d, qw + 3 + 10 * i + k), 16);
+        }
+        return;
+    }
     for (u32 i = 0; i < n; i++) {
         const u32 *s = nv_m(nrc_d, qw + 3 + 10 * i);
         if (nrc_at >= nrc_n) { nrc_cnt_bad++; return; }
@@ -334,6 +353,32 @@ static void nrc_kick(uint32_t qw)
             }
         } else nrc_ok++;
         (void)s;
+    }
+}
+static void nrd_end(void)                          /* (--nrot 8 + 256: the call's native sprites against the translation's) */
+{
+    if (nrc_trn != nrc_n) { nrd_cullcalls++; return; }
+    static const int ax[4] = {3, 5, 7, 9};
+    for (int i = 0; i < nrc_n; i++) {
+        const u32 *a = nrc_tr + 40 * i, *b = nrc_img + 40 * i;
+        int m = 0, oth = 0;
+        for (int k = 0; k < 10; k++) {
+            int isx = 0;
+            for (int j = 0; j < 4; j++) if (ax[j] == k) isx = 1;
+            if (!isx) { if (memcmp(a + 4 * k, b + 4 * k, 16)) oth = 1; continue; }
+            for (int l = 0; l < 3; l++) {
+                const int32_t d = l < 2 ? (int32_t)(a[4 * k + l] & 0xFFFFu) - (int32_t)(b[4 * k + l] & 0xFFFFu)
+                                        : (int32_t)(a[4 * k + 2] >> 4) - (int32_t)(b[4 * k + 2] >> 4);
+                const int ad = d < 0 ? -d : d;
+                if (ad > nrd_max[l]) nrd_max[l] = ad;
+                if (l < 2 && ad > m) m = ad;
+            }
+            if (a[4 * k + 3] != b[4 * k + 3]) oth = 1;
+        }
+        nrd_spr++;
+        if (m) nrd_diff++;
+        nrd_hist[m == 0 ? 0 : m == 1 ? 1 : m <= 3 ? 2 : m <= 7 ? 3 : m <= 15 ? 4 : 5]++;
+        if (oth) nrd_other++;
     }
 }
 #endif
@@ -390,6 +435,20 @@ int ff12_nrot_call(R5900Ctx *c, uint32_t addr, uint8_t *d)
     const float c6[3] = {nv_c(m8[0]), nv_c(m8[1]), nv_c(m8[2])};
     float M[4][4], P[4][4];
     for (int j = 0; j < 4; j++) for (int l = 0; l < 4; l++) { M[j][l] = nv_c(nv_m(d, 13u + (u32)j)[l]); P[j][l] = nv_c(nv_m(d, 17u + (u32)j)[l]); }
+    /* --nrot 256 (lean form): Q = the centre's matrix (P M: row i the x / y / z / 1 coefficients of the four outputs);
+       billboard: P's z and w outputs take nothing from the offsets' x y */
+    float Q[4][4];
+    int lean = (ff12_nrot & 256) != 0, bill = 0;
+    if (lean) {
+        for (int l = 0; l < 4; l++) {
+            for (int i = 0; i < 3; i++) Q[i][l] = M[i][0] * P[0][l] + M[i][1] * P[1][l] + M[i][2] * P[2][l];
+            Q[3][l] = M[3][0] * P[0][l] + M[3][1] * P[1][l] + M[3][2] * P[2][l] + P[3][l];
+        }
+        bill = ((nv_fb(P[0][2]) | nv_fb(P[0][3]) | nv_fb(P[1][2]) | nv_fb(P[1][3])) & 0x7FFFFFFFu) == 0;
+        nr_st[25 + bill]++;
+    }
+    const int32_t c6b[3] = {(int32_t)nv_fb(c6[0]), (int32_t)nv_fb(c6[1]), (int32_t)nv_fb(c6[2])};
+    const int vps = (ff12_nrot & 2048) ? 4 : 6;    /* (vertices a sprite) */
     uint8_t col[4];
     u32 colw[4];
     for (int l = 0; l < 4; l++) {                  /* RGBAQ: FTOI0(max(min(itof(6), 8.w), 0)) */
@@ -402,7 +461,8 @@ int ff12_nrot_call(R5900Ctx *c, uint32_t addr, uint8_t *d)
 #ifndef HLE_VITA
     if (chk) {
         if (!nrc_img) nrc_img = malloc(sizeof(u32) * 40 * NRC_MAX);
-        nrc_n = nrc_at = 0;
+        if (!nrc_tr) nrc_tr = malloc(sizeof(u32) * 40 * NRC_MAX);
+        nrc_n = nrc_at = nrc_trn = 0;
     }
 #endif
     int ns = 0, ncull = 0, nkeys = 0;
@@ -450,16 +510,56 @@ int ff12_nrot_call(R5900Ctx *c, uint32_t addr, uint8_t *d)
         const float f270 = 0.0f + ((0.0f + p0) * -1.0f), f271 = 0.0f + (0.0f + p1);
         r = nr_rn(r25, 1);
         const float f262 = c5z + c5w * (nv_uf(r) - 1.0f);
+        u32 R[4][3];
+        int out = 0;
+        if (lean) {                                /* (--nrot 256: the centre, two offset columns, one 1/w) */
+            const float b0 = v24[0], b1 = v24[1], b2 = v24[2];
+            float c4[4];
+            for (int l = 0; l < 4; l++) c4[l] = Q[0][l] * b0 + Q[1][l] * b1 + Q[2][l] * b2 + Q[3][l];
+            const float ka = f262 * p1, kb = f262 * p0;   /* (A = ka P0 + kb P1, B = ka P1 - kb P0) */
+            if (bill) {
+                const float q = nr_div(1.0f, c4[3]);
+                const float z = c4[2] * q;
+                const int32_t zb = (int32_t)nv_fb(z);
+                if (zb <= 0 || zb >= c6b[2]) { ncull++; continue; }
+                const u32 zi = (u32)(int32_t)(z * 16.0f);
+                const float bx = c4[0] * q, by = c4[1] * q, aq = ka * q, bq = kb * q;
+                const float Ax = aq * P[0][0] + bq * P[1][0], Ay = aq * P[0][1] + bq * P[1][1];
+                const float Bx = aq * P[1][0] - bq * P[0][0], By = aq * P[1][1] - bq * P[0][1];
+                for (int k = 0; k < 4; k++) {
+                    const u32 *o = nv_m(d, 50u + fq + (u32)k);
+                    const float ox = nv_c(o[0]), oy = nv_c(o[1]);
+                    const float x = bx + ox * Ax + oy * Bx, y = by + ox * Ay + oy * By;
+                    const int32_t xb = (int32_t)nv_fb(x), yb = (int32_t)nv_fb(y);
+                    out |= (xb <= 0) | (xb >= c6b[0]) | (yb <= 0) | (yb >= c6b[1]);
+                    R[k][0] = (u32)(int32_t)(x * 16.0f); R[k][1] = (u32)(int32_t)(y * 16.0f); R[k][2] = zi;
+                }
+            } else {
+                float A[4], B[4];
+                for (int l = 0; l < 4; l++) { A[l] = ka * P[0][l] + kb * P[1][l]; B[l] = ka * P[1][l] - kb * P[0][l]; }
+                for (int k = 0; k < 4; k++) {
+                    const u32 *o = nv_m(d, 50u + fq + (u32)k);
+                    const float ox = nv_c(o[0]), oy = nv_c(o[1]);
+                    float t[4];
+                    for (int l = 0; l < 4; l++) t[l] = c4[l] + ox * A[l] + oy * B[l];
+                    const float q = nr_div(1.0f, t[3]);
+                    for (int l = 0; l < 3; l++) {
+                        const float x = t[l] * q;
+                        const int32_t xb = (int32_t)nv_fb(x);
+                        out |= (xb <= 0) | (xb >= c6b[l]);
+                        R[k][l] = (u32)(int32_t)(x * 16.0f);
+                    }
+                }
+            }
+        }
         float t25[4];
-        for (int l = 0; l < 4; l++) {
+        if (!lean) for (int l = 0; l < 4; l++) {
             float a = M[0][l] * (0.0f + v24[0]);
             a = a + M[1][l] * (0.0f + v24[1]);
             a = a + M[2][l] * (0.0f + v24[2]);
             t25[l] = a + M[3][l];
         }
-        u32 R[4][3];
-        int out = 0;
-        for (int k = 0; k < 4 && !out; k++) {
+        for (int k = 0; k < 4 && !out && !lean; k++) {
             const u32 *o = nv_m(d, 50u + fq + (u32)k);
             const float ox = nv_c(o[0]), oy = nv_c(o[1]);
             float rx_ = f260 * ox, ry_ = f261 * ox;
@@ -510,11 +610,11 @@ int ff12_nrot_call(R5900Ctx *c, uint32_t addr, uint8_t *d)
 #endif
         if (!p || tex0 != last_tex) {
             if (!(ff12_nrot & 16) && ((tx0 >> 20) & 63u) <= 2u && !strict) { strict = 1; nr_flush(4); }   /* (CT32 / CT24 / CT16) */
-            p = nr_bat(prim, h1, tex0, 6);
+            p = nr_bat(prim, h1, tex0, vps);
             if (opened && tex0 != last_tex) nkeys++;
             opened = 1;
             last_tex = tex0;
-        } else if (p->n + 6 > NR_CAP) p = nr_bat(prim, h1, tex0, 6);
+        } else if (p->n + vps > NR_CAP) p = nr_bat(prim, h1, tex0, vps);
         VtxN *v = p->v + p->n;
         VtxN q4[4];
         for (int k = 0; k < 4; k++) {
@@ -526,8 +626,9 @@ int ff12_nrot_call(R5900Ctx *c, uint32_t addr, uint8_t *d)
             memcpy(o->c, col, 4);
             o->s = nv_uf(S[k]); o->t = nv_uf(Tt[k]); o->q = 1.0f;
         }
-        v[0] = q4[0]; v[1] = q4[1]; v[2] = q4[2]; v[3] = q4[1]; v[4] = q4[2]; v[5] = q4[3];
-        p->n += 6;
+        if (vps == 4) memcpy(v, q4, sizeof q4);     /* (--nrot 2048: the GS side makes the two triangles' indices) */
+        else { v[0] = q4[0]; v[1] = q4[1]; v[2] = q4[2]; v[3] = q4[1]; v[4] = q4[2]; v[5] = q4[3]; }
+        p->n += vps;
         ns++;
         nr_end_tex0 = tex0; nr_end_ok = 1;
         if (ff12_nrot & 2) {
@@ -550,13 +651,20 @@ int ff12_nrot_call(R5900Ctx *c, uint32_t addr, uint8_t *d)
         c->vu_backedges = 0;
         (void)ff12_vu1_e1149e2d206fe36f(c, addr);
         ff12_vu1_kick_hook = was;
-        if (nrc_at != nrc_n) nrc_cnt_bad++;
+        if (ff12_nrot & 256) nrd_end();
+        else if (nrc_at != nrc_n) nrc_cnt_bad++;
         nrc_calls++;
         static uint64_t lf;
         if (hle_frame >= lf + 300) {
             lf = hle_frame;
             LOG("NRCHK f%llu: calls %llu, sprites equal %llu, differing %llu, count mismatches %llu\n", (unsigned long long)hle_frame,
                 (unsigned long long)nrc_calls, (unsigned long long)nrc_ok, (unsigned long long)nrc_bad, (unsigned long long)nrc_cnt_bad);
+            if (ff12_nrot & 256)
+                LOG("NRDRIFT f%llu: sprites %llu, positions differing %llu; max |d| (1/16 px) x %d y %d, z %d; by max xy |d|: 0 %llu, 1 %llu, "
+                    "2-3 %llu, 4-7 %llu, 8-15 %llu, 16+ %llu; other words differing %llu; calls with another sprite count (cull) %llu\n",
+                    (unsigned long long)hle_frame, (unsigned long long)nrd_spr, (unsigned long long)nrd_diff, nrd_max[0], nrd_max[1], nrd_max[2],
+                    (unsigned long long)nrd_hist[0], (unsigned long long)nrd_hist[1], (unsigned long long)nrd_hist[2], (unsigned long long)nrd_hist[3],
+                    (unsigned long long)nrd_hist[4], (unsigned long long)nrd_hist[5], (unsigned long long)nrd_other, (unsigned long long)nrd_cullcalls);
         }
     }
 #endif
@@ -577,6 +685,8 @@ int ff12_nrot_call(R5900Ctx *c, uint32_t addr, uint8_t *d)
                 (unsigned long long)nr_st[15], (unsigned long long)nr_st[18], (unsigned long long)nr_st[19]);
             for (int k = 0; k < nr_ntx; k++) LOG(" %016llx:%llu", (unsigned long long)nr_tx[k], (unsigned long long)nr_txn[k]);
             LOG("\n");
+            if (ff12_nrot & 256) LOG("NRCEN f%llu: --nrot 256 lean calls: billboard (one 1/w a sprite) %llu, general %llu\n", (unsigned long long)hle_frame,
+                                     (unsigned long long)nr_st[26], (unsigned long long)nr_st[25]);
         }
     }
     return 1;

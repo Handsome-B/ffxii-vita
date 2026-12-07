@@ -13562,6 +13562,7 @@ static int c3_add(uint32_t prim, int ctxt, const BeNative *u0, const VtxN *v, in
 {
     int type = (int)(prim & 7), ntri = type == 3 ? nv / 3 : nv - 2;
     if (ntri <= 0 || !(prim & 16)) return 0;
+    extern int ff12_x6lean;
     if (ff12_c3 == 2 && (gs_regs.tex0[ctxt] & 0x3FFFFFFFFull) != 0x198007fc0ull &&
         (!C3L_128 || (gs_regs.tex0[ctxt] & 0x3FFFFFFFFull) != c3b_mtex(128)) &&
         (!C3L_256 || (gs_regs.tex0[ctxt] & 0x3FFFFFFFFull) != c3b_mtex(256))) {
@@ -13597,6 +13598,8 @@ static int c3_add(uint32_t prim, int ctxt, const BeNative *u0, const VtxN *v, in
     u.xf[2] = 0.5f - 1.0f / 64.0f;                 /* as gpu_native_tris_ */
     u.xf[3] = zpsm == Z24 ? 1.0f / 16777216.0f : (zpsm == Z16 || zpsm == Z16S) ? 1.0f / 65536.0f : 1.0f / 4294967296.0f;
     c3_st[1] += (uint64_t)ntri;
+    C3Seg *sk_seg = NULL;                          /* (--x6lean 8, exact: the segment this call's triangles matched / opened -
+                                                      its key, uniforms and PRIM compared once a call, not once a triangle) */
     for (int t = 0; t < ntri; t++) {
         int ci = ff12_c3 == 2 ? c3b_cur : c3_ncast - 1;
         const VtxN *tv[3];
@@ -13604,6 +13607,13 @@ static int c3_add(uint32_t prim, int ctxt, const BeNative *u0, const VtxN *v, in
         else if (type == 5) { tv[0] = &v[0]; tv[1] = &v[t + 1]; tv[2] = &v[t + 2]; }
         else { tv[0] = &v[t]; tv[1] = &v[t + 1]; tv[2] = &v[t + 2]; }
         int lo_s = 0, hi_s = 0, lo_t = 0, hi_t = 0, bad = 0;
+        if (ff12_x6lean & 2) for (int i = 0; i < 3; i++) {   /* (--x6lean 2: the same test without the divisions - S / Q
+                                                      against 0 and l as S against 0 and l Q; effects rule) */
+            const float q = tv[i]->q;
+            if (!(q > 0.0f)) { bad = 1; break; }
+            const float s = tv[i]->s + u.par[1], tt = tv[i]->t + u.par[2];
+            lo_s += s < 0.0f; hi_s += s > ls * q; lo_t += tt < 0.0f; hi_t += tt > lt * q;
+        } else
         for (int i = 0; i < 3; i++) {
             float q = tv[i]->q;
             if (!(q > 0.0f)) { bad = 1; break; }
@@ -13645,18 +13655,24 @@ static int c3_add(uint32_t prim, int ctxt, const BeNative *u0, const VtxN *v, in
         for (int ct = 0; ct < ncl; ct++) {
         tv[0] = &cl[ct][0]; tv[1] = &cl[ct][1]; tv[2] = &cl[ct][2];
         C3Seg *g = c3_nseg ? &c3s[c3_nseg - 1] : NULL;
-        int same = g && g->cast == ci && g->prim == (prim & ~7u) && !memcmp(&g->k, &k, sizeof k) &&
-                   !memcmp(&g->u, &u, sizeof u);
+        int same;
+        if (sk_seg && g == sk_seg) same = g->cast == ci;   /* (--x6lean 8: this call's key / uniforms / PRIM known to be g's) */
+        else {
+            same = g && g->cast == ci && g->prim == (prim & ~7u) && !memcmp(&g->k, &k, sizeof k) && !memcmp(&g->u, &u, sizeof u);
+            if (same && (ff12_x6lean & 8)) sk_seg = g;
+        }
         if ((!same && c3_nseg == C3_SEG) || c3_nv + 3 > C3_V) {   /* full: the waiting ones drawn, this caster on */
             c3_st[7]++;
             if (ff12_c3 == 2) c3_draw();           /* (--c3 2: the slot stays) */
             else { c3_draw_k(ci); ci = 0; }
             same = 0;
+            sk_seg = NULL;
         }
         if (!same) {
             g = &c3s[c3_nseg++];
             g->k = k; g->kr = kr; g->u = u; g->prim = prim & ~7u; g->cast = ci; g->v0 = c3_nv; g->nv = 0;
             g->bbv = 1; g->bb[0] = g->bb[1] = 1e9f; g->bb[2] = g->bb[3] = -1e9f;
+            if (ff12_x6lean & 8) sk_seg = g;
         }
         for (int i = 0; i < 3 && g->bbv; i++) {    /* the box: the vertex shader's window position (pixels) */
             const VtxN *p = tv[i];
@@ -13688,12 +13704,14 @@ static void gpu_native_tris_(uint32_t prim, int ctxt, const BeNative *u0, const 
    class - joins only items of its class; the flush hands the class and the calls in it to the back-end (be_np_hint:
    ff12_gpu_gxm.c draws it as the GS path draws such calls one by one: --fxfb / --tsself's previous frame, --dread's count) */
 extern uint32_t ff12_np_tag;
+extern int ff12_x6lean;
+int ff12_gpu_nq;                                   /* (--nrot 2048, ff12_gs.c gs_native_vs: this list is quads, 0 1 2 / 1 2 3) */
 void ff12_gpu_native_tris(uint32_t prim, int ctxt, const BeNative *u0, const VtxN *v, int nv)
 {
     if (ff12_gsp_skipped(prim, gs_regs.tex0[ctxt])) return;   /* (--gspskip) */
     if (u0->par[3] == 3.0f && ff12_gpu_c3_on() && c3_add(prim, ctxt, u0, v, nv)) return;   /* (--c3: waits) */
     gpu_native_tris_(prim, ctxt, u0, v, nv);
-    if (ff12_gsp_act) gsp_nat(prim, ctxt, (prim & 7) == 3 ? (uint64_t)(nv / 3) : nv > 2 ? (uint64_t)(nv - 2) : 0);
+    if (ff12_gsp_act) gsp_nat(prim, ctxt, (prim & 7) == 3 ? (uint64_t)(ff12_gpu_nq ? nv / 2 : nv / 3) : nv > 2 ? (uint64_t)(nv - 2) : 0);
     else if (ff12_gpdbg) gsp_bnote();             /* (--gpdbg) */
 }
 static void gpu_native_tris_(uint32_t prim, int ctxt, const BeNative *u0, const VtxN *v, int nv)
@@ -13701,7 +13719,8 @@ static void gpu_native_tris_(uint32_t prim, int ctxt, const BeNative *u0, const 
     PK_SYNC();
     FX_SYNC();
     CH0_EV();                                  /* (B2: GS-side work) */
-    int type = (int)(prim & 7), ntri = type == 3 ? nv / 3 : nv - 2;
+    const int nq = ff12_gpu_nq && (prim & 7) == 3;
+    int type = (int)(prim & 7), ntri = type == 3 ? (nq ? (nv / 4) * 2 : nv / 3) : nv - 2;
     if (ntri <= 0 || nv > BATCH_V) return;
     Key k;
     key_cur(&k, prim, ctxt);
@@ -13750,6 +13769,12 @@ static void gpu_native_tris_(uint32_t prim, int ctxt, const BeNative *u0, const 
     uint16_t base = (uint16_t)nnv;
     memcpy(nvb + nnv, v, (size_t)nv * sizeof *v);
     nnv += nv;
+    if (nq) for (int t = 0; t < ntri; t += 2) {   /* (--nrot 2048: quads) */
+        uint16_t *o = nib + nni;
+        const uint16_t b = (uint16_t)(base + 2 * t);
+        o[0] = b; o[1] = (uint16_t)(b + 1); o[2] = (uint16_t)(b + 2); o[3] = (uint16_t)(b + 1); o[4] = (uint16_t)(b + 2); o[5] = (uint16_t)(b + 3);
+        nni += 6;
+    } else
     for (int t = 0; t < ntri; t++) {
         uint16_t *o = nib + nni;
         if (type == 3) { o[0] = (uint16_t)(base + 3 * t); o[1] = (uint16_t)(base + 3 * t + 1); o[2] = (uint16_t)(base + 3 * t + 2); }
@@ -13757,6 +13782,18 @@ static void gpu_native_tris_(uint32_t prim, int ctxt, const BeNative *u0, const 
         else { o[0] = (uint16_t)(base + t); o[1] = (uint16_t)(base + t + 1); o[2] = (uint16_t)(base + t + 2); }
         nni += 3;
     }
+    if ((ff12_x6lean & 4) && (prim & 16) && u.par[1] == 0.0f && u.par[2] == 0.0f) {   /* (--x6lean 4: Q = 1 vertices without the
+                                                      division - x / 1 = x, (s + 0) = s for the compares: exact) */
+        for (int i = 0; i < nv; i++) {
+            uint32_t qb; memcpy(&qb, &v[i].q, 4);
+            float s = v[i].s, t = v[i].t;
+            if (qb != 0x3F800000u) { const float q = v[i].q != 0.0f ? v[i].q : 1.0f; s = (s + 0.0f) / q; t = (t + 0.0f) / q; }
+            if (s < ns0) ns0 = s;
+            if (s > ns1) ns1 = s;
+            if (t < nt0) nt0 = t;
+            if (t > nt1) nt1 = t;
+        }
+    } else
     for (int i = 0; i < nv && (prim & 16); i++) {  /* the texels sampled (S/Q, T/Q; only a textured batch's) */
         float q = v[i].q != 0.0f ? v[i].q : 1.0f, s = (v[i].s + u.par[1]) / q, t = (v[i].t + u.par[2]) / q;
         if (s < ns0) ns0 = s;
