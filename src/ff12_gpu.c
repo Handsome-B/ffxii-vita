@@ -5675,7 +5675,7 @@ static int na0 = 256, na1 = -1;
    --ustq 1 (lane USTQ, batch 20; default 0; measured 0: --fsdiag 1 bound <= 0): the queued kind-3 batch has a vertex whose Q is not exactly 1.0 (its meshes'
    CsMesh.qn1); 0: BeDraw.q1 - the env's S / Q per pixel is S (V_NOQ in the sceGxm back-end) */
 #ifdef HLE_VITA
-int ff12_ustq = 18;   /* 2026-12-05 Vita default (lane USTQ lean env STQ combine, +1 level; with --fxp 770 Undying +2.4, f21000-22500 +7.1; user "indistinguishable") */
+int ff12_ustq = 0;    /* 2026-12-07 REVERTED to 0: --ustq 18 drops the Garuda arena environment (black behind characters) and likely Wroth God's - bisected main_1205a OK / main_1206b broken, --ustq 0 restores it (user spotted). Was: 2026-12-05 Vita default (lane USTQ lean env STQ combine, +1 level; with --fxp 770 Undying +2.4, f21000-22500 +7.1; user "indistinguishable") */
 #else
 int ff12_ustq;
 #endif
