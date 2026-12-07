@@ -2499,7 +2499,7 @@ static void cpy_need_rt(const Rt *r) { if (ncpy_live) cpy_need(r->fbp * 32, r->f
    owed blocks) takes the pending transfers on the owed pages from the page index, oldest first, instead of reading
    every pending transfer; bit 3 (8) gs_pending_rect takes the newest transfer on its pages from the index */
 #ifdef HLE_VITA
-int ff12_bui = 1;   /* 2026-12-07 Vita default (lane BUI: page check before the CT32 copy-range walk; Garuda +2.1 3/3; exact: qc 26/26, 16 shot pairs identical) */
+int ff12_bui = 7;   /* 2026-12-07 Vita default 7 (bits 0-2; bit 3 left off: --bui 15 changed g9/g13/Garuda shots by <=2 levels while every pair and triple incl. 7 was byte-identical - coordinator bisect). BUI2 bits 1-2: Garuda +3.3 with 15, gsm_flush 1388->708 ms. Lane BUI: page check before the CT32 copy-range walk; Garuda +2.1 3/3; exact: qc 26/26, 16 shot pairs identical) */
 #else
 int ff12_bui;
 #endif
