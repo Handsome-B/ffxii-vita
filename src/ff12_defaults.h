@@ -538,6 +538,8 @@
 #else
 #define FF12_DEF_GSPATH       0
 #endif
+/* --dfast N FF12_DFAST (MAPSCR, ff12_gs.c gif_fast_direct): a DIRECT PACKED vertex tag in one go (gs_native_tris), as PATH1's gif_fast_any. 0 off */
+#define FF12_DEF_DFAST        1   /* (MAPSCR 2026-12-08: device g14 map f2700-3300 3+3 74.3 -> 79.2 %; shots byte-identical; exact) */
 /* --ring2 N FF12_RING2 (ring2 2026-11-06, ff12_gs.c gs_p1c_pack / gs_path1_kick_c, vita/ff12_gfxq.c ff12_gsq_path1): PATH1
    vertex-triple tags travel to the GS thread compact (24 bytes + an ADC byte a vertex instead of 48). Bit 1 on. Exact (qc) */
 #ifdef HLE_VITA

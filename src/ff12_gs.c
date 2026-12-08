@@ -4416,6 +4416,9 @@ extern int ff12_gspf;                              /* (vita/ff12_gfxq.c: --gspf)
 #endif
 /* gs_gif's general walk: the GIF quadwords one by one, IMAGE runs in one transfer call */
 static void gif_walk(int path, GifPath *g, const uint8_t *data, uint32_t n);
+static int gif_fast_direct(const uint8_t *d, uint32_t n, uint32_t i);
+int ff12_dfast = -1;                                /* --dfast (gif_fast_direct) */
+uint64_t ff12_dfast_st[4];                         /* tags taken, vertices, tags declined, packets walked */
 #ifndef HLE_VITA
 /* --gifjt 2 (host): the walk of data done with gif_qword's decode and with gjt_run's from the same state in record
    mode; the hashes of what they did and the state they leave must match (then restored for the real walk) */
@@ -4518,6 +4521,13 @@ static void gif_walk(int path, GifPath *g, const uint8_t *data, uint32_t n)
             continue;
         }
         if (gjt_cur && g->active) { i += gjt_run(path & 3, g, data + 16 * i, n - i); continue; }   /* (--gifjt) */
+        if (!g->active && path == 2 && ff12_dfast) {   /* --dfast: a DIRECT vertex tag in one go (as path1_walk's gif_fast_tris) */
+            if (ff12_dfast < 0) { const char *e = getenv("FF12_DFAST"); ff12_dfast = e ? atoi(e) : FF12_DEF_DFAST; }
+            if (ff12_dfast && !GJT_REC()) {
+                uint32_t took = gif_fast_direct(data, n, i);
+                if (took) { i += took; continue; }
+            }
+        }
         gif_qword(path & 3, data + 16 * i);
         i++;
     }
@@ -5844,6 +5854,87 @@ static int gif_fast_any(const uint8_t *mem, uint32_t *qw, uint64_t lo, uint64_t 
     gs_z_cur = z;
     *qw += 1 + nloop * nreg;
     return 1;
+}
+
+/* --dfast 1 (MAPSCR): a DIRECT (PATH2) PACKED vertex tag whose data lie inside the packet, taken as path1_walk's
+   gif_fast_any takes a PATH1 one: its vertices decoded in order (RGBAQ / ST / UV / XYZF2 / XYZ2 as gif_qword writes
+   them) into GsVertex, one gs_native_tris call, the registers as the general walk leaves them. Declined (0): not
+   PACKED, no vertex register, an A+D / PRIM / TEX0 register in the list, not a triangle type, a queued vertex without
+   PRE, more than 1024 quadwords, or the data run past the packet. Returns the quadwords taken. */
+static int gif_fast_direct(const uint8_t *d, uint32_t n, uint32_t i)
+{
+    uint64_t lo, hi;
+    memcpy(&lo, d + 16 * (size_t)i, 8);
+    memcpy(&hi, d + 16 * (size_t)i + 8, 8);
+    uint32_t nloop = (uint32_t)(lo & 0x7FFF), pre = (uint32_t)(lo >> 46) & 1, nreg = (uint32_t)(lo >> 60) & 15;
+    if (!nloop || ((lo >> 58) & 3) != 0) return 0;
+    if (!nreg) nreg = 16;
+    if (nloop * nreg > 1024 || (uint64_t)i + 1 + (uint64_t)nloop * nreg > n) return 0;
+    uint8_t rl[16];
+    uint32_t nxyz = 0;
+    for (uint32_t j = 0; j < nreg; j++) {
+        rl[j] = (uint8_t)((hi >> (4 * j)) & 15);
+        if (rl[j] < 1 || rl[j] > 5) { ff12_dfast_st[2]++; return 0; }
+        nxyz += rl[j] >= 4;
+    }
+    if (!nxyz) return 0;
+    uint64_t prim = pre ? (lo >> 47) & 0x7FF : gs_regs.prim;
+    uint32_t type = (uint32_t)prim & 7;
+    if (type < 3 || type > 5 || (!pre && vn != 0)) { ff12_dfast_st[2]++; return 0; }
+    gif_cur_path = 2;
+    int ctxt = (gs_regs.prmodecont & 1) ? (int)((prim >> 9) & 1) : (int)((gs_regs.prmode >> 9) & 1);
+    int32_t ox = (int32_t)(gs_regs.xyoffset[ctxt] & 0xFFFF), oy = (int32_t)((gs_regs.xyoffset[ctxt] >> 32) & 0xFFFF);
+    static GsVertex gv[1024];
+    static uint8_t adc[1024];
+    int any_adc = 0, nv = 0;
+    uint32_t s0 = (uint32_t)gs_regs.st, t0 = (uint32_t)(gs_regs.st >> 32), qr;
+    memcpy(&qr, &gs_regs.q, 4);
+    uint64_t rgbaq = gs_regs.rgbaq, uv = gs_regs.uv, fog = gs_regs.fog, xyz = gs_xyz_cur;
+    uint32_t z = gs_z_cur;
+    const uint8_t *q = d + 16 * ((size_t)i + 1);
+    for (uint32_t k = 0; k < nloop; k++)
+        for (uint32_t j = 0; j < nreg; j++, q += 16) {
+            uint32_t w[4];
+            memcpy(w, q, 16);
+            switch (rl[j]) {
+            case 1:
+                rgbaq = (uint64_t)(w[0] & 255) | ((uint64_t)(w[1] & 255) << 8) | ((uint64_t)(w[2] & 255) << 16) |
+                        ((uint64_t)(w[3] & 255) << 24) | ((uint64_t)qr << 32);
+                break;
+            case 2: s0 = w[0]; t0 = w[1]; qr = w[2]; rgbaq = (rgbaq & 0xFFFFFFFFull) | ((uint64_t)w[2] << 32); break;
+            case 3: uv = (uint64_t)(w[0] & 0x3FFF) | ((uint64_t)(w[1] & 0x3FFF) << 16); break;
+            default: {
+                xyz = (uint64_t)(w[0] & 0xFFFF) | ((uint64_t)(w[1] & 0xFFFF) << 16);
+                if (rl[j] == 4) { z = (w[2] >> 4) & 0xFFFFFF; fog = (w[3] >> 4) & 0xFF; }
+                else z = w[2];
+                GsVertex *g = &gv[nv];
+                uint32_t qq = (uint32_t)(rgbaq >> 32);
+                memcpy(&g->s, &s0, 4);
+                memcpy(&g->t, &t0, 4);
+                memcpy(&g->q, &qq, 4);
+                g->r = (uint8_t)rgbaq; g->g = (uint8_t)(rgbaq >> 8); g->b = (uint8_t)(rgbaq >> 16); g->a = (uint8_t)(rgbaq >> 24);
+                g->u = (uint16_t)(uv & 0x3FFF); g->v = (uint16_t)((uv >> 16) & 0x3FFF);
+                g->f = (uint8_t)fog;
+                g->x = (int32_t)(w[0] & 0xFFFF) - ox;
+                g->y = (int32_t)(w[1] & 0xFFFF) - oy;
+                g->z = z;
+                adc[nv] = (uint8_t)((w[3] >> 15) & 1);
+                any_adc |= adc[nv];
+                nv++;
+            }
+            }
+        }
+    gs_stats[1]++;
+    gs_native_tris(prim, (int)pre, gv, nv, any_adc ? adc : NULL);
+    gs_regs.st = (uint64_t)s0 | ((uint64_t)t0 << 32);
+    memcpy(&gs_regs.q, &qr, 4);
+    gs_regs.rgbaq = rgbaq;
+    gs_regs.uv = uv;
+    gs_regs.fog = fog;
+    gs_xyz_cur = xyz;
+    gs_z_cur = z;
+    ff12_dfast_st[0]++; ff12_dfast_st[1] += (uint64_t)nv;
+    return (int)(1 + nloop * nreg);
 }
 
 /* --texloop: gif_fast_any's loop with TEX0 writes among the registers (the tag checked there: triangles, PRE or an
