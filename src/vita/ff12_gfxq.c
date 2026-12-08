@@ -1587,6 +1587,8 @@ static void mx_tick(void)
     if (!hle_vita_snd_place(gp <= MX_GS && vp >= MX_VIF ? 0x30000 : 0x70000) && pos > 64) off = 1;
 }
 
+extern int ff12_pskip;                             /* --pskip N (pack_main.c) */
+extern uint32_t ff12_pskip_n;
 /* the platform's present (every second vblank): queued with the display registers as they are now; 1 = queued */
 int hle_pack_present_async(void (*fn)(void))
 {
@@ -1638,6 +1640,25 @@ int hle_pack_present_async(void (*fn)(void))
             }
             pst_gseq++;
         }
+    }
+    /* --pskip (CATCHUP2, work/frameskip/CATCHUP2.md; default 1 = with --rtclock only): no present when the game drew no
+       new frame since the last one - its pacer (fn_00219000) has not returned (0x56BF00 total VBlanks - 0x56BF10 VBlanks
+       since the pacer's return unchanged) and the display registers are as presented. Under --rtclock the platform's
+       present every second REAL vblank came 30 times a second while the game drew 15-18 frames: each repeat cost the GS
+       thread a present and the game a present-slot wait. The pacer silent for 30+ vblanks (movies, loads): as before */
+    if (ff12_pskip == 2 || (ff12_pskip == 1 && hle_rtpace_mode == 2)) {
+        static const uint32_t da[5] = {0x12000000u, 0x12000070u, 0x12000080u, 0x12000090u, 0x120000A0u};
+        static uint64_t last_d;
+        static uint32_t last_x, have;
+        uint32_t tot, cnt;
+        memcpy(&tot, hle_ram + 0x56BF00u, 4);
+        memcpy(&cnt, hle_ram + 0x56BF10u, 4);
+        uint64_t d = 1469598103934665603ull;
+        for (int k = 0; k < 5; k++) d = (d ^ hle_mem_read(NULL, da[k], 8)) * 1099511628211ull;
+        const uint32_t x = tot - cnt;
+        const int same = have && x == last_x && d == last_d && cnt < 30;
+        last_x = x, last_d = d, have = 1;
+        if (same) { ff12_pskip_n++; return 1; }    /* (handled: the platform does not present itself) */
     }
     bat_flush(&q1, &b1);                           /* the frame's transfers on their way before the present */
     present_fn = fn;

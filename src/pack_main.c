@@ -882,6 +882,8 @@ int ff12_gfxq_kb = 8192;                            /* --gfxqkb N (vita/ff12_gfx
 int ff12_gfxq_batch = FF12_DEF_GFXBATCH;                            /* --gfxbatch (vita/ff12_gfxq.c) */
 int ff12_pstl_f0 = -1, ff12_pstl_n = 256, ff12_psrh_n;   /* --pstl / --psrh (lane PS, debug; vita/ff12_gfxq.c) */
 long long ff12_psrh_at[8];
+int ff12_pskip = 1;                                               /* --pskip N (CATCHUP2, vita/ff12_gfxq.c: no repeated present: 1 with --rtclock, 2 always, 0 off) */
+uint32_t ff12_pskip_n;                                            /* (presents skipped) */
 int ff12_gq_ahead = 2;                                             /* --gqahead N (crowd2; vita/ff12_gfxq.c GQ_AHEAD: presents the game may queue) */
 int ff12_gfxq_put(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n) __attribute__((weak));
 void ff12_gfx_do(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n, uint64_t frame);
@@ -1951,6 +1953,7 @@ void ff12_speedb_update(int where)
 }
 void ff12_speedb_report(void)
 {
+    { extern uint32_t ff12_pskip_n; if (ff12_pskip_n) LOG("PSKIP: %u repeated presents skipped (--pskip)\n", ff12_pskip_n); }
     if (!sb.init || !ff12_speedb_live) return;
     LOG("SPEED: %llu rendered frames, %.0f logic steps (A x B summed); frames by k: 1.0 %llu, 1.5 %llu, 2.0 %llu, "
         "2.5 %llu, 3.0+ %llu\n", (unsigned long long)sb.frames, sb.steps, (unsigned long long)sb.n_k[2],
@@ -2471,6 +2474,7 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     /* --pstl F0[:N] / --psrh F[,F...] (lane PS, debug: the present timeline / the device in-step RAM hash; vita/ff12_gfxq.c) */
     if (!strcmp(argv[*i], "--pstl") && *i + 1 < argc) { const char *v = argv[++*i]; ff12_pstl_f0 = atoi(v); const char *c = strchr(v, ':'); if (c) ff12_pstl_n = atoi(c + 1); LOG("PSTL: --pstl from f%d, %d presents\n", ff12_pstl_f0, ff12_pstl_n); return 1; }
     if (!strcmp(argv[*i], "--psrh") && *i + 1 < argc) { const char *v = argv[++*i]; ff12_psrh_n = 0; while (v && *v && ff12_psrh_n < 8) { ff12_psrh_at[ff12_psrh_n++] = atoll(v); v = strchr(v, ','); if (v) v++; } return 1; }
+    if (!strcmp(argv[*i], "--pskip") && *i + 1 < argc) { ff12_pskip = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--gqahead") && *i + 1 < argc) { ff12_gq_ahead = atoi(argv[++*i]); if (ff12_gq_ahead < 1) ff12_gq_ahead = 1; if (ff12_gq_ahead > 4) ff12_gq_ahead = 4; LOG("GQ: --gqahead %d: presents the game may queue before it waits\n", ff12_gq_ahead); return 1; }
     if (!strcmp(argv[*i], "--vif1fast") && *i + 1 < argc) { ff12_vif1fast = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--vif1chunkmb") && *i + 1 < argc) { ff12_v1f_chunk_mb = atoi(argv[++*i]); return 1; }
