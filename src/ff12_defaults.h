@@ -475,6 +475,7 @@
 #define FF12_DEF_FCNAME       0
 #endif
 #define FF12_DEF_NGLOW        3   /* bits: 1 the bit-7 glows, 2 (water 2026-11-04) the items lit by a type-5 point light (entry 0x798) */
+#define FF12_DEF_NGLOSS       3   /* --ngloss (lane NGLOSS 2026-12-09, ff12_nenv.c): flag-bit-8 env items (the floors' gloss, entries 0x480 / 0x600) native - same depth as the floor under them (bug FLOOR) */
 /* --charbatch N (charbatch 2026-11-03): the characters' sub-draws drawn from their chunks' indices in the character
    memory (no copies a batch) and, on sceGxm, from uniform blocks of our own (a sub-draw's vertex block written once for
    both alpha-test passes, no reserves); 0 = as before (the A/B switch). Exact */
