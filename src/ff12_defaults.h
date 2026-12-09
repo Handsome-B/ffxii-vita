@@ -337,7 +337,7 @@
 /* 2026-10-27 night, device A/Bs (bridge fight f12915-15515 2 rounds; cutscene / golden 3 windows neutral): */
 #define FF12_DEF_GLYPHBATCH   2    /* --glyphbatch (HUD glyph runs one batch; fight -0.8 %, 8 shots identical) */
 #define FF12_DEF_LAZYUP       2    /* --lazyup  (direct updates by layout index; fight -6.8 %, 3 rounds; exact) */
-#define FF12_DEF_C3L          3    /* --c3l     (the 256 light mask in the atlas; fight 30.8 -> 33.6 %; shadow edges <= 6 levels) */
+#define FF12_DEF_C3L          2    /* --c3l     2026-12-09 user "lmask indistinguishable": the 128 masks too (with --c3pg 1; LMASK2: Garuda +7.7, Daedalus +5.0, MQ intro +4.4, Vayne +1.9; guards flat). Was 3 (the 256 mask only; fight 30.8 -> 33.6 %; shadow edges <= 6 levels) */
 #define FF12_DEF_N2RN         1    /* --n2rn    (renormalising skins on mode 2; golden 3 f7500 27.1 -> 29.6 %, f2700 +3 %; user QA OK) */
 #define FF12_DEF_UINATIVE     1    /* --uinative (UI expander packets in one go; menu 59.3 -> 64.2 %, license board 40.1 -> 43.4 %; 6 shots identical) */
 #define FF12_DEF_TWOPASS2     7    /* --twopass2 (2026-10-28 device: GPU busy -5..-9 %, hall -4 %, opening -2 %; 4 fight shots identical; user watched; fight1 2026-11-03: + bit 4, the strict second pass plain: shots identical, g5 crash-and-burn +2 %) */
