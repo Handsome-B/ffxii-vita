@@ -12985,7 +12985,7 @@ static uint64_t c3c_st[4];
    page model (1fc / 1fe never drawn: their GS memory keeps what it had; nothing else reads it). Only the 64 x 64 masks
    at the top of GS memory (1fc / 1fe, FBW 1); the 256 x 256 one (1c0 / 1e0) as before. Default off.
    --c3l 1 (host FF12_C3L; with --c3 2): the 128 x 128 pair as well (EFFECTS_CENSUS E1b: the cutscenes' larger casters,
-   scratch 1f0 / mask 1f8, FBW 2, the same chain at twice the size; its shuffle copies over 1f8..1fb). The atlas's cells
+   scratch 1f0 / mask 1f8, FBW 2, the same chain at twice the size; its shuffle copies over 1f8..1ff, --c3pg). The atlas's cells
    are then 128 + C3B_GAP square and a slot holds either size (C3bSlot.sz); the same approximation as the 64 x 64 path.
    --c3l 2: the 256 x 256 pair as well (golden 2's bridge: one big caster; scratch 1c0 / mask 1e0, FBW 4, ~1000 shuffle
    copies over 1e0..1ff; ENGINE_MAP 7.4's "constant ground shadow"), in a slot of its own (C3B_BIG, below the eight
@@ -13232,13 +13232,26 @@ static int c3b_take(void)
     c3b_reset_batch();
     return 1;
 }
+/* --c3pg N (lane LMASK2 2026-12-08; host FF12_C3PG; default 1): the 128 x 128 mask's pages for --c3l 1 / 2. 1: all eight
+   (1f8..1ff: 128 x 128 CT32 at FBW 2 is 2 x 4 pages of 64 x 32), so every copy of its shuffle sweep is the atlas's (noted,
+   --shuffast / --shufrun) and none writes GS memory. 0 (before): only 1f8..1fb - the sweep's copies into 1fc..1ff went
+   the general transfer path (trx_start: the destination's pending transfers swizzled in - the UI's CLUT pieces at
+   3f5c..3ffc - the copy made in GS memory, every written block's texture / upload bookkeeping): device Garuda f6000
+   ~2.2 ms/vb of GS work, Mimic Queen's intro ~7 ms/vb. Their results land in pages that, with the atlas, hold no mask
+   anyone reads (the projections sample atlas B); on the PS2 the mask's shuffled pixels would be there. */
+int ff12_c3pg = -1;
+static inline uint32_t c3b_np128(void)
+{
+    if (__builtin_expect(ff12_c3pg < 0, 0)) { const char *e = getenv("FF12_C3PG"); ff12_c3pg = e ? atoi(e) : 1; }
+    return ff12_c3pg ? 8u : 4u;
+}
 /* a CT16 8 x 8 self-copy of 1fe (the shuffle): noted (ff12_gpu_copy) */
 static int c3b_shuf_copy(uint32_t bp)
 {
     if (ff12_c3 != 2 || c3b_cur < 0) return 0;
     uint32_t pg = (bp >> 5) & 511;
     int sz = c3b_s[c3b_cur].sz;
-    if (sz == 256 ? pg - 0x1e0u >= 32u || !c3b_s[c3b_cur].live : sz == 128 ? pg - 0x1f8u >= 4u : pg - 0x1feu >= 2u) return 0;
+    if (sz == 256 ? pg - 0x1e0u >= 32u || !c3b_s[c3b_cur].live : sz == 128 ? pg - 0x1f8u >= c3b_np128() : pg - 0x1feu >= 2u) return 0;
     if (nbv || nnv) { fr_cur = FR_SHUF; ff12_gpu_flush(); }   /* (the border strip before it) */
     c3b_s[c3b_cur].shuf = 1;
     c3b_st[3]++;
@@ -13257,7 +13270,7 @@ int ff12_gpu_shuf_fast(uint32_t sbp, uint32_t dbp)
     if (ff12_shuffast <= 0 || !ff12_gpu_on || sbp != dbp || ff12_c3 != 2 || c3b_cur < 0) return 0;
     uint32_t pg = (dbp >> 5) & 511;
     int sz = c3b_s[c3b_cur].sz;
-    if (sz == 256 ? pg - 0x1e0u >= 32u || !c3b_s[c3b_cur].live : sz == 128 ? pg - 0x1f8u >= 4u : pg - 0x1feu >= 2u) return 0;
+    if (sz == 256 ? pg - 0x1e0u >= 32u || !c3b_s[c3b_cur].live : sz == 128 ? pg - 0x1f8u >= c3b_np128() : pg - 0x1feu >= 2u) return 0;
     CH0_EV();                                  /* (as ff12_gpu_copy: B2: GS-side work) */
     c3_before_page(sbp); c3_before_page(dbp);     /* (--c3) */
     if (!c3b_shuf_copy(dbp)) return 0;             /* (the same test again: c3_before_page draws no light mask here) */
@@ -13276,7 +13289,7 @@ int ff12_gpu_shuf_again(uint32_t bp)
     if (ff12_shufrun <= 0 || c3b_cur < 0 || c3_nseg || nbv || nnv || dof_valid) return 0;
     uint32_t pg = (bp >> 5) & 511;
     int sz = c3b_s[c3b_cur].sz;
-    if (sz == 256 ? pg - 0x1e0u >= 32u || !c3b_s[c3b_cur].live : sz == 128 ? pg - 0x1f8u >= 4u : pg - 0x1feu >= 2u) return 0;
+    if (sz == 256 ? pg - 0x1e0u >= 32u || !c3b_s[c3b_cur].live : sz == 128 ? pg - 0x1f8u >= c3b_np128() : pg - 0x1feu >= 2u) return 0;
     if (!c3b_s[c3b_cur].shuf) return 0;            /* (the first copy noted it) */
     CH0_EV();
     c3b_st[3]++;
@@ -13288,7 +13301,7 @@ static void c3b_miss(const void *kp)               /* a draw sampling 1fe as a t
 {
     const Key *k = kp;
     uint32_t pg = (uint32_t)((k->tex0 & 0x3FFF) >> 5), tbw = (uint32_t)((k->tex0 >> 14) & 63);
-    if (c3b_cur >= 0 && ((pg - 0x1feu < 2u && tbw == 1) || (C3L_128 && pg - 0x1f8u < 4u && tbw == 2))) c3b_st[8]++;
+    if (c3b_cur >= 0 && ((pg - 0x1feu < 2u && tbw == 1) || (C3L_128 && pg - 0x1f8u < c3b_np128() && tbw == 2))) c3b_st[8]++;
 }
 /* the waiting slots' phase (post: after the shuffle or not) replayed into atlas B, a draw per key */
 static void c3b_replay(int post, const int *todo)

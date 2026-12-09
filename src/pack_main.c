@@ -2348,6 +2348,7 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     if (!strcmp(argv[*i], "--native6e8") && *i + 1 < argc) { extern int ff12_native6e8_opt; ff12_native6e8_opt = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--shufsweep") && *i + 1 < argc) { extern int ff12_gpu_shufsweep; ff12_gpu_shufsweep = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--shuffle") && *i + 1 < argc) { extern int ff12_gpu_shuffle_opt; ff12_gpu_shuffle_opt = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--c3pg") && *i + 1 < argc) { extern int ff12_c3pg; ff12_c3pg = atoi(argv[++*i]); return 1; }   /* (lane LMASK2: the 128 mask's pages, ff12_gpu.c) */
     if (!strcmp(argv[*i], "--shadows") && *i + 1 < argc) { extern int ff12_shadows; ff12_shadows = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--zalways") && *i + 1 < argc) { extern int ff12_gpu_zalways_opt; ff12_gpu_zalways_opt = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--lazyrd") && *i + 1 < argc) { extern int gs_lazyrd; gs_lazyrd = atoi(argv[++*i]); return 1; }
