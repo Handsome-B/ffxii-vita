@@ -8781,7 +8781,11 @@ static int ch2_joinable(const Key *a, const Key *b)   /* (a and b differ only in
 static int ch2_tex(BeDraw *d, const Key *k)
 {
     if (!(k->prim_bits & 16)) return d->tex == NULL && !d->tex_rt;
-    if (ff12_envdiag == 5 || c3_ov || ff12_mov_live) return 0;
+    /* (a movie source up, --fmv: the full flush gives the decoded picture only to a draw with no named texture (mov_tex_for
+       when !nt), so a named texture is drawn as before. Refusing every run while ff12_mov_live dropped the runs after
+       the first: bug FMVSTART 12-08, the game starts its movie ~18 s before its first picture, during an in-engine
+       cutscene - its characters vanished but for their first run (hands), device "refused 38619") */
+    if (ff12_envdiag == 5 || c3_ov || (ff12_mov_live && (k->ntex & CENV_NTEX_CHECK))) return 0;
     CsTex *nt = ct_use(k->ntex - 1, k->texa);
     if (!nt || !nt->tex) return 0;
     int tw = nt->tw, th = nt->th, wms = (int)(k->clamp & 3), wmt = (int)((k->clamp >> 2) & 3);
@@ -8859,7 +8863,7 @@ static void ch2_draw(BeDraw *d, const BeNative2 *u, int nn_c, int n_ccs)
         if (s1 <= s0) continue;
         if (!i) { be_draw_char(d, u, (const VtxC *)cc_base, nib32, nn_c, ccs, s1); continue; }
         BeDraw x = *d;
-        if (!ch2_tex(&x, &chr[i].key)) { cnt_chr[2]++; continue; }   /* (never: the join tested the key) */
+        if (!ch2_tex(&x, &chr[i].key)) { cnt_chr[2]++; continue; }   /* (should stay 0: the run is not drawn) */
         lz_pre(&x);
         be_draw_char(&x, &chr[i].u, (const VtxC *)cc_base, nib32, nn_c, ccs + s0, s1 - s0);
         cnt_chr[1]++;

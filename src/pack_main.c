@@ -2320,6 +2320,7 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     if (!strcmp(argv[*i], "--fmvaud") && *i + 1 < argc) { extern int ff12_fmv_aud; ff12_fmv_aud = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--fmvas") && *i + 1 < argc) { extern int ff12_fmv_as; ff12_fmv_as = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--fmvgo") && *i + 1 < argc) { extern int ff12_fmv_go; ff12_fmv_go = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--fmvpre") && *i + 1 < argc) { extern int ff12_fmv_pre; ff12_fmv_pre = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--fmvthr") && *i + 1 < argc) { extern int ff12_fmv_thr; ff12_fmv_thr = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--fmvskipup") && *i + 1 < argc) { extern int ff12_fmv_skipup; ff12_fmv_skipup = atoi(argv[++*i]); return 1; }
 #endif

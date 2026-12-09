@@ -78,7 +78,8 @@ int ff12_fmv_hold = 1;
 #define FMV_COPIES 3
 static struct { BeTex *t; void *mem; SceUID uid; uint32_t sz; } ycp[FMV_COPIES];
 static int ycp_k;
-static unsigned n_copy, n_copy_wait, n_copy_fail;
+static unsigned n_copy, n_copy_wait, n_copy_fail, n_copy_reuse, n_copy_dec;   /* (reuse: a slot written again because the
+                                                      next had no memory; dec: the decoder's own frame drawn, no copy) */
 static unsigned n_race;                            /* frames handed back to the decoder while a GPU scene not finished
                                                       could still sample them (--fmvhold 0: the bug's condition; 1: the
                                                       draws sample our copies, so never) */
@@ -106,13 +107,25 @@ static BeTex *ycp_take(const void *src, int w, int h, int sel)
         sceGxmUnmapMemory(ycp[k].mem); sceKernelFreeMemBlock(ycp[k].uid); ycp[k].mem = NULL; ycp[k].sz = 0;
     }
     if (!ycp[k].mem) {
-        static const unsigned types[2] = {SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW, SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_PHYCONT_NC_RW};
-        for (int j = 0; j < 2 && !ycp[k].mem; j++) {
-            uint32_t b = j ? (sz + (1u << 20) - 1) & ~((1u << 20) - 1) : bsz;
-            ycp[k].mem = frame_block(types[j], b, j ? 1u << 20 : 256u << 10, &ycp[k].uid);
+        /* CDRAM, else phycont, else main memory (uncached, GPU-mapped, as the decoder's own frame blocks there). Bug
+           FMVSTART 12-08: with CDRAM and phycont both full (the texture copies' block, an in-engine cutscene's textures)
+           the 2nd copy found no room, and the ring retried that same empty slot for every later frame: each decoded frame
+           was taken from the player and dropped, the watchdog saw no frame and reopened players for the rest of the movie
+           (black, its sound gone) */
+        static const unsigned types[3] = {SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW, SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_PHYCONT_NC_RW,
+                                          SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_NC_RW};
+        for (int j = 0; j < 3 && !ycp[k].mem; j++) {
+            uint32_t b = j == 1 ? (sz + (1u << 20) - 1) & ~((1u << 20) - 1) : bsz;
+            ycp[k].mem = frame_block(types[j], b, j == 1 ? 1u << 20 : 256u << 10, &ycp[k].uid);
             if (ycp[k].mem) ycp[k].sz = b;
         }
-        if (!ycp[k].mem) { n_copy_fail++; return NULL; }
+        if (!ycp[k].mem) {                         /* no room anywhere: the slot before is written again (its draws
+                                                      waited for), so the ring never sticks on an empty slot */
+            if (n_copy_fail++ < 4) TLOG("FMV: no memory for a frame copy (%u KB): the copy before is reused\n", (unsigned)(bsz >> 10));
+            if (!ycp[ycp_k].mem || ycp[ycp_k].sz < sz) return NULL;
+            k = ycp_k;
+            n_copy_reuse++;
+        }
     }
     if (ycp[k].t && be_tex_busy(ycp[k].t)) { n_copy_wait++; be_tex_idle(ycp[k].t); }   /* (the GPU may still read it) */
     int e = sceGxmTransferCopy((uint32_t)w / 4u, (uint32_t)h * 3u / 2u, 0, 0, SCE_GXM_TRANSFER_COLORKEY_NONE,
@@ -139,6 +152,14 @@ int ff12_fmv_go = 2;                               /* --fmvgo N: 1 the player op
                                                       sceAvPlayerStart after its "ready" only gave "stop" events: device
                                                       1105) */
 #define FMV_LATE 500
+/* --fmvpre N (default 60; bug FMVSTART 12-08): --fmvgo 2's player is closed again ("parked") when the game has asked no
+   picture N game frames after the movie's start, and opens at the game's first picture (as --fmvgo 1). The game starts
+   some movies well before their first picture: mov_1340357 (the Strahl) ~1070 frames (~18 s) early, during an
+   in-engine cutscene. Its player then ran on its own clock over that cutscene - the movie's soundtrack heard over it,
+   its frame memory held through it, the mp4 ~18 s ahead when the movie began. 0: as before */
+int ff12_fmv_pre = 60;
+#define FMV_FIRST_PEND 7200                        /* game frames from the start to the first picture, at most, while no
+                                                      player is open (parked, --fmvgo 1): nothing is held meanwhile */
 int ff12_fmv_test[4];                              /* --fmvtest T,F,R (test): from game frame F, mov_T.mp4 played R times
                                                       on its own, each to its end (no game movie: decode and player
                                                       health only - nothing draws it) */
@@ -663,7 +684,7 @@ static uint64_t wait_k;                            /* --fmvwd 1: the reopen wait
 static int wait_on;
 static uint64_t jump_ms;                           /* a reopened player is sent here (jump_try > 0: not yet taken) */
 static int jump_try;
-static unsigned n_stall, n_reopen, mv_stall, n_dead;
+static unsigned n_stall, n_reopen, mv_stall, n_dead, n_park;
 static int reopen_said;                            /* (the reopened player's first frame: logged once) */
 static int open_pend, late_chk, grace, end_hold, th_said;                    /* --fmvgo 1: the player opens at the first picture; its threads
                                                       were scanned */
@@ -711,6 +732,28 @@ static void fmv_close(const char *why)
     ytex = NULL;                                   /* (the BeTex itself is kept: be_tex_yuv points it anew) */
     cur_on = 0;
     open_pend = late_chk = grace = end_hold = 0;
+}
+
+/* --fmvpre: the game asked no picture yet - the player closes (its memory freed, its sound stopped) and opens again at
+   the game's first picture (open_pend, as --fmvgo 1) */
+static void fmv_park(void)
+{
+    uint64_t t = sceAvPlayerCurrentTime(pl);
+    ff12_mov_live = 0;
+    aud_set(0);
+    if (ytex) be_tex_idle(ytex);
+    ycp_free();
+    sceAvPlayerClose(pl);
+    pl = 0;
+    th_drop();
+    ytex = NULL;
+    open_pend = 1;
+    late_chk = grace = end_hold = 0;
+    n_park++;
+    LOG("FMV f%llu: mov_%u: no picture asked +%llu frames from its start (the mp4 %llu ms in): the player is closed and opens "
+        "at the game's first picture (--fmvpre %d)\n", (unsigned long long)ff12_present_frame, (unsigned)cur_trailer,
+        (unsigned long long)(ff12_present_frame - req_frame), (unsigned long long)t, ff12_fmv_pre);
+    hle_vita_mem_log("FMV parked");
 }
 
 static SceAvPlayerHandle pl_new(const char *path, int autostart);
@@ -803,7 +846,7 @@ static void fmv_status(const char *what)
     LOG("FMV %s f%llu: mov_%u t %llu ms (frame %llu of %llu), active %d; draws %llu; video %llu, audio %llu (last %llu ms ago; pulls %u, "
         "empty %u, output max %u us; stamp %llu ms, back %u, step max %u ms, queued %d); "
         "reads %u, %llu KB, up to %llu KB of %llu, max %llu us, read in progress %llu us, errors %u, short %u; events %u (last %d); --fmvhold %d: copied %u, "
-        "waits %u, given back while the GPU could sample them %u\n", what,
+        "waits %u, given back while the GPU could sample them %u, no room for a copy %u (slot reused %u, decoder's frame drawn %u)\n", what,
         (unsigned long long)ff12_present_frame, (unsigned)cur_trailer, (unsigned long long)sceAvPlayerCurrentTime(pl),
         (unsigned long long)last_ts, (unsigned long long)dur_ms, (int)sceAvPlayerIsActive(pl),
         (unsigned long long)(ff12_mov_draws - draws0), (unsigned long long)fr_movie, (unsigned long long)aud_frames,
@@ -811,7 +854,7 @@ static void fmv_status(const char *what)
         (unsigned long long)aud_ts_last, aud_ts_back, aud_ts_gap, aq_n, rd_n, (unsigned long long)(rd_bytes >> 10),
         (unsigned long long)(rd_end >> 10), (unsigned long long)(rd_size >> 10), (unsigned long long)rd_us_max,
         (unsigned long long)(rd_busy ? now - rd_t0 : 0), rd_err, rd_short,
-        ev_n, (int)ev_last, ff12_fmv_hold, n_copy, n_copy_wait, n_race);
+        ev_n, (int)ev_last, ff12_fmv_hold, n_copy, n_copy_wait, n_race, n_copy_fail, n_copy_reuse, n_copy_dec);
     aud_calls = aud_empty = aud_out_max = 0;
     th_status(what);
 }
@@ -965,7 +1008,7 @@ void ff12_fmv_present(void)
         if (!open_pend && fmv_open(cur_trailer)) { ff12_mov_src = fmv_src; ff12_mov_live = 1; }
     }
     if (cur_on) {
-        uint64_t now = ff12_present_frame, last = pic_frame, first = req_frame + FMV_FIRST;
+        uint64_t now = ff12_present_frame, last = pic_frame, first = req_frame + (open_pend ? FMV_FIRST_PEND : FMV_FIRST);
         if (eos_gen == cur_gen) fmv_close("end of the stream");
         else if (now > (last > req_frame ? last : first) + FMV_IDLE)   /* (FMV_FIRST only until the first picture) */
         {
@@ -987,6 +1030,9 @@ void ff12_fmv_present(void)
                 (unsigned long long)(ff12_present_frame - req_frame), (unsigned long long)t, (unsigned)e);
         }
     }
+    if (cur_on && pl && ff12_fmv_go == 2 && ff12_fmv_pre > 0 && pic_frame <= req_frame
+        && ff12_present_frame >= go_frame + (uint64_t)ff12_fmv_pre)   /* --fmvpre: no picture asked yet: parked */
+        fmv_park();
     if (cur_on && open_pend && pic_frame > req_frame) {   /* --fmvgo 1: the game's first picture: the player opens */
         open_pend = 0;
         LOG("FMV f%llu: mov_%u: the game's first picture, +%llu frames from its start\n", (unsigned long long)ff12_present_frame,
@@ -1065,11 +1111,15 @@ void ff12_fmv_present(void)
         BeTex *t = NULL;
         if (w > 0 && h > 0 && w <= 1024 && h <= 1024) {
             if (ff12_fmv_hold > 0) t = ycp_take(fi.pData, w, h, ff12_fmv_fmt);   /* (--fmvhold: our copy) */
-            else if ((t = be_tex_yuv(yt, fi.pData, w, h, ff12_fmv_fmt))) yt = t;
+            if (ff12_fmv_hold > 0 && !t && (t = be_tex_yuv(yt, fi.pData, w, h, ff12_fmv_fmt))) yt = t, n_copy_dec++;
+                                                   /* (no copy: the decoder's frame, as --fmvhold 0, never dropped) */
+            else if (ff12_fmv_hold <= 0 && (t = be_tex_yuv(yt, fi.pData, w, h, ff12_fmv_fmt))) yt = t;
         }
         if (t) {
             ytex = t; yw = w; yh = h;
-            if (aud_pl != pl) aud_set(pl);         /* (--fmvaudwait 1: its audio from now on) */
+            if (aud_pl != pl && (ff12_fmv_go != 2 || ff12_fmv_pre <= 0 || pic_frame > req_frame))
+                aud_set(pl);                       /* (--fmvaudwait 1: its audio from now on; --fmvgo 2 + --fmvpre: not
+                                                      before the game's first picture - no soundtrack over a pre-roll) */
             grace = 0;
             if (!fr_movie) LOG("FMV f%llu: first frame %dx%d (aspect %.3f) at +%llu frames\n",
                                (unsigned long long)ff12_present_frame, w, h, fi.details.video.aspectRatio,
@@ -1100,11 +1150,12 @@ void ff12_fmv_report(void)
     tl_drain();
     void ff12_gpu_mov_report(void);
     ff12_gpu_mov_report();
-    LOG("FMV: --fmv %d (fmt %d, --fmvrd %d, --fmvwd %d, --fmvprio %d, --fmvalloc %d, --fmvgo %d, --fmvaud %d, --fmvas %d): %llu movies played, %llu missing, %llu frames decoded, stalls %u "
-        "(not active %u; players reopened %u), open %llu us in all; FMV mem peak: general heap %u KB, blocks %u KB, frames %u KB; audio "
-        "frames %llu\n", ff12_fmv_opt, ff12_fmv_fmt, ff12_fmv_rd, ff12_fmv_wd, ff12_fmv_prio, ff12_fmv_alloc, ff12_fmv_go,
+    LOG("FMV: --fmv %d (fmt %d, --fmvrd %d, --fmvwd %d, --fmvprio %d, --fmvalloc %d, --fmvgo %d, --fmvpre %d, --fmvaud %d, --fmvas %d): %llu movies played, %llu missing, %llu frames decoded, stalls %u "
+        "(not active %u; players reopened %u; parked %u; no room for a frame copy %u, slot reused %u, decoder's frame drawn %u), open %llu us in all; FMV mem peak: general heap %u KB, blocks %u KB, frames %u KB; audio "
+        "frames %llu\n", ff12_fmv_opt, ff12_fmv_fmt, ff12_fmv_rd, ff12_fmv_wd, ff12_fmv_prio, ff12_fmv_alloc, ff12_fmv_go, ff12_fmv_pre,
         ff12_fmv_aud, ff12_fmv_as,
         (unsigned long long)n_played, (unsigned long long)n_missing, (unsigned long long)fr_shown, n_stall, n_dead, n_reopen,
+        n_park, n_copy_fail, n_copy_reuse, n_copy_dec,
         (unsigned long long)us_open, (unsigned)(pk_heap >> 10), (unsigned)(pk_blk >> 10), (unsigned)(pk_frame >> 10),
         (unsigned long long)aud_frames);
 }
