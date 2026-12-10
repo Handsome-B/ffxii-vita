@@ -6021,6 +6021,12 @@ static void ct_def(const CenvTexDef *g)
                     size_t i = (size_t)y * t->w + x;
                     t->px[(size_t)y * t->tw + x] = g->psm == T8 ? p[i] : (uint8_t)((p[i >> 1] >> ((i & 1) * 4)) & 15);
                 }
+            if (t->w < t->tw && t->w > 0)          /* (--hybord 2: narrower than TEX0 - the GS would sample GS memory's other
+                                                      data past the upload: the columns past it take the nearer edge, as a clamp) */
+                for (int y = 0; y < t->h; y++) {
+                    uint8_t *r = t->px + (size_t)y * t->tw;
+                    for (int x = t->w; x < t->tw; x++) r[x] = x < (t->w + t->tw) / 2 ? r[t->w - 1] : r[0];
+                }
             for (size_t i = 0; i < (size_t)t->tw * t->th; i++) t->used[t->px[i] >> 3] |= (uint8_t)(1u << (t->px[i] & 7));
 #ifdef HLE_VITA
             t->hw = be_hwpal_on();

@@ -73,6 +73,7 @@ FF12_FB(mesh, "nenv: item to original (mesh)", st[S_FB_MESH])
 FF12_FB(tex, "nenv: item to original (texture)", st[S_FB_TEX])
 static uint64_t vt_sum, vt_n, be_sum, vt_items, vt_drawn;   /* --nenv 2: the original's cost */
 static uint64_t ent_why[3];
+static uint64_t hs_st[4];                          /* hybrid passes in order, segments native, left; passes over HS_MAX */
 static uint64_t sp_why[9];                         /* morph items: 0 drawn (type 0 / 1), left: 1 type, 2 decode, 3 a part
                                                       missing, 4 room, 5 flag bit 7 / 8, 6 no texture; 7 / 8 drawn type 2 / 3 */
 static uint32_t dyn_peak;
@@ -102,6 +103,10 @@ static void st_log(void)
         (unsigned long long)(mst[3] >> 10), mk_bytes >> 10, mk_peak >> 10);
     LOG("NENV f%llu: items left for their VU1 entry: flag bit 7 %llu, bit 8 %llu, a type-5 light (flag 0x8000) %llu\n",
         (unsigned long long)hle_frame, (unsigned long long)ent_why[0], (unsigned long long)ent_why[1], (unsigned long long)ent_why[2]);
+    if (hs_st[0] || hs_st[3])
+        LOG("NENV f%llu: --hybord: hybrid passes drawn in list order %llu (native parts %llu, original runs %llu), too many segments %llu\n",
+            (unsigned long long)hle_frame, (unsigned long long)hs_st[0], (unsigned long long)hs_st[1], (unsigned long long)hs_st[2],
+            (unsigned long long)hs_st[3]);
     if (gst[G_GLOSS] || gst[G_GLOSS29])
         LOG("NENV f%llu: gloss (flag bit 8) items drawn natively: entry 0x480 %llu, entry 0x600 %llu\n", (unsigned long long)hle_frame,
             (unsigned long long)gst[G_GLOSS], (unsigned long long)gst[G_GLOSS29]);
@@ -181,6 +186,30 @@ static void charge_items(R5900Ctx *c, uint32_t drawn) { charge_n(c, (uint64_t)NE
 void fn_0026d298(R5900Ctx *c);
 static uint32_t f_i[MAXI], f_n;                   /* the items left to the original (pass-list positions) */
 static uint32_t h_addr[65536 / 8 + 1], h_old[65536 / 8 + 1], h_n;   /* the visibility halfwords hidden from it */
+/* --hybord N (lane HYBORD 2026-12-09): a pass with items left to the original (texture / mesh / special / entry
+   fallbacks) drawn in the game's list order: 1 the native record split at each run of left items, the original run
+   once per run with only that run visible (ff12_nenv_seg); 0 the old order (the original's items after every native
+   item of the pass - the misorder that made the floor gloss white, NGLOSS). Host debug FF12_HYBORD_DBG=<frame>: the
+   hybrid passes' segments logged (HYBSEG lines) */
+int ff12_hybord_opt = -1;
+static int hybord_on(void)
+{
+    static int s = -1;
+    if (s < 0) {
+        const char *e = getenv("FF12_HYBORD");
+        s = ff12_hybord_opt >= 0 ? ff12_hybord_opt : e ? atoi(e) : FF12_DEF_HYBORD;
+        LOG("NENV: --hybord %d: items left to the original drawn %s%s\n", s, (s & 1) ? "in the pass's list order (the record split around them)" : "after the pass's native items",
+            (s & 2) ? "; T8 / T4 textures narrower than TEX0 native (columns past the upload: index 0)" : "");
+    }
+    return s;
+}
+int ff12_nenv_hybord(void) { return ff12_nenv_mode() == 1 ? hybord_on() : 0; }   /* (ff12_cenv.c: bit 2) */
+static uint16_t *r_pos;                            /* (--hybord: each native item's pass-list position) */
+#define HS_MAX 512
+static uint32_t hs_n, hs_kind[HS_MAX], hs_a[HS_MAX], hs_b[HS_MAX];   /* the segments: 0 native r_it[a, b), 1 left f_i[a, b) */
+static uint32_t hs_codes, hs_count, hs_bytes;
+static uint8_t *pb;                                /* (a part record) */
+static size_t pcap;
 enum { FX_TRIG, FX_GRP, FX_LOG, FX_BIND, FX_LEV, FX_HDR, FX_CLUT, FX_COL, FX_UV, FX_N };
 static uint32_t fx[FX_N], lfx[FX_N];   /* the pass's counts of the original's parts (its cost's fit) */
 #define IM_N 8192
@@ -833,6 +862,8 @@ int ff12_nenv_draw(R5900Ctx *c, uint32_t obj, uint32_t pass)
 #endif
     const int glow = mode == 1 ? nglow_on() : 0;
     const int gloss = mode == 1 ? ngloss_on() : 0;
+    const int hyb = mode == 1 ? hybord_on() : 0;
+    if (hyb && !r_pos && !(r_pos = malloc((size_t)MAXI * sizeof *r_pos))) { LOG("NENV: no memory\n"); abort(); }
     if (glow || gloss) l_pass(lightp);
     for (int q = 0; q < 4; q++) g_v12[q] = gw(0x004a7a70u + 4u * (uint32_t)q);   /* (the pass's camera copy, row 2) */
     uint64_t gmask = 0;                            /* fn_00266730 */
@@ -990,6 +1021,7 @@ int ff12_nenv_draw(R5900Ctx *c, uint32_t obj, uint32_t pass)
             else if (r_n >= MAXI) fb = S_FB_MESH;
             NE(EEP_S_NE_ITEM);
             NenvItem tmp, *it = fb ? &tmp : &r_it[r_n++];
+            if (hyb && !fb) r_pos[r_n - 1] = (uint16_t)i;
             memset(it, 0, sizeof *it);
             if (fb) {
                 st[fb]++;
@@ -1164,7 +1196,39 @@ int ff12_nenv_draw(R5900Ctx *c, uint32_t obj, uint32_t pass)
     h->ndyn = dyn_n;
     if (dyn_n > dyn_peak) dyn_peak = dyn_n;
     memcpy(o, dyn_buf, dyn_n); o += dyn_n;
-    ff12_cenv_emit(rb, (uint32_t)(o - rb));
+    int segd = 0;
+    if (hyb && f_n && mode == 1) {                 /* (--hybord: the segments in list order; the parts go out in ff12_nenv_seg) */
+        hs_n = 0;
+        for (uint32_t a = 0, b = 0; a < r_n || b < f_n;) {
+            const int left = b < f_n && (a >= r_n || f_i[b] < r_pos[a]);
+            if (!hs_n || hs_kind[hs_n - 1] != (uint32_t)left) {
+                if (hs_n >= HS_MAX) { hs_n = 0; break; }
+                hs_kind[hs_n] = (uint32_t)left; hs_a[hs_n] = hs_b[hs_n] = left ? b : a; hs_n++;
+            }
+            hs_b[hs_n - 1]++;
+            if (left) b++; else a++;
+        }
+        if (hs_n) {
+            segd = 1;
+            hs_codes = codes; hs_count = count; hs_bytes = (uint32_t)(o - rb);
+            hs_st[0]++;
+            for (uint32_t k = 0; k < hs_n; k++) hs_st[1 + hs_kind[k]]++;
+        } else hs_st[3]++;
+#ifndef HLE_VITA
+        static long long dbg = -2; static unsigned np;
+        if (dbg == -2) { const char *e = getenv("FF12_HYBORD_DBG"); dbg = e ? atoll(e) : -1; }
+        if (dbg >= 0 && (long long)hle_frame >= dbg && np < 400) {
+            np++;
+            char ln[1024]; int lo = 0;
+            for (uint32_t k = 0; k < hs_n && lo < 900; k++)
+                lo += snprintf(ln + lo, sizeof ln - (size_t)lo, " %c%u-%u", hs_kind[k] ? 'L' : 'N',
+                               hs_kind[k] ? f_i[hs_a[k]] : r_pos[hs_a[k]], hs_kind[k] ? f_i[hs_b[k] - 1] : r_pos[hs_b[k] - 1]);
+            LOG("HYBSEG f%llu pass %u (serial %u): %u listed, native %u, left %u:%s\n", (unsigned long long)hle_frame, pass, serial,
+                count, r_n, f_n, ln);
+        }
+#endif
+    }
+    if (!segd) ff12_cenv_emit(rb, (uint32_t)(o - rb));
     lt_commit();
     mk_commit();
     NE(EEP_S_NE_SIDE);
@@ -1184,6 +1248,7 @@ hybrid:
     if (f_n) {                                     /* the original draws the rest: the natively drawn items hidden from it
                                                       (visibility code 2), put back by ff12_nenv_restore */
         st[S_HYBRID]++;
+        if (segd) { charge_items(c, drawn - f_n); NE0(eep0); return 3; }   /* (--hybord: ff12_nenv_seg hides per segment) */
         h_n = 0;
         for (uint32_t k = 0, j = 0; k < count; k++) {
             uint32_t a = codes + 2 * (k >> 3), sh = 2 * (k & 7), v = gh(a), code = (v >> sh) & 3;
@@ -1238,6 +1303,43 @@ void ff12_nenv_restore(void)
 {
     for (uint32_t k = 0; k < h_n; k++) sh_(h_addr[k], (uint16_t)h_old[k]);
     h_n = 0;
+}
+/* --hybord: the segments of the pass ff12_nenv_draw returned 3 for, in list order. A native one: its part of the record
+   (the items r_it[a, b), every matrix set, material and the dynamic section, as the whole record has them) goes to the
+   VIF1 side now; returns 0. A left one: every listed item but f_i[a, b) hidden from the original (visibility code 2);
+   returns 1: run the original, then ff12_nenv_restore */
+int ff12_nenv_nseg(void) { return (int)hs_n; }
+int ff12_nenv_seg(int k)
+{
+    if (k < 0 || (uint32_t)k >= hs_n) return 0;
+    const uint32_t a = hs_a[k], b = hs_b[k];
+    if (!hs_kind[k]) {
+        const NenvHdr *h = (const NenvHdr *)rb;
+        if (a == 0 && b == h->n) { ff12_cenv_emit(rb, hs_bytes); return 0; }
+        const size_t ib = sizeof(NenvHdr) + (size_t)h->n * sizeof(NenvItem), rest = hs_bytes - ib;
+        const size_t nb = sizeof(NenvHdr) + (size_t)(b - a) * sizeof(NenvItem) + rest;
+        if (nb > pcap) { free(pb); pcap = nb + 65536; pb = malloc(pcap); if (!pb) { LOG("NENV: no memory\n"); abort(); } }
+        memcpy(pb, rb, sizeof(NenvHdr));
+        ((NenvHdr *)pb)->n = b - a;
+        memcpy(pb + sizeof(NenvHdr), rb + sizeof(NenvHdr) + (size_t)a * sizeof(NenvItem), (size_t)(b - a) * sizeof(NenvItem));
+        memcpy(pb + sizeof(NenvHdr) + (size_t)(b - a) * sizeof(NenvItem), rb + ib, rest);
+        ff12_cenv_emit(pb, (uint32_t)nb);
+        return 0;
+    }
+#ifndef HLE_VITA
+    { static int drop = -1; if (drop < 0) { const char *e = getenv("FF12_HYBORD_DROP"); drop = e && atoi(e); }
+      if (drop) return 0; }                        /* (host debug FF12_HYBORD_DROP=1: the left items not drawn - where are they?) */
+#endif
+    h_n = 0;
+    for (uint32_t i = 0, j = a; i < hs_count; i++) {
+        uint32_t ad_ = hs_codes + 2 * (i >> 3), sh = 2 * (i & 7), v = gh(ad_), code = (v >> sh) & 3;
+        if (code >= 2) continue;
+        while (j < b && f_i[j] < i) j++;
+        if (j < b && f_i[j] == i) continue;
+        if (!h_n || h_addr[h_n - 1] != ad_) { h_addr[h_n] = ad_; h_old[h_n] = v; h_n++; }
+        sh_(ad_, (uint16_t)((gh(ad_) & ~(3u << sh)) | (2u << sh)));
+    }
+    return 1;
 }
 
 /* --nenv 2: the original ran for a pass whose record went ahead: its cost */

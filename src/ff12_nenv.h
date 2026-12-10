@@ -79,6 +79,9 @@ struct R5900Ctx;
 int ff12_nenv_draw(struct R5900Ctx *c, uint32_t obj, uint32_t pass);   /* 2: drawn but for items left to the
                                                       original (run it, then ff12_nenv_restore) */
 void ff12_nenv_restore(void);
+int ff12_nenv_nseg(void);                          /* 3 (--hybord): the pass's segments in list order; ff12_nenv_seg(k) 1: */
+int ff12_nenv_seg(int k);                          /* run the original for segment k, then ff12_nenv_restore */
+extern int ff12_hybord_opt;                        /* --hybord N (pack_main.c) */
 void ff12_nenv_before_guest(void);
 void ff12_nenv_after_guest(struct R5900Ctx *c, uint64_t vt0, uint64_t be0);   /* --nenv 2: the original's cost */
 

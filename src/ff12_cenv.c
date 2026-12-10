@@ -522,14 +522,18 @@ static TEnt *t_get(uint32_t desc, uint32_t var)
     n.pix = hdr ? (gb(hdr + 17) ? hdr + gh(hdr + 12) : 0) : gw(desc + 0x14);
     int clutted = n.psm == PSM_T8 || n.psm == PSM_T4;
     uint32_t why = ~0u;
+    int narrow = 0;
     if (n.psm != PSM_CT32 && n.psm != PSM_CT24 && n.psm != PSM_CT16 && !clutted) why = TW_PSM;
     else if (t_tall && clutted && n.w == n.tw && n.h < n.th && n.th <= 1024 && t_taller) n.h = n.th;   /* (--nenv's
         (default under --nenv 1; host FF12_NENV_TALL=0 off): a T4 / T8 declared taller than uploaded - the fight's
         translucent panels, 256 x 257 of 256 x 512, sampled past its rows with REPEAT - takes the rows past the uploaded
         ones from EE memory after them, not GS memory's other data (the PS2 shows whatever the slot allocator put
         there: a pattern; here a plain panel - picture-equivalent, U against the real PS2) */
+    { static int nw = -1; if (nw < 0) { extern int ff12_nenv_hybord(void); nw = (ff12_nenv_hybord() & 2) != 0; }
+      if (why == ~0u && nw && clutted && n.w < n.tw && n.h == n.th) narrow = 1; }   /* (--hybord 2: narrower than TEX0;
+        the GPU side pads the columns past the upload with index 0 - exact where nothing samples them) */
     if (why != ~0u) {}
-    else if (n.w != n.tw || n.h != n.th || n.tw > 1024 || n.th > 1024) why = TW_SIZE;   /* (smaller than TEX0 says:
+    else if ((n.w != n.tw && !narrow) || n.h != n.th || n.tw > 1024 || n.th > 1024) why = TW_SIZE;   /* (smaller than TEX0 says:
         the GS samples what lies past it in GS memory - a T4 256 x 257 of 256 x 512 does, with REPEAT - so it stays) */
     else if (clutted && n.cpsm != PSM_CT32 && n.cpsm != PSM_CT16) why = TW_CPSM;
     if (why == ~0u) {

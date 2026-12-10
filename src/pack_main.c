@@ -1452,6 +1452,21 @@ HLE_FN(ff12_c_envdraw)
     if (nenv_live < 0) nenv_live = ff12_nenv_mode();
     int nr = nenv_live == 1 ? ff12_nenv_draw(c, ARG(0), ARG(1)) : 0;
     if (nr == 1) return;
+    if (nr == 3) {                                 /* (--hybord: the native parts and the original's runs in list order) */
+        const uint32_t a0 = ARG(0), a1 = ARG(1);
+        for (int k = 0, ns = ff12_nenv_nseg(); k < ns; k++) {
+            if (!ff12_nenv_seg(k)) continue;
+            c->r[4].d[0] = a0; c->r[5].d[0] = a1;  /* (the arguments again for each run) */
+            if (cenv_live < 0) cenv_live = ff12_cenv_mode() > 0;
+            if (cenv_live) ff12_cenv_enter(a0, a1);
+            ff12_uicache_enter();
+            FF12_COBS_GUEST(ff12_c_envdraw, COBS_ENVDRAW);
+            ff12_uicache_leave();
+            if (cenv_live) ff12_cenv_leave();
+            ff12_nenv_restore();
+        }
+        return;
+    }
     if (nenv_live == 2) ff12_nenv_draw(c, ARG(0), ARG(1));   /* (check: its record ahead of the original's draws) */
     extern uint64_t hle_stat_backedges;
     extern uint32_t hle_backedge_count;
@@ -2592,6 +2607,7 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     if (!strcmp(argv[*i], "--litfast") && *i + 1 < argc) { extern int ff12_litfast_opt; ff12_litfast_opt = atoi(argv[++*i]); return 1; }   /* (envrec, ff12_nenv.c) */
     if (!strcmp(argv[*i], "--nenvt") && *i + 1 < argc) { extern long long ff12_nenvt; ff12_nenvt = atoll(argv[++*i]); return 1; }   /* (envrec, debug: ff12_nenv.c) */
     if (!strcmp(argv[*i], "--nenvtex1") && *i + 1 < argc) { extern int ff12_nenvtex1_opt; ff12_nenvtex1_opt = atoi(argv[++*i]); return 1; }   /* (water, ff12_nenv.c) */
+    if (!strcmp(argv[*i], "--hybord") && *i + 1 < argc) { ff12_hybord_opt = atoi(argv[++*i]); return 1; }   /* (lane HYBORD, ff12_nenv.c) */
     if (!strcmp(argv[*i], "--ngloss") && *i + 1 < argc) { extern int ff12_ngloss_opt; ff12_ngloss_opt = atoi(argv[++*i]); return 1; }   /* (lane NGLOSS, ff12_nenv.c) */
     if (!strcmp(argv[*i], "--nglow") && *i + 1 < argc) { extern int ff12_nglow_opt; ff12_nglow_opt = atoi(argv[++*i]); return 1; }   /* (glow1, ff12_nenv.c) */
     if (!strcmp(argv[*i], "--envsub") && *i + 1 < argc) { extern int ff12_envsub; ff12_envsub = atoi(argv[++*i]); return 1; }   /* (crowd3, ff12_gpu.c) */
