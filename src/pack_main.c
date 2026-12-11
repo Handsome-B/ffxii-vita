@@ -506,20 +506,34 @@ static void fm_take(uint64_t dispfb, int W, int H)
     fm_prev = rgb;
 }
 static char shot_tag[32];                         /* --shottag T: shot_<T>_<frame>.ppm (runs of one queue keep apart) */
+/* MARK shots (core --mark, lane SNAP): the user's n-th mark = a shot of the next present, shot_mark<n>_<frame>.ppm */
+static volatile unsigned mark_shot_n, mark_shot_done;
+static volatile long long mark_shot_frame;
+void hle_pack_mark(unsigned n)                    /* (the game thread, hle_vita_pad.c) */
+{
+    mark_shot_frame = (long long)hle_frame;
+    __sync_synchronize();
+    mark_shot_n = n;
+}
 void ff12_fmv_present(void);                      /* (vita/ff12_fmv.c) */
 int ff12_gpu_display_rgb(uint64_t dispfb, uint8_t *rgb, int w, int h);
 static void shot_take(uint64_t dispfb, int W, int H)
 {
     extern uint64_t ff12_present_frame;            /* (the GS thread's present: its game frame; else the game's) */
     long long fr = ff12_present_frame ? (long long)ff12_present_frame : (long long)hle_frame;
-    for (int k = 0; k < shot_n; k++) {
-        if (shot_at[k] < 0 || fr < shot_at[k] || W <= 0 || H <= 0) continue;   /* (the first present at or after) */
-        long long asked = shot_at[k];
-        shot_at[k] = -1;
+    for (int k = 0; k <= shot_n; k++) {
+        int mk = k == shot_n;                      /* (the last pass: a pending MARK shot) */
+        if (mk ? mark_shot_n == mark_shot_done || W <= 0 || H <= 0
+               : shot_at[k] < 0 || fr < shot_at[k] || W <= 0 || H <= 0) continue;   /* (the first present at or after) */
+        long long asked = mk ? mark_shot_frame : shot_at[k];
+        char tagb[32];
+        snprintf(tagb, sizeof tagb, "%s", shot_tag);
+        if (mk) { snprintf(shot_tag, sizeof shot_tag, "mark%u", mark_shot_n); mark_shot_done = mark_shot_n; }
+        else shot_at[k] = -1;
         char hdr[32];
         int hl = snprintf(hdr, sizeof hdr, "P6\n%d %d\n255\n", W, H);
         uint8_t *buf = malloc((size_t)hl + (size_t)W * H * 3), *rgb = buf + hl;
-        if (!buf) return;
+        if (!buf) { snprintf(shot_tag, sizeof shot_tag, "%s", tagb); return; }
         if (ff12_gpu_display_rgb(dispfb, rgb, W, H)) {   /* (through hle_plat_write_file: --netlog sends it to the PC) */
             char p[96];
             snprintf(p, sizeof p, "shot_%s%s%06lld", shot_tag, shot_tag[0] ? "_" : "", asked);
@@ -536,6 +550,7 @@ static void shot_take(uint64_t dispfb, int W, int H)
             }
         }
         free(buf);
+        snprintf(shot_tag, sizeof shot_tag, "%s", tagb);
         return;
     }
 }
@@ -560,7 +575,7 @@ static int display_tex(uintptr_t *tex, float uv[4])
 #ifdef HLE_VITA
     GZ_SCOPE(pr_post);                             /* (W0: the movie, shots, autopilot, flickmon) */
     if (ff12_fmv_opt > 0) ff12_fmv_present();      /* --fmv: the player; the game's movie draws take its newest frame */
-    if (shot_n) shot_take(dispfb, W, H);           /* (--shot) */
+    if (shot_n || mark_shot_n != mark_shot_done) shot_take(dispfb, W, H);   /* (--shot; MARK shots) */
     {   /* (--autopilot: a look at the minimap of this present) */
         extern int ff12_ap_mode;
         extern uint64_t ff12_present_frame;
