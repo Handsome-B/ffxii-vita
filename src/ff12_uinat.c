@@ -32,6 +32,9 @@
  *   bit 7 (128): GPU layer - a native sprite's CLAMP / CLAMP draw sampled point takes the per-vertex rectangle key
  *     (0 .. size - 1: the same clamp) and may begin such a batch, so the REGION_CLAMP sprites around it join it.
  *   bit 3 (8): MEASUREMENT ONLY - the expanded batches are not handed to the GS (the sprites missing).
+ *   bit 8 (256): the three leaves called straight from guest code (not from a sprite list made here: the license
+ *     board's grid in menu overlay 1, the sprite lists' guest item callbacks) made native the same way (see
+ *     ff12_uin_sbeg below).
  * Host check FF12_UINAT_CHECK=1 (with --uinat 1 or 5): the originals run (packets, kicks); the batch is captured here
  *   beside them and expanded as bit 2 would, and each XGKICK of the a10 program is compared with that expansion (the
  *   GS-visible bits: A+D data and register, tags, RGBA bytes, UV 14 bits, XYZ / Z / F / ADC); mismatches logged.
@@ -494,11 +497,70 @@ void GUEST_FN(ff12_uin_sbeg)(R5900Ctx *c);
 void GUEST_FN(ff12_uin_spr)(R5900Ctx *c);
 void GUEST_FN(ff12_uin_send)(R5900Ctx *c);
 void GUEST_FN(ff12_uin_direct)(R5900Ctx *c);
-HLE_FN(ff12_uin_sbeg) { GUEST_FN(ff12_uin_sbeg)(c); }
-HLE_FN(ff12_uin_spr) { GUEST_FN(ff12_uin_spr)(c); }
+/* --uinat bit 8 (256, lane BOARD 2026-12-10): the leaves called straight from guest code - not from a sprite list made
+   here - made native too: fn_0032cd68 / fn_0032d430 / fn_0032cea8 as beg_native / spr_native / end_native, the batch
+   queued as the sprite lists' are (one UI_SPR record, the VIF1 side's a10 expansion). The license board's grid (menu
+   overlay 1, its own loop of 12-sprite batches on a stack context, ~900 sprites a vblank in g14's board burst) and the
+   sprite lists' guest item callbacks (types 4 / 5 / 9) take this path. The originals' other effects are those
+   slist_native already leaves out: the packet ring's cursor (fn_0032b2b0 opens the context from the ring at
+   0x004a7ba0, fn_0032cea8 / fn_0032b308 advance it) and the D_STAT wait. Left to the originals (counted): the module not
+   active ([0x004b72c4] = 0: fn_0032cd68 opens nothing), a batch already open, a sprite or close for another context.
+   Host check FF12_UINAT_CHECK=1: the originals run, each such batch is captured beside them and its expansion compared
+   with the a10 XGKICK (as the sprite lists' check). */
+static struct { int open; u32 ctx; } DL;           /* (bit 8) a directly called batch is open (native, or captured) */
+static uint64_t dl_st[7];                          /* (bit 8) batches, sprites, left: module inactive, left: nested / other context; check: kicks, bad, missing */
+FF12_FB(uin_dlleft, "uinat: direct leaf left to the original", dl_st[3])
+HLE_FN(ff12_uin_sbeg)
+{
+    if ((ff12_uinat() & 256) && !B.open && !DL.open && !chk_lv && !chk_pred) {
+        if (!gw(0x004b72c4u)) { dl_st[2]++; GUEST_FN(ff12_uin_sbeg)(c); return; }
+        DL.open = 1; DL.ctx = (u32)c->r[4].d[0];
+        beg_native((u32)c->r[5].d[0], (u32)c->r[6].d[0]);
+        if (!un_check) return;
+    } else if ((ff12_uinat() & 256) && !chk_lv && !chk_pred) dl_st[3]++;
+    GUEST_FN(ff12_uin_sbeg)(c);
+}
+HLE_FN(ff12_uin_spr)
+{
+    if (DL.open) {
+        if ((u32)c->r[4].d[0] != DL.ctx || B.h.n >= UB_MAX) {
+            dl_st[3]++;                            /* (not expected: the batch is already native - closed here, reopened) */
+            if (un_check) DL.open = 0;
+            else { const u32 st = B.state; end_native(st); beg_native(st, B.h.prim == 0x15cu); }
+        }
+        if (DL.open) {
+            const u32 sp = (u32)c->r[29].d[0], rect = (u32)c->r[8].d[0];
+            spr_native((u32)c->r[5].d[0], (u32)c->r[6].d[0], (u32)c->r[7].d[0], 4, shv(rect), shv(rect + 2), shv(rect + 4),
+                       shv(rect + 6), (int32_t)c->r[9].d[0], (int32_t)c->r[10].d[0], (int32_t)c->r[11].d[0],
+                       (int32_t)gw(sp), gw(sp + 8));
+            if (!un_check) return;
+        }
+    }
+    GUEST_FN(ff12_uin_spr)(c);
+}
 HLE_FN(ff12_uin_send)
 {
     U5T(U5T_SEND);
+    if (DL.open) {
+        DL.open = 0;
+        if ((u32)c->r[4].d[0] != DL.ctx) dl_st[3]++;
+        dl_st[0]++; dl_st[1] += B.h.n;
+        if (!un_check) { end_native((u32)c->r[5].d[0]); return; }
+#ifndef HLE_VITA
+        B.open = 0;
+        if (B.h.n) {                               /* (check: the expansion armed for the original's a10 XGKICK) */
+            B.s[B.h.n - 1].flags |= 1u;
+            B.h.test = gd((u32)c->r[5].d[0] + 0x80); B.h.alpha = gd((u32)c->r[5].d[0] + 0x78);
+            chk_qw = expand(&B.h, B.s, chk_pk);
+            chk_armed = 1;
+            const uint64_t k0 = un_st[11], b0 = un_st[12];
+            GUEST_FN(ff12_uin_send)(c);
+            dl_st[4] += un_st[11] - k0; dl_st[5] += un_st[12] - b0;
+            if (chk_armed) { un_st[13]++; dl_st[6]++; chk_armed = 0; }
+            return;
+        }
+#endif
+    }
 #ifndef HLE_VITA
     if (chk_lv) {
         const u32 ctx = (u32)c->r[4].d[0];
@@ -1488,6 +1550,10 @@ void ff12_uinat_report(void)
         (unsigned long long)un_st[3], (unsigned long long)un_st[4], (unsigned long long)un_st[5], (unsigned long long)un_st[6],
         (unsigned long long)un_st[8], (unsigned long long)un_st[9], (unsigned long long)un_st[10], (unsigned long long)un_st[11],
         (unsigned long long)un_st[12], (unsigned long long)un_st[13]);
+    if (un_mode & 256)
+        LOG("UINAT f%llu: bit 8 direct leaves: batches %llu (sprites %llu); left to the original: module inactive %llu, nested / other context %llu; check: kicks %llu, bad %llu, missing %llu\n",
+            (unsigned long long)hle_frame, (unsigned long long)dl_st[0], (unsigned long long)dl_st[1], (unsigned long long)dl_st[2],
+            (unsigned long long)dl_st[3], (unsigned long long)dl_st[4], (unsigned long long)dl_st[5], (unsigned long long)dl_st[6]);
 #ifndef HLE_VITA
     LOG("UINAT f%llu: host CPU ms: node walk %.1f (sprite lists inside it %.1f)\n", (unsigned long long)hle_frame, un_t[0] / 1e6, un_t[1] / 1e6);
     memset(un_t, 0, sizeof un_t);
