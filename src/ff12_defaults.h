@@ -221,6 +221,11 @@
 #else
 #define FF12_DEF_C3HALF       0    /* the host: off, so qc stays exact */
 #endif
+#ifdef HLE_VITA                    /* --c3gt N (lane LMASK3; shadow: light masks built by the game thread every Nth shadow call, kept in between; NOT exact; 0/1 off) */
+#define FF12_DEF_C3GT         2    /* the Vita: 2 (2026-12-11, device: MQ +2.0 / +2.0, Garuda +1.6, Wroth God +1.4, Daedalus +0.7, Vayne +0.4, g14 +0.3, g13 flat; replaces --c3half 2's GS-side choice) */
+#else
+#define FF12_DEF_C3GT         0    /* the host: off, so qc stays exact */
+#endif
 #define FF12_DEF_CSM2OVL      1    /* --csm2ovl      FF12_CSM2OVL */
 #define FF12_DEF_SWEEPQ       1    /* --sweepq (shadow2: light-mask sweep copies to the GS side compact, 16 bytes a copy; exact) */
 #define FF12_DEF_GSPF         1    /* --gspf (shadow2, the Vita: the GS thread prefetches the next ring record; no output change) */

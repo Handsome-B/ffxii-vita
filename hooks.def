@@ -183,6 +183,7 @@ HOOK(00329910, ff12_uiup_pass)                      /* the UI texture pass (a0 =
 HOOK(00266c98, ff12_c_kickroom)                     /* fn_00266b78's MFIFO room check, just before D8_CHCR: --cchar3b */
 HOOK(0037f5f8, ff12_c_caster)                       /* one shadow caster's silhouette */
 HOOK(0026c510, ff12_c_proj)                         /* shadow projection onto the static receivers */
+HOOK(0037fa98, ff12_c_blur)                         /* a light mask's blur + channel-shuffle sweep (--c3gt, lane LMASK3) */
 /* ---- debug: the sound driver's command RPC (cmd, arg, length, data) -> reply word */
 HOOK(00443328, ff12_snd_cmd)
 /* ---- crowd2 (work/crowd2/CROWD2.md): measurement wrappers (src/ff12_c2.c): the original inside an eeprof zone */

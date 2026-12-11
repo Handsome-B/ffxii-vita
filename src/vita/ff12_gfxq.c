@@ -25,6 +25,7 @@
 #include "ff12_gs.h"
 #include "ff12_gpu_be.h"
 #include "ff12_gz.h"
+void ff12_gpu_c3gt(uint32_t a);                     /* (ff12_gpu.c: --c3gt markers, R_C3GT) */
 #include "ff12_b2.h"
 #include "ff12_intake.h"
 #include "ff12_v1p.h"
@@ -46,7 +47,8 @@
 extern int ff12_gq_ahead;                          /* --gqahead N (pack_main.c; default 2) */
 #define GQ_AHEAD ff12_gq_ahead                     /* presents the game may queue before it waits */
 enum { R_WRAP, R_DATA, R_TAG, R_PRESENT, R_GIF, R_PATH1, R_NVS, R_FRAME, R_NVS2, R_BATCH, R_GIFREF, R_B2, R_STORE, R_CENV,
-       R_CENV2, R_E4, R_SWEEP, R_SWEEP1, R_DREF, R_DCHK, R_P1C, R_UIN, R_UIS, R_UIP, R_PREC, R_M30 };
+       R_CENV2, R_E4, R_SWEEP, R_SWEEP1, R_DREF, R_DCHK, R_P1C, R_UIN, R_UIS, R_UIP, R_PREC, R_M30, R_C3GT };
+/* R_C3GT (ring 1 -> ring 2, --c3gt, lane LMASK3): a = a shadow-call marker for ff12_gpu_c3gt (C3GT_BEGIN / C3GT_KEEP | size) */
 /* R_M30 (ring 1 -> ring 2, --menu30): a = 1 the next records are an undrawn menu frame's (the GS side drops their draws, keeps
    their state and uploads: ff12_m30_gs), 0 drawn again (pack_main.c ff12_m30_check) */
 /* R_PREC (ring 1, --prec): the particle flush's sprite packets as an E4 record (ff12_prec.c), for the VIF1 side in DMA order */
@@ -770,6 +772,11 @@ FF12_HOT static int vif_main(SceSize args, void *argp)
             if (ff12_gs_fwd) fwd(r); else do_present(r);
             break;
         case R_M30: { extern volatile int ff12_m30_gs; if (ff12_gs_fwd) fwd(r); else ff12_m30_gs = (int)r->a; break; }
+        case R_C3GT:                               /* (--c3gt: behind everything before it, as a present) */
+            NP_PEND();
+            if (ff12_b2_live) ff12_b2_sync();
+            if (ff12_gs_fwd) fwd(r); else ff12_gpu_c3gt(r->a);
+            break;
         case R_STORE:
             NP_PEND();
             if (ff12_v1p_act) ff12_v1p_switch(V1P_FRAME);
@@ -914,6 +921,7 @@ static int gs_main(SceSize args, void *argp)
         }
         case R_STORE: { extern volatile int ff12_m30_gs; extern uint32_t ff12_m30_st[8]; if (ff12_m30_gs) ff12_m30_st[3]++; store_do(r); break; }
         case R_M30: { extern volatile int ff12_m30_gs; ff12_m30_gs = (int)r->a; break; }
+        case R_C3GT: ff12_gpu_c3gt(r->a); break;
         case R_BATCH:
             for (uint32_t o = 0, pfc = 0; o < r->nb;) {
                 const Item *it = (const Item *)(d + o);
@@ -1683,6 +1691,16 @@ int ff12_gfxq_m30(int drop)
     bat_flush(&q1, &b1);
     Rec *r = q_reserve(&q1, rec_bytes(0));
     r->kind = R_M30; r->a = (uint32_t)drop; r->nb = 0; r->frame = hle_frame;
+    q_publish(&q1, rec_bytes(0));
+    return 1;
+}
+/* --c3gt (pack_main.c): a shadow-call marker into ring 1 behind the transfers before it; 0 = no threads (call directly) */
+int ff12_gfxq_c3gt(uint32_t a)
+{
+    if (!ff12_gfxq_on || !started) return 0;
+    bat_flush(&q1, &b1);
+    Rec *r = q_reserve(&q1, rec_bytes(0));
+    r->kind = R_C3GT; r->a = a; r->nb = 0; r->frame = hle_frame; r->b = 0;
     q_publish(&q1, rec_bytes(0));
     return 1;
 }

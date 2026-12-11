@@ -13081,6 +13081,14 @@ static BeRt *c3b_new(void)                         /* a cleared atlas */
 int ff12_c3half = -1;
 static int c3h_n = -1, c3h_reuse, c3h_drop, c3h_prev[C3B_RING], c3h_cur[C3B_RING], c3h_nprev, c3h_ncur;
 static uint64_t c3h_pf = ~0ull, c3h_fr, c3h_st[4];   /* (masks kept, drawn; draws dropped, B2 records dropped) */
+/* --c3gt N (lane LMASK3; pack_main.c ff12_c_caster / ff12_c_blur): the game thread decides which shadow calls keep their
+   masks and sends markers in stream order (ff12_gpu_c3gt): C3GT_BEGIN at each shadow call (the chain lists roll there,
+   not at a present), C3GT_KEEP | size for each chain whose caster + blur / sweep the game thread did not run. While
+   markers come (c3gt_live) the GS side never decides a reuse by itself; a kept chain takes the slot the previous call's
+   k-th chain of that size had. No such slot: its projections are dropped (c3gt_nomask: no shadow for that frame). */
+static int c3gt_live, c3gt_nomask;
+static uint64_t c3gt_st[4];                         /* (begin markers, kept chains, of them without a slot, projections dropped) */
+static uint64_t c3gt_why[6];                        /* (no slot: past the previous call's chains, none, not built, not ok, size, 256) */
 static inline int c3h_dropping(uint64_t frame)    /* 1: a draw into a kept chain's target: dropped */
 {
     return c3h_drop && c3b_cur >= 0 && c3b_kind(frame) != 0;
@@ -13109,10 +13117,12 @@ static inline void c3b_note(uint64_t frame)       /* a draw's FRAME (key_cur) */
     }
     if (c3b_fail) return;
     static int next;
-    if (c3h_n > 1) {                               /* --c3half: the frame's k-th chain of this size; reuse its mask? */
+    c3gt_nomask = 0;
+    if (c3h_n > 1 || c3gt_live) {                  /* --c3half: the frame's k-th chain of this size; reuse its mask? */
         extern uint64_t ff12_present_frame __attribute__((weak));   /* (vita/ff12_gfxq.c: the GS thread's present) */
         uint64_t pf = &ff12_present_frame && ff12_present_frame ? ff12_present_frame : hle_frame / 2;
-        if (pf != c3h_pf) {                        /* (a new presented frame) */
+        if (c3gt_live) c3h_reuse = 0;              /* (--c3gt: a chain drawn here is built; the markers keep) */
+        else if (pf != c3h_pf) {                   /* (a new presented frame) */
             c3h_pf = pf;
             memcpy(c3h_prev, c3h_cur, sizeof c3h_prev); c3h_nprev = c3h_ncur; c3h_ncur = 0;
             c3h_reuse = ++c3h_fr % (uint64_t)c3h_n != 0;
@@ -13147,6 +13157,50 @@ static inline void c3b_note(uint64_t frame)       /* a draw's FRAME (key_cur) */
     if (kind == 128) c3b_st[11]++;
     if (kind == 256) c3b_st[12]++;
     c3b_st[0]++;
+}
+/* --c3gt (pack_main.c, the game thread): 1 if the atlas takes a light mask of this size (64; 128 with --c3l 1 / 2; 256
+   with --c3l 2 / 3) - only those chains may be kept */
+int ff12_gpu_c3gt_size_ok(int sz)
+{
+    int l = ff12_gpu_c3l_on();
+    return sz == 64 || (sz == 128 && (l == 1 || l == 2)) || (sz == 256 && l >= 2);
+}
+/* --c3gt marker (game thread -> here in stream order: vita/ff12_gfxq.c R_C3GT, or a direct call without the threads) */
+void ff12_gpu_c3gt(uint32_t a)
+{
+    if (ff12_c3 != 2) return;
+    if (a & C3GT_BEGIN) {                          /* a shadow call begins: the k-th chain lists roll */
+        c3gt_live = 1;
+        c3gt_st[0]++;
+        memcpy(c3h_prev, c3h_cur, sizeof c3h_prev); c3h_nprev = c3h_ncur; c3h_ncur = 0;
+        c3h_drop = 0; c3gt_nomask = 0;
+        return;
+    }
+    int kind = (int)(a & 511);
+    if (kind != 64 && kind != 128 && kind != 256) return;
+    if (nbv || nnv) { fr_cur = FR_OTHER; ff12_gpu_flush(); }   /* (the batch before: the last slot's) */
+    if (c3h_n < 0) c3b_note(0);                    /* (c3h_n read; FRAME 0 is no chain's target) */
+    c3b_open = 0;                                  /* (the next scratch draw opens a slot as usual) */
+    c3b_cur = -1;
+    c3gt_st[1]++;
+    int r = -1, k = c3h_ncur;
+    if (!c3b_fail && c3b_a) {
+        if (kind == 256) { r = (c3b_s[C3B_BIG].built || c3b_s[C3B_BIG].nrec > 0) && c3b_s[C3B_BIG].ok && c3b_s[C3B_BIG].sz == 256 ? C3B_BIG : -1; if (r < 0) c3gt_why[5]++; }
+        else if (k < c3h_nprev) {
+            int p = c3h_prev[k];
+            /* (not built yet - none of its projections drawn so far - is fine: its records and atlas A cell are kept, and
+               this chain's projections mark it pending, so c3b_resolve builds it before they are drawn) */
+            if (p >= 0 && c3b_s[p].ok && c3b_s[p].sz == kind && (c3b_s[p].built || c3b_s[p].nrec > 0)) r = p;
+            else c3gt_why[p < 0 ? 1 : !c3b_s[p].ok ? 3 : c3b_s[p].sz != kind ? 4 : 2]++;
+        } else c3gt_why[0]++;
+    }
+    if (kind != 256 && c3h_ncur < C3B_RING) c3h_cur[c3h_ncur++] = r;
+    if (r < 0) { c3gt_st[2]++; c3gt_nomask = 1; c3h_drop = 0; return; }
+    c3b_s[r].live = 1;
+    c3b_cur = r;
+    c3h_drop = 1;
+    c3gt_nomask = 0;
+    c3h_st[0]++;
 }
 static void c3b_reset_batch(void)                  /* the batch dropped (as a flush leaves it) */
 {
@@ -13504,6 +13558,13 @@ static void c3_draw_k(int keep)
             LOG("C3 f%llu: --c3half %d: masks kept %llu, drawn %llu; draws dropped %llu, silhouette records dropped %llu\n",
                 (unsigned long long)hle_frame, c3h_n, (unsigned long long)c3h_st[0], (unsigned long long)c3h_st[1],
                 (unsigned long long)c3h_st[2], (unsigned long long)c3h_st[3]);
+        if (c3gt_live)
+            LOG("C3 f%llu: --c3gt: shadow calls %llu, chains kept %llu (no slot %llu: past the chains %llu, none %llu, not built "
+                "%llu, not ok %llu, size %llu, 256 %llu; projections dropped %llu)\n",
+                (unsigned long long)hle_frame, (unsigned long long)c3gt_st[0], (unsigned long long)c3gt_st[1],
+                (unsigned long long)c3gt_st[2], (unsigned long long)c3gt_why[0], (unsigned long long)c3gt_why[1],
+                (unsigned long long)c3gt_why[2], (unsigned long long)c3gt_why[3], (unsigned long long)c3gt_why[4],
+                (unsigned long long)c3gt_why[5], (unsigned long long)c3gt_st[3]);
         if (c3clip_on())
             LOG("C3 f%llu: --c3clip: triangles cut to the mask's square %llu (into %llu; nothing left %llu)\n",
                 (unsigned long long)hle_frame, (unsigned long long)c3c_st[0], (unsigned long long)c3c_st[1],
@@ -13599,6 +13660,7 @@ static int c3_add(uint32_t prim, int ctxt, const BeNative *u0, const VtxN *v, in
     Key kr = kcr;
     c3_in = 0;
     uint32_t fbp = (uint32_t)(k.frame & 511), fbw = (uint32_t)((k.frame >> 16) & 63);
+    if (c3gt_nomask) { c3gt_st[3]++; return 1; }   /* (--c3gt: a kept chain without a mask: no shadow this frame) */
     if (ff12_c3 == 2 && (c3b_cur < 0 || !c3b_s[c3b_cur].ok || (k.tex0 & 0x3FFFFFFFFull) != c3b_mtex(c3b_s[c3b_cur].sz)))
         return 0;                                  /* (--c3 2: not the 64 x 64 mask 1fe of a slot: drawn as it comes) */
     if (c3_nseg && (fbp != c3_fbp || fbw != c3_fbw)) c3_draw();

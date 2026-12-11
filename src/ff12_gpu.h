@@ -13,6 +13,11 @@
 #include "ff12_gpu_be.h"
 
 extern int ff12_gpu_on;
+/* --c3gt (lane LMASK3): the game thread's shadow-call markers, in stream order (ff12_gpu.c ff12_gpu_c3gt) */
+#define C3GT_BEGIN 0x10000u                         /* a shadow call (fn_00380710) begins */
+#define C3GT_KEEP  0x20000u                         /* | size: a chain kept (its caster and blur / sweep not run) */
+void ff12_gpu_c3gt(uint32_t a);
+int ff12_gpu_c3gt_size_ok(int sz);                 /* (the atlas takes that mask size: --c3l) */
 /* how a render target takes GS memory's newer pages (args.txt --rtsync N): 0 drawn in through a scratch texture,
    1 glFinish + glTexSubImage2D + the texture attached again, 2 the same without glFinish */
 extern int ff12_gpu_rtsync;

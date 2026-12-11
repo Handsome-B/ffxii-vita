@@ -1439,9 +1439,11 @@ static int shadows_on(void)
 }
 int ff12_shadows_off(void) { return !shadows_on(); }
 void fn_00380710__guest(R5900Ctx *c);
+static void c3gt_begin(void);                      /* (--c3gt, below) */
 HLE_FN(ff12_shadow_masks)
 {
     PROD_SCOPE(PR_LMASK);                          /* (census2: the producer for the profilers, ff12_prod.h) */
+    if (shadows_on()) c3gt_begin();
 #ifndef HLE_VITA
     if (shadows_on() && !getenv("FF12_COBS")) {    /* (host FF12_ICOUNT: the call's instructions, ff12_shufhle.c) */
         void ff12_shufhle_masks(R5900Ctx *c, void (*guest)(R5900Ctx *));
@@ -1800,8 +1802,79 @@ HLE_FN(ff12_c_kickroom)
     if ((ff12_cchar3b_depth > 0 || ff12_cchar3b_pend) && c->r[2].d[0] == 0) ff12_cchar3b_kick();
     { extern int ff12_nchar_capture; void ff12_nchar_kick(void); if (ff12_nchar_capture && c->r[2].d[0] == 0) ff12_nchar_kick(); }
 }
+/* --c3gt N (lane LMASK3 2026-12-11; host FF12_C3GT; default FF12_DEF_C3GT; shadow, NOT exact - the game-thread twin of
+   --c3half): with --c3 2 (the GS side's mask atlas) only every Nth shadow call (fn_00380710, once a drawn frame) builds
+   its light masks; in the others each light's caster silhouette (fn_0037f5f8, called at 0x380d58) and its blur + channel
+   shuffle sweep (fn_0037fa98, 0x380d90) are not run - their game-thread, VIF1, GS and GPU work gone - while everything
+   else of the call runs as before: the light's matrices and GS allocation (fn_00380710 itself), its counter, and its
+   projection onto the receivers (fn_0025f318 > fn_0026c510) with this frame's light. Neither function's return value is
+   read (r2 / r3 are overwritten by the D1_CHCR spin / the counter load after them); what fn_0037fa98 leaves in 0x52a030
+   (its sprite parameters) stays the last built chain's. In stream order the GS side gets a marker per call (C3GT_BEGIN)
+   and per kept chain (C3GT_KEEP | size): the chain takes the atlas slot the previous call's k-th chain of that size had
+   (mask and all, as --c3half's kept frames), so the shadow's place is this frame's and its shape one call late. A
+   chain is drawn as before when its size differs from the previous call's chain at that index, the atlas does not
+   take its size (--c3l), or it is past the atlas ring (8 chains, the 256 one aside). The GS side drops a kept chain's projections when it has no such slot
+   (counted). N = 1000: a DEBUG bound (masks built about never: "no casters"). --c3gt replaces --c3half's own choice. */
+int ff12_c3gt = -1;
+static uint64_t gt_calls, gt_st[4];                /* shadow calls; chains kept, drawn; blur calls skipped */
+static int gt_keep, gt_skipblur, gt_j, gt_k, gt_nprev;
+static uint16_t gt_prev[32], gt_cur[32];
+int ff12_gfxq_c3gt(uint32_t a) __attribute__((weak));
+static void c3gt_mark(uint32_t a)
+{
+    if (!(ff12_gfxq_c3gt && ff12_gfxq_c3gt(a))) ff12_gpu_c3gt(a);
+}
+static int c3gt_on(void)
+{
+    static int chk;
+    if (__builtin_expect(!chk, 0)) {
+        chk = 1;
+        if (ff12_c3gt < 0) { const char *e = getenv("FF12_C3GT"); ff12_c3gt = e ? atoi(e) : FF12_DEF_C3GT; }
+        extern int ff12_c3;
+        if (ff12_c3gt > 1 && !(ff12_gpu_on && ff12_gpu_c3_on() && ff12_c3 == 2)) {
+            LOG("C3GT: --c3gt %d needs --c3 2 with the GPU back-end: off\n", ff12_c3gt);
+            ff12_c3gt = 0;
+        }
+    }
+    return ff12_c3gt > 1;
+}
+static void c3gt_begin(void)
+{
+    if (!c3gt_on()) return;
+    memcpy(gt_prev, gt_cur, sizeof gt_prev); gt_nprev = gt_j;
+    gt_j = gt_k = 0; gt_skipblur = 0;
+    gt_keep = (gt_calls++ % (uint64_t)ff12_c3gt) != 0;
+    c3gt_mark(C3GT_BEGIN | (uint32_t)gt_keep);
+    if (gt_calls % 600 == 1)
+        LOG("C3GT f%llu: --c3gt %d: shadow calls %llu, chains kept %llu, drawn %llu, blur / sweep calls skipped %llu\n",
+            (unsigned long long)hle_frame, ff12_c3gt, (unsigned long long)gt_calls, (unsigned long long)gt_st[0],
+            (unsigned long long)gt_st[1], (unsigned long long)gt_st[2]);
+}
 void GUEST_FN(ff12_c_caster)(R5900Ctx *c);         /* 0037f5f8 one shadow caster's silhouette */
-HLE_FN(ff12_c_caster) { PROD_SCOPE(PR_CASTER); FF12_COBS_GUEST(ff12_c_caster, COBS_CASTER); }
+HLE_FN(ff12_c_caster)
+{
+    if (ff12_c3gt > 1 && shadows_on()) {           /* (--c3gt: a kept chain's caster not run; c3gt_begin read the switch) */
+        uint32_t sz = ARG(2);                      /* (a2 = the mask's size: fn_00380710's r30) */
+        int j = gt_j++, ring = sz == 256 || gt_k < 8;
+        if (sz != 256) gt_k++;
+        if (j < 32) gt_cur[j] = (uint16_t)sz;
+        gt_skipblur = 0;
+        if (gt_keep && j < 32 && j < gt_nprev && gt_prev[j] == sz && ring && ff12_gpu_c3gt_size_ok((int)sz)) {
+            gt_st[0]++;
+            gt_skipblur = 1;
+            c3gt_mark(C3GT_KEEP | sz);
+            return;
+        }
+        gt_st[1]++;
+    }
+    PROD_SCOPE(PR_CASTER); FF12_COBS_GUEST(ff12_c_caster, COBS_CASTER);
+}
+void GUEST_FN(ff12_c_blur)(R5900Ctx *c);           /* 0037fa98 a light mask's blur + channel-shuffle sweep */
+HLE_FN(ff12_c_blur)
+{
+    if (gt_skipblur) { gt_skipblur = 0; gt_st[2]++; return; }   /* (--c3gt: the kept chain's) */
+    GUEST_FN(ff12_c_blur)(c);
+}
 void GUEST_FN(ff12_c_proj)(R5900Ctx *c);           /* 0026c510 shadow projection onto the receivers */
 HLE_FN(ff12_c_proj) { PROD_SCOPE(PR_PROJ); FF12_COBS_GUEST(ff12_c_proj, COBS_PROJ); }
 
@@ -2558,6 +2631,7 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     if (!strcmp(argv[*i], "--x6kick") && *i + 1 < argc) { extern int ff12_x6kick_opt; ff12_x6kick_opt = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--x6cull") && *i + 1 < argc) { extern int ff12_x6cull_opt; ff12_x6cull_opt = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--shufrun") && *i + 1 < argc) { extern int ff12_shufrun; ff12_shufrun = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--c3gt") && *i + 1 < argc) { extern int ff12_c3gt; ff12_c3gt = atoi(argv[++*i]); return 1; }   /* (lane LMASK3) */
     if (!strcmp(argv[*i], "--c3half") && *i + 1 < argc) { extern int ff12_c3half; ff12_c3half = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--intake") && *i + 1 < argc) { ff12_intake = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--intakemb") && *i + 1 < argc) { ff12_intake_mb = atoi(argv[++*i]); return 1; }
