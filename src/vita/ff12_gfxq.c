@@ -2157,3 +2157,38 @@ FF12_HOT void ff12_gsq_e4(const void *rec, uint32_t nb)
     memcpy(r + 1, rec, nb);
     q_publish(&q2, rec_bytes(nb));
 }
+
+/* the core's freeze detector (hle_vita_hitch.c, its own thread, in a stall of 500 ms+): one line of the workers' state.
+   Reads only (other threads' counters as they are), integers only. rings: bytes waiting; thr: the VIF1 / GS threads'
+   scheduler state (1 run, 2 ready, 8 wait ...) and what the GS thread waits on */
+extern volatile int ff12_gpu_state;
+int ff12_gpu_hitch_heap(char *buf, unsigned n);
+int ff12_fmv_playing(void);
+int hle_pack_hitch_info(char *buf, unsigned n)
+{
+    int o = snprintf(buf, n, "gpu=%d fmv=%d", ff12_gpu_state, ff12_fmv_playing());
+    if (started && o > 0 && (unsigned)o < n) {
+        SceKernelThreadInfo ti;
+        const char *nm[2] = {"vif1", "gs"};
+        SceUID t[2] = {th_vif, th_gs};
+        o += snprintf(buf + o, n - (unsigned)o, " ring1=%uB ring2=%uB presentsq=%d", (unsigned)(q1.head - q1.tail),
+                      (unsigned)(q2.head - q2.tail), (int)gq_presents);
+        for (int k = 0; k < 2 && o > 0 && (unsigned)o < n; k++) {
+            memset(&ti, 0, sizeof ti);
+            ti.size = sizeof ti;
+            if (t[k] >= 0 && sceKernelGetThreadInfo(t[k], &ti) >= 0) {
+                const char *w = "";
+                if (ti.waitId == q1.sem_data) w = "q1.data"; else if (ti.waitId == q1.sem_space) w = "q1.space";
+                else if (ti.waitId == q2.sem_data) w = "q2.data"; else if (ti.waitId == q2.sem_space) w = "q2.space";
+                else if (ti.waitId == sem_present) w = "present"; else if (ti.waitId == sem_store) w = "store";
+                o += snprintf(buf + o, n - (unsigned)o, " %s=state%u%s%s cpu%d", nm[k], (unsigned)ti.status, *w ? "/" : "", w, (int)ti.currentCpuId);
+            }
+        }
+        o += snprintf(buf + o, n - (unsigned)o, " gamewait_present=%llums gamewait_store=%llums ring1wait=%llums",
+                      (unsigned long long)(game_wait_present / 1000u), (unsigned long long)(game_wait_store / 1000u),
+                      (unsigned long long)(q1.wait_all / 1000u));
+    }
+    if (o > 0 && (unsigned)o < n) o += snprintf(buf + o, n - (unsigned)o, " ");
+    if (o > 0 && (unsigned)o < n) o += ff12_gpu_hitch_heap(buf + o, n - (unsigned)o);
+    return o;
+}

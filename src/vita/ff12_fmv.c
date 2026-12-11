@@ -669,6 +669,7 @@ static int pl_ok(SceAvPlayerHandle h)
     uint32_t u = (uint32_t)h;
     return u != 0 && (u & 0xFF000000u) != 0x80000000u;
 }
+int ff12_fmv_playing(void);
 static SceAvPlayerHandle pl;                      /* 0: none (a handle is a user address, 0x8xxxxxxx: test != 0) */
 static uint32_t cur_gen, cur_trailer;
 static int cur_on;                                 /* a game movie is being followed (cur_gen's) */
@@ -1159,3 +1160,5 @@ void ff12_fmv_report(void)
         (unsigned long long)us_open, (unsigned)(pk_heap >> 10), (unsigned)(pk_blk >> 10), (unsigned)(pk_frame >> 10),
         (unsigned long long)aud_frames);
 }
+
+int ff12_fmv_playing(void) { return pl != 0; }   /* (the freeze detector: a movie is open) */

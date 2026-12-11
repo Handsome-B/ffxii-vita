@@ -22,6 +22,7 @@
 #include <psp2/kernel/threadmgr.h>
 #include <vitashark.h>
 #include "hle.h"
+#include "hle_hact.h"
 #include "ff12_defaults.h"
 #include "hle_prof.h"
 #include "ff12_bt.h"
@@ -205,11 +206,13 @@ static void *alloc_or_wait(Heap *h, size_t n, int *cls)
     if (!p && nlater) { finish(FW_TEXMEM); p = heap_take(h, n, cls); }
     if (!p && h == &texheap) {                     /* idle pooled textures out (--texpool), a few at a time */
         extern int ff12_gpu_tex_evict(int n);
+        HACT_ENTER(HA_TEXEVICT);                   /* (the freeze detector: a long eviction loop shows in a HITCH block) */
         while (!p && ff12_gpu_tex_evict(8)) {
             reclaim();
             p = heap_take(h, n, cls);
             if (!p && nlater) { finish(FW_TEXMEM); p = heap_take(h, n, cls); }
         }
+        HACT_LEAVE(HA_TEXEVICT);
     }
     if (!p) {
         static int warned;
@@ -1833,8 +1836,10 @@ static SceGxmFragmentProgram *pt_fprog(const BeDraw *d, int tcc)   /* (NULL: ref
     bl.alphaSrc = SCE_GXM_BLEND_FACTOR_ONE;
     bl.alphaDst = SCE_GXM_BLEND_FACTOR_ZERO;
     SceGxmFragmentProgram *fp = NULL;
+    HACT_ENTER(HA_PATCHER);
     int e = sceGxmShaderPatcherCreateFragmentProgram(hle_gxm_patcher, fspt_id[tcc], SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4,
                                                      s_ms ? ms_mode() : SCE_GXM_MULTISAMPLE_NONE, &bl, vspt_prog, &fp);
+    HACT_LEAVE(HA_PATCHER);
     if (e < 0) { fp = NULL; LOG("GPU --ptlayer: fragment program refused (key %x): %08x\n", (unsigned)key, (unsigned)e); }
     pt_fps[pt_nfps].key = key; pt_fps[pt_nfps].fp = fp; pt_nfps++;
     return fp;
@@ -1911,8 +1916,10 @@ static SceGxmFragmentProgram *ptn_fprog(const BeDraw *d, int sel, int cmask)   /
     bl.alphaSrc = SCE_GXM_BLEND_FACTOR_ONE;
     bl.alphaDst = SCE_GXM_BLEND_FACTOR_ZERO;
     SceGxmFragmentProgram *fp = NULL;
+    HACT_ENTER(HA_PATCHER);
     int e = sceGxmShaderPatcherCreateFragmentProgram(hle_gxm_patcher, fsptn_id[sel], SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4,
                                                      s_ms ? ms_mode() : SCE_GXM_MULTISAMPLE_NONE, &bl, vsptn_prog, &fp);
+    HACT_LEAVE(HA_PATCHER);
     if (e < 0) { fp = NULL; LOG("GPU --fxp 512: fragment program refused (key %x): %08x\n", (unsigned)key, (unsigned)e); }
     ptn_fps[ptn_nfps].key = key; ptn_fps[ptn_nfps].fp = fp; ptn_nfps++;
     return fp;
@@ -1996,10 +2003,12 @@ static SceGxmFragmentProgram *fprog(const BeDraw *d, int cmask, const Fs *f, int
     bl.alphaSrc = SCE_GXM_BLEND_FACTOR_ONE;
     bl.alphaDst = SCE_GXM_BLEND_FACTOR_ZERO;
     SceGxmFragmentProgram *fp = NULL;
+    HACT_ENTER(HA_PATCHER);
     int e = sceGxmShaderPatcherCreateFragmentProgram(hle_gxm_patcher, f->id, SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4,
                                                      s_ms ? ms_mode() : SCE_GXM_MULTISAMPLE_NONE, op ? NULL : &bl,
                                                      native == 17 ? vsfu_prog : native == 9 ? vsf_prog : native == 8 ? vsc_progs[1] : native == 7 ? vsra_prog : native == 6 ? vsc_prog : native == 5 ? vsa_prog : native == 3 ? vsr_prog :
                                                      native == 2 ? vsn2_prog : native ? vsn_prog : vs_prog, &fp);
+    HACT_LEAVE(HA_PATCHER);
     if (e < 0 || !fp) {   /* loud: the draws of this key are lost (the patcher's heaps full: hle_gxm_patcher_usage) */
         nfp_fail++;
         if (nfp_fail <= 8 || (nfp_fail & 63) == 0) {
@@ -8460,4 +8469,11 @@ int ff12_gxm_ap_mem(char *buf, int n)
                     "%d (peak %d), variants %d, patcher fullest %d %% (peak %d), refused %u", t,
                     (unsigned)(texheap.size >> 10), pk_tex, r, (unsigned)(rtheap.size >> 10), pk_rt, nfps, pk_fps, nvars,
                     pc, pk_pc, nfp_fail);
+}
+
+/* the freeze detector's line (core hle_vita_hitch.c, via ff12_gfxq.c): the texture heap's use */
+int ff12_gpu_hitch_heap(char *buf, unsigned n)
+{
+    return snprintf(buf, n, "texheap %uK/%uK rtheap %uK/%uK texcopies %uK/%uK", (unsigned)(texheap.used >> 10), (unsigned)(texheap.size >> 10),
+                    (unsigned)(rtheap.used >> 10), (unsigned)(rtheap.size >> 10), (unsigned)(shheap.used >> 10), (unsigned)(shheap.size >> 10));
 }
