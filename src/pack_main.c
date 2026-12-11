@@ -49,6 +49,7 @@ void ff12_vif1_report(void);
 void hle_pack_report(void)
 {
     ff12_speedb_report();
+    { void ff12_m30_report(void); ff12_m30_report(); }
     ff12_vif1_report();
     ff12_b2_report();
     { void ff12_p2_report(void); ff12_p2_report(); }                              /* (batch 4 P2: --p2cnt 1) */
@@ -905,8 +906,10 @@ static void pack_gfx(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n
 int ff12_uiskip;
 int ff12_uin_pending(void);
 void ff12_uin_flush(void);
+void ff12_m30_check(void);
 void hle_pack_gfx(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n)
 {
+    ff12_m30_check();                              /* (--menu30: a new frame call? before anything of it goes out) */
     if (ff12_uin_pending()) ff12_uin_flush();      /* (--uinat: its queued items go first, in DMA order) */
     if (ff12_speedb_live) ff12_speedb_update(1);   /* (--gamespeed / --catchup: the game thread, every DMA start) */
     ICW(ff12_ic_pg, ff12_ic_n_pg, pack_gfx(ch, tag, data, n));   /* (host FF12_ICOUNT: the DMA model's calls here) */
@@ -1975,6 +1978,137 @@ void ff12_speedb_report(void)
         (unsigned long long)sb.n_k[3], (unsigned long long)sb.n_k[4], (unsigned long long)sb.n_k[5],
         (unsigned long long)(sb.n_k[6] + sb.n_k[7]));
 }
+/* ------------------------------------------------------------------ --menu30 N (lane MENU30, work/menu30/MENU30.md)
+   The menu modes (game state 0x547ED6 = 3: fn_00181320, the in-game menus and the license board; 5: fn_00181150) have
+   no logic-step loop: one fixed update per call, then the pacer at interval 1 (fn_00219148), the flip in its vblank
+   callback (fn_001806b0 > fn_0025d070). So they draw every vblank, but the platform presents only every second vblank
+   (hle_vita.c hle_plat_frame): half the menu frames were drawn and never shown, and a slow menu frame made the logic
+   slow too (40 frames a second = 66 % game speed). Here, in those states, every other call is UNDRAWN: its game code
+   runs unchanged (input, logic, packet build, DMA, uploads), but the GS side drops its draws (ff12_gsp_skipped; GS
+   state and uploads kept) and the pack presents only the drawn calls' frames, each right after its flip (the next
+   call's first DMA: display registers = the drawn buffer; ring order puts the present before any later drawing).
+   The guest never sees the difference (the GS work is not in virtual time); an undrawn call costs only game-thread
+   time, so two calls fit in two vblanks where one drawn call fits: each call sees 1 elapsed VBlank as on a PS2 at
+   60 fps (pad history, timers, input edges per vblank) and the menus keep 100 % game speed at 30 drawn frames a second.
+   Call boundaries: the pacer generation (0x56BF00 total VBlanks - 0x56BF10 since the pacer's return) changes,
+   checked at every graphics DMA start (the game thread). The first 2 calls of a menu run are drawn (entry captures).
+   N: 0 off (default), 1 only under --rtclock (the play setting), 2 always (host checks, benchmarks); + 4 (debug bound,
+   NOT exact, Vita): an undrawn call's draw records dropped whole on the GS thread (their GS state too); + 8: two
+   undrawn calls per drawn one (20 drawn frames a second)
+   Risk logged at the end: GS -> EE stores in undrawn calls (the stored pixels are the older frame's). */
+int ff12_menu30 = -1;
+volatile int ff12_m30_gs;                          /* the GS side: the draws dropped (an undrawn menu call's records) */
+int ff12_m30_active;                               /* the platform's present skipped (the drawn menu frames presented here) */
+uint32_t ff12_m30_st[8];                           /* 0 menu calls, 1 undrawn, 2 presents made here, 3 stores while
+                                                      undrawn (GS side), 4 calls in all, 5 menu runs, 6 back-end draws while undrawn (host),
+                                                      7 menu runs drawn on from a store (3: Vita GS side) */
+int ff12_gfxq_m30_ok(void) __attribute__((weak));
+int ff12_gfxq_m30(int drop) __attribute__((weak));
+int ff12_gfxq_m30_present(void) __attribute__((weak));
+static struct { int init, have, cur_drawn, cur_menu, run, q, prev_menu, store_run, und; uint32_t last_x; } m30;
+/* a GS -> EE store (sceGsExecStoreImage, the game thread) in a menu run: the rest of the run is drawn (a store reads
+   pixels an undrawn call would not have made; none seen in the bd / g14 menus) */
+void ff12_m30_store(void)
+{
+    if (!m30.cur_menu) return;
+    if (!m30.store_run) { m30.store_run = 1; ff12_m30_st[7]++; LOG("MENU30: GS store in a menu run at f%llu (%s call): the run is drawn from here\n", (unsigned long long)hle_frame, m30.cur_drawn ? "a drawn" : "AN UNDRAWN"); }
+}
+void ff12_m30_check(void)
+{
+    if (__builtin_expect(!m30.init, 0)) {
+        m30.init = 1;
+        if (ff12_menu30 < 0) { const char *e = getenv("FF12_MENU30"); ff12_menu30 = e ? atoi(e) : FF12_DEF_MENU30; }
+        if (ff12_menu30 > 0)
+            LOG("MENU30: --menu30 %d: in the menu states (3, 5) every other frame call undrawn (logic as at 60 fps, "
+                "drawn frames presented after their flip)%s\n", ff12_menu30, (ff12_menu30 & 3) == 1 ? "; only with --rtclock" : "");
+        m30.cur_drawn = 1;
+    }
+#ifndef HLE_VITA
+    static int hash_only = -1;
+    if (hash_only < 0) hash_only = getenv("FF12_M30HASH") != NULL;
+    if (ff12_menu30 <= 0 && !hash_only) return;
+#else
+    if (ff12_menu30 <= 0) return;
+#endif
+    if ((ff12_menu30 & 3) == 1 && hle_rtpace_mode != 2) return;
+    uint32_t tot, cnt;
+    memcpy(&tot, hle_ram + 0x56BF00u, 4);
+    memcpy(&cnt, hle_ram + 0x56BF10u, 4);
+    const uint32_t x = tot - cnt;
+    if (m30.have && x == m30.last_x) return;       /* (the same call) */
+    m30.have = 1, m30.last_x = x;
+    ff12_m30_st[4]++;
+    const int st = (int8_t)hle_ram[0x547ED6u];
+#ifndef HLE_VITA
+    {   /* host FF12_M30HASH=f0:f1 (check): at each frame call's start in that vblank window, the guest RAM's hash, the
+           state, the VBlanks the pacer measured and the GS drop state (compare runs with --menu30 0 / 2) */
+        static long long h0 = -2, h1;
+        if (h0 == -2) { const char *e = getenv("FF12_M30HASH"); h0 = e ? atoll(e) : -1; h1 = e && strchr(e, ':') ? atoll(strchr(e, ':') + 1) : 0; }
+        if (h0 >= 0 && (long long)hle_frame >= h0 && (long long)hle_frame < h1) {
+            uint64_t h = 1469598103934665603ull;
+            for (uint32_t i = 0; i < hle_ram_end; i += 8) { uint64_t w; memcpy(&w, hle_ram + i, 8); h = (h ^ w) * 1099511628211ull; }
+            uint32_t el; memcpy(&el, hle_ram + 0x56BF40u, 4);
+            LOG("M30HASH call %u f%llu st %d el %u gsdrop %d ram %016llx\n", ff12_m30_st[4], (unsigned long long)hle_frame, st, el,
+                ff12_m30_gs, (unsigned long long)h);
+        }
+    }
+    {   /* host FF12_M30SIM=N (check): every DRAWN menu-state call costs N ms more real time (a slow device's GS-walled menu
+           frame; undrawn calls do not pay it), for --rtclock runs with and without --menu30 */
+        static int sim = -1;
+        if (sim < 0) { const char *e = getenv("FF12_M30SIM"); sim = e ? atoi(e) : 0; if (sim) LOG("SIM: FF12_M30SIM=%d\n", sim); }
+        if (sim > 0 && m30.prev_menu && m30.cur_drawn) { struct timespec ts = {sim / 1000, (long)(sim % 1000) * 1000000L}; nanosleep(&ts, NULL); }
+        m30.prev_menu = st == 3 || st == 5;
+        static uint64_t elh[2][5]; static double t0; uint32_t el; memcpy(&el, hle_ram + 0x56BF40u, 4);
+        if (m30.prev_menu) elh[m30.cur_drawn][el < 4 ? el : 4]++;
+        double now = hle_host_seconds();
+        if (!t0) t0 = now;
+        if (sim > 0 && now - t0 >= 10.0) {
+            t0 = now;
+            LOG("M30SIM f%llu vt %.2f: menu calls by elapsed VBlanks (after a drawn call) 1:%llu 2:%llu 3:%llu 4+:%llu (after an undrawn) 1:%llu 2:%llu 3+:%llu\n",
+                (unsigned long long)hle_frame, (double)hle_vtime / EE_HZ, (unsigned long long)elh[1][1], (unsigned long long)elh[1][2],
+                (unsigned long long)elh[1][3], (unsigned long long)elh[1][4], (unsigned long long)elh[0][1], (unsigned long long)elh[0][2],
+                (unsigned long long)(elh[0][3] + elh[0][4]));
+        }
+    }
+#endif
+    const int menu = st == 3 || st == 5;
+#ifdef HLE_VITA
+    const int own = ff12_gfxq_m30_ok && ff12_gfxq_m30_ok();   /* (the threads run and the platform presented once) */
+#else
+    const int own = 1;                             /* (host: no platform present; the frame dumps follow the display) */
+#endif
+    /* the call that just ended: a drawn menu frame, flipped by now - its present */
+    if (m30.cur_menu && m30.cur_drawn && ff12_m30_active) {
+#ifdef HLE_VITA
+        if (ff12_gfxq_m30_present && ff12_gfxq_m30_present()) ff12_m30_st[2]++;
+#endif
+    }
+    int drawn = 1;
+    if (menu && own && ff12_menu30 > 0) {
+        ff12_m30_st[0]++;
+        if (!m30.cur_menu) m30.run = 0, m30.store_run = 0, ff12_m30_st[5]++; else m30.run++;
+        if (m30.run >= 2 && !m30.store_run && m30.und < ((ff12_menu30 & 8) ? 2 : 1)) drawn = 0;
+    }
+    if (!drawn) ff12_m30_st[1]++;
+    const int q = !drawn;
+    if (q != m30.q) {                              /* the GS side's state, in ring order */
+        m30.q = q;
+#ifdef HLE_VITA
+        if (!(ff12_gfxq_m30 && ff12_gfxq_m30(q))) ff12_m30_gs = q;
+#else
+        ff12_m30_gs = q;
+#endif
+    }
+    m30.und = drawn ? 0 : m30.und + 1;
+    m30.cur_drawn = drawn, m30.cur_menu = menu && own && ff12_menu30 > 0;
+    ff12_m30_active = m30.cur_menu;
+}
+void ff12_m30_report(void)
+{
+    if (ff12_menu30 <= 0) return;
+    LOG("MENU30: %u frame calls, %u in menu states (%u runs), %u undrawn, %u presents made here, %u GS stores while undrawn, %u back-end draws while undrawn (host), %u menu runs drawn from a store on\n",
+        ff12_m30_st[4], ff12_m30_st[0], ff12_m30_st[5], ff12_m30_st[1], ff12_m30_st[2], ff12_m30_st[3], ff12_m30_st[6], ff12_m30_st[7]);
+}
 void hle_pack_pace(uint64_t vtime)                 /* (core idle points: every guest thread waits) */
 {
     (void)vtime;
@@ -2493,6 +2627,7 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     /* --pstl F0[:N] / --psrh F[,F...] (lane PS, debug: the present timeline / the device in-step RAM hash; vita/ff12_gfxq.c) */
     if (!strcmp(argv[*i], "--pstl") && *i + 1 < argc) { const char *v = argv[++*i]; ff12_pstl_f0 = atoi(v); const char *c = strchr(v, ':'); if (c) ff12_pstl_n = atoi(c + 1); LOG("PSTL: --pstl from f%d, %d presents\n", ff12_pstl_f0, ff12_pstl_n); return 1; }
     if (!strcmp(argv[*i], "--psrh") && *i + 1 < argc) { const char *v = argv[++*i]; ff12_psrh_n = 0; while (v && *v && ff12_psrh_n < 8) { ff12_psrh_at[ff12_psrh_n++] = atoll(v); v = strchr(v, ','); if (v) v++; } return 1; }
+    if (!strcmp(argv[*i], "--menu30") && *i + 1 < argc) { extern int ff12_menu30; ff12_menu30 = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--pskip") && *i + 1 < argc) { ff12_pskip = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--gqahead") && *i + 1 < argc) { ff12_gq_ahead = atoi(argv[++*i]); if (ff12_gq_ahead < 1) ff12_gq_ahead = 1; if (ff12_gq_ahead > 4) ff12_gq_ahead = 4; LOG("GQ: --gqahead %d: presents the game may queue before it waits\n", ff12_gq_ahead); return 1; }
     if (!strcmp(argv[*i], "--vif1fast") && *i + 1 < argc) { ff12_vif1fast = atoi(argv[++*i]); return 1; }
@@ -2661,6 +2796,7 @@ HLE_FN(ff12_gs_storeimage)
 {
     uint32_t sp = ARG(0), dp = ARG(1);
     static unsigned nlog;
+    { void ff12_m30_store(void); ff12_m30_store(); }   /* (--menu30) */
     if (!ff12_storeimg_opt) {
         if (nlog++ < 8) LOG("sceGsExecStoreImage(%08x -> %08x): --storeimg 0, destination left unchanged\n", sp, dp);
         RET(0);

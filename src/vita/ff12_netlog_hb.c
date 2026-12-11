@@ -60,6 +60,14 @@ int hle_pack_netlog_hb(char *buf, unsigned n, unsigned dt_us)
                 o += snprintf(buf + o, n - (unsigned)o, " skip=%u.%02u", sk100 / 100, sk100 % 100);
         }
     }
+    {   /* --menu30: drawn menu frames presented per second (mdrawn=), and undrawn calls per second (mskip=) */
+        extern int ff12_menu30; extern uint32_t ff12_m30_st[8];
+        static uint32_t l_p, l_u;
+        uint32_t p = ff12_m30_st[2], u = ff12_m30_st[1];
+        if (ff12_menu30 > 0 && (p != l_p || u != l_u) && o > 0 && (unsigned)o < n)
+            o += snprintf(buf + o, n - (unsigned)o, " mdrawn=%llu mskip=%llu", RATE(p, l_p), RATE(u, l_u));
+        l_p = p, l_u = u;
+    }
 #undef RATE
     l_ms = ms, l_run = run, l_xgk = xgk, l_prim = prim, l_gsb = gsb, l_vb = vb, l_gb = gb;
     l_ff = ff, l_fs = fs, l_fl = fl, l_fw = fw, l_iv = iv, l_kk = kk;

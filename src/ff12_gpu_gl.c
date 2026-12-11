@@ -1599,6 +1599,7 @@ void be_draw_native2(const BeDraw *d, const BeNative2 *u, const VtxN2 *v, int nv
 }
 static void draw_any(const BeDraw *d, const Vtx *v, int n, const VtxN *vn, const uint16_t *idx, int ni, const BeNative *u)
 {
+    { extern volatile int ff12_m30_gs; extern uint32_t ff12_m30_st[8]; if (ff12_m30_gs) ff12_m30_st[6]++; }   /* (--menu30: draws that got past the drop) */
     extern int ff12_gpu_null;                      /* --gpunull 1: no GL work per batch (profiling the CPU side) */
     if (do_act && !do_gl_in) { const BeDraw *dp = d; (void)do_hook(&dp, NULL, 0, idx, ni > 0 ? ni : 1, u, 2); }   /* (--dronce: a draw it cannot record) */
     if (ff12_gpu_null) return;

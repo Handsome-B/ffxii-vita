@@ -46,7 +46,9 @@
 extern int ff12_gq_ahead;                          /* --gqahead N (pack_main.c; default 2) */
 #define GQ_AHEAD ff12_gq_ahead                     /* presents the game may queue before it waits */
 enum { R_WRAP, R_DATA, R_TAG, R_PRESENT, R_GIF, R_PATH1, R_NVS, R_FRAME, R_NVS2, R_BATCH, R_GIFREF, R_B2, R_STORE, R_CENV,
-       R_CENV2, R_E4, R_SWEEP, R_SWEEP1, R_DREF, R_DCHK, R_P1C, R_UIN, R_UIS, R_UIP, R_PREC };
+       R_CENV2, R_E4, R_SWEEP, R_SWEEP1, R_DREF, R_DCHK, R_P1C, R_UIN, R_UIS, R_UIP, R_PREC, R_M30 };
+/* R_M30 (ring 1 -> ring 2, --menu30): a = 1 the next records are an undrawn menu frame's (the GS side drops their draws, keeps
+   their state and uploads: ff12_m30_gs), 0 drawn again (pack_main.c ff12_m30_check) */
 /* R_PREC (ring 1, --prec): the particle flush's sprite packets as an E4 record (ff12_prec.c), for the VIF1 side in DMA order */
 /* R_UIP (ring 2, --uinat2 bit 2): a UI-family packet pre-walked (ff12_gs.c gs_uip_build; a: gs_hud << 1) for gs_uip_rec */
 /* R_UIS (ring 2, --uinat2 bit 0): a native sprite batch's record (ff12_gs.h GsUisHdr; a: gs_hud << 1) for gs_uis_rec */
@@ -767,6 +769,7 @@ FF12_HOT static int vif_main(SceSize args, void *argp)
             { Pst *pe = pst_at(pst_vseq++); if (__builtin_expect(pe != NULL, 0)) pe->v = sceKernelGetProcessTimeWide(); }   /* (--pstl) */
             if (ff12_gs_fwd) fwd(r); else do_present(r);
             break;
+        case R_M30: { extern volatile int ff12_m30_gs; if (ff12_gs_fwd) fwd(r); else ff12_m30_gs = (int)r->a; break; }
         case R_STORE:
             NP_PEND();
             if (ff12_v1p_act) ff12_v1p_switch(V1P_FRAME);
@@ -829,6 +832,9 @@ static void gs_do(uint32_t kind, uint32_t a, uint32_t nb, uint64_t b, uint64_t f
         else { GZ_SCOPE(rec_path3); gs_gif_ref((int)a, tb, x.off, x.nq); }
         return;
     }
+    { extern volatile int ff12_m30_gs; extern int ff12_menu30;   /* (--menu30 + 4: debug bound, undrawn draw records dropped whole) */
+      if (__builtin_expect(ff12_m30_gs && (ff12_menu30 & 4), 0) && (kind == R_SWEEP || kind == R_PATH1 || kind == R_P1C || kind == R_NVS ||
+          kind == R_NVS2 || kind == R_B2 || kind == R_E4 || kind == R_UIS || kind == R_UIP)) return; }
     if (ff12_gsnull_opt && (kind == R_GIF || kind == R_SWEEP || kind == R_PATH1 || kind == R_P1C || kind == R_NVS || kind == R_NVS2 || kind == R_B2 || kind == R_E4 || kind == R_UIS || kind == R_UIP)) return;
     switch (kind) {
     case R_GIF: {
@@ -906,7 +912,8 @@ static int gs_main(SceSize args, void *argp)
             if (++npresent % 600 == 0) { ff12_gz_report(); ff12_p2_report(); }
             break;
         }
-        case R_STORE: store_do(r); break;
+        case R_STORE: { extern volatile int ff12_m30_gs; extern uint32_t ff12_m30_st[8]; if (ff12_m30_gs) ff12_m30_st[3]++; store_do(r); break; }
+        case R_M30: { extern volatile int ff12_m30_gs; ff12_m30_gs = (int)r->a; break; }
         case R_BATCH:
             for (uint32_t o = 0, pfc = 0; o < r->nb;) {
                 const Item *it = (const Item *)(d + o);
@@ -1590,6 +1597,7 @@ static void mx_tick(void)
 extern int ff12_pskip;                             /* --pskip N (pack_main.c) */
 extern uint32_t ff12_pskip_n;
 /* the platform's present (every second vblank): queued with the display registers as they are now; 1 = queued */
+static void present_queue(Pst *pe);
 int hle_pack_present_async(void (*fn)(void))
 {
     if (!ff12_gfxq_on || !started) return 0;       /* (no graphics yet: the platform presents itself) */
@@ -1641,6 +1649,8 @@ int hle_pack_present_async(void (*fn)(void))
             pst_gseq++;
         }
     }
+    { extern int ff12_m30_active; if (ff12_m30_active) { present_fn = fn; return 1; } }   /* (--menu30: the pack presents the
+                                                      drawn menu frames itself, ff12_gfxq_m30_present) */
     /* --pskip (CATCHUP2, work/frameskip/CATCHUP2.md; default 1 = with --rtclock only): no present when the game drew no
        new frame since the last one - its pacer (fn_00219000) has not returned (0x56BF00 total VBlanks - 0x56BF10 VBlanks
        since the pacer's return unchanged) and the display registers are as presented. Under --rtclock the platform's
@@ -1660,8 +1670,31 @@ int hle_pack_present_async(void (*fn)(void))
         last_x = x, last_d = d, have = 1;
         if (same) { ff12_pskip_n++; return 1; }    /* (handled: the platform does not present itself) */
     }
-    bat_flush(&q1, &b1);                           /* the frame's transfers on their way before the present */
     present_fn = fn;
+    present_queue(pe);
+    return 1;
+}
+/* --menu30 (pack_main.c ff12_m30_check, the game thread): ring 1's R_M30 marker / a present of the frame the display
+   registers show now (a drawn menu frame, just flipped); 0 = not possible (no threads, no platform present seen yet) */
+int ff12_gfxq_m30_ok(void) { return ff12_gfxq_on && started && present_fn != NULL; }
+int ff12_gfxq_m30(int drop)
+{
+    if (!ff12_gfxq_m30_ok()) return 0;
+    bat_flush(&q1, &b1);
+    Rec *r = q_reserve(&q1, rec_bytes(0));
+    r->kind = R_M30; r->a = (uint32_t)drop; r->nb = 0; r->frame = hle_frame;
+    q_publish(&q1, rec_bytes(0));
+    return 1;
+}
+int ff12_gfxq_m30_present(void)
+{
+    if (!ff12_gfxq_m30_ok()) return 0;
+    present_queue(NULL);
+    return 1;
+}
+static void present_queue(Pst *pe)
+{
+    bat_flush(&q1, &b1);                           /* the frame's transfers on their way before the present */
     static uint64_t waits, wait_us;
     if (gq_presents >= GQ_AHEAD) {                 /* the game waits for the drawing */
         SceUInt64 t0 = sceKernelGetProcessTimeWide();
@@ -1719,7 +1752,6 @@ int hle_pack_present_async(void (*fn)(void))
     __sync_fetch_and_add(&gq_presents, 1);
     q_publish(&q1, rec_bytes(40));
     if (__builtin_expect(pe != NULL, 0)) { pe->g2 = sceKernelGetProcessTimeWide(); pe->grun2 = pst_runclk(); }
-    return 1;
 }
 
 /* sceGsExecStoreImage with the threads running (pack_main.c ff12_gs_storeimage): a record behind every transfer the

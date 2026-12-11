@@ -302,6 +302,15 @@
 #define FF12_DEF_CLUTNAT     0    /* --clutnat      FF12_CLUTNAT (native env batches kept over GS CLUT loads; exact) */
 #define FF12_DEF_GAMESPEED   0    /* --gamespeed N[@F] FF12_GAMESPEED (logic steps per render in the field from vblank F;
                                      a measurement switch: replays desync; work/frameskip/FRAMESKIP.md) */
+#ifdef HLE_VITA                    /* --menu30 N     FF12_MENU30 (lane MENU30, work/menu30/MENU30.md: in the menu states every
+                                      other frame call undrawn, logic as at 60 fps; 1 = only with --rtclock, so plain goldens /
+                                      benchmarks are untouched. 2026-12-10 device ABBA fast mode, play args: bd menus 90-95 ->
+                                      99 % game, g14 board f12300-12800 73 -> 82 %, burst f12400-12700 59 -> 76 %; plain (2) bd
+                                      +4.4 / +8.2, g14 +9.5 / +11.3; host: RAM per call and drawn frames identical) */
+#define FF12_DEF_MENU30      1
+#else
+#define FF12_DEF_MENU30      0
+#endif
 #define FF12_DEF_CATCHUP     0    /* --catchup K    FF12_CATCHUP (up to K logic steps per render by the VBlanks elapsed:
                                      frameskip; with the core's --rtclock 1; work/frameskip/FRAMESKIP.md) */
 #define FF12_DEF_SILH        0    /* --silh         FF12_SILH (with --cchar 1: the light masks' caster silhouettes from the arena) */
