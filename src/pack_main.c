@@ -56,6 +56,7 @@ void hle_pack_report(void)
     { void ff12_nat_report(void); ff12_nat_report(); }
     { void ff12_vu0cull_report(void); ff12_vu0cull_report(); }
     { void ff12_ncull_report(void); ff12_ncull_report(); }
+    { extern void ff12_iopc1auto_report(void) __attribute__((weak)); if (ff12_iopc1auto_report) ff12_iopc1auto_report(); }   /* (GTHREAD: S10 mode by load) */
     ff12_cchar3_report();
     { void ff12_uinat_report(void); ff12_uinat_report(); }
     ff12_fb_report();                              /* --loudfb: the fallback counters that moved */
@@ -2674,6 +2675,11 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     if (!strcmp(argv[*i], "--b1d") && *i + 1 < argc) { extern int ff12_b1d; ff12_b1d = atoi(argv[++*i]); return 1; }   /* (batch 1 lane D, ff12_ngrid.c) */
     if (!strcmp(argv[*i], "--ngrid") && *i + 1 < argc) { extern int ff12_ngrid; ff12_ngrid = atoi(argv[++*i]); return 1; }   /* (gthread: ff12_ngrid.c) */
     { extern int ff12_b5j_arg(int, char **, int *); if (ff12_b5j_arg(argc, argv, i)) return 1; }   /* (batch 5 lane J: --gridfast / --colfast / --ptfast, ff12_ngrid.c) */
+    if ((!strcmp(argv[*i], "--iopc1auto") || !strcmp(argv[*i], "--iopc1hi") || !strcmp(argv[*i], "--iopc1lo")) && *i + 1 < argc) {   /* (GTHREAD, Vita: vita/ff12_netlog_hb.c - S10's mode by load) */
+        extern int ff12_iopc1auto __attribute__((weak)), ff12_iopc1hi __attribute__((weak)), ff12_iopc1lo __attribute__((weak));
+        const char *a = argv[*i]; int *p = a[7] == 'a' ? &ff12_iopc1auto : a[7] == 'h' ? &ff12_iopc1hi : &ff12_iopc1lo;
+        int v = atoi(argv[++*i]); if (p) *p = v; return 1;
+    }
     if (!strcmp(argv[*i], "--eespin") && *i + 1 < argc) { extern int ff12_eespin_us; ff12_eespin_us = atoi(argv[++*i]); return 1; }   /* (gthread, Vita: ff12_dmaimg.c) */
     if (!strcmp(argv[*i], "--gsspin") && *i + 1 < argc) { extern int ff12_gsspin_us; ff12_gsspin_us = atoi(argv[++*i]); return 1; }   /* (gthread, Vita: vita/ff12_gfxq.c) */
     if (!strcmp(argv[*i], "--eeproflite") && *i + 1 < argc) { ff12_eep_lite = atoi(argv[++*i]); return 1; }   /* (Vita, ff12_eep.h) */

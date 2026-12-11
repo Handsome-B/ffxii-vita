@@ -73,3 +73,36 @@ int hle_pack_netlog_hb(char *buf, unsigned n, unsigned dt_us)
     l_ff = ff, l_fs = fs, l_fl = fl, l_fw = fw, l_iv = iv, l_kk = kk;
     return o;
 }
+
+/* (lane GTHREAD 2026-12-11) S10's mode by load (core x_iopcore1, hle_iop_rt.c asks at each vblank step): the IOP
+ * worker pays where the game thread is the wall next to an idle core (play-args MQ +7-12 %, g9 / Mateus p1 +2-5 %) and
+ * costs where the VIF1 / GS threads are near full (Garuda -3 %, Mateus' flush window -4 %): it runs above them. Over
+ * each ~1 s: max(VIF1, GS busy) >= --iopc1hi % (default 80; measured with the worker on) -> in line (2); < --iopc1lo %
+ * (default 72; measured in line) -> the worker (1). Modes 1 and 2 have the same game semantics, so switching is free
+ * of guest effects. --iopc1auto 0: no opinion (the core's x_iopcore1 alone). */
+#include <psp2/kernel/processmgr.h>
+int ff12_iopc1auto = 1, ff12_iopc1hi = 80, ff12_iopc1lo = 72;
+static int ia_mode = 1;
+static uint64_t ia_t, ia_vb, ia_gb, ia_n[2];
+int hle_pack_iopc1_mode(void)
+{
+    if (!ff12_iopc1auto) return 0;
+    const uint64_t t = sceKernelGetProcessTimeWide();
+    if (!ia_t) { int pq; ia_t = t; ff12_gfxq_hb(&ia_vb, &ia_gb, &pq); return ia_mode; }
+    if (t - ia_t < 1000000u) return ia_mode;
+    uint64_t vb = 0, gb = 0; int pq = -1;
+    if (!ff12_gfxq_hb(&vb, &gb, &pq)) return ia_mode;
+    const uint64_t dt = t - ia_t;
+    const unsigned v = (unsigned)((vb - ia_vb) * 100u / dt), g = (unsigned)((gb - ia_gb) * 100u / dt), m = v > g ? v : g;
+    ia_t = t; ia_vb = vb; ia_gb = gb;
+    const int was = ia_mode;
+    if (ia_mode == 1 && m >= (unsigned)ff12_iopc1hi) ia_mode = 2;
+    else if (ia_mode == 2 && m < (unsigned)ff12_iopc1lo) ia_mode = 1;
+    ia_n[ia_mode - 1]++;
+    if (was != ia_mode) { static unsigned lg; if (lg++ < 40) LOG("IOPC1AUTO f%llu: vif %u %% gs %u %% -> %s\n", (unsigned long long)hle_frame, v, g, ia_mode == 1 ? "worker" : "in line"); }
+    return ia_mode;
+}
+void ff12_iopc1auto_report(void)
+{
+    if (ia_n[0] + ia_n[1]) LOG("IOPC1AUTO: seconds on the worker %llu, in line %llu\n", (unsigned long long)ia_n[0], (unsigned long long)ia_n[1]);
+}
