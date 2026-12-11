@@ -900,7 +900,7 @@ int ff12_pstl_f0 = -1, ff12_pstl_n = 256, ff12_psrh_n;   /* --pstl / --psrh (lan
 long long ff12_psrh_at[8];
 int ff12_pskip = 1;                                               /* --pskip N (CATCHUP2, vita/ff12_gfxq.c: no repeated present: 1 with --rtclock, 2 always, 0 off) */
 uint32_t ff12_pskip_n;                                            /* (presents skipped) */
-int ff12_gq_ahead = 2;                                             /* --gqahead N (crowd2; vita/ff12_gfxq.c GQ_AHEAD: presents the game may queue) */
+int ff12_gq_ahead = 1;                                             /* --gqahead N (2026-12-11: 2 -> 1, lane BOARDLAT: board present age p90 117 -> 75 ms bd, 222 -> 138 ms g14; g14 board +1.6/+2.3, bd light board -4.2 plain, play args 100 % game both sides, rest +/-0.5; work/batch25/BOARDLAT.md. crowd2; vita/ff12_gfxq.c GQ_AHEAD: presents the game may queue) */
 int ff12_gfxq_put(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n) __attribute__((weak));
 void ff12_gfx_do(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n, uint64_t frame);
 /* --cenv (ff12_cenv.h): a record of the game's thread to the VIF1 side, in DMA order (the Vita's ring 1, else here) */
