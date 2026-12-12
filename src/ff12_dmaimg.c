@@ -307,6 +307,7 @@ int ff12_di_behind(void)
 int ff12_eespin_us, ff12_gsspin_us;                /* (gthread) --eespin US / --gsspin US (pack_main.c; gsspin: vita/ff12_gfxq.c) */
 void hle_pack_vblank(void)
 {
+    { void ff12_nrec_point(int); ff12_nrec_point(5); }   /* (lane NREC: the deferred records joined before the handlers) */
     { void ff12_pref_vblank(void); ff12_pref_vblank(); }   /* (lane PREF census, ff12_pref.c) */
 #ifdef HLE_VITA
     if (ff12_eespin_us > 0) {                      /* (gthread) --eespin US: a measurement, the game thread made slower by

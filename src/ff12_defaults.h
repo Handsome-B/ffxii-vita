@@ -540,6 +540,17 @@
 #else
 #define FF12_DEF_NCPF         0
 #endif
+/* --nrec N (lane NREC 2026-12-12, work/nrec/NREC.md): the character record build (ncobj_emit) as an in-order job on the
+   helper thread (ff12_helper.c async side), joined at the char pass's end; --nrecauto builds in line while VIF1 / GS
+   >= 80 %. Exact (host --nrec 2 0 mismatches in ~100k jobs, qc; device --nrec 2 0 / 18,242). Device play args, ABBA,
+   build 1212-0208 (pack 95b86c2 + core c5ae417): MQ 20.77 / 21.57 -> 22.22 / 23.30 drawn fps (+7 / +8 %), g9 17.44 /
+   17.39 -> 17.44 / 18.47, Mateus 19.14 / 23.87 -> 18.71 / 25.33, Garuda guard 24.31 / 23.79 -> 24.83 / 23.96; MQ plain
+   78.7 / 87.0 -> 79.4 / 88.6 %. The host keeps 0 (no helper; --nrec 1 there = the VIF1 side's synchronous claim) */
+#ifdef HLE_VITA
+#define FF12_DEF_NREC         1
+#else
+#define FF12_DEF_NREC         0
+#endif
 #ifdef HLE_VITA
 #define FF12_DEF_DMAIMG       1
 #else

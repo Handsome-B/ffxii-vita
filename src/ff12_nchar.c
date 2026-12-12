@@ -29,6 +29,7 @@
 #include "ff12_cenv.h"
 #include "ff12_cchar3.h"
 #include "ff12_eep.h"
+#include "ff12_prod.h"
 #ifndef HLE_VITA
 #include <time.h>
 static uint64_t tns(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec; }
@@ -760,11 +761,11 @@ static int nb_run(const NbArgs *A, u32 spb)
                 } else {
                     sw_(PAIR, (u32)sbv(sg + 2)); sw_(PAIR + 4, (u32)sbv(sg + 3));
                 }
-                nb_d868(obj, sg, PAIR, pass);
+                ff12_eep_sub = EEP_S_NCH_D868; nb_d868(obj, sg, PAIR, pass); ff12_eep_sub = EEP_S_NCH_BAT;
                 last_sg = sg;
             }
             if (mat != last_m) {
-                nb_dc40(mat, NIB, T0, pass);
+                ff12_eep_sub = EEP_S_NCH_DC40; nb_dc40(mat, NIB, T0, pass); ff12_eep_sub = EEP_S_NCH_BAT;
                 last_m = mat;
             }
             if (mode >= 1 && mode <= 3) {          /* (the original's dead loads: its back-edges and stack bytes) */
@@ -801,6 +802,7 @@ static int nb_run(const NbArgs *A, u32 spb)
                 u32 w4 = gw(sg + 4), nm = gb(b + 0x18);
                 room(((nm << (w4 & 1)) * 16) + 16);
                 u32 np = (w4 & 1) ? 2 : 1, bt = FDM + gw(b + 4), vo = 0;
+                ff12_eep_sub = EEP_S_NCH_MTAG;
                 for (u32 p = 0; p < np; p++) {
                     for (u32 j = 0; j < nm; j++) {
                         u32 idx = gh(bt);
@@ -816,6 +818,7 @@ static int nb_run(const NbArgs *A, u32 spb)
                     }
                     if (p + 1 < np) BE(0x19fd08);
                 }
+                ff12_eep_sub = EEP_S_NCH_BAT;
                 room(96);
                 q4(gw(b + 8) | 0x30000000u, gw(b) + FDM, 0, 0); adv(16);
                 q4(0x10000003u, 0, sp724 ? 0x15000000u : 0, 0); adv(16);
@@ -902,15 +905,63 @@ void ff12_cchar3b_emit_chain(const uint8_t *q, uint32_t nq, uint32_t ea);   /* f
    (NcHdr.flags 1: the VIF1 side keeps the palette; the texture table is sent again) */
 #define NC_OB (64u << 10)
 #define NC_OW (8u << 10)
-static uint8_t ob[NC_OB] __attribute__((aligned(16)));
-static size_t obn;
-static u32 onit;
-static const NtPair *ob_em;
-static u32 ob_en;
-static u64 ob_cont;
-static uint8_t ad_last[2][16 * 8];
-static u32 ad_n[2];
-static u64 ad_skip;
+/* the game thread's mesh chunks: (EE address, quadwords) -> fingerprint, version; DEF'd in the current epoch */
+#define GT_N 4096
+typedef struct { u32 addr, qwc, fp, ver, ep, uses, vb; uint64_t full; } GtEnt;   /* (vb: the vblank + 1 it was last
+                                                      checked in: not read again in that vblank, as --cchar3's entries) */
+/* (lane NREC) the record build's own state, one context per builder: the game thread's (nr_main: --nrec 0 / 1, and
+   --nrec 2's reference) and --nrec 2's deferred copy (nr_chk, heap). One executor holds a context at a time (the exec
+   lock); X is the context of the build running now. */
+typedef struct NrJob NrJob;
+typedef struct NrCtx {
+    uint8_t ob_[NC_OB] __attribute__((aligned(16)));
+    size_t obn_;
+    u32 onit_;
+    const NtPair *ob_em_;
+    u32 ob_en_;
+    u64 ob_cont_;
+    uint8_t ad_last_[2][16 * 8];
+    u32 ad_n_[2];
+    u64 ad_skip_;
+    uint64_t ob_bytes_;
+    u32 ow_[NC_OW];
+    size_t own_;
+    GtEnt gt_[GT_N];
+    u32 gt_ep_, gt_vep_, gt_ver_;
+    u64 gst_[8];                                    /* defs, uses, changed (sample), changed (whole), full checks, fallbacks,
+                                                      CNT tags as items, checked in this vblank */
+    uint64_t gt_fullq_, gt_probe_;
+    /* per build: */
+    u64 frame;                                     /* hle_frame at the builder call (gt_get's per-vblank stamp) */
+    u32 vep;                                       /* ff12_ncobj_vep at the builder call */
+    int gthread;                                   /* 1: on the game thread (the --eeprof stage stores) */
+    int sink;                                      /* NR_SINK_*: where ob_send puts a record */
+    NrJob *job;                                    /* the job being run (sinks RD / CHECK / CENV+ref) */
+} NrCtx;
+enum { NR_SINK_CENV, NR_SINK_RD, NR_SINK_CHECK };
+static NrCtx nr_main = {.gt_ep_ = 1, .gthread = 1};
+static NrCtx *X = &nr_main;
+#define ob (X->ob_)
+#define obn (X->obn_)
+#define onit (X->onit_)
+#define ob_em (X->ob_em_)
+#define ob_en (X->ob_en_)
+#define ob_cont (X->ob_cont_)
+#define ad_last (X->ad_last_)
+#define ad_n (X->ad_n_)
+#define ad_skip (X->ad_skip_)
+#define ob_bytes (X->ob_bytes_)
+#define ow (X->ow_)
+#define own (X->own_)
+#define gt (X->gt_)
+#define gt_ep (X->gt_ep_)
+#define gt_vep (X->gt_vep_)
+#define gt_ver (X->gt_ver_)
+#define gst (X->gst_)
+#define gt_fullq (X->gt_fullq_)
+#define gt_probe (X->gt_probe_)
+#define EEPS(v) do { if (X->gthread) ff12_eep_sub = (v); } while (0)
+static void nr_sink(const uint8_t *rec, u32 nb);  /* (below: ring D / the check) */
 static void ob_item(u32 t, u32 n, u32 a, u32 b, const void *p1, size_t l1, const void *p2, size_t l2);
 static void ob_start(u32 flags)
 {
@@ -921,7 +972,6 @@ static void ob_start(u32 flags)
     onit = 0;
     if (ob_en) ob_item(NI_NTEX, ob_en, 0, 0, ob_em, 16u * ob_en, NULL, 0);
 }
-static uint64_t ob_bytes;                          /* (host: the records' bytes, for the log) */
 #ifndef HLE_VITA
 static uint64_t ob_tsend;                          /* (host: the time in ff12_cenv_emit - the VIF1 side's, on the host) */
 #endif
@@ -934,12 +984,13 @@ static void ob_send(void)
     h->nit = onit;
 #ifndef HLE_VITA
     uint64_t t0 = TNS();
-    ff12_cenv_emit(ob, (uint32_t)obn);
+    if (X->sink == NR_SINK_CENV) ff12_cenv_emit(ob, (uint32_t)obn);
     ob_tsend += TNS() - t0;
     ob_bytes += obn;
 #else
-    ff12_cenv_emit(ob, (uint32_t)obn);
+    if (X->sink == NR_SINK_CENV) ff12_cenv_emit(ob, (uint32_t)obn);
 #endif
+    if (X->sink != NR_SINK_CENV || X->job) nr_sink(ob, (u32)obn);
 }
 static void ob_room(size_t k)                      /* k more bytes: else the record so far goes, a continuation starts */
 {
@@ -973,8 +1024,6 @@ static void ob_item(u32 t, u32 n, u32 a, u32 b, const void *p1, size_t l1, const
     obn += 16 + len;
     onit++;
 }
-static u32 ow[NC_OW];                              /* VIF words not yet an item */
-static size_t own;
 static void ow_flush(void)
 {
     if (own) ob_item(NI_WORDS, (u32)own, 0, 0, ow, 4 * own, NULL, 0);
@@ -990,17 +1039,10 @@ static void ow_add(const void *w, size_t n)
         own += k; s += k; n -= k;
     }
 }
-/* the game thread's mesh chunks: (EE address, quadwords) -> fingerprint, version; DEF'd in the current epoch */
-#define GT_N 4096
-typedef struct { u32 addr, qwc, fp, ver, ep, uses, vb; uint64_t full; } GtEnt;   /* (vb: the vblank + 1 it was last
-                                                      checked in: not read again in that vblank, as --cchar3's entries) */
-static GtEnt gt[GT_N];
-static u32 gt_ep = 1, gt_vep, gt_ver;
-static u64 gst[8];                                 /* defs, uses, changed (sample), changed (whole), full checks, fallbacks,
-                                                      CNT tags as items */
-FF12_FB(gst5, "ncobj: left to chain (image not in record)", gst[5])
-void ff12_ncobj_mapload(void) { gt_ep++; }
-static uint64_t gt_fullq, gt_probe;                 /* (raba stats: quadwords hashed whole, probe steps) */
+FF12_FB(gst5, "ncobj: left to chain (image not in record)", nr_main.gst_[5])
+static NrCtx *nr_chk;                              /* (--nrec 2: the deferred builds' context) */
+void ff12_nrec_join(void);
+void ff12_ncobj_mapload(void) { ff12_nrec_join(); nr_main.gt_ep_++; if (nr_chk) nr_chk->gt_ep_++; }
 static uint64_t gt_full(const uint8_t *p, u32 qwc)
 {
     gt_fullq += qwc;
@@ -1011,7 +1053,7 @@ static uint64_t gt_full(const uint8_t *p, u32 qwc)
 static GtEnt *gt_get(u32 addr, u32 qwc, int *def)
 {
     *def = 0;
-    if (gt_vep != ff12_ncobj_vep) { gt_vep = ff12_ncobj_vep; gt_ep++; }
+    if (gt_vep != X->vep) { gt_vep = X->vep; gt_ep++; }
     u32 a = addr & (HLE_RAM_SIZE - 1);
     if (a + 16u * qwc > HLE_RAM_SIZE || !qwc) return NULL;
     const uint8_t *p = hle_ram + a;
@@ -1023,7 +1065,7 @@ static GtEnt *gt_get(u32 addr, u32 qwc, int *def)
         if (!gt[s].qwc || gt[s].ep != gt_ep) { if (!e) e = &gt[s]; if (!gt[s].qwc) break; }
     }
     if (!e) { e = &gt[((a >> 4) * 0x9E3779B1u ^ qwc) & (GT_N - 1)]; }
-    if (e->addr == a && e->qwc == qwc && e->ep == gt_ep && e->vb == (u32)hle_frame + 1u) { gst[7]++; return e; }
+    if (e->addr == a && e->qwc == qwc && e->ep == gt_ep && e->vb == (u32)X->frame + 1u) { gst[7]++; return e; }
     u32 fp = nc_fp(p, qwc);
     if (e->addr == a && e->qwc == qwc && e->ep == gt_ep) {
         int chg = e->fp != fp;
@@ -1032,10 +1074,10 @@ static GtEnt *gt_get(u32 addr, u32 qwc, int *def)
             gst[4]++;
             if (gt_full(p, qwc) != e->full) { chg = 1; gst[3]++; }
         }
-        if (!chg) { e->vb = (u32)hle_frame + 1u; return e; }
+        if (!chg) { e->vb = (u32)X->frame + 1u; return e; }
     }
     e->addr = a; e->qwc = qwc; e->fp = fp; e->ver = ++gt_ver; e->ep = gt_ep; e->uses = 0; e->full = gt_full(p, qwc);
-    e->vb = (u32)hle_frame + 1u;
+    e->vb = (u32)X->frame + 1u;
     *def = 1;
     gst[0]++;
     return e;
@@ -1129,22 +1171,33 @@ static int nc_semantic(const uint8_t *tq, u32 n)
 
 /* the chain (vq: the half's packets first, `shift` quadwords; nb_run's batch marks after them) as a CR_NCOBJ record;
    0 = not made (a batch of an image the record does not draw: the chain goes as before) */
-static int ncobj_emit_(u32 shift, const NtPair *em, u32 en);
+struct NrJob {                                     /* (lane NREC) a deferred record build: nb_run's chain and marks */
+    uint8_t *vq; u32 vn, vcap;
+    BMark *bmk; u32 nbm, bmk_cap;
+    u32 *bmat; u32 nbmat, bmat_cap;
+    NtPair em[NT_MAX + 1]; u32 en, shift;
+    u64 frame; u32 vep, seq;
+    uint8_t *ref; u32 refn, refcap, refo;          /* (--nrec 2: the reference records; the check's offset) */
+    u32 bad;
+};
+static int ncobj_emit_(const NrJob *J, u32 shift, const NtPair *em, u32 en);
+static NrJob nr_now;                               /* (the immediate build: the globals as a job) */
+static const NrJob *nr_view(void) { nr_now.vq = vq; nr_now.vn = vn; nr_now.bmk = bmk; nr_now.nbm = nbm; nr_now.bmat = bmat; nr_now.nbmat = nbmat; return &nr_now; }
 static int ncobj_emit(u32 shift, const NtPair *em, u32 en)
 {
 #ifndef HLE_VITA
     uint64_t t0 = TNS(), s0 = ob_tsend;
-    int r = ncobj_emit_(shift, em, en);
+    int r = ncobj_emit_(nr_view(), shift, em, en);
     ff12_nchar_tbuild += TNS() - t0 - (ob_tsend - s0);   /* (the game thread's part, as --nchar 1's build time) */
     return r;
 #else
-    return ncobj_emit_(shift, em, en);
+    return ncobj_emit_(nr_view(), shift, em, en);
 #endif
 }
 int ff12_ncpf = FF12_DEF_NCPF;                                      /* --ff12_ncpf N (raba): 1 prefetch the next batch section's chunk
                                                       samples, its chunk's table slot and its bone matrices (no effect on
                                                       what is read or made: exact) */
-static void nc_prefetch(const BMark *m)
+static void nc_prefetch(const NrJob *J, const BMark *m)
 {
     u32 a = m->addr & (HLE_RAM_SIZE - 1), nb = 16u * m->qwc;
     if (m->qwc && a + nb <= HLE_RAM_SIZE) {        /* (nc_fp's four 64-byte samples) */
@@ -1157,25 +1210,95 @@ static void nc_prefetch(const BMark *m)
     }
     u32 nm = m->nm < 24 ? m->nm : 24;
     for (u32 k = 0; k < nm; k++) {
-        const uint8_t *q = hle_ram + (bmat[m->m0 + k] & (HLE_RAM_SIZE - 1) & ~15u);
+        const uint8_t *q = hle_ram + (J->bmat[m->m0 + k] & (HLE_RAM_SIZE - 1) & ~15u);
         __builtin_prefetch(q); __builtin_prefetch(q + 32);
     }
 }
-static int ncobj_emit_(u32 shift, const NtPair *em, u32 en)
+
+static int nr_mode = -1;                           /* (--nrec: below; -1 not read yet) */
+/* ------------------------------------------------------------------ (lane NREC) host FF12_NRECSTAB=1: input stability
+   census of the record build (ncobj_emit_): every guest range it reads (mesh chunks, bone matrices, REF words, MPG) is
+   hashed when read and checked again at the record pipeline's candidate join points (ff12_nrec_point): the next
+   builder call, the object's end, the character pass's / caster's end, a new vblank. NRECSTAB lines: which class went
+   stale before which point (a deferred build must join before it), and how many survived a whole vblank. */
+#ifndef HLE_VITA
+typedef struct { u32 a, n; uint64_t h; uint8_t cls, gone; u32 pass; uint64_t f0; } NsRg;
+static NsRg *ns_rg; static u32 ns_n, ns_cap; static int ns_on = -1; static u32 ns_pass = 1;
+static uint64_t ns_st[4][6], ns_reg[4];          /* [class][point at which first seen changed: 0 next build, 1 object end,
+                                                    2 pass end, 3 vblank, 4 survived 2 vblanks, 5 (unused)] */
+static uint64_t ns_hash(u32 a, u32 n) { uint64_t h = 0xCBF29CE484222325ull; const uint8_t *p = hle_ram + a;
+    for (u32 k = 0; k < n; k++) { h ^= p[k]; h *= 0x100000001B3ull; } return h; }
+static void ns_add(u32 a, u32 n, int cls)
 {
-    for (u32 i = 0; i < nbm; i++)
-        if (bmk[i].msc && !nc_gkind(bmk[i].sk, bmk[i].stp)) {
+    if (ns_on < 0) { const char *e = getenv("FF12_NRECSTAB"); ns_on = e && atoi(e); }
+    if (!ns_on || !n) return;
+    a &= HLE_RAM_SIZE - 1;
+    if (a + n > HLE_RAM_SIZE) return;
+    if (ns_n == ns_cap) { ns_cap = ns_cap * 2 + 4096; ns_rg = realloc(ns_rg, sizeof *ns_rg * ns_cap); if (!ns_rg) abort(); }
+    NsRg *r = &ns_rg[ns_n++];
+    r->a = a; r->n = n; r->h = ns_hash(a, n); r->cls = (uint8_t)cls; r->gone = 0; r->pass = ns_pass; r->f0 = hle_frame;
+    ns_reg[cls]++;
+}
+static const char *const ns_cn[4] = {"chunk", "matrix", "REF words", "MPG"};
+static void nr_point(int where);
+void ff12_nrec_point(int where)                    /* 0 builder call, 1 object end, 2 pass / caster end, 3 any output */
+{
+    if (nr_mode > 0) nr_point(where);
+    if (ns_on <= 0 || !ns_n) { if (where == 2) ns_pass++; return; }
+    static uint64_t lastf, nlog, nrep;
+    int vb = hle_frame != lastf;
+    static int every = -1;
+    if (every < 0) { const char *e = getenv("FF12_NRECSTAB"); every = e && atoi(e) >= 2; }   /* (2: every output too) */
+    static unsigned lastp = 255;
+    if (where == 3 && !vb && (!every || ff12_prod_g == lastp)) return;   /* (2: at each producer change of the outputs) */
+    lastp = ff12_prod_g;
+    lastf = hle_frame;
+    u32 w = 0;
+    for (u32 i = 0; i < ns_n; i++) {
+        NsRg *r = &ns_rg[i];
+        int lvl = where == 0 ? (r->pass == ns_pass ? 0 : 2) : where == 1 ? (r->pass == ns_pass ? 1 : 2) : where == 2 ? 2 :
+                  r->pass == ns_pass ? 2 : 5;      /* (5: an output after the pass's end, same vblank) */
+        if (vb && hle_frame > r->f0) lvl = 3;
+        if (ns_hash(r->a, r->n) != r->h) {
+            ns_st[r->cls][lvl]++;
+            if (nlog++ < 40) LOG("NRECSTAB f%llu: %s %08x +%u changed before point %d (lvl %d, read f%llu, prod %u, pass %+d)\n",
+                                 (unsigned long long)hle_frame, ns_cn[r->cls], r->a, r->n, where, lvl,
+                                 (unsigned long long)r->f0, (unsigned)ff12_prod_g, (int)(ns_pass - r->pass));
+            continue;
+        }
+        if (hle_frame >= r->f0 + 2) { ns_st[r->cls][4]++; continue; }
+        ns_rg[w++] = *r;
+    }
+    ns_n = w;
+    if (where == 2) ns_pass++;
+    if (vb && ++nrep % 600 == 0)
+        for (int k = 0; k < 4; k++)
+            LOG("NRECSTAB f%llu: %-9s read %llu; changed before: next build %llu, object end %llu, pass end %llu, a later output "
+                "in the vblank %llu, vblank %llu; unchanged 2 vblanks %llu\n", (unsigned long long)hle_frame, ns_cn[k], (unsigned long long)ns_reg[k],
+                (unsigned long long)ns_st[k][0], (unsigned long long)ns_st[k][1], (unsigned long long)ns_st[k][2],
+                (unsigned long long)ns_st[k][5], (unsigned long long)ns_st[k][3], (unsigned long long)ns_st[k][4]);
+}
+#define NS_ADD(a, n, c) ns_add((a), (n), (c))
+#else
+static void nr_point(int where);
+void ff12_nrec_point(int where) { if (nr_mode > 0) nr_point(where); }
+#define NS_ADD(a, n, c) ((void)0)
+#endif
+static int ncobj_emit_(const NrJob *J, u32 shift, const NtPair *em, u32 en)
+{
+    for (u32 i = 0; i < J->nbm; i++)
+        if (J->bmk[i].msc && !nc_gkind(J->bmk[i].sk, J->bmk[i].stp)) {
             gst[5]++;
 #ifndef FF12_NCREC_ONLY
             if (!ncvita()) return 0;               /* (the host: the chain goes as before; FF12_NCVITA=1: as the Vita) */
 #endif
             static unsigned nl;                    /* (the Vita: the record all the same; the VIF1 side counts it) */
-            if (nl++ < 8) LOG("NCOBJ: chains skin %08x strip %08x: no render mode 2 image this record draws\n", bmk[i].sk, bmk[i].stp);
+            if (nl++ < 8) LOG("NCOBJ: chains skin %08x strip %08x: no render mode 2 image this record draws\n", J->bmk[i].sk, J->bmk[i].stp);
             break;
         }
     own = 0;
     ob_em = em; ob_en = en;
-    if (ff12_ncpf && nbm) nc_prefetch(&bmk[0]);
+    if (ff12_ncpf && J->nbm) nc_prefetch(J, &J->bmk[0]);
     ob_start(0);
     static u32 pa[1024], pgen[2048], pgn;          /* the record's palette: matrix EE address -> index */
     static uint16_t pix[2048];
@@ -1184,19 +1307,20 @@ static int ncobj_emit_(u32 shift, const NtPair *em, u32 en)
     u32 pn = 0;
     pgn++;
     u32 bi = 0;
-    for (u32 p = 0; p < vn;) {
-        if (bi < nbm && p == bmk[bi].q0 + shift) {   /* a batch section */
-            const BMark *m = &bmk[bi++];
-            if (ff12_ncpf && bi < nbm) nc_prefetch(&bmk[bi]);   /* (--ff12_ncpf 1: the next section's reads on their way) */
+    for (u32 p = 0; p < J->vn;) {
+        if (bi < J->nbm && p == J->bmk[bi].q0 + shift) {   /* a batch section */
+            const BMark *m = &J->bmk[bi++];
+            if (ff12_ncpf && bi < J->nbm) nc_prefetch(J, &J->bmk[bi]);   /* (--ff12_ncpf 1: the next section's reads on their way) */
             ow_flush();
             NcBat b;
-            memcpy(b.vu, vq + 16u * (m->q0 + shift + 1), 48);
+            memcpy(b.vu, J->vq + 16u * (m->q0 + shift + 1), 48);
             b.addr = m->addr; b.qwc = m->qwc; b.sk = m->sk; b.stp = m->stp; b.msc = m->msc;
             b.kind = m->msc ? (u32)nc_gkind(m->sk, m->stp) : 0;
             int def = 0;
-            ff12_eep_sub = EEP_S_NCH_GT;               /* (raba: --eeprof stages of the record) */
+            EEPS(EEP_S_NCH_GT);               /* (raba: --eeprof stages of the record) */
             GtEnt *g = gt_get(m->addr, m->qwc, &def);
-            ff12_eep_sub = EEP_S_NCH_PAL;
+            NS_ADD(m->addr, 16u * m->qwc, 0);
+            EEPS(EEP_S_NCH_PAL);
             b.fp = g ? g->fp : 0; b.ver = g ? g->ver : 0;
             if (def && 16u * m->qwc + 1024u > NC_OB / 2) def = 0;   /* (never seen: a chunk too large for a record - the
                                                       VIF1 side reads its bytes from RAM, checked by the fingerprint) */
@@ -1204,7 +1328,7 @@ static int ncobj_emit_(u32 shift, const NtPair *em, u32 en)
             if (def) ob_item(NI_DEF, m->qwc, g->addr, g->fp, hle_ram + g->addr, 16u * m->qwc, NULL, 0);
             u32 nn = 0, nm = m->nm < 512 ? m->nm : 512;
             for (u32 k = 0; k < nm; k++) {
-                u32 a = bmat[m->m0 + k] & (HLE_RAM_SIZE - 1) & ~15u, ix = ~0u, hs = ((a >> 4) * 0x9E3779B1u) >> 21;
+                u32 a = J->bmat[m->m0 + k] & (HLE_RAM_SIZE - 1) & ~15u, ix = ~0u, hs = ((a >> 4) * 0x9E3779B1u) >> 21;
                 for (u32 j = 0; j < 2048; j++, hs = (hs + 1) & 2047) {
                     if (pgen[hs] != pgn) break;
                     if (pa[pix[hs]] == a) { ix = pix[hs]; break; }
@@ -1216,29 +1340,30 @@ static int ncobj_emit_(u32 shift, const NtPair *em, u32 en)
                         ix = pn; pa[pn++] = a;
                         pgen[hs] = pgn; pix[hs] = (uint16_t)ix;
                         memcpy(newm + 64u * nn, hle_ram + a, 64); nn++;
+                        NS_ADD(a, 64, 1);
                     }
                 }
                 bix[k] = (uint16_t)ix;
             }
             if (nn) ob_item(NI_PAL, nn, 0, 0, newm, 64u * nn, NULL, 0);
             ob_item(NI_BAT, nm, 0, 0, &b, sizeof b, bix, 2u * nm);
-            ff12_eep_sub = EEP_S_NCH_REC;
+            EEPS(EEP_S_NCH_REC);
             p = m->q1 + shift;
             continue;
         }
-        const uint8_t *tq = vq + 16u * p;
+        const uint8_t *tq = J->vq + 16u * p;
         u64 t;
         memcpy(&t, tq, 8);
         u32 id = (u32)(t >> 28) & 7, n = (u32)(t & 0xFFFF);
 #ifndef HLE_VITA
         { static int dbg = -1; static long long cnt; if (dbg < 0) dbg = getenv("FF12_NCWDBG") ? atoi(getenv("FF12_NCWDBG")) : 0;
           if (dbg && hle_frame >= (u64)dbg && cnt < 400) { cnt++; const u32 *wq = (const u32 *)(tq + 8);
-            LOG("NCWDBG f%llu p %u/%u (shift %u) id %u n %u vif %08x %08x addr %08x\n", (unsigned long long)hle_frame, p, vn, shift, id, n, wq[0], wq[1], (u32)(t >> 32)); } }
+            LOG("NCWDBG f%llu p %u/%u (shift %u) id %u n %u vif %08x %08x addr %08x\n", (unsigned long long)hle_frame, p, J->vn, shift, id, n, wq[0], wq[1], (u32)(t >> 32)); } }
 #endif
         ow_add(tq + 8, 2);
-        if (id == 1 && p + 1 + n <= vn && nc_semantic(tq, n)) { p += 1 + n; continue; }   /* (headers as items) */
+        if (id == 1 && p + 1 + n <= J->vn && nc_semantic(tq, n)) { p += 1 + n; continue; }   /* (headers as items) */
         if (id == 1 || id == 7 || id == 2) {       /* CNT (END / NEXT: never seen; their data follow too) */
-            u32 nd = p + 1 + n > vn ? vn - p - 1 : n;
+            u32 nd = p + 1 + n > J->vn ? J->vn - p - 1 : n;
             ow_add(tq + 16, 4 * (size_t)nd);
             p += 1 + nd;
             if (id != 1) { static unsigned nl; if (nl++ < 8) LOG("NCOBJ: chain tag id %u in an object's chain\n", id); }
@@ -1251,9 +1376,10 @@ static int ncobj_emit_(u32 shift, const NtPair *em, u32 en)
                     u32 c = (w[i] >> 24) & 0x7F, num = (w[i] >> 16) & 0xFF;
                     if (c == 0x4A) i += 1 + 2 * (num ? num : 256); else if (c == 0) i++; else code = 0;
                 }
-                if (code) { ow_flush(); ob_item(NI_MPG, n, a, 0, NULL, 0, NULL, 0); p += 1; continue; }
+                if (code) { NS_ADD(a, 16u * n, 3); ow_flush(); ob_item(NI_MPG, n, a, 0, NULL, 0, NULL, 0); p += 1; continue; }
             }
             if (n && a + 16u * n <= HLE_RAM_SIZE) {
+                NS_ADD(a, 16u * n, 2);
                 if (n >= 8) {                      /* (with its EE source; a large one in 8 KB pieces) */
                     ow_flush();
                     for (u32 o = 0; o < n;) {
@@ -1267,14 +1393,304 @@ static int ncobj_emit_(u32 shift, const NtPair *em, u32 en)
         }
     }
     ow_flush();
-    ff12_eep_sub = EEP_S_NCH_SEND;
+    EEPS(EEP_S_NCH_SEND);
     ob_send();
-    ff12_eep_sub = EEP_S_NCH_REC;
+    EEPS(EEP_S_NCH_REC);
     return 1;
+}
+
+/* ------------------------------------------------------------------ (lane NREC) --nrec N: the record build deferred
+   (work/nrec/NREC.md). The builder call (nb_run, the half, the charge) stays on the game thread; ncobj_emit becomes a
+   job: nb_run's buffers move into a job slot (pointer swaps), a CR_NDEF placeholder goes to the VIF1 side at the
+   record's place, and the job runs later - on the helper thread (ff12_helper.c's async side), on the VIF1 thread when
+   it reaches the placeholder first, or on the game thread at a join point - strictly in submission order, one at a
+   time (the exec lock): the chunk table's DEF decisions follow the same sequence as today. Its records go to ring D
+   (appended in execution order); the placeholder feeds them to the VIF1 side's record path. Joins: the end of the
+   character pass / a caster, any output outside the character producers, a new vblank, the map load.
+   2 = check: the record is made at once as before (the reference, sent), the job is posted too and run with its own
+   chunk table as late as the join; its records must equal the reference byte for byte (NREC CHECK). */
+int ff12_nrec_opt = -1, ff12_nreckb;                    /* --nrec N / --nreckb KB (pack_main.c / ff12_ncull.c args); host FF12_NREC */
+#define NR_SLOTS 64u
+static NrJob nr_job[NR_SLOTS];
+static volatile u32 nr_post, nr_done;              /* jobs posted / run (sequence numbers; job s in slot s % NR_SLOTS) */
+static volatile int nr_lock;                       /* the exec lock: 0 free, 1 game thread, 2 helper, 3 VIF1 */
+static volatile int nr_joinreq;                    /* the game thread waits for the lock: the helper leaves after its job */
+static u64 nr_st[16];                              /* jobs by executor (game, helper, VIF1), join calls with work, join waits
+                                                      (us), max (us), slot-full runs, ring D waits, ring D high water,
+                                                      check mismatches, checked jobs, records, placeholder waits (us) */
+enum { NS_GAME = 0, NS_HELP, NS_VIF, NS_JOINS, NS_JWAIT, NS_JMAX, NS_FULL, NS_RDW, NS_RDHI, NS_BAD, NS_CHK, NS_RECS, NS_PHW, NS_JOINRUN, NS_INL };
+/* --nrecauto N (default 1; lane GTHREAD's S10 gate, vita/ff12_netlog_hb.c): once a second, max(VIF1, GS busy) >= --nrechi %
+   (default 80) -> records built in line (at once, as --nrec 0: the helper shares core 1 with VIF1 above it, and Garuda has
+   no idle core), < --nreclo % (default 72) -> deferred again. Same records either way (the queue is joined first). */
+int ff12_nrecauto = 1, ff12_nrechi = 80, ff12_nreclo = 72;
+static int na_inl;
+static uint64_t na_t, na_vb, na_gb, na_n[2];
+#ifdef HLE_VITA
+#include <psp2/kernel/processmgr.h>
+int ff12_gfxq_hb(uint64_t *vb, uint64_t *gb, int *pq) __attribute__((weak));
+#endif
+static int nr_inline_now(void)
+{
+#ifdef HLE_VITA
+    if (!ff12_nrecauto || !ff12_gfxq_hb) return 0;
+    const uint64_t t = sceKernelGetProcessTimeWide();
+    if (!na_t) { int pq; na_t = t; ff12_gfxq_hb(&na_vb, &na_gb, &pq); return na_inl; }
+    if (t - na_t < 1000000u) return na_inl;
+    uint64_t vb = 0, gb = 0; int pq = -1;
+    if (!ff12_gfxq_hb(&vb, &gb, &pq)) return na_inl;
+    const uint64_t dt = t - na_t;
+    const unsigned v = (unsigned)((vb - na_vb) * 100u / dt), g = (unsigned)((gb - na_gb) * 100u / dt), m = v > g ? v : g;
+    na_t = t; na_vb = vb; na_gb = gb;
+    const int was = na_inl;
+    if (!na_inl && m >= (unsigned)ff12_nrechi) na_inl = 1;
+    else if (na_inl && m < (unsigned)ff12_nreclo) na_inl = 0;
+    na_n[na_inl]++;
+    if (was != na_inl) { static unsigned lg; if (lg++ < 40) LOG("NRECAUTO f%llu: vif %u %% gs %u %% -> %s\n", (unsigned long long)hle_frame, v, g, na_inl ? "in line" : "deferred"); }
+    return na_inl;
+#else
+    static int per = -1; static unsigned cnt;      /* (host FF12_NRECINL=N: in line N builds out of every 2N - the toggle path) */
+    if (per < 0) { const char *e = getenv("FF12_NRECINL"); per = e ? atoi(e) : 0; }
+    if (!per) return 0;
+    const int inl = (cnt++ / (unsigned)per) & 1;
+    na_n[inl]++;
+    return inl;
+#endif
+}
+static int nr_on(void)
+{
+    if (nr_mode >= 0) return nr_mode;
+    const char *e = getenv("FF12_NREC");
+    nr_mode = ff12_nrec_opt >= 0 ? ff12_nrec_opt : e ? atoi(e) : FF12_DEF_NREC;
+    if (nr_mode && n_state != 3 && ff12_nchar_mode() != 3) { LOG("NREC: needs --nchar 3: off\n"); nr_mode = 0; }
+    if (nr_mode) LOG("NREC: --nrec %d: the character records built %s\n", nr_mode,
+                     nr_mode == 2 ? "at once and again deferred (check)" : "deferred (helper / VIF1 / joins)");
+    return nr_mode;
+}
+#include <malloc.h>
+#ifdef HLE_VITA
+#include <psp2/kernel/threadmgr.h>
+#include <psp2/kernel/processmgr.h>
+static u64 nr_us(void) { return sceKernelGetProcessTimeWide(); }
+static void nr_yield(void) { sceKernelDelayThread(30); }
+#else
+static u64 nr_us(void) { return TNS() / 1000; }
+static void nr_yield(void) { }
+#endif
+static int nr_trylock(int who) { int z = 0; return __atomic_compare_exchange_n(&nr_lock, &z, who, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED); }
+static void nr_unlock(void) { __atomic_store_n(&nr_lock, 0, __ATOMIC_RELEASE); }
+
+/* ring D: [u32 bytes, u32 seq, u32 kind (1 record, 2 job end), 0] then the record, 16-aligned; kind 3: wrap */
+static uint8_t *rd_buf;
+static u32 rd_size;
+static volatile u32 rd_head, rd_tail;
+static u32 rd_room(void) { return rd_size - (rd_head - rd_tail); }
+static void rd_put(u32 kind, u32 seq, const uint8_t *p, u32 n)
+{
+    u32 need = 16u + ((n + 15u) & ~15u), to_end = rd_size - rd_head % rd_size;
+    if (to_end < need) {
+        while (rd_room() < to_end) { nr_st[NS_RDW]++; nr_yield(); }
+        u32 *w = (u32 *)(rd_buf + rd_head % rd_size);
+        w[0] = to_end; w[1] = seq; w[2] = 3; w[3] = 0;
+        __atomic_store_n(&rd_head, rd_head + to_end, __ATOMIC_RELEASE);
+    }
+    while (rd_room() < need) { nr_st[NS_RDW]++; nr_yield(); }
+    uint8_t *d = rd_buf + rd_head % rd_size;
+    u32 *w = (u32 *)d;
+    w[0] = n; w[1] = seq; w[2] = kind; w[3] = 0;
+    if (n) memcpy(d + 16, p, n);
+    __atomic_store_n(&rd_head, rd_head + need, __ATOMIC_RELEASE);
+    u32 used = rd_head - rd_tail;
+    if (used > nr_st[NS_RDHI]) nr_st[NS_RDHI] = used;
+}
+static void nr_sink(const uint8_t *rec, u32 nb)
+{
+    NrJob *J = X->job;
+    if (X->sink == NR_SINK_RD) { rd_put(1, J->seq, rec, nb); nr_st[NS_RECS]++; return; }
+    if (X->sink == NR_SINK_CENV) {                 /* (--nrec 2's reference: kept for the check) */
+        if (J->refn + nb > J->refcap) { J->refcap = (J->refn + nb) * 2; J->ref = realloc(J->ref, J->refcap); if (!J->ref) abort(); }
+        memcpy(J->ref + J->refn, rec, nb); J->refn += nb;
+        return;
+    }
+    if (J->refo + nb > J->refn || memcmp(J->ref + J->refo, rec, nb)) {   /* NR_SINK_CHECK */
+        if (!J->bad++) {                           /* (the first difference of the job: where, what) */
+            static unsigned nl;
+            u32 k = 0, lim = J->refo + nb > J->refn ? (J->refn > J->refo ? J->refn - J->refo : 0) : nb;
+            while (k < lim && J->ref[J->refo + k] == rec[k]) k++;
+            k &= ~15u;
+            if (nl++ < 24) {
+                u32 a[4] = {0}, b[4] = {0}, h[4], hr[4];
+                memcpy(h, rec, 16); memcpy(hr, J->ref + J->refo, 16);
+                if (k + 16 <= nb) memcpy(b, rec + k, 16);
+                if (J->refo + k + 16 <= J->refn) memcpy(a, J->ref + J->refo + k, 16);
+                LOG("NREC CHECK job %u f%llu (now f%llu) vep %u (now %u): record at %u of %u bytes, %u vs %u bytes (nit %u vs %u), first "
+                    "difference at +%u: ref %08x %08x %08x %08x, deferred %08x %08x %08x %08x\n", J->seq, (unsigned long long)J->frame,
+                    (unsigned long long)hle_frame, J->vep, (unsigned)ff12_ncobj_vep, J->refo, J->refn, hr[1], h[1], hr[2], h[2], k,
+                    a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]);
+            }
+        }
+    }
+    J->refo += nb;
+}
+static void nr_run_head(int who)                   /* (the lock held) run job nr_done */
+{
+    const u32 sq = nr_done;
+    NrJob *J = &nr_job[sq % NR_SLOTS];
+    NrCtx *c = nr_mode == 2 ? nr_chk : &nr_main;
+    NrCtx *sv = X;
+    X = c;
+    c->frame = J->frame; c->vep = J->vep; c->gthread = who == 1; c->job = J;
+    c->sink = nr_mode == 2 ? NR_SINK_CHECK : NR_SINK_RD;
+    J->refo = 0; J->bad = 0;
+    if (who == 1) EEPS(EEP_S_NCH_REC);
+    ncobj_emit_(J, J->shift, J->em, J->en);
+    if (nr_mode == 2) {
+        if (J->refo != J->refn) J->bad++;
+        nr_st[NS_CHK]++;
+        if (J->bad) nr_st[NS_BAD]++;
+    } else rd_put(2, sq, NULL, 0);
+    c->job = NULL;
+    X = sv;
+    nr_st[who == 1 ? NS_GAME : who == 2 ? NS_HELP : NS_VIF]++;
+    __atomic_store_n(&nr_done, sq + 1, __ATOMIC_RELEASE);
+}
+void ff12_nrec_join(void)                          /* the game thread: every posted job run before it goes on */
+{
+    if (__atomic_load_n(&nr_done, __ATOMIC_ACQUIRE) == nr_post) return;
+    const u64 t0 = nr_us();
+    __atomic_store_n(&nr_joinreq, 1, __ATOMIC_SEQ_CST);
+    while (!nr_trylock(1)) { }                     /* (the holder leaves after its job) */
+    const u64 dt = nr_us() - t0;
+    nr_st[NS_JOINS]++; nr_st[NS_JWAIT] += dt; if (dt > nr_st[NS_JMAX]) nr_st[NS_JMAX] = dt;
+    const uint8_t e0 = ff12_eep_sub;
+    while (nr_done != nr_post) { nr_run_head(1); nr_st[NS_JOINRUN]++; }
+    ff12_eep_sub = e0;
+    nr_unlock();
+    __atomic_store_n(&nr_joinreq, 0, __ATOMIC_SEQ_CST);
+}
+/* the helper's side (ff12_helper.c ff12_hp_async): run jobs while there are any and no join waits */
+static int nr_helper(void)
+{
+    int did = 0;
+    while (__atomic_load_n(&nr_done, __ATOMIC_ACQUIRE) != __atomic_load_n(&nr_post, __ATOMIC_ACQUIRE) &&
+           !__atomic_load_n(&nr_joinreq, __ATOMIC_ACQUIRE)) {
+        if (!nr_trylock(2)) break;                 /* (the VIF1 thread or the game thread has it: they run the rest) */
+        if (nr_done != nr_post && !nr_joinreq) { nr_run_head(2); did = 1; }
+        nr_unlock();
+    }
+    return did;
+}
+#include "ff12_helper.h"
+static void nr_submit(u32 shift, const NtPair *em, u32 en)   /* the game thread: the record of the call just made */
+{
+    if (!rd_buf && nr_mode == 1) {
+        rd_size = 1u << 20;
+        { const char *e = getenv("FF12_NRECKB"); if (ff12_nreckb) rd_size = (u32)ff12_nreckb << 10; else if (e) rd_size = (u32)atoi(e) << 10; }
+        rd_buf = memalign(64, rd_size);
+        if (!rd_buf) { LOG("NREC: no memory for ring D (%u KB): off\n", rd_size >> 10); nr_mode = 0; return; }
+        ff12_hp_async(nr_helper);
+        LOG("NREC: ring D %u KB\n", rd_size >> 10);
+    }
+    if (nr_mode == 2 && !nr_chk) {
+        nr_chk = calloc(1, sizeof *nr_chk);
+        if (!nr_chk) { LOG("NREC: no memory: off\n"); nr_mode = 0; return; }
+        nr_chk->gt_ep_ = nr_main.gt_ep_;
+        ff12_hp_async(nr_helper);
+    }
+    while (nr_post - __atomic_load_n(&nr_done, __ATOMIC_ACQUIRE) >= NR_SLOTS) {   /* (every slot waiting: the oldest here) */
+        nr_st[NS_FULL]++;
+        if (nr_trylock(1)) { if (nr_post - nr_done >= NR_SLOTS) nr_run_head(1); nr_unlock(); }
+    }
+    const u32 sq = nr_post;
+    NrJob *J = &nr_job[sq % NR_SLOTS];
+    { uint8_t *t = J->vq; u32 c = J->vcap; J->vq = vq; J->vn = vn; J->vcap = vcap; vq = t; vcap = c; vn = 0; }
+    { BMark *t = J->bmk; u32 c = J->bmk_cap; J->bmk = bmk; J->nbm = nbm; J->bmk_cap = bmk_cap; bmk = t; bmk_cap = c; nbm = 0; }
+    { u32 *t = J->bmat; u32 c = J->bmat_cap; J->bmat = bmat; J->nbmat = nbmat; J->bmat_cap = bmat_cap; bmat = t; bmat_cap = c; nbmat = 0; }
+    memcpy(J->em, em, en * sizeof *em); J->en = en; J->shift = shift;
+    J->frame = nr_mode == 2 ? nr_main.frame : hle_frame; J->vep = nr_mode == 2 ? nr_main.vep : ff12_ncobj_vep; J->seq = sq;   /* (2: the reference's) */
+    __atomic_store_n(&nr_post, sq + 1, __ATOMIC_RELEASE);
+    if (nr_mode == 1) {
+        u32 ph[4] = {CR_NDEF, sq, 0, 0};
+        ff12_cenv_emit(ph, sizeof ph);
+    }
+    ff12_hp_kick();
+}
+/* the VIF1 side (pack_main.c ff12_cenv_do): a placeholder: its job's records, run here first if no one has yet */
+void ff12_cenv_do(const void *rec, uint32_t nb, uint64_t frame);
+int ff12_nrec_vif(const void *rec, uint32_t nb, uint64_t frame)
+{
+    const u32 *ph = (const u32 *)rec;
+    if (nb != 16 || ph[0] != CR_NDEF) return 0;
+    const u32 sq = ph[1];
+    if ((int32_t)(__atomic_load_n(&nr_done, __ATOMIC_ACQUIRE) - sq) <= 0) {
+        const u64 t0 = nr_us();
+        while ((int32_t)(__atomic_load_n(&nr_done, __ATOMIC_ACQUIRE) - sq) <= 0) {
+            if ((int32_t)(__atomic_load_n(&nr_post, __ATOMIC_ACQUIRE) - sq) > 0 && nr_trylock(3)) {
+                while ((int32_t)(nr_done - sq) <= 0) nr_run_head(3);
+                nr_unlock();
+            } else nr_yield();
+        }
+        nr_st[NS_PHW] += nr_us() - t0;
+    }
+    for (;;) {                                     /* (its records: from the tail; everything before was consumed) */
+        const uint8_t *d = rd_buf + rd_tail % rd_size;
+        const u32 *w = (const u32 *)d;
+        const u32 n = w[0], k = w[2];
+        if (k == 3) { __atomic_store_n(&rd_tail, rd_tail + n, __ATOMIC_RELEASE); continue; }
+        if (w[1] != sq) { LOG("NREC: ring D out of step (job %u, found %u kind %u)\n", sq, w[1], k); abort(); }
+        if (k == 1) ff12_cenv_do(d + 16, n, frame);
+        __atomic_store_n(&rd_tail, rd_tail + 16u + ((n + 15u) & ~15u), __ATOMIC_RELEASE);
+        if (k == 2) break;
+    }
+    return 1;
+}
+/* the join points (pack_main.c hooks): 0 a builder call, 1 an object's end, 2 the character pass's / a caster's end,
+   3 any output (DMA start / record) */
+static u64 nr_lastf;
+/* --nrecjoin N: 1 (default) join at the char pass's / a caster's end, at any output outside the char producers and at a
+   new vblank; 2 only at the start of a game main-loop iteration (hle_pack_frame_tick: before any logic step) and of a
+   vblank (hle_pack_vblank: before its handlers) - the census (FF12_NRECSTAB=2) found no write to the build's inputs
+   between a pass's end and those points - UNSAFE: host check mismatches at golden 2's scene transitions / Mateus);
+   3 as 1 without the pass-end join (the next output outside the char producers joins) */
+int ff12_nrecjoin = 1;
+int ff12_nrecvb = 1;                               /* --nrecvb 0 (debug): no joins at an iteration / vblank start */
+void hle_pack_frame_tick(void) { if (nr_mode > 0) nr_point(4); }
+static u64 nr_jwhy[16];                            /* joins with jobs pending by reason: 1 pass / caster end, 2 a new vblank,
+                                                      3 + producer: an output outside the character producers */
+static void nr_point(int where)
+{
+    if (nr_post == __atomic_load_n(&nr_done, __ATOMIC_ACQUIRE)) { nr_lastf = hle_frame; return; }
+    if (where >= 4 && !ff12_nrecvb) return;
+    int j = where == 4 ? 15 : where == 5 ? 2 : ff12_nrecjoin == 2 ? 0 : where == 2 ? (ff12_nrecjoin == 3 ? 0 : 1) : hle_frame != nr_lastf ? 2 : 0;
+    if (!j && where == 3 && ff12_nrecjoin != 2) { const unsigned pg = ff12_prod_g; if (pg != PR_CHAR && pg != PR_CPASS && pg != PR_CASTER) j = 3 + (pg < 12 ? pg : 0); }
+    if (j) { nr_jwhy[j]++; ff12_nrec_join(); }
+    nr_lastf = hle_frame;
+}
+void ff12_nrec_report(void)
+{
+    if (!nr_mode || (!nr_st[NS_GAME] && !nr_st[NS_HELP] && !nr_st[NS_VIF] && !nr_st[NS_CHK])) return;
+    const u64 tot = nr_st[NS_GAME] + nr_st[NS_HELP] + nr_st[NS_VIF];
+    LOG("NREC f%llu: jobs %llu (helper %llu = %.1f %%, VIF1 %llu, game thread %llu: at joins %llu, slot-full %llu); joins with work "
+        "%llu, lock waits %.1f us each (max %llu); ring D high %llu KB, waits %llu; placeholder waits %llu us; records %llu; "
+        "check: %llu jobs, %llu mismatched\n", (unsigned long long)hle_frame, (unsigned long long)tot,
+        (unsigned long long)nr_st[NS_HELP], tot ? 100.0 * nr_st[NS_HELP] / tot : 0.0, (unsigned long long)nr_st[NS_VIF],
+        (unsigned long long)nr_st[NS_GAME], (unsigned long long)nr_st[NS_JOINRUN], (unsigned long long)nr_st[NS_FULL],
+        (unsigned long long)nr_st[NS_JOINS], nr_st[NS_JOINS] ? (double)nr_st[NS_JWAIT] / nr_st[NS_JOINS] : 0.0,
+        (unsigned long long)nr_st[NS_JMAX], (unsigned long long)(nr_st[NS_RDHI] >> 10), (unsigned long long)nr_st[NS_RDW],
+        (unsigned long long)nr_st[NS_PHW], (unsigned long long)nr_st[NS_RECS], (unsigned long long)nr_st[NS_CHK],
+        (unsigned long long)nr_st[NS_BAD]);
+    LOG("NREC f%llu: --nrecauto: seconds deferred %llu, in line %llu; builds in line %llu\n", (unsigned long long)hle_frame,
+        (unsigned long long)na_n[0], (unsigned long long)na_n[1], (unsigned long long)nr_st[NS_INL]);
+    ff12_hp_report();
+    LOG("NREC f%llu: joins with work by reason: iteration %llu, pass end %llu, vblank %llu, output of other %llu env0 %llu env1 %llu lmask %llu proj %llu "
+        "ui %llu fx %llu envcull %llu pflush %llu\n", (unsigned long long)hle_frame, (unsigned long long)nr_jwhy[15], (unsigned long long)nr_jwhy[1],
+        (unsigned long long)nr_jwhy[2], (unsigned long long)nr_jwhy[3], (unsigned long long)nr_jwhy[4], (unsigned long long)nr_jwhy[5],
+        (unsigned long long)nr_jwhy[7], (unsigned long long)nr_jwhy[9], (unsigned long long)nr_jwhy[10], (unsigned long long)nr_jwhy[11],
+        (unsigned long long)nr_jwhy[13], (unsigned long long)nr_jwhy[14]);
 }
 void ff12_ncobj_gstats(void)
 {
     if (n_state != 3) return;
+    ff12_nrec_report();
     LOG("NCOBJ f%llu: game thread: chunk uses %llu, DEFs %llu (changed: sample %llu, whole %llu; whole checks %llu); calls "
         "left to the chain (an image the record does not draw) %llu; continuation records %llu; header tags as items %llu; "
         "chunk checks skipped (checked in this vblank) %llu; record bytes %llu; header A+D packets the same again %llu; whole-hash quadwords %llu, probe steps %llu\n", (unsigned long long)hle_frame,
@@ -1300,6 +1716,7 @@ int ff12_nchar_build(R5900Ctx *c, void (*guest)(R5900Ctx *))
     int mode = n_state >= 0 ? n_state : ff12_nchar_mode();
     if (!mode) return 0;
     nc[N_CALLS]++;
+    ff12_nrec_point(0);
     extern int ff12_uicache_depth;
     if (ff12_uicache_depth > 0 || !ff12_cenv_quiet()) { nc[N_FB_STATE]++; return 0; }
     C = c;
@@ -1364,7 +1781,32 @@ int ff12_nchar_build(R5900Ctx *c, void (*guest)(R5900Ctx *))
             memcpy(em + en, nt_bld, nt_bn * sizeof(NtPair)); en += nt_bn;
             ff12_nchar_emit_nt = em; ff12_nchar_emit_ntn = en;
             int done = 0;
-            if (mode == 3) { EEP_SUB(EEP_S_NCH_REC); done = ncobj_emit(shift, em, en);
+            const int nrm = mode == 3 ? nr_on() : 0;
+            int nrc = nrm == 1;
+#ifndef FF12_NCREC_ONLY
+            if (nrc && !ncvita())                  /* (host: a record ncobj_emit_ would refuse - chain only - not deferred) */
+                for (u32 i = 0; i < nbm; i++) if (bmk[i].msc && !nc_gkind(bmk[i].sk, bmk[i].stp)) { nrc = 0; break; }
+#endif
+            if (nrc && nr_inline_now()) { ff12_nrec_join(); nrc = 0; nr_st[NS_INL]++; }   /* (--nrecauto: VIF1 / GS near full) */
+            if (nrc) { EEP_SUB(EEP_S_NCH_REC); nr_submit(shift, em, en); done = 1; EEP_SUB_END(); }
+            else if (nrm == 2) {               /* (the reference, sent; then the job, for the check) */
+                EEP_SUB(EEP_S_NCH_REC);
+                while (!nr_trylock(1)) { }
+                NrJob *J = &nr_job[nr_post % NR_SLOTS];
+                while (nr_post - nr_done >= NR_SLOTS) nr_run_head(1);
+                J->refn = 0; nr_main.job = J;
+                nr_main.frame = hle_frame; nr_main.vep = ff12_ncobj_vep; nr_main.gthread = 1; nr_main.sink = NR_SINK_CENV;
+                done = ncobj_emit(shift, em, en);
+                nr_main.job = NULL;
+                nr_unlock();
+                if (done) nr_submit(shift, em, en);   /* (J->refn kept: the helper may run it at once) */
+                EEP_SUB_END();
+            }
+            else if (mode == 3 && !nrc) { EEP_SUB(EEP_S_NCH_REC);
+                /* (in line - --nrec 0, or --nrecauto's in-line seconds after a join: the context as the game thread's,
+                   sent at once; 1211-1351 kept the helper's ring-D sink here and crashed when the gate went in line) */
+                nr_main.frame = hle_frame; nr_main.vep = ff12_ncobj_vep; nr_main.gthread = 1; nr_main.sink = NR_SINK_CENV; nr_main.job = NULL;
+                done = ncobj_emit(shift, em, en);
                 extern int ff12_ncdbg; if ((ff12_ncdbg & 8) && done) { ob_dry = 1; ncobj_emit(shift, em, en); ob_dry = 0; }   /* (--ncdbg 8) */
                 EEP_SUB_END(); }
 #ifndef FF12_NCREC_ONLY

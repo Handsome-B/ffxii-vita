@@ -120,7 +120,7 @@ void ff12_b2_char(uint64_t prim, const BeNative2 *u, uint32_t id, const float *p
  * BE_CHAR_MAXMAT (24) palette matrices a chunk, render mode 2's strip-loop drop rule (a triangle with a corner outside
  * the screen box or at w <= 0) in the shader when the bound cannot rule such a vertex out (BeCharSub.clip), the culling
  * loop's back faces by the sub-draw's cull; there is no CPU skinning path. */
-enum { CR_NCOBJ = 74 };
+enum { CR_NCOBJ = 74, CR_NDEF = 75 };   /* (CR_NDEF: lane NREC's placeholder of a deferred CR_NCOBJ build, ff12_nchar.c) */
 /* FF12_NCREC_ONLY (the Vita): characters go as these records only - the builder's chain (--nchar 1), --cchar3b's kick
    compaction and record, --cchar3's store / replay for the builder, M1's chunk REF hooks and native2's render mode 2
    CPU paths are not built; the host keeps them (the exact reference, the check modes) */

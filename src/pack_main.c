@@ -904,9 +904,11 @@ uint32_t ff12_pskip_n;                                            /* (presents s
 int ff12_gq_ahead = 1;                                             /* --gqahead N (2026-12-11: 2 -> 1, lane BOARDLAT: board present age p90 117 -> 75 ms bd, 222 -> 138 ms g14; g14 board +1.6/+2.3, bd light board -4.2 plain, play args 100 % game both sides, rest +/-0.5; work/batch25/BOARDLAT.md. crowd2; vita/ff12_gfxq.c GQ_AHEAD: presents the game may queue) */
 int ff12_gfxq_put(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n) __attribute__((weak));
 void ff12_gfx_do(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n, uint64_t frame);
+void ff12_nrec_point(int where);                   /* (lane NREC, ff12_nchar.c: the deferred records' join points) */
 /* --cenv (ff12_cenv.h): a record of the game's thread to the VIF1 side, in DMA order (the Vita's ring 1, else here) */
 void ff12_cenv_emit(const void *rec, uint32_t nb)
 {
+    ff12_nrec_point(3);
     { int ff12_uin_pending(void); void ff12_uin_flush(void); if (ff12_uin_pending()) ff12_uin_flush(); }   /* (--uinat) */
     if (ff12_gfxq_on && ff12_gfxq_cenv && ff12_gfxq_cenv(rec, nb)) return;
     ICW(ff12_ic_cenvdo, ff12_ic_n_cenvdo, ff12_cenv_do(rec, nb, hle_frame));   /* (host FF12_ICOUNT: VIF1-side work) */
@@ -925,6 +927,7 @@ void ff12_uin_flush(void);
 void ff12_m30_check(void);
 void hle_pack_gfx(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n)
 {
+    ff12_nrec_point(3);
     ff12_m30_check();                              /* (--menu30: a new frame call? before anything of it goes out) */
     if (ff12_uin_pending()) ff12_uin_flush();      /* (--uinat: its queued items go first, in DMA order) */
     if (ff12_speedb_live) ff12_speedb_update(1);   /* (--gamespeed / --catchup: the game thread, every DMA start) */
@@ -1324,8 +1327,10 @@ FF12_HOT void ff12_gfx_vblank(uint64_t frame)
     if (!gs_mem) gs_init();
     if (frame != last_frame) vif_vblank(frame);
 }
+int ff12_nrec_vif(const void *rec, uint32_t nb, uint64_t frame);   /* (lane NREC, ff12_nchar.c) */
 FF12_HOT void ff12_cenv_do(const void *rec, uint32_t nb, uint64_t frame)
 {
+    if (nb == 16 && *(const uint32_t *)rec == 75u && ff12_nrec_vif(rec, nb, frame)) return;   /* (--nrec: a deferred record's place) */
     if (ff12_cchar3_rec(rec, nb, frame)) return;   /* (--cchar3: the builder's stored REF data) */
     if (!gs_mem) gs_init();
     if (frame != last_frame) vif_vblank(frame);
@@ -1588,7 +1593,7 @@ HLE_FN(ff12_c_envcull)
     FF12_COBS_GUEST(ff12_c_envcull, COBS_ENVCULL);
 }
 void GUEST_FN(ff12_c_charpass)(R5900Ctx *c);       /* 001a3d50 character pass (ctx) */
-HLE_FN(ff12_c_charpass) { PROD_SCOPE(PR_CPASS); FF12_COBS_GUEST(ff12_c_charpass, COBS_CHARPASS); }
+HLE_FN(ff12_c_charpass) { PROD_SCOPE(PR_CPASS); FF12_COBS_GUEST(ff12_c_charpass, COBS_CHARPASS); ff12_nrec_point(2); }
 /* 001a01d0 one render object (obj, a1, pass); --cchar3b: its kicks (the builder's and the one after it) compacted */
 void GUEST_FN(ff12_c_charobj)(R5900Ctx *c);
 int ff12_ncharx(void);
@@ -1602,6 +1607,7 @@ HLE_FN(ff12_c_charobj)
     FF12_COBS_GUEST(ff12_c_charobj, COBS_CHAROBJ);
     ff12_cchar3b_depth--;
     ff12_nchar_depth--;
+    ff12_nrec_point(1);
 }
 /* 0019e198 the character builder (obj, obj2, root, rec, bones, t1, pass); --cchar3 (ff12_cchar3.h): its static REF data
    (mesh chunks, texture images inside the objects' model containers) kept by the VIF1 side while it runs */
@@ -1869,6 +1875,7 @@ HLE_FN(ff12_c_caster)
         gt_st[1]++;
     }
     PROD_SCOPE(PR_CASTER); FF12_COBS_GUEST(ff12_c_caster, COBS_CASTER);
+    ff12_nrec_point(2);
 }
 void GUEST_FN(ff12_c_blur)(R5900Ctx *c);           /* 0037fa98 a light mask's blur + channel-shuffle sweep */
 HLE_FN(ff12_c_blur)

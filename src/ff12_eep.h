@@ -104,7 +104,10 @@ extern volatile uint8_t ff12_eep_sub;
 #define EEP_S_KICK_SHUF 63                         /* (lane NC) --shufhle's native sweep kick */
 #define EEP_S_KICK_UPALL 64                        /* (lane NC) --upall's chunk as records */
 #define EEP_S_KICK_ORIG 65                         /* (lane NC) the original kick (fn_00266b78, the DMA model: its own stages) */
-#define EEP_NSUB 66
+#define EEP_S_NCH_D868 66                          /* (lane NREC) --nchar: nb_d868 (the skin group's packets) inside the batches */
+#define EEP_S_NCH_DC40 67                          /* (lane NREC) --nchar: nb_dc40 (the material's packets) inside the batches */
+#define EEP_S_NCH_MTAG 68                          /* (lane NREC) --nchar: the batch's matrix tags (the q4 per bone matrix) */
+#define EEP_NSUB 69
 #define EEP_SUBC(x) __attribute__((cleanup(ff12_eep_sub_restore))) uint8_t eep_subc_prev_ = ff12_eep_sub; ff12_eep_sub = (x)
 static inline void ff12_eep_sub_restore(uint8_t *p) { ff12_eep_sub = *p; }
 #define EEP_SUB(x) uint8_t eep_sub_prev_ = ff12_eep_sub; ff12_eep_sub = (x)

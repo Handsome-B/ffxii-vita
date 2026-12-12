@@ -58,6 +58,7 @@
 #include "r5900_rt.h"
 #include "ff12_icount.h"
 #include "ff12_eep.h"
+#include "ff12_helper.h"
 
 int ff12_ncull_on = FF12_DEF_NCULL;                                 /* --ncull: 0 off, 1 native, 5 + box tests not on VU0; host: 2 / 6 check
                                                       1 / 5, 4 / 7 check + perturbed, 3 original counted */
@@ -97,6 +98,18 @@ int ff12_ncull_b3k_arg(const char *a, const char *v)
     else if (!strcmp(a, "--ngrp")) b5_ngrp = atoi(v);
     else if (!strcmp(a, "--ncdbg")) ff12_ncdbg = atoi(v);
     else if (!strcmp(a, "--nc")) ff12_nc = atoi(v);
+    else if (!strcmp(a, "--fvpar")) { extern int ff12_fvpar; ff12_fvpar = atoi(v); }
+    else if (!strcmp(a, "--hp")) ff12_hp_on = atoi(v);
+    else if (!strcmp(a, "--nrec")) { extern int ff12_nrec_opt; ff12_nrec_opt = atoi(v); }   /* (lane NREC, ff12_nchar.c) */
+    else if (!strcmp(a, "--nreckb")) { extern int ff12_nreckb; ff12_nreckb = atoi(v); }
+    else if (!strcmp(a, "--hpspin")) ff12_hp_spin = atoi(v);
+    else if (!strcmp(a, "--nrecjoin")) { extern int ff12_nrecjoin; ff12_nrecjoin = atoi(v); }
+    else if (!strcmp(a, "--nrecvb")) { extern int ff12_nrecvb; ff12_nrecvb = atoi(v); }
+    else if (!strcmp(a, "--nrecauto")) { extern int ff12_nrecauto; ff12_nrecauto = atoi(v); }
+    else if (!strcmp(a, "--nrechi")) { extern int ff12_nrechi; ff12_nrechi = atoi(v); }
+    else if (!strcmp(a, "--nreclo")) { extern int ff12_nreclo; ff12_nreclo = atoi(v); }
+    else if (!strcmp(a, "--hpprio")) { extern int ff12_hp_prio; ff12_hp_prio = (int)strtol(v, NULL, 0); }
+    else if (!strcmp(a, "--hpmask")) { extern int ff12_hp_mask; ff12_hp_mask = (int)strtol(v, NULL, 0); }
     else if (!strcmp(a, "--nislice")) { b5_nislice = atoi(v); if (b5_nislice < 1) b5_nislice = 1; if (b5_nislice > 65535) b5_nislice = 65535; }
     else return 0;
     return 1;
@@ -1934,6 +1947,87 @@ typedef struct { uint32_t wm, box; uint16_t ix, mat; uint8_t kind, pad[3]; } LRe
 static LRec *lr[2];
 static uint64_t st_lr_bad;
 static uint32_t lr_cap[2], lr_n[2];
+/* --fvpar N (lane GTHREAD 2026-12-11; default 0): the listed records' fv_vis verdicts computed before the group loop by
+   the game thread and the helper thread on an idle core (ff12_helper.h), 64 records a chunk. Serial first: the
+   materials' forms (fv_mat) and every listed node's once-a-call compare (sc_node_chk) - the only shared state fv_vis
+   writes. A chunk then writes only its own items' caches (fvb, fvh, sc entries: a function of the item's inputs) and
+   its verdict bytes; whatever needs shared state (an uncached material or node, a node first marked, the precise path,
+   a non-cacheable miss) is left (verdict 2) to fv_vis in the group loop, in order. 1: on. 2 (host check): the group
+   loop also runs fv_vis and counts differing verdicts (the serial verdict is used). */
+int ff12_fvpar;
+static uint8_t *fvp_v[2];
+static uint32_t fvp_cap[2], fvp_ok[2];
+static uint64_t st_fvp_par, st_fvp_def, st_fvp_bad, st_fvp_jobs, st_fvp_help;
+typedef struct { uint32_t mats; } FvpCtx;
+/* fv_vis without shared writes: 0 / 1 the verdict, 2 left to fv_vis */
+static int fv_vis_p(uint32_t ix, uint32_t mat, uint32_t wm, uint32_t box)
+{
+    if (mat >= fvm_cap || fvm[mat].call != om_call) return 2;
+    const FvMat *m = &fvm[mat];
+    const uint32_t nodes = sc_sig[3], nd = (wm - nodes) >> 6;
+    const int cacheable = ix < SC_N && ix < fvb_cap && wm >= nodes && !((wm - nodes) & 63) && nd < SC_NODES && box;
+    if (!cacheable || !(ff12_nvis & 1024) || !sc_ns || !sc_nmark[nd] || sc_ns[nd].call != sc_call) return 2;
+    FvBox *f = &fvb[ix];
+    float P[3], E[3];
+    if (f->gen == sc_ns[nd].gen && f->wm == wm) {
+        P[0] = f->p[0]; P[1] = f->p[1]; P[2] = f->p[2]; E[0] = f->e[0]; E[1] = f->e[1]; E[2] = f->e[2];
+    } else {
+        float H[9];                                /* (sc_get's work for a marked, compared node: no node writes) */
+        SphC *e = &sc[ix];
+        if (e->ok && e->wm == wm && e->box == box && e->node == nd && e->ngen == sc_ngen[nd]) {
+            memcpy(P, e->P, 12); memcpy(H, e->H, 36);
+        } else {
+            const uint8_t *wq = hptr(wm & ~15u, 64), *bq = hptr(box & ~15u, 32);
+            if (!wq || !bq || ne64(sc_ncopy[nd], wq)) return 2;
+            if (!obb_world(wq, bq, P, H)) return 2;
+            e->wm = wm; e->box = box; e->node = (uint16_t)nd; e->ngen = sc_ngen[nd]; memcpy(e->P, P, 12); memcpy(e->H, H, 36); e->ok = 1;
+            __atomic_add_fetch(&sc_made, 1, __ATOMIC_RELAXED);
+        }
+        for (int k = 0; k < 3; k++) E[k] = fabsf(H[k]) + fabsf(H[3 + k]) + fabsf(H[6 + k]);
+        memcpy(f->p, P, 12); memcpy(f->e, E, 12); f->wm = wm; f->gen = sc_ngen[nd];
+    }
+    uint8_t hd = 0, *hp = fvh && ix < fvb_cap ? &fvh[ix] : &hd;
+    const int t = ff12_fvs == 1 ? fv_test_s(m, P, E) : ff12_fvs == 0 ? fv_test(m, P, E) : fv_test_e(m, P, E, hp);
+    return t == 3 ? 0 : t == 0 ? 1 : 2;
+}
+static void fvp_chunk(void *ctx, uint32_t ch, int helper)
+{
+    (void)ctx; (void)helper;
+    for (int sl = 0; sl < 2; sl++) {               /* (chunk numbers run over list 0, then list 1) */
+        const uint32_t nc = fvp_ok[sl] ? (lr_n[sl] + 63u) >> 6 : 0;
+        if (ch >= nc) { ch -= nc; continue; }
+        const uint32_t k0 = ch << 6, k1 = k0 + 64u < lr_n[sl] ? k0 + 64u : lr_n[sl];
+        for (uint32_t k = k0; k < k1; k++) {
+            const LRec *q = &lr[sl][k];
+            if (k + 4u < k1) { const LRec *a = &lr[sl][k + 4]; if (a->ix < fvb_cap) __builtin_prefetch(&fvb[a->ix]); }
+            fvp_v[sl][k] = q->kind <= 4 ? (uint8_t)fv_vis_p(q->ix, q->mat, q->wm, q->box) : 1;
+        }
+        return;
+    }
+}
+/* before the group loop (nvis 256 flat path, nv_obj set, fv_begin done) */
+static void fvp_run(uint32_t mats)
+{
+    uint32_t nch = 0;
+    for (int sl = 0; sl < 2; sl++) {
+        fvp_ok[sl] = 0;
+        if (lr_n[sl] == ~0u || !lr[sl]) continue;
+        if (lr_n[sl] > fvp_cap[sl]) { free(fvp_v[sl]); fvp_cap[sl] = lr_n[sl] + 256; fvp_v[sl] = malloc(fvp_cap[sl]); if (!fvp_v[sl]) abort(); }
+        const uint32_t nodes = sc_sig[3];
+        for (uint32_t k = 0; k < lr_n[sl]; k++) {   /* (the shared state, in order: the forms, the nodes' compares) */
+            const LRec *q = &lr[sl][k];
+            if (q->kind > 4) continue;
+            if (q->mat < OM_N && (q->mat >= fvm_cap || fvm[q->mat].call != om_call)) (void)fv_mat(q->mat, mats);
+            const uint32_t nd = (q->wm - nodes) >> 6;
+            if (q->wm >= nodes && !((q->wm - nodes) & 63) && nd < SC_NODES) sc_node_chk(nd);
+        }
+        fvp_ok[sl] = 1;
+        nch += (lr_n[sl] + 63u) >> 6;
+    }
+    if (!nch) return;
+    st_fvp_jobs++;
+    st_fvp_help += ff12_hp_par(fvp_chunk, NULL, nch);
+}
 static LRec *lr_put(int sel, uint32_t pos)
 {
     if (pos >= lr_cap[sel]) {
@@ -2813,6 +2907,8 @@ static void ncull_run_(R5900Ctx *c)
                 nv_obj = obj; memcpy(nv_sel, rt_vu0_mem, 128);
                 if (ff12_nvis & 128) nc2_memo_begin();
                 if (ff12_nvis & 256) fv_begin((uint32_t)LW(obj + 296));
+                if ((ff12_nvis & 256) && ff12_fvpar) fvp_run(LW(obj + 344));   /* (--fvpar: the verdicts first) */
+                else fvp_ok[0] = fvp_ok[1] = 0;
                 if (ff12_nvis & 32) {              /* (the clusters: made again when 64+ new boxes were cached) */
                     cl_age++;
                     if (sc_made - cl_made >= 64 || (sc_made != cl_made && cl_age >= 240)) cl_build();
@@ -2896,7 +2992,14 @@ static void ncull_run_(R5900Ctx *c)
                             if ((int32_t)slot[si] != (int32_t)mat) slot[si] = (int16_t)mat;   /* lh against lhu, as the original */
                             int vk;
                             const int mc = (ff12_nvis & 128) ? nc2_memo(ix, mat, wm, box, -1) : -1;
-                            if (ff12_nvis & 256) { vk = kind <= 4 ? fv_vis(ix, mat, wm, box, mats) : 1;   /* (crowd4 above) */
+                            if (ff12_nvis & 256) {
+                                const uint32_t pk = lrp && fvp_ok[lsel] ? (uint32_t)((list - lbase) >> 1) + (uint32_t)k : ~0u;
+                                const int pv = pk < lr_n[lsel] ? fvp_v[lsel][pk] : 2;
+                                if (pv != 2) {
+                                    vk = pv; st_fvp_par++;
+                                    if (ff12_fvpar == 2 && kind <= 4 && fv_vis(ix, mat, wm, box, mats) != vk && st_fvp_bad++ < 20)
+                                        LOG("FVPAR f%llu: item %u parallel verdict %d differs\n", (unsigned long long)hle_frame, ix, vk);
+                                } else { vk = kind <= 4 ? fv_vis(ix, mat, wm, box, mats) : 1; st_fvp_def++; }   /* (crowd4 above) */
                                 if ((ff12_ncdbg & 1) && kind <= 4) nc_sink += (uint32_t)fv_vis(ix, mat, wm, box, mats); }   /* (--ncdbg 1) */
                             else if (mc >= 0) vk = !(mc & 2);
                             else {
@@ -3524,6 +3627,12 @@ void ff12_ncull_report(void)
             (unsigned long long)st_cov[1][1], (unsigned long long)st_cov[1][0], (unsigned long long)st_cov[0][1],
             (unsigned long long)st_cov[0][0], (unsigned long long)st_gl_lazy, (unsigned long long)st_h_use, (unsigned long long)st_h_bad, (unsigned long long)st_gl_early, (unsigned long long)st_vis_ex[0], (unsigned long long)st_vis_ex[1], clu_n, (unsigned long long)st_cl_build,
             (unsigned long long)st_cl_test, (unsigned long long)st_cl_item[0], (unsigned long long)st_cl_item[1], (unsigned long long)st_cl_item[2], (unsigned long long)st_cl_none, (unsigned long long)st_cl_stale);
+    if (ff12_fvpar) {
+        LOG("FVPAR (--fvpar %d): jobs %llu, verdicts from the parallel pass %llu, left to fv_vis %llu, differing (check) %llu "
+            "(must be 0); chunks on the helper %llu\n", ff12_fvpar, (unsigned long long)st_fvp_jobs, (unsigned long long)st_fvp_par,
+            (unsigned long long)st_fvp_def, (unsigned long long)st_fvp_bad, (unsigned long long)st_fvp_help);
+        ff12_hp_report();
+    }
     if (ff12_nvis & 64)
         LOG("NCULL2 (--nvis 64): item snapshots made %llu (records changed %llu, calls %llu); depth w memo hits %llu, made %llu; "
             "groups by geometry %llu, replayed %llu (ended early %llu)\n", (unsigned long long)st_ni_build,
