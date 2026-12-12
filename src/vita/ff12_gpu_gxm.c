@@ -56,32 +56,31 @@ int ff12_gscol = 1;   /* Vita default (lane GSCOL 2026-12-02: GS vertex colour +
 #else
 int ff12_gscol;
 #endif
-static SceGxmProgram *gxm_compile_seam(const char *src, int fragment, const char *what)
+/* the source as this back-end compiles it (--gscol's vertex colour, --seamcen's centroid inputs): a malloc'd copy, or
+   NULL when it is src unchanged */
+static char *seam_text(const char *src, int fragment)
 {
     static const char gc_from[] = "v_col = a_col * 255.0;", gc_to[] = "v_col = a_col * 255.0 + 1.0 / 32.0;";
     if (!fragment && ff12_gscol && strstr(src, gc_from)) {
         size_t n = strlen(src);
         char *a = malloc(n + 16 * (sizeof gc_to) + 1);
-        if (a) {
-            char *o = a;
-            const char *q = src, *p;
-            while ((p = strstr(q, gc_from))) {
-                memcpy(o, q, (size_t)(p - q)); o += p - q;
-                memcpy(o, gc_to, sizeof gc_to - 1); o += sizeof gc_to - 1;
-                q = p + sizeof gc_from - 1;
-            }
-            strcpy(o, q);
-            SceGxmProgram *r = hle_gxm_compile(a, 0, what);
-            free(a);
-            return r;
+        if (!a) return NULL;
+        char *o = a;
+        const char *q = src, *p;
+        while ((p = strstr(q, gc_from))) {
+            memcpy(o, q, (size_t)(p - q)); o += p - q;
+            memcpy(o, gc_to, sizeof gc_to - 1); o += sizeof gc_to - 1;
+            q = p + sizeof gc_from - 1;
         }
+        strcpy(o, q);
+        return a;
     }
     static const char *const from[2] = {"v_stq : TEXCOORD1", "v_col : TEXCOORD0"};
     static const char *const to[2] = {"v_stq : TEXCOORD1_CENTROID", "v_col : TEXCOORD0_CENTROID"};
-    if (!fragment || !(ff12_seamcen & 3)) return hle_gxm_compile(src, fragment, what);
+    if (!fragment || !(ff12_seamcen & 3)) return NULL;
     size_t n = strlen(src);
     char *a = malloc(n + 64), *b = malloc(n + 64);
-    if (!a || !b) { free(a); free(b); return hle_gxm_compile(src, fragment, what); }
+    if (!a || !b) { free(a); free(b); return NULL; }
     memcpy(a, src, n + 1);
     for (int k = 0; k < 2; k++) {
         if (!(ff12_seamcen & (1 << k))) continue;
@@ -92,11 +91,25 @@ static SceGxmProgram *gxm_compile_seam(const char *src, int fragment, const char
         n += tl - fl;
         char *t = a; a = b; b = t;
     }
-    SceGxmProgram *r = hle_gxm_compile(a, fragment, what);
-    free(a); free(b);
+    free(b);
+    return a;
+}
+static SceGxmProgram *gxm_compile_seam(const char *src, int fragment, const char *what)
+{
+    char *t = seam_text(src, fragment);
+    SceGxmProgram *r = hle_gxm_compile(t ? t : src, fragment, what);
+    free(t);
     return r;
 }
-#define hle_gxm_compile gxm_compile_seam           /* (every fragment program of this back-end, made over) */
+static SceGxmProgram *gxm_compile_seam_async(const char *src, int fragment, const char *what, int *pending)
+{
+    char *t = seam_text(src, fragment);
+    SceGxmProgram *r = hle_gxm_compile_async(t ? t : src, fragment, what, pending);
+    free(t);
+    return r;
+}
+#define hle_gxm_compile gxm_compile_seam           /* (every program of this back-end, made over) */
+#define hle_gxm_compile_async gxm_compile_seam_async
 
 /* ------------------------------------------------------------------ heaps */
 /* the buddy heap (ff12_buddy.h, shared with the host's simulation); texheap.twoend: --texheap2 (default 1) */
@@ -974,8 +987,23 @@ static int b2b_entry = FF12_DEF_BENTRY, b2b_prog = FF12_DEF_BPROG, b2b_uni = FF1
    --k2place 1 (Q4): kind-2 batches built in the back-end's batch room (switch in ff12_gpu.c; be_draw_batch2 here) */
 static int b4q_twtime = FF12_DEF_TWTIME, b4q_varmemo = FF12_DEF_VARMEMO, b4q_idxroom;   /* (Vita defaults since batch 4) */
 extern int ff12_pt_cur, ff12_ptdbg, ff12_ptlayer;   /* (batch 8 FX3, below) */
+extern int ff12_shcasync, ff12_shcwarm;            /* (lane SHADERS, below) */
 int ff12_b4q_arg(const char *a, const char *v)
 {
+    if (!strcmp(a, "--shcasync")) { ff12_shcasync = atoi(v); return 1; }   /* (lane SHADERS) */
+    if (!strcmp(a, "--shcwarm")) { ff12_shcwarm = atoi(v); return 1; }
+    /* --shcbg P,M,K[,N[,S]] (lane SHADERS): the background compile thread's priority, core mask, stack KB (0: kept); N 1 =
+       the background path ignores the caches (debug: every variant compiles there); S: its card writes (hle_gxm_bg_save) */
+    if (!strcmp(a, "--shcbg")) {
+        int p = 0, m = 0, k = 0, n = 0, sv = -1;
+        sscanf(v, "%i,%i,%i,%i,%i", &p, &m, &k, &n, &sv);
+        if (sv >= 0) hle_gxm_bg_save = sv;
+        if (p) hle_gxm_bg_prio = p;
+        if (m) hle_gxm_bg_mask = m;
+        if (k) hle_gxm_bg_stack_kb = k;
+        hle_gxm_bg_nocache = n;
+        return 1;
+    }
     if (!strcmp(a, "--twtime")) { b4q_twtime = atoi(v); return 1; }
     if (!strcmp(a, "--varmemo")) { b4q_varmemo = atoi(v); return 1; }
     if (!strcmp(a, "--idxroom")) { b4q_idxroom = atoi(v); return 1; }
@@ -1650,12 +1678,23 @@ static const Fs *uber_for(uint64_t v)
     if (v & V_ATL) return &fs_uber_atl;            /* (never V_GPAL: an atlas batch has no GPU CLUT entries) */
     return (v & V_GPAL) && fs_uber_gpal.id ? &fs_uber_gpal : &fs_uber;
 }
-typedef struct { uint64_t v; int state; Fs fs; } Var;   /* state 1 compiled, -1 failed */
+typedef struct { uint64_t v; int state; Fs fs; uint64_t polled; } Var;   /* state 1 compiled, -1 failed, 0 compiling (--shcasync; polled: the frame it was last asked) */
 static Var vars[512];
 static int nvars, nvar_fail;
 static unsigned sh_na;                             /* optional shaders NOT available at start-up (--loudfb) */
 FF12_FB(varfail, "shader: variant failed (uber shader)", nvar_fail)
 FF12_FB(shna, "shader: NOT available at start-up", sh_na)
+/* --shcasync N (lane SHADERS, default 1 on the Vita): a variant no cache holds is compiled on the core's background
+   thread (hle_gxm_compile_async) while its draws use the uber shader - the same fallback as a variant that failed
+   (exact for most state; DATE, --texfilt's filtering, --fog and the one-pass alpha test are lost or drawn in two passes
+   for those frames) - instead of stopping the game for the compile (~1.9 s a program on the device; 39 of them stalled a
+   soak 68 s, HITCH 12-11). The one-time checks (op_check, be_dof_ok, be_shuffle_ok) still compile in place. 0: in place */
+int ff12_shcasync = 1;
+int ff12_shcwarm;                                  /* --shcwarm N (lane SHADERS, a tool run): see shc_warm_all */
+static int fs_sync;                                /* (> 0: this call must not go to the background) */
+static int fs_pend_last;                           /* (fs_for_: the answer is the uber shader while a compile runs) */
+static uint64_t cnt_fs_bg[3];                      /* variants sent to the background, taken from it, draws meanwhile */
+FF12_FB(shcbg, "shader: draws on the uber shader while their variant compiles (background)", cnt_fs_bg[2])
 static const Fs *fs_for_(uint64_t v);
 static const Fs *fs_for(uint64_t v)
 {
@@ -1663,14 +1702,46 @@ static const Fs *fs_for(uint64_t v)
     if (!ff12_gpu_gxmcache || !ff12_gpu_fsvar) return fs_for_(v);
     unsigned h = (unsigned)((v * 0x9E3779B97F4A7C15ull) >> 56);
     if (fc[h].f && fc[h].v == v) return fc[h].f;
+    fs_pend_last = 0;
     const Fs *f = fs_for_(v);
+    if (fs_pend_last) return f;                    /* (not kept: asked again until the program is there) */
     fc[h].v = v; fc[h].f = f;
     return f;
+}
+static void var_ready(Var *x, SceGxmProgram *p)
+{
+    if (p) {
+        SceGxmShaderPatcherId id = hle_gxm_register(p);
+        if (id) { x->fs.id = id; fs_params(&x->fs, p); x->state = 1; }
+    }
+    if (x->state < 0 && (x->v & V_FOG)) cnt_fog_lost++;   /* (--fog: counted once per variant) */
+    if (x->state < 0 && nvar_fail++ < 4)
+        LOG("GPU: shader variant %09llx did not compile; the uber shader instead\n", (unsigned long long)x->v);
 }
 static const Fs *fs_for_(uint64_t v)
 {
     if (!ff12_gpu_fsvar) return uber_for(v);
-    for (int i = 0; i < nvars; i++) if (vars[i].v == v) return vars[i].state > 0 ? &vars[i].fs : uber_for(v);
+    static char src[16384];                        /* (--texfilt's 4 taps with --gpureint's lookup: ~5 KB) */
+    for (int i = 0; i < nvars; i++) {
+        if (vars[i].v != v) continue;
+        if (vars[i].state == 0) {                  /* (compiling in the background: asked again at most once a frame) */
+            if (vars[i].polled != hle_frame || fs_sync) {
+                vars[i].polled = hle_frame;
+                int pend = 0;
+                variant_src(src, v);
+                SceGxmProgram *p = fs_sync ? hle_gxm_compile(src, 1, "GS variant") : hle_gxm_compile_async(src, 1, "GS variant", &pend);
+                if (!pend) {
+                    vars[i].state = -1;
+                    var_ready(&vars[i], p);
+                    cnt_fs_bg[1]++;
+                    LOG("GPU: shader variant %09llx %s (background, %d variants)\n", (unsigned long long)v,
+                        vars[i].state > 0 ? "ready" : "failed", nvars);
+                }
+            }
+            if (vars[i].state == 0) { fs_pend_last = 1; cnt_fs_bg[2]++; return uber_for(v); }
+        }
+        return vars[i].state > 0 ? &vars[i].fs : uber_for(v);
+    }
     if (nvars == (int)(sizeof vars / sizeof vars[0])) {
         static unsigned full;
         if (full++ < 4 || (full & 4095) == 0)
@@ -1681,20 +1752,23 @@ static const Fs *fs_for_(uint64_t v)
     Var *x = &vars[nvars++];
     x->v = v;
     x->state = -1;
-    static char src[16384];                        /* (--texfilt's 4 taps with --gpureint's lookup: ~5 KB) */
+    x->polled = 0;
     variant_src(src, v);
     SceInt64 t0 = sceKernelGetProcessTimeWide();
-    SceGxmProgram *p = hle_gxm_compile(src, 1, "GS variant");
-    if (p) {
-        SceGxmShaderPatcherId id = hle_gxm_register(p);
-        if (id) { x->fs.id = id; fs_params(&x->fs, p); x->state = 1; }
+    int pend = 0;
+    SceGxmProgram *p = ff12_shcasync > 0 && !fs_sync ? hle_gxm_compile_async(src, 1, "GS variant", &pend)
+                                                     : hle_gxm_compile(src, 1, "GS variant");
+    if (pend) {
+        x->state = 0; x->polled = hle_frame;
+        cnt_fs_bg[0]++;
+        LOG("GPU: shader variant %09llx compiling in the background (%d variants)\n", (unsigned long long)v, nvars);
+        fs_pend_last = 1; cnt_fs_bg[2]++;
+        return uber_for(v);
     }
-    if (x->state < 0 && (v & V_FOG)) cnt_fog_lost++;   /* (--fog: counted once per variant) */
-    if (x->state < 0 && nvar_fail++ < 4)
-        LOG("GPU: shader variant %09llx did not compile; the uber shader instead\n", (unsigned long long)v);
-    if (nvars <= 64 || (nvars & 15) == 0)
-        LOG("GPU: shader variant %09llx %s in %llu ms (%d variants)\n", (unsigned long long)v, x->state > 0 ? "compiled" : "failed",
-            (unsigned long long)((sceKernelGetProcessTimeWide() - t0) / 1000), nvars);
+    var_ready(x, p);
+    /* (every variant logged: the list a warm-up and the host's key census read) */
+    LOG("GPU: shader variant %09llx %s in %llu ms (%d variants)\n", (unsigned long long)v, x->state > 0 ? "compiled" : "failed",
+        (unsigned long long)((sceKernelGetProcessTimeWide() - t0) / 1000), nvars);
     return x->state > 0 ? &x->fs : uber_for(v);
 }
 
@@ -2071,6 +2145,48 @@ static void char_prog(const char *src, int k, const char *what)
     if (!all) return;
     vsc_progs[k] = pg;
     vprog_cs[k] = vp;
+}
+
+/* --shcwarm N (lane SHADERS, a one-off tool run, never a player's): the program sources a host census gathered (the
+   gxmhost harness: tools/gxmhost, work/shaders) compiled into the card's shader cache at start-up, each one the cache
+   does not hold yet - then harvested from the Vita into the shipped pack (work/vita/shc_harvest.py). The sources are
+   linked in only by a warm build (ff12_shcwarm_z: zlib, records of a letter, text and NUL: 'f' | 'v' + a program's
+   source exactly as the back-end compiles it, or 'k' + a GS variant key in hex - its source made here by variant_src, so
+   keys from any build's logs give this build's programs); without it --shcwarm says so and does nothing */
+extern const unsigned char ff12_shcwarm_z[] __attribute__((weak));
+extern const unsigned int ff12_shcwarm_zn __attribute__((weak)), ff12_shcwarm_n __attribute__((weak));
+#include <zlib.h>
+static void shc_warm_all(void)
+{
+    if (!ff12_shcwarm_z || !&ff12_shcwarm_zn || !&ff12_shcwarm_n) { LOG("SHCWARM: no warm list in this build\n"); return; }
+    uLongf n = ff12_shcwarm_n;
+    unsigned char *b = malloc(n + 1);
+    if (!b || uncompress(b, &n, ff12_shcwarm_z, ff12_shcwarm_zn) != Z_OK) { LOG("SHCWARM: the list did not unpack\n"); free(b); return; }
+    b[n] = 0;
+    unsigned tot = 0, made = 0, had = 0, bad = 0;
+    for (size_t i = 0; i < n; i += strlen((char *)b + i) + 1) tot += b[i] == 'f' || b[i] == 'v' || b[i] == 'k';
+    static char vs[16384];
+    SceInt64 t0 = sceKernelGetProcessTimeWide();
+    LOG("SHCWARM: %u programs to check\n", tot);
+    unsigned k = 0;
+    for (size_t i = 0; i < n; i += strlen((char *)b + i) + 1) {
+        int r;
+        if (b[i] == 'k') {                         /* (a variant key: this build's source for it, as fs_for_ makes it) */
+            variant_src(vs, strtoull((const char *)b + i + 1, NULL, 16));
+            char *t = seam_text(vs, 1);
+            r = hle_gxm_warm(t ? t : vs, 1, "warm variant");
+            free(t);
+        } else if (b[i] == 'f' || b[i] == 'v') r = hle_gxm_warm((const char *)b + i + 1, b[i] == 'f', "warm");
+        else continue;
+        made += r > 0; had += r == 0; bad += r < 0;
+        sceKernelPowerTick(SCE_KERNEL_POWER_TICK_DEFAULT);
+        if (++k % 20 == 0 || k == tot)
+            LOG("SHCWARM: %u / %u: compiled %u, cached already %u, failed %u (%llu s)\n", k, tot, made, had, bad,
+                (unsigned long long)((sceKernelGetProcessTimeWide() - t0) / 1000000));
+    }
+    free(b);
+    LOG("SHCWARM: done: %u programs, compiled %u, cached already %u, failed %u\n", tot, made, had, bad);
+    hle_plat_log_flush();
 }
 
 int be_init(void)
@@ -2564,6 +2680,7 @@ int be_init(void)
         vo_cpal[k] = (int16_t)uf_off_arr(vsc_progs[k], pcpal[k], 16 * (k ? CC_SMALLMAT : BE_CHAR_MAXMAT));
         vfast[k ? 7 : 5] &= vo_cpal[k] >= 0;
     }
+    if (ff12_shcwarm > 0) shc_warm_all();
     LOG("GPU: --gxmcache %d: direct uniform writes: GS %d, mode 1 %d, mode 2 %d, characters %d, uber fragment %d\n",
         ff12_gpu_gxmcache, vfast[0], vfast[1], vfast[2], vfast[5] + vfast[7], fs_uber.fast);
 
@@ -4704,7 +4821,7 @@ int be_onepass_ok(int pass2, int zwrite, int cmask)
 static void op_check(void)
 {
     uint64_t v = V_ATE | V_ATST(6u) | V_OP(1) | V_CM(15u) | V_BL | V_BS((uint64_t)BF_SRC_ALPHA) | V_BD((uint64_t)BF_INV_SRC_ALPHA);
-    op_ok = fs_for(v) != &fs_uber;
+    fs_sync++; op_ok = fs_for(v) != &fs_uber; fs_sync--;
     LOG("GPU: --onepass %d: the fragment program reading the target %s\n", ff12_gpu_onepass,
         op_ok ? "compiled (one-pass alpha test on)" : "did NOT compile (two passes)");
     if (!op_ok) ff12_gpu_onepass = 0;
@@ -7950,7 +8067,9 @@ int be_dof_ok(void)                                /* --dofrt 2: both depth of f
 {
     static int ok = -1;
     if (ok < 0) {
+        fs_sync++;
         ok = ff12_gpu_fsvar && !is_uber(fs_for(V_DOF(1))) && !is_uber(fs_for(V_DOF(2)));
+        fs_sync--;
         sh_na += !(ok);
         LOG("GPU: depth of field shaders (--dofrt 2) %s\n", ok ? "ready" : "NOT available (--dofrt 1's drawing instead)");
     }
@@ -7963,7 +8082,9 @@ int be_shuffle_ok(void)
         BeDraw d;
         memset(&d, 0, sizeof d);
         d.shuf = 1;
+        fs_sync++;
         ok = ff12_gpu_fsvar && fs_for(variant_of(&d, d.atest, 3, 0)) != &fs_uber;
+        fs_sync--;
         sh_na += !(ok);
         LOG("GPU: the channel shuffle in place %s\n", ok ? "on (a fragment program reading the target)" :
                                                      "NOT available (a snapshot of the target instead)");
