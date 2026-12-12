@@ -496,6 +496,7 @@ static void slist_hook(R5900Ctx *c)
 void GUEST_FN(ff12_uin_sbeg)(R5900Ctx *c);
 void GUEST_FN(ff12_uin_spr)(R5900Ctx *c);
 void GUEST_FN(ff12_uin_send)(R5900Ctx *c);
+void GUEST_FN(ff12_uin_spr1)(R5900Ctx *c);
 void GUEST_FN(ff12_uin_direct)(R5900Ctx *c);
 /* --uinat bit 8 (256, lane BOARD 2026-12-10): the leaves called straight from guest code - not from a sprite list made
    here - made native too: fn_0032cd68 / fn_0032d430 / fn_0032cea8 as beg_native / spr_native / end_native, the batch
@@ -506,15 +507,24 @@ void GUEST_FN(ff12_uin_direct)(R5900Ctx *c);
    0x004a7ba0, fn_0032cea8 / fn_0032b308 advance it) and the D_STAT wait. Left to the originals (counted): the module not
    active ([0x004b72c4] = 0: fn_0032cd68 opens nothing), a batch already open, a sprite or close for another context.
    Host check FF12_UINAT_CHECK=1: the originals run, each such batch is captured beside them and its expansion compared
-   with the a10 XGKICK (as the sprite lists' check). */
-static struct { int open; u32 ctx; } DL;           /* (bit 8) a directly called batch is open (native, or captured) */
-static uint64_t dl_st[7];                          /* (bit 8) batches, sprites, left: module inactive, left: nested / other context; check: kicks, bad, missing */
+   with the a10 XGKICK (as the sprite lists' check).
+   FIX1211 (2026-12-11): fn_0032cfc0 (one sprite, one colour at state + 0x90; fn_0033b760's gauge slices, called from
+   the gauges fn_0033c648 / fn_0033ca68 between their own fn_0032cd68 / fn_0032cea8 - the boss / target HP bars) is the
+   batch's fourth leaf: native here too (spr_native with the colour at state + 144, cstep 0, as gauge_native's emit2).
+   Without it the original wrote its sprite through the context's cursor, which a native open never sets (a stack
+   context's stale word): the gauge's fill lost (white back, no red) and a write to wherever the stale word pointed
+   (an unaligned one: the Vita's data abort in play 2026-12-11). Guard: the cursor word (ctx + 8) is read at the
+   native open and compared at the close; a change means some other guest code wrote into the unopened packet
+   (counted, loud, logged with the frame). */
+static struct { int open; u32 ctx, cur; } DL;      /* (bit 8) a directly called batch is open (native, or captured); cur: [ctx + 8] at the open */
+static uint64_t dl_st[9];                          /* (bit 8) batches, sprites, left: module inactive, left: nested / other context; check: kicks, bad, missing; 7 one-colour sprites, 8 cursor written behind a native batch */
 FF12_FB(uin_dlleft, "uinat: direct leaf left to the original", dl_st[3])
+FF12_FB(uin_dlcur, "uinat: guest wrote into a native direct batch's packet", dl_st[8])
 HLE_FN(ff12_uin_sbeg)
 {
     if ((ff12_uinat() & 256) && !B.open && !DL.open && !chk_lv && !chk_pred) {
         if (!gw(0x004b72c4u)) { dl_st[2]++; GUEST_FN(ff12_uin_sbeg)(c); return; }
-        DL.open = 1; DL.ctx = (u32)c->r[4].d[0];
+        DL.open = 1; DL.ctx = (u32)c->r[4].d[0]; DL.cur = gw(DL.ctx + 8);
         beg_native((u32)c->r[5].d[0], (u32)c->r[6].d[0]);
         if (!un_check) return;
     } else if ((ff12_uinat() & 256) && !chk_lv && !chk_pred) dl_st[3]++;
@@ -538,12 +548,38 @@ HLE_FN(ff12_uin_spr)
     }
     GUEST_FN(ff12_uin_spr)(c);
 }
+/* fn_0032cfc0(ctx, state, tex, rect, x, y, w, h; flags at sp + 0): as fn_0032d430 with one colour (state + 0x90) */
+HLE_FN(ff12_uin_spr1)
+{
+    if (DL.open) {
+        if ((u32)c->r[4].d[0] != DL.ctx || B.h.n >= UB_MAX) {
+            dl_st[3]++;
+            if (un_check) DL.open = 0;
+            else { const u32 st = B.state; end_native(st); beg_native(st, B.h.prim == 0x15cu); }
+        }
+        if (DL.open) {
+            const u32 st = (u32)c->r[5].d[0], rect = (u32)c->r[7].d[0];
+            spr_native(st, (u32)c->r[6].d[0], st + 144u, 0, shv(rect), shv(rect + 2), shv(rect + 4), shv(rect + 6),
+                       (int32_t)c->r[8].d[0], (int32_t)c->r[9].d[0], (int32_t)c->r[10].d[0], (int32_t)c->r[11].d[0],
+                       gw((u32)c->r[29].d[0]));
+            dl_st[7]++;
+            if (!un_check) return;
+        }
+    }
+    GUEST_FN(ff12_uin_spr1)(c);
+}
 HLE_FN(ff12_uin_send)
 {
     U5T(U5T_SEND);
     if (DL.open) {
         DL.open = 0;
         if ((u32)c->r[4].d[0] != DL.ctx) dl_st[3]++;
+        if (!un_check && gw(DL.ctx + 8) != DL.cur) {
+            dl_st[8]++;
+            static int said;
+            if (said++ < 8) LOG("UINAT f%llu: guest code wrote into native direct batch ctx %08x (cursor %08x -> %08x)\n",
+                                (unsigned long long)hle_frame, DL.ctx, DL.cur, gw(DL.ctx + 8));
+        }
         dl_st[0]++; dl_st[1] += B.h.n;
         if (!un_check) { end_native((u32)c->r[5].d[0]); return; }
 #ifndef HLE_VITA
@@ -1551,9 +1587,10 @@ void ff12_uinat_report(void)
         (unsigned long long)un_st[8], (unsigned long long)un_st[9], (unsigned long long)un_st[10], (unsigned long long)un_st[11],
         (unsigned long long)un_st[12], (unsigned long long)un_st[13]);
     if (un_mode & 256)
-        LOG("UINAT f%llu: bit 8 direct leaves: batches %llu (sprites %llu); left to the original: module inactive %llu, nested / other context %llu; check: kicks %llu, bad %llu, missing %llu\n",
+        LOG("UINAT f%llu: bit 8 direct leaves: batches %llu (sprites %llu); left to the original: module inactive %llu, nested / other context %llu; check: kicks %llu, bad %llu, missing %llu; one-colour sprites %llu, packet written behind %llu\n",
             (unsigned long long)hle_frame, (unsigned long long)dl_st[0], (unsigned long long)dl_st[1], (unsigned long long)dl_st[2],
-            (unsigned long long)dl_st[3], (unsigned long long)dl_st[4], (unsigned long long)dl_st[5], (unsigned long long)dl_st[6]);
+            (unsigned long long)dl_st[3], (unsigned long long)dl_st[4], (unsigned long long)dl_st[5], (unsigned long long)dl_st[6],
+            (unsigned long long)dl_st[7], (unsigned long long)dl_st[8]);
 #ifndef HLE_VITA
     LOG("UINAT f%llu: host CPU ms: node walk %.1f (sprite lists inside it %.1f)\n", (unsigned long long)hle_frame, un_t[0] / 1e6, un_t[1] / 1e6);
     memset(un_t, 0, sizeof un_t);

@@ -164,6 +164,7 @@ HOOK(002c9a80, ff12_fx_draw)                        /* an effect's draw: --uicac
 /* ---- uinat (work/uinat/UINAT.md): the 2D module's draw leaves (src/ff12_uinat.c); pass-throughs with --uinat 0 */
 HOOK(0032cd68, ff12_uin_sbeg)                       /* sprite batch begin (ctx, state, strip): header, VU1 entry a10 */
 HOOK(0032d430, ff12_uin_spr)                        /* one sprite (ctx, state, tex, colours, rect, x, y, w; h, flags) */
+HOOK(0032cfc0, ff12_uin_spr1)                       /* one sprite, one colour at state+0x90 (ctx, state, tex, rect, x, y, w, h; flags) */
 HOOK(0032cea8, ff12_uin_send)                       /* sprite batch end (ctx, state): TEST / ALPHA, MSCAL a10, kick */
 HOOK(00328b10, ff12_uin_direct)                     /* a DIRECT A+D chunk kicked (ctx, gif tag?): the 2D scissors */
 HOOK(00330f48, ff12_uin_slist)                      /* a node's sprite list (list, state) */
