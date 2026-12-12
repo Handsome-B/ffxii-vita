@@ -10251,6 +10251,10 @@ static void flush_body(void)
 #endif
         b2c.ev = ff12_gs_ev; b2c.key = *k; b2c.d = d; b2c.r = r;
         b2c.d.atest[0] = e_at0; b2c.d.pass2 = e_p2; b2c.d.onepass = e_op; b2c.d.scin = 0;   /* (env_proofs again there) */
+        b2c.d.nevm = 0;                            /* (--cutz: this batch's never-passing runs are not the next one's. The fast
+                                                      flush proves an env batch again, but a batch of another kind under the
+                                                      same key (kind 1, the plain native path) kept them: the back-end skipped
+                                                      its whole first pass - env pieces vanishing by camera angle, lane MARK1) */
         b2c.eta[0] = eta0; b2c.eta[1] = eta1;
         memcpy(b2c.tfr, b2_tfr, sizeof b2c.tfr);
         if (nkind == 4 && charrec_on() && b4m_k4slot > 0) {   /* --k4slot: the same, b2c itself checked and copied once into its slot */
