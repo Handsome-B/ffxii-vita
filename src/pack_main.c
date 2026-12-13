@@ -1133,6 +1133,16 @@ void ff12_frame_block(uint64_t prev, uint64_t frame)
     }
 #endif
     GS_UI_SETTLE();                                /* (--uinative: owed CLUT loads done before the vblank's work) */
+#ifndef HLE_VITA
+    {   /* host check FF12_M30GSH=f0:f1 (--m30gs): the GS state at each vblank in that window, after its settle */
+        static long long h0 = -2, h1;
+        if (h0 == -2) { const char *e = getenv("FF12_M30GSH"); h0 = e ? atoll(e) : -1; h1 = e && strchr(e, ':') ? atoll(strchr(e, ':') + 1) : 0; }
+        if (h0 >= 0 && (long long)frame >= h0 && (long long)frame < h1) {
+            extern uint64_t gs_m30_statehash(void); extern volatile int ff12_m30_gs;
+            LOG("M30GSH f%llu gsdrop %d gs %016llx\n", (unsigned long long)frame, ff12_m30_gs, (unsigned long long)gs_m30_statehash());
+        }
+    }
+#endif
     ff12_gs_ev++;                                  /* (B2: GS-side work) */
     { void ff12_gpu_mov_vblank(void); ff12_gpu_mov_vblank(); }   /* (--fmv: the movie picture's uploads) */
     { void ff12_shufhle_tick(void); ff12_shufhle_tick(); }   /* (--shufhle: its counters, host RAM hashes) */
@@ -2204,6 +2214,12 @@ void ff12_m30_report(void)
     if (ff12_menu30 <= 0) return;
     LOG("MENU30: %u frame calls, %u in menu states (%u runs), %u undrawn, %u presents made here, %u GS stores while undrawn, %u back-end draws while undrawn (host), %u menu runs drawn from a store on\n",
         ff12_m30_st[4], ff12_m30_st[0], ff12_m30_st[5], ff12_m30_st[1], ff12_m30_st[2], ff12_m30_st[3], ff12_m30_st[6], ff12_m30_st[7]);
+    extern int ff12_m30gs; extern uint64_t ff12_m30gs_st[8];
+    LOG("M30GS: --m30gs %d: undrawn native UI sprites taken as state only %llu, other runs (UIP_RUN, ui_verts) %llu (%llu vertices); records UIS %llu "
+        "(undrawn %llu), UIP %llu (undrawn %llu), UIP runs %llu\n", ff12_m30gs,
+        (unsigned long long)ff12_m30gs_st[0], (unsigned long long)ff12_m30gs_st[1], (unsigned long long)ff12_m30gs_st[2],
+        (unsigned long long)ff12_m30gs_st[3], (unsigned long long)ff12_m30gs_st[6], (unsigned long long)ff12_m30gs_st[4],
+        (unsigned long long)ff12_m30gs_st[7], (unsigned long long)ff12_m30gs_st[5]);
 }
 void hle_pack_pace(uint64_t vtime)                 /* (core idle points: every guest thread waits) */
 {
@@ -2730,6 +2746,7 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     if (!strcmp(argv[*i], "--pstl") && *i + 1 < argc) { const char *v = argv[++*i]; ff12_pstl_f0 = atoi(v); const char *c = strchr(v, ':'); if (c) ff12_pstl_n = atoi(c + 1); LOG("PSTL: --pstl from f%d, %d presents\n", ff12_pstl_f0, ff12_pstl_n); return 1; }
     if (!strcmp(argv[*i], "--psrh") && *i + 1 < argc) { const char *v = argv[++*i]; ff12_psrh_n = 0; while (v && *v && ff12_psrh_n < 8) { ff12_psrh_at[ff12_psrh_n++] = atoll(v); v = strchr(v, ','); if (v) v++; } return 1; }
     if (!strcmp(argv[*i], "--menu30") && *i + 1 < argc) { extern int ff12_menu30; ff12_menu30 = atoi(argv[++*i]); return 1; }
+    if (!strcmp(argv[*i], "--m30gs") && *i + 1 < argc) { extern int ff12_m30gs; ff12_m30gs = atoi(argv[++*i]); return 1; }   /* (ff12_gs.c) */
     if (!strcmp(argv[*i], "--pskip") && *i + 1 < argc) { ff12_pskip = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--gqahead") && *i + 1 < argc) { ff12_gq_ahead = atoi(argv[++*i]); if (ff12_gq_ahead < 1) ff12_gq_ahead = 1; if (ff12_gq_ahead > 4) ff12_gq_ahead = 4; LOG("GQ: --gqahead %d: presents the game may queue before it waits\n", ff12_gq_ahead); return 1; }
     if (!strcmp(argv[*i], "--vif1fast") && *i + 1 < argc) { ff12_vif1fast = atoi(argv[++*i]); return 1; }

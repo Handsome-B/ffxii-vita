@@ -128,12 +128,14 @@ extern const char *hle_vita_thr_name[16] __attribute__((weak));
 static volatile uint32_t rs_pre[17];                /* GS ready samples: the noted thread [i] running on core 2 (16: none of them) */
 static uint32_t rs_gw_ty[GST_W]; static const char *rs_gw_nm[GST_W]; static volatile int rs_gw_k;
 static volatile uint32_t rs_gp[PR_N + 1][RTK], rs_gs[RTK][GZ_MAX], rs_bt[BT_NCLS][BT_N + 2], rs_v1[RTK], rs_v1z[RTK][4], rs_game[4][3], rs_n, rs_doz[GZ_MAX];
+static volatile uint32_t rs_m30[RTK][GZ_MAX];       /* (M30GS) samples while the GS side works on an undrawn menu call */
 static uint64_t rs_run0[6], rs_sc0;
 extern uint64_t ff12_gxm_nscenes(void);
 static void rt_sample(void)
 {
     unsigned k = ff12_rt_gs_kind & (RTK - 1), z = (unsigned)ff12_gz_cur() & (GZ_MAX - 1);
     rs_gs[k][z]++;
+    { extern volatile int ff12_m30_gs; if (ff12_m30_gs) rs_m30[k][z]++; }   /* (M30GS: --menu30's undrawn calls' GS work) */
     if (ff12_rtprof >= 2) {                        /* (P1: one thread-info call per sample) */
         unsigned st, wt, in, tp; const char *wn; int cpu;
         if (ff12_gfxq_gsstate(&st, &wt, &wn, &cpu, &in, &tp)) {
@@ -174,7 +176,7 @@ static void rt_sample(void)
 }
 static void rt_open(void)
 {
-    memset((void *)rs_gs, 0, sizeof rs_gs); memset((void *)rs_gp, 0, sizeof rs_gp); memset((void *)rs_bt, 0, sizeof rs_bt); memset((void *)rs_doz, 0, sizeof rs_doz); memset((void *)rs_v1, 0, sizeof rs_v1);
+    memset((void *)rs_gs, 0, sizeof rs_gs); memset((void *)rs_m30, 0, sizeof rs_m30); memset((void *)rs_gp, 0, sizeof rs_gp); memset((void *)rs_bt, 0, sizeof rs_bt); memset((void *)rs_doz, 0, sizeof rs_doz); memset((void *)rs_v1, 0, sizeof rs_v1);
     memset((void *)rs_gst, 0, sizeof rs_gst); memset((void *)rs_gst_cpu, 0, sizeof rs_gst_cpu);
     memset((void *)rs_gx, 0, sizeof rs_gx); memset((void *)rs_gl, 0, sizeof rs_gl); rs_gi = rs_gt = rs_rl = 0; rs_pi = ~0u; memset((void *)rs_pre, 0, sizeof rs_pre);
     memset((void *)rs_gw_n, 0, sizeof rs_gw_n); rs_gw_k = 0;
@@ -308,6 +310,27 @@ static void rt_report(long long from, long long n, uint64_t wall_ns)
                           rs_gs[bk][bz] * ms_v);
         }
         LOG("%s\n", line);
+    }
+    {   /* (M30GS) the undrawn menu calls' share: by kind, then the top kind x zone cells */
+        uint64_t t = 0, kt[RTK] = {0};
+        for (int k = 0; k < RTK; k++) for (int z = 0; z < GZ_MAX; z++) { kt[k] += rs_m30[k][z]; t += rs_m30[k][z]; }
+        if (t) {
+            o = snprintf(line, sizeof line, "RTPROF f%lld GS while undrawn (--menu30) %.2f ms/vblank by kind:", from, t * ms_v);
+            for (int k = 0; k < RTK; k++) if (kt[k] * 1000 >= N) o += snprintf(line + o, sizeof line - (size_t)o, " %s %.2f;", ff12_rt_kind_name(k), kt[k] * ms_v);
+            LOG("%s\n", line);
+            static uint8_t dc[RTK][GZ_MAX];
+            memset(dc, 0, sizeof dc);
+            o = snprintf(line, sizeof line, "RTPROF f%lld GS while undrawn kind x zone (ms/vblank):", from);
+            for (int r = 0; r < 30 && o < (int)sizeof line - 90; r++) {
+                int bk = -1, bz = -1;
+                for (int k = 0; k < RTK; k++) for (int z = 0; z < GZ_MAX; z++)
+                    if (!dc[k][z] && rs_m30[k][z] && (bk < 0 || rs_m30[k][z] > rs_m30[bk][bz])) bk = k, bz = z;
+                if (bk < 0 || rs_m30[bk][bz] * 1000 < N) break;
+                dc[bk][bz] = 1;
+                o += snprintf(line + o, sizeof line - (size_t)o, " %s/%s %.2f;", ff12_rt_kind_name(bk), ff12_gz_name(bz), rs_m30[bk][bz] * ms_v);
+            }
+            LOG("%s\n", line);
+        }
     }
     static const char *const cn[BT_NCLS] = {"gs", "hud", "char", "nat", "gs/b2", "hud/b2", "char/b2", "nat/b2"};
     for (int c = 0; c < BT_NCLS; c++) {

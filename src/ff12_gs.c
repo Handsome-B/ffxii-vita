@@ -6306,6 +6306,72 @@ static int ui_on(void)
     return ff12_uinative > 0 && ff12_gpu_on;
 }
 static void path1_walk(const uint8_t *vu1mem, uint32_t qw);
+/* --m30gs N (lane M30GS, host FF12_M30GS; ff12_defaults.h): in --menu30's undrawn calls (ff12_m30_gs: every GS draw is
+   dropped at ff12_gpu_tris' entry, ff12_gsp_skipped) the native UI records' triangle runs (gs_uis_rec's sprites, gs_uip_rec's
+   UIP_RUN, ui_verts' runs: UIP_RAW items and the sprites not of the record's run shape) leave only the state
+   gs_native_tris leaves: the vertex queue (vq / vn) and the counters - no GsVertex array, no
+   draw call. The register writes (TEST / ALPHA / TEX0 with its CLUT load / TEX1 / PRIM / CLAMP ...) and the registers the
+   run leaves are done as before. Bit 1: that; bit 2: also no palette lookup for the run (ui_pal / ui_pal_done): owed CLUT
+   loads stay owed - they are settled by the next run that reads them, the next load that cannot be owed or the next
+   other GS-side work (GS_UI_SETTLE), and owed loads in sequence end as the loads done in sequence (the --uinative rule);
+   the atlas row lookups / notes of a run that draws nothing are not made. Host check: FF12_M30GSH=f0:f1 logs a hash of
+   the GS registers, the CLUT buffer, CBP0 and the vertex queue at each vblank (after its settle) - compare 0 vs N. */
+int ff12_m30gs = -1;
+uint64_t ff12_m30gs_st[8];                         /* sprites, other runs taken by the state-only path, their vertices; (census)
+                                                      UIS records, UIP records, UIP runs, undrawn UIS records, undrawn UIP records */
+static inline int m30gs_on(void)
+{
+    if (__builtin_expect(ff12_m30gs < 0, 0)) { const char *e = getenv("FF12_M30GS"); ff12_m30gs = e ? atoi(e) : FF12_DEF_M30GS; }
+    return ff12_m30_gs && ff12_m30gs > 0 && !dl_on();
+}
+#ifndef HLE_VITA
+/* (host check FF12_M30GSH) the GS state an undrawn call's records leave: registers, CLUT buffer, CBP0, vertex queue */
+uint64_t gs_m30_statehash(void)
+{
+    uint64_t h = 1469598103934665603ull;
+#define M30H(p, n) do { const uint8_t *b_ = (const uint8_t *)(p); for (size_t i_ = 0; i_ < (size_t)(n); i_++) h = (h ^ b_[i_]) * 1099511628211ull; } while (0)
+    M30H(&gs_regs, sizeof gs_regs); M30H(gs_clut, sizeof gs_clut); M30H(gs_clut16, sizeof gs_clut16);
+    M30H(&clut_tex0_cbp, sizeof clut_tex0_cbp); M30H(&vn, sizeof vn); M30H(&gs_xyz_cur, sizeof gs_xyz_cur); M30H(&gs_z_cur, sizeof gs_z_cur);
+    for (int i = 0; i < vn && i < 4; i++) {        /* (field by field: GsVertex has padding) */
+        const GsVertex *v = &vq[i];
+        M30H(&v->x, 4); M30H(&v->y, 4); M30H(&v->z, 4); M30H(&v->r, 4); M30H(&v->s, 12); M30H(&v->u, 4); M30H(&v->f, 1);
+    }
+#undef M30H
+    return h;
+}
+#endif
+static inline void uis_gv(GsVertex *o, const GsUisV *x, uint32_t s0, uint32_t t0, uint32_t qr, int32_t ox, int32_t oy)
+{
+    memcpy(&o->s, &s0, 4);
+    memcpy(&o->t, &t0, 4);
+    memcpy(&o->q, &qr, 4);
+    o->r = (uint8_t)x->rgba; o->g = (uint8_t)(x->rgba >> 8); o->b = (uint8_t)(x->rgba >> 16); o->a = (uint8_t)(x->rgba >> 24);
+    o->u = (uint16_t)(x->uv & 0x3FFF); o->v = (uint16_t)((x->uv >> 16) & 0x3FFF);
+    o->f = (uint8_t)(x->zf >> 24);
+    o->x = (int32_t)(x->xy & 0xFFFF) - ox;
+    o->y = (int32_t)(x->xy >> 16) - oy;
+    o->z = x->zf & 0xFFFFFF;
+}
+/* gs_native_tris' vertex queue after a run of nv vertices of type `type` whose first / second-last / last vertices are
+   v0 / va / vb (v0 read only for a fan of >= 3; va only for nv >= 2); the caller writes the registers as the run leaves them */
+static inline void m30_queue(uint32_t type, int nv, const GsVertex *v0, const GsVertex *va, const GsVertex *vb)
+{
+    vn = 0;
+    if (nv <= 0) return;
+    if (type == 3) {
+        vn = nv % 3;
+        if (vn == 1) vq[0] = *vb;
+        else if (vn == 2) { vq[0] = *va; vq[1] = *vb; }
+    } else if (nv < 3) {
+        vn = nv;
+        if (nv == 1) vq[0] = *vb;
+        else { vq[0] = *va; vq[1] = *vb; }
+    } else {
+        vq[0] = type == 5 ? *v0 : *va;
+        vq[1] = *vb;
+        vn = 2;
+    }
+}
 /* the vertex registers of a PACKED tag (rl[0..nr): 1 RGBAQ, 2 ST, 3 UV, 4 XYZF2, 5 XYZ2), nloop loops from quadword
    b: a triangle run as gif_fast_any draws it (PRE, or no vertex queued), else vertex by vertex as gif_qword; the
    palette first (ui_pal). The registers end as the general walk leaves them */
@@ -6316,13 +6382,71 @@ static void ui_verts(const uint8_t *mem, uint32_t b, uint32_t nloop, uint32_t nr
     int ctxt = (gs_regs.prmodecont & 1) ? (int)((prim >> 9) & 1) : (int)((gs_regs.prmode >> 9) & 1);
     uint32_t attr = (gs_regs.prmodecont & 1) ? (uint32_t)prim : (((uint32_t)gs_regs.prmode & ~7u) | type);
     uint64_t note;
-    { GZQ_SCOPE(uk_pal); ui_pal(attr, ctxt, &note); }   /* (P2: the owed CLUT loads) */
-    GZQ_SCOPE(uk_vx);                               /* (P2: the vertices; the draw nests as uk_gsdraw) */
     static int norun = -1;                         /* (debug: FF12_UI_NORUN=1: vertex by vertex always) */
     if (norun < 0) norun = getenv("FF12_UI_NORUN") != NULL;
     int nxyz = 0;
     for (uint32_t j = 0; j < nr; j++) nxyz += rl[j] >= 4;
     int run = !norun && nxyz && type >= 3 && type <= 5 && (pre || vn == 0) && nloop * nr <= 1024;
+    const int m30f = run && m30gs_on() ? ff12_m30gs : 0;   /* (--m30gs: an undrawn call's run - its state only) */
+    if (m30f & 2) { note = 0; ff12_gpu_ui_row = -1; }
+    else { GZQ_SCOPE(uk_pal); ui_pal(attr, ctxt, &note); }   /* (P2: the owed CLUT loads) */
+    if (m30f) {                                    /* (as the run below, the vertex queue's vertices only; no draw call) */
+        int32_t ox = (int32_t)(gs_regs.xyoffset[ctxt] & 0xFFFF), oy = (int32_t)((gs_regs.xyoffset[ctxt] >> 32) & 0xFFFF);
+        const int n = (int)(nloop * (uint32_t)nxyz);
+        GsVertex q3[3];
+        uint64_t ntri = 0;
+        int nv = 0;
+        uint32_t s0 = (uint32_t)gs_regs.st, t0 = (uint32_t)(gs_regs.st >> 32), qr;
+        memcpy(&qr, &gs_regs.q, 4);
+        uint64_t rgbaq = gs_regs.rgbaq, uv = gs_regs.uv, fog = gs_regs.fog, xyz = gs_xyz_cur;
+        uint32_t z = gs_z_cur;
+        for (uint32_t i = 0; i < nloop; i++)
+            for (uint32_t j = 0; j < nr; j++, b++) {
+                uint32_t w[4];
+                memcpy(w, mem + 16 * (b & 0x3FF), 16);
+                switch (rl[j]) {
+                case 1:
+                    rgbaq = (uint64_t)(w[0] & 255) | ((uint64_t)(w[1] & 255) << 8) | ((uint64_t)(w[2] & 255) << 16) |
+                            ((uint64_t)(w[3] & 255) << 24) | ((uint64_t)qr << 32);
+                    break;
+                case 2: s0 = w[0]; t0 = w[1]; qr = w[2]; rgbaq = (rgbaq & 0xFFFFFFFFull) | ((uint64_t)w[2] << 32); break;
+                case 3: uv = (uint64_t)(w[0] & 0x3FFF) | ((uint64_t)(w[1] & 0x3FFF) << 16); break;
+                default: {
+                    xyz = (uint64_t)(w[0] & 0xFFFF) | ((uint64_t)(w[1] & 0xFFFF) << 16);
+                    if (rl[j] == 4) { z = (w[2] >> 4) & 0xFFFFFF; fog = (w[3] >> 4) & 0xFF; }
+                    else z = w[2];
+                    if (type == 3 ? nv % 3 == 2 : nv >= 2) ntri += !((w[3] >> 15) & 1);   /* (gs_native_tris' count) */
+                    const int k = nv == n - 1 ? 2 : nv == n - 2 ? 1 : nv == 0 ? 0 : -1;
+                    nv++;
+                    if (k < 0) break;
+                    GsVertex *g = &q3[k];
+                    uint32_t qq = (uint32_t)(rgbaq >> 32);
+                    memcpy(&g->s, &s0, 4);
+                    memcpy(&g->t, &t0, 4);
+                    memcpy(&g->q, &qq, 4);
+                    g->r = (uint8_t)rgbaq; g->g = (uint8_t)(rgbaq >> 8); g->b = (uint8_t)(rgbaq >> 16); g->a = (uint8_t)(rgbaq >> 24);
+                    g->u = (uint16_t)(uv & 0x3FFF); g->v = (uint16_t)((uv >> 16) & 0x3FFF);
+                    g->f = (uint8_t)fog;
+                    g->x = (int32_t)(w[0] & 0xFFFF) - ox;
+                    g->y = (int32_t)(w[1] & 0xFFFF) - oy;
+                    g->z = z;
+                }
+                }
+            }
+        m30_queue(type, nv, &q3[0], &q3[1], &q3[2]);
+        if ((type == 3 ? nv / 3 : nv - 2) > 0) gs_stats[0] += ntri;
+        gs_regs.st = (uint64_t)s0 | ((uint64_t)t0 << 32);
+        memcpy(&gs_regs.q, &qr, 4);
+        gs_regs.rgbaq = rgbaq;
+        gs_regs.uv = uv;
+        gs_regs.fog = fog;
+        gs_xyz_cur = xyz;
+        gs_z_cur = z;
+        ui_pal_done(note);
+        ff12_m30gs_st[1]++; ff12_m30gs_st[2] += (uint64_t)nv;
+        return;
+    }
+    GZQ_SCOPE(uk_vx);                               /* (P2: the vertices; the draw nests as uk_gsdraw) */
     if (__builtin_expect(ff12_gz_on, 0) && !ff12_gz_samp) {   /* (batch 5 U0: vertices by path; the line every 600 frames; timed zones only) */
         static uint64_t uvc[4], said;
         uvc[run ? 0 : 1]++; uvc[run ? 2 : 3] += (uint64_t)nloop * (uint64_t)nxyz;
@@ -6550,6 +6674,8 @@ void gs_uis_rec(const uint8_t *rec)
         { const char *c = getenv("FF12_UINAT2_CHECK"); if (uis_b1 && c && atoi(c) == 2) uis_b1 = 2; }
 #endif
     }
+    const int m30f = m30gs_on() ? ff12_m30gs : 0;   /* (--m30gs) */
+    ff12_m30gs_st[3]++; ff12_m30gs_st[6] += ff12_m30_gs != 0;
     for (uint32_t i = 0; i < h.n; i++) {
         const GsUisSpr *s = &sp[i];
         gs_stats[1]++;
@@ -6578,6 +6704,31 @@ void gs_uis_rec(const uint8_t *rec)
             continue;
         }
         uint64_t note;
+        if (m30f) {                                /* (--m30gs: an undrawn call's sprite - its state only) */
+            if (m30f & 2) { note = 0; ff12_gpu_ui_row = -1; }
+            else { GZQ_SCOPE(uk_pal); ui_pal(attr, ctxt, &note); }
+            int32_t ox = (int32_t)(gs_regs.xyoffset[ctxt] & 0xFFFF), oy = (int32_t)((gs_regs.xyoffset[ctxt] >> 32) & 0xFFFF);
+            uint32_t s0 = (uint32_t)gs_regs.st, t0 = (uint32_t)(gs_regs.st >> 32), qr;
+            memcpy(&qr, &gs_regs.q, 4);
+            GsVertex q0, qa, qb;
+            if (type == 5) uis_gv(&q0, &s->v[0], s0, t0, qr, ox, oy);
+            uis_gv(&qa, &s->v[2], s0, t0, qr, ox, oy);
+            uis_gv(&qb, &s->v[3], s0, t0, qr, ox, oy);
+            m30_queue(type, 4, &q0, &qa, &qb);     /* (gs_native_tris' draw dropped: ff12_gsp_skipped) */
+            gs_stats[0] += type == 3 ? !((s->adc >> 2) & 1u) : !((s->adc >> 2) & 1u) + !((s->adc >> 3) & 1u);
+            const GsUisV *l = &s->v[3];
+            gs_regs.st = (uint64_t)s0 | ((uint64_t)t0 << 32);
+            memcpy(&gs_regs.q, &qr, 4);
+            gs_regs.rgbaq = (uint64_t)l->rgba | ((uint64_t)qr << 32);
+            gs_regs.uv = (uint64_t)(l->uv & 0x3FFF) | ((uint64_t)((l->uv >> 16) & 0x3FFF) << 16);
+            gs_regs.fog = l->zf >> 24;
+            gs_xyz_cur = (uint64_t)(l->xy & 0xFFFF) | ((uint64_t)(l->xy >> 16) << 16);
+            gs_z_cur = l->zf & 0xFFFFFF;
+            ui_pal_done(note);
+            ff12_m30gs_st[0]++;
+            gs_ui_st[1]++;
+            continue;
+        }
         { GZQ_SCOPE(uk_pal); ui_pal(attr, ctxt, &note); }
         GZQ_SCOPE(uk_vx);
         int32_t ox = (int32_t)(gs_regs.xyoffset[ctxt] & 0xFFFF), oy = (int32_t)((gs_regs.xyoffset[ctxt] >> 32) & 0xFFFF);
@@ -6761,6 +6912,7 @@ void gs_uip_rec(const uint8_t *rec, int uik)
     if (nodefer < 0) nodefer = getenv("FF12_UI_NODEFER") != NULL;
     ui_defer = !nodefer;
     const uint8_t *p = rec;
+    ff12_m30gs_st[4]++; ff12_m30gs_st[7] += ff12_m30_gs != 0;
     for (;;) {
         uint32_t h[4];
         memcpy(h, p, 16); p += 16;
@@ -6789,6 +6941,56 @@ void gs_uip_rec(const uint8_t *rec, int uik)
                 int ctxt = (gs_regs.prmodecont & 1) ? (int)((prim >> 9) & 1) : (int)((gs_regs.prmode >> 9) & 1);
                 uint32_t attr = (gs_regs.prmodecont & 1) ? (uint32_t)prim : (((uint32_t)gs_regs.prmode & ~7u) | type);
                 uint64_t note;
+                const int m30f = m30gs_on() ? ff12_m30gs : 0;   /* (--m30gs: an undrawn call's run - its state only) */
+                ff12_m30gs_st[5]++;
+                if (m30f) {
+                    if (m30f & 2) { note = 0; ff12_gpu_ui_row = -1; }
+                    else { GZQ_SCOPE(uk_pal); ui_pal(attr, ctxt, &note); }
+                    int32_t ox = (int32_t)(gs_regs.xyoffset[ctxt] & 0xFFFF), oy = (int32_t)((gs_regs.xyoffset[ctxt] >> 32) & 0xFFFF);
+                    uint32_t s0 = (uint32_t)gs_regs.st, t0 = (uint32_t)(gs_regs.st >> 32), qr;
+                    memcpy(&qr, &gs_regs.q, 4);
+                    uint64_t rgbaq = gs_regs.rgbaq, uv = gs_regs.uv, fog = gs_regs.fog, xyz = gs_xyz_cur;
+                    uint32_t z = gs_z_cur;
+                    const UipV *vv = (const UipV *)(const void *)p;
+                    GsVertex q3[3];                /* (the first (used for a fan of >= 3), second-last and last vertices:
+                                                      what the queue may take) */
+                    const int n = (int)nv;
+                    uint64_t ntri = 0;
+                    for (int i = 0; i < n; i++) {
+                        const UipV *x = &vv[i];
+                        if (fl & 2) { s0 = x->st[0]; t0 = x->st[1]; qr = x->st[2]; rgbaq = (rgbaq & 0xFFFFFFFFull) | ((uint64_t)qr << 32); }
+                        if (fl & 1) rgbaq = (uint64_t)x->rgba | ((uint64_t)qr << 32);
+                        if (fl & 4) uv = x->uv;
+                        xyz = x->xy;
+                        if (fl & 8) { z = x->zf & 0xFFFFFF; fog = x->zf >> 24; } else z = x->zf;
+                        if (type == 3 ? i % 3 == 2 : i >= 2) ntri += !((fl & 16) && x->pad);   /* (gs_native_tris' count) */
+                        const int k = i == n - 1 ? 2 : i == n - 2 ? 1 : i == 0 ? 0 : -1;
+                        if (k < 0) continue;
+                        GsVertex *o = &q3[k];
+                        uint32_t qq = (uint32_t)(rgbaq >> 32);
+                        memcpy(&o->s, &s0, 4); memcpy(&o->t, &t0, 4); memcpy(&o->q, &qq, 4);
+                        o->r = (uint8_t)rgbaq; o->g = (uint8_t)(rgbaq >> 8); o->b = (uint8_t)(rgbaq >> 16); o->a = (uint8_t)(rgbaq >> 24);
+                        o->u = (uint16_t)(uv & 0x3FFF); o->v = (uint16_t)((uv >> 16) & 0x3FFF);
+                        o->f = (uint8_t)fog;
+                        o->x = (int32_t)(x->xy & 0xFFFF) - ox;
+                        o->y = (int32_t)(x->xy >> 16) - oy;
+                        o->z = z;
+                    }
+                    m30_queue(type, n, &q3[0], &q3[1], &q3[2]);
+                    if ((type == 3 ? n / 3 : n - 2) > 0) gs_stats[0] += ntri;
+                    gs_regs.st = (uint64_t)s0 | ((uint64_t)t0 << 32);
+                    memcpy(&gs_regs.q, &qr, 4);
+                    gs_regs.rgbaq = rgbaq;
+                    gs_regs.uv = uv;
+                    gs_regs.fog = fog;
+                    gs_xyz_cur = xyz;
+                    gs_z_cur = z;
+                    ui_pal_done(note);
+                    ff12_m30gs_st[1]++; ff12_m30gs_st[2] += (uint64_t)n;
+                    p += ((sizeof(UipV) * nv + 15) & ~(size_t)15);
+                    gs_ui_st[1]++;
+                    continue;
+                }
                 { GZQ_SCOPE(uk_pal); ui_pal(attr, ctxt, &note); }
                 GZQ_SCOPE(uk_vx);
                 int32_t ox = (int32_t)(gs_regs.xyoffset[ctxt] & 0xFFFF), oy = (int32_t)((gs_regs.xyoffset[ctxt] >> 32) & 0xFFFF);

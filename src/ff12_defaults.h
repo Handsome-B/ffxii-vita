@@ -316,6 +316,17 @@
 #else
 #define FF12_DEF_MENU30      0
 #endif
+#ifdef HLE_VITA                    /* --m30gs N      FF12_M30GS (lane M30GS, work/batch28/M30GS.md: --menu30's undrawn calls'
+                                      native UI records (UIS sprites, UIP runs, ui_verts runs) take only their GS state - no
+                                      vertices, no draw call; bit 1; bit 2 also no palette lookup (owed CLUT loads stay owed);
+                                      bit 4 parked on branch m30gs-bit4. Exact: host RAM per call, GS
+                                      state per vblank, frames identical (bd, g14, g7 pause); device shots 15/15 identical.
+                                      2026-12-13 device ABBA fast mode: user's session board f54000-64800 178.3 -> 173.0 s
+                                      (-3.0 %); g14 --menu30 2 burst f12400-12700 76.0 -> 78.2; bd flat (98 %)) */
+#define FF12_DEF_M30GS       3
+#else
+#define FF12_DEF_M30GS       0
+#endif
 #define FF12_DEF_CATCHUP     0    /* --catchup K    FF12_CATCHUP (up to K logic steps per render by the VBlanks elapsed:
                                      frameskip; with the core's --rtclock 1; work/frameskip/FRAMESKIP.md) */
 #define FF12_DEF_SILH        0    /* --silh         FF12_SILH (with --cchar 1: the light masks' caster silhouettes from the arena) */
