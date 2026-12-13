@@ -622,6 +622,157 @@ HLE_FN(ff12_uin_send)
     GUEST_FN(ff12_uin_send)(c);
 }
 
+/* --uinat bit 9 (512, lane BOARD800 2026-12-12; work/batch27/BOARD800.md): fn_0032b7d0 - ONE sprite through the shared
+   expander's single-sprite entry @800 (the board's cursor / highlight / icons ~115 a vblank, field and battle HUD
+   icons) - as C. The original: fn_0032b598 (module active, else return 0), its own packet context on its own frame
+   (fn_0032b2b0: D_STAT wait, the ring's current half), FLUSH UNPACK 18 @0 (header: the matrix, then 4 vertices as
+   RGBA / UV / XYZ integers, TEX1, the colour scale), FLUSH UNPACK 8 @0x100 (an A+D tag of 6: TEX0, TEX2 or NOP, TEX1 0,
+   CLAMP, TEST, ALPHA; the PRIM tag of 4 vertices), FLUSH MSCAL 0x100 (fn_0032b308 -> fn_0025d518: the kick, the halves
+   swapped). Here: the same reads, one UI_S800 record (UHead + USpr, n = 1) to the VIF1 side, which applies the MSCAL's
+   effects and hands on the @800 program's packet / its GS record (expand800 / uis_build800 below). Effects left out
+   are those every --uinat path leaves out (the packet ring halves and cursor, D_STAT wait, VU1 data and registers).
+   Arguments: a0 state, a1 texture, a2 texel rectangle (u v w h, s16: u / v clamped at 0, u + w / v + h not), a3 screen
+   rectangle (x y w h), t0 params ([0] flags: bit 0 / 1 flip U / V, 4 = pivot at [12] / [14]; [4] angle (float, 0 =
+   none); [8] four colours or 0 = one at state + 0x90), t1 the UV word 2 (2 when the rectangles' sizes differ or it
+   rotates: the VU program then uses TEX1). Rotation: the original's guest helpers fn_00286608 / fn_00289070 run here
+   on the original's frame (the matrix bit-for-bit, VU0 / FPU state as they leave it). No guest code runs between an
+   open and a close of a packet here: there is no packet. Host check FF12_UINAT_CHECK=1: the original runs; the
+   record goes ahead of its chunk (UI_S800C) and its expansion is compared with the @800 XGKICK. */
+enum { UI_S800 = 7, UI_S800C = 8 };
+static uint64_t u8_st[12];                         /* 0 calls native, 1 module inactive, 2 rotated, 3 pivot (flags 4), 4 flip U,
+                                                      5 flip V, 6 four colours, 7 scaled (TEX1), 8 inside an open native batch,
+                                                      9 VIF1: expanded, 10 VIF1: VIF codes (program not @800), 11 check: missing */
+static uint64_t u8_ck[2];                          /* check: kicks compared, BAD */
+FF12_FB(uin_800prog, "uinat: @800 program not loaded (vif codes)", u8_st[10])
+FF12_FB(uin_800bad, "uinat: @800 check mismatch", u8_ck[1])
+static void tex_regs(u32 st, u32 tex, u64 *tex0, u64 *q1d, u32 *q1r)   /* (fn_0032b7d0's TEX0 / TEX2 rule = fn_0032d430's) */
+{
+    const u64 sf = gd(st + 0x58);
+    if (sf & (1ull << 48)) { *tex0 = (gd(tex + 32) & 0xFFF8001FFFFFFFFFull) | (0xD0F0ull << 35); *q1d = 0; *q1r = 0x7f; return; }
+    const u64 t40 = gd(tex + 40);
+    const u32 psm = (u32)((int64_t)(t40 << 24) >> 32) & 0x3fu;
+    const u32 pal = gb(st + 92);
+    if (psm == 0x14) {
+        const u64 t = (gd(tex + 32) & 0xFFFFFFFFFC0FFFFFull) | 0x01300000ull;
+        *tex0 = t + ((u64)(pal >> 4) << 39);
+        *q1d = (gd(tex + 32) & 0x1FFFFFFFFFFFFFFFull) | ((u64)(pal & 15u) << 56);
+        *q1r = 0x16;
+        return;
+    }
+    if (psm == 0x13) {
+        if (sf & (1ull << 51)) { u64 v = ((u64)pal << 2) + (((sf >> 52) & 1u) << 1); *tex0 = gd(tex + 32) + (v << 37); }
+        else *tex0 = gd(tex + 32) + ((u64)pal << 39);
+    } else *tex0 = gd(tex + 32);
+    *q1d = 0; *q1r = 0x7f;
+}
+static inline uint32_t f5(uint32_t x) { return f_in5(x); }
+static inline float g8f(u32 x) { float f; memcpy(&f, &x, 4); return f; }
+static inline u32 g8b(float f) { u32 u; memcpy(&u, &f, 4); return u; }
+static int u800_build(R5900Ctx *c, UHead *h, USpr *s)   /* 0: module inactive (nothing drawn) */
+{
+    const u32 st = (u32)c->r[4].d[0], tex = (u32)c->r[5].d[0], tr = (u32)c->r[6].d[0], sr = (u32)c->r[7].d[0];
+    const u32 pr = (u32)c->r[8].d[0];
+    u32 uvw = (u32)c->r[9].d[0];
+    if (!gw(0x004b72c4u)) return 0;
+    const int32_t tu = shv(tr), tv = shv(tr + 2), tw = shv(tr + 4), th = shv(tr + 6);
+    const u32 fl = gw(pr);
+    const int32_t u1 = (int32_t)((u32)tu + (u32)tw), v1 = (int32_t)((u32)tv + (u32)th);
+    const int32_t u0 = tu < 0 ? 0 : tu, v0 = tv < 0 ? 0 : tv;
+    s->u0 = (fl & 1u) ? u1 : u0; s->u1 = (fl & 1u) ? u0 : u1;
+    s->v0 = (fl & 2u) ? v1 : v0; s->v1 = (fl & 2u) ? v0 : v1;
+    if (fl & 1u) u8_st[4]++;
+    if (fl & 2u) u8_st[5]++;
+    /* c.eq.s [t0 + 4], 0.0 (the translation's compare: lwc1 / mtc1 values through f_in5) */
+    const u32 ang = f5(gw(pr + 4)), zero = f5(0);
+    const int fcc = g8f(ang) == g8f(zero);
+    c->fpr[1].u = zero; c->fpr[0].u = ang;
+    if (fcc) c->fcr31 |= FCR31_C; else c->fcr31 &= ~FCR31_C;
+    const int32_t x = shv(sr), y = shv(sr + 2), w = shv(sr + 4), hh = shv(sr + 6);
+    if (fcc) {
+        s->x0 = x; s->x1 = (int32_t)((u32)x + (u32)w); s->y0 = y; s->y1 = (int32_t)((u32)y + (u32)hh);
+        for (int k = 0; k < 16; k++) h->mat[k] = gw(st + 4u * (u32)k);
+        if (tw != w || th != hh) uvw = 2;
+    } else {
+        u8_st[2]++;
+        int32_t px, py, x1, y1;
+        if (fl == 4) { u8_st[3]++; px = shv(pr + 12); py = shv(pr + 14); x1 = (int32_t)((u32)w - (u32)px); y1 = (int32_t)((u32)hh - (u32)py); }
+        else { px = (int32_t)(gh(sr + 4) << 16) >> 17; py = (int32_t)(gh(sr + 6) << 16) >> 17; x1 = px; y1 = py; }
+        s->x0 = -px; s->x1 = x1; s->y0 = -py; s->y1 = y1;
+        /* the original's frame: the matrix at sp + 80 (identity from VF00 through VMR32 into vf1..vf3) */
+        const u32 sp0 = (u32)c->r[29].d[0], sp = sp0 - 256u, m = sp + 80u;
+        static const u32 one = 0x3f800000u;
+        const u32 v3[4] = {one, 0, 0, 0}, v2[4] = {0, one, 0, 0}, v1_[4] = {0, 0, one, 0}, v0_[4] = {0, 0, 0, one};
+        memcpy(c->vu0.vf[1].w, v1_, 16); memcpy(c->vu0.vf[2].w, v2, 16); memcpy(c->vu0.vf[3].w, v3, 16);
+        for (int k = 0; k < 4; k++) { sw_(m + 48 + 4u * (u32)k, v0_[k]); sw_(m + 32 + 4u * (u32)k, v1_[k]); sw_(m + 16 + 4u * (u32)k, v2[k]); sw_(m + 4u * (u32)k, v3[k]); }
+        const u32 f12 = gw(pr + 4);                /* (lwc1 f12: the raw word, as the translation) */
+        c->fpr[12].u = f12;
+        c->r[29].d[0] = (uint64_t)(int64_t)(int32_t)sp;
+        hle_call(c, 0x00286608u, 1, m);
+        /* f3 = cvt(px), f2 = cvt(py), f0 = cvt(y) + f2, f1 = cvt(x) + f3 (cvt.s.w, add.s as translated) */
+        const u32 f3 = fpu_cvt_s((u32)px), f2 = fpu_cvt_s((u32)py);
+        const u32 f0 = g8b(g8f(fpu_cvt_s((u32)y)) + g8f(f2)), f1 = g8b(g8f(fpu_cvt_s((u32)x)) + g8f(f3));
+        c->fpr[3].u = f3; c->fpr[2].u = f2; c->fpr[0].u = f0; c->fpr[1].u = f1;
+        sw_(m + 52, f0); sw_(m + 48, f1);
+        hle_call(c, 0x00289070u, 3, st, m, m);
+        c->fpr[12].u = f12;                        /* (the original's f12 at its return) */
+        c->r[29].d[0] = (uint64_t)(int64_t)(int32_t)sp0;
+        for (int k = 0; k < 16; k++) h->mat[k] = gw(m + 4u * (u32)k);
+        uvw = 2;
+    }
+    const u32 cp = gw(pr + 8);
+    const u64 sf = gd(st + 0x58);
+    u32 col, cstep;
+    if (cp && !(sf & (1ull << 50))) { col = cp; cstep = 4; h->prim = 0x15cu; u8_st[6]++; }
+    else { col = st + 144u; cstep = 0; h->prim = 0x154u; }
+    for (int k = 0; k < 16; k++) s->rgba[k] = gb(col + (u32)(k & 3) + cstep * (u32)(k >> 2));
+    tex_regs(st, tex, &s->tex0, &s->q1d, &s->q1r);
+    s->flags = uvw; s->uvf = uvw;
+    if (uvw & 2u) u8_st[7]++;
+    /* CLAMP_1: u0 << 4 | (u + w - 1) << 14 | 10 | (v + h - 1) << 34 | v0 << 24, 64-bit shifts of sign-extended words */
+    s->clamp = ((u64)(int64_t)u0 << 4) | ((u64)(int64_t)(int32_t)((u32)u1 - 1u) << 14) | 10u |
+               ((u64)(int64_t)(int32_t)((u32)v1 - 1u) << 34) | ((u64)(int64_t)v0 << 24);
+    s->z = gw(st + 0x70);
+    h->n = 1;
+    h->tex1 = gd(st + 0x88);
+    const int32_t a = shv(st + 0x5a);
+    h->csc[0] = h->csc[1] = h->csc[2] = a;
+    h->csc[3] = shv(st + 0x58);
+    h->test = gd(st + 0x80);
+    h->alpha = gd(st + 0x78);
+    return 1;
+}
+void GUEST_FN(ff12_uin_k800)(R5900Ctx *c);
+HLE_FN(ff12_uin_k800)
+{
+    U5T(U5T_KIND);
+    if (!(ff12_uinat() & 512) || chk_pred) { GUEST_FN(ff12_uin_k800)(c); return; }
+    if (un_check) {                                /* (host: the record ahead of the original's chunk, compared at its kick) */
+#ifndef HLE_VITA
+        const uint64_t sv[4] = {c->fpr[0].u, c->fpr[1].u, c->fpr[2].u, c->fpr[3].u};
+        const u32 f12 = c->fpr[12].u, fcr = c->fcr31;
+        R5900VU0 vs = c->vu0;
+        R5900Reg128 rs[32]; memcpy(rs, c->r, sizeof rs);   /* (hle_call's arguments: the original's are a0..a2) */
+        UHead h; USpr s;
+        if (u800_build(c, &h, &s)) {
+            uint8_t *d = rec_item(UI_S800C, (u32)(sizeof h + sizeof s));
+            memcpy(d, &h, sizeof h); memcpy(d + sizeof h, &s, sizeof s);
+        }
+        c->fpr[0].u = (u32)sv[0]; c->fpr[1].u = (u32)sv[1]; c->fpr[2].u = (u32)sv[2]; c->fpr[3].u = (u32)sv[3];
+        c->fpr[12].u = f12; c->fcr31 = fcr; c->vu0 = vs;
+        memcpy(c->r, rs, sizeof rs);
+#endif
+        GUEST_FN(ff12_uin_k800)(c);
+        return;
+    }
+    if (B.open || DL.open) u8_st[8]++;             /* (census: its record goes ahead of the open batch's, as its kick did) */
+    UHead h; USpr s;
+    if (!u800_build(c, &h, &s)) { u8_st[1]++; c->r[2].d[0] = 0; return; }
+    u8_st[0]++;
+    uint8_t *d = rec_item(UI_S800, (u32)(sizeof h + sizeof s));
+    memcpy(d, &h, sizeof h); memcpy(d + sizeof h, &s, sizeof s);
+    { const u32 S = 0x004a7ba0u; c->r[2].d[0] = (uint64_t)(int64_t)(int32_t)(S + ((1u - gw(S + 32)) << 4)); }   /* (the kick's return shape) */
+}
+
 /* fn_00328b10(ctx, eop): the quadwords the caller wrote after the chunk's reserved tag, [start + 16, cur), plus an EOP
    tag when a1 != 0; the original's DMA tag holds FLUSH (2D module active) or NOP, then DIRECT */
 HLE_FN(ff12_uin_direct)
@@ -1423,6 +1574,146 @@ static void run_vifcodes(const UHead *h, const USpr *s)
     ff12_vif1_data((const uint8_t *)w, n);
 }
 
+/* --uinat bit 9: the @800 program (micro 0x100 .. 0x117, its vertex subroutine 0x1e2 .. 0x203) on one UI_S800 record:
+   the GIF packet it XGKICKs from TOP + 0x100 - the A+D tag of 6 (TEX0, TEX2 / NOP, TEX1: the header's when UV word 2
+   has bit 1, else 0; CLAMP, TEST, ALPHA), the PRIM tag (4 loops of RGBAQ UV XYZF2, EOP), 4 vertices: RGBA itof0 x the
+   colour scale x I (1/128) ftoi0; UV itof0 + 0.5 ftoi4 (words 2 / 3: the program's from inputs the GS does not read);
+   XYZ the matrix x (x, y, z bits, 1), / w, ftoi4, Z the raw bits, word 3 vf15.w = 0 (vf15 = vf00 - vf00, rotated). The
+   same float operations in the same order as its translation (ff12_vu1_e7e539383e275ec3.c entry e100). */
+static void v800(const UHead *h, const USpr *p, int v, u32 *cw, u32 *uv, u32 *xy)
+{
+    const float sc[4] = {(float)h->csc[0], (float)h->csc[1], (float)h->csc[2], (float)h->csc[3]};   /* vf17 itof0 */
+    const float r128 = CLF(U_(0x3c000000u)), half = CLF(U_(0x3f000000u));
+    const int32_t xi = (v & 1) ? p->x1 : p->x0, yi = (v & 2) ? p->y1 : p->y0;
+    const int32_t ui = (v & 1) ? p->u1 : p->u0, vi = (v & 2) ? p->v1 : p->v0;
+    for (int l = 0; l < 4; l++) {
+        float f = (float)(int32_t)p->rgba[4 * v + l];
+        f = f * sc[l];
+        f = f * r128;
+        cw[l] = ftoi(B_(f), 0);
+    }
+    const u32 w2 = v == 0 ? p->uvf : 0;
+    uv[0] = ftoi(B_((float)ui + half), 4); uv[1] = ftoi(B_((float)vi + half), 4);
+    uv[2] = ftoi(B_((float)(int32_t)w2 + half), 4); uv[3] = ftoi(B_(0.0f + half), 4);
+    float m[16];
+    for (int k = 0; k < 16; k++) m[k] = CLF(U_(h->mat[k]));
+    const float fx = (float)xi, fy = (float)yi, fz = CLF(U_(p->z));
+    float a0 = m[0] * fx, a1 = m[1] * fx, a2 = m[2] * fx, a3 = m[3] * fx;
+    a0 = a0 + (m[4] * fy); a1 = a1 + (m[5] * fy); a2 = a2 + (m[6] * fy); a3 = a3 + (m[7] * fy);
+    a0 = a0 + (m[8] * fz); a1 = a1 + (m[9] * fz); a2 = a2 + (m[10] * fz); a3 = a3 + (m[11] * fz);
+    const float o0 = a0 + (m[12] * 1.0f), o1 = a1 + (m[13] * 1.0f), o3 = a3 + (m[15] * 1.0f);
+    (void)a2;
+    const float qn = fdivq(1.0f, o3);
+    xy[0] = ftoi(B_(o0 * qn), 4); xy[1] = ftoi(B_(o1 * qn), 4); xy[2] = p->z; xy[3] = 0;
+}
+static u32 expand800(const UHead *h, const USpr *p, uint8_t *out)
+{
+    u32 q = 0;
+    q2(out + 16 * q++, 0x1000000000000006ull, 14);
+    q2(out + 16 * q++, p->tex0, 6);
+    q2(out + 16 * q++, p->q1d, p->q1r);
+    q2(out + 16 * q++, (p->flags & 2u) ? h->tex1 : 0, 0x14);
+    q2(out + 16 * q++, p->clamp, 8);
+    q2(out + 16 * q++, h->test, 0x47);
+    q2(out + 16 * q++, h->alpha, 0x42);
+    q2(out + 16 * q++, 0x3000400000008004ull | ((u64)h->prim << 47), 0x431);
+    for (int v = 0; v < 4; v++) {
+        u32 cw[4], uv[4], xy[4];
+        v800(h, p, v, cw, uv, xy);
+        q4(out + 16 * q++, cw[0], cw[1], cw[2], cw[3]);
+        q4(out + 16 * q++, uv[0], uv[1], uv[2], uv[3]);
+        q4(out + 16 * q++, xy[0], xy[1], xy[2], xy[3]);
+    }
+    return q;
+}
+static u32 uis_build800(const UHead *h, const USpr *p, uint8_t *out)   /* (as uis_build: the GS-visible values) */
+{
+    GsUisHdr hd = {1, h->prim, {0, 0}, h->test, h->alpha};
+    memcpy(out, &hd, sizeof hd);
+    GsUisSpr *o = (GsUisSpr *)(void *)(out + sizeof hd);
+    o->tex0 = p->tex0; o->q1d = p->q1d; o->q1r = p->q1r;
+    o->tex1 = (p->flags & 2u) ? h->tex1 : 0;
+    o->clamp = p->clamp;
+    o->adc = 0;
+    for (int v = 0; v < 4; v++) {
+        u32 cw[4], uv[4], xy[4];
+        v800(h, p, v, cw, uv, xy);
+        o->v[v].rgba = (cw[0] & 255u) | (cw[1] & 255u) << 8 | (cw[2] & 255u) << 16 | (cw[3] & 255u) << 24;
+        o->v[v].uv = (uv[0] & 0x3FFFu) | (uv[1] & 0x3FFFu) << 16;
+        o->v[v].xy = (xy[0] & 0xFFFFu) | (xy[1] & 0xFFFFu) << 16;
+        o->v[v].zf = (p->z >> 4) & 0xFFFFFFu;
+    }
+    return (u32)sizeof hd + (u32)sizeof(GsUisSpr);
+}
+/* the original chunk's VIF codes (the interpreter, the translated @800 program) */
+static void run_vifcodes800(const UHead *h, const USpr *p)
+{
+    static uint32_t w[4 * 32] __attribute__((aligned(16)));
+    u32 n = 0;
+    w[n++] = 0; w[n++] = 0; w[n++] = 0x10000000u; w[n++] = 0x6c128000u;
+    memcpy(w + n, h->mat, 64); n += 16;
+    for (int v = 0; v < 4; v++) {
+        for (int l = 0; l < 4; l++) w[n + l] = p->rgba[4 * v + l];
+        n += 4;
+        w[n] = (u32)((v & 1) ? p->u1 : p->u0); w[n + 1] = (u32)((v & 2) ? p->v1 : p->v0); w[n + 2] = v == 0 ? p->uvf : 0; w[n + 3] = 0; n += 4;
+        w[n] = (u32)((v & 1) ? p->x1 : p->x0); w[n + 1] = (u32)((v & 2) ? p->y1 : p->y0); w[n + 2] = p->z; w[n + 3] = 0; n += 4;
+    }
+    q2((uint8_t *)(w + n), h->tex1, 0x14); n += 4;
+    memcpy(w + n, h->csc, 16); n += 4;
+    w[n++] = 0; w[n++] = 0; w[n++] = 0x10000000u; w[n++] = 0x6c088100u;
+    q2((uint8_t *)(w + n), 0x1000000000000006ull, 14); n += 4;
+    q2((uint8_t *)(w + n), p->tex0, 6); n += 4;
+    q2((uint8_t *)(w + n), p->q1d, p->q1r); n += 4;
+    q2((uint8_t *)(w + n), 0, 0x14); n += 4;
+    q2((uint8_t *)(w + n), p->clamp, 8); n += 4;
+    q2((uint8_t *)(w + n), h->test, 0x47); n += 4;
+    q2((uint8_t *)(w + n), h->alpha, 0x42); n += 4;
+    q2((uint8_t *)(w + n), 0x3000400000008004ull | ((u64)h->prim << 47), 0x431); n += 4;
+    w[n++] = 0; w[n++] = 0; w[n++] = 0x10000000u; w[n++] = 0x14000000u | (0x800u >> 3);
+    ff12_gfx_src_delta = 0;
+    ff12_vif1_data((const uint8_t *)w, n);
+}
+int ff12_vif1_800_ok(void);
+void ff12_vif1_uin_mscal_at(uint32_t addr);
+#ifndef HLE_VITA
+void ff12_vif1_u800_poison(void);
+static uint8_t chk8_pk[16 * 24] __attribute__((aligned(16)));
+static u32 chk8_qw;
+static int chk8_armed;
+#endif
+static void u800_do(const uint8_t *d, int check, uint8_t *pk)
+{
+    const UHead *h = (const UHead *)(const void *)d;
+    const USpr *p = (const USpr *)(const void *)(d + sizeof(UHead));
+#ifndef HLE_VITA
+    if (check) { if (chk8_armed) u8_st[11]++; chk8_qw = expand800(h, p, chk8_pk); chk8_armed = 1; return; }
+#else
+    (void)check;
+#endif
+    if ((un_mode & 4) && ff12_vif1_800_ok()) {
+        u8_st[9]++;
+        if ((ff12_uinat2() & 1) && !(un_mode & 8) && gs_ui_on() && ff12_vif1_uis_ok()) {
+            static uint8_t ub[sizeof(GsUisHdr) + sizeof(GsUisSpr)] __attribute__((aligned(16)));
+            const u32 n = uis_build800(h, p, ub);
+            ff12_vif1_uin_mscal_at(0x800);
+#ifndef HLE_VITA
+            ff12_vif1_u800_poison();
+#endif
+            ff12_vif1_uis_kick(ub, n);
+            return;
+        }
+        expand800(h, p, pk);
+        ff12_vif1_uin_mscal_at(0x800);
+#ifndef HLE_VITA
+        ff12_vif1_u800_poison();
+#endif
+        if (!(un_mode & 8)) ff12_vif1_uin_kick(pk, 0);
+        return;
+    }
+    u8_st[10]++;
+    run_vifcodes800(h, p);
+}
+
 void ff12_vif_frame_chk(uint64_t frame);
 void ff12_uin_do(const void *rec, uint32_t nb, uint64_t frame)
 {
@@ -1481,6 +1772,8 @@ void ff12_uin_do(const void *rec, uint32_t nb, uint64_t frame)
                 run_vifcodes(h, s);
                 un_st[9]++;
             }
+        } else if (hd[0] == UI_S800 || hd[0] == UI_S800C) {   /* (--uinat bit 9: one @800 sprite) */
+            u800_do(d, hd[0] == UI_S800C, pk);
         } else if (hd[0] == UI_VIF) {              /* (the chunk's VIF words through the interpreter, as its DMA would) */
             ff12_gfx_src_delta = 0;
             ff12_vif1_data(d, hd[1] >> 2);
@@ -1537,6 +1830,27 @@ static int gs_bits_eq(const uint8_t *a, const uint8_t *b, int kind)   /* kind: 0
 }
 int ff12_uin_check_kick(const uint8_t *vu, uint32_t qw, uint32_t entry)
 {
+    if (entry == 0x800 && chk8_armed) {            /* (--uinat bit 9 check: the @800 kick against expand800) */
+        chk8_armed = 0;
+        u8_ck[0]++;
+        u32 bad = 0, badq = 0;
+        static const int kind[20] = {0, 0, 0, 0, 0, 0, 0, 0, 1, 3, 4, 1, 3, 4, 1, 3, 4, 1, 3, 4};
+        for (u32 q = 0; q < chk8_qw && q < 20; q++)
+            if (!gs_bits_eq(chk8_pk + 16 * q, vu + 16 * ((qw + q) & 0x3FF), kind[q])) { if (!bad) badq = q; bad++; }
+        if (bad) {
+            u8_ck[1]++;
+            static int said;
+            if (said++ < 12) {
+                LOG("UINAT CHECK800 f%llu: %u quadwords differ, the first at %u:\n", (unsigned long long)hle_frame, bad, badq);
+                for (u32 k = 0; k < 20; k++) {
+                    u32 x[4], y[4];
+                    memcpy(x, chk8_pk + 16 * k, 16); memcpy(y, vu + 16 * ((qw + k) & 0x3FF), 16);
+                    LOG("UINAT CHECK800   q%u want %08x %08x %08x %08x got %08x %08x %08x %08x\n", k, x[0], x[1], x[2], x[3], y[0], y[1], y[2], y[3]);
+                }
+            }
+        }
+        return 1;
+    }
     if (!chk_armed || entry != 0xa10) return 0;
     chk_armed = 0;
     un_st[11]++;
@@ -1591,6 +1905,13 @@ void ff12_uinat_report(void)
             (unsigned long long)hle_frame, (unsigned long long)dl_st[0], (unsigned long long)dl_st[1], (unsigned long long)dl_st[2],
             (unsigned long long)dl_st[3], (unsigned long long)dl_st[4], (unsigned long long)dl_st[5], (unsigned long long)dl_st[6],
             (unsigned long long)dl_st[7], (unsigned long long)dl_st[8]);
+    if (un_mode & 512)
+        LOG("UINAT f%llu: bit 9 @800 sprites native %llu (module inactive %llu); rotated %llu (pivot %llu), flip U %llu V %llu, four colours %llu, "
+            "TEX1 %llu, inside an open batch %llu; VIF1: expanded %llu, VIF codes %llu; check: kicks %llu, BAD %llu, missing %llu\n",
+            (unsigned long long)hle_frame, (unsigned long long)u8_st[0], (unsigned long long)u8_st[1], (unsigned long long)u8_st[2],
+            (unsigned long long)u8_st[3], (unsigned long long)u8_st[4], (unsigned long long)u8_st[5], (unsigned long long)u8_st[6],
+            (unsigned long long)u8_st[7], (unsigned long long)u8_st[8], (unsigned long long)u8_st[9], (unsigned long long)u8_st[10],
+            (unsigned long long)u8_ck[0], (unsigned long long)u8_ck[1], (unsigned long long)u8_st[11]);
 #ifndef HLE_VITA
     LOG("UINAT f%llu: host CPU ms: node walk %.1f (sprite lists inside it %.1f)\n", (unsigned long long)hle_frame, un_t[0] / 1e6, un_t[1] / 1e6);
     memset(un_t, 0, sizeof un_t);
@@ -1647,7 +1968,6 @@ HLE_FN(ff12_uin_node)
     GUEST_FN(ff12_uin_node)(c);
 #endif
 }
-PASS(ff12_uin_k800)
 PASS(ff12_uin_k8c8)
 PASS(ff12_uin_kdb38)
 PASS(ff12_uin_kc38)

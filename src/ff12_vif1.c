@@ -1793,7 +1793,9 @@ void ff12_vif1_report(void)
 }
 
 /* --uinat (ff12_uinat.c): a sprite batch made on the game thread, on this side in the original chunk's place */
-void ff12_vif1_uin_mscal(void)                     /* MSCAL 0xa10's effects on the VIF / VU1 state (mscal_body) */
+void ff12_vif1_uin_mscal_at(uint32_t addr);
+void ff12_vif1_uin_mscal(void) { ff12_vif1_uin_mscal_at(0xa10); }   /* MSCAL 0xa10's effects on the VIF / VU1 state (mscal_body) */
+void ff12_vif1_uin_mscal_at(uint32_t addr)         /* (--uinat bit 9: 0x800 for the single sprites) */
 {
     if (!micro) vu1_init();
     top = tops;
@@ -1804,10 +1806,10 @@ void ff12_vif1_uin_mscal(void)                     /* MSCAL 0xa10's effects on t
     rt_vu1_itop = itop;
     ff12_vu1_stats[0]++;
     img_rehash();
-    kp_addr = 0xa10;
+    kp_addr = addr;
     extern uint64_t ff12_cur_prog;
     ff12_cur_prog = img_hash;
-    ff12_gsp_mscal(img_hash, 0xa10);
+    ff12_gsp_mscal(img_hash, addr);
 }
 void ff12_vif1_uin_kick(const uint8_t *pk, uint32_t qw)   /* the GIF packet as rt_vu1_xgkick hands it on */
 {
@@ -1865,3 +1867,40 @@ int ff12_vif1_a10_ok(void)
     }
     return ok;
 }
+/* --uinat bit 9 (lane BOARD800): micro memory holds the @800 single-sprite program the expander copies - its entry
+   words 0x800 .. 0x8c0 (micro 0x100 .. 0x117) by hash, and the a10 range (its vertex subroutine at 0xf10 .. 0x1018) */
+#define UIN_800_HASH 0x8ffcb1aeae0ce183ull         /* (the host log's "UINAT: 800 program" line: the same under images eef70ba7, e31f12c1, c6c487a7) */
+int ff12_vif1_800_ok(void)
+{
+    if (!ff12_vif1_a10_ok()) return 0;
+    static uint64_t seen = ~0ull;
+    static int ok;
+    if (img_hash != seen) {
+        seen = img_hash;
+        uint64_t h = fnv(micro + 0x800, 0x8c0 - 0x800);
+        ok = UIN_800_HASH ? h == UIN_800_HASH : 0;
+        static int said;
+        if (said++ < 8) LOG("UINAT: 800 program hash %016llx under image %016llx: %s\n", (unsigned long long)h,
+                            (unsigned long long)img_hash, ok ? "the expander's" : "not the expander's (VIF codes)");
+    }
+    return ok;
+}
+#ifndef HLE_VITA
+/* host FF12_U800_POISON=1 (lane BOARD800 proof): after a native @800 sprite, the VU1 registers the program would have
+   written and its VU1 data (inputs at TOPS, outputs at TOP + 0x100) set to garbage - any later reader shows in frames */
+void ff12_vif1_u800_poison(void)
+{
+    static int on = -1; if (on < 0) { const char *e = getenv("FF12_U800_POISON"); on = e && atoi(e); }
+    if (!on) return;
+    if (!micro) vu1_init();
+    static const int vf[] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17};
+    for (unsigned k = 0; k < sizeof vf / sizeof vf[0]; k++) for (int l = 0; l < 4; l++) vu1.vu0.vf[vf[k]].w[l] = 0x7f3a5a5au ^ (uint32_t)(k * 77 + l);
+    for (int l = 0; l < 4; l++) vu1.vu0.acc.w[l] = 0x7e123456u + (uint32_t)l;
+    static const int vi[] = {1, 2, 3, 4, 5, 7, 8, 9, 10, 15};
+    for (unsigned k = 0; k < sizeof vi / sizeof vi[0]; k++) vu1.vu0.vi[vi[k]] = 0x3a5u + k;
+    vu1.vu0.vi[21] = 0x7f00dead; vu1.vu0.vi[22] = 0x7e00beef;   /* (I, Q) */
+    const uint32_t t = top;                        /* (the program's TOP: the MSCAL already applied) */
+    for (uint32_t q = 0; q < 18; q++) memset(data + 16 * ((t + q) & 0x3FF), 0x5a, 16);
+    for (uint32_t q = 0; q < 20; q++) memset(data + 16 * ((t + 0x100 + q) & 0x3FF), 0xa5, 16);
+}
+#endif
