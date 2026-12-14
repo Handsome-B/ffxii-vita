@@ -32,7 +32,7 @@
 typedef uint32_t u32;
 
 int ff12_nfcatch = FF12_DEF_NFCATCH, ff12_animvu = FF12_DEF_ANIMVU, ff12_morphpf = FF12_DEF_MORPHPF, ff12_objpf = FF12_DEF_OBJPF,
-    ff12_c2natx, ff12_rotpf = FF12_DEF_ROTPF, ff12_animpf, ff12_cenvreuse, ff12_b3j8 = FF12_DEF_B3J8;   /* (Vita defaults since batch 3) */
+    ff12_c2natx, ff12_anlean = FF12_DEF_ANLEAN, ff12_rotpf = FF12_DEF_ROTPF, ff12_animpf, ff12_cenvreuse, ff12_b3j8 = FF12_DEF_B3J8;   /* (Vita defaults since batch 3) */
 
 int ff12_b3j_arg(const char *a, const char *v)
 {
@@ -46,10 +46,12 @@ int ff12_b3j_arg(const char *a, const char *v)
     else if (!strcmp(a, "--animpf")) p = &ff12_animpf;
     else if (!strcmp(a, "--cenvreuse")) p = &ff12_cenvreuse;
     else if (!strcmp(a, "--b3j8")) p = &ff12_b3j8;
+    else if (!strcmp(a, "--anlean")) p = &ff12_anlean;
     else return 0;
     *p = atoi(v);
 #ifdef HLE_VITA
     if (p == &ff12_animvu && *p > 1) *p = 1;         /* (the check is host-only) */
+    if (p == &ff12_anlean && *p > 1) *p = 1;
 #endif
     LOG("B3J: %s %d\n", a, *p);
     return 1;
@@ -127,4 +129,109 @@ int ff12_ncull_vu117(R5900Ctx *c, u32 pc)
     (void)pc;
     vu117(c);
     return 1;
+}
+
+/* ------------------------------------------------------------------ ECULL (batch 27): --anlean, the lean 0x117
+ * The animated item's micro call made from guest RAM in one step: called by ff12_ncull.c (callms / callms_def) after
+ * VI27 is set and BEFORE VF16-VF23 are loaded. Same result as lq4(16, m) + lq4(20, x) + vu117: VF16-VF19 = m's 64
+ * bytes, VF20-VF23 / ACC / VI17 / VI26 as vu117 leaves them. Differences in how, not what:
+ *   - the 32 input words are tested once (NEON integer compares) for an exponent of 255 or a denormal (exponent 0,
+ *     mantissa not 0): with none, vu0_clamp is the identity on every input (exponent 0 with mantissa 0 is +-0 already),
+ *     so the products run on the raw floats (no 32 integer clamps + core-to-VFP moves); with any, 0 is returned and the
+ *     caller makes the call as before;
+ *   - the 16 lanes are 16 independent chains, interleaved (vu117's column stores, through may_alias pointers into the
+ *     context, order its columns one after another); each lane is the same operations in the same order (MUL, then
+ *     three rounded products added in turn: -ffp-contract=off, VFP vmla is not fused), so every bit is equal;
+ *   - the VU0 image check reuses its verdict while the micro memory's generation (MPG uploads + EE / DMA touches,
+ *     the counters ff12_vu0_image itself trusts) is unchanged.
+ * 2 (host): the lean product on a copy, then the call as before on c, compared (VF16-VF23, ACC, VI17, VI26). */
+#if defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
+static uint64_t al_n[4];                             /* lean calls, refused (exponent 255 / denormal), not RAM, check differences */
+static uint32_t al_gen = ~0u;
+static int al_ok;
+static inline int al_image(void)
+{
+    const uint32_t g = ff12_vu0_mpg_gen + hle_vu0_micro_touch;
+    if (g != al_gen) { al_ok = vu_image_ok(); al_gen = g; }
+    return al_ok;
+}
+static int al_calc(R5900Ctx *c, const uint8_t *pm, const uint8_t *px)
+{
+#if defined(__ARM_NEON)
+    const uint32x4_t em = vdupq_n_u32(0x7F800000u), mm = vdupq_n_u32(0x007FFFFFu), z = vdupq_n_u32(0);
+    uint32x4_t bad = z;
+    uint32x4_t q[8];
+_Pragma("GCC unroll 16")
+    for (int k = 0; k < 4; k++) { q[k] = vld1q_u32((const uint32_t *)(const void *)(pm + 16 * k)); q[4 + k] = vld1q_u32((const uint32_t *)(const void *)(px + 16 * k)); }
+_Pragma("GCC unroll 16")
+    for (int k = 0; k < 8; k++) {
+        const uint32x4_t e = vandq_u32(q[k], em);
+        bad = vorrq_u32(bad, vceqq_u32(e, em));                                       /* exponent 255 */
+        bad = vorrq_u32(bad, vandq_u32(vceqq_u32(e, z), vtstq_u32(q[k], mm)));        /* denormal */
+    }
+    const uint32x2_t b2 = vorr_u32(vget_low_u32(bad), vget_high_u32(bad));
+    if (vget_lane_u32(vpmax_u32(b2, b2), 0)) { al_n[1]++; return 0; }
+#else   /* (host: the same test word by word) */
+    for (int k = 0; k < 32; k++) {
+        uint32_t w; memcpy(&w, (k < 16 ? pm : px) + 4 * (k & 15), 4);
+        const uint32_t e = w & 0x7F800000u;
+        if (e == 0x7F800000u || (e == 0 && (w & 0x007FFFFFu))) { al_n[1]++; return 0; }
+    }
+#endif
+    const f32a *m = (const f32a *)(const void *)pm, *t = (const f32a *)(const void *)px;   /* (read in place: VFP loads) */
+    /* column n (VF20+n) lane l: m[l]*t[4n] + m[4+l]*t[4n+1] + m[8+l]*t[4n+2] + m[12+l]*t[4n+3], left to right (as vu117) */
+    const float m0 = m[0], m1 = m[1], m2 = m[2], m3 = m[3], m4 = m[4], m5 = m[5], m6 = m[6], m7 = m[7];
+    const float m8 = m[8], m9 = m[9], m10 = m[10], m11 = m[11], m12 = m[12], m13 = m[13], m14 = m[14], m15 = m[15];
+    float r[16], a0 = 0, a1 = 0, a2 = 0, a3 = 0;
+_Pragma("GCC unroll 4")
+    for (int n = 0; n < 4; n++) {
+        const float t0 = t[4 * n], t1 = t[4 * n + 1], t2 = t[4 * n + 2], t3 = t[4 * n + 3];
+        a0 = m0 * t0; a1 = m1 * t0; a2 = m2 * t0; a3 = m3 * t0;
+        a0 = a0 + m4 * t1; a1 = a1 + m5 * t1; a2 = a2 + m6 * t1; a3 = a3 + m7 * t1;
+        a0 = a0 + m8 * t2; a1 = a1 + m9 * t2; a2 = a2 + m10 * t2; a3 = a3 + m11 * t2;
+        r[4 * n] = a0 + m12 * t3; r[4 * n + 1] = a1 + m13 * t3; r[4 * n + 2] = a2 + m14 * t3; r[4 * n + 3] = a3 + m15 * t3;
+    }
+    const float a[4] = {a0, a1, a2, a3};                                          /* ACC: column 3's third partial sum */
+    memcpy(c->vu0.vf[16].w, pm, 64);
+    memcpy(c->vu0.vf[20].w, r, 64);
+    memcpy(c->vu0.acc.w, a, 16);
+    c->vu0.vi[17] = macl(c->vu0.vf[23].w[0], 0) | macl(c->vu0.vf[23].w[1], 1) | macl(c->vu0.vf[23].w[2], 2) | macl(c->vu0.vf[23].w[3], 3);
+    c->vu0.vi[26] = 0x129u;
+    return 1;
+}
+/* 1 when done here (the registers as the call leaves them); 0: the caller loads and calls as before */
+int ff12_ncull_anlean(R5900Ctx *c, u32 pc, u32 m, u32 x)
+{
+    if (((m | x) & 15u) || m + 64u > hle_ram_end || x + 64u > hle_ram_end) { al_n[2]++; return 0; }
+    if (!al_image()) return 0;
+#ifndef HLE_VITA
+    if (ff12_anlean > 1) {
+        R5900Ctx *s = malloc(sizeof *s);
+        if (!s) abort();
+        *s = *c;
+        const int ok = al_calc(s, c->ram + m, c->ram + x);
+        for (int k = 0; k < 4; k++) { rtx_lq(c, m + 16u * k, &c->vu0.vf[16 + k]); rtx_lq(c, x + 16u * k, &c->vu0.vf[20 + k]); }
+        vu_n[0]++;
+        vu117(c);
+        if (ok && (memcmp(&s->vu0.vf[16], &c->vu0.vf[16], 8 * 16) || memcmp(&s->vu0.acc, &c->vu0.acc, 16) ||
+                   s->vu0.vi[17] != c->vu0.vi[17] || s->vu0.vi[26] != c->vu0.vi[26]) && al_n[3]++ < 10)
+            LOG("ANLEAN check f%llu: lean and vu117 differ\n", (unsigned long long)hle_frame);
+        if (ok) al_n[0]++;
+        free(s);
+        (void)pc;
+        return 1;
+    }
+#endif
+    (void)pc;
+    if (!al_calc(c, c->ram + m, c->ram + x)) return 0;
+    al_n[0]++;
+    return 1;
+}
+void ff12_ncull_anlean_report(void)
+{
+    if (ff12_anlean)
+        LOG("ANLEAN (--anlean %d): lean calls %llu, refused (exponent 255 / denormal) %llu, outside RAM %llu, check differences %llu (must be 0)\n",
+            ff12_anlean, (unsigned long long)al_n[0], (unsigned long long)al_n[1], (unsigned long long)al_n[2], (unsigned long long)al_n[3]);
 }

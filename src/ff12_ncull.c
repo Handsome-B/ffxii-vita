@@ -240,6 +240,8 @@ VI void vnorm_f(R5900Ctx *c)
 static void callms(R5900Ctx *c, uint32_t pc, uint32_t m, uint32_t x)
 {
     vu0_ctc2(c, 27, 2232u >> 3);
+    { extern int ff12_animvu, ff12_anlean, ff12_ncull_anlean(R5900Ctx *, uint32_t, uint32_t, uint32_t);   /* (--anlean, ECULL) */
+      if (ff12_anlean && ff12_animvu && ff12_ncull_anlean(c, pc, m, x)) return; }
     lq4(c, 16, m);
     lq4(c, 20, x);
     { extern int ff12_animvu, ff12_ncull_vu117(R5900Ctx *, uint32_t); if (ff12_animvu && ff12_ncull_vu117(c, pc)) return; }   /* (--animvu, batch 3 J1: ff12_ncull_vu.c) */
@@ -312,9 +314,11 @@ static inline void lz_flush(R5900Ctx *c)
 static void callms_def(R5900Ctx *c, uint32_t pc, uint32_t m, uint32_t x)
 {
     vu0_ctc2(c, 27, 2232u >> 3);
+    extern int ff12_animvu, ff12_ncull_vu117(R5900Ctx *, uint32_t);
+    { extern int ff12_anlean, ff12_ncull_anlean(R5900Ctx *, uint32_t, uint32_t, uint32_t);   /* (--anlean, ECULL) */
+      if (ff12_anlean && ff12_animvu && ff12_ncull_anlean(c, pc, m, x)) { if (lz.on) { lz_acc = 1; st_xfdef++; } return; } }
     lq4(c, 16, m);
     lq4(c, 20, x);
-    extern int ff12_animvu, ff12_ncull_vu117(R5900Ctx *, uint32_t);
     if (ff12_animvu && ff12_ncull_vu117(c, pc)) { if (lz.on) { lz_acc = 1; st_xfdef++; } return; }
     const uint8_t sub = ff12_eep_sub;
     lz_flush(c);                                   /* (not native: the micro program may read anything) */
@@ -3597,6 +3601,7 @@ void ff12_ncull_report(void)
         (unsigned long long)st_groups, (unsigned long long)st_lazy, (unsigned long long)st_lazy_full,
         (unsigned long long)st_check, (unsigned long long)st_fuzz,
         (unsigned long long)st_bad, (unsigned long long)st_badcalls);
+    { void ff12_ncull_anlean_report(void); ff12_ncull_anlean_report(); }
     if (ff12_xfdefer) LOG("NCULL --xfdefer %d: pending depth transforms kept across a native animated micro call %llu\n", ff12_xfdefer, (unsigned long long)st_xfdef);
     LOG("NCULL paths: dirty views %llu, fade steps %llu, range materials (type 3) %llu, animated instances %llu, "
         "LOD picks %llu, kinds 1-4 %llu %llu %llu %llu; box-test groups with VI01 computed here (not run on VU0) %llu (box codes from the cache %llu, computed %llu, of which not looked up: material changed %llu)\n",

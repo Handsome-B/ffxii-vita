@@ -69,6 +69,7 @@
 #define FF12_DEF_UINRING    1     /* --uinring (batch 3 H4: UI records written in place in ring 1; same batch evidence) */
 #define FF12_DEF_NFCATCH    2     /* --nfcatch (batch 3 J0: fn_00370bc8's routed callers with nfam's fast leaves; 2 is NOT exact by construction (the fast leaves), host frames / RAMHASH identical; same batch evidence) */
 #define FF12_DEF_ANIMVU     1     /* --animvu (batch 3 J1: ncull VCALLMS 0x117 native; same batch evidence) */
+#define FF12_DEF_ANLEAN     1     /* --anlean (batch 27 ECULL: the 0x117 product from guest RAM, raw floats when no input has exponent 255 / is denormal; exact: host check 1.93 M calls 0 differences, qc 22/22 0.000, RAMHASH + frames identical; device plain MQ 79.27 / 88.35 -> 79.63 / 89.33 %, 4+4 ABBA, every on-run above every off-run; g9 plain +0.1; play args inside the spread) */
 #define FF12_DEF_MORPHPF    2     /* --morphpf (batch 3 J2: morph sample lines prefetched; same batch evidence) */
 #define FF12_DEF_OBJPF      1     /* --objpf (batch 3 J3: objupd_native prefetches; same batch evidence) */
 #define FF12_DEF_ROTPF      1     /* --rotpf (batch 3 J5: rotating whole-data checks hash with prefetch; same batch evidence) */
@@ -134,6 +135,7 @@
 #define FF12_DEF_UINRING    0
 #define FF12_DEF_NFCATCH    0
 #define FF12_DEF_ANIMVU     0
+#define FF12_DEF_ANLEAN     0
 #define FF12_DEF_MORPHPF    0
 #define FF12_DEF_OBJPF      0
 #define FF12_DEF_ROTPF      0
