@@ -1,0 +1,9 @@
+# --ngrid native bodies (src/ff12_ngrid.c, tools/ff12_ngen.py over a v5s4ksv2 translation), in this order
+003a8fb0
+00260a70
+00288b28
+002c7fa8
+0039c2e0
+00260ed0
+00260f48
+0025f5c0

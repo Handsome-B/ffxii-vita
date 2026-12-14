@@ -1,0 +1,5 @@
+# --vu0 units (tools/ff12_vu0_images.py): <sym> <VCALLMS entries> <FNV-1a 64 of the 4 KB image> then the uploads in
+# order, <address>:<bytes written>:<hash64w of the MPG payload> (hex). Facts about the boot program only.
+ff12_vu0 0,280,8b8 e067e451b16972ad 0:1d0:dfe9cebe4db912e0 280:240:9d57a53d92b627f8 800:370:410d3d02eb8836b2 c00:c0:85235a2e3be571b4
+ff12_vu0b 0,8b8 7a79cc193d6adb8c 0:1d0:dfe9cebe4db912e0 280:240:9d57a53d92b627f8 800:370:410d3d02eb8836b2 c00:c0:85235a2e3be571b4 0:800:296a103919ea3da7 800:148:6b8ef510ab57b5a7
+ff12_vu0c 0,280 8c100637994e3caa 0:800:296a103919ea3da7 800:148:6b8ef510ab57b5a7 0:1d0:dfe9cebe4db912e0 280:240:9d57a53d92b627f8 800:370:410d3d02eb8836b2 c00:c0:85235a2e3be571b4

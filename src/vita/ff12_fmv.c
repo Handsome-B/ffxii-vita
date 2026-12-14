@@ -20,7 +20,7 @@
  * Audio: sceAvPlayer's decoded audio on a BGM port of sceAudioOut, written by a thread of its own (fmv_aud).
  * Timing: the player runs on its own clock (real time), the game's movie in game time. At full speed they match; when
  * the game runs slower, the mp4 ends first and its last frame stays up until the game's movie ends.
- * Fallbacks (loud): no mp4, the player did not start, no frame decoded, or no draw took the picture: the counter "movie: no player (black)" (pack_main.c) moves,
+ * Fallbacks (loud): the player did not start, no frame decoded, or no draw took the picture: the counter "movie: no player (black)" (pack_main.c) moves, (no mp4 = a quiet skip)
  * the log says why, and the game's own (black) picture is shown.
  * Memory: the player's general allocations - the newlib heap below 64 KB, memory blocks of their own (USER_RW, outside
  * the newlib heap) from 64 KB; its frames - GPU-mapped blocks aligned as asked (1 MB): CDRAM, else phycont, else
@@ -764,9 +764,10 @@ static int fmv_open(uint32_t trailer)
     snprintf(path, sizeof path, FMV_DIR "mov_%u.mp4", (unsigned)trailer);
     SceIoStat s;
     if (sceIoGetstat(path, &s) < 0) {
-        n_missing++;
-        ff12_mov_black++;
-        LOG("FMV f%llu: %s not there: the movie stays black (tools/ff12_movies.py convert; work/fmv/FMV.md)\n",
+        n_missing++;                               /* (an absent movie file is a normal, optional skip: not a
+                                                      fallback - no --loudfb alert; the game's movie runs in game
+                                                      time with its own black picture, as with --fmv 0; START skips) */
+        LOG("FMV f%llu: %s not there: movie skipped (black; tools/ff12_movies.py convert makes the files)\n",
             (unsigned long long)ff12_present_frame, path);
         return 0;
     }

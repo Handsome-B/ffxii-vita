@@ -53,13 +53,14 @@ zones = [["vif1", "ff12.vif1", 0, 1], ["vu1", "ff12.vu1", 0, 1], ["gs", "ff12.gs
 # initsys_table = 0x00000000
 
 [translate]                                # ps2rc/pipeline/translate.py
-variant = "v5s4ksuhx"                      # (batch XM + XV: v5s4ks + ufuse + vsh + vshx; core xmv; needs Y_GEN_EE -DXV_VSH)
-                                           # v5s4ks = v4 + the v5 S1-S4 levers, nocs keeping the saves (xlat5, work/xlat5/XLAT5.md;
-                                           # core branch xlat5); v4 = ABI mode (abi, 2026-10-30); v0 = exact everywhere
+variant = "v5s4ksuhxm"                     # (v5s4ksuhx + mmil: every MMI instruction on the C locals; needs Y_GEN_EE -DXV_VSH)
+# variant = "v5s4ksuhx"                    # (v5s4ks + ufuse + vsh + vshx; needs Y_GEN_EE -DXV_VSH)
+                                           # v5s4ks = v4 + the v5 S1-S4 levers, nocs keeping the saves; v4 = ABI mode;
+                                           # v0 = exact everywhere
 unit = "main"                              # base name of the generated units
 # functions = "{work}/functions.pkl"       # a function set saved once (omitted: discovery runs from the entry point)
 non_abi = "{work}/non_abi_v4.json"         # functions translated exact in ABI mode: the core detector (ps2rc.analysis.abi;
-                                           # work/abi/non_abi.py), 57 of 17441 ({"exact_starts": {...}})
+                                           # tools/mk_non_abi.py) + lists/v4_exact.txt ({"exact_starts": {...}})
 exempt = true
 overlays = true                            # [overlays] sections (needs the core's scheme "elf")
 # vfloc_skip = "lists/vfloc_skip.txt"
@@ -67,12 +68,7 @@ rlive_lists = ["lists/*.txt"]                 # lever rlive (v5s4urx): these fun
 # psp_rules = true                         # argument-liveness rules for hooked functions / syscalls (ABI variants)
 
 [build]                                    # mk/build.sh
-translation = "{work}/trans_v5ksuhx_donut"  # (lane DONUT 2026-12-03: trans_v5ksuhx_1127 + HOOK fn_002c9ee8 ff12_fxparse; only main_057.c differs)
-# translation = "{work}/trans_v5ksuhx_1127"  # (batch XM + XV, core xmv 4a68342: union of trans_v5ksu_1127 and trans_v5kshx_xv; host-exact vs u5: qc 26/26, g13/g9/g12 frames + RAMHASH + back-edges)
-# translation = "{work}/trans_v5ksu_1127"  # (lane XM: trans_v5ks_u5 re-made with variant v5s4ksu, core xm; host-exact vs u5: qc 26/26, g13/g9/g12 frames + RAMHASH + back-edges)
-# translation = "{work}/trans_v5ks_u5"     # (uinat5: trans_v5ks_uiup + hooks fn_002415b0 / fn_003e3e00; uiup: trans_v5ks_uinat re-made with the uiup hook fn_00329910; uinat: trans_v5ks_1101 re-made with the uinat hooks) back-end v5s4ks (xlat5: work/xlat5/XLAT5.md section 6 regenerates it); needs y_hdr "mb,be"
-# translation = "{work}/trans_v4_crowd2"   # (v4, the A/B side: with y_hdr = ""; crowd2: main's trans_v4_1030 re-made with its hooks.def)
-# translation = "{work}/trans_ov_1026"     # (v0, exact: the A/B side; or TRANS=<dir> for mk/build.sh)
+translation = "{work}/trans"              # made by the recipe (build_vpk.sh --generate: translate.py with [translate] variant)
 hooks = "hooks.def"
 pkg_out = "{work}/psp"                     # where EBOOT.PBP goes
 y_hdr = "mb,be,rend"                       # (lane XM: + rend, the trap-set accessors compare with the constant RAM end)
