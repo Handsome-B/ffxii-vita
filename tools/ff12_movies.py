@@ -18,6 +18,9 @@ Everything this writes is made from the user's disc: keep it in the work directo
   python ff12_movies.py extract ISO OUTDIR [TRAILER_LSN ...]     (all movies when none given)
   python ff12_movies.py convert ISO OUTDIR [--ffmpeg PATH] [TRAILER_LSN ...]
         -> OUTDIR/mov_<trailer>.mp4 (Vita: H.264 Main + AAC) and OUTDIR/movies.json (manifest)
+  python ff12_movies.py check ISO OUTDIR [--list FILE]
+        the disc's movies against the pack's lists/movies.txt (trailer, size, frames) and the files in OUTDIR against
+        the sizes / MD5s there (the maintainers' conversion); exit 1 if a disc value differs or a file is missing
 """
 import os
 import struct
@@ -201,11 +204,15 @@ def convert(iso, m, outdir, ffmpeg="ffmpeg", crf=20):
     aspect, rate = seq_info(base + ".m2v")
     fps = {4: "30000/1001", 5: "30", 3: "25", 1: "24000/1001", 2: "24"}.get(rate, "30000/1001")
     out = os.path.join(outdir, "mov_%d.mp4" % m.trailer)
-    cmd = [ffmpeg, "-hide_banner", "-v", "error", "-y", "-r", fps, "-f", "mpegvideo", "-i", base + ".m2v"]
+    cmd = [ffmpeg, "-nostdin", "-hide_banner", "-v", "error", "-y", "-r", fps, "-f", "mpegvideo", "-i", base + ".m2v"]
     audio = next((base + e for e in (".wav", ".at3") if os.path.exists(base + e)), None)
     if audio:
         cmd += ["-i", audio, "-map", "0:v", "-map", "1:a", "-c:a", "aac", "-b:a", "160k", "-ar", "48000"]
-    cmd += ["-c:v", "libx264", "-profile:v", "main", "-level", "3.1", "-preset", "slow", "-crf", str(crf),
+    # -threads: pinned to what libx264's automatic choice was on the maintainers' 24-thread PC (half the picture's
+    # macroblock rows: 11 for 352 lines, 14 for 448). x264's output depends on its thread count, so a pinned count gives
+    # the same file on any machine (with the same FFmpeg / x264 build: lists/movies.txt), only slower on fewer cores
+    cmd += ["-threads", str(max(1, m.height // 32)),
+            "-c:v", "libx264", "-profile:v", "main", "-level", "3.1", "-preset", "slow", "-crf", str(crf),
             "-g", "30",  # (a keyframe each second at most: sceAvPlayerJumpToTime lands on the nearest one - the
             # FMV watchdog's reopen of a dead player came back 3.3 s late on mov_1151512, keyframes 8.3 s apart)
             "-pix_fmt", "yuv420p", "-aspect", aspect, "-movflags", "+faststart", out]
@@ -243,6 +250,45 @@ if __name__ == "__main__":
                 print("%s -> %s (%.1f MB, %s, %s)" % (m, e["file"], e["bytes"] / 1e6, e["aspect"],
                                                       "audio" if e["audio_packets"] else "no audio"))
         sys.exit(0)
+    if cmd == "check":
+        import hashlib
+        args = sys.argv[2:]
+        lst = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "lists", "movies.txt")
+        if "--list" in args:
+            k = args.index("--list")
+            lst = args[k + 1]
+            del args[k:k + 2]
+        want = {}
+        for line in open(lst):
+            f = line.split()
+            if f and not f[0].startswith("#"):
+                want[int(f[0])] = f
+        bad = same = other = 0
+        with open(args[0], "rb") as iso:
+            found = find_movies(iso)
+        for m in found:
+            w = want.get(m.trailer)
+            if not w or (int(w[1]), int(w[2]), int(w[3]), int(w[4]), int(w[5])) != (m.start, m.size, m.width, m.height, m.frames):
+                print("DISC  movie %d: not as lists/movies.txt says (%s)" % (m.trailer, "absent" if not w else " ".join(w[1:6])))
+                bad += 1
+                continue
+            p = os.path.join(args[1], "mov_%d.mp4" % m.trailer)
+            if not os.path.isfile(p):
+                print("MISSING  mov_%d.mp4" % m.trailer)
+                bad += 1
+                continue
+            h = hashlib.md5()
+            with open(p, "rb") as f:
+                for b in iter(lambda: f.read(1 << 20), b""):
+                    h.update(b)
+            if (os.path.getsize(p), h.hexdigest()) == (int(w[9]), w[10]):
+                same += 1
+            else:
+                other += 1
+                print("OTHER  mov_%d.mp4: %d bytes, md5 %s (list: %s bytes, %s)" % (m.trailer, os.path.getsize(p), h.hexdigest(), w[9], w[10]))
+        print("%d movies on the disc (list: %d): %d files identical to the list, %d other (a different FFmpeg / "
+              "x264 build: plays the same, not byte-identical), %d problems" % (len(found), len(want), same, other, bad))
+        sys.exit(1 if bad or len(found) != len(want) else 0)
     if cmd == "list":
         with open(sys.argv[2], "rb") as iso:
             for m in find_movies(iso):

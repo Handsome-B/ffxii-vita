@@ -70,7 +70,7 @@ static uint64_t shk_hash(const char *src, int fragment)   /* (= hle_vita_gxm.c s
 }
 static uint64_t seen[65536];
 static int nseen;
-unsigned shk_requests, shk_distinct;
+unsigned shk_requests, shk_distinct, shk_made;
 SceGxmProgram *hle_gxm_compile(const char *src, int fragment, const char *what)
 {
     HACT_ENTER(HA_SHADER);
@@ -81,6 +81,7 @@ SceGxmProgram *hle_gxm_compile(const char *src, int fragment, const char *what)
     if (fresh && nseen < 65536) {
         seen[nseen++] = h;
         shk_distinct++;
+        shk_made++;
         LOG("SHK %c %016llx %s\n", fragment ? 'f' : 'v', (unsigned long long)h, what);
         const char *d = getenv("FF12_SHK_DIR");
         if (d && *d) {
@@ -115,7 +116,79 @@ SceGxmProgram *hle_gxm_compile_async(const char *src, int fragment, const char *
 }
 int hle_gxm_compile_busy(void) { return 0; }
 int hle_gxm_bg_prio, hle_gxm_bg_mask, hle_gxm_bg_stack_kb, hle_gxm_bg_nocache, hle_gxm_bg_save;
-int hle_gxm_warm(const char *src, int fragment, const char *what) { SceGxmProgram *p = hle_gxm_compile(src, fragment, what); free(p); return 1; }
+/* ---- the card's cache, simulated (recipe: the first-start warm-up, shc_firststart): the paths are used as they are,
+   relative to the run's folder ("ux0:data/ps2rc/<pack>/shaders/<hash>.gxp" an empty file per program a warm-up made,
+   "app0:shaders.pak" the pack format of hle_vita_gxm.c). hle_gxm_warm makes the file; hle_gxm_have looks in both.
+   FF12_SHK_STOP=N: the N-th first-start screen update answers "START held" (a host test of the skip / resume). */
+#include <psp2/io/stat.h>
+extern int mkdir(const char *path, unsigned int mode);   /* (host; not <sys/stat.h>: its st_atime macros break SceIoStat) */
+static long host_size(const char *path)                   /* (-1: no such file) */
+{
+    FILE *f = fopen(path, "rb");
+    if (!f) return -1;
+    long n = fseek(f, 0, SEEK_END) == 0 ? ftell(f) : 0;
+    fclose(f);
+    return n;
+}
+static void shk_cpath(char *path, size_t n, uint64_t h)
+{
+    snprintf(path, n, "ux0:data/ps2rc/%s/shaders/%016llx.gxp", HLE_PACK_NAME, (unsigned long long)h);
+}
+static void mkdirs(const char *path)
+{
+    char t[512];
+    snprintf(t, sizeof t, "%s", path);
+    for (char *q = t + 1; *q; q++) if (*q == '/') { *q = 0; mkdir(t, 0777); *q = '/'; }
+    mkdir(t, 0777);
+}
+int sceIoMkdir(const char *dir, SceMode mode) { (void)mode; mkdirs(dir); return 0; }
+int sceIoGetstat(const char *file, SceIoStat *stat_)
+{
+    long n = host_size(file);
+    if (n < 0) return (int)0x80010002;
+    memset(stat_, 0, sizeof *stat_);
+    stat_->st_size = n;
+    return 0;
+}
+int hle_gxm_have(const char *src, int fragment)
+{
+    uint64_t h = shk_hash(src, fragment);
+    if (getenv("FF12_SHK_HAVELOG")) LOG("SHKHAVE %c %016llx\n", fragment ? 'f' : 'v', (unsigned long long)h);
+    char path[512];
+    shk_cpath(path, sizeof path, h);
+    if (host_size(path) >= 0) return 1;
+    FILE *f = fopen("app0:shaders.pak", "rb");
+    if (!f) return 0;
+    uint32_t hd[3], e[4];
+    int got = 0;
+    if (fread(hd, 4, 3, f) == 3 && !memcmp(hd, "SHCP", 4))
+        for (uint32_t i = 0; i < hd[2] && !got && fread(e, 4, 4, f) == 4; i++) got = ((uint64_t)e[1] << 32 | e[0]) == h;
+    fclose(f);
+    return got;
+}
+unsigned hle_gxm_compiled_n(void) { return shk_made; }
+int hle_vita_boot_text(const char *line1, const char *line2)
+{
+    static int calls, stop = -1;
+    if (stop < 0) { const char *e = getenv("FF12_SHK_STOP"); stop = e ? atoi(e) : 0; }
+    LOG("BOOTTEXT %s | %s\n", line1 ? line1 : "-", line2 ? line2 : "-");
+    return stop > 0 && ++calls >= stop;
+}
+int hle_gxm_warm(const char *src, int fragment, const char *what)
+{
+    if (hle_gxm_have(src, fragment)) return 0;
+    SceGxmProgram *p = hle_gxm_compile(src, fragment, what);
+    free(p);
+    char path[512];
+    shk_cpath(path, sizeof path, shk_hash(src, fragment));
+    char dir[512];
+    snprintf(dir, sizeof dir, "%s", path);
+    *strrchr(dir, '/') = 0;
+    mkdirs(dir);
+    FILE *f = fopen(path, "wb");
+    if (f) fclose(f);
+    return 1;
+}
 void hle_gxm_shader_stats(void) { LOG("GXMNULL shader requests %u, distinct %u\n", shk_requests, shk_distinct); }
 SceGxmShaderPatcherId hle_gxm_register(const SceGxmProgram *p) { return (SceGxmShaderPatcherId)p; }
 int hle_gxm_patcher_usage(char *buf, size_t n) { if (n) snprintf(buf, n, "shader patcher: null"); return 0; }

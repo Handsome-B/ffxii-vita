@@ -18,6 +18,8 @@ mkdir -p "$O/vinc"
 for d in psp2 psp2common vitasdk vitashark.h; do ln -sfn "$VITASDK/arm-vita-eabi/include/$d" "$O/vinc/$d"; done
 python3 "$T/vitaize.py" "$O/hle"
 [ -n "${WARM_C:-}" ] && cp "$WARM_C" "$O/hle/" || rm -f "$O/hle/ff12_shcwarm_data.c" "$O/obj/hle/ff12_shcwarm_data.o"
+# (recipe) the first-start warm-up's key list, linked in as the core's mk/build.sh does it (pack.toml [build] embed)
+[ -f "$P/lists/shader_keys.txt" ] && python3 "$CORE/mk/embed_c.py" "$P/lists/shader_keys.txt" ff12_shader_keys "$O/hle/embed_ff12_shader_keys.c"
 cd "$O"
 make -f "$CORE/mk/Makefile.host" -j12 ps2rc_host GEN_OPT=-O1 \
   CFLAGS_HLE_EXTRA="-DHLE_YNATIVE -DHLE_HAVE_VU0_MICRO -DHLE_HAVE_IOP_RT -DFF12_GXMHOST -idirafter vinc ${GXMHOST_DEFS:-}" \

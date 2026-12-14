@@ -79,6 +79,7 @@ sources = ["src"]                          # the pack's C modules (each dir may 
 iop_modules = ["SIO2D.IRX={work}/iop/sio2d.c", "DBCMAN.IRX={work}/iop/dbcman.c", "DS2O.IRX={work}/iop/ds2o.c", "IOPSOUND.IRX={work}/iop/iopsound.c"]   # IOP modules translated by ps2rc.iop (hosted by hle_iop_rt.c)
 # audio_sources = []                       # compiled with AUDIO=1 only (a sound-driver model)
 defines = ["HLE_HAVE_VU0_MICRO"]                            # -D flags for the HLE sources
+embed = ["ff12_shader_keys=lists/shader_keys.txt"]       # linked in as data (core mk/build.sh): the first-start shader warm-up's key list (src/vita/ff12_gpu_gxm.c shc_firststart)
 # psp_ldflags = []                         # extra PSP link flags (e.g. -Wl,--wrap=...)
 host_ldflags = ["-lEGL", "-lGLESv2", "-Wl,--wrap=y_nat_00370bc8"]           # the GPU back-end on the host: headless EGL + OpenGL ES 2 (Mesa)
 vita_ldflags = ["-lSceAvPlayer_stub", "-Wl,--wrap=y_nat_00370bc8", "-lSceAudio_stub", "-Wl,--gc-sections", "-Wl,--defsym=ff12_vu1_b25ff809ba022e22=ff12_nfx_unit_b25f", "-Wl,--defsym=ff12_vu1_ccf50b3f76ea638c=ff12_nfx_unit_ccf5", "-Wl,--defsym=ff12_vu1_0c40b5e1a08bed5c=ff12_nfx_unit_0c40"]   # stagefx: the VU1 units --nfx does natively by default (19) are retired on the Vita (each unit's symbol -> its native wrapper in src/ff12_nfx.c; --gc-sections drops the translated code)

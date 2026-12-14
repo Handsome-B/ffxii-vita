@@ -20,6 +20,7 @@
 #include <psp2/kernel/sysmem.h>
 #include <psp2/kernel/processmgr.h>
 #include <psp2/kernel/threadmgr.h>
+#include <psp2/io/stat.h>
 #include <vitashark.h>
 #include "hle.h"
 #include "hle_hact.h"
@@ -94,11 +95,14 @@ static char *seam_text(const char *src, int fragment)
     free(b);
     return a;
 }
+static int shc_boot_prog;                          /* (be_init: its in-place compiles shown on the screen) */
+static void shc_boot_note(void);
 static SceGxmProgram *gxm_compile_seam(const char *src, int fragment, const char *what)
 {
     char *t = seam_text(src, fragment);
     SceGxmProgram *r = hle_gxm_compile(t ? t : src, fragment, what);
     free(t);
+    if (shc_boot_prog) shc_boot_note();
     return r;
 }
 static SceGxmProgram *gxm_compile_seam_async(const char *src, int fragment, const char *what, int *pending)
@@ -1690,7 +1694,8 @@ FF12_FB(shna, "shader: NOT available at start-up", sh_na)
    for those frames) - instead of stopping the game for the compile (~1.9 s a program on the device; 39 of them stalled a
    soak 68 s, HITCH 12-11). The one-time checks (op_check, be_dof_ok, be_shuffle_ok) still compile in place. 0: in place */
 int ff12_shcasync = 1;
-int ff12_shcwarm;                                  /* --shcwarm N (lane SHADERS, a tool run): see shc_warm_all */
+int ff12_shcwarm;                                  /* --shcwarm N: 1 the lane SHADERS tool run (shc_warm_all); 2 / 3 / -1 the
+                                                      key list's warm-up (shc_firststart; opt-in); 0 (default) off */
 static int fs_sync;                                /* (> 0: this call must not go to the background) */
 static int fs_pend_last;                           /* (fs_for_: the answer is the uber shader while a compile runs) */
 static uint64_t cnt_fs_bg[3];                      /* variants sent to the background, taken from it, draws meanwhile */
@@ -2189,9 +2194,149 @@ static void shc_warm_all(void)
     hle_plat_log_flush();
 }
 
+/* ---- the first-start warm-up (recipe 2026-12-14): the pack's key list lists/shader_keys.txt (pack.toml [build] embed:
+   linked in as ff12_shader_keys) names the programs the game asks for at run time beyond the fixed set be_init compiles:
+   "v <hex>" a GS fragment variant key (its source made here by variant_src, as fs_for_ makes it), "pt" the lean
+   particle shaders (--ptlayer 1), "ptn" the native lean ones (--fxp 512 / 1024). Keys are settings, not programs: the
+   same list gives this build's sources (a hash of the source names a program, so a generator change renames them all).
+   At the end of be_init every listed program no cache holds (app0:shaders.pak, app0:shaders/, the card's cache) is
+   compiled into the card's cache with the Vita's compiler, ~2 s each, with a progress line on the screen. START skips
+   the rest (they compile on demand in the background, --shcasync); a later start goes on where it stopped (each program
+   is saved as it is made). When every listed program is there, the list's fingerprint (FNV-1a 64 of all its sources)
+   goes to the card (shaders/warm.txt) and later starts check that one line only.
+   Opt-in (a fallback: the VPK ships app0:shaders.pak, the compiled set, and a program missing from it compiles in the
+   background when first needed, --shcasync): --shcwarm 2 on (programs the pack holds count as cached: only the
+   missing ones compile - e.g. after a shader-generator change made the pack stale); 3 on and the fingerprint ignored
+   (every program checked); -1 on only when the VPK ships no app0:shaders.pak; 0 (default) off. be_init's own fixed
+   programs compile in place before it (with the warm-up on, the screen shows their count too). */
+extern const unsigned char ff12_shader_keys[] __attribute__((weak));
+extern const unsigned int ff12_shader_keys_size __attribute__((weak));
+#define SHC_WARM_MARK "ux0:data/ps2rc/" HLE_PACK_NAME "/shaders/warm.txt"
+static const char shc_title[] = "FIRST START: PREPARING THE GRAPHICS SHADERS (ONCE)";
+static unsigned shc_boot_base, shc_boot_seen;     /* (the compile count when be_init began, and when last shown) */
+static void shc_boot_note(void)
+{
+    unsigned n = hle_gxm_compiled_n();
+    if (n == shc_boot_seen) return;
+    shc_boot_seen = n;
+    char l2[96];
+    snprintf(l2, sizeof l2, "BASE SET: %u COMPILED", n - shc_boot_base);
+    hle_vita_boot_text(shc_title, l2);
+}
+typedef struct { char *src; int fragment; } ShcItem;
+/* the listed programs as this build compiles them (seam_text applied); n items, malloc'd */
+static ShcItem *shc_list(unsigned *n)
+{
+    *n = 0;
+    if (!ff12_shader_keys || !&ff12_shader_keys_size) return NULL;
+    const char *b = (const char *)ff12_shader_keys, *e = b + ff12_shader_keys_size;
+    unsigned cap = 64, k = 0;
+    ShcItem *it = malloc(cap * sizeof *it);
+    static char src[16384];
+    for (const char *l = b; it && l < e; ) {
+        const char *nl = memchr(l, '\n', (size_t)(e - l));
+        if (!nl) nl = e;
+        char ln[64];
+        size_t len = (size_t)(nl - l) < sizeof ln - 1 ? (size_t)(nl - l) : sizeof ln - 1;
+        memcpy(ln, l, len); ln[len] = 0;
+        l = nl + 1;
+        const char *add[8];
+        int fr[8], na = 0;
+        if (ln[0] == 'v' && ln[1] == ' ') {
+            variant_src(src, strtoull(ln + 2, NULL, 16));
+            add[na] = src; fr[na++] = 1;
+        } else if (!strcmp(ln, "pt") && ff12_ptlayer == 1) {
+            add[na] = vs_pt_gxm; fr[na++] = 0;
+            for (int i = 0; i < 2; i++) { add[na] = fs_pt_gxm[i]; fr[na++] = 1; }
+        } else if (!strcmp(ln, "ptn") && ff12_ptlayer == 1 && (ff12_fxp & (512 | 1024))) {
+            add[na] = vs_ptn_gxm; fr[na++] = 0;
+            for (int i = 0; i < 4; i++) { add[na] = fs_ptn_gxm[i]; fr[na++] = 1; }
+        }
+        for (int i = 0; i < na; i++) {
+            if (k == cap) { ShcItem *t = realloc(it, (cap *= 2) * sizeof *it); if (!t) break; it = t; }
+            char *t = seam_text(add[i], fr[i]);
+            it[k].src = t ? t : strdup(add[i]);
+            it[k].fragment = fr[i];
+            if (it[k].src) k++;
+        }
+    }
+    *n = k;
+    return it;
+}
+static void shc_firststart(void)
+{
+    if (!ff12_shcwarm) return;
+    if (!ff12_shader_keys || !&ff12_shader_keys_size) { LOG("SHCWARM: no key list in this build\n"); return; }
+    SceIoStat st;
+    if (ff12_shcwarm < 0 && sceIoGetstat("app0:shaders.pak", &st) >= 0) {
+        LOG("SHCWARM: app0:shaders.pak shipped: no first-start warm-up (--shcwarm 2 asks for it)\n");
+        return;
+    }
+    SceInt64 t0 = sceKernelGetProcessTimeWide();
+    unsigned n = 0;
+    ShcItem *it = shc_list(&n);
+    uint64_t fp = 0xcbf29ce484222325ull;
+    for (unsigned i = 0; i < n; i++) {
+        fp = (fp ^ (uint8_t)(it[i].fragment ? 'f' : 'v')) * 0x100000001b3ull;
+        for (const char *t = it[i].src; *t; t++) fp = (fp ^ (uint8_t)*t) * 0x100000001b3ull;
+    }
+    char want[40], have[40] = "";
+    snprintf(want, sizeof want, "%016llx %u", (unsigned long long)fp, n);
+    FILE *f = ff12_shcwarm == 3 ? NULL : fopen(SHC_WARM_MARK, "r");
+    if (f) { if (!fgets(have, sizeof have, f)) have[0] = 0; fclose(f); have[strcspn(have, "\r\n")] = 0; }
+    unsigned miss = 0, made = 0, bad = 0, skipped = 0;
+    if (!strcmp(have, want)) {
+        LOG("SHCWARM: the %u listed programs are cached (fingerprint %s)\n", n, want);
+        goto out;
+    }
+    unsigned char *need = calloc(n ? n : 1, 1);
+    for (unsigned i = 0; need && i < n; i++) miss += need[i] = !hle_gxm_have(it[i].src, it[i].fragment);
+    LOG("SHCWARM: first-start warm-up: %u listed programs, %u not cached (checked in %llu ms; fingerprint %s, card %s)\n",
+        n, miss, (unsigned long long)((sceKernelGetProcessTimeWide() - t0) / 1000), want, have[0] ? have : "none");
+    hle_plat_log_flush();
+    SceInt64 t1 = sceKernelGetProcessTimeWide();
+    unsigned k = 0;
+    for (unsigned i = 0; need && i < n; i++) {
+        if (!need[i]) continue;
+        char l2[128];
+        unsigned left = miss - k;
+        unsigned s = k ? (unsigned)((sceKernelGetProcessTimeWide() - t1) / 1000000 * left / k) : left * 9 / 4;
+        snprintf(l2, sizeof l2, "%u / %u  -  ABOUT %u MIN LEFT  -  START: SKIP (GOES ON AT THE NEXT START)", k, miss,
+                 (s + 59) / 60);
+        if (hle_vita_boot_text(shc_title, l2)) { skipped = miss - k; break; }
+        int r = hle_gxm_warm(it[i].src, it[i].fragment, "first-start warm-up");
+        made += r > 0; bad += r < 0; k++;
+        sceKernelPowerTick(SCE_KERNEL_POWER_TICK_DEFAULT);
+        if (k % 20 == 0 || k == miss)
+            LOG("SHCWARM: %u / %u: compiled %u, failed %u (%llu s)\n", k, miss, made, bad,
+                (unsigned long long)((sceKernelGetProcessTimeWide() - t1) / 1000000));
+        if (r < 0) {                               /* (after a failure the compiler fails every later compile: the
+                                                      rest on demand; the fingerprint written, or every start retries) */
+            LOG("SHCWARM: a compile FAILED: the warm-up stops (the other programs compile on demand)\n");
+            skipped = miss - k;
+            break;
+        }
+    }
+    free(need);
+    if (!skipped || bad) {
+        sceIoMkdir("ux0:data/ps2rc/" HLE_PACK_NAME "/shaders", 0777);
+        if ((f = fopen(SHC_WARM_MARK, "w"))) { fprintf(f, "%s\n", want); fclose(f); }
+    }
+    LOG("SHCWARM: done in %llu s: compiled %u, failed %u, %s %u\n",
+        (unsigned long long)((sceKernelGetProcessTimeWide() - t0) / 1000000), made, bad,
+        bad ? "left to run time" : "skipped (START)", skipped);
+out:
+    for (unsigned i = 0; i < n; i++) free(it[i].src);
+    free(it);
+    hle_vita_boot_text("", "");
+    hle_plat_log_flush();
+}
+
 int be_init(void)
 {
     if (!hle_gxm_init()) return 0;
+    shc_boot_prog = ff12_shcwarm != 0;             /* (the fixed set's in-place compiles counted on the screen) */
+    shc_boot_base = shc_boot_seen = hle_gxm_compiled_n();
     LOG("GPU: compiling the GS shaders\n");
     hle_plat_log_flush();
     vs_prog = hle_gxm_compile(vs_gxm, 0, "GS");
@@ -2680,7 +2825,7 @@ int be_init(void)
         vo_cpal[k] = (int16_t)uf_off_arr(vsc_progs[k], pcpal[k], 16 * (k ? CC_SMALLMAT : BE_CHAR_MAXMAT));
         vfast[k ? 7 : 5] &= vo_cpal[k] >= 0;
     }
-    if (ff12_shcwarm > 0) shc_warm_all();
+    if (ff12_shcwarm == 1) shc_warm_all();
     LOG("GPU: --gxmcache %d: direct uniform writes: GS %d, mode 1 %d, mode 2 %d, characters %d, uber fragment %d\n",
         ff12_gpu_gxmcache, vfast[0], vfast[1], vfast[2], vfast[5] + vfast[7], fs_uber.fast);
 
@@ -2722,6 +2867,8 @@ int be_init(void)
         if (ff12_fblean >= 1 && ff12_fblean <= 3) ff12_fbl_precompile(ff12_fblean);
         if (ff12_fblean == 13) ff12_fbl_precompile(3);
     }
+    shc_boot_prog = 0;
+    if (ff12_shcwarm != 1) shc_firststart();      /* (recipe: the key list, after every fixed program) */
     return 1;
 }
 
