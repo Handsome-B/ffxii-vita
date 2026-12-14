@@ -33,6 +33,7 @@ typedef uint32_t u32;
 
 int ff12_nfcatch = FF12_DEF_NFCATCH, ff12_animvu = FF12_DEF_ANIMVU, ff12_morphpf = FF12_DEF_MORPHPF, ff12_objpf = FF12_DEF_OBJPF,
     ff12_c2natx, ff12_anlean = FF12_DEF_ANLEAN, ff12_rotpf = FF12_DEF_ROTPF, ff12_animpf, ff12_cenvreuse, ff12_b3j8 = FF12_DEF_B3J8;   /* (Vita defaults since batch 3) */
+int ff12_nenvloop = FF12_DEF_NENVLOOP;               /* --nenvloop N (lane NENVLOOP, ff12_cenv.c / ff12_nenv.c; exact) */
 
 int ff12_b3j_arg(const char *a, const char *v)
 {
@@ -47,6 +48,7 @@ int ff12_b3j_arg(const char *a, const char *v)
     else if (!strcmp(a, "--cenvreuse")) p = &ff12_cenvreuse;
     else if (!strcmp(a, "--b3j8")) p = &ff12_b3j8;
     else if (!strcmp(a, "--anlean")) p = &ff12_anlean;
+    else if (!strcmp(a, "--nenvloop")) p = &ff12_nenvloop;
     else return 0;
     *p = atoi(v);
 #ifdef HLE_VITA

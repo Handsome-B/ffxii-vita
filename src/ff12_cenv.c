@@ -12,6 +12,7 @@
 #include "ff12_cenv.h"
 #include "ff12_loudfb.h"
 #include "ff12_intake.h"
+#include "ff12_eep.h"
 
 int ff12_cenv_opt = -1;
 int ff12_cenv_mb = 4;
@@ -215,6 +216,11 @@ static int dec_mesh(const uint8_t *p, uint32_t qwc)
 typedef struct { uint32_t addr, qwc, id, nv, hcall; uint64_t sh, fh; uint8_t st, nost; } GEnt;   /* nost: no ST data (untextured items only) */   /* st: 0 empty, 1 ok, 2 not taken, 3 gone */
 #define GN 16384
 static GEnt gt[GN];
+/* --nenvloop 1 (lane NENVLOOP 2026-12-13): g_live[s] = (gt[s].st == 1), kept at every st change, so the rotating whole-data
+   check walks 2048 bytes instead of 2048 GEnt slots (~96 KB of a mostly empty table, cold: the device's "nenv begin"
+   ~0.3 ms a drawn frame in MQ). The same slots in the same order with the same k / done accounting: exact. */
+static uint8_t g_live[GN];
+extern int ff12_nenvloop;
 static uint32_t g_next_id, g_next_v, g_cap_v, g_rot;
 static uint64_t g_cnt[16];
 enum { G_DEF, G_RESET, G_HIT, G_SAMPLE_CHG, G_FULL_CHG, G_BAD, G_DRAW, G_ITEMS, G_PLAIN, G_CALLS, G_LOST, G_SKIPBAD,
@@ -253,6 +259,7 @@ static void t_reset(void);
 static void g_reset(void)
 {
     memset(gt, 0, sizeof gt);
+    memset(g_live, 0, sizeof g_live);
     t_reset();
     g_next_id = g_next_v = 0;
     g_any = 0;
@@ -312,8 +319,8 @@ static GEnt *g_mesh(uint32_t addr, uint32_t qwc)
         if (n++ < 40) LOG("CENV f%llu: VERIFY: mesh %08x (%u quadwords, id %u) changed under an equal sample: defined again\n",
                           (unsigned long long)hle_frame, addr, qwc, e->id);
         g_cnt[G_STALE]++;
-        e->st = 3;
-    } else if (e) { g_cnt[G_SAMPLE_CHG]++; e->st = 3; }   /* its data changed: defined again */
+        e->st = 3; g_live[e - gt] = 0;
+    } else if (e) { g_cnt[G_SAMPLE_CHG]++; e->st = 3; g_live[e - gt] = 0; }   /* its data changed: defined again */
     if (!dec_mesh(p, qwc)) {
         g_cnt[G_BAD]++;
         GEnt *b = g_new(addr, qwc);
@@ -325,7 +332,7 @@ static GEnt *g_mesh(uint32_t addr, uint32_t qwc)
     if (g_next_id >= CENV_MAX_ID || g_next_v + d_nv > g_cap_v) g_reset();
     e = g_new(addr, qwc);
     if (!e) { g_reset(); e = g_new(addr, qwc); if (!e) return NULL; }
-    e->addr = addr; e->qwc = qwc; e->sh = sh; e->fh = ff12_img_hash(p, 16 * (size_t)qwc); e->st = 1; e->nost = (uint8_t)d_nost;
+    e->addr = addr; e->qwc = qwc; e->sh = sh; e->fh = ff12_img_hash(p, 16 * (size_t)qwc); e->st = 1; g_live[e - gt] = 1; e->nost = (uint8_t)d_nost;
     e->hcall = (uint32_t)g_cnt[G_CALLS];
     e->id = g_next_id++; e->nv = d_nv;
     g_any = 1;
@@ -374,6 +381,11 @@ static void g_rotate(void)
 {
     uint32_t done = 0;
     for (uint32_t k = 0; k < 2048 && done < ROT_BYTES; k++) {
+        if (ff12_nenvloop & 1) {                   /* (the empty slots 4 at a time where aligned) */
+            while (k + 4 <= 2048 && !(g_rot & 3)) { uint32_t w; memcpy(&w, &g_live[g_rot & (GN - 1)], 4); if (w) break; g_rot += 4; k += 4; }
+            if (k >= 2048) break;
+            if (!g_live[g_rot & (GN - 1)]) { g_rot++; continue; }
+        }
         GEnt *e = &gt[g_rot++ & (GN - 1)];
         if (e->st != 1) continue;
         const uint8_t *p = hle_ram + (e->addr & (HLE_RAM_SIZE - 1));
@@ -1237,7 +1249,9 @@ uint32_t ff12_cenv_mesh_id(uint32_t addr, uint32_t qwc, int textured)
 /* the item's texture: 0 none (untextured), id + 1, ~0u not native (the descriptor in *desc) */
 uint32_t ff12_cenv_item_tex(uint32_t obj, uint32_t item, uint32_t inst, uint32_t *desc)
 {
+    ff12_eep_sub = EEP_S_NE_TDESC;                 /* (lane NENVLOOP: the descriptor apart) */
     uint32_t d = t_desc(obj, item, inst);
+    ff12_eep_sub = EEP_S_NE_TEX;
     *desc = d;
     if (!d) return 0;
     TEnt *te = ff12_cenvn_mode() == 1 ? t_get(d, gb(item + 0x1d)) : NULL;

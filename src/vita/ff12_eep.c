@@ -279,7 +279,7 @@ static void ft_report(double per)
         "nchar helpers", "nchar record", "nchar put", "nanim head", "nanim load", "nanim math", "nanim anim", "nanim guest",
         "nanim euler", "nvis", "nanim original", "c2 objupd", "c2 bonepass", "c2 bonerec", "c2 npcai", "c2 3da670",
         "c2 animpass", "nchar textures", "nchar batches", "nchar rec palette", "nchar rec words", "nchar chunk check",
-        "nchar send", "ncull i.head", "ncull i.node", "ncull i.inst", "ncull i.depth", "ncull i.list", "ncull i.backedge", "ncull i.last", "ncull i.snapchk", "ncull i.instchk", "kick", "kick ui", "kick defer", "kick shufhle", "kick upall", "kick orig", "nchar skin group", "nchar material", "nchar matrix tags"};
+        "nchar send", "ncull i.head", "ncull i.node", "ncull i.inst", "ncull i.depth", "ncull i.list", "ncull i.backedge", "ncull i.last", "ncull i.snapchk", "ncull i.instchk", "kick", "kick ui", "kick defer", "kick shufhle", "kick upall", "kick orig", "nchar skin group", "nchar material", "nchar matrix tags", "nenv head", "nenv tdesc", "nenv morph", "nenv mhash", "nenv lit", "nenv mat", "nenv colour", "nenv lemit"};
     m = 0;
     for (int k = 1; k < EEP_NSUB; k++)
         if (nsub[k]) m += snprintf(b + m, sizeof b - m, "%s%s %d (%.2f)", m ? ", " : "", sn[k], nsub[k], nsub[k] * per);
@@ -431,14 +431,14 @@ static void report(void)
                                             "box codes", "sends", "last group", "begin", "textures", "meshes", "items", "record", "side effects",
                                             "nchar build", "nchar helpers", "nchar record", "nchar put",
                                             "nanim head", "nanim load", "nanim math", "nanim anim",
-                                            "nanim guest", "nanim euler", "nvis", "nanim original", "c2 objupd 259998", "c2 bonepass 1b0f48", "c2 bonerec 1af1a8", "c2 npcai 1f9ff0", "c2 3da670", "c2 animpass 2633d0", "nchar textures", "nchar batches", "nchar rec palette", "nchar rec words", "nchar chunk check", "nchar send", "ncull i.head", "ncull i.node", "ncull i.inst", "ncull i.depth", "ncull i.list", "ncull i.backedge", "ncull i.last", "ncull i.snapchk", "ncull i.instchk", "kick", "kick ui", "kick defer", "kick shufhle", "kick upall", "kick orig", "nchar skin group", "nchar material", "nchar matrix tags"};
+                                            "nanim guest", "nanim euler", "nvis", "nanim original", "c2 objupd 259998", "c2 bonepass 1b0f48", "c2 bonerec 1af1a8", "c2 npcai 1f9ff0", "c2 3da670", "c2 animpass 2633d0", "nchar textures", "nchar batches", "nchar rec palette", "nchar rec words", "nchar chunk check", "nchar send", "ncull i.head", "ncull i.node", "ncull i.inst", "ncull i.depth", "ncull i.list", "ncull i.backedge", "ncull i.last", "ncull i.snapchk", "ncull i.instchk", "kick", "kick ui", "kick defer", "kick shufhle", "kick upall", "kick orig", "nchar skin group", "nchar material", "nchar matrix tags", "nenv head", "nenv tdesc", "nenv morph", "nenv mhash", "nenv lit", "nenv mat", "nenv colour", "nenv lemit"};
         int ns[EEP_NSUB] = {0}, nn[EEP_NSUB] = {0}, no[EEP_NSUB] = {0};
         for (int i = 0; i < nsmp; i++) {
             if (smp[i].zone == 6 && smp[i].sub < EEP_S_NC_SETUP) ns[smp[i].sub]++;
             else if (smp[i].sub && smp[i].sub < EEP_S_NC_SETUP) no[smp[i].sub]++;   /* (crowd2: the DMA-model parts used outside it, e.g. --nchar's record takes the REF cache) */
             if (smp[i].sub >= EEP_S_NC_SETUP) nn[smp[i].sub]++;   /* (--ncull's parts: in any zone) */
         }
-        char sb[2400];
+        char sb[3600];
         int m = 0;
         for (int k = 0; k < EEP_S_NC_SETUP; k++)
             m += snprintf(sb + m, sizeof sb - m, "%s%s %d (%.2f ms/frame)", k ? ", " : "", sn[k], ns[k], ns[k] * per);
@@ -457,6 +457,15 @@ static void report(void)
             m += snprintf(sb + m, sizeof sb - m, "%s%s %d (%.2f ms/frame)", k > EEP_S_NE_BEGIN ? ", " : "", sn[k], nn[k],
                           nn[k] * per);
         LOG("GSPROG f%lld EEPROF nenv: %s\n", w_from, sb);
+        {   /* (lane NENVLOOP) the env item loop's stages on their own line (the line above passes LOG's 2 KB) */
+            static const int ks[] = {EEP_S_NE_BEGIN, EEP_S_NE_HEAD, EEP_S_NE_TDESC, EEP_S_NE_TEX, EEP_S_NE_MESH, EEP_S_NE_MHASH,
+                                     EEP_S_NE_MORPH, EEP_S_NE_LIT, EEP_S_NE_MAT, EEP_S_NE_ITEM, EEP_S_NE_COL, EEP_S_NE_LEMIT,
+                                     EEP_S_NE_EMIT, EEP_S_NE_SIDE};
+            m = 0;
+            for (unsigned k = 0; k < sizeof ks / sizeof ks[0]; k++)
+                m += snprintf(sb + m, sizeof sb - m, "%s%s %d (%.3f)", k ? ", " : "", sn[ks[k]], nn[ks[k]], nn[ks[k]] * per);
+            LOG("GSPROG f%lld EEPROF nenvloop (samples, ms/frame): %s\n", w_from, sb);
+        }
         {   /* (census2) the samples by producer (inclusive: the hooked builder's whole call, waits included) and of
                those, the ones waiting (a present slot / ring 1 room / a store) */
             int np[PR_N] = {0}, nw[PR_N] = {0};
@@ -481,7 +490,7 @@ static void report(void)
                 m = 0;
                 static uint8_t dn[EEP_NSUB + 8];
                 memset(dn, 0, sizeof dn);
-                for (int t = 0; t < 8; t++) {
+                for (int t = 0; t < 14; t++) {
                     int b = -1;
                     for (int k = 0; k < EEP_NSUB + 8; k++) if (!dn[k] && px[p][k] && (b < 0 || px[p][k] > px[p][b])) b = k;
                     if (b < 0) break;

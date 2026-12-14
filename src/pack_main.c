@@ -909,6 +909,26 @@ void ff12_nrec_point(int where);                   /* (lane NREC, ff12_nchar.c: 
 void ff12_cenv_emit(const void *rec, uint32_t nb)
 {
     ff12_nrec_point(3);
+#ifndef HLE_VITA
+    {   /* host FF12_CEHASH=1 (lane NENVLOOP): a running hash of every record to the VIF1 side (byte-identical streams
+           across builds: CEHASH lines every 300 frames and per record kind) */
+        static int on = -1; static uint64_t h = 0xCBF29CE484222325ull, nr, nbt, last, hk[16], nk[16];
+        if (on < 0) { const char *e = getenv("FF12_CEHASH"); on = e ? atoi(e) : 0; }
+        if (on) {
+            const uint8_t *p = (const uint8_t *)rec; uint64_t hr = 0xCBF29CE484222325ull ^ nb;
+            for (uint32_t k = 0; k < nb; k++) hr = (hr ^ p[k]) * 0x100000001B3ull;
+            uint32_t kind = 0; if (nb >= 4) memcpy(&kind, p, 4);
+            h = (h ^ hr) * 0x100000001B3ull; nr++; nbt += nb; hk[kind & 15] = (hk[kind & 15] ^ hr) * 0x100000001B3ull; nk[kind & 15]++;
+            if (hle_frame >= last + 300) {
+                last = hle_frame;
+                char b[1024]; int m = 0;
+                for (int k = 0; k < 16; k++) if (nk[k]) m += snprintf(b + m, sizeof b - (size_t)m, " k%d:%llu:%016llx", k, (unsigned long long)nk[k], (unsigned long long)hk[k]);
+                LOG("CEHASH f%llu: records %llu bytes %llu hash %016llx;%s\n", (unsigned long long)hle_frame, (unsigned long long)nr,
+                    (unsigned long long)nbt, (unsigned long long)h, b);
+            }
+        }
+    }
+#endif
     { int ff12_uin_pending(void); void ff12_uin_flush(void); if (ff12_uin_pending()) ff12_uin_flush(); }   /* (--uinat) */
     if (ff12_gfxq_on && ff12_gfxq_cenv && ff12_gfxq_cenv(rec, nb)) return;
     ICW(ff12_ic_cenvdo, ff12_ic_n_cenvdo, ff12_cenv_do(rec, nb, hle_frame));   /* (host FF12_ICOUNT: VIF1-side work) */

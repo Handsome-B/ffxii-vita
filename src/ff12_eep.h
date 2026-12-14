@@ -107,7 +107,15 @@ extern volatile uint8_t ff12_eep_sub;
 #define EEP_S_NCH_D868 66                          /* (lane NREC) --nchar: nb_d868 (the skin group's packets) inside the batches */
 #define EEP_S_NCH_DC40 67                          /* (lane NREC) --nchar: nb_dc40 (the material's packets) inside the batches */
 #define EEP_S_NCH_MTAG 68                          /* (lane NREC) --nchar: the batch's matrix tags (the q4 per bone matrix) */
-#define EEP_NSUB 69
+#define EEP_S_NE_HEAD 69                           /* (lane NENVLOOP) --nenv item loop: the item's head (records, mesh table, prefetch) */
+#define EEP_S_NE_TDESC 70                          /* (NENVLOOP) its texture descriptor (t_desc: animation frame) */
+#define EEP_S_NE_MORPH 71                          /* (NENVLOOP) morph meshes: the vertices made (morph_dyn past the key) */
+#define EEP_S_NE_MHASH 72                          /* (NENVLOOP) morph meshes: the sample hash + kept lookup */
+#define EEP_S_NE_LIT 73                            /* (NENVLOOP) lit / gloss meshes: lt_get */
+#define EEP_S_NE_MAT 74                            /* (NENVLOOP) the matrix set / material (header inputs) */
+#define EEP_S_NE_COL 75                            /* (NENVLOOP) VU 3: the item colour */
+#define EEP_S_NE_LEMIT 76                          /* (NENVLOOP) lit items' l_emit */
+#define EEP_NSUB 77
 #define EEP_SUBC(x) __attribute__((cleanup(ff12_eep_sub_restore))) uint8_t eep_subc_prev_ = ff12_eep_sub; ff12_eep_sub = (x)
 static inline void ff12_eep_sub_restore(uint8_t *p) { ff12_eep_sub = *p; }
 #define EEP_SUB(x) uint8_t eep_sub_prev_ = ff12_eep_sub; ff12_eep_sub = (x)

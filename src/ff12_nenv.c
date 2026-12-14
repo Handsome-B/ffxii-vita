@@ -381,6 +381,7 @@ static uint32_t morph_dyn(uint32_t mesh, uint32_t ctrl, uint32_t qwc, int keep)
         c->ser = (uint32_t)hle_frame;
         if (wy >= 0 && stable) { id = 4 * set + (uint32_t)wy; flags = MF_DEFINE; e = &w4[wy]; }
     }
+    NE(EEP_S_NE_MORPH);
     const uint32_t a2 = mesh + 0x40, cnt = gw(a2);
     if (!cnt || cnt > MK_SUBS || !dyn_buf) { m_why = 2; return ~0u; }
     NenvDyn *d = (NenvDyn *)(dyn_buf + dyn_n);
@@ -792,6 +793,11 @@ static void l_pass(uint32_t light)
 
 /* the pass: 1 = drawn here (--nenv 1), 0 = the original runs (a fallback, or --nenv 2) */
 extern int ff12_nvis;
+/* --ncdbg 16 (lane NENVLOOP, debug, measurement only): the item loop run again with its DECISIONS (texture, mesh,
+   morph, lit lookups and the fallbacks) replayed from the first run: the build part alone made twice (the price of
+   moving it); lit defines and morph vertices are not made again */
+typedef struct { uint32_t fb, ntex, desc, id, dyn, lid, lmode, addr; int32_t lit, ldef, skip; } NDec;
+static NDec *ndec;
 void ff12_nvis_begin(R5900Ctx *c, uint32_t obj);
 int ff12_nvis_fast(uint32_t ix, uint32_t item, uint32_t inst, uint32_t mtab, uint32_t mats);
 long long ff12_nvisprof;
@@ -898,12 +904,16 @@ int ff12_nenv_draw(R5900Ctx *c, uint32_t obj, uint32_t pass)
         LOG("NVISPROF2 f%llu: pass of %u listed (%u culled): run 1 (cold) %.3f us a call, run 2 %.3f, run 3 %.3f\n",
             (unsigned long long)hle_frame, nl, cul, (double)(t[1] - t[0]) / nl, (double)(t[2] - t[1]) / nl, (double)(t[3] - t[2]) / nl);
     }
+    extern int ff12_ncdbg, ff12_nenvloop;
+    const int nlp = ff12_nenvloop;
+    int rep2 = 0;                                  /* (--ncdbg 16: this run replays the first run's decisions) */
+    uint32_t dyn_end1 = 0;
+    if ((ff12_ncdbg & 16) && !ndec && !(ndec = malloc(65536 * sizeof *ndec))) { LOG("NENV: no memory\n"); abort(); }
     for (int again = 0; again < 2; again++) {
         uint64_t resets = ff12_cenv_resets();
-        lt_attempt();
-        mk_attempt();
+        if (!rep2) { lt_attempt(); mk_attempt(); }
         r_n = r_nm = r_nl = 0;
-        dyn_n = 0;
+        dyn_n = rep2 ? dyn_end1 : 0;
         f_n = 0;
         if (!++mt_g) { memset(mt_gen, 0, sizeof mt_gen); mt_g = 1; }
         drawn = 0;
@@ -917,6 +927,9 @@ int ff12_nenv_draw(R5900Ctx *c, uint32_t obj, uint32_t pass)
         memset(fx, 0, sizeof fx);
         float sp76 = w0;
         for (uint32_t i = 0; i < count; i++) {
+            NE(EEP_S_NE_HEAD);
+            if ((nlp & 2) && !(i & 7) && i + 8 <= count && (gh(codes + 2 * (i >> 3)) & 0xAAAAu) == 0xAAAAu) { i += 7; continue; }   /* (--nenvloop 2:
+                                                      eight items not drawn - every code >= 2 - at once) */
             uint32_t code = (gh(codes + 2 * (i >> 3)) >> (2 * (i & 7))) & 3;
             if (code >= 2) continue;
             const uint32_t idx = gh(items + 2 * i), item = itab + 48 * idx, inst = itb + 96 * idx;
@@ -953,19 +966,41 @@ int ff12_nenv_draw(R5900Ctx *c, uint32_t obj, uint32_t pass)
             const uint32_t t0 = gw(mtab + 4 * (uint32_t)(mi + 1)) & 0xFFFFFF, t1 = gw(mtab + 4 * (uint32_t)(mi + 2)) & 0xFFFFFF;
             const uint32_t mesh = mtab + 16 * t0, qwc = t1 - t0 - 4;
             if ((ff12_morphpf & 2) && mode == 1) morph_pf_cur(mesh, qwc);   /* (--morphpf 2, batch 3 J2) */
+            if ((nlp & 4) && !rep2 && (flags & ((1u << 7) | (1u << 8) | 0x8000u)) && qwc && qwc <= 0x100000u && ram_ok2(mesh + 0x40, 16 * qwc)) {
+                /* (--nenvloop 4: a lit / gloss candidate's lt_hash sample lines asked for now - before its texture -
+                   as --morphpf 2 does for the morph meshes; reads only) */
+                const uint8_t *lp = hle_ram + ((mesh + 0x40) & (HLE_RAM_SIZE - 1));
+                const uint32_t step = qwc > 16 ? qwc / 16 : 1;
+                for (uint32_t k = 0; k < qwc; k += step) __builtin_prefetch(lp + 16u * k);
+                __builtin_prefetch(lp + 16u * (qwc - 1));
+            }
+            if (nlp & 8) {                         /* (--nenvloop 8: this item's output slots asked for: r_it, r_mat, dyn) */
+                const char *pi = (const char *)&r_it[r_n < MAXI ? r_n : 0], *pm = (const char *)&r_mat[r_nm < MAXM ? r_nm : 0];
+                for (int q = 0; q < (int)sizeof(NenvItem); q += 32) __builtin_prefetch(pi + q);
+                for (int q = 0; q < (int)sizeof(NenvMat); q += 32) __builtin_prefetch(pm + q);
+                if (dyn_n + 192 <= DYN_CAP) for (int q = 0; q < 192; q += 32) __builtin_prefetch(dyn_buf + dyn_n + q);
+            }
             /* an item this path does not draw is left to the original (the pass's other items hidden from it); the
                state below still follows it, as the original's own loop does */
-            NE(EEP_S_NE_TEX);
-            uint32_t fb = 0, desc, ntex = ff12_cenv_item_tex(obj, item, inst, &desc), id = ~0u;
-            NE(EEP_S_NE_MESH);
+            uint32_t fb = 0, desc = 0, ntex = 0, id = ~0u;
             uint32_t dyn = ~0u;
             int lit = 0, ldef = 0;
             uint32_t lmode = 0;
             uint32_t lid = ~0u;
+            NDec *dd = (ff12_ncdbg & 16) ? &ndec[i] : NULL;
+            if (rep2) {
+                if (dd->skip) continue;
+                fb = dd->fb; desc = dd->desc; ntex = dd->ntex; id = dd->id; dyn = dd->dyn; lid = dd->lid; lmode = dd->lmode;
+                lit = dd->lit; ldef = dd->ldef;
+            } else {
+            if (dd) dd->skip = 1;
+            NE(EEP_S_NE_TEX);
+            ntex = ff12_cenv_item_tex(obj, item, inst, &desc);
+            NE(EEP_S_NE_MESH);
             if (gw(mesh + 0x30)) {                 /* a morph mesh: entry 0x228 only (bits 7 / 8: 0x3c0 / 0x540) */
                 m_why = (flags & ((1u << 7) | (1u << 8))) ? 5 : 6;
                 if (!(flags & ((1u << 7) | (1u << 8))) && ntex != ~0u) {
-                    if (r_n < MAXI) dyn = morph_dyn(mesh, gw(inst + 0x50), qwc, mode == 1);
+                    if (r_n < MAXI) { NE(EEP_S_NE_MHASH); dyn = morph_dyn(mesh, gw(inst + 0x50), qwc, mode == 1); NE(EEP_S_NE_MESH); }
                     else m_why = 4;
                 }
                 if (dyn == ~0u) { fb = S_FB_SPECIAL; sp_why[m_why]++; }
@@ -974,7 +1009,7 @@ int ff12_nenv_draw(R5900Ctx *c, uint32_t obj, uint32_t pass)
             else if (((glow & 1) && (flags & (1u << 7)) && !(flags & (1u << 8)) && !(light5 && (flags & 0x8000)) && ntex != ~0u) ||
                      ((glow & 2) && light5 && (flags & 0x8000) && ntex != ~0u)) {
                 lmode = light5 && (flags & 0x8000);     /* (water: entry 0x798, module 0x443 - before bits 7 / 8) */
-                lid = lt_get(mesh + 0x40, qwc, ntex == 0, &ldef);   /* (glow1: entry 0x300) */
+                NE(EEP_S_NE_LIT); lid = lt_get(mesh + 0x40, qwc, ntex == 0, &ldef); NE(EEP_S_NE_MESH);   /* (glow1: entry 0x300) */
                 if (lid == ~0u) { fb = S_FB_ENTRY; gst[G_FB_FORMAT]++;
                     static unsigned nw; if (nw++ < 20) LOG("NENV f%llu: lit mesh %08x qwc %u not decoded (why %d)\n", (unsigned long long)hle_frame, mesh + 0x40, qwc, l_why); }
                 else if (r_n >= MAXI || dyn_n + (ldef ? l_bytes() : (uint32_t)sizeof(NenvLit)) > DYN_CAP) {
@@ -985,7 +1020,7 @@ int ff12_nenv_draw(R5900Ctx *c, uint32_t obj, uint32_t pass)
             }
             else if ((flags & (1u << 8)) && !(light5 && (flags & 0x8000)) && (gloss & ((flags >> 29) & 1 ? 2 : 1)) && ntex != ~0u) {
                 lmode = 2 + ((flags >> 29) & 1);   /* (--ngloss: entry 0x480 / 0x600; no S T in the stream) */
-                lid = lt_get(mesh + 0x40, qwc, 1, &ldef);
+                NE(EEP_S_NE_LIT); lid = lt_get(mesh + 0x40, qwc, 1, &ldef); NE(EEP_S_NE_MESH);
                 if (lid == ~0u) { fb = S_FB_ENTRY; gst[G_FB_FORMAT]++; ent_why[1]++;
                     static unsigned nw; if (nw++ < 20) LOG("NENV f%llu: gloss mesh %08x qwc %u not decoded (why %d)\n", (unsigned long long)hle_frame, mesh + 0x40, qwc, l_why); }
                 else if (r_n >= MAXI || dyn_n + (ldef ? l_bytes() : (uint32_t)sizeof(NenvLit)) > DYN_CAP) {
@@ -1019,6 +1054,9 @@ int ff12_nenv_draw(R5900Ctx *c, uint32_t obj, uint32_t pass)
             }
             if (fb) {}
             else if (r_n >= MAXI) fb = S_FB_MESH;
+            if (dd) { dd->skip = 0; dd->fb = fb; dd->desc = desc; dd->ntex = ntex; dd->id = id; dd->dyn = dyn; dd->lid = lid;
+                      dd->lmode = lmode; dd->lit = lit; dd->ldef = ldef; }
+            }
             NE(EEP_S_NE_ITEM);
             NenvItem tmp, *it = fb ? &tmp : &r_it[r_n++];
             if (hyb && !fb) r_pos[r_n - 1] = (uint16_t)i;
@@ -1051,6 +1089,7 @@ int ff12_nenv_draw(R5900Ctx *c, uint32_t obj, uint32_t pass)
                 if (g_mod && !b8) { memcpy(g_vu, g_l, sizeof g_vu); g_mod = 0; g_rest = 1; }
             }
             if (node != last_node) { last_node = node; trig = 1; }
+            NE(EEP_S_NE_MAT);
             if (trig || !r_nm) {
                 if (r_nm >= MAXM) { why = S_FB_MESH; break; }   /* (never: one a drawn item at most) */
                 NenvMat *m = &r_mat[r_nm++];
@@ -1069,6 +1108,7 @@ int ff12_nenv_draw(R5900Ctx *c, uint32_t obj, uint32_t pass)
                 st[S_MATS]++;
             }
             it->mat = r_nm - 1;
+            NE(EEP_S_NE_ITEM);
             /* the UV scroll and the controller's colour (0x00269c9c-0x00269d14) */
             const uint32_t ctrl = gw(inst + 0x50);
             int cctl = 0;
@@ -1136,6 +1176,7 @@ int ff12_nenv_draw(R5900Ctx *c, uint32_t obj, uint32_t pass)
             if (sent3) fx[FX_COL]++;
             last_cond = cond;
             { int uvs = ctrl && (gw(ctrl + 0x40) & 0xc00); if (uvs || last_uv) fx[FX_UV]++; last_uv = uvs; }
+            NE(EEP_S_NE_COL);
             if (cond) {
                 float col[4];
                 g16f(col, inst + 0x40, 4);
@@ -1157,11 +1198,16 @@ int ff12_nenv_draw(R5900Ctx *c, uint32_t obj, uint32_t pass)
                 if (zt == 2) it->test &= ~1u; }                               /* (host debug: no alpha test) */
 #endif
             if (lit) {                             /* glow1: the lit colours made here, the colour scale 1 */
-                it->addr = l_emit(it->cs, r_mat[it->mat].w, lid, ldef, lmode);
+                NE(EEP_S_NE_LEMIT);
+                if (rep2 && (ldef || dyn_n + (uint32_t)sizeof(NenvLit) > DYN_CAP)) it->addr = dd->addr;   /* (--ncdbg 16: a define not made again) */
+                else it->addr = l_emit(it->cs, r_mat[it->mat].w, lid, ldef, lmode);
+                if (dd && !rep2) dd->addr = it->addr;
                 for (int q = 0; q < 4; q++) it->cs[q] = 1.0f;
             }
+            NE(EEP_S_NE_ITEM);
         }
-        { extern int ff12_ncdbg; if ((ff12_ncdbg & 4) && !again && why == ~0u) continue; }   /* (--ncdbg 4, lane NC: the loop again) */
+        if ((ff12_ncdbg & 4) && !again && why == ~0u) continue;   /* (--ncdbg 4, lane NC: the loop again) */
+        if ((ff12_ncdbg & 16) && !again && why == ~0u && ff12_cenv_resets() == resets) { rep2 = 1; dyn_end1 = dyn_n; continue; }
         if (why != ~0u || ff12_cenv_resets() == resets) break;
         st[S_AGAIN]++;                             /* (a cache reset on the way dropped ids named above: again) */
     }

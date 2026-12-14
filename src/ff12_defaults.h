@@ -561,8 +561,10 @@
    78.7 / 87.0 -> 79.4 / 88.6 %. The host keeps 0 (no helper; --nrec 1 there = the VIF1 side's synchronous claim) */
 #ifdef HLE_VITA
 #define FF12_DEF_NREC         1
+#define FF12_DEF_NENVLOOP    15     /* --nenvloop (lane NENVLOOP 2026-12-13, exact: 1 rotation live-slot map, 2 undrawn x8 skip, 4 lit sample prefetch, 8 output-slot prefetch; eeprof MQ begin 0.28 -> 0.08, g9 lit 0.62/0.80 -> 0.20/0.26 ms a drawn frame; Garuda +2.6/+2.5 %, Mateus +0.5/+5.1 %, MQ plain +0.4 pt, MQ / g9 play within the spread; work/batch28/NENVLOOP.md) */
 #else
 #define FF12_DEF_NREC         0
+#define FF12_DEF_NENVLOOP     0
 #endif
 #ifdef HLE_VITA
 #define FF12_DEF_DMAIMG       1
