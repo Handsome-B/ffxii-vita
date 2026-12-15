@@ -901,10 +901,14 @@ static uint64_t cnt_tvm[2];
 #define V_BSF (1ull << 53)                         /* --bshade 1 (lane BSHADE): a textured MODULATE draw whose vertices all have RGB 128: the modulate is the
                                                       identity (floor(t * 128 / 128) = t for a byte t), so the texel goes out unrounded (the target's
                                                       store rounds it to the byte) and only the alpha keeps its floors; no clamp but the alpha's */
-#define V_LENV (1ull << 54)                        /* --ustq 2 / 4 (lane USTQ): a MODULATE draw's lean combine - the texel times the vertex
+#define V_LENV (1ull << 55)                        /* --ustq 2 / 4 (lane USTQ): a MODULATE draw's lean combine - the texel times the vertex
                                                       colour * 255 / 128 unrounded, out as (x - 0.49) / 255 (the store's rounding ~ the
                                                       floor; up to ~1-2 levels off the GS's floors), the store saturating (no clamp); the
-                                                      alpha exact (its floors kept) */
+                                                      alpha exact (its floors kept). Bit 55 since 2026-12-14 (lane CHARGPU): it
+                                                      was bit 54 = V_DST (--dread) - every lean variant read the target's pixel
+                                                      instead of its texture (refused in the 4x frame: its draws lost; the
+                                                      --ustq 18 Garuda env loss of 12-07), and V_DST draws took this lean
+                                                      combine. test/vbits checks the bits */
 extern int ff12_ustq;
 /* --mflush 16 (lane MFUSE): a kind-9 batch's fused program - the texture block made twice (pass 1's colour and S T,
    pass 2's v_co2 / v_st2 with the same Q), out Cs1 * As1 + Cs2 * As2 with alpha As1 (blend ONE / ONE_MINUS_SRC_ALPHA:
