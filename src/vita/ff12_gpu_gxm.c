@@ -3380,9 +3380,10 @@ void be_rt_free(BeRt *r)
    before, no wait), or with --rtsync 2 written by the CPU after a wait for the GPU */
 static void *arena_get(size_t n);
 static uint64_t cnt_rtblit;
-void be_rt_write_begin(BeRt *r) { if (gq_n && ff12_gpu_rtsync == 2) gq_flush(3); if (ff12_gpu_rtsync == 2 && busy(r->use)) finish(FW_RTWRITE); }
+void be_rt_write_begin(BeRt *r) { if (!r) return; if (gq_n && ff12_gpu_rtsync == 2) gq_flush(3); if (ff12_gpu_rtsync == 2 && busy(r->use)) finish(FW_RTWRITE); }
 void be_rt_write(BeRt *r, int x, int y, int w, int h, const uint32_t *px)
 {
+    if (__builtin_expect(!r, 0)) return;          /* (CRASH1214: no target - a safety net; ff12_gpu.c makes none without one) */
     if (__builtin_expect(do_act, 0)) do_rt_ev(r, DOW_WR);   /* (--dronce) */
     if (fd_n && r == fd_rt) fd_flush(3);           /* (--cpd 2) */
     if (gq_blit(r, x, y, w, h, px)) return;        /* (--gp4: queued - the GS memory's pixels drawn in order later) */

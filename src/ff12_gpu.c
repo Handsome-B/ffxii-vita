@@ -1587,6 +1587,8 @@ typedef struct LzW { BeRt *r; int x, y, w, h; uint32_t *px; struct LzW *next; } 
 static LzW *lz_head, *lz_tail;
 static int lz_n;
 static uint64_t cnt_lz_q, cnt_lz_flush, cnt_lz_drop;
+static uint64_t cnt_rt_refused[3];                 /* CRASH1214 rt_find: not a frame format, not made; batches not drawn */
+FF12_FB(rtnone, "gpu: no target for frame (not drawn)", cnt_rt_refused[2])
 static void gcl_guard(BeRt *r, int x0, int y0, int x1, int y1);   /* --gpureint: a target's texels about to change */
 static int gbox[4], gbox_on;                       /* the next draw's pixels (lz_pre's guard; else its scissor) */
 static int lz_on(void)
@@ -2058,7 +2060,27 @@ static Rt *rt_find(uint32_t fbp, uint32_t fbw, int psm, int create)
     for (int k = 0; k < nrt; k++)
         if (rts[k].fbp == fbp && rts[k].fbw == fbw) { rts[k].used = ++use_clock; return &rts[k]; }
     if (!create) return NULL;
+    /* CRASH1214: a FRAME the GS model cannot draw into makes no target (the batch is not drawn, flush_body). Seen on
+       the device only from garbage register writes (5 runs since 11-14: PSM 3 / 14 / 26 / 39 / 40 / 45, FBW up to
+       62 - 3968 x 512 targets of 8 MB with a 39 MB --msaa depth buffer): they filled the 24 MB target heap, the next
+       be_rt_new failed and the target kept a NULL back-end target that be_rt_write then took (gq_blit / do_rt_ev
+       NULL loads, dumps 12-13 and 12-14). Every target the game makes is PSMCT32 at most 640 wide; the GS's other
+       frame formats stay allowed, and widths up to 2048 (FBW 32: the GS's window coordinates end there). The
+       back-end target is made before a slot is taken, so no Rt is left without one */
+    if (!(psm == 0 || psm == 1 || psm == 2 || psm == 10 || psm == 48 || psm == 49 || psm == 50 || psm == 58) || fbw > 32) {
+        if (cnt_rt_refused[0]++ < 8)
+            LOG("GPU: no render target for FRAME page %03x FBW %u PSM %d (not a frame format / wider than 2048; the batch is not drawn)\n",
+                fbp, fbw, psm);
+        return NULL;
+    }
     MK_SYNC();
+    BeRt *nbe = be_rt_new((int)(fbw ? fbw : 1) * 64, RT_H);
+    if (!nbe) {                                    /* the target heap is full: the batch is not drawn */
+        if (cnt_rt_refused[1]++ < 8)
+            LOG("GPU: no render target for FRAME page %03x FBW %u PSM %d (%dx%d not made; the batch is not drawn)\n",
+                fbp, fbw, psm, (int)(fbw ? fbw : 1) * 64, RT_H);
+        return NULL;
+    }
     Rt *r;
     if (nrt < MAX_RT) r = &rts[nrt++];
     else {                                         /* the least recently used one */
@@ -2082,7 +2104,7 @@ static Rt *rt_find(uint32_t fbp, uint32_t fbw, int psm, int create)
         rt_pages(r, acc_max_ver);
         r->vmax = max_ver_acc;
     }
-    r->be = be_rt_new(r->w, r->h);
+    r->be = nbe;                                   /* (made above: (fbw ? fbw : 1) * 64 x RT_H, r->w x r->h) */
     rt_pm_ok[r - rts] = 0;                         /* (--b2tex: its area, and deferred transfers there first) */
     if (gs_b2t_ndef) gs_b2t_need(fbp * 32, r->fbw, psm, 0, 0, r->w, r->h, 4);
     rtup_by = 0; rt_upload(r, 1);                               /* starts as what GS memory holds there */
@@ -9652,6 +9674,14 @@ static void flush_body(void)
     if (r) rt_b2t(r);                              /* (--b2tex: deferred transfers in its area first) */
     }
     if (crun_mid) { crun_rt = r; crun_rt_ok = 1; }
+    if (!r && !c3x_rt) {                           /* CRASH1214: no target for its FRAME (rt_find): not drawn */
+        cnt_rt_refused[2]++;
+        bb_x0 = bb_y0 = 1e9f;
+        bb_x1 = bb_y1 = -1e9f;
+        sb_on = 0;
+        stat_batches++;
+        return;
+    }
     if (ncpy_live) {                               /* pending copies into what this draws on or samples */
         CH0_SIDE(1);
         if (r && !crun_cont) cpy_need_rt(r);
@@ -16607,6 +16637,9 @@ void ff12_gpu_stats(void)
                 (unsigned long long)cnt_lzm_calls, (unsigned long long)cnt_lzm_in, (unsigned long long)cnt_lzm_out);
         LOG("GPU lazy target writes: %llu kept, %llu drawn in, %llu dropped, %d pending\n", (unsigned long long)cnt_lz_q,
             (unsigned long long)cnt_lz_flush, (unsigned long long)cnt_lz_drop, lz_n);
+    if (cnt_rt_refused[2])
+        LOG("GPU: FRAMEs with no render target: not a frame format %llu, not made (heap full) %llu; batches not drawn %llu\n",
+            (unsigned long long)cnt_rt_refused[0], (unsigned long long)cnt_rt_refused[1], (unsigned long long)cnt_rt_refused[2]);
     fxm_stats();
     if (ff12_gpu_postn_on() > 0)
         LOG("GPU --postn 1: pending target writes at the bound flushed by target %llu times (%llu targets)\n",

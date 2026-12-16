@@ -691,6 +691,11 @@ void be_tex_free(BeTex *t)
 /* ------------------------------------------------------------------ render targets */
 BeRt *be_rt_new(int w, int h)
 {
+    /* host test (CRASH1214): FF12_RTMAXW=<w>: a target wider than w is not made (NULL), as the sceGxm back-end's
+       be_rt_new fails when its 24 MB target heap is full - the failure path, testable on the PC */
+    static int maxw = -1;
+    if (maxw < 0) { const char *e = getenv("FF12_RTMAXW"); maxw = e ? atoi(e) : 0; }
+    if (maxw > 0 && w > maxw) { LOG("GPU: render target %dx%d not made (FF12_RTMAXW %d)\n", w, h, maxw); return NULL; }
     BeRt *r = calloc(1, sizeof *r);
     if (!r) return NULL;
     r->w = w; r->h = h;
@@ -794,6 +799,7 @@ void be_rt_write_begin(BeRt *r) { (void)r; wr_direct = 0; if (cz_n) cz_flush(3);
 
 void be_rt_write(BeRt *r, int x, int y, int w, int h, const uint32_t *px)
 {
+    if (!r) return;                                /* (CRASH1214: as the GXM back-end) */
     if (do_act) do_rt_ev(r, DOW_WR);
     if (cz_n) cz_flush(3);                         /* (--cutz) */
     if (sc_of == r) { sc_dirty[0] = sc_dirty[1] = 0.0f; sc_dirty[2] = (float)r->w; sc_dirty[3] = (float)r->h; }   /* (--scshare) */
