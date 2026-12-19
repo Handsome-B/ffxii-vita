@@ -909,6 +909,21 @@ static void ts_hold(GsTs *s, int d)
         }
 }
 static void ts_clear(int p) { if (ts_snap[p]) { ts_hold(ts_snap[p], -1); free(ts_snap[p]); ts_snap[p] = NULL; } }
+/* CRASH1214: a sequence taken by gs_ts_sig names its by-reference copies (TmBuf) without holding them, and the pending
+   transfers that do hold them go into memory - and let them go - before ts_record holds them (tex_get_full_: the page's
+   gs_mem_need runs between). A copy the intake cache no longer holds (evicted, or replaced on write: often once the
+   Vita's heap is low) was freed there, so ts_hold counted a reference inside a free 8 KB block and ts_clear later freed
+   that block again - the GS thread's heap corruption of the soaks (host ASan: heap-use-after-free in ff12_tm_ref from
+   ts_record). The sequences in ts_cur hold their copies from gs_ts_sig until ts_cur is taken again (memory only:
+   the same decisions, the same pixels). */
+static void ts_pin(const GsTs *s, int d)
+{
+    for (int i = 0; i < s->n; i++)
+        if (s->e[i].ref) {
+            if (d > 0) ff12_tm_ref((TmBuf *)(uintptr_t)s->e[i].ref);
+            else ff12_tm_unref((TmBuf *)(uintptr_t)s->e[i].ref);
+        }
+}
 static void ts_record(int p, const GsTs *s, uint32_t ser)   /* p's snapshot (serial ser) is memory after sequence s */
 {
     ts_clear(p);
@@ -5239,6 +5254,7 @@ static BeTex *tex_get_full_(uint64_t t0, uint64_t texa, int *tw_out, int *th_out
     static int ts_init, ts_nslot;
     if (!ts_init) { memset(ts_slot, -1, sizeof ts_slot); ts_init = 1; }
     for (int k = 0; k < 512 && ts_nslot; k++) ts_slot[k] = -1;   /* (a previous call's) */
+    for (int k = 0; k < ts_nslot; k++) ts_pin(&ts_cur[k], -1);   /* (CRASH1214: the copies they held) */
     ts_nslot = 0;
     const int tson = fc2 && ts_on();
     if (fc2) {
@@ -5290,6 +5306,7 @@ static BeTex *tex_get_full_(uint64_t t0, uint64_t texa, int *tw_out, int *th_out
                     GZ_SCOPE(tg_ts);
                     GsTs *c = &ts_cur[ts_nslot];
                     if (gs_ts_sig(p, c)) {
+                        ts_pin(c, 1);              /* (CRASH1214: held until ts_cur is taken again) */
                         ts_slot[i] = (int16_t)ts_nslot++;
                         if (!ts_snap[p] || ts_ser[p] != fc_ser[p] || !ser[i] || ser[i] != fc_ser[p]) cnt_ts[2]++;
                         else if (!ts_eq(c, ts_snap[p])) {
