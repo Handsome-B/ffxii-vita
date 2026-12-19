@@ -53,8 +53,8 @@ zones = [["vif1", "ff12.vif1", 0, 1], ["vu1", "ff12.vu1", 0, 1], ["gs", "ff12.gs
 # initsys_table = 0x00000000
 
 [translate]                                # ps2rc/pipeline/translate.py
-# variant = "v5s4ksuhxm"                   # (v5s4ksuhx + mmil: every MMI instruction on the C locals; needs Y_GEN_EE -DXV_VSH)
-variant = "v5s4ksuhx"                      # (v5s4ks + ufuse + vsh + vshx; needs Y_GEN_EE -DXV_VSH)
+variant = "v5s4ksuhxm"                     # (v5s4ksuhx + mmil: every MMI instruction on the C locals; needs Y_GEN_EE -DXV_VSH)
+# variant = "v5s4ksuhx"                    # (v5s4ks + ufuse + vsh + vshx; needs Y_GEN_EE -DXV_VSH)
                                            # v5s4ks = v4 + the v5 S1-S4 levers, nocs keeping the saves; v4 = ABI mode;
                                            # v0 = exact everywhere
 unit = "main"                              # base name of the generated units
