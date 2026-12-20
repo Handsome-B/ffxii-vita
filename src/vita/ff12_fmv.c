@@ -582,6 +582,7 @@ static uint32_t aq_rate[AQ];
 static int aq_h, aq_n;
 static volatile uint32_t aud_gen;                  /* (aud_set: a new player; the queue is dropped) */
 static volatile uint64_t aud_ts_last;              /* the newest audio frame's time stamp (ms) */
+static volatile int life_paused;                   /* the core's lifecycle pause (hle_pack_life): no audio taken */
 static volatile uint32_t aud_ts_back, aud_ts_gap;  /* frames whose stamp did not move on; the largest step (ms) */
 static int aud_main(SceSize n, void *p)
 {
@@ -589,7 +590,7 @@ static int aud_main(SceSize n, void *p)
     uint32_t gen = 0;
     for (;;) {
         sceKernelLockMutex(aud_mtx, 1, NULL);
-        int live = aud_pl != 0;
+        int live = aud_pl != 0 && !life_paused;
         if (gen != aud_gen) { gen = aud_gen; aq_n = 0; aud_ts_last = 0; aud_ts_back = aud_ts_gap = 0; }
         int qmax = ff12_fmv_audq < 1 ? 1 : ff12_fmv_audq > AQ - 2 ? AQ - 2 : ff12_fmv_audq;
         while (live && ff12_fmv_aud > 0 && aq_n < qmax) {
@@ -1163,3 +1164,25 @@ void ff12_fmv_report(void)
 }
 
 int ff12_fmv_playing(void) { return pl != 0; }   /* (the freeze detector: a movie is open) */
+
+/* the core's lifecycle (hle_vita_life.c, --life): ev 0 = the game pauses (PS button): the player with sound (aud_pl,
+   alive while it is set: every close clears it first, under aud_mtx) paused and its BGM port let go; 1 = the pause is
+   over after us; 2 = a system sleep is over (us: the process time it took, 0 if that clock stopped). The movie's clock
+   (mv_clock: the watchdog's keyframe choice) moves on by no time in either. A player still before its first frame
+   (no sound yet) runs on through a pause: at most its pre-roll */
+void hle_pack_life(int ev, uint64_t us)
+{
+    if (ff12_fmv_opt <= 0 || aud_mtx < 0) return;
+    sceKernelLockMutex(aud_mtx, 1, NULL);
+    SceAvPlayerHandle h = aud_pl;
+    int e = 0;
+    if (ev == 0) { life_paused = 1; if (h) e = sceAvPlayerPause(h); }
+    else if (ev == 1) { if (h) e = sceAvPlayerResume(h); life_paused = 0; }
+    sceKernelUnlockMutex(aud_mtx, 1);
+    if (ev && us && last_wall) last_wall += us;
+    if (h || ev == 2) LOG("FMV: lifecycle %s: player %s (%08x), the movie's clock held %llu ms\n",
+                          ev == 0 ? "pause" : ev == 1 ? "pause over" : "system resume", h ? "with sound" : "none",
+                          (unsigned)e, (unsigned long long)(ev ? us / 1000u : 0u));
+}
+/* the core's --powertick 1: no dimming / auto-standby while a movie plays (no input expected then) */
+int hle_pack_keep_awake(void) { return pl != 0; }
