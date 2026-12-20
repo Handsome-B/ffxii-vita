@@ -10463,6 +10463,31 @@ bb_hit:
 #ifndef HLE_VITA
             if (crun_cen_on) { crun_cen_d = d; crun_cen_ok = 1; }   /* (host census FF12_CRUNCEN: the run's draw) */
 #endif
+#if !defined(HLE_VITA) || defined(FF12_GXMHOST)
+            {   /* (debug, ICONS 2026-12-20: FF12_ICONLOG=<tbp hex>:<frame>[:<frames>] - that texture's batches: the BeDraw's
+                   texture / palette / uniforms and the vertices; the sceGxm host harness also dumps the texture memory) */
+                static int il = -1; static unsigned il_tbp; static long long il_f0, il_n = 1;
+                if (il < 0) { const char *e = getenv("FF12_ICONLOG"); il = e && sscanf(e, "%x:%lld:%lld", &il_tbp, &il_f0, &il_n) >= 2; }
+                if (il && (unsigned)(k->tex0 & 0x3FFF) == il_tbp && (long long)hle_frame >= il_f0 && (long long)hle_frame < il_f0 + il_n) {
+                    extern void be_dbg_texdump(const BeTex *t, const char *tag) __attribute__((weak));
+                    static int seqn; char tg[64];
+                    LOG("ICONLOG f%llu #%d tex0 %016llx clamp %llx tex %p pal %p tex_rt %p palon %g rv %d atl %d n %d ni %d seq %d "
+                        "tsize %g %g %g %g toff %g %g %g %g mode %g %g %g %g clampr %g %g %g %g\n",
+                        (unsigned long long)hle_frame, seqn, (unsigned long long)k->tex0, (unsigned long long)k->clamp, (void *)d.tex,
+                        (void *)d.pal, (void *)d.tex_rt, d.palon, d.rv, d.atl, n, ni, seq, d.tsize[0], d.tsize[1], d.tsize[2], d.tsize[3],
+                        d.toff[0], d.toff[1], d.toff[2], d.toff[3], d.mode[0], d.mode[1], d.mode[2], d.mode[3],
+                        d.clampr[0], d.clampr[1], d.clampr[2], d.clampr[3]);
+                    for (int i = 0; i < n && i < 64; i++) {
+                        uint16_t qq[4]; memcpy(qq, &bv[i].q, 4); memcpy(qq + 2, &bv[i].w, 4);
+                        LOG("ICONLOG  v%d %.2f %.2f c %d %d %d %d st %.3f %.3f qw %g %g (u16 %u %u %u %u)\n", i, bv[i].x, bv[i].y,
+                            bv[i].c[0], bv[i].c[1], bv[i].c[2], bv[i].c[3], bv[i].s, bv[i].t, bv[i].q, bv[i].w, qq[0], qq[1], qq[2], qq[3]);
+                    }
+                    if (be_dbg_texdump) { snprintf(tg, sizeof tg, "f%llu_%d_tex", (unsigned long long)hle_frame, seqn); be_dbg_texdump(d.tex, tg);
+                                          snprintf(tg, sizeof tg, "f%llu_%d_pal", (unsigned long long)hle_frame, seqn); be_dbg_texdump(d.pal, tg); }
+                    seqn++;
+                }
+            }
+#endif
             if (crun_room) be_draw_run(&d, bv, n, bi, ni);   /* (--uinat2 bit 6: a run inside the claimed room) */
             else if (bv_placed && !msv_hold) be_draw_batch(&d, bv, n, seq ? NULL : bi, seq ? n : ni, NULL);
             else if (seq) be_draw(&d, bv, n);

@@ -939,6 +939,13 @@ static int uin_refchunk(uint32_t start, uint32_t qwc, int okref)
         const int byref = okref && dir && !lst, res = (rsv || lst) && dir;
         uint8_t *d = rec_item(UI_REF, 32 + (byref ? 0 : res ? 16 : nb));
         u32 x[8] = {w2, w3, nb, 0, pa, n && tg ? (u32)hle_frame + 2u : 0u, byref ? 0u : res ? 2u : 1u, 0};
+#ifndef HLE_VITA
+        if (dir && !thr && ff12_dmaimg_on() == 2) ff12_di_host_put(hle_ram + pa, nb);   /* (ICONS: --dmaimg's host checker for the UI stage's ranges too) */
+        {   static int rl = -1; if (rl < 0) rl = getenv("FF12_UIREFLOG") != NULL;
+            if (rl && dir) { u32 bb0 = 0, bb1 = 0;
+                for (u32 k = 0; k < q; k++) if (gw(start + 16 * k + 8) == 0x50u) { bb0 = gw(start + 16 * k); bb1 = gw(start + 16 * k + 4); }
+                LOG("UIREF f%llu: EE %08x %u bytes byref %d BITBLTBUF %08x%08x\n", (unsigned long long)hle_frame, pa, nb, byref, bb1, bb0); } }
+#endif
         if (byref) { x[3] = thr ? ff12_di_mark(pa, nb) : 0; uu_st[3]++; uu_st[4] += nb; }
         else if (res) {                            /* (bit 8) listed, its header after x; outside ring 1: by reference, not listed */
             if (rec_ring) { x[3] = ff12_gfxq_res_add(pa, nb, (uint32_t *)(void *)(d + 32)); u2_rs[0]++; u2_rs[1] += nb; }

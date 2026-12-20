@@ -226,6 +226,11 @@ void ff12_di_host_put(const uint8_t *data, uint32_t nb)
 static void di_tick(void)                          /* (hle_pack_vblank: at the start of each vblank) */
 {
     uint32_t now = (uint32_t)hle_frame;
+    {   /* (host debug, ICONS: FF12_WATCHEE=<hex addr>:<bytes> - that range watched all the time, with FF12_DMAIMG_WATCH=1) */
+        static int we = -1; static unsigned wa, wn;
+        if (we < 0) { const char *e = getenv("FF12_WATCHEE"); we = e && sscanf(e, "%x:%u", &wa, &wn) == 2; }
+        if (we) w_put(wa, wn);
+    }
     w_tick();
     for (int s = 0; s < HS; s++) {
         while (hq_t[s] != hq_h[s]) {

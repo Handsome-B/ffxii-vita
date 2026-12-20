@@ -3127,6 +3127,19 @@ void be_tex_write(BeTex *t, int x, int y, int w, int h, const void *px)
     tw_kb += ((uint64_t)w * h * bpp) >> 10;
 }
 
+#ifdef FF12_GXMHOST
+void be_dbg_texdump(const BeTex *t, const char *tag)   /* (debug, ICONS: the texture's memory as the GPU reads it, FF12_ICONDIR/<tag>.raw) */
+{
+    const char *dir = getenv("FF12_ICONDIR");
+    if (!t || !t->mem || !dir) return;
+    char p[512]; snprintf(p, sizeof p, "%s/%s_%dx%d_f%d_s%d.raw", dir, tag, t->w, t->h, t->fmt, t->stride);
+    FILE *f = fopen(p, "wb");
+    if (!f) return;
+    fwrite(t->mem, 1, (size_t)t->stride * t->h * (t->fmt == BE_RGBA8 ? 4 : 1), f);
+    if (t->fmt == BE_P8 && t->pal) fwrite(t->pal, 1, 1024, f);
+    fclose(f);
+}
+#endif
 int be_tex_ok(const BeTex *t) { return t && t->mem; }
 int ff12_hwpal_opt = 1;                            /* --hwpal (pack_main.c; default 1 since 2026-10-25: GPU -3 ms/frame) */
 int be_hwpal_on(void) { return ff12_hwpal_opt > 0; }
