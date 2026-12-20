@@ -46,6 +46,7 @@
    half took the far side's texels). The PS2 GS samples pixel centres only, which are always inside. In a 1x scene a
    pixel is drawn only when its centre is inside, so the centroid is the centre: unchanged. 0: centre interpolation */
 int ff12_seamcen = 1;
+extern int ff12_mipfix;                            /* (--mipfix: ff12_gpu.c) */
 /* --gscol N (lane GSCOL, default 0; Vita): the GS vertex programs write v_col = a_col * 255.0, which on the device comes out
    just under the integer for some bytes (128: 127.99..), and the fragment's c = floor(v_col) then takes 127: every modulated
    texel floor(t * c / 128) ~1 level too dark (the native programs add 1/32: floor(...) + 1.0 / 32.0). 1: every GS vertex
@@ -6840,13 +6841,16 @@ static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint1
             }
         }
         if (fl == 2 && d->tex && tx == &d->tex->texm) tx = tx0 = &d->tex->tex;
+        const int mfx = fl == 1 && (ff12_mipfix & 2) && !d->tex_rt && d->mip && d->tex && d->tex->mips > 1 && !d->rv;   /* (--mipfix 2:
+                                                      the chain, texm, sampled bilinear - 6737's choice) */
         int tvm_slot = -1;                         /* (--uinat2 bit 6's companion --tvmemo: the filtered view's control words kept) */
         if (fl == 1 && tx != &dummy_tex && ff12_tvmemo > 0) {
             const int m = (int)d->mode[3];
             const int pm = p8v && d->atl && !d->prow && d->nprow >= 2 && d->nprow <= 4 && !is_uber(f) && !u;
             if (!pm) {
                 const void *pl = p8v ? (const void *)((const uint8_t *)d->pal->mem + (d->atl ? (size_t)(d->prow - 1) * 1024u : 0)) : NULL;
-                const unsigned fk = (unsigned)p8v | (((m & 3) == 0 || ((m >> 2) & 3) == 0) ? 2u : 0u);
+                const unsigned fk = (unsigned)p8v | (((m & 3) == 0 || ((m >> 2) & 3) == 0) ? 2u : 0u) |
+                                    (mfx ? 4u | ((m & 3) == 0 ? 8u : 0u) | (((m >> 2) & 3) == 0 ? 16u : 0u) : 0u);   /* (--mipfix 2) */
                 for (int k = 0; k < TVM_N; k++)
                     if (tvm[k].fk == fk + 1 && tvm[k].pal == pl && !memcmp(&tvm[k].src, tx, sizeof *tx)) { tvm_slot = k; break; }
                 if (tvm_slot >= 0) { txr = tvm[tvm_slot].out; tx = &txr; if (p8v) p8m_n = 0; cnt_tvm[0]++; if (p8v) cnt_tf_p8v++; goto tvm_done; }
@@ -6865,6 +6869,12 @@ static void draw_any_(const BeDraw *d, const void *v, size_t vbytes, const uint1
             if ((m & 3) == 0 || ((m >> 2) & 3) == 0) {   /* (a REPEAT axis: the sampler wraps; tf_rep_ok said it can) */
                 sceGxmTextureSetUAddrMode(&txr, SCE_GXM_TEXTURE_ADDR_REPEAT);
                 sceGxmTextureSetVAddrMode(&txr, SCE_GXM_TEXTURE_ADDR_REPEAT);
+            }
+            if (mfx) {                             /* (--mipfix 2: a mip chain's CLAMP axes clamp in the
+                                                      sampler too - the shader's clamp to level 0's texel centres reaches
+                                                      past a smaller level's last centre, and REPEAT blended the far edge in) */
+                sceGxmTextureSetUAddrMode(&txr, (m & 3) == 0 ? SCE_GXM_TEXTURE_ADDR_REPEAT : SCE_GXM_TEXTURE_ADDR_CLAMP);
+                sceGxmTextureSetVAddrMode(&txr, ((m >> 2) & 3) == 0 ? SCE_GXM_TEXTURE_ADDR_REPEAT : SCE_GXM_TEXTURE_ADDR_CLAMP);
             }
             if (p8v) {                             /* the CLUT texture as P8 with the batch's palette */
                 sceGxmTextureSetFormat(&txr, SCE_GXM_TEXTURE_FORMAT_P8_ABGR);

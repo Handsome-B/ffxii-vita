@@ -224,6 +224,20 @@ int ff12_envmip;
    (SCE_GXM_TEXTURE_MIP_FILTER_ENABLED; min/mag stay point) instead of switching level at a hard edge (a visible line
    across long receding floors). Not for shader-palette (L8) chains: blended indices would pick wrong palette rows */
 int ff12_envtri = FF12_DEF_ENVTRI;   /* --envtri (Vita default 1: ff12_defaults.h) */
+/* --mipfix N (lane SEAM 2026-12-20, the face seam back under --envmip 2): bit 1 character batches (native kind 4) sample
+   level 0 alone, as before --envmip (BeDraw.mip 0). FF12's faces are two mirrored halves of a half-face texture mapped up
+   to its edge with the GS's REPEAT: at the seam the bilinear footprint wraps to the texture's far side. At level 0 that
+   band is half a texel (the GS's own, sub-pixel at a distance); at level k it is 2^k level-0 texels wide - a line down the
+   face. The env keeps its chains and trilinear. Bit 2 (sceGxm back-end): a mip chain's CLAMP / REGION_CLAMP axes sampled
+   with CLAMP addressing under --texfilt's bilinear - the shader clamps to level 0's texel centres, which at level k lie
+   past the level's last centre, and the chain's REPEAT addressing blended in the far edge (up to 1/2 - 1/2^(k+1)). Level 0
+   unchanged by both. 0: as before */
+#ifdef HLE_VITA
+int ff12_mipfix = 3;   /* Vita default 3 */
+#else
+int ff12_mipfix;
+#endif
+#define MIP_KIND_OK(kind) (!(ff12_mipfix & 1) || (kind) != 4)   /* (--mipfix 1: no chain for character batches) */
 /* --envate 1 (default 0): an env batch's alpha test left out where it cannot fail (exact): the alpha the shader tests
    (env_ate_free: the texture function of the texel alpha and the vertex alpha) has a range from the texture's alphas
    (CsTex.amin / amax: the palette entries its texels use, or its RGBA8 texels, as converted with this TEXA) and the
@@ -8839,7 +8853,7 @@ static int ch2_tex(BeDraw *d, const Key *k)
     d->toff[0] = 0.0f; d->toff[1] = 0.0f; d->toff[2] = 255.0f; d->toff[3] = 1.0f;
     d->mode[0] = (float)((k->tex0 >> 35) & 3); d->mode[1] = (float)((k->tex0 >> 34) & 1);
     d->mode[2] = (k->prim_bits & 256) ? 1.0f : 0.0f; d->mode[3] = (float)(wms + 4 * wmt);
-    d->mip = ff12_envmip > 0 && wms != 3 && wmt != 3;
+    d->mip = ff12_envmip > 0 && wms != 3 && wmt != 3 && MIP_KIND_OK(4);   /* (a kind-4 batch: --mipfix 1) */
     d->clampr[0] = (float)((k->clamp >> 4) & 1023); d->clampr[1] = (float)((k->clamp >> 14) & 1023);
     d->clampr[2] = (float)((k->clamp >> 24) & 1023); d->clampr[3] = (float)((k->clamp >> 34) & 1023);
     d->filt = k->kpad ? (k->kpad & TF_LIN) != 0 : 0;
@@ -10142,7 +10156,7 @@ static void flush_body(void)
         int wms = (int)(k->clamp & 3), wmt = (int)((k->clamp >> 2) & 3);
         d.mode[0] = (float)((k->tex0 >> 35) & 3); d.mode[1] = (float)((k->tex0 >> 34) & 1);
         d.mode[2] = (k->prim_bits & 256) ? 1.0f : 0.0f; d.mode[3] = (float)(wms + 4 * wmt);
-        d.mip = nt && ff12_envmip > 0 && wms != 3 && wmt != 3 && d.tex == nt->tex;   /* (--envmip; not --envdiag 5's) */
+        d.mip = nt && ff12_envmip > 0 && wms != 3 && wmt != 3 && d.tex == nt->tex && MIP_KIND_OK(native ? nkind : 0);   /* (--envmip; not --envdiag 5's) */
         d.clampr[0] = (float)((k->clamp >> 4) & 1023); d.clampr[1] = (float)((k->clamp >> 14) & 1023);
         d.clampr[2] = (float)((k->clamp >> 24) & 1023); d.clampr[3] = (float)((k->clamp >> 34) & 1023);
         if (k->clamp & CLAMP_RV) { d.rv = 1; cnt_rv_batches++; }   /* --glyphbatch: the rectangles in the vertices */
@@ -14652,6 +14666,7 @@ static int b2_fast(int why)
     }
     d.nrun = 0; d.run = NULL; d.runu = NULL; d.runl = NULL;
     d.env = nkind == 3;
+    if (!MIP_KIND_OK(nkind)) d.mip = 0;            /* (--mipfix 1: the kept BeDraw's or b2_swap_apply's chain) */
     d.q1 = 0;
     if (d.env && (ff12_ustq & 1)) { d.q1 = !eqn1; cnt_ustq[eqn1 != 0]++; }   /* (--ustq 1: this batch's, not the kept BeDraw's) */
     {

@@ -2436,12 +2436,12 @@ static void ff12_config(void)
     e = getenv("FF12_VIF1FAST_MASK");
     int vfm = ff12_vif1fast_mask >= 0 ? ff12_vif1fast_mask : e ? (int)strtol(e, NULL, 0) : FF12_DEF_VIF1FASTMASK;
 #ifdef HLE_VITA
-    extern int ff12_gpu_gxmcache, ff12_hwpal_opt, ff12_envdiag, ff12_envmip, ff12_rclip, ff12_envate, ff12_envsc, ff12_hrep;
-    char gxm[160];
+    extern int ff12_gpu_gxmcache, ff12_hwpal_opt, ff12_envdiag, ff12_envmip, ff12_rclip, ff12_envate, ff12_envsc, ff12_hrep, ff12_mipfix;
+    char gxm[176];
     extern int ff12_cutz;
-    snprintf(gxm, sizeof gxm, " gxmcache=%d hwpal=%d envdiag=%d%s envmip=%d rclip=%d envate=%d envsc=%d hrep=%d cutz=%d",
+    snprintf(gxm, sizeof gxm, " gxmcache=%d hwpal=%d envdiag=%d%s envmip=%d rclip=%d envate=%d envsc=%d hrep=%d cutz=%d mipfix=%d",
              ff12_gpu_gxmcache, ff12_hwpal_opt, ff12_envdiag, ff12_envdiag ? "(DIAGNOSTIC)" : "", ff12_envmip, ff12_rclip,
-             ff12_envate, ff12_envsc, ff12_hrep, ff12_cutz);
+             ff12_envate, ff12_envsc, ff12_hrep, ff12_cutz, ff12_mipfix);
 #else
     const char *gxm = "";
 #endif
@@ -2864,6 +2864,9 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     if (!strcmp(argv[*i], "--c3diag") && *i + 1 < argc) { extern int ff12_c3diag; ff12_c3diag = atoi(argv[++*i]); return 1; }
     /* --envmip N (default 0): the env's native textures with mip chains (1 point levels, 2 RGBA8 averaged; ff12_gpu.c) */
     if (!strcmp(argv[*i], "--envtri") && *i + 1 < argc) { extern int ff12_envtri; ff12_envtri = atoi(argv[++*i]); return 1; }
+    /* --mipfix N (Vita default 3; lane SEAM): 1 character batches without --envmip chains (the face seam), 2 a chain's
+       CLAMP axes sampled with CLAMP (ff12_gpu.c) */
+    if (!strcmp(argv[*i], "--mipfix") && *i + 1 < argc) { extern int ff12_mipfix; ff12_mipfix = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--envmip") && *i + 1 < argc) { extern int ff12_envmip; ff12_envmip = atoi(argv[++*i]); return 1; }
     /* --envate 1 / --envsc 1 / --hrep N (default 0, exact): env alpha tests that cannot fail and scissor tests of env
        batches inside the scissor left out; REPEAT by the sampler (ff12_gpu.c) */
