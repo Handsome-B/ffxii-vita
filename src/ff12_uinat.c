@@ -860,6 +860,9 @@ static inline void ff12_uin_yield(void)
     __asm__ volatile("yield");
 #endif
 }
+int ff12_icostamp = 1;                             /* --icostamp N (ICONS 2026-12-20, default 1; 0: as before - the stale
+                                                      item pictures; see __wrap_fn_00358cd0) */
+static uint64_t ico_st[2];                         /* (ICONS) stamping calls, texture-pass images stamped */
 static uint64_t u2_rs[3];                          /* (bit 8) REFs on the rescue list, their bytes, outside ring 1 (unlisted) */
 int ff12_uinat2(void);
 int ff12_uin_refchunk(uint32_t start, uint32_t qwc) { return uin_refchunk(start, qwc, -1); }
@@ -966,6 +969,8 @@ void ff12_uiup_report(void)
         (unsigned long long)hle_frame, (unsigned long long)uu_st[0], (unsigned long long)uu_st[1], (unsigned long long)uu_st[2],
         (unsigned long long)uu_st[3], (unsigned long long)(uu_st[4] >> 10), (unsigned long long)uu_st[5], (unsigned long long)(uu_st[6] >> 10),
         (unsigned long long)uu_st[7]);
+    LOG("ICONS f%llu: --icostamp %d: item picture calls stamped %llu, texture-pass images stamped %llu\n", (unsigned long long)hle_frame,
+        ff12_icostamp, (unsigned long long)ico_st[0], (unsigned long long)ico_st[1]);
     LOG("UIUP f%llu: texture passes made %llu (entries %llu), left to the original %llu; check: kicks %llu, MISMATCHES %llu, TEX0 bad %llu\n",
         (unsigned long long)hle_frame, (unsigned long long)up_st[0], (unsigned long long)up_st[1], (unsigned long long)up_st[2],
         (unsigned long long)up_st[3], (unsigned long long)up_st[4], (unsigned long long)up_st[5]);
@@ -1985,4 +1990,43 @@ int ff12_b3hi_arg(const char *a, const char *v)
     else if (!strcmp(a, "--kickrec")) { extern int ff12_kickrec; ff12_kickrec = atoi(v); LOG("UI: --kickrec %d (H3): the record paths' kicks made natively (safe points, registers, MFIFO ring kept)\n", ff12_kickrec); }
     else return 0;
     return 1;
+}
+
+/* ------------------------------------------------------------------ ICONS (2026-12-20): the menu item picture
+   fn_00358cd0 (a menu widget's message handler, called only through the dispatch table: pack.toml --wrap) builds the
+   equipment / item picture with game stores: 48 rows of 32 bytes (clear / copy / clear loops 0x00358fac, 0x00359138,
+   0x00359270) into a UI texture-pass entry's T8 image (the entry's +24 header, data at header + [header + 12], row
+   pitch [header + 20]). --texgen never saw those stores, so the pass's upload of the image (fn_00329910) was taken as
+   unchanged and the GS kept the old texels: the item pictures were stale or junk. (host debug census below) */
+void __real_fn_00358cd0(R5900Ctx *c);
+#ifndef HLE_VITA
+static uint64_t ic_h(u32 a, u32 n) { uint64_t h = 1469598103934665603ull; for (u32 i = 0; i < n; i++) h = (h ^ hle_ram[(a + i) & (HLE_RAM_SIZE - 1)]) * 1099511628211ull; return h; }
+#endif
+void __wrap_fn_00358cd0(R5900Ctx *c)
+{
+#ifndef HLE_VITA
+    static int cen = -1; if (cen < 0) cen = getenv("FF12_ICONCEN") != NULL;
+    uint64_t hb[47]; const u32 msg = gw((u32)c->r[5].d[0]);
+    if (cen) for (u32 i = 0; i < 47; i++) { const u32 E = UP_E0 + 48 * i, hdr = gw(E + 24); hb[i] = hdr && hdr < hle_ram_end ? ic_h(hdr + gh(hdr + 12), (u32)gh(hdr + 20) * gh(hdr + 22)) : 0; }
+#endif
+    const u32 m = gw((u32)c->r[5].d[0]);
+    __real_fn_00358cd0(c);
+    if ((m == 2 || m == 12) && ff12_texgen_on() > 0 && ff12_icostamp > 0 && ++ico_st[0])   /* (the two messages whose paths reach the loops) */
+        for (u32 i = 0; i < 47; i++) {             /* every texture-pass entry's image stamped written: a superset of the
+                                                      one the call drew into (its entry is the handler's own s2) */
+            const u32 hdr = gw(UP_E0 + 48 * i + 24);
+            if (!hdr || hdr >= hle_ram_end) continue;
+            const u32 d = hdr + gh(hdr + 12), n = (u32)gh(hdr + 20) * gh(hdr + 22);
+            if (n && d < hle_ram_end && n <= hle_ram_end - d) { ff12_tg_wrote(d, n); ico_st[1]++; }
+        }
+#ifndef HLE_VITA
+    if (cen) {
+        static uint64_t calls, said;
+        calls++;
+        for (u32 i = 0; i < 47; i++) { const u32 E = UP_E0 + 48 * i, hdr = gw(E + 24);
+            if (hb[i] && hdr < hle_ram_end && hb[i] != ic_h(hdr + gh(hdr + 12), (u32)gh(hdr + 20) * gh(hdr + 22)))
+                LOG("ICONCEN f%llu: msg %u changed UI pass entry %u (header %08x, data %08x, %ux%u)\n", (unsigned long long)hle_frame, msg, i, hdr, hdr + gh(hdr + 12), gh(hdr + 20), gh(hdr + 22)); }
+        if (hle_frame / 600 != said) { said = hle_frame / 600; LOG("ICONCEN f%llu: %llu calls\n", (unsigned long long)hle_frame, (unsigned long long)calls); }
+    }
+#endif
 }

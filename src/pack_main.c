@@ -2560,6 +2560,7 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     if (!strcmp(argv[*i], "--uiskip") && *i + 1 < argc) { ff12_uiskip = atoi(argv[++*i]); return 1; }   /* (hudc debug bound) */
     if (!strcmp(argv[*i], "--uinat") && *i + 1 < argc) { extern int ff12_uinat_opt; ff12_uinat_opt = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--uinat2") && *i + 1 < argc) { extern int ff12_uinat2_opt; ff12_uinat2_opt = atoi(argv[++*i]); return 1; }   /* (uinat3) */
+    if (!strcmp(argv[*i], "--icostamp") && *i + 1 < argc) { extern int ff12_icostamp; ff12_icostamp = atoi(argv[++*i]); return 1; }   /* (ICONS) */
     if (!strcmp(argv[*i], "--uiup") && *i + 1 < argc) { extern int ff12_uiup_opt; ff12_uiup_opt = atoi(argv[++*i]); return 1; }   /* (uiup) */
     if (!strcmp(argv[*i], "--upall") && *i + 1 < argc) { extern int ff12_upall_opt; ff12_upall_opt = atoi(argv[++*i]); return 1; }   /* (D9, ff12_uinat.c) */
     if (!strcmp(argv[*i], "--upallchk") && *i + 1 < argc) { extern int ff12_upallchk_opt; ff12_upallchk_opt = atoi(argv[++*i]); return 1; }   /* (D9) */
