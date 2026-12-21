@@ -197,3 +197,5 @@ HOOK(002633d0, ff12_c2_animpass)                    /* the animation pass */
 /* ---- donut (work/bug_venat/DONUT.md): the effect-data parser that rewrites the effects' REF'd texture buffers with game
    stores (no --texgen stamp sees them): after it, every texgen stamp is void (src/ff12_texgen.c) */
 HOOK(002c9ee8, ff12_fxparse)
+/* ---- native cheats (src/ff12_cheatnat.c; off unless the player's .pnach asks): the EXP share of one party member */
+HOOK(003b3ce8, ff12_ck_expshare)

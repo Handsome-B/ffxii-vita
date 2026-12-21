@@ -1,6 +1,7 @@
 // Program-patch cheats built into the FF12 (SLUS-20963 v1.00) translation: ps2rc/pipeline/cheats.py, pack.toml
 // [translate] cheats. Each code below is translated both ways behind a run-time flag; the player's cheats.pnach
-// (data folder) turns a cheat on when its active lines write these words. Source: the public NTSC-U GameHacking.org
+// (data folder) turns a cheat on when its active lines write these words. Not here: "inActive Party gain EXP and LP"
+// (203EDAA4 = the jr ra of a HUD builder on this disc, not reward code): src/ff12_cheatnat.c does it natively. Source: the public NTSC-U GameHacking.org
 // export (a tester's file, 2026-12-20). LOCAL ONLY: third-party codes for a game, never commit to a public repo or
 // ship in the recipe until counsel answers (work/recipe/COUNSEL.md).
 
@@ -14,11 +15,6 @@ patch=1,EE,2030C6C8,extended,AE150030
 author=CMX
 description=
 patch=1,EE,203018D0,extended,3C01461C
-
-[inActive Party gain EXP and LP]
-author=lee4
-description=Ported by CMP User
-patch=1,EE,203EDAA4,extended,00000000
 
 [Max Enemy Damage]
 author=CMX
