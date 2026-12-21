@@ -65,6 +65,10 @@ exempt = true
 overlays = true                            # [overlays] sections (needs the core's scheme "elf")
 # vfloc_skip = "lists/vfloc_skip.txt"
 rlive_lists = ["lists/*.txt"]                 # lever rlive (v5s4urx): these functions keep complete returns (natives, the exact hooks)
+cheats = "lists/cheats_program.pnach"      # program-patch cheats built in (core ps2rc/pipeline/cheats.py): each patched
+                                           # function also gets its patched translation, run while the cheat's flag is on;
+                                           # the player's data-folder cheats.pnach turns them on (core hle/core/hle_cheats.c).
+                                           # LOCAL ONLY (third-party codes; counsel pending, work/recipe/COUNSEL.md)
 # psp_rules = true                         # argument-liveness rules for hooked functions / syscalls (ABI variants)
 
 [build]                                    # mk/build.sh
