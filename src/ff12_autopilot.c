@@ -121,6 +121,7 @@ static void out_line(uint16_t m, const uint8_t st[4])
 
 void hle_pack_pad_filter(uint16_t *buttons, uint8_t sticks[4])
 {
+    { void ff12_pstate_pad(uint16_t *); ff12_pstate_pad(buttons); }   /* (lane PSTATE: the save-state chord) */
     if (!ff12_ap_mode) return;
     pad_reads++;
     if (!ap_active && ((double)hle_vtime / EE_HZ >= ap_start_s || ap_force)) {

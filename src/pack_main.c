@@ -362,6 +362,10 @@ static void gs_frame_dump(uint64_t frame)
     int have = gs_display_rgb(rgb, 1024, 1024, &w, &h);
     char path[320];
     snprintf(path, sizeof path, "%s/frame_%06llu.ppm", dir, (unsigned long long)frame);
+    {   /* a toast on the screen now (core hle_toast.h; weak: none with a core without it) - as the Vita shows it */
+        extern void hle_toast_compose_rgb(uint8_t *rgb, int w, int h) __attribute__((weak));
+        if (have && hle_toast_compose_rgb) hle_toast_compose_rgb(rgb, w, h);
+    }
     FILE *f = have ? fopen(path, "wb") : NULL;
     if (f) {
     fprintf(f, "P6\n%d %d\n255\n", w, h);
@@ -543,9 +547,15 @@ static void shot_take(uint64_t dispfb, int W, int H)
             snprintf(pf, sizeof pf, "%s.ppm", p);
             if (hle_plat_write_file(pf, buf, (size_t)hl + (size_t)W * H * 3) == 0)
                 LOG("SHOT f%lld (asked f%lld): %s (%dx%d)\n", fr, asked, pf, W, H);
+            /* (core: the whole screen of this present, toast and status text included: <p>_scr.ppm) */
+            extern void hle_gxm_screen_shot(const char *name) __attribute__((weak));
+            if (hle_gxm_screen_shot) {
+                snprintf(pf, sizeof pf, "%s_scr", p);
+                hle_gxm_screen_shot(pf);
+            }
             extern int hle_vita_osd_save(const char *name) __attribute__((weak));   /* (the status text with it: the
                                                       --loudfb banner as the screen shows it) */
-            if (hle_vita_osd_save) {
+            if (hle_vita_osd_save && !hle_gxm_screen_shot) {   /* (the whole-screen shot has the text in it) */
                 snprintf(pf, sizeof pf, "%s_osd", p);
                 hle_vita_osd_save(pf);
             }
@@ -1611,12 +1621,14 @@ HLE_FN(ff12_c_mapsetup)
     if (cenv_live) ff12_cenv_mapload(obj);
     ff12_cchar3_mapload();
     { void ff12_ncobj_mapload(void); ff12_ncobj_mapload(); }
+    { void ff12_pstate_mapload(void); ff12_pstate_mapload(); }   /* (lane PSTATE) */
 }
 /* 00267ad8 map object +0xfc: env cull (obj); --ncull (ff12_ncull.c): native, or checked against the original */
 void GUEST_FN(ff12_c_envcull)(R5900Ctx *c);
 HLE_FN(ff12_c_envcull)
 {
     PROD_SCOPE(PR_ENVCULL);                        /* (census2: ff12_prod.h) */
+    { void ff12_pstate_tick(R5900Ctx *); ff12_pstate_tick(c); }   /* (lane PSTATE: pseudo save states, ff12_pstate.c) */
     extern int ff12_ncull_on;
     int ff12_ncull(R5900Ctx *c, void (*guest)(R5900Ctx *));
     if (ff12_ncull_on && ff12_ncull(c, GUEST_FN(ff12_c_envcull))) return;
@@ -2499,7 +2511,8 @@ const char *hle_pack_default_args(void) { return "--paced 1 --aspect 16:9 --snd 
 const char *ff12_kickprof_arg, *ff12_n2prof_arg;   /* --kickprof / --n2prof: FF12_KICKPROF / FF12_N2PROF's values */
 int hle_pack_host_arg(int argc, char **argv, int *i)
 {
-    { extern int ff12_ap_arg(int, char **, int *); if (ff12_ap_arg(argc, argv, i)) return 1; }   /* (--autopilot, ff12_autopilot.c) */
+    { extern int ff12_ap_arg(int, char **, int *); if (ff12_ap_arg(argc, argv, i)) return 1; }
+    { extern int ff12_pstate_arg(int, char **, int *); if (ff12_pstate_arg(argc, argv, i)) return 1; }   /* (--pstate*, ff12_pstate.c) */   /* (--autopilot, ff12_autopilot.c) */
     { extern int ff12_credit_arg(int, char **, int *); if (ff12_credit_arg(argc, argv, i)) return 1; }   /* (--credit, ff12_credit.c) */
     if (!strcmp(argv[*i], "--vu1prof") && *i + 1 < argc) { ff12_vu1prof_opt = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--b16v") && *i + 1 < argc) { extern int ff12_b16v; ff12_b16v = atoi(argv[++*i]); return 1; }   /* (lane B16V levers, ff12_nfx.c) */
