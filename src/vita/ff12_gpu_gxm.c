@@ -2971,6 +2971,15 @@ BeTex *be_tex_new(int w, int h, int fmt, const void *px)
 static uint64_t cnt_mip_tex, cnt_mip_kb, cnt_mip_nomem;
 FF12_FB(mipnomem, "envmip: no memory for a mip chain (level 0 alone)", cnt_mip_nomem)
 extern int ff12_envtri;
+/* --miplod N (lane TEXGLITCH 2026-12-22, Vita default -8; 0: as before): the --envmip chains' LOD bias in 1/8 levels (negative: sharper).
+   The GPU picks a chain's level from the larger of the two screen-space footprints (no anisotropic filtering): a surface
+   seen at a grazing angle (the Tomb of Raithwall's knee walls along the walkway) gets the level its compressed axis asks
+   for, so the other axis is smeared - vertical streaks where the texture has horizontal rails - and the look jumps with
+   the camera's angle. A negative bias is an anisotropy cap of 2^(-N/8) without the extra taps (minified textures keep
+   a little more shimmer). The control word's 6-bit field: 31 + N (31 = no bias; read back on the device: 31 by default).
+   Device (rec1222 MARK 3 replay, f8890-8999): -8 and -16 both bring the rails back (-16 = closest to --envmip 0); -8 kept
+   as the default for the least shimmer */
+int ff12_miplod = -8;
 BeTex *be_tex_new_mip(int w, int h, int fmt, int levels, const void *const *lv)
 {
     if (levels <= 1) return be_tex_new(w, h, fmt, lv[0]);
@@ -3004,6 +3013,15 @@ BeTex *be_tex_new_mip(int w, int h, int fmt, int levels, const void *const *lv)
                                                                  : SCE_GXM_TEXTURE_MIP_FILTER_DISABLED);
     sceGxmTextureSetUAddrMode(&t->texm, SCE_GXM_TEXTURE_ADDR_REPEAT);
     sceGxmTextureSetVAddrMode(&t->texm, SCE_GXM_TEXTURE_ADDR_REPEAT);
+    if (ff12_miplod) {                             /* (--miplod: the chain's LOD bias) */
+        static int lg = 1;
+        int b = 31 + ff12_miplod;
+        b = b < 0 ? 0 : b > 63 ? 63 : b;
+        unsigned b0 = sceGxmTextureGetLodBias(&t->texm);
+        int r = sceGxmTextureSetLodBias(&t->texm, (unsigned)b);
+        if (lg) { lg = 0; LOG("GPU --miplod %d: mip chain LOD bias field %u -> %d (rc %d, now %u)\n", ff12_miplod, b0, b, r,
+                              sceGxmTextureGetLodBias(&t->texm)); }
+    }
     t->mips = levels;
     cnt_mip_tex++;
     cnt_mip_kb += sz >> 10;

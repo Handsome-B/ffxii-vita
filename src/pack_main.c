@@ -2450,10 +2450,10 @@ static void ff12_config(void)
 #ifdef HLE_VITA
     extern int ff12_gpu_gxmcache, ff12_hwpal_opt, ff12_envdiag, ff12_envmip, ff12_rclip, ff12_envate, ff12_envsc, ff12_hrep, ff12_mipfix;
     char gxm[176];
-    extern int ff12_cutz;
-    snprintf(gxm, sizeof gxm, " gxmcache=%d hwpal=%d envdiag=%d%s envmip=%d rclip=%d envate=%d envsc=%d hrep=%d cutz=%d mipfix=%d",
+    extern int ff12_cutz, ff12_miplod;
+    snprintf(gxm, sizeof gxm, " gxmcache=%d hwpal=%d envdiag=%d%s envmip=%d rclip=%d envate=%d envsc=%d hrep=%d cutz=%d mipfix=%d miplod=%d",
              ff12_gpu_gxmcache, ff12_hwpal_opt, ff12_envdiag, ff12_envdiag ? "(DIAGNOSTIC)" : "", ff12_envmip, ff12_rclip,
-             ff12_envate, ff12_envsc, ff12_hrep, ff12_cutz, ff12_mipfix);
+             ff12_envate, ff12_envsc, ff12_hrep, ff12_cutz, ff12_mipfix, ff12_miplod);
 #else
     const char *gxm = "";
 #endif
@@ -2881,6 +2881,11 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     /* --mipfix N (Vita default 3; lane SEAM): 1 character batches without --envmip chains (the face seam), 2 a chain's
        CLAMP axes sampled with CLAMP (ff12_gpu.c) */
     if (!strcmp(argv[*i], "--mipfix") && *i + 1 < argc) { extern int ff12_mipfix; ff12_mipfix = atoi(argv[++*i]); return 1; }
+#ifdef HLE_VITA
+    /* --miplod N (lane TEXGLITCH, Vita default -8, 0 = as before; sceGxm back-end): the --envmip chains' LOD bias in 1/8 levels, negative = sharper
+       (grazing-angle smear of the walls; ff12_gpu_gxm.c) */
+    if (!strcmp(argv[*i], "--miplod") && *i + 1 < argc) { extern int ff12_miplod; ff12_miplod = atoi(argv[++*i]); return 1; }
+#endif
     if (!strcmp(argv[*i], "--envmip") && *i + 1 < argc) { extern int ff12_envmip; ff12_envmip = atoi(argv[++*i]); return 1; }
     /* --envate 1 / --envsc 1 / --hrep N (default 0, exact): env alpha tests that cannot fail and scissor tests of env
        batches inside the scissor left out; REPEAT by the sampler (ff12_gpu.c) */
