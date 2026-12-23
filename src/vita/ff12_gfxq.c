@@ -1806,7 +1806,7 @@ static void present_queue(Pst *pe)
    present (device party replay f6550-7050: the game waited 7.9 ms a present, the VIF1 / GS threads idle after each).
    A capture that is not such a repeat (a scene transition's) or is small (< 16 KB: pixel probes) stays synchronous and exact */
 extern int ff12_storelag;                          /* (pack_main.c) */
-static struct { uint64_t bb, pos, rg, frame; size_t cap; uint8_t *buf; long res; int ok, nser, snap; } sls[4];   /* (by rectangle:
+static struct { uint64_t bb, pos, rg, frame; size_t cap; uint8_t *buf; long res; int ok, nser, snap; uint8_t *dst; } sls[4];   /* (by rectangle:
                                                       the message captures two each present, 256 x 224 and 128 x 112) */
 static int sl_pend;                                /* reads queued without a wait (each signals sem_store once) */
 extern int ff12_qkgs;                              /* --qkgs N (lane QKGS; pack_main.c) */
@@ -1836,14 +1836,16 @@ long ff12_gfxq_store(uint64_t bb, uint64_t pos, uint64_t rg, uint8_t *dst, size_
             }
             if (sls[k].bb == bb && sls[k].pos == pos && sls[k].rg == rg && sls[k].cap == cap && sls[k].frame) si = k;
         }
-    /* --qkgs bit 0 (lane QKGS): a repeat also within --qkgs >> 8 vblanks (default 16) once the same capture came twice
-       in a row inside that window (the quickening captures once a DRAWN frame, 4-13 vblanks apart under frameskip, so
-       --storelag 3 never took them: 284 synchronous captures, ~40-55 ms each). Bit 1: the new one copied on the GPU
+    /* --qkgs bit 0 (lane QKGS): a repeat also within --qkgs >> 8 vblanks (default 16) once the same capture INTO THE SAME
+       DESTINATION came twice in a row inside that window (the quickening's screen layer type 12 captures once a DRAWN
+       frame into one buffer, 4-13 vblanks apart under frameskip, so --storelag 3 never took them: 284 synchronous
+       captures, ~40-55 ms each). Captures into other buffers (the menu-open pair, the party message's alternating
+       buffers: the same rectangle) keep the --storelag rule only. Bit 1: such a series' new capture copied on the GPU
        (store_do), read here at the next one - no read-back wait on the GS thread either */
     const uint64_t qk_win = (ff12_qkgs & 1) ? (uint64_t)((ff12_qkgs >> 8) ? (ff12_qkgs >> 8) : 16) : 0;
     const uint64_t lagw = qk_win > (uint64_t)ff12_storelag ? qk_win : (uint64_t)ff12_storelag;
-    if (si >= 0 && sls[si].ok && sls[si].res > 0 && hle_frame - sls[si].frame <= lagw &&
-        (hle_frame - sls[si].frame <= (uint64_t)ff12_storelag || sls[si].nser >= 2)) {
+    const int qk_ser = si >= 0 && qk_win && sls[si].dst == dst && sls[si].nser >= 2 && hle_frame - sls[si].frame <= qk_win;
+    if (si >= 0 && sls[si].ok && sls[si].res > 0 && (hle_frame - sls[si].frame <= (uint64_t)ff12_storelag || qk_ser)) {
         int got = 0;
         if (sls[si].snap && qk_ep[si]) {           /* (--qkgs 2: the GPU's copy, waited for by its epoch only) */
             SceUInt64 t0 = sceKernelGetProcessTimeWide();
@@ -1855,8 +1857,9 @@ long ff12_gfxq_store(uint64_t bb, uint64_t pos, uint64_t rg, uint8_t *dst, size_
         }
         if (!got) memcpy(dst, sls[si].buf, cap);   /* the previous capture now; this one's read behind the GS work */
         sls[si].frame = hle_frame;
-        sls[si].nser++;
-        sls[si].snap = (ff12_qkgs & 2) != 0;
+        sls[si].nser = sls[si].dst == dst ? sls[si].nser + 1 : 0;
+        sls[si].dst = dst;
+        sls[si].snap = (ff12_qkgs & 2) && qk_ser;
         qk_ep[si] = 0;
         bat_flush(&q1, &b1);
         StoreReq q = {bb, pos, rg, (uint64_t)(uintptr_t)sls[si].buf, (uint64_t)cap, sls[si].snap ? (uint64_t)(si + 1) : 0};
@@ -1897,7 +1900,8 @@ long ff12_gfxq_store(uint64_t bb, uint64_t pos, uint64_t rg, uint8_t *dst, size_
         /* a copy only for a repeat (the same rectangle again within N vblanks): the first of a kind keeps its key */
         int rep = sls[si].frame && sls[si].bb == bb && sls[si].pos == pos && sls[si].rg == rg && sls[si].cap == cap &&
                   hle_frame - sls[si].frame <= lagw;
-        sls[si].nser = rep ? sls[si].nser + 1 : 0;
+        sls[si].nser = rep && sls[si].dst == dst ? sls[si].nser + 1 : 0;
+        sls[si].dst = dst;
         sls[si].snap = 0;
         qk_ep[si] = 0;
         if (!rep) { free(sls[si].buf); sls[si].buf = NULL; sls[si].ok = 0; }

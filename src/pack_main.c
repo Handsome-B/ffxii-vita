@@ -2959,19 +2959,27 @@ int ff12_storeimg_opt = 1;
    --storelag, whose 3-vblank window the quickening's once-a-drawn-frame capture never met); bit 1 the new one copied
    on the GPU, read at the next (ff12_gpu.c ff12_gpu_store_snap / _fetch); bit 2 (host) the read-back made as well and
    compared with the GPU copy (QKGS CHECK line). The host has no graphics threads: qk_host does the same in line */
-int ff12_qkgs;
+#ifdef HLE_VITA
+int ff12_qkgs = 3;                                 /* (lane QKGS 2026-12-23: Vita default, user QA of the quickening look OK) */
+#else
+int ff12_qkgs = 0;
+#endif
 #ifndef HLE_VITA
 uint32_t ff12_gpu_store_snap(uint64_t bb, uint64_t pos, uint64_t rg, struct BeRt **snap);
 int ff12_gpu_store_fetch(struct BeRt *snap, uint32_t ep, uint64_t bb, uint64_t rg, uint8_t *dst, size_t cap, int wait_us);
 static long qk_host(uint64_t bb, uint64_t pos, uint64_t rg, uint8_t *dst, size_t n)
 {
-    static struct { uint64_t bb, pos, rg, frame; size_t n; uint8_t *buf, *chk; struct BeRt *snap; uint32_t ep; int nser, have; } q;
+    static struct { uint64_t bb, pos, rg, frame; size_t n, cap; uint8_t *buf, *chk, *dst; struct BeRt *snap; uint32_t ep; int nser, have; } q;
     static uint64_t st[6];                         /* lagged, synchronous, from the GPU copy, from the read-back, checks, BAD bytes */
     const uint64_t win = (uint64_t)((ff12_qkgs >> 8) ? (ff12_qkgs >> 8) : 16);
-    const int same = q.have && q.bb == bb && q.pos == pos && q.rg == rg && q.n == n && hle_frame - q.frame <= win;
+    const int same = q.frame && q.dst == dst && q.bb == bb && q.pos == pos && q.rg == rg && q.n == n && hle_frame - q.frame <= win;
     q.nser = same ? q.nser + 1 : 0;
-    const int lag = same && q.nser >= 3;
-    if (!q.buf || q.n != n) { free(q.buf); free(q.chk); q.buf = malloc(n); q.chk = malloc(n); q.have = 0; q.ep = 0; }
+    if (!same) {                                   /* (not a same-buffer series: the old path; the key kept) */
+        q.bb = bb; q.pos = pos; q.rg = rg; q.n = n; q.dst = dst; q.frame = hle_frame; q.have = 0; q.ep = 0;
+        return -1;
+    }
+    const int lag = q.have && q.nser >= 3;
+    if (!q.buf || q.cap < n) { free(q.buf); free(q.chk); q.buf = malloc(n); q.chk = malloc(n); q.cap = n; q.have = 0; q.ep = 0; }
     if (!q.buf || !q.chk) return -1;
     if (lag) {                                     /* the previous capture */
         int got = q.ep && ff12_gpu_store_fetch(q.snap, q.ep, bb, rg, dst, n, 0);
@@ -2994,7 +3002,7 @@ static long qk_host(uint64_t bb, uint64_t pos, uint64_t rg, uint8_t *dst, size_t
         int got = q.ep && !(ff12_qkgs & 4) && ff12_gpu_store_fetch(q.snap, q.ep, bb, rg, dst, n, 0);
         if (!got) memcpy(dst, q.buf, n);
     }
-    q.bb = bb; q.pos = pos; q.rg = rg; q.n = n; q.frame = hle_frame; q.have = 1;
+    q.bb = bb; q.pos = pos; q.rg = rg; q.n = n; q.dst = dst; q.frame = hle_frame; q.have = 1;
     if ((st[0] + st[1]) % 64 == 1)
         LOG("QKGS f%llu: captures lagged %llu, synchronous %llu; from the GPU copy %llu, the read-back %llu; checks %llu, "
             "BAD bytes %llu\n", (unsigned long long)hle_frame, (unsigned long long)st[0], (unsigned long long)st[1],
