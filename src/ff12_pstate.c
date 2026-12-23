@@ -18,15 +18,16 @@
  * File: <dir>/<slot>.pst, header PstHdr (magic "PS2RCPST", version, the disc's serial; nothing build-dependent: only
  * the disc's own EE addresses, the same for every build of this disc), members, then the block (CRC-32 checked).
  *   Vita: ux0:data/ps2rc/<pack>/states/<slot>.pst      host: --pstate-dir DIR (default: the run directory)
- * Triggers (one state, "state1"): hold L1 + R1, then D-pad DOWN = save, D-pad UP = load. While L1 and R1 are both
- *   held, L1 / R1 / UP / DOWN do not reach the game. host also: --pstate-save NAME@FRAME, --pstate-load NAME@FRAME (at
+ * Triggers (PS_SLOTS slots, files state1..state5): hold L1 + R1, then D-pad DOWN = save, D-pad UP = load, D-pad
+ *   LEFT / RIGHT = previous / next slot (wraps; the toast says whether the slot holds a state; the slot is remembered
+ *   across launches in states/slot.txt). While L1 and R1 are both held, L1 / R1 / the D-pad do not reach the game. host also: --pstate-save NAME@FRAME, --pstate-load NAME@FRAME (at
  *   the first field frame from FRAME on). --pstate 0 switches everything off. --pstate-hold N (default 15).
  * Gate ("the player has control", ps_gate): the field is live (the env cull runs: not a menu, a map load or a movie -
  *   a request that sees no field frame within 30 VBlanks is refused), the field HUD is on ([0x49FAB9] == 2: the HUD
  *   switch fn_00324a20 clears it for cutscenes, events and menus), no map jump pending, the leader's unit exists, and
- *   (save only) no battle: the battle state [0x4A679A] == 0 (u16 in a block at 0x4A6798 that looks like the battle
- *   music's state: host samples 0 in 15 calm field / town / walking samples over 7 maps, 1..13 in 7 battle samples
- *   over 3 maps; unit +0x6e8, the unit's current action, is NOT a battle sign: walking sets it). Each refusal logs why.
+ *   Each refusal logs why. Saving in battle is allowed since 12-23 (user: saving next to enemies is the player's own
+ *   risk); the restore is a map load, so a fight saved mid-way comes back as a fresh map with the saved party state.
+ *   The battle state [0x4A679A] (u16, nonzero in battle) is only logged at a save.
  * Toasts (core hle_toast, weak: no toast with a core without it): "State saved", "State loaded", "Can't save here",
  *   "Can't load here", "No saved state". 
  * LOCAL ONLY: a .pst file is the user's game state (game-derived). */
@@ -98,6 +99,15 @@ static char ps_req_name[64];
 static volatile uint64_t ps_req_frame;             /* the VBlank of a chord request (refused when no field frame comes) */
 void hle_toast(const char *msg) __attribute__((weak));   /* (core hle_toast.h) */
 static void toast(const char *m) { if (hle_toast) hle_toast(m); }
+#define PS_SLOTS 5
+static int ps_slot = 1;                            /* the chord's slot, 1..PS_SLOTS (states/slot.txt) */
+static int ps_toast_slot;                          /* the slot of the request in flight (0: a host --pstate-* name) */
+static void toast_slot(const char *what)           /* "Saved to slot 2" etc.; the old texts for host names */
+{
+    char m[48];
+    if (ps_toast_slot) { snprintf(m, sizeof m, "%s slot %d", what, ps_toast_slot); toast(m); }
+    else toast(!strcmp(what, "Saved to") ? "State saved" : "State loaded");
+}
 #define HUD_SWITCH 0x0049FAB9u                     /* 2: the field HUD is on (fn_00324a20); 0: cutscene, event, menu */
 #define BATTLE_BGM 0x004A679Au                     /* u16: 0 outside battle (the battle-music state's counter) */
 /* restore in flight */
@@ -208,9 +218,10 @@ static void ps_capture(R5900Ctx *c, const char *name)
     if (!f) { LOG("PSTATE: cannot write %s\n", path); toast("State not saved (file error)"); return; }
     int ok = fwrite(&h, sizeof h, 1, f) == 1 && fwrite(ps_blob, SAVE_LEN, 1, f) == 1;
     ok &= fclose(f) == 0;
+    LOG("PSTATE: battle state at save: %u\n", (unsigned)gh(BATTLE_BGM));
     LOG("PSTATE: saved '%s' (%s) at frame %llu: map %u entrance %d story %u, %u members%s\n", name, path,
         (unsigned long long)hle_frame, h.map, h.entrance, h.story, h.nmem, ok ? "" : " WRITE FAILED");
-    toast(ok ? "State saved" : "State not saved (file error)");
+    if (ok) toast_slot("Saved to"); else toast("State not saved (file error)");
     for (u32 i = 0; i < h.nmem; i++)
         LOG("PSTATE:   slot %u record %u pos %.3f %.3f %.3f yaw %.3f\n", i, (h.mem[i].rec - REC_BASE) / REC_SIZE,
             h.mem[i].pos[0], h.mem[i].pos[1], h.mem[i].pos[2], h.mem[i].yaw[0]);
@@ -221,7 +232,12 @@ static int ps_read(const char *name)
     char path[256];
     ps_path(path, sizeof path, name);
     FILE *f = fopen(path, "rb");
-    if (!f) { LOG("PSTATE: no state %s\n", path); toast("No saved state"); return 0; }
+    if (!f) {
+        LOG("PSTATE: no state %s\n", path);
+        if (ps_toast_slot) { char m[40]; snprintf(m, sizeof m, "Slot %d is empty", ps_toast_slot); toast(m); }
+        else toast("No saved state");
+        return 0;
+    }
     PstHdr h;
     int ok = fread(&h, sizeof h, 1, f) == 1 && fread(ps_blob, SAVE_LEN, 1, f) == 1;
     fclose(f);
@@ -290,7 +306,7 @@ static void ps_place(R5900Ctx *c)
     if (n && ((--ps_place_left <= 0 && ps_quiet >= 10) || ps_total >= 900)) {
         ps_phase = 0; ps_post = 300;
         LOG("PSTATE: placed at frame %llu (map %u; %d frames held)\n", (unsigned long long)hle_frame, gw(SAVE_MAP), ps_total);
-        toast("State loaded");
+        toast_slot("Loaded");
     }
 }
 
@@ -300,8 +316,6 @@ static const char *ps_gate(R5900Ctx *c, int save)
     if ((int32_t)gw(MAP_PENDING) >= 0) return "a map change is pending";
     if (gb(HUD_SWITCH) != 2) return "the field HUD is off (cutscene, event or menu)";
     if (!slot_actor(c, 0, 0)) return "no party leader on the field";
-    if (!save) return 0;
-    if (gh(BATTLE_BGM)) return "in battle (battle state set)";
     return 0;
 }
 
@@ -343,8 +357,8 @@ void ff12_pstate_tick(R5900Ctx *c)
                    (unsigned long long)hle_frame, gf(a + A_POS), gf(a + A_POS + 4), gf(a + A_POS + 8), gf(a + yaw_off[0]),
                    ps_cur.mem[0].pos[0], ps_cur.mem[0].pos[1], ps_cur.mem[0].pos[2]);
     }
-    if (ps_save_name[0] && hle_frame >= ps_save_at) { ps_req = 1; ps_req_frame = hle_frame; snprintf(ps_req_name, sizeof ps_req_name, "%s", ps_save_name); ps_save_name[0] = 0; }
-    if (ps_load_name[0] && hle_frame >= ps_load_at) { ps_req = 2; ps_req_frame = hle_frame; snprintf(ps_req_name, sizeof ps_req_name, "%s", ps_load_name); ps_load_name[0] = 0; }
+    if (ps_save_name[0] && hle_frame >= ps_save_at) { ps_req = 1; ps_toast_slot = 0; ps_req_frame = hle_frame; snprintf(ps_req_name, sizeof ps_req_name, "%s", ps_save_name); ps_save_name[0] = 0; }
+    if (ps_load_name[0] && hle_frame >= ps_load_at) { ps_req = 2; ps_toast_slot = 0; ps_req_frame = hle_frame; snprintf(ps_req_name, sizeof ps_req_name, "%s", ps_load_name); ps_load_name[0] = 0; }
     if (!ps_req) return;
     int r = ps_req; ps_req = 0;
     const char *why = ps_gate(c, r == 1);
@@ -359,11 +373,43 @@ void ff12_pstate_tick(R5900Ctx *c)
 /* the pad filter (ff12_autopilot.c), every pad read: L1 + R1 held, then D-pad DOWN = save, UP = load. While both are
    held, L1 / R1 / UP / DOWN are the bridge's, not the game's. A request no field frame takes within 30 VBlanks (a menu,
    a map load, a movie) is refused here. */
+static void ps_slot_file(char *p, size_t n)
+{
+    ps_path(p, n, "slot");                         /* states/slot.pst -> states/slot.txt */
+    size_t l = strlen(p);
+    if (l > 4) snprintf(p + l - 4, n - (l - 4), ".txt");
+}
+static void ps_slot_load(void)
+{
+    char p[256]; ps_slot_file(p, sizeof p);
+    FILE *f = fopen(p, "r");
+    if (!f) return;
+    int v = 0;
+    if (fscanf(f, "%d", &v) == 1 && v >= 1 && v <= PS_SLOTS) ps_slot = v;
+    fclose(f);
+}
+static void ps_slot_set(int v)
+{
+    ps_slot = v;
+    char p[256]; ps_slot_file(p, sizeof p);
+    FILE *f = fopen(p, "w");
+    if (f) { fprintf(f, "%d\n", v); fclose(f); }
+    char name[16]; snprintf(name, sizeof name, "state%d", v);
+    ps_path(p, sizeof p, name);
+    f = fopen(p, "rb");
+    char m[40]; snprintf(m, sizeof m, "Slot %d%s", v, f ? "" : " (empty)");
+    if (f) fclose(f);
+    LOG("PSTATE: slot %d selected at frame %llu (%s)\n", v, (unsigned long long)hle_frame, p);
+    toast(m);
+}
+
 void ff12_pstate_pad(uint16_t *buttons)
 {
-    enum { UP = 0x0010, DOWN = 0x0040, L1 = 0x0400, R1 = 0x0800 };
+    enum { UP = 0x0010, RIGHT = 0x0020, DOWN = 0x0040, LEFT = 0x0080, L1 = 0x0400, R1 = 0x0800 };
     static uint16_t prev;
+    static int slot_read;
     if (!ps_on) return;
+    if (!slot_read) { slot_read = 1; ps_slot_load(); }
     if (ps_req && hle_frame > ps_req_frame + 30) {
         int r = ps_req; ps_req = 0;
         LOG("PSTATE: %s refused at frame %llu: not in the field (no field frame since the request)\n",
@@ -377,11 +423,14 @@ void ff12_pstate_pad(uint16_t *buttons)
     if (edge & (UP | DOWN)) {
         if (ps_req || ps_phase) LOG("PSTATE: chord ignored at frame %llu: a state is being saved / loaded\n", (unsigned long long)hle_frame);
         else {
-            snprintf(ps_req_name, sizeof ps_req_name, "state1");
+            snprintf(ps_req_name, sizeof ps_req_name, "state%d", ps_slot);
+            ps_toast_slot = ps_slot;
             ps_req_frame = hle_frame;
             ps_req = (edge & DOWN) ? 1 : 2;
             LOG("PSTATE: chord at frame %llu: %s\n", (unsigned long long)hle_frame, ps_req == 1 ? "save" : "load");
         }
     }
-    *buttons = b & ~(L1 | R1 | UP | DOWN);
+    if ((edge & (LEFT | RIGHT)) && !ps_req && !ps_phase)
+        ps_slot_set((edge & RIGHT) ? ps_slot % PS_SLOTS + 1 : (ps_slot + PS_SLOTS - 2) % PS_SLOTS + 1);
+    *buttons = b & ~(L1 | R1 | UP | DOWN | LEFT | RIGHT);
 }
