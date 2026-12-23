@@ -214,6 +214,9 @@ void be_rt_write(BeRt *r, int x, int y, int w, int h, const uint32_t *px);
 void be_rt_write_end(BeRt *r);
 void be_rt_read(BeRt *r, int x, int y, int w, int h, uint32_t *px);   /* waits for the GPU */
 int be_rt_busy(BeRt *r);                           /* 1: be_rt_read would wait for the GPU now */
+uint32_t be_rt_submit(BeRt *r);                    /* --qkgs 2: r's drawing to the GPU now; the epoch to wait for */
+int be_rt_read_ep(BeRt *r, uint32_t ep, int x, int y, int w, int h, uint32_t *px, int wait_us);   /* any thread: waits
+                                                      for epoch ep only (at most wait_us), then reads; 0: not read */
 uintptr_t be_rt_handle(BeRt *r);                   /* the platform layer's handle of its colour (display) */
 
 BeZb *be_zb_new(int w, int h);

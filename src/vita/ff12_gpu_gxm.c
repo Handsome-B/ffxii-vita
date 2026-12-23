@@ -3475,6 +3475,32 @@ void be_rt_read(BeRt *r, int x, int y, int w, int h, uint32_t *px)
     rd_n++;
 }
 
+/* --qkgs 2 (lane QKGS): a snapshot target drawn on this (the GS) thread is submitted now - the queued draws flushed,
+   its scene ended - and the epoch the GPU writes once it is done is returned (be_rt_read_ep reads it later from any
+   thread, waiting for that epoch only). 0: nothing drawn into it (no epoch to wait for) */
+uint32_t be_rt_submit(BeRt *r)
+{
+    if (!r) return 0;
+    if (fd_n && r == fd_rt) fd_flush(3);           /* (--cpd 2) */
+    if (gq_n) gq_flush(3);                         /* (--gp4) */
+    if (sq_rt == r) { sq_why = 3; sq_flush(); }    /* (--scshare 2) */
+    if (srt == r) hle_gxm_close_scene();           /* (its scene to the GPU; the notification carries r->use) */
+    return r->use;
+}
+/* the GPU's epoch counter read only (no back-end state touched: safe on the game's thread) */
+int be_rt_read_ep(BeRt *r, uint32_t ep, int x, int y, int w, int h, uint32_t *px, int wait_us)
+{
+    if (!r || !fence) return 0;
+    for (int t = 0; ep && (int32_t)(*fence - ep) < 0; t += 100) {
+        if (t >= wait_us) return 0;
+        sceKernelDelayThread(100);
+    }
+    __sync_synchronize();
+    const uint32_t *s = (const uint32_t *)r->mem + (size_t)y * r->w + x;
+    for (int k = 0; k < h; k++) memcpy(px + (size_t)k * w, s + (size_t)k * r->w, (size_t)w * 4);
+    return 1;
+}
+
 uintptr_t be_rt_handle(BeRt *r)
 {
     if (__builtin_expect(do_act, 0)) do_rt_ev(r, DOW_DISP);   /* (--dronce: a hold ends at a display) */

@@ -2748,6 +2748,7 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
     if (!strcmp(argv[*i], "--eeprofguestloops") && *i + 1 < argc) { ff12_eep_guest_loops = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--eeprofloops") && *i + 1 < argc) { ff12_eep_loops = atoi(argv[++*i]); return 1; }
     if (!strcmp(argv[*i], "--spufast") && *i + 1 < argc) { extern int hle_x_set(const char *, int); hle_x_set("spufast", atoi(argv[++*i])); return 1; }   /* (core hle_spu2.c: x_spufast) */
+    if (!strcmp(argv[*i], "--qkgs") && *i + 1 < argc) { extern int ff12_qkgs; ff12_qkgs = atoi(argv[++*i]); LOG("GS: --qkgs %d\n", ff12_qkgs); return 1; }   /* (lane QKGS) */
     if (!strcmp(argv[*i], "--storelag") && *i + 1 < argc) { ff12_storelag = atoi(argv[++*i]); LOG("GS: --storelag %d\n", ff12_storelag); return 1; }   /* (vita/ff12_gfxq.c) */
     if (!strcmp(argv[*i], "--ncpf") && *i + 1 < argc) { extern int ff12_ncpf; ff12_ncpf = atoi(argv[++*i]); return 1; }   /* (raba: ff12_nchar.c) */
 #ifdef HLE_VITA
@@ -2953,6 +2954,54 @@ int hle_pack_host_arg(int argc, char **argv, int *i)
    them that work is done already (the DMA completes at once), so it is read here. No virtual time is charged (as the
    old stub: the guest timeline stays the same). --storeimg 0: the old stub (destination left unchanged). */
 int ff12_storeimg_opt = 1;
+/* --qkgs N (lane QKGS 2026-12-23, default 0; NOT exact - an effect a drawn frame late): bit 0 a capture repeated within
+   N >> 8 vblanks (0: 16) - the third of a series on - gets the previous one's pixels at once (vita/ff12_gfxq.c: as
+   --storelag, whose 3-vblank window the quickening's once-a-drawn-frame capture never met); bit 1 the new one copied
+   on the GPU, read at the next (ff12_gpu.c ff12_gpu_store_snap / _fetch); bit 2 (host) the read-back made as well and
+   compared with the GPU copy (QKGS CHECK line). The host has no graphics threads: qk_host does the same in line */
+int ff12_qkgs;
+#ifndef HLE_VITA
+uint32_t ff12_gpu_store_snap(uint64_t bb, uint64_t pos, uint64_t rg, struct BeRt **snap);
+int ff12_gpu_store_fetch(struct BeRt *snap, uint32_t ep, uint64_t bb, uint64_t rg, uint8_t *dst, size_t cap, int wait_us);
+static long qk_host(uint64_t bb, uint64_t pos, uint64_t rg, uint8_t *dst, size_t n)
+{
+    static struct { uint64_t bb, pos, rg, frame; size_t n; uint8_t *buf, *chk; struct BeRt *snap; uint32_t ep; int nser, have; } q;
+    static uint64_t st[6];                         /* lagged, synchronous, from the GPU copy, from the read-back, checks, BAD bytes */
+    const uint64_t win = (uint64_t)((ff12_qkgs >> 8) ? (ff12_qkgs >> 8) : 16);
+    const int same = q.have && q.bb == bb && q.pos == pos && q.rg == rg && q.n == n && hle_frame - q.frame <= win;
+    q.nser = same ? q.nser + 1 : 0;
+    const int lag = same && q.nser >= 3;
+    if (!q.buf || q.n != n) { free(q.buf); free(q.chk); q.buf = malloc(n); q.chk = malloc(n); q.have = 0; q.ep = 0; }
+    if (!q.buf || !q.chk) return -1;
+    if (lag) {                                     /* the previous capture */
+        int got = q.ep && ff12_gpu_store_fetch(q.snap, q.ep, bb, rg, dst, n, 0);
+        if (!got) memcpy(dst, q.buf, n);
+        if (got && (ff12_qkgs & 4)) {
+            uint64_t bad = 0;
+            for (size_t k = 0; k < n; k++) bad += dst[k] != q.buf[k];
+            st[4]++; st[5] += bad;
+            if (bad && st[5] == bad) LOG("QKGS CHECK f%llu: the GPU copy differs from the read-back in %llu of %zu bytes\n",
+                                         (unsigned long long)hle_frame, (unsigned long long)bad, n);
+        }
+        st[0]++; st[got ? 2 : 3]++;
+    } else st[1]++;
+    q.ep = (ff12_qkgs & 2) ? ff12_gpu_store_snap(bb, pos, rg, &q.snap) : 0;   /* this capture */
+    if (!q.ep || (ff12_qkgs & 4)) {
+        if (ff12_b2_live) ff12_b2_sync();
+        gs_store_image(bb, pos, rg, q.buf, n);
+    }
+    if (!lag) {                                    /* (the first of a series: now) */
+        int got = q.ep && !(ff12_qkgs & 4) && ff12_gpu_store_fetch(q.snap, q.ep, bb, rg, dst, n, 0);
+        if (!got) memcpy(dst, q.buf, n);
+    }
+    q.bb = bb; q.pos = pos; q.rg = rg; q.n = n; q.frame = hle_frame; q.have = 1;
+    if ((st[0] + st[1]) % 64 == 1)
+        LOG("QKGS f%llu: captures lagged %llu, synchronous %llu; from the GPU copy %llu, the read-back %llu; checks %llu, "
+            "BAD bytes %llu\n", (unsigned long long)hle_frame, (unsigned long long)st[0], (unsigned long long)st[1],
+            (unsigned long long)st[2], (unsigned long long)st[3], (unsigned long long)st[4], (unsigned long long)st[5]);
+    return (long)n;
+}
+#endif
 HLE_FN(ff12_gs_storeimage)
 {
     uint32_t sp = ARG(0), dp = ARG(1);
@@ -2996,7 +3045,24 @@ HLE_FN(ff12_gs_storeimage)
               phys < hle_ram_end && n <= hle_ram_end - phys;
     long got = -1;
     uint64_t t0 = ff12_split_now();
-    if ((seen & 7) == 7 && ram && n) {
+#ifndef HLE_VITA
+    { void ff12_trxcen_add(unsigned, unsigned, uint64_t, uint64_t); ff12_trxcen_add(3, 0, bb, rg); }   /* (debug FF12_TRXCEN) */
+    {   /* debug (lane QKGS): FF12_STOREIMG_RA=n: the first n calls' return address and the screen layer (s1) bytes 16-31 */
+        static int lim = -1, nra;
+        if (lim < 0) { const char *e = getenv("FF12_STOREIMG_RA"); lim = e ? atoi(e) : 0; }
+        if (nra < lim) {
+            nra++;
+            uint32_t ly = (uint32_t)c->r[17].d[0];
+            LOG("STOREIMG RA f%llu: ra %08x s1 %08x: %016llx %016llx\n", (unsigned long long)hle_frame,
+                (uint32_t)c->r[31].d[0], ly, (unsigned long long)hle_mem_read(c, ly + 16, 8),
+                (unsigned long long)hle_mem_read(c, ly + 24, 8));
+        }
+    }
+#endif
+#ifndef HLE_VITA
+    if ((ff12_qkgs & 1) && (seen & 7) == 7 && ram && n >= 16384 && n <= (256u << 10)) got = qk_host(bb, pos, rg, hle_ram + phys, n);
+#endif
+    if ((seen & 7) == 7 && ram && n && got < 0) {
         if (ff12_gfxq_store) got = ff12_gfxq_store(bb, pos, rg, hle_ram + phys, n);   /* -1: the threads are off */
         if (got < 0) {
             gs_store_split.t_enq = gs_store_split.t_vif = t0;

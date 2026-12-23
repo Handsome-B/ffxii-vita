@@ -2996,9 +2996,68 @@ static int b2t_clut(uint32_t cbp, int rpsm, int w, int h, const uint8_t **lin, i
     return 0;
 }
 
+#ifndef HLE_VITA
+/* debug (lane QKGS): FF12_TRXCEN=f0-f1[,f2-f3...]: every image transfer (GIF TRXDIR 0/1/2) and StoreImage read-back
+   (kind 'S', ff12_trxcen_add from pack_main.c) in each frame window, summed by kind / buffer / format / size; one
+   TRXCEN table at each window's end */
+#define TXC_N 1024
+static struct { uint32_t key_bp, psm, w, h, path, dir; uint64_t n, bytes; } txc[TXC_N];
+static int txc_used, txc_w = -1, txc_nw;
+static long long txc_a[8], txc_b[8];
+static void txc_dump(void)
+{
+    LOG("TRXCEN window f%lld-%lld (%lld frames): kind path bp psm wxh | count bytes per-frame-count per-frame-KB\n",
+        txc_a[txc_w], txc_b[txc_w], txc_b[txc_w] - txc_a[txc_w]);
+    const double nf = (double)(txc_b[txc_w] - txc_a[txc_w]);
+    for (int k = 0; k < txc_used; k++)
+        LOG("TRXCEN %c p%u %04x psm %u %ux%u | %llu %llu %.2f %.1f\n", "UCRS"[txc[k].dir & 3], txc[k].path, txc[k].key_bp,
+            txc[k].psm, txc[k].w, txc[k].h, (unsigned long long)txc[k].n, (unsigned long long)txc[k].bytes,
+            (double)txc[k].n / nf, (double)txc[k].bytes / 1024.0 / nf);
+    txc_used = 0;
+    memset(txc, 0, sizeof txc);
+}
+void ff12_trxcen_add(unsigned dir, unsigned path, uint64_t bb, uint64_t rg)
+{
+    if (txc_w == -1) {
+        txc_w = -2;
+        const char *e = getenv("FF12_TRXCEN");
+        while (e && *e && txc_nw < 8) {
+            char *q;
+            txc_a[txc_nw] = strtoll(e, &q, 10);
+            if (*q != '-') break;
+            txc_b[txc_nw] = strtoll(q + 1, &q, 10);
+            txc_nw++;
+            e = *q == ',' ? q + 1 : NULL;
+        }
+        if (txc_nw) txc_w = 0;
+    }
+    if (txc_w < 0) return;
+    while (txc_w < txc_nw && (long long)hle_frame >= txc_b[txc_w]) { txc_dump(); txc_w++; }
+    if (txc_w >= txc_nw) { txc_w = -2; return; }
+    if ((long long)hle_frame < txc_a[txc_w]) return;
+    uint32_t bp = dir == 0 ? (uint32_t)((bb >> 32) & 0x3FFF) : (uint32_t)(bb & 0x3FFF);
+    uint32_t psm = dir == 0 ? (uint32_t)((bb >> 56) & 63) : (uint32_t)((bb >> 24) & 63);
+    uint32_t w = (uint32_t)(rg & 4095), h = (uint32_t)((rg >> 32) & 4095);
+    if (dir == 2) bp |= (uint32_t)((bb >> 32) & 0x3FFF) << 16;   /* (a copy: source and destination) */
+    int k;
+    for (k = 0; k < txc_used; k++)
+        if (txc[k].dir == dir && txc[k].path == path && txc[k].key_bp == bp && txc[k].psm == psm && txc[k].w == w && txc[k].h == h) break;
+    if (k == txc_used) {
+        if (txc_used == TXC_N) k = TXC_N - 1;
+        else txc_used++;
+        txc[k].dir = dir, txc[k].path = path, txc[k].key_bp = bp, txc[k].psm = psm, txc[k].w = w, txc[k].h = h;
+    }
+    txc[k].n++;
+    txc[k].bytes += ((uint64_t)w * h * (uint64_t)psm_bits((int)psm) + 7) / 8;
+}
+#endif
+
 static void trx_start(void)
 {
     if (def_cap) b2t_abort();                      /* (--b2tex: the transfer before never completed) */
+#ifndef HLE_VITA
+    if (__builtin_expect(txc_w != -2, 0)) ff12_trxcen_add((uint32_t)gs_regs.trxdir & 3, (unsigned)gif_cur_path, gs_regs.bitbltbuf, gs_regs.trxreg);
+#endif
     if (usk_live) { ff12_usk_st[3]++; usk_abort(); }   /* (--upskip: the skipped one before never completed) */
     cap_G = 0;
     uint64_t pos = gs_regs.trxpos;

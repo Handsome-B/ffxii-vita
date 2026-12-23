@@ -821,6 +821,16 @@ void be_rt_write_end(BeRt *r)
 }
 
 int be_rt_busy(BeRt *r) { (void)r; return 0; }
+/* --qkgs 2 (lane QKGS; see the sceGxm back-end): GL has no epochs - the read itself waits */
+uint32_t be_rt_submit(BeRt *r) { return r ? 1u : 0u; }
+void be_rt_read(BeRt *r, int x, int y, int w, int h, uint32_t *px);
+int be_rt_read_ep(BeRt *r, uint32_t ep, int x, int y, int w, int h, uint32_t *px, int wait_us)
+{
+    (void)ep; (void)wait_us;
+    if (!r) return 0;
+    be_rt_read(r, x, y, w, h, px);
+    return 1;
+}
 
 void be_rt_read(BeRt *r, int x, int y, int w, int h, uint32_t *px)
 {

@@ -2613,6 +2613,66 @@ static void quad_copy(BeRt *dst, int dw, int dh, int x0, int y0, BeRt *src, int 
     be_draw(&d, q, 6);
 }
 
+/* --qkgs 2 (lane QKGS, pack_main.c / vita/ff12_gfxq.c): a StoreImage capture (CT24 / CT32, the rectangle inside one
+   CT32 / CT24 render target at its own base and width, every page of it the target's with no memory blocks newer) is
+   copied on the GPU into *snap (made w x h; kept by the caller), not read back: no wait for the GPU here, and GS memory
+   and the pages' owners stay as they are (the target keeps them). Returns the epoch to read *snap at (be_rt_read_ep),
+   0 if not possible (the caller reads it back the old way). The quickening's per-frame capture (screen layer type 12,
+   fn_002d40a0: 256 x 224 CT24 of the 2:1 work target 0e0, re-uploaded at 3700) waited ~40-55 ms a drawn frame */
+uint64_t ff12_qk_st[8];                            /* snapshots, refused: not a target / format, pages, no snapshot target */
+uint32_t ff12_gpu_store_snap(uint64_t bb, uint64_t pos, uint64_t rg, BeRt **snap)
+{
+    if (!ff12_gpu_on) return 0;
+    int spsm = (int)((bb >> 24) & 63);
+    uint32_t sbp = (uint32_t)(bb & 0x3FFF), sbw = (uint32_t)((bb >> 16) & 63);
+    int sx = (int)(pos & 2047), sy = (int)((pos >> 16) & 2047), w = (int)(rg & 4095), h = (int)((rg >> 32) & 4095);
+    if ((spsm != CT24 && spsm != CT32) || (sbp & 31) || !w || !h) { ff12_qk_st[1]++; return 0; }
+    c3_before_page(sbp);                           /* (as ff12_gpu_mem_read: --c3, --b2tex, lazy copies first) */
+    if (gs_b2t_ndef) gs_b2t_need(sbp, sbw, spsm, sx, sy, w, h, 7);
+    cpy_need(sbp, sbw, spsm, sx, sy, w, h);
+    ff12_gpu_flush();
+    int me = page_rt[(sbp >> 5) & 511];
+    Rt *r = me ? &rts[me - 1] : NULL;
+    if (!r || r->fbp != (sbp >> 5) || r->fbw != sbw || (r->psm != CT32 && r->psm != CT24) || !r->be ||
+        sx + w > r->w || sy + h > r->h) { ff12_qk_st[1]++; return 0; }
+    for (int py = sy / 32; py <= (sy + h - 1) / 32; py++)
+        for (int px = sx / 64; px <= (sx + w - 1) / 64; px++) {
+            int p = (int)((r->fbp + (uint32_t)py * r->fbw + (uint32_t)px) & 511);
+            if (page_rt[p] != me || page_mblk[p] || page_pblk[p]) { ff12_qk_st[2]++; return 0; }
+        }
+    rt_b2t(r);
+    rtup_by = 1; rt_upload(r, 0);                  /* (memory's newer pages - none, by the check - as the read-back) */
+    lz_flush(r->be);                               /* its pending writes in */
+    if (!*snap && !(*snap = be_rt_new(w, h))) { ff12_qk_st[3]++; return 0; }
+    quad_copy(*snap, w, h, 0, 0, r->be, r->w, r->h, sx, sy, w, h, 15, -0.5f);   /* (-0.5: exact, see the shader) */
+    uint32_t ep = be_rt_submit(*snap);
+    ff12_qk_st[0]++;
+    return ep ? ep : 1u;
+}
+/* the snapshot's pixels as the capture's bytes (CT24: R G B; CT32: R G B A with the alpha back to 0..0x80, as
+   rt_readback's a80) - on the thread that waits for the capture (the game's on the Vita: be_rt_read_ep only reads the
+   GPU's epoch word and the snapshot's memory). 1 done, 0 not (the GPU not done within wait_us) */
+int ff12_gpu_store_fetch(BeRt *snap, uint32_t ep, uint64_t bb, uint64_t rg, uint8_t *dst, size_t cap, int wait_us)
+{
+    static uint32_t *px;
+    static size_t pxn;
+    int spsm = (int)((bb >> 24) & 63), w = (int)(rg & 4095), h = (int)((rg >> 32) & 4095);
+    size_t n = (size_t)w * (size_t)h;
+    if (!snap || !w || !h || n * (spsm == CT24 ? 3u : 4u) > cap) return 0;
+    if (n > pxn) { free(px); px = malloc(n * 4); pxn = px ? n : 0; if (!px) return 0; }
+    if (!be_rt_read_ep(snap, ep, 0, 0, w, h, px, wait_us)) { ff12_qk_st[4]++; return 0; }
+    if (spsm == CT24)
+        for (size_t k = 0; k < n; k++, dst += 3) { uint32_t v = px[k]; dst[0] = (uint8_t)v; dst[1] = (uint8_t)(v >> 8); dst[2] = (uint8_t)(v >> 16); }
+    else
+        for (size_t k = 0; k < n; k++, dst += 4) {
+            uint32_t v = px[k];
+            dst[0] = (uint8_t)v; dst[1] = (uint8_t)(v >> 8); dst[2] = (uint8_t)(v >> 16);
+            dst[3] = (uint8_t)(((v >> 24) * 128 + 127) / 255);
+        }
+    ff12_qk_st[5]++;
+    return 1;
+}
+
 /* FF12's channel shuffle (the Nalbina floor's light mask, TBP 3fc0): per 256-byte block of a CT32 render target, a CT16
    self-copy (0,0)-(7,7) -> (8,0) inside the block, which in CT32 terms is B = R, A = G for the block's 8 x 8 pixels
    (derived from the swizzle tables). Done on the GPU: a snapshot of the whole target (taken again only when something
@@ -11496,6 +11556,19 @@ static void gpu_draw_(uint32_t prim, int ctxt, const GsVertex *v, int nv)
 km_put:;
     stat_draws++;
     int type = (int)(prim & 7), fst = (prim & 256) != 0, iip = (prim & 8) != 0;
+#ifndef HLE_VITA
+    {   /* debug (lane QKGS): FF12_TBPWATCH=<tbp hex>: textured primitives sampling that base (count, the first 40 shown) */
+        static long wt = -2;
+        static uint64_t nw;
+        if (wt == -2) { const char *e = getenv("FF12_TBPWATCH"); wt = e ? strtol(e, NULL, 16) : -1; }
+        if (wt >= 0 && (prim & 16) && (long)(kq->tex0 & 0x3FFF) == wt) {
+            if (nw++ < 40 || (nw & 1023) == 0)
+                LOG("TBPWATCH f%llu #%llu prim %03x nv %d TEX0 %llx FRAME %llx ALPHA %llx\n", (unsigned long long)hle_frame,
+                    (unsigned long long)nw, prim, nv, (unsigned long long)kq->tex0, (unsigned long long)kq->frame,
+                    (unsigned long long)kq->alpha);
+        }
+    }
+#endif
     {   /* debug: FF12_GPUDBG_Y=<y>: primitives that reach that row */
         static int dy = -2, n;
         static uint64_t from;                      /* FF12_GPUDBG_FROM=<frame>: from that frame on */
